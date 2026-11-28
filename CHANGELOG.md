@@ -15,6 +15,15 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.335]
+
+### Fixed
+
+- **Stale review shown after Continue (#792):** the expanded subtask widget
+  shows a continued execute task as `[running]` until its next review begins,
+  then as `[reviewing]`, without presenting the earlier reviewers as current.
+  Continue delivery remains a separate status, and review history is preserved.
+
 ## [0.1.0-dev.334]
 
 ### Fixed

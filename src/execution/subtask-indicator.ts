@@ -80,7 +80,11 @@ export class SubtaskIndicator {
         executorEntryId: task.executorEntryId,
         executorSelection: task.executorSelection,
         executorModel: task.executorModel,
-        reviewStatus: task.reviewStatus
+        // Execute generation 1 is the fresh run; only Continue starts later
+        // generations. Continuation progress updates task.state but doesn't
+        // refresh reviewStatus, so those old labels aren't live even when the
+        // new state is reviewing. The row already renders task.state directly.
+        reviewStatus: task.reviewStatus && !(group.kind === "execute" && task.generation > 1)
           ? { phase: task.reviewStatus.phase, reviewers: [...task.reviewStatus.reviewers] }
           : undefined,
         latestCommand: task.commands.at(-1)

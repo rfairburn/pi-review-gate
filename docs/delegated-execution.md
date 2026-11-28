@@ -1170,6 +1170,12 @@ This is a global UI preference rather than conversation state. The expanded view
 only active tasks (up to 16), while its combined newest-ten activity feed may
 temporarily retain events from tasks that have already landed.
 
+After `SubtasksContinue` resumes an `execute` task, its row shows `[running]`
+while the executor works and `[reviewing]` when a new review starts. The
+`continue delivered` segment reports command delivery separately. The row
+omits reviewer details retained from the earlier run; that history remains
+available through `SubtasksInspect`.
+
 Each activity line in that feed renders as `task title · phase · message`.
 Because the recorded message already carries the owning task's `task-…` ID
 prefix, **Subtask task IDs** in `/review-settings` → **Subtasks** controls

@@ -323,8 +323,17 @@
       "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
     },
     "tests/native-windows-claude-hook-forwarder.test.ts": {
-      "triage": "b",
-      "reason": "Header: fake sockets; the one real local Node socket case (L967) skips on win32 because it is a Unix socket."
+      "triage": "a",
+      "reason": "Mostly portable fake sockets, plus one real local transport round trip per platform: a Unix-socket case that skips on win32 and a Windows-only named-pipe case. The named-pipe case is the only CI proof that the hook client stays connected after its record until the peer closes, which the supervisor's liveness guard requires (#805).",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "native Windows: a real named-pipe round trip holds the client until the peer closes"
+      ]
     },
     "tests/native-windows-claude-hook-receiver.test.ts": {
       "triage": "b",

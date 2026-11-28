@@ -276,6 +276,13 @@ jobs:
         # genuine-Claude leg keeps its double opt-in skip: neither opt-in is set.
         timeout-minutes: 8
         run: node --test dist-test/tests/session-host-windows-copier.test.js dist-test/tests/session-host-native-claude-windows-inbox-ownership-probe.test.js
+      - name: Native Claude hook forwarder named-pipe round trip
+        # Issue 805: the hook client must stay connected after its record until
+        # the supervisor closes the pipe, or the supervisor's liveness guard
+        # silently refuses the callback. The file's other cases use portable
+        # fakes and also run here; its Unix-socket case skips on Windows.
+        timeout-minutes: 5
+        run: node --test dist-test/tests/native-windows-claude-hook-forwarder.test.js
       - name: Trusted PowerShell console-attachment probe (opt-in, fail-closed)
         # Real ConPTY plus trusted PowerShell console attachment; the opt-in
         # makes a missing prerequisite a hard failure instead of a skip.

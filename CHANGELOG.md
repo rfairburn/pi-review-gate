@@ -15,14 +15,21 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.338]
+## [0.1.0-dev.339]
 
 ### Fixed
-
 - **Force-merge failure diagnostics (#745):** An unknown or ambiguous
   `SubtasksForceMerge` target no longer reports unrelated conflict paths or
   resolution instructions. Resolved targets report session-owned gates blocking
   their workspace; merge behavior and session-wide `SubtasksMarkClean` are unchanged.
+
+## [0.1.0-dev.338]
+
+### Fixed
+
+- **Sidebar Review settings clicks after Escape (#789):** after leaving a
+  submenu with Escape or Back, a fresh click works as soon as the root menu is
+  visible. A press captured by the old submenu cannot activate a root row.
 
 ## [0.1.0-dev.337]
 

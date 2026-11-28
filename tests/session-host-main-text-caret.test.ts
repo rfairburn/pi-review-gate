@@ -8,6 +8,11 @@
  * that a written press places the native caret (by where the next keystroke
  * lands), an unwritten frame refuses, release/motion alone never act, and no
  * pointer byte reaches the live child.
+ *
+ * Issue #789 adds the boundary the Review-settings lone-Escape paste-prefix
+ * resolution must not cross: a press in an UNRELATED form slot never resolves a
+ * parked lone Escape, so that form's own caret route stays refused exactly as it
+ * was before.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -28,6 +33,8 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 const CTRL_U = "\x15";
 const WORKSPACE = "> Workspace: ";
+const SHIFT_TAB = "\x1b[Z";
+const ESCAPE = "\x1b";
 
 function plainLines(harness: Harness): string[] {
   return (harness.writer.frames.at(-1)?.frame.lines ?? []).map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -119,6 +126,51 @@ test("a written Workspace press places the native caret; unwritten frames and re
     assert.equal(manager.writes.length, childWritesBefore, "no pointer byte reached the live child");
   } finally {
     harness.writer.holdWrites = false;
+    assert.equal(await closeWithSignal(harness), 0);
+  }
+});
+
+test("a press in the unrelated New form never resolves a parked lone-Escape paste prefix", async () => {
+  const harness = createHarness();
+  await ready(harness);
+  try {
+    fillForm(harness.terminal, "/first/workspace"); // a live child now owns Main, as in the case above
+    await nextTurn();
+    await openNewForm(harness);
+    harness.terminal.emitInput(CTRL_U);
+    harness.terminal.emitInput("/first/workspace");
+    await nextTurn();
+    assert.equal(workspaceCell(harness, 0).value, "/first/workspace", "the draft is the workspace editor's own");
+
+    // Shift+Tab onto the host-owned Host control, then a raw Escape back to the
+    // workspace editor: the form stays open and the caret stays where it was.
+    for (let step = 0; step < 3; step += 1) {
+      if (plainLines(harness).some((line) => line.includes("> Host:"))) break;
+      harness.terminal.emitInput(SHIFT_TAB);
+      await nextTurn();
+    }
+    assert.ok(plainLines(harness).some((line) => line.includes("> Host:")),
+      `Shift+Tab focused the Host control:\n${plainLines(harness).join("\n")}`);
+    harness.terminal.emitInput(ESCAPE);
+    await nextTurn();
+    assert.ok(!plainLines(harness).some((line) => line.includes("> Host:")), "Escape returned to the editor");
+    assert.equal(harness.sidebar?.focus, "form", "the New form stays open");
+
+    // That same lone Escape is a possible split bracketed-paste opener, so the
+    // fence keeps its ESC byte. Main routes a press in this form slot through the
+    // Review-settings press entry too, and entering that entry proves nothing:
+    // the frame holds no Review-settings screen, so the press must resolve
+    // nothing, the caret route must stay refused, and the keystroke must append
+    // at the caret the editor already had.
+    const cell = workspaceCell(harness, 0);
+    emitMouse(harness.terminal, cell.column, cell.row, 0, "M");
+    emitMouse(harness.terminal, cell.column, cell.row, 0, "m");
+    await nextTurn();
+    harness.terminal.emitInput("Q");
+    await nextTurn();
+    assert.equal(workspaceCell(harness, 0).value, "/first/workspaceQ",
+      `the unrelated press kept the fence and left the caret where it was:\n${plainLines(harness).join("\n")}`);
+  } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }
 });

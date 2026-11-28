@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.335]
+## [0.1.0-dev.336]
 
 ### Documentation
 
@@ -41,6 +41,19 @@ dates.
   `Stop` resynchronizes the counts. Every relay failure reason without a
   refused boundary, and `delivery-refused`, still withdraws both counts and
   reports a hook-lane gap.
+
+## [0.1.0-dev.335]
+
+### Fixed
+
+- **No SDK warning in the sidebar from Claude research workers (#818):** read-only
+  research subtasks on a Claude Code executor no longer print a
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED` Node warning over the sidebar on every turn.
+  The research profile now gates each tool call with a `PreToolUse` hook that
+  denies every tool outside the profile. The `canUseTool` callback it replaces
+  was never consulted: Claude Code approved allow-listed and its own read-only
+  tools before asking it, and `dontAsk` never prompts. The tool allowlist,
+  `dontAsk`, and the disabled settings, skills, plugins and MCP are unchanged.
 
 ## [0.1.0-dev.334]
 

@@ -6,6 +6,7 @@ import test from "node:test";
 import type { Query, SDKMessage, SDKResultError, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeExecutorAdapter } from "../src/execution/adapters/claude-cli";
 import type { ExecutorLiveControl } from "../src/execution/types";
+import { researchGateDecision } from "./helpers/claude-research-gate";
 
 test("Claude executor uses Agent SDK streaming input for acknowledged live steering", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-claude-sdk-"));
@@ -89,14 +90,14 @@ test("Claude research executor exposes the full supported parent-authorized cata
     assert.deepEqual(capturedOptions?.plugins, []);
     assert.deepEqual(capturedOptions?.mcpServers, {});
     assert.equal(capturedOptions?.strictMcpConfig, true);
-    assert.equal((await capturedOptions?.canUseTool("Read", {}, {})).behavior, "allow");
+    assert.equal(await researchGateDecision(capturedOptions, "Read"), "none");
     // WebSearch is allowed but intentionally absent from the durable future
     // initial set, so this proves that set does not activate tools yet.
-    assert.equal((await capturedOptions?.canUseTool("WebSearch", {}, {})).behavior, "allow");
+    assert.equal(await researchGateDecision(capturedOptions, "WebSearch"), "none");
     // The research-role projection still cannot widen into implementation or
     // unsupported tools from the parent catalog.
-    assert.equal((await capturedOptions?.canUseTool("Bash", {}, {})).behavior, "deny");
-    assert.equal((await capturedOptions?.canUseTool("BrowserExtract", {}, {})).behavior, "deny");
+    assert.equal(await researchGateDecision(capturedOptions, "Bash"), "deny");
+    assert.equal(await researchGateDecision(capturedOptions, "BrowserExtract"), "deny");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -139,8 +140,8 @@ test("Claude research maps authorized discovery onto native Grep/Glob and keeps 
     // initial subset never changes what the read-only role may call.
     assert.deepEqual(capturedOptions?.tools, ["Read", "Grep", "Glob", "WebFetch", "WebSearch"]);
     assert.deepEqual(capturedOptions?.allowedTools, ["Read", "Grep", "Glob", "WebFetch", "WebSearch"]);
-    assert.equal((await capturedOptions?.canUseTool("Grep", {}, {})).behavior, "allow");
-    assert.equal((await capturedOptions?.canUseTool("Glob", {}, {})).behavior, "allow");
+    assert.equal(await researchGateDecision(capturedOptions, "Grep"), "none");
+    assert.equal(await researchGateDecision(capturedOptions, "Glob"), "none");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -178,8 +179,8 @@ test("Claude research maps authorized discovery onto native Grep/Glob and keeps 
     await control.steer("finish", "instruction-1");
     await run;
     assert.deepEqual(capturedOptions?.tools, ["Read", "WebFetch", "WebSearch"]);
-    assert.equal((await capturedOptions?.canUseTool("Grep", {}, {})).behavior, "deny");
-    assert.equal((await capturedOptions?.canUseTool("Glob", {}, {})).behavior, "deny");
+    assert.equal(await researchGateDecision(capturedOptions, "Grep"), "deny");
+    assert.equal(await researchGateDecision(capturedOptions, "Glob"), "deny");
   } finally {
     await rm(excludedDir, { recursive: true, force: true });
   }

@@ -2,12 +2,15 @@
  * Native Windows Claude hook forwarding client (#682), portable tests.
  *
  * The module is inactive. These tests drive it against a local fake socket
- * (and once against a real local Node socket in an owned scratch directory)
- * to pin the fixed HELLO1/PROOF grammar (LF or CRLF terminator) and HMAC
- * dialect, proof-before-record
- * ordering on the same connection, the synchronous currency fence, bounded
- * time and output, closed results, single settlement, and cleanup. All keys,
- * run ids, and records are inert test values. This is NOT Windows evidence.
+ * (and once against a real local transport: a Node Unix socket in an owned
+ * scratch directory on POSIX, a real named pipe on Windows) to pin the fixed
+ * HELLO1/PROOF grammar (LF or CRLF terminator) and HMAC dialect,
+ * proof-before-record ordering on the same connection, the synchronous
+ * currency fence, bounded time and output, closed results, single settlement,
+ * and cleanup. All keys, run ids, and records are inert test values. Only the
+ * native Windows named-pipe case (run by the Windows session-host matrix) is
+ * Windows evidence, and only for the client's transport, not for Claude or the
+ * supervisor.
  */
 
 import assert from "node:assert/strict";
@@ -1037,14 +1040,13 @@ test("results are closed codes only and never reflect inputs", async () => {
 
 /* ---------------------------------------------------- real local socket */
 
-// POSIX only: Node listens on a filesystem socket path here; Windows would need a named-pipe path.
-test("a real local socket round trip: one connection, proof, record, client held until the peer closes", async () => {
-  // POSIX: a Unix socket in an owned scratch directory. Windows: a real named
-  // pipe, the transport the custody supervisor's hook listener uses.
-  const scratch = process.platform === "win32" ? undefined : mkdtempSync(join(tmpdir(), "prg682-hook-fwd-"));
-  const sockPath = scratch === undefined
-    ? `\\\\.\\pipe\\prg805-hook-fwd-test-${randomBytes(16).toString("hex")}`
-    : join(scratch, "s");
+/**
+ * One real local transport round trip: one connection, proof, record, and the
+ * client held until the peer closes (#805). The server behaves like the
+ * supervisor: it finishes its guarded read, checks that the client is still
+ * connected, then disposes the connection.
+ */
+async function realLocalRoundTrip(sockPath: string): Promise<void> {
   const serverSockets: Socket[] = [];
   const received: Buffer[] = [];
   let connections = 0;
@@ -1110,10 +1112,34 @@ test("a real local socket round trip: one connection, proof, record, client held
   } finally {
     for (const peer of serverSockets) peer.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
   }
-  if (scratch !== undefined) assert.equal(existsSync(scratch), false, "owned scratch removed");
-});
+}
+
+test(
+  "a real local socket round trip: one connection, proof, record, client held until the peer closes",
+  { skip: process.platform === "win32" ? "Unix socket path; the named-pipe case below covers Windows" : false },
+  async () => {
+    // A Unix socket in an owned scratch directory.
+    const scratch = mkdtempSync(join(tmpdir(), "prg682-hook-fwd-"));
+    try {
+      await realLocalRoundTrip(join(scratch, "s"));
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+    assert.equal(existsSync(scratch), false, "owned scratch removed");
+  },
+);
+
+test(
+  "native Windows: a real named-pipe round trip holds the client until the peer closes",
+  { skip: process.platform !== "win32" },
+  async () => {
+    // A real named pipe, the transport the custody supervisor's hook listener
+    // uses. The random name is unique to this run and the pipe disappears when
+    // the server closes, so nothing is left behind.
+    await realLocalRoundTrip(`\\\\.\\pipe\\prg805-hook-fwd-test-${randomBytes(16).toString("hex")}`);
+  },
+);
 
 /* ------------------------------------------------- inactive module surface */
 

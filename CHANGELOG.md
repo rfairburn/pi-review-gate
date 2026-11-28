@@ -15,6 +15,33 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.337]
+
+### Documentation
+
+- **Claude hooks cancelled without delivery leave sidebar counts unchanged
+  (#819):** Claude Code can terminate command hooks on Escape or timeout. If
+  no complete frame reaches the broker, the relay makes no status update and
+  the background task and shell counts keep their last published values. A
+  complete frame already written to the socket can still be processed after
+  the relay exits. The next admitted root `Stop` with a complete, valid snapshot
+  refreshes the counts under the existing coverage rules. The Escape case was
+  verified live against Claude Code 2.1.332 on Windows. A reported failure
+  without a refused boundary, or `delivery-refused`, still withdraws the whole
+  hook lane to `unknown`; a boundary-bearing `background-snapshot-rejected`
+  withdraws only its own scope.
+
+### Tests
+
+- Pin the aborted-hook contract (#819). A compiled relay parked after reading,
+  parsing and selecting a complete document, then killed before its broker
+  connect, delivers neither an event nor a failure and takes no delivery slot.
+  The next hook run is delivered normally. Two interrupted turns with a live
+  background shell publish no count change and no source gap, and the next root
+  `Stop` resynchronizes the counts. Every relay failure reason without a
+  refused boundary, and `delivery-refused`, still withdraws both counts and
+  reports a hook-lane gap.
+
 ## [0.1.0-dev.336]
 
 ### Fixed

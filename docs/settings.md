@@ -745,7 +745,9 @@ native **Claude Code** and **Codex CLI** rows keep reading their own provider co
   (image-paste provenance, the `@` picker) are not claimed. Clicking editable text
   still only places the caret.
 - **Lists support mouse selection and follow the pane's height.** A left click on a
-  visible row performs the same action as keyboard selection; vertical wheel input
+  visible row performs the same action as keyboard selection. After Escape or
+  Back from a submenu, a fresh click works as soon as the root menu is visible;
+  a press from the submenu cannot activate a root row. Vertical wheel input
   moves the highlight one row at a time without activating it. Menus and pickers show as many rows as the sidebar pane
   fits — more than a Pi popup's ten when there is room, fewer with the usual scroll position in a
   short pane — below the notice, which is drawn whole when the list still fits beside it and

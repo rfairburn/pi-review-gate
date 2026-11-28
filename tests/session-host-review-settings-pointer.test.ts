@@ -28,6 +28,13 @@
  * - the narrow overlay (the form replacing the roster) routes the identical
  *   gesture, and keyboard navigation, Escape, and Save keep working after any
  *   pointer use.
+ * - issue #789: once the root list is WRITTEN again after a submenu returns —
+ *   by Escape as well as by the submenu's Back row — the operator's FIRST
+ *   fresh click on a visible root row works, while a press the old submenu
+ *   still held across that transition stays retired.
+ * - issue #789: a bracketed-paste opener whose leading Escape was delivered on
+ *   its own stays opaque across that return, so a pasted Enter or Ctrl+S cannot
+ *   act on the written root frame.
  *
  * The left-roster implicit-cancel/discard policy is deliberately NOT part of
  * this file: it is unchanged and lives at the shared sidebar boundary.
@@ -289,6 +296,175 @@ async function ensureShutdown(harness: Harness, closed: boolean): Promise<void> 
   if (!closed) harness.signals.emit("SIGTERM");
 }
 
+/**
+ * Open a submenu the way the operator does with the mouse: one completed click
+ * on a root row that leads to a submenu with its own Back row (#789).
+ */
+async function openSubmenu(harness: Harness): Promise<void> {
+  await openReviewRoot(harness);
+  const label = "Worker resources";
+  const row = drawnRow(harness, label);
+  const column = drawnColumn(harness, label);
+  pressRow(harness, column, row);
+  await nextTurn();
+  releaseRow(harness, column, row);
+  await settle(harness, () => !atRootList(harness), "the submenu the click opened");
+  assert.ok(written(harness).some((line) => line.includes("Add worker resource")),
+    `the click opened the worker-resource submenu:\n${written(harness).join("\n")}`);
+}
+
+/**
+ * Leave the open submenu for the shared root list, by Escape or by its Back
+ * row, and wait until the root list is actually WRITTEN again.
+ */
+async function leaveSubmenu(harness: Harness, way: "Escape" | "Back"): Promise<void> {
+  if (way === "Escape") {
+    harness.terminal.emitInput(ESCAPE);
+  } else {
+    assert.equal(drawnRow(harness, "Back"), drawnChoiceRow(harness, "Back"),
+      "the Back row is the only row of the submenu that names it");
+    const row = drawnChoiceRow(harness, "Back");
+    const column = drawnColumn(harness, "Back");
+    pressRow(harness, column, row);
+    await nextTurn();
+    assert.ok(highlighted(harness).startsWith("→ Back"), "the press highlighted the Back row");
+    releaseRow(harness, column, row);
+  }
+  await settle(harness, () => atRootList(harness), `the root list written again after ${way}`);
+}
+
+for (const way of ["Escape", "Back"] as const) {
+  test(`the first fresh click on a visible root row works after the submenu returns with ${way}`, async (t) => {
+    const { harness } = reviewHarness(t);
+    let closed = false;
+    try {
+      await openSubmenu(harness);
+      await leaveSubmenu(harness, way);
+
+      // The operator's very next input is a click on a DIFFERENT visible root
+      // row, taken as soon as the root frame is on screen. It is authorized by
+      // that written root frame, whatever the return path was.
+      const label = "External workers";
+      assert.ok(drawnItemRows(harness).includes(drawnRow(harness, label)),
+        `the written root frame draws ${label}:\n${written(harness).join("\n")}`);
+      const row = drawnRow(harness, label);
+      const column = drawnColumn(harness, label);
+
+      pressRow(harness, column, row);
+      await nextTurn();
+      assert.equal(harness.sidebar?.reviewPointerActive, true,
+        `the first press after ${way} is held against the written root frame`);
+      assert.ok(highlighted(harness).startsWith(`→ ${label}`),
+        `the press highlighted the drawn root row under the pointer after ${way}`);
+      assert.ok(atRootList(harness), "a press activates nothing");
+
+      releaseRow(harness, column, row);
+      await settle(harness, () => !atRootList(harness), `the ${label} submenu the click opened`);
+      assert.ok(written(harness).some((line) => line.includes("Create worker")),
+        `the click opened the row it highlighted:\n${written(harness).join("\n")}`);
+      closed = true;
+      assert.equal(await closeWithSignal(harness), 0);
+    } finally {
+      await ensureShutdown(harness, closed);
+    }
+  });
+}
+
+test("a split paste opener keeps its Escape prefix across the Escape return, so its pasted Enter cannot act on the root", async (t) => {
+  const { harness } = reviewHarness(t);
+  let closed = false;
+  try {
+    await openSubmenu(harness);
+
+    // The pinned runtime decodes a split opener as two packets: ProcessTerminal
+    // feeds stdin to StdinBuffer, which holds a buffered lone ESC only up to its
+    // escape timeout and then flushes it as its own data sequence
+    // (pi-session-host-tui dist/stdin-buffer.js), so the host really can see the
+    // ESC alone. Here that same ESC is also the operator's Escape: the submenu
+    // settles and the root list is written while the opener's rest is still
+    // outstanding, so the pane is the visible one when the body arrives.
+    harness.terminal.emitInput(ESCAPE);
+    await settle(harness, () => atRootList(harness), "the root list written again after Escape");
+    const rootText = written(harness).join("\n");
+
+    // The rest of the opener arrives in the NEXT decoded packets. Without the
+    // ESC prefix StdinBuffer no longer sees a paste at all, so it hands the host
+    // the opener's tail and the body's keys as ordinary sequences — a pasted
+    // Enter and a pasted Ctrl+S on a WRITTEN root frame. Joined to the retained
+    // ESC prefix the whole run stays opaque: no root row opens, nothing saves,
+    // and the drawn root is untouched.
+    harness.terminal.emitInput("\x1b[200~".slice(1));
+    await nextTurn();
+    assert.ok(atRootList(harness), "the opener's tail opened no root row");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    assert.ok(atRootList(harness), "the pasted Enter opened no root row");
+    harness.terminal.emitInput(CTRL_S);
+    await nextTurn();
+    assert.equal(written(harness).join("\n"), rootText, "the fenced pasted body changed nothing on the written root");
+    assert.ok(!rootText.includes("Review settings saved"), "the pasted Ctrl+S saved nothing");
+    harness.terminal.emitInput("\x1b[201~");
+    await nextTurn();
+    assert.equal(written(harness).join("\n"), rootText, "the paste's end changed nothing either");
+
+    // The first fresh SGR click on a visible root row still works after that.
+    const label = "External workers";
+    const row = drawnRow(harness, label);
+    const column = drawnColumn(harness, label);
+    pressRow(harness, column, row);
+    await nextTurn();
+    assert.equal(harness.sidebar?.reviewPointerActive, true, "the first press after the fenced paste is authorized");
+    releaseRow(harness, column, row);
+    await settle(harness, () => !atRootList(harness), `the ${label} submenu the click opened`);
+    closed = true;
+    assert.equal(await closeWithSignal(harness), 0);
+  } finally {
+    await ensureShutdown(harness, closed);
+  }
+});
+
+test("a press the submenu held is retired across the Escape transition, and its release acts on nothing", async (t) => {
+  const { harness } = reviewHarness(t);
+  let closed = false;
+  try {
+    await openSubmenu(harness);
+
+    // A press held on a row of the submenu's own written frame.
+    const label = "Add worker resource";
+    const row = drawnRow(harness, label);
+    const column = drawnColumn(harness, label);
+    pressRow(harness, column, row);
+    await nextTurn();
+    assert.equal(harness.sidebar?.reviewPointerActive, true, "the submenu holds the press");
+    assert.ok(highlighted(harness).startsWith(`→ ${label}`), "the press highlighted the submenu row");
+
+    // Escape leaves the submenu for the root while that button is still down.
+    harness.terminal.emitInput(ESCAPE);
+    await settle(harness, () => atRootList(harness), "the root list written again after Escape");
+    assert.equal(harness.sidebar?.reviewPointerActive, false, "the keystroke retired the submenu's press");
+    assert.ok(drawnItemRows(harness).includes(row),
+      `the retired press still overlaps a drawn root row:\n${written(harness).join("\n")}`);
+
+    // Its release now lands on a visible root row. It completes nothing: the
+    // press it would finish belongs to the screen the operator already left.
+    releaseRow(harness, column, row);
+    await nextTurn();
+    assert.ok(atRootList(harness), "an old submenu's press cannot activate a root row");
+    assert.equal(harness.sidebar?.reviewPointerActive, false, "no press is left held");
+
+    // A FRESH click at that same visible root cell is the operator's own and
+    // works immediately on the written root frame.
+    pressRow(harness, column, row);
+    await nextTurn();
+    assert.equal(harness.sidebar?.reviewPointerActive, true, "a fresh press at that cell is accepted");
+    releaseRow(harness, column, row);
+    await settle(harness, () => !atRootList(harness), "the root row the fresh click opened");
+    closed = true;
+    assert.equal(await closeWithSignal(harness), 0);
+  } finally {
+    await ensureShutdown(harness, closed);
+  }
+});
 test("a Review settings press highlights the drawn row, and its stationary release activates it exactly once", async (t) => {
   const { harness } = reviewHarness(t);
   let closed = false;

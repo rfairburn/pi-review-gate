@@ -15,6 +15,14 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.337]
+
+### Fixed
+
+- **Sidebar Review settings clicks after Escape (#789):** after leaving a
+  submenu with Escape or Back, a fresh click works as soon as the root menu is
+  visible. A press captured by the old submenu cannot activate a root row.
+
 ## [0.1.0-dev.336]
 
 ### Fixed

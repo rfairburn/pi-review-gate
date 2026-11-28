@@ -16,6 +16,7 @@ import {
   type BackgroundTaskDefinition,
   type BackgroundTaskKind,
   type ControllerEffectGuard,
+  type ForceMergeFailureContext,
   type HostActivityCensus,
   type ParentCheckpointSaveResult,
 } from "./background-controller";
@@ -1530,6 +1531,10 @@ export class ExecutionToolManager {
       );
     }
     const instructionId = normalized.instructionId ?? toolCallId;
+    // #745: the controller publishes the exact attachment it resolved for a
+    // ForceMerge here; the failure path below reads it instead of re-resolving
+    // the request's handles (which a concurrent Add can make ambiguous).
+    const forceMergeFailure: { read?: () => ForceMergeFailureContext } = {};
     try {
       switch (normalized.action) {
         case "start": {
@@ -1632,7 +1637,10 @@ export class ExecutionToolManager {
             mergeAnyhow: normalized.mergeAnyhow === true,
             instructionId,
             actor: "model",
-          }, binding.effectGuard ? { effectGuard: binding.effectGuard } : undefined);
+          }, {
+            ...(binding.effectGuard ? { effectGuard: binding.effectGuard } : {}),
+            failureContext: forceMergeFailure,
+          });
           return backgroundResult("force_merge", inspection, false);
         }
         case "mark_clean": {
@@ -1688,10 +1696,41 @@ export class ExecutionToolManager {
       // existing SubtasksInspect activity (offset/lines) and evidence
       // (index/limit) reads retrieve it, so no separate browsing surface is
       // added, and unrelated executions are never replayed.
-      const target = resolveFailureTarget(this.controller, normalized);
+      // #745: a failed SubtasksForceMerge is scoped by the exact attachment the
+      // controller resolved for it — both its durable failure snapshot and its
+      // source-workspace statement. The generic resolver may legitimately fall
+      // back to a named execution (unknown task) or to the sole group (omitted
+      // handle), and neither is a resolved ForceMerge task: that fallback replayed
+      // the named execution's conflict gate and its tasks' conflict summaries into
+      // a merge that never resolved a target. A request whose merge never reached
+      // task resolution therefore keeps no snapshot at all (the controller's own
+      // refusal is the reported reason), and a resolved one is read for that exact
+      // execution and task, never re-resolved from the request's handles — a
+      // concurrent Add can make those ambiguous while the merge is in flight.
+      // Every other action keeps the existing scoping.
+      const forceMergeContext: ForceMergeFailureContext | undefined = normalized.action === "force_merge"
+        ? forceMergeFailure.read?.() ?? { resolved: false, reason: diagnostic }
+        : undefined;
+      const target: FailureTarget = forceMergeContext === undefined
+        ? resolveFailureTarget(this.controller, normalized)
+        : forceMergeContext.resolved
+          ? forceMergeSnapshotTarget(this.controller, forceMergeContext)
+          : { resolved: false, reason: `the force-merge target is unresolved: ${forceMergeContext.reason}` };
       const recovery = recoveryFor(normalized.action, diagnostic);
-      const sourceWorkspace = this.controller.criticalPrompt()
-        ? { disposition: "conflicted", instruction: this.controller.criticalPrompt()! }
+      // #745: the conflict statement follows the same captured resolution. The
+      // session-wide prompt otherwise attached another execution's conflicted
+      // paths and its resolution instruction to a merge that never resolved a
+      // target; a resolved target sees only its own gate (single-gate rendering).
+      // The controller's real blocking error — including a relevant owned-workspace
+      // gate refusal — stays in the diagnostic above, and SubtasksMarkClean keeps
+      // validating every owned gate of this session.
+      const conflictPrompt = forceMergeContext === undefined
+        ? this.controller.criticalPrompt()
+        : forceMergeContext.resolved
+          ? forceMergeContext.conflictPrompt
+          : undefined;
+      const sourceWorkspace = conflictPrompt
+        ? { disposition: "conflicted", instruction: conflictPrompt }
         : { disposition: "unchanged_or_independently_landed", instruction: "Inspect task-specific landing state before claiming changes are in main." };
       // Issue #191: an interrupt_with_merge whose merge threw still reports the
       // truthful stop settlement of this exact request beside the failure. It is
@@ -2438,10 +2477,32 @@ function failureLandingWarningLines(inspection: BackgroundInspection): string[] 
   return lines;
 }
 
+/** #745: the failure snapshot of a ForceMerge request whose target the controller
+ * resolved: that exact execution and task, read through the same synchronous,
+ * non-mutating inspection surface as the generic scope (never `inspectTask`,
+ * which can run recovery backfill and save). */
+function forceMergeSnapshotTarget(
+  controller: BackgroundExecutionController,
+  context: Extract<ForceMergeFailureContext, { resolved: true }>,
+): FailureTarget {
+  try {
+    return {
+      resolved: true,
+      executionId: context.executionId,
+      taskId: context.taskId,
+      inspection: controller.inspect(context.executionId, context.taskId),
+    };
+  } catch (error) {
+    return { resolved: false, reason: `force-merge target ${context.executionId}/${context.taskId} could not be read: ${messageOf(error)}` };
+  }
+}
+
 /** The one execution a failed request actually targeted, resolved through the
  * synchronous, non-mutating public inspection surface only. `inspectTask` is
  * deliberately never called here: it can run recovery backfill and save, and a
- * failed mutation must not gain durable side effects from formatting. */
+ * failed mutation must not gain durable side effects from formatting. #745:
+ * `force_merge` does not use this generic resolution — its snapshot comes from
+ * the attachment the controller resolved for the merge itself. */
 type FailureTarget =
   | {
     readonly resolved: true;

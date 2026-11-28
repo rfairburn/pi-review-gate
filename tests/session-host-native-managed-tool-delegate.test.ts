@@ -1924,6 +1924,65 @@ test("Interrupt, ForceMerge, and MarkClean through the lane carry the lane as th
   }
 });
 
+/** #745 markers of a conflict gate armed for A's own workspace. */
+const UNRELATED_GATE_745 = {
+  label: "leak-a-745",
+  path: "conflicted-745.txt",
+  markers: [
+    "leak-a-745",
+    "conflicted-745.txt",
+    "exec-leak-a-745",
+    "task-leak-a-745",
+    "Resolve these files now",
+  ],
+};
+
+test("#745 a ForceMerge failure through the lane carries no other execution's conflict context", async () => {
+  const actions: SharedManagedToolAction[] = ["start", "inspect", "force_merge", "mark_clean"];
+  const { hostA, hostB, delegate } = await twoOwners(actions);
+  try {
+    const laneA = laneContext({ conversationId: UUID_B });
+    const laneB = laneContext({ conversationId: UUID_C });
+    const executionId = await hostA.startDirect("gated");
+    const workspace = (ownedController(hostA).groups.get(executionId) as unknown as { cwd: string }).cwd;
+    const gate = installOwnGate(hostA, workspace, UNRELATED_GATE_745.label, UNRELATED_GATE_745.path);
+
+    // A merge that resolves no target must not borrow the armed gate's conflict
+    // paths, identity, or resolution instruction.
+    const failed = await delegate.callTool(laneA.context, {
+      name: "SubtasksForceMerge",
+      arguments: { executionId: "exec-missing-745", taskId: "task-missing-745" },
+    });
+    assert.equal(failed?.isError, true, "the unknown-target merge still fails");
+    const text = String(failed?.content[0]?.text ?? "");
+    assert.match(text, /^SubtasksForceMerge failed: /);
+    assert.match(text, /No scoped durable snapshot:/);
+    // The lane text is the canonical handler's text; its Pi-side details
+    // envelope (renderer data, never lane content) is scoped identically.
+    const call = hostA.handlerCalls.at(-1)!;
+    assert.equal(call.action, "force_merge");
+    const details = call.result!.details as Record<string, Record<string, string>>;
+    assert.equal(details.sourceWorkspace.disposition, "unchanged_or_independently_landed");
+    for (const surface of [text, JSON.stringify(failed), JSON.stringify(call.result!.details), JSON.stringify(details.sourceWorkspace)]) {
+      for (const marker of UNRELATED_GATE_745.markers) {
+        assert.ok(!surface.includes(marker), `the lane failure must not replay the unrelated gate: ${marker}`);
+      }
+    }
+
+    // The armed gate, its recurring prompt, and MarkClean's own session-wide
+    // scope are untouched by the failed merge.
+    assert.deepEqual(ownGates(hostA), [gate]);
+    assert.match(hostA.manager.criticalPrompt() ?? "", /leak-a-745/);
+    const otherOwner = await delegate.callTool(laneB.context, { name: "SubtasksMarkClean", arguments: {} });
+    assert.equal(otherOwner?.isError, false);
+    assert.equal(otherOwner?.content[0]!.text, "No workspace conflict gate is active.");
+    assert.deepEqual(ownGates(hostA), [gate], "another owner's MarkClean cleared nothing of A's gate");
+  } finally {
+    await hostA.dispose();
+    await hostB.dispose();
+  }
+});
+
 test("Interrupt, ForceMerge, and MarkClean through the lane return Pi's canonical output; Pi never carries a guard", async () => {
   const actions: SharedManagedToolAction[] = ["start", "inspect", "interrupt", "force_merge", "mark_clean"];
   const host = await hostManager(actions);
@@ -1972,7 +2031,11 @@ test("Interrupt, ForceMerge, and MarkClean through the lane return Pi's canonica
     // Pi reaches the same controller methods with no guard at all.
     assert.deepEqual(piArgs.map(([method]) => method), ["interrupt", "forceMerge", "markClean"]);
     assert.equal(piArgs[0]![1][1], undefined, "Pi Interrupt: no options");
-    assert.equal(piArgs[1]![1][1], undefined, "Pi ForceMerge: no options");
+    // #745: ForceMerge's options now carry only that call's read-only diagnostic
+    // handle (the exact attachment the controller resolved). It is never an
+    // effect guard, so Pi still runs the same canonical call with no guard.
+    assert.deepEqual(Object.keys((piArgs[1]![1][1] ?? {}) as Record<string, unknown>), ["failureContext"], "Pi ForceMerge: only the #745 diagnostic handle");
+    assert.equal((piArgs[1]![1][1] as { effectGuard?: unknown }).effectGuard, undefined, "Pi ForceMerge: no guard");
     assert.deepEqual(piArgs[2]![1], [{ actor: "model" }], "Pi MarkClean: its original input only");
   } finally {
     await host.dispose();

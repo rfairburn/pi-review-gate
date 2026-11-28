@@ -15,6 +15,15 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.337]
+
+### Fixed
+
+- **Force-merge failure diagnostics (#745):** An unknown or ambiguous
+  `SubtasksForceMerge` target no longer reports unrelated conflict paths or
+  resolution instructions. Resolved targets retain relevant conflict context;
+  merge behavior and session-wide `SubtasksMarkClean` are unchanged.
+
 ## [0.1.0-dev.336]
 
 ### Fixed

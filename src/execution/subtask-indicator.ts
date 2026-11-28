@@ -80,7 +80,11 @@ export class SubtaskIndicator {
         executorEntryId: task.executorEntryId,
         executorSelection: task.executorSelection,
         executorModel: task.executorModel,
-        reviewStatus: task.reviewStatus
+        // Execute continuations update task.state but not reviewStatus. Use
+        // the recorded delivery, even if a newer command exists, to identify
+        // those retained labels. Fresh capture retries can also bump generation.
+        reviewStatus: task.reviewStatus && !(group.kind === "execute"
+          && task.commands.some(({ action, deliveredAt }) => action === "continue" && deliveredAt !== undefined))
           ? { phase: task.reviewStatus.phase, reviewers: [...task.reviewStatus.reviewers] }
           : undefined,
         latestCommand: task.commands.at(-1)

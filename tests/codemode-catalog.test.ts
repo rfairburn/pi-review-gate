@@ -11,6 +11,7 @@ import {
   defaultExecutorInitialActiveTools,
   DEFERRED_TOOL_SEARCH_NAME,
 } from "../src/execution/tool-catalog";
+import { researchGateDecision } from "./helpers/claude-research-gate";
 
 /**
  * Dedicated codemode catalog regression (#224): the tool follows the ordinary
@@ -28,11 +29,6 @@ interface FakeQueueInput {
 interface FakeSdkOptions extends Record<string, unknown> {
   tools: unknown;
   allowedTools?: string[];
-  canUseTool?: (
-    toolName: string,
-    input: Record<string, unknown>,
-    context: Record<string, unknown>,
-  ) => Promise<{ behavior: "allow" | "deny"; message?: string }>;
 }
 
 /**
@@ -166,11 +162,10 @@ test("Claude's unsupported external mapping drops codemode without authorization
     // keeps only its own known read-only names and never widens to bash.
     assert.deepEqual(capturedOptions?.tools, ["Read", "Grep", "WebFetch"]);
     assert.deepEqual(capturedOptions?.allowedTools, ["Read", "Grep", "WebFetch"]);
-    const canUseTool = capturedOptions?.canUseTool;
-    assert.ok(canUseTool, "read-only runs install the fail-closed tool policy");
-    assert.equal((await canUseTool("Codemode", {}, {})).behavior, "deny");
-    assert.equal((await canUseTool("Bash", {}, {})).behavior, "deny");
-    assert.equal((await canUseTool("Read", {}, {})).behavior, "allow");
+    // Read-only runs install the fail-closed per-call tool gate (#818).
+    assert.equal(await researchGateDecision(capturedOptions, "Codemode"), "deny");
+    assert.equal(await researchGateDecision(capturedOptions, "Bash"), "deny");
+    assert.equal(await researchGateDecision(capturedOptions, "Read"), "none");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

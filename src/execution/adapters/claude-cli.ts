@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
+  HookCallback,
   Options as ClaudeOptions,
   Query,
   SDKMessage,
@@ -32,6 +33,27 @@ const dynamicImport = new Function("specifier", "return import(specifier)") as (
 // turn even when its result arrived while the native interrupt request was
 // still pending (issue #63).
 const UNKEYED_RESULT_KEY = "__unkeyed__";
+
+/**
+ * The read-only research profile's per-call tool gate (#818): a PreToolUse hook
+ * that denies every tool outside the profile. A hook runs for every tool call,
+ * including allow-listed tools and the read-only tools Claude Code approves on
+ * its own, which a `canUseTool` callback is never consulted for. It only ever
+ * denies; a profile tool gets no decision and keeps the normal permission flow
+ * (`tools`, `allowedTools`, `dontAsk`).
+ */
+function researchProfileGate(researchTools: readonly string[]): HookCallback {
+  return async (input) => {
+    if (input.hook_event_name !== "PreToolUse" || researchTools.includes(input.tool_name)) return {};
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: `Tool ${input.tool_name} is outside the read-only research profile.`,
+      },
+    };
+  };
+}
 const MAX_BUFFERED_RESULTS = 8;
 
 // Explicit interruption is terminal for the run and must not wait on a
@@ -251,13 +273,10 @@ export class ClaudeExecutorAdapter implements ExecutorAdapter {
         plugins: [],
         mcpServers: {},
         strictMcpConfig: true,
-        canUseTool: async (toolName: string) => researchTools.includes(toolName)
-          ? { behavior: "allow" as const }
-          : {
-              behavior: "deny" as const,
-              message: `Tool ${toolName} is outside the read-only research profile.`,
-              interrupt: false,
-            },
+        // #818: the per-call gate is a PreToolUse hook, never `canUseTool`, which
+        // Claude Code does not consult for allow-listed or self-approved read-only
+        // tools under `dontAsk` (and the SDK warns about it on every turn).
+        hooks: { PreToolUse: [{ hooks: [researchProfileGate(researchTools)] }] },
       } : {}),
       includePartialMessages: true,
       persistSession: true,

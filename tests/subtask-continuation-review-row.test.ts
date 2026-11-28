@@ -3,10 +3,9 @@ import test from "node:test";
 import { normalizeConfig } from "../src/config";
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import { SubtaskIndicator } from "../src/execution/subtask-indicator";
-import { newTask, stateFromContinuationProgress, transitionTaskState } from "../src/execution/task-state";
+import { newTask, stateFromContinuationProgress, transitionTaskState, type BackgroundTaskRecord } from "../src/execution/task-state";
 
-test("an execute continuation shows its live state and delivery separately from retained review", () => {
-  const task = newTask({ title: "Continue review", instructions: "work", acceptanceCriteria: ["done"] });
+function renderTask(task: BackgroundTaskRecord) {
   const now = task.createdAt;
   const group: BackgroundExecutionGroup = {
     version: 3,
@@ -31,10 +30,16 @@ test("an execute continuation shows its live state and delivery separately from 
   indicator.useContext({ ui: { setWidget: (_name: string, content: () => { render(width: number): string[] }) => {
     lines = content().render(400);
   } } });
-  const render = () => {
+  return () => {
     indicator.render();
     return lines;
   };
+}
+
+test("an execute continuation shows its live state and delivery separately from retained review", () => {
+  const task = newTask({ title: "Continue review", instructions: "work", acceptanceCriteria: ["done"] });
+  const now = task.createdAt;
+  const render = renderTask(task);
 
   const retainedReview = { phase: "reviewing", reviewers: ["earlier-reviewer"], activity: ["review cycle 1"], updatedAt: now };
   task.generation = 1;
@@ -56,5 +61,21 @@ test("an execute continuation shows its live state and delivery separately from 
   // continuation progress changes the live phase shown on the next frame.
   transitionTaskState(task, stateFromContinuationProgress({ phase: "reviewing", message: "review cycle 2" }));
   assert.equal(render()[1], "  execute · Continue review [reviewing] · executor-model · continue delivered");
+
+  // A newer command changes the command segment, not the review's provenance.
+  task.commands.push({ instructionId: "steer-1", action: "steer", actor: "user", status: "queued", createdAt: now });
+  assert.equal(render()[1], "  execute · Continue review [reviewing] · executor-model · steer queued");
   assert.deepEqual(task.reviewStatus, retainedReview);
+});
+
+test("a fresh execute retry still shows its current reviewers at generation two", () => {
+  const task = newTask({ title: "Fresh review", instructions: "work", acceptanceCriteria: ["done"] });
+  const render = renderTask(task);
+  // A shutdown before capture creates a wave root can queue a fresh attempt
+  // without a Continue. Both fresh attempts increment the generation.
+  task.generation = 2;
+  task.executorModel = "executor-model";
+  task.reviewStatus = { phase: "reviewing", reviewers: ["current-reviewer"], activity: ["review cycle 1"], updatedAt: task.createdAt };
+  transitionTaskState(task, "reviewing");
+  assert.equal(render()[1], "  execute · Fresh review [reviewing] · executor-model · reviewers current-reviewer (reviewing)");
 });

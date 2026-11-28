@@ -80,11 +80,11 @@ export class SubtaskIndicator {
         executorEntryId: task.executorEntryId,
         executorSelection: task.executorSelection,
         executorModel: task.executorModel,
-        // Execute generation 1 is the fresh run; only Continue starts later
-        // generations. Continuation progress updates task.state but doesn't
-        // refresh reviewStatus, so those old labels aren't live even when the
-        // new state is reviewing. The row already renders task.state directly.
-        reviewStatus: task.reviewStatus && !(group.kind === "execute" && task.generation > 1)
+        // Execute continuations update task.state but not reviewStatus. Use
+        // the recorded delivery, even if a newer command exists, to identify
+        // those retained labels. Fresh capture retries can also bump generation.
+        reviewStatus: task.reviewStatus && !(group.kind === "execute"
+          && task.commands.some(({ action, deliveredAt }) => action === "continue" && deliveredAt !== undefined))
           ? { phase: task.reviewStatus.phase, reviewers: [...task.reviewStatus.reviewers] }
           : undefined,
         latestCommand: task.commands.at(-1)

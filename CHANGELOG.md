@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.336]
+## [0.1.0-dev.337]
 
 ### Documentation
 
@@ -41,6 +41,15 @@ dates.
   `Stop` resynchronizes the counts. Every relay failure reason without a
   refused boundary, and `delivery-refused`, still withdraws both counts and
   reports a hook-lane gap.
+
+## [0.1.0-dev.336]
+
+### Fixed
+
+- **Stale review shown after Continue (#792):** the expanded subtask widget
+  shows a continued execute task as `[running]` until its next review begins,
+  then as `[reviewing]`, without presenting the earlier reviewers as current.
+  Continue delivery remains a separate status, and review history is preserved.
 
 ## [0.1.0-dev.335]
 

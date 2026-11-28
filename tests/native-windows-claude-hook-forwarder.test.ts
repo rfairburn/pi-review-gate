@@ -1054,6 +1054,8 @@ async function realLocalRoundTrip(sockPath: string): Promise<void> {
   // #805: what the supervisor's post-read guard depends on: the client is
   // still connected when the server has read the whole record.
   let clientConnectedAfterRecord: boolean | undefined;
+  let deadlinesArmed = 0;
+  let deadlineFired = false;
   const server = createServer((peer) => {
     connections += 1;
     serverSockets.push(peer);
@@ -1097,11 +1099,23 @@ async function realLocalRoundTrip(sockPath: string): Promise<void> {
           client = netConnect({ path: sockPath });
           return client;
         },
+        // Real timers, observed: settling at the deadline also yields
+        // handed-off, so the deadline must not be what ended the drain.
+        setTimer: (callback, ms) => {
+          deadlinesArmed += 1;
+          return setTimeout(() => {
+            deadlineFired = true;
+            callback();
+          }, ms);
+        },
+        clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       },
     );
     assert.deepEqual(result, { disposition: "handed-off", reason: "write-completed" });
     assert.equal(connections, 1);
     assert.equal(clientConnectedAfterRecord, true, "the client was still connected after the record was read");
+    assert.equal(deadlinesArmed, 1, "one deadline armed");
+    assert.equal(deadlineFired, false, "the peer's close, not the deadline, ended the drain");
     assert.ok(client?.destroyed, "client socket destroyed");
     await new Promise<void>((resolve) => {
       const peer = serverSockets[0];

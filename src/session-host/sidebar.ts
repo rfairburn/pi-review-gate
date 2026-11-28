@@ -6726,8 +6726,14 @@ export class SidebarController {
     if (this.reviewSettingsCandidate?.token !== shown.renderToken
       || this.reviewSettingsViewRevision !== shown.viewRevision
       || !this.reviewSettingsScreenDrawn(session, screen.id)) return false;
-    if (this.formPasteActive || this.formPasteCarry.length > 0) return false;
     if (this.peerConsentConfirmationActive || this.peerRepairConfirmationActive) return false;
+    // A press this pane's own WRITTEN screen claims resolves a parked lone-ESC
+    // prefix (#789): the press belongs to Review settings, no byte preceded it to
+    // continue the opener, and a pointer report never can. Entering this route at
+    // all proves nothing, so it happens only here, and the paste check below stays
+    // in front of the routing exactly as before.
+    this.resolveLoneEscapePasteCarry();
+    if (this.formPasteActive || this.formPasteCarry.length > 0) return false;
     // The caret route owns the QUERY row only. Now that a screen reports the
     // rows its list actually drew, a coordinate inside them belongs to the held
     // list gesture (#723) and is refused here, so this route can never highlight
@@ -6767,6 +6773,31 @@ export class SidebarController {
   }
 
   /**
+   * Resolves the paste fence's lone-ESC carry for one fresh host pointer press
+   * that THIS pane's own written Review-settings screen already claimed (#789).
+   * The fence parks an ESC byte because a bracketed-paste opener can be split
+   * across reads, and the pinned decoder can hand the host that ESC on its own:
+   * StdinBuffer holds a buffered lone ESC only up to its escape timeout and then
+   * flushes it as its own sequence, which is what left the byte parked after the
+   * operator's Escape and refused their FIRST press on the screen that replaced
+   * the settled one. A press of a proven Review-settings screen resolves that
+   * hypothesis, because no byte preceded it to continue the opener and a pointer
+   * report never can.
+   *
+   * Callers hold the contract: never from an entry point that has not yet tied
+   * the press to a current written Review-settings screen — Main routes a press
+   * in ANY form slot through this pane's entry, and an unrelated form's press
+   * must leave the shared fence (and that form's own caret refusal) untouched.
+   * Only the exact one-byte ESC carry is resolved: an active or streaming paste,
+   * and any longer partial opener, keep their fence and their continuation
+   * unchanged, and the paste check itself stays in front of every routing.
+   */
+  private resolveLoneEscapePasteCarry(): void {
+    if (this.formPasteActive) return;
+    if (this.formPasteCarry === "\x1b") this.formPasteCarry = "";
+  }
+
+  /**
    * The one authorization a Review-settings pointer event needs (#723): the
    * same open, screen, geometry, and WRITTEN frame the caret route requires,
    * with no text edit, bracketed paste, or pane-blocking confirmation in
@@ -6779,7 +6810,7 @@ export class SidebarController {
     row: number,
     cols: number,
     rows: number,
-    options: { readonly wheelDrift?: boolean } = {},
+    options: { readonly wheelDrift?: boolean; readonly press?: boolean } = {},
   ): { session: ReviewSettingsSession; screen: NonNullable<ReviewSettingsSession["screen"]> } | undefined {
     if (shown === undefined || !this._visible || this._focus !== "form" || this.formKind !== "review-settings"
       || !validHitGeometry(column, row, cols, rows) || shown.cols !== cols || shown.rows !== rows) return undefined;
@@ -6799,11 +6830,16 @@ export class SidebarController {
       && !(options.wheelDrift === true && this.reviewSettingsWheelContinues(shown, cols, rows, candidate))) {
       return undefined;
     }
-    if (this.formPasteActive || this.formPasteCarry.length > 0) return undefined;
     if (this.peerConsentConfirmationActive || this.peerRepairConfirmationActive) return undefined;
     if (screen.disclosure !== undefined
       && (!shown.disclosed || candidate?.disclosed !== true
         || screen.disclosureClipped === true || screen.disclosureOverflow === true)) return undefined;
+    // Only a fresh PRESS whose screen, written frame, and ownership the checks
+    // above already proved resolves the parked lone-ESC prefix (#789). A wheel
+    // report, a release, or a motion never resolves it, an active paste keeps its
+    // fence, and the paste check stays in front of every routing below.
+    if (options.press === true) this.resolveLoneEscapePasteCarry();
+    if (this.formPasteActive || this.formPasteCarry.length > 0) return undefined;
     return { session, screen };
   }
 
@@ -6908,7 +6944,7 @@ export class SidebarController {
     rows: number,
   ): boolean {
     if (this.reviewSettingsPointer !== undefined) return false;
-    const current = this.reviewPointerAuthorizedScreen(shown, column, row, cols, rows);
+    const current = this.reviewPointerAuthorizedScreen(shown, column, row, cols, rows, { press: true });
     if (current === undefined || shown === undefined) return false;
     if (!this.reviewListRowFrom(shown, current.screen.component, column, row)) return false;
     if (!nativeMouseHandled(this.routeReviewListPointer(

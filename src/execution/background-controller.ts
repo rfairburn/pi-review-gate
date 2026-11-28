@@ -227,6 +227,17 @@ export interface BackgroundForceMergeInput {
   actor: SubtaskWakeActor;
 }
 
+/** #745: the actual merge target and its scoped conflict prompt, if still attached. */
+export type ForceMergeFailureContext =
+  | {
+    readonly resolved: true;
+    readonly executionId: string;
+    readonly taskId: string;
+    /** Prompt for this session's active gates blocking the resolved workspace. */
+    readonly conflictPrompt?: string;
+  }
+  | { readonly resolved: false; readonly reason: string };
+
 /** Per-landed-task aggregate folded into a mark-clean result (#117). */
 export interface BackgroundMarkCleanAggregate {
   executionId: string;
@@ -4832,6 +4843,14 @@ export class BackgroundExecutionController {
      * Pi. Omitted (Pi, /subtask-force-merge) keeps ForceMerge exactly as before.
      */
     effectGuard?: ControllerEffectGuard;
+    /**
+     * #745: per-call read-only diagnostic handle, populated only after the
+     * actual task resolution below. The shared failure handler reads it once the
+     * merge rejected, so the conflict prompt and the failure snapshot stay scoped
+     * to the exact attachment this request resolved instead of re-resolving the
+     * original handles afterwards (a concurrent Add can make those ambiguous).
+     */
+    failureContext?: { read?: () => ForceMergeFailureContext };
   }): Promise<BackgroundInspection> {
     if (this.shuttingDown) throw new Error("Application shutdown is in progress.");
     const effectGuard = options?.effectGuard;
@@ -4839,6 +4858,10 @@ export class BackgroundExecutionController {
     // Owner epoch this request is admitted under (see PendingForceMerge.epoch).
     const epoch = this.detachEpoch;
     const { group, task } = this.resolveTask(input.executionId, input.taskId);
+    // #745: publish the exact attachment this merge targets — synchronously, as
+    // part of the resolution itself — so a later failure formats from it.
+    const failureContext = options?.failureContext;
+    if (failureContext) failureContext.read = () => this.forceMergeFailureContext(group, task, epoch);
     if (isInPlaceKind(group.kind)) {
       throw new Error("In-place tasks have no mergeable checkpoint: the worker wrote directly in its selected workspace, so there is nothing to land and no rollback of anything already written. Inspect that workspace directly.");
     }
@@ -5546,7 +5569,10 @@ export class BackgroundExecutionController {
    * that task's target, which names its own source root.
    */
   criticalPrompt(gate?: BackgroundConflictGate): string | undefined {
-    const gates = gate ? [gate] : this.conflictGates.list();
+    return this.formatConflictPrompt(gate ? [gate] : this.conflictGates.list());
+  }
+
+  private formatConflictPrompt(gates: BackgroundConflictGate[]): string | undefined {
     if (gates.length === 0) return undefined;
     return [
       "CRITICAL REVIEW-GATE WORKSPACE CONFLICT:",
@@ -5558,6 +5584,34 @@ export class BackgroundExecutionController {
       "Automatic task landings into these targets are blocked. Resolve these files now, verify each workspace, then call SubtasksMarkClean.",
       "Do not claim any of these workspaces is clean or continue unrelated source mutations while a gate remains active.",
     ].join("\n");
+  }
+
+  /**
+   * #745: read only the exact attachment resolved by this request — the active
+   * gates this session owns that block its workspace, plus the stable
+   * execution/task handles the failure snapshot is read for. An unknown,
+   * unknown-task, or ambiguous request never reaches this point, so its handle
+   * stays unread and the caller reports the controller's own refusal with no
+   * snapshot at all; an owner transition or a detached record makes the handle
+   * report unresolved instead of borrowing another attachment. Read-only:
+   * nothing is recorded, saved, or recovered, and no gate, block, or durable
+   * record changes.
+   */
+  private forceMergeFailureContext(
+    group: BackgroundExecutionGroup,
+    task: BackgroundTaskRecord,
+    epoch: number,
+  ): ForceMergeFailureContext {
+    if (this.detachEpoch !== epoch || this.groups.get(group.executionId) !== group || !group.tasks.includes(task)) {
+      return { resolved: false, reason: "the resolved force-merge target is no longer attached" };
+    }
+    const conflictPrompt = this.formatConflictPrompt(this.conflictGates.blockingGates(group.cwd));
+    return {
+      resolved: true,
+      executionId: group.executionId,
+      taskId: task.taskId,
+      ...(conflictPrompt ? { conflictPrompt } : {}),
+    };
   }
 
   async shutdown(): Promise<void> {

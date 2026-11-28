@@ -156,8 +156,8 @@ export class SourceMutationCoordinator {
   }
 }
 
-/** Ancestor and descendant workspace roots coordinate as one workspace. */
-function pathsOverlap(left: string, right: string): boolean {
+/** Equal, ancestor, and descendant workspace roots coordinate as one workspace. */
+export function pathsOverlap(left: string, right: string): boolean {
   return isWithin(left, right) || isWithin(right, left);
 }
 

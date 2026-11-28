@@ -41,6 +41,13 @@ export interface RuntimeTaskHandle {
   promise: Promise<void>;
   control?: ExecutorLiveControl;
   controlStatus: "pending" | "registered" | "closed";
+  /**
+   * #815: capture can leave an owned Git child whose close was never confirmed
+   * BEFORE any executor operation record exists, so the operation-record
+   * fallback in `settleInterrupt` cannot see it. The launch rejection records
+   * the diagnostic here and the interrupt consults it before that fallback.
+   */
+  captureCloseUnconfirmed?: string;
 }
 
 /** Durable save and association publication (the controller's tail orderings). */

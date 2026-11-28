@@ -96,6 +96,8 @@ interface PrepareModule {
   APPLICATION_SCHEMA: number;
   __test: {
     acquireCleanupLock(stateRoot: string, options?: Record<string, unknown>): Promise<LockHandle | null>;
+    /** Diagnostics only: the errno of this process's last failed lock publication. */
+    lastLockPublishErrno(): string;
   };
 }
 
@@ -134,6 +136,13 @@ const PROCESS_CLOSE_GUARD_MS = 5_000;
  * recorded `startedAt`. Observation slack only, never extra budget.
  */
 const DEADLINE_OBSERVATION_SLACK_MS = 25;
+/**
+ * How much of one owned helper's stderr is kept for a failure report: enough for
+ * a whole Node stack, bounded so a chatty child cannot grow the parent's heap.
+ */
+const STDERR_TAIL_BYTES = 8 * 1024;
+/** The fixture's own exit code for "the fixture threw", see the holder fixture. */
+const FIXTURE_ERROR_EXIT_CODE = 4;
 
 after(async () => { await disposeOwnedFixtures(); });
 
@@ -226,8 +235,9 @@ async function waitForSlotState(expected: string, timeoutMs = GUARD_MS): Promise
 // ---------------------------------------------------------------------------
 
 interface IpcChild {
-  pid: number | undefined;
+  readonly pid: number | undefined;
   connected: boolean;
+  readonly stderr: NodeJS.ReadableStream | null;
   kill(signal?: NodeJS.Signals | number): boolean;
   on(event: "message", listener: (message: unknown) => void): void;
   on(event: "exit", listener: (code: number | null, signal: string | null) => void): void;
@@ -235,12 +245,69 @@ interface IpcChild {
   send(message: string, callback?: (error: Error | null) => void): void;
 }
 
+/** What one owned helper's end really looked like, kept for the failure report. */
+interface HelperLog {
+  stderr: string;
+  truncated: boolean;
+  exitCode: number | null;
+  signal: string | null;
+}
+
+const helperLogs = new WeakMap<object, HelperLog>();
+
+function startHelperLog(child: object): HelperLog {
+  const log: HelperLog = { stderr: "", truncated: false, exitCode: null, signal: null };
+  helperLogs.set(child, log);
+  return log;
+}
+
+/** Keep the LAST `STDERR_TAIL_BYTES` of one helper's stderr, draining the pipe. */
+function collectHelperStderr(stream: NodeJS.ReadableStream | null | undefined, log: HelperLog): void {
+  if (stream === null || stream === undefined) return;
+  stream.on("data", (chunk: Buffer | string) => {
+    const text = typeof chunk === "string" ? chunk : chunk.toString();
+    if (log.stderr.length + text.length > STDERR_TAIL_BYTES) {
+      log.stderr = `${log.stderr}${text}`.slice(-STDERR_TAIL_BYTES);
+      log.truncated = true;
+      return;
+    }
+    log.stderr += text;
+  });
+  // A stderr that errors mid-stream leaves whatever was collected: the exit code
+  // and the IPC messages are still reported.
+  stream.on("error", () => { /* the collected tail stays as far as it got */ });
+}
+
+/** Record the real exit code and signal, which every death report must quote. */
+function recordHelperExit(
+  child: { on(event: "exit", listener: (code: number | null, signal: string | null) => void): void },
+  log: HelperLog,
+): void {
+  child.on("exit", (code, signal) => {
+    log.exitCode = code;
+    log.signal = signal;
+  });
+}
+
+/**
+ * An owned helper whose stderr is PIPEd rather than ignored: when it dies before
+ * saying what the test awaited, the only surviving evidence is its exit code, the
+ * messages it did send, and what it wrote to stderr. The tail is consumed as it
+ * arrives, so a child can never block on a full pipe.
+ */
 function spawnOwnedHelper(args: string[]): IpcChild {
-  return spawn(process.execPath, args, { stdio: ["ignore", "ignore", "ignore", "ipc"] }) as unknown as IpcChild;
+  const child = spawn(process.execPath, args, { stdio: ["ignore", "ignore", "pipe", "ipc"] }) as unknown as IpcChild;
+  const log = startHelperLog(child);
+  collectHelperStderr(child.stderr, log);
+  recordHelperExit(child, log);
+  return child;
 }
 
 interface OwnedProcess {
+  readonly pid: number | undefined;
+  readonly stderr: NodeJS.ReadableStream | null;
   kill(signal?: NodeJS.Signals | number): boolean;
+  on(event: "exit", listener: (code: number | null, signal: string | null) => void): void;
   on(event: "close", listener: () => void): void;
 }
 
@@ -248,10 +315,156 @@ interface OwnedProcess {
  * An owned process with NO IPC channel, so that its natural exit is measurable:
  * a connected channel holds a Node process open by itself, which would hide a
  * referenced timer behind an equally long wait.
+ *
+ * `collectStderr` is for the roles whose outcome file may never appear at all:
+ * for them the stderr tail is the whole report.
  */
-function spawnOwnedProcess(args: string[]): OwnedProcess {
-  return spawn(process.execPath, args, { stdio: "ignore" }) as unknown as OwnedProcess;
+function spawnOwnedProcess(args: string[], options: { collectStderr?: boolean } = {}): OwnedProcess {
+  const child = spawn(
+    process.execPath,
+    args,
+    { stdio: options.collectStderr === true ? ["ignore", "ignore", "pipe"] : "ignore" },
+  ) as unknown as OwnedProcess;
+  const log = startHelperLog(child);
+  if (options.collectStderr === true) collectHelperStderr(child.stderr, log);
+  recordHelperExit(child, log);
+  return child;
 }
+
+/** One payload's JSON is quoted whole up to this size. */
+const PAYLOAD_JSON_LIMIT_BYTES = 2 * 1024;
+/** The whole quoted-messages section is bounded by dropping whole payloads. */
+const MESSAGES_SECTION_LIMIT_BYTES = 8 * 1024;
+/** The extracted inventory is bounded on its own, and only by whole names. */
+const CANDIDATE_INVENTORY_LIMIT_BYTES = 32 * 1024;
+
+/**
+ * The two fields a caller acts on out of a helper's own reports, rendered apart
+ * from the generic payload quote: the errno the production wait gave up on, and
+ * the COMPLETE leftover-candidate inventory.
+ *
+ * A byte-bounded quote can only ever preserve the START of a long array, so
+ * ordering the fields first is not enough — fifty ordinary candidate names can
+ * exhaust any generic slice before the later names and the timing fields. These
+ * two are therefore extracted and kept name by name, under a bound of their own
+ * that drops only whole names from the tail and then states the exact omitted
+ * count, so a report never contains a half-written path and never silently loses
+ * the size of the leftover set.
+ */
+function describeHelperDiagnosis(pid: number | undefined, messages: readonly Record<string, unknown>[]): string[] {
+  let errno: string | undefined;
+  let sawCandidates = false;
+  const names: string[] = [];
+  for (const message of messages) {
+    if (typeof message?.publishErrno === "string") errno = message.publishErrno;
+    const reported = message?.candidates;
+    if (Array.isArray(reported)) {
+      sawCandidates = true;
+      for (const name of reported) {
+        if (typeof name === "string") names.push(name);
+      }
+    }
+  }
+  const parts: string[] = [];
+  if (errno !== undefined) parts.push(`publishErrno=${errno}`);
+  if (sawCandidates) {
+    const listed: string[] = [];
+    let usedBytes = 0;
+    for (const name of names) {
+      const bytes = Buffer.byteLength(name, "utf8") + 1;
+      if (usedBytes + bytes > CANDIDATE_INVENTORY_LIMIT_BYTES) break;
+      listed.push(name);
+      usedBytes += bytes;
+    }
+    const omitted = names.length - listed.length;
+    parts.push(`candidateCount=${String(names.length)}`);
+    parts.push(`candidateInventory=[${listed.join(" ")}]`);
+    if (omitted > 0) {
+      // A count cannot identify the missing files. Above the inline bound the
+      // COMPLETE inventory is emitted separately, one JSON-quoted name per line,
+      // so the bound trims the report and never the evidence.
+      for (const name of names) {
+        process.stderr.write(
+          `cleanup-lock helper pid=${String(pid ?? "unknown")} candidate=${JSON.stringify(name)}\n`,
+        );
+      }
+      parts.push(
+        `candidateOmitted=${String(omitted)} of ${String(names.length)} at `
+        + `${String(CANDIDATE_INVENTORY_LIMIT_BYTES)} bytes inline (full inventory on test stderr)`,
+      );
+    }
+  }
+  return parts;
+}
+
+/**
+ * Everything the parent actually knows about one owned helper's end: which process
+ * it was, how it exited, what it managed to report, and the tail of what it wrote
+ * to stderr. Every helper-death failure quotes this.
+ */
+function describeHelper(child: { readonly pid: number | undefined }, messages: readonly Record<string, unknown>[] = []): string {
+  const log = helperLogs.get(child);
+  // The generic quote below is byte-bounded, and a byte bound can only preserve
+  // the start of a long payload — so the errno and the candidate inventory are
+  // rendered separately, above, and this quote keeps the rest of what the helper
+  // reported. Each payload is quoted whole up to its own bound, the section as a
+  // whole is bounded by dropping whole OLDER payloads rather than slicing inside
+  // one, and an oversized payload is cut with an explicit marker, never silently.
+  const quoted = messages.map((message) => {
+    let json = JSON.stringify(message) ?? String(message);
+    // The candidate array is the only part of such a payload worth cutting, and
+    // it is already rendered complete above: replacing it keeps the payload's
+    // OTHER fields — its timings and its lock-presence flag — inside the quote
+    // instead of slicing them off the tail.
+    if (json.length > PAYLOAD_JSON_LIMIT_BYTES && Array.isArray(message?.candidates)) {
+      json = JSON.stringify({ ...message, candidates: "see candidateInventory" });
+    }
+    const body = json.length <= PAYLOAD_JSON_LIMIT_BYTES
+      ? json
+      : `${json.slice(0, PAYLOAD_JSON_LIMIT_BYTES)}...[payload cut at ${String(PAYLOAD_JSON_LIMIT_BYTES)} bytes]`;
+    return `${String(message?.type)}=${body}`;
+  });
+  const kept: string[] = [];
+  let usedBytes = 0;
+  let dropped = 0;
+  for (let index = quoted.length - 1; index >= 0; index -= 1) {
+    const entry = String(quoted[index]);
+    if (kept.length > 0 && usedBytes + entry.length + 2 > MESSAGES_SECTION_LIMIT_BYTES) {
+      dropped += 1;
+      continue;
+    }
+    kept.unshift(entry);
+    usedBytes += entry.length + 2;
+  }
+  const seen = dropped > 0
+    ? `[${String(dropped)} older payload(s) dropped at ${String(MESSAGES_SECTION_LIMIT_BYTES)} bytes] ${kept.join("; ")}`
+    : kept.join("; ");
+  return [
+    `pid=${child.pid ?? "unknown"}`,
+    `code=${log === undefined ? "unrecorded" : log.exitCode}`,
+    `signal=${log === undefined ? "unrecorded" : log.signal}`,
+    ...describeHelperDiagnosis(child.pid, messages),
+    `messages seen=[${seen}]`,
+    `stderr tail=${JSON.stringify(log?.stderr ?? "")}${log?.truncated === true ? ` (last ${STDERR_TAIL_BYTES} bytes)` : ""}`,
+  ].join(", ");
+}
+
+/** The exit code one owned helper reported, once it exited. */
+function helperExitCode(child: object): number | null | undefined {
+  return helperLogs.get(child)?.exitCode;
+}
+
+/**
+ * The part of a death report that quotes the helper's stderr. Asserting on the
+ * tail itself — not on the whole report — is what turns an uncollected (ignored)
+ * stderr into a failure instead of an empty string that still 'matches'.
+ */
+function reportedStderrTail(report: string): string {
+  const at = report.indexOf("stderr tail=");
+  assert.notEqual(at, -1, `a helper death report must quote its stderr tail: ${report}`);
+  return report.slice(at + "stderr tail=".length);
+}
+
 
 /** Bounded observation of a file an owned process writes on its own. */
 async function waitForFile(file: string, timeoutMs = GUARD_MS): Promise<void> {
@@ -308,6 +521,16 @@ async function boundedClose<T>(closing: Promise<T>, timeoutMs: number, failureMe
 }
 
 /**
+ * A `finally` block's settlement check. `waitForProcessClose` returns whether the
+ * close was really observed; discarding that boolean would let a child that never
+ * closed — and a fixture whose teardown therefore cannot be trusted — pass as
+ * settled, so the evidence is asserted instead of ignored.
+ */
+async function requireProcessClose(closed: Promise<unknown>, label: string): Promise<void> {
+  assert.equal(await waitForProcessClose(closed), true, `${label} never closed after the test finished with it`);
+}
+
+/**
  * Send on an owned helper's channel without ever throwing into the caller: a
  * helper whose channel is already gone simply ignores the instruction, and the
  * real `close` event is what the tests act on. A disconnected channel reports the
@@ -338,16 +561,15 @@ function messageStream(child: IpcChild): MessageStream {
   const messages: Record<string, unknown>[] = [];
   const consumed = new Map<string, number>();
   const waiters: (() => void)[] = [];
+  // `close`, never `exit`, ends the stream: the death report quotes this helper's
+  // stderr tail, and that tail is only complete once the child's stdio has fully
+  // drained. The exit code and signal are recorded separately by the collector.
   let closed = false;
   child.on("message", (message) => {
     messages.push(message as Record<string, unknown>);
     for (const wake of waiters.splice(0)) wake();
   });
   child.on("close", () => {
-    closed = true;
-    for (const wake of waiters.splice(0)) wake();
-  });
-  child.on("exit", () => {
     closed = true;
     for (const wake of waiters.splice(0)) wake();
   });
@@ -358,7 +580,9 @@ function messageStream(child: IpcChild): MessageStream {
       safeSend(child, message);
     },
     waitFor: (type: string) => new Promise<Record<string, unknown>>((resolveMessage, rejectMessage) => {
-      const guard = setTimeout(() => rejectMessage(new Error(`no "${type}" message ever arrived`)), GUARD_MS);
+      const guard = setTimeout(() => {
+        rejectMessage(new Error(`no "${type}" message ever arrived (${describeHelper(child, messages)})`));
+      }, GUARD_MS);
       const check = (): void => {
         const seen = consumed.get(type) ?? 0;
         let matches = 0;
@@ -374,7 +598,9 @@ function messageStream(child: IpcChild): MessageStream {
         }
         if (closed) {
           clearTimeout(guard);
-          rejectMessage(new Error(`the helper exited before sending "${type}"`));
+          // Every message the helper did manage to send is quoted, including its
+          // own `failed` or `error` report: a bare "it exited" is not a diagnosis.
+          rejectMessage(new Error(`the helper exited before sending "${type}" (${describeHelper(child, messages)})`));
           return;
         }
         waiters.push(check);
@@ -682,7 +908,7 @@ test("a real foreign holder acquires and normally releases the production cleanu
     assert.deepEqual(publicationResidue(stateRoot), [], "no publication candidate is left behind");
   } finally {
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
   }
 });
 
@@ -749,7 +975,7 @@ test("a cleanup lock freed while a birth query is running is won inside the budg
     lock?.release();
     await driver.restore();
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
   }
 });
 
@@ -778,7 +1004,7 @@ test("several poll ticks with a live owner allocate no more than one helper at a
     lock?.release();
     await driver.restore();
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
   }
 });
 
@@ -825,7 +1051,7 @@ test("an unknown birth verdict preserves a live holder and never suppresses the 
     await driver.restore();
     holder.send("release");
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
   }
 });
 
@@ -867,7 +1093,7 @@ test("a mismatch verdict for a replaced record never unlinks the replacement", a
     lock?.release();
     await driver.restore();
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
   }
 });
 
@@ -911,7 +1137,7 @@ test("a cancelled helper is joined before a later success instead of being disca
     await driver.restore();
     holder.send("release");
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
   }
 });
 
@@ -954,7 +1180,7 @@ test("an unconfirmed close refuses reentry and success until the helper really c
     await driver.restore();
     holder.send("release");
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
   }
 });
 
@@ -1085,7 +1311,301 @@ test("a successful early join leaves nothing that delays the process's own exit"
     contender?.kill();
     await boundedClose(contenderClosed, PROCESS_CLOSE_GUARD_MS, "the contender process never closed");
     holder.child.kill();
-    await waitForProcessClose(holder.closed);
+    await requireProcessClose(holder.closed, "the owned holder");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The wait's own setup cost, and what a disappeared helper reports
+//
+// Two independent causes made a holder disappear mid-wait on a busy Windows
+// runner, and each gets its own regression: the 2s budget started BEFORE the
+// record — and the synchronous owner-birth query inside it — was even built, so
+// a cold host could spend the whole wait before its first publication attempt;
+// and a holder that exited early left its owning test with "the helper exited
+// before sending ..." and no evidence at all. The second half is the diagnostics
+// contract, and it is pinned end to end: what the fixture gathers, and what the
+// caller quotes without losing it.
+// ---------------------------------------------------------------------------
+
+test("building the owner identity does not consume the cleanup wait's own budget", async () => {
+  const stateRoot = makeStateRoot("slow-identity");
+  const outcome = join(stateRoot, "slow-identity-outcome.json");
+  // A contender in its own process whose OWN birth identity query costs more than
+  // the whole cleanup budget — the cold-host shape that used to be spent before
+  // the first publication attempt. No IPC channel, so its natural exit, and not
+  // a promise that resolves either way, is what settles this fixture.
+  const contender = spawnOwnedProcess(
+    [HELPER, "slowidentity", stateRoot, outcome, String(SYNCHRONOUS_QUERY_COST_MS)],
+    { collectStderr: true },
+  );
+  const contenderClosed = closedProcess(contender);
+  ownerOf(stateRoot).trackChild(contender as unknown as ChildProcess);
+  try {
+    // The child's positive close comes FIRST: `writeFileSync` creates the outcome
+    // path before its bytes are complete, so reading it as soon as it exists is a
+    // file race that can fail this test for reasons that have nothing to do with
+    // the lock behaviour it pins. A close that never lands, or a non-zero exit,
+    // is reported with everything the parent knows about the child.
+    try {
+      await boundedClose(contenderClosed, SYNCHRONOUS_QUERY_COST_MS + 10_000, "the slow-identity contender never closed");
+    } catch (error) {
+      throw new Error(`${(error as Error).message} (${describeHelper(contender)})`);
+    }
+    assert.equal(
+      helperExitCode(contender),
+      0,
+      `the slow-identity contender exited cleanly: ${describeHelper(contender)}`,
+    );
+    let outcomeText: string;
+    try {
+      outcomeText = readFileSync(outcome, "utf8");
+    } catch (error) {
+      throw new Error(`the slow-identity contender left no readable outcome (${describeHelper(contender)}): ${String(error)}`);
+    }
+    const report = JSON.parse(outcomeText) as {
+      acquired: boolean; elapsedMs: number; delayMs: number; candidates: string[];
+    };
+    assert.ok(
+      report.elapsedMs >= report.delayMs,
+      `the injected identity query really ran inside the acquisition (${report.elapsedMs}ms < ${report.delayMs}ms)`,
+    );
+    assert.equal(
+      report.acquired,
+      true,
+      `a ${report.delayMs}ms owner identity must not eat the wait's own ${CLEANUP_LOCK_WAIT_MS}ms budget`,
+    );
+    assert.ok(
+      report.elapsedMs < report.delayMs + CLEANUP_LOCK_WAIT_MS,
+      `the wait itself stayed inside its unchanged budget (${report.elapsedMs}ms total)`,
+    );
+    assert.deepEqual(report.candidates, [], "the contender left no publication candidate behind");
+    assert.deepEqual(publicationResidue(stateRoot), [], "and none is left in the state root afterwards");
+  } finally {
+    contender.kill();
+    await requireProcessClose(contenderClosed, "the slow-identity contender");
+  }
+});
+
+test("a helper that dies before its message reports pid, code, signal, its messages, and its stderr", async () => {
+  const marker = `pi-review-gate-noisy-${process.pid}-${Date.now()}`;
+  // Enough leftover candidates that the helper's own payload passes the generic
+  // per-payload quote bound: this is the shape in which a byte slice would cut
+  // names in half, so the report must carry the inventory separately instead.
+  const candidateCount = 40;
+  const helper = messageStream(
+    spawnOwnedHelper([HELPER, "noisy", "3", marker, String(candidateCount)]),
+  );
+  try {
+    const failure = await helper.waitFor("held").then(
+      () => { throw new Error("the noisy helper was expected to die without ever sending a held message"); },
+      (error: unknown) => error as Error,
+    );
+    const report = failure.message;
+    assert.match(report, /the helper exited before sending "held"/);
+    assert.match(report, /pid=\d+/, "the helper that died is named by pid");
+    assert.match(report, /code=3/, "its real exit code is reported");
+    assert.match(report, /signal=null/, "and the signal that did not kill it");
+    assert.ok(
+      report.includes("failed={"),
+      "the messages it did send are quoted, including its own failure report",
+    );
+    assert.ok(
+      report.includes('"publishErrno":"EPERM"'),
+      "the bounded quote keeps the payload's leading fields, cutting only after them",
+    );
+    assert.ok(report.includes(marker), "the quoted payloads carry this helper's own marker");
+    // The payload passed the generic bound, so its oversized candidate array is
+    // replaced by a pointer to the inventory rendered above — and every OTHER
+    // field of that same payload survives the quote instead of being sliced off
+    // the tail.
+    assert.ok(
+      report.includes('"candidates":"see candidateInventory"'),
+      "the oversized candidate array is replaced by a pointer, not sliced in place",
+    );
+    assert.ok(
+      !report.includes("payload cut at"),
+      "replacing the array kept the rest of the payload inside the quote, so nothing else was cut",
+    );
+    assert.ok(
+      report.includes('"acquireMs":2004'),
+      "the helper's own acquire timing survives the same payload quote",
+    );
+    assert.ok(
+      report.includes('"loadMs":41'),
+      "and so does the time it spent loading production",
+    );
+    assert.ok(
+      report.includes('"lockPresent":false'),
+      "and the lock-presence flag that used to be sliced off the tail",
+    );
+    assert.ok(
+      report.includes("publishErrno=EPERM"),
+      "the errno the wait gave up on is rendered apart from the bounded payload quote",
+    );
+    assert.ok(
+      report.includes(`candidateCount=${String(candidateCount)}`),
+      "the leftover inventory states its exact size, even where names cannot be listed",
+    );
+    const inventory = report.slice(
+      report.indexOf("candidateInventory=[") + "candidateInventory=[".length,
+      report.indexOf("]", report.indexOf("candidateInventory=[")),
+    );
+    const names = inventory.split(" ").filter((name) => name.length > 0);
+    assert.equal(
+      names.length,
+      candidateCount,
+      "every candidate name survives, not just the ones inside the byte slice",
+    );
+    names.forEach((name, index) => {
+      assert.ok(
+        name.startsWith(`.cleanup.lock.${marker}-cand${String(index)}-`),
+        `candidate ${String(index)} is the one the helper reported, in order: ${name}`,
+      );
+      assert.match(
+        name,
+        /0{20}$/,
+        `candidate ${String(index)} reached the report whole, not cut before its tail: ${name}`,
+      );
+    });
+    assert.ok(
+      !report.includes("candidateOmitted="),
+      "no name had to be dropped, so the exact-count fallback is not in play here",
+    );
+    assert.ok(
+      reportedStderrTail(report).includes(marker),
+      `the helper's own stderr is quoted rather than ignored: ${reportedStderrTail(report)}`,
+    );
+  } finally {
+    await requireProcessClose(helper.closed, "the noisy helper");
+  }
+});
+
+test("a candidate inventory past the inline bound is retained whole on test stderr", () => {
+  // 900 names of ~97 bytes each is ~87 KiB: far past the inline inventory bound,
+  // which is the case where a count alone could not identify the missing files.
+  const names = Array.from({ length: 900 }, (_unused, index) =>
+    `.cleanup.lock.inv-${String(index)}-${"x".repeat(60)}`);
+  const written: string[] = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    written.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    const report = describeHelper({ pid: 4242 }, [{
+      type: "failed",
+      publishErrno: "EPERM",
+      candidates: names,
+      acquireMs: 2_004,
+      loadMs: 41,
+      lockPresent: true,
+    }]);
+    assert.ok(
+      report.includes(`candidateCount=${String(names.length)}`),
+      "the report states the inventory's exact size",
+    );
+    assert.match(
+      report,
+      /candidateInventory=\[\.cleanup\.lock\.inv-0-/,
+      "the inline inventory still carries the names that fit",
+    );
+    assert.match(
+      report,
+      new RegExp(`candidateOmitted=\\d+ of ${String(names.length)} at \\d+ bytes inline \\(full inventory on test stderr\\)`),
+      "the report says where the rest of the inventory went",
+    );
+    const dumped = written.filter(
+      (line) => line.startsWith("cleanup-lock helper pid=4242 candidate="),
+    );
+    assert.equal(
+      dumped.length,
+      names.length,
+      "every name is retained separately on test stderr, not merely counted",
+    );
+    for (const name of names) {
+      assert.ok(
+        dumped.includes(`cleanup-lock helper pid=4242 candidate=${JSON.stringify(name)}\n`),
+        `the inventory line for ${name} is complete and JSON-quoted`,
+      );
+    }
+  } finally {
+    process.stderr.write = realWrite;
+  }
+});
+
+test("a helper that throws reports its stack as an error message and the fixture's own exit code", async () => {
+  const helper = messageStream(spawnOwnedHelper([HELPER, "boom"]));
+  try {
+    const failure = await helper.waitFor("held").then(
+      () => { throw new Error("the failing fixture was expected to die without ever sending a held message"); },
+      (error: unknown) => error as Error,
+    );
+    const report = failure.message;
+    assert.match(report, new RegExp(`code=${FIXTURE_ERROR_EXIT_CODE}`), "the fixture's distinct error code is reported");
+    assert.ok(report.includes('error={"type":"error"'), "the fixture's own error report is quoted");
+    assert.ok(
+      report.includes("injected fixture failure"),
+      "the quoted report names the thrown failure, so a crash is not mistaken for a busy lock",
+    );
+    assert.ok(
+      reportedStderrTail(report).includes("injected fixture failure"),
+      `the thrown stack reaches the caller through stderr as well: ${reportedStderrTail(report)}`,
+    );
+  } finally {
+    await requireProcessClose(helper.closed, "the failing fixture");
+  }
+});
+
+test("a holder that gives up hands its own diagnosis to the caller, quoted whole", async () => {
+  const stateRoot = makeStateRoot("holder-failed");
+  // A record naming a live process with no usable owner birth is honored rather
+  // than reclaimed, so this holder spends its unchanged budget, gets `null`, and
+  // exits with its own extended `failed` payload — the real end-to-end path, with
+  // no injected failure anywhere in it.
+  writeFileSync(lockPath(stateRoot), `${JSON.stringify({
+    schema: prepare.APPLICATION_SCHEMA,
+    pid: process.pid,
+    birth: "",
+    nonce: "holder-blocked-nonce",
+    createdAt: new Date().toISOString(),
+  })}\n`, "utf8");
+  const holder = startHolder(stateRoot);
+  try {
+    const failure = await holder.waitFor("held").then(
+      () => { throw new Error("the blocked holder was expected to report its own failure"); },
+      (error: unknown) => error as Error,
+    );
+    const report = failure.message;
+    assert.match(report, /the helper exited before sending "held"/);
+    assert.match(report, /code=1\b/, "the holder exits 1 after reporting its own failure");
+    assert.ok(
+      report.includes('"publishErrno":""'),
+      "the errno seam reaches the caller, empty because a raced publication is not an error",
+    );
+    assert.ok(
+      report.includes("publishErrno="),
+      "the errno is also rendered apart from the payload quote, so no bound can hide it",
+    );
+    assert.ok(
+      report.includes("candidateCount=0"),
+      "the inventory reports its exact size even when it is empty",
+    );
+    assert.ok(
+      report.includes('"candidates":[]'),
+      "the leftover-candidate list reaches the caller",
+    );
+    assert.ok(
+      report.includes('"lockPresent":true'),
+      "the holder reports that the entry it could not take is still there",
+    );
+    assert.ok(report.includes('"acquireMs":'), "the holder reports how long its own acquire took");
+    assert.ok(report.includes('"loadMs":'), "and how long loading production took");
+  } finally {
+    holder.child.kill();
+    await requireProcessClose(holder.closed, "the blocked holder");
+    // The record this test planted is owned by no fixture cleanup path.
+    rmSync(lockPath(stateRoot), { force: true });
   }
 });
 

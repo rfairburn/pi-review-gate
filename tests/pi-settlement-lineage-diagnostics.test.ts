@@ -286,11 +286,19 @@ function cmdletNames(script: string): string[] {
   return [...new Set(script.match(/\b[A-Z][A-Za-z]+-[A-Z][A-Za-z]+\b/g) ?? [])].sort();
 }
 
-/** The `-Filter` literal of the script's single initial CIM request. */
-function initialLookupFilter(script: string): string | undefined {
-  const line = script.split("\n").find((candidate) => candidate.startsWith("$initial = @(Get-CimInstance"));
-  return line === undefined ? undefined : /-Filter "([^"]*)"/.exec(line)?.[1];
+/** The PID-list argument of the script's single initial snapshot request. */
+function initialSnapshotRequest(script: string): string | undefined {
+  const line = script.split("\n").find((candidate) => candidate.startsWith("$initial = @(Get-PiProcessSnapshot"));
+  return line === undefined ? undefined : /^\$initial = @\(Get-PiProcessSnapshot (.*)\)$/.exec(line)?.[1];
 }
+
+/** Every line that invokes the snapshot function (its own definition excluded). */
+function snapshotRequests(script: string): string[] {
+  return script.split("\n").filter((line) => line.includes("Get-PiProcessSnapshot") && !line.startsWith("function "));
+}
+
+/** Names that would mean the lineage script touches CIM/WMI or compiles code. */
+const FORBIDDEN_DATA_SOURCE = /CimInstance|CimCmdlets|CimSession|WmiObject|Win32_Process|ManagementObject|Add-Type/i;
 
 /** The decimal PID literals the script assigns to its two known-PID variables. */
 function knownPidLiterals(script: string): Array<[string, string | undefined]> {
@@ -560,36 +568,37 @@ test("the canonical query environment factory keeps an own __proto__ key as an o
   }, "an own __proto__ key and every ordinary key survive the copy; only PSModulePath is removed");
 });
 
-test("the initial lookup batches exactly the two known PIDs and saves one CIM round trip", async () => {
+test("the initial lookup batches exactly the two known PIDs and saves one snapshot lookup", async () => {
   const { script, result } = await captureLineageScript();
   assert.deepEqual(result, { verified: true }, "the scripted proof still accepts authentic evidence");
 
-  // Three bounded CIM requests remain: the batched initial lookup, the one
+  // Three bounded snapshot requests remain: the batched initial lookup, the one
   // per-ancestor walk lookup, and the independent fresh full-chain snapshot. The
   // separate owned-root-only lookup is the request the batch replaced, so a valid
-  // proof now costs two round trips instead of three at the shortest chain.
-  assert.equal(script.split("Get-CimInstance").length - 1, 3,
-    "one initial batch, one ancestor hop, one fresh snapshot: no separate owned-root lookup");
+  // proof now costs two snapshots instead of three at the shortest chain.
+  assert.deepEqual(snapshotRequests(script), [
+    "$initial = @(Get-PiProcessSnapshot @($targetPid, $rootPid))",
+    "    $liveProcesses = @(Get-PiProcessSnapshot $chain)",
+    "  $current = Get-PiProcessSnapshot @($parent)",
+  ], "one initial batch, one fresh snapshot, one ancestor hop: no separate owned-root lookup");
 
-  const initial = script.split("\n").find((line) => line.startsWith("$initial = @(Get-CimInstance"));
+  const initial = script.split("\n").find((line) => line.startsWith("$initial = @(Get-PiProcessSnapshot"));
   assert.ok(initial !== undefined, "the candidate and the owned root are observed by one initial request");
-  assert.equal(initialLookupFilter(script), "ProcessId = $targetPid OR ProcessId = $rootPid",
-    "the initial filter lists only the two PIDs under verification, so it can never enumerate the host");
+  assert.equal(initialSnapshotRequest(script), "@($targetPid, $rootPid)",
+    "the initial request lists only the two PIDs under verification, so no other process record is ever returned");
   assert.deepEqual(knownPidLiterals(script), [["$targetPid", String(CANDIDATE_PID)], ["$rootPid", String(OWNED_ROOT_PID)]],
     "both PIDs enter the script only as the already-validated decimal literals");
-  assert.ok(initial.includes("-Property ProcessId,ParentProcessId,CreationDate"),
-    "the batched request reads the same three properties as every later lookup");
-  assert.ok(script.indexOf("$initial = @(Get-CimInstance") < script.indexOf("for ($step = 0"),
+  assert.ok(script.includes("[pscustomobject]@{ ProcessId = $piRowId; ParentProcessId = ") && script.includes("CreationDate = (Get-PiCreationDate "),
+    "every request returns the same three fields the walk and the fresh snapshot read");
+  assert.ok(script.includes("        if ($piHandles.ContainsKey([string]$piRowId)) {"),
+    "the snapshot function returns a record only for a PID it was asked about");
+  assert.ok(script.indexOf("$initial = @(Get-PiProcessSnapshot") < script.indexOf("for ($step = 0"),
     "the batched lookup happens before the parent walk starts");
   assert.ok(script.indexOf("chain-candidate-record-missing") < script.indexOf("for ($step = 0"),
     "a missing candidate is still refused at the original stage, before any walking");
-  for (const line of script.split("\n")) {
-    if (line.includes("Get-CimInstance")) {
-      assert.ok(line.includes("-Filter "), `every CIM request stays filtered, found: ${line}`);
-    }
-  }
-  assert.deepEqual(cmdletNames(script), ["ForEach-Object", "Get-CimInstance", "New-Object"],
-    "selecting and counting the records by PID adds no new cmdlet for the host to resolve");
+  assert.deepEqual(cmdletNames(script), ["Get-PiCreationDate", "Get-PiProcessSnapshot"],
+    "the script resolves only its own two functions: no cmdlet and no module command for the host to look up");
+  assert.ok(!FORBIDDEN_DATA_SOURCE.test(script), "the script uses no CIM or WMI request and compiles nothing");
   assert.ok(script.includes("$candidateRows = 0") && script.includes("$rootRows = 0") && script.includes("$unexpectedRows = 0"),
     "every initial row is counted, so a duplicate or unexpected row cannot be silently discarded");
   const membershipGuard = script.indexOf("if ($candidateRows -gt 1 -or $unexpectedRows -gt 0)");
@@ -601,8 +610,8 @@ test("the initial lookup batches exactly the two known PIDs and saves one CIM ro
   // The batch is scoped to the identity actually under verification, never to a
   // collected or cached value.
   const other = (await captureLineageScript(fakeOwnedRoot(999), 55555)).script;
-  assert.equal(initialLookupFilter(other), "ProcessId = $targetPid OR ProcessId = $rootPid",
-    "the filter shape does not widen for another identity");
+  assert.equal(initialSnapshotRequest(other), "@($targetPid, $rootPid)",
+    "the request shape does not widen for another identity");
   assert.deepEqual(knownPidLiterals(other), [["$targetPid", "55555"], ["$rootPid", "999"]],
     "the batch follows the candidate and root actually under verification");
 });
@@ -615,7 +624,7 @@ test("the batched initial root observation cannot shorten the walk or replace th
   assert.ok(loopStart > 0 && rootBranch > loopStart && afterRootBranch > rootBranch,
     "the walk still reaches the owned root through its parent links");
 
-  assert.ok(script.includes('  $current = Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate -Filter "ProcessId = $parent"'),
+  assert.ok(script.includes("  $current = Get-PiProcessSnapshot @($parent)"),
     "every intermediate ancestor is still its own bounded lookup, never skipped or inferred");
   assert.ok(script.indexOf("chain-ancestor-record-missing") > afterRootBranch,
     "a missing intermediate ancestor is still refused by the walk itself");
@@ -641,8 +650,7 @@ test("the batched initial root observation cannot shorten the walk or replace th
   // PID reused since the initial batch is refused there rather than accepted.
   const snapshot = script.slice(rootBranch, afterRootBranch);
   for (const required of [
-    "$filter = ($chain | ForEach-Object { \"ProcessId = $_\" }) -join ' OR '",
-    "$liveProcesses = @(Get-CimInstance",
+    "$liveProcesses = @(Get-PiProcessSnapshot $chain)",
     "if ($liveProcesses.Count -ne $chain.Count) {",
     "$record.CreationDate -ne $observed.CreationDate",
     "$stage = 'snapshot-record-missing'",
@@ -666,6 +674,77 @@ test("the batched initial root observation cannot shorten the walk or replace th
   ]) {
     assert.ok(script.includes(`PI_REVIEW_GATE_LINEAGE_NO:${stage}`), `${stage} is still a native refusal`);
   }
+});
+
+test("the kernel32 data source is defined in memory only after fail-closed version, bitness, and language gates", async () => {
+  const { script } = await captureLineageScript();
+  const lines = script.split("\n");
+  const at = (line: string): number => {
+    const index = lines.indexOf(line);
+    assert.ok(index >= 0, `the script carries: ${line}`);
+    return index;
+  };
+  assert.equal(lines[0], "$ErrorActionPreference = 'Stop'", "the fixed first line is unchanged");
+  const trap = at("trap { exit 1 }");
+  const language = at("if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 1 }");
+  const version = at("if ($PSVersionTable.PSVersion.Major -ne 5) { exit 1 }");
+  // Exactly the two validated PROCESSENTRY32W layouts, chosen by pointer size; any
+  // other pointer size leaves the size unset and refuses.
+  const layoutStart = at("$PiEntryBytes = 0");
+  const layout64 = at("if ([IntPtr]::Size -eq 8) { $PiEntryBytes = 568; $PiPidOffset = 8; $PiParentOffset = 32 }");
+  const layout32 = at("if ([IntPtr]::Size -eq 4) { $PiEntryBytes = 556; $PiPidOffset = 8; $PiParentOffset = 24 }");
+  const bitness = at("if ($PiEntryBytes -eq 0) { exit 1 }");
+  assert.ok(layoutStart < layout64 && layout64 < layout32 && layout32 < bitness, "the layout is selected, then validated");
+  assert.equal(lines.filter((line) => line.includes("[IntPtr]::Size")).length, 2, "no other pointer size has a layout");
+  const define = lines.findIndex((line) => line.includes("DefineDynamicAssembly("));
+  const defineFailure = at("} catch { exit 1 }");
+  const firstFunction = lines.findIndex((line) => line.startsWith("function "));
+  const firstPid = lines.findIndex((line) => line.startsWith("$targetPid = "));
+  assert.ok(trap < language && language < version && version < bitness && bitness < define,
+    "every gate runs, and any unexpected error exits nonzero, before anything native is defined");
+  assert.ok(define < defineFailure && defineFailure < firstFunction && firstFunction < firstPid,
+    "a failed in-memory definition exits nonzero before any function or PID is in play");
+  // Every fail-closed exit is nonzero, so the verifier reports the existing
+  // `query-nonzero-exit` stage; only the sentinel and evidence paths exit 0.
+  assert.deepEqual([...new Set(script.match(/exit \d+/g))].sort(), ["exit 0", "exit 1"]);
+
+  assert.ok(lines[define]!.includes("[Reflection.Emit.AssemblyBuilderAccess]::Run)"),
+    "the dynamic assembly is run-only: nothing is written to disk");
+  assert.ok(!FORBIDDEN_DATA_SOURCE.test(script) && !script.includes("RunAndSave") && !script.includes("csc"),
+    "no compiler, saved assembly, CIM, or WMI");
+  for (const entry of ["CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess", "GetProcessTimes", "CloseHandle"]) {
+    assert.ok(script.includes(`@('${entry}', `), `${entry} is a row of the in-memory kernel32 table`);
+  }
+  assert.ok(script.includes("[object[]]@('kernel32.dll')"), "every table row binds kernel32 by name");
+
+  const snapshotFunction = script.slice(script.indexOf("function Get-PiProcessSnapshot"), script.indexOf("$targetPid = "));
+  const open = snapshotFunction.indexOf("$PiNative::OpenProcess(4096, $false, [uint32]$piId)");
+  const snap = snapshotFunction.indexOf("$PiNative::CreateToolhelp32Snapshot(2, 0)");
+  assert.ok(open > 0 && snap > open,
+    "every requested PID is opened (PROCESS_QUERY_LIMITED_INFORMATION) before the TH32CS_SNAPPROCESS snapshot, pinning it");
+  assert.ok(snapshotFunction.includes("[byte[]]::new($PiEntryBytes)") && snapshotFunction.includes("ToUInt32($piEntry, $PiPidOffset)")
+    && snapshotFunction.includes("ToUInt32($piEntry, $PiParentOffset)"), "the enumeration reads only the validated layout");
+  assert.ok(snapshotFunction.includes("throw 'snapshot-unavailable'"), "an unavailable snapshot fails closed (nonzero exit)");
+  const nextFailure = snapshotFunction.indexOf("if (-not $PiNative::Process32NextW($piSnapshot, $piEntry)) {");
+  const lastError = snapshotFunction.indexOf(
+    "if ([Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 18) { throw 'snapshot-incomplete' }");
+  assert.ok(nextFailure > 0 && lastError > nextFailure && snapshotFunction.indexOf("break", lastError) > lastError,
+    "only ERROR_NO_MORE_FILES ends the enumeration normally; any other stop fails closed (nonzero exit)");
+  assert.ok(snapshotFunction.indexOf("} finally {") > 0 && snapshotFunction.includes("[void]$PiNative::CloseHandle($piHandle)"),
+    "every opened handle is closed on every path");
+  const creationFunction = script.slice(script.indexOf("function Get-PiCreationDate"), script.indexOf("function Get-PiProcessSnapshot"));
+  assert.ok(creationFunction.includes("[DateTime]::FromFileTime($piCreated[0])"),
+    "creation time uses the same FILETIME conversion as background jobs (100 ns ticks)");
+  assert.ok(creationFunction.includes("if ($ProcessHandle -eq [IntPtr]::Zero) { return $null }"),
+    "a process that cannot be opened has no creation date, which the fresh snapshot always refuses");
+  assert.ok(script.includes("$observed.CreationDate.ToUniversalTime().Ticks.ToString('D19', [System.Globalization.CultureInfo]::InvariantCulture)")
+    && script.includes("$record.CreationDate.ToUniversalTime().Ticks.ToString('D19', [System.Globalization.CultureInfo]::InvariantCulture)"),
+  "evidence ticks keep their exact format, so the classifier is unchanged");
+
+  // A gate or definition failure is a nonzero exit, reported on the existing stage.
+  const failed = fakeQuery({ kind: "error", error: Object.assign(new Error("Command failed"), { code: 1 }) });
+  assert.deepEqual(await withSystemRoot("/fake-windows", () => verifyWithMockedQuery(failed)),
+    { verified: false, reason: "query-nonzero-exit" });
 });
 
 test("preflight refusals are fixed stages and never start a query child", async () => {
@@ -1246,8 +1325,9 @@ test("the diagnostic script wrapper adds stderr-only markers and changes no prod
   assert.ok(added.every((line) => line.includes("[Console]::Error.WriteLine(")), "markers are written to stderr only");
   assert.equal(occurrences(outcome.script, "[Console]::Out"), occurrences(script, "[Console]::Out"),
     "the stdout proof bytes are still written from exactly the same places");
-  assert.equal(occurrences(outcome.script, "Get-CimInstance"), 3, "the three bounded CIM requests are unchanged");
-  assert.equal(initialLookupFilter(outcome.script), initialLookupFilter(script), "the initial filter is unchanged");
+  assert.deepEqual(snapshotRequests(outcome.script), snapshotRequests(script), "the three bounded snapshot requests are unchanged");
+  assert.equal(snapshotRequests(outcome.script).length, 3);
+  assert.equal(initialSnapshotRequest(outcome.script), initialSnapshotRequest(script), "the initial request is unchanged");
   assert.ok(outcome.script.includes("for ($step = 0; $step -lt 64; $step++)"), "the 64-hop walk bound is unchanged");
   for (const phase of INSTRUMENTED_PHASES) {
     assert.ok(outcome.script.includes(`PRG-LINEAGE-PHASE:${phase}`), `${phase} stays observable`);
@@ -1264,7 +1344,7 @@ test("diagnostic script instrumentation fails closed to the untouched script", a
     "an unrecognized script is handed to the query completely untouched");
 
   const { script } = await captureLineageScript();
-  const initialLine = script.split("\n").find((line) => line.startsWith("$initial = @(Get-CimInstance"))!;
+  const initialLine = script.split("\n").find((line) => line.startsWith("$initial = @(Get-PiProcessSnapshot"))!;
   const ambiguous = script.replace(`${initialLine}\n`, () => `${initialLine}\n${initialLine}\n`);
   assert.deepEqual(instrumentWindowsLineageScript(ambiguous), { instrumented: false, script: ambiguous, reason: "anchors-missing" },
     "an ambiguous anchor is refused rather than guessed at");
@@ -1498,7 +1578,7 @@ const frame = (name: string, ms: number, token?: string): string =>
   `PRG-L446:${name}:${ms}${token === undefined ? "" : `:${token}`}\r\n`;
 
 /** The complete coherent frame sequence of one accepted query through the hooks. */
-function acceptedFrames(ack: "ok" | "ungated", lookupClass = "native-cim"): string[] {
+function acceptedFrames(ack: "ok" | "ungated", lookupClass = "function"): string[] {
   return [
     frame("psmp", 1, "1010"), frame("hooks-installed", 2), frame("initial-query-start", 3),
     frame("lookup-ready", 4), frame("lookup-released", 9, ack), frame("lookup-complete", 40, lookupClass),
@@ -1556,13 +1636,13 @@ test("the causal script adds only a passive prelude and clock frames around the 
     assert.deepEqual(cmdletNames(outcome.script), cmdletNames(script), `${gate}: no command name is added to the script`);
 
     const prelude = outcome.prelude.join("\n");
-    assert.deepEqual(cmdletNames(prelude), ["Get-CimInstance"], `${gate}: the only command name in the prelude is the observed literal`);
-    assert.equal(occurrences(prelude, "Get-CimInstance"), occurrences(prelude, "'Get-CimInstance'"),
+    assert.deepEqual(cmdletNames(prelude), ["Get-PiProcessSnapshot"], `${gate}: the only command name in the prelude is the observed literal`);
+    assert.equal(occurrences(prelude, "Get-PiProcessSnapshot"), occurrences(prelude, "'Get-PiProcessSnapshot'"),
       `${gate}: the observed name appears only as a quoted literal, never as an invocation`);
     for (const forbidden of [
       "Import-Module", "Get-Command", "Add-Type", "Trace-Command", "Start-Sleep", "Set-StrictMode", "Invoke-",
       "Write-Output", "Write-Host", "StopSearch", "CommandScriptBlock", ".Command =", "[Console]::Out", "& {", "& $",
-      "Get-CimInstance -", "CimSession", "Get-Module",
+      "Get-CimInstance", "CimSession", "Get-Module", "Get-PiProcessSnapshot ", "Get-PiCreationDate",
     ]) {
       assert.ok(!prelude.includes(forbidden), `${gate}: the passive prelude never contains ${JSON.stringify(forbidden)}`);
     }
@@ -1593,7 +1673,7 @@ test("the causal script adds only a passive prelude and clock frames around the 
   const foreign = "$ErrorActionPreference = 'Stop'\nWrite-Output 'not the lineage script'\n";
   assert.deepEqual(instrumentWindowsLineageCausalScript(foreign, "matched"),
     { instrumented: false, script: foreign, reason: "anchors-missing" }, "an unrecognized script is returned untouched");
-  const initialLine = original.find((line) => line.startsWith("$initial = @(Get-CimInstance"))!;
+  const initialLine = original.find((line) => line.startsWith("$initial = @(Get-PiProcessSnapshot"))!;
   const ambiguous = script.replace(`${initialLine}\n`, () => `${initialLine}\n${initialLine}\n`);
   assert.deepEqual(instrumentWindowsLineageCausalScript(ambiguous, "ungated"),
     { instrumented: false, script: ambiguous, reason: "anchors-missing" }, "an ambiguous anchor is refused");
@@ -1605,7 +1685,7 @@ test("the causal script adds only a passive prelude and clock frames around the 
 test("causal frames are a closed grammar that fits far inside the 4KiB stderr bound", () => {
   const longest: Record<string, string | undefined> = {
     psmp: "1111", "hooks-installed": undefined, "initial-query-start": undefined, "lookup-ready": undefined,
-    "lookup-released": "ungated", "lookup-complete": "cim-elsewhere", "initial-query-end": "9-9-9",
+    "lookup-released": "ungated", "lookup-complete": "cim-cmdlet", "initial-query-end": "9-9-9",
     "snapshot-start": undefined, "snapshot-end": undefined, "prelude-error": "hooks", "hook-error": "post",
   };
   let total = 0;
@@ -1667,7 +1747,7 @@ test("the instrument fails closed on missing, swallowed, malformed, or incoheren
 
   // Pairing: only the post-lookup that closes the FIRST OUTER lookup is its completion.
   const nestedThenOuter = [
-    ...ok.slice(0, 5), frame("lookup-nested-post", 20), frame("lookup-complete", 40, "native-cim"),
+    ...ok.slice(0, 5), frame("lookup-nested-post", 20), frame("lookup-complete", 40, "function"),
     frame("initial-query-end", 300, "2-2-0"), ...ok.slice(7),
   ];
   assert.equal(assess(nestedThenOuter), "ok", "a nested completion followed by the outer completion is coherent");
@@ -1702,7 +1782,7 @@ test("the instrument fails closed on missing, swallowed, malformed, or incoheren
       `an unterminated instrument tail ${JSON.stringify(tail)} fails the instrument`);
     assert.equal(tailLedger.finished, true);
   }
-  const truncatedComplete = finalized([...ok.slice(0, 5), "PRG-L446:lookup-complete:40:native-cim"]);
+  const truncatedComplete = finalized([...ok.slice(0, 5), "PRG-L446:lookup-complete:40:function"]);
   assert.equal(truncatedComplete.events.has("lookup-complete"), false, "a truncated frame is never parsed as an observation");
   assert.equal(assessWindowsLineageCausalLedger(truncatedComplete, "matched"), "frame-malformed",
     "a truncated completion is invalid instrumentation, not an unresolved native lookup");
@@ -1901,9 +1981,9 @@ async function twoArmExperimentCase(): Promise<void> {
   for (const record of records) {
     const line = formatWindowsLineageCausalRecord(record);
     assert.ok(line.length <= WINDOWS_LINEAGE_CAUSAL_SUMMARY_MAX_CHARS, `bounded: ${line.length}`);
-    assert.match(line, /^prg-l446 v=2 experiment=l446-psmodulepath-differential arm=(?:inherited|child-scoped) role=(?:positive|negative) treatment=(?:legacy-inherited-override|producer-env) /);
+    assert.match(line, /^prg-l446 v=3 experiment=l446-psmodulepath-differential arm=(?:inherited|child-scoped) role=(?:positive|negative) treatment=(?:legacy-inherited-override|producer-env) /);
     assert.ok(!line.includes("delegation="), "the experiment never claims production delegation");
-    for (const forbidden of ["vic", "C:\\", "Program Files", "67890", "4321", "999", "Get-CimInstance", "PRG-L446", "PSModulePath", "G\n"]) {
+    for (const forbidden of ["vic", "C:\\", "Program Files", "67890", "4321", "999", "Get-CimInstance", "Get-PiProcessSnapshot", "PRG-L446", "PSModulePath", "G\n"]) {
       assert.ok(!line.includes(forbidden), `the summary carries no ${JSON.stringify(forbidden)}: ${line}`);
     }
     assert.match(line, record.arm === "inherited"
@@ -1911,7 +1991,7 @@ async function twoArmExperimentCase(): Promise<void> {
       : /instrument=ok calls=1 callbacks=1 exit=true close=true stdinFailed=false parentPsmp=1111 producerEnv=true launchPsmp=0000 launchPsmpKeys=0 childPsmp=1010/);
   }
   assert.match(formatWindowsLineageCausalRecord(controlRecord),
-    /lookup=native-cim lookups=1-1-0 ack=ok gateWaitMs=22 .*events=\[child-spawn@0,stderr-first@0,psmp@0\/c1:1010,hooks-installed@0\/c2,initial-query-start@0\/c3,lookup-ready@0\/c4,release-sent@22,lookup-released@22\/c9:ok,lookup-complete@22\/c40:native-cim,/);
+    /lookup=function lookups=1-1-0 ack=ok gateWaitMs=22 .*events=\[child-spawn@0,stderr-first@0,psmp@0\/c1:1010,hooks-installed@0\/c2,initial-query-start@0\/c3,lookup-ready@0\/c4,release-sent@22,lookup-released@22\/c9:ok,lookup-complete@22\/c40:function,/);
 }
 
 test("an invalid gate or a lost party makes the experiment invalid and never pretends a timeout", async () => {
@@ -2065,7 +2145,7 @@ test("the causal summary cannot exceed its bound or report an unvalidated value"
     events: [
       ...WINDOWS_LINEAGE_CAUSAL_EVENT_ORDER.map((event) => ({ event, parentMs: 2 ** 31 - 1, childMs: 9_999_999, token: FAKE_SECRET, count: 999 })),
       // Valid longest tokens on a second copy are ignored: the first record of an event is canonical.
-      ...WINDOWS_LINEAGE_CAUSAL_EVENT_ORDER.map((event) => ({ event, parentMs: 1, token: "cim-elsewhere", count: 1 })),
+      ...WINDOWS_LINEAGE_CAUSAL_EVENT_ORDER.map((event) => ({ event, parentMs: 1, token: "cim-cmdlet", count: 1 })),
       { event: "made-up" as WindowsLineageCausalRecord["events"][number]["event"], parentMs: 1, count: 1 },
     ],
   });
@@ -2075,9 +2155,9 @@ test("the causal summary cannot exceed its bound or report an unvalidated value"
   }
   assert.match(line, /arm=\? role=positive treatment=\? gate=matched result=unknown instrument=ok calls=\?/);
   assert.match(line, /parentPsmp=\? producerEnv=false launchPsmp=\? launchPsmpKeys=\? childPsmp=\? lookup=\? lookups=\? ack=\? gateWaitMs=\? /);
-  assert.ok(!line.includes("cim-elsewhere") && !line.includes("@1,"), "a duplicated event record never replaces the canonical first one");
+  assert.ok(!line.includes("cim-cmdlet") && !line.includes("@1,"), "a duplicated event record never replaces the canonical first one");
   const longest: Record<string, string> = {
-    psmp: "1111", "lookup-released": "ungated", "lookup-complete": "cim-elsewhere", "initial-query-end": "9-9-9",
+    psmp: "1111", "lookup-released": "ungated", "lookup-complete": "cim-cmdlet", "initial-query-end": "9-9-9",
     "prelude-error": "hooks", "hook-error": "post",
   };
   const widest = formatWindowsLineageCausalRecord({
@@ -2085,7 +2165,7 @@ test("the causal summary cannot exceed its bound or report an unvalidated value"
     result: { verified: false, reason: "evidence-creation-order-invalid" }, elapsedMs: 2 ** 31 - 1, calls: 2 ** 31 - 1,
     callbacks: 2 ** 31 - 1, instrument: "hooks-unconfirmed", exitWitnessed: false, closeWitnessed: false, stdinFailed: true,
     parentModulePath: "1111", producerEnv: false, launchModulePath: "1111", launchModulePathKeys: 9,
-    childModulePath: "1111", lookupClass: "cim-elsewhere", lookupCounts: "9-9-9", releaseAck: "ungated",
+    childModulePath: "1111", lookupClass: "cim-cmdlet", lookupCounts: "9-9-9", releaseAck: "ungated",
     gateWaitMs: 2 ** 31 - 1, malformed: 999, unrecognized: 999, duplicates: 999, scanTruncated: true,
     events: WINDOWS_LINEAGE_CAUSAL_EVENT_ORDER.map((event) => ({
       event, parentMs: 2 ** 31 - 1, childMs: 9_999_999, ...(longest[event] === undefined ? {} : { token: longest[event] }), count: 999,
@@ -2093,7 +2173,7 @@ test("the causal summary cannot exceed its bound or report an unvalidated value"
   } as WindowsLineageCausalRecord);
   assert.ok(widest.length <= WINDOWS_LINEAGE_CAUSAL_SUMMARY_MAX_CHARS, `the widest valid record is bounded: ${widest.length}`);
   assert.match(widest, /,\+1\]$/, `only the trailing event is withheld, and it is counted instead of overflowing: ${widest}`);
-  assert.match(widest, /lookup-released@2147483647\/c9999999x999:ungated,lookup-nested-post@2147483647\/c9999999x999,lookup-complete@2147483647\/c9999999x999:cim-elsewhere,/,
+  assert.match(widest, /lookup-released@2147483647\/c9999999x999:ungated,lookup-nested-post@2147483647\/c9999999x999,lookup-complete@2147483647\/c9999999x999:cim-cmdlet,/,
     "a repeat count precedes the closed token, so the two never run together");
 });
 
@@ -2744,16 +2824,19 @@ if (process.platform === "win32") {
    * Version 1 of this case (before the correction) showed the inherited child
    * binding a `CimCmdlets` outside the native system modules and the cleared child
    * binding the native one, with both arms fast; that is a module-binding
-   * counterexample, not the cause of the historical timeout.
+   * counterexample, not the cause of the historical timeout. Version 3: the
+   * production data source is now the in-memory kernel32 snapshot, so the hooks
+   * observe the script's first snapshot function and each record must report that
+   * the name bound to the script's own function — never to a CIM cmdlet.
    *
-   * Both positives are the first real CIM operations of this case. Their first
-   * outer `Get-CimInstance` pre-lookup waits for one release token that the gate
+   * Both positives are the first real snapshot operations of this case. Their first
+   * outer `Get-PiProcessSnapshot` pre-lookup waits for one release token that the gate
    * writes only after both reported that point, inside the unchanged deadline;
    * the negatives run afterwards with the same passive hooks and no gate, even when
    * a positive failed. Every original assertion is kept for the control and also
    * applied to the treatment; the experiment's own validity (gate released, hooks
    * observed, one child each, closure witnessed) is asserted separately, and an
-   * invalid experiment is reported as invalid, never as a CIM timeout. Fixed
+   * invalid experiment is reported as invalid, never as a query timeout. Fixed
    * diagnostic lines are printed before any assertion so they survive failure.
    * The experiment changes no production code, deadline, or acceptance rule.
    */
@@ -2846,8 +2929,14 @@ if (process.platform === "win32") {
             outsider.verified === false ? outsider.reason : "accepted"}`);
         });
       }
+      for (const record of records) {
+        // The script resolves no CIM cmdlet: its first snapshot request binds to the
+        // script's own in-memory function in every arm and role.
+        check(() => assert.equal(record.lookupClass, "function",
+          `the ${record.arm} ${record.role} query bound its snapshot request to the script's own function`));
+      }
       check(() => assert.ok(validity.valid,
-        `experiment invalid: ${validity.valid ? "" : validity.reasons.join(",")} (an invalid experiment is not CIM evidence)`));
+        `experiment invalid: ${validity.valid ? "" : validity.reasons.join(",")} (an invalid experiment is not lineage evidence)`));
     } catch (error) {
       failures.push(error);
     }
@@ -2874,17 +2963,25 @@ if (process.platform === "win32") {
   });
 
   // -------------------------------------------------------------------------
-  // CONTROLLED CIM/POWERSHELL FLOW TESTS (win32 only) — not real native ancestry proof.
-  // The emitted lineage script is executed by a real PowerShell host with only the CIM
-  // data source substituted. A PowerShell function shadows the cmdlet of the same name
-  // (command precedence: alias > function > cmdlet), so the script text under test is
-  // byte-identical to what the production module hands to the real query child while
-  // every response is a fixed synthetic row set. That makes the duplicated, ambiguous,
-  // and unexpected-response paths deterministically testable, which a mocked executor
-  // cannot do: the shipped script's own control flow really runs here. It contacts no
-  // CIM, no network, and no real processes, and `-EncodedCommand` is only transport for
-  // the same script bytes (no shell quoting), not a different program. The real-CIM
-  // proof stays in the native case above.
+  // CONTROLLED SNAPSHOT/POWERSHELL FLOW TESTS (win32 only) — not real native ancestry proof.
+  // The emitted lineage script is executed by a real PowerShell host with only its data
+  // source substituted. The script resolves its two data functions by name
+  // (`Get-PiProcessSnapshot`, `Get-PiCreationDate`); a prelude defines global aliases of
+  // those names that point at fixed stubs, and an alias takes precedence over the
+  // script's later function of the same name (command precedence: alias > function >
+  // cmdlet). The script text under test is therefore byte-identical to what the
+  // production module hands to the real query child — its version, bitness, and
+  // language-mode gates and its in-memory kernel32 table definition really run here —
+  // while every snapshot response is a fixed synthetic row set. That makes the
+  // duplicated, ambiguous, and unexpected-response paths deterministically testable,
+  // which a mocked executor cannot do: the shipped script's own control flow really runs
+  // here. With the snapshot stubbed it reads no real process and uses no network. The
+  // prelude and script travel as one `-Command` argument, the transport production uses
+  // (a UTF-16 `-EncodedCommand` of the causal-instrumented script would exceed the
+  // Windows command-line limit). The prelude also records, after its own setup, every command the
+  // host resolves while the script runs, so the tests can show that the script resolves no
+  // CIM cmdlet (or any module command) at all. The real native proof stays in the
+  // native case above.
   // -------------------------------------------------------------------------
 
   const powershellHost = join(process.env.SystemRoot ?? process.env.WINDIR ?? "",
@@ -2893,10 +2990,11 @@ if (process.platform === "win32") {
   const ROOT_TICKS = 1_000;
   const MID_TICKS = 2_000;
   const CANDIDATE_TICKS = 3_000;
-  const INITIAL_FILTER = `ProcessId = ${CANDIDATE_PID} OR ProcessId = ${OWNED_ROOT_PID}`;
-  const DIRECT_SNAPSHOT_FILTER = INITIAL_FILTER;
-  const MID_FILTER = `ProcessId = ${MID_PID}`;
-  const MULTI_SNAPSHOT_FILTER = `ProcessId = ${CANDIDATE_PID} OR ProcessId = ${MID_PID} OR ProcessId = ${OWNED_ROOT_PID}`;
+  /** The PID list each stubbed snapshot request was asked for, in request order. */
+  const INITIAL_REQUEST = `${CANDIDATE_PID},${OWNED_ROOT_PID}`;
+  const DIRECT_SNAPSHOT_REQUEST = INITIAL_REQUEST;
+  const MID_REQUEST = `${MID_PID}`;
+  const MULTI_SNAPSHOT_REQUEST = `${CANDIDATE_PID},${MID_PID},${OWNED_ROOT_PID}`;
 
   interface StubRow { pid: number; parent: number; ticks: number | null }
 
@@ -2914,8 +3012,18 @@ if (process.platform === "win32") {
       : `(New-PiRow ${stub.pid} ${stub.parent} ${stub.ticks})`;
   }
 
-  /** Prelude that shadows `Get-CimInstance` with one fixed response per call. */
-  function powershellStubPrelude(responses: StubRow[][], logPath: string): string {
+  /**
+   * What the prelude substitutes: `responses` shadows `Get-PiProcessSnapshot` with one
+   * fixed response per call (`null`: the real kernel32 snapshot runs), and
+   * `unreadableCreation` shadows `Get-PiCreationDate` so every creation time reads as
+   * unavailable (as for a process that cannot be opened).
+   */
+  interface StubPlan { responses: StubRow[][] | null; unreadableCreation?: boolean }
+
+  /** Prelude that shadows the script's data functions; every log write is a .NET call, never a command. */
+  function powershellStubPrelude(plan: StubPlan, logPath: string, extra: readonly string[]): string {
+    const log = (expression: string): string =>
+      `[System.IO.File]::AppendAllText($global:__piLog, ${expression} + [Environment]::NewLine)`;
     return [
       "$ErrorActionPreference = 'Stop'",
       "function New-PiRow { param([long]$ProcessIdValue, [long]$ParentProcessIdValue, [long]$TicksValue) "
@@ -2926,123 +3034,147 @@ if (process.platform === "win32") {
       "$global:__piResponses = @{}",
       "$global:__piCall = 0",
       `$global:__piLog = '${logPath.replace(/'/g, "''")}'`,
-      "function Get-CimInstance { param([string]$ClassName, [string[]]$Property, [string]$Filter) "
-        + "Add-Content -LiteralPath $global:__piLog -Value $Filter; "
+      "function Get-PiStubProcessSnapshot { param([long[]]$ProcessIds) "
+        + `${log("'request:' + ($ProcessIds -join ',')")}; `
         + "$rows = $global:__piResponses[[int]$global:__piCall]; "
         + "$global:__piCall = $global:__piCall + 1; "
         + "if ($null -eq $rows) { return }; foreach ($row in $rows) { $row } }",
-      ...responses.map((rows, index) => `$global:__piResponses[${index}] = @(${rows.map(stubRowText).join(", ")})`),
+      `function Get-PiStubCreationDate { param([IntPtr]$ProcessHandle) ${log("'creation-unreadable'")}; return $null }`,
+      ...(plan.responses === null ? [] : [
+        "Set-Alias -Name Get-PiProcessSnapshot -Value Get-PiStubProcessSnapshot -Scope Global",
+        ...plan.responses.map((rows, index) => `$global:__piResponses[${index}] = @(${rows.map(stubRowText).join(", ")})`),
+      ]),
+      ...(plan.unreadableCreation === true ? ["Set-Alias -Name Get-PiCreationDate -Value Get-PiStubCreationDate -Scope Global"] : []),
+      // Installed last, so only lookups made while the script runs are recorded. A causal
+      // prelude that follows replaces this delegate with its own.
+      "$ExecutionContext.InvokeCommand.PostCommandLookupAction = { param($piName, $piEvent) "
+        + `${log("'lookup:' + [string]$piName + ':' + [string]$piEvent.Command.CommandType + ':' + [string]$piEvent.Command.ModuleName")} }`,
+      ...extra,
     ].join("\n");
   }
 
-  /** Run the emitted script on the host PowerShell and report stdout, exit, and CIM filters. */
+  /** Run the emitted script on the host PowerShell and report stdout, exit, snapshot requests, and lookups. */
   async function runEmittedLineageScript(
     script: string,
-    responses: StubRow[][],
-    launch: { env?: NodeJS.ProcessEnv; input?: string } = {},
+    stubs: StubRow[][] | StubPlan,
+    launch: { env?: NodeJS.ProcessEnv; input?: string; host?: string; prelude?: readonly string[] } = {},
   ): Promise<{
-    stdout: string; stderr: string; status: number | null; filters: string[];
+    stdout: string; stderr: string; status: number | null; requests: string[]; lookups: string[]; creationStubs: number;
   }> {
+    const plan: StubPlan = Array.isArray(stubs) ? { responses: stubs } : stubs;
     const dir = await mkdtemp(join(tmpdir(), "prg-lineage-pwsh-"));
     try {
-      const logPath = join(dir, "cim-filters.txt");
-      const command = `${powershellStubPrelude(responses, logPath)}\n${script}`;
-      const encoded = Buffer.from(command, "utf16le").toString("base64");
-      const result = spawnSync(powershellHost,
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      const logPath = join(dir, "snapshot-requests.txt");
+      const command = `${powershellStubPrelude(plan, logPath, launch.prelude ?? [])}\n${script}`;
+      // The same `-Command` transport and argument quoting production's execFile uses.
+      const result = spawnSync(launch.host ?? powershellHost,
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
         {
           encoding: "utf8", windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024,
           ...(launch.env === undefined ? {} : { env: launch.env }),
           ...(launch.input === undefined ? {} : { input: launch.input }),
         });
-      let filters: string[] = [];
+      let logged: string[] = [];
       try {
-        filters = (await readFile(logPath, "utf8")).split(/\r?\n/).filter((line) => line.length > 0);
+        logged = (await readFile(logPath, "utf8")).split(/\r?\n/).filter((line) => line.length > 0);
       } catch {
-        filters = [];
+        logged = [];
       }
       return {
         stdout: (result.stdout ?? "").trim(),
         stderr: (result.stderr ?? "").trim(),
         status: result.status,
-        filters,
+        requests: logged.filter((line) => line.startsWith("request:")).map((line) => line.slice("request:".length)),
+        lookups: logged.filter((line) => line.startsWith("lookup:")).map((line) => line.slice("lookup:".length)),
+        creationStubs: logged.filter((line) => line === "creation-unreadable").length,
       };
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   }
 
-  test("PowerShell running the emitted script with a stubbed CIM source refuses duplicated, ambiguous, and unexpected initial rows", async () => {
+  /** Every command the script resolved, as `name:type:module`, must be a module-less alias or function. */
+  function assertNoModuleCommandResolved(lookups: readonly string[], label: string): void {
+    assert.ok(lookups.length > 0, `${label}: the lookup recorder observed the script's own requests`);
+    for (const lookup of lookups) {
+      const [name, type, module] = lookup.split(":");
+      assert.ok(type === "Function" || type === "Alias", `${label}: ${name} resolved to a script function or stub alias, got ${type}`);
+      assert.equal(module, "", `${label}: ${name} resolved from no module (never CimCmdlets or any other)`);
+    }
+  }
+
+  test("PowerShell running the emitted script with a stubbed snapshot source refuses duplicated, ambiguous, and unexpected initial rows", async () => {
     if (!existsSync(powershellHost)) {
       throw new Error("the win32 suite must be able to locate Windows PowerShell to exercise the emitted script");
     }
     const { script } = await captureLineageScript();
     const cases: Array<{
-      name: string; responses: StubRow[][]; accepted: boolean; stage?: string; filters: string[];
+      name: string; responses: StubRow[][]; accepted: boolean; stage?: string; requests: string[];
     }> = [
       {
-        name: "a valid direct chain (two CIM calls, one of them the batched initial lookup)",
+        name: "a valid direct chain (two snapshot requests, one of them the batched initial lookup)",
         responses: [[CANDIDATE_DIRECT, ROOT_RECORD], [CANDIDATE_DIRECT, ROOT_RECORD]],
         accepted: true,
-        filters: [INITIAL_FILTER, DIRECT_SNAPSHOT_FILTER],
+        requests: [INITIAL_REQUEST, DIRECT_SNAPSHOT_REQUEST],
       },
       {
         name: "a valid two-hop chain, with each intermediate ancestor queried once on its own",
         responses: [[CANDIDATE_VIA_MID, ROOT_RECORD], [MID_RECORD], [CANDIDATE_VIA_MID, MID_RECORD, ROOT_RECORD]],
         accepted: true,
-        filters: [INITIAL_FILTER, MID_FILTER, MULTI_SNAPSHOT_FILTER],
+        requests: [INITIAL_REQUEST, MID_REQUEST, MULTI_SNAPSHOT_REQUEST],
       },
       {
         name: "a duplicated candidate row cannot be accepted even when the later snapshot is consistent",
         responses: [[CANDIDATE_DIRECT, CANDIDATE_DIRECT, ROOT_RECORD], [CANDIDATE_DIRECT, ROOT_RECORD]],
-        accepted: false, stage: "snapshot-count-mismatch", filters: [INITIAL_FILTER],
+        accepted: false, stage: "snapshot-count-mismatch", requests: [INITIAL_REQUEST],
       },
       {
         name: "a row for a PID that was never requested cannot be accepted",
         responses: [[CANDIDATE_DIRECT, ROOT_RECORD, UNRELATED_RECORD], [CANDIDATE_DIRECT, ROOT_RECORD]],
-        accepted: false, stage: "snapshot-count-mismatch", filters: [INITIAL_FILTER],
+        accepted: false, stage: "snapshot-count-mismatch", requests: [INITIAL_REQUEST],
       },
       {
         name: "a duplicated owned-root row is refused once the walk reaches the root",
         responses: [[CANDIDATE_DIRECT, ROOT_RECORD, ROOT_RECORD], [CANDIDATE_DIRECT, ROOT_RECORD]],
-        accepted: false, stage: "chain-owned-root-record-missing", filters: [INITIAL_FILTER],
+        accepted: false, stage: "chain-owned-root-record-missing", requests: [INITIAL_REQUEST],
       },
       {
         name: "a chain that never reaches the root keeps its own walk stage despite a duplicated owned-root row",
         responses: [[CANDIDATE_VIA_MID, ROOT_RECORD, ROOT_RECORD], []],
-        accepted: false, stage: "chain-ancestor-record-missing", filters: [INITIAL_FILTER, MID_FILTER],
+        accepted: false, stage: "chain-ancestor-record-missing", requests: [INITIAL_REQUEST, MID_REQUEST],
       },
       {
         name: "a missing owned-root record is refused at the root-reached branch",
         responses: [[CANDIDATE_DIRECT], [CANDIDATE_DIRECT]],
-        accepted: false, stage: "chain-owned-root-record-missing", filters: [INITIAL_FILTER],
+        accepted: false, stage: "chain-owned-root-record-missing", requests: [INITIAL_REQUEST],
       },
       {
         name: "an owned-root PID reused after the initial batch is refused by the fresh snapshot",
         responses: [[CANDIDATE_DIRECT, ROOT_RECORD], [CANDIDATE_DIRECT, REUSED_ROOT_RECORD]],
-        accepted: false, stage: "snapshot-creation-mismatch", filters: [INITIAL_FILTER, DIRECT_SNAPSHOT_FILTER],
+        accepted: false, stage: "snapshot-creation-mismatch", requests: [INITIAL_REQUEST, DIRECT_SNAPSHOT_REQUEST],
       },
       {
         name: "an initial owned-root row without a creation date can never be accepted",
         responses: [[CANDIDATE_DIRECT, stubRow(OWNED_ROOT_PID, 4, null)], [CANDIDATE_DIRECT, ROOT_RECORD]],
-        accepted: false, stage: "snapshot-creation-mismatch", filters: [INITIAL_FILTER, DIRECT_SNAPSHOT_FILTER],
+        accepted: false, stage: "snapshot-creation-mismatch", requests: [INITIAL_REQUEST, DIRECT_SNAPSHOT_REQUEST],
       },
       {
         name: "the missing-candidate stage stays ahead of every other initial-batch anomaly",
         responses: [[UNRELATED_RECORD]],
-        accepted: false, stage: "chain-candidate-record-missing", filters: [INITIAL_FILTER],
+        accepted: false, stage: "chain-candidate-record-missing", requests: [INITIAL_REQUEST],
       },
       {
         name: "an empty initial response is the original missing-candidate refusal",
         responses: [[]],
-        accepted: false, stage: "chain-candidate-record-missing", filters: [INITIAL_FILTER],
+        accepted: false, stage: "chain-candidate-record-missing", requests: [INITIAL_REQUEST],
       },
     ];
 
     for (const testCase of cases) {
       const run = await runEmittedLineageScript(script, testCase.responses);
       assert.equal(run.status, 0, `${testCase.name}: the script always exits 0, got ${run.status} / ${run.stderr}`);
-      assert.deepEqual(run.filters, testCase.filters, `${testCase.name}: observed CIM filters ${JSON.stringify(run.filters)}`);
+      assert.deepEqual(run.requests, testCase.requests, `${testCase.name}: observed snapshot requests ${JSON.stringify(run.requests)}`);
+      assertNoModuleCommandResolved(run.lookups, testCase.name);
       const verdict = classifyWindowsAncestryEvidence(run.stdout, CANDIDATE_PID, OWNED_ROOT_PID);
       if (testCase.accepted) {
         assert.deepEqual(verdict, { verified: true },
@@ -3057,16 +3189,103 @@ if (process.platform === "win32") {
     }
   });
 
+  /** The 32-bit Windows PowerShell host x86 Node reaches through System32 redirection. */
+  const wow64PowershellHost = join(process.env.SystemRoot ?? process.env.WINDIR ?? "",
+    "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+  /**
+   * The same emitted script with its REAL in-memory kernel32 source (only creation
+   * time optionally shadowed), on the 64-bit host and on the 32-bit host whose
+   * `PROCESSENTRY32W` layout the script selects from its pointer size: a real direct
+   * child of this test process verifies against this process as the root, a process
+   * whose creation time cannot be read (as when it cannot be opened) refuses on the
+   * existing fresh-snapshot creation stage, and a PID with no live process refuses on
+   * the existing missing-candidate stage. Nothing here is accepted on anything but
+   * the unchanged classifier.
+   */
+  test("the real kernel32 source proves a real child on 64- and 32-bit hosts, and an unreadable or absent process refuses on an existing stage", async () => {
+    if (!existsSync(powershellHost)) {
+      throw new Error("the win32 suite must be able to locate Windows PowerShell to exercise the emitted script");
+    }
+    // A 64-bit Windows always carries the 32-bit host; only a 32-bit Windows lacks it.
+    const hosts: Array<{ label: string; host: string }> = [{ label: "64-bit host", host: powershellHost }];
+    if (existsSync(wow64PowershellHost)) hosts.push({ label: "32-bit host", host: wow64PowershellHost });
+    assert.ok(process.arch !== "x64" || hosts.length === 2, "a 64-bit Windows test host has a 32-bit PowerShell to exercise");
+    const child = spawn(process.execPath, ["-e", SLEEP_BODY], { stdio: "ignore", windowsHide: true });
+    const childClosed = closeSettled(child);
+    child.on("error", () => undefined);
+    try {
+      const childPid = child.pid;
+      assert.ok(childPid !== undefined && Number.isSafeInteger(childPid) && childPid > 0, "the real child has a PID");
+      const root = fakeOwnedRoot(process.pid);
+      const { script } = await captureLineageScript(root, childPid);
+      const absentScript = (await captureLineageScript(root, 0xffff_fffc)).script;
+
+      for (const { label, host } of hosts) {
+        const real = await runEmittedLineageScript(script, { responses: null }, { host });
+        assert.equal(real.status, 0, `${label}: the real source runs to completion: ${real.stderr}`);
+        assert.deepEqual(classifyWindowsAncestryEvidence(real.stdout, childPid, process.pid), { verified: true },
+          `${label}: a real direct child verifies through the unchanged classifier: ${JSON.stringify(real.stdout)}`);
+        assert.equal(real.stdout.split(";").length, 2, `${label}: the evidence is exactly the child and the root`);
+        assertNoModuleCommandResolved(real.lookups, `${label} real source`);
+        assert.deepEqual([...new Set(real.lookups.map((lookup) => lookup.split(":")[0]))].sort(),
+          ["Get-PiCreationDate", "Get-PiProcessSnapshot"], `${label}: the real source resolves only the script's own two functions`);
+
+        const unreadable = await runEmittedLineageScript(script, { responses: null, unreadableCreation: true }, { host });
+        assert.equal(unreadable.status, 0, `${label}: ${unreadable.stderr}`);
+        assert.ok(unreadable.creationStubs >= 2, `${label}: every real record asked for its creation time`);
+        assert.equal(unreadable.stdout, "PI_REVIEW_GATE_LINEAGE_NO:snapshot-creation-mismatch",
+          `${label}: an unreadable creation time can never be accepted and maps to the existing creation stage`);
+
+        const absent = await runEmittedLineageScript(absentScript, { responses: null }, { host });
+        assert.equal(absent.status, 0, `${label}: ${absent.stderr}`);
+        assert.equal(absent.stdout, "PI_REVIEW_GATE_LINEAGE_NO:chain-candidate-record-missing",
+          `${label}: a PID that cannot be opened or found in the snapshot maps to the existing missing-candidate stage`);
+      }
+    } finally {
+      child.kill();
+      await bounded("real kernel32 child close", childClosed);
+    }
+  });
+
+  /**
+   * The fail-closed language gate on the real host: in ConstrainedLanguage mode the
+   * script exits nonzero before any snapshot request and writes no proof bytes, which
+   * the verifier reports as the existing `query-nonzero-exit` stage. (The version and
+   * pointer-size gates cannot be driven on this host and are pinned by the
+   * cross-platform script-shape case.)
+   */
+  test("the emitted script fails closed outside FullLanguage", async () => {
+    if (!existsSync(powershellHost)) {
+      throw new Error("the win32 suite must be able to locate Windows PowerShell to exercise the emitted script");
+    }
+    const { script } = await captureLineageScript();
+    const responses = [[CANDIDATE_DIRECT, ROOT_RECORD], [CANDIDATE_DIRECT, ROOT_RECORD]];
+    const baseline = await runEmittedLineageScript(script, responses);
+    assert.deepEqual(classifyWindowsAncestryEvidence(baseline.stdout, CANDIDATE_PID, OWNED_ROOT_PID), { verified: true },
+      "the same stubs verify in FullLanguage, so the refusal below comes from the gate");
+
+    const constrained = await runEmittedLineageScript(script, responses, {
+      prelude: [
+        "$ExecutionContext.InvokeCommand.PostCommandLookupAction = $null",
+        "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'",
+      ],
+    });
+    assert.ok(constrained.status !== 0 && constrained.status !== null, `ConstrainedLanguage exits nonzero, got ${constrained.status}`);
+    assert.equal(constrained.stdout, "", "no proof bytes and no sentinel in ConstrainedLanguage");
+    assert.deepEqual(constrained.requests, [], "no snapshot request is made in ConstrainedLanguage");
+  });
+
   /**
    * The diagnostics wrapper is only usable as evidence if the instrumented script
    * still decides exactly what the production script decides. Both scripts run on
-   * the real PowerShell host against the same stubbed CIM source, and the stdout
-   * proof bytes, exit status, and CIM request sequence must be identical, with the
+   * the real PowerShell host against the same stubbed snapshot source, and the stdout
+   * proof bytes, exit status, and snapshot request sequence must be identical, with the
    * new markers visible only on stderr and only where control actually reached.
    * This validates the diagnostic instrument; the native ancestry proof is the
-   * separate case above, and nothing here measures real CIM timing.
+   * separate case above, and nothing here measures real snapshot timing.
    */
-  test("the instrumented lineage script keeps proof bytes, decisions, and CIM requests identical on the real host", async () => {
+  test("the instrumented lineage script keeps proof bytes, decisions, and snapshot requests identical on the real host", async () => {
     if (!existsSync(powershellHost)) {
       throw new Error("the win32 suite must be able to locate Windows PowerShell to exercise the instrumented script");
     }
@@ -3080,20 +3299,20 @@ if (process.platform === "win32") {
       responses: StubRow[][];
       accepted: boolean;
       stage?: string;
-      filters: string[];
+      requests: string[];
       phases: readonly string[];
     }> = [
       {
         name: "an accepted direct chain",
         responses: [[CANDIDATE_DIRECT, ROOT_RECORD], [CANDIDATE_DIRECT, ROOT_RECORD]],
-        accepted: true, filters: [INITIAL_FILTER, DIRECT_SNAPSHOT_FILTER],
+        accepted: true, requests: [INITIAL_REQUEST, DIRECT_SNAPSHOT_REQUEST],
         phases: ["script-entry", "initial-query-start", "initial-query-end", "walk-start",
           "snapshot-start", "snapshot-end", "evidence-written"],
       },
       {
         name: "a walk that loses an intermediate ancestor",
         responses: [[CANDIDATE_VIA_MID, ROOT_RECORD, ROOT_RECORD], []],
-        accepted: false, stage: "chain-ancestor-record-missing", filters: [INITIAL_FILTER, MID_FILTER],
+        accepted: false, stage: "chain-ancestor-record-missing", requests: [INITIAL_REQUEST, MID_REQUEST],
         phases: ["script-entry", "initial-query-start", "initial-query-end", "walk-start", "ancestor-lookup"],
       },
     ];
@@ -3102,7 +3321,7 @@ if (process.platform === "win32") {
       const instrumented = await runEmittedLineageScript(outcome.script, testCase.responses);
       assert.equal(instrumented.stdout, baseline.stdout, `${testCase.name}: stdout proof bytes are unchanged`);
       assert.equal(instrumented.status, baseline.status, `${testCase.name}: the exit status is unchanged`);
-      assert.deepEqual(instrumented.filters, testCase.filters, `${testCase.name}: the CIM requests are unchanged`);
+      assert.deepEqual(instrumented.requests, testCase.requests, `${testCase.name}: the snapshot requests are unchanged`);
       const verdict = classifyWindowsAncestryEvidence(instrumented.stdout, CANDIDATE_PID, OWNED_ROOT_PID);
       if (testCase.accepted) {
         assert.deepEqual(verdict, { verified: true }, `${testCase.name} still verifies`);
@@ -3121,30 +3340,31 @@ if (process.platform === "win32") {
   /**
    * Refs #446 instrument validation on the REAL installed Windows PowerShell 5.1,
    * before any native causal reading is trusted. The causal-instrumented script and
-   * the production script run against the same stubbed CIM source (no CIM contact,
-   * no warmup): stdout proof bytes, exit status, and the CIM request sequence must
-   * be identical in every gate mode, including a missing or wrong release token. The
-   * passive hooks must actually fire on this engine and bracket the target lookup in
-   * child-clock order; the stub is a function, so the resolved command must classify
-   * as `other`, never as the native cmdlet. Hook support is therefore demonstrated
-   * here on the native host, not assumed from documentation of a newer engine.
+   * the production script run against the same stubbed snapshot source (no real
+   * process read, no warmup): stdout proof bytes, exit status, and the snapshot
+   * request sequence must be identical in every gate mode, including a missing or
+   * wrong release token. The passive hooks must actually fire on this engine and
+   * bracket the target lookup in child-clock order; the stub is an alias, so the
+   * resolved command must classify as `other` — never as the script's own function
+   * and never as a CIM cmdlet. Hook support is therefore demonstrated here on the
+   * native host, not assumed from documentation of a newer engine.
    */
-  test("the causal hook instrument fires on the real host without changing proof bytes, decisions, or CIM requests", async () => {
+  test("the causal hook instrument fires on the real host without changing proof bytes, decisions, or snapshot requests", async () => {
     if (!existsSync(powershellHost)) {
       throw new Error("the win32 suite must be able to locate Windows PowerShell to validate the causal instrument");
     }
     const { script } = await captureLineageScript();
-    const cases: Array<{ name: string; responses: StubRow[][]; filters: string[]; snapshot: boolean }> = [
+    const cases: Array<{ name: string; responses: StubRow[][]; requests: string[]; snapshot: boolean }> = [
       {
         name: "an accepted direct chain",
         responses: [[CANDIDATE_DIRECT, ROOT_RECORD], [CANDIDATE_DIRECT, ROOT_RECORD]],
-        filters: [INITIAL_FILTER, DIRECT_SNAPSHOT_FILTER],
+        requests: [INITIAL_REQUEST, DIRECT_SNAPSHOT_REQUEST],
         snapshot: true,
       },
       {
         name: "a walk that loses an intermediate ancestor",
         responses: [[CANDIDATE_VIA_MID, ROOT_RECORD, ROOT_RECORD], []],
-        filters: [INITIAL_FILTER, MID_FILTER],
+        requests: [INITIAL_REQUEST, MID_REQUEST],
         snapshot: false,
       },
     ];
@@ -3164,7 +3384,7 @@ if (process.platform === "win32") {
         const run = await runEmittedLineageScript(outcome.script, testCase.responses, { input: mode.input ?? "" });
         assert.equal(run.stdout, baseline.stdout, `${label}: stdout proof bytes are unchanged`);
         assert.equal(run.status, baseline.status, `${label}: the exit status is unchanged`);
-        assert.deepEqual(run.filters, testCase.filters, `${label}: the CIM requests are unchanged`);
+        assert.deepEqual(run.requests, testCase.requests, `${label}: the snapshot requests are unchanged`);
 
         const ledger = createWindowsLineageCausalLedger();
         ledger.scan(`${run.stderr}\n`, 0);
@@ -3173,7 +3393,7 @@ if (process.platform === "win32") {
           `${label}: the hooks fired and bracketed the lookup coherently (malformed=${ledger.malformed}, duplicates=${ledger.duplicates})`);
         assert.equal(ledger.events.get("lookup-released")?.token, mode.ack, `${label}: the release acknowledgement is exact`);
         assert.equal(ledger.events.get("lookup-complete")?.token, "other",
-          `${label}: the stubbed function resolves as other, never as the native cmdlet`);
+          `${label}: the stub alias resolves as other, never as a CIM cmdlet`);
         assert.equal(ledger.events.get("initial-query-end")?.token, "1-1-0",
           `${label}: one outer pre-lookup and one post-lookup preceded the initial request's end`);
         assert.equal(ledger.events.has("snapshot-start") && ledger.events.has("snapshot-end"), testCase.snapshot,
@@ -3194,7 +3414,7 @@ if (process.platform === "win32") {
    * user- or machine-scope entries (Microsoft documents that the rebuild can include
    * a user-scope `PSModulePath`, which may legitimately name PowerShell 7 locations),
    * so the absence of every PowerShell 7 location is NOT asserted, and the native
-   * location is not claimed to be the only entry. Stubbed CIM again; no module
+   * location is not claimed to be the only entry. Stubbed snapshot again; no module
    * directory is inspected.
    */
   test("the producer's query environment lets the real host rebuild its own module path", async () => {

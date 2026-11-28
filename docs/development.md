@@ -1308,17 +1308,36 @@ receipt, the parent authenticates the existing child/session/generation
 signature and then verifies through bounded native process ancestry evidence
 that the reported live PID descends from the still-owned command root. The query
 rechecks process creation times and parent links and requires each parent to
-predate its child, rejecting recycled PIDs. The one query child is the fixed
-System32 Windows PowerShell 5.1 host, launched with its own copy of the parent
-environment that omits every case-insensitive `PSModulePath` key, so the host
-rebuilds its native module path instead of inheriting one composed for another
-PowerShell edition (Microsoft recommends removing `PSModulePath` when an
-intermediate process launches Windows PowerShell). The parent environment and
-every other variable are unchanged; as a bounded compatibility choice, the
-internal query does not honour an ambient custom `PSModulePath`. On a native
-runner this corrected a measured binding of `Get-CimInstance` to a `CimCmdlets`
-module outside the native system modules; it is not an established cause of the
-historical lineage timeout. That verified PID is bound for exact
+predate its child, rejecting recycled PIDs. Its data source is native and in
+memory: the query script defines a small kernel32 table with Reflection.Emit
+(`CreateToolhelp32Snapshot`, `Process32FirstW`/`Process32NextW`, `OpenProcess`
+with `PROCESS_QUERY_LIMITED_INFORMATION`, `GetProcessTimes`, `CloseHandle`) — no
+`Add-Type`, compiler, file, CIM, or WMI — and resolves no module command at all,
+so its budget no longer includes CIM command discovery, module autoload, or a
+first WMI round trip. Before defining anything it exits nonzero (reported as
+`query-nonzero-exit`) unless the host is Windows PowerShell 5 in FullLanguage
+mode with a pointer size whose `PROCESSENTRY32W` layout it has validated
+(64-bit, or the 32-bit host x86 Node reaches through System32 redirection); an
+enumeration that stops for any reason other than `ERROR_NO_MORE_FILES` also
+exits nonzero. Each lookup takes its own
+fresh toolhelp snapshot and returns records only for the PIDs it asked about;
+each requested PID is opened before the snapshot and its handle held while the
+creation time is read, so a PID cannot be recycled between the snapshot row and
+its creation time. The initial and fresh full-chain lookups are independent
+snapshots at two time points; a process that cannot be opened has no creation
+time and is refused on the existing creation-mismatch stage, and a process
+absent from a snapshot on the existing missing-record stages. The one query
+child is the fixed System32 Windows PowerShell 5.1 host, launched with its own
+copy of the parent environment that omits every case-insensitive
+`PSModulePath` key, so the host rebuilds its native module path instead of
+inheriting one composed for another PowerShell edition (Microsoft recommends
+removing `PSModulePath` when an intermediate process launches Windows
+PowerShell). The parent environment and every other variable are unchanged; as
+a bounded compatibility choice, the internal query does not honour an ambient
+custom `PSModulePath`. That copy predates the native data source: on a native
+runner it corrected a measured binding of `Get-CimInstance` to a `CimCmdlets`
+module outside the native system modules, and it is kept as defence in depth now
+that the script resolves no module command. That verified PID is bound for exact
 equality on later receipts; the receipt wire schema and HMAC identity remain
 unchanged. When that verification refuses, the existing settlement refusal is
 kept verbatim and one fixed sanitized stage code is appended

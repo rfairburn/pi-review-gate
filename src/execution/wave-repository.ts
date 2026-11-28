@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type ExecFileOptions } from "node:child_process";
 import { promises as fs, readlink as fsReadlink, Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -28,6 +28,18 @@ async function gitSpawn(
     const hasInput = typeof input === "string" ? input.length > 0 : input.byteLength > 0;
     let stdinError: NodeJS.ErrnoException | undefined;
     let settled = false;
+    // #815 NOTE (latent, intentionally unchanged here): `signal` is handed to
+    // spawn, and Node reports an aborted spawn child with an 'error' event at
+    // the abort event, before the 'close' event below. `fail` therefore settles
+    // this promise at cancellation while the killed child may still hold `cwd`.
+    // REMAINING RISK, deliberately out of this task's scope: callers feed stdin
+    // to short-lived commands whose cwd is the wave root's `repoPath`, and the
+    // capture failure path removes that whole `waveRoot` recursively (its own
+    // unconditional `.catch(() => {})` removal), so the same cwd-handle race can
+    // still leak or fail that removal on Windows. Handoff: give `gitSpawn` the
+    // same close-based settlement contract as {@link runOwnedGitChild} (kill on
+    // abort, settle on close, bounded unconfirmed-close error) and bound the
+    // wave-root removal the same way. Neither behavior is changed here.
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
@@ -393,6 +405,280 @@ async function enumerateGitPaths(
   };
 }
 
+// ── owned Git children of the non-Git enumerator (#815) ──────────────────────
+
+interface OwnedGitChildOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  /** Operation deadline for this command, also the ceiling on the close wait. */
+  timeoutMs: number;
+  maxBufferBytes?: number;
+  signal?: AbortSignal;
+}
+
+interface OwnedGitChildResult {
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * The typed cancellation of an owned enumerator child. It keeps the identity
+ * Node's own `promisify(execFile)` cancellation had (`AbortError` / `ABORT_ERR`)
+ * so the module's existing `signal.aborted || isAbortError(error)` classification
+ * still treats a settled cancellation as the expected outcome.
+ */
+function enumeratorAbortError(args: readonly string[]): Error {
+  return Object.assign(new Error(`git ${args.join(" ")} was aborted`), {
+    name: "AbortError",
+    code: "ABORT_ERR",
+  });
+}
+
+/**
+ * #815: an owned enumerator Git child whose real `close` event was never
+ * observed inside the operation deadline, whether the trigger was the caller's
+ * cancellation or the command's own timeout. A kill request never confirms
+ * close, so the child may still be live and may still hold its working
+ * directory.
+ *
+ * This identity is deliberately distinct from a settled cancellation and must
+ * survive the capture paths: `captureWaveBase` and `wave-controller.ts`
+ * classify any failure as `cancelled` while the signal is aborted, and
+ * swallowing it there would hide the only evidence that an owned process was
+ * left unsettled.
+ */
+export class WaveChildCloseUnconfirmedError extends Error {
+  readonly code = "wave_child_close_unconfirmed";
+  constructor(message: string) {
+    super(message);
+    this.name = "WaveChildCloseUnconfirmedError";
+  }
+}
+
+/** Whether this failure reports an owned child whose close was never confirmed. */
+export function isWaveChildCloseUnconfirmedError(error: unknown): boolean {
+  return error instanceof WaveChildCloseUnconfirmedError
+    || (error instanceof Error && error.name === "WaveChildCloseUnconfirmedError");
+}
+
+/** The single deadline outcome when close was never observed: settlement is
+ * uncertain. The message names the elapsed deadline and the trigger that reached
+ * it; it never claims the kill succeeded, because close was never observed. */
+function enumeratorCloseUnconfirmedError(
+  args: readonly string[],
+  timeoutMs: number,
+  trigger: "cancellation" | "timeout",
+): Error {
+  const cause = trigger === "cancellation"
+    ? "was aborted"
+    : `reached the ${timeoutMs}ms command timeout`;
+  return new WaveChildCloseUnconfirmedError(
+    `git ${args.join(" ")} ${cause} but its close event was not observed within the `
+    + `${timeoutMs}ms operation deadline; the owned process may still be live and may `
+    + "still hold its working directory",
+  );
+}
+
+
+/** Whether a failed child result is only the artifact of a kill (ours, or the
+ * command's own timeout kill) rather than a real command outcome. A buffer
+ * overflow is deliberately NOT an artifact: Node killed the child for it, but
+ * the overflow classification below must keep receiving that exact error. */
+function isKillArtifact(error: Error): boolean {
+  if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return false;
+  return (error as { killed?: boolean }).killed === true
+    || typeof (error as { signal?: unknown }).signal === "string";
+}
+
+/**
+ * Run one owned Git child of the non-Git enumerator and settle only after that
+ * child's real `close` event, following the contract already pinned for
+ * checkpoint Git children in `src/checkpoint/run-git.ts`.
+ *
+ * `promisify(execFile)` settles an aborted child at the moment the signal fires,
+ * while the killed `git.exe` can still hold its working directory; the
+ * enumerator then removes the very directory it made that child's cwd, Windows
+ * reports EBUSY, and the temp directory is leaked. Here an abort only kills the
+ * child, and only the child's `close` event settles the promise — bounded by the
+ * command's own operation deadline, which reports a truthful cleanup-uncertain
+ * failure if the close never arrives.
+ *
+ * A child's own failure (including Node's `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`
+ * error) is still reported unchanged, so the overflow diagnostic below keeps its
+ * exact existing shape. The `timeout` and `maxBuffer` options are still handed to
+ * `execFile` unchanged; only the cancellation ownership moves here.
+ */
+function runOwnedGitChild(
+  args: readonly string[],
+  options: OwnedGitChildOptions,
+): Promise<OwnedGitChildResult> {
+  const argv = [...args];
+  return new Promise<OwnedGitChildResult>((resolvePromise, reject) => {
+    // A signal that is already aborted never spawns: starting an owned child
+    // only to kill it would leak a Git process into the cancelled turn and let
+    // the cancellation be reported before its close was ever awaited.
+    if (options.signal?.aborted) {
+      reject(enumeratorAbortError(argv));
+      return;
+    }
+    let child: ChildProcess;
+    let settled = false;
+    let closed = false;
+    let aborted = false;
+    let completion: (OwnedGitChildResult & { error: Error | null }) | undefined;
+
+    const finish = (error: Error | null, result?: OwnedGitChildResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (error) reject(error);
+      else resolvePromise(result!);
+    };
+
+    const settleWhenClosed = (): void => {
+      // Both the child's `close` event and its `execFile` callback are required:
+      // Node invokes that callback from the close handler, so this is the moment
+      // the owned process is really gone and can no longer hold its cwd.
+      if (settled || !closed || completion === undefined) return;
+      const { error, stdout, stderr } = completion;
+      if (error !== null && !isKillArtifact(error)) {
+        // A real command failure outranks our own cancellation, exactly as the
+        // previous `execFileAsync` call reported it.
+        finish(error);
+      } else if (aborted) {
+        // Positive settlement of the killed child: now the cancellation is a
+        // truthful expected outcome.
+        finish(enumeratorAbortError(argv));
+      } else if (error !== null) {
+        finish(error);
+      } else {
+        finish(null, { stdout, stderr });
+      }
+    };
+
+    const kill = (): void => {
+      try { child.kill("SIGKILL"); } catch { /* already dead */ }
+    };
+
+    const onAbort = (): void => {
+      if (settled) return;
+      aborted = true;
+      kill();
+      // Reported by the child's close event below; the operation deadline
+      // (never extended here) bounds that wait.
+    };
+
+    // One deadline policy for both triggers. Reaching it means neither the
+    // child's close event nor its execFile callback has settled this operation,
+    // and a kill request never confirms close: the child may still be live and
+    // may still hold its cwd, so the outcome is reported as unconfirmed close
+    // whether the trigger was the caller's cancellation or the command's own
+    // timeout. The trigger stays in the diagnostic.
+    const reportUnconfirmedClose = (): void => {
+      if (settled) return;
+      kill();
+      finish(enumeratorCloseUnconfirmedError(argv, options.timeoutMs, aborted ? "cancellation" : "timeout"));
+    };
+    const deadline = setTimeout(reportUnconfirmedClose, options.timeoutMs);
+
+    try {
+      // No `signal` option: Node's own abort handling settles the callback at
+      // the abort event rather than at close, which is the defect being fixed.
+      // The kill stays ours so that only the child's close can settle this.
+      const commandOptions: ExecFileOptions & { encoding: "utf8" } = {
+        // The explicit spelling of execFile's default encoding, so the callback
+        // is typed for text output.
+        encoding: "utf8",
+        cwd: options.cwd,
+        env: options.env,
+        timeout: options.timeoutMs,
+      };
+      if (options.maxBufferBytes !== undefined) commandOptions.maxBuffer = options.maxBufferBytes;
+      child = execFile("git", argv, commandOptions, (error, stdout, stderr) => {
+        completion = { error: error ?? null, stdout, stderr };
+        settleWhenClosed();
+      });
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    child.on("close", () => {
+      closed = true;
+      settleWhenClosed();
+    });
+    // Re-check after registration: an abort between the pre-spawn check and this
+    // listener would otherwise be lost and the owned child allowed to run.
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Bounded window for removing the enumerator's own temp directory (#815). On
+ * Windows a just-killed owned child can keep its working-directory handle open
+ * while the kernel finishes teardown, so the first removal can fail with EBUSY,
+ * ENOTEMPTY or EPERM even though nothing is wrong. Only those transient codes are
+ * retried, and only within an explicit attempt cap with fixed delays; anything
+ * else fails immediately. The cap replaces a wall-clock deadline so a backward
+ * system-clock adjustment can never lengthen the window, and the cap is checked
+ * before every wait so no further attempt can start after it is reached. The
+ * first attempt is unconditional.
+ */
+const ENUMERATOR_TMP_REMOVAL_MAX_ATTEMPTS = 20;
+const ENUMERATOR_TMP_REMOVAL_INTERVAL_MS = 50;
+const ENUMERATOR_TMP_TRANSIENT_REMOVAL_CODES: ReadonlySet<string> = new Set(["EBUSY", "ENOTEMPTY", "EPERM"]);
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Remove one enumerator temp directory this module created, tolerating the
+ * bounded transient window above. This never throws: a cleanup problem must not
+ * replace the caller's own result or error. When removal is still unconfirmed
+ * the leftover is disclosed instead of swallowed, so a leaked directory is
+ * visible rather than silent (the previous `.catch(() => {})` did the opposite).
+ */
+async function removeEnumeratorTempDir(dir: string): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.rm(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      lastError = error;
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      const transient = typeof code === "string" && ENUMERATOR_TMP_TRANSIENT_REMOVAL_CODES.has(code);
+      if (!transient || attempt >= ENUMERATOR_TMP_REMOVAL_MAX_ATTEMPTS) break;
+      await delay(ENUMERATOR_TMP_REMOVAL_INTERVAL_MS);
+    }
+  }
+  discloseEnumeratorLeftover(dir, lastError);
+}
+
+/**
+ * Disclose a temp directory this module could not remove. This module has no
+ * caller-supplied notice channel on the enumeration path (`onNativeSessionRefusal`
+ * is capture-specific and is only ever fed native-session refusals), so the
+ * leftover is reported on the process warning stream. This is the same
+ * "cleanup unconfirmed" disclosure role that the console.warn sink in
+ * src/bundle-initialization.ts plays for bundle resources, on the standard Node
+ * channel because nothing here is capture-scoped. The sink is failure-insulated:
+ * a throwing logger can never replace the caller's result or error.
+ */
+function discloseEnumeratorLeftover(dir: string, error: unknown): void {
+  try {
+    process.emitWarning(
+      `review gate: wave enumerator cleanup unconfirmed; a temporary directory was left in place: ${dir}`,
+      {
+        code: (error as NodeJS.ErrnoException | undefined)?.code ?? "ERR_WAVE_ENUMERATOR_CLEANUP",
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    );
+  } catch { /* preserve the caller's result or error */ }
+}
+
 async function enumerateNonGitPaths(
   discovery: WaveSourceDiscovery,
   signal?: AbortSignal,
@@ -403,17 +689,15 @@ async function enumerateNonGitPaths(
 
   try {
     // Initialize a minimal Git repo in the temp directory.
-    await execFileAsync(
-      "git",
+    await runOwnedGitChild(
       ["init", "--quiet"],
-      { cwd: tmpDir, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
+      { cwd: tmpDir, env: { ...process.env, ...GIT_ENV }, timeoutMs: 10_000, signal },
     );
 
     // Configure the worktree so Git can find .gitignore files in the source.
-    await execFileAsync(
-      "git",
+    await runOwnedGitChild(
       ["config", "core.worktree", root],
-      { cwd: tmpDir, env: { ...process.env, ...GIT_ENV }, timeout: 10_000, signal },
+      { cwd: tmpDir, env: { ...process.env, ...GIT_ENV }, timeoutMs: 10_000, signal },
     );
 
     // Use the temp repo env: empty index means --others lists every non-ignored
@@ -427,10 +711,9 @@ async function enumerateNonGitPaths(
 
     let stdout: string;
     try {
-      ({ stdout } = await execFileAsync(
-        "git",
+      ({ stdout } = await runOwnedGitChild(
         ["ls-files", "--others", "--exclude-standard", "-z"],
-        { cwd: root, env, timeout: 15_000, maxBuffer: 64 * 1024 * 1024, signal },
+        { cwd: root, env, timeoutMs: 15_000, maxBufferBytes: 64 * 1024 * 1024, signal },
       ));
     } catch (error) {
       // Only Node's explicit buffer-overflow code warrants narrower-scope
@@ -466,7 +749,13 @@ async function enumerateNonGitPaths(
 
     return filterAndSort(stdout.split("\0").filter(Boolean).map(normalizeRelative));
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    // Bounded, transient-tolerant, and never swallowed: by this point every
+    // owned child above has closed (or its close was reported as unconfirmed),
+    // so a remaining refusal is either the OS still releasing the killed
+    // child's handle or a real problem, and both are disclosed rather than
+    // hidden. A cleanup failure can never replace the result or error the
+    // caller is already receiving.
+    await removeEnumeratorTempDir(tmpDir);
   }
 }
 
@@ -862,6 +1151,11 @@ export async function captureWaveBase(options: WaveCaptureOptions): Promise<Wave
         await fs.rm(waveRoot, { recursive: true, force: true }).catch(() => {});
       }
 
+      // #815: an owned enumerator child whose close was never confirmed is a
+      // real settlement failure, not a settled cancellation. It is preserved
+      // ahead of the abort classification below, which would otherwise rename
+      // it to `cancelled` whenever the caller happened to be cancelling too.
+      if (isWaveChildCloseUnconfirmedError(err)) throw err;
       if (signal?.aborted || isAbortError(err)) {
         throw new WaveCaptureError("Wave capture cancelled.", "cancelled", waveId, "capturing");
       }

@@ -1522,6 +1522,17 @@ export class NativeClaudeAcquisitionController {
    * Consume one authenticated closed failure from this run's hook lane. One lost
    * event is a real observation gap: the supported observations collapse to
    * unknown and the in-flight generation is retired. Nothing is replayed.
+   *
+   * Claude Code cancels in-flight command hooks on Escape or on its own hook
+   * timeout by killing the hook process (#819). If that prevents a complete
+   * frame from reaching the broker, it makes no status update of its own: no
+   * relay reason and no broker refusal stands for it, so it never arrives here.
+   * Once the relay has written a complete frame, the broker can still process
+   * it after the relay exits. The next admitted root `Stop` with a complete,
+   * valid snapshot refreshes the counts under the ledger's existing coverage
+   * rules. A boundary-carrying `background-snapshot-rejected` withdraws only its
+   * boundary's scope; every other reported reason, including
+   * `delivery-refused`, stays fail-closed as a whole-lane loss.
    */
   acceptFailure(failure: NativeHookFailure): void {
     if (this.#disposed) return;

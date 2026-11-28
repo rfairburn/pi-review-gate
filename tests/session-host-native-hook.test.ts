@@ -1902,6 +1902,108 @@ test("the genuine compiled entrypoint stays silent, exits zero, and delivers one
   assert.deepEqual(recorded.failures[0], { backend: "claude", reason: "input-malformed" });
 });
 
+/** Far longer than any kill takes to land, so a timely exit proves the kill ended it. */
+const RELAY_PARK_MS = 60_000;
+
+/**
+ * Test-only preload that parks the compiled relay at its broker connect: after
+ * the stdin document ended and was parsed and selected, before any socket
+ * exists or any frame byte is written. It signals the parked state through a
+ * marker file published by an atomic rename, then blocks synchronously so only
+ * a kill can end it in time.
+ */
+function writeConnectParkPreload(): { readonly preload: string; readonly marker: string } {
+  const directory = fs.mkdtempSync(path.join(process.cwd(), ".prg-hk-park-"));
+  preloadDirectories.add(directory);
+  const marker = path.join(directory, "parked");
+  const preload = path.join(directory, "connect-park.cjs");
+  fs.writeFileSync(preload, `
+const fs = require("node:fs");
+const net = require("node:net");
+net.createConnection = function () {
+  const marker = ${JSON.stringify(marker)};
+  fs.writeFileSync(marker + ".tmp", String(process.pid));
+  fs.renameSync(marker + ".tmp", marker);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${RELAY_PARK_MS});
+  throw new Error("parked relay outlived its park");
+};
+`, { mode: 0o600 });
+  return { preload, marker };
+}
+
+test("a relay the provider terminates before delivery reports nothing: an aborted hook is neither an event nor a failure (#819)", async () => {
+  // Claude Code cancels in-flight command hooks (Escape, or its own hook
+  // timeout) by killing the hook process; it has already written and closed
+  // the whole stdin document at spawn. Observed live on 2.1.332: the hook
+  // process is terminated outright and no follow-up hook runs. The relay
+  // installs no termination handler, so a delivery cut off before a complete
+  // frame reaches the broker arrives as nothing at all, never as a closed
+  // failure reason an observer would treat as a lost event. (A complete frame
+  // already written can still be processed after the relay exits; that is
+  // ordinary delivery.)
+  const broker = await makeBroker();
+  const recorded = recordingNative();
+  const registration = broker.registerNativeHookSource(INSTANCE_NATIVE, "claude", recorded.handlers);
+  const socketPreload = writeSocketPathPreload();
+  const park = writeConnectParkPreload();
+  const childEnvironment: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? "",
+    NODE_OPTIONS: `--require=${socketPreload}`,
+    [NATIVE_HOOK_BOOTSTRAP_ENV]: JSON.stringify(registration.bootstrap),
+  };
+  const helper = path.join(__dirname, "..", "src", "session-host", "native-hook-relay.js");
+  const child = spawn(process.execPath, [helper], {
+    cwd: process.cwd(),
+    env: { ...childEnvironment, NODE_OPTIONS: `--require=${socketPreload} --require=${park.preload}` },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk: Buffer) => { output += chunk.toString("utf8"); });
+  child.stderr.on("data", (chunk: Buffer) => { output += chunk.toString("utf8"); });
+  let closed = false;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      closed = true;
+      resolve({ code, signal });
+    });
+  });
+  try {
+    // A valid, complete document, ended exactly as the provider writes it.
+    child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "PowerShell", tool_use_id: "toolu-abort" }));
+    await waitFor(() => fs.existsSync(park.marker) || closed, "the relay parked at its broker connect", 15_000);
+    assert.ok(fs.existsSync(park.marker), "the relay read, parsed, and selected the document and reached its connect");
+    assert.equal(fs.readFileSync(park.marker, "utf8"), String(child.pid), "the parked process is this relay");
+    assert.equal(closed, false, "the relay is still in flight when the cancellation lands");
+
+    const killedAt = Date.now();
+    assert.equal(child.kill("SIGTERM"), true, "the cancellation was requested");
+    const outcome = await exited;
+    assert.ok(Date.now() - killedAt < RELAY_PARK_MS / 2, "the kill, not the park running out, ended the relay");
+    assert.deepEqual(outcome, { code: null, signal: "SIGTERM" }, "the requested signal terminated the relay");
+    assert.equal(output, "");
+    // Any frame would have been handled synchronously on arrival; give a stray
+    // write ample time to surface anyway.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(recorded.events.length, 0, "an aborted delivery is not an event");
+    assert.equal(recorded.failures.length, 0, "an aborted delivery is not a reported failure");
+    assert.equal(nativeLaneCounts(broker).deliveries, 0, "no delivery slot was ever taken");
+  } finally {
+    if (!closed) child.kill("SIGKILL");
+    await exited.catch(() => undefined);
+  }
+
+  // The source is untouched: the next, unparked hook run delivers normally.
+  const next = await runCompiledEntrypoint(
+    childEnvironment,
+    Buffer.from(JSON.stringify({ hook_event_name: "Stop", background_tasks: [] })),
+  );
+  assert.equal(next.code, 0);
+  await waitFor(() => recorded.events.length === 1, "the next hook run is delivered");
+  assert.equal(recorded.events[0]?.hook_event_name, "Stop");
+  assert.deepEqual(recorded.failures, []);
+});
+
 // --- background membership and launch metadata (live-count counter core) -----
 //
 // These fixtures use the field shapes verified in the installed Claude Code

@@ -625,6 +625,24 @@ no retry, no replay. Fields stay unknown until observed and are withdrawn when t
 source fails; a transcript-only failure does not erase a hook-reported count.
 No promise is made that every missed hook is detected.
 
+**A cancelled hook that never delivers changes nothing.** Claude Code cancels
+in-flight command hooks when the operator presses Escape, or when a hook outlives
+its own timeout, by terminating the hook process. If termination prevents a
+complete frame from reaching the broker, the relay makes no status update of its
+own: the background task and shell counts keep their last published values. If
+the relay already wrote a complete frame, the broker can still process it after
+the relay exits, and a later kill cannot undo an update already made. If the
+interrupted turn delivers no root snapshot, the next admitted root `Stop`
+with a complete, valid `background_tasks` snapshot refreshes the counts under the
+coverage rules below. Reported delivery losses remain fail-closed:
+
+- a closed failure reason the relay reported without a refused boundary, or the
+  broker's own `delivery-refused`, withdraws the whole hook lane to `unknown`;
+- a `background-snapshot-rejected` that carries its refused boundary withdraws
+  only what that boundary covered, as described below.
+
+Genuine holes in the ledger withdraw exactly as described below.
+
 **Claude Code: what the observer states.** The armed event set is `SessionStart`,
 `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
 `PostToolUseFailure`, `Stop`, `StopFailure`, `SubagentStart`, and `SubagentStop`.

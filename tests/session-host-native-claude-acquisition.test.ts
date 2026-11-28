@@ -53,7 +53,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test, { afterEach, mock } from "node:test";
 
-import type { NativeHookEvent } from "../src/session-host/native-hook-protocol";
+import { NATIVE_HOOK_FAILURE_REASONS, type NativeHookEvent } from "../src/session-host/native-hook-protocol";
 import { MAX_NATIVE_CLAUDE_BACKGROUND_TOMBSTONES } from "../src/session-host/native-claude-background";
 import {
   NATIVE_CLAUDE_ACQUISITION_SUPPORT,
@@ -7996,6 +7996,126 @@ test("shutdown: an ordinary native SessionEnd, the hook losses racing it, and di
   f.controller.acceptFailure({ backend: "claude", reason: "input-timeout" });
   f.controller.dispose();
   assert.deepEqual(fresh.calls, [SESSION]);
+});
+
+/**
+ * The rows Claude Code (2.1.332, observed live) persists when Escape stops a
+ * running root tool call: the call's own denied result and the harness's
+ * interrupt marker. Only structural fields are modelled.
+ */
+function interruptedRootToolRows(toolUseId: string, n: number): string {
+  return jsonRow({
+    type: "user",
+    sessionId: SESSION,
+    isSidechain: false,
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: true, content: "stopped while running" }],
+    },
+    toolUseResult: "User rejected tool use",
+    toolDenialKind: "user-rejected",
+    uuid: `root-interrupted-tool-result-${n}`,
+    timestamp: `2026-01-01T00:0${n}:10.000Z`,
+  }) + jsonRow({
+    type: "user",
+    sessionId: SESSION,
+    isSidechain: false,
+    message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] },
+    rowSource: "harness",
+    uuid: `root-interrupt-marker-${n}`,
+    timestamp: `2026-01-01T00:0${n}:11.000Z`,
+  });
+}
+
+test("abort: an Escape-aborted hook publishes no count change, and the next root Stop resyncs them (#819)", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const opens = observeOpens();
+  let h: Harness | undefined;
+  try {
+    h = await createHarness({ watchFile: manualWatch(received) });
+    const run = h;
+    // Waits until every read so far, including one drained behind another, committed.
+    const quiesce = async (): Promise<void> => {
+      for (;;) {
+        const seen = opens.of(run.transcript).length;
+        await committed(opens.of(run.transcript));
+        if (opens.of(run.transcript).length === seen) return;
+      }
+    };
+    run.controller.observeOwnedStartup();
+    await beginTurn(run, "prompt-1");
+    run.hook("PostToolUse", {
+      tool_name: "Bash", tool_use_id: "tool-a", prompt_id: "prompt-1",
+      background_started: { id: SHELL_1, kind: "shell" },
+    });
+    run.hook("Stop", {
+      prompt_id: "prompt-1",
+      background_counts: { tasks: 0, shells: 1 },
+      background_members: [{ id: SHELL_1, kind: "shell" }],
+    });
+    await quiesce();
+    assert.deepEqual(countsOf(run.latest()), { tasks: 0, shells: 1 });
+    const published = run.snapshots.length;
+
+    // Two Escapes in a row, each while a foreground tool call and its hooks are in
+    // flight, with a background shell still running. The provider terminates
+    // in-flight hook processes outright, so an aborted relay delivers nothing at
+    // all: no event and no failure reach this controller, and no PostToolUse,
+    // PostToolUseFailure, Stop, or StopFailure follows for the interrupted turn.
+    // Only the transcript records the interrupt, and it is read.
+    for (const [n, promptId] of [[1, "prompt-2"], [2, "prompt-3"]] as const) {
+      run.hook("UserPromptSubmit", { prompt_id: promptId });
+      run.hook("PreToolUse", { prompt_id: promptId, tool_name: "PowerShell", tool_use_id: `tool-p${n}` });
+      await quiesce();
+      await run.append(interruptedRootToolRows(`tool-p${n}`, n));
+      const before = opens.of(run.transcript).length;
+      readNow(received);
+      assert.equal(opens.of(run.transcript).length, before + 1, `interrupt ${n}: the transcript read started`);
+      await quiesce();
+      assert.deepEqual(countsOf(run.latest()), { tasks: 0, shells: 1 }, `interrupt ${n} keeps the last published counts`);
+    }
+    assert.ok(
+      run.snapshots.slice(published).every((snapshot) => snapshot.activeTasks === 0 && snapshot.activeShells === 1),
+      "no snapshot withdrew the counts to unknown, even transiently",
+    );
+    assert.deepEqual(run.gaps, [], "an aborted delivery is not a reported source gap");
+
+    // The next root turn that reaches a normal end carries the complete census.
+    run.hook("UserPromptSubmit", { prompt_id: "prompt-4" });
+    run.hook("Stop", {
+      prompt_id: "prompt-4",
+      background_counts: { tasks: 0, shells: 0 },
+      background_members: [],
+    });
+    assert.deepEqual(countsOf(run.latest()), { tasks: 0, shells: 0 }, "the root Stop snapshot resyncs the counts");
+    await quiesce();
+    assert.deepEqual(run.gaps, []);
+  } finally {
+    h?.controller.dispose();
+    opens.restore();
+  }
+});
+
+test("abort: no reported hook failure is mistaken for an abort; each one still withdraws the lane (#819)", async () => {
+  // An aborted hook reports nothing, so no failure reason identifies one. Every
+  // relay reason (without a refused boundary) and the broker's own refusal is a
+  // delivery this controller knows it lost, and it stays the whole-lane loss.
+  const reasons = [...NATIVE_HOOK_FAILURE_REASONS, "delivery-refused"] as const;
+  for (const reason of reasons) {
+    const h = await createHarness();
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    h.hook("Stop", {
+      prompt_id: "prompt-1",
+      background_counts: { tasks: 0, shells: 0 },
+      background_members: [],
+    });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+    h.controller.acceptFailure({ backend: "claude", reason });
+    assert.deepEqual(countsOf(h.latest()), { tasks: null, shells: null }, `${reason} withdraws both counts`);
+    assert.deepEqual(h.gaps, ["hook-failure"], `${reason} is reported as a hook-lane gap`);
+    h.controller.dispose();
+  }
 });
 
 test("shutdown: a replacement end, or a new unproved root after an ordinary end, still withdraws the stale id", async () => {

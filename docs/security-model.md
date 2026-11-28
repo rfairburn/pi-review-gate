@@ -979,8 +979,9 @@ For delegated workers and research subtasks:
   [Native Pi tools](native-pi-tools.md#delegated-pi-workers-the-fixed-captured-ceiling)).
 - Codex uses its read-only sandbox and rejects configuration that could weaken
   the research profile.
-- Claude uses an explicit read-only tool allowlist and permission callback while
-  disabling user settings, skills, plugins, and MCP.
+- Claude uses an explicit read-only tool allowlist, never prompts (`dontAsk`),
+  and installs a `PreToolUse` hook that denies every tool outside the research
+  profile on each call, while disabling user settings, skills, plugins, and MCP.
 - Every adapter receives a private worktree check that quarantines any detected write.
 - Generic binary adapters are ineligible for research because their protocol
   does not acknowledge the restriction.

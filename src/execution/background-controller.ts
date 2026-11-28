@@ -233,7 +233,7 @@ export type ForceMergeFailureContext =
     readonly resolved: true;
     readonly executionId: string;
     readonly taskId: string;
-    /** Single-gate conflict prompt for the resolved target, when it is gated. */
+    /** Prompt for this session's active gates blocking the resolved workspace. */
     readonly conflictPrompt?: string;
   }
   | { readonly resolved: false; readonly reason: string };
@@ -5569,7 +5569,10 @@ export class BackgroundExecutionController {
    * that task's target, which names its own source root.
    */
   criticalPrompt(gate?: BackgroundConflictGate): string | undefined {
-    const gates = gate ? [gate] : this.conflictGates.list();
+    return this.formatConflictPrompt(gate ? [gate] : this.conflictGates.list());
+  }
+
+  private formatConflictPrompt(gates: BackgroundConflictGate[]): string | undefined {
     if (gates.length === 0) return undefined;
     return [
       "CRITICAL REVIEW-GATE WORKSPACE CONFLICT:",
@@ -5584,9 +5587,9 @@ export class BackgroundExecutionController {
   }
 
   /**
-   * #745: read only the exact attachment resolved by this request — its own
-   * execution's gate (single-gate {@link criticalPrompt} rendering) plus the
-   * stable execution/task handles the failure snapshot is read for. An unknown,
+   * #745: read only the exact attachment resolved by this request — the active
+   * gates this session owns that block its workspace, plus the stable
+   * execution/task handles the failure snapshot is read for. An unknown,
    * unknown-task, or ambiguous request never reaches this point, so its handle
    * stays unread and the caller reports the controller's own refusal with no
    * snapshot at all; an owner transition or a detached record makes the handle
@@ -5602,12 +5605,12 @@ export class BackgroundExecutionController {
     if (this.detachEpoch !== epoch || this.groups.get(group.executionId) !== group || !group.tasks.includes(task)) {
       return { resolved: false, reason: "the resolved force-merge target is no longer attached" };
     }
-    const gate = this.gateForGroup(group);
+    const conflictPrompt = this.formatConflictPrompt(this.conflictGates.blockingGates(group.cwd));
     return {
       resolved: true,
       executionId: group.executionId,
       taskId: task.taskId,
-      ...(gate ? { conflictPrompt: this.criticalPrompt(gate) } : {}),
+      ...(conflictPrompt ? { conflictPrompt } : {}),
     };
   }
 

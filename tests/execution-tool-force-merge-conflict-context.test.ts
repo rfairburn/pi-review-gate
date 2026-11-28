@@ -26,7 +26,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { normalizeConfig } from "../src/config";
 import type { BackgroundExecutionController } from "../src/execution/background-controller";
-import type { ConflictGate } from "../src/execution/conflict-gate-store";
+import { ConflictGateStore, type ConflictGate } from "../src/execution/conflict-gate-store";
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { serializeGroupSnapshot, writeGroupSnapshot, type BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import { newTask, type BackgroundTaskKind, type BackgroundTaskRecord, type BackgroundTaskState } from "../src/execution/task-state";
@@ -188,10 +188,10 @@ function replayableDetails(response: Record<string, any>): string {
 
 /** The standard fixture: the gated unrelated execution A, the target execution
  * B in its own workspace, and (optionally) a duplicate task handle owner. */
-async function fixture(base: string, options: { duplicateOwner?: boolean } = {}) {
+async function fixture(base: string, options: { duplicateOwner?: boolean; overlap?: "same" | "nested" } = {}) {
   const workspaceA = join(base, "workspace-a");
-  const workspaceB = join(base, "workspace-b");
-  await mkdir(workspaceA, { recursive: true });
+  const workspaceB = options.overlap === "same" ? workspaceA
+    : options.overlap === "nested" ? join(workspaceA, "nested") : join(base, "workspace-b");
   await mkdir(workspaceB, { recursive: true });
   await seedConflict(workspaceA, GATE_A_PATH);
   const specs: GroupSpec[] = [
@@ -420,6 +420,71 @@ test("#745 a resolved ForceMerge target keeps only its own gate and the controll
     await rm(base, { recursive: true, force: true });
   }
 });
+
+for (const overlap of ["same", "nested"] as const) {
+  test(`#745 ForceMerge reports another execution's owned gate on the ${overlap} workspace`, async () => {
+    const base = await mkdtemp(join(tmpdir(), "prg-force-merge-context-"));
+    const { manager, controller, execute, workspaceA, workspaceB } = await fixture(base, { overlap });
+    const internals = internalsOf(controller);
+    const originalRecovery = internals.recoverTaskAssociation;
+    const foreign = new ConflictGateStore();
+    try {
+      // Use a sibling with a shared prefix to catch string-prefix matching.
+      const separateRoot = join(base, "workspace-a-separate");
+      const separatePath = "separate-745.txt";
+      const foreignPath = "foreign-745.txt";
+      await seedConflict(separateRoot, separatePath);
+      await seedConflict(workspaceB, foreignPath);
+      const separateGate = {
+        executionId: "exec-separate-745", taskId: "task-separate-745", sourceRoot: separateRoot,
+        paths: [separatePath], activatedAt: new Date(0).toISOString(),
+        manifestPath: join(separateRoot, "manifest.json"), reason: "separate-gate-reason-745",
+      };
+      installGate(controller, separateGate);
+      foreign.install({
+        ...separateGate, sourceRoot: workspaceB, paths: [foreignPath],
+        executionId: "exec-foreign-745", taskId: "task-foreign-745", reason: "foreign-gate-reason-745",
+      });
+
+      // Reach the real workspace gate check without creating a worker or checkpoint.
+      const target = internals.groups.get(TARGET_EXECUTION)!.tasks[0]!;
+      target.waveRoot = join(base, "wave-745");
+      internals.recoverTaskAssociation = async () => {
+        target.bundle = {
+          version: 1, operationId: "op-745", waveId: "wave-745", taskId: TARGET_TASK,
+          waveRoot: target.waveRoot!, expectedRevision: 1,
+        };
+      };
+      const ownedBefore = controller.associations().conflictGates;
+      const refused = await execute("SubtasksForceMerge")(`overlap-${overlap}`, {
+        executionId: TARGET_EXECUTION, taskId: TARGET_TASK,
+      });
+      assert.equal(refused.isError, true);
+      const text = String(refused.content[0].text);
+      assert.match(text, /Force-merge refused: the source workspace is blocked by an active conflict gate/);
+      assert.equal(refused.details.sourceWorkspace.disposition, "conflicted");
+      for (const surface of [text, refused.details.sourceWorkspace.instruction as string]) {
+        for (const relevant of [GATE_A_EXECUTION, GATE_A_PATH, GATE_A_REASON, RESOLUTION_INSTRUCTION]) {
+          assert.ok(surface.includes(relevant), `reports blocking gate context: ${relevant}`);
+        }
+      }
+      for (const surface of [text, JSON.stringify(refused.details)]) {
+        assert.doesNotMatch(surface, /(?:separate|foreign)(?:-gate-reason)?-745/);
+      }
+      assert.deepEqual(refused.details.executions.map((inspection: any) => inspection.executionId), [TARGET_EXECUTION]);
+      assert.deepEqual(controller.associations().conflictGates, ownedBefore);
+      assert.equal(sourceMutationCoordinator.blocked(workspaceA).blocked, true);
+      assert.equal(sourceMutationCoordinator.blocked(separateRoot).blocked, true);
+      assert.equal(foreign.size, 1);
+    } finally {
+      internals.recoverTaskAssociation = originalRecovery;
+      foreign.clear();
+      await manager.shutdown();
+      await manager.detach();
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+}
 
 test("#745 SubtasksMarkClean keeps validating every owned gate of the session", async () => {
   const base = await mkdtemp(join(tmpdir(), "prg-force-merge-context-"));

@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { unresolvedConflictMarkers } from "./conflict-materialization";
-import { sourceMutationCoordinator, type OwnedBlockState } from "./source-mutation-lease";
+import { pathsOverlap, sourceMutationCoordinator, type OwnedBlockState } from "./source-mutation-lease";
 
 /**
  * One outstanding landing conflict gate (#25 multi-target). Gates are keyed to
@@ -97,6 +97,12 @@ export class ConflictGateStore {
    */
   blockedState(sourceRoot: string): OwnedBlockState {
     return sourceMutationCoordinator.blockedFor(sourceRoot, this);
+  }
+
+  /** Only this store's installed gates that block mutations of the given root. */
+  blockingGates(sourceRoot: string): ConflictGate[] {
+    const key = resolve(sourceRoot);
+    return this.entries().filter((entry) => pathsOverlap(entry.key, key)).map((entry) => entry.gate);
   }
 
   /** The outstanding gate for one execution group, if any (at most one per group). */

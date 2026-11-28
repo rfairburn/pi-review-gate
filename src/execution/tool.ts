@@ -1720,10 +1720,9 @@ export class ExecutionToolManager {
       // #745: the conflict statement follows the same captured resolution. The
       // session-wide prompt otherwise attached another execution's conflicted
       // paths and its resolution instruction to a merge that never resolved a
-      // target; a resolved target sees only its own gate (single-gate rendering).
-      // The controller's real blocking error — including a relevant owned-workspace
-      // gate refusal — stays in the diagnostic above, and SubtasksMarkClean keeps
-      // validating every owned gate of this session.
+      // target; a resolved target sees only this session's gates blocking its
+      // workspace. The controller's real blocking error stays in the diagnostic
+      // above, and SubtasksMarkClean keeps validating every owned gate.
       const conflictPrompt = forceMergeContext === undefined
         ? this.controller.criticalPrompt()
         : forceMergeContext.resolved

@@ -891,10 +891,11 @@ mechanical landing attempts, not verification that the requested changes are
 present or correct. The main workspace must always be inspected manually
 afterward, including when the task's authoritative state is `landed`.
 
-A failed `SubtasksForceMerge` reports only conflict context relevant to its
-resolved target. An unknown or ambiguous target does not report conflict paths
-or resolution instructions from another execution. `SubtasksMarkClean` still
-validates all of the session's outstanding gates.
+A failed `SubtasksForceMerge` reports conflict paths and resolution instructions
+only for this session's gates blocking the resolved target workspace, including
+gates from another execution on the same or an overlapping workspace. An
+unknown or ambiguous target reports no conflict paths or resolution instructions.
+`SubtasksMarkClean` still validates all of the session's outstanding gates.
 
 **Interrupt feedback for the model** (#191): `/subtask-interrupt` still reports
 its result in the UI. It also queues one context note in the session that ran

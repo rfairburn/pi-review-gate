@@ -37,11 +37,11 @@ dates.
   observer did not report a conversation id the host already held, so the
   host never bound the new candidate. The row was left with no delivery
   sender: no completion turns, and `SubtasksWatch` was refused by the live
-  call policy. A proved root `SessionStart` now re-confirms the same
-  conversation during its own dispatch, so the host rebinds the sender from
-  that hook's candidate. On Linux and macOS, where the announcement is
-  optional, the current sender for that conversation stays until a proved
-  announcement replaces it. An unproved boundary still withdraws the identity.
+  call policy. On Windows custody rows, a proved root `SessionStart` now
+  re-confirms the same conversation during its own dispatch, so the host
+  rebinds the sender from that hook's candidate. Linux and macOS, where
+  compaction never replaced the sender, keep their existing same-conversation
+  behavior. An unproved boundary still withdraws the identity.
 
 ## [0.1.0-dev.341]
 

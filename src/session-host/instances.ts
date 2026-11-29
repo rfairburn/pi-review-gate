@@ -1633,8 +1633,13 @@ export interface NativeStatusObserver {
 	 * observer that declares nothing leaves the row on the legacy unknown path.
 	 */
 	readonly support?: NativeStatusSupportMap;
-	/** One authenticated, sanitized hook event for this run's own backend. */
-	acceptHook(event: NativeHookEvent): void;
+	/**
+	 * One authenticated, sanitized hook event for this run's own backend.
+	 * `reconfirmRootStartIdentity` is set only for a root `SessionStart` on the
+	 * exact Windows custody callback slot (#839): a proved start of the conversation
+	 * the owner already holds then re-confirms it during this dispatch.
+	 */
+	acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void;
 	/** One closed failure report from this run's own authenticated relay. */
 	acceptFailure(failure: NativeHookFailure): void;
 	/**
@@ -6784,8 +6789,16 @@ export class InstanceManager {
 		// provider is allowed to do — and a throwing coordinator can no more disturb the row
 		// than a throwing observer can.
 		this.#noteNativeReviewToolActivity(run, event);
+		// #839: only the exact Windows custody callback slot asks for a same-conversation
+		// re-confirmation. Its compaction hook hands the supervisor a new candidate that
+		// ends the old binding, so the host must bind that candidate. Every other owner
+		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
+		// same-conversation announcement whose endpoint is not yet proved.
+		const windowsCallback = record.nativeWindowsClaudeCustody?.callback;
+		const reconfirmRootStartIdentity = rootStart !== undefined && windowsCallback !== undefined
+			&& windowsCallback.statusRun === run && windowsCallback.inbox === inbox;
 		try {
-			observer.acceptHook(event);
+			observer.acceptHook(event, reconfirmRootStartIdentity);
 		} catch {
 			// A status source can never break the row it reports on — but it also cannot
 			// leave that row displaying facts it just failed to produce.
@@ -6815,14 +6828,7 @@ export class InstanceManager {
 		// an existing binding stays exactly as it was.
 		if (rootStart !== undefined && inbox !== undefined && dispatch?.acceptedConversationId === rootStart.sessionId
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
-			// #839: a re-confirmed start of the SAME conversation (auto-compaction, for
-			// example) keeps a non-custody sender until a proved announcement replaces it,
-			// because that announcement is optional. A Windows custody binding is dropped
-			// here as before: this same hook's new supervisor candidate has already ended it.
-			const windowsCallback = record.nativeWindowsClaudeCustody?.callback?.inbox === inbox;
-			if (windowsCallback || inbox.binding?.sessionId !== rootStart.sessionId) {
-				this.#dropClaudeInboxBinding(inbox);
-			}
+			this.#dropClaudeInboxBinding(inbox);
 			inbox.pendingRootStart = rootStart;
 			// #682: on a Windows custody row with the callback channel, the same accepted
 			// root start is paired with that supervisor's candidate instead of a broker

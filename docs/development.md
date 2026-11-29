@@ -245,7 +245,7 @@ invocation runner does not remove those or ordinary build outputs and caches.
 - **Optional: `PI_BROWSER_AGENT_RUNTIME`** pointing at an installed Pi
   agent-core 1.0.0-or-newer `dist/index.js` enables
   `tests/browser-native-error.test.ts` (CI uses the exact
-  `@earendil-works/pi-agent-core@1.6.0`; the model stream is mocked, with no
+  `@earendil-works/pi-agent-core@1.7.0`; the model stream is mocked, with no
   live model calls). Without it the test skips itself. See
   [Browser guide](browser.md#interactive-browser).
 - **Optional: an installed Pi** (`@earendil-works/pi-coding-agent` plus its

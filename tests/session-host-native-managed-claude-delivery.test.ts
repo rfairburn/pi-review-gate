@@ -19,7 +19,7 @@
  */
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -154,12 +154,23 @@ function ownedScratch(t: TestHooks): Scratch {
   };
 }
 
+/** The one line every gated worker written here starts with: it publishes its own pid
+ *  outside the workspace by atomic rename, so the file's existence means the write
+ *  finished and the invocation that owns the child can prove that child settled. */
+const pidReceipt = (scratch: Scratch): string => {
+  const receipt = join(scratch.root, "worker.pid");
+  const temp = `${receipt}.tmp`;
+  return `fs.writeFileSync(${JSON.stringify(temp)},String(process.pid));`
+    + `fs.renameSync(${JSON.stringify(temp)},${JSON.stringify(receipt)});`;
+};
+
 /** Saved settings whose only worker is a fake executor that lands one file once `release` exists. */
 function writeLandingSettings(scratch: Scratch, gated: boolean): void {
   const executor = join(scratch.root, "executor.cjs");
   writeFileSync(executor, [
     "#!/usr/bin/env node",
     "const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{",
+    pidReceipt(scratch),
     `const release=${JSON.stringify(scratch.release)};const gated=${gated};`,
     "const finish=()=>{fs.writeFileSync('landed.txt','landed\\n');",
     "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));",
@@ -306,6 +317,13 @@ interface Harness {
   readonly sinkCalls: Array<{ readonly kind: string; outcome?: string }>;
   /** What each launch asked its provider for (inbox compatibility and its MCP scope). */
   readonly providerCalls: Array<{ readonly compatibility: boolean; readonly requiresMcp: boolean; readonly mcp: boolean }>;
+  /**
+   * Every row redraw the manager requested through its OWN `onChange`, in order, with
+   * the task count the host would cache for it (the same projection Main reads).
+   */
+  readonly redraws: Array<{ readonly id: string; readonly activeTasks: number | null }>;
+  /** One row's synthetic status observer, used to state what its provider harness reports. */
+  readonly observers: Map<string, NativeStatusObserverContext>;
   /** The managed MCP setup of the NEXT launches: prepared, unavailable at the provider, or never registered. */
   setMcp(mode: "prepared" | "unavailable" | "unregistered"): void;
   createClaude(): Promise<string>;
@@ -322,8 +340,9 @@ interface Harness {
   clearInbox(rowId: string, from: string, to: string, inbox: Inbox): Promise<NativeClaudeInboxSender>;
 }
 
-/** Real manager + real lane, wired the way Main wires them. */
-function realHarness(scratch: Scratch): Harness {
+/** Real manager + real lane, wired the way Main wires them. `onEvent` observes each
+ *  canonical event exactly as the lane's real sink receives it, without changing it. */
+function realHarness(scratch: Scratch, onEvent?: (event: ManagedNativeEvent) => void): Harness {
   const packageRoot = join(scratch.root, "package");
   mkdirSync(join(packageRoot, "dist", "src", "session-host"), { recursive: true });
   for (const file of ["index.js", "session-host/reporter.js", "session-host/bootstrap-preload.js"]) {
@@ -342,6 +361,7 @@ function realHarness(scratch: Scratch): Harness {
   const managers: ExecutionToolManager[] = [];
   const sinkCalls: Array<{ readonly kind: string; outcome?: string }> = [];
   const providerCalls: Array<{ readonly compatibility: boolean; readonly requiresMcp: boolean; readonly mcp: boolean }> = [];
+  const redraws: Array<{ readonly id: string; readonly activeTasks: number | null }> = [];
   let mcpMode: "prepared" | "unavailable" | "unregistered" = "prepared";
   let manager: InstanceManager | undefined;
   const binds: string[] = [];
@@ -390,6 +410,7 @@ function realHarness(scratch: Scratch): Harness {
         const owner = createNativeManagedConversationOwner(sink === undefined ? options : {
           ...options,
           nativeEventSink: async (event) => {
+            onEvent?.(event);
             const call: { readonly kind: string; outcome?: string } = { kind: event.customType === "pi-review-subtask-event" ? event.kind : event.customType };
             sinkCalls.push(call);
             try {
@@ -424,6 +445,11 @@ function realHarness(scratch: Scratch): Harness {
     statusRegistrar: { register() { throw new Error("no Pi child in this test"); } },
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: scratch.home, PI_CODING_AGENT_DIR: scratch.agentDir },
     args: [],
+    // Main's own redraw hook: record the row and the count its host would cache.
+    onChange: (id) => {
+      const view = owned.list().find((candidate) => candidate.id === id);
+      redraws.push({ id, activeTasks: view?.activeTasks ?? null });
+    },
     nativeCliLaunch: (backend, request) => (providerCalls.push({
       compatibility: request.claudeInboxCompatibility === true,
       requiresMcp: request.claudeInboxRequiresNativeMcp === true,
@@ -501,6 +527,8 @@ function realHarness(scratch: Scratch): Harness {
     owners: { created, managers },
     sinkCalls,
     providerCalls,
+    redraws,
+    observers,
     setMcp: (mode) => { mcpMode = mode; },
     createClaude: async () => {
       const id = await owned.create({ workspace: scratch.workspace, backend: "claude" } as CreateInstanceOptions);
@@ -1097,4 +1125,295 @@ test("Claude Watch: only the exact current run with its current inbox sender lis
   writeFileSync(scratch.release, "go\n");
   await settle(300);
   assert.equal(inbox.opened(), 0);
+});
+
+/* ------------------------------------------------------------------------- *
+ * One row's displayed task count across every canonical kind (#828)          *
+ * ------------------------------------------------------------------------- */
+
+/** The single workspace path every gated worker here produces, and the one research
+ *  report its shim returns — both asserted exactly in the delivered completion. */
+const LANDED_FILE = "landed.txt";
+const RESEARCH_REPORT = "Evidence-backed finding: the captured baseline is unchanged.";
+
+/** Saved settings whose only research worker is a fake read-only Codex CLI
+ *  app-server: it stays gated until `release` exists, completes exactly one turn
+ *  with no workspace write, and records its own pid so this invocation can prove
+ *  its owned child settled. */
+function writeGatedResearchSettings(scratch: Scratch): void {
+  const executor = join(scratch.root, "research-worker.cjs");
+  writeFileSync(executor, [
+    "#!/usr/bin/env node",
+    "const fs=require('node:fs'),readline=require('node:readline');let threadId='thread-'+process.pid,turn=0;",
+    pidReceipt(scratch),
+    "const send=(value)=>process.stdout.write(JSON.stringify(value)+'\\n');",
+    "readline.createInterface({input:process.stdin}).on('line',(line)=>{const request=JSON.parse(line);",
+    "if(request.method==='initialize')return send({jsonrpc:'2.0',id:request.id,result:{userAgent:'test-codex'}});",
+    "if(request.method==='initialized')return;",
+    "if(request.method==='thread/start'||request.method==='thread/resume'){threadId=request.params.threadId||threadId;return send({jsonrpc:'2.0',id:request.id,result:{thread:{id:threadId}}});}",
+    `if(request.method==='turn/start'){const turnId='turn-'+(++turn),text=${JSON.stringify(RESEARCH_REPORT)};`,
+    "send({jsonrpc:'2.0',id:request.id,result:{turn:{id:turnId}}});",
+    "const finish=()=>{send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed',items:[{type:'agentMessage',text}]}}});};",
+    `const release=${JSON.stringify(scratch.release)};`,
+    "const poll=setInterval(()=>{if(fs.existsSync(release)){clearInterval(poll);finish();}},20);return;}",
+    "});",
+  ].join("\n"), "utf8");
+  chmodSync(executor, 0o755);
+  writeFileSync(join(scratch.agentDir, "review-gate.json"), JSON.stringify({
+    enabled: true,
+    executorTimeoutMs: 120_000,
+    review: { activeReviewers: [] },
+    externalAgents: { researcher: { adapter: "codex-cli", command: executor, execution: {} } },
+    execution: {
+      maxWorkers: 1,
+      workerResources: { researcher: { selection: { source: "external", id: "researcher" }, maxConcurrent: 1 } },
+      routes: { execute: [], research: [{ resourceId: "researcher" }] },
+    },
+  }));
+}
+
+/** True once this pid is proven gone: only ESRCH is a settled child. */
+function pidSettled(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    throw error;
+  }
+}
+
+/** One row's own task record, read where the controller keeps it. */
+interface TaskRecord {
+  readonly taskId: string;
+  readonly state: string;
+  readonly report?: string;
+  readonly waveRoot?: string;
+  readonly inplaceResult?: unknown;
+}
+
+/**
+ * One canonical `SubtasksStart` kind together with what its OWN production
+ * lifecycle owes this row: the terminal state it actually reaches, the completion
+ * its own lifecycle publishes, and where its real outcome is readable afterwards.
+ * Nothing here widens admission: the kinds are exactly the ones the lane's listed
+ * `SubtasksStart` schema declares, and every kind is admitted through the same
+ * hosted row with the same settings shape it already ships with.
+ */
+interface KindCase {
+  readonly kind: "execute" | "research" | "inplace";
+  /** Saved settings whose single worker stays gated on `scratch.release`. */
+  readonly settings: (scratch: Scratch) => void;
+  /** The kind's actual successful terminal lifecycle state. */
+  readonly terminal: "landed" | "reported";
+  /** The kind's canonical completion headline plus one fixture-specific outcome line,
+   *  both of which must be present in the delivered event and in the inbox frame. */
+  readonly delivered: (taskId: string, scratch: Scratch) => readonly [string, string];
+  /** This kind's real canonical outcome, read where it actually happened. */
+  readonly outcome: (scratch: Scratch, task: TaskRecord) => void;
+}
+
+const KIND_CASES: readonly KindCase[] = [
+  {
+    // The existing gated execute worker, captured in a wave and landed into the row's workspace.
+    kind: "execute",
+    settings: (scratch) => writeLandingSettings(scratch, true),
+    terminal: "landed",
+    delivered: (taskId) => [
+      `Task ${taskId} landed independently in the main workspace.`,
+      `Landed paths: ${LANDED_FILE}`,
+    ],
+    outcome: (scratch, task) => {
+      assert.ok(existsSync(join(scratch.workspace, LANDED_FILE)), "the captured change landed in the row's own workspace");
+      assert.ok(task.waveRoot, "execute captured its work in its own wave root before landing");
+      assert.equal(task.inplaceResult, undefined, "an execute task carries no in-place settlement record");
+    },
+  },
+  {
+    // A read-only research worker: it reports, and the row's workspace stays untouched.
+    kind: "research",
+    settings: (scratch) => writeGatedResearchSettings(scratch),
+    terminal: "reported",
+    delivered: (taskId) => [
+      `Research task ${taskId} completed without workspace changes.`,
+      RESEARCH_REPORT,
+    ],
+    outcome: (scratch, task) => {
+      assert.equal(task.report, RESEARCH_REPORT, "research published the fixture's report");
+      assert.equal(existsSync(join(scratch.workspace, LANDED_FILE)), false, "research wrote nothing in the row's workspace");
+      assert.equal(task.inplaceResult, undefined, "a research task carries no in-place settlement record");
+    },
+  },
+  {
+    // The same gated executor, run directly in the row's workspace: no capture, no landing.
+    kind: "inplace",
+    settings: (scratch) => writeLandingSettings(scratch, true),
+    terminal: "reported",
+    delivered: (taskId, scratch) => [
+      `In-place task ${taskId} finished in place in ${scratch.workspace}. Review:`,
+      `Workspace changes since launch: added ${LANDED_FILE}`,
+    ],
+    outcome: (scratch, task) => {
+      assert.ok(existsSync(join(scratch.workspace, LANDED_FILE)), "the in-place worker wrote directly in the row's own workspace");
+      assert.ok(task.inplaceResult, "in-place settlement carries its own in-place record");
+      assert.equal(task.waveRoot, undefined, "in-place runs with no wave capture and nothing to land");
+    },
+  },
+];
+
+/**
+ * One kind, one real hosted row, one delivered completion: the row's own
+ * `InstanceManager` redraw for that same row goes 1 (native 0 + this one managed
+ * task) then 0, captured as a NEW callback after the release, with no second
+ * provider turn, no input, and no later tool request driving the drop.
+ */
+async function taskCountDropsOnCompletion(t: TestHooks, seed: KindCase): Promise<void> {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  seed.settings(scratch);
+  // The canonical event the lane's real sink received, kept so the delivered inbox
+  // frames are compared against the exact envelope and content, not a prefix.
+  const events: ManagedNativeEvent[] = [];
+  const harness = realHarness(scratch, (event) => events.push(event));
+
+  // The gated worker is a real child of THIS invocation. Read the pid it recorded
+  // while it runs, and prove it is gone after this case's own teardown ran.
+  const pidFile = join(scratch.root, "worker.pid");
+  let workerPid: number | undefined;
+  t.after(async () => {
+    if (workerPid === undefined) return;
+    const pid = workerPid;
+    await waitFor(() => pidSettled(pid), 20_000);
+  });
+
+  const inbox = await listenInbox(scratch, "count");
+  const row = await harness.createClaude();
+  await harness.bindInbox(row, SESSION_A, inbox);
+  const view = () => {
+    const listed = harness.manager.list().find((candidate) => candidate.id === row);
+    assert.ok(listed, "the row is listed");
+    return listed;
+  };
+
+  // The NATIVE channel is pinned by a positive statement at the row's own observer
+  // seam: a COMPLETE observation of this provider harness at a turn end with no
+  // background task of its own. Nothing here injects a composed number, so every
+  // count the row displays afterwards is native 0 plus the manager's own managed
+  // contribution, and any later change to it can come from one channel only.
+  const observer = harness.observers.get(row);
+  assert.ok(observer, "the live Claude row has its own status observer");
+  assert.deepEqual(observer.emit({ busy: true, activeTasks: 0, activeShells: 0 }), { accepted: true },
+    "the row accepts its observer's complete observation of an idle provider with no background task");
+  assert.deepEqual(harness.redraws.at(-1), { id: row, activeTasks: 0 },
+    "a row with no managed run is exactly its stated native count");
+  assert.equal(view().busy, true, "the provider turn stays open for the whole run");
+
+  const endpoint = harness.endpoints.get(row);
+  assert.ok(endpoint, "the row's managed MCP endpoint is registered");
+  // The kind set is read from the lane's OWN listed `SubtasksStart` schema, so this
+  // table is checked against what production actually admits, not against a guess.
+  const listed = await endpoint.listTools({ signal: request().signal });
+  const start = listed.find((tool) => tool.name === "SubtasksStart");
+  assert.ok(start, "the hosted row lists the canonical SubtasksStart");
+  const declared = (start.inputSchema as {
+    readonly properties?: { readonly kind?: { readonly enum?: readonly string[] } };
+  }).properties?.kind?.enum;
+  assert.deepEqual(declared, KIND_CASES.map((entry) => entry.kind),
+    "the cases cover exactly the kinds the canonical schema admits, in its own order");
+
+  const started = await endpoint.callTool({
+    name: "SubtasksStart",
+    arguments: { kind: seed.kind, tasks: [queuedTask(`row task count ${seed.kind}`)] },
+    signal: request().signal,
+  });
+  assert.equal(started?.isError, false, `the hosted row admits kind ${seed.kind}: ${text(started)}`);
+  const manager = harness.owners.managers[0];
+  assert.ok(manager, "the lane prepared its real execution manager");
+  const controller = (manager as unknown as {
+    controller: { groups: Map<string, { executionId: string; tasks: TaskRecord[] }> };
+  }).controller;
+  const group = [...controller.groups.values()][0];
+  assert.ok(group);
+  assert.equal(group.tasks.length, 1, "this submission owns exactly one task");
+  const task = group.tasks[0]!;
+
+  // One armed Watch on this exact execution, as the report had: the delivered
+  // completion must retire it rather than let it fire later.
+  const armed = await endpoint.callTool({
+    name: "SubtasksWatch",
+    arguments: { executionId: group.executionId, after: "1h" },
+    signal: request().signal,
+  });
+  assert.equal(armed?.isError, false, text(armed));
+  assert.deepEqual([...armedWatches(manager).keys()], [group.executionId], "one watch is armed on this execution");
+
+  // CHECKPOINT 1 — the row's own redraw, captured on the manager's own `onChange`,
+  // carries the managed contribution while the worker is still gated. The count is
+  // the manager's composition of the row's stated native 0 and the contribution its
+  // lane derives from the lane manager's own authenticated activity census.
+  await waitFor(() => harness.redraws.some((entry) => entry.id === row && entry.activeTasks === 1), 20_000);
+  assert.deepEqual(harness.redraws.at(-1), { id: row, activeTasks: 1 }, "the same row's redraw counts the one managed task");
+  assert.equal(view().activeTasks, 1, "the current projection agrees with that redraw");
+  assert.ok(task.state === "queued" || task.state === "capturing" || task.state === "running",
+    `the gated ${seed.kind} worker is still active, not settled (state ${task.state})`);
+  assert.equal(inbox.opened(), 0, "nothing is delivered before the outcome");
+
+  // Release the worker and await its completion through the run's own inbox. No
+  // provider hook is dispatched after the SessionStart inside `bindInbox`, this
+  // harness has no terminal to type into, and no fresh list read is used as a
+  // barrier for the census's own asynchronous read.
+  await waitFor(() => existsSync(pidFile), 20_000);
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0, "the fake worker recorded its own pid");
+  workerPid = pid;
+  const redrawsAtRelease = harness.redraws.length;
+  writeFileSync(scratch.release, "go\n");
+  await waitFor(() => task.state === seed.terminal, 20_000);
+  assert.equal(task.state, seed.terminal, `kind ${seed.kind} reached its own terminal lifecycle state`);
+  seed.outcome(scratch, task);
+  await waitFor(() => inbox.connections.length === 1 && inbox.connections[0]!.length === 2, 20_000);
+  assert.deepEqual(harness.sinkCalls, [{ kind: "completion", outcome: "sent_unconfirmed" }],
+    "the lane's real sink delivered exactly this task's completion");
+  // The canonical event itself: this execution, this task, this terminal state, and
+  // both of this kind's canonical outcome lines.
+  assert.equal(events.length, 1, "one canonical event reaches the owner sink");
+  const event = events[0];
+  assert.ok(event?.customType === "pi-review-subtask-event" && event.kind === "completion",
+    `the delivered event is the canonical completion: ${JSON.stringify(event)}`);
+  assert.deepEqual([event.executionId, event.taskId, event.state], [group.executionId, task.taskId, seed.terminal],
+    "the event names this execution, this task, and this kind's terminal state");
+  const [headline, detail] = seed.delivered(task.taskId, scratch);
+  const lines = event.content.split("\n");
+  assert.ok(lines[0]?.startsWith(headline), `the event opens with kind ${seed.kind}'s own completion: ${event.content}`);
+  assert.ok(lines.includes(detail), `the event carries this fixture's own outcome line: ${event.content}`);
+  // And the exact transport: both decoded frames, field for field, with the delivered
+  // content equal to the canonical event's content rather than merely starting with it.
+  assert.deepEqual(inbox.connections[0], [
+    { type: "auth", token: inbox.token },
+    { type: "user", session_id: SESSION_A, message: { role: "user", content: event.content } },
+  ], "the exact bound conversation received exactly this completion envelope");
+  assert.equal(armedWatches(manager).size, 0, "the completion retired the armed watch instead of letting it fire later");
+
+  // CHECKPOINT 2 — the drop is CAPTURED, not re-read later: it is a NEW `onChange`
+  // for this same row recorded after the release, awaited under a finite bound. With
+  // the native channel pinned at 0, this is the same row's count going 1 to 0 as the
+  // census stops counting the reported task.
+  const afterRelease = () => harness.redraws.slice(redrawsAtRelease).filter((entry) => entry.id === row).at(-1);
+  await waitFor(() => afterRelease()?.activeTasks === 0, 20_000);
+  assert.deepEqual(afterRelease(), { id: row, activeTasks: 0 }, "the row's own post-release redraw excludes the completed task");
+  assert.equal(harness.redraws.slice(redrawsAtRelease).filter((entry) => entry.id === row && entry.activeTasks === 1).length, 0,
+    "the contribution never came back after the completion");
+  assert.deepEqual({ tasks: view().activeTasks, shells: view().activeShells, busy: view().busy }, { tasks: 0, shells: 0, busy: true },
+    "the current projection agrees, and the still-open provider turn is the only thing that did not move");
+
+  // Only now is the canonical Inspect asked, so it cannot have driven the drop.
+  const inspected = await endpoint.callTool({ name: "SubtasksInspect", arguments: { taskId: task.taskId }, signal: request().signal });
+  assert.equal(inspected?.isError, false, text(inspected));
+  assert.match(text(inspected), /, 0 active task\(s\)\./);
+}
+
+test("end to end: for every canonical SubtasksStart kind the owning row's task count drops from 1 to 0 when that task's own completion is delivered, with no further provider turn", linuxOnly, async (t) => {
+  for (const seed of KIND_CASES) {
+    await t.test(`kind ${seed.kind} reaches ${seed.terminal}`, (inner) => taskCountDropsOnCompletion(inner, seed));
+  }
 });

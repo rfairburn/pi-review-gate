@@ -15,6 +15,13 @@
  *   workspace's gate;
  * - `SubtasksMarkClean` keeps validating every owned gate of the session.
  *
+ * Issue #834 extends that scoping to the failure's recovery advice: a ForceMerge
+ * refused only by another session's gate keeps the controller's retry guidance
+ * and `SubtasksInspect`, and never advises resolving markers or calling
+ * `SubtasksMarkClean` for a gate this session cannot clear. The advice follows
+ * the resolved target's captured scoped conflict prompt, never the diagnostic's
+ * wording; every other action keeps its existing heuristic.
+ *
  * Everything here is synthetic: durable groups restored through the real
  * controller, exercised only through the registered tool boundary, with a
  * zero-capacity unstarted external agent so nothing ever dispatches.
@@ -186,6 +193,43 @@ function replayableDetails(response: Record<string, any>): string {
   return JSON.stringify(rest);
 }
 
+/** #834: the resolve-and-clear recovery entry exactly as the tool renders it. */
+const MARK_CLEAN_ADVICE = "resolve_then_SubtasksMarkClean";
+const MARK_CLEAN_LINE = "- resolve_then_SubtasksMarkClean: Resolve materialized conflict markers in main immediately, then call SubtasksMarkClean.";
+
+/**
+ * #834: pin the recovery advice where a caller reads it — the rendered
+ * `Recovery guidance:` block and the structured `details.recovery` — so it
+ * follows the resolved target's scoped conflict context instead of the
+ * diagnostic's wording. `expected` is whether this session owns a conflict to
+ * resolve; the generic `SubtasksInspect` advice is always retained.
+ */
+function assertRecoveryAdvice(label: string, response: Record<string, any>, expected: boolean): void {
+  const recovery = response.details.recovery as Array<{ action: string; instruction: string }>;
+  assert.ok(Array.isArray(recovery), `${label}: details.recovery stays an array`);
+  const text = String(response.content[0].text);
+  assert.ok(
+    recovery.some((entry) => entry.action === "SubtasksInspect"),
+    `${label}: SubtasksInspect advice stays available: ${JSON.stringify(recovery)}`,
+  );
+  assert.ok(text.includes("- SubtasksInspect: "), `${label}: the rendered recovery block keeps SubtasksInspect`);
+  assert.deepEqual(
+    recovery.map((entry) => entry.action),
+    expected ? ["SubtasksInspect", MARK_CLEAN_ADVICE] : ["SubtasksInspect"],
+    `${label}: structured recovery matches this session's own conflict state`,
+  );
+  assert.equal(
+    text.includes(MARK_CLEAN_LINE),
+    expected,
+    `${label}: the rendered recovery block matches this session's own conflict state`,
+  );
+  if (expected) return;
+  for (const [surfaceName, surface] of [["failure text", text], ["structured details", JSON.stringify(response.details)]] as const) {
+    assert.ok(!surface.includes("SubtasksMarkClean"), `${label}: ${surfaceName} never advises SubtasksMarkClean for a gate this session cannot clear`);
+    assert.ok(!surface.includes("Resolve materialized conflict markers"), `${label}: ${surfaceName} never advises resolving markers this session cannot resolve`);
+  }
+}
+
 /** The standard fixture: the gated unrelated execution A, the target execution
  * B in its own workspace, and (optionally) a duplicate task handle owner. */
 async function fixture(base: string, options: { duplicateOwner?: boolean; overlap?: "same" | "nested" } = {}) {
@@ -330,6 +374,11 @@ test("#745 a resolved ForceMerge target keeps only its own gate and the controll
     assert.ok(text.includes(GATE_B_PATH) && text.includes(GATE_B_REASON), "the target's own conflict context stays");
     assert.ok(text.includes(RESOLUTION_INSTRUCTION), "the target's own gate keeps its resolution instruction");
     assert.ok(text.includes(workspaceB), "the target's own workspace is named");
+    // #834: the advice follows the target's own scoped conflict prompt, not the
+    // diagnostic's wording — this refusal names no conflict at all, yet this
+    // session owns the gate blocking the target's workspace.
+    assert.doesNotMatch(String(noAnchor.details.diagnostic), /conflict/i);
+    assertRecoveryAdvice("resolved-target-no-anchor", noAnchor, true);
     assertNoGateALeak("resolved-target failure text", text);
     assertNoGateALeak("resolved-target sourceWorkspace details", sourceWorkspace);
     assertNoGateALeak("resolved-target structured details", JSON.stringify(noAnchor.details));
@@ -395,6 +444,8 @@ test("#745 a resolved ForceMerge target keeps only its own gate and the controll
     assert.match(text, new RegExp(GATE_B_REASON), "and the resolved target keeps its own gate");
     assert.ok(text.includes(GATE_B_PATH) && !text.includes(GATE_A_PATH), "only the target's gate is rendered in the failure");
     assert.ok(text.includes(RESOLUTION_INSTRUCTION), "the target's own gate keeps its resolution instruction");
+    // #834: an own-gate refusal keeps the advice in both surfaces.
+    assertRecoveryAdvice("resolved-target-concurrent-sibling", refused, true);
     assert.equal(refused.details.sourceWorkspace.disposition, "conflicted");
     assert.equal(refused.details.failureScope.resolved, true, "the resolved target stays resolved");
     assert.equal(refused.details.failureScope.taskId, TARGET_TASK, "the failure stays scoped to the resolved task");
@@ -462,6 +513,9 @@ for (const overlap of ["same", "nested"] as const) {
       assert.equal(refused.isError, true);
       const text = String(refused.content[0].text);
       assert.match(text, /Force-merge refused: the source workspace is blocked by an active conflict gate/);
+      // #834: a foreign gate is present too, but this session owns a gate on the
+      // same workspace, so the scoped prompt still carries the advice.
+      assertRecoveryAdvice(`overlap-${overlap}`, refused, true);
       assert.equal(refused.details.sourceWorkspace.disposition, "conflicted");
       for (const surface of [text, refused.details.sourceWorkspace.instruction as string]) {
         for (const relevant of [GATE_A_EXECUTION, GATE_A_PATH, GATE_A_REASON, RESOLUTION_INSTRUCTION]) {
@@ -524,6 +578,104 @@ test("#745 SubtasksMarkClean keeps validating every owned gate of the session", 
     assert.equal(controller.criticalPrompt(), undefined);
     assert.equal(sourceMutationCoordinator.blocked(workspaceA).blocked, false);
     assert.equal(sourceMutationCoordinator.blocked(workspaceB).blocked, false);
+  } finally {
+    await manager.shutdown();
+    await manager.detach();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("#834 a ForceMerge blocked only by another session's gate keeps retry advice without SubtasksMarkClean", async () => {
+  const base = await mkdtemp(join(tmpdir(), "prg-force-merge-context-"));
+  const { manager, controller, execute, workspaceA, workspaceB } = await fixture(base);
+  const internals = internalsOf(controller);
+  const originalRecovery = internals.recoverTaskAssociation;
+  const foreign = new ConflictGateStore();
+  const FOREIGN = {
+    executionId: "exec-foreign-834",
+    taskId: "task-foreign-834",
+    path: "conflicted/FOREIGN-834-CONFLICTED-PATH.txt",
+    reason: "FOREIGN-834-REASON: another session's gate blocks this workspace",
+  };
+  try {
+    // Another session arms the only gate on the target's workspace. This session
+    // owns no gate there: its gate A blocks a different workspace.
+    await seedConflict(workspaceB, FOREIGN.path);
+    foreign.install({
+      executionId: FOREIGN.executionId,
+      taskId: FOREIGN.taskId,
+      sourceRoot: workspaceB,
+      paths: [FOREIGN.path],
+      activatedAt: new Date(0).toISOString(),
+      manifestPath: join(workspaceB, "foreign-834-manifest.json"),
+      reason: FOREIGN.reason,
+    });
+    // Reach the real source-workspace gate check without a worker or checkpoint.
+    const target = internals.groups.get(TARGET_EXECUTION)!.tasks[0]!;
+    target.waveRoot = join(base, "wave-834");
+    internals.recoverTaskAssociation = async () => {
+      target.bundle = {
+        version: 1, operationId: "op-834", waveId: "wave-834", taskId: TARGET_TASK,
+        waveRoot: target.waveRoot!, expectedRevision: 1,
+      };
+    };
+    const ownedBefore = controller.associations().conflictGates;
+    const refused = await execute("SubtasksForceMerge")("foreign-only-834", {
+      executionId: TARGET_EXECUTION, taskId: TARGET_TASK,
+    });
+    assert.equal(refused.isError, true);
+    const text = String(refused.content[0].text);
+    // The controller's own refusal, including its retry guidance, is reported.
+    assert.match(text, /Force-merge refused: the source workspace is blocked by an active conflict gate held outside this session/);
+    assert.match(text, /Retry after that gate is cleared\./);
+    assert.match(text, /Recovery guidance:/);
+    // That retry is the whole recovery: no resolve-and-clear advice in the
+    // rendered block or in `details.recovery`, only the generic Inspect advice.
+    assertRecoveryAdvice("foreign-only-834", refused, false);
+    assert.equal(refused.details.sourceWorkspace.disposition, "unchanged_or_independently_landed");
+    assert.ok(!text.includes("CRITICAL REVIEW-GATE WORKSPACE CONFLICT"), "no conflict prompt is rendered for a gate this session does not own");
+    // Disclosure boundary: the refusal stays generic — no foreign gate detail,
+    // and no other execution's owned conflict context either.
+    for (const surface of [text, JSON.stringify(refused.details)]) {
+      for (const marker of [FOREIGN.executionId, FOREIGN.taskId, FOREIGN.path, FOREIGN.reason]) {
+        assert.ok(!surface.includes(marker), `the foreign gate's ${marker} stays undisclosed`);
+      }
+      assertNoGateALeak("foreign-only failure surface", surface);
+    }
+    // Every gate and block is intact, and nothing landed.
+    assert.equal(foreign.size, 1, "the other session's gate is still installed");
+    assert.equal(sourceMutationCoordinator.blocked(workspaceB).blocked, true, "the other session's workspace block is still held");
+    assert.deepEqual(controller.associations().conflictGates, ownedBefore, "this session's owned gates are untouched");
+    assert.equal(sourceMutationCoordinator.blocked(workspaceA).blocked, true, "this session's own gate keeps its block");
+    const inspected = controller.inspect(TARGET_EXECUTION, TARGET_TASK).tasks[0]!;
+    assert.equal(inspected.state, "paused_recoverable", "a refused force-merge never claims a landing");
+    assert.deepEqual(inspected.commands.filter((command) => command.action === "force_merge").map((command) => command.status), ["failed"]);
+    assert.match(inspected.commands.find((command) => command.action === "force_merge")!.error ?? "", /held outside this session/);
+  } finally {
+    internals.recoverTaskAssociation = originalRecovery;
+    foreign.clear();
+    await manager.shutdown();
+    await manager.detach();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("#834 another action's conflict-bearing refusal keeps its existing recovery advice", async () => {
+  const base = await mkdtemp(join(tmpdir(), "prg-force-merge-context-"));
+  const { manager, execute } = await fixture(base);
+  try {
+    // The gated execution A's task is durable-conflicted, so an explicit
+    // in-place continuation is refused by its outstanding gate. #834 changes no
+    // other action's advice: the diagnostic still yields resolve-and-clear.
+    const refused = await execute("SubtasksContinue")("other-action-834", {
+      executionId: GATE_A_EXECUTION,
+      taskId: GATE_A_TASK,
+      inPlace: true,
+      instructions: "Synthetic continuation: must be refused by the outstanding gate.",
+    });
+    assert.equal(refused.isError, true);
+    assert.match(String(refused.content[0].text), /has an outstanding landing conflict gate/);
+    assertRecoveryAdvice("other-action-834", refused, true);
   } finally {
     await manager.shutdown();
     await manager.detach();

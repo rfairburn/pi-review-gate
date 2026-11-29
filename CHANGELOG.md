@@ -15,6 +15,22 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.342]
+
+### Fixed
+
+- **Scoped ForceMerge recovery advice (#834):** a failed `SubtasksForceMerge`
+  refused only by another session's conflict gate no longer advises resolving
+  conflict markers in main and calling `SubtasksMarkClean` — this session can
+  neither resolve those files nor clear that gate, and the refusal already says
+  to retry once the gate is cleared. The advice now follows the resolved
+  target's already-captured scoped conflict context instead of the failure
+  message's wording: an own-gate refusal keeps `resolve_then_SubtasksMarkClean`
+  in the result text and in `details.recovery`, a foreign-only refusal keeps
+  only the controller's retry guidance and `SubtasksInspect`, and the generic
+  refusal still discloses no foreign gate detail. Recovery advice for every
+  other action is unchanged.
+
 ## [0.1.0-dev.341]
 
 ### Fixed

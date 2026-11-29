@@ -92,6 +92,9 @@ for (const initial of [42n, LARGE]) test(`Windows root ${initial} capture reload
   await fs.mkdir(root); await fs.mkdir(artifacts);
   try {
     await git(["init", "--quiet"], root);
+    // This fixture isolates source identity and recovery; keep its exact LF
+    // assertions independent of the runner's Git for Windows EOL defaults.
+    await git(["config", "--local", "core.autocrlf", "false"], root);
     await fs.writeFile(join(root, "file.txt"), "original\n");
     await git(["add", "."], root); await git(["commit", "--quiet", "-m", "initial"], root);
     await windowsRoot(root, async (state) => {

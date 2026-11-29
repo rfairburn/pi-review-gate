@@ -72,6 +72,7 @@ import {
   parseWindowsClaudeHookMarker,
 } from "../src/session-host/native-windows-claude-hook-relay";
 import { createWindowsClaudeCallbackCustodyComposition } from "../src/session-host/native-windows-claude-host-composition";
+import { createNativeStatusObserver } from "../src/session-host/native-observer-factory";
 import type { BigIntStats } from "node:fs";
 import {
   nativeManagedHostLaneDeliveryTools,
@@ -382,6 +383,8 @@ type Receipt = "verified" | "declined";
 
 interface HarnessOptions {
   readonly receipt?: Receipt;
+  /** #839: drive the PRODUCTION Claude observer instead of the synthetic spy. */
+  readonly realObserver?: boolean;
   /** Whether the provider reports the root status hook prepared (default true). */
   readonly hookPrepared?: boolean;
   /** Whether the manager has a managed MCP lane owner (default true). */
@@ -567,7 +570,9 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         return { bootstrap, release: () => undefined };
       },
     },
-    nativeStatusObserverFactory: (context: NativeStatusObserverContext) => new SpyObserver(context),
+    nativeStatusObserverFactory: (context: NativeStatusObserverContext) => options.realObserver === true
+      ? createNativeStatusObserver(context)
+      : new SpyObserver(context),
     nativeClaudeInbox: true,
     ...(options.lane === false ? {} : {
       nativeMcpLane: laneOwner(lane, options.catalog === true
@@ -814,6 +819,78 @@ test("/clear revokes the old authority at once; the successor binds only through
   assert.deepEqual(await sendClaudeInboxMessage(second.capability, "late"), { disposition: "refused", reason: "not_current" });
   assert.ok(!h.supervisor.commands().includes("BIND 3"), "a candidate alone is never bound");
   assert.deepEqual(h.supervisor.sends, ["wake B"]);
+});
+
+for (const order of ["root start first", "candidate first"] as const) {
+  test(`a compaction restart of the same conversation rebinds a fresh sender through the real observer (${order})`, async (t) => {
+    const h = makeHarness({ realObserver: true });
+    t.after(() => h.dispose());
+    const id = await launchClaude(h);
+    rootStart(h, id, SESSION_A);
+    await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+    const first = await boundSender(h, id, SESSION_A);
+
+    // Claude Code's auto-compaction re-runs the root SessionStart hook for the SAME
+    // conversation, so the supervisor receives a new candidate (which ends its bound
+    // one) and the host receives the same session id with source "compact".
+    if (order === "root start first") {
+      rootStart(h, id, SESSION_A, { source: "compact" });
+      assert.equal(h.manager.nativeClaudeInboxSender(id), first, "no revocation before the new candidate's credit");
+      await h.supervisor.line(`SUP_CAND 2 ${SESSION_A}`);
+    } else {
+      await h.supervisor.line(`SUP_CAND 2 ${SESSION_A}`);
+      rootStart(h, id, SESSION_A, { source: "compact" });
+    }
+    await waitFor(() => {
+      const sender = h.manager.nativeClaudeInboxSender(id);
+      return sender !== undefined && sender !== first;
+    }, "a fresh sender binds after compaction");
+    const second = h.manager.nativeClaudeInboxSender(id)!;
+    assert.equal(second.conversationId, SESSION_A);
+    assert.equal(count(h.supervisor.commands(), "BIND 2\n"), 1, "exactly one BIND for the compaction candidate");
+    assert.equal(first.isCurrent(), false);
+    assert.equal(second.isCurrent(), true);
+    assert.equal((await sendClaudeInboxMessage(second.capability, "wake after compact")).disposition, "sent_unconfirmed");
+    assert.deepEqual(h.supervisor.sends, ["wake after compact"]);
+  });
+}
+
+test("#839 real observer: a compaction start whose candidate never arrives leaves the Windows sender current", async (t) => {
+  const h = makeHarness({ realObserver: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  rootStart(h, id, SESSION_A);
+  await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+  const first = await boundSender(h, id, SESSION_A);
+
+  // The broker delivered the compaction hook, but the independent Windows relay
+  // handed the supervisor no candidate: the staged wait expires on its own.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  assert.equal(h.manager.nativeClaudeInboxSender(id), first);
+  await waitFor(() => h.binds.includes("dropped"), "the candidate wait expires", 8_000);
+  assert.equal(h.manager.nativeClaudeInboxSender(id), first, "the established sender is untouched");
+  assert.equal(first.isCurrent(), true);
+  assert.equal(count(h.supervisor.commands(), "DROP 1\n"), 0, "nothing revoked the supervisor's binding");
+  assert.equal((await sendClaudeInboxMessage(first.capability, "wake")).disposition, "sent_unconfirmed");
+  assert.deepEqual(h.supervisor.sends, ["wake"]);
+});
+
+test("#839 real observer: a compaction hook without a candidate preserves an in-flight Windows bind", async (t) => {
+  const h = makeHarness({ realObserver: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+
+  await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+  rootStart(h, id, SESSION_A);
+  // The BIND is written; the fake supervisor's reply is still queued.
+  assert.equal(count(h.supervisor.commands(), "BIND 1\n"), 1);
+  rootStart(h, id, SESSION_A, { source: "compact" }); // No candidate from this hook.
+
+  const sender = await boundSender(h, id, SESSION_A);
+  assert.equal(count(h.supervisor.commands(), "BIND 1\n"), 1);
+  assert.equal(count(h.supervisor.commands(), "DROP 1\n"), 0, "the in-flight bind was never revoked");
+  assert.equal((await sendClaudeInboxMessage(sender.capability, "wake")).disposition, "sent_unconfirmed");
+  assert.deepEqual(h.supervisor.sends, ["wake"]);
 });
 
 test("wrong, unrelated, or unproved hooks never bind; STALE and UNKNOWN end authority without a retry", async (t) => {

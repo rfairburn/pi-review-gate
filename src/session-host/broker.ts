@@ -85,9 +85,15 @@
  * and backend-mismatched hellos close silently and never reach the endpoint.
  * The lane is a pure transport: it forwards only validated `list`/`call`
  * operations (tool name, arguments object, abort signal), never client
- * identity or metadata, and decides no ownership or per-tool authority. Each
- * registration admits exactly one authenticated connection for its lifetime:
- * no takeover while it is live and no re-hello after it closes. After
+ * identity or metadata beyond one bounded matching key per call (a Claude
+ * tool-use id, #682, or a Codex thread id, #839), and decides no ownership or
+ * per-tool authority. A non-Codex registration admits exactly one
+ * authenticated connection for its lifetime: no takeover while it is live and
+ * no re-hello after it closes. A Codex registration (#839) admits a bounded
+ * number of further connections, because the native Codex CLI runs one stdio
+ * server process per loaded thread; none takes over another, and the owner
+ * serves a Codex call only when the thread it names is the owner's bound root.
+ * After
  * authentication the connection leaves the pre-auth pool and uses the
  * family's own frame bounds plus per-connection and broker-wide in-flight
  * bounds; an over-bound request is answered `busy` without reaching the
@@ -544,10 +550,12 @@ export interface NativeMcpRegistration {
    * #682: broker-owned evidence of this registration's ONE authenticated relay
    * connection. It answers an opaque frozen object unique to that connection
    * while it is authenticated and open, and `undefined` before the first
-   * hello, after the connection closed, and after release. Because a
+   * hello, after the connection closed, and after release. Because a non-Codex
    * registration admits exactly one authenticated connection for its whole
    * lifetime and never re-admits, the same object at two moments proves the
-   * same live connection spanned both. It carries no token or connection
+   * same live connection spanned both. A Codex registration admits several
+   * (#839), so on Codex this is only its newest open connection and is never
+   * continuity evidence. It carries no token or connection
    * data. Optional so an existing registration shape stays valid; the broker
    * always supplies it, and an owner must treat its absence as no evidence.
    */
@@ -689,6 +697,19 @@ const NATIVE_HOOK_REFUSED_CLOSE_TIMEOUT_MS = 250;
 const MAX_NATIVE_MCP_IN_FLIGHT = 32;
 
 /**
+ * #839: authenticated connections one Codex native MCP registration may hold
+ * open at once. The native Codex CLI starts one stdio server process per loaded
+ * thread (its root, an in-session `/new`, `/resume`, or `/fork` successor, and
+ * each attached child agent), so a Codex lane is not one connection. Every
+ * Codex call names its provider thread, and the trusted owner serves a call
+ * only when that thread is its bound root; a connection itself grants nothing.
+ */
+const MAX_NATIVE_MCP_CODEX_CONNECTIONS = 16;
+
+/** #839: authenticated connections one Codex registration admits over its whole lifetime. */
+const MAX_NATIVE_MCP_CODEX_ADMISSIONS = 256;
+
+/**
  * Unflushed response bytes one native MCP connection may hold. A relay that
  * stops reading is closed (aborting its in-flight work) instead of growing
  * broker memory without bound.
@@ -813,10 +834,20 @@ interface NativeMcpSourceRecord {
   readonly token: string;
   readonly endpoint: NativeMcpToolEndpoint;
   released: boolean;
-  /** The one authenticated connection, while it is open. */
+  /**
+   * The one authenticated connection, while it is open. On a Codex registration
+   * (#839), the most recently admitted connection that is still open.
+   */
   active: ConnectionState | undefined;
-  /** True once an authenticated connection existed: the lane is never re-admitted. */
+  /**
+   * True once an authenticated connection existed. A non-Codex lane is then
+   * never re-admitted; a Codex lane admits further connections up to its bounds.
+   */
   spent: boolean;
+  /** Every authenticated connection of this registration that is still open. */
+  readonly connections: Set<ConnectionState>;
+  /** Authenticated connections ever admitted (#839 lifetime bound). */
+  admissions: number;
 }
 
 /**
@@ -1640,6 +1671,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       released: false,
       active: undefined,
       spent: false,
+      connections: new Set(),
+      admissions: 0,
     };
     this.#nativeMcpSources.set(instanceId, record);
     return {
@@ -2137,6 +2170,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     for (const mcpRecord of mcpRecords) mcpRecord.released = true;
     this.#nativeMcpSources.clear();
     for (const mcpRecord of mcpRecords) {
+      for (const conn of [...mcpRecord.connections]) this.#destroyConnection(conn);
       if (mcpRecord.active) this.#destroyConnection(mcpRecord.active);
     }
     // Native review registrations are revoked beside the MCP lanes and before
@@ -2879,8 +2913,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
 
   /**
    * Authenticates one native MCP hello. Every refusal (unknown, released,
-   * stale generation, wrong or cross-family token, backend mismatch, a lane
-   * already live or already spent, a Pi registration with the same id) is a
+   * stale generation, wrong or cross-family token, backend mismatch, a
+   * non-Codex lane already live or already spent, a Codex lane at its
+   * connection bounds, a Pi registration with the same id) is a
    * silent close that touches no record and never reaches the endpoint. Only
    * success leaves the pre-auth pool, binds `conn.mcp`, and writes `ready`.
    */
@@ -2909,7 +2944,17 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       this.#destroyConnection(conn);
       return;
     }
-    if (record.active !== undefined || record.spent) {
+    if (record.backend === "codex") {
+      // #839: the native Codex CLI runs one stdio server per loaded thread, so
+      // a Codex lane admits further authenticated connections, within fixed
+      // bounds. None takes over another: each serves only calls naming the
+      // owner's bound root thread, and the live connections are untouched.
+      if (record.connections.size >= MAX_NATIVE_MCP_CODEX_CONNECTIONS
+        || record.admissions >= MAX_NATIVE_MCP_CODEX_ADMISSIONS) {
+        this.#destroyConnection(conn);
+        return;
+      }
+    } else if (record.active !== undefined || record.spent) {
       // First authenticated connection wins for the registration's lifetime:
       // a second valid hello never takes over, and a closed lane is never
       // re-admitted. The live connection is untouched.
@@ -2934,6 +2979,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     };
     record.active = conn;
     record.spent = true;
+    record.connections.add(conn);
+    record.admissions += 1;
     this.#writeNativeMcpFrame(conn, encodeNativeMcpServerFrame({ version: 1, type: "native_mcp_ready" }));
   }
 
@@ -2956,10 +3003,13 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     if (frame === undefined
       || (mcp.record.backend !== "claude" && frame.type === "native_mcp_request" && frame.op === "call"
-        && frame.toolUseId !== undefined)) {
+        && frame.toolUseId !== undefined)
+      || (mcp.record.backend !== "codex" && frame.type === "native_mcp_request" && frame.op === "call"
+        && frame.threadId !== undefined)) {
       // Malformed, unknown, or extra-field frames are protocol violations. The
       // Claude tool-use matching key (#682) is such an extra field on any other
-      // backend's lane, exactly as before it existed.
+      // backend's lane, exactly as before it existed, and so is the Codex
+      // thread matching key (#839) on any non-Codex lane.
       this.#destroyConnection(conn);
       return false;
     }
@@ -3005,12 +3055,14 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       promise = Promise.resolve(frame.op === "list"
         ? endpoint.listTools({ signal })
         // Only the validated name, the freshly decoded arguments object, and
-        // (on a Claude lane) the optional validated tool-use matching key (#682;
-        // never authority) cross; the endpoint owns that object from here on.
+        // the optional validated matching key of the lane's backend (a Claude
+        // tool-use id, #682, or a Codex thread id, #839; never authority) cross;
+        // the endpoint owns that object from here on.
         : endpoint.callTool({
           name: frame.name,
           arguments: frame.arguments,
           ...(frame.toolUseId === undefined ? {} : { toolUseId: frame.toolUseId }),
+          ...(frame.threadId === undefined ? {} : { threadId: frame.threadId }),
           signal,
         }));
     } catch (error) {
@@ -3392,7 +3444,13 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     mcp.closed = true;
     const pending = [...mcp.inFlight.values()];
     mcp.inFlight.clear();
-    if (mcp.record.active === conn) mcp.record.active = undefined;
+    mcp.record.connections.delete(conn);
+    if (mcp.record.active === conn) {
+      // A Codex lane's newest remaining open connection, if any (#839).
+      let newest: ConnectionState | undefined;
+      for (const other of mcp.record.connections) newest = other;
+      mcp.record.active = newest;
+    }
     for (const entry of pending) abortQuietly(entry.controller);
   }
 
@@ -4100,6 +4158,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     if (record.released) return;
     record.released = true;
     if (this.#nativeMcpSources.get(record.instanceId) === record) this.#nativeMcpSources.delete(record.instanceId);
+    for (const conn of [...record.connections]) this.#destroyConnection(conn);
     const active = record.active;
     if (active) this.#destroyConnection(active);
   }

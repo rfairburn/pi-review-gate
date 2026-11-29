@@ -468,6 +468,14 @@ const signal = (): AbortSignal => new AbortController().signal;
 const list = (source: FakeSource): Promise<unknown> => source.endpoint.listTools({ signal: signal() });
 const call = (source: FakeSource, name = "Echo", args: Record<string, unknown> = { text: "hi" }): Promise<NativeMcpCallToolResult | undefined> =>
   source.endpoint.callTool({ name, arguments: args, signal: signal() });
+/** #839: a native Codex CLI call names its provider thread in `_meta.threadId`. */
+const codexCall = (
+  source: FakeSource,
+  name = "Echo",
+  args: Record<string, unknown> = { text: "hi" },
+  threadId: string | null = UUID_B,
+): Promise<NativeMcpCallToolResult | undefined> =>
+  source.endpoint.callTool({ name, arguments: args, ...(threadId === null ? {} : { threadId }), signal: signal() });
 
 async function assertRefused(promise: Promise<unknown>, what: string): Promise<void> {
   await assert.rejects(promise, /native MCP lane/, what);
@@ -1018,23 +1026,23 @@ test("an owned Codex lane is fenced on its exact backend and revoked when that b
     assert.equal(option.bootstrap.backend, "codex");
     const source = sourceFor(harness, id);
 
-    await assertRefused(call(source), "an unproved Codex lane is refused");
+    await assertRefused(codexCall(source), "an unproved Codex lane is refused");
     assert.equal(observerFor(harness, id).identity(UUID_B), true);
-    await call(source);
+    await codexCall(source);
     assert.equal(harness.delegate.calls.at(-1)!.context.backend, "codex");
     assert.equal(harness.delegate.calls.at(-1)!.context.conversationId, UUID_B);
 
     // An in-flight call whose backend exits while the TUI stays alive.
     let open: () => void = () => undefined;
     harness.delegate.gate = new Promise<void>((resolve) => { open = resolve; });
-    const pending = call(source);
+    const pending = codexCall(source);
     await settle();
     const context = harness.delegate.calls.at(-1)!.context;
     const before = harness.delegate.calls.length;
     backendLease.exited = true;
     assert.equal(harness.spawned[0]!.exited, false, "the TUI is still alive");
     assert.equal(context.isCurrent(), false, "a known-ended backend fails the fence");
-    await assertRefused(call(source), "a new call never reaches the delegate");
+    await assertRefused(codexCall(source), "a new call never reaches the delegate");
     assert.equal(harness.delegate.calls.length, before);
     open();
     await assertRefused(pending, "the in-flight result is discarded");
@@ -1094,18 +1102,18 @@ test("an owned Codex root withdrawal revokes the lane without backend exit or id
     const source = sourceFor(harness, id);
     const observer = observerFor(harness, id);
     assert.equal(observer.identity(UUID_B), true);
-    await call(source);
+    await codexCall(source);
 
     let open: () => void = () => undefined;
     harness.delegate.gate = new Promise<void>((resolve) => { open = resolve; });
-    const pending = call(source);
+    const pending = codexCall(source);
     await settle();
     const context = harness.delegate.calls.at(-1)!.context;
     const before = harness.delegate.calls.length;
 
     backendLease.rootFacts = Object.freeze({ phase: "withdrawn" as const, withdrawal: "generation-closed" as const, closeReason: "client-closed" } as NativeCodexTuiRootFactsSnapshot);
     assert.equal(context.isCurrent(), false, "the endpoint fence reads the withdrawal");
-    await assertRefused(call(source), "a new request never reaches the delegate");
+    await assertRefused(codexCall(source), "a new request never reaches the delegate");
     assert.equal(harness.delegate.calls.length, before);
 
     // The observer publishes its ordinary unknown snapshot; no identity loss.
@@ -1120,6 +1128,104 @@ test("an owned Codex root withdrawal revokes the lane without backend exit or id
   }, { owned: true });
 });
 
+test("#839: an owned Codex call is served only when it names the bound root thread", async () => {
+  await withHarness("codex-thread-key", async (harness) => {
+    const { id } = await launchOwnedCodex(harness);
+    const source = sourceFor(harness, id);
+    assert.equal(observerFor(harness, id).identity(UUID_B), true);
+    await codexCall(source);
+    assert.equal(harness.delegate.calls.at(-1)!.context.conversationId, UUID_B);
+    const before = harness.delegate.calls.length;
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_C), "another thread (a previous root or a child agent)");
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, null), "a call naming no thread");
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, "not a thread"), "a malformed thread key");
+    assert.equal(harness.delegate.calls.length, before, "none reaches the delegate");
+    assert.equal(source.releaseCount, 0, "a refused call revokes nothing");
+    await codexCall(source);
+    // Discovery names no thread and stays served.
+    await list(source);
+  }, { owned: true });
+});
+
+test("#839: an owned Codex in-session successor root opens a new scope on the same transport", async () => {
+  await withHarness("codex-successor", async (harness) => {
+    const { id, backendLease } = await launchOwnedCodex(harness);
+    const source = sourceFor(harness, id);
+    const observer = observerFor(harness, id);
+    assert.equal(observer.identity(UUID_B), true);
+    await codexCall(source);
+
+    let open: () => void = () => undefined;
+    harness.delegate.gate = new Promise<void>((resolve) => { open = resolve; });
+    const pending = codexCall(source);
+    await settle();
+    const context = harness.delegate.calls.at(-1)!.context;
+
+    // /new: the relay re-arms on C under a newer selection; the observer reports
+    // the previous identity lost. The scope ends at once; the transport stays.
+    backendLease.rootFacts = Object.freeze({ phase: "candidate" as const, selection: 1, candidateThreadId: UUID_C, asyncInput: "none" as const });
+    assert.equal(observer.identity(null), true);
+    assert.equal(context.signal.aborted, true, "the previous root's in-flight call is aborted");
+    assert.equal(source.releaseCount, 0, "the registration is kept");
+    open();
+    await assertRefused(pending, "the previous root's result is discarded");
+    harness.delegate.gate = undefined;
+    const before = harness.delegate.calls.length;
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_B), "the previous root, between roots");
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_C), "the successor before its own identity");
+    assert.equal(harness.delegate.calls.length, before);
+
+    // The successor's own validated identity opens its scope.
+    assert.equal(observer.identity(UUID_C), true);
+    await codexCall(source, "Echo", { text: "hi" }, UUID_C);
+    assert.equal(harness.delegate.calls.at(-1)!.context.conversationId, UUID_C);
+    assert.notEqual(harness.delegate.calls.at(-1)!.context.run, context.run, "a new exact-run object");
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_B), "the previous root after the switch");
+    assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C);
+
+    // /resume back to B: one more successor, served again with no quarantine.
+    backendLease.rootFacts = Object.freeze({ phase: "bound" as const, selection: 2, rootThreadId: UUID_B, asyncInput: "none" as const });
+    assert.equal(observer.identity(null), true);
+    assert.equal(observer.identity(UUID_B), true);
+    await codexCall(source);
+    assert.equal(harness.delegate.calls.at(-1)!.context.conversationId, UUID_B);
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_C), "the thread it left");
+    assert.equal(source.releaseCount, 0);
+  }, { owned: true });
+});
+
+test("#839: a Codex identity loss without a newer relay selection, or an unproved successor, still revokes", async () => {
+  // No newer selection: an ordinary loss.
+  await withHarness("codex-loss", async (harness) => {
+    const { id } = await launchOwnedCodex(harness);
+    const source = sourceFor(harness, id);
+    assert.equal(observerFor(harness, id).identity(UUID_B), true);
+    assert.equal(observerFor(harness, id).identity(null), true);
+    assert.equal(source.releaseCount, 1);
+    await assertRefused(codexCall(source), "a revoked lane");
+  }, { owned: true });
+
+  for (const mode of ["other-thread", "withdrawn", "same-selection"] as const) {
+    await withHarness(`codex-unproved-${mode}`, async (harness) => {
+      const { id, backendLease } = await launchOwnedCodex(harness);
+      const source = sourceFor(harness, id);
+      const observer = observerFor(harness, id);
+      assert.equal(observer.identity(UUID_B), true);
+      backendLease.rootFacts = Object.freeze({ phase: "candidate" as const, selection: 1, candidateThreadId: UUID_C, asyncInput: "none" as const });
+      assert.equal(observer.identity(null), true);
+      assert.equal(source.releaseCount, 0, `${mode}: the successor transition began`);
+      if (mode === "withdrawn") {
+        backendLease.rootFacts = Object.freeze({ phase: "withdrawn" as const, withdrawal: "work-on-another-thread" as const });
+      } else if (mode === "same-selection") {
+        backendLease.rootFacts = Object.freeze({ phase: "candidate" as const, candidateThreadId: UUID_C, asyncInput: "none" as const });
+      }
+      observer.identity(mode === "other-thread" ? UUID_D : UUID_C);
+      assert.equal(source.releaseCount, 1, `${mode}: an unproved successor revokes the lane`);
+      await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_C), `${mode}: nothing is served`);
+    }, { owned: true });
+  }
+});
+
 test("an ordinary unknown Codex status snapshot is not a withdrawal", async () => {
   await withHarness("codex-unknown-status", async (harness) => {
     const { id } = await launchOwnedCodex(harness);
@@ -1128,7 +1234,7 @@ test("an ordinary unknown Codex status snapshot is not a withdrawal", async () =
     assert.equal(observer.identity(UUID_B), true);
     assert.equal(observer.context.emit({ busy: null, pendingInput: null, activeTasks: null, activeShells: null }).accepted, true);
     assert.equal(source.releaseCount, 0);
-    await call(source);
+    await codexCall(source);
   }, { owned: true });
 });
 
@@ -2881,7 +2987,7 @@ test("owned Codex pre-proof discovery appends the delivery catalog only for this
       assert.equal(harness.providerCalls[0]!.codexCallbackCompatibility === true, entry.callback);
       const source = registrar.sources.find((candidate) => candidate.instanceId === id)!;
       assert.deepEqual(await list(source), entry.expected ? [...canonicalCatalog(), ...deliveryCatalog()] : canonicalCatalog(), entry.label);
-      await assertRefused(call(source, "DeliveryProbe", {}), `${entry.label}: delivery metadata grants no call`);
+      await assertRefused(codexCall(source, "DeliveryProbe", {}), `${entry.label}: delivery metadata grants no call`);
       assert.equal(delegate.calls.length, 0);
       assert.equal(harness.manager.nativeCodexCallbackSender(id), undefined, `${entry.label}: no sender before proof`);
       assert.equal(observerFor(harness, id).identity(UUID_B), true);
@@ -2909,7 +3015,7 @@ test("a declined owned Codex lane keeps no callback receipt and advertises nothi
     const source = registrar.sources.find((candidate) => candidate.instanceId === id)!;
     assert.equal(source.releaseCount, 1);
     await assertRefused(list(source), "a declined lane has no discovery");
-    await assertRefused(call(source, "DeliveryProbe", {}), "and no call");
+    await assertRefused(codexCall(source, "DeliveryProbe", {}), "and no call");
     assert.equal(delegate.calls.length, 0);
   }, {
     owned: true,

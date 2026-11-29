@@ -44,9 +44,11 @@
  *
  * Withdrawal is sticky and never rebinds: a second genuine TUI connection, any
  * closed generation, any metadata loss (message or connection scope), a native
- * non-helper `thread/resume` or `thread/fork` (for restore mode's mirrored
- * fences see "Exact restored root" below), a second native primary
- * `thread/start`, or work on a thread other than A. Positive native helper
+ * non-helper `thread/resume` or `thread/fork` BEFORE this connection's own
+ * initial candidate (for restore mode's mirrored fences see "Exact restored
+ * root" below), a parented or ephemeral resume or fork, an inexact resume, or
+ * work on a thread other than the current candidate/root. A later primary
+ * selection re-arms instead (see "In-session successor root"). Positive native helper
  * traffic (the relay's own `native-helper` request-id classifier plus a
  * parentless/non-ephemeral start shape) is ignored and never withdraws an
  * ordinary root, because helpers are concurrent internals, not a selection.
@@ -162,11 +164,12 @@
  * as a fresh candidate, so the owner can save the identity and start its
  * read-only observation before any prompt. The first own successful
  * `turn/start` on B binds it exactly as a fresh A is bound. Every fresh fence
- * still applies, mirrored for the mode: a primary `thread/start`, any
- * `thread/fork`, a second non-helper resume (of B or of any other thread, such
- * as an attached child), a requested/response/expected mismatch or a child or
- * ephemeral resume shape, work on another thread, a second connection, metadata
- * loss, and a closed generation each withdraw permanently. Native helper
+ * still applies, mirrored for the mode: before the exact restore, a primary
+ * `thread/start`, any `thread/fork`, and a requested/response/expected
+ * mismatch or a child or ephemeral resume shape withdraw permanently, as do
+ * work on another thread, a second connection, metadata loss, and a closed
+ * generation at any time. After it, a later primary selection is an
+ * in-session successor root (#839) exactly as in fresh mode. Native helper
  * traffic stays ignored. Nothing is adopted from a read, a list, history, the
  * newest thread, or the UI. This module validates only that B is a bounded
  * opaque id; whether B is a well-formed provider id and belongs to the saved
@@ -184,6 +187,27 @@
  * while that witness is still missing cannot be attributed exactly and becomes
  * the existing unattributed publication gap (unknown), never pending or none.
  * There is no second queue, history, timer, or ordering of its own.
+ *
+ * ## In-session successor root (#839)
+ *
+ * Once this connection's own initial candidate exists (fresh or restored),
+ * the genuine TUI selecting another primary thread on the SAME connection — a
+ * native non-helper `thread/start` (`/new`), an exact `thread/resume` whose
+ * request's own `params.threadId` equals the response's `thread.id`
+ * (`/resume`), or a `thread/fork` (`/fork`), each parentless and
+ * non-ephemeral — RE-ARMS this source instead of withdrawing it: every retained
+ * root fact is discarded at once exactly as a withdrawal discards it, and the
+ * response's thread becomes the new candidate under the SAME connection
+ * generation, empty-backend witness, and backend version proof. Its first own
+ * successful `turn/start` binds it exactly as the first root was bound; every
+ * fence above keeps applying to it. Each re-arm advances the published
+ * `selection` epoch, so a consumer can tell a successor candidate from the
+ * root it adopted. The genuine TUI disables `/new`, `/resume`, and `/fork`
+ * while a turn is running and detaches the previous thread when it switches,
+ * so a re-arm never overlaps the previous root's work. Re-arms are bounded per
+ * generation; past the bound the source withdraws as before. Nothing is adopted
+ * from history, a list, a read, or the UI, and a parented or ephemeral resume
+ * or fork (a child or helper structure) still withdraws.
  *
  * ## Closed generation evidence
  *
@@ -334,6 +358,13 @@ export interface NativeCodexTuiRootFactsSnapshot {
   readonly phase: NativeCodexTuiRootPhase;
   /** First genuine TUI connection generation; the consumer's opaque fence. */
   readonly connectionId?: string;
+  /**
+   * #839: the in-session selection epoch of the current candidate/root, present
+   * with a named candidate or a bound root once a successor re-arm advanced it
+   * (see "In-session successor root"). Absent means this connection's initial
+   * root (epoch `0`), so a source that never re-armed publishes what it always did.
+   */
+  readonly selection?: number;
   /**
    * Owner-private fresh candidate thread A, present only in the `candidate`
    * phase and only once the empty-backend witness, the genuine connection, and
@@ -579,6 +610,9 @@ function invalidateQuestionItem(item: QuestionItem): void {
  */
 const RETIRED_TURN_FENCE = 8;
 
+/** #839: successor re-arms one connection generation may make before it withdraws. */
+const MAX_SUCCESSOR_REARMS = 64;
+
 const EMPTY_SNAPSHOT: NativeCodexTuiRootFactsSnapshot = Object.freeze({ phase: "empty" as const });
 
 /** Construction options for {@linkcode createNativeCodexTuiRootFactsBinder}. */
@@ -623,6 +657,8 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #connectionId: string | undefined;
   #candidateThreadId: string | undefined;
   #rootThreadId: string | undefined;
+  /** #839: successor re-arms on this generation; the published selection epoch. */
+  #selection = 0;
   #rootTurnId: string | undefined;
   #tool: NativeCodexTuiRootToolFact | undefined;
   #pendingTool: NativeCodexTuiRootToolFact | undefined;
@@ -729,6 +765,26 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (this.#withdrawn !== undefined) return;
     this.#withdrawn = reason;
     // A withdrawn source never carries stale root facts.
+    this.#discardRootFacts();
+    this.#backendVersion = null;
+    this.#publish();
+  }
+
+  /**
+   * #839: one in-session successor root. Every retained root fact is discarded
+   * exactly as a withdrawal discards it, but the connection generation, the
+   * empty-backend witness, and the backend version proof stay: the new thread
+   * is this generation's next candidate, bound only by its own first turn.
+   */
+  #rearm(threadId: string): void {
+    this.#discardRootFacts();
+    this.#selection += 1;
+    this.#candidateThreadId = threadId;
+    this.#publish();
+  }
+
+  /** Clears every retained root and callback fact; identity-free state stays. */
+  #discardRootFacts(): void {
     this.#candidateThreadId = undefined;
     this.#rootThreadId = undefined;
     this.#rootTurnId = undefined;
@@ -745,8 +801,6 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#rootStop = noStopEvidence();
     this.#provisionalStop.clear();
     this.#ownWorkAfter = Number.NEGATIVE_INFINITY;
-    this.#backendVersion = null;
-    this.#publish();
   }
 
   observe(event: NativeCodexTuiRelayMetadataEvent): void {
@@ -1222,6 +1276,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // internal, never a root; it must not withdraw a healthy ordinary root.
     if (event.requestIdKind === "native-helper") return;
 
+    if (this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined) {
+      this.#observeSuccessorThreadCandidate(event);
+      return;
+    }
+
     if (this.#expectedThreadId !== undefined) {
       this.#observeRestoreThreadCandidate(event, this.#expectedThreadId);
       return;
@@ -1238,13 +1297,33 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // thread-start candidate.
     if (event.parentThreadId !== undefined || event.ephemeral === true) return;
 
-    if (this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined) {
-      this.withdraw("second-primary-thread-start");
-      return;
-    }
-
     this.#candidateThreadId = event.threadId;
     this.#publish();
+  }
+
+  /**
+   * #839: a non-helper thread selection AFTER this connection's own initial
+   * candidate. A parentless, non-ephemeral primary start, exact resume, or fork
+   * re-arms the source on the response's thread (see "In-session successor
+   * root"). A parented or ephemeral start stays ignored child/helper structure;
+   * a parented or ephemeral resume or fork, an inexact resume, and a re-arm past
+   * the bound withdraw exactly as before.
+   */
+  #observeSuccessorThreadCandidate(event: ThreadCandidateEvent): void {
+    const primaryStart = event.origin === "thread-start";
+    if (event.parentThreadId !== undefined || event.ephemeral === true) {
+      if (!primaryStart) this.withdraw("thread-selection-advanced");
+      return;
+    }
+    if (event.origin === "thread-resume" && event.requestedThreadId !== event.threadId) {
+      this.withdraw("thread-selection-advanced");
+      return;
+    }
+    if (this.#selection >= MAX_SUCCESSOR_REARMS) {
+      this.withdraw(primaryStart ? "second-primary-thread-start" : "thread-selection-advanced");
+      return;
+    }
+    this.#rearm(event.threadId);
   }
 
   /**
@@ -1255,21 +1334,18 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * a duplicate event.
    */
   #observeRestoreThreadCandidate(event: ThreadCandidateEvent, expected: string): void {
+    // Only the initial selection reaches here: once the exact restore named its
+    // candidate, later selections are successor re-arms (#839).
     if (event.origin === "thread-start") {
       // A parented or ephemeral start is child/helper structure, ignored
-      // exactly as in fresh mode. A primary start is a fresh selection, which
-      // a restored root never adopts.
+      // exactly as in fresh mode. A primary start before the exact restore is a
+      // fresh selection, which a restored root never adopts.
       if (event.parentThreadId !== undefined || event.ephemeral === true) return;
-      this.withdraw(
-        this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined
-          ? "second-primary-thread-start"
-          : "thread-selection-advanced",
-      );
+      this.withdraw("thread-selection-advanced");
       return;
     }
-    if (event.origin === "thread-fork" || this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined) {
-      // A fork, or any later non-helper resume (of B again, a child, or any
-      // other thread), advances selection beyond the one exact restore.
+    if (event.origin === "thread-fork") {
+      // A fork before the exact restore advances selection beyond it.
       this.withdraw("thread-selection-advanced");
       return;
     }
@@ -1584,6 +1660,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       return Object.freeze({
         phase: "bound" as const,
         ...(connectionId === undefined ? {} : { connectionId }),
+        ...(this.#selection === 0 ? {} : { selection: this.#selection }),
         rootThreadId,
         ...(rootTurnId === undefined ? {} : { rootTurnId }),
         ...(tool === undefined ? {} : { tool }),
@@ -1599,7 +1676,9 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       return Object.freeze({
         phase: "candidate" as const,
         ...(connectionId === undefined ? {} : { connectionId }),
-        ...(fresh ? { candidateThreadId, asyncInput: this.#asyncInput() } : {}),
+        ...(fresh
+          ? { ...(this.#selection === 0 ? {} : { selection: this.#selection }), candidateThreadId, asyncInput: this.#asyncInput() }
+          : {}),
       });
     }
     if (connectionId !== undefined) return Object.freeze({ phase: "connected" as const, connectionId });
@@ -1610,6 +1689,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 function sameSnapshot(a: NativeCodexTuiRootFactsSnapshot, b: NativeCodexTuiRootFactsSnapshot): boolean {
   return a.phase === b.phase
     && a.connectionId === b.connectionId
+    && a.selection === b.selection
     && a.rootThreadId === b.rootThreadId
     && a.rootTurnId === b.rootTurnId
     && a.candidateThreadId === b.candidateThreadId

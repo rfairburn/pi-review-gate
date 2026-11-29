@@ -856,10 +856,10 @@ test("no pre-prompt Ready without the fresh proof or a complete census", async (
   }
 });
 
-test("the candidate observer withdraws on a second primary, advanced selection, or foreign work", async () => {
+test("the candidate observer withdraws on an inexact advanced selection or foreign work", async () => {
   for (const contradiction of [
-    threadStartEvent("thread-second"),
     threadStartEvent("thread-resumed", { origin: "thread-resume" }),
+    threadStartEvent("thread-child", { origin: "thread-fork", parentThreadId: ROOT }),
     turnWorkTargetEvent("thread-foreign", "turn-foreign"),
   ]) {
     const h = await startHarness(freshServer());
@@ -1059,6 +1059,79 @@ async function censusLanded(h: IdentityHarness): Promise<void> {
   );
   await settle(80);
 }
+
+const SUCCESSOR = "8b4d0b63-52e5-4a66-8b1c-9c1c7a4e3d22";
+const FIRST = "6c2b8a41-30c3-4e44-8a0a-7a0a5e2c1b00";
+
+test("#839: an in-session successor root redials once, reports the old identity lost, then the successor's", async () => {
+  const thread = (id: string): FakeThread => ({ id, parentThreadId: null, status: idleStatus, sourceKind: "cli", cwd: WORKSPACE });
+  const h = await startIdentityHarness({
+    threads: [thread(FIRST), thread(SUCCESSOR)],
+    loadedIds: [FIRST, SUCCESSOR],
+    workspace: WORKSPACE,
+  });
+  try {
+    h.deliverCap();
+    freshCandidate(h.facts, FIRST);
+    await until(() => h.identities.length === 1, "the first root's identity");
+    h.facts.observe(turnWorkTargetEvent(FIRST, TURN_ONE));
+    await until(() => h.observations.some((o) => o.activeShells !== null), "the first root's census");
+    assert.equal(h.dials(), 1);
+
+    // /new: the previous card goes unknown at once and the old identity is lost.
+    const before = h.observations.length;
+    h.facts.observe(threadStartEvent(SUCCESSOR));
+    assert.equal(h.observations.length > before, true);
+    assert.equal(h.observations[before]?.busy, null, "one complete unknown snapshot replaces the previous card");
+    assert.equal(h.observations[before]?.activeShells, null);
+    assert.deepEqual(h.identities.slice(0, 2), [FIRST, null]);
+    await until(() => h.identities.length === 3, "the successor's validated identity");
+    assert.deepEqual(h.identities, [FIRST, null, SUCCESSOR]);
+    assert.equal(h.dials(), 2, "exactly one new observer for the successor");
+    await until(() => h.server.connectionCount === 1, "the previous observer's close");
+    assert.ok(h.server.requests.some((request) => request.method === "thread/read"
+      && (request.params as { threadId?: unknown } | undefined)?.threadId === SUCCESSOR));
+
+    // /resume back to the first thread is one more successor.
+    h.facts.observe(resumeEvent(FIRST));
+    await until(() => h.identities.length === 5, "the revisited identity");
+    assert.deepEqual(h.identities, [FIRST, null, SUCCESSOR, null, FIRST]);
+    assert.equal(h.dials(), 3);
+
+    // Work on the thread it left is foreign: a permanent withdrawal, no redial.
+    h.facts.observe(turnWorkTargetEvent(SUCCESSOR, "turn-stale"));
+    assert.deepEqual(h.identities, [FIRST, null, SUCCESSOR, null, FIRST, null]);
+    assert.equal(h.latest().busy, null);
+    await until(() => h.server.connectionCount === 0, "the observer's close");
+    h.facts.observe(threadStartEvent("8b4d0b63-0000-4a66-8b1c-9c1c7a4e3d22"));
+    await settle(80);
+    assert.equal(h.dials(), 3, "a withdrawn consumer never follows again");
+  } finally {
+    await h.close();
+  }
+});
+
+test("#839: a successor in a foreign workspace is never confirmed", async () => {
+  const h = await startIdentityHarness({
+    threads: [
+      { id: FIRST, parentThreadId: null, status: idleStatus, sourceKind: "cli", cwd: WORKSPACE },
+      { id: SUCCESSOR, parentThreadId: null, status: idleStatus, sourceKind: "cli", cwd: "/elsewhere/worktree" },
+    ],
+    loadedIds: [FIRST, SUCCESSOR],
+    workspace: WORKSPACE,
+  });
+  try {
+    h.deliverCap();
+    freshCandidate(h.facts, FIRST);
+    await until(() => h.identities.length === 1, "the first root's identity");
+    h.facts.observe(threadStartEvent(SUCCESSOR, { origin: "thread-fork", requestedThreadId: FIRST }));
+    await until(() => h.dials() === 2, "the successor's observer");
+    await settle(150);
+    assert.deepEqual(h.identities, [FIRST, null], "a foreign workspace never confirms the successor");
+  } finally {
+    await h.close();
+  }
+});
 
 test("a restored candidate B confirms its identity before any prompt and reads none, Ready, 0, 0", async () => {
   const h = await startIdentityHarness({

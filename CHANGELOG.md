@@ -15,6 +15,30 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.348]
+
+### Fixed
+
+- **Codex `/new`, `/resume`, and `/fork` keep the managed tools (#839):** an
+  owned Codex row served managed tools only for its first thread. An in-session
+  `/new`, `/resume`, or `/fork` permanently withdrew the row's root facts and
+  live status, revoked its managed MCP lane, and left the new thread's own MCP
+  server unable to connect, because the native Codex CLI starts one stdio server
+  per loaded thread while the broker admitted one connection per launch. The
+  TUI's own non-helper primary `thread/start`, exact `thread/resume`, or
+  `thread/fork` on the same connection now re-arms the root facts on the new
+  thread under a newer selection epoch. The status observer follows it with a
+  fresh read-only observer and the same workspace check, and the lane ends the
+  previous thread's scope and opens the new thread's scope on the same
+  registration. A Codex registration admits a bounded number of authenticated
+  connections, and every Codex call must name, in its `_meta.threadId`, the
+  row's current root thread: a previous thread, a subagent thread, or a call
+  naming no thread is refused. A return to an earlier thread needs no waiting
+  period. The callback sender is now proved per scope, so the new thread gets
+  its own. Parented or ephemeral resumes and forks, inexact resumes, work on
+  another thread, a second connection, metadata loss, and a closed generation
+  still withdraw for good, and Claude keeps its one-connection rule.
+
 ## [0.1.0-dev.347]
 
 No notable changes.

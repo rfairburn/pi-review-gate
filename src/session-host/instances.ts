@@ -185,6 +185,7 @@ import {
 	DEFAULT_NATIVE_MCP_STDIO_LIMITS,
 	NATIVE_MCP_MAX_REQUEST_ID_BYTES,
 	NATIVE_MCP_MAX_TOOL_NAME_LENGTH,
+	isValidNativeMcpThreadId,
 	isValidNativeMcpToolUseId,
 	type NativeMcpCallToolResult,
 	type NativeMcpToolDescriptor,
@@ -2164,8 +2165,9 @@ export interface InstanceManagerOptions {
  * #682 (Codex callback): the trusted, owner-only sender of ONE owned Codex run's
  * canonical managed outcomes to its exact bound root thread. It is never a view,
  * wire, roster, status, or log shape and carries no lease, endpoint, or bearer.
- * The same frozen object is returned for the life of one lane, so an owner may
- * key run-scoped state to its identity.
+ * The same frozen object is returned for the life of one lane scope, so an owner
+ * may key run-scoped state to its identity; an in-session successor root (#839)
+ * opens a new scope and proves its own sender.
  */
 export interface NativeCodexCallbackSender {
 	/** The bound provider conversation (the owned root thread id). */
@@ -2741,7 +2743,8 @@ interface OwnedNativeMcpLane {
 	ownedBackend?: OwnedNativeCodexBackendResource;
 	/**
 	 * The lane's current conversation scope: set once from the first accepted proof,
-	 * and replaced only by the successor of a proved Claude `/clear` or `/resume`.
+	 * and replaced only by the successor of a proved Claude `/clear` or `/resume`, or
+	 * (#839) of an owned Codex relay's in-session successor root.
 	 */
 	scope?: OwnedNativeMcpLaneScope;
 	/** True once any scope was opened; the pre-proof catalog never answers after that. */
@@ -2773,6 +2776,14 @@ interface OwnedNativeMcpLane {
 	 * the lane has NO current scope, so every request is refused.
 	 */
 	clear?: NativeMcpClearTransition;
+	/**
+	 * #839: present only on a Codex lane between the identity loss that ended its
+	 * current scope because the owned TUI relay re-armed on an in-session successor
+	 * root (`/new`, an exact `/resume`, or `/fork`) and the successor's own validated
+	 * identity. While present the lane has NO current scope, so every request is
+	 * refused; the next identity either opens the successor scope or revokes.
+	 */
+	codexSuccessor?: { readonly afterSelection: number };
 	revoked: boolean;
 }
 
@@ -2803,6 +2814,11 @@ interface OwnedNativeMcpLaneScope {
 	 * while that exact connection still is.
 	 */
 	readonly connection?: object;
+	/**
+	 * #839: on a Codex lane, the owned TUI relay's selection epoch whose candidate or
+	 * root this scope serves. A scope without one is never followed to a successor.
+	 */
+	readonly codexSelection?: number;
 	ended: boolean;
 }
 
@@ -3643,6 +3659,32 @@ function nativeMcpCodexRootWithdrawn(resource: OwnedNativeCodexBackendResource):
 		return resource.observationSource?.tuiRootFacts?.current().phase === "withdrawn";
 	} catch {
 		return true;
+	}
+}
+
+/**
+ * #839: the owned TUI relay's CURRENT named candidate or bound root thread with its
+ * in-session selection epoch, or `undefined` when it names none (empty, connected,
+ * withdrawn, an unfenced candidate) or is unreadable.
+ */
+function nativeMcpCodexRootSelection(
+	resource: OwnedNativeCodexBackendResource,
+): { readonly threadId: string; readonly selection: number } | undefined {
+	try {
+		const snapshot = resource.observationSource?.tuiRootFacts?.current();
+		if (snapshot === undefined || snapshot === null || typeof snapshot !== "object") return undefined;
+		const threadId = snapshot.phase === "bound"
+			? snapshot.rootThreadId
+			: snapshot.phase === "candidate" ? snapshot.candidateThreadId : undefined;
+		// An absent epoch is the connection's initial root (epoch 0).
+		const selection = snapshot.selection ?? 0;
+		if (typeof threadId !== "string" || threadId.length === 0
+			|| typeof selection !== "number" || !Number.isSafeInteger(selection) || selection < 0) {
+			return undefined;
+		}
+		return { threadId, selection };
+	} catch {
+		return undefined;
 	}
 }
 
@@ -4635,7 +4677,7 @@ export class InstanceManager {
 	/** #682 (Codex callback): each ready owned backend's own callback facts reader. */
 	readonly #codexCallbackFacts = new WeakMap<OwnedNativeCodexBackendResource, NativeCodexTuiRootCallbackFactsReader>();
 	/** #682 (Codex callback): the one sender of each lane, minted at its first current read. */
-	readonly #codexCallbackSenders = new WeakMap<OwnedNativeMcpLane, NativeCodexCallbackSender>();
+	readonly #codexCallbackSenders = new WeakMap<OwnedNativeMcpLaneScope, NativeCodexCallbackSender>();
 	readonly #shutdownPlatform: NodeJS.Platform;
 	readonly #records = new Map<string, ManagedInstance>();
 	/**
@@ -7045,7 +7087,7 @@ export class InstanceManager {
 			record.nativeConversationLive = false;
 			// An observed identity loss ends this run's MCP lane for good (#682), except
 			// the observer's own withdrawal inside an accepted `/clear` end dispatch.
-			this.#noteNativeMcpConversationLoss(run);
+			this.#noteNativeMcpConversationLoss(record, run);
 			// And it ends this run's current Claude inbox binding (#682), and any
 			// Windows candidate wait (#839).
 			this.#cancelWindowsClaudeCallbackAttempt(run.claudeInbox);
@@ -7071,7 +7113,8 @@ export class InstanceManager {
 		record.nativeConversationLive = true;
 		// The MCP lane binds once to this run's first accepted proof and is revoked by
 		// any different one (#682); it never follows a conversation change, except the
-		// exact successor of a proved Claude `/clear` or `/resume`, which opens a fresh scope.
+		// exact successor of a proved Claude `/clear` or `/resume`, or (#839) an owned Codex
+		// relay's in-session successor root, which opens a fresh scope.
 		this.#noteNativeMcpConversation(record, run, conversationId);
 		// A Claude inbox binding belongs to exactly one conversation (#682), and an
 		// accepted identity during a root SessionStart dispatch is that event's verdict.
@@ -8250,8 +8293,9 @@ export class InstanceManager {
 			callTool: (request) => this.#dispatchNativeMcpLane(
 				record, run, lane, request?.signal,
 				(context) => delegate.callTool(context, { name: request.name, arguments: request.arguments }),
-				// Only a post-clear successor scope reads these, as a matching key.
-				{ name: request?.name, toolUseId: request?.toolUseId },
+				// Only a post-clear successor scope reads the tool-use id, and only a
+				// Codex lane the thread id (#839), each as a matching key.
+				{ name: request?.name, toolUseId: request?.toolUseId, threadId: request?.threadId },
 			),
 		};
 		let registration: NativeMcpRegistration;
@@ -8300,13 +8344,15 @@ export class InstanceManager {
 
 	/**
 	 * Bind this run's lane to its first accepted conversation proof, once; any later
-	 * accepted proof of a DIFFERENT conversation revokes it. The single exception is
-	 * the successor of a proved Claude `/clear` (#682) or `/resume` (#839): accepted
+	 * accepted proof of a DIFFERENT conversation revokes it. The exceptions are the
+	 * successor of a proved Claude `/clear` (#682) or `/resume` (#839): accepted
 	 * during its exact root `SessionStart` dispatch, on the same live launch and the
 	 * same live authenticated relay connection (a `/clear` successor naming a
 	 * conversation this lane never served), it opens a fresh scope on the SAME
-	 * transport. Called only from the fenced identity
-	 * channel, after acceptance.
+	 * transport; and (#839) an owned Codex lane's successor root, whose identity
+	 * opens a fresh scope only when it names the owned relay's current, strictly
+	 * newer selection (see `#beginNativeMcpCodexSuccessor`).
+	 * Called only from the fenced identity channel, after acceptance.
 	 */
 	#noteNativeMcpConversation(record: ManagedInstance, run: OwnedNativeStatusRun, conversationId: string): void {
 		const lane = run.mcpLane;
@@ -8348,6 +8394,32 @@ export class InstanceManager {
 			this.#revokeNativeMcpLane(lane);
 			return;
 		}
+		const codexSuccessor = lane.codexSuccessor;
+		if (codexSuccessor !== undefined) {
+			// #839: the successor's own validated identity. It opens the next scope on
+			// the SAME transport only when it is exactly the owned relay's current,
+			// strictly newer selection, with every run fence holding; anything else is
+			// an unproved transition.
+			lane.codexSuccessor = undefined;
+			const resource = lane.ownedBackend;
+			const current = resource === undefined ? undefined : nativeMcpCodexRootSelection(resource);
+			const served = lane.retiredConversations.has(conversationId);
+			if (lane.scope?.ended === true && current !== undefined && current.threadId === conversationId
+				&& current.selection > codexSuccessor.afterSelection
+				&& (served || lane.retiredConversations.size < NATIVE_MCP_CLEAR_MAX_CONVERSATIONS)
+				&& this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
+				lane.scope = {
+					conversationId,
+					controller: new AbortController(),
+					codexSelection: current.selection,
+					ended: false,
+				};
+				lane.retiredConversations.add(conversationId);
+				return;
+			}
+			this.#revokeNativeMcpLane(lane);
+			return;
+		}
 		const scope = lane.scope;
 		if (scope === undefined) {
 			if (lane.requiresOwnedBackend) {
@@ -8366,11 +8438,19 @@ export class InstanceManager {
 			// calls only through exact per-call correlation, like a successor.
 			const correlateFirstResume = run.backend === "claude"
 				&& record.nativeResumeConversationId === conversationId;
+			// #839: a Codex scope remembers the relay selection it serves, so an
+			// in-session successor can later be told apart from a loss.
+			const selected = lane.requiresOwnedBackend && lane.ownedBackend !== undefined
+				? nativeMcpCodexRootSelection(lane.ownedBackend)
+				: undefined;
 			lane.scope = {
 				conversationId,
 				controller: new AbortController(),
 				ended: false,
 				...(correlateFirstResume ? { successor: { pending: new Map() } } : {}),
+				...(selected !== undefined && selected.threadId === conversationId
+					? { codexSelection: selected.selection }
+					: {}),
 			};
 			lane.everBound = true;
 			lane.retiredConversations.add(conversationId);
@@ -8385,16 +8465,50 @@ export class InstanceManager {
 	 * An observed identity loss (#682). It revokes the lane — unless it is the
 	 * observer's own withdrawal inside the very `SessionEnd(reason=clear)` dispatch
 	 * this lane already accepted as the first half of a proved clear, which is the
-	 * positive evidence that half requires.
+	 * positive evidence that half requires — or (#839) a Codex lane whose owned TUI
+	 * relay re-armed on an in-session successor root: its current scope ends at once
+	 * (aborting its calls) and the transport stays for that successor's own identity.
 	 */
-	#noteNativeMcpConversationLoss(run: OwnedNativeStatusRun): void {
+	#noteNativeMcpConversationLoss(record: ManagedInstance, run: OwnedNativeStatusRun): void {
 		const lane = run.mcpLane;
 		const clear = lane?.clear;
 		if (clear !== undefined && clear.endDispatch && !clear.endAccepted) {
 			clear.endAccepted = true;
 			return;
 		}
+		if (lane !== undefined && this.#beginNativeMcpCodexSuccessor(record, run, lane)) {
+			return;
+		}
 		this.#revokeNativeMcpLane(lane);
+	}
+
+	/**
+	 * #839: whether this identity loss is a Codex lane's in-session successor — the
+	 * lane bound, no Claude transition pending, its current scope open under a known
+	 * selection epoch, every run fence holding (the exact pinned owned backend live
+	 * and its relay NOT withdrawn), and that relay now naming a strictly newer
+	 * selection. If so the current scope ends and the lane waits for the successor.
+	 */
+	#beginNativeMcpCodexSuccessor(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+	): boolean {
+		const scope = lane.scope;
+		const resource = lane.ownedBackend;
+		if (!lane.requiresOwnedBackend || run.backend !== "codex" || lane.revoked || lane.clear !== undefined
+			|| lane.codexSuccessor !== undefined || scope === undefined || scope.ended
+			|| scope.codexSelection === undefined || resource === undefined
+			|| !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
+			return false;
+		}
+		const current = nativeMcpCodexRootSelection(resource);
+		if (current === undefined || current.selection <= scope.codexSelection) {
+			return false;
+		}
+		this.#endNativeMcpLaneScope(lane, scope);
+		lane.codexSuccessor = { afterSelection: scope.codexSelection };
+		return true;
 	}
 
 	/** The broker's opaque identity of this lane's live authenticated relay connection, if any. */
@@ -8865,7 +8979,7 @@ export class InstanceManager {
 		lane: OwnedNativeMcpLane,
 		signal: AbortSignal | undefined,
 		invoke: (context: NativeMcpLaneContext) => Promise<T>,
-		call?: { readonly name: unknown; readonly toolUseId: unknown },
+		call?: { readonly name: unknown; readonly toolUseId: unknown; readonly threadId?: unknown },
 	): Promise<T> {
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		// Every tool-use key a Claude call presents before any successor scope (before
@@ -8887,6 +9001,13 @@ export class InstanceManager {
 			// A successor never reaches the delegate without its exact correlation; its
 			// discovery is served metadata-only before this point.
 			throw new Error("session-host: the native MCP lane refused a call without its exact post-clear correlation");
+		}
+		if (run.backend === "codex" && call !== undefined
+			&& (!isValidNativeMcpThreadId(call.threadId) || call.threadId !== scope.conversationId)) {
+			// #839: the native Codex CLI runs one MCP server per loaded thread and names
+			// the thread on every call. Only the bound root thread's calls are served; a
+			// previous root, a child agent, or a call naming no thread never is.
+			throw new Error("session-host: the native MCP lane refused a Codex call that does not name its bound root thread");
 		}
 		const conversationId = scope.conversationId;
 		// The request, the lane's transport, and this exact conversation scope: any of
@@ -10236,7 +10357,12 @@ export class InstanceManager {
 			|| !lane.requiresOwnedBackend) {
 			return undefined;
 		}
-		const existing = this.#codexCallbackSenders.get(lane);
+		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		if (scope === undefined) {
+			return undefined;
+		}
+		// One sender per lane scope: an in-session successor root (#839) has its own.
+		const existing = this.#codexCallbackSenders.get(scope);
 		if (existing !== undefined) {
 			return existing.isCurrent() ? existing : undefined;
 		}
@@ -10246,8 +10372,7 @@ export class InstanceManager {
 		const handshake = receipt === undefined ? this.#codexHandshakeVersion(run, lane) : undefined;
 		const version = receipt ?? handshake?.version;
 		const resource = lane.ownedBackend;
-		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
-		if (version === undefined || resource === undefined || scope === undefined) {
+		if (version === undefined || resource === undefined) {
 			return undefined;
 		}
 		const { conversationId } = scope;
@@ -10285,8 +10410,9 @@ export class InstanceManager {
 				const signal = request?.signal instanceof AbortSignal
 					? AbortSignal.any([request.signal, lane.controller.signal])
 					: lane.controller.signal;
-				// The relay generation is read now and pinned for this attempt: the
-				// binder never rebinds, so a later generation can only withdraw.
+				// The relay generation is read now and pinned for this attempt: a later
+				// generation can only withdraw, and an in-session successor root (#839)
+				// ends this sender's scope.
 				const facts = isCurrent() ? readFacts() : null;
 				if (facts === null) {
 					return Object.freeze({ route: "precheck-declined" as const, reason: "not-current" as const, delivery: "not-delivered" as const });
@@ -10310,7 +10436,7 @@ export class InstanceManager {
 				});
 			},
 		});
-		this.#codexCallbackSenders.set(lane, sender);
+		this.#codexCallbackSenders.set(scope, sender);
 		return sender;
 	}
 

@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import { materializeLandingConflicts, unresolvedConflictMarkers } from "../src/execution/conflict-materialization";
 import { normalizeCandidate } from "../src/execution/wave-commits";
 import { integrateWave } from "../src/execution/wave-integration";
-import { planWaveLanding } from "../src/execution/wave-landing";
+import { executeWaveLanding, planWaveLanding } from "../src/execution/wave-landing";
 import { captureWaveBase, WaveCaptureResult } from "../src/execution/wave-repository";
 import { createWorkerWorktree, pinCommit } from "../src/execution/wave-worktrees";
 
@@ -650,7 +650,11 @@ async function setupEolWave(t: TestContext, options: {
   for (const [key, value] of Object.entries(options.config ?? {})) {
     await execFileAsync("git", ["config", key, value], { cwd: source });
   }
-  for (const [path, contents] of Object.entries(options.base)) await writeFile(join(source, path), contents);
+  for (const [path, contents] of Object.entries(options.base)) {
+    const file = join(source, path);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, contents);
+  }
   await execFileAsync("git", ["add", "."], { cwd: source });
   await execFileAsync("git", ["commit", "-qm", "base"], { cwd: source });
   const capture = await captureWaveBase({ cwd: source, maxSnapshotBytes: 1_000_000, artifactDir: artifacts, waveId });
@@ -658,7 +662,11 @@ async function setupEolWave(t: TestContext, options: {
   for (const [key, value] of Object.entries(options.workerConfig ?? {})) {
     await execFileAsync("git", ["config", "--local", key, value], { cwd: worker.worktreeRoot });
   }
-  for (const [path, contents] of Object.entries(options.worker)) await writeFile(join(worker.worktreeRoot, path), contents);
+  for (const [path, contents] of Object.entries(options.worker)) {
+    const file = join(worker.worktreeRoot, path);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, contents);
+  }
   const candidate = await normalizeCandidate(capture, worker.worktreeRoot, taskId, "worker result");
   await pinCommit(capture, candidate.commitSha, { type: "worker", taskId });
   const integration = await integrateWave(capture, [{ taskId, commitSha: candidate.commitSha }]);
@@ -810,6 +818,200 @@ test("a CRLF checkout installs conflict markers in the checkout's own line endin
   assert.equal(hasBareLineFeed(installed), false, "a CRLF checkout must not install LF markers");
   assert.deepEqual(await unresolvedConflictMarkers(source, materialized.paths), ["overlap.txt"]);
 });
+
+test("a conflicted .gitattributes lends no rule to the clean paths it governs", async (t) => {
+  const { source, capture, finalCommitSha } = await setupEolWave(t, {
+    waveId: "conflicted-attrs",
+    taskId: "task-conflicted-attrs",
+    base: {
+      ".gitattributes": "*.txt text eol=crlf\n",
+      "clean.txt": "one\r\ntwo\r\nthree\r\n",
+    },
+    worker: {
+      // Both sides only comment on the same CRLF rule, so either disputed
+      // version still renders `clean.txt` as CRLF. Only the stored blob's own
+      // bytes can answer LF, which is what a rule this transaction does not
+      // decide must fall back to.
+      ".gitattributes": "*.txt text eol=crlf\n# worker comment\n",
+      "clean.txt": "one\ntwo worker\nthree\n",
+    },
+  });
+  // Both sides rewrote the rule file, so its final content is undecided while
+  // an unrelated clean file travels in the same transfer.
+  await writeFile(join(source, ".gitattributes"), "*.txt text eol=crlf\n# user comment\n", "utf8");
+  const plan = await planWaveLanding(capture, finalCommitSha, source);
+  assert.deepEqual(plan.conflicts.map((entry) => entry.path), [".gitattributes"]);
+  const materialized = await materializeLandingConflicts(capture, plan, "subtask task-conflicted-attrs");
+  assert.deepEqual(materialized.appliedPaths, ["clean.txt"]);
+  // The clean install keeps the stored blob's exact bytes: an attribute file
+  // this transaction does not decide can never lend its rule to a rendering —
+  // neither the old rule nor the worker's would have produced these LF bytes.
+  assert.deepEqual(await readFile(join(source, "clean.txt")), Buffer.from("one\ntwo worker\nthree\n"));
+});
+
+test("a conflicted configured attributes file lends no rule outside its directory", async (t) => {
+  const path = "rules/.gitattributes";
+  const rule = "*.txt text eol=crlf\n";
+  const worker = "one\ntwo worker\nthree\n";
+  const { source, capture, finalCommitSha } = await setupEolWave(t, {
+    waveId: "conflicted-configured-attrs",
+    taskId: "task-conflicted-configured-attrs",
+    config: { "core.attributesFile": path, "core.autocrlf": "false" },
+    base: { [path]: rule, "clean.txt": "one\ntwo\nthree\n" },
+    worker: { [path]: `${rule}# worker comment\n`, "clean.txt": worker },
+  });
+  await writeFile(join(source, path), `${rule}# user comment\n`);
+  const plan = await planWaveLanding(capture, finalCommitSha, source);
+  assert.deepEqual(plan.conflicts.map((entry) => entry.path), [path]);
+  const materialized = await materializeLandingConflicts(capture, plan, "subtask task-conflicted-configured-attrs");
+  assert.deepEqual(materialized.appliedPaths, ["clean.txt"]);
+  assert.deepEqual(await readFile(join(source, "clean.txt")), Buffer.from(worker));
+});
+
+test("an old configured attributes rule cannot prove a root-level -text result already applied", async (t) => {
+  const rules = "rules/.gitattributes";
+  const path = "shared.txt";
+  const base = "one\ntwo\nthree\n";
+  const worker = "one\ntwo shared\nthree\n";
+  const { source, capture, finalCommitSha } = await setupEolWave(t, {
+    waveId: "configured-stale-rule",
+    taskId: "task-configured-stale-rule",
+    config: { "core.attributesFile": rules, "core.autocrlf": "false" },
+    base: { [rules]: "*.txt text eol=crlf\n", [path]: base },
+    worker: { [rules]: "*.txt -text\n", [path]: worker },
+  });
+  const plan = () => planWaveLanding(capture, finalCommitSha, source);
+  const classify = async () => (await plan()).paths.find((entry) => entry.path === path)?.action;
+
+  // The old rule still proves base equality; raw result equality still counts.
+  await writeFile(join(source, path), base.replace(/\n/g, "\r\n"));
+  assert.equal(await classify(), "apply");
+  await writeFile(join(source, path), worker);
+  assert.equal(await classify(), "already_applied");
+
+  const concurrent = worker.replace(/\n/g, "\r\n");
+  await writeFile(join(source, path), concurrent);
+  const conflicted = await plan();
+  assert.equal(conflicted.paths.find((entry) => entry.path === rules)?.action, "apply");
+  assert.deepEqual(conflicted.conflicts.map((entry) => entry.path), [path]);
+  assert.deepEqual(await readFile(join(source, path)), Buffer.from(concurrent));
+});
+
+test("landing recognizes a configured attributes file with a custom name", (t) => assertCustomAttributeLanding(t, "direct"));
+test("landing recognizes a configured attributes file reached through a directory alias", (t) => assertCustomAttributeLanding(t, "alias"));
+test("landing recognizes a new configured attributes file reached through a directory alias", (t) => assertCustomAttributeLanding(t, "new-via-alias"));
+test("landing recognizes configured attributes under a new directory reached through an alias", (t) => assertCustomAttributeLanding(t, "new-dir-via-alias"));
+test("landing recognizes configured attributes reached through an initially dangling directory alias",
+  (t) => assertCustomAttributeLanding(t, "dangling-dir-alias"));
+test("landing recognizes configured attributes reached through a directory alias followed by ..",
+  { skip: process.platform === "win32" }, (t) => assertCustomAttributeLanding(t, "alias-dotdot"));
+
+async function assertCustomAttributeLanding(t: TestContext,
+  mode: "direct" | "alias" | "new-via-alias" | "new-dir-via-alias" | "dangling-dir-alias" | "alias-dotdot"): Promise<void> {
+  const dangling = mode === "dangling-dir-alias";
+  const createsDirectory = dangling || mode === "new-dir-via-alias";
+  const suffix = createsDirectory ? "pending/extra-attrs" : "extra-attrs";
+  const rules = `rules/${suffix}`;
+  const path = "shared.txt";
+  const base = "one\ntwo\nthree\n";
+  const worker = "one\ntwo worker\nthree\n";
+  const createsRules = mode === "new-via-alias" || createsDirectory;
+  const { source, artifacts, capture, finalCommitSha } = await setupEolWave(t, {
+    waveId: "custom-configured-attrs",
+    taskId: "task-custom-configured-attrs",
+    config: { "core.attributesFile": rules, "core.autocrlf": createsRules ? "true" : "false" },
+    base: createsRules ? { "rules/keep": "keep\n", [path]: base }
+      : { [rules]: "*.txt text eol=crlf\n", [path]: base },
+    worker: { [rules]: "*.txt -text\n", [path]: worker },
+  });
+  if (mode !== "direct") {
+    const alias = join(artifacts, "rules-alias");
+    const dotdot = mode === "alias-dotdot";
+    const target = dotdot ? join(source, "rules", "child")
+      : dangling ? dirname(join(source, rules)) : join(source, "rules");
+    if (dotdot) await mkdir(target);
+    await symlink(target, alias, "junction");
+    const configured = dotdot ? `${alias}/../${suffix}` : join(alias, dangling ? "extra-attrs" : suffix);
+    await execFileAsync("git", ["config", "core.attributesFile", configured], { cwd: source });
+  }
+  const readRule = async () => (await execFileAsync("git", ["check-attr", "text", "eol", "--", path], { cwd: source })).stdout;
+  if (createsRules) {
+    if (createsDirectory) await assert.rejects(access(dirname(join(source, rules))), { code: "ENOENT" });
+    await assert.rejects(access(join(source, rules)), { code: "ENOENT" });
+    assert.match(await readRule(), /^shared\.txt: eol: unspecified\r?$/m);
+  } else {
+    assert.match(await readRule(), /^shared\.txt: eol: crlf\r?$/m);
+  }
+  const destination = join(source, path);
+  await writeFile(destination, worker.replace(/\n/g, "\r\n"));
+  const conflicted = await planWaveLanding(capture, finalCommitSha, source);
+  assert.deepEqual(conflicted.conflicts.map((entry) => entry.path), [path]);
+
+  await writeFile(destination, base.replace(/\n/g, "\r\n"));
+  const clean = await planWaveLanding(capture, finalCommitSha, source);
+  assert.deepEqual(clean.conflicts, []);
+  assert.equal((await executeWaveLanding(clean, capture)).status, "landed");
+  assert.match(await readFile(join(source, rules), "utf8"), /^\*\.txt -text\r?\n$/);
+  assert.match(await readRule(), /^shared\.txt: text: unset\r?$/m);
+  assert.deepEqual(await readFile(destination), Buffer.from(worker));
+}
+
+test("landing retries recognize CRLF copies of already-installed attributes", async (t) => {
+  for (const rules of [".gitattributes", "extra-attrs"]) {
+    const path = "shared.txt";
+    const rule = "*.txt text eol=crlf\n";
+    const { source, capture, finalCommitSha } = await setupEolWave(t, {
+      waveId: "retry-crlf-rules",
+      taskId: "task-retry-crlf-rules",
+      config: rules === ".gitattributes" ? { "core.autocrlf": "true" }
+        : { "core.autocrlf": "true", "core.attributesFile": rules },
+      base: { [rules]: `${rule}# base\n`, [path]: "base\n" },
+      worker: { [rules]: `${rule}# worker\n`, [path]: "worker\n" },
+    });
+    const plan = () => planWaveLanding(capture, finalCommitSha, source);
+    const initial = await plan();
+    assert.deepEqual(initial.conflicts, [], rules);
+    assert.equal((await executeWaveLanding(initial, capture)).status, "landed", rules);
+    assert.deepEqual(await readFile(join(source, rules)), Buffer.from("*.txt text eol=crlf\r\n# worker\r\n"));
+    assert.deepEqual(await readFile(join(source, path)), Buffer.from("worker\r\n"));
+
+    const retry = await plan();
+    assert.deepEqual(retry.conflicts, [], rules);
+    assert.deepEqual(retry.paths.map(({ action }) => action), ["already_applied", "already_applied"], rules);
+    const result = await executeWaveLanding(retry, capture);
+    assert.equal(result.status, "landed", rules);
+    assert.deepEqual(result.appliedPaths, [], rules);
+    assert.deepEqual(result.alreadyAppliedPaths, [rules, path], rules);
+  }
+});
+
+test("configured attributes with a trailing slash cannot name an incoming regular file",
+  { skip: process.platform === "win32" }, async (t) => {
+    const path = "shared.txt";
+    const rules = "extra-attrs";
+    const { source, capture, finalCommitSha } = await setupEolWave(t, {
+      waveId: "configured-trailing-slash",
+      taskId: "task-configured-trailing-slash",
+      config: { "core.attributesFile": `${rules}/`, "core.autocrlf": "true" },
+      base: { [path]: "base\n" },
+      worker: { [rules]: "*.txt -text\n", [path]: "worker\n" },
+    });
+    const destination = join(source, path);
+    await assert.rejects(access(join(source, rules)), { code: "ENOENT" });
+    await writeFile(destination, "worker\r\n");
+    const existing = await planWaveLanding(capture, finalCommitSha, source);
+    assert.deepEqual(existing.conflicts, []);
+    assert.equal(existing.paths.find((entry) => entry.path === path)?.action, "already_applied");
+
+    await writeFile(destination, "base\r\n");
+    const clean = await planWaveLanding(capture, finalCommitSha, source);
+    assert.deepEqual(clean.conflicts, []);
+    assert.equal((await executeWaveLanding(clean, capture)).status, "landed");
+    assert.equal((await stat(join(source, rules))).isFile(), true);
+    const { stdout } = await execFileAsync("git", ["check-attr", "text", "--", path], { cwd: source });
+    assert.match(stdout, /^shared\.txt: text: unspecified\r?$/m);
+    assert.deepEqual(await readFile(destination), Buffer.from("worker\r\n"));
+  });
 
 test("whole-file conflict markers preserve content that is not valid UTF-8 byte for byte", async (t) => {
   const baseSide = Buffer.from([0xff, 0xfe, 0x0a, 0x62, 0x0a, 0x63, 0x0a, 0x1b, 0x41, 0x0a]);

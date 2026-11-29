@@ -591,6 +591,27 @@ test("copy-source copies only the exact production build inputs", () => {
   assert.ok(existsSync(source) && existsSync(dest), "both fixture trees remain owned until file-level disposal");
 });
 
+test("copy-source has a separate bounded 32 MiB aggregate budget", () => {
+  const root = allocateFixtureRoot();
+  const source = join(root, "package");
+  writeFileTree(source, { "package.json": "{}", "package-lock.json": "{}", "tsconfig.json": "{}" });
+  for (const dir of ["src", "scripts", "skills"]) mkdirSync(join(source, dir));
+  const mib = 1024 * 1024;
+  makeSparseFile(join(source, "src", "one.bin"), 9 * mib);
+  makeSparseFile(join(source, "scripts", "two.bin"), 9 * mib);
+  const accepted = runSourceCopier(source, join(root, "accepted"));
+  assert.equal(accepted.code, 0, accepted.stderr);
+  assert.equal(lstatSync(join(root, "accepted", "scripts", "two.bin")).size, 9 * mib);
+
+  makeSparseFile(join(source, "skills", "three.bin"), 15 * mib);
+  const rejectedDest = join(root, "rejected");
+  const refused = runSourceCopier(source, rejectedDest);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /source fixture exceeds the bounded aggregate size of 33554432 bytes/);
+  assert.equal(lstatSync(join(rejectedDest, "scripts", "two.bin")).size, 9 * mib);
+  assert.equal(existsSync(join(rejectedDest, "skills", "three.bin")), false);
+});
+
 test("copy-source copies package-lock.json byte-for-byte", () => {
   const root = allocateFixtureRoot();
   const source = join(root, "package");

@@ -154,6 +154,21 @@
         "Codex framing fixture settles and joins a hung child's actual close before removing its root (#239)"
       ]
     },
+    "tests/conflict-materialization.test.ts": {
+      "triage": "a",
+      "reason": "Native Windows Git verifies that retrying a landing with already-installed CRLF attributes is a no-op. POSIX-only path traversal cases stay in the full Linux suite.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "landing retries recognize CRLF copies of already-installed attributes"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "landing retries recognize CRLF copies of already-installed attributes"
+      ]
+    },
     "tests/durable-write-publication-parity.test.ts": {
       "triage": "b",
       "reason": "On win32 the directory fsync handle is mocked (\"tests call ordering ... with a mock, not native fsync\"); POSIX mode cases skip."
@@ -265,6 +280,9 @@
         "a genuinely diverged path keeps the existing path-level conflict policy even when the edits are disjoint",
         "reviewed landing preserves exact bytes when a governing rule changes to -text",
         "reviewed landing does not treat an old EOL rule as proof that a -text result is already applied",
+        "ordinary reviewed landing applies a clean edit with the CRLF bytes of the rule it installs",
+        "a comment-only .gitattributes edit does not force an otherwise CRLF path to LF",
+        "force merge lands a clean rule-change edit with CRLF bytes beside an unrelated conflict",
         "an LF diff3 conflict preserves a carriage return stored in the worker blob",
         "an explicit CRLF path uses CRLF markers even when its stored sides have no newlines",
         "ForceMerge refuses post-plan drift on a clean CRLF path alongside a conflict"

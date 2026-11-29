@@ -740,6 +740,269 @@ test("an attribute fallback Git cannot read declines the paths it governs", asyn
   }
 });
 
+/** Put a landing's own attribute bytes where only that landing's store can read them. */
+/** A source whose configured `core.attributesFile` is the `.gitattributes` a
+ *  landing replaces: the staged copy says `text`, the worktree copy still
+ *  carries the `text eol=crlf` rule being replaced, and `core.eol=lf` makes the
+ *  two answers differ byte for byte. */
+function configuredAttrSource(t: TestContext): Source {
+  const src = source(t, { attrs: "*.txt text\n", files: LF_FILE, config: { eol: "lf" } });
+  assert.equal(git(src.root, ["config", "core.attributesFile", ".gitattributes"]).code, 0);
+  writeFileSync(join(src.root, ".gitattributes"), "*.txt text eol=crlf\n");
+  return src;
+}
+
+function incomingAttr(t: TestContext, text: string): { readonly alternates: readonly string[]; readonly oid: string } {
+  const root = tempDir(t, "incoming");
+  git(root, ["init", "-q", "--template=", "--initial-branch=main"]);
+  return { alternates: [join(root, ".git", "objects")], oid: store(root, text) };
+}
+
+test("a declared attribute install renders with the rule it installs, over the source's own files", async (t) => {
+  // The transaction rewrites the root `.gitattributes` only. Everything else
+  // the source itself decided — an untracked nested rule file, the repository's
+  // info/attributes — keeps its own precedence over the installed rule, exactly
+  // as Git reads them once the landing has written the file.
+  const src = source(t, {
+    attrs: "*.txt text eol=lf\n",
+    files: { "sub/file.txt": CONTENT.lf, "sub/keep.txt": CONTENT.lf },
+    infoAttrs: "info.txt text eol=lf\n",
+  });
+  writeFileSync(join(src.root, "sub", ".gitattributes"), "keep.txt text eol=lf\n");
+  const wave = incomingAttr(t, "*.txt text eol=crlf\n");
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: ".gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const oid = store(src.root, CONTENT.lf);
+  const [installed, untouched, fromInfo, inert] = await batch.checkout([
+    { path: "sub/file.txt", oid }, { path: "sub/keep.txt", oid }, { path: "info.txt", oid },
+    { path: "sub/file.txt", oid, rawOnly: true },
+  ]);
+  const rendered = [installed!, untouched!, fromInfo!, inert!];
+  reasons(rendered, null, JSON.stringify(rendered.map((result) => result.reason)));
+  assert.deepEqual(readOut(installed!.out),
+    checkedOutBytes(t, "*.txt text eol=crlf\n", { "f.txt": raw(CONTENT.lf) }).get("f.txt")!,
+    "the installed rule, not the one still on disk, is Git's own answer");
+  assert.deepEqual(readOut(untouched!.out), raw(CONTENT.lf), "a deeper source rule the landing never touches still governs");
+  assert.deepEqual(readOut(fromInfo!.out), raw(CONTENT.lf), "info/attributes outranks the installed root rule");
+  assert.deepEqual(readOut(inert!.out), raw(CONTENT.lf), "the raw companion is the stored blob itself");
+});
+
+test("a declared attribute deletion leaves the staged copy in force, as Git does once the file goes", async (t) => {
+  const src = source(t, { attrs: "*.txt text eol=crlf\n", files: LF_FILE });
+  // An unstaged source edit: while the worktree copy is there, it governs.
+  writeFileSync(join(src.root, ".gitattributes"), "*.txt text eol=lf\n");
+  const oid = store(src.root, CONTENT.lf);
+  const plain = openBatch(t, src);
+  assert.deepEqual(readOut((await renderOne(plain, "file.txt", oid)).out), raw(CONTENT.lf),
+    "the worktree copy in force today still answers LF");
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config,
+    attrChanges: [{ path: ".gitattributes", oid: null }] });
+  t.after(() => batch.close());
+  assert.deepEqual(readOut((await renderOne(batch, "file.txt", oid)).out), raw(CONTENT.crlf),
+    "with that copy removed, Git falls back to the staged rules");
+});
+
+test("an incoming path under a staged-only attribute file is checked out converted", async (t) => {
+  // Neither file exists in the source at all, and the `.gitattributes` governing
+  // them survives only in the index — which is exactly the state this
+  // transaction leaves behind, because it deletes the worktree copy. One
+  // rendering needs both lookups at once: Git's placeholder overlay to answer
+  // for names it has never seen, and the staged rule copy that governs them
+  // afterwards. The nested name is the sharper half: checked against Git,
+  // `ls-files --eol` skips an index-only rule file for a path in a subdirectory
+  // that `check-attr` and a real checkout both apply, so the view carries the
+  // staged bytes rather than relying on that fallback.
+  const src = source(t, { attrs: CRLF_RULE, files: { "keep.txt": CONTENT.lf } });
+  rmSync(join(src.root, ".gitattributes"));
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config,
+    attrChanges: [{ path: ".gitattributes", oid: null }] });
+  t.after(() => batch.close());
+  const bytes = raw(CONTENT.lf);
+  const oid = blobOid(bytes);
+  const [shallow, nested, inert] = await batch.checkout([
+    { path: "new.txt", oid }, { path: "new/dir/new.txt", oid }, { path: "new.txt", oid, rawOnly: true },
+  ]);
+  const converted = checkedOutBytes(t, CRLF_RULE, { "f.txt": bytes }).get("f.txt")!;
+  assert.deepEqual({ out: readOut(shallow!.out), reason: shallow!.reason }, { out: converted, reason: null },
+    "the staged copy keeps governing a shallow name Git has never seen");
+  assert.deepEqual({ out: readOut(nested!.out), reason: nested!.reason }, { out: converted, reason: null },
+    "the staged copy governs a nested incoming name just the same");
+  assert.deepEqual(readOut(inert!.out), bytes, "the raw companion stays the stored blob itself");
+});
+
+test("a configured attributes file the landing installs is read from the shadow", async (t) => {
+  // `core.attributesFile` names the very `.gitattributes` this landing replaces.
+  // Without re-binding that layer, the shadow reads the incoming copy as a
+  // directory rule and the stale source copy as the global rule on top of it,
+  // so a replaced `text eol=crlf` survives at the highest precedence and the
+  // landing writes CRLF that neither installed layer asks for.
+  const src = configuredAttrSource(t);
+  const wave = incomingAttr(t, "*.txt text\n");
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: ".gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const rendered = await renderOne(batch, "file.txt", store(src.root, CONTENT.lf));
+  assert.deepEqual({ out: readOut(rendered.out), reason: rendered.reason },
+    { out: raw(CONTENT.lf), reason: null },
+    "the installed copy answers the global layer, not the rule being replaced");
+});
+
+test("a configured attributes file the landing deletes answers from nowhere", async (t) => {
+  // The staged `text` copy remains a directory-layer fallback, but Git uses no
+  // index fallback for `core.attributesFile`: the deleted global layer must be
+  // absent, not the old worktree copy and not the staged copy promoted upward.
+  const src = configuredAttrSource(t);
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config,
+    attrChanges: [{ path: ".gitattributes", oid: null }] });
+  t.after(() => batch.close());
+  const rendered = await renderOne(batch, "file.txt", store(src.root, CONTENT.lf));
+  assert.deepEqual({ out: readOut(rendered.out), reason: rendered.reason },
+    { out: raw(CONTENT.lf), reason: null },
+    "the deleted global layer leaves only the staged directory rule");
+});
+
+test("a captured untracked file renders with the installed rule too", async (t) => {
+  // The captured base can carry untracked content, and a clean edit can land on
+  // it. The source listing knows that name; the attributes-only shadow does not
+  // hold it, so it needs the placeholder as well — otherwise the proven
+  // checkout bytes silently degrade to the stored blob's raw ones.
+  const src = source(t, { attrs: "*.txt text eol=lf\n", files: LF_FILE });
+  writeFileSync(join(src.root, "new.txt"), CONTENT.lf); // untracked, and captured
+  const wave = incomingAttr(t, CRLF_RULE);
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: ".gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const bytes = raw(CONTENT.lf);
+  const oid = store(src.root, CONTENT.lf);
+  const [rendered, inert] = await batch.checkout([
+    { path: "new.txt", oid }, { path: "new.txt", oid, rawOnly: true },
+  ]);
+  assert.deepEqual({ out: readOut(rendered!.out), reason: rendered!.reason },
+    { out: raw(CONTENT.crlf), reason: null },
+    "an existing untracked name gets the installed rule's checkout bytes");
+  assert.deepEqual(readOut(inert!.out), bytes, "the raw companion stays the stored blob itself");
+});
+
+test("a staged-only rule above an installed nested rule still governs", async (t) => {
+  // The root rule file survives only in the index while the same transaction
+  // installs a nested one. Deeper files win per attribute, not per file: the
+  // nested `text` sets `text`, and the root's `eol=crlf` still answers, so the
+  // bytes are CRLF — not the LF that `text` beside `core.eol=lf` would give.
+  // The oracle is a real `git checkout` of the same two-file arrangement.
+  const oracle = source(t, { attrs: CRLF_RULE, files: { "sub/new.txt": CONTENT.lf }, config: { eol: "lf" } });
+  mkdirSync(join(oracle.root, "sub"), { recursive: true });
+  writeFileSync(join(oracle.root, "sub", ".gitattributes"), "*.txt text\n");
+  assert.equal(git(oracle.root, ["add", "-A"]).code, 0);
+  rmSync(join(oracle.root, ".gitattributes"));
+  rmSync(join(oracle.root, "sub", "new.txt"));
+  assert.equal(git(oracle.root, ["checkout", "--", "sub/new.txt"]).code, 0);
+  const converted = readFileSync(join(oracle.root, "sub", "new.txt"));
+
+  const src = source(t, { attrs: CRLF_RULE, files: { "keep.txt": CONTENT.lf }, config: { eol: "lf" } });
+  rmSync(join(src.root, ".gitattributes")); // untouched: staged-only
+  const wave = incomingAttr(t, "*.txt text\n");
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: "sub/.gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const rendered = await renderOne(batch, "sub/new.txt", blobOid(raw(CONTENT.lf)));
+  assert.deepEqual({ out: readOut(rendered.out), reason: rendered.reason }, { out: converted, reason: null },
+    "the carried staged fallback outranks the nested rule alone");
+  assert.deepEqual(readOut(rendered.out), raw(CONTENT.crlf), "the expected bytes are CRLF, not core.eol=lf");
+});
+
+test("an untouched empty rule file is a verified file, not an absence", async (t) => {
+  // An empty `.gitattributes` is a valid governing file: it says nothing, which
+  // is a different claim from a staged copy sitting behind it unread. Losing it
+  // would drop that staged copy's precedence and fall a clean nested edit back
+  // to raw bytes.
+  const src = source(t, { attrs: "", files: { "sub/file.txt": CONTENT.lf } });
+  const wave = incomingAttr(t, "*.txt text eol=crlf\n");
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: "sub/.gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const oid = store(src.root, CONTENT.lf);
+  const rendered = await renderOne(batch, "sub/file.txt", oid);
+  assert.deepEqual({ out: readOut(rendered.out), reason: rendered.reason },
+    { out: raw(CONTENT.crlf), reason: null }, "the empty root file does not refuse the view");
+});
+
+test("a relative Git index override keeps the viewed probes on the source index", async (t) => {
+  // The batch stamps the index the source's own `--git-path index` names. Only
+  // the worktree moves into the shadow, so a relative override must be re-anchored
+  // there: otherwise the viewed listing answers from an empty index and a clean
+  // edit under the installed rule silently keeps its raw bytes.
+  const src = source(t, { attrs: "*.txt text eol=lf\n", files: LF_FILE });
+  writeFileSync(join(src.root, "alt-index"), readFileSync(join(src.root, ".git", "index")));
+  const previous = process.env.GIT_INDEX_FILE;
+  process.env.GIT_INDEX_FILE = "alt-index";
+  t.after(() => {
+    if (previous === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = previous;
+  });
+  const wave = incomingAttr(t, CRLF_RULE);
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: ".gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const oid = store(src.root, CONTENT.lf);
+  assert.deepEqual(readOut((await renderOne(batch, "file.txt", oid)).out), raw(CONTENT.crlf),
+    "the installed rule still answers through the relative alternate index");
+});
+
+test("a relative core.attributesFile still gates the viewed probes", async (t) => {
+  // A relative `core.attributesFile` resolves against the current worktree, so
+  // inside the shadow it would name nothing: the non-EOL exclusions it carries
+  // would vanish from the final probes even though the source still obeys them.
+  // The source's own setting is carried in as an absolute override instead.
+  const src = source(t, { attrs: "*.txt text eol=lf\n", files: LF_FILE });
+  writeFileSync(join(src.root, "extra-attrs"), "*.txt filter=marker\n");
+  assert.equal(git(src.root, ["config", "core.attributesFile", "extra-attrs"]).code, 0);
+  const wave = incomingAttr(t, CRLF_RULE);
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: ".gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const rendered = await renderOne(batch, "file.txt", store(src.root, CONTENT.lf));
+  assert.deepEqual({ out: rendered.out, reason: rendered.reason },
+    { out: null, reason: "conversion-managed" },
+    "the filter attribute from the relative attributes file still declines conversion");
+});
+
+test("an unreadable rule file outside the installed rule's subtree stays out of it", async (t) => {
+  // The only declared change is `sub/.gitattributes`. A rule file the probe
+  // cannot read under `other/` governs only `other/`: it must not reach into
+  // the view for a clean edit under `sub/`, which used to lose its installed
+  // rule because one batch asked for one shared view.
+  const src = source(t, { attrs: "*.txt text eol=lf\n",
+    files: { "sub/file.txt": CONTENT.lf, "other/file.txt": CONTENT.lf, "sub/.gitattributes": "*.txt text eol=lf\n" } });
+  mkdirSync(join(src.root, "other"), { recursive: true });
+  symlinkSync(join(src.root, "nowhere"), join(src.root, "other", ".gitattributes"));
+  const wave = incomingAttr(t, "*.txt text eol=crlf\n");
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config, alternates: wave.alternates,
+    attrChanges: [{ path: "sub/.gitattributes", oid: wave.oid }] });
+  t.after(() => batch.close());
+  const oid = store(src.root, CONTENT.lf);
+  const [underSub, underOther] = await batch.checkout([{ path: "sub/file.txt", oid }, { path: "other/file.txt", oid }]);
+  assert.deepEqual(readOut(underSub!.out), raw(CONTENT.crlf),
+    "the installed rule still renders the subtree it governs");
+  assert.deepEqual({ out: underOther!.out, reason: underOther!.reason },
+    { out: null, reason: "attr-evidence-incomplete" }, "the unreadable file still governs only its own subtree");
+});
+
+test("an attribute change whose blob cannot be read never lends a rule to a rendering", async (t) => {
+  // An install Git cannot read is not an absent attribute file: the final rule
+  // is unknown, so the path keeps its raw bytes instead of a guessed rule.
+  const src = source(t, { attrs: "*.txt text eol=crlf\n", files: LF_FILE });
+  const missing = blobOid(raw("nothing stores these bytes\n"));
+  const batch = createLandingEolBatch({ sourceRoot: src.root, config: src.config,
+    attrChanges: [{ path: ".gitattributes", oid: missing }] });
+  t.after(() => batch.close());
+  const oid = blobOid(raw(CONTENT.lf));
+  const [rendered, inert] = await batch.checkout([{ path: "file.txt", oid }, { path: "file.txt", oid, rawOnly: true }]);
+  assert.deepEqual({ out: rendered!.out, reason: rendered!.reason },
+    { out: null, reason: "attr-evidence-incomplete" }, "an unreadable install is unknown, not absent");
+  assert.equal(inert!.outOid, oid, "the raw companion still verifies its own bytes");
+});
+
 test("a replacement ref splits the two object views, so conversion declines", async (t) => {
   // A stage-0 id does not identify the same content in both views: the source honors
   // `git replace`, while the scratch repository — which shares only blob storage

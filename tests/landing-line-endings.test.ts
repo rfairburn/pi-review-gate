@@ -135,15 +135,26 @@ const PAYLOAD_WORKER = Buffer.from([0x70, 0x61, 0x79, 0x00, 0x0a, 0x72, 0x0d, 0x
 const GITATTRIBUTES = "eol-lf.txt text eol=lf\neol-crlf.txt text eol=crlf\npayload.bin -text\n";
 /** The same rules with the governing `eol-crlf.txt` rule changed to `-text`. */
 const GITATTRIBUTES_BINARY_RULE = GITATTRIBUTES.replace("eol-crlf.txt text eol=crlf", "eol-crlf.txt -text");
+/** The same rules with the governing `eol-lf.txt` rule changed to `eol=crlf`. */
+const GITATTRIBUTES_LF_TO_CRLF = GITATTRIBUTES.replace("eol-lf.txt text eol=lf", "eol-lf.txt text eol=crlf");
+/** The same rules with one added comment line: every rule above stays as it is. */
+const GITATTRIBUTES_COMMENTED = `# reviewed by the subtask\n${GITATTRIBUTES}`;
 /** The subtask's one-line `notes.txt` edit, in the candidate's LF form … */
 const WORKER_NOTES_LF = "alpha\nbravo line\ncharlie line\nworker added\ndelta line\necho line\n";
 /** … and as it must land in the CRLF checkout. */
 const WORKER_NOTES_CRLF = "alpha\r\nbravo line\r\ncharlie line\r\nworker added\r\ndelta line\r\necho line\r\n";
 
+/** The subtask's `eol-lf.txt` edit, in the candidate's LF form … */
+const WORKER_LF_EDIT = "lf one\nlf two\nlf three\nworker added\n";
+/** … and as it must land once the same transaction installs `text eol=crlf` for it. */
+const WORKER_LF_EDIT_CRLF = "lf one\r\nlf two\r\nlf three\r\nworker added\r\n";
+
 /** `git ls-files --eol` records these paths must hold before and after landing. */
 const NOTES_STATE: EolRecord = { index: "i/lf", worktree: "w/crlf", attributes: "attr/" };
 const EOL_CRLF_STATE: EolRecord = { index: "i/lf", worktree: "w/crlf", attributes: "attr/text eol=crlf" };
 const EOL_LF_STATE: EolRecord = { index: "i/lf", worktree: "w/lf", attributes: "attr/text eol=lf" };
+/** `eol-lf.txt` once a landing installs `text eol=crlf` for it: stored LF, checked out CRLF. */
+const EOL_LF_TO_CRLF_STATE: EolRecord = { index: "i/lf", worktree: "w/crlf", attributes: "attr/text eol=crlf" };
 
 /** The fixture checkout every test lands into. */
 const BASE_FILES: Record<string, Bytes> = {
@@ -544,13 +555,13 @@ const OVERLAP_USER = "alpha\r\nbravo line\r\ncharlie line\r\nuser rewrote delta\
  *  unchanged CRLF suffix, and a final CRLF. Comparing the whole file is what makes
  *  LF or mixed endings, a whole-file block, or displaced context fail — a marker
  *  regex alone accepts all three. */
-function expectedOverlapConflict(taskId: string): Buffer {
+function expectedOverlapConflict(taskId: string, label = "subtask"): Buffer {
   return bytes([
     "alpha\r\nbravo line\r\ncharlie line\r\n",
     "<<<<<<< current workspace\r\nuser rewrote delta\r\n",
     "||||||| subtask base\r\ndelta line\r\n",
     "=======\r\nworker rewrote delta\r\n",
-    `>>>>>>> subtask ${taskId}\r\n`,
+    `>>>>>>> ${label} ${taskId}\r\n`,
     "echo line\r\n",
   ].join(""));
 }
@@ -648,6 +659,92 @@ test("reviewed landing does not treat an old EOL rule as proof that a -text resu
   const contents = await readFile(join(fixture.repo, "eol-crlf.txt"));
   assert.ok(contents.includes(bytes(concurrent)), "the user's CRLF bytes survive in the current side");
   assert.ok(contents.includes(bytes(worker)), "the worker's LF bytes survive in the result side");
+});
+
+test("ordinary reviewed landing applies a clean edit with the CRLF bytes of the rule it installs", async (t) => {
+  // One transaction edits a clean path and the rule that governs it. Git stores
+  // the result as LF and checks it out as CRLF, so the landing renders with the
+  // rule it is installing — not with the `eol=lf` rule still on disk, and not
+  // with raw LF bytes merely because a `.gitattributes` path is in the transfer.
+  const fixture = await startFixture(t, "attr-install-crlf", [{
+    sentinel: "ATTR-INSTALL-CRLF",
+    workerFiles: { ".gitattributes": GITATTRIBUTES_LF_TO_CRLF, "eol-lf.txt": WORKER_LF_EDIT },
+  }], { passingReviewer: true });
+  await assertCleanLanded(fixture, "reviewed rule-change landing", {
+    reason: "a clean edit beside its own rule change is not source drift",
+    subject: "the file landed under the installed rule", path: "eol-lf.txt", expected: WORKER_LF_EDIT_CRLF,
+    eol: EOL_LF_TO_CRLF_STATE, crlfCheckout: true, reviewed: true,
+  });
+  // Landing installs files and never stages: the stored blob is still the base
+  // content, which is the `i/lf` side of the new rule's CRLF checkout above.
+  assert.deepEqual(await gitBytes(fixture.repo, "cat-file", "-p", ":eol-lf.txt"), bytes(EOL_LF_TEXT));
+  // The rule file is itself a text file of this `core.autocrlf=true` checkout,
+  // so Git's own checkout of it is CRLF and so is the landing: `attr/` is empty
+  // for `.gitattributes` and autocrlf converts. The view still names the LF
+  // blob it installs, which resolves the same rules — Git's attribute parser
+  // ignores the trailing carriage return — so the rendered rule file cannot
+  // disagree with the rules that rendered the files beside it.
+  assert.deepEqual(await readFile(join(fixture.repo, ".gitattributes")),
+    bytes(GITATTRIBUTES_LF_TO_CRLF.replace(/\n/g, "\r\n")),
+    "the installed rule file lands with this checkout's own CRLF bytes");
+  assert.deepEqual(await eolRecord(fixture.repo, ".gitattributes"),
+    { index: "i/lf", worktree: "w/crlf", attributes: "attr/" } satisfies EolRecord);
+});
+
+test("a comment-only .gitattributes edit does not force an otherwise CRLF path to LF", async (t) => {
+  // Nothing about the rules changes, yet a `.gitattributes` path is in the
+  // transfer: the governed path still lands with the exact CRLF bytes its
+  // unchanged `text eol=crlf` rule has always produced.
+  const edited = "crlf one\ncrlf two\ncrlf three\nworker added\n";
+  const fixture = await startFixture(t, "attr-comment-only", [{
+    sentinel: "ATTR-COMMENT-ONLY",
+    workerFiles: { ".gitattributes": GITATTRIBUTES_COMMENTED, "eol-crlf.txt": edited },
+  }]);
+  await assertCleanLanded(fixture, "comment-only attribute landing", {
+    reason: "a comment-only rule edit is not source drift", subject: "the file under its unchanged rule",
+    path: "eol-crlf.txt", expected: "crlf one\r\ncrlf two\r\ncrlf three\r\nworker added\r\n",
+    eol: EOL_CRLF_STATE, crlfCheckout: true,
+  });
+});
+
+test("force merge lands a clean rule-change edit with CRLF bytes beside an unrelated conflict", async (t) => {
+  // The reported mixed transfer: one path really conflicts while the same
+  // transaction installs a new rule for another. The clean path must land with
+  // the installed rule's bytes, and the conflicted one must keep the checkout's
+  // CRLF markers rather than the stored blob's LF ones.
+  const fixture = await startFixture(t, "mixed-rule-change", [{
+    sentinel: "MIXED-RULE-CHANGE",
+    workerFiles: {
+      ".gitattributes": GITATTRIBUTES_LF_TO_CRLF,
+      "eol-lf.txt": WORKER_LF_EDIT,
+      "notes.txt": OVERLAP_WORKER,
+    },
+    sourceFiles: { "<repo>/notes.txt": OVERLAP_USER },
+    holdMs: 30_000,
+  }]);
+  const { repo, controller, started, taskId } = fixture;
+  await waitForWorkerEdit(fixture, ".gitattributes", "eol-lf.txt text eol=crlf");
+  await waitForWorkerEdit(fixture, "eol-lf.txt", "worker added");
+  await waitForWorkerEdit(fixture, "notes.txt", "worker rewrote delta");
+  const interrupted = await controller.interrupt({
+    executionId: started.executionId, taskId, mode: "interrupt_as_failure", instructionId: "mixed-rule-interrupt", actor: "user",
+  });
+  assert.equal(interrupted.tasks[0]?.state, "interrupted");
+
+  const merged = await controller.forceMerge({
+    executionId: started.executionId, taskId, mergeAnyhow: false, instructionId: "mixed-rule-merge", actor: "user",
+  });
+  assert.equal(merged.tasks[0]?.state, "conflicted", "the unrelated overlap still gates for a human");
+  assert.deepEqual([...(merged.conflictGate?.paths ?? [])], ["notes.txt"]);
+
+  // The clean path transferred alongside that conflict is not raw: it carries
+  // the exact bytes of the `text eol=crlf` rule this same landing installs.
+  assert.deepEqual(await readFile(join(repo, "eol-lf.txt")), bytes(WORKER_LF_EDIT_CRLF),
+    "a clean path beside a conflict still gets the installed rule's checkout bytes");
+  assert.deepEqual(await eolRecord(repo, "eol-lf.txt"), EOL_LF_TO_CRLF_STATE);
+  // And the conflict's markers follow the checkout's CRLF endings.
+  assert.deepEqual(await readFile(join(repo, "notes.txt")), expectedOverlapConflict(taskId, "forced subtask"),
+    "one minimal labeled diff3 block in CRLF, unchanged by the attribute install");
 });
 
 test("an LF diff3 conflict preserves a carriage return stored in the worker blob", async (t) => {

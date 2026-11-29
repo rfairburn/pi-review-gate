@@ -1,16 +1,19 @@
-import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { constants, createWriteStream } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { chmod, copyFile, link, lstat, mkdir, open, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { WaveCaptureResult } from "./wave-repository";
-import type { LandingPath, LandingPlan, TreeEntry } from "./wave-landing";
-import { validatePathSafe } from "./wave-landing";
+import type { LandingPath, LandingPlan } from "./wave-landing";
+import type { EolCheckoutInput, EolCheckoutResult } from "./landing-eol-batch";
+import { changesGoverningAttrs, inspectSourceFile, objectHashForOid, validatePathSafe, withLandingCheckouts } from "./wave-landing";
 
 const execFileAsync = promisify(execFile);
 const MAX_CONFLICT_BYTES = 32 * 1024 * 1024;
 const MAX_MERGED_BYTES = MAX_CONFLICT_BYTES * 4;
+const NEWLINE = Buffer.from("\n", "utf8");
+const EMPTY = Buffer.alloc(0);
 
 export interface MaterializedConflictResult {
   paths: string[];
@@ -49,6 +52,8 @@ export interface MaterializeLandingConflictsOptions {
 
 /** @internal Per-invocation fault hooks used by landing regression tests. */
 export interface MaterializeConflictHooks {
+  /** Test seam after staging and before the clean-path write fence. */
+  beforeCleanInstall?: (path: string) => Promise<void> | void;
   /** Invoked immediately before a sidecar's final install step, with the
    * chosen destination. Throwing — or occupying the destination — simulates
    * a late collision so the no-overwrite guard and its rollback can be
@@ -76,11 +81,18 @@ interface PreparedPath {
   backupMode: number;
   kind: "file" | "symlink" | "delete" | "sidecar" | "preserve";
   conflicted: boolean;
+  /** Clean-path write fence, bound to the planner's raw observation. */
+  revalidate?: () => Promise<void>;
+  /** Exact clean install owned by this transaction (null for a deletion). */
+  installedFingerprint?: string | null;
   /** Worker-side tree mode for preserved non-text representations. */
   workerMode?: string;
   /** Concrete limit that kept this path from carrying text markers. */
   limit?: string;
 }
+
+type StoredSide = { raw: EolCheckoutResult; checkout?: EolCheckoutResult };
+type ConflictSides = { base?: StoredSide; result?: StoredSide };
 
 /**
  * Materialize ordinary diff3 conflict markers while preserving the exact
@@ -109,6 +121,46 @@ export async function materializeLandingConflicts(
 ): Promise<MaterializedConflictResult> {
   if (plan.conflicts.length === 0) throw new Error("Landing plan has no conflicts to materialize.");
   const sourceRoot = await realSourceRoot(capture, plan);
+  const replacing = new Set(plan.paths.filter(({ action }) => action !== "already_applied").map(({ path }) => path));
+  const requests: EolCheckoutInput[] = [];
+  const slots: Array<{ sides: ConflictSides; side: keyof ConflictSides; raw: number; checkout?: number }> = [];
+  const sources = new Map<string, ConflictSides>();
+  for (const entry of plan.paths) {
+    if (entry.action === "already_applied") continue;
+    validatePathSafe(entry.path);
+    const sides: ConflictSides = {};
+    sources.set(entry.path, sides);
+    for (const side of ["base", "result"] as const) {
+      if (side === "base" && entry.action !== "conflict") continue;
+      const tree = entry[side];
+      if (!tree?.blobId) continue;
+      const raw = requests.push({ path: entry.path, oid: tree.blobId, rawOnly: true }) - 1;
+      const checkout = tree.mode !== "120000" && !changesGoverningAttrs(entry.path, replacing)
+        ? requests.push({ path: entry.path, oid: tree.blobId, detectCrlf: entry.action === "conflict" }) - 1 : undefined;
+      slots.push({ sides, side, raw, checkout });
+    }
+  }
+  return withLandingCheckouts(capture, sourceRoot, requests, async (outputs) => {
+    for (const { sides, side, raw, checkout } of slots) {
+      const stored = outputs[raw]!;
+      if (!stored.out || stored.outOid !== requests[raw]!.oid) {
+        throw new Error(`Integrated blob content does not match its object ID for ${stored.path}.`);
+      }
+      sides[side] = { raw: stored, checkout: checkout === undefined ? undefined : outputs[checkout] };
+    }
+    return materializePreparedPlan(capture, plan, label, options, hooks, sourceRoot, sources);
+  });
+}
+
+async function materializePreparedPlan(
+  capture: WaveCaptureResult,
+  plan: LandingPlan,
+  label: string,
+  options: MaterializeLandingConflictsOptions,
+  hooks: MaterializeConflictHooks,
+  sourceRoot: string,
+  sources: ReadonlyMap<string, ConflictSides>,
+): Promise<MaterializedConflictResult> {
   // #126: classify every conflicted path up front so a refusal or record names
   // all affected paths and their concrete limits instead of failing on the
   // first. Ordinary text conflicts materialize markers; with the approved
@@ -118,7 +170,7 @@ export async function materializeLandingConflicts(
   // or a recorded deletion intent. Without those options every non-text
   // conflict stays fail-closed — nothing is transferred when any path cannot
   // be represented.
-  const representations = await classifyConflictRepresentations(capture, sourceRoot, plan, options);
+  const representations = await classifyConflictRepresentations(sourceRoot, plan, options, sources);
   const blocked = [...representations.entries()].filter(([, representation]) => representation.kind === "blocked");
   if (blocked.length > 0) {
     throw new Error(
@@ -164,22 +216,37 @@ export async function materializeLandingConflicts(
   for (const entry of plan.paths) {
     if (entry.action === "already_applied") continue;
     prepared.push(entry.action === "conflict"
-      ? await prepareConflictPath(capture, sourceRoot, entry, label, stagedDir, backupDir, reserved, representations.get(entry.path))
-      : await prepareAppliedPath(capture, sourceRoot, entry, stagedDir, backupDir, streamCleanBlobs));
+      ? await prepareConflictPath(sourceRoot, entry, label, stagedDir, backupDir, reserved, representations.get(entry.path), sources.get(entry.path)!)
+      : await prepareAppliedPath(capture, sourceRoot, entry, backupDir, streamCleanBlobs, sources.get(entry.path)!.result));
   }
 
   const installed: PreparedPath[] = [];
+  // Finish fenced clean writes before publishing conflict outputs. A clean
+  // drift refusal must not roll back markers or sidecars a writer already saw.
+  const installOrder = [
+    ...prepared.filter((item) => !item.conflicted),
+    ...prepared.filter((item) => item.conflicted),
+  ];
   try {
-    for (const item of prepared) {
+    for (const item of installOrder) {
       if (item.kind === "preserve") continue; // record-only: nothing is installed
       await ensureSafeParent(sourceRoot, item.path);
       await mkdir(dirname(item.destination!), { recursive: true });
+      if (!item.conflicted) await hooks.beforeCleanInstall?.(item.path);
       await installPrepared(item, hooks);
       installed.push(item);
     }
   } catch (error) {
+    const rollbackErrors: string[] = [];
     for (const item of installed.reverse()) {
-      await restorePrepared(item).catch(() => undefined);
+      try {
+        await restorePrepared(item, sourceRoot);
+      } catch (rollbackError) {
+        rollbackErrors.push(`${item.path}: ${String(rollbackError)}`);
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      throw new Error(`${String(error)} Rollback incomplete; artifacts retained at ${recoveryDir}: ${rollbackErrors.join("; ")}`, { cause: error });
     }
     throw error;
   }
@@ -248,10 +315,10 @@ type ConflictRepresentation =
   | { kind: "blocked"; limit: string };
 
 async function classifyConflictRepresentations(
-  capture: WaveCaptureResult,
   sourceRoot: string,
   plan: LandingPlan,
   options: MaterializeLandingConflictsOptions,
+  sources: ReadonlyMap<string, ConflictSides>,
 ): Promise<Map<string, ConflictRepresentation>> {
   const out = new Map<string, ConflictRepresentation>();
   for (const entry of plan.paths) {
@@ -284,9 +351,7 @@ async function classifyConflictRepresentations(
         oversized.push(`current workspace content is ${stat.size} bytes (limit ${MAX_CONFLICT_BYTES})`);
       }
       for (const side of ["base", "result"] as const) {
-        const blobId = entry[side]?.blobId;
-        if (!blobId) continue;
-        const size = await blobSize(capture.repositoryPath, blobId);
+        const size = sources.get(entry.path)?.[side]?.raw.size ?? 0;
         if (size > MAX_CONFLICT_BYTES) oversized.push(`${side} content is ${size} bytes (limit ${MAX_CONFLICT_BYTES})`);
       }
       if (oversized.length > 0) limit = oversized.join("; ");
@@ -296,9 +361,8 @@ async function classifyConflictRepresentations(
     const binarySides: string[] = [];
     if (!limit && stat && (await readFile(destination)).includes(0)) binarySides.push("current workspace");
     if (!limit) for (const side of ["base", "result"] as const) {
-      const treeEntry = entry[side];
-      if (!treeEntry?.blobId) continue;
-      if ((await blob(capture.repositoryPath, treeEntry)).includes(0)) binarySides.push(side);
+      const blob = sources.get(entry.path)?.[side]?.raw.out;
+      if (blob && (await readFile(blob)).includes(0)) binarySides.push(side);
     }
 
     if (binarySides.length > 0) {
@@ -371,25 +435,15 @@ async function chooseSidecarPath(
   throw new Error(`No free sidecar name could be found alongside ${entryPath}.`);
 }
 
-/** Blob size in bytes via `git cat-file -s` (no content transfer). */
-async function blobSize(repositoryPath: string, blobId: string): Promise<number> {
-  const { stdout } = await execFileAsync("git", ["cat-file", "-s", blobId], {
-    cwd: repositoryPath,
-    encoding: "utf8",
-  });
-  const size = Number(stdout.trim());
-  return Number.isFinite(size) ? size : MAX_CONFLICT_BYTES + 1;
-}
-
 async function prepareConflictPath(
-  capture: WaveCaptureResult,
   sourceRoot: string,
   entry: LandingPath,
   label: string,
   stagedDir: string,
   backupDir: string,
   reserved: Set<string>,
-  representation?: ConflictRepresentation,
+  representation: ConflictRepresentation | undefined,
+  sides: ConflictSides,
 ): Promise<PreparedPath> {
   validatePathSafe(entry.path);
   const destination = resolve(sourceRoot, entry.path);
@@ -426,9 +480,7 @@ async function prepareConflictPath(
     // to disk so preserved content is not capped at the text-materialization
     // size limit.
     if (!entry.result?.blobId) throw new Error(`Binary conflict without a worker version cannot be sidecarred for ${entry.path}.`);
-    const token = randomUUID();
-    const staged = join(stagedDir, `${token}.result`);
-    await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged);
+    const staged = sides.result!.raw.out!;
     const sidecarDestination = await chooseSidecarPath(sourceRoot, entry.path, entry.result.blobId, reserved);
     // Reserve the chosen name (and its case-folded twin) immediately so a
     // later sidecar in this same call cannot pick it either.
@@ -450,8 +502,8 @@ async function prepareConflictPath(
   }
 
   const current = stat ? await readFile(destination) : Buffer.alloc(0);
-  const base = await blob(capture.repositoryPath, entry.base);
-  const result = await blob(capture.repositoryPath, entry.result);
+  const base = sides.base?.raw.out ? await readFile(sides.base.raw.out) : EMPTY;
+  const result = sides.result?.raw.out ? await readFile(sides.result.raw.out) : EMPTY;
   for (const [side, content] of [["current", current], ["base", base], ["result", result]] as const) {
     if (content.length > MAX_CONFLICT_BYTES) throw new Error(`${side} content is too large to materialize safely for ${entry.path}.`);
     if (content.includes(0)) throw new Error(`Binary ${side} content cannot carry text conflict markers for ${entry.path}.`);
@@ -460,15 +512,38 @@ async function prepareConflictPath(
     throw new Error(`Symlink conflict cannot carry ordinary text markers for ${entry.path}.`);
   }
 
+  // Use Git's checkout form for stored sides, never clean an already-stored
+  // blob. If Git leaves a mixed side alone (or has not proved conversion),
+  // preserve all the raw sides instead of rewriting their literal CRs.
+  const rendered = await Promise.all([sides.base, sides.result].map(async (side) =>
+    side?.checkout?.out && side.checkout.size <= MAX_MERGED_BYTES ? readFile(side.checkout.out) : null));
+  const renderWorktreeEol = (sides.base || sides.result)
+    && (!sides.base || (rendered[0] !== null && sides.base.checkout?.crlf === true))
+    && (!sides.result || (rendered[1] !== null && sides.result.checkout?.crlf === true))
+    && rendered.every((bytes) => !bytes || !hasBareLf(bytes))
+    && (!current.includes(0x0d) || !hasBareLf(current));
+  const mergeSides = renderWorktreeEol
+    ? [fillCrlfSeparators(current), rendered[0] ?? EMPTY, rendered[1] ?? EMPTY]
+    : [current, base, result];
+  // Shield a literal CR at EOF from a newline added by merge-file or fallback.
+  let terminalCrTag: Buffer | undefined;
+  if (renderWorktreeEol && mergeSides.some((side) => side.at(-1) === 0x0d)) {
+    do {
+      terminalCrTag = Buffer.from(`\x01${randomUUID()}\x02`);
+    } while (mergeSides.some((side) => side.includes(terminalCrTag!)) || label.includes(terminalCrTag.toString()));
+  }
+  const [mergeCurrent, mergeBase, mergeResult] = mergeSides.map((side) =>
+    terminalCrTag && side.at(-1) === 0x0d ? Buffer.concat([side, terminalCrTag]) : side);
+
   const token = randomUUID();
   const currentPath = join(stagedDir, `${token}.current`);
   const basePath = join(stagedDir, `${token}.base`);
   const resultPath = join(stagedDir, `${token}.result`);
   const staged = join(stagedDir, `${token}.merged`);
   await Promise.all([
-    writeFile(currentPath, current),
-    writeFile(basePath, base),
-    writeFile(resultPath, result),
+    writeFile(currentPath, mergeCurrent),
+    writeFile(basePath, mergeBase),
+    writeFile(resultPath, mergeResult),
   ]);
   let merged: Buffer;
   let hasConflicts = false;
@@ -502,19 +577,25 @@ async function prepareConflictPath(
     throw new Error(`Missing conflict markers in git merge-file output for ${entry.path}.`);
   }
   if (!mergedText.includes("<<<<<<< current workspace")) {
-    merged = Buffer.from([
-      "<<<<<<< current workspace\n",
-      current.toString("utf8"),
-      current.length > 0 && current.at(-1) !== 10 ? "\n" : "",
-      "||||||| subtask base\n",
-      base.toString("utf8"),
-      base.length > 0 && base.at(-1) !== 10 ? "\n" : "",
-      "=======\n",
-      result.toString("utf8"),
-      result.length > 0 && result.at(-1) !== 10 ? "\n" : "",
-      `>>>>>>> ${label}\n`,
-    ].join(""), "utf8");
+    // A path the landing plan classified as a conflict always carries markers,
+    // even when merge-file merged the sides cleanly. The three sides are spliced
+    // in as their own bytes — only the marker lines are encoded — so content
+    // that is not valid UTF-8 survives the fallback unchanged (#806).
+    merged = Buffer.concat([
+      Buffer.from("<<<<<<< current workspace\n", "utf8"),
+      mergeCurrent,
+      mergeCurrent.length > 0 && mergeCurrent.at(-1) !== 10 ? NEWLINE : EMPTY,
+      Buffer.from("||||||| subtask base\n", "utf8"),
+      mergeBase,
+      mergeBase.length > 0 && mergeBase.at(-1) !== 10 ? NEWLINE : EMPTY,
+      Buffer.from("=======\n", "utf8"),
+      mergeResult,
+      mergeResult.length > 0 && mergeResult.at(-1) !== 10 ? NEWLINE : EMPTY,
+      Buffer.from(`>>>>>>> ${label}\n`, "utf8"),
+    ]);
   }
+  if (renderWorktreeEol) merged = fillCrlfSeparators(merged);
+  if (terminalCrTag) merged = removeTerminalCrTags(merged, terminalCrTag);
   await writeFile(staged, merged, { mode: 0o600 });
 
   let backup: string | undefined;
@@ -535,18 +616,55 @@ async function prepareConflictPath(
   };
 }
 
+function hasBareLf(bytes: Buffer): boolean {
+  return bytes.some((byte, i) => byte === 0x0a && bytes[i - 1] !== 0x0d);
+}
+
+/** Supply missing CRs in conflict delimiters only after Git proved the format. */
+function fillCrlfSeparators(bytes: Buffer): Buffer {
+  if (!hasBareLf(bytes)) return bytes;
+  const out = Buffer.alloc(bytes.length * 2);
+  let written = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0x0a && bytes[i - 1] !== 0x0d) out[written++] = 0x0d;
+    out[written++] = bytes[i]!;
+  }
+  return out.subarray(0, written);
+}
+
+function removeTerminalCrTags(bytes: Buffer, tag: Buffer): Buffer {
+  let read = 0;
+  let written = 0;
+  for (let next = bytes.indexOf(tag); next !== -1; next = bytes.indexOf(tag, read)) {
+    written += bytes.copy(bytes, written, read, next);
+    read = next + tag.length;
+  }
+  written += bytes.copy(bytes, written, read);
+  return bytes.subarray(0, written);
+}
+
 async function prepareAppliedPath(
   capture: WaveCaptureResult,
   sourceRoot: string,
   entry: LandingPath,
-  stagedDir: string,
   backupDir: string,
   streamCleanBlobs: boolean,
+  result: StoredSide | undefined,
 ): Promise<PreparedPath> {
   validatePathSafe(entry.path);
   const destination = resolve(sourceRoot, entry.path);
   if (!inside(sourceRoot, destination)) throw new Error(`Landing path escapes source root: ${entry.path}`);
   await ensureSafeParent(sourceRoot, entry.path);
+  const objectHash = objectHashForOid(capture.baseCommit);
+  const expected = entry.applySource;
+  const revalidate = async () => {
+    const current = await inspectSourceFile(sourceRoot, entry.path, objectHash);
+    if (expected === undefined || (expected === null ? current !== null
+      : current?.blobId !== expected.blobId || current.mode !== expected.mode)) {
+      throw new Error(`Path drift: ${entry.path} changed after landing planning.`);
+    }
+  };
+  await revalidate();
   const stat = await lstat(destination).catch(() => undefined);
   if (stat && !stat.isFile() && !stat.isSymbolicLink()) {
     throw new Error(`Cannot transactionally apply a clean file result over non-file path: ${entry.path}`);
@@ -571,20 +689,14 @@ async function prepareAppliedPath(
       backupMode: stat ? stat.mode & 0o777 : 0o644,
       kind: "delete",
       conflicted: false,
+      revalidate,
     };
   }
-  const staged = join(stagedDir, `${token}.result`);
-  // Symlink targets and ordinary reviewed landing keep the bounded read. For
-  // explicit force-merge, a nonconflicting regular file is a plain byte copy
-  // that carries no text markers, so stream it to staging without the
-  // marker-materialization size limit (partial files are removed on failure).
-  if (!streamCleanBlobs || entry.result.mode === "120000" || !entry.result.blobId) {
-    const content = await blob(capture.repositoryPath, entry.result);
-    if (content.length > MAX_CONFLICT_BYTES) throw new Error(`Clean result is too large to apply transactionally for ${entry.path}.`);
-    await writeFile(staged, content, { mode: 0o600 });
-  } else {
-    await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged);
+  if (!result?.raw.out) throw new Error(`Missing staged blob for ${entry.path}.`);
+  if ((!streamCleanBlobs || entry.result.mode === "120000") && result.raw.size > MAX_CONFLICT_BYTES) {
+    throw new Error(`Clean result is too large to apply transactionally for ${entry.path}.`);
   }
+  const staged = result.checkout?.out ?? result.raw.out;
   return {
     path: entry.path,
     destination,
@@ -596,6 +708,7 @@ async function prepareAppliedPath(
     backupMode: stat ? stat.mode & 0o777 : 0o644,
     kind: entry.result.mode === "120000" ? "symlink" : "file",
     conflicted: false,
+    revalidate,
   };
 }
 
@@ -603,7 +716,9 @@ async function installPrepared(item: PreparedPath, hooks: MaterializeConflictHoo
   if (item.kind === "preserve") return; // record-only: nothing is installed
   if (!item.destination) throw new Error(`Prepared landing destination is missing for ${item.path}.`);
   if (item.kind === "delete") {
+    await item.revalidate?.();
     await rm(item.destination, { force: true });
+    item.installedFingerprint = null;
     return;
   }
   if (!item.staged) throw new Error(`Prepared landing content is missing for ${item.path}.`);
@@ -651,6 +766,14 @@ async function installPrepared(item: PreparedPath, hooks: MaterializeConflictHoo
       await rm(install, { force: true }).catch(() => undefined);
       return;
     }
+    if (item.revalidate) {
+      // Fingerprint the temp we are about to rename, not the destination:
+      // another writer could change the destination as soon as it appears.
+      const fingerprint = await rawInstallFingerprint(install);
+      if (fingerprint === null) throw new Error(`Missing staged install for ${item.path}`);
+      item.installedFingerprint = fingerprint;
+      await item.revalidate();
+    }
     await rename(install, item.destination);
   } catch (error) {
     // Never leave the same-directory temp behind when an install fails.
@@ -659,10 +782,47 @@ async function installPrepared(item: PreparedPath, hooks: MaterializeConflictHoo
   }
 }
 
-async function restorePrepared(item: PreparedPath): Promise<void> {
+async function rawInstallFingerprint(path: string): Promise<string | null> {
+  const stat = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (stat === null) return null;
+  const identity = `${stat.dev}:${stat.ino}:${stat.mode}`;
+  const hash = createHash("sha256");
+  if (stat.isSymbolicLink()) {
+    hash.update(await readlink(path, { encoding: "buffer" }));
+  } else {
+    if (!stat.isFile()) throw new Error(`Not a regular file: ${path}`);
+    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = await file.stat({ bigint: true });
+      if (!opened.isFile() || `${opened.dev}:${opened.ino}:${opened.mode}` !== identity) {
+        throw new Error(`File changed while opening: ${path}`);
+      }
+      for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+    } finally {
+      await file.close();
+    }
+  }
+  const after = await lstat(path, { bigint: true });
+  if (`${after.dev}:${after.ino}:${after.mode}` !== identity || after.size !== stat.size
+    || after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs) {
+    throw new Error(`File changed while reading: ${path}`);
+  }
+  return `${identity}:${hash.digest("hex")}`;
+}
+
+async function restorePrepared(item: PreparedPath, sourceRoot: string): Promise<void> {
   // Record-only entries installed nothing; any other missing destination means
   // there is nothing to roll back either.
   if (item.kind === "preserve" || !item.destination) return;
+  if (item.revalidate) {
+    await ensureSafeParent(sourceRoot, item.path);
+    if (await rawInstallFingerprint(item.destination) !== item.installedFingerprint) {
+      throw new Error("Destination changed after install; preserving the current path and its backup");
+    }
+  }
   await rm(item.destination, { force: true });
   if (!item.existed) return;
   if (item.backupLinkTarget !== undefined) {
@@ -672,64 +832,6 @@ async function restorePrepared(item: PreparedPath): Promise<void> {
   if (!item.backup) throw new Error(`Conflict rollback backup is missing for ${item.path}.`);
   await copyFile(item.backup, item.destination);
   await chmod(item.destination, item.backupMode);
-}
-
-async function blob(repositoryPath: string, entry: TreeEntry | null): Promise<Buffer> {
-  if (!entry?.blobId) return Buffer.alloc(0);
-  const output = await execFileAsync("git", ["cat-file", "blob", entry.blobId], {
-    cwd: repositoryPath,
-    encoding: "buffer",
-    maxBuffer: MAX_CONFLICT_BYTES + 1,
-  });
-  return output.stdout;
-}
-
-/** Stream a blob straight to a staged file without buffering it in memory:
- * preserved worker content may exceed the text-materialization size limit.
- * Fails closed — the partial file is removed — on any git or I/O error. */
-async function streamBlobToStaged(repositoryPath: string, blobId: string, destination: string): Promise<void> {
-  const child = spawn("git", ["cat-file", "blob", blobId], { cwd: repositoryPath });
-  let stderr = "";
-  child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
-  // Register the exit-code promise before awaiting the stream so a signal- or
-  // OOM-terminated git (no normal exit code) cannot fire `close` before the
-  // listener attaches and hang the force-merge while it holds the source-mutation
-  // lease. The listener is attached synchronously right after spawn, so no
-  // `close` event can be missed.
-  const exited = new Promise<number | null>((resolveCode) => {
-    child.once("close", (code) => resolveCode(code));
-  });
-  try {
-    await new Promise<void>((resolveStream, rejectStream) => {
-      const out = createWriteStream(destination, { mode: 0o600 });
-      let settled = false;
-      const settle = (error?: Error | null) => {
-        if (settled) return;
-        settled = true;
-        child.kill();
-        if (error) {
-          void rm(destination, { force: true }).catch(() => undefined);
-          rejectStream(error);
-        } else {
-          resolveStream();
-        }
-      };
-      out.on("finish", () => resolveStream());
-      out.on("error", (error) => settle(error));
-      child.stdout.on("error", (error) => settle(error));
-      child.on("error", (error) => settle(error));
-      child.stdout.pipe(out);
-    });
-    // A non-zero or signal exit means git failed; the partial file must not be kept.
-    const code = await exited;
-    if (code !== 0) {
-      throw new Error(`git cat-file blob ${blobId.slice(0, 12)} failed (exit ${code ?? "signal"}): ${stderr.trim() || "no diagnostic"}`);
-    }
-  } catch (error) {
-    child.kill();
-    await rm(destination, { force: true }).catch(() => undefined);
-    throw error;
-  }
 }
 
 async function realSourceRoot(capture: WaveCaptureResult, plan: LandingPlan): Promise<string> {

@@ -7,7 +7,9 @@ import { promisify } from "node:util";
 import type { WaveCaptureResult } from "./wave-repository";
 import type { LandingPath, LandingPlan } from "./wave-landing";
 import type { EolCheckoutInput, EolCheckoutResult } from "./landing-eol-batch";
-import { changesGoverningAttrs, inspectSourceFile, objectHashForOid, validatePathSafe, withLandingCheckouts } from "./wave-landing";
+import {
+  changesGoverningAttrs, inspectSourceFile, landingAttrChanges, objectHashForOid, validatePathSafe, withLandingCheckouts,
+} from "./wave-landing";
 
 const execFileAsync = promisify(execFile);
 const MAX_CONFLICT_BYTES = 32 * 1024 * 1024;
@@ -121,7 +123,12 @@ export async function materializeLandingConflicts(
 ): Promise<MaterializedConflictResult> {
   if (plan.conflicts.length === 0) throw new Error("Landing plan has no conflicts to materialize.");
   const sourceRoot = await realSourceRoot(capture, plan);
-  const replacing = new Set(plan.paths.filter(({ action }) => action !== "already_applied").map(({ path }) => path));
+  // Every path this transaction still has to install, including a conflict it
+  // will only mark up. A clean `.gitattributes` among them governs rendering
+  // with the rule it installs; a conflicted one decides nothing, so the paths
+  // it governs keep their raw bytes.
+  const installing = plan.paths.filter(({ action }) => action !== "already_applied");
+  const { changes: attrChanges, unknown: undecidedAttrs } = landingAttrChanges(installing);
   const requests: EolCheckoutInput[] = [];
   const slots: Array<{ sides: ConflictSides; side: keyof ConflictSides; raw: number; checkout?: number }> = [];
   const sources = new Map<string, ConflictSides>();
@@ -135,7 +142,7 @@ export async function materializeLandingConflicts(
       const tree = entry[side];
       if (!tree?.blobId) continue;
       const raw = requests.push({ path: entry.path, oid: tree.blobId, rawOnly: true }) - 1;
-      const checkout = tree.mode !== "120000" && !changesGoverningAttrs(entry.path, replacing)
+      const checkout = tree.mode !== "120000" && !changesGoverningAttrs(entry.path, undecidedAttrs)
         ? requests.push({ path: entry.path, oid: tree.blobId, detectCrlf: entry.action === "conflict" }) - 1 : undefined;
       slots.push({ sides, side, raw, checkout });
     }
@@ -149,7 +156,7 @@ export async function materializeLandingConflicts(
       sides[side] = { raw: stored, checkout: checkout === undefined ? undefined : outputs[checkout] };
     }
     return materializePreparedPlan(capture, plan, label, options, hooks, sourceRoot, sources);
-  });
+  }, undefined, attrChanges, undecidedAttrs);
 }
 
 async function materializePreparedPlan(

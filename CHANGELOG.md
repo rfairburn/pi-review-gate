@@ -15,6 +15,16 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.348]
+
+### Fixed
+
+- **Subtask landing with changed Git attributes (#849):** ordinary landing and
+  force merge render clean files with the rules the same transfer installs,
+  including changes to the file named by `core.attributesFile`. Unresolved rules
+  still fall back to raw bytes. Retrying an already-applied CRLF checkout no
+  longer reports conflicts solely because the installed attributes use CRLF.
+
 ## [0.1.0-dev.347]
 
 No notable changes.

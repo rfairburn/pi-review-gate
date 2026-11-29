@@ -12,7 +12,13 @@ import { readSourceRootIdentity, type WaveCaptureResult } from "./wave-repositor
 import { integrationRefName } from "./wave-worktrees";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
 import { readCheckoutEolConfig } from "./checkout-eol-config";
-import { createLandingEolBatch, type EolCheckoutInput, type EolCheckoutResult } from "./landing-eol-batch";
+import {
+  createLandingEolBatch,
+  pendingChangesAffectConfiguredAttrs,
+  type EolAttrChange,
+  type EolCheckoutInput,
+  type EolCheckoutResult,
+} from "./landing-eol-batch";
 
 const execFileAsync = promisify(execFile);
 const readlinkBuffer = promisify(fsReadlink);
@@ -652,7 +658,33 @@ export function changesGoverningAttrs(path: string, changed: ReadonlySet<string>
   return false;
 }
 
-type SourceObservation = { state: SourceState | null; canonical?: string | null } | { error: unknown };
+/**
+ * Split pending installs and deletions from paths whose final content is unknown.
+ * Only directory `.gitattributes` and Git's configured file can govern rendering;
+ * the latter may have any name, so keep every candidate until Git identifies it.
+ */
+export function landingAttrChanges(paths: Iterable<LandingPath>): {
+  readonly changes: EolAttrChange[];
+  readonly unknown: ReadonlySet<string>;
+} {
+  const changes: EolAttrChange[] = [];
+  const unknown = new Set<string>();
+  for (const { path, action, result } of paths) {
+    if (action === "already_applied") continue;
+    if (action === "conflict") unknown.add(path);
+    else if (result === null) changes.push({ path, oid: null });
+    else if (result.blobId === undefined || (result.mode !== "100644" && result.mode !== "100755")) unknown.add(path);
+    else changes.push({ path, oid: result.blobId });
+  }
+  return { changes, unknown };
+}
+
+type SourceObservation = {
+  state: SourceState | null;
+  canonical?: string | null;
+  /** Every carriage return is part of a CRLF line ending. */
+  plainCrlf?: boolean;
+} | { error: unknown };
 
 function pendingRuleChanges(
   paths: Iterable<{ path: string; result: TreeEntry | null }>,
@@ -660,12 +692,15 @@ function pendingRuleChanges(
 ): Set<string> {
   const changes = new Set<string>();
   for (const { path, result } of paths) {
-    if (path !== ".gitattributes" && !path.endsWith("/.gitattributes")) continue;
     const observed = observations.get(path);
     if (observed && "state" in observed) {
       const current = observed.state;
+      // An already-installed CRLF copy has the same attribute lines as the
+      // result blob if Git proves equivalence. Standalone CRs don't qualify.
       if (result === null ? current === null
-        : current?.blobId === result.blobId && current?.mode === result.mode) continue;
+        : current !== null && current.mode === result.mode && sourceContentMatchesBlob(
+          current, result.blobId, observed.plainCrlf ? observed.canonical : null,
+        )) continue;
     }
     changes.add(path);
   }
@@ -705,8 +740,16 @@ async function observeLandingSources(
         continue;
       }
       const data = state?.data;
-      observations.set(path, { state: state && { ...state, data: null } });
+      const observation: SourceObservation = { state: state && { ...state, data: null } };
+      observations.set(path, observation);
       if (capture.discovery.isGit && data?.includes("\r\n") && !data.includes(0)) {
+        observation.plainCrlf = true;
+        for (let pos = data.indexOf(0x0d); pos !== -1; pos = data.indexOf(0x0d, pos + 1)) {
+          if (data[pos + 1] !== 0x0a) {
+            observation.plainCrlf = false;
+            break;
+          }
+        }
         if (size + data.length > 16 * 1024 * 1024) await flush();
         inputs.push({ path, bytes: data });
         size += data.length;
@@ -727,13 +770,15 @@ export async function withLandingCheckouts<T>(
   requests: readonly EolCheckoutInput[],
   use: (results: readonly EolCheckoutResult[]) => Promise<T>,
   signal?: AbortSignal,
+  attrChanges?: readonly EolAttrChange[],
+  undecidedAttrs?: ReadonlySet<string>,
 ): Promise<T> {
   if (requests.length === 0) return use([]);
   const config = capture.discovery.isGit
     ? await readCheckoutEolConfig(sourceRoot, signal) : { autocrlf: "false", eol: "native" };
   const batch = createLandingEolBatch({
     sourceRoot, config, signal, objectFormat: objectHashForOid(capture.baseCommit),
-    alternates: [join(capture.repositoryPath, "objects")],
+    alternates: [join(capture.repositoryPath, "objects")], attrChanges, undecidedAttrs,
   });
   try {
     const results = await batch.checkout(capture.discovery.isGit ? requests : requests.map((request) => ({ ...request, rawOnly: true })));
@@ -849,7 +894,10 @@ export async function planWaveLanding(
 
   // ── Step 3: Inspect source filesystem and classify each path ──
   const observations = await observeLandingSources(capture, resolvedSourceRoot, changedPaths, signal);
-  const changedRules = pendingRuleChanges(changedPaths.map((path) => ({ path, result: delta.get(path)!.result })), observations);
+  const pending = pendingRuleChanges(changedPaths.map((path) => ({ path, result: delta.get(path)!.result })), observations);
+  const configuredRuleChanges = capture.discovery.isGit
+    && [...observations.values()].some((entry) => "canonical" in entry && entry.canonical != null)
+    && await pendingChangesAffectConfiguredAttrs(resolvedSourceRoot, pending, signal);
   const paths: LandingPath[] = [];
   const conflicts: LandingConflict[] = [];
   const changedPathsList: string[] = [];
@@ -889,7 +937,7 @@ export async function planWaveLanding(
     const canonical = "canonical" in observation ? observation.canonical : null;
     // The old rule can prove the base, never an incoming result whose rule
     // could change in the same transaction (e.g. eol=crlf becoming -text).
-    const resultCanonical = changesGoverningAttrs(path, changedRules) ? null : canonical;
+    const resultCanonical = configuredRuleChanges || changesGoverningAttrs(path, pending) ? null : canonical;
 
     // ── Classify the path ──
     let action: LandingAction;
@@ -1319,7 +1367,10 @@ export async function executeWaveLanding(
 
   const objectHash = objectHashForOid(freshPlan.baseCommit);
   const observations = await observeLandingSources(capture, resolvedSourceRoot, executionPaths.map(({ path }) => path), signal);
-  const changedRules = pendingRuleChanges(executionPaths, observations);
+  const pending = pendingRuleChanges(executionPaths, observations);
+  const configuredRuleChanges = capture.discovery.isGit
+    && [...observations.values()].some((entry) => "canonical" in entry && entry.canonical != null)
+    && await pendingChangesAffectConfiguredAttrs(resolvedSourceRoot, pending, signal);
   // Pin the actual working-tree bytes for the final write fence and recovery.
   // Git equivalence classifies the path; it does not establish write ownership.
   const pinnedRawState = new Map<string, { blobId: string; mode: string }>();
@@ -1350,7 +1401,7 @@ export async function executeWaveLanding(
     }
 
     const canonical = "canonical" in observation ? observation.canonical : null;
-    const resultCanonical = changesGoverningAttrs(lp.path, changedRules) ? null : canonical;
+    const resultCanonical = configuredRuleChanges || changesGoverningAttrs(lp.path, pending) ? null : canonical;
 
     // Re-classify.
     if (current) pinnedRawState.set(lp.path, { blobId: current.blobId, mode: current.mode });
@@ -1450,10 +1501,13 @@ export async function executeWaveLanding(
 
   try {
     const writes = effectiveApplyPaths.filter((lp) => lp.result !== null);
-    const replacing = new Set(effectiveApplyPaths.map(({ path }) => path));
+    // A governing `.gitattributes` this transaction really installs no longer
+    // suppresses conversion: the batch renders with the rule it installs. Only
+    // an attribute change whose final content stays undecided keeps raw bytes.
+    const { changes: attrChanges, unknown: undecidedAttrs } = landingAttrChanges(effectiveApplyPaths);
     const requests = writes.flatMap((lp): EolCheckoutInput[] => {
       const raw = { path: lp.path, oid: lp.result!.blobId!, rawOnly: true };
-      return lp.result!.mode === "120000" || changesGoverningAttrs(lp.path, replacing)
+      return lp.result!.mode === "120000" || changesGoverningAttrs(lp.path, undecidedAttrs)
         ? [raw] : [raw, { ...raw, rawOnly: false }];
     });
     const stagingFailure = await withLandingCheckouts(capture, resolvedSourceRoot, requests, async (outputs): Promise<LandingExecutionResult | undefined> => {
@@ -1537,7 +1591,7 @@ export async function executeWaveLanding(
       tempFiles.set(lp.path, tempPath);
     }
     return undefined;
-    }, signal);
+    }, signal, attrChanges, undecidedAttrs);
     if (stagingFailure) return stagingFailure;
 
     // ── Step 5: Write atomic recovery manifest with authentication ──

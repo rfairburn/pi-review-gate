@@ -1191,6 +1191,7 @@ export async function executeWaveLanding(
     sourceRoot: resolvedSourceRoot,
     enabled: capture.discovery.isGit,
     incomingTree: { repositoryPath, treeish: integratedCommitSha },
+    replacingPaths: new Set(applyPaths.map(({ path }) => path)),
     signal,
   });
   // #806: the raw bytes observed before any mutation, pinned per existing apply
@@ -1399,7 +1400,7 @@ export async function executeWaveLanding(
         // bytes follow the checkout's own form for the path (#806), so a text
         // path in a CRLF checkout is written with the checkout's line endings
         // instead of the repository-side bytes verbatim.
-        const worktreeBytes = worktreeEolBytes(await eolPolicies.policyFor(lp.path), resultBytes);
+        const worktreeBytes = worktreeEolBytes(await eolPolicies.worktreePolicyFor(lp.path), resultBytes);
         installedRawBlobIds.set(lp.path, hashBlob(worktreeBytes, objectHash));
         await fs.writeFile(tempPath, worktreeBytes, { flag: "wx" });
         // Set the correct mode.

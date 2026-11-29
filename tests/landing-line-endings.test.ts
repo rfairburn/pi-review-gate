@@ -710,6 +710,24 @@ test("a genuinely diverged path keeps the existing path-level conflict policy ev
   await assert.rejects(controller.markClean(), /Conflict markers remain in: .*notes\.txt/);
 });
 
+test("reviewed landing preserves exact bytes when a governing rule changes to -text", async (t) => {
+  const raw = Buffer.from("raw\r\nbytes\n");
+  const { repo, controller, started, taskId } = await startFixture(t, "attributes-change", [{
+    sentinel: "ATTRIBUTES-CHANGE",
+    workerFiles: {
+      ".gitattributes": GITATTRIBUTES.replace("eol-crlf.txt text eol=crlf", "eol-crlf.txt -text"),
+      "eol-crlf.txt": raw,
+    },
+  }], undefined, { passingReviewer: true });
+  await waitUntil(() => ["landed", "conflicted", "failed"].includes(
+    controller.inspect(started.executionId, taskId).tasks[0]?.state ?? ""), "the reviewed attribute change to settle");
+  const inspection = controller.inspect(started.executionId, taskId);
+  assert.equal(inspection.tasks[0]?.state, "landed");
+  assert.equal(inspection.tasks[0]?.result?.taskResults[0]?.reviewCycles?.at(-1)?.verdict, "pass");
+  assert.equal((await eolRecord(repo, "eol-crlf.txt")).attributes, "attr/-text");
+  assert.deepEqual(await readFile(join(repo, "eol-crlf.txt")), raw);
+});
+
 test("an LF diff3 conflict preserves a carriage return stored in the worker blob", async (t) => {
   const { repo, controller, started, taskId } = await startFixture(t, "stored-cr", [{
     sentinel: "STORED-CR",

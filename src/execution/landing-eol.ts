@@ -130,6 +130,8 @@ export interface LandingEolPolicyReader {
    * the byte-exact pre-#806 behavior.
    */
   policyFor(relPath: string): Promise<LandingEolPolicy>;
+  /** Checkout output policy; do not apply a rule the landing may replace. */
+  worktreePolicyFor(relPath: string): Promise<LandingEolPolicy>;
   /**
    * The canonical repository form of `bytes` for comparison purposes, or
    * `null` when no canonical form may be used. Auto-mode canonicalization is
@@ -168,6 +170,7 @@ export function createLandingEolPolicyReader(input: {
    * overlay. Its index class is never used as evidence about the source index.
    */
   incomingTree?: { repositoryPath: string; treeish: string };
+  replacingPaths?: ReadonlySet<string>;
 }): LandingEolPolicyReader {
   const policies = new Map<string, LandingEolPolicy>();
   const records = new Map<string, LandingEolIndexRecord | null>();
@@ -399,6 +402,15 @@ export function createLandingEolPolicyReader(input: {
   }
 
   const reader: LandingEolPolicyReader = {
+    async worktreePolicyFor(relPath) {
+      if (input.replacingPaths) {
+        for (const dir of governingDirs(relPath)) {
+          const attrPath = dir === "" ? ".gitattributes" : `${dir}/.gitattributes`;
+          if (input.replacingPaths.has(attrPath)) return RAW_EOL_POLICY;
+        }
+      }
+      return reader.policyFor(relPath);
+    },
     async policyFor(relPath: string): Promise<LandingEolPolicy> {
       if (!input.enabled) return RAW_EOL_POLICY;
       const cached = policies.get(relPath);

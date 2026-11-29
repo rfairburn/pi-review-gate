@@ -62,6 +62,8 @@ export interface MaterializeLandingConflictsOptions {
 
 /** @internal Per-invocation fault hooks used by landing regression tests. */
 export interface MaterializeConflictHooks {
+  /** Test seam after staging and before the clean-path write fence. */
+  beforeCleanInstall?: (path: string) => Promise<void> | void;
   /** Invoked immediately before a sidecar's final install step, with the
    * chosen destination. Throwing — or occupying the destination — simulates
    * a late collision so the no-overwrite guard and its rollback can be
@@ -186,6 +188,7 @@ export async function materializeLandingConflicts(
     sourceRoot,
     enabled: capture.discovery.isGit,
     incomingTree: { repositoryPath: capture.repositoryPath, treeish: plan.integratedCommitSha },
+    replacingPaths: new Set(plan.paths.filter(({ action }) => action !== "already_applied").map(({ path }) => path)),
   });
   for (const entry of plan.paths) {
     if (entry.action === "already_applied") continue;
@@ -195,11 +198,18 @@ export async function materializeLandingConflicts(
   }
 
   const installed: PreparedPath[] = [];
+  // Finish fenced clean writes before publishing conflict outputs. A clean
+  // drift refusal must not roll back markers or sidecars a writer already saw.
+  const installOrder = [
+    ...prepared.filter((item) => !item.conflicted),
+    ...prepared.filter((item) => item.conflicted),
+  ];
   try {
-    for (const item of prepared) {
+    for (const item of installOrder) {
       if (item.kind === "preserve") continue; // record-only: nothing is installed
       await ensureSafeParent(sourceRoot, item.path);
       await mkdir(dirname(item.destination!), { recursive: true });
+      if (!item.conflicted) await hooks.beforeCleanInstall?.(item.path);
       await installPrepared(item, hooks);
       installed.push(item);
     }
@@ -503,7 +513,7 @@ async function prepareConflictPath(
   // current bytes, merge using the checkout's line ending. Only the workspace
   // is a clean-conversion input. Base and worker blobs may contain committed
   // CRs even in an LF checkout; never run the clean conversion on them again.
-  const policy = await eolPolicies.policyFor(entry.path);
+  const policy = await eolPolicies.worktreePolicyFor(entry.path);
   // Checkout does not remove CRs on LF paths. The clean conversion is for
   // comparisons to the index, not for rewriting the current side here.
   const currentCanonical = policy.kind === "eol" && policy.worktreeEol === "crlf"
@@ -707,9 +717,9 @@ async function prepareAppliedPath(
     // Symlink targets are never line-ending content.
     await writeFile(staged, entry.result.mode === "120000"
       ? content
-      : worktreeEolBytes(await eolPolicies.policyFor(entry.path), content), { mode: 0o600 });
+      : worktreeEolBytes(await eolPolicies.worktreePolicyFor(entry.path), content), { mode: 0o600 });
   } else {
-    const transform = createWorktreeEolTransform(await eolPolicies.policyFor(entry.path));
+    const transform = createWorktreeEolTransform(await eolPolicies.worktreePolicyFor(entry.path));
     await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged, transform);
     if (transform.needsRawRestream()) {
       // The blob already carried carriage returns on some lines, so Git would

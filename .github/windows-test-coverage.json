@@ -267,6 +267,7 @@
         "a clean landing to a -text (binary) path transfers exact bytes and converts nothing",
         "a real overlapping CRLF edit writes one minimal CRLF diff3 block that MarkClean refuses until that exact conflict is resolved",
         "a genuinely diverged path keeps the existing path-level conflict policy even when the edits are disjoint",
+        "reviewed landing preserves exact bytes when a governing rule changes to -text",
         "an LF diff3 conflict preserves a carriage return stored in the worker blob",
         "ForceMerge refuses post-plan drift on a clean CRLF path alongside a conflict"
       ]

@@ -492,16 +492,19 @@ test("a mixed conflict transaction refuses clean-path drift after staging", asyn
   try {
     const cleanPath = join(source, "a-clean.txt");
     const concurrent = Buffer.from("clean base\r\n");
-    let sidecar: string | undefined;
+    let cleanHookRan = false;
+    let sidecarHookRan = false;
     await assert.rejects(materializeLandingConflicts(capture, plan, "forced subtask task-one", { binarySidecars: true }, {
-      beforeSidecarInstall: async (destination) => {
-        sidecar = destination;
+      beforeCleanInstall: async (path) => {
+        assert.equal(path, "a-clean.txt");
+        cleanHookRan = true;
         await writeFile(cleanPath, concurrent);
       },
+      beforeSidecarInstall: () => { sidecarHookRan = true; },
     }), /Path drift: a-clean\.txt/);
     assert.deepEqual(await readFile(cleanPath), concurrent);
-    assert.ok(sidecar, "the drift was injected after staging, just before the earlier sidecar install");
-    await assert.rejects(access(sidecar), { code: "ENOENT" });
+    assert.equal(cleanHookRan, true);
+    assert.equal(sidecarHookRan, false, "the refusal must precede all conflict installs");
     assert.deepEqual(await readFile(join(source, "0-conflict.bin")), Buffer.from([0x09, 0x08]));
   } finally {
     await rm(source, { recursive: true, force: true });
@@ -511,7 +514,7 @@ test("a mixed conflict transaction refuses clean-path drift after staging", asyn
 
 test("mixed rollback preserves an edit to an earlier clean install when a later clean path drifts", async () => {
   const { source, artifacts, capture, plan } = await setupSidecarInstallWave("sidecar-rollback-drift", "b-conflict.bin", "c-clean.txt");
-  let sidecar: string | undefined;
+  let sidecarHookRan = false;
   let recoveryDir: string | undefined;
   try {
     const early = join(source, "a-clean.txt");
@@ -519,12 +522,13 @@ test("mixed rollback preserves an edit to an earlier clean install when a later 
     const earlyEdit = Buffer.from("clean worker\r\n");
     const lateEdit = Buffer.from("late base\r\n");
     await assert.rejects(materializeLandingConflicts(capture, plan, "forced subtask task-one", { binarySidecars: true }, {
-      beforeSidecarInstall: async (destination) => {
-        sidecar = destination;
+      beforeCleanInstall: async (path) => {
+        if (path !== "c-clean.txt") return;
         assert.deepEqual(await readFile(early), Buffer.from("clean worker\n"));
         await writeFile(early, earlyEdit);
         await writeFile(late, lateEdit);
       },
+      beforeSidecarInstall: () => { sidecarHookRan = true; },
     }), (error: Error) => {
       assert.match(error.message, /Path drift: c-clean\.txt/);
       assert.match(error.message, /a-clean\.txt: .*Destination changed after install/);
@@ -534,8 +538,7 @@ test("mixed rollback preserves an edit to an earlier clean install when a later 
     });
     assert.deepEqual(await readFile(early), earlyEdit);
     assert.deepEqual(await readFile(late), lateEdit);
-    assert.ok(sidecar);
-    await assert.rejects(access(sidecar), { code: "ENOENT" });
+    assert.equal(sidecarHookRan, false, "rollback must not have any conflict output to remove");
     assert.deepEqual(await readFile(join(source, "b-conflict.bin")), Buffer.from([0x09, 0x08]));
     const backups = join(recoveryDir!, "backups");
     const retained = await Promise.all((await readdir(backups)).map((file) => readFile(join(backups, file), "utf8")));

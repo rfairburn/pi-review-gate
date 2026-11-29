@@ -130,6 +130,7 @@ import type {
 	NativeHookLaunchOutcome,
 } from "./native-hook-launch-prep";
 import { NATIVE_HOOK_TIMEOUT_SECONDS } from "./native-hook-launch-prep";
+import { nativeHookMonotonicMs } from "./native-hook-protocol";
 import type {
 	NativeHookBootstrap,
 	NativeHookEvent,
@@ -2811,11 +2812,11 @@ interface NativeMcpClearSuccessor {
 	readonly pending: Map<string, NativeMcpClearCorrelation>;
 	/**
 	 * #839: for a `/resume` back to a conversation this lane already served, the
-	 * monotonic time ({@linkcode nativeMcpClearNow}) before which no `PreToolUse`
-	 * correlates: that conversation's previous scope end plus
-	 * {@linkcode NATIVE_MCP_REVISIT_QUARANTINE_MS}. Claude's hooks carry no activation
-	 * identity, so until then a tool edge may be a delayed edge of the earlier
-	 * activation; it is spent. Absent for every other scope.
+	 * earliest relay start ({@linkcode nativeMcpClearNow}'s clock) whose `PreToolUse`
+	 * may correlate: the later of the revisit's acceptance and that conversation's
+	 * previous scope end plus {@linkcode NATIVE_MCP_REVISIT_QUARANTINE_MS}. An edge
+	 * whose relay began earlier, or carries no stamp, may belong to the earlier
+	 * activation however late it arrives; it is spent. Absent for every other scope.
 	 */
 	readonly quarantineUntil?: number;
 }
@@ -3330,18 +3331,21 @@ export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
 
 /**
  * #839: how long after a conversation's scope ended a `/resume` back to it grants no
- * calls. Claude's hooks carry no activation identity, but every Claude hook this host
- * registers runs under Claude's own {@linkcode NATIVE_HOOK_TIMEOUT_SECONDS} limit and
- * fires only while its conversation is current. A hook of the earlier activation
- * therefore reaches the host within that limit of the old scope's end, or never; the
- * margin covers host scheduling. Past it, a revisited scope correlates like any
- * successor, and every edge it saw earlier stays spent.
+ * calls. Claude's hooks carry no activation identity, so a revisited scope admits a
+ * `PreToolUse` only by when its relay began ({@linkcode NativeHookEvent.relayStartedAtMs}),
+ * never by when the host processed it: bytes a relay already wrote can outlive the
+ * relay. Claude spawns a hook only while its conversation is current and kills it at
+ * {@linkcode NATIVE_HOOK_TIMEOUT_SECONDS}, so a relay of the earlier activation began
+ * within that limit of the old scope's end; the margin covers host scheduling. A
+ * revisit therefore needs a relay that began at or after both that end plus this
+ * window and the revisit's own acceptance. Every key spent before stays spent.
  */
 export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
 
 
+/** The lane's clock: the machine-wide monotonic clock its relays stamp with. */
 function nativeMcpClearNow(): number {
-	return nativeMcpClearClockForTests?.() ?? performance.now();
+	return nativeMcpClearClockForTests?.() ?? nativeHookMonotonicMs();
 }
 
 /**
@@ -8311,8 +8315,11 @@ export class InstanceManager {
 							pending: new Map(),
 							// A served conversation's scope always ended before; if its end
 							// were somehow unrecorded, the quarantine runs from now.
-							quarantineUntil: (lane.conversationEndedAt.get(conversationId) ?? nativeMcpClearNow())
-								+ NATIVE_MCP_REVISIT_QUARANTINE_MS,
+							quarantineUntil: Math.max(
+								nativeMcpClearNow(),
+								(lane.conversationEndedAt.get(conversationId) ?? nativeMcpClearNow())
+									+ NATIVE_MCP_REVISIT_QUARANTINE_MS,
+							),
 						}
 						: { pending: new Map() },
 					connection: clear.connection,
@@ -9302,10 +9309,14 @@ export class InstanceManager {
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}
-				if (successor.quarantineUntil !== undefined && nativeMcpClearNow() < successor.quarantineUntil) {
-					// #839: inside the quarantine a revisited conversation's edge may still
-					// be a delayed edge of its earlier activation: it grants nothing and is
-					// spent. Past it, no such edge can still arrive.
+				const relayStarted = event.relayStartedAtMs;
+				if (successor.quarantineUntil !== undefined
+					&& (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
+						|| relayStarted < successor.quarantineUntil || relayStarted > nativeMcpClearNow())) {
+					// #839: in a revisited conversation only an edge whose relay began after
+					// the quarantine and after this revisit can be this activation's; a late
+					// arrival never makes an older edge fresh. It grants nothing and is
+					// spent; the transport stays.
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}

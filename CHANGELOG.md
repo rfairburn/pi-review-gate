@@ -33,8 +33,11 @@ dates.
   for 15 seconds after the row left that conversation (Claude's 5-second hook
   timeout plus a margin), its tool calls are refused, because Claude's hooks
   carry no activation identity and a delayed hook from the earlier visit could
-  still arrive. A return after that, such as one 30 minutes later, has its
-  tools at once. The host's own
+  still arrive. Each hook relay now records when it started, so even after
+  that window a call needs a hook whose relay began after the window and after
+  the return; a late-delivered hook from the earlier visit never counts. A
+  return after that, such as one 30 minutes later, has its tools at once. The
+  host's own
   `--resume` launch now also admits each call only through its exact
   `PreToolUse`, because a matching id proves the restore target, not that
   the start was the launch. A start the observer does not accept, a

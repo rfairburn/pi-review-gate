@@ -1212,6 +1212,9 @@ inheriting the old one's work. A `/resume` back to a conversation the row
 already ran works the same way, except within 15 seconds of leaving it: Claude's
 hooks cannot tell that conversation's new activity from delayed activity of its
 earlier visit, so its tool calls are refused until that window has passed.
+After it, each call still needs fresh hook evidence: a hook that started after
+the window and after the return, never a late-delivered one from the earlier
+visit.
 Configured Pi workers and in-scope Pi reviewers use the Pi
 executable the host admitted, not a different `pi` found on `PATH`.
 

@@ -1631,7 +1631,7 @@ const startResume = (row: ClearableRow, harness: Harness, session: string, extra
   row.handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: session, cwd: harness.workspace, source: "resume", ...extra }));
 
 /** #839: the successor scope serves the given conversation through its own exact PreToolUse, on the one transport. */
-async function assertSuccessorServes(row: ClearableRow, harness: Harness, session: string, toolUseId: string, label: string): Promise<void> {
+async function assertSuccessorServes(row: ClearableRow, harness: Harness, session: string, toolUseId: string, label: string, relayStartedAtMs?: number): Promise<void> {
   const { source } = row;
   assert.equal(source.releaseCount, 0, `${label}: the transport is kept`);
   assert.equal(harness.registrar.sources.filter((entry) => entry.instanceId === row.id).length, 1, `${label}: no new transport`);
@@ -1640,7 +1640,9 @@ async function assertSuccessorServes(row: ClearableRow, harness: Harness, sessio
   // A fresh prompt of this activation, as a real turn would submit first.
   const promptId = `p-${toolUseId}`;
   row.handlers.onEvent(hook({ hook_event_name: "UserPromptSubmit", session_id: session, prompt_id: promptId }));
-  row.handlers.onEvent(preToolUse(session, toolUseId, "Echo", { prompt_id: promptId }));
+  row.handlers.onEvent(preToolUse(session, toolUseId, "Echo", {
+    prompt_id: promptId, ...(relayStartedAtMs === undefined ? {} : { relayStartedAtMs }),
+  }));
   assert.deepEqual(await callWith(source, toolUseId), { content: [{ type: "text", text: `result for ${session}` }] }, label);
   const called = harness.delegate.calls.at(-1)!;
   assert.equal(called.context.conversationId, session);
@@ -1692,19 +1694,34 @@ test("#839: /resume back to a served conversation grants calls only after a narr
       assert.equal(harness.manager.readNativeConversationIdentity(row.id)?.conversationId, UUID_B);
       const before = harness.delegate.calls.length;
       await assertRefused(call(source), "an uncorrelated call is refused");
-      row.handlers.onEvent(preToolUse(UUID_B, "toolu_in_window"));
+      const leftB = 1_000_000; // B's scope ended when the row left it for C.
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_in_window", "Echo", { relayStartedAtMs: now }));
       await assertRefused(callWith(source, "toolu_in_window"), "an edge inside the quarantine grants nothing");
       // Just before the window closes, still refused.
       now += NATIVE_MCP_REVISIT_QUARANTINE_MS - 2_000 - 1;
-      row.handlers.onEvent(preToolUse(UUID_B, "toolu_edge_of_window"));
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_edge_of_window", "Echo", { relayStartedAtMs: now }));
       await assertRefused(callWith(source, "toolu_edge_of_window"), "one millisecond before the window closes is still inside it");
       assert.equal(harness.delegate.calls.length, before, "nothing inside the window reaches the delegate");
-      // Once the window has closed, B correlates like any successor; edges spent
-      // inside the window stay spent.
       now += 1;
-      row.handlers.onEvent(preToolUse(UUID_B, "toolu_in_window"));
+      // A previously unseen edge whose relay began during B's earlier visit, delivered
+      // only now: arriving late never makes it fresh.
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_buffered_old_visit", "Echo", { relayStartedAtMs: leftB - 500 }));
+      await assertRefused(callWith(source, "toolu_buffered_old_visit"), "a buffered edge of the earlier visit is refused after the window");
+      // Nor one that began inside the window, nor one with no relay stamp at all.
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_started_in_window", "Echo", { relayStartedAtMs: now - 1 }));
+      await assertRefused(callWith(source, "toolu_started_in_window"), "an edge whose relay began inside the window is refused");
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_unstamped"));
+      await assertRefused(callWith(source, "toolu_unstamped"), "an unstamped edge in a revisited scope is refused");
+      // Nor a stamp from the future.
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_future", "Echo", { relayStartedAtMs: now + 1 }));
+      await assertRefused(callWith(source, "toolu_future"), "a stamp later than the host's clock is refused");
+      assert.equal(harness.delegate.calls.length, before, "no stale or unstamped proof reaches the delegate");
+      assert.equal(source.releaseCount, 0, "refusals spend keys; the transport stays");
+      // An edge whose relay began after the window correlates like any successor's;
+      // keys spent before stay spent.
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_in_window", "Echo", { relayStartedAtMs: now }));
       await assertRefused(callWith(source, "toolu_in_window"), "a key spent inside the window never revives");
-      await assertSuccessorServes(row, harness, UUID_B, "toolu_b2", "back to B after the window");
+      await assertSuccessorServes(row, harness, UUID_B, "toolu_b2", "back to B after the window", now);
       // A later replacement to a conversation the lane never served serves at once.
       startResume(row, harness, UUID_D);
       await assertSuccessorServes(row, harness, UUID_D, "toolu_b3", "on to D");
@@ -1724,14 +1741,21 @@ test("#839: a /resume back after a long time away has tool calls at once", async
     instancesTest.setNativeMcpClearClockForTests(() => now);
     try {
       const row = await clearableClaude(harness);
+      const { source } = row;
       startResume(row, harness, UUID_C);
       await assertSuccessorServes(row, harness, UUID_C, "toolu_l1", "away to C");
       now += 30 * 60_000; // Thirty minutes on C.
+      const revisitB = now;
       startResume(row, harness, UUID_B);
-      await assertSuccessorServes(row, harness, UUID_B, "toolu_l2", "back to B thirty minutes later");
+      // Well past the window, but a relay that began before this revisit cannot be
+      // this activation's: the gate is the later of the window and the revisit.
+      now += 1;
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_before_revisit", "Echo", { relayStartedAtMs: revisitB - 60_000 }));
+      await assertRefused(callWith(source, "toolu_before_revisit"), "an edge that began before the revisit is refused");
+      await assertSuccessorServes(row, harness, UUID_B, "toolu_l2", "back to B thirty minutes later", now);
       now += 30 * 60_000; // And back to C after thirty minutes on B.
       startResume(row, harness, UUID_C);
-      await assertSuccessorServes(row, harness, UUID_C, "toolu_l3", "back to C thirty minutes later");
+      await assertSuccessorServes(row, harness, UUID_C, "toolu_l3", "back to C thirty minutes later", now);
     } finally {
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }
@@ -2430,15 +2454,17 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
       handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: session, cwd: harness.workspace, source, transcript_path: path }));
     const prompt = (session: string, path: string, promptId: string): void =>
       handlers.onEvent(hook({ hook_event_name: "UserPromptSubmit", session_id: session, prompt_id: promptId, transcript_path: path, cwd: harness.workspace }));
-    const pre = (session: string, path: string, toolUseId: string, promptId?: string): void =>
+    let now = 1_000_000;
+    // Each edge carries the start its relay stamped: now, unless a test says when.
+    const pre = (session: string, path: string, toolUseId: string, promptId?: string, relayStartedAtMs = now): void =>
       handlers.onEvent(hook({
         hook_event_name: "PreToolUse", session_id: session, tool_name: tool, tool_use_id: toolUseId, transcript_path: path,
-        cwd: harness.workspace, ...(promptId === undefined ? {} : { prompt_id: promptId }),
+        cwd: harness.workspace, relayStartedAtMs, ...(promptId === undefined ? {} : { prompt_id: promptId }),
       }));
 
-    let now = 1_000_000;
     instancesTest.setNativeMcpClearClockForTests(() => now);
     try {
+      const firstVisit = now - 1; // When a relay of B's first activation began.
       start(UUID_B, tB, "startup");
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "the real observer proved the startup");
       start(UUID_C, tC, "resume");
@@ -2460,10 +2486,16 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
       await assertRefused(call(source), "and no uncorrelated call runs");
       assert.equal(harness.delegate.calls.length, before, "stale or ambiguous proof never reaches the delegate");
 
-      // Once the quarantine since B's earlier scope ended has passed, no hook of that
-      // activation can still arrive: a fresh turn of this activation works, and the
-      // keys spent inside the window stay spent.
+      // After the window, a previously unseen frame written during B's first
+      // activation can still be processed: its relay's start, not its arrival, decides.
       now += NATIVE_MCP_REVISIT_QUARANTINE_MS;
+      prompt(UUID_B, tB, "p-b-buffered");
+      pre(UUID_B, tB, "toolu_buffered_old_visit", "p-b-buffered", firstVisit);
+      await assertRefused(callWith(source, "toolu_buffered_old_visit"), "late arrival does not make old proof fresh");
+      assert.equal(harness.delegate.calls.length, before, "a buffered frame of the earlier visit never reaches the delegate");
+
+      // A fresh turn of this activation, whose relay began after the window, works;
+      // keys spent before stay spent.
       prompt(UUID_B, tB, "p-b-second-activation");
       pre(UUID_B, tB, "toolu_old_activation", "p-b-second-activation");
       await assertRefused(callWith(source, "toolu_old_activation"), "a key spent inside the window never revives");

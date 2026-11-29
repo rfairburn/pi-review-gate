@@ -2819,6 +2819,13 @@ interface NativeMcpClearSuccessor {
 	 * activation however late it arrives; it is spent. Absent for every other scope.
 	 */
 	readonly quarantineUntil?: number;
+	/**
+	 * #839: for the same revisit, when ({@linkcode nativeMcpClearNow}'s clock) this
+	 * scope was accepted. A root `SessionEnd(reason=clear|resume)` of this
+	 * conversation whose relay began earlier is the earlier activation's own end,
+	 * delivered late: it is dropped before the lane or the observer sees it.
+	 */
+	readonly revisitOpenedAt?: number;
 }
 
 interface NativeMcpClearCorrelation {
@@ -6793,6 +6800,11 @@ export class InstanceManager {
 		// scope ends here at once, and only the exact successor start may open a fresh
 		// scope on the same transport (see #beforeNativeMcpClaudeHook).
 		const lane = run.mcpLane;
+		if (lane !== undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {
+			// #839: the earlier activation's own end, delivered after the row returned to
+			// its conversation: neither the lane nor the observer may act on it.
+			return;
+		}
 		const clearPhase = lane !== undefined && event.backend === "claude"
 			? this.#beforeNativeMcpClaudeHook(record, run, lane, event)
 			: undefined;
@@ -8320,6 +8332,7 @@ export class InstanceManager {
 								(lane.conversationEndedAt.get(conversationId) ?? nativeMcpClearNow())
 									+ NATIVE_MCP_REVISIT_QUARANTINE_MS,
 							),
+							revisitOpenedAt: nativeMcpClearNow(),
 						}
 						: { pending: new Map() },
 					connection: clear.connection,
@@ -9047,6 +9060,33 @@ export class InstanceManager {
 	 * `SessionEnd(reason=clear)` on such a lane.
 	 * Answers which replacement dispatch, if any, this event is.
 	 */
+	/**
+	 * #839: true only for a provably stale end in a revisited conversation: a root
+	 * Claude `SessionEnd(reason=clear|resume)` naming the current revisit scope's
+	 * conversation whose relay began, by its own stamp, before that scope was
+	 * accepted. That conversation's earlier activation ended exactly that way, and a
+	 * relay killed at Claude's hook timeout cannot retract bytes it already wrote.
+	 * Anything ambiguous (no stamp, a stamp from the future, another reason, or any
+	 * other scope) is not stale and keeps its ordinary fail-closed handling.
+	 */
+	#nativeMcpStaleRevisitEnd(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+		event: NativeHookEvent,
+	): boolean {
+		if (event.backend !== "claude" || event.hook_event_name !== "SessionEnd" || event.agent_id !== undefined
+			|| (event.reason !== "clear" && event.reason !== "resume")) {
+			return false;
+		}
+		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		const openedAt = scope?.successor?.revisitOpenedAt;
+		const started = event.relayStartedAtMs;
+		return scope !== undefined && openedAt !== undefined && event.session_id === scope.conversationId
+			&& started !== undefined && Number.isSafeInteger(started)
+			&& started < openedAt && started <= nativeMcpClearNow();
+	}
+
 	#beforeNativeMcpClaudeHook(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,

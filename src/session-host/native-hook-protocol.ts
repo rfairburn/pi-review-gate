@@ -98,14 +98,17 @@ export function nativeHookMonotonicMs(): number {
 }
 
 /**
- * #839: the one event a relay stamps with its own start: a root Claude
- * `PreToolUse` of an MCP tool, the only edge that can correlate a managed call.
+ * #839: the events a relay stamps with its own start, all root Claude events: a
+ * `PreToolUse` of an MCP tool (the only edge that can correlate a managed call)
+ * and a `SessionEnd` (which can end a managed scope).
  */
 export function nativeHookRelayStampApplies(
   backend: NativeCliBackend,
   metadata: Pick<NativeHookEventMetadata, "hook_event_name" | "agent_id" | "tool_name">,
 ): boolean {
-  return backend === "claude" && metadata.hook_event_name === "PreToolUse" && metadata.agent_id === undefined
+  if (backend !== "claude" || metadata.agent_id !== undefined) return false;
+  if (metadata.hook_event_name === "SessionEnd") return true;
+  return metadata.hook_event_name === "PreToolUse"
     && typeof metadata.tool_name === "string" && metadata.tool_name.startsWith("mcp__");
 }
 

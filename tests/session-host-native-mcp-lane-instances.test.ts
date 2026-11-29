@@ -2462,17 +2462,31 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
         cwd: harness.workspace, relayStartedAtMs, ...(promptId === undefined ? {} : { prompt_id: promptId }),
       }));
 
+    const end = (session: string, path: string, reason: string, relayStartedAtMs?: number): void =>
+      handlers.onEvent(hook({
+        hook_event_name: "SessionEnd", session_id: session, reason, transcript_path: path,
+        ...(relayStartedAtMs === undefined ? {} : { relayStartedAtMs }),
+      }));
+
     instancesTest.setNativeMcpClearClockForTests(() => now);
     try {
       const firstVisit = now - 1; // When a relay of B's first activation began.
       start(UUID_B, tB, "startup");
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "the real observer proved the startup");
+      // B's own SessionEnd(reason=resume) is delayed: C's start arrives first.
+      const firstVisitEnd = now;
       start(UUID_C, tC, "resume");
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, "the real observer followed /resume to C");
       now += 1_000; // Back to B within the quarantine.
       start(UUID_B, tB, "resume");
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "and back to B");
       assert.equal(source.releaseCount, 0, "both resumes keep the one transport");
+      // Only now does B's first-visit end arrive. Its relay began before this revisit
+      // was accepted, so it is that earlier activation's end and closes nothing.
+      end(UUID_B, tB, "resume", firstVisitEnd);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B,
+        "a late end of the earlier visit leaves the revisited conversation bound");
+      assert.equal(source.releaseCount, 0);
       const before = harness.delegate.calls.length;
 
       // A prompt and its tool hook from B's FIRST activation, neither delivered
@@ -2504,6 +2518,14 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
         "after the window, the revisited conversation's fresh call works");
       assert.equal(harness.delegate.calls.length, before + 1);
 
+      // A genuine end of this activation still closes the scope, and its successor
+      // opens on the same transport.
+      end(UUID_B, tB, "resume", now);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, undefined, "a current end withdraws B");
+      pre(UUID_B, tB, "toolu_b_after_end", "p-b-second-activation");
+      await assertRefused(callWith(source, "toolu_b_after_end"), "nothing runs in an ended scope");
+      assert.equal(source.releaseCount, 0);
+
       // A later replacement to a conversation the lane never served works at once.
       start(UUID_D, tD, "resume");
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_D);
@@ -2513,6 +2535,13 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
         "a fresh successor call on a never-served conversation works");
       assert.equal(harness.delegate.calls.length, before + 2);
       assert.equal(source.releaseCount, 0);
+
+      // An end with no relay stamp is ambiguous: it keeps the ordinary handling and
+      // closes D's scope rather than being presumed stale.
+      end(UUID_D, tD, "resume");
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, undefined, "an unstamped end is never dropped");
+      pre(UUID_D, tD, "toolu_d_after_unstamped_end", "p-d");
+      await assertRefused(callWith(source, "toolu_d_after_unstamped_end"), "nothing runs after an unstamped end");
     } finally {
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }

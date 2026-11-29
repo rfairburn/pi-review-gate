@@ -1050,6 +1050,12 @@ test("#839 the wire decoder carries a relay start stamp only on a root Claude MC
   assert.equal(decodeNativeHookFrame(line({ ...pre, tool_name: "Bash", relayStartedAtMs: 1 })), undefined, "not an MCP tool");
   assert.equal(decodeNativeHookFrame(line({ ...pre, agent_id: "agent-1", relayStartedAtMs: 1 })), undefined, "not a root edge");
   assert.equal(decodeNativeHookFrame(line({ ...pre, hook_event_name: "PostToolUse", relayStartedAtMs: 1 })), undefined, "not a PreToolUse");
+  // A root Claude SessionEnd is the other stamped edge; a child's is not.
+  const sessionEnd = nativeEventFrame(claude, { hook_event_name: "SessionEnd", session_id: "s-1", reason: "resume" });
+  const endDecoded = decodeNativeHookFrame(line({ ...sessionEnd, relayStartedAtMs: 77 }));
+  assert.equal(endDecoded?.kind === "event" ? endDecoded.event.relayStartedAtMs : undefined, 77);
+  assert.equal(decodeNativeHookFrame(line({ ...sessionEnd, agent_id: "agent-1", relayStartedAtMs: 77 })), undefined, "not a root end");
+  assert.equal(decodeNativeHookFrame(line({ ...sessionEnd, relayStartedAtMs: -1 })), undefined, "not a valid reading");
   const codex = nativeEventFrame({ ...claude, backend: "codex" }, {
     hook_event_name: "PreToolUse", session_id: "s-1", tool_name: "mcp__server__Echo", tool_use_id: "toolu-1",
   });
@@ -1058,9 +1064,10 @@ test("#839 the wire decoder carries a relay start stamp only on a root Claude MC
 
 test("#839 the relay stamps its own start on a root Claude MCP PreToolUse, never one from provider stdin", async () => {
   const cases = [
-    { backend: "claude", tool_name: "mcp__server__Echo", stamped: true },
-    { backend: "claude", tool_name: "Bash", stamped: false },
-    { backend: "codex", tool_name: "mcp__server__Echo", stamped: false },
+    { backend: "claude", hook_event_name: "PreToolUse", tool_name: "mcp__server__Echo", stamped: true },
+    { backend: "claude", hook_event_name: "PreToolUse", tool_name: "Bash", stamped: false },
+    { backend: "codex", hook_event_name: "PreToolUse", tool_name: "mcp__server__Echo", stamped: false },
+    { backend: "claude", hook_event_name: "SessionEnd", tool_name: undefined, stamped: true },
   ] as const;
   for (const entry of cases) {
     const broker = await makeBroker();
@@ -1070,12 +1077,13 @@ test("#839 the relay stamps its own start on a root Claude MCP PreToolUse, never
     const outcome = await runNativeHookRelay({
       env: { [NATIVE_HOOK_BOOTSTRAP_ENV]: JSON.stringify(registration.bootstrap) },
       stdin: relayInput({
-        hook_event_name: "PreToolUse", session_id: "s-1", tool_name: entry.tool_name, tool_use_id: "toolu-1",
+        hook_event_name: entry.hook_event_name, session_id: "s-1",
+        ...(entry.tool_name === undefined ? { reason: "resume" } : { tool_name: entry.tool_name, tool_use_id: "toolu-1" }),
         relayStartedAtMs: 0,
       }),
     });
     const after = nativeHookMonotonicMs();
-    const label = `${entry.backend} ${entry.tool_name}`;
+    const label = `${entry.backend} ${entry.hook_event_name} ${entry.tool_name ?? ""}`;
     assert.equal(outcome.status, "accepted", label);
     assert.equal(recorded.events.length, 1, label);
     const stamp = recorded.events[0]!.relayStartedAtMs;

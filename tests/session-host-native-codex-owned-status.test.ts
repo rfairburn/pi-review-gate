@@ -1180,6 +1180,47 @@ test("a restored candidate B confirms its identity before any prompt and reads n
   }
 });
 
+test("#839: a restored B that switches in-session reports the successor's validated identity", async () => {
+  const successor = (): FakeThread => ({ id: SUCCESSOR, parentThreadId: null, status: idleStatus, sourceKind: "cli", cwd: WORKSPACE });
+  // After B was accepted: B is lost, then the successor C is reported.
+  const h = await startIdentityHarness({
+    threads: [restoredThread(WORKSPACE), successor()],
+    loadedIds: [RESTORED, SUCCESSOR],
+    resume: RESTORED,
+    workspace: WORKSPACE,
+  });
+  try {
+    h.deliverCap();
+    restoredCandidate(h.facts);
+    await until(() => h.identities.length === 1, "the restored identity");
+    h.facts.observe(threadStartEvent(SUCCESSOR));
+    await until(() => h.identities.length === 3, "the successor's validated identity");
+    assert.deepEqual(h.identities, [RESTORED, null, SUCCESSOR]);
+    assert.equal(h.dials(), 2);
+  } finally {
+    await h.close();
+  }
+
+  // Before the owner accepted B: nothing is lost, and the successor is still reported.
+  const early = await startIdentityHarness({
+    threads: [restoredThread(WORKSPACE), successor()],
+    loadedIds: [RESTORED, SUCCESSOR],
+    resume: RESTORED,
+    workspace: WORKSPACE,
+    accept: (conversationId) => conversationId !== RESTORED,
+  });
+  try {
+    early.deliverCap();
+    restoredCandidate(early.facts);
+    await until(() => early.identities.length === 1, "the restored identity report the owner declines");
+    early.facts.observe(resumeEvent(SUCCESSOR));
+    await until(() => early.identities.length === 2, "the successor's validated identity");
+    assert.deepEqual(early.identities, [RESTORED, SUCCESSOR]);
+  } finally {
+    await early.close();
+  }
+});
+
 test("a restored B whose saved workspace is not this row's never confirms and publishes nothing but unknown", async () => {
   const h = await startIdentityHarness({
     threads: [restoredThread(OTHER_WORKSPACE)],

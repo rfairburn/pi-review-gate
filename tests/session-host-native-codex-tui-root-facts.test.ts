@@ -290,6 +290,35 @@ test("#839: a later primary start, exact resume, or fork re-arms on the successo
   assert.equal(back.current().selection, 2);
 });
 
+test("#839: pre-response questions on a resumed thread do not become false none", () => {
+  for (const event of [questionsEvent("thread-b", "call-q", 1, "turn-g"), unreadableEvent("questions", "thread-b", "turn-g")]) {
+    const binder = boundBinder();
+    binder.observe(event);
+    assert.equal(binder.current().asyncInput, "none", "B's evidence does not change A");
+    binder.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+    assert.equal(binder.current().candidateThreadId, "thread-b");
+    assert.equal(binder.current().asyncInput, "unknown", "never pending, never a false none");
+    binder.observe(terminalEvent("thread-b", "turn-g"));
+    assert.equal(binder.current().asyncInput, "none", "the successor's own live terminal resolves it");
+  }
+
+  // A selected thread that published nothing starts with an empty queue.
+  const quiet = boundBinder();
+  quiet.observe(questionsEvent("thread-b", "call-q", 1, "turn-g"));
+  quiet.observe(startCandidate("thread-c"));
+  assert.equal(quiet.current().asyncInput, "none");
+  // Evidence is consumed by its own selection only, and survives other ones.
+  quiet.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+  assert.equal(quiet.current().asyncInput, "unknown");
+
+  // Past the bound, every later selection is conservatively unknown.
+  const crowded = boundBinder();
+  for (let index = 0; index <= 64; index += 1) crowded.observe(questionsEvent(`thread-q${index}`, `call-${index}`, 1, "turn-g"));
+  assert.equal(crowded.current().asyncInput, "none");
+  crowded.observe(startCandidate("thread-fresh"));
+  assert.equal(crowded.current().asyncInput, "unknown");
+});
+
 test("#839: an inexact or parented resume, a parented fork, and a re-arm past the bound withdraw permanently", () => {
   const inexact = boundBinder();
   inexact.observe(advancedCandidate("thread-other", "thread-resume"));

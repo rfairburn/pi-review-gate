@@ -30,7 +30,10 @@ dates.
   thread under a newer selection epoch. The status observer follows it with a
   fresh read-only observer and the same workspace check, and the lane ends the
   previous thread's scope and opens the new thread's scope on the same
-  registration. A Codex registration admits a bounded number of authenticated
+  registration. Until that scope opens, the new thread's own MCP server can
+  still list the fixed tool catalog, but no call is served. A restored row
+  follows the same way, including a switch made before the restored thread was
+  confirmed. A Codex registration admits a bounded number of authenticated
   connections, and every Codex call must name, in its `_meta.threadId`, the
   row's current root thread: a previous thread, a subagent thread, or a call
   naming no thread is refused. A return to an earlier thread needs no waiting

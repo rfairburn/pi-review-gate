@@ -728,7 +728,9 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
   #onRootValidated(rootThreadId: string, epoch: number): void {
     if (this.#disposed || this.#retired || this.#withdrawn || epoch !== this.#epoch) return;
     if (this.#rpc === undefined || this.#boundRootThreadId !== rootThreadId) return;
-    if (this.#restoreMode && rootThreadId !== this.#restoreConversationId) return;
+    // A restoring row's exact-B rule governs only its initial selection; a later
+    // in-session successor (#839) is the genuine TUI's own selection.
+    if (this.#restoreMode && this.#boundSelection === 0 && rootThreadId !== this.#restoreConversationId) return;
     this.#validatedRootId = rootThreadId;
     this.#reportIdentity();
   }

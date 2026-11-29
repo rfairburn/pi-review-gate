@@ -677,6 +677,17 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    */
   #gapUnattributedAt: number | undefined;
   /**
+   * #839: threads other than the current queue thread that published question
+   * metadata (bounded). Such a thread may become an in-session successor whose
+   * live questions arrived before its selection response; that evidence never
+   * touches the current root, and a matching re-arm starts the successor's
+   * queue as an unattributed gap (unknown, never pending) for its own live
+   * terminal to resolve.
+   */
+  readonly #unselectedQuestionThreads = new Set<string>();
+  /** #839: more unselected threads published questions than the bound retains. */
+  #unselectedQuestionOverflow = false;
+  /**
    * Monotonic count of ingested metadata events: this source's own observed
    * order, never a provider id or wire sequence. It only orders retained
    * knowledge against a held provisional terminal.
@@ -766,6 +777,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#withdrawn = reason;
     // A withdrawn source never carries stale root facts.
     this.#discardRootFacts();
+    this.#unselectedQuestionThreads.clear();
     this.#backendVersion = null;
     this.#publish();
   }
@@ -775,12 +787,28 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * exactly as a withdrawal discards it, but the connection generation, the
    * empty-backend witness, and the backend version proof stay: the new thread
    * is this generation's next candidate, bound only by its own first turn.
+   * Question evidence the successor thread published before its selection (or
+   * the same thread's unresolved queue, when it is re-selected) is carried as
+   * an unattributed gap: unknown until the successor's own live terminal.
    */
   #rearm(threadId: string): void {
+    const queueUnproved = this.#unselectedQuestionThreads.delete(threadId) || this.#unselectedQuestionOverflow
+      || (threadId === this.#queueThread() && this.#asyncInput() !== "none");
     this.#discardRootFacts();
+    if (queueUnproved) this.#gapUnattributedAt = this.#ingested;
     this.#selection += 1;
     this.#candidateThreadId = threadId;
     this.#publish();
+  }
+
+  /** #839: remember (bounded) that an unselected thread published questions. */
+  #noteUnselectedQuestion(threadId: string): void {
+    if (this.#unselectedQuestionThreads.has(threadId)) return;
+    if (this.#unselectedQuestionThreads.size >= MAX_SUCCESSOR_REARMS) {
+      this.#unselectedQuestionOverflow = true;
+    } else {
+      this.#unselectedQuestionThreads.add(threadId);
+    }
   }
 
   /** Clears every retained root and callback fact; identity-free state stays. */
@@ -969,7 +997,14 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       this.#absorbUnprovableRestoreGap(event.threadId);
       return;
     }
-    if (event.threadId !== undefined && event.threadId !== root) return; // Helper or foreign thread.
+    if (event.threadId !== undefined && event.threadId !== root) {
+      // Helper or foreign thread: never this root's. It may still become an
+      // in-session successor, so its evidence is remembered (#839).
+      if (this.#candidateThreadId !== undefined && event.questionCount !== 0) {
+        this.#noteUnselectedQuestion(event.threadId);
+      }
+      return;
+    }
     const turnId = event.turnId;
     if (event.threadId === undefined || turnId === undefined) {
       // Questions this source cannot attribute to one root turn might be this
@@ -1079,7 +1114,12 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       if (event.source === "questions") this.#absorbUnprovableRestoreGap(event.threadId);
       return;
     }
-    if (event.threadId !== undefined && event.threadId !== root) return;
+    if (event.threadId !== undefined && event.threadId !== root) {
+      if (this.#candidateThreadId !== undefined && event.source === "questions") {
+        this.#noteUnselectedQuestion(event.threadId);
+      }
+      return;
+    }
     if (event.source === "questions") {
       const turnId = event.threadId === undefined ? undefined : event.turnId;
       if (turnId !== undefined && this.#retiredTurns.includes(turnId)) return; // Late.

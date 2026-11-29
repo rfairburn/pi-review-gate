@@ -619,10 +619,9 @@ match, and its first own turn to bind it. A side thread, a resume the source can
 match exactly, or a new connection sits outside that proof, so the source withdraws
 to `unknown` rather than carrying a stale scope or guessing a replacement; the
 provider's own UI and transport keep working exactly as before, and nothing here
-needs a provider patch. Retiring
-that observer closes only its own read-only connection, its watcher, and its timers:
-the relay keeps forwarding, and the owner's stop of the row's own resources stays
-exactly as truthful as it was.
+needs a provider patch. Retiring that observer closes only its own read-only
+connection, its watcher, and its timers: the relay keeps forwarding, and the owner's
+stop of the row's own resources stays exactly as truthful as it was.
 
 **There is no liveness proof.** If the provider never runs the hook, or the relay
 never reaches the broker, nothing is reported to the row: no heartbeat, no queue,
@@ -1222,12 +1221,13 @@ the window and after the return, never a late-delivered one from the earlier
 visit.
 On an owned Codex row, an in-session `/new`, `/resume`, or `/fork` keeps tool
 access too: the new thread's tools work once the host has read that thread and
-matched it to the row's workspace, the same check the row's first thread
-passed. Codex names the thread on every tool call, so only the row's current
-thread is served. A previous thread, a subagent thread, or a call that names no
-thread is refused, and a return to an earlier thread needs no waiting period.
-A thread in another workspace (for example a fork into a new worktree) gets no
-tool access.
+matched it to the row's workspace, the same check the row's first thread passed.
+Until then its tool list is available but its calls are refused. A restored row
+follows its own switches the same way. Codex names the thread on every tool
+call, so only the row's current thread is served. A previous thread, a subagent
+thread, or a call that names no thread is refused, and a return to an earlier
+thread needs no waiting period. A thread in another workspace (for example a
+fork into a new worktree) gets no tool access.
 Configured Pi workers and in-scope Pi reviewers use the Pi
 executable the host admitted, not a different `pi` found on `PATH`.
 

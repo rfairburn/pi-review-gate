@@ -1054,8 +1054,11 @@ test("an owned Codex lane is fenced on its exact backend and revoked when that b
   }, { owned: true });
 });
 
-async function launchOwnedCodex(harness: Harness): Promise<{ id: string; backendLease: FakeBackendLease }> {
-  const created = harness.manager.create({ workspace: harness.workspace, backend: "codex" } as CreateInstanceOptions);
+async function launchOwnedCodex(
+  harness: Harness,
+  extra: Partial<CreateInstanceOptions> = {},
+): Promise<{ id: string; backendLease: FakeBackendLease }> {
+  const created = harness.manager.create({ workspace: harness.workspace, backend: "codex", ...extra } as CreateInstanceOptions);
   await until(() => harness.backendLeases.length === 1, "the owned backend to be created");
   const backendLease = harness.backendLeases[0]!;
   backendLease.fulfillReady();
@@ -1222,6 +1225,74 @@ test("#839: a Codex identity loss without a newer relay selection, or an unprove
       observer.identity(mode === "other-thread" ? UUID_D : UUID_C);
       assert.equal(source.releaseCount, 1, `${mode}: an unproved successor revokes the lane`);
       await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_C), `${mode}: nothing is served`);
+    }, { owned: true });
+  }
+});
+
+test("#839: a Codex successor's own new MCP server lists once in the gap and calls after the successor's identity", async () => {
+  const registrar = new FakeMcpRegistrar();
+  const delegate = new FakeDelegate();
+  await withHarness("codex-successor-gap-list", async (harness) => {
+    const { id, backendLease } = await launchOwnedCodex(harness);
+    const source = registrar.sources.find((candidate) => candidate.instanceId === id)!;
+    const observer = observerFor(harness, id);
+    assert.equal(observer.identity(UUID_B), true);
+    await codexCall(source);
+
+    backendLease.rootFacts = Object.freeze({ phase: "candidate" as const, selection: 1, candidateThreadId: UUID_C, asyncInput: "none" as const });
+    assert.equal(observer.identity(null), true);
+    const before = delegate.calls.length;
+    // The successor thread's new server lists once, before its workspace check:
+    // metadata only, never the delegate.
+    assert.deepEqual(toolNamesOf(await list(source)), canonicalCatalog().map((tool) => tool.name));
+    await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_C), "no call before the successor's identity");
+    assert.equal(delegate.calls.length, before, "the gap reaches no delegate");
+
+    // Validated: its calls work with no second listing.
+    assert.equal(observer.identity(UUID_C), true);
+    await codexCall(source, "Echo", { text: "hi" }, UUID_C);
+    assert.deepEqual(delegate.calls.slice(before).map((entry) => entry.kind), ["call"]);
+    assert.equal(delegate.calls.at(-1)!.context.conversationId, UUID_C);
+  }, { owned: true, laneOwner: catalogOwner({ registrar, delegate }) });
+
+  // An unproved loss revokes: the catalog is never served after it.
+  const lostRegistrar = new FakeMcpRegistrar();
+  await withHarness("codex-loss-no-catalog", async (harness) => {
+    const { id } = await launchOwnedCodex(harness);
+    const source = lostRegistrar.sources.find((candidate) => candidate.instanceId === id)!;
+    const observer = observerFor(harness, id);
+    assert.equal(observer.identity(UUID_B), true);
+    assert.equal(observer.identity(null), true);
+    assert.equal(source.releaseCount, 1);
+    await assertRefused(list(source), "a revoked lane never serves the catalog");
+  }, { owned: true, laneOwner: catalogOwner({ registrar: lostRegistrar, delegate: new FakeDelegate() }) });
+});
+
+test("#839: a restored owned Codex row accepts only its exact restore's in-session successor as a different first identity", async () => {
+  for (const mode of ["successor", "initial-selection", "withdrawn"] as const) {
+    await withHarness(`codex-restored-${mode}`, async (harness) => {
+      const { id, backendLease } = await launchOwnedCodex(harness, { nativeResumeConversationId: UUID_B });
+      const source = sourceFor(harness, id);
+      const observer = observerFor(harness, id);
+      // The restore of B made the initial candidate; /new then selected C before B
+      // was ever accepted. Only a newer selection naming C proves that.
+      backendLease.rootFacts = mode === "successor"
+        ? Object.freeze({ phase: "candidate" as const, selection: 1, candidateThreadId: UUID_C, asyncInput: "none" as const })
+        : mode === "initial-selection"
+          ? Object.freeze({ phase: "candidate" as const, candidateThreadId: UUID_C, asyncInput: "none" as const })
+          : Object.freeze({ phase: "withdrawn" as const, withdrawal: "thread-selection-advanced" as const });
+      const accepted = observer.identity(UUID_C);
+      if (mode === "successor") {
+        assert.equal(accepted, true, mode);
+        assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, "the successor is remembered for restart");
+        await codexCall(source, "Echo", { text: "hi" }, UUID_C);
+        assert.equal(harness.delegate.calls.at(-1)!.context.conversationId, UUID_C);
+        await assertRefused(codexCall(source), "never the restore target it left");
+      } else {
+        assert.equal(accepted, false, mode);
+        assert.notEqual(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, mode);
+        await assertRefused(codexCall(source, "Echo", { text: "hi" }, UUID_C), `${mode}: nothing is served`);
+      }
     }, { owned: true });
   }
 });

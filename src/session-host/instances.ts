@@ -7058,7 +7058,8 @@ export class InstanceManager {
 	 * never queued, retried, or replayed.
 	 *
 	 * A string must be one exact provider UUID. A restoring row whose expected id is
-	 * not yet proved accepts only that id (which confirms it); once confirmed, a
+	 * not yet proved accepts only that id (which confirms it), or (#839) an owned
+	 * Codex row's in-session successor of that exact restore; once confirmed, a
 	 * later positively proved id follows the provider's own current conversation. An
 	 * explicit `null` clears the remembered identity only while a proved identity is
 	 * active in this live run; before any proof it changes nothing, so a restoring
@@ -7106,7 +7107,8 @@ export class InstanceManager {
 			return false;
 		}
 		const expected = record.nativeResumeConversationId;
-		if (expected !== undefined && record.nativeConversationConfirmed !== true && conversationId !== expected) {
+		if (expected !== undefined && record.nativeConversationConfirmed !== true && conversationId !== expected
+			&& !this.#nativeCodexRestoredSuccessorIdentity(record, run, conversationId)) {
 			return false;
 		}
 		record.nativeConversationConfirmed = true;
@@ -8279,7 +8281,8 @@ export class InstanceManager {
 		const delegate = owner.delegate;
 		const endpoint: NativeMcpToolEndpoint = {
 			listTools: (request) => {
-				// Pre-proof discovery only (#682): never the delegate, never a call.
+				// Pre-proof discovery only (#682), or a Codex successor gap (#839):
+				// never the delegate, never a call.
 				const early = this.#nativeMcpPreProofCatalog(record, run, lane, request?.signal);
 				if (early !== undefined) {
 					return Promise.resolve(early);
@@ -8526,6 +8529,42 @@ export class InstanceManager {
 	}
 
 	/**
+	 * #839: whether an owned Codex restoring row's not-yet-confirmed identity is the
+	 * in-session successor of its exact restore. The row's own restore-mode root
+	 * facts reach a selection above 0 only after the genuine TUI's exact resume of
+	 * the row's expected thread made the initial candidate, so the relay naming this
+	 * conversation under such a selection is that proof. Nothing else qualifies.
+	 */
+	#nativeCodexRestoredSuccessorIdentity(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		conversationId: string,
+	): boolean {
+		const resource = record.nativeCodexBackend;
+		if (run.backend !== "codex" || record.backend !== "codex" || resource === undefined
+			|| !nativeMcpOwnedBackendLive(resource) || nativeMcpCodexRootWithdrawn(resource)) {
+			return false;
+		}
+		const current = nativeMcpCodexRootSelection(resource);
+		return current !== undefined && current.selection > 0 && current.threadId === conversationId;
+	}
+
+	/**
+	 * #839: whether this Codex lane is positively between scopes for an in-session
+	 * successor root: its previous scope ended for that successor and every run fence
+	 * still holds. Discovery there is metadata only; calls stay refused until the
+	 * successor's own scope opens.
+	 */
+	#nativeMcpCodexSuccessorPending(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+	): boolean {
+		return lane.codexSuccessor !== undefined && lane.scope?.ended === true
+			&& this.#nativeMcpLaneRunFencesHold(record, run, lane);
+	}
+
+	/**
 	 * Every run fence of one lane, right now, without any conversation: the same
 	 * current record, run, and lane; an activated capture whose live PTY handle,
 	 * process incarnation, and observer generation are still the row's; an admissible
@@ -8588,7 +8627,9 @@ export class InstanceManager {
 
 	/**
 	 * The owner's fixed discovery catalog, as fresh copies, for a `tools/list` that
-	 * arrives while this exact lane is still current but has not bound a conversation;
+	 * arrives while this exact lane is still current but has not bound a conversation,
+	 * or (#839) is positively between scopes for a Codex in-session successor root (a
+	 * native Codex CLI starts one MCP server per thread, which may list only once);
 	 * otherwise `undefined`, which leaves the request on the proved path unchanged (so
 	 * a bound lane lists through the delegate, and a revoked, replaced, or retired lane
 	 * is refused there). It reads no settings, reaches no delegate or owner code, and
@@ -8601,7 +8642,8 @@ export class InstanceManager {
 		signal: AbortSignal | undefined,
 	): NativeMcpToolDescriptor[] | undefined {
 		const catalog = this.#nativeMcpPreProofTools;
-		if (catalog === undefined || signal?.aborted === true || lane.everBound
+		if (catalog === undefined || signal?.aborted === true
+			|| (lane.everBound && !this.#nativeMcpCodexSuccessorPending(record, run, lane))
 			|| lane.revoked || run.mcpLane !== lane || run.retired || record.nativeStatusRun !== run
 			|| this.#disposed || this.#stopping || this.#records.get(record.id) !== record
 			|| record.stopAdmissionClosed || record.ptyExited
@@ -8666,8 +8708,9 @@ export class InstanceManager {
 	/**
 	 * #682 (Codex callback, candidate seam): the supported version the row's exact
 	 * current owned backend reported to the genuine TUI's own `initialize` on its
-	 * CURRENT relay generation, before this lane ever bound a conversation; otherwise
-	 * `undefined`. It is the handshake counterpart of the Linux launch receipt for
+	 * CURRENT relay generation, before this lane ever bound a conversation or (#839)
+	 * while it is positively between scopes for a Codex in-session successor root;
+	 * otherwise `undefined`. It is the handshake counterpart of the Linux launch receipt for
 	 * the early (pre-bind) catalog only: a Codex client may list once at startup,
 	 * before any root exists. It names no thread, so it proves no conversation:
 	 * {@link #nativeMcpDeliveryReceiptHeld} is its only reader, and every call,
@@ -8683,7 +8726,10 @@ export class InstanceManager {
 	): { readonly version: string; readonly runId: string } | undefined {
 		if (!this.#nativeCodexCallbackHandshakeVersion || !this.#codexCallbackHandshakeRuns.has(run)
 			|| lane.revoked || run.mcpLane !== lane || run.retired || !lane.requiresOwnedBackend
-			|| lane.everBound || lane.scope !== undefined || lane.clear !== undefined
+			|| (lane.everBound || lane.scope !== undefined
+				? !this.#nativeMcpCodexSuccessorPending(record, run, lane)
+				: false)
+			|| lane.clear !== undefined
 			|| record.nativeStatusRun !== run || record.backend !== "codex" || this.#records.get(record.id) !== record) {
 			return undefined;
 		}

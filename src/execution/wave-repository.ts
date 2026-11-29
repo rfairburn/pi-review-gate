@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { coreFilemodeOverrideFor } from "../git-checkpoint";
+import { readCheckoutEolConfig, type CheckoutEolConfig } from "./checkout-eol-config";
 import { atomicWrite } from "./durable-write";
 import { deleteRecordedNativeSessions } from "./native-session-refs";
 import { encodeSourceIdentityComponent, isSourceIdentity, sourceIdentitiesEqual, type SourceIdentity } from "./source-identity";
@@ -848,6 +849,8 @@ export interface WaveCaptureHooks {
     discovery: WaveSourceDiscovery,
     entries: WaveEntry[],
   ) => Promise<void> | void;
+  /** After the verification tree matches, before the final source checks. */
+  afterVerificationStaging?: (discovery: WaveSourceDiscovery) => Promise<void> | void;
 }
 
 /** Obtain the same strong root identity at capture, landing and recovery.
@@ -943,6 +946,11 @@ export interface WaveCaptureResult {
  * Uses torn-snapshot detection: after capturing eligible paths and bytes,
  * verifies a second observation before pinning. Retries on consistency
  * mismatch up to maxCaptureAttempts.
+ *
+ * For Git sources the private repository is pinned to the source checkout's
+ * effective `core.autocrlf`/`core.eol` before anything is staged, and the
+ * verification pass re-reads them so a mid-capture change retries like any
+ * other torn snapshot.
  */
 export async function captureWaveBase(options: WaveCaptureOptions): Promise<WaveCaptureResult> {
   const {
@@ -1028,6 +1036,11 @@ export async function captureWaveBase(options: WaveCaptureOptions): Promise<Wave
       );
     }
 
+    // Capture and worker checkouts must honor the source's effective Git EOL settings.
+    const eolConfig = discovery.isGit
+      ? await readCheckoutEolConfig(discovery.captureRoot, signal)
+      : undefined;
+
     let waveRoot: string | undefined;
     try {
       waveRoot = await fs.mkdtemp(join(artifactParent, "wave-"));
@@ -1062,6 +1075,8 @@ export async function captureWaveBase(options: WaveCaptureOptions): Promise<Wave
         await fs.mkdir(repoPath, { recursive: true });
         await gitCmd("init", ["--bare", "--quiet"], repoPath, signal);
       }
+      // Stage only after setting the config shared by every wave worktree.
+      if (eolConfig) await applyCheckoutEolConfig(repoPath, eolConfig, signal);
       const parentCommit = discovery.sourceType === "git-committed"
         ? discovery.headCommit
         : undefined;
@@ -1092,6 +1107,8 @@ export async function captureWaveBase(options: WaveCaptureOptions): Promise<Wave
         maxSnapshotBytes,
         parentCommit,
         staged.treeSha,
+        eolConfig,
+        hooks?.afterVerificationStaging,
         signal,
       );
       if (!verification.consistent) {
@@ -1298,6 +1315,8 @@ async function verifyCaptureConsistency(
   maxSnapshotBytes: number,
   parentCommit: string | undefined,
   capturedTreeSha: string,
+  eolConfig: CheckoutEolConfig | undefined,
+  onAfterVerificationStaging?: (discovery: WaveSourceDiscovery) => Promise<void> | void,
   signal?: AbortSignal,
 ): Promise<{ consistent: true } | { consistent: false; reason: string }> {
   throwIfAborted(signal);
@@ -1348,8 +1367,9 @@ async function verifyCaptureConsistency(
   }
 
   const verificationIndex = join(repoPath, ".wave-verify-index.tmp");
+  let verifiedTreeSha: string;
   try {
-    const verifiedTreeSha = await stageFilesystemTree(
+    verifiedTreeSha = await stageFilesystemTree(
       repoPath,
       reDiscovery,
       reEnumeration,
@@ -1357,12 +1377,39 @@ async function verifyCaptureConsistency(
       verificationIndex,
       signal,
     );
-    if (verifiedTreeSha !== capturedTreeSha) {
-      return { consistent: false, reason: "captured filesystem contents changed" };
-    }
   } finally {
     await fs.rm(verificationIndex, { force: true }).catch(() => {});
   }
+  if (verifiedTreeSha !== capturedTreeSha) {
+    return { consistent: false, reason: "captured filesystem contents changed" };
+  }
+
+  // ── Test seam: allow a source mutation after the verification staging pass ──
+  await onAfterVerificationStaging?.(reDiscovery);
+  throwIfAborted(signal);
+
+  // A matching verification tree uses the previously pinned EOL settings;
+  // recheck the source here to catch configuration drift during staging.
+  if (eolConfig) {
+    let currentEolConfig: CheckoutEolConfig;
+    try {
+      currentEolConfig = await readCheckoutEolConfig(reDiscovery.captureRoot, signal);
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      return {
+        consistent: false,
+        reason: `source end-of-line configuration became unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (currentEolConfig.autocrlf !== eolConfig.autocrlf || currentEolConfig.eol !== eolConfig.eol) {
+      return {
+        consistent: false,
+        reason: `source end-of-line configuration changed: core.autocrlf=${eolConfig.autocrlf} core.eol=${eolConfig.eol}`
+          + ` -> core.autocrlf=${currentEolConfig.autocrlf} core.eol=${currentEolConfig.eol}`,
+      };
+    }
+  }
+
   return { consistent: true };
 }
 
@@ -1554,6 +1601,22 @@ async function buildTreeWithGitIndex(
     entries,
     totalBytes: entries.reduce((sum, entry) => sum + entry.size, 0),
   };
+}
+
+/** Write only to the owned wave config, never to the source or host config. */
+async function applyCheckoutEolConfig(
+  repoPath: string,
+  eolConfig: CheckoutEolConfig,
+  signal?: AbortSignal,
+): Promise<void> {
+  throwIfAborted(signal);
+  const configFile = join(repoPath, "config");
+  for (const [key, value] of [
+    ["core.autocrlf", eolConfig.autocrlf],
+    ["core.eol", eolConfig.eol],
+  ] as const) {
+    await gitCmd("config", ["--file", configFile, "--replace-all", key, value], repoPath, signal);
+  }
 }
 
 async function stageFilesystemTree(

@@ -462,6 +462,8 @@ jobs:
           node --test --test-name-pattern="native Windows wave"
           dist-test/tests/wave-repository.test.js
           dist-test/tests/wave-landing.test.js
+      - name: Windows CRLF subtask landing and conflict gate regressions
+        run: node --test dist-test/tests/landing-line-endings.test.js
       - name: Windows prompt-process termination tests (Node 24)
         run: node --test dist-test/tests/process-telemetry.test.js
       # #405: PowerShell discovery follows Pi's chain (PATH plus the standard

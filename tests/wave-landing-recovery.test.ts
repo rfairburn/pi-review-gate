@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile, stat as fsStat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { captureWaveBase, WaveCaptureResult } from "../src/execution/wave-repository";
 import {
   createWorkerWorktree,
@@ -18,6 +18,7 @@ import {
   type WaveIntegrationSuccess,
 } from "../src/execution/wave-integration";
 import {
+  executeWaveLanding,
   planWaveLanding,
   recoverLandingManifest,
   createTestSignedManifest,
@@ -1948,6 +1949,70 @@ test("wave-landing recovery — crafted manifest createdDirs never removed in te
 // ── Test: unsigned manifest is rejected (no auth key) ───────────────────────
 // A crafted manifest with exact victim blob/mode but no valid controller key
 // must not delete/rename the victim.
+
+/** Git blob id of `bytes` as stored, without any line-ending conversion. */
+const rawBlobId = (bytes: Buffer) => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+
+async function landConvertedInstall(t: TestContext) {
+  const artifactDir = await mkTmp("pi-wl-rec-eol-");
+  const sourceDir = await mkTmp("pi-wl-rec-eol-src-");
+  t.after(async () => {
+    await rm(sourceDir, { recursive: true, force: true });
+    await rm(artifactDir, { recursive: true, force: true });
+  });
+  await git(["init", "--quiet"], sourceDir);
+  await writeFile(join(sourceDir, "readme.md"), "before\n", "utf8");
+  await git(["add", "."], sourceDir);
+  await git(["commit", "--quiet", "-m", "init"], sourceDir);
+
+  const capture = await captureWaveBase({ cwd: sourceDir, maxSnapshotBytes: 1_000_000, waveId: "rec-eol-wave", artifactDir });
+  const taskId = "task-eol";
+  const worker = await createWorkerWorktree(capture, taskId);
+  await writeFile(join(worker.worktreeRoot, "readme.md"), "after\n", "utf8");
+  const candidate = await normalizeCandidate(capture, worker.worktreeRoot, taskId, "EOL edit");
+  await pinCommit(capture, candidate.commitSha, { type: "worker", taskId });
+  const integration = await integrateWave(capture, [{ taskId, commitSha: candidate.commitSha }]);
+  assert.equal(integration.status, "integrated");
+
+  // The source checkout now wants the CRLF working-tree form for this path.
+  await git(["config", "core.autocrlf", "true"], sourceDir);
+
+  const plan = await planWaveLanding(capture, integration.finalCommitSha, sourceDir);
+  assert.deepEqual(plan.conflicts, [], "a CRLF checkout of an LF blob is not a conflict");
+  const landed = await executeWaveLanding(plan, capture);
+  assert.equal(landed.status, "landed", JSON.stringify(landed, null, 2));
+  const canonicalBlobId = plan.paths[0]?.result?.blobId;
+  assert.ok(canonicalBlobId);
+  return { sourceDir, manifestPath: landed.manifestPath, canonicalBlobId };
+}
+
+for (const canonicalHash of [false, true]) {
+  test(canonicalHash ? "wave-landing recovery — a converted install whose manifest recorded the canonical hash needs manual review"
+    : "wave-landing recovery — a line-ending converted install records and rolls back on raw bytes", async (t) => {
+    const { sourceDir, manifestPath, canonicalBlobId } = await landConvertedInstall(t);
+    const destination = join(sourceDir, "readme.md");
+    const original = Buffer.from("before\n");
+    const installed = await readFile(destination);
+    assert.deepEqual(installed, Buffer.from("after\r\n"));
+    assert.notEqual(rawBlobId(installed), canonicalBlobId);
+    const { authTag: _, ...manifest } = JSON.parse(await readFile(manifestPath, "utf8")) as RecoveryManifest;
+    const entry = manifest.paths[0]!;
+    assert.equal(entry.blobId, rawBlobId(installed));
+    assert.equal(entry.baseBlobId, rawBlobId(original));
+    // Simulate a crash after replacing the file, with the transaction's backup intact.
+    await writeFile(entry.backup!, original);
+    const txId = /^manifest-(.+)\.json$/.exec(basename(manifestPath))![1]!;
+    const crafted = await createTestSignedManifest(dirname(manifestPath), {
+      ...manifest, state: "in_progress",
+      paths: [{ ...entry, phase: "replacement_installed", blobId: canonicalHash ? canonicalBlobId : entry.blobId }],
+    }, txId);
+    const recovery = await recoverLandingManifest(crafted.manifestPath);
+    assert.equal(recovery.status, canonicalHash ? "manual_required" : "recovered", JSON.stringify(recovery, null, 2));
+    assert.deepEqual(await readFile(destination), canonicalHash ? installed : original);
+    if (canonicalHash) assert.deepEqual(await readFile(entry.backup!), original);
+    else await assert.rejects(lstat(entry.backup!), { code: "ENOENT" }, "backup is consumed by the rollback");
+  });
+}
 
 test("wave-landing recovery — unsigned manifest (no auth key) is rejected", async () => {
   const artifactDir = await mkTmp("pi-wl-rec-unsigned-");

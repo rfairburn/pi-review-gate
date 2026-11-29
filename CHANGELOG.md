@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.345]
+## [0.1.0-dev.346]
 
 ### Fixed
 
@@ -44,6 +44,15 @@ dates.
   mismatched end and start, a run below the recovery floor, or a `/resume`
   on a lane that never proved its first conversation (other than that
   launch) still revokes the lane.
+
+## [0.1.0-dev.345]
+
+### Fixed
+
+- **Subtask landing in CRLF checkouts (#806):** ordinary reviewed landing and
+  force merge no longer report conflicts solely because Git checked out an LF
+  blob with CRLF line endings. Workers use the source checkout's effective EOL
+  settings. Genuine edits still follow the existing conflict and resolution rules.
 
 ## [0.1.0-dev.344]
 

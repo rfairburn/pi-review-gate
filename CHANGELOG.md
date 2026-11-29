@@ -37,7 +37,8 @@ dates.
   that window a call needs a hook whose relay began after the window and after
   the return; a late-delivered hook from the earlier visit never counts. Nor
   does that visit's own late `SessionEnd`: one whose relay began before the
-  return no longer ends the returned conversation's tools. A return after
+  relay of the returning `SessionStart` no longer ends the returned
+  conversation's tools; without both stamps, an end keeps its ordinary effect. A return after
   that, such as one 30 minutes later, has its tools at once. The host's own
   `--resume` launch now also admits each call only through its exact
   `PreToolUse`, because a matching id proves the restore target, not that

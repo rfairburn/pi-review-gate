@@ -2820,12 +2820,14 @@ interface NativeMcpClearSuccessor {
 	 */
 	readonly quarantineUntil?: number;
 	/**
-	 * #839: for the same revisit, when ({@linkcode nativeMcpClearNow}'s clock) this
-	 * scope was accepted. A root `SessionEnd(reason=clear|resume)` of this
-	 * conversation whose relay began earlier is the earlier activation's own end,
-	 * delivered late: it is dropped before the lane or the observer sees it.
+	 * #839: for the same revisit, the validated relay start of the accepted root
+	 * `SessionStart(source=resume)` that opened it. A root
+	 * `SessionEnd(reason=clear|resume)` of this conversation whose relay began
+	 * strictly earlier is the earlier activation's own end, delivered late: it is
+	 * dropped before the lane or the observer sees it. Absent (no valid start
+	 * stamp), no end is ever classified as stale.
 	 */
-	readonly revisitOpenedAt?: number;
+	readonly revisitStartRelayAt?: number;
 }
 
 interface NativeMcpClearCorrelation {
@@ -2874,6 +2876,8 @@ interface NativeMcpClearTransition {
 	 * must name a conversation it never served.
 	 */
 	startSource?: "clear" | "resume";
+	/** #839: the validated relay start of this exact successor start dispatch, if stamped. */
+	startRelayAt?: number;
 	/**
 	 * #839: the accepted end's reason, which the successor start's source must
 	 * match; absent for a start-only successor, which saw no end.
@@ -8332,7 +8336,7 @@ export class InstanceManager {
 								(lane.conversationEndedAt.get(conversationId) ?? nativeMcpClearNow())
 									+ NATIVE_MCP_REVISIT_QUARANTINE_MS,
 							),
-							revisitOpenedAt: nativeMcpClearNow(),
+							...(clear.startRelayAt === undefined ? {} : { revisitStartRelayAt: clear.startRelayAt }),
 						}
 						: { pending: new Map() },
 					connection: clear.connection,
@@ -9063,11 +9067,14 @@ export class InstanceManager {
 	/**
 	 * #839: true only for a provably stale end in a revisited conversation: a root
 	 * Claude `SessionEnd(reason=clear|resume)` naming the current revisit scope's
-	 * conversation whose relay began, by its own stamp, before that scope was
-	 * accepted. That conversation's earlier activation ended exactly that way, and a
-	 * relay killed at Claude's hook timeout cannot retract bytes it already wrote.
-	 * Anything ambiguous (no stamp, a stamp from the future, another reason, or any
-	 * other scope) is not stale and keeps its ordinary fail-closed handling.
+	 * conversation whose relay began, by its own stamp, strictly before the relay of
+	 * the resume start that opened that scope. That conversation's earlier activation
+	 * ended exactly that way, and a relay killed at Claude's hook timeout cannot
+	 * retract bytes it already wrote. Host acceptance is not the cutoff: a start
+	 * whose relay timed out can still be buffered while a genuine end of the new
+	 * visit has already begun its own relay. Anything ambiguous (either stamp
+	 * missing, a stamp from the future, another reason, or any other scope) is not
+	 * stale and keeps its ordinary fail-closed handling.
 	 */
 	#nativeMcpStaleRevisitEnd(
 		record: ManagedInstance,
@@ -9080,11 +9087,11 @@ export class InstanceManager {
 			return false;
 		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
-		const openedAt = scope?.successor?.revisitOpenedAt;
+		const startRelayAt = scope?.successor?.revisitStartRelayAt;
 		const started = event.relayStartedAtMs;
-		return scope !== undefined && openedAt !== undefined && event.session_id === scope.conversationId
-			&& started !== undefined && Number.isSafeInteger(started)
-			&& started < openedAt && started <= nativeMcpClearNow();
+		return scope !== undefined && startRelayAt !== undefined && event.session_id === scope.conversationId
+			&& started !== undefined && Number.isSafeInteger(started) && started >= 0
+			&& started < startRelayAt && started <= nativeMcpClearNow();
 	}
 
 	#beforeNativeMcpClaudeHook(
@@ -9102,6 +9109,13 @@ export class InstanceManager {
 		const successorSource = root && event.hook_event_name === "SessionStart"
 			&& (event.source === "clear" || event.source === "resume")
 			? event.source
+			: undefined;
+		// #839: a resume start's own relay stamp, kept only when it is a valid reading
+		// no later than now; it later bounds which end of that conversation is stale.
+		const stamp = event.relayStartedAtMs;
+		const startRelayAt = successorSource === "resume" && stamp !== undefined
+			&& Number.isSafeInteger(stamp) && stamp >= 0 && stamp <= nativeMcpClearNow()
+			? stamp
 			: undefined;
 		const successorEligible = (): boolean => successorSource !== undefined
 			&& isNativeConversationId(sessionId)
@@ -9124,6 +9138,7 @@ export class InstanceManager {
 				&& this.#nativeMcpLiveConnection(lane) === clear.connection) {
 				clear.startSessionId = sessionId;
 				clear.startSource = successorSource;
+				clear.startRelayAt = startRelayAt;
 				return "start";
 			}
 			if (sessionId !== undefined && sessionId === clear.endedConversationId
@@ -9156,6 +9171,7 @@ export class InstanceManager {
 					endAccepted: true,
 					startSessionId: sessionId,
 					startSource: successorSource,
+					...(startRelayAt === undefined ? {} : { startRelayAt }),
 				};
 				return "start";
 			}

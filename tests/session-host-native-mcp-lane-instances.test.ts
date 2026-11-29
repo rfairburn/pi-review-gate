@@ -2450,8 +2450,11 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
     const tC = transcript("resume-c");
     const tD = transcript("resume-d");
     const tool = `mcp__${SERVER_NAME}__Echo`;
-    const start = (session: string, path: string, source: string): void =>
-      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: session, cwd: harness.workspace, source, transcript_path: path }));
+    const start = (session: string, path: string, source: string, relayStartedAtMs?: number): void =>
+      handlers.onEvent(hook({
+        hook_event_name: "SessionStart", session_id: session, cwd: harness.workspace, source, transcript_path: path,
+        ...(relayStartedAtMs === undefined ? {} : { relayStartedAtMs }),
+      }));
     const prompt = (session: string, path: string, promptId: string): void =>
       handlers.onEvent(hook({ hook_event_name: "UserPromptSubmit", session_id: session, prompt_id: promptId, transcript_path: path, cwd: harness.workspace }));
     let now = 1_000_000;
@@ -2478,11 +2481,11 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
       start(UUID_C, tC, "resume");
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, "the real observer followed /resume to C");
       now += 1_000; // Back to B within the quarantine.
-      start(UUID_B, tB, "resume");
+      start(UUID_B, tB, "resume", now - 100);
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "and back to B");
       assert.equal(source.releaseCount, 0, "both resumes keep the one transport");
-      // Only now does B's first-visit end arrive. Its relay began before this revisit
-      // was accepted, so it is that earlier activation's end and closes nothing.
+      // Only now does B's first-visit end arrive. Its relay began before the relay of
+      // this revisit's own start, so it is that earlier activation's end and closes nothing.
       end(UUID_B, tB, "resume", firstVisitEnd);
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B,
         "a late end of the earlier visit leaves the revisited conversation bound");
@@ -2542,6 +2545,29 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, undefined, "an unstamped end is never dropped");
       pre(UUID_D, tD, "toolu_d_after_unstamped_end", "p-d");
       await assertRefused(callWith(source, "toolu_d_after_unstamped_end"), "nothing runs after an unstamped end");
+
+      // Back to B, but its resume start relay timed out with its frame buffered: the
+      // host processes it 6 s later. B's genuine end began its relay after that start
+      // relay but before the host processed the start: it is not stale, and closes B.
+      const resumeRelayStart = now;
+      now += 6_000;
+      start(UUID_B, tB, "resume", resumeRelayStart);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "back to B again");
+      end(UUID_B, tB, "resume", resumeRelayStart + 4_000);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, undefined,
+        "a genuine end that began before host acceptance of the start still withdraws B");
+
+      // A revisit whose start carries no relay stamp never classifies an end as stale.
+      now += 1_000;
+      start(UUID_C, tC, "resume", now);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, "on to C");
+      now += 1_000;
+      start(UUID_B, tB, "resume");
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "and back to B, unstamped");
+      end(UUID_B, tB, "resume", firstVisitEnd);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, undefined,
+        "without the start's own stamp, even an old end keeps the ordinary handling");
+      assert.equal(source.releaseCount, 0, "every replacement keeps the one transport");
     } finally {
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }

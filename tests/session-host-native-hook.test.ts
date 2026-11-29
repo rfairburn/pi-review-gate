@@ -994,11 +994,12 @@ test("authenticated native event is accepted once with closed metadata and no se
   assert.ok(!serialized.includes(registration.bootstrap.token), "the token never reaches the callback");
 });
 
-test("a relayed SessionStart delivers the provider cwd to a Claude source and nothing else new", async () => {
+test("a relayed Claude resume start delivers the provider cwd and its own relay stamp, nothing else new", async () => {
   const broker = await makeBroker();
   const recorded = recordingNative();
   const registration = broker.registerNativeHookSource(INSTANCE_NATIVE, "claude", recorded.handlers);
   const transcriptPath = path.join(process.cwd(), "transcript.jsonl");
+  const before = nativeHookMonotonicMs();
   const outcome = await runRelay(registration.bootstrap, {
     hook_event_name: "SessionStart",
     session_id: "11111111-1111-4111-8111-111111111111",
@@ -1007,16 +1008,21 @@ test("a relayed SessionStart delivers the provider cwd to a Claude source and no
     cwd: process.cwd(),
     model: "SECRET MODEL",
     permission_mode: "SECRET MODE",
+    relayStartedAtMs: 0,
   });
   assert.equal(outcome.status, "accepted");
-  assert.deepEqual(recorded.events, [{
+  assert.equal(recorded.events.length, 1);
+  const { relayStartedAtMs, ...event } = recorded.events[0]!;
+  assert.ok(relayStartedAtMs !== undefined && relayStartedAtMs >= before && relayStartedAtMs <= nativeHookMonotonicMs(),
+    "#839: the relay's own start, never stdin's value");
+  assert.deepEqual(event, {
     backend: "claude",
     hook_event_name: "SessionStart",
     session_id: "11111111-1111-4111-8111-111111111111",
     transcript_path: transcriptPath,
     source: "resume",
     cwd: process.cwd(),
-  }]);
+  });
   assert.ok(!JSON.stringify(recorded.events).includes("SECRET"));
   assert.deepEqual(recorded.failures, []);
 });
@@ -1056,6 +1062,13 @@ test("#839 the wire decoder carries a relay start stamp only on a root Claude MC
   assert.equal(endDecoded?.kind === "event" ? endDecoded.event.relayStartedAtMs : undefined, 77);
   assert.equal(decodeNativeHookFrame(line({ ...sessionEnd, agent_id: "agent-1", relayStartedAtMs: 77 })), undefined, "not a root end");
   assert.equal(decodeNativeHookFrame(line({ ...sessionEnd, relayStartedAtMs: -1 })), undefined, "not a valid reading");
+  // A root resume SessionStart is stamped too; no other start is.
+  const resumeStart = nativeEventFrame(claude, { hook_event_name: "SessionStart", session_id: "s-1", source: "resume" });
+  const startDecoded = decodeNativeHookFrame(line({ ...resumeStart, relayStartedAtMs: 88 }));
+  assert.equal(startDecoded?.kind === "event" ? startDecoded.event.relayStartedAtMs : undefined, 88);
+  for (const source of ["startup", "clear", "compact"]) {
+    assert.equal(decodeNativeHookFrame(line({ ...resumeStart, source, relayStartedAtMs: 88 })), undefined, `not a ${source} start`);
+  }
   const codex = nativeEventFrame({ ...claude, backend: "codex" }, {
     hook_event_name: "PreToolUse", session_id: "s-1", tool_name: "mcp__server__Echo", tool_use_id: "toolu-1",
   });

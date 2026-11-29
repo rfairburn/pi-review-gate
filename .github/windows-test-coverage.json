@@ -410,6 +410,7 @@
       "nativeCases": [
         "native Windows owned-root removal rejects while an owned child holds its cwd and succeeds after actual exit",
         "native Windows Pi RPC executor reports uncertain cleanup after its CMD root exits",
+        "native Windows teardown before worker readiness reports the executor's live-root force kill",
         "native Windows default pi.cmd root exit bounds authenticated background readiness with uncertain cleanup",
         "native Windows compaction recovery rejects uncertain cleanup after its CMD root exits",
         "native Windows CMD root exit with a live Node descendant is reported as uncertain cleanup"

@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.340]
+## [0.1.0-dev.341]
 
 ### Fixed
 
@@ -23,6 +23,54 @@ dates.
   force merge no longer report conflicts solely because Git checked out an LF
   blob with CRLF line endings. Landed text follows the path's checkout line
   endings; genuine edits still follow the existing conflict and resolution rules.
+
+## [0.1.0-dev.340]
+
+### Fixed
+
+- **Wave enumeration settles its own Git children (#815):** the non-Git
+  workspace enumerator now waits for each owned `git` child's real `close`
+  before it settles, instead of settling at cancellation while a killed
+  `git.exe` could still hold its working directory. A child whose close is not
+  observed within the command's deadline is reported as close-unconfirmed and
+  stays distinct from a settled cancellation through capture and interrupt, so
+  an interrupt never acknowledges writer quiescence over it. The enumerator's
+  temp directory removal retries only transient Windows codes within a fixed
+  attempt cap and discloses any directory it leaves in place, rather than
+  silently swallowing the failure.
+- **Windows lineage proof without CIM (#446):** the Windows descendant proof
+  now reads process ancestry through an in-memory kernel32 table (toolhelp
+  snapshots, `OpenProcess`, `GetProcessTimes`) instead of `Get-CimInstance`, so
+  its 5-second budget no longer includes CIM command discovery, module
+  autoload, or a first WMI round trip. It refuses (as `query-nonzero-exit`)
+  unless the host is Windows PowerShell 5 in FullLanguage mode with a validated
+  `PROCESSENTRY32W` layout. The deadline, stage codes, evidence format and
+  recycled-PID checks are unchanged. Warm local runs stayed under 1.9 seconds;
+  this has not yet been observed on a cold CI runner, and no single cause of the
+  historical timeouts is claimed.
+- **Cleanup-lock wait budget (#741):** the cleanup and preparation locks now
+  build their owner record, including the native birth-identity query, before
+  the wait's deadline starts, so a slow first query no longer spends the
+  2-second wait budget before the first publication attempt.
+
+### Tests
+
+- Own every deadline in the queued native review tests (#816). The flake came
+  from the prompt's own baseline capture outliving a shared real 300 ms
+  deadline, which left both later `Stop`s the documented quiet allow. New
+  deterministic cases pin that mechanism and both queue orderings: the request
+  ahead timing out first, and the queued request timing out while the request
+  ahead is still held, which answers at once and starts no census.
+- Make Windows teardown fixture failures attributable (#793). The CMD-root
+  case first proves the root took its own exit path, and a failure reports the
+  `worker.stopped` marker, the worker's PID liveness (with its reason), the
+  executor's root `taskkill` attempts, and the executor's result as separate
+  observations, without inferring how the worker ended.
+- Managed-host lane teardown regressions for #815, including the order in which
+  the fixture proves ownership before each removal retry.
+- Cleanup-lock probe diagnostics for #741: a holder that gives up reports its
+  own diagnosis, and the last failed lock publication's errno is exposed as a
+  diagnostics-only value that no production decision reads.
 
 ## [0.1.0-dev.339]
 

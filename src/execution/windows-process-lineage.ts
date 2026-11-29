@@ -109,8 +109,11 @@ export interface WindowsLineageQueryOptions {
  * modified. As a bounded compatibility choice the internal query therefore no
  * longer honours an ambient custom `PSModulePath`; it adds no module import,
  * warmup, command lookup, host selection, or configuration, and it changes
- * nothing about what the proof accepts. This is the one canonical factory:
- * diagnostics observe its output rather than re-deriving it.
+ * nothing about what the proof accepts. The lineage script itself resolves no
+ * module command (its data source is an in-memory kernel32 table), so this copy is
+ * kept as defence in depth for the host rather than as a binding requirement. This
+ * is the one canonical factory: diagnostics observe its output rather than
+ * re-deriving it.
  */
 export function windowsLineageQueryEnvironment(parentEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   // `Object.fromEntries` defines own data properties, so even an own `__proto__`
@@ -159,7 +162,8 @@ const productionQueryExecutor: WindowsLineageQueryExecutor = (file, args, option
 /**
  * Verify that `candidatePid` is a live strict descendant of an owned Windows
  * child process, and report a fixed sanitized stage when it is not. The child
- * PID remains the cleanup root; this bounded CIM ancestry check identifies the
+ * PID remains the cleanup root; this bounded native ancestry check (in-memory
+ * kernel32 toolhelp snapshots and GetProcessTimes, no CIM or WMI) identifies the
  * Pi Node process behind a cmd.exe/npm shim without inspecting command lines,
  * paths, or shim contents.
  *
@@ -176,7 +180,7 @@ const productionQueryExecutor: WindowsLineageQueryExecutor = (file, args, option
  *
  * The two PIDs this verification already knows before querying anything — the
  * candidate and the owned root — are observed in the script's single initial
- * request, which saves one CIM round trip per proof. That response is accepted as
+ * snapshot request, which saves one lookup per proof. That response is accepted as
  * usable evidence only when its membership is exactly one candidate row, at most
  * one owned-root row, and no row for any other PID; a duplicated, ambiguous, or
  * unexpected row refuses on an existing fixed stage instead of silently selecting
@@ -342,24 +346,135 @@ export function classifyWindowsLineageQueryFailure(
   return "query-failed";
 }
 
-/** The bounded native ancestry script: PIDs and creation ticks in, nothing else out. */
+const TH32CS_SNAPPROCESS = 0x2;
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+/** Win32 `ERROR_NO_MORE_FILES`: the only accepted reason for `Process32NextW` to stop. */
+const ERROR_NO_MORE_FILES = 18;
+
+/**
+ * The validated `PROCESSENTRY32W` layouts, keyed by the host's pointer size. The
+ * structure has one pointer-sized field (`th32DefaultHeapID`) before the parent
+ * PID, so its size and parent offset depend on bitness; the PID offset does not.
+ * The script picks its layout from `[IntPtr]::Size` before defining or calling
+ * anything and refuses every other pointer size.
+ */
+const PROCESS_ENTRY_LAYOUTS = [
+  { pointerBytes: 8, entryBytes: 568, pidOffset: 8, parentOffset: 32 },
+  { pointerBytes: 4, entryBytes: 556, pidOffset: 8, parentOffset: 24 },
+] as const;
+
+/**
+ * The bounded native ancestry script: PIDs and creation ticks in, nothing else out.
+ *
+ * Its data source is an in-memory kernel32 table defined with Reflection.Emit (no
+ * Add-Type, no compiler, no file, no CIM/WMI, and no module command at all), so
+ * the query child resolves only the two script functions below. Before anything is
+ * defined the script fails closed — nonzero exit, which the verifier reports as
+ * `query-nonzero-exit` — unless the host is Windows PowerShell 5 in FullLanguage
+ * mode with a pointer size that has a validated `PROCESSENTRY32W` layout (64-bit,
+ * or 32-bit as reached by x86 Node through System32 redirection). A failed
+ * definition, an unavailable snapshot, an enumeration that stops for any reason
+ * other than `ERROR_NO_MORE_FILES`, or any other unexpected error exits nonzero the
+ * same way.
+ *
+ * `Get-PiProcessSnapshot` takes one fresh toolhelp process snapshot per call and
+ * returns a record only for the PIDs it was asked about: each requested PID is
+ * opened (PROCESS_QUERY_LIMITED_INFORMATION) BEFORE the snapshot is taken and the
+ * handle is held until the records are built, so a PID cannot be recycled between
+ * the snapshot row and the creation time read through that handle. A process that
+ * cannot be opened or whose times cannot be read yields a record without a
+ * creation date, which the fresh-snapshot check below always refuses
+ * (`snapshot-creation-mismatch`); a PID absent from the snapshot yields no record,
+ * which the existing missing-record stages refuse. The two functions are named so
+ * the deterministic PowerShell-host tests can shadow them with aliases; the
+ * control flow and checks around them are the ones the CIM data source used.
+ */
 function buildLineageScript(candidatePid: number, rootPid: number): string {
   const fail = (reason: WindowsLineageRefusalReason): string =>
     `[Console]::Out.WriteLine('${LINEAGE_FAILURE}:${reason}')`;
   return [
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
+    // Any terminating error fails closed with a nonzero exit and no stdout proof.
+    "trap { exit 1 }",
+    "if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 1 }",
+    "if ($PSVersionTable.PSVersion.Major -ne 5) { exit 1 }",
+    // The PROCESSENTRY32W layout for this host's pointer size; any other size refuses.
+    "$PiEntryBytes = 0",
+    ...PROCESS_ENTRY_LAYOUTS.map((layout) =>
+      `if ([IntPtr]::Size -eq ${layout.pointerBytes}) { $PiEntryBytes = ${layout.entryBytes}; $PiPidOffset = ${layout.pidOffset}; $PiParentOffset = ${layout.parentOffset} }`),
+    "if ($PiEntryBytes -eq 0) { exit 1 }",
+    "try {",
+    "  $PiAssembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('PrgLineage'), [Reflection.Emit.AssemblyBuilderAccess]::Run)",
+    "  $PiBuilder = $PiAssembly.DefineDynamicModule('PrgLineage').DefineType('PrgLineageK', [Reflection.TypeAttributes]'Public,Abstract,Sealed')",
+    "  $PiImport = [Runtime.InteropServices.DllImportAttribute]",
+    "  $PiImportCtor = $PiImport.GetConstructor([Type[]]@([string]))",
+    "  $PiImportFields = [Reflection.FieldInfo[]]@($PiImport.GetField('SetLastError'), $PiImport.GetField('EntryPoint'))",
+    "  foreach ($PiSignature in @(",
+    "    @('CreateToolhelp32Snapshot', [IntPtr], [Type[]]@([uint32], [uint32])),",
+    "    @('Process32FirstW', [bool], [Type[]]@([IntPtr], [byte[]])),",
+    "    @('Process32NextW', [bool], [Type[]]@([IntPtr], [byte[]])),",
+    "    @('OpenProcess', [IntPtr], [Type[]]@([uint32], [bool], [uint32])),",
+    "    @('GetProcessTimes', [bool], [Type[]]@([IntPtr], [long[]], [long[]], [long[]], [long[]])),",
+    "    @('CloseHandle', [bool], [Type[]]@([IntPtr]))",
+    "  )) {",
+    "    $PiMethod = $PiBuilder.DefineMethod($PiSignature[0], [Reflection.MethodAttributes]'Public,Static,PinvokeImpl', $PiSignature[1], $PiSignature[2])",
+    "    $PiMethod.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($PiImportCtor, [object[]]@('kernel32.dll'), $PiImportFields, [object[]]@($true, $PiSignature[0])))",
+    "  }",
+    "  $PiNative = $PiBuilder.CreateType()",
+    "} catch { exit 1 }",
+    // Creation time through an already-open handle, converted exactly as
+    // background jobs convert it (DateTime.FromFileTime), or $null when unreadable.
+    "function Get-PiCreationDate([IntPtr]$ProcessHandle) {",
+    "  if ($ProcessHandle -eq [IntPtr]::Zero) { return $null }",
+    "  $piCreated = [long[]]::new(1)",
+    "  $piExited = [long[]]::new(1)",
+    "  $piKernel = [long[]]::new(1)",
+    "  $piUser = [long[]]::new(1)",
+    "  if (-not $PiNative::GetProcessTimes($ProcessHandle, $piCreated, $piExited, $piKernel, $piUser)) { return $null }",
+    "  if ($piCreated[0] -le 0) { return $null }",
+    "  try { return [DateTime]::FromFileTime($piCreated[0]) } catch { return $null }",
+    "}",
+    "function Get-PiProcessSnapshot([long[]]$ProcessIds) {",
+    "  $piHandles = @{}",
+    "  try {",
+    "    foreach ($piId in $ProcessIds) {",
+    `      if (-not $piHandles.ContainsKey([string]$piId)) { $piHandles[[string]$piId] = $PiNative::OpenProcess(${PROCESS_QUERY_LIMITED_INFORMATION}, $false, [uint32]$piId) }`,
+    "    }",
+    `    $piSnapshot = $PiNative::CreateToolhelp32Snapshot(${TH32CS_SNAPPROCESS}, 0)`,
+    "    if ($piSnapshot -eq [IntPtr]::Zero -or $piSnapshot -eq [IntPtr](-1)) { throw 'snapshot-unavailable' }",
+    "    try {",
+    "      $piEntry = [byte[]]::new($PiEntryBytes)",
+    "      [BitConverter]::GetBytes([uint32]$PiEntryBytes).CopyTo($piEntry, 0)",
+    "      if (-not $PiNative::Process32FirstW($piSnapshot, $piEntry)) { throw 'snapshot-unavailable' }",
+    "      while ($true) {",
+    "        $piRowId = [long][BitConverter]::ToUInt32($piEntry, $PiPidOffset)",
+    "        if ($piHandles.ContainsKey([string]$piRowId)) {",
+    "          [pscustomobject]@{ ProcessId = $piRowId; ParentProcessId = [long][BitConverter]::ToUInt32($piEntry, $PiParentOffset); CreationDate = (Get-PiCreationDate $piHandles[[string]$piRowId]) }",
+    "        }",
+    // Only ERROR_NO_MORE_FILES ends the enumeration normally: any other failure
+    // means rows may be missing, so it exits nonzero instead of yielding records.
+    "        if (-not $PiNative::Process32NextW($piSnapshot, $piEntry)) {",
+    `          if ([Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne ${ERROR_NO_MORE_FILES}) { throw 'snapshot-incomplete' }`,
+    "          break",
+    "        }",
+    "      }",
+    "    } finally { [void]$PiNative::CloseHandle($piSnapshot) }",
+    "  } finally {",
+    "    foreach ($piHandle in $piHandles.Values) { if ($piHandle -ne [IntPtr]::Zero) { [void]$PiNative::CloseHandle($piHandle) } }",
+    "  }",
+    "}",
     `$targetPid = ${candidatePid}`,
     `$rootPid = ${rootPid}`,
-    // One initial request for the only two PIDs known before any walking. The
-    // filter lists exactly those PIDs and nothing else, so the request can never
-    // enumerate the host; the same three properties are read as by every later
-    // lookup. The response is itself a bounded live snapshot, so its membership is
-    // validated before any record is used: exactly one candidate row, at most one
+    // One initial snapshot request for the only two PIDs known before any walking.
+    // The request lists exactly those PIDs and nothing else, so no record for any
+    // other process ever leaves the data source; every later lookup reads the same
+    // three fields. The response is itself a bounded live snapshot, so its membership
+    // is validated before any record is used: exactly one candidate row, at most one
     // owned-root row, and no row for any other PID. Records are bucketed and counted
-    // in plain language — no extra cmdlet is resolved — so a duplicated, ambiguous,
+    // in plain language — no extra command is resolved — so a duplicated, ambiguous,
     // or unexpected row can never be silently discarded in favour of a later row.
-    '$initial = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate -Filter "ProcessId = $targetPid OR ProcessId = $rootPid")',
+    "$initial = @(Get-PiProcessSnapshot @($targetPid, $rootPid))",
     '$current = $null',
     '$initialRoot = $null',
     '$candidateRows = 0',
@@ -380,9 +495,9 @@ function buildLineageScript(candidatePid: number, rootPid: number): string {
     // existing membership stage the fresh full-chain snapshot uses, never with a new
     // stage family, and never by quietly selecting one of the conflicting rows.
     `if ($candidateRows -gt 1 -or $unexpectedRows -gt 0) { ${fail("snapshot-count-mismatch")}; exit 0 }`,
-    "$chain = New-Object System.Collections.ArrayList",
+    "$chain = [System.Collections.ArrayList]::new()",
     "[void]$chain.Add([long]$targetPid)",
-    "$records = New-Object System.Collections.ArrayList",
+    "$records = [System.Collections.ArrayList]::new()",
     "[void]$records.Add($current)",
     "$seen = @{}",
     "$seen[[string]$targetPid] = $true",
@@ -404,8 +519,9 @@ function buildLineageScript(candidatePid: number, rootPid: number): string {
     "    $root = $initialRoot",
     "    [void]$chain.Add($rootPid)",
     "    [void]$records.Add($root)",
-    "    $filter = ($chain | ForEach-Object { \"ProcessId = $_\" }) -join ' OR '",
-    "    $liveProcesses = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate -Filter $filter)",
+    // A fresh, independent snapshot of exactly the chain members observed above:
+    // its own toolhelp snapshot and its own handles, at a later time point.
+    "    $liveProcesses = @(Get-PiProcessSnapshot $chain)",
     `    if ($liveProcesses.Count -ne $chain.Count) { ${fail("snapshot-count-mismatch")}; exit 0 }`,
     "    $liveById = @{}",
     "    foreach ($record in $liveProcesses) { $liveById[[string]$record.ProcessId] = $record }",
@@ -419,7 +535,7 @@ function buildLineageScript(candidatePid: number, rootPid: number): string {
     "      if ($index -lt $chain.Count - 1 -and ([long]$record.ParentProcessId -ne [long]$chain[$index + 1])) { $stage = 'snapshot-parent-incoherent'; $consistent = $false; break }",
     "    }",
     "    if ($consistent) {",
-    "      $evidence = New-Object System.Collections.ArrayList",
+    "      $evidence = [System.Collections.ArrayList]::new()",
     "      for ($index = 0; $index -lt $chain.Count; $index++) {",
     "        $record = $liveById[[string]$chain[$index]]",
     "        $observed = $records[$index]",
@@ -437,7 +553,7 @@ function buildLineageScript(candidatePid: number, rootPid: number): string {
     "  }",
     "  $seen[[string]$parent] = $true",
     "  [void]$chain.Add($parent)",
-    '  $current = Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate -Filter "ProcessId = $parent"',
+    "  $current = Get-PiProcessSnapshot @($parent)",
     `  if ($null -eq $current) { ${fail("chain-ancestor-record-missing")}; exit 0 }`,
     "  [void]$records.Add($current)",
     "}",
@@ -445,7 +561,7 @@ function buildLineageScript(candidatePid: number, rootPid: number): string {
   ].join("\n");
 }
 
-/** Validate bounded PID, parent-link, and creation-time evidence from CIM. */
+/** Validate bounded PID, parent-link, and creation-time evidence from the native snapshots. */
 export function classifyWindowsAncestryEvidence(
   output: string,
   candidatePid: number,

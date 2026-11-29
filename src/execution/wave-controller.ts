@@ -11,7 +11,7 @@ import {
   type ReviewGateConfig,
 } from "../config";
 import type { WaveCaptureHooks, WaveCaptureResult } from "./wave-repository";
-import { captureWaveBase, discoverWaveSource, WaveCaptureError } from "./wave-repository";
+import { captureWaveBase, discoverWaveSource, isWaveChildCloseUnconfirmedError, WaveCaptureError } from "./wave-repository";
 import {
   createWorkerWorktree,
   pinCommit,
@@ -812,6 +812,14 @@ export async function executeWave(input: WaveControllerInput): Promise<WaveResul
     for (const lease of initialExecutorLeases.splice(0)) lease.release();
     // Preserve typed WaveCaptureError; wrap other errors as capture_failed.
     if (err instanceof WaveCaptureError) {
+      throw err;
+    }
+    // #815: an owned enumerator child whose close was never confirmed is a real
+    // process-settlement failure. It is preserved ahead of BOTH the cancellation
+    // branch and the generic capture_failed wrap, because the caller's signal is
+    // usually aborted in exactly the case where the child never closed, and
+    // classifying it as `cancelled` would delete the only settlement diagnostic.
+    if (isWaveChildCloseUnconfirmedError(err)) {
       throw err;
     }
     if (signal?.aborted) {

@@ -997,6 +997,15 @@ function ownerRecordIsLive(record) {
 }
 
 /**
+ * The errno of the most recent lock publication that did not succeed in THIS
+ * process, cleared by the next successful publication. Diagnostics only: no
+ * production decision reads it and it grants no authority. It exists so a test
+ * helper's failure report can name WHY the production wait gave up instead of
+ * discarding the only evidence of the attempt.
+ */
+let lastLockPublishErrno = "";
+
+/**
  * One atomic publication attempt of a complete lock record: the body is written
  * and fsynced in a private candidate, then published with a no-overwrite hard
  * link. Returns `{ status: "published", identity }` when this process owns the
@@ -1023,9 +1032,13 @@ function publishLockRecord(file, directory, body) {
       // record is not the one at the canonical path, so we do not own it.
       throw Object.assign(new Error("lock publication raced"), { code: "EEXIST" });
     }
+    lastLockPublishErrno = "";
     return { status: "published", identity: publishedStats };
   } catch (error) {
     if (error !== null && typeof error === "object" && error.code === "EEXIST") return { status: "raced" };
+    // Diagnostics only: which errno this failed attempt saw, for the test seam.
+    // No production decision reads it, and it changes nothing about the answer.
+    lastLockPublishErrno = error !== null && typeof error === "object" && typeof error.code === "string" ? error.code : "";
     return { status: "failed" };
   } finally {
     removeQuietly(candidate);
@@ -1060,9 +1073,14 @@ function lockHandle(file, identity) {
 async function acquireLockFile(file, options = {}) {
   const waitMs = Number.isFinite(options.waitMs) ? options.waitMs : PREPARE_LOCK_WAIT_MS;
   const pollMs = Number.isFinite(options.pollMs) ? options.pollMs : LOCK_POLL_MS;
-  const deadline = Date.now() + waitMs;
   const directory = path.dirname(file);
+  // The record — including the owner birth identity, which is a synchronous
+  // native `ps`/PowerShell query on the platforms that need one — is built
+  // BEFORE the deadline starts. Building it is not part of the wait: a cold host
+  // must not spend the wait's own budget on a query that happens before the
+  // first publication attempt.
   const body = lockRecord(process.pid, ownerBirthIdentity(process.pid));
+  const deadline = Date.now() + waitMs;
   for (;;) {
     const attempt = publishLockRecord(file, directory, body);
     if (attempt.status === "failed") return null;
@@ -1155,9 +1173,13 @@ async function acquireCleanupLockFile(file, options = {}) {
     return acquireLockFile(file, options);
   }
   const pollMs = Number.isFinite(options.pollMs) ? options.pollMs : CLEANUP_LOCK_POLL_MS;
-  const deadline = Date.now() + waitMs;
   const directory = path.dirname(file);
+  // Built BEFORE the deadline, exactly as in `acquireLockFile`: the owner birth
+  // identity this record carries can be a synchronous native query, and that
+  // cost belongs to the caller's overall preparation, never to the 2s wait that
+  // is supposed to cover only the lock itself.
   const body = lockRecord(process.pid, ownerBirthIdentity(process.pid));
+  const deadline = Date.now() + waitMs;
   /** The owned helper this wait is currently asking about, bound to one record. */
   let probe;
   /**
@@ -2844,6 +2866,8 @@ module.exports = {
     applicationStatusReadCount,
     cleanupPreparedGenerations,
     defaultPrepare,
+    /** Diagnostics only: the errno of this process's last failed lock publication. */
+    lastLockPublishErrno: () => lastLockPublishErrno,
     observeSmallFile,
     readGenerationReceipt,
     pythonInterpreters,

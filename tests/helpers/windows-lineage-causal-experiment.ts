@@ -4,7 +4,9 @@
  * historical timeout's cause is still unproven).
  *
  * One required Windows run timed out on the genuine-descendant proof after the
- * script entered its initial CIM request and before that request returned. The
+ * script entered its initial CIM request and before that request returned. (The
+ * production data source has since been replaced: the script now reads in-memory
+ * kernel32 toolhelp snapshots and resolves no CIM cmdlet at all.) The
  * existing marker-only phase probe (`windows-lineage-phase-diagnostics.ts`) can
  * only bracket that whole statement. This helper runs ONE fixed two-arm
  * experiment on the same production verifier.
@@ -25,11 +27,19 @@
  *   applies no normalization of its own, so a producer that dropped the
  *   correction would launch this arm with `PSModulePath` and be reported.
  *
+ * Version 3 keeps the two arms, the release gate, the frames, and the assessments,
+ * and retargets the instrument at the production script's first snapshot function
+ * after the CIM data source was replaced by in-memory kernel32 snapshots: the hooks
+ * now observe the literal `Get-PiProcessSnapshot` name, and the lookup class says
+ * what that name bound to — `function` (the script's own in-memory function, the
+ * expected binding), `cim-cmdlet` (a `CimCmdlets` cmdlet, which must never
+ * happen), `other`, or `absent` — instead of which `CimCmdlets` location bound.
+ *
  * Both arms run the same production-emitted script with the same added passive
  * instrument: a child-local `Stopwatch` and the public
  * `$ExecutionContext.InvokeCommand.PreCommandLookupAction` /
- * `PostCommandLookupAction` delegates, filtered to the literal `Get-CimInstance`
- * name. The delegates never assign `Command`, `CommandScriptBlock`, or
+ * `PostCommandLookupAction` delegates, filtered to the literal
+ * `Get-PiProcessSnapshot` name. The delegates never assign `Command`, `CommandScriptBlock`, or
  * `StopSearch`, never emit output, and invoke no command (no cmdlet, function,
  * or alias), so the observer itself causes no command discovery. They write fixed
  * stderr frames only; stdout keeps carrying exactly the proof bytes.
@@ -68,16 +78,20 @@ import {
 } from "../../src/execution/windows-process-lineage";
 
 export const WINDOWS_LINEAGE_CAUSAL_EXPERIMENT = "l446-psmodulepath-differential";
-export const WINDOWS_LINEAGE_CAUSAL_VERSION = 2;
+export const WINDOWS_LINEAGE_CAUSAL_VERSION = 3;
 export const WINDOWS_LINEAGE_CAUSAL_FRAME_PREFIX = "PRG-L446:";
 /** The one fixed release token a gated child accepts (followed by a newline). */
 export const WINDOWS_LINEAGE_CAUSAL_RELEASE_TOKEN = "G";
 /** Gate bound, counted from the first ready report; well inside the 5s query deadline. */
 export const WINDOWS_LINEAGE_CAUSAL_GATE_BOUND_MS = 1_000;
-/** Grew by exactly the three bounded environment fields version 2 added (51 chars at their widest). */
-export const WINDOWS_LINEAGE_CAUSAL_SUMMARY_MAX_CHARS = 1_251;
-/** The literal command name the passive delegates observe. */
-export const WINDOWS_LINEAGE_CAUSAL_TARGET_COMMAND = "Get-CimInstance";
+/**
+ * Grew by exactly the three bounded environment fields version 2 added (51 chars at
+ * their widest), then shrank by the 6 chars version 3 saves: its widest lookup class
+ * (`cim-cmdlet`) is 3 chars shorter than `cim-elsewhere` in each of its two places.
+ */
+export const WINDOWS_LINEAGE_CAUSAL_SUMMARY_MAX_CHARS = 1_245;
+/** The literal command name the passive delegates observe: the script's first snapshot function. */
+export const WINDOWS_LINEAGE_CAUSAL_TARGET_COMMAND = "Get-PiProcessSnapshot";
 
 export const WINDOWS_LINEAGE_CAUSAL_ARMS = ["inherited", "child-scoped"] as const;
 export type WindowsLineageCausalArm = (typeof WINDOWS_LINEAGE_CAUSAL_ARMS)[number];
@@ -182,7 +196,12 @@ export const WINDOWS_LINEAGE_CAUSAL_CHILD_FRAMES = [
 ] as const;
 export type WindowsLineageCausalChildFrame = (typeof WINDOWS_LINEAGE_CAUSAL_CHILD_FRAMES)[number];
 
-export const WINDOWS_LINEAGE_CAUSAL_LOOKUP_CLASSES = ["native-cim", "cim-elsewhere", "other", "absent"] as const;
+/**
+ * What the first outer target lookup bound to: the script's own function (expected),
+ * a `CimCmdlets` cmdlet (never expected: the script resolves no CIM cmdlet), any
+ * other command, or nothing.
+ */
+export const WINDOWS_LINEAGE_CAUSAL_LOOKUP_CLASSES = ["function", "cim-cmdlet", "other", "absent"] as const;
 export const WINDOWS_LINEAGE_CAUSAL_RELEASE_ACKS = ["ok", "invalid", "ungated"] as const;
 
 /** The token grammar of each frame (`undefined`: the frame carries no token). */
@@ -192,7 +211,7 @@ const FRAME_TOKENS: Readonly<Record<WindowsLineageCausalChildFrame, RegExp | und
   "initial-query-start": undefined,
   "lookup-ready": undefined,
   "lookup-released": /^(?:ok|invalid|ungated)$/,
-  "lookup-complete": /^(?:native-cim|cim-elsewhere|other|absent)$/,
+  "lookup-complete": /^(?:function|cim-cmdlet|other|absent)$/,
   /** Target pre-lookups, post-lookups (both saturating at 9), and still-open depth. */
   "initial-query-end": /^[0-9]-[0-9]-[0-9]$/,
   "lookup-nested-post": undefined,
@@ -337,11 +356,8 @@ function causalPrelude(gate: WindowsLineageCausalGateMode): string[] {
     "          $prgResolved = $prgEvent.Command",
     "          $prgClass = 'other'",
     "          if ($null -eq $prgResolved) { $prgClass = 'absent' }",
-    "          elseif (($prgResolved -is [System.Management.Automation.CmdletInfo]) -and [string]::Equals([string]$prgResolved.ModuleName, 'CimCmdlets', [System.StringComparison]::OrdinalIgnoreCase)) {",
-    "            $prgClass = 'cim-elsewhere'",
-    "            $prgModule = $prgResolved.Module",
-    "            if (($null -ne $prgModule) -and ([string]$prgModule.ModuleBase).StartsWith($prgState.Native + [char]92, [System.StringComparison]::OrdinalIgnoreCase)) { $prgClass = 'native-cim' }",
-    "          }",
+    "          elseif ($prgResolved -is [System.Management.Automation.FunctionInfo]) { $prgClass = 'function' }",
+    "          elseif (($prgResolved -is [System.Management.Automation.CmdletInfo]) -and [string]::Equals([string]$prgResolved.ModuleName, 'CimCmdlets', [System.StringComparison]::OrdinalIgnoreCase)) { $prgClass = 'cim-cmdlet' }",
     `          ${OUT_FRAME("lookup-complete", "$prgClass")}`,
     "        }",
     "      }",
@@ -361,7 +377,7 @@ interface CausalAnchor {
 const CAUSAL_ANCHORS = (): CausalAnchor[] => [
   { prefix: "$ErrorActionPreference = 'Stop'" },
   {
-    prefix: "$initial = @(Get-CimInstance",
+    prefix: "$initial = @(Get-PiProcessSnapshot",
     before: [OUT_FRAME("initial-query-start")],
     // Unparenthesized on purpose: the whole frame expression starts with a string
     // literal, so every `+` is string concatenation and can never throw (an int on
@@ -369,7 +385,7 @@ const CAUSAL_ANCHORS = (): CausalAnchor[] => [
     after: [OUT_FRAME("initial-query-end", `${STATE}.Pre + '-' + ${STATE}.Post + '-' + ${STATE}.Depth`)],
   },
   {
-    prefix: "    $liveProcesses = @(Get-CimInstance",
+    prefix: "    $liveProcesses = @(Get-PiProcessSnapshot",
     before: [`    ${OUT_FRAME("snapshot-start")}`],
     after: [`    ${OUT_FRAME("snapshot-end")}`],
   },
@@ -431,7 +447,7 @@ export const WINDOWS_LINEAGE_CAUSAL_PARENT_EVENTS = [
 export type WindowsLineageCausalParentEvent = (typeof WINDOWS_LINEAGE_CAUSAL_PARENT_EVENTS)[number];
 export type WindowsLineageCausalEvent = WindowsLineageCausalChildFrame | WindowsLineageCausalParentEvent;
 
-/** Canonical print order: creation, child setup, lookup, CIM, settlement, failures. */
+/** Canonical print order: creation, child setup, lookup, snapshots, settlement, failures. */
 export const WINDOWS_LINEAGE_CAUSAL_EVENT_ORDER: readonly WindowsLineageCausalEvent[] = [
   "child-spawn", "stderr-first", "psmp", "hooks-installed", "initial-query-start", "lookup-ready",
   "release-sent", "lookup-released", "lookup-nested-post", "lookup-complete", "initial-query-end", "snapshot-start",

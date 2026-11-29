@@ -1586,6 +1586,10 @@ function scriptObserver(harness: Harness, observer: SpyObserver, script: Observe
       && event.cwd === harness.workspace && (script.acceptStart?.(event) ?? true)) {
       bound = event.session_id;
       observer.identity(bound);
+    } else if (event.hook_event_name === "SessionStart" && bound !== null) {
+      // Like the real observer: a root SessionStart it cannot prove withdraws the identity.
+      bound = null;
+      observer.identity(null);
     } else if (event.hook_event_name === "SessionEnd" && event.session_id === bound
       && (event.reason === "clear" || event.reason === "resume") && script.withdrawOnClear !== false) {
       bound = null;
@@ -1671,9 +1675,19 @@ test("#839: /resume may return to a conversation this lane already served; /clea
     await assertSuccessorServes(row, harness, UUID_C, "toolu_b1", "away to C");
     startResume(row, harness, UUID_B);
     await assertSuccessorServes(row, harness, UUID_B, "toolu_b2", "back to B");
+    // A tool edge of B delivered while the row is away on C is the old stretch's:
+    // spent, so it can never serve B's next scope.
+    startResume(row, harness, UUID_C);
+    await assertSuccessorServes(row, harness, UUID_C, "toolu_b3", "away to C again");
+    row.handlers.onEvent(preToolUse(UUID_B, "toolu_late_b"));
+    startResume(row, harness, UUID_B);
+    await assertRefused(callWith(row.source, "toolu_late_b"), "an edge delivered while away never serves the resumed scope");
+    row.handlers.onEvent(preToolUse(UUID_B, "toolu_late_b"));
+    await assertRefused(callWith(row.source, "toolu_late_b"), "nor does a replay of it after resuming back");
+    await assertSuccessorServes(row, harness, UUID_B, "toolu_b4", "back to B again");
     endResume(row, UUID_B);
     startResume(row, harness, UUID_C);
-    await assertSuccessorServes(row, harness, UUID_C, "toolu_b3", "back to C after an end");
+    await assertSuccessorServes(row, harness, UUID_C, "toolu_b5", "back to C after an end");
     // A /clear successor must still name a conversation the lane never served.
     endClear(row, UUID_C);
     startClear(row, harness, UUID_B);
@@ -1696,13 +1710,26 @@ test("#839: a /resume start the observer does not accept, or the lane cannot rec
     startResume(row, harness, UUID_C);
     assert.equal(row.source.releaseCount, 1, "an unaccepted successor start revokes");
   }, CLEARABLE);
-  // A resume at another workspace is not this row's successor; the observer keeps the old conversation.
+  // A resume at another workspace is not this row's successor, and the observer
+  // withdraws the identity it can no longer prove: the lane ends.
   await withHarness("resume-foreign-cwd", async (harness) => {
     const row = await clearableClaude(harness);
     startResume(row, harness, UUID_C, { cwd: harness.root });
-    assert.equal(row.source.releaseCount, 0);
-    assert.equal(harness.manager.readNativeConversationIdentity(row.id)?.conversationId, UUID_B);
-    assert.deepEqual(await call(row.source), { content: [{ type: "text", text: `result for ${UUID_B}` }] }, "the old scope still serves");
+    assert.equal(row.source.releaseCount, 1);
+    await assertRefused(call(row.source), "nothing is served for an unproved successor");
+  }, CLEARABLE);
+  // The ended conversation is never its own successor (a late copy of an earlier start).
+  await withHarness("resume-end-then-same-start", async (harness) => {
+    const row = await clearableClaude(harness);
+    endResume(row, UUID_B);
+    startResume(row, harness, UUID_B);
+    assert.equal(row.source.releaseCount, 1);
+  }, CLEARABLE);
+  await withHarness("clear-end-resume-start", async (harness) => {
+    const row = await clearableClaude(harness);
+    endClear(row, UUID_B);
+    startResume(row, harness, UUID_C);
+    assert.equal(row.source.releaseCount, 1);
   }, CLEARABLE);
   // Below the recovery floor the accepted change of conversation still revokes, as before.
   await withHarness("resume-unsupported-version", async (harness) => {
@@ -1958,7 +1985,7 @@ test("unproved or unsupported clear transitions keep terminal revocation", async
 });
 
 test("a clear this lane did not accept end to end is never a first, ungated bind", async () => {
-  for (const variant of ["start-only", "end-then-start"] as const) {
+  for (const variant of ["start-only", "end-then-start", "resume-end-then-start"] as const) {
     await withHarness(`clear-unbound-${variant}`, async (harness) => {
       // The startup proof was missed: the lane never bound.
       const id = await createClaude(harness);
@@ -1966,11 +1993,14 @@ test("a clear this lane did not accept end to end is never a first, ungated bind
       source.connection = Object.freeze({ connection: "live" });
       scriptObserver(harness, observerFor(harness, id));
       const handlers = harness.hookHandlers.get(id)!;
-      if (variant === "end-then-start") {
-        handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_B, reason: "clear" }));
-        assert.equal(source.releaseCount, 1, "a clear end on a lane that never bound is terminal");
+      if (variant !== "start-only") {
+        // #839: a resume end is a conversation replacement too.
+        const reason = variant === "end-then-start" ? "clear" : "resume";
+        handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_B, reason }));
+        assert.equal(source.releaseCount, 1, `a ${reason} end on a lane that never bound is terminal`);
       }
-      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_C, cwd: harness.workspace, source: "clear" }));
+      const source2 = variant === "resume-end-then-start" ? "resume" : "clear";
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_C, cwd: harness.workspace, source: source2 }));
       assert.equal(source.releaseCount, 1, `${variant}: the lane is revoked, not first-bound`);
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, "the row itself still follows the provider");
       await assertRefused(call(source), `${variant}: a buffered call without a key never runs`);

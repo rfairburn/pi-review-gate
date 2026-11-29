@@ -894,7 +894,9 @@ for (const transition of LIFECYCLE_TRANSITIONS) {
       assert.equal(second.isCurrent(), true);
       assert.equal((await sendClaudeInboxMessage(second.capability, "wake after transition")).disposition, "sent_unconfirmed");
       assert.deepEqual(h.supervisor.sends, ["wake after transition"]);
-      assert.equal(h.lane.releases, 0, "the managed MCP registration survives " + transition.name);
+      // The lane-level suite proves the successor scope serves calls; here only that
+      // the Windows callback run never released its MCP registration.
+      assert.equal(h.lane.releases, 0, "the managed MCP registration is not released by " + transition.name);
     });
   }
 }

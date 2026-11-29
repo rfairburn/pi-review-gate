@@ -38,7 +38,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import type { Writable } from "node:stream";
@@ -343,29 +343,60 @@ function provenWindowsFixtureAnchor(policy: PeerStatePermissionPolicy): WindowsF
 after(async () => {
   const anchor = windowsFixtureAnchor;
   if (anchor === undefined) return;
-  await removeDirectoryAfterSettlement(anchor.self.path, anchor.self, "fixture anchor", true, false);
+  try {
+    await removeDirectoryAfterSettlement(anchor.self.path, anchor.self, "fixture anchor", true, false);
+  } catch (error) {
+    // A nonempty anchor is reported as what it is: the entries a per-test
+    // teardown left behind. They are only NAMED here — never listed deeper,
+    // never descended into, never removed — because this hook proves the
+    // anchor's identity and nothing about a child's.
+    const code = (error as NodeJS.ErrnoException).code
+      ?? ((error as Error | undefined)?.cause as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOTEMPTY") throw error;
+    let leftovers: string[];
+    try {
+      // The failed removal was awaited, so the anchor's recorded identity is
+      // re-proved immediately before its path is read. A replacement in that gap
+      // is never listed, never descended into, and never reported as content this
+      // file owns; the failed proof is kept alongside the original refusal.
+      assertDirectoryIdentity(anchor.self, "fixture anchor");
+      leftovers = readdirSync(anchor.self.path);
+    } catch (unreadable) {
+      throw new AggregateError([error, unreadable],
+        `fixture anchor was left nonempty and its entries could not be re-proved or listed; nothing was listed: ${anchor.self.path}`);
+    }
+    throw new Error(
+      `fixture anchor removal refused (ENOTEMPTY): a per-test fixture root was left in place by its own teardown. `
+      + `${leftovers.length} entr${leftovers.length === 1 ? "y" : "ies"} remain under ${anchor.self.path}: ${leftovers.join(", ")}`,
+      { cause: error });
+  }
 });
 
 /**
  * Windows teardown only: the pauses between attempts to remove the exact owned
- * root after an EPERM refusal (about 3.2 s in total). A drain can abort an
+ * root after a transient refusal (about 3.2 s in total). A drain can abort an
  * in-flight read-only `git` probe whose working directory is inside the root;
  * Node reports that abort before Windows finishes tearing the killed process
- * down, and until it does, its working-directory handle makes removal fail
- * with EPERM (observed to settle within about 100 ms).
+ * down, and until it does, its working-directory handle makes removal fail with
+ * EPERM or EBUSY (observed to settle within about 100 ms), while a directory
+ * whose own entries are still being torn down reports ENOTEMPTY (#815).
  */
 const WINDOWS_ROOT_REMOVAL_SETTLEMENT_MS = Object.freeze([50, 100, 200, 400, 800, 1600]);
 
 /**
  * Remove exactly one directory this file created, re-proving its recorded
- * identity before every attempt when one was recorded. On Windows an EPERM
- * refusal is retried inside the bounded settlement window above, and a refusal
- * that outlasts it fails and leaves the directory in place. POSIX, and every
- * other error, get a single attempt. Non-recursive removal is reserved for a
- * directory that must still be empty: a populated one is a refusal that is never
- * descended into, because this file's per-fixture teardown is the only code
- * allowed to remove a fixture root recursively, after proving that root's own
- * identity.
+ * identity before every attempt when one was recorded. On Windows a transient
+ * refusal (EPERM, EBUSY, or ENOTEMPTY) is retried inside the bounded settlement
+ * window above, and a refusal that outlasts it fails and leaves the directory in
+ * place with a message naming it. POSIX, and every other error (EACCES, ENOENT,
+ * ...), get a single attempt. Non-recursive removal is reserved for a directory
+ * that must still be empty: a populated one is a refusal that is never descended
+ * into, because this file's per-fixture teardown is the only code allowed to
+ * remove a fixture root recursively, after proving that root's own identity.
+ *
+ * The removal, the pause, the platform, and the ownership proof are injectable so
+ * this policy is testable without a Windows host and without racing a real
+ * process; every default is exactly what the production fixture does.
  */
 async function removeDirectoryAfterSettlement(
   path: string,
@@ -373,28 +404,54 @@ async function removeDirectoryAfterSettlement(
   label: string,
   settle: boolean,
   recursive = true,
+  dependencies: RootRemovalDependencies = {},
 ): Promise<void> {
+  const windows = (dependencies.platform ?? process.platform) === "win32";
+  const remove = dependencies.remove ?? ((target: string, recurse: boolean) => {
+    if (recurse) rmSync(target, { recursive: true, force: true });
+    else rmdirSync(target);
+  });
+  const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const proveOwnership = dependencies.assertIdentity
+    ?? ((recorded: DirectoryIdentity, name: string) => assertDirectoryIdentity(recorded, name));
   for (let attempt = 0; ; attempt += 1) {
     // Only a removal refusal is retried; an ownership-check failure keeps its own diagnostic.
-    if (identity !== undefined) assertDirectoryIdentity(identity, label);
+    if (identity !== undefined) proveOwnership(identity, label);
     try {
-      if (recursive) rmSync(path, { recursive: true, force: true });
-      else rmdirSync(path);
+      remove(path, recursive);
       return;
     } catch (error) {
-      const eperm = (error as NodeJS.ErrnoException).code === "EPERM";
-      const delayMs = !settle || !eperm ? undefined : WINDOWS_ROOT_REMOVAL_SETTLEMENT_MS[attempt];
+      const code = (error as NodeJS.ErrnoException).code;
+      const transient = typeof code === "string" && WINDOWS_TRANSIENT_REMOVAL_CODES.has(code);
+      const delayMs = !settle || !windows || !transient ? undefined : WINDOWS_ROOT_REMOVAL_SETTLEMENT_MS[attempt];
       if (delayMs !== undefined) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await sleep(delayMs);
         continue;
       }
-      if (settle && eperm) {
-        throw new Error(`${label} removal was still refused (EPERM) after the bounded Windows settlement window; left in place: ${path}`,
+      if (settle && windows && transient) {
+        throw new Error(`${label} removal was still refused (${code}) after the bounded Windows settlement window; left in place: ${path}`,
           { cause: error });
       }
       throw error;
     }
   }
+}
+
+/**
+ * The transient Windows removal refusals that are retried within the bounded
+ * settlement window: a just-killed owned process can still hold the directory as
+ * its working directory (EBUSY, EPERM), or the directory can still be settling
+ * its own entries (ENOTEMPTY). Every other code is a real problem and gets one
+ * attempt, so a persistent failure can never be mistaken for the transient one.
+ */
+const WINDOWS_TRANSIENT_REMOVAL_CODES: ReadonlySet<string> = new Set(["EPERM", "EBUSY", "ENOTEMPTY"]);
+
+/** Injectable seams of {@link removeDirectoryAfterSettlement}; each default is what the real fixture does. */
+interface RootRemovalDependencies {
+  platform?: NodeJS.Platform;
+  remove?: (path: string, recursive: boolean) => void;
+  sleep?: (ms: number) => Promise<void>;
+  assertIdentity?: (identity: DirectoryIdentity, label: string) => void;
 }
 
 /**
@@ -2106,4 +2163,105 @@ test("a macOS host arms the lane, opts Claude into its Darwin-proved inbox and o
   pending = undefined;
   assert.equal(await quitMain(run), 0, run.reports.join("\n"));
   assert.equal(existsSync(hostOwnershipPath(root.agentDir)), false, "ownership is released after a clean shutdown");
+});
+
+// ── #815: this file's own teardown policy ────────────────────────────────────
+// The fixture removal helper is exercised through its injectable seams, so the
+// retry set, the identity proof before EVERY attempt, and the exhaustion message
+// are pinned on any platform instead of only when a Windows host happens to be
+// busy. Nothing here touches a real fixture root.
+
+const syntheticRootIdentity: DirectoryIdentity = { path: "C:\\fixtures\\prg-owned-root", dev: 7n, ino: 11n };
+
+function refusingRemoval(code: string, failures: number): { remove: (path: string, recursive: boolean) => void; attempts: () => number } {
+  let attempts = 0;
+  return {
+    attempts: () => attempts,
+    remove: () => {
+      attempts += 1;
+      if (attempts <= failures) throw Object.assign(new Error(`${code}: ${syntheticRootIdentity.path}`), { code });
+    },
+  };
+}
+
+test("#815 fixture teardown retries EBUSY within the bounded window and proves ownership before every attempt", async () => {
+  const removal = refusingRemoval("EBUSY", 2);
+  // One trace of identity proofs, removal attempts, and retry pauses. Separate
+  // counts cannot distinguish a proof that precedes every removal from one that
+  // merely happens to run the same number of times after each attempt.
+  const events: string[] = [];
+  await removeDirectoryAfterSettlement(syntheticRootIdentity.path, syntheticRootIdentity, "fixture root", true, true, {
+    platform: "win32",
+    remove: (path, recursive) => {
+      events.push("remove");
+      assert.equal(path, syntheticRootIdentity.path);
+      assert.equal(recursive, true);
+      removal.remove(path, recursive);
+    },
+    sleep: async (ms) => { events.push(`sleep:${ms}`); },
+    assertIdentity: (identity, label) => {
+      assert.equal(identity, syntheticRootIdentity);
+      assert.equal(label, "fixture root");
+      events.push("prove");
+    },
+  });
+  assert.equal(removal.attempts(), 3, "EBUSY twice, then the removal succeeds");
+  assert.deepEqual(events, ["prove", "remove", "sleep:50", "prove", "remove", "sleep:100", "prove", "remove"],
+    "prove the recorded identity before each removal, with the existing retry pauses");
+});
+
+test("#815 fixture teardown retries EPERM and ENOTEMPTY but never EACCES or ENOENT", async () => {
+  for (const [code, expectedAttempts] of [["EPERM", WINDOWS_ROOT_REMOVAL_SETTLEMENT_MS.length + 1],
+    ["ENOTEMPTY", WINDOWS_ROOT_REMOVAL_SETTLEMENT_MS.length + 1], ["EACCES", 1], ["ENOENT", 1]] as const) {
+    const removal = refusingRemoval(code, expectedAttempts);
+    let proven = 0;
+    const removalAttempt = removeDirectoryAfterSettlement(
+      syntheticRootIdentity.path, syntheticRootIdentity, "fixture root", true, true, {
+        platform: "win32",
+        remove: removal.remove,
+        sleep: async () => undefined,
+        assertIdentity: () => { proven += 1; },
+      });
+    if (expectedAttempts === 1) {
+      await assert.rejects(removalAttempt, (error) => (error as NodeJS.ErrnoException).code === code);
+    } else {
+      await assert.rejects(removalAttempt, (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, new RegExp(`still refused \\(${code}\\) after the bounded Windows settlement window`));
+        return true;
+      });
+    }
+    assert.equal(removal.attempts(), expectedAttempts, `${code} attempts`);
+    assert.equal(proven, expectedAttempts, `${code} ownership proofs`);
+  }
+});
+
+test("#815 fixture teardown names the directory it left in place when the window is exhausted", async () => {
+  const removal = refusingRemoval("EBUSY", Number.POSITIVE_INFINITY);
+  await assert.rejects(removeDirectoryAfterSettlement(
+    syntheticRootIdentity.path, syntheticRootIdentity, "fixture root", true, true, {
+      platform: "win32",
+      remove: removal.remove,
+      sleep: async () => undefined,
+      assertIdentity: () => undefined,
+    }), (error) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, new RegExp(`left in place: ${syntheticRootIdentity.path.replace(/\\/g, "\\\\")}`));
+    assert.match(error.message, /bounded Windows settlement window/);
+    return true;
+  });
+  assert.equal(removal.attempts(), WINDOWS_ROOT_REMOVAL_SETTLEMENT_MS.length + 1,
+    "the window is exactly the documented bounded pauses");
+});
+
+test("#815 fixture teardown stays single-attempt on POSIX", async () => {
+  const removal = refusingRemoval("EBUSY", 1);
+  await assert.rejects(removeDirectoryAfterSettlement(
+    "/tmp/prg-owned-root", { path: "/tmp/prg-owned-root", dev: 7n, ino: 11n }, "fixture root", true, true, {
+      platform: "linux",
+      remove: removal.remove,
+      sleep: async () => { throw new Error("POSIX teardown never waits between attempts"); },
+      assertIdentity: () => undefined,
+    }), (error) => (error as NodeJS.ErrnoException).code === "EBUSY");
+  assert.equal(removal.attempts(), 1);
 });

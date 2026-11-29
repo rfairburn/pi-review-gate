@@ -188,8 +188,42 @@ function failTerminationAttemptsFor(pid: number): { attempts: string[]; restore:
   };
 }
 
+/**
+ * Records every Windows `taskkill.exe /PID <pid> /T /F` the executor issues for
+ * one root PID without changing any behavior. Unlike failTerminationAttemptsFor,
+ * a force-kill here is legitimate product behavior while the owned root is still
+ * alive, so the test needs the invocation as evidence rather than as a forced
+ * failure: it is what distinguishes a descendant the executor destroyed from one
+ * the product left live after its root exited on its own.
+ */
+function taskkillAttemptsFor(pid: number): { attempts: string[]; restore: () => void } {
+  const childProcess = require("node:child_process") as typeof import("node:child_process");
+  const originalSpawnSync = childProcess.spawnSync;
+  const attempts: string[] = [];
+  childProcess.spawnSync = ((...args: Parameters<typeof originalSpawnSync>) => {
+    const argv = [String(args[0]), ...(args[1] ?? []).map(String)];
+    if (/taskkill(\.exe)?$/i.test(argv[0]) && argv.includes(String(pid))) attempts.push(argv.join(" "));
+    return originalSpawnSync.apply(childProcess, args);
+  }) as typeof childProcess.spawnSync;
+  return {
+    attempts,
+    restore: () => {
+      childProcess.spawnSync = originalSpawnSync;
+    },
+  };
+}
+
 interface NativeWindowsPiFixture extends OwnedDescendantFixture {
   entryPath: string;
+  /** The descendant script the entry spawns; a test may re-render it before the run. */
+  workerPath: string;
+  /**
+   * Marker the fixture entry writes in its get_state handler immediately before
+   * scheduling its own 50ms exit. Its presence proves the CMD root ended itself;
+   * its absence means something else ended the root, so descendant liveness
+   * proves nothing about the product. Compaction mode never writes it.
+   */
+  getstatePath: string;
   restorePath: () => void;
   backgroundPidPath?: string;
   backgroundStopPath?: string;
@@ -210,6 +244,7 @@ interface NativeWindowsPiSources {
   backgroundPidPath: string;
   backgroundStopPath: string;
   backgroundStoppedPath: string;
+  getstatePath: string;
   workerScript: string;
   backgroundScript: string;
   entryScript: string;
@@ -238,6 +273,7 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
   const backgroundPidPath = join(root, "background.pid");
   const backgroundStopPath = join(root, "background.stop");
   const backgroundStoppedPath = join(root, "background.stopped");
+  const getstatePath = join(root, "entry.getstate");
   const workerScript = [
     "const fs=require('node:fs');const [pidPath,readyPath,stopPath,stoppedPath]=process.argv.slice(2);",
     "fs.writeFileSync(pidPath,String(process.pid));fs.writeFileSync(readyPath,'ready');",
@@ -269,7 +305,7 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
       backgroundRunner,
       "const ack=()=>{const settlement=1;const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',settlementSecret).update('pi-review-gate-live-browser-settlement-key:v2:'+settlement).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,settlementSession,settlementChild,settlement,pid])).digest('base64url');const receipt={version,sessionId:settlementSession,childId:settlementChild,settlement,pid,mac};fs.mkdirSync(path.dirname(settlementPath),{recursive:true,mode:0o700});const temporary=settlementPath+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,settlementPath);};",
       "const out=(value)=>process.stdout.write(JSON.stringify(value)+'\\n');let input='';let prompted=false;process.stdin.setEncoding('utf8');",
-      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const newline=input.indexOf('\\n');if(newline<0)break;const raw=input.slice(0,newline);input=input.slice(newline+1);if(!raw.trim())continue;const command=JSON.parse(raw);if(command.type==='prompt'){prompted=true;out({type:'response',id:command.id,command:'prompt',success:true});" + backgroundResult + "out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'native Windows teardown fixture'}]}});out({type:'turn_end'});ack();out({type:'agent_end'});}else if(command.type==='get_state'){out({type:'response',id:command.id,command:'get_state',success:true,data:{sessionId:settlementSession,sessionFile:path.join(process.cwd(),settlementSession+'.jsonl'),isStreaming:false,pendingMessageCount:0}});if(prompted)setTimeout(()=>process.exit(0),50);}}});",
+      "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const newline=input.indexOf('\\n');if(newline<0)break;const raw=input.slice(0,newline);input=input.slice(newline+1);if(!raw.trim())continue;const command=JSON.parse(raw);if(command.type==='prompt'){prompted=true;out({type:'response',id:command.id,command:'prompt',success:true});" + backgroundResult + "out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'native Windows teardown fixture'}]}});out({type:'turn_end'});ack();out({type:'agent_end'});}else if(command.type==='get_state'){out({type:'response',id:command.id,command:'get_state',success:true,data:{sessionId:settlementSession,sessionFile:path.join(process.cwd(),settlementSession+'.jsonl'),isStreaming:false,pendingMessageCount:0}});if(prompted){fs.writeFileSync(" + JSON.stringify(getstatePath) + ",'1');setTimeout(()=>process.exit(0),50);}}}});",
     ];
   } else {
     entryLines = [
@@ -289,6 +325,7 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
     backgroundPidPath,
     backgroundStopPath,
     backgroundStoppedPath,
+    getstatePath,
     workerScript,
     backgroundScript,
     entryScript: entryLines.join("\n"),
@@ -303,6 +340,8 @@ async function createNativeWindowsPiFixture(mode: NativeWindowsPiMode): Promise<
   await writeFile(sources.entryPath, sources.entryScript);
   const {
     entryPath,
+    getstatePath,
+    workerPath,
     workerPidPath,
     readyPath,
     stopPath,
@@ -336,6 +375,8 @@ async function createNativeWindowsPiFixture(mode: NativeWindowsPiMode): Promise<
     stopPath,
     stoppedPath,
     entryPath,
+    getstatePath,
+    workerPath,
     restorePath,
     ...(mode === "rpc-background" ? { backgroundPidPath, backgroundStopPath, backgroundStoppedPath } : {}),
   };
@@ -347,6 +388,40 @@ function pidIsAlive(pid: number): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+interface PidLiveness {
+  /**
+   * `true` only when the OS proves the PID exists, `false` only when it proves
+   * the PID is gone, and `undefined` when the errno proves neither.
+   */
+  alive: boolean | undefined;
+  reason: string;
+}
+
+/**
+ * Reason-bearing liveness for descendant assertions. `pidIsAlive`'s boolean
+ * cannot distinguish "the OS reports this PID as gone" from "the OS refused to
+ * say", and which one happened is exactly the evidence a teardown attribution
+ * needs. EPERM still proves existence, ESRCH proves absence, and EACCES or any
+ * other errno proves neither: callers must never accept an unverified PID, and
+ * an unobservable PID is never reported as dead.
+ */
+function pidLiveness(pid: number): PidLiveness {
+  try {
+    process.kill(pid, 0);
+    return { alive: true, reason: `signal 0 on PID ${pid} succeeded` };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM") {
+      return { alive: true, reason: `EPERM on PID ${pid}: signaling was denied, which still proves the process exists` };
+    }
+    if (code === "ESRCH") return { alive: false, reason: `ESRCH on PID ${pid}: the process does not exist` };
+    if (code === "EACCES") {
+      return { alive: undefined, reason: `EACCES on PID ${pid}: liveness is unobservable, which is not proof of death` };
+    }
+    return { alive: undefined, reason: `${code ?? "an uncoded error"} on PID ${pid}: liveness is unobservable (${String(error)})` };
   }
 }
 
@@ -423,8 +498,8 @@ async function removeOwnedFixtureRoot(root: string, options: OwnedRootRemovalOpt
   }
 }
 
-async function waitForFixtureReady(fixture: OwnedDescendantFixture): Promise<number> {
-  await waitForFile(fixture.readyPath, "descendant startup");
+async function waitForFixtureReady(fixture: OwnedDescendantFixture, readyTimeoutMs?: number): Promise<number> {
+  await waitForFile(fixture.readyPath, "descendant startup", readyTimeoutMs);
   const pid = Number(await readFile(fixture.workerPidPath, "utf8"));
   assert.ok(Number.isSafeInteger(pid) && pid > 0);
   assert.equal(pidIsAlive(pid), true, "the inherited-stdio descendant must still be alive");
@@ -433,6 +508,149 @@ async function waitForFixtureReady(fixture: OwnedDescendantFixture): Promise<num
 
 async function waitForRootExit(pid: number): Promise<void> {
   await waitFor(() => !pidIsAlive(pid), `owned process root ${pid} to exit`);
+}
+
+interface TeardownAttributionRunResult {
+  failure?: { message?: string };
+}
+
+interface TeardownAttributionOptions {
+  fixture: OwnedDescendantFixture;
+  running: Promise<TeardownAttributionRunResult>;
+  processResultPath: string;
+  /** Recorded root taskkill attempts, or undefined while no spy is installed. */
+  attempts: () => readonly string[] | undefined;
+}
+
+interface TeardownAttribution {
+  evidence: (observed?: {
+    liveness?: PidLiveness;
+    selfExitMarker?: boolean;
+    workerStopped?: boolean;
+  }) => Promise<string>;
+  recordSettled: (result: TeardownAttributionRunResult) => void;
+  settle: () => Promise<void>;
+  requireReadyWorker: (readyTimeoutMs?: number) => Promise<number>;
+}
+
+/**
+ * Shared descendant-death attribution for the native Windows teardown tests.
+ *
+ * A descendant that vanished is only explainable by what the OS reports about
+ * its PID, whether that worker's exit handler wrote its `worker.stopped`
+ * marker, whether the executor force-killed the owned root, and what the
+ * executor finally reported. This collects exactly that, read-only, and it
+ * changes no outcome: each observation is reported separately as itself, none
+ * is used to infer how the worker ended, and no failure reports a placeholder
+ * while the executor run is still settling.
+ */
+function teardownAttribution(options: TeardownAttributionOptions): TeardownAttribution {
+  const { fixture, running, processResultPath, attempts } = options;
+  let executorFailure = "not yet observed (the executor run had not finished)";
+  let executorSettled = false;
+
+  const recordSettled = (result: TeardownAttributionRunResult): void => {
+    executorSettled = true;
+    executorFailure = result.failure?.message ?? "none reported";
+  };
+
+  // A failing assertion must not print a placeholder while the executor is still
+  // settling: give the run a bounded chance to finish first, or say why its final
+  // text and artifact stayed unavailable. The bound is the same 12s the executor
+  // cleanup tests allow, because a root with surviving inherited pipes can take
+  // longer than a short diagnostic window to finish its terminal cleanup. This
+  // never replaces the caller's own bounded await of the run.
+  const settle = async (): Promise<void> => {
+    if (executorSettled) return;
+    try {
+      const outcome = await within(
+        running.then(
+          (value) => ({ rejected: false as const, value }),
+          (reason: unknown) => ({ rejected: true as const, reason }),
+        ),
+        12_000,
+        "the executor run to settle before failure evidence",
+      );
+      if (outcome.rejected) executorFailure = `the executor run rejected (${String(outcome.reason)})`;
+      else recordSettled(outcome.value);
+    } catch (error) {
+      executorFailure = `unavailable: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
+
+  // The marker, the PID liveness and the root taskkill attempts are three
+  // separate observations, each reported as itself. None is inferred from
+  // another: a present marker says only that the worker's exit handler ran
+  // (stop file, normal exit, or an uncaught exception all write it), and an
+  // absent marker says only that no exit handler was observed — it never names
+  // how the worker ended, even when liveness shows the PID is gone.
+  const workerStoppedEvidence = (stopped = existsSync(fixture.stoppedPath)): string =>
+    stopped
+      ? "worker.stopped present (the worker's exit handler ran)"
+      : "worker.stopped absent (no exit handler was observed)";
+
+  // Liveness of the PID the worker published itself, whenever that marker
+  // parses. It is reported as an observation only and never substitutes for a
+  // verified PID in an assertion.
+  const observedWorkerLiveness = async (): Promise<PidLiveness | undefined> => {
+    if (!existsSync(fixture.workerPidPath)) return undefined;
+    try {
+      const parsed = Number(await readFile(fixture.workerPidPath, "utf8"));
+      return Number.isSafeInteger(parsed) && parsed > 0 ? pidLiveness(parsed) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const evidence = async (observed: {
+    liveness?: PidLiveness;
+    selfExitMarker?: boolean;
+    workerStopped?: boolean;
+  } = {}): Promise<string> => {
+    const parts: string[] = [];
+    if (observed.selfExitMarker !== undefined) {
+      parts.push(observed.selfExitMarker
+        ? "entry.getstate present (the CMD root scheduled its own exit)"
+        : "entry.getstate absent (the CMD root never scheduled its own exit)");
+    }
+    parts.push(`worker liveness: ${observed.liveness === undefined ? "not observed" : observed.liveness.reason}`);
+    parts.push(workerStoppedEvidence(observed.workerStopped));
+    // Always the live spy log: a kill issued while the executor settled must
+    // appear, so no earlier snapshot is ever reported.
+    const recorded = attempts();
+    parts.push(`root taskkill attempts: ${recorded === undefined ? "not recorded" : JSON.stringify(recorded)}`);
+    try {
+      const artifact = (await readFile(processResultPath, "utf8")).trim();
+      parts.push(`process-result.json${executorSettled ? "" : " (not confirmed final)"}: ${artifact}`);
+    } catch (error) {
+      parts.push(`process-result.json unavailable (${(error as NodeJS.ErrnoException).code ?? String(error)})`);
+    }
+    parts.push(`executor failure: ${executorFailure}`);
+    return parts.join("; ");
+  };
+
+  const requireReadyWorker = async (readyTimeoutMs?: number): Promise<number> => {
+    let workerPid: number;
+    try {
+      workerPid = await waitForFixtureReady(fixture, readyTimeoutMs);
+    } catch (error) {
+      // A readiness failure is the same attribution question: the executor can
+      // force-kill the owned tree before the worker ever publishes its markers.
+      // The worker observations are captured before settling, the executor is
+      // settled before anything is formatted, and the spy log is read live.
+      const liveness = await observedWorkerLiveness();
+      const workerStopped = existsSync(fixture.stoppedPath);
+      await settle();
+      throw new Error(
+        `the native Windows fixture never published a live worker (${error instanceof Error ? error.message : String(error)}); `
+        + await evidence({ liveness, workerStopped }),
+        { cause: error },
+      );
+    }
+    return workerPid;
+  };
+
+  return { evidence, recordSettled, settle, requireReadyWorker };
 }
 
 function spawnFixtureRoot(fixture: InheritedPipeFixture) {
@@ -580,6 +798,16 @@ test("generated native Windows fixture scripts keep the worker the sole PID and 
       assert.ok(
         sources.entryScript.includes("setTimeout(()=>process.exit(0),50)"),
         `${mode}: the get_state response still bounds the parent's exit after 50ms`,
+      );
+      // That self-exit is the premise of the native descendant-liveness
+      // assertions, so the evidence marker stays pinned to the same literal:
+      // written inside the prompted guard, immediately before the exit is
+      // scheduled, and never as a second writer of a worker-owned marker.
+      assert.ok(
+        sources.entryScript.includes(
+          `if(prompted){fs.writeFileSync(${JSON.stringify(sources.getstatePath)},'1');setTimeout(()=>process.exit(0),50);}`,
+        ),
+        `${mode}: the get_state handler records its self-exit marker immediately before scheduling its own 50ms exit`,
       );
       assert.ok(
         !/holder\.(on|once)\('message'/.test(sources.entryScript),
@@ -1291,6 +1519,7 @@ test("native Windows Pi RPC executor reports uncertain cleanup after its CMD roo
   let rootPid: number | undefined;
   let rootExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   const startedAt = Date.now();
+  let taskkillPatch: ReturnType<typeof taskkillAttemptsFor> | undefined;
   const adapter = new PiExecutorAdapter({ model: "provider/model", timeoutMs: 20_000 });
   const running = adapter.run({
     cwd: fixture.root,
@@ -1300,19 +1529,72 @@ test("native Windows Pi RPC executor reports uncertain cleanup after its CMD roo
     executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] },
     onProcessStart: ({ pid }) => {
       rootPid = pid;
+      // The PID-scoped force-kill spy goes in at spawn, before any RPC prompt can
+      // be delivered: a settlement or lineage refusal can make the executor
+      // taskkill the tree before the worker ever publishes its readiness markers,
+      // and a spy installed after readiness would lose exactly that attribution.
+      taskkillPatch = taskkillAttemptsFor(pid);
       restorePath?.();
       restorePath = undefined;
     },
     onProcessExit: ({ code, signal }) => { rootExit = { code, signal }; },
   });
   void running.catch(() => undefined);
+  const processResultPath = join(artifactDir, "executor", "0004", "process-result.json");
+  const attribution = teardownAttribution({
+    fixture,
+    running,
+    processResultPath,
+    attempts: () => taskkillPatch?.attempts,
+  });
 
+  let workerPid: number | undefined;
+  let selfExitMarker: boolean | undefined;
+  let failedLiveness: PidLiveness | undefined;
   try {
-    const workerPid = await waitForFixtureReady(fixture);
+    // A readiness failure already carries its own attribution inside
+    // requireReadyWorker: the executor can force-kill the owned tree before the
+    // worker ever publishes its markers.
+    workerPid = await attribution.requireReadyWorker();
     assert.ok(rootPid);
+    // The spy is installed at spawn, so a pre-readiness tree kill is recorded.
+    const spy = taskkillPatch;
+    assert.ok(spy, "the root-scoped force-kill spy must be installed at process start");
     await waitForRootExit(rootPid);
-    assert.equal(pidIsAlive(workerPid), true, "the native Node descendant must outlive the exited CMD root");
+    // The premise of the descendant-liveness assertions is that CMD ended itself
+    // 50ms after publishing get_state. If teardown started while CMD was still
+    // alive, the executor legitimately ran `taskkill /PID <root> /T /F`, which
+    // destroys the detached descendant too, and liveness below proves nothing.
+    // The marker only proves the exit was scheduled, so the root taskkill log is
+    // required to be empty as well, and both are required before any liveness.
+    selfExitMarker = false;
+    try {
+      await waitFor(() => existsSync(fixture.getstatePath), "the CMD root's own get_state self-exit marker", 1_000);
+      selfExitMarker = true;
+    } catch {
+      selfExitMarker = false;
+    }
+    // Every assertion below stays plain: the catch below formats diagnostics only
+    // on failure, after the executor settled, and from the live spy log, so a
+    // kill issued while settling is never missing from the report.
+    assert.ok(
+      selfExitMarker,
+      "the CMD root did not exit on its own: no entry.getstate self-exit marker within 1s of its exit",
+    );
+    assert.deepEqual(
+      spy.attempts,
+      [],
+      "a CMD root that exited on its own must never be force-killed by the executor",
+    );
+    failedLiveness = pidLiveness(workerPid);
+    assert.equal(
+      failedLiveness.alive,
+      true,
+      "the native Node descendant must outlive the exited CMD root",
+    );
+    failedLiveness = undefined;
     const result = await within(running, 12_000, "native Windows RPC cleanup");
+    attribution.recordSettled(result);
 
     assert.ok(Date.now() - startedAt < 12_000);
     assert.equal(result.code, 1);
@@ -1321,14 +1603,181 @@ test("native Windows Pi RPC executor reports uncertain cleanup after its CMD roo
     assert.match(result.failure?.message ?? "", /owned process root exited before taskkill \/T/);
     assert.equal(result.text, "", "unconfirmed cleanup must not expose an accepted executor result");
     assert.deepEqual(rootExit, { code: 0, signal: null }, "lifecycle reporting retains the CMD root's real status");
-    const processResult = JSON.parse(await readFile(join(artifactDir, "executor", "0004", "process-result.json"), "utf8"));
+    const processResult = JSON.parse(await readFile(processResultPath, "utf8"));
     assert.equal(processResult.code, 0, "process artifacts retain the observed root status");
-    assert.equal(pidIsAlive(workerPid), true, "local pipe destruction is not descendant cleanup");
+    failedLiveness = pidLiveness(workerPid);
+    assert.equal(
+      failedLiveness.alive,
+      true,
+      "local pipe destruction is not descendant cleanup",
+    );
+    assert.deepEqual(
+      spy.attempts,
+      [],
+      "the whole run never force-killed the self-exited CMD root",
+    );
+  } catch (error) {
+    if (workerPid === undefined) throw error; // Readiness already attaches evidence.
+    // Any other failure — a root-exit timeout, a premise refusal, or a product
+    // assertion — keeps the original error as its cause, captures the worker
+    // observations, waits for terminal cleanup, then reports the full spy log and
+    // the final artifact.
+    const liveness = failedLiveness ?? pidLiveness(workerPid);
+    const workerStopped = existsSync(fixture.stoppedPath);
+    await attribution.settle();
+    const evidence = await attribution.evidence({ liveness, selfExitMarker, workerStopped });
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}; ${evidence}`,
+      { cause: error },
+    );
   } finally {
-    restorePath?.();
-    await stopOwnedFixture(fixture, false);
-    await running.catch(() => undefined);
+    try {
+      await stopOwnedFixture(fixture, false);
+    } finally {
+      // The spy stays installed until the run has settled, so a kill issued
+      // during fixture cleanup is still recorded before anything is restored.
+      await running.catch(() => undefined);
+      taskkillPatch?.restore();
+      restorePath?.();
+    }
     await removeOwnedFixtureRoot(fixture.root);
+  }
+});
+
+// Attribution, exercised rather than inspected: a teardown that starts while the
+// owned root is still alive legitimately force-kills the whole tree, including
+// the detached descendant. When that kill is what ended the descendant, the
+// failure must still carry the executor's recorded kill and its final output,
+// even though the visible symptom is a startup/readiness failure.
+test("native Windows teardown before worker readiness reports the executor's live-root force kill", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const fixture = await createNativeWindowsPiFixture("rpc");
+  const artifactDir = join(fixture.root, "artifacts");
+  const processResultPath = join(artifactDir, "executor", "0009", "process-result.json");
+  const controller = new AbortController();
+  let taskkillPatch: ReturnType<typeof taskkillAttemptsFor> | undefined;
+  let activeRun: ReturnType<PiExecutorAdapter["run"]> | undefined;
+  // Cleanup is registered before any fallible fixture rewrite, so a setup failure
+  // cannot leak the fixture's PATH override, its processes, or its owned root.
+  t.after(async () => {
+    controller.abort();
+    try {
+      if (activeRun) {
+        await activeRun.catch(() => undefined);
+        await stopOwnedFixture(fixture, false);
+      }
+      await removeOwnedFixtureRoot(fixture.root);
+    } finally {
+      taskkillPatch?.restore();
+      fixture.restorePath();
+    }
+  });
+  await mkdir(artifactDir);
+  // The descendant publishes its PID only by renaming a completed temporary file,
+  // so a reader can never observe an empty marker, and it never publishes
+  // readiness: the readiness failure can only arrive after the teardown ran.
+  await writeFile(fixture.workerPath, [
+    "const fs=require('node:fs');const [pidPath,readyPath,stopPath,stoppedPath]=process.argv.slice(2);",
+    "fs.writeFileSync(pidPath+'.tmp',String(process.pid));fs.renameSync(pidPath+'.tmp',pidPath);",
+    "process.on('exit',()=>{try{fs.writeFileSync(stoppedPath,'stopped')}catch{}});",
+    "setInterval(()=>{if(fs.existsSync(stopPath)){fs.writeFileSync(stoppedPath,'stopped');process.exit(0)}},20);",
+  ].join("\n"));
+  // Keep the owned root alive and the turn pending until the test requests
+  // teardown: the self-exit timer and the settlement are both withheld, because
+  // a published receipt could trigger a lineage refusal that kills the tree
+  // before worker.pid exists, ahead of the abort and attribution checks below.
+  const entryScript = await readFile(fixture.entryPath, "utf8");
+  const selfExit = `if(prompted){fs.writeFileSync(${JSON.stringify(fixture.getstatePath)},'1');setTimeout(()=>process.exit(0),50);}`;
+  const settlement = "ack();out({type:'agent_end'});";
+  assert.ok(
+    entryScript.includes(selfExit),
+    "the native fixture entry must schedule its own exit before this test can withhold it",
+  );
+  assert.ok(
+    entryScript.includes(settlement),
+    "the native fixture entry must publish a settlement before this test can withhold it",
+  );
+  await writeFile(fixture.entryPath, entryScript.replace(selfExit, "").replace(settlement, ""));
+  let restorePath: (() => void) | undefined = fixture.restorePath;
+  let rootPid: number | undefined;
+  const running = activeRun = new PiExecutorAdapter({ model: "provider/model", timeoutMs: 20_000 }).run({
+    cwd: fixture.root,
+    prompt: "never completed: teardown must start while the owned root is still live",
+    artifactDir,
+    turn: 9,
+    signal: controller.signal,
+    executorToolCatalog: { allowedToolCatalog: ["read"], initialActiveTools: ["read"] },
+    onProcessStart: ({ pid }) => {
+      rootPid = pid;
+      taskkillPatch = taskkillAttemptsFor(pid);
+      restorePath?.();
+      restorePath = undefined;
+    },
+  });
+  void running.catch(() => undefined);
+  const attribution = teardownAttribution({
+    fixture,
+    running,
+    processResultPath,
+    attempts: () => taskkillPatch?.attempts,
+  });
+
+  // Cleanup lives in t.after, so the scenario body needs no finally of its own.
+  {
+    await waitFor(() => rootPid !== undefined, "the owned root PID to be recorded", 8_000);
+    const ownedRootPid = rootPid;
+    assert.ok(ownedRootPid !== undefined, "the owned root PID must be recorded before teardown is induced");
+    // Induce teardown only once the descendant is provably live, so the recorded
+    // kill is what ends it rather than a descendant that never started.
+    await waitFor(() => existsSync(fixture.workerPidPath), "the descendant to publish its PID", 8_000);
+    const workerPid = Number(await readFile(fixture.workerPidPath, "utf8"));
+    assert.ok(Number.isSafeInteger(workerPid) && workerPid > 0, "the descendant publishes a valid PID");
+    assert.equal(pidIsAlive(workerPid), true, "the descendant is live before the induced teardown");
+    controller.abort();
+    await waitFor(() => !pidIsAlive(ownedRootPid), "the executor's force kill to end the owned root", 8_000);
+
+    let message = "";
+    await assert.rejects(attribution.requireReadyWorker(2_000), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      message = error.message;
+      return true;
+    });
+    assert.match(message, /the native Windows fixture never published a live worker/);
+    assert.doesNotMatch(
+      message,
+      /not yet observed \(the executor run had not finished\)/,
+      "failure evidence waits for the settled executor instead of a placeholder",
+    );
+    assert.doesNotMatch(
+      message,
+      /process-result\.json \(not confirmed final\)/,
+      "failure evidence never labels a provisional artifact as final",
+    );
+    assert.match(
+      message,
+      new RegExp(`taskkill\\.exe /PID ${ownedRootPid} /T /F`),
+      "the executor's live-root force kill is recorded in the failure",
+    );
+    assert.match(message, new RegExp(`worker liveness: ESRCH on PID ${workerPid}: the process does not exist`));
+    // Each observation is reported as itself, with no inferred cause of death.
+    assert.match(message, /worker\.stopped absent \(no exit handler was observed\)/);
+    assert.doesNotMatch(message, /hard termination|cooperativ/, "the marker report never infers how the worker ended");
+    // The report must match the settled run rather than merely look settled: a
+    // startup stub also starts with '{', and a diagnostic timeout text is not the
+    // old placeholder either.
+    const result = await within(running, 1_000, "the force-killed executor result");
+    assert.equal(result.aborted, true, "the induced teardown reports its own cancellation");
+    const artifact = (await readFile(processResultPath, "utf8")).trim();
+    assert.ok(
+      message.includes(`process-result.json: ${artifact}; executor failure: `),
+      "the reported artifact is the settled run's own artifact",
+    );
+    assert.ok(
+      message.endsWith(`executor failure: ${result.failure?.message ?? "none reported"}`),
+      "the reported failure is the settled run's own failure text",
+    );
+    assert.ok((taskkillPatch?.attempts.length ?? 0) > 0, "the live-root force kill was recorded");
   }
 });
 

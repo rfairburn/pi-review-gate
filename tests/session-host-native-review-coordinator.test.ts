@@ -190,6 +190,65 @@ function takeOverRequestDeadline<T>(deadlineMs: number, start: () => T): { resul
   };
 }
 
+/** One request started under {@linkcode ownRequestDeadlines}. */
+interface OwnedRequest {
+  readonly answer: Promise<NativeReviewVerdict>;
+  /**
+   * Whether THIS test fired the request's deadline. `false` after an answer is
+   * the proof that the answer came from the request's own settlement rather than
+   * from a timeout.
+   */
+  readonly fired: boolean;
+  /** Run the deadline now, exactly as its timer would have when it expired. */
+  fire(): void;
+}
+
+/**
+ * Own EVERY deadline of one harness: each request starts with its overall
+ * deadline under test control through {@linkcode takeOverRequestDeadline}, the
+ * test fires exactly the one it means to, and `releaseAll` ends whatever the
+ * test never timed out. That last part matters for a fixture whose request is
+ * parked in a background census that never answers: with no timer left to end
+ * it, `dispose()` waits on that conversation's chain forever, so a failed
+ * assertion would become a hung run instead of a reportable failure.
+ */
+function ownRequestDeadlines(
+  harness: Harness,
+  deadlineMs: number,
+): {
+  /** Start one request whose deadline only this test can expire. */
+  start(event: NativeReviewRequest): OwnedRequest;
+  /** Fire every deadline this test never fired, so no settlement is left ownerless. */
+  releaseAll(): void;
+} {
+  const owned: { readonly deadline: ControlledDeadline; fired: boolean }[] = [];
+  return {
+    start(event) {
+      const { result, deadline } = takeOverRequestDeadline(
+        deadlineMs,
+        () => harness.coordinator.onReviewRequest(event, newAbortSignal().signal),
+      );
+      const entry = { deadline, fired: false };
+      owned.push(entry);
+      return {
+        answer: result,
+        get fired(): boolean { return entry.fired; },
+        fire() {
+          assert.equal(entry.fired, false, "a controlled deadline fires at most once");
+          entry.fired = true;
+          deadline.fire();
+        },
+      };
+    },
+    releaseAll() {
+      for (const entry of owned) {
+        if (entry.fired) entry.deadline.release();
+        else entry.deadline.fire();
+      }
+    },
+  };
+}
+
 /**
  * The repository's fake external CLI reviewer shape: a Node one-liner that
  * reads the review prompt on stdin and answers a fixed ReviewResult. The
@@ -3021,29 +3080,221 @@ test("a review that outlives its overall deadline is cancelled like a hang-up an
   }
 });
 
-test("a request that is still queued when its deadline fires answers allow with its notice", async () => {
-  const harness = await createHarness({ deadlineMs: 300 });
+// The ordering this case pins, stated as it is actually reached: the second Stop
+// is ACCEPTED while queued behind the first, so its deadline — which starts at
+// acceptance and spans the queue wait — has already been running through that
+// queueing; the test then fires it once that Stop has reached its own census.
+test("a request accepted behind another answers allow with its own notice when its deadline fires", async () => {
+  // #816: this fixture used to share ONE real 300ms wall-clock deadline between
+  // all three requests, and on a loaded Windows runner the PROMPT's own baseline
+  // capture outlived 300ms. The prompt was then the request that timed out, its
+  // window was disabled, and both Stops found nothing armed and took the
+  // documented quiet allow for an unarmed window about 300ms BEFORE their own
+  // deadlines could fire — an answer this lane intends, not the notice this case
+  // is about. Every deadline here is taken over and nothing expires on the
+  // wall clock, so the ordering is the fixture's and never the machine's.
+  const deadlineMs = 1_500;
+  const harness = await createHarness({ deadlineMs });
+  const requests = ownRequestDeadlines(harness, deadlineMs);
+  // A census that never answers holds a settlement in flight, so the second Stop
+  // really is queued behind the first rather than racing it. Counting the calls
+  // is what proves each Stop reached its OWN gate.
+  let censuses = 0;
+  harness.background = () => {
+    censuses += 1;
+    return new Promise<NativeReviewBackgroundState>(() => undefined);
+  };
   // The only handles this fixture leaves outstanding are the coordinator's own
   // unref'd deadline timers, so a referenced guard is what turns a watchdog that
   // never fires into a failure rather than a drained event loop.
-  const guard = hangGuard("queued review deadline");
+  const guard = hangGuard("queued review deadline", 30_000);
   try {
-    // A census that never answers holds the first request in flight, so the
-    // second one really is queued behind it rather than racing it.
-    harness.background = () => new Promise<NativeReviewBackgroundState>(() => undefined);
-    await harness.coordinator.onReviewRequest(ups("session-queued"), newAbortSignal().signal);
+    const armed = await guard.watch(requests.start(ups("session-queued")).answer);
+    assert.deepEqual(armed, { action: "allow" }, "PREMISE: the prompt armed its window, which is what both Stops need");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity("session-queued", { toolName: "Write", readOnly: false });
 
-    const running = harness.coordinator.onReviewRequest(stop("session-queued"), newAbortSignal().signal);
-    const queued = await guard.watch(harness.coordinator.onReviewRequest(stop("session-queued"), newAbortSignal().signal));
-    assert.equal(queued.action, "allow", "a queued request whose deadline passed still answers, and never blocks");
-    assert.match(queued.userMessage ?? "", /time limit/);
-    const first = await guard.watch(running);
-    assert.equal(first.action, "allow");
+    const running = requests.start(stop("session-queued"));
+    let runningAnswered = false;
+    void running.answer.then(() => { runningAnswered = true; });
+    // PREMISE: the running Stop is inside its own background census, so it is
+    // genuinely in flight — and still unanswered, so the next request is
+    // genuinely queued behind it.
+    await waitFor(async () => censuses === 1, 5_000);
+    assert.equal(runningAnswered, false, "PREMISE: the running Stop is parked in its census, unanswered");
+
+    const queued = requests.start(stop("session-queued"));
+    let queuedAnswered = false;
+    void queued.answer.then(() => { queuedAnswered = true; });
+    // Serialize the claim instead of assuming it: after giving the event loop a
+    // whole turn, the queued Stop has still entered no census of its own, so it
+    // is the conversation's chain — not machine speed — that keeps it behind the
+    // first Stop. Without this yield a regression that let both Stops reach the
+    // background gate at once would slip past the premises below.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(censuses, 1, "PREMISE: the queued Stop has reached no census of its own yet");
+    assert.equal(runningAnswered, false, "PREMISE: the running Stop is still parked, unanswered");
+    assert.equal(queuedAnswered, false, "PREMISE: the queued Stop has no answer while the first census is unanswered");
+    assert.equal(queued.fired, false, "PREMISE: and its own deadline has not passed");
+
+    running.fire();
+    const first = await guard.watch(running.answer);
+    assert.equal(first.action, "allow", `a timed-out review never blocks its turn (${JSON.stringify(first)})`);
     assert.match(first.userMessage ?? "", /time limit/);
+
+    // THE ORDERING: one request's deadline belongs to that request alone. The
+    // queued Stop was neither answered nor timed out by the other's deadline,
+    // and its settlement has now reached its OWN census — so the answer it gets
+    // can only come from its own deadline firing.
+    assert.equal(queuedAnswered, false, "the running request's deadline answered nothing but itself");
+    assert.equal(queued.fired, false, "and fired nothing but its own timer");
+    await waitFor(async () => censuses === 2, 5_000);
+    assert.equal(queuedAnswered, false, "PREMISE: the queued Stop is still parked in its own census, unanswered");
+
+    queued.fire();
+    const second = await guard.watch(queued.answer);
+    assert.equal(second.action, "allow", "a queued request whose deadline passed still answers, and never blocks");
+    assert.match(second.userMessage ?? "", /time limit/, "and its notice is not lost to the time it spent queued");
+    assert.equal(censuses, 2, "each Stop reached its own background census and went no further");
     assert.equal(await harness.calls(), 0, "neither timed-out request launched a reviewer");
+
+    // Exactly the cancellation contract, unchanged by the queueing: the window
+    // keeps its baseline, so the unreviewed change stays owned and pending.
+    assert.ok((await harness.records()).length >= 1, "the deadlines kept the unreviewed baseline");
+    const { unreviewedConversations } = await guard.watch(harness.coordinator.dispose());
+    assert.equal(unreviewedConversations, 1, "the queued timeout left the change pending, not spent");
+    assert.deepEqual(await harness.records(), [], "the deadlines leaked no checkpoint record behind");
   } finally {
+    requests.releaseAll();
+    guard.done();
+    await harness.dispose();
+  }
+});
+
+// #816: the other ordering of the same queue. The QUEUED Stop's deadline fires
+// while the first Stop is still parked in its census, before the queued one has
+// reached any gate of its own. Its answer must come from its own deadline alone,
+// immediately, without waiting for the request ahead of it; the request ahead of
+// it must be untouched; and once the chain finally reaches the cancelled Stop it
+// must start no census, review nothing, and leave the armed window pending.
+test("#816 a queued request whose deadline fires while the request ahead is held answers at once and starts no census", async () => {
+  const deadlineMs = 1_500;
+  const harness = await createHarness({ deadlineMs });
+  const requests = ownRequestDeadlines(harness, deadlineMs);
+  let censuses = 0;
+  harness.background = () => {
+    censuses += 1;
+    return new Promise<NativeReviewBackgroundState>(() => undefined);
+  };
+  const guard = hangGuard("queued deadline while the request ahead is held", 30_000);
+  try {
+    const armed = await guard.watch(requests.start(ups("session-816-queued")).answer);
+    assert.deepEqual(armed, { action: "allow" }, "PREMISE: the prompt armed its window");
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-816-queued", { toolName: "Write", readOnly: false });
+
+    const running = requests.start(stop("session-816-queued"));
+    let runningAnswered = false;
+    void running.answer.then(() => { runningAnswered = true; });
+    await waitFor(async () => censuses === 1, 5_000);
+    assert.equal(runningAnswered, false, "PREMISE: the running Stop is parked in its census, unanswered");
+
+    const queued = requests.start(stop("session-816-queued"));
+    let queuedAnswered = false;
+    void queued.answer.then(() => { queuedAnswered = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(censuses, 1, "PREMISE: the queued Stop has reached no census of its own");
+    assert.equal(queuedAnswered, false, "PREMISE: the queued Stop is unanswered behind the held census");
+
+    queued.fire();
+    const second = await guard.watch(queued.answer);
+    assert.equal(second.action, "allow", "a queued request whose deadline passed answers allow, never block");
+    assert.match(second.userMessage ?? "", /time limit/, "and carries its own time-limit notice");
+    assert.equal(running.fired, false, "PREMISE: the request ahead's deadline never fired");
+    assert.equal(runningAnswered, false, "the queued deadline answered nothing but its own request");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(censuses, 1, "the cancelled queued Stop started no census while the first is held");
+
+    running.fire();
+    const first = await guard.watch(running.answer);
+    assert.equal(first.action, "allow", `a timed-out review never blocks its turn (${JSON.stringify(first)})`);
+    assert.match(first.userMessage ?? "", /time limit/);
+
+    // Dispose drains the conversation's chain, so the cancelled queued Stop has
+    // been reached by the time it returns: it still entered no census.
+    const { unreviewedConversations } = await guard.watch(harness.coordinator.dispose());
+    assert.equal(censuses, 1, "once reached, the cancelled queued Stop still entered no census");
+    assert.equal(await harness.calls(), 0, "neither timed-out request launched a reviewer");
+    assert.equal(unreviewedConversations, 1, "both timeouts left the armed change pending, not spent");
+    assert.deepEqual(await harness.records(), [], "the deadlines leaked no checkpoint record behind");
+  } finally {
+    requests.releaseAll();
+    guard.done();
+    await harness.dispose();
+  }
+});
+
+/**
+ * #816: the deterministic reproduction of the mechanism that made the queued
+ * deadline case above answer a quiet allow on a slow runner. The prompt's own
+ * baseline capture outlived the fixture's real 300ms deadline, so the PROMPT was
+ * the request that timed out and disabled its window; both later Stops then
+ * settled on the documented quiet allow for a window that was never armed, long
+ * before their own deadlines. Held capture plus taken-over deadlines reproduce
+ * that ordering on any machine, and pin what it proves: a deadline-expired
+ * request always carries its notice (the timer resolves the reply itself), so a
+ * quiet allow can only ever be a settlement that answered BEFORE its deadline.
+ */
+test("#816 a prompt that times out during its own capture leaves the later Stops the documented quiet allow", async () => {
+  const deadlineMs = 1_500;
+  const hold = captureHold();
+  const harness = await createHarness({ deadlineMs, observeBaselineCapture: hold.seam });
+  const requests = ownRequestDeadlines(harness, deadlineMs);
+  const guard = hangGuard("held prompt capture against its own deadline", 30_000);
+  try {
+    hold.arm();
+    const prompt = requests.start(ups("session-816"));
+    let promptAnswered = false;
+    void prompt.answer.then(() => { promptAnswered = true; });
+    await waitFor(async () => hold.held() === 1, 5_000);
+    assert.equal(promptAnswered, false, "PREMISE: the held capture leaves the prompt unanswered");
+    assert.equal((await harness.records()).length, 1, "the held capture had already completed its checkpoint");
+
+    prompt.fire();
+    const armed = await guard.watch(prompt.answer);
+    assert.equal(armed.action, "allow", "the provider proceeds when the turn's setup ran out of time");
+    assert.match(armed.userMessage ?? "", /could not prepare this turn in time/);
+
+    // The provider proceeded and the row worked, so a properly armed window WOULD
+    // have reviewed this: the only thing that can keep these Stops quiet is that
+    // the timed-out prompt armed nothing.
+    await writeFile(join(harness.workspace, "index.ts"), "written while the capture was held\n", "utf8");
+    harness.coordinator.noteToolActivity("session-816", { toolName: "Write", readOnly: false });
+
+    const first = requests.start(stop("session-816"));
+    const firstVerdict = await guard.watch(first.answer);
+    assert.deepEqual(firstVerdict, { action: "allow" }, "the first Stop settles quietly, before its own deadline");
+    assert.equal(first.fired, false, "and it settled on its own: its deadline never fired");
+
+    const second = requests.start(stop("session-816"));
+    const secondVerdict = await guard.watch(second.answer);
+    assert.deepEqual(secondVerdict, { action: "allow" }, "the second Stop is quiet for the same reason");
+    assert.equal(second.fired, false, "again with its own deadline unfired: no notice was lost, none was owed");
+
+    assert.equal(await harness.calls(), 0, "a window that was never armed runs no reviewer");
+    assert.ok((await harness.records()).length >= 1, "the held capture's checkpoint is still outstanding");
+
+    // Releasing the held capture publishes nothing: the late baseline belongs to
+    // a turn the provider already proceeded without, so it goes back to the store.
+    hold.release();
+    await waitFor(async () => (await harness.records()).length === 0, 10_000);
+    assert.equal(await harness.calls(), 0, "the released late capture launched no reviewer");
+
+    await guard.watch(harness.coordinator.dispose());
+    assert.deepEqual(await harness.records(), [], "dispose leaves no checkpoint behind");
+  } finally {
+    hold.release();
+    requests.releaseAll();
     guard.done();
     await harness.dispose();
   }

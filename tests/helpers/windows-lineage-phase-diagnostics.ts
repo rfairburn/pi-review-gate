@@ -11,7 +11,7 @@
  * elapsed times. The parent side sees the child's own `spawn` notification, first
  * stdout, first stderr, `exit`, `close`, and the executor callback; the script side
  * is observed by fixed marker lines written to STDERR only, around the two bounded
- * CIM phases and the parent-walk entry, so stdout keeps carrying exactly the proof
+ * snapshot phases and the parent-walk entry, so stdout keeps carrying exactly the proof
  * bytes.
  *
  * Nothing here can change a proof decision: the wrapper forwards the callback
@@ -48,7 +48,7 @@ export const WINDOWS_LINEAGE_PHASE_MARKER_PREFIX = "PRG-LINEAGE-PHASE:";
  * (`child-spawn` only from the child's own `spawn` event, never from the executor
  * returning a child object, so a spawn failure can never be reported as a spawn);
  * the rest come from stderr markers inside the script. Order is the canonical
- * print order: process creation, PowerShell entry, the bounded CIM phases, then
+ * print order: process creation, PowerShell entry, the bounded snapshot phases, then
  * settlement.
  */
 export const WINDOWS_LINEAGE_PHASES = [
@@ -124,10 +124,10 @@ interface ScriptAnchor {
 
 const SCRIPT_ANCHORS: readonly ScriptAnchor[] = [
   { prefix: "$ErrorActionPreference = 'Stop'", before: ["script-entry"] },
-  { prefix: "$initial = @(Get-CimInstance", before: ["initial-query-start"], after: ["initial-query-end"] },
+  { prefix: "$initial = @(Get-PiProcessSnapshot", before: ["initial-query-start"], after: ["initial-query-end"] },
   { prefix: "for ($step = 0; $step -lt ", before: ["walk-start"] },
-  { prefix: "  $current = Get-CimInstance", perHop: true },
-  { prefix: "    $liveProcesses = @(Get-CimInstance", before: ["snapshot-start"], after: ["snapshot-end"] },
+  { prefix: "  $current = Get-PiProcessSnapshot", perHop: true },
+  { prefix: "    $liveProcesses = @(Get-PiProcessSnapshot", before: ["snapshot-start"], after: ["snapshot-end"] },
   { prefix: "      [Console]::Out.WriteLine(($evidence -join ';'))", after: ["evidence-written"] },
   { prefix: "[Console]::Out.WriteLine('PI_REVIEW_GATE_LINEAGE_NO:chain-depth-limit')", before: ["walk-depth-limit"] },
 ];
@@ -141,7 +141,7 @@ export type WindowsLineageScriptInstrumentation =
  *
  * Fail-closed and non-destructive: every production line is copied verbatim in
  * its original order and only whole marker lines are added, so every decision,
- * every CIM request, and every stdout write (`[Console]::Out`) is byte-identical
+ * every snapshot request, and every stdout write (`[Console]::Out`) is byte-identical
  * to what the production module emitted. If any fixed anchor is missing or
  * ambiguous — i.e. the production script is not the shape this helper was written
  * for — the ORIGINAL script is returned untouched with a fixed reason, so

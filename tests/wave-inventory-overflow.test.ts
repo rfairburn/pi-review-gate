@@ -5,42 +5,49 @@ import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, write
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { promisify } from "node:util";
-import test, { type TestContext } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import { normalizeConfig } from "../src/config";
+import { installOwnedGitChildSeam, isEnumeratorInventoryCall, PASSTHROUGH, type InventoryCall } from "./helpers/owned-git-child-seam";
 import type { WaveSourceDiscovery } from "../src/execution/wave-repository";
 
 const execFileAsync = promisify(childProcess.execFile);
 type Output = { stdout: string; stderr: string };
 let inventoryOverride: (() => Promise<Output>) | undefined;
 let inventoryRoots: string[] = [];
+let inventoryCalls: InventoryCall[] = [];
 let expectedSource: string | undefined;
 
 // Capture a command-only seam at module load; discovery, temp Git init/config,
 // staging and cleanup still run normally. No large filesystem inventory needed.
-const interceptedExecFile = Object.assign(childProcess.execFile.bind(childProcess), {
-  [promisify.custom]: async (file: string, args: string[], options: childProcess.ExecFileOptions) => {
-    if (file === "git" && args.join(" ") === "ls-files --others --exclude-standard -z"
-      && options.env?.GIT_DIR?.includes("pi-wave-enum-")) {
-      assert.equal(options.cwd, expectedSource);
-      assert.equal(options.env.GIT_WORK_TREE, expectedSource);
-      assert.equal(options.maxBuffer, 64 * 1024 * 1024);
-      assert.equal(options.timeout, 15_000);
-      inventoryRoots.push(dirname(options.env.GIT_DIR));
-      if (inventoryOverride) return inventoryOverride();
-    }
-    return execFileAsync(file, args, options);
-  },
-});
-const descriptor = Object.getOwnPropertyDescriptor(childProcess, "execFile")!;
-let repository: typeof import("../src/execution/wave-repository");
-let controller: typeof import("../src/execution/wave-controller");
-try {
-  Object.defineProperty(childProcess, "execFile", { ...descriptor, value: interceptedExecFile });
-  repository = require("../src/execution/wave-repository");
-  controller = require("../src/execution/wave-controller");
-} finally {
-  Object.defineProperty(childProcess, "execFile", descriptor);
-}
+// #815: the enumerator now owns its child's cancellation and settles only on the
+// child's real close, so the seam intercepts the callback form of execFile. That
+// form resolves `child_process.execFile` at call time rather than at module load,
+// so the seam stays installed for the whole file and is restored once, below.
+// Every other command, including every promisify(execFile) call, passes through.
+const seam = installOwnedGitChildSeam((call, child) => {
+  inventoryCalls.push(call);
+  inventoryRoots.push(call.tempDir);
+  const override = inventoryOverride;
+  // Only an injected outcome is faked. Without one the real inventory command
+  // runs, exactly as before: the success-path tests need real paths.
+  if (override === undefined) return PASSTHROUGH;
+  // Settlement is always deferred: the product registers its close listener
+  // after execFile returns, so a child closed inside this callback would have
+  // closed before anything was listening for it.
+  queueMicrotask(() => {
+    void (async () => {
+      try {
+        child.close(await override());
+      } catch (error) {
+        child.fail(error instanceof Error ? error : new Error(String(error)));
+      }
+    })();
+  });
+  return undefined;
+}, { match: isEnumeratorInventoryCall });
+after(() => seam.restore());
+const repository: typeof import("../src/execution/wave-repository") = require("../src/execution/wave-repository");
+const controller: typeof import("../src/execution/wave-controller") = require("../src/execution/wave-controller");
 const worktrees: typeof import("../src/execution/wave-worktrees") = require("../src/execution/wave-worktrees");
 const lifecycle: typeof import("../src/execution/wave-worker-lifecycle") = require("../src/execution/wave-worker-lifecycle");
 
@@ -68,6 +75,7 @@ async function fixture(t: TestContext, name = "source") {
   }) as typeof realLstat);
   inventoryOverride = undefined;
   inventoryRoots = [];
+  inventoryCalls = [];
   expectedSource = source;
   t.after(async () => {
     inventoryOverride = undefined;
@@ -123,7 +131,19 @@ function assertDiagnostic(error: unknown, workspace: string, stream?: "stdout" |
 }
 
 async function assertEnumeratorCleanup() {
-  assert.ok(inventoryRoots.length > 0, "must reach the real temporary enumerator");
+  assert.ok(inventoryCalls.length > 0, "must reach the real temporary enumerator");
+  // The production command contract the seam replaced with an assertion here.
+  for (const call of inventoryCalls) {
+    assert.equal(call.file, "git");
+    assert.deepEqual([...call.args], ["ls-files", "--others", "--exclude-standard", "-z"]);
+    assert.equal(call.options.cwd, expectedSource);
+    assert.equal((call.options.env as NodeJS.ProcessEnv).GIT_WORK_TREE, expectedSource);
+    assert.equal(call.options.maxBuffer, 64 * 1024 * 1024);
+    assert.equal(call.options.timeout, 15_000);
+    // The enumerator owns the kill and settles on close, so it must never hand
+    // its signal to execFile, which would settle at the abort event instead.
+    assert.equal(call.options.signal, undefined);
+  }
   for (const root of inventoryRoots) await assert.rejects(access(root), { code: "ENOENT" });
 }
 

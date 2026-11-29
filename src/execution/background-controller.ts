@@ -131,7 +131,7 @@ import {
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
-import { readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
+import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
 import { executeWaveLanding, planWaveLanding } from "./wave-landing";
 import { waveLineageOf } from "./wave-commits";
@@ -4710,14 +4710,21 @@ export class BackgroundExecutionController {
     // could not verify its owned process shutdown, the operation keeps its
     // owner lease; never acknowledge quiescence or merge over a possibly
     // live writer.
-    const unverifiedWriter = await this.unverifiedWriterAfterInterrupt(group, task);
+    // #815: capture can leave an owned Git child unconfirmed before any executor
+    // operation record exists, so the runtime's recorded diagnostic is consulted
+    // first and routes through this same failed-interrupt path: the command stays
+    // unacknowledged and an interrupt_with_merge never proceeds to the merge.
+    const captureCloseUnconfirmed = runtime.captureCloseUnconfirmed;
+    const unverifiedWriter = captureCloseUnconfirmed ?? await this.unverifiedWriterAfterInterrupt(group, task);
     if (unverifiedWriter) {
       command.status = "failed";
       command.acknowledgedAt = undefined;
       command.error = `Writer quiescence was not verified: ${unverifiedWriter}`;
       task.error = command.error;
       task.summary = command.error;
-      this.addActivity(task, "interrupt", `${command.error} ${transportMessage}`);
+      this.addActivity(task, "interrupt", captureCloseUnconfirmed
+        ? command.error
+        : `${command.error} ${transportMessage}`);
       task.interruptionMode = undefined;
       await this.save(group);
       return { kind: "settled", inspection: this.inspect(group.executionId, task.taskId) };
@@ -6145,13 +6152,26 @@ export class BackgroundExecutionController {
     // takes precedence over a concurrently pending interruption mode, which
     // interrupt() leaves set until the launch promise settles.
     const preserved = task.state === "landed" || task.state === "reported" || task.state === "conflicted";
+    // #815: an owned capture child whose close was never confirmed is a real
+    // process-settlement failure, not a settled cancellation. Record it on the
+    // live runtime BEFORE the branch chain below, because an explicit interrupt
+    // has already set `task.interruptionMode`, and the interruption branch would
+    // otherwise clear the error and acknowledge writer quiescence over a possibly
+    // live Git writer. `settleInterrupt` consults this on the exact runtime it is
+    // awaiting, ahead of the executor operation-record fallback, which cannot
+    // exist yet when capture itself failed.
+    const closeUnconfirmed = isWaveChildCloseUnconfirmedError(error);
+    if (closeUnconfirmed) {
+      const runtime = this.runtimes.get(task.taskId);
+      if (runtime) runtime.captureCloseUnconfirmed = messageOf(error);
+    }
     if (preserved) {
       this.failUndeliveredSteering(task, "Task reached a terminal state before the queued steering instruction was delivered; the terminal outcome is preserved.");
       this.failUndeliveredContinuation(task, "Task reached a terminal state before the queued continuation was dispatched to an executor; the terminal outcome is preserved.");
       task.error = messageOf(error);
       task.summary = `Task ${task.taskId} already reached ${task.state}; a later bookkeeping step failed and the ${task.state} outcome is preserved: ${task.error}`;
       this.addActivity(task, "bookkeeping", task.summary);
-    } else if (task.interruptionMode) {
+    } else if (task.interruptionMode && !closeUnconfirmed) {
       this.failUndeliveredSteering(task, "Task was interrupted before the queued steering instruction was delivered.");
       this.failUndeliveredContinuation(task, "Task was interrupted before the queued continuation was dispatched to an executor.");
       transitionTaskState(task, "interrupted");

@@ -1716,7 +1716,6 @@ export class ExecutionToolManager {
         : forceMergeContext.resolved
           ? forceMergeSnapshotTarget(this.controller, forceMergeContext)
           : { resolved: false, reason: `the force-merge target is unresolved: ${forceMergeContext.reason}` };
-      const recovery = recoveryFor(normalized.action, diagnostic);
       // #745: the conflict statement follows the same captured resolution. The
       // session-wide prompt otherwise attached another execution's conflicted
       // paths and its resolution instruction to a merge that never resolved a
@@ -1728,6 +1727,14 @@ export class ExecutionToolManager {
         : forceMergeContext.resolved
           ? forceMergeContext.conflictPrompt
           : undefined;
+      // #834: a failed ForceMerge is advised from that same captured resolution,
+      // never from the diagnostic's wording. A refusal caused only by another
+      // session's gate says to retry once that gate is cleared, and this session
+      // can neither resolve those files nor clear that gate; the resolved
+      // target's scoped conflict prompt is the only evidence that this session
+      // owns a conflict to resolve. Every other action keeps the existing
+      // diagnostic-text heuristic unchanged.
+      const recovery = recoveryFor(normalized.action, diagnostic, Boolean(conflictPrompt));
       const sourceWorkspace = conflictPrompt
         ? { disposition: "conflicted", instruction: conflictPrompt }
         : { disposition: "unchanged_or_independently_landed", instruction: "Inspect task-specific landing state before claiming changes are in main." };
@@ -2348,11 +2355,21 @@ function result(summary: string, details: unknown, isError: boolean): Record<str
   return { content: [{ type: "text", text: summary }], details, isError };
 }
 
-function recoveryFor(action: Action, diagnostic: string): Array<{ action: string; instruction: string }> {
+/**
+ * Recovery advice for one failed managed action. #834: for `force_merge` the
+ * resolve-and-clear instruction is gated on `hasScopedConflict` — the resolved
+ * target's own captured conflict prompt — because a force-merge refused only by
+ * another session's conflict gate must keep the controller's retry guidance and
+ * must never be told to resolve markers or call `SubtasksMarkClean` for a gate
+ * this session cannot clear. Ownership is never inferred from diagnostic text.
+ * Every other action keeps the existing diagnostic-text heuristic.
+ */
+function recoveryFor(action: Action, diagnostic: string, hasScopedConflict: boolean): Array<{ action: string; instruction: string }> {
+  const ownsConflict = action === "force_merge" ? hasScopedConflict : diagnostic.includes("conflict");
   return [
     { action: "SubtasksInspect", instruction: "Inspect the execution/task state and full artifact paths before choosing recovery." },
     ...(action === "steer" ? [{ action: "SubtasksContinue", instruction: "If the live turn ended, continue from its verified checkpoint instead of assuming steering was delivered." }] : []),
-    ...(diagnostic.includes("conflict") ? [{ action: "resolve_then_SubtasksMarkClean", instruction: "Resolve materialized conflict markers in main immediately, then call SubtasksMarkClean." }] : []),
+    ...(ownsConflict ? [{ action: "resolve_then_SubtasksMarkClean", instruction: "Resolve materialized conflict markers in main immediately, then call SubtasksMarkClean." }] : []),
   ];
 }
 

@@ -227,7 +227,7 @@ function validateCandidateChangelog(text, predictedN) {
   }
   const candidate = parsed.numbered.find((section) => section.n === predictedN);
   if (candidate && candidate.content.trim() === "") {
-    problems.push(`candidate section ${buildHeadingFor(predictedN)} is empty; state the build's changes or explicitly that it has no notable changes`);
+    problems.push(`candidate section ${buildHeadingFor(predictedN)} is empty; describe what this build changed in that section — code, test-only, CI and fixture, docs-only, or maintenance`);
   }
   return { problems };
 }

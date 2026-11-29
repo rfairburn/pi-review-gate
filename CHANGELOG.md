@@ -37,7 +37,10 @@ dates.
   requires every pull request to add its own entry to the candidate build section —
   code, test-only, CI and fixture, docs-only, or maintenance — so no build ships with
   an empty or placeholder section. A test-only entry names the test it changed and
-  what that test now proves, rather than implying a product change.
+  what that test now proves, rather than implying a product change. The pull
+  request template's changelog checkbox and strict CI's empty-candidate
+  diagnostic now ask for the same thing — state what the build changed — with no
+  "why no entry is needed" opt-out and no "no notable changes" suggestion.
 
 ## [0.1.0-dev.348]
 

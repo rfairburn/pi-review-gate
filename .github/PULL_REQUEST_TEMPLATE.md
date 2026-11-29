@@ -36,7 +36,9 @@ paste fabricated or placeholder results.
 
 - [ ] Candidate entry added under the per-build candidate heading in
   CHANGELOG.md (`## [0.1.0-dev.N]`, where `N` is the next build number predicted
-  from this PR's base), or state why no entry is needed. If main advanced after
+  from this PR's base), stating what this PR changed in that candidate section —
+  code, test-only, CI and fixture, docs-only, or maintenance. Every PR adds an
+  entry; an empty candidate section is not accepted. If main advanced after
   the branch was cut, update the candidate number and integrate the current main
   before merging; CI checks the prediction against the exact PR base and fails
   closed on a stale number.

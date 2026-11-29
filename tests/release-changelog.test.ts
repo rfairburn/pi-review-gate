@@ -272,6 +272,18 @@ test("candidate validation rejects missing, empty, Unreleased, and Previous-buil
   assert.ok(changelog.validateCandidateChangelog(dupPrevious, 5).problems.some((p) => p.includes("exactly one")));
 });
 
+test("the empty-candidate diagnostic asks for concrete changes and offers no placeholder", () => {
+  const empty = "# Changelog\n\n## [0.1.0-dev.5]\n\n   \n\n## Previous builds\n\n- old\n";
+  const { problems } = changelog.validateCandidateChangelog(empty, 5);
+  const emptyProblem = problems.find((p) => p.includes("is empty")) ?? "";
+  assert.ok(problems.some((p) => p.includes("is empty")), `expected an empty-candidate problem, got ${JSON.stringify(problems)}`);
+  assert.match(emptyProblem, /describe what this build changed/i);
+  assert.ok(
+    !/notable changes/i.test(emptyProblem),
+    `the diagnostic must not suggest a "no notable changes" placeholder, got ${JSON.stringify(emptyProblem)}`,
+  );
+});
+
 test("renderChangesDetails produces the exact collapsed block and escapes all angle brackets", () => {
   const content = "### Changed\n\n- A note with `</details>`, <!-- a comment -->, and <script> text.";
   const block = changelog.renderChangesDetails({ tag: "b5", n: 5, content });

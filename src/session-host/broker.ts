@@ -664,7 +664,7 @@ const MAX_NATIVE_HOOK_DELIVERIES_PER_SOURCE = 8;
 
 /**
  * Broker-wide simultaneous authenticated native hook deliveries. The existing
- * shared pre-auth listener pool (32 pending, 2s auth deadline) is unchanged and
+ * shared pre-auth listener pool (32 pending, AUTH_DEADLINE_MS) is unchanged and
  * honestly shared by both families; this separate bound is applied only AFTER
  * a native source authenticates.
  */

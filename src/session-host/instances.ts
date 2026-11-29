@@ -9072,9 +9072,12 @@ export class InstanceManager {
 	 * ended exactly that way, and a relay killed at Claude's hook timeout cannot
 	 * retract bytes it already wrote. Host acceptance is not the cutoff: a start
 	 * whose relay timed out can still be buffered while a genuine end of the new
-	 * visit has already begun its own relay. Anything ambiguous (either stamp
-	 * missing, a stamp from the future, another reason, or any other scope) is not
-	 * stale and keeps its ordinary fail-closed handling.
+	 * visit has already begun its own relay. The same holds while that revisit's
+	 * genuine end has already closed its scope and the accepted replacement waits
+	 * for its successor start, on the same run and the same live connection: an
+	 * older end must not cancel that pending successor. Anything ambiguous (either
+	 * stamp missing, a stamp from the future, another reason, or any other scope)
+	 * is not stale and keeps its ordinary fail-closed handling.
 	 */
 	#nativeMcpStaleRevisitEnd(
 		record: ManagedInstance,
@@ -9086,7 +9089,17 @@ export class InstanceManager {
 			|| (event.reason !== "clear" && event.reason !== "resume")) {
 			return false;
 		}
-		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		let scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		const clear = lane.clear;
+		const ended = lane.scope;
+		if (scope === undefined && ended?.ended === true && clear !== undefined
+			&& clear.endReason !== undefined && clear.endAccepted && !clear.endDispatch
+			&& clear.startSessionId === undefined && clear.endedConversationId === ended.conversationId
+			&& this.#nativeMcpLaneRunFencesHold(record, run, lane)
+			&& this.#nativeMcpLiveConnection(lane) === clear.connection) {
+			// The revisit's genuine end already closed it; its successor is pending.
+			scope = ended;
+		}
 		const startRelayAt = scope?.successor?.revisitStartRelayAt;
 		const started = event.relayStartedAtMs;
 		return scope !== undefined && startRelayAt !== undefined && event.session_id === scope.conversationId

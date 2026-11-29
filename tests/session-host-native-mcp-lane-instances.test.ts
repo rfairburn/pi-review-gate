@@ -2568,6 +2568,37 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
       assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, undefined,
         "without the start's own stamp, even an old end keeps the ordinary handling");
       assert.equal(source.releaseCount, 0, "every replacement keeps the one transport");
+
+      // D's earlier end arrives only after the genuine end of a later D visit, while
+      // that end's successor is still pending: it cannot cancel the successor.
+      now += 1_000;
+      start(UUID_D, tD, "resume", now);
+      now += 1_000;
+      const delayedDEnd = now;
+      start(UUID_B, tB, "resume", now);
+      now += 1_000;
+      start(UUID_D, tD, "resume", now);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_D);
+      now += 1_000;
+      end(UUID_D, tD, "resume", now);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, undefined, "D's genuine end withdraws D");
+      end(UUID_D, tD, "resume", delayedDEnd);
+      assert.equal(source.releaseCount, 0, "a stale end cannot cancel the genuine end's pending successor");
+      now += 1_000;
+      start(UUID_B, tB, "resume", now);
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B);
+      now += NATIVE_MCP_REVISIT_QUARANTINE_MS;
+      prompt(UUID_B, tB, "p-b-after-pending-stale-end");
+      pre(UUID_B, tB, "toolu_b_after_pending_stale_end", "p-b-after-pending-stale-end");
+      assert.deepEqual(await callWith(source, "toolu_b_after_pending_stale_end"),
+        { content: [{ type: "text", text: `result for ${UUID_B}` }] }, "the successor still serves fresh calls");
+
+      // An end of the same pending state that is NOT provably older (no stamp) keeps
+      // the ordinary handling: it is terminal for the pending replacement.
+      now += 1_000;
+      end(UUID_B, tB, "resume", now);
+      end(UUID_B, tB, "resume");
+      assert.equal(source.releaseCount, 1, "an unstamped end while a successor is pending still revokes");
     } finally {
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }

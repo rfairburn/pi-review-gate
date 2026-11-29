@@ -30,8 +30,13 @@ dates.
   conversation the row served before. A `/clear` whose end the lane never saw
   now recovers the same way, and still needs a conversation the row never
   served. As after `/clear`, each successor call still needs its own exact
-  `PreToolUse`. A start the observer does not accept, a mismatched end and
-  start, or a run below the recovery floor still revokes the lane.
+  `PreToolUse`. After a `/resume` back to a conversation the row served
+  before, that `PreToolUse` must also carry the prompt of a
+  `UserPromptSubmit` first seen in the new scope, so a delayed hook from an
+  earlier activation never serves it. A start the observer does not accept, a
+  mismatched end and start, or a run below the recovery floor still revokes
+  the lane, and so does a `/resume` on a lane that never proved its first
+  conversation, unless it is the host's own `--resume` launch.
 
 ## [0.1.0-dev.344]
 

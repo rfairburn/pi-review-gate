@@ -861,7 +861,7 @@ for (const order of ["root start first", "candidate first"] as const) {
 const LIFECYCLE_TRANSITIONS = [
   { name: "/clear", end: "clear", next: SESSION_B, source: "clear" },
   { name: "/resume of another conversation", end: undefined, next: SESSION_B, source: "resume" },
-  { name: "/resume of another conversation after SessionEnd", end: "other", next: SESSION_B, source: "resume" },
+  { name: "/resume of another conversation after SessionEnd", end: "resume", next: SESSION_B, source: "resume" },
   { name: "/resume of the same conversation", end: undefined, next: SESSION_A, source: "resume" },
 ] as const;
 for (const transition of LIFECYCLE_TRANSITIONS) {
@@ -894,6 +894,7 @@ for (const transition of LIFECYCLE_TRANSITIONS) {
       assert.equal(second.isCurrent(), true);
       assert.equal((await sendClaudeInboxMessage(second.capability, "wake after transition")).disposition, "sent_unconfirmed");
       assert.deepEqual(h.supervisor.sends, ["wake after transition"]);
+      assert.equal(h.lane.releases, 0, "the managed MCP registration survives " + transition.name);
     });
   }
 }

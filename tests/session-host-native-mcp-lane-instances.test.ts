@@ -1571,7 +1571,7 @@ interface ClearableRow {
 interface ObserverScript {
   /** Whether the observer proves a root SessionStart (default: yes). */
   readonly acceptStart?: (event: NativeHookEvent) => boolean;
-  /** Whether the observer withdraws the bound id at a root SessionEnd(reason=clear) (default: yes). */
+  /** Whether the observer withdraws the bound id at a root SessionEnd(reason=clear|resume) (default: yes). */
   readonly withdrawOnClear?: boolean;
   /** Whether the observer positively accepts a root PreToolUse of the bound session (default: yes). */
   readonly acceptTool?: (event: NativeHookEvent) => boolean;
@@ -1586,8 +1586,8 @@ function scriptObserver(harness: Harness, observer: SpyObserver, script: Observe
       && event.cwd === harness.workspace && (script.acceptStart?.(event) ?? true)) {
       bound = event.session_id;
       observer.identity(bound);
-    } else if (event.hook_event_name === "SessionEnd" && event.session_id === bound && event.reason === "clear"
-      && script.withdrawOnClear !== false) {
+    } else if (event.hook_event_name === "SessionEnd" && event.session_id === bound
+      && (event.reason === "clear" || event.reason === "resume") && script.withdrawOnClear !== false) {
       bound = null;
       observer.identity(null);
     } else if (event.hook_event_name === "PreToolUse" && event.session_id === bound
@@ -1620,6 +1620,104 @@ const endClear = (row: ClearableRow, session: string): void =>
   row.handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: session, reason: "clear" }));
 const startClear = (row: ClearableRow, harness: Harness, session: string, extra: Record<string, unknown> = {}): void =>
   row.handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: session, cwd: harness.workspace, source: "clear", ...extra }));
+const endResume = (row: ClearableRow, session: string): void =>
+  row.handlers.onEvent(hook({ hook_event_name: "SessionEnd", session_id: session, reason: "resume" }));
+const startResume = (row: ClearableRow, harness: Harness, session: string, extra: Record<string, unknown> = {}): void =>
+  row.handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: session, cwd: harness.workspace, source: "resume", ...extra }));
+
+/** #839: the successor scope serves the given conversation through its own exact PreToolUse, on the one transport. */
+async function assertSuccessorServes(row: ClearableRow, harness: Harness, session: string, toolUseId: string, label: string): Promise<void> {
+  const { source } = row;
+  assert.equal(source.releaseCount, 0, `${label}: the transport is kept`);
+  assert.equal(harness.registrar.sources.filter((entry) => entry.instanceId === row.id).length, 1, `${label}: no new transport`);
+  assert.equal(harness.manager.readNativeConversationIdentity(row.id)?.conversationId, session, `${label}: the row hosts ${session}`);
+  await assertRefused(call(source), `${label}: a successor call without its own PreToolUse is refused`);
+  row.handlers.onEvent(preToolUse(session, toolUseId));
+  assert.deepEqual(await callWith(source, toolUseId), { content: [{ type: "text", text: `result for ${session}` }] }, label);
+  const called = harness.delegate.calls.at(-1)!;
+  assert.equal(called.context.conversationId, session);
+  assert.equal(runOf(called.context).isCurrent(), true);
+  await assertRefused(callWith(source, toolUseId), `${label}: a correlation is used once`);
+}
+
+test("#839: a start-only /resume keeps the one transport and opens a fresh scope for the resumed conversation", async () => {
+  await withHarness("resume-start-only", async (harness) => {
+    const row = await clearableClaude(harness);
+    assert.deepEqual(await call(row.source), { content: [{ type: "text", text: `result for ${UUID_B}` }] });
+    const oldRun = runOf(harness.delegate.calls.at(-1)!.context);
+    startResume(row, harness, UUID_C);
+    assert.equal(oldRun.signal.aborted, true, "the resumed-away conversation's run lifetime ends at once");
+    assert.equal(oldRun.isCurrent(), false);
+    await assertSuccessorServes(row, harness, UUID_C, "toolu_r1", "start-only /resume");
+    assert.equal(oldRun.isCurrent(), false, "the old scope never becomes current again");
+  }, CLEARABLE);
+});
+
+test("#839: a /resume whose SessionEnd(reason=resume) arrives first keeps the transport", async () => {
+  await withHarness("resume-end-then-start", async (harness) => {
+    const row = await clearableClaude(harness);
+    endResume(row, UUID_B);
+    assert.equal(row.source.releaseCount, 0, "the transport is kept across the end");
+    await assertRefused(call(row.source), "nothing is served between the end and the successor start");
+    startResume(row, harness, UUID_C);
+    await assertSuccessorServes(row, harness, UUID_C, "toolu_r2", "end-then-start /resume");
+  }, CLEARABLE);
+});
+
+test("#839: /resume may return to a conversation this lane already served; /clear never may", async () => {
+  await withHarness("resume-back", async (harness) => {
+    const row = await clearableClaude(harness);
+    startResume(row, harness, UUID_C);
+    await assertSuccessorServes(row, harness, UUID_C, "toolu_b1", "away to C");
+    startResume(row, harness, UUID_B);
+    await assertSuccessorServes(row, harness, UUID_B, "toolu_b2", "back to B");
+    endResume(row, UUID_B);
+    startResume(row, harness, UUID_C);
+    await assertSuccessorServes(row, harness, UUID_C, "toolu_b3", "back to C after an end");
+    // A /clear successor must still name a conversation the lane never served.
+    endClear(row, UUID_C);
+    startClear(row, harness, UUID_B);
+    assert.equal(row.source.releaseCount, 1, "a /clear back to a served conversation revokes");
+  }, CLEARABLE);
+});
+
+test("#839: a start-only /clear whose end the lane never saw keeps the transport", async () => {
+  await withHarness("clear-start-only", async (harness) => {
+    const row = await clearableClaude(harness);
+    startClear(row, harness, UUID_C);
+    await assertSuccessorServes(row, harness, UUID_C, "toolu_c1", "start-only /clear");
+  }, CLEARABLE);
+});
+
+test("#839: a /resume start the observer does not accept, or the lane cannot recover, changes nothing it may not", async () => {
+  // The observer refuses the resumed conversation: the staged successor is withdrawn and the lane revoked.
+  await withHarness("resume-refused-by-observer", async (harness) => {
+    const row = await clearableClaude(harness, { acceptStart: (event) => event.source !== "resume" });
+    startResume(row, harness, UUID_C);
+    assert.equal(row.source.releaseCount, 1, "an unaccepted successor start revokes");
+  }, CLEARABLE);
+  // A resume at another workspace is not this row's successor; the observer keeps the old conversation.
+  await withHarness("resume-foreign-cwd", async (harness) => {
+    const row = await clearableClaude(harness);
+    startResume(row, harness, UUID_C, { cwd: harness.root });
+    assert.equal(row.source.releaseCount, 0);
+    assert.equal(harness.manager.readNativeConversationIdentity(row.id)?.conversationId, UUID_B);
+    assert.deepEqual(await call(row.source), { content: [{ type: "text", text: `result for ${UUID_B}` }] }, "the old scope still serves");
+  }, CLEARABLE);
+  // Below the recovery floor the accepted change of conversation still revokes, as before.
+  await withHarness("resume-unsupported-version", async (harness) => {
+    const row = await clearableClaude(harness);
+    startResume(row, harness, UUID_C);
+    assert.equal(row.source.releaseCount, 1);
+  }, { ...CLEARABLE, claudeVersion: "2.1.329" });
+  // An end and a start of different kinds is not one replacement.
+  await withHarness("resume-end-clear-start", async (harness) => {
+    const row = await clearableClaude(harness);
+    endResume(row, UUID_B);
+    startClear(row, harness, UUID_C);
+    assert.equal(row.source.releaseCount, 1);
+  }, CLEARABLE);
+});
 
 test("a proved Claude /clear keeps the one transport and opens a fresh scope whose calls need their own exact PreToolUse", async () => {
   await withHarness("clear-recovery", async (harness) => {

@@ -1207,8 +1207,9 @@ land unreviewed when subtask review is off. It does not switch to `inplace`.
 `SubtasksInspect` can read an owned result even when no completion message
 arrived. Recovery tools operate on work owned by that conversation;
 reusing a sidebar row does not transfer old handles. On a supported, proved
-Claude `/clear`, the new conversation regains tool access without inheriting the
-old one's work. Configured Pi workers and in-scope Pi reviewers use the Pi
+Claude `/clear` or `/resume`, the new conversation regains tool access without
+inheriting the old one's work; `/resume` may also return to a conversation the
+row ran before. Configured Pi workers and in-scope Pi reviewers use the Pi
 executable the host admitted, not a different `pi` found on `PATH`.
 
 Automatic completion delivery and one-shot `SubtasksWatch` depend on the exact

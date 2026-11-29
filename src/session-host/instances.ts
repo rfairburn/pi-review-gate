@@ -2834,8 +2834,19 @@ interface NativeMcpClearTransition {
 	endDispatch: boolean;
 	/** True once the observer positively withdrew the ended identity in that dispatch. */
 	endAccepted: boolean;
-	/** The successor session id, only during its exact `SessionStart(clear)` dispatch. */
+	/** The successor session id, only during its exact successor `SessionStart` dispatch. */
 	startSessionId?: string;
+	/**
+	 * #839: the successor start's source. A `resume` successor may name a
+	 * conversation this lane already served (resuming back); a `clear` successor
+	 * must name a conversation it never served.
+	 */
+	startSource?: "clear" | "resume";
+	/**
+	 * #839: the accepted end's reason, which the successor start's source must
+	 * match; absent for a start-only successor, which saw no end.
+	 */
+	readonly endReason?: "clear" | "resume";
 }
 
 /**
@@ -8233,10 +8244,11 @@ export class InstanceManager {
 	/**
 	 * Bind this run's lane to its first accepted conversation proof, once; any later
 	 * accepted proof of a DIFFERENT conversation revokes it. The single exception is
-	 * the successor of a proved Claude `/clear` (#682): accepted during its exact root
-	 * `SessionStart(source=clear)` dispatch, on the same live launch and the same live
-	 * authenticated relay connection, naming a conversation this lane never served, it
-	 * opens a fresh scope on the SAME transport. Called only from the fenced identity
+	 * the successor of a proved Claude `/clear` (#682) or `/resume` (#839): accepted
+	 * during its exact root `SessionStart` dispatch, on the same live launch and the
+	 * same live authenticated relay connection (a `/clear` successor naming a
+	 * conversation this lane never served), it opens a fresh scope on the SAME
+	 * transport. Called only from the fenced identity
 	 * channel, after acceptance.
 	 */
 	#noteNativeMcpConversation(record: ManagedInstance, run: OwnedNativeStatusRun, conversationId: string): void {
@@ -8246,9 +8258,10 @@ export class InstanceManager {
 		}
 		const clear = lane.clear;
 		if (clear !== undefined) {
+			const served = lane.retiredConversations.has(conversationId);
 			if (clear.startSessionId === conversationId && clear.endAccepted
-				&& !lane.retiredConversations.has(conversationId)
-				&& lane.retiredConversations.size < NATIVE_MCP_CLEAR_MAX_CONVERSATIONS
+				&& (clear.startSource === "resume" ? served || lane.retiredConversations.size < NATIVE_MCP_CLEAR_MAX_CONVERSATIONS
+					: !served && lane.retiredConversations.size < NATIVE_MCP_CLEAR_MAX_CONVERSATIONS)
 				&& this.#nativeMcpLaneRunFencesHold(record, run, lane)
 				&& this.#nativeMcpLiveConnection(lane) === clear.connection) {
 				lane.clear = undefined;
@@ -8955,16 +8968,19 @@ export class InstanceManager {
 
 	/**
 	 * The lane's view of one authenticated Claude hook BEFORE the observer sees it
-	 * (#682). A root `SessionEnd` of the current scope's conversation either begins a
-	 * proved clear (reason `clear` on a recoverable run: the old scope ends at once,
-	 * the transport stays) or revokes the lane, as before. While a clear is pending,
-	 * only the exact root `SessionStart(source=clear)` naming a conversation this lane
-	 * never served, in its canonical workspace, over the same live relay connection,
-	 * may proceed; a late delivery of the ended conversation changes nothing, and
-	 * anything else revokes. A root `SessionStart(source=clear)` WITHOUT an accepted
-	 * pending clear — including on a lane that never bound, whose earlier proof was
-	 * missed — is terminal, as is a root `SessionEnd(reason=clear)` on such a lane.
-	 * Answers which clear dispatch, if any, this event is.
+	 * (#682, #839). A root `SessionEnd` of the current scope's conversation either
+	 * begins a proved replacement (reason `clear` or `resume` on a recoverable run: the
+	 * old scope ends at once, the transport stays) or revokes the lane, as before.
+	 * While a replacement is pending, only the exact root `SessionStart` with source
+	 * `clear` (naming a conversation this lane never served) or `resume`, in its
+	 * canonical workspace, over the same live relay connection, may proceed; a late
+	 * delivery of the ended conversation changes nothing, and anything else revokes.
+	 * Without a pending replacement, such a root `SessionStart` naming a different
+	 * conversation on a bound, recoverable lane is a start-only successor (#839). A
+	 * root `SessionStart(source=clear)` this lane cannot accept — including on a lane
+	 * that never bound, whose earlier proof was missed — is terminal, as is a root
+	 * `SessionEnd(reason=clear)` on such a lane.
+	 * Answers which replacement dispatch, if any, this event is.
 	 */
 	#beforeNativeMcpClaudeHook(
 		record: ManagedInstance,
@@ -8976,21 +8992,31 @@ export class InstanceManager {
 			return undefined;
 		}
 		const root = event.agent_id === undefined;
+		const sessionId = event.session_id;
+		// #839: a root SessionStart that replaces the conversation in the live process.
+		const successorSource = root && event.hook_event_name === "SessionStart"
+			&& (event.source === "clear" || event.source === "resume")
+			? event.source
+			: undefined;
+		const successorEligible = (): boolean => successorSource !== undefined
+			&& isNativeConversationId(sessionId)
+			// A `/clear` successor is always a conversation this lane never served; a
+			// `/resume` may return to one it served before.
+			&& (successorSource === "resume" || !lane.retiredConversations.has(sessionId))
+			// #682: the exact Windows callback run applies ONLY its resolution rule (an
+			// exact spelling that no longer resolves to the canonical workspace is
+			// refused, as callback correlation refuses it); every other run keeps the
+			// exact comparison.
+			&& (record.nativeWindowsClaudeCustody?.callback?.statusRun === run
+				? nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)
+				: event.cwd === lane.workspace);
 		const clear = lane.clear;
 		if (clear !== undefined) {
-			const sessionId = event.session_id;
-			if (root && event.hook_event_name === "SessionStart" && event.source === "clear"
-				&& isNativeConversationId(sessionId) && !lane.retiredConversations.has(sessionId)
-				// #682: the exact Windows callback run applies ONLY its resolution rule (an
-				// exact spelling that no longer resolves to the canonical workspace is
-				// refused, as callback correlation refuses it); every other run keeps the
-				// exact comparison.
-				&& (record.nativeWindowsClaudeCustody?.callback?.statusRun === run
-					? nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)
-					: event.cwd === lane.workspace)
+			if (successorEligible() && clear.endReason === successorSource
 				&& this.#nativeMcpLaneRunFencesHold(record, run, lane)
 				&& this.#nativeMcpLiveConnection(lane) === clear.connection) {
 				clear.startSessionId = sessionId;
+				clear.startSource = successorSource;
 				return "start";
 			}
 			if (sessionId !== undefined && sessionId === clear.endedConversationId
@@ -9005,9 +9031,31 @@ export class InstanceManager {
 			return undefined;
 		}
 		const scope = lane.scope;
+		if (successorSource !== undefined && scope !== undefined && !scope.ended
+			&& sessionId !== scope.conversationId && successorEligible()) {
+			// #839: a start-only successor. A `/resume` (or a `/clear` whose end this
+			// lane never saw) proves its replacement conversation by its own root
+			// SessionStart, accepted during this exact dispatch on the same live launch
+			// and the same live authenticated relay connection — the proof a fresh
+			// launch resuming that conversation would give. The old scope ends at once;
+			// the transport stays. A start the observer does not accept still revokes.
+			const connection = this.#nativeMcpClearRecoverable(record, run, lane, scope);
+			if (connection !== undefined) {
+				this.#endNativeMcpLaneScope(lane, scope);
+				lane.clear = {
+					endedConversationId: scope.conversationId,
+					connection,
+					endDispatch: false,
+					endAccepted: true,
+					startSessionId: sessionId,
+					startSource: successorSource,
+				};
+				return "start";
+			}
+		}
 		if (root && ((event.hook_event_name === "SessionStart" && event.source === "clear")
 			|| (scope === undefined && event.hook_event_name === "SessionEnd" && event.reason === "clear"))) {
-			// A clear this lane did not accept end to end: never a first (ungated) bind.
+			// A clear this lane could not accept: never a first (ungated) bind.
 			this.#revokeNativeMcpLane(lane);
 			return undefined;
 		}
@@ -9015,7 +9063,10 @@ export class InstanceManager {
 			|| event.session_id !== scope.conversationId) {
 			return undefined;
 		}
-		const connection = event.reason === "clear"
+		// The observer withdraws the identity only for an end that replaces the
+		// conversation in the live process (`clear`, `resume`); any other end closes it.
+		const endReason = event.reason === "clear" || event.reason === "resume" ? event.reason : undefined;
+		const connection = endReason !== undefined
 			? this.#nativeMcpClearRecoverable(record, run, lane, scope)
 			: undefined;
 		if (connection !== undefined) {
@@ -9025,6 +9076,7 @@ export class InstanceManager {
 				connection,
 				endDispatch: true,
 				endAccepted: false,
+				endReason,
 			};
 			return "end";
 		}

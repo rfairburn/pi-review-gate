@@ -15,6 +15,24 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.345]
+
+### Fixed
+
+- **Claude `/resume` keeps the managed tools (#839):** a Claude row's managed
+  MCP lane served only its first conversation and the successor of a proved
+  `/clear`, so `/resume` to another conversation revoked the lane and every
+  managed Subtasks tool disappeared from the row. A root
+  `SessionStart(source=resume)`, accepted during its own dispatch on the same
+  live launch and the same live authenticated relay connection, now opens a
+  fresh scope for the resumed conversation on the same transport, whether or
+  not its `SessionEnd(reason=resume)` arrived first. `/resume` may return to a
+  conversation the row served before. A `/clear` whose end the lane never saw
+  now recovers the same way, and still needs a conversation the row never
+  served. As after `/clear`, each successor call still needs its own exact
+  `PreToolUse`. A start the observer does not accept, a mismatched end and
+  start, or a run below the recovery floor still revokes the lane.
+
 ## [0.1.0-dev.344]
 
 ### Fixed

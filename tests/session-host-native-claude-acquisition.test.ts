@@ -374,6 +374,35 @@ async function committed(reads: readonly ObservedOpen[]): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+/**
+ * Settle every read the monitoring lane started against a bound path that does not
+ * exist yet, and report how many opens it made.
+ *
+ * A read of an absent path is only inert while it lands before that path exists.
+ * The moment the file has appeared the controller's "this file has been read from"
+ * flag names the live path, so a stale "not there" that commits later is judged
+ * against the file that now exists and is reported as a real hole. Each round here
+ * awaits the opens recorded so far plus their synchronous commits, which is exactly
+ * when a read coalesced behind one of them (`#readAgain`) asks for its own open, so
+ * the count going stable is what proves no pre-creation result is still in flight.
+ * Every wait is on the reader's own I/O settlement: this is ordering, not a delay.
+ */
+async function settleMissingFileProbes(
+  opens: ReturnType<typeof observeOpens>,
+  target: string,
+  maxRounds = 8,
+): Promise<number> {
+  let previous = -1;
+  let reads = opens.of(target);
+  for (let round = 0; round < maxRounds && reads.length !== previous; round += 1) {
+    previous = reads.length;
+    await committed(reads);
+    reads = opens.of(target);
+  }
+  assert.equal(reads.length, previous, "reads of the absent path settle instead of re-arming forever");
+  return reads.length;
+}
+
 /** Start one owned turn: root SessionStart then the accepted root prompt. */
 async function beginTurn(h: Harness, promptId = "prompt-1"): Promise<void> {
   h.hook("SessionStart");
@@ -4394,42 +4423,61 @@ test("a transcript the provider has not created yet is not a coverage hole", asy
 
 test("the live order counts, settles from the queue, and unstrands the root as the file appears", async () => {
   const h = await createHarness({ createEmpty: true });
-  h.controller.observeOwnedStartup();
-  h.hook("SessionStart", { source: "startup" });
-  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
-  // The conversation begins, and with it the provider's own root file.
-  await h.append(jsonRow({
-    type: "user",
-    sessionId: SESSION,
-    isSidechain: false,
-    message: { role: "user", content: "the prompt the operator submitted" },
-  }));
-  h.hook("PreToolUse", { tool_name: "Bash", tool_use_id: "tool-a", prompt_id: "prompt-1" });
-  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
-  await settle();
-  assert.deepEqual(h.gaps, [], "a file that appears mid-run is not a gap either");
-  liveLaunch(h);
-  assert.equal(h.latest().activeShells, 1, "0 to 1 on the confirmed launch, with the question open");
-  assert.equal(h.latest().busy, false);
+  const opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
 
-  // The provider's own queued completion, persisted while the question stands.
-  await h.append(queueOperationRow("enqueue", {
-    content: taskNotificationEnvelope(SHELL_1, "completed", "tool-a"),
-  }));
-  await waitFor(() => h.latest().activeShells === 0, "the queued completion settles the member");
-  const settled = h.latest();
-  assert.equal(settled.pendingInput, true, "settlement says nothing about the human's answer");
-  assert.equal(settled.busy, false, "and the row is still stopped on that request");
+    // The bound root file does not exist yet, so every read the monitoring lane has
+    // started holds the answer "nothing is there". Land ALL of those answers — the
+    // read coalesced behind the first one included — before the file appears. A
+    // pre-creation absence that commits after creation is evidence about a moment
+    // that no longer exists, and it is the only interleaving that can make this
+    // healthy lifecycle report a gap; nothing here waits on a timer.
+    const probes = await settleMissingFileProbes(opens, h.transcript);
+    assert.ok(probes > 0, "the monitoring lane positively probed the absent path before it was created");
+    // Those settled opens were probes of a path that really was not there: the
+    // absence they reported is the fact being fenced, not an assumption.
+    await assert.rejects(fs.stat(h.transcript), { code: "ENOENT" }, "the bound path is still absent here");
+    assert.deepEqual(h.gaps, [], "a probe of a file that was never there states no gap");
 
-  // The operator declines: the persisted tool_result for that identity is the
-  // only close edge, and it restores the turn observed underneath the pause.
-  await h.append(rootDeclinedToolResultRow("q-1", SECRET_TASK_DESCRIPTION));
-  await waitFor(() => h.latest().pendingInput === false, "the declined request closes on its own edge");
-  const restored = h.latest();
-  assert.equal(restored.busy, true, "the observed turn returns; nothing fabricated a Ready or a turn end");
-  assert.equal(restored.activeShells, 0, "the settled census survives it");
-  assert.deepEqual(h.gaps, [], "a healthy run's file lifecycle never became a coverage hole");
-  h.controller.dispose();
+    // The conversation begins, and with it the provider's own root file.
+    await h.append(jsonRow({
+      type: "user",
+      sessionId: SESSION,
+      isSidechain: false,
+      message: { role: "user", content: "the prompt the operator submitted" },
+    }));
+    h.hook("PreToolUse", { tool_name: "Bash", tool_use_id: "tool-a", prompt_id: "prompt-1" });
+    h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+    await settle();
+    assert.deepEqual(h.gaps, [], "a file that appears mid-run is not a gap either");
+    liveLaunch(h);
+    assert.equal(h.latest().activeShells, 1, "0 to 1 on the confirmed launch, with the question open");
+    assert.equal(h.latest().busy, false);
+
+    // The provider's own queued completion, persisted while the question stands.
+    await h.append(queueOperationRow("enqueue", {
+      content: taskNotificationEnvelope(SHELL_1, "completed", "tool-a"),
+    }));
+    await waitFor(() => h.latest().activeShells === 0, "the queued completion settles the member");
+    const settled = h.latest();
+    assert.equal(settled.pendingInput, true, "settlement says nothing about the human's answer");
+    assert.equal(settled.busy, false, "and the row is still stopped on that request");
+
+    // The operator declines: the persisted tool_result for that identity is the
+    // only close edge, and it restores the turn observed underneath the pause.
+    await h.append(rootDeclinedToolResultRow("q-1", SECRET_TASK_DESCRIPTION));
+    await waitFor(() => h.latest().pendingInput === false, "the declined request closes on its own edge");
+    const restored = h.latest();
+    assert.equal(restored.busy, true, "the observed turn returns; nothing fabricated a Ready or a turn end");
+    assert.equal(restored.activeShells, 0, "the settled census survives it");
+    assert.deepEqual(h.gaps, [], "a healthy run's file lifecycle never became a coverage hole");
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
 });
 
 test("a transcript this controller has read from is a real hole the moment it disappears", async () => {

@@ -420,6 +420,20 @@ test("PR template requires linked issues and docs/changelog/compatibility declar
   assert.ok(!/Unreleased/i.test(pr), "the aggregate Unreleased bucket is gone; candidates are per-build sections");
   assert.ok(!/rebase/i.test(pr), "no rebase merge exception may remain in the PR template");
   assert.ok(!/never automatic/i.test(pr), "must not promise merges are never automatic");
+
+  // The changelog checkbox states the candidate-entry rule: describe the change,
+  // with no no-entry opt-out, and keep the exact-base numbering guidance.
+  // Line-ending agnostic: the template has no `.gitattributes` eol pin, so a
+  // core.autocrlf=true checkout legitimately yields CRLF bytes here.
+  const changelogBlock = /^## Changelog\r?\n([\s\S]*?)\r?\n## /m.exec(pr)?.[1] ?? "";
+  assert.ok(changelogBlock !== "", "PR template must keep a Changelog section");
+  assert.match(changelogBlock, /candidate entry added under the per-build candidate heading/i);
+  assert.match(changelogBlock, /stating what this PR changed in that candidate section/i);
+  assert.ok(
+    !/no entry is needed|no notable changes|or state why/i.test(changelogBlock),
+    `the changelog checkbox must keep no no-entry opt-out, got ${JSON.stringify(changelogBlock)}`,
+  );
+  assert.match(changelogBlock, /exact PR base/, "exact-base candidate numbering guidance must stay");
 });
 
 test("CODEOWNERS is ordinary public default ownership", () => {

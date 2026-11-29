@@ -73,7 +73,7 @@ description — truthful tests only, never fabricated or placeholder results:
 ## Documentation and changelog
 
 - Public behavior changes update the public docs (`README.md`, `docs/`).
-- Notable changes get an entry in the candidate build section of
+- Every change lands with an entry in the candidate build section of
   [CHANGELOG.md](CHANGELOG.md): the topmost numbered section `## [0.1.0-dev.N]`
   names the next prerelease build, where N is one more than the first-parent
   distance of the pull request's current base from the immutable baseline (the
@@ -82,8 +82,13 @@ description — truthful tests only, never fabricated or placeholder results:
   update the section number and integrate the current main so strict CI
   re-validates against the new base — a stale number never publishes. The
   publisher re-checks the exact merged commit before any remote write and
-  derives the release's collapsed change notes from that exact source. A build
-  with no notable changes still carries the section, stating that explicitly.
+  derives the release's collapsed change notes from that exact source.
+- Each candidate build section states what the build did, as part of the release
+  process: every pull request adds its own entry for its change — code,
+  test-only, docs-only, or maintenance — so a build never ships with an empty or
+  placeholder section. A test-only entry names the test(s) or coverage it
+  changed and what changed there (which test, and what it now proves or no
+  longer races) instead of implying a product change.
 - The pull request template requires explicit documentation, changelog, and
   compatibility declarations.
 

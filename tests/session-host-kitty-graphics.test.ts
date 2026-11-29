@@ -4,9 +4,18 @@ import test from "node:test";
 import {
 	createTerminalGraphicsBudget,
 	KittyGraphicsSplitter,
+	validateTerminalGraphicsPng,
 	type TerminalGraphicsBudget,
+	type ValidatedTerminalGraphicsPng,
 } from "../src/session-host/kitty-graphics";
 import { TerminalSurface } from "../src/session-host/terminal-surface";
+import {
+	GRAPHICS_BASE64_CAP_CHARS,
+	GRAPHICS_BASE64_CAP_DECODED_BYTES,
+	pngBase64OfExactCharLength,
+	withLateInvalidChar,
+	withMisplacedPadding,
+} from "./graphics-png-fixtures";
 
 const ESC = "\x1b";
 const ST = `${ESC}\\`;
@@ -522,4 +531,34 @@ test("resize invalidates geometry-bound placements but preserves per-surface ima
 	await writeAll(surface, [`${ESC}[?1049h`, `${ESC}_Ga=p,i=7,r=2${ST}`]);
 	assert.ok(surface.frame().graphics, "payload cache remains usable after geometry changes");
 	surface.dispose();
+});
+
+test("the exported PNG validator accepts an exactly cap-length Base64 payload and refuses same-length malformed ones", () => {
+	// Issue 809: the complete Base64 syntax check must stay linear, so a payload
+	// sitting exactly on the 4 MiB-character cap validates on every supported
+	// runtime instead of risking a stack overflow in a repeated-group regex.
+	const atCap = pngBase64OfExactCharLength(GRAPHICS_BASE64_CAP_CHARS, 1024, 766, 0x5eed);
+	assert.equal(atCap.length, GRAPHICS_BASE64_CAP_CHARS, "the fixture sits exactly on the Base64 payload cap");
+	assert.equal(atCap.length * 3 / 4, GRAPHICS_BASE64_CAP_DECODED_BYTES, "the fixture decodes to exactly the 3 MiB ceiling");
+	let accepted: ValidatedTerminalGraphicsPng | undefined;
+	assert.doesNotThrow(() => {
+		accepted = validateTerminalGraphicsPng(atCap);
+	}, "an exactly cap-length canonical PNG validates without throwing");
+	assert.deepEqual(accepted, {
+		widthPx: 1024,
+		heightPx: 766,
+		byteLength: GRAPHICS_BASE64_CAP_DECODED_BYTES,
+	}, "the exact-cap PNG is accepted at the decoded-byte ceiling");
+
+	for (const [label, malformed] of [
+		["a character outside the Base64 alphabet late in the payload", withLateInvalidChar(atCap)],
+		["padding beginning four characters before the end", withMisplacedPadding(atCap)],
+	] as const) {
+		assert.equal(malformed.length, GRAPHICS_BASE64_CAP_CHARS, `${label} keeps the accepted payload's length`);
+		let refused: ValidatedTerminalGraphicsPng | undefined;
+		assert.doesNotThrow(() => {
+			refused = validateTerminalGraphicsPng(malformed);
+		}, `${label} is refused cleanly rather than by a thrown error`);
+		assert.equal(refused, undefined, `${label} is refused`);
+	}
 });

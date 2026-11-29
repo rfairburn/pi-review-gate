@@ -9,6 +9,12 @@ import { __frameWriterTest, createSessionHostFrameWriter, type SessionHostFrameW
 import type { ComposedHostFrame, HostPaneRect } from "../src/session-host/compositor";
 import type { HostGraphicsLayer } from "../src/session-host/graphics-output";
 import type { TerminalGraphicsFrame } from "../src/session-host/kitty-graphics";
+import {
+	GRAPHICS_BASE64_CAP_CHARS,
+	pngBase64OfExactCharLength,
+	withLateInvalidChar,
+	withMisplacedPadding,
+} from "./graphics-png-fixtures";
 
 const ESC = "\x1b";
 
@@ -168,6 +174,26 @@ function sizeableGraphics(
 			images: [image],
 			placements: [{ id, imageId: image.id, ...cells, crop, clip }],
 			fallbacks: [{ id, mimeType: "image/png", widthPx: image.widthPx, heightPx: image.heightPx, ...cells, clip }],
+		},
+	};
+}
+
+/** One image and its single placement, for the graphics Base64 payload cap. */
+function capLengthGraphicsLayer(ownerId: string, base64: string, widthPx: number, heightPx: number): HostGraphicsLayer {
+	const clip = { leftColumns: 0, topRows: 0, rightColumns: 0, bottomRows: 0 };
+	// Wide enough for Pi's full imageFallback text, so a refused payload is
+	// observable rather than clipped away by a narrow placement.
+	const cells = { column: 0, row: 0, columns: 30, rows: 1 };
+	return {
+		ownerId,
+		pane: { column: 0, row: 0, cols: 40, rows: 3 },
+		frame: {
+			images: [{ id: "cap-image", mimeType: "image/png", widthPx, heightPx, base64 }],
+			placements: [{
+				id: "cap-placement", imageId: "cap-image", ...cells,
+				crop: { x: 0, y: 0, width: widthPx, height: heightPx }, clip,
+			}],
+			fallbacks: [{ id: "cap-placement", mimeType: "image/png", widthPx, heightPx, ...cells, clip }],
 		},
 	};
 }
@@ -347,6 +373,68 @@ test("large Kitty image uploads use 4096-byte APC chunks before placing the reas
 	assert.equal(boundedFallback.includes("\x1b_Ga=t"), false, "the missing byte cannot omit chunk APC envelopes from the budget");
 	assert.ok(Buffer.byteLength(boundedFallback, "utf8") <= bytes.length - 1, "fallback remains inside the configured output bound");
 	assert.equal(await cappedBudget.close(), true);
+});
+
+test("an exactly cap-length Base64 PNG is validated and uploaded in bounded fragments", async () => {
+	// Issue 809: the 4 MiB-character payload cap is inside the range where the
+	// previous repeated-group Base64 regex could exhaust the JavaScript stack, so
+	// a maximum-size valid PNG must still validate and render on every runtime.
+	const output = new SyntheticWritable();
+	const errors: string[] = [];
+	const driver = writer(output, {
+		redrawIntervalMs: 0,
+		graphicsEnabled: true,
+		onError: (error) => errors.push(error.message),
+	});
+	driver.start();
+	const widthPx = 1024;
+	const heightPx = 766;
+	const base64 = pngBase64OfExactCharLength(GRAPHICS_BASE64_CAP_CHARS, widthPx, heightPx, 0x5eed);
+	assert.equal(base64.length, GRAPHICS_BASE64_CAP_CHARS, "the payload sits exactly on the Base64 cap");
+	const layer: HostGraphicsLayer = capLengthGraphicsLayer("cap-owner", base64, widthPx, heightPx);
+	driver.submit({ ...frame(["", "", ""]), graphics: layer }, 40, 3);
+	const bytes = outputText(output, 1);
+	const chunks = [...bytes.matchAll(/\x1b_G([^;]*);([A-Za-z0-9+/=]*)\x1b\\/g)];
+	assert.ok(chunks.length > 1, "the cap-length PNG is fragmented into Kitty APC payloads");
+	assert.ok(chunks.every((chunk) => (chunk[2]?.length ?? Infinity) <= 4096), "each Kitty payload fragment stays within 4096 bytes");
+	assert.match(chunks[0]?.[1] ?? "", /a=t,f=100,q=2,i=1,m=1/);
+	assert.match(chunks.at(-1)?.[1] ?? "", /^m=0$/);
+	assert.equal(chunks.map((chunk) => chunk[2]).join(""), base64, "the ordered fragments reassemble the exact cap-length PNG");
+	assert.ok(bytes.includes("\x1b_Ga=p"), "the accepted cap-length PNG is placed");
+	assert.equal(bytes.includes(imageFallback("image/png", { widthPx, heightPx })), false,
+		"a maximum-size valid PNG never degrades to native fallback text");
+	assert.deepEqual(errors, [], "a maximum-size valid PNG is not a host output failure");
+	assert.equal(await driver.close(), true);
+});
+
+test("same-length malformed Base64 at the payload cap is refused with native fallback text", async () => {
+	// Issue 809: malformed payloads of the same maximum length are refused as
+	// invalid images, cleanly, without a thrown error and without Kitty bytes.
+	const widthPx = 1024;
+	const heightPx = 766;
+	const fallbackText = imageFallback("image/png", { widthPx, heightPx });
+	const atCap = pngBase64OfExactCharLength(GRAPHICS_BASE64_CAP_CHARS, widthPx, heightPx, 0x5eed);
+	for (const [label, base64] of [
+		["a character outside the Base64 alphabet late in the payload", withLateInvalidChar(atCap)],
+		["padding beginning four characters before the end", withMisplacedPadding(atCap)],
+	] as const) {
+		assert.equal(base64.length, GRAPHICS_BASE64_CAP_CHARS, `${label} keeps the accepted payload's length`);
+		const output = new SyntheticWritable();
+		const errors: string[] = [];
+		const driver = writer(output, {
+			redrawIntervalMs: 0,
+			graphicsEnabled: true,
+			onError: (error) => errors.push(error.message),
+		});
+		driver.start();
+		driver.submit({ ...frame(["", "", ""]), graphics: capLengthGraphicsLayer("malformed-owner", base64, widthPx, heightPx) }, 40, 3);
+		const bytes = outputText(output, 1);
+		assert.ok(bytes.includes(fallbackText), `${label} falls back to Pi's public imageFallback text`);
+		assert.equal(bytes.includes("\x1b_Ga=t"), false, `${label} never reaches Kitty transfer output`);
+		assert.equal(bytes.includes(base64.slice(0, 4096)), false, `${label} is never transmitted in any fragment`);
+		assert.deepEqual(errors, [], `${label} is refused as an invalid image, not reported as a host failure`);
+		assert.equal(await driver.close(), true);
+	}
 });
 
 test("chunked graphics byte budgeting stays exact when writer IDs gain digits", async () => {

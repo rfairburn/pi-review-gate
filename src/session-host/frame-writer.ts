@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import type { Writable } from "node:stream";
 import { visibleWidth } from "pi-session-host-tui";
+import { isStrictBase64 } from "../base64";
 import type { ComposedHostFrame, HostPaneRect } from "./compositor";
 import { fallbackHostGraphics, type HostGraphicsLayer } from "./graphics-output";
 import type { TerminalGraphicsImage, TerminalGraphicsPlacement } from "./kitty-graphics";
@@ -1215,7 +1216,7 @@ function validateGraphicsImage(
 		if (mimeType !== "image/png" || typeof id !== "string" || !validChildGraphicsId(id)
 			|| typeof base64 !== "string" || base64.length < 60 || base64.length > MAX_GRAPHICS_BASE64_BYTES
 			|| base64.length % 4 !== 0
-			|| !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)
+			|| !isStrictBase64(base64) // #809: linear scan; the old repeated-group regex could overflow the stack
 			|| typeof widthPx !== "number" || !validImageDimension(widthPx)
 			|| typeof heightPx !== "number" || !validImageDimension(heightPx)
 			|| widthPx * heightPx > MAX_GRAPHICS_IMAGE_PIXELS) return undefined;

@@ -15,6 +15,26 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.343]
+
+### Fixed
+
+- **Session-host graphics Base64 validation (#809):** the two graphics payload
+  validators — the session-host frame writer's PNG image check and the Kitty
+  graphics `isBase64WithinLimit` check — now share the one linear-time strict
+  Base64 scan already used by durable checkpoint records, replacing a
+  repeated-group regular expression that recurses in V8 and can raise
+  `Maximum call stack size exceeded` on multi-megabyte input. A maximum-size
+  image at the 4 MiB-character cap now validates with a bounded stack instead of
+  leaving each caller to handle a thrown `RangeError`. Nothing accepted or
+  refused changes: the 4 MiB-character and 3 MiB decoded-byte caps, the
+  multiple-of-four bound, padding syntax, PNG signature/header checks, pixel and
+  dimension bounds, and the `Buffer` round-trip are all retained, and oversized
+  or malformed images still degrade to Pi's native image fallback text. New
+  boundary regressions at the exact cap — a well-formed PNG plus same-length
+  payloads with a late invalid character and with misplaced padding — run on
+  every supported Node line in CI.
+
 ## [0.1.0-dev.342]
 
 ### Fixed

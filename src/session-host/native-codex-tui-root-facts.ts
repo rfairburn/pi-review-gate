@@ -692,6 +692,12 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * no inherited gap is guarded.
    */
   #successorGapTurn: string | null | undefined;
+  /**
+   * #839: the first observed position of each guarded terminal (bounded), kept
+   * until the successor's first turn binds. That exact turn's confirmation makes
+   * its terminal the queue boundary it was, for evidence observed before it.
+   */
+  readonly #successorTerminals = new Map<string, number>();
   /** #839: more unselected threads published questions than the bound retains. */
   #unselectedQuestionOverflow = false;
   /**
@@ -844,6 +850,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
     this.#successorGapTurn = undefined;
+    this.#successorTerminals.clear();
     this.#retiredTurns.length = 0;
     this.#activity = UNKNOWN_ACTIVITY;
     this.#activityEvidenceAt = Number.NEGATIVE_INFINITY;
@@ -1226,6 +1233,15 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // stale copy, so it cannot retire that inherited gap.
     const guarded = current === undefined && this.#successorGapTurn !== undefined
       && this.#successorGapTurn !== turnId;
+    if (guarded && !this.#successorTerminals.has(turnId)) {
+      // It may still be the successor's own first turn ending before its start
+      // response: keep its first position for that turn's confirmation.
+      this.#successorTerminals.set(turnId, this.#ingested);
+      if (this.#successorTerminals.size > RETIRED_TURN_FENCE) {
+        const oldest = this.#successorTerminals.keys().next();
+        if (!oldest.done) this.#successorTerminals.delete(oldest.value);
+      }
+    }
     const isCurrent = !guarded && (current === undefined || turnId === current);
     const isProvisional = this.#provisional?.turnId === turnId;
     // Only a confirmed question record authenticates a non-current turn's
@@ -1288,8 +1304,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         this.#successorGapTurn = undefined;
       }
     }
-    this.#retiredTurns.push(turnId);
-    if (this.#retiredTurns.length > RETIRED_TURN_FENCE) this.#retiredTurns.shift();
+    if (!this.#retiredTurns.includes(turnId)) {
+      this.#retiredTurns.push(turnId);
+      if (this.#retiredTurns.length > RETIRED_TURN_FENCE) this.#retiredTurns.shift();
+    }
   }
 
   #asyncInput(): NativeCodexTuiRootAsyncInput {
@@ -1459,6 +1477,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       }
       this.#pendingTool = undefined;
       this.#confirmQueueTurn(event.turnId);
+      // #839: a guarded terminal of exactly this first turn was its live queue
+      // boundary; it retires only what was observed before it.
+      const terminalAt = this.#successorTerminals.get(event.turnId);
+      this.#successorTerminals.clear();
+      if (terminalAt !== undefined) this.#retireQueue(event.turnId, true, terminalAt);
       this.#trackOwnWork(event);
       this.#publish();
       return;

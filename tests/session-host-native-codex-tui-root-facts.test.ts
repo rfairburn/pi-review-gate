@@ -336,6 +336,30 @@ test("#839: pre-response questions on a resumed thread do not become false none"
   assert.equal(crowded.current().asyncInput, "unknown");
 });
 
+test("#839: a guarded early terminal resolves the gap only on exact first-turn confirmation", () => {
+  for (const lateGap of [false, true]) {
+    const binder = boundBinder();
+    binder.observe(questionsEvent("thread-b", "call-q", 1, "turn-g"));
+    binder.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+    binder.observe(terminalEvent("thread-b", "turn-b1"));
+    assert.equal(binder.current().asyncInput, "unknown", "the terminal alone is not proof");
+    if (lateGap) {
+      binder.observe(unreadableEvent("questions", undefined));
+      binder.observe(terminalEvent("thread-b", "turn-b1"));
+    }
+    binder.observe(work("thread-b", "turn-b1"));
+    assert.equal(binder.current().asyncInput, lateGap ? "unknown" : "none",
+      lateGap ? "evidence after the first terminal keeps its own knowledge" : "the confirmed turn's terminal clears the queue");
+  }
+  // Another turn's confirmation applies no guarded terminal.
+  const other = boundBinder();
+  other.observe(questionsEvent("thread-b", "call-q", 1, "turn-g"));
+  other.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+  other.observe(terminalEvent("thread-b", "turn-old"));
+  other.observe(work("thread-b", "turn-b1"));
+  assert.equal(other.current().asyncInput, "unknown");
+});
+
 test("#839: an inexact or parented resume, a parented fork, and a re-arm past the bound withdraw permanently", () => {
   const inexact = boundBinder();
   inexact.observe(advancedCandidate("thread-other", "thread-resume"));

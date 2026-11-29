@@ -298,6 +298,8 @@ test("#839: pre-response questions on a resumed thread do not become false none"
     binder.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
     assert.equal(binder.current().candidateThreadId, "thread-b");
     assert.equal(binder.current().asyncInput, "unknown", "never pending, never a false none");
+    binder.observe(terminalEvent("thread-b", "turn-old"));
+    assert.equal(binder.current().asyncInput, "unknown", "a different turn's terminal is not retirement proof");
     binder.observe(terminalEvent("thread-b", "turn-g"));
     assert.equal(binder.current().asyncInput, "none", "the successor's own live terminal resolves it");
   }
@@ -310,6 +312,21 @@ test("#839: pre-response questions on a resumed thread do not become false none"
   // Evidence is consumed by its own selection only, and survives other ones.
   quiet.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
   assert.equal(quiet.current().asyncInput, "unknown");
+
+  // Evidence naming two turns names none: only a confirmed current turn's
+  // terminal resolves it.
+  const mixed = boundBinder();
+  mixed.observe(questionsEvent("thread-b", "call-1", 1, "turn-g"));
+  mixed.observe(questionsEvent("thread-b", "call-2", 1, "turn-h"));
+  mixed.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+  for (const turn of ["turn-g", "turn-h"]) {
+    mixed.observe(terminalEvent("thread-b", turn));
+    assert.equal(mixed.current().asyncInput, "unknown", `${turn} alone is not proof`);
+  }
+  mixed.observe(work("thread-b", "turn-b1"));
+  assert.equal(mixed.current().rootTurnId, "turn-b1");
+  mixed.observe(terminalEvent("thread-b", "turn-b1"));
+  assert.equal(mixed.current().asyncInput, "none", "the bound turn's live terminal");
 
   // Past the bound, every later selection is conservatively unknown.
   const crowded = boundBinder();

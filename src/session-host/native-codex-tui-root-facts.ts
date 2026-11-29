@@ -684,7 +684,14 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * queue as an unattributed gap (unknown, never pending) for its own live
    * terminal to resolve.
    */
-  readonly #unselectedQuestionThreads = new Set<string>();
+  readonly #unselectedQuestionTurns = new Map<string, string | null>();
+  /**
+   * #839: before the successor's first turn binds, only this exact turn's live
+   * terminal may retire the gap its re-arm inherited. `null`: the evidence named
+   * no single turn, so only a confirmed current turn's terminal may. `undefined`:
+   * no inherited gap is guarded.
+   */
+  #successorGapTurn: string | null | undefined;
   /** #839: more unselected threads published questions than the bound retains. */
   #unselectedQuestionOverflow = false;
   /**
@@ -777,7 +784,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#withdrawn = reason;
     // A withdrawn source never carries stale root facts.
     this.#discardRootFacts();
-    this.#unselectedQuestionThreads.clear();
+    this.#unselectedQuestionTurns.clear();
     this.#backendVersion = null;
     this.#publish();
   }
@@ -792,22 +799,36 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * an unattributed gap: unknown until the successor's own live terminal.
    */
   #rearm(threadId: string): void {
-    const queueUnproved = this.#unselectedQuestionThreads.delete(threadId) || this.#unselectedQuestionOverflow
+    const deferredTurn = this.#unselectedQuestionTurns.get(threadId);
+    this.#unselectedQuestionTurns.delete(threadId);
+    const queueUnproved = deferredTurn !== undefined || this.#unselectedQuestionOverflow
       || (threadId === this.#queueThread() && this.#asyncInput() !== "none");
     this.#discardRootFacts();
-    if (queueUnproved) this.#gapUnattributedAt = this.#ingested;
+    if (queueUnproved) {
+      this.#gapUnattributedAt = this.#ingested;
+      this.#successorGapTurn = deferredTurn ?? null;
+    }
     this.#selection += 1;
     this.#candidateThreadId = threadId;
     this.#publish();
   }
 
-  /** #839: remember (bounded) that an unselected thread published questions. */
-  #noteUnselectedQuestion(threadId: string): void {
-    if (this.#unselectedQuestionThreads.has(threadId)) return;
-    if (this.#unselectedQuestionThreads.size >= MAX_SUCCESSOR_REARMS) {
+  /**
+   * #839: remember (bounded) that an unselected thread published questions, with
+   * the one turn they named, or `null` once its evidence names more than one or
+   * none.
+   */
+  #noteUnselectedQuestion(threadId: string, turnId: string | undefined): void {
+    const observedTurn = turnId ?? null;
+    const previous = this.#unselectedQuestionTurns.get(threadId);
+    if (previous !== undefined) {
+      if (previous !== observedTurn) this.#unselectedQuestionTurns.set(threadId, null);
+      return;
+    }
+    if (this.#unselectedQuestionTurns.size >= MAX_SUCCESSOR_REARMS) {
       this.#unselectedQuestionOverflow = true;
     } else {
-      this.#unselectedQuestionThreads.add(threadId);
+      this.#unselectedQuestionTurns.set(threadId, observedTurn);
     }
   }
 
@@ -822,6 +843,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#provisional = undefined;
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
+    this.#successorGapTurn = undefined;
     this.#retiredTurns.length = 0;
     this.#activity = UNKNOWN_ACTIVITY;
     this.#activityEvidenceAt = Number.NEGATIVE_INFINITY;
@@ -1001,7 +1023,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       // Helper or foreign thread: never this root's. It may still become an
       // in-session successor, so its evidence is remembered (#839).
       if (this.#candidateThreadId !== undefined && event.questionCount !== 0) {
-        this.#noteUnselectedQuestion(event.threadId);
+        this.#noteUnselectedQuestion(event.threadId, event.turnId);
       }
       return;
     }
@@ -1116,7 +1138,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     }
     if (event.threadId !== undefined && event.threadId !== root) {
       if (this.#candidateThreadId !== undefined && event.source === "questions") {
-        this.#noteUnselectedQuestion(event.threadId);
+        this.#noteUnselectedQuestion(event.threadId, event.turnId);
       }
       return;
     }
@@ -1199,7 +1221,12 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // A repeated terminal never rewinds retirement state.
     if (this.#retiredTurns.includes(turnId)) return;
     const current = this.#rootTurnId;
-    const isCurrent = current === undefined || turnId === current;
+    // #839: before the successor's first turn binds, a terminal for any turn but
+    // the one its inherited evidence named is no current boundary: it may be a
+    // stale copy, so it cannot retire that inherited gap.
+    const guarded = current === undefined && this.#successorGapTurn !== undefined
+      && this.#successorGapTurn !== turnId;
+    const isCurrent = !guarded && (current === undefined || turnId === current);
     const isProvisional = this.#provisional?.turnId === turnId;
     // Only a confirmed question record authenticates a non-current turn's
     // terminal as that turn's retirement. A turn-only gap may come from an
@@ -1258,6 +1285,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       }
       if (this.#gapUnattributedAt !== undefined && this.#gapUnattributedAt < cutoff) {
         this.#gapUnattributedAt = undefined;
+        this.#successorGapTurn = undefined;
       }
     }
     this.#retiredTurns.push(turnId);

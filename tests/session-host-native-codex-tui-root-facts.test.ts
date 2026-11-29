@@ -360,6 +360,38 @@ test("#839: a guarded early terminal resolves the gap only on exact first-turn c
   assert.equal(other.current().asyncInput, "unknown");
 });
 
+test("#839: a guarded terminal does not erase later same-turn questions", () => {
+  for (const earlierQuestion of [false, true]) {
+    const binder = boundBinder();
+    binder.observe(questionsEvent("thread-b", "call-inherited", 1, "turn-g"));
+    binder.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+    if (earlierQuestion) binder.observe(questionsEvent("thread-b", "call-before", 1, "turn-b1"));
+    binder.observe(terminalEvent("thread-b", "turn-b1"));
+    if (earlierQuestion) {
+      binder.observe(questionsEvent("thread-b", "call-before", 1, "turn-b1"));
+      assert.equal(binder.current().asyncInput, "unknown", "retired item replay stays retired");
+    }
+    binder.observe(questionsEvent("thread-b", "call-after", 1, "turn-b1"));
+    if (!earlierQuestion) binder.observe(terminalEvent("thread-b", "turn-b1"));
+    binder.observe(work("thread-b", "turn-b1"));
+    assert.equal(binder.current().asyncInput, earlierQuestion ? "pending" : "unknown", `earlierQuestion=${earlierQuestion}`);
+    binder.observe(replyEvent("thread-b", [{ itemId: "call-after", index: 0 }]));
+    assert.equal(binder.current().asyncInput, "none", "only the later question survived");
+  }
+});
+
+test("#839: guarded terminal overflow cannot move a previously held boundary", () => {
+  const binder = boundBinder();
+  binder.observe(questionsEvent("thread-b", "call-inherited", 1, "turn-g"));
+  binder.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+  binder.observe(terminalEvent("thread-b", "turn-b1"));
+  for (let index = 0; index < 8; index += 1) binder.observe(terminalEvent("thread-b", `turn-old-${index}`));
+  binder.observe(unreadableEvent("questions", undefined));
+  binder.observe(terminalEvent("thread-b", "turn-b1"));
+  binder.observe(work("thread-b", "turn-b1"));
+  assert.equal(binder.current().asyncInput, "unknown", "the gap came after the first terminal");
+});
+
 test("#839: an inexact or parented resume, a parented fork, and a re-arm past the bound withdraw permanently", () => {
   const inexact = boundBinder();
   inexact.observe(advancedCandidate("thread-other", "thread-resume"));

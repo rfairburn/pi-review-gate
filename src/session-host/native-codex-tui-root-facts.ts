@@ -689,7 +689,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * #839: before the successor's first turn binds, only this exact turn's live
    * terminal may retire the gap its re-arm inherited. `null`: the evidence named
    * no single turn, so only a confirmed current turn's terminal may. `undefined`:
-   * no inherited gap is guarded.
+   * no guard was armed for this selection. An armed guard lasts until binding.
    */
   #successorGapTurn: string | null | undefined;
   /**
@@ -1233,16 +1233,31 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // stale copy, so it cannot retire that inherited gap.
     const guarded = current === undefined && this.#successorGapTurn !== undefined
       && this.#successorGapTurn !== turnId;
-    if (guarded && !this.#successorTerminals.has(turnId)) {
-      // It may still be the successor's own first turn ending before its start
-      // response: keep its first position for that turn's confirmation.
-      this.#successorTerminals.set(turnId, this.#ingested);
-      if (this.#successorTerminals.size > RETIRED_TURN_FENCE) {
-        const oldest = this.#successorTerminals.keys().next();
-        if (!oldest.done) this.#successorTerminals.delete(oldest.value);
+    const held = this.#successorTerminals.has(turnId);
+    if (guarded || held) {
+      // It may be stale, or the successor's own first turn ending before its
+      // start response. Its FIRST position is kept (never evicted, so a replay
+      // can never move it) for that exact turn's confirmation, which alone may
+      // retire the queue. Until then it retires only that turn's questions
+      // already tracked, keeping their identities so a replay stays retired,
+      // and it fences nothing, so a later publication of the turn still counts.
+      // A repeat only makes that turn's questions finite uncertainty.
+      if (!held) {
+        if (this.#successorTerminals.size >= RETIRED_TURN_FENCE) return;
+        this.#successorTerminals.set(turnId, this.#ingested);
       }
+      let tracked = false;
+      for (const item of this.#questions.values()) {
+        if (item.turnId !== turnId || !isUnresolved(item)) continue;
+        tracked = true;
+        if (held) invalidateQuestionItem(item);
+        else retireQuestionItem(item);
+      }
+      if (!held && tracked) this.#gapTurns.delete(turnId);
+      this.#publish();
+      return;
     }
-    const isCurrent = !guarded && (current === undefined || turnId === current);
+    const isCurrent = current === undefined || turnId === current;
     const isProvisional = this.#provisional?.turnId === turnId;
     // Only a confirmed question record authenticates a non-current turn's
     // terminal as that turn's retirement. A turn-only gap may come from an
@@ -1301,7 +1316,6 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       }
       if (this.#gapUnattributedAt !== undefined && this.#gapUnattributedAt < cutoff) {
         this.#gapUnattributedAt = undefined;
-        this.#successorGapTurn = undefined;
       }
     }
     if (!this.#retiredTurns.includes(turnId)) {
@@ -1481,6 +1495,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       // boundary; it retires only what was observed before it.
       const terminalAt = this.#successorTerminals.get(event.turnId);
       this.#successorTerminals.clear();
+      this.#successorGapTurn = undefined;
       if (terminalAt !== undefined) this.#retireQueue(event.turnId, true, terminalAt);
       this.#trackOwnWork(event);
       this.#publish();

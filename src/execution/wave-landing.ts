@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { promises as fs, readlink as fsReadlink, Stats } from "node:fs";
+import { constants, promises as fs, readlink as fsReadlink, Stats } from "node:fs";
 import { dirname, join, sep, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { atomicWrite } from "./durable-write";
@@ -11,12 +11,8 @@ export type { SourceIdentity } from "./source-identity";
 import { readSourceRootIdentity, type WaveCaptureResult } from "./wave-repository";
 import { integrationRefName } from "./wave-worktrees";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
-import {
-  createLandingEolPolicyReader,
-  hashGitBlob,
-  worktreeEolBytes,
-  type LandingEolPolicyReader,
-} from "./landing-eol";
+import { readCheckoutEolConfig } from "./checkout-eol-config";
+import { createLandingEolBatch, type EolCheckoutInput, type EolCheckoutResult } from "./landing-eol-batch";
 
 const execFileAsync = promisify(execFile);
 const readlinkBuffer = promisify(fsReadlink);
@@ -337,8 +333,14 @@ async function gitOut(args: string[], cwd: string, signal?: AbortSignal): Promis
   return stdout.trim();
 }
 
-/** Like gitOut but returns raw buffer output (for NUL-safe parsing). */
-async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
+/**
+ * Run Git and return its raw stdout bytes.
+ *
+ * No encoding is applied on purpose: `-z` output carries raw filename bytes,
+ * and a lossy decode would silently rewrite a path before it is used as a
+ * filesystem path. Callers decode explicitly and fail closed.
+ */
+async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): Promise<Buffer> {
   const { stdout } = await execFileAsync(
     "git",
     args,
@@ -346,7 +348,7 @@ async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): 
       cwd,
       env: { ...process.env, ...GIT_ENV },
       timeout: 30_000,
-      encoding: "utf8",
+      encoding: null,
       maxBuffer: 64 * 1024 * 1024,
       signal,
     },
@@ -356,7 +358,7 @@ async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): 
 
 /** Hash a blob using the repository's Git object format. */
 function hashBlob(data: Buffer, algorithm: "sha1" | "sha256"): string {
-  return hashGitBlob(data, algorithm);
+  return createHash(algorithm).update(`blob ${data.length}\0`).update(data).digest("hex");
 }
 
 export function objectHashForOid(oid: string): "sha1" | "sha256" {
@@ -373,72 +375,144 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw error;
 }
 
-// ── tree entry lookup ────────────────────────────────────────────────────────
+// ── tree delta inventory ─────────────────────────────────────────────────────
+
+const SUPPORTED_TREE_MODES: ReadonlySet<string> = new Set(["100644", "100755", "120000"]);
+const ABSENT_TREE_MODE = "000000";
+const GITLINK_TREE_MODE = "160000";
+const TREE_MODE = "040000";
+
+type TreeDeltaEntry = { base: TreeEntry | null; result: TreeEntry | null };
+type RawDeltaRecord = { path: string; srcMode: string; dstMode: string; srcOid: string; dstOid: string };
+
+const RAW_DELTA_HEADER = /^:(\d{6}) (\d{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) ([ADMT])$/;
+
+/** Validate NUL-framed header/path pairs, including records later filtered out. */
+function parseRawDeltaRecords(output: string, oidLength: number): RawDeltaRecord[] {
+  const records: RawDeltaRecord[] = [];
+  if (output === "") return records;
+  const incomplete = "Wave delta listing ended mid-record; refusing to plan from an incomplete tree delta.";
+  if (!output.endsWith("\0")) throw new Error(incomplete);
+  const fields = output.slice(0, -1).split("\0");
+  const zero = "0".repeat(oidLength);
+  for (let i = 0; i < fields.length; i += 2) {
+    const header = fields[i];
+    const path = fields[i + 1];
+    if (header === undefined || path === undefined) throw new Error(incomplete);
+    const match = RAW_DELTA_HEADER.exec(header);
+    if (!match) {
+      throw new Error(`Wave delta listing contains an unparseable raw record ${JSON.stringify(header)}.`);
+    }
+    if (path === "") throw new Error("Wave delta listing contains an empty path.");
+    const [srcMode, dstMode, srcOid, dstOid, status] = match.slice(1) as [string, string, string, string, string];
+    const srcAbsent = srcMode === ABSENT_TREE_MODE;
+    const dstAbsent = dstMode === ABSENT_TREE_MODE;
+    if (
+      srcOid.length !== oidLength
+      || dstOid.length !== oidLength
+      || srcAbsent !== (srcOid === zero)
+      || dstAbsent !== (dstOid === zero)
+      || srcAbsent !== (status === "A")
+      || dstAbsent !== (status === "D")
+    ) {
+      throw new Error(
+        `Wave delta record for path "${path}" has inconsistent status, modes, or object IDs.`,
+      );
+    }
+    records.push({ path, srcMode, dstMode, srcOid, dstOid });
+  }
+  return records;
+}
+
+/** Drop ordinary directory records, but refuse file/directory transitions. */
+function selectFileDeltaRecords(records: RawDeltaRecord[]): RawDeltaRecord[] {
+  const directoryPaths = new Set<string>();
+  const fileRecords = new Map<string, RawDeltaRecord>();
+  for (const record of records) {
+    const srcIsTree = record.srcMode === TREE_MODE;
+    const dstIsTree = record.dstMode === TREE_MODE;
+    if (srcIsTree || dstIsTree) {
+      const otherMode = srcIsTree ? record.dstMode : record.srcMode;
+      if (otherMode !== ABSENT_TREE_MODE && otherMode !== TREE_MODE) {
+        throw new Error(`Path "${record.path}" is a directory, not a file.`);
+      }
+      directoryPaths.add(record.path);
+      continue;
+    }
+    if (fileRecords.has(record.path)) {
+      throw new Error(`Wave delta listing reports path "${record.path}" more than once.`);
+    }
+    fileRecords.set(record.path, record);
+  }
+  for (const path of directoryPaths) {
+    if (fileRecords.has(path)) {
+      throw new Error(`Path "${path}" is a directory, not a file.`);
+    }
+  }
+  return [...fileRecords.values()];
+}
+
+/** Refuse invalid UTF-8 rather than binding a blob to a substituted path. */
+function decodeDeltaText(output: Buffer): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(output);
+  } catch {
+    throw new Error(
+      "Wave delta listing contains a path that is not valid UTF-8; "
+      + "refusing to bind a blob to a substituted path.",
+    );
+  }
+}
+
+function treeEntryFromRawSide(path: string, mode: string, oid: string): TreeEntry | null {
+  if (mode === ABSENT_TREE_MODE) return null; // The parser already verified absence.
+  if (mode === GITLINK_TREE_MODE) {
+    throw new Error(`Path "${path}" is a gitlink (submodule), not a file.`);
+  }
+  if (!SUPPORTED_TREE_MODES.has(mode)) {
+    throw new Error(`Path "${path}" has unexpected Git mode "${mode}".`);
+  }
+  return { blobId: oid, mode };
+}
 
 /**
- * Look up a single path in a Git tree and return its entry.
- * Returns null if the path does not exist in the tree.
- * Rejects directories and special entries (gitlinks, submodules).
- *
- * Uses NUL-delimited output (-z) so filenames containing newlines, tabs,
- * and other special characters are parsed correctly.
+ * Derive both sides from one exact-commit delta. Include tree records to
+ * catch file/directory transitions, and keep rename attribution as delete/add.
+ * Return paths in stable order; revalidation reads the bound commits again.
  */
-async function lookupTreeEntry(
+async function readTreeDelta(
   repoPath: string,
-  treeSha: string,
-  path: string,
+  baseCommit: string,
+  integratedCommitSha: string,
   signal?: AbortSignal,
-): Promise<TreeEntry | null> {
-  // Use :(literal) path magic so filenames with glob metacharacters (*, ?, [)
-  // are treated as literal paths, not patterns. Use -z for NUL-delimited output
-  // so filenames with newlines or tabs are parsed correctly.
-  const output = await gitOutBuffer(
-    ["ls-tree", "-z", treeSha, `:(literal)${path}`],
+): Promise<Map<string, TreeDeltaEntry>> {
+  const bytes = await gitOutBuffer(
+    [
+      "diff-tree", "--no-commit-id", "--raw", "-r", "-t", "-z",
+      "--no-renames", "--no-abbrev", baseCommit, integratedCommitSha,
+    ],
     repoPath,
     signal,
   );
+  const records = selectFileDeltaRecords(
+    parseRawDeltaRecords(decodeDeltaText(bytes), baseCommit.length),
+  );
+  records.sort((a, b) => (a.path === b.path ? 0 : a.path < b.path ? -1 : 1));
 
-  if (!output) {
-    return null;
+  for (const record of records) {
+    throwIfAborted(signal);
+    validatePathSafe(record.path);
   }
 
-  // Parse the NUL-delimited ls-tree output: "mode type sha\tname\0"
-  // The metadata and filename are separated by a tab; NUL terminates the record.
-  // Strip the trailing NUL.
-  const trimmed = output.endsWith("\0") ? output.slice(0, -1) : output;
-  const tabIdx = trimmed.indexOf("\t");
-  if (tabIdx < 0) {
-    return null;
+  const delta = new Map<string, TreeDeltaEntry>();
+  for (const record of records) {
+    throwIfAborted(signal);
+    delta.set(record.path, {
+      base: treeEntryFromRawSide(record.path, record.srcMode, record.srcOid),
+      result: treeEntryFromRawSide(record.path, record.dstMode, record.dstOid),
+    });
   }
-
-  const metaPart = trimmed.slice(0, tabIdx);
-  // Parse the metadata: "mode type sha"
-  const metaMatch = metaPart.match(/^(\d+)\s+(\w+)\s+([0-9a-f]{40}|[0-9a-f]{64})$/);
-  if (!metaMatch) {
-    return null;
-  }
-
-  const mode = metaMatch[1];
-  const type = metaMatch[2];
-  const blobId = metaMatch[3];
-
-  // Reject directories (type "tree") and gitlinks (type "commit").
-  if (type === "tree") {
-    throw new Error(`Path "${path}" is a directory, not a file.`);
-  }
-  if (type === "commit") {
-    throw new Error(`Path "${path}" is a gitlink (submodule), not a file.`);
-  }
-
-  // Only accept blob entries with valid modes.
-  if (type !== "blob") {
-    throw new Error(`Path "${path}" has unexpected Git type "${type}".`);
-  }
-  if (mode !== "100644" && mode !== "100755" && mode !== "120000") {
-    throw new Error(`Path "${path}" has unexpected Git mode "${mode}".`);
-  }
-
-  return { blobId, mode };
+  return delta;
 }
 
 // ── filesystem inspection ────────────────────────────────────────────────────
@@ -562,18 +636,112 @@ export async function inspectSourceFile(
  * byte-exact under the auto modes. That is the one difference, and the only
  * difference, that may be ignored.
  */
-async function sourceContentMatchesBlob(
+function sourceContentMatchesBlob(
   current: SourceState,
   blobId: string | undefined,
-  relPath: string,
-  eolPolicies: LandingEolPolicyReader,
-  objectHash: "sha1" | "sha256",
-): Promise<boolean> {
-  if (blobId === undefined) return false;
-  if (current.blobId === blobId) return true;
-  if (current.data === null) return false;
-  const canonical = await eolPolicies.canonicalEquivalenceBlobId(relPath, current.data, objectHash);
-  return canonical !== null && canonical === blobId;
+  canonical: string | null | undefined,
+): boolean {
+  return blobId !== undefined && (current.blobId === blobId || canonical === blobId);
+}
+
+export function changesGoverningAttrs(path: string, changed: ReadonlySet<string>): boolean {
+  if (changed.has(".gitattributes")) return true;
+  for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) {
+    if (changed.has(`${path.slice(0, slash)}/.gitattributes`)) return true;
+  }
+  return false;
+}
+
+type SourceObservation = { state: SourceState | null; canonical?: string | null } | { error: unknown };
+
+function pendingRuleChanges(
+  paths: Iterable<{ path: string; result: TreeEntry | null }>,
+  observations: ReadonlyMap<string, SourceObservation>,
+): Set<string> {
+  const changes = new Set<string>();
+  for (const { path, result } of paths) {
+    if (path !== ".gitattributes" && !path.endsWith("/.gitattributes")) continue;
+    const observed = observations.get(path);
+    if (observed && "state" in observed) {
+      const current = observed.state;
+      if (result === null ? current === null
+        : current?.blobId === result.blobId && current?.mode === result.mode) continue;
+    }
+    changes.add(path);
+  }
+  return changes;
+}
+
+/** Stage only potentially relevant CRLF inputs; do not retain worktree file buffers in the plan. */
+async function observeLandingSources(
+  capture: WaveCaptureResult,
+  sourceRoot: string,
+  paths: readonly string[],
+  signal?: AbortSignal,
+): Promise<Map<string, SourceObservation>> {
+  const observations = new Map<string, SourceObservation>();
+  const objectHash = objectHashForOid(capture.baseCommit);
+  let batch: ReturnType<typeof createLandingEolBatch> | undefined;
+  let inputs: Array<{ path: string; bytes: Buffer }> = [];
+  let size = 0;
+  const flush = async () => {
+    if (inputs.length === 0) return;
+    batch ??= createLandingEolBatch({ sourceRoot, config: await readCheckoutEolConfig(sourceRoot, signal), signal });
+    for (const { path, canonicalOid } of await batch.canonical(inputs)) {
+      const observation = observations.get(path)!;
+      if ("state" in observation) observation.canonical = canonicalOid;
+    }
+    inputs = [];
+    size = 0;
+  };
+  try {
+    for (const path of paths) {
+      throwIfAborted(signal);
+      let state: SourceState | null;
+      try {
+        state = await inspectSourceFile(sourceRoot, path, objectHash, signal);
+      } catch (error) {
+        observations.set(path, { error });
+        continue;
+      }
+      const data = state?.data;
+      observations.set(path, { state: state && { ...state, data: null } });
+      if (capture.discovery.isGit && data?.includes("\r\n") && !data.includes(0)) {
+        if (size + data.length > 16 * 1024 * 1024) await flush();
+        inputs.push({ path, bytes: data });
+        size += data.length;
+      }
+    }
+    await flush();
+    throwIfAborted(signal);
+    return observations;
+  } finally {
+    await batch?.close();
+  }
+}
+
+/** Render stored blobs through one native checkout batch. Paths live only within the callback. */
+export async function withLandingCheckouts<T>(
+  capture: WaveCaptureResult,
+  sourceRoot: string,
+  requests: readonly EolCheckoutInput[],
+  use: (results: readonly EolCheckoutResult[]) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (requests.length === 0) return use([]);
+  const config = capture.discovery.isGit
+    ? await readCheckoutEolConfig(sourceRoot, signal) : { autocrlf: "false", eol: "native" };
+  const batch = createLandingEolBatch({
+    sourceRoot, config, signal, objectFormat: objectHashForOid(capture.baseCommit),
+    alternates: [join(capture.repositoryPath, "objects")],
+  });
+  try {
+    const results = await batch.checkout(capture.discovery.isGit ? requests : requests.map((request) => ({ ...request, rawOnly: true })));
+    throwIfAborted(signal);
+    return await use(results);
+  } finally {
+    await batch.close();
+  }
 }
 
 // ── path safety ──────────────────────────────────────────────────────────────
@@ -610,11 +778,12 @@ export function validatePathSafe(path: string): void {
  *
  * This is a read-only planning operation. It:
  * 1. Verifies the integrated ref points to the expected commit.
- * 2. Derives the exact wave-owned delta from base to integrated (no renames).
- * 3. For each affected path, loads base and result tree entries.
- * 4. Inspects the current source filesystem directly.
- * 5. Classifies every path as apply, already_applied, or conflict.
- * 6. Records source HEAD drift without blocking.
+ * 2. Reads the exact wave-owned delta from base to integrated in one Git
+ *    command (no renames), taking every path's base and result tree entry —
+ *    its exact pre and post identity — from that single read.
+ * 3. Inspects the current source filesystem directly.
+ * 4. Classifies every path as apply, already_applied, or conflict.
+ * 5. Records source HEAD drift without blocking.
  *
  * Does NOT: write, chmod, rename, stage, reset, or touch the source index.
  * Does NOT: invoke git apply or patch.
@@ -670,73 +839,31 @@ export async function planWaveLanding(
     );
   }
 
-  // ── Step 2: Derive the exact wave-owned delta (base..integrated, no renames) ──
-  const rawPaths = await gitOutBuffer(
-    ["diff", "--name-only", "-z", "--no-renames", baseCommit, integratedCommitSha],
-    repositoryPath,
-    signal,
-  );
-  const changedPaths = rawPaths
-    .split("\0")
-    .filter(Boolean)
-    .sort();
+  // ── Step 2: Read the exact wave-owned delta (base..integrated, no renames) ──
+  // One read-only Git command yields the changed paths together with the exact
+  // base and result tree entry of every path; there is no per-path lookup and
+  // no separate tree resolution (#806). Paths are validated for safety as part
+  // of that same fail-closed read.
+  const delta = await readTreeDelta(repositoryPath, baseCommit, integratedCommitSha, signal);
+  const changedPaths = [...delta.keys()].sort();
 
-  // Validate all paths are safe.
-  for (const path of changedPaths) {
-    throwIfAborted(signal);
-    validatePathSafe(path);
-  }
-
-  // ── Step 3: Load base and result tree entries for each path ──
-  const baseTreeSha = await gitOut(
-    ["rev-parse", `${baseCommit}^{tree}`],
-    repositoryPath,
-    signal,
-  );
-  const resultTreeSha = await gitOut(
-    ["rev-parse", `${integratedCommitSha}^{tree}`],
-    repositoryPath,
-    signal,
-  );
-
-  const baseEntries = new Map<string, TreeEntry | null>();
-  const resultEntries = new Map<string, TreeEntry | null>();
-
-  for (const path of changedPaths) {
-    throwIfAborted(signal);
-    const baseEntry = await lookupTreeEntry(repositoryPath, baseTreeSha, path, signal);
-    const resultEntry = await lookupTreeEntry(repositoryPath, resultTreeSha, path, signal);
-    baseEntries.set(path, baseEntry);
-    resultEntries.set(path, resultEntry);
-  }
-
-  // ── Step 4: Inspect source filesystem and classify each path ──
-  // #806: the source checkout's own line-ending policy decides whether working
-  // tree bytes that differ from a tree blob only by Git's line-ending
-  // conversion count as a source change. It is probed lazily, per path, and
-  // only after that path's raw bytes and ancestors have been validated.
-  const objectHash = objectHashForOid(baseCommit);
-  const eolPolicies = createLandingEolPolicyReader({
-    sourceRoot: resolvedSourceRoot,
-    enabled: capture.discovery.isGit,
-    // An incoming path with no entry in the source index and no file on disk yet
-    // still gets Git's own attribute answer, read from the integrated tree.
-    incomingTree: { repositoryPath, treeish: integratedCommitSha },
-    signal,
-  });
+  // ── Step 3: Inspect source filesystem and classify each path ──
+  const observations = await observeLandingSources(capture, resolvedSourceRoot, changedPaths, signal);
+  const changedRules = pendingRuleChanges(changedPaths.map((path) => ({ path, result: delta.get(path)!.result })), observations);
   const paths: LandingPath[] = [];
   const conflicts: LandingConflict[] = [];
   const changedPathsList: string[] = [];
 
   for (const path of changedPaths) {
     throwIfAborted(signal);
-    const baseEntry = baseEntries.get(path)!;
-    const resultEntry = resultEntries.get(path)!;
+    const { base: baseEntry, result: resultEntry } = delta.get(path)!;
+    const observation = observations.get(path)!;
 
     // Inspect the current source filesystem.
     let current: SourceState | null;
     try {
-      current = await inspectSourceFile(resolvedSourceRoot, path, objectHash, signal);
+      if ("error" in observation) throw observation.error;
+      current = observation.state;
     } catch (err) {
       if (err instanceof Error && (
         err.message.includes("directory") ||
@@ -758,6 +885,11 @@ export async function planWaveLanding(
       }
       throw err;
     }
+
+    const canonical = "canonical" in observation ? observation.canonical : null;
+    // The old rule can prove the base, never an incoming result whose rule
+    // could change in the same transaction (e.g. eol=crlf becoming -text).
+    const resultCanonical = changesGoverningAttrs(path, changedRules) ? null : canonical;
 
     // ── Classify the path ──
     let action: LandingAction;
@@ -782,10 +914,12 @@ export async function planWaveLanding(
       // File exists on source filesystem.
       if (baseEntry === null) {
         // Base: absent, Result: present → new file.
+        // The delta read refuses a record with no object on either side, so an
+        // addition always carries its result identity.
         // Source has the file → check if it matches the result.
         const currentMatchesResult =
-          current.mode === resultEntry.mode
-          && await sourceContentMatchesBlob(current, resultEntry.blobId, path, eolPolicies, objectHash);
+          current.mode === resultEntry!.mode
+          && sourceContentMatchesBlob(current, resultEntry!.blobId, resultCanonical);
         if (currentMatchesResult) {
           // Source has the exact result content → already applied.
           action = "already_applied";
@@ -799,7 +933,7 @@ export async function planWaveLanding(
         // Source has the file → check if it matches base before deleting.
         const currentMatchesBase =
           current.mode === baseEntry!.mode
-          && await sourceContentMatchesBlob(current, baseEntry!.blobId, path, eolPolicies, objectHash);
+          && sourceContentMatchesBlob(current, baseEntry!.blobId, canonical);
         if (currentMatchesBase) {
           // Source matches base → safe to delete.
           action = "apply";
@@ -811,8 +945,8 @@ export async function planWaveLanding(
       } else {
         // Base: present, Result: present → modify or mode change.
         // Compare current to base and result.
-        const matchesBaseContent = await sourceContentMatchesBlob(current, baseEntry.blobId, path, eolPolicies, objectHash);
-        const matchesResultContent = await sourceContentMatchesBlob(current, resultEntry.blobId, path, eolPolicies, objectHash);
+        const matchesBaseContent = sourceContentMatchesBlob(current, baseEntry.blobId, canonical);
+        const matchesResultContent = sourceContentMatchesBlob(current, resultEntry.blobId, resultCanonical);
         const currentMatchesBase = matchesBaseContent && current.mode === baseEntry.mode;
         const currentMatchesResult = matchesResultContent && current.mode === resultEntry.mode;
 
@@ -862,7 +996,7 @@ export async function planWaveLanding(
     }
   }
 
-  // ── Step 5: Record source HEAD drift ──
+  // ── Step 4: Record source HEAD drift ──
   const capturedHead = capture.discovery.headCommit;
   let currentHead: string | undefined;
   try {
@@ -1183,26 +1317,11 @@ export async function executeWaveLanding(
   const applyPaths = executionPaths.filter((p) => p.action === "apply");
   const alreadyAppliedPaths = executionPaths.filter((p) => p.action === "already_applied");
 
-  // #806: the same line-ending policy governs the pre-write revalidation, the
-  // just-in-time revalidation, and the bytes that get installed, so a path is
-  // never classified against one rule and written under another.
   const objectHash = objectHashForOid(freshPlan.baseCommit);
-  const eolPolicies = createLandingEolPolicyReader({
-    sourceRoot: resolvedSourceRoot,
-    enabled: capture.discovery.isGit,
-    incomingTree: { repositoryPath, treeish: integratedCommitSha },
-    replacingPaths: new Set(applyPaths.map(({ path }) => path)),
-    signal,
-  });
-  // #806: the raw bytes observed before any mutation, pinned per existing apply
-  // target. Two things depend on them. The recovery manifest records them so its
-  // gates compare against the bytes the backup actually holds — the original
-  // working-tree form, which under line-ending conversion is not the tree blob.
-  // And the final pre-write check demands these exact bytes again: a path may be
-  // classified against the tree with Git's own line-ending equivalence, but once
-  // landing is about to overwrite it, only the bytes it actually observed count
-  // as unchanged, so a concurrent edit that is invisible to the canonical
-  // comparison (a CRLF file rewritten with LF, for instance) is still refused.
+  const observations = await observeLandingSources(capture, resolvedSourceRoot, executionPaths.map(({ path }) => path), signal);
+  const changedRules = pendingRuleChanges(executionPaths, observations);
+  // Pin the actual working-tree bytes for the final write fence and recovery.
+  // Git equivalence classifies the path; it does not establish write ownership.
   const pinnedRawState = new Map<string, { blobId: string; mode: string }>();
 
   // Re-inspect every path (apply + already_applied) on the source filesystem.
@@ -1210,9 +1329,11 @@ export async function executeWaveLanding(
   const revalidatedAlreadyApplied: LandingPath[] = [];
 
   for (const lp of [...applyPaths, ...alreadyAppliedPaths]) {
+    const observation = observations.get(lp.path)!;
     let current: SourceState | null;
     try {
-      current = await inspectSourceFile(resolvedSourceRoot, lp.path, objectHash, signal);
+      if ("error" in observation) throw observation.error;
+      current = observation.state;
     } catch (err) {
       if (err instanceof Error && (
         err.message.includes("directory") ||
@@ -1228,6 +1349,9 @@ export async function executeWaveLanding(
       throw err;
     }
 
+    const canonical = "canonical" in observation ? observation.canonical : null;
+    const resultCanonical = changesGoverningAttrs(lp.path, changedRules) ? null : canonical;
+
     // Re-classify.
     if (current) pinnedRawState.set(lp.path, { blobId: current.blobId, mode: current.mode });
     if (lp.result === null) {
@@ -1238,7 +1362,7 @@ export async function executeWaveLanding(
         continue;
       }
       if (current.mode !== lp.base!.mode
-        || !await sourceContentMatchesBlob(current, lp.base!.blobId, lp.path, eolPolicies, objectHash)) {
+        || !sourceContentMatchesBlob(current, lp.base!.blobId, canonical)) {
         return {
           status: "conflicted",
           conflicts: [{
@@ -1252,7 +1376,7 @@ export async function executeWaveLanding(
       // Addition.
       if (current !== null) {
         if (current.mode === lp.result.mode
-          && await sourceContentMatchesBlob(current, lp.result.blobId, lp.path, eolPolicies, objectHash)) {
+          && sourceContentMatchesBlob(current, lp.result.blobId, resultCanonical)) {
           // Already applied.
           revalidatedAlreadyApplied.push(lp);
           continue;
@@ -1278,13 +1402,13 @@ export async function executeWaveLanding(
         };
       }
       if (current.mode === lp.result.mode
-        && await sourceContentMatchesBlob(current, lp.result.blobId, lp.path, eolPolicies, objectHash)) {
+        && sourceContentMatchesBlob(current, lp.result.blobId, resultCanonical)) {
         // Already applied.
         revalidatedAlreadyApplied.push(lp);
         continue;
       }
       if (current.mode !== lp.base.mode
-        || !await sourceContentMatchesBlob(current, lp.base.blobId, lp.path, eolPolicies, objectHash)) {
+        || !sourceContentMatchesBlob(current, lp.base.blobId, canonical)) {
         return {
           status: "conflicted",
           conflicts: [{
@@ -1321,13 +1445,21 @@ export async function executeWaveLanding(
   const tx = txId();
   const tempFiles: Map<string, string> = new Map();
   const createdDirs: string[] = [];
-  // Raw blob id of the bytes this transaction installs, per path. Recovery and
-  // rollback compare the destination against these, never against the
-  // repository-side blob id, so a line-ending-converted install is still
-  // recognised byte for byte (#806).
+  // Recovery and rollback use exact installed bytes, even on converted paths.
   const installedRawBlobIds = new Map<string, string>();
 
   try {
+    const writes = effectiveApplyPaths.filter((lp) => lp.result !== null);
+    const replacing = new Set(effectiveApplyPaths.map(({ path }) => path));
+    const requests = writes.flatMap((lp): EolCheckoutInput[] => {
+      const raw = { path: lp.path, oid: lp.result!.blobId!, rawOnly: true };
+      return lp.result!.mode === "120000" || changesGoverningAttrs(lp.path, replacing)
+        ? [raw] : [raw, { ...raw, rawOnly: false }];
+    });
+    const stagingFailure = await withLandingCheckouts(capture, resolvedSourceRoot, requests, async (outputs): Promise<LandingExecutionResult | undefined> => {
+    const raw = new Map<string, EolCheckoutResult>();
+    const checkout = new Map<string, EolCheckoutResult>();
+    outputs.forEach((output, index) => (requests[index]!.rawOnly ? raw : checkout).set(output.path, output));
     for (const lp of effectiveApplyPaths) {
       if (lp.result === null) {
         // Deletion: no temp file needed.
@@ -1358,17 +1490,11 @@ export async function executeWaveLanding(
       const tempName = `.pi-landing-tmp-${tx}-${artifactKey(lp.path)}`;
       const tempPath = join(dir, tempName);
 
-      // Read the integrated blob once, and prove the read really is the bound
-      // tree content before anything is derived from it: the tree blob id
-      // authenticates the input to line-ending conversion, and the raw hash
-      // recorded below authenticates the bytes this transaction installs. A
-      // truncated or substituted read that still exits successfully must never
-      // become the trusted install.
-      const blobData = await gitCatFileBlob(repositoryPath, lp.result.blobId!, signal);
-      const resultBytes = hooks.substituteResultBlob
-        ? hooks.substituteResultBlob(lp.path, lp.result.blobId!)
-        : blobData;
-      if (hashBlob(resultBytes, objectHash) !== lp.result.blobId) {
+      // Authenticate the raw companion before using any checkout form.
+      const stored = raw.get(lp.path);
+      const substituted = hooks.substituteResultBlob?.(lp.path, lp.result.blobId!);
+      if (!stored?.out || stored.outOid !== lp.result.blobId
+        || (substituted && hashBlob(substituted, objectHash) !== lp.result.blobId)) {
         throw new Error(
           `Integrated blob content does not match its object ID for ${lp.path}.`,
         );
@@ -1376,7 +1502,7 @@ export async function executeWaveLanding(
 
       if (lp.result.mode === "120000") {
         // Symlink: validate target is confined to source root before creating.
-        const symlinkTarget = resultBytes.toString("utf8");
+        const symlinkTarget = await fs.readFile(stored.out, "utf8");
         if (!isSymlinkTargetSafe(symlinkTarget, dir, resolvedSourceRoot)) {
           // Clean up temp files and directories created so far.
           for (const tempPath of tempFiles.values()) {
@@ -1394,15 +1520,12 @@ export async function executeWaveLanding(
           };
         }
         await fs.symlink(symlinkTarget, tempPath);
-        installedRawBlobIds.set(lp.path, hashBlob(resultBytes, objectHash));
+        installedRawBlobIds.set(lp.path, stored.outOid!);
       } else {
-        // Regular file: materialize blob content with exclusive write. The
-        // bytes follow the checkout's own form for the path (#806), so a text
-        // path in a CRLF checkout is written with the checkout's line endings
-        // instead of the repository-side bytes verbatim.
-        const worktreeBytes = worktreeEolBytes(await eolPolicies.worktreePolicyFor(lp.path), resultBytes);
-        installedRawBlobIds.set(lp.path, hashBlob(worktreeBytes, objectHash));
-        await fs.writeFile(tempPath, worktreeBytes, { flag: "wx" });
+        const rendered = checkout.get(lp.path);
+        const output = rendered?.out ? rendered : stored;
+        installedRawBlobIds.set(lp.path, output.outOid!);
+        await fs.copyFile(output.out!, tempPath, constants.COPYFILE_EXCL);
         // Set the correct mode.
         if (lp.result.mode === "100755") {
           await fs.chmod(tempPath, 0o755);
@@ -1413,6 +1536,9 @@ export async function executeWaveLanding(
 
       tempFiles.set(lp.path, tempPath);
     }
+    return undefined;
+    }, signal);
+    if (stagingFailure) return stagingFailure;
 
     // ── Step 5: Write atomic recovery manifest with authentication ──
     const landingDir = join(waveRoot, "landing");

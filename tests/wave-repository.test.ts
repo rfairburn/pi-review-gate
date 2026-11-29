@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { execFile, execSync } from "node:child_process";
 import { access, chmod, mkdir, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import {
   setDurableWriteFaultInjectionForTesting,
   type DurableWriteStage,
 } from "../src/execution/durable-write";
+import { readCheckoutEolConfig } from "../src/execution/checkout-eol-config";
 import {
   captureWaveBase as captureWaveBaseImpl,
   discoverWaveSource,
@@ -17,6 +18,7 @@ import {
   readWaveCaptureRecord,
   WaveCaptureError,
   type WaveCaptureOptions,
+  type WaveCaptureResult,
   type WaveEntry,
   type WaveSourceDiscovery,
 } from "../src/execution/wave-repository";
@@ -27,13 +29,15 @@ import { isSourceIdentity } from "../src/execution/source-identity";
 const execFileAsync = promisify(execFile);
 
 let captureMutationHook: ((discovery: WaveSourceDiscovery, entries: WaveEntry[]) => Promise<void> | void) | undefined;
+let captureAfterStagingHook: ((discovery: WaveSourceDiscovery) => Promise<void> | void) | undefined;
 function captureWaveBase(options: WaveCaptureOptions) {
-  return captureWaveBaseImpl({
-    ...options,
-    hooks: captureMutationHook
-      ? { mutateSourceBetweenCaptureAndVerify: captureMutationHook }
-      : undefined,
-  });
+  const hooks = captureMutationHook || captureAfterStagingHook
+    ? {
+      ...(captureMutationHook ? { mutateSourceBetweenCaptureAndVerify: captureMutationHook } : {}),
+      ...(captureAfterStagingHook ? { afterVerificationStaging: captureAfterStagingHook } : {}),
+    }
+    : undefined;
+  return captureWaveBaseImpl({ ...options, hooks });
 }
 
 const GIT_ENV = {
@@ -2157,6 +2161,330 @@ test("capture — a torn or damaged capture record stays refused by the real rea
     await writeFile(recordPath, complete, "utf8");
     assert.equal((await readWaveCaptureRecord(capture.waveRoot)).waveId, "record-damaged");
   } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
+// ── Capture: the private repository matches the source's end-of-line settings ─
+
+/** Isolate a fixture from the host's own Git configuration; returns an environment restore. */
+async function isolateGitConfig(fixture: string, userConfig = ""): Promise<() => void> {
+  // `git config` writes follow plain `GIT_CONFIG`, not the two levels above: an
+  // inherited redirect would send a fixture's local writes outside its
+  // disposable directory, so it is cleared here and restored at teardown.
+  const { GIT_CONFIG, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM } = process.env;
+  await writeFile(join(fixture, "user-config"), userConfig, "utf8");
+  await writeFile(join(fixture, "system-config"), "", "utf8");
+  delete process.env.GIT_CONFIG;
+  process.env.GIT_CONFIG_GLOBAL = join(fixture, "user-config");
+  process.env.GIT_CONFIG_SYSTEM = join(fixture, "system-config");
+  return () => {
+    for (const [key, value] of Object.entries({ GIT_CONFIG, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+/**
+ * Append verbatim `[core]` text to a repository's own config file: the only way
+ * to write a spelling the command line refuses, such as a key with no value.
+ */
+async function appendCoreConfig(dir: string, rawCoreConfig: string): Promise<void> {
+  const configPath = join(dir, ".git", "config");
+  await writeFile(configPath, `${await readFile(configPath, "utf8")}\n[core]\n${rawCoreConfig}`, "utf8");
+}
+
+const LF = "\n";
+const CRLF = "\r\n";
+const USER_EOL_CONFIG = "[core]\n\tautocrlf = true\n\teol = crlf\n";
+const TEXT_ATTR = "*.txt text\n";
+
+/** How one fixture's source repository selects its end-of-line behavior. */
+interface EolSourceSettings {
+  autocrlf?: string;
+  eol?: string;
+  attributes?: string;
+  /** Verbatim `[core]` text appended to the source repository's own config. */
+  rawCoreConfig?: string;
+  /** Fixture-owned user-level configuration, so the host's never applies. */
+  userConfig?: string;
+  /** Line endings of the bytes left in the source worktree. */
+  worktreeEol: string;
+}
+
+/**
+ * A disposable Git source configured by `settings`. The committed file is LF; the
+ * worktree copy is rewritten with `worktreeEol` plus an extra line, so the capture
+ * re-stages that path through Git's own conversion instead of reusing a HEAD blob.
+ */
+async function eolSource(dir: string, settings: EolSourceSettings): Promise<string> {
+  await mkdir(dir);
+  await git(["init", "--quiet"], dir);
+  await writeFile(join(dir, "text.txt"), "one\ntwo\n", "utf8");
+  if (settings.attributes !== undefined) {
+    await writeFile(join(dir, ".gitattributes"), settings.attributes, "utf8");
+  }
+  if (settings.autocrlf !== undefined) await git(["config", "core.autocrlf", settings.autocrlf], dir);
+  if (settings.eol !== undefined) await git(["config", "core.eol", settings.eol], dir);
+  await git(["add", "."], dir);
+  await git(["commit", "--quiet", "-m", "init"], dir);
+  if (settings.rawCoreConfig !== undefined) await appendCoreConfig(dir, settings.rawCoreConfig);
+  await writeFile(join(dir, "text.txt"), worktreeTextFor(settings.worktreeEol), "utf8");
+  return dir;
+}
+
+function worktreeTextFor(eol: string): string {
+  return `one${eol}two${eol}three${eol}`;
+}
+
+/** A fresh artifact parent inside a fixture; captures never create it themselves. */
+async function eolArtifactParent(fixture: string): Promise<string> {
+  const dir = join(fixture, "artifacts");
+  await mkdir(dir);
+  return dir;
+}
+
+/** Capture one end-of-line fixture with the shared limits. */
+function captureEolWave(cwd: string, waveId: string, artifactDir: string, overrides?: Partial<WaveCaptureOptions>) {
+  return captureWaveBase({ cwd, maxSnapshotBytes: 1_000_000, waveId, artifactDir, artifactTtlMs: 0, ...overrides });
+}
+
+/** The captured entry for one path, asserting the capture held that path. */
+function capturedEntry(capture: WaveCaptureResult, path: string): WaveEntry {
+  const entry = capture.entries.find((candidate) => candidate.path === path);
+  assert.ok(entry, `${path} must be captured`);
+  return entry;
+}
+
+/** The blob id Git computes for exact bytes with no conversion: a fixed oracle. */
+async function unfilteredBlobId(oraclePath: string, bytes: string): Promise<string> {
+  await writeFile(oraclePath, Buffer.from(bytes, "utf8"));
+  const { stdout } = await execFileAsync("git", ["hash-object", "--no-filters", oraclePath], {
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+  });
+  return stdout.trim();
+}
+
+interface EolCaptureCase extends EolSourceSettings {
+  name: string;
+  /** Line endings Git stores in the snapshot blob for those worktree bytes. */
+  blobEol: string;
+  /** The effective settings the private repository must carry instead. */
+  autocrlfOut: string;
+  eolOut: string;
+  /** When set, Git refuses the value, so the capture must fail instead. */
+  refuse?: RegExp;
+  /** True when the source is a plain directory rather than a Git checkout. */
+  nonGit?: boolean;
+  /** Contents of a hostile `GIT_CONFIG` file the probe must not read. */
+  redirect?: string;
+}
+
+function eolCase(name: string, source: EolSourceSettings, blobEol: string, autocrlfOut = "false", eolOut = "native",
+  extra: Pick<EolCaptureCase, "refuse" | "nonGit" | "redirect"> = {},
+): EolCaptureCase {
+  return { name, ...source, blobEol, autocrlfOut, eolOut, ...extra };
+}
+
+// The source's worktree bytes, the blob Git stores for them, and the values the
+// private repository must be pinned to so its checkouts convert identically.
+const EOL_CAPTURE_CASES: EolCaptureCase[] = [
+  eolCase("nothing configured, which keeps Git's documented defaults", { worktreeEol: CRLF }, CRLF),
+  eolCase("core.autocrlf=true", { autocrlf: "true", worktreeEol: CRLF }, LF, "true"),
+  eolCase("core.autocrlf=INPUT, which Git folds to its input value", { autocrlf: "INPUT", worktreeEol: CRLF }, LF, "input"),
+  eolCase("core.autocrlf=yes, resolved by Git's own boolean parser", { autocrlf: "yes", worktreeEol: CRLF }, LF, "true"),
+  eolCase("a local core.autocrlf=false overriding a user-level true",
+    { autocrlf: "false", userConfig: USER_EOL_CONFIG, worktreeEol: CRLF }, CRLF, "false", "crlf"),
+  eolCase("user-level end-of-line settings with no local override",
+    { userConfig: USER_EOL_CONFIG, worktreeEol: CRLF }, LF, "true", "crlf"),
+  eolCase("a valueless core.autocrlf, which Git reads as true", { rawCoreConfig: "autocrlf\n", worktreeEol: CRLF }, LF, "true"),
+  eolCase("a valueless core.autocrlf overridden by a later false",
+    { rawCoreConfig: "autocrlf\n\tautocrlf = false\n", worktreeEol: CRLF }, CRLF, "false"),
+  eolCase("a later valueless core.autocrlf overriding false",
+    { rawCoreConfig: "autocrlf = false\n\tautocrlf\n", worktreeEol: CRLF }, LF, "true"),
+  eolCase("an explicitly empty core.autocrlf, which is Git's false", { rawCoreConfig: "autocrlf =\n", worktreeEol: CRLF }, CRLF),
+  eolCase("core.eol=crlf on explicit text at the user level",
+    { userConfig: "[core]\n\tautocrlf = false\n\teol = crlf\n", attributes: TEXT_ATTR, worktreeEol: CRLF }, LF, "false", "crlf"),
+  eolCase("core.eol=lf on explicit text", { eol: "lf", attributes: TEXT_ATTR, worktreeEol: LF }, LF, "false", "lf"),
+  eolCase("a valueless core.eol, which leaves Git's platform default",
+    { rawCoreConfig: "eol\n", attributes: TEXT_ATTR, worktreeEol: LF }, LF),
+  eolCase("an end-of-line setting Git rejects", { rawCoreConfig: "autocrlf = maybe\n", worktreeEol: CRLF }, LF, "", "",
+    { refuse: /core\.autocrlf/ }),
+  // Only `git config` honors `GIT_CONFIG` — `git add` and checkout do not — so the
+  // capture must follow the repository for both keys. A Windows child resolves
+  // environment keys case-insensitively, so the fixture uses a mixed-case spelling
+  // there to prove the removal follows the host's key rules, not one literal.
+  eolCase("a GIT_CONFIG pointing at a file the checkout never reads",
+    { autocrlf: "true", eol: "crlf", worktreeEol: CRLF }, LF, "true", "crlf",
+    { redirect: "[core]\n\tautocrlf = false\n\teol = native\n" }),
+  // The unchanged non-Git capture path stages through Git too, but it has no
+  // checkout to match, so it gains no end-of-line configuration.
+  eolCase("a non-Git source", { worktreeEol: CRLF }, CRLF, "", "", { nonGit: true }),
+];
+
+for (const testCase of EOL_CAPTURE_CASES) {
+  test("capture — the private repository matches the source's end-of-line settings for " + testCase.name, async () => {
+    const fixture = await mkTmp("pi-cb-eol-");
+    const restoreConfig = await isolateGitConfig(fixture, testCase.userConfig ?? "");
+    let redirectKey: string | undefined;
+    try {
+      const dir = join(fixture, "source");
+      if (testCase.nonGit !== true) await eolSource(dir, testCase);
+      else {
+        await mkdir(dir);
+        await writeFile(join(dir, "text.txt"), worktreeTextFor(testCase.worktreeEol), "utf8");
+      }
+      // A new untracked file goes through the same conversion, as a worker's own new file will.
+      await writeFile(join(dir, "new.txt"), worktreeTextFor(testCase.worktreeEol), "utf8");
+      const sourceConfigPath = join(dir, ".git", "config");
+      const sourceConfigBefore = testCase.nonGit === true ? "" : await readFile(sourceConfigPath, "utf8");
+      assert.equal(await readFile(join(dir, "text.txt"), "utf8"), worktreeTextFor(testCase.worktreeEol));
+      const artifactDir = await eolArtifactParent(fixture);
+      if (testCase.redirect !== undefined) {
+        redirectKey = process.platform === "win32" ? "Git_Config" : "GIT_CONFIG";
+        const alternate = join(fixture, "alternate.cfg");
+        await writeFile(alternate, testCase.redirect, "utf8");
+        process.env[redirectKey] = alternate;
+        assert.equal((await git(["config", "--get", "core.autocrlf"], dir)).trim(), "false",
+          `an unprotected probe must really be redirected by ${redirectKey}`);
+      }
+
+      if (testCase.refuse !== undefined) {
+        await assert.rejects(captureEolWave(dir, "eol-case", artifactDir), testCase.refuse,
+          "a conversion Git itself refuses must not be replaced by a guessed default");
+        await assert.rejects(readCheckoutEolConfig(dir), /Refusing to guess/,
+          "the shared reader must refuse a value Git does not accept");
+        return;
+      }
+      if (testCase.nonGit !== true) {
+        assert.match(await git(["status", "--porcelain"], dir), / M text\.txt/,
+          "the source file must be dirty so the capture re-stages it");
+        assert.deepEqual(await readCheckoutEolConfig(dir), { autocrlf: testCase.autocrlfOut, eol: testCase.eolOut },
+          "the shared reader must report the source's effective settings");
+      }
+
+      const capture = await captureEolWave(dir, "eol-case", artifactDir);
+      // `git config` itself honors the redirect, so clear it before asking the
+      // private repository what capture pinned it to.
+      if (redirectKey !== undefined) delete process.env[redirectKey];
+      // Each captured blob is exactly what the source stores for those worktree bytes.
+      for (const path of ["text.txt", "new.txt"]) {
+        assert.equal(capturedEntry(capture, path).blobId,
+          await unfilteredBlobId(join(fixture, "oracle.blob"), worktreeTextFor(testCase.blobEol)),
+          `the ${path} snapshot blob must be the blob the source repository stores for those bytes`);
+      }
+
+      // The private repository — and every worker and integration checkout taken
+      // from it — converts exactly as the primary checkout does, and only it was
+      // written: the source's own configuration stays byte-identical.
+      if (testCase.nonGit === true) {
+        const repositoryConfig = await readFile(join(capture.repositoryPath, "config"), "utf8");
+        assert.ok(!/^\s*(autocrlf|eol)\s*=/m.test(repositoryConfig),
+          `a non-Git capture must stay exactly as it was, saw: ${repositoryConfig}`);
+      } else {
+        // `--local` names the file capture wrote, so the fixture's user level cannot answer.
+        assert.equal(await gitInRepo(["config", "--local", "--get", "core.autocrlf"], capture.repositoryPath), testCase.autocrlfOut);
+        assert.equal(await gitInRepo(["config", "--local", "--get", "core.eol"], capture.repositoryPath), testCase.eolOut);
+        assert.equal(await readFile(sourceConfigPath, "utf8"), sourceConfigBefore,
+          "capture must not write the source repository's configuration");
+      }
+      assert.equal(await readFile(join(fixture, "user-config"), "utf8"), testCase.userConfig ?? "",
+        "capture must not write the user's own configuration");
+      if (testCase.redirect !== undefined) {
+        const written = await readFile(join(capture.repositoryPath, "config"), "utf8");
+        assert.ok(!/^\s*(autocrlf = false|eol = native)\s*$/m.test(written),
+          `the redirected config file must never be copied in: ${written}`);
+      }
+    } finally {
+      if (redirectKey !== undefined) delete process.env[redirectKey];
+      restoreConfig();
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
+}
+
+// An end-of-line change at either tested stage of one attempt must retry like a
+// torn snapshot and then fail closed. The private repository restages with the
+// settings it was pinned to, so the tree still matches after the change: only the
+// final settings comparison reveals a stale capture. An untracked CRLF file is
+// what stale settings would corrupt: it is staged either converted or verbatim.
+const EOL_DRIFT_STAGES = [
+  { name: "capture", stage: "mutation" },
+  { name: "the verification staging pass", stage: "afterStaging" },
+] as const;
+
+for (const testCase of EOL_DRIFT_STAGES) {
+  test(`capture — an end-of-line change during ${testCase.name} is caught`, async () => {
+    const fixture = await mkTmp("pi-cb-eol-drift-");
+    const dir = join(fixture, "source");
+    let flips = 0;
+    const flip = async () => {
+      flips += 1;
+      await git(["config", "core.autocrlf", flips % 2 === 0 ? "true" : "false"], dir);
+    };
+    if (testCase.stage === "mutation") captureMutationHook = flip;
+    else captureAfterStagingHook = flip;
+    const restoreConfig = await isolateGitConfig(fixture);
+    try {
+      await mkdir(dir);
+      await git(["init", "--quiet"], dir);
+      await git(["config", "core.autocrlf", "true"], dir);
+      await writeFile(join(dir, "kept.txt"), "kept\n", "utf8");
+      await git(["add", "kept.txt"], dir);
+      await git(["commit", "--quiet", "-m", "init"], dir);
+      await writeFile(join(dir, "notes.txt"), worktreeTextFor(CRLF), "utf8");
+
+      const failure = await captureEolWave(dir, "eol-drift", await eolArtifactParent(fixture),
+        { maxCaptureAttempts: 2 }).then(() => undefined, (caught: unknown) => caught);
+      assert.ok(failure instanceof WaveCaptureError, `expected a classified capture failure, got ${String(failure)}`);
+      assert.equal(failure.code, "workspace_changing_during_capture");
+      assert.ok(flips >= 2, "every attempt must have observed the drift");
+    } finally {
+      captureMutationHook = undefined;
+      captureAfterStagingHook = undefined;
+      restoreConfig();
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
+}
+
+// ── readCheckoutEolConfig: the narrow shared reader ─────────────────────────
+
+test("readCheckoutEolConfig — one bounded read-only config probe per checkout", {
+  skip: process.platform === "win32",
+}, async () => {
+  const fixture = await mkTmp("pi-eolcfg-probe-");
+  const previousPath = process.env.PATH;
+  const restoreConfig = await isolateGitConfig(fixture);
+  try {
+    const synonym = await eolSource(join(fixture, "synonym"), { autocrlf: "yes", eol: "crlf", worktreeEol: CRLF });
+    const canonical = await eolSource(join(fixture, "canonical"), { autocrlf: "true", eol: "native", worktreeEol: CRLF });
+
+    // A PATH shim logs every Git command, then hands the call to real Git.
+    const logPath = join(fixture, "git-calls.log");
+    const { stdout: realGit } = await execFileAsync("which", ["git"], { env: { ...process.env } });
+    await writeFile(join(fixture, "git"),
+      `#!/bin/sh\nprintf '%s\\n' "git $*" >> "${logPath}"\nexec "${realGit.trim()}" "$@"\n`, "utf8");
+    await chmod(join(fixture, "git"), 0o755);
+    process.env.PATH = `${fixture}${delimiter}${previousPath}`;
+
+    assert.deepEqual(await readCheckoutEolConfig(synonym), { autocrlf: "true", eol: "crlf" });
+    const synonymCalls = (await readFile(logPath, "utf8")).split("\n").filter(Boolean);
+    assert.match(synonymCalls[0], /^git config --get-regexp --null /, "the one fixed read-only config read");
+    assert.equal(synonymCalls.length, 2, "a synonym needs one extra read for Git's own boolean parser");
+    assert.match(synonymCalls[1], /^git config --type=bool --get core\.autocrlf$/);
+    for (const call of synonymCalls) {
+      assert.match(call, /^git config .*--get/, `only config reads are allowed, saw: ${call}`);
+      assert.ok(!/--file|--replace-all|--add|--unset/.test(call), `the reader must never write configuration, saw: ${call}`);
+    }
+
+    await writeFile(logPath, "", "utf8");
+    assert.deepEqual(await readCheckoutEolConfig(canonical), { autocrlf: "true", eol: "native" });
+    assert.deepEqual((await readFile(logPath, "utf8")).split("\n").filter(Boolean), [synonymCalls[0]],
+      "already-canonical values need exactly one read and never a per-path command");
+  } finally {
+    process.env.PATH = previousPath;
+    restoreConfig();
     await rm(fixture, { recursive: true, force: true });
   }
 });

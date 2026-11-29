@@ -991,3 +991,107 @@ test("worktrees — integration pinCommit is immutable", async () => {
     await rm(artifactDir, { recursive: true, force: true });
   }
 });
+
+// ── Test: worker checkouts reproduce the source's end-of-line conversion ─────
+
+/**
+ * Isolate a fixture from the host's own system and user Git configuration, so
+ * the effective settings under test are the fixture's alone. Returns a restore
+ * for the process environment.
+ */
+async function isolateGitConfig(fixture: string, userConfig = ""): Promise<() => void> {
+  const userPath = join(fixture, "user-config");
+  const systemPath = join(fixture, "system-config");
+  await writeFile(userPath, userConfig, "utf8");
+  await writeFile(systemPath, "", "utf8");
+  const previousUser = process.env.GIT_CONFIG_GLOBAL;
+  const previousSystem = process.env.GIT_CONFIG_SYSTEM;
+  // `git config` writes follow plain `GIT_CONFIG`, not the two levels above: an
+  // inherited redirect would send a fixture's local writes outside its
+  // disposable directory, so it is cleared here and restored at teardown.
+  const previousRedirect = process.env.GIT_CONFIG;
+  delete process.env.GIT_CONFIG;
+  process.env.GIT_CONFIG_GLOBAL = userPath;
+  process.env.GIT_CONFIG_SYSTEM = systemPath;
+  return () => {
+    for (const [key, value] of [
+      ["GIT_CONFIG_GLOBAL", previousUser],
+      ["GIT_CONFIG_SYSTEM", previousSystem],
+      ["GIT_CONFIG", previousRedirect],
+    ] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+const LF = "\n";
+const CRLF = "\r\n";
+const USER_AUTOCRLF_TRUE = "[core]\n\tautocrlf = true\n";
+const TEXT_ATTR = "*.txt text\n";
+
+function eolText(eol: string): string {
+  return `one${eol}two${eol}three${eol}`;
+}
+
+interface EolWorkerCase {
+  name: string;
+  /** Local configuration and attributes of the disposable source repository. */
+  config?: Record<string, string>;
+  attributes?: string;
+  /** Fixture-owned user-level configuration, so the host's never applies. */
+  userConfig?: string;
+  /** Line endings of the source worktree's bytes, and of the worker's checkout. */
+  worktreeEol: string;
+  workerEol: string;
+}
+
+const EOL_WORKER_CASES: EolWorkerCase[] = [
+  { name: "core.autocrlf=true", config: { "core.autocrlf": "true" }, worktreeEol: CRLF, workerEol: CRLF },
+  { name: "a local core.autocrlf=false overriding a user-level true",
+    config: { "core.autocrlf": "false" }, userConfig: USER_AUTOCRLF_TRUE, worktreeEol: CRLF, workerEol: CRLF },
+  { name: "core.autocrlf=input", config: { "core.autocrlf": "input" }, worktreeEol: CRLF, workerEol: LF },
+  { name: "core.eol=crlf on explicit text",
+    config: { "core.eol": "crlf" }, attributes: TEXT_ATTR, worktreeEol: CRLF, workerEol: CRLF },
+  { name: "core.eol=lf on explicit text",
+    config: { "core.eol": "lf" }, attributes: TEXT_ATTR, worktreeEol: LF, workerEol: LF },
+];
+
+for (const testCase of EOL_WORKER_CASES) {
+  test("worktrees — a worker checkout reproduces the source's " + testCase.name, async () => {
+    const artifactDir = await mkTmp("pi-wt-eol-artifact-");
+    let sourceDir = "";
+    const restoreConfig = await isolateGitConfig(artifactDir, testCase.userConfig ?? "");
+    try {
+      const { capture } = await setupCapture(artifactDir, async (dir) => {
+        sourceDir = dir;
+        for (const [key, value] of Object.entries(testCase.config ?? {})) await git(["config", key, value], dir);
+        if (testCase.attributes !== undefined) {
+          await writeFile(join(dir, ".gitattributes"), testCase.attributes, "utf8");
+        }
+        await writeFile(join(dir, "text.txt"), eolText(testCase.worktreeEol), "utf8");
+      });
+      // The fixture really left these bytes in the source worktree, so the
+      // worker's answer below is Git's conversion and not the file we wrote.
+      assert.equal(await readFile(join(sourceDir, "text.txt"), "utf8"), eolText(testCase.worktreeEol));
+
+      const worker = await createWorkerWorktree(capture, "task-eol");
+      try {
+        // The worker's bytes match what the primary checkout produces, so the
+        // executor edits the same file the user was editing.
+        const workerText = await readFile(join(worker.worktreeRoot, "text.txt"), "utf8");
+        assert.equal(workerText, eolText(testCase.workerEol));
+        if (testCase.workerEol === testCase.worktreeEol) {
+          assert.equal(workerText, await readFile(join(sourceDir, "text.txt"), "utf8"),
+            "the worker file must be byte-identical to the source worktree file");
+        }
+      } finally {
+        await removeWorktree(worker.worktreeRoot, capture.repositoryPath);
+      }
+    } finally {
+      restoreConfig();
+      if (sourceDir) await rm(sourceDir, { recursive: true, force: true });
+      await rm(artifactDir, { recursive: true, force: true });
+    }
+  });
+}

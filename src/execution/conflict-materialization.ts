@@ -1,23 +1,13 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, createWriteStream } from "node:fs";
+import { constants } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { Transform } from "node:stream";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { WaveCaptureResult } from "./wave-repository";
-import type { LandingPath, LandingPlan, TreeEntry } from "./wave-landing";
-import { inspectSourceFile, objectHashForOid, validatePathSafe } from "./wave-landing";
-import {
-  createLandingEolPolicyReader,
-  createWorktreeEolTransform,
-  gatherGitTextStats,
-  isGitAutoBinary,
-  worktreeEolBytes,
-  worktreeEolFromCanonicalBytes,
-  type LandingEolPolicyReader,
-  type WorktreeEolTransform,
-} from "./landing-eol";
+import type { LandingPath, LandingPlan } from "./wave-landing";
+import type { EolCheckoutInput, EolCheckoutResult } from "./landing-eol-batch";
+import { changesGoverningAttrs, inspectSourceFile, objectHashForOid, validatePathSafe, withLandingCheckouts } from "./wave-landing";
 
 const execFileAsync = promisify(execFile);
 const MAX_CONFLICT_BYTES = 32 * 1024 * 1024;
@@ -101,6 +91,9 @@ interface PreparedPath {
   limit?: string;
 }
 
+type StoredSide = { raw: EolCheckoutResult; checkout?: EolCheckoutResult };
+type ConflictSides = { base?: StoredSide; result?: StoredSide };
+
 /**
  * Materialize ordinary diff3 conflict markers while preserving the exact
  * current source content as the "current workspace" side of the merge.
@@ -128,6 +121,46 @@ export async function materializeLandingConflicts(
 ): Promise<MaterializedConflictResult> {
   if (plan.conflicts.length === 0) throw new Error("Landing plan has no conflicts to materialize.");
   const sourceRoot = await realSourceRoot(capture, plan);
+  const replacing = new Set(plan.paths.filter(({ action }) => action !== "already_applied").map(({ path }) => path));
+  const requests: EolCheckoutInput[] = [];
+  const slots: Array<{ sides: ConflictSides; side: keyof ConflictSides; raw: number; checkout?: number }> = [];
+  const sources = new Map<string, ConflictSides>();
+  for (const entry of plan.paths) {
+    if (entry.action === "already_applied") continue;
+    validatePathSafe(entry.path);
+    const sides: ConflictSides = {};
+    sources.set(entry.path, sides);
+    for (const side of ["base", "result"] as const) {
+      if (side === "base" && entry.action !== "conflict") continue;
+      const tree = entry[side];
+      if (!tree?.blobId) continue;
+      const raw = requests.push({ path: entry.path, oid: tree.blobId, rawOnly: true }) - 1;
+      const checkout = tree.mode !== "120000" && !changesGoverningAttrs(entry.path, replacing)
+        ? requests.push({ path: entry.path, oid: tree.blobId, detectCrlf: entry.action === "conflict" }) - 1 : undefined;
+      slots.push({ sides, side, raw, checkout });
+    }
+  }
+  return withLandingCheckouts(capture, sourceRoot, requests, async (outputs) => {
+    for (const { sides, side, raw, checkout } of slots) {
+      const stored = outputs[raw]!;
+      if (!stored.out || stored.outOid !== requests[raw]!.oid) {
+        throw new Error(`Integrated blob content does not match its object ID for ${stored.path}.`);
+      }
+      sides[side] = { raw: stored, checkout: checkout === undefined ? undefined : outputs[checkout] };
+    }
+    return materializePreparedPlan(capture, plan, label, options, hooks, sourceRoot, sources);
+  });
+}
+
+async function materializePreparedPlan(
+  capture: WaveCaptureResult,
+  plan: LandingPlan,
+  label: string,
+  options: MaterializeLandingConflictsOptions,
+  hooks: MaterializeConflictHooks,
+  sourceRoot: string,
+  sources: ReadonlyMap<string, ConflictSides>,
+): Promise<MaterializedConflictResult> {
   // #126: classify every conflicted path up front so a refusal or record names
   // all affected paths and their concrete limits instead of failing on the
   // first. Ordinary text conflicts materialize markers; with the approved
@@ -137,7 +170,7 @@ export async function materializeLandingConflicts(
   // or a recorded deletion intent. Without those options every non-text
   // conflict stays fail-closed — nothing is transferred when any path cannot
   // be represented.
-  const representations = await classifyConflictRepresentations(capture, sourceRoot, plan, options);
+  const representations = await classifyConflictRepresentations(sourceRoot, plan, options, sources);
   const blocked = [...representations.entries()].filter(([, representation]) => representation.kind === "blocked");
   if (blocked.length > 0) {
     throw new Error(
@@ -180,21 +213,11 @@ export async function materializeLandingConflicts(
   const streamCleanBlobs = Boolean(options.binarySidecars || options.preserveUnrepresentable);
 
   const prepared: PreparedPath[] = [];
-  // #806: the source checkout's own line-ending policy decides the form of
-  // every staged byte — clean copies are written in the working-tree form the
-  // checkout uses, and conflicts merge in one convention so a difference in
-  // line endings alone never becomes a conflict block.
-  const eolPolicies = createLandingEolPolicyReader({
-    sourceRoot,
-    enabled: capture.discovery.isGit,
-    incomingTree: { repositoryPath: capture.repositoryPath, treeish: plan.integratedCommitSha },
-    replacingPaths: new Set(plan.paths.filter(({ action }) => action !== "already_applied").map(({ path }) => path)),
-  });
   for (const entry of plan.paths) {
     if (entry.action === "already_applied") continue;
     prepared.push(entry.action === "conflict"
-      ? await prepareConflictPath(capture, sourceRoot, entry, label, stagedDir, backupDir, reserved, representations.get(entry.path), eolPolicies)
-      : await prepareAppliedPath(capture, sourceRoot, entry, stagedDir, backupDir, streamCleanBlobs, eolPolicies));
+      ? await prepareConflictPath(sourceRoot, entry, label, stagedDir, backupDir, reserved, representations.get(entry.path), sources.get(entry.path)!)
+      : await prepareAppliedPath(capture, sourceRoot, entry, backupDir, streamCleanBlobs, sources.get(entry.path)!.result));
   }
 
   const installed: PreparedPath[] = [];
@@ -292,10 +315,10 @@ type ConflictRepresentation =
   | { kind: "blocked"; limit: string };
 
 async function classifyConflictRepresentations(
-  capture: WaveCaptureResult,
   sourceRoot: string,
   plan: LandingPlan,
   options: MaterializeLandingConflictsOptions,
+  sources: ReadonlyMap<string, ConflictSides>,
 ): Promise<Map<string, ConflictRepresentation>> {
   const out = new Map<string, ConflictRepresentation>();
   for (const entry of plan.paths) {
@@ -328,9 +351,7 @@ async function classifyConflictRepresentations(
         oversized.push(`current workspace content is ${stat.size} bytes (limit ${MAX_CONFLICT_BYTES})`);
       }
       for (const side of ["base", "result"] as const) {
-        const blobId = entry[side]?.blobId;
-        if (!blobId) continue;
-        const size = await blobSize(capture.repositoryPath, blobId);
+        const size = sources.get(entry.path)?.[side]?.raw.size ?? 0;
         if (size > MAX_CONFLICT_BYTES) oversized.push(`${side} content is ${size} bytes (limit ${MAX_CONFLICT_BYTES})`);
       }
       if (oversized.length > 0) limit = oversized.join("; ");
@@ -340,9 +361,8 @@ async function classifyConflictRepresentations(
     const binarySides: string[] = [];
     if (!limit && stat && (await readFile(destination)).includes(0)) binarySides.push("current workspace");
     if (!limit) for (const side of ["base", "result"] as const) {
-      const treeEntry = entry[side];
-      if (!treeEntry?.blobId) continue;
-      if ((await blob(capture.repositoryPath, treeEntry)).includes(0)) binarySides.push(side);
+      const blob = sources.get(entry.path)?.[side]?.raw.out;
+      if (blob && (await readFile(blob)).includes(0)) binarySides.push(side);
     }
 
     if (binarySides.length > 0) {
@@ -415,18 +435,7 @@ async function chooseSidecarPath(
   throw new Error(`No free sidecar name could be found alongside ${entryPath}.`);
 }
 
-/** Blob size in bytes via `git cat-file -s` (no content transfer). */
-async function blobSize(repositoryPath: string, blobId: string): Promise<number> {
-  const { stdout } = await execFileAsync("git", ["cat-file", "-s", blobId], {
-    cwd: repositoryPath,
-    encoding: "utf8",
-  });
-  const size = Number(stdout.trim());
-  return Number.isFinite(size) ? size : MAX_CONFLICT_BYTES + 1;
-}
-
 async function prepareConflictPath(
-  capture: WaveCaptureResult,
   sourceRoot: string,
   entry: LandingPath,
   label: string,
@@ -434,7 +443,7 @@ async function prepareConflictPath(
   backupDir: string,
   reserved: Set<string>,
   representation: ConflictRepresentation | undefined,
-  eolPolicies: LandingEolPolicyReader,
+  sides: ConflictSides,
 ): Promise<PreparedPath> {
   validatePathSafe(entry.path);
   const destination = resolve(sourceRoot, entry.path);
@@ -471,9 +480,7 @@ async function prepareConflictPath(
     // to disk so preserved content is not capped at the text-materialization
     // size limit.
     if (!entry.result?.blobId) throw new Error(`Binary conflict without a worker version cannot be sidecarred for ${entry.path}.`);
-    const token = randomUUID();
-    const staged = join(stagedDir, `${token}.result`);
-    await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged);
+    const staged = sides.result!.raw.out!;
     const sidecarDestination = await chooseSidecarPath(sourceRoot, entry.path, entry.result.blobId, reserved);
     // Reserve the chosen name (and its case-folded twin) immediately so a
     // later sidecar in this same call cannot pick it either.
@@ -495,8 +502,8 @@ async function prepareConflictPath(
   }
 
   const current = stat ? await readFile(destination) : Buffer.alloc(0);
-  const base = await blob(capture.repositoryPath, entry.base);
-  const result = await blob(capture.repositoryPath, entry.result);
+  const base = sides.base?.raw.out ? await readFile(sides.base.raw.out) : EMPTY;
+  const result = sides.result?.raw.out ? await readFile(sides.result.raw.out) : EMPTY;
   for (const [side, content] of [["current", current], ["base", base], ["result", result]] as const) {
     if (content.length > MAX_CONFLICT_BYTES) throw new Error(`${side} content is too large to materialize safely for ${entry.path}.`);
     if (content.includes(0)) throw new Error(`Binary ${side} content cannot carry text conflict markers for ${entry.path}.`);
@@ -505,39 +512,27 @@ async function prepareConflictPath(
     throw new Error(`Symlink conflict cannot carry ordinary text markers for ${entry.path}.`);
   }
 
-  // #806: merge the three sides in one line-ending convention. In a checkout
-  // where Git converts line endings, the current workspace side carries the
-  // working-tree form while the base and worker sides come from Git in the
-  // repository form, so a raw merge sees every line as changed and wraps the
-  // whole file in one conflict block. When Git would normalize this path and
-  // current bytes, merge using the checkout's line ending. Only the workspace
-  // is a clean-conversion input. Base and worker blobs may contain committed
-  // CRs even in an LF checkout; never run the clean conversion on them again.
-  const policy = await eolPolicies.worktreePolicyFor(entry.path);
-  // Checkout does not remove CRs on LF paths. The clean conversion is for
-  // comparisons to the index, not for rewriting the current side here.
-  const currentCanonical = policy.kind === "eol" && policy.worktreeEol === "crlf"
-    ? await eolPolicies.canonicalComparisonBytes(entry.path, current)
-    : null;
-  const renderWorktreeEol = policy.kind === "eol"
-    && policy.worktreeEol === "crlf"
-    && currentCanonical !== null
-    // Historical mixed blobs are checked out verbatim in auto mode. Adding
-    // CR to their bare LF would change a stored side, so use the raw merge.
-    && (!policy.autoText || [base, result].every((side) =>
-      !isGitAutoBinary(gatherGitTextStats(side))
-      && (!side.includes(0x0d) || !side.some((byte, i) => byte === 0x0a && side[i - 1] !== 0x0d))));
-  const sides = renderWorktreeEol
-    ? [protectLiteralCrBeforeLf(currentCanonical!), base, result].map((side) => worktreeEolFromCanonicalBytes(policy, side))
+  // Use Git's checkout form for stored sides, never clean an already-stored
+  // blob. If Git leaves a mixed side alone (or has not proved conversion),
+  // preserve all the raw sides instead of rewriting their literal CRs.
+  const rendered = await Promise.all([sides.base, sides.result].map(async (side) =>
+    side?.checkout?.out && side.checkout.size <= MAX_MERGED_BYTES ? readFile(side.checkout.out) : null));
+  const renderWorktreeEol = (sides.base || sides.result)
+    && (!sides.base || (rendered[0] !== null && sides.base.checkout?.crlf === true))
+    && (!sides.result || (rendered[1] !== null && sides.result.checkout?.crlf === true))
+    && rendered.every((bytes) => !bytes || !hasBareLf(bytes))
+    && (!current.includes(0x0d) || !hasBareLf(current));
+  const mergeSides = renderWorktreeEol
+    ? [fillCrlfSeparators(current), rendered[0] ?? EMPTY, rendered[1] ?? EMPTY]
     : [current, base, result];
   // Shield a literal CR at EOF from a newline added by merge-file or fallback.
   let terminalCrTag: Buffer | undefined;
-  if (renderWorktreeEol && sides.some((side) => side.at(-1) === 0x0d)) {
+  if (renderWorktreeEol && mergeSides.some((side) => side.at(-1) === 0x0d)) {
     do {
       terminalCrTag = Buffer.from(`\x01${randomUUID()}\x02`);
-    } while (sides.some((side) => side.includes(terminalCrTag!)) || label.includes(terminalCrTag.toString()));
+    } while (mergeSides.some((side) => side.includes(terminalCrTag!)) || label.includes(terminalCrTag.toString()));
   }
-  const [mergeCurrent, mergeBase, mergeResult] = sides.map((side) =>
+  const [mergeCurrent, mergeBase, mergeResult] = mergeSides.map((side) =>
     terminalCrTag && side.at(-1) === 0x0d ? Buffer.concat([side, terminalCrTag]) : side);
 
   const token = randomUUID();
@@ -599,7 +594,7 @@ async function prepareConflictPath(
       Buffer.from(`>>>>>>> ${label}\n`, "utf8"),
     ]);
   }
-  if (renderWorktreeEol) merged = worktreeEolFromCanonicalBytes(policy, merged);
+  if (renderWorktreeEol) merged = fillCrlfSeparators(merged);
   if (terminalCrTag) merged = removeTerminalCrTags(merged, terminalCrTag);
   await writeFile(staged, merged, { mode: 0o600 });
 
@@ -621,23 +616,17 @@ async function prepareConflictPath(
   };
 }
 
-/**
- * Mark every carriage return that survived canonicalization as content by
- * giving it the carriage-return terminator the final renderer will read it as.
- *
- * Only used to render the current side before `git merge-file` on the CRLF
- * path, where the renderer does not add a second CR to existing pairs. A
- * workspace line ending in `\r\r\n` — whose retained carriage return is content
- * — would be written back as `\r\n`, silently dropping one of the user's bytes.
- */
-function protectLiteralCrBeforeLf(bytes: Buffer): Buffer {
-  if (!bytes.includes("\r\n")) return bytes;
-  // Any CR immediately before LF survived the clean pass and is content.
-  // Restore the checkout's terminator here, before it becomes ambiguous.
+function hasBareLf(bytes: Buffer): boolean {
+  return bytes.some((byte, i) => byte === 0x0a && bytes[i - 1] !== 0x0d);
+}
+
+/** Supply missing CRs in conflict delimiters only after Git proved the format. */
+function fillCrlfSeparators(bytes: Buffer): Buffer {
+  if (!hasBareLf(bytes)) return bytes;
   const out = Buffer.alloc(bytes.length * 2);
   let written = 0;
   for (let i = 0; i < bytes.length; i++) {
-    if (bytes[i] === 0x0a && bytes[i - 1] === 0x0d) out[written++] = 0x0d;
+    if (bytes[i] === 0x0a && bytes[i - 1] !== 0x0d) out[written++] = 0x0d;
     out[written++] = bytes[i]!;
   }
   return out.subarray(0, written);
@@ -658,10 +647,9 @@ async function prepareAppliedPath(
   capture: WaveCaptureResult,
   sourceRoot: string,
   entry: LandingPath,
-  stagedDir: string,
   backupDir: string,
   streamCleanBlobs: boolean,
-  eolPolicies: LandingEolPolicyReader,
+  result: StoredSide | undefined,
 ): Promise<PreparedPath> {
   validatePathSafe(entry.path);
   const destination = resolve(sourceRoot, entry.path);
@@ -704,30 +692,11 @@ async function prepareAppliedPath(
       revalidate,
     };
   }
-  const staged = join(stagedDir, `${token}.result`);
-  // Symlink targets and ordinary reviewed landing keep the bounded read. For
-  // explicit force-merge, a nonconflicting regular file is a plain byte copy
-  // that carries no text markers, so stream it to staging without the
-  // marker-materialization size limit (partial files are removed on failure).
-  if (!streamCleanBlobs || entry.result.mode === "120000" || !entry.result.blobId) {
-    const content = await blob(capture.repositoryPath, entry.result);
-    if (content.length > MAX_CONFLICT_BYTES) throw new Error(`Clean result is too large to apply transactionally for ${entry.path}.`);
-    // #806: a clean copy lands in the form the checkout uses for the path, so
-    // it matches its neighbours instead of introducing a second line ending.
-    // Symlink targets are never line-ending content.
-    await writeFile(staged, entry.result.mode === "120000"
-      ? content
-      : worktreeEolBytes(await eolPolicies.worktreePolicyFor(entry.path), content), { mode: 0o600 });
-  } else {
-    const transform = createWorktreeEolTransform(await eolPolicies.worktreePolicyFor(entry.path));
-    await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged, transform);
-    if (transform.needsRawRestream()) {
-      // The blob already carried carriage returns on some lines, so Git would
-      // check it out verbatim; replace the converted copy with the blob's own
-      // bytes instead of normalizing content Git leaves alone.
-      await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged);
-    }
+  if (!result?.raw.out) throw new Error(`Missing staged blob for ${entry.path}.`);
+  if ((!streamCleanBlobs || entry.result.mode === "120000") && result.raw.size > MAX_CONFLICT_BYTES) {
+    throw new Error(`Clean result is too large to apply transactionally for ${entry.path}.`);
   }
+  const staged = result.checkout?.out ?? result.raw.out;
   return {
     path: entry.path,
     destination,
@@ -863,80 +832,6 @@ async function restorePrepared(item: PreparedPath, sourceRoot: string): Promise<
   if (!item.backup) throw new Error(`Conflict rollback backup is missing for ${item.path}.`);
   await copyFile(item.backup, item.destination);
   await chmod(item.destination, item.backupMode);
-}
-
-async function blob(repositoryPath: string, entry: TreeEntry | null): Promise<Buffer> {
-  if (!entry?.blobId) return Buffer.alloc(0);
-  const output = await execFileAsync("git", ["cat-file", "blob", entry.blobId], {
-    cwd: repositoryPath,
-    encoding: "buffer",
-    maxBuffer: MAX_CONFLICT_BYTES + 1,
-  });
-  return output.stdout;
-}
-
-/** Stream a blob straight to a staged file without buffering it in memory:
- * preserved worker content may exceed the text-materialization size limit.
- * Fails closed — the partial file is removed — on any git or I/O error. An
- * EOL transform converts while streaming (#806); the caller learns from the
- * transform whether the result was faithful enough to keep. */
-async function streamBlobToStaged(
-  repositoryPath: string,
-  blobId: string,
-  destination: string,
-  transform?: WorktreeEolTransform,
-): Promise<void> {
-  const child = spawn("git", ["cat-file", "blob", blobId], { cwd: repositoryPath });
-  let stderr = "";
-  child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
-  // Register the exit-code promise before awaiting the stream so a signal- or
-  // OOM-terminated git (no normal exit code) cannot fire `close` before the
-  // listener attaches and hang the force-merge while it holds the source-mutation
-  // lease. The listener is attached synchronously right after spawn, so no
-  // `close` event can be missed.
-  const exited = new Promise<number | null>((resolveCode) => {
-    child.once("close", (code) => resolveCode(code));
-  });
-  try {
-    await new Promise<void>((resolveStream, rejectStream) => {
-      const out = createWriteStream(destination, { mode: 0o600 });
-      let settled = false;
-      const settle = (error?: Error | null) => {
-        if (settled) return;
-        settled = true;
-        child.kill();
-        if (error) {
-          void rm(destination, { force: true }).catch(() => undefined);
-          rejectStream(error);
-        } else {
-          resolveStream();
-        }
-      };
-      out.on("finish", () => resolveStream());
-      out.on("error", (error) => settle(error));
-      child.stdout.on("error", (error) => settle(error));
-      child.on("error", (error) => settle(error));
-      if (transform?.converts) {
-        const eolStream = new Transform({
-          transform(chunk: Buffer, _encoding, callback) {
-            callback(null, transform.push(chunk));
-          },
-        });
-        child.stdout.pipe(eolStream).pipe(out);
-      } else {
-        child.stdout.pipe(out);
-      }
-    });
-    // A non-zero or signal exit means git failed; the partial file must not be kept.
-    const code = await exited;
-    if (code !== 0) {
-      throw new Error(`git cat-file blob ${blobId.slice(0, 12)} failed (exit ${code ?? "signal"}): ${stderr.trim() || "no diagnostic"}`);
-    }
-  } catch (error) {
-    child.kill();
-    await rm(destination, { force: true }).catch(() => undefined);
-    throw error;
-  }
 }
 
 async function realSourceRoot(capture: WaveCaptureResult, plan: LandingPlan): Promise<string> {

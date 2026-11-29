@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.349]
+## [0.1.0-dev.350]
 
 ### Fixed
 
@@ -41,6 +41,33 @@ dates.
   its own. Parented or ephemeral resumes and forks, inexact resumes, work on
   another thread, a second connection, metadata loss, and a closed generation
   still withdraw for good, and Claude keeps its one-connection rule.
+
+## [0.1.0-dev.349]
+
+### Fixed
+
+- **Claude transcript startup test settles its own missing-file probes
+  ([#851](https://github.com/rfairburn/pi-review-gate/issues/851)):** test-only;
+  no product behavior changed. The startup test in
+  `tests/session-host-native-claude-acquisition.test.ts` created the provider's
+  transcript while a read the monitoring lane had started against the
+  still-absent path was still in flight, so a stale "nothing is there" that
+  landed after creation was judged against the live file and could report a
+  false coverage gap. The test now waits for those missing-file probes to settle
+  before creating the transcript, and the separate check that a transcript this
+  controller has read from is a real coverage hole once it disappears is
+  preserved unchanged.
+
+### Documentation
+
+- **Release notes state the work a build actually did:** the contributing guide now
+  requires every pull request to add its own entry to the candidate build section —
+  code, test-only, CI and fixture, docs-only, or maintenance — so no build ships with
+  an empty or placeholder section. A test-only entry names the test it changed and
+  what that test now proves, rather than implying a product change. The pull
+  request template's changelog checkbox and strict CI's empty-candidate
+  diagnostic now ask for the same thing — state what the build changed — with no
+  "why no entry is needed" opt-out and no "no notable changes" suggestion.
 
 ## [0.1.0-dev.348]
 

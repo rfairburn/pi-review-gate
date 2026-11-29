@@ -60,8 +60,9 @@ const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_DIRS = 512;
 const MAX_DEPTH = 32;
 const MAX_ENTRIES_PER_DIR = 4096;
-// The whole scripts tree must fit in one max-size file's worth of bytes.
-const MAX_TOTAL_BYTES = 16n * 1024n * 1024n;
+const MAX_SCRIPTS_TOTAL_BYTES = 16n * 1024n * 1024n;
+// The complete fixture also carries source, skills and the lockfile.
+const MAX_SOURCE_TOTAL_BYTES = 32n * 1024n * 1024n;
 const READ_CHUNK_BYTES = 64 * 1024;
 
 function fail(message) {
@@ -177,8 +178,10 @@ function copyFileBounded(sourcePath, destParent, entryName, preStats, destReceip
     }
     const admittedSize = Number(current.size);
     counter.totalBytes += current.size;
-    if (counter.totalBytes > MAX_TOTAL_BYTES) {
-      fail(`scripts tree exceeds the bounded aggregate size of ${Number(MAX_TOTAL_BYTES)} bytes: ${sourcePath}`);
+    const maxTotalBytes = counter.maxTotalBytes ?? MAX_SCRIPTS_TOTAL_BYTES;
+    if (counter.totalBytes > maxTotalBytes) {
+      const scope = counter.maxTotalBytes === undefined ? 'scripts tree' : 'source fixture';
+      fail(`${scope} exceeds the bounded aggregate size of ${maxTotalBytes} bytes: ${sourcePath}`);
     }
 
     // Exclusive create-new: a replaced or prepopulated leaf fails without
@@ -423,7 +426,7 @@ function copySource(sourceArg, destArg) {
     verifyStage(source, sourceReceipt, 'source package directory');
     verifyStage(dest, destReceipt, 'destination directory');
   };
-  const counter = { files: 0, dirs: 0, totalBytes: 0n };
+  const counter = { files: 0, dirs: 0, totalBytes: 0n, maxTotalBytes: MAX_SOURCE_TOTAL_BYTES };
 
   for (const name of SOURCE_FILE_INPUTS) {
     checkRoots();

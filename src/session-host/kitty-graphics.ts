@@ -1,5 +1,7 @@
 import { Buffer } from "node:buffer";
 
+import { isStrictBase64 } from "../base64";
+
 /** Validated PNG bytes retained for a hosted terminal's current Kitty images. */
 export interface TerminalGraphicsImage {
 	/** Kitty's image id, or a surface-local id when the child omitted one. */
@@ -1526,7 +1528,8 @@ function isBase64WithinLimit(value: string): boolean {
 	return value.length > 0
 		&& value.length <= MAX_IMAGE_BASE64_BYTES
 		&& value.length % 4 === 0
-		&& /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+		// #809: linear scan; the old repeated-group regex could overflow the stack.
+		&& isStrictBase64(value);
 }
 
 /**

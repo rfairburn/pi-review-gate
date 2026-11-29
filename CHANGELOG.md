@@ -15,6 +15,26 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.344]
+
+### Fixed
+
+- **Session-host graphics Base64 validation (#809):** the two graphics payload
+  validators — the session-host frame writer's PNG image check and the Kitty
+  graphics `isBase64WithinLimit` check — now share the one linear-time strict
+  Base64 scan already used by durable checkpoint records. The previous
+  repeated-group regular expression caused a confirmed stack overflow in the
+  checkpoint loader (#299). No overflow was reproduced in either graphics path
+  at the 4 MiB-character cap on Linux with Node 22, 24, or 26. The linear scan
+  removes that latent stack-exhaustion risk in graphics. Nothing accepted or
+  refused changes: the 4 MiB-character and 3 MiB decoded-byte caps, the
+  multiple-of-four bound, padding syntax, PNG signature/header checks, pixel and
+  dimension bounds, and the `Buffer` round-trip are all retained, and oversized
+  or malformed images still degrade to Pi's native image fallback text. New
+  boundary regressions at the exact cap — a well-formed PNG plus same-length
+  payloads with a late invalid character and with misplaced padding — run on
+  every supported Node line in CI.
+
 ## [0.1.0-dev.343]
 
 ### Fixed

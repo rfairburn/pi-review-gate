@@ -254,6 +254,9 @@ test("every action is pinned to an immutable commit SHA with a human version com
   assert.doesNotMatch(readWorkflow(), /uses: \S+@v\d/, "no floating version tags are allowed");
 });
 
+/** The focused Verify step that runs the graphics Base64 payload-cap regressions. */
+const GRAPHICS_BOUNDS_STEP_NAME = "Session-host graphics Base64 bounds tests";
+
 test("verify job keeps its stable check name, Node matrix, and fast tiers", () => {
   const source = readWorkflow();
   assert.match(source, /name: Verify \(Node \$\{\{ matrix\.node-major \}\}\)/);
@@ -271,6 +274,14 @@ test("verify job keeps its stable check name, Node matrix, and fast tiers", () =
     "the verify job runs the read-only per-build changelog candidate prediction");
   assert.match(verify, /run: npm run test:fast/);
   assert.match(verify, /run: npm run test:package/);
+  const graphicsStep = stepOf(verify, GRAPHICS_BOUNDS_STEP_NAME);
+  assert.match(graphicsStep,
+    /^        run: node --test dist-test\/tests\/session-host-frame-writer\.test\.js dist-test\/tests\/session-host-kitty-graphics\.test\.js$/m,
+    "the graphics Base64 payload-cap regressions run on every Verify Node lane, not only on the full-suite leg");
+  assert.doesNotMatch(graphicsStep, /^        if: /m,
+    "the graphics bounds step stays unconditional: a matrix-scoped condition would drop it from some Node lanes");
+  assert.doesNotMatch(verify, /^    if: /m,
+    "the Verify job stays unconditional, so all three Node lanes reach the graphics bounds step");
   assert.match(verify, /PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"/,
     "the fast tier needs no browser, so Chromium provisioning stays skipped");
   assert.match(verify, /node --test dist-test\/tests\/ci-workflow\.test\.js/,

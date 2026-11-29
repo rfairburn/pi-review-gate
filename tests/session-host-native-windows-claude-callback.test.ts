@@ -855,6 +855,52 @@ for (const order of ["root start first", "candidate first"] as const) {
   });
 }
 
+// #839: every lifecycle transition that re-runs the root SessionStart hook hands the
+// supervisor a new candidate (ending its bound one), so each must leave a fresh
+// current sender for the conversation the row now hosts.
+const LIFECYCLE_TRANSITIONS = [
+  { name: "/clear", end: "clear", next: SESSION_B, source: "clear" },
+  { name: "/resume of another conversation", end: undefined, next: SESSION_B, source: "resume" },
+  { name: "/resume of another conversation after SessionEnd", end: "resume", next: SESSION_B, source: "resume" },
+  { name: "/resume of the same conversation", end: undefined, next: SESSION_A, source: "resume" },
+] as const;
+for (const transition of LIFECYCLE_TRANSITIONS) {
+  for (const order of ["root start first", "candidate first"] as const) {
+    test(`#839 real observer: ${transition.name} leaves a fresh current sender (${order})`, async (t) => {
+      const h = makeHarness({ realObserver: true });
+      t.after(() => h.dispose());
+      const id = await launchClaude(h);
+      rootStart(h, id, SESSION_A);
+      await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+      const first = await boundSender(h, id, SESSION_A);
+
+      if (transition.end !== undefined) {
+        deliver(h, id, { hook_event_name: "SessionEnd", session_id: SESSION_A, cwd: h.workspace, reason: transition.end } as Partial<NativeHookEvent> & Pick<NativeHookEvent, "hook_event_name">);
+      }
+      if (order === "root start first") {
+        rootStart(h, id, transition.next, { source: transition.source });
+        await h.supervisor.line(`SUP_CAND 2 ${transition.next}`);
+      } else {
+        await h.supervisor.line(`SUP_CAND 2 ${transition.next}`);
+        rootStart(h, id, transition.next, { source: transition.source });
+      }
+      await waitFor(() => {
+        const sender = h.manager.nativeClaudeInboxSender(id);
+        return sender !== undefined && sender !== first && sender.conversationId === transition.next;
+      }, `a fresh ${transition.next} sender binds after ${transition.name}`);
+      const second = h.manager.nativeClaudeInboxSender(id)!;
+      assert.equal(count(h.supervisor.commands(), "BIND 2\n"), 1, "exactly one BIND for the successor candidate");
+      assert.equal(first.isCurrent(), false);
+      assert.equal(second.isCurrent(), true);
+      assert.equal((await sendClaudeInboxMessage(second.capability, "wake after transition")).disposition, "sent_unconfirmed");
+      assert.deepEqual(h.supervisor.sends, ["wake after transition"]);
+      // The lane-level suite proves the successor scope serves calls; here only that
+      // the Windows callback run never released its MCP registration.
+      assert.equal(h.lane.releases, 0, "the managed MCP registration is not released by " + transition.name);
+    });
+  }
+}
+
 test("#839 real observer: a compaction start whose candidate never arrives leaves the Windows sender current", async (t) => {
   const h = makeHarness({ realObserver: true });
   t.after(() => h.dispose());

@@ -61,6 +61,8 @@ import {
   NATIVE_HOOK_BOOTSTRAP_ENV,
   decodeNativeHookAck,
   encodeNativeHookFrame,
+  nativeHookMonotonicMs,
+  nativeHookRelayStampApplies,
   parseNativeHookBootstrapEnv,
   sanitizeNativeHookProviderInput,
   type NativeHookAnnouncedEventFrame,
@@ -424,6 +426,10 @@ async function windowsClaudeHookBranch(
  * entrypoint below is the only automatic invocation.
  */
 export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): Promise<NativeHookRelayOutcome> {
+  // #839: read before anything else, so a frame's stamp is never later than the
+  // moment this relay began; a host can then tell an edge that started during an
+  // earlier activation from one that started after it, whenever it arrives.
+  const relayStartedAtMs = nativeHookMonotonicMs();
   try {
     const env = options.env ?? process.env;
     const bootstrap = parseNativeHookBootstrapEnv(env[NATIVE_HOOK_BOOTSTRAP_ENV]);
@@ -473,7 +479,10 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
     // Selection already returned only closed metadata; build the auth fields
     // last so no selected value can overwrite them.
     const metadata = projectSelectedMetadata(selected.metadata, bootstrap.backend);
-    const frame = eventFrame(bootstrap, metadata);
+    const base = eventFrame(bootstrap, metadata);
+    const frame: NativeHookEventFrame = nativeHookRelayStampApplies(bootstrap.backend, metadata)
+      ? { ...base, relayStartedAtMs }
+      : base;
     const announced = announcedEventFrame(frame, metadata, env);
     // The ordinary broker exchange starts first and is unchanged; the Windows
     // sibling branch only runs beside it and both settle before the hook exits.

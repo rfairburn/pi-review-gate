@@ -139,7 +139,7 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Install pinned Pi agent-core runtime
         # tests/browser-native-error.test.ts drives the real agentLoop from an
-        # installed Pi agent-core build. 1.6.0 is verified against the current
+        # installed Pi agent-core build. 1.7.0 is verified against the current
         # extension sources (and itself needs Node >=22.19.0, below this
         # project's patched per-line security floors).
         # The test skips itself when PI_BROWSER_AGENT_RUNTIME is unset; this job

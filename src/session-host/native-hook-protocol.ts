@@ -88,6 +88,32 @@ export const NATIVE_HOOK_BOOTSTRAP_ENV = "PI_REVIEW_GATE_NATIVE_HOOK_BOOTSTRAP";
 
 export const NATIVE_HOOK_PROTOCOL_VERSION = 1;
 
+/**
+ * Machine-wide monotonic milliseconds. libuv's high-resolution clock reads one
+ * system clock (CLOCK_MONOTONIC, QueryPerformanceCounter, mach_absolute_time), so
+ * a relay child's reading and the host's are directly comparable on one machine.
+ */
+export function nativeHookMonotonicMs(): number {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
+/**
+ * #839: the events a relay stamps with its own start, all root Claude events: a
+ * `PreToolUse` of an MCP tool (the only edge that can correlate a managed call),
+ * a `SessionStart(source=resume)`, and a `SessionEnd`. The two lifecycle stamps
+ * together tell a delayed end of an earlier visit from the current visit's end.
+ */
+export function nativeHookRelayStampApplies(
+  backend: NativeCliBackend,
+  metadata: Pick<NativeHookEventMetadata, "hook_event_name" | "agent_id" | "tool_name" | "source">,
+): boolean {
+  if (backend !== "claude" || metadata.agent_id !== undefined) return false;
+  if (metadata.hook_event_name === "SessionEnd") return true;
+  if (metadata.hook_event_name === "SessionStart") return metadata.source === "resume";
+  return metadata.hook_event_name === "PreToolUse"
+    && typeof metadata.tool_name === "string" && metadata.tool_name.startsWith("mcp__");
+}
+
 /** Maximum one-shot wire frame, including its newline, in raw UTF-8 bytes. */
 export const MAX_NATIVE_HOOK_FRAME_BYTES = 4096;
 
@@ -356,6 +382,12 @@ export interface NativeHookEventMetadata {
 /** Sanitized event delivered to a bound native source callback (no token/auth fields). */
 export interface NativeHookEvent extends NativeHookEventMetadata {
   readonly backend: NativeCliBackend;
+  /**
+   * #839: {@linkcode nativeHookMonotonicMs} when the relay process began, before it
+   * read provider stdin. Written by the relay itself, never selected from provider
+   * input, and present only where {@linkcode nativeHookRelayStampApplies}.
+   */
+  readonly relayStartedAtMs?: number;
 }
 
 /**
@@ -559,6 +591,7 @@ const EVENT_FRAME_KEYS: ReadonlySet<string> = new Set([
   "token",
   "hook_event_name",
   ...METADATA_KEYS,
+  "relayStartedAtMs",
   CLAUDE_INBOX_ATTACHMENT_FIELD,
 ]);
 const FAILURE_FRAME_KEYS: ReadonlySet<string> = new Set([
@@ -1129,6 +1162,14 @@ function parseEventFrame(value: Record<string, unknown>): NativeHookEventFrame |
       }
     }
   }
+  let relayStartedAtMs: number | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, "relayStartedAtMs")) {
+    // Only the edge the relay stamps may carry a stamp, and only a valid reading.
+    const stamp = value.relayStartedAtMs;
+    if (!nativeHookRelayStampApplies(backend, metadata) || typeof stamp !== "number"
+      || !Number.isSafeInteger(stamp) || stamp < 0) return undefined;
+    relayStartedAtMs = stamp;
+  }
   let backgroundStarted: NativeHookBackgroundStarted | undefined;
   if (Object.prototype.hasOwnProperty.call(value, "background_started")) {
     // A launch edge exists only on the event that carries a real tool result,
@@ -1151,6 +1192,7 @@ function parseEventFrame(value: Record<string, unknown>): NativeHookEventFrame |
       ? {}
       : { background_unidentified_kinds: backgroundUnidentifiedKinds }),
     ...(backgroundStarted === undefined ? {} : { background_started: backgroundStarted }),
+    ...(relayStartedAtMs === undefined ? {} : { relayStartedAtMs }),
   };
 }
 
@@ -1232,6 +1274,7 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       background_members,
       background_unidentified_kinds,
       background_started,
+      relayStartedAtMs,
     } = frame;
     const event: NativeHookEvent = {
       backend: frame.backend,
@@ -1252,6 +1295,7 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       ...(background_members === undefined ? {} : { background_members }),
       ...(background_unidentified_kinds === undefined ? {} : { background_unidentified_kinds }),
       ...(background_started === undefined ? {} : { background_started }),
+      ...(relayStartedAtMs === undefined ? {} : { relayStartedAtMs }),
     };
     const decoded: DecodedNativeHookFrame = { kind: "event", frame, event };
     const attachment = Object.prototype.hasOwnProperty.call(parsed, CLAUDE_INBOX_ATTACHMENT_FIELD)

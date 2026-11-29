@@ -129,6 +129,8 @@ import type {
 	NativeHookArtifactLease,
 	NativeHookLaunchOutcome,
 } from "./native-hook-launch-prep";
+import { NATIVE_HOOK_TIMEOUT_SECONDS } from "./native-hook-launch-prep";
+import { nativeHookMonotonicMs } from "./native-hook-protocol";
 import type {
 	NativeHookBootstrap,
 	NativeHookEvent,
@@ -2716,10 +2718,11 @@ interface OwnedNativeReviewDirectory {
  * no rebinding, retry, or replay exists.
  *
  * The lane is the ONE authenticated transport of its launch; the conversation it
- * serves is a separate {@linkcode OwnedNativeMcpLaneScope}. Exactly one transition
- * replaces that scope without revoking the transport: a proved Claude `/clear`
- * (see {@linkcode NativeMcpClearTransition}). Every other conversation change, loss,
- * or unproved transition revokes the whole lane as before.
+ * serves is a separate {@linkcode OwnedNativeMcpLaneScope}. Only a proved Claude
+ * conversation replacement — a `/clear` or a `/resume` (#839) — replaces that scope
+ * without revoking the transport (see {@linkcode NativeMcpClearTransition}). Every
+ * other conversation change, loss, or unproved transition revokes the whole lane as
+ * before.
  */
 interface OwnedNativeMcpLane {
 	/** The row's canonical workspace when the lane was armed; re-proved on every call. */
@@ -2738,17 +2741,23 @@ interface OwnedNativeMcpLane {
 	ownedBackend?: OwnedNativeCodexBackendResource;
 	/**
 	 * The lane's current conversation scope: set once from the first accepted proof,
-	 * and replaced only by the successor of a proved Claude `/clear`.
+	 * and replaced only by the successor of a proved Claude `/clear` or `/resume`.
 	 */
 	scope?: OwnedNativeMcpLaneScope;
 	/** True once any scope was opened; the pre-proof catalog never answers after that. */
 	everBound: boolean;
 	/**
 	 * Every conversation any scope of this lane ever served, for the transport's whole
-	 * lifetime: a clear may never reopen one of them. Bounded; a clear that would
-	 * exceed the bound is not recovered.
+	 * lifetime: a clear may never reopen one of them (a `/resume` may, #839). Bounded; a
+	 * replacement that would exceed the bound is not recovered.
 	 */
 	readonly retiredConversations: Set<string>;
+	/**
+	 * #839: when (monotonic, {@linkcode nativeMcpClearNow}) each served conversation's
+	 * newest scope ended; a `/resume` back to it is quarantined from that moment.
+	 * Bounded by {@linkcode retiredConversations}.
+	 */
+	readonly conversationEndedAt: Map<string, number>;
 	/**
 	 * Every tool-use id a post-clear correlation of this lane ever recorded, consumed,
 	 * or invalidated, for the transport's whole lifetime: none is ever admitted again.
@@ -2758,9 +2767,10 @@ interface OwnedNativeMcpLane {
 	/** The root `PreToolUse` being dispatched to the observer right now, if any. */
 	toolDispatch?: NativeMcpToolDispatch;
 	/**
-	 * Present only between an accepted root `SessionEnd(reason=clear)` of the current
-	 * scope and the exact successor `SessionStart(source=clear)` that opens the next.
-	 * While present the lane has NO current scope, so every request is refused.
+	 * Present only between an accepted root `SessionEnd(reason=clear|resume)` of the
+	 * current scope and the exact successor `SessionStart` that opens the next, or
+	 * (#839) during a start-only successor's own `SessionStart` dispatch. While present
+	 * the lane has NO current scope, so every request is refused.
 	 */
 	clear?: NativeMcpClearTransition;
 	revoked: boolean;
@@ -2774,7 +2784,7 @@ interface OwnedNativeMcpLane {
 interface OwnedNativeMcpLaneScope {
 	/** The one provider conversation this scope serves. */
 	readonly conversationId: string;
-	/** Aborted once when this scope ends (a proved clear, or the lane's revocation). */
+	/** Aborted once when this scope ends (a proved replacement, or the lane's revocation). */
 	readonly controller: AbortController;
 	/**
 	 * The scope's one exact-run object, created at its first proved call and handed to
@@ -2782,14 +2792,14 @@ interface OwnedNativeMcpLaneScope {
 	 */
 	runScope?: NativeMcpLaneRunScope;
 	/**
-	 * Present only for a scope opened by a proved Claude `/clear`: every `tools/call`
+	 * Present only for a scope opened by a proved Claude `/clear` or `/resume`: every `tools/call`
 	 * must consume one exact correlation recorded from this conversation's own
 	 * authenticated root `PreToolUse`, and discovery is metadata-only.
 	 */
 	readonly successor?: NativeMcpClearSuccessor;
 	/**
 	 * For a successor scope: the broker's opaque identity of the ONE authenticated
-	 * relay connection that was live across the clear. The scope is current only
+	 * relay connection that was live across the replacement. The scope is current only
 	 * while that exact connection still is.
 	 */
 	readonly connection?: object;
@@ -2800,6 +2810,24 @@ interface OwnedNativeMcpLaneScope {
 interface NativeMcpClearSuccessor {
 	/** Unconsumed correlations by provider tool-use id, in insertion order. */
 	readonly pending: Map<string, NativeMcpClearCorrelation>;
+	/**
+	 * #839: for a `/resume` back to a conversation this lane already served, the
+	 * earliest relay start ({@linkcode nativeMcpClearNow}'s clock) whose `PreToolUse`
+	 * may correlate: the later of the revisit's acceptance and that conversation's
+	 * previous scope end plus {@linkcode NATIVE_MCP_REVISIT_QUARANTINE_MS}. An edge
+	 * whose relay began earlier, or carries no stamp, may belong to the earlier
+	 * activation however late it arrives; it is spent. Absent for every other scope.
+	 */
+	readonly quarantineUntil?: number;
+	/**
+	 * #839: for the same revisit, the validated relay start of the accepted root
+	 * `SessionStart(source=resume)` that opened it. A root
+	 * `SessionEnd(reason=clear|resume)` of this conversation whose relay began
+	 * strictly earlier is the earlier activation's own end, delivered late: it is
+	 * dropped before the lane or the observer sees it. Absent (no valid start
+	 * stamp), no end is ever classified as stale.
+	 */
+	readonly revisitStartRelayAt?: number;
 }
 
 interface NativeMcpClearCorrelation {
@@ -2820,22 +2848,41 @@ interface NativeMcpToolDispatch {
 }
 
 /**
- * The accepted first half of a Claude `/clear` on one lane (#682): the root
- * `SessionEnd(reason=clear)` of the current scope's own conversation was
- * authenticated and the old scope already ended. Only the exact root
- * `SessionStart(source=clear)` that the run's observer accepts may open the next
- * scope; anything else revokes the lane.
+ * A Claude conversation replacement in progress on one lane (#682, #839). Either
+ * the accepted first half of a `/clear` or `/resume` — the root
+ * `SessionEnd(reason=clear|resume)` of the current scope's own conversation was
+ * authenticated and the old scope already ended — or a start-only successor staged
+ * during its own root `SessionStart` dispatch, with the old scope ended at that
+ * dispatch. Only the exact successor root `SessionStart` that the run's observer
+ * accepts may open the next scope; anything else revokes the lane.
  */
 interface NativeMcpClearTransition {
 	readonly endedConversationId: string;
-	/** The broker's identity of the authenticated relay connection live at the end. */
+	/** The broker's identity of the authenticated relay connection live at the end (or start-only start). */
 	readonly connection: object;
-	/** True only during the `SessionEnd(clear)` dispatch itself. */
+	/** True only during the `SessionEnd` dispatch itself. */
 	endDispatch: boolean;
-	/** True once the observer positively withdrew the ended identity in that dispatch. */
+	/**
+	 * True once the observer positively withdrew the ended identity in that dispatch.
+	 * A start-only successor (#839) sets it at staging: it has no end half, and with
+	 * `endDispatch` false any identity loss during its start dispatch still revokes.
+	 */
 	endAccepted: boolean;
-	/** The successor session id, only during its exact `SessionStart(clear)` dispatch. */
+	/** The successor session id, only during its exact successor `SessionStart` dispatch. */
 	startSessionId?: string;
+	/**
+	 * #839: the successor start's source. A `resume` successor may name a
+	 * conversation this lane already served (resuming back); a `clear` successor
+	 * must name a conversation it never served.
+	 */
+	startSource?: "clear" | "resume";
+	/** #839: the validated relay start of this exact successor start dispatch, if stamped. */
+	startRelayAt?: number;
+	/**
+	 * #839: the accepted end's reason, which the successor start's source must
+	 * match; absent for a start-only successor, which saw no end.
+	 */
+	readonly endReason?: "clear" | "resume";
 }
 
 /**
@@ -3293,8 +3340,23 @@ export const NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS = 4096;
  */
 export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
 
+/**
+ * #839: how long after a conversation's scope ended a `/resume` back to it grants no
+ * calls. Claude's hooks carry no activation identity, so a revisited scope admits a
+ * `PreToolUse` only by when its relay began ({@linkcode NativeHookEvent.relayStartedAtMs}),
+ * never by when the host processed it: bytes a relay already wrote can outlive the
+ * relay. Claude spawns a hook only while its conversation is current and kills it at
+ * {@linkcode NATIVE_HOOK_TIMEOUT_SECONDS}, so a relay of the earlier activation began
+ * within that limit of the old scope's end; the margin covers host scheduling. A
+ * revisit therefore needs a relay that began at or after both that end plus this
+ * window and the revisit's own acceptance. Every key spent before stays spent.
+ */
+export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
+
+
+/** The lane's clock: the machine-wide monotonic clock its relays stamp with. */
 function nativeMcpClearNow(): number {
-	return nativeMcpClearClockForTests?.() ?? performance.now();
+	return nativeMcpClearClockForTests?.() ?? nativeHookMonotonicMs();
 }
 
 /**
@@ -6738,10 +6800,15 @@ export class InstanceManager {
 		// An authenticated root Claude SessionEnd for the bound conversation ends the
 		// live session even though the observer keeps its id for restart: it ends MCP
 		// authority (#682), and changes nothing else about delivery or identity. The
-		// one exception is a proved `/clear`: the old conversation scope ends here at
-		// once, and only the exact successor start may open a fresh scope on the same
-		// transport (see #beforeNativeMcpClaudeHook).
+		// one exception is a proved `/clear` or `/resume` (#839): the old conversation
+		// scope ends here at once, and only the exact successor start may open a fresh
+		// scope on the same transport (see #beforeNativeMcpClaudeHook).
 		const lane = run.mcpLane;
+		if (lane !== undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {
+			// #839: the earlier activation's own end, delivered after the row returned to
+			// its conversation: neither the lane nor the observer may act on it.
+			return;
+		}
 		const clearPhase = lane !== undefined && event.backend === "claude"
 			? this.#beforeNativeMcpClaudeHook(record, run, lane, event)
 			: undefined;
@@ -7004,7 +7071,7 @@ export class InstanceManager {
 		record.nativeConversationLive = true;
 		// The MCP lane binds once to this run's first accepted proof and is revoked by
 		// any different one (#682); it never follows a conversation change, except the
-		// exact successor of a proved Claude `/clear`, which opens a fresh scope.
+		// exact successor of a proved Claude `/clear` or `/resume`, which opens a fresh scope.
 		this.#noteNativeMcpConversation(record, run, conversationId);
 		// A Claude inbox binding belongs to exactly one conversation (#682), and an
 		// accepted identity during a root SessionStart dispatch is that event's verdict.
@@ -8162,6 +8229,7 @@ export class InstanceManager {
 			revoked: false,
 			everBound: false,
 			retiredConversations: new Set(),
+			conversationEndedAt: new Map(),
 			spentToolUseIds: new Set(),
 			requiresOwnedBackend: backend === "codex",
 		};
@@ -8233,10 +8301,11 @@ export class InstanceManager {
 	/**
 	 * Bind this run's lane to its first accepted conversation proof, once; any later
 	 * accepted proof of a DIFFERENT conversation revokes it. The single exception is
-	 * the successor of a proved Claude `/clear` (#682): accepted during its exact root
-	 * `SessionStart(source=clear)` dispatch, on the same live launch and the same live
-	 * authenticated relay connection, naming a conversation this lane never served, it
-	 * opens a fresh scope on the SAME transport. Called only from the fenced identity
+	 * the successor of a proved Claude `/clear` (#682) or `/resume` (#839): accepted
+	 * during its exact root `SessionStart` dispatch, on the same live launch and the
+	 * same live authenticated relay connection (a `/clear` successor naming a
+	 * conversation this lane never served), it opens a fresh scope on the SAME
+	 * transport. Called only from the fenced identity
 	 * channel, after acceptance.
 	 */
 	#noteNativeMcpConversation(record: ManagedInstance, run: OwnedNativeStatusRun, conversationId: string): void {
@@ -8246,9 +8315,10 @@ export class InstanceManager {
 		}
 		const clear = lane.clear;
 		if (clear !== undefined) {
+			const served = lane.retiredConversations.has(conversationId);
 			if (clear.startSessionId === conversationId && clear.endAccepted
-				&& !lane.retiredConversations.has(conversationId)
-				&& lane.retiredConversations.size < NATIVE_MCP_CLEAR_MAX_CONVERSATIONS
+				&& (clear.startSource === "resume" ? served || lane.retiredConversations.size < NATIVE_MCP_CLEAR_MAX_CONVERSATIONS
+					: !served && lane.retiredConversations.size < NATIVE_MCP_CLEAR_MAX_CONVERSATIONS)
 				&& this.#nativeMcpLaneRunFencesHold(record, run, lane)
 				&& this.#nativeMcpLiveConnection(lane) === clear.connection) {
 				lane.clear = undefined;
@@ -8256,7 +8326,19 @@ export class InstanceManager {
 				lane.scope = {
 					conversationId,
 					controller: new AbortController(),
-					successor: { pending: new Map() },
+					successor: served
+						? {
+							pending: new Map(),
+							// A served conversation's scope always ended before; if its end
+							// were somehow unrecorded, the quarantine runs from now.
+							quarantineUntil: Math.max(
+								nativeMcpClearNow(),
+								(lane.conversationEndedAt.get(conversationId) ?? nativeMcpClearNow())
+									+ NATIVE_MCP_REVISIT_QUARANTINE_MS,
+							),
+							...(clear.startRelayAt === undefined ? {} : { revisitStartRelayAt: clear.startRelayAt }),
+						}
+						: { pending: new Map() },
 					connection: clear.connection,
 					ended: false,
 				};
@@ -8278,7 +8360,18 @@ export class InstanceManager {
 				}
 				lane.ownedBackend = resource;
 			}
-			lane.scope = { conversationId, controller: new AbortController(), ended: false };
+			// #839: the launch's expected `--resume` id proves the restore target, not that
+			// this start was the launch boundary (a missed first proof and an in-process
+			// resume back to it look the same), so a Claude restore's first scope admits
+			// calls only through exact per-call correlation, like a successor.
+			const correlateFirstResume = run.backend === "claude"
+				&& record.nativeResumeConversationId === conversationId;
+			lane.scope = {
+				conversationId,
+				controller: new AbortController(),
+				ended: false,
+				...(correlateFirstResume ? { successor: { pending: new Map() } } : {}),
+			};
 			lane.everBound = true;
 			lane.retiredConversations.add(conversationId);
 			return;
@@ -8908,6 +9001,7 @@ export class InstanceManager {
 			return;
 		}
 		scope.ended = true;
+		lane.conversationEndedAt.set(scope.conversationId, nativeMcpClearNow());
 		const successor = scope.successor;
 		if (successor !== undefined) {
 			const unconsumed = [...successor.pending.keys()];
@@ -8920,7 +9014,7 @@ export class InstanceManager {
 	}
 
 	/**
-	 * Whether this run may recover its lane across a Claude `/clear` (#682): a Claude
+	 * Whether this run may recover its lane across a Claude `/clear` or `/resume` (#682, #839): a Claude
 	 * lane (never an owned Codex one) whose run carries this launch's own verified CLI
 	 * version receipt at or above the clear recovery floor, whose given
 	 * scope is still exactly current, whose broker registration has ONE authenticated
@@ -8955,17 +9049,64 @@ export class InstanceManager {
 
 	/**
 	 * The lane's view of one authenticated Claude hook BEFORE the observer sees it
-	 * (#682). A root `SessionEnd` of the current scope's conversation either begins a
-	 * proved clear (reason `clear` on a recoverable run: the old scope ends at once,
-	 * the transport stays) or revokes the lane, as before. While a clear is pending,
-	 * only the exact root `SessionStart(source=clear)` naming a conversation this lane
-	 * never served, in its canonical workspace, over the same live relay connection,
-	 * may proceed; a late delivery of the ended conversation changes nothing, and
-	 * anything else revokes. A root `SessionStart(source=clear)` WITHOUT an accepted
-	 * pending clear — including on a lane that never bound, whose earlier proof was
-	 * missed — is terminal, as is a root `SessionEnd(reason=clear)` on such a lane.
-	 * Answers which clear dispatch, if any, this event is.
+	 * (#682, #839). A root `SessionEnd` of the current scope's conversation either
+	 * begins a proved replacement (reason `clear` or `resume` on a recoverable run: the
+	 * old scope ends at once, the transport stays) or revokes the lane, as before.
+	 * While a replacement is pending, only the exact root `SessionStart` with source
+	 * `clear` (naming a conversation this lane never served) or `resume`, in its
+	 * canonical workspace, over the same live relay connection, may proceed; a late
+	 * NON-lifecycle delivery of the ended conversation changes nothing, and anything
+	 * else — a root `SessionStart` naming the ended conversation included — revokes.
+	 * Without a pending replacement, such a root `SessionStart` naming a different
+	 * conversation on a bound, recoverable lane is a start-only successor (#839). A
+	 * root `SessionStart(source=clear)` this lane cannot accept — including on a lane
+	 * that never bound, whose earlier proof was missed — is terminal, as is a root
+	 * `SessionEnd(reason=clear)` on such a lane.
+	 * Answers which replacement dispatch, if any, this event is.
 	 */
+	/**
+	 * #839: true only for a provably stale end in a revisited conversation: a root
+	 * Claude `SessionEnd(reason=clear|resume)` naming the current revisit scope's
+	 * conversation whose relay began, by its own stamp, strictly before the relay of
+	 * the resume start that opened that scope. That conversation's earlier activation
+	 * ended exactly that way, and a relay killed at Claude's hook timeout cannot
+	 * retract bytes it already wrote. Host acceptance is not the cutoff: a start
+	 * whose relay timed out can still be buffered while a genuine end of the new
+	 * visit has already begun its own relay. The same holds while that revisit's
+	 * genuine end has already closed its scope and the accepted replacement waits
+	 * for its successor start, on the same run and the same live connection: an
+	 * older end must not cancel that pending successor. Anything ambiguous (either
+	 * stamp missing, a stamp from the future, another reason, or any other scope)
+	 * is not stale and keeps its ordinary fail-closed handling.
+	 */
+	#nativeMcpStaleRevisitEnd(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+		event: NativeHookEvent,
+	): boolean {
+		if (event.backend !== "claude" || event.hook_event_name !== "SessionEnd" || event.agent_id !== undefined
+			|| (event.reason !== "clear" && event.reason !== "resume")) {
+			return false;
+		}
+		let scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		const clear = lane.clear;
+		const ended = lane.scope;
+		if (scope === undefined && ended?.ended === true && clear !== undefined
+			&& clear.endReason !== undefined && clear.endAccepted && !clear.endDispatch
+			&& clear.startSessionId === undefined && clear.endedConversationId === ended.conversationId
+			&& this.#nativeMcpLaneRunFencesHold(record, run, lane)
+			&& this.#nativeMcpLiveConnection(lane) === clear.connection) {
+			// The revisit's genuine end already closed it; its successor is pending.
+			scope = ended;
+		}
+		const startRelayAt = scope?.successor?.revisitStartRelayAt;
+		const started = event.relayStartedAtMs;
+		return scope !== undefined && startRelayAt !== undefined && event.session_id === scope.conversationId
+			&& started !== undefined && Number.isSafeInteger(started) && started >= 0
+			&& started < startRelayAt && started <= nativeMcpClearNow();
+	}
+
 	#beforeNativeMcpClaudeHook(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,
@@ -8976,21 +9117,41 @@ export class InstanceManager {
 			return undefined;
 		}
 		const root = event.agent_id === undefined;
+		const sessionId = event.session_id;
+		// #839: a root SessionStart that replaces the conversation in the live process.
+		const successorSource = root && event.hook_event_name === "SessionStart"
+			&& (event.source === "clear" || event.source === "resume")
+			? event.source
+			: undefined;
+		// #839: a resume start's own relay stamp, kept only when it is a valid reading
+		// no later than now; it later bounds which end of that conversation is stale.
+		const stamp = event.relayStartedAtMs;
+		const startRelayAt = successorSource === "resume" && stamp !== undefined
+			&& Number.isSafeInteger(stamp) && stamp >= 0 && stamp <= nativeMcpClearNow()
+			? stamp
+			: undefined;
+		const successorEligible = (): boolean => successorSource !== undefined
+			&& isNativeConversationId(sessionId)
+			// A `/clear` successor is always a conversation this lane never served; a
+			// `/resume` may return to one it served before.
+			&& (successorSource === "resume" || !lane.retiredConversations.has(sessionId))
+			// #682: the exact Windows callback run applies ONLY its resolution rule (an
+			// exact spelling that no longer resolves to the canonical workspace is
+			// refused, as callback correlation refuses it); every other run keeps the
+			// exact comparison.
+			&& (record.nativeWindowsClaudeCustody?.callback?.statusRun === run
+				? nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)
+				: event.cwd === lane.workspace);
 		const clear = lane.clear;
 		if (clear !== undefined) {
-			const sessionId = event.session_id;
-			if (root && event.hook_event_name === "SessionStart" && event.source === "clear"
-				&& isNativeConversationId(sessionId) && !lane.retiredConversations.has(sessionId)
-				// #682: the exact Windows callback run applies ONLY its resolution rule (an
-				// exact spelling that no longer resolves to the canonical workspace is
-				// refused, as callback correlation refuses it); every other run keeps the
-				// exact comparison.
-				&& (record.nativeWindowsClaudeCustody?.callback?.statusRun === run
-					? nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)
-					: event.cwd === lane.workspace)
+			// The ended conversation is never its own successor: a root SessionStart
+			// naming it (a late copy of an earlier start) is terminal below, as before.
+			if (successorEligible() && clear.endReason === successorSource && sessionId !== clear.endedConversationId
 				&& this.#nativeMcpLaneRunFencesHold(record, run, lane)
 				&& this.#nativeMcpLiveConnection(lane) === clear.connection) {
 				clear.startSessionId = sessionId;
+				clear.startSource = successorSource;
+				clear.startRelayAt = startRelayAt;
 				return "start";
 			}
 			if (sessionId !== undefined && sessionId === clear.endedConversationId
@@ -9005,9 +9166,41 @@ export class InstanceManager {
 			return undefined;
 		}
 		const scope = lane.scope;
+		if (successorSource !== undefined && scope !== undefined && !scope.ended
+			&& sessionId !== scope.conversationId && successorEligible()) {
+			// #839: a start-only successor. A `/resume` (or a `/clear` whose end this
+			// lane never saw) proves its replacement conversation by its own root
+			// SessionStart, accepted during this exact dispatch on the same live launch
+			// and the same live authenticated relay connection — the proof a fresh
+			// launch resuming that conversation would give. The old scope ends at once;
+			// the transport stays. A start the observer does not accept still revokes.
+			const connection = this.#nativeMcpClearRecoverable(record, run, lane, scope);
+			if (connection !== undefined) {
+				this.#endNativeMcpLaneScope(lane, scope);
+				lane.clear = {
+					endedConversationId: scope.conversationId,
+					connection,
+					endDispatch: false,
+					endAccepted: true,
+					startSessionId: sessionId,
+					startSource: successorSource,
+					...(startRelayAt === undefined ? {} : { startRelayAt }),
+				};
+				return "start";
+			}
+		}
+		// #839: on a lane that never bound, a `SessionStart(source=resume)` is an
+		// ordinary first proof ONLY as this launch's own resume — the exact conversation
+		// the host passed to `--resume`, before the row confirmed any conversation.
+		// Anything else may be an in-process replacement after a missed first proof.
+		const launchResume = record.nativeResumeConversationId !== undefined
+			&& record.nativeConversationConfirmed !== true
+			&& sessionId === record.nativeResumeConversationId;
 		if (root && ((event.hook_event_name === "SessionStart" && event.source === "clear")
-			|| (scope === undefined && event.hook_event_name === "SessionEnd" && event.reason === "clear"))) {
-			// A clear this lane did not accept end to end: never a first (ungated) bind.
+			|| (scope === undefined && event.hook_event_name === "SessionStart" && event.source === "resume" && !launchResume)
+			|| (scope === undefined && event.hook_event_name === "SessionEnd"
+				&& (event.reason === "clear" || event.reason === "resume")))) {
+			// A replacement this lane could not accept: never a first (ungated) bind.
 			this.#revokeNativeMcpLane(lane);
 			return undefined;
 		}
@@ -9015,7 +9208,10 @@ export class InstanceManager {
 			|| event.session_id !== scope.conversationId) {
 			return undefined;
 		}
-		const connection = event.reason === "clear"
+		// The observer withdraws the identity only for an end that replaces the
+		// conversation in the live process (`clear`, `resume`); any other end closes it.
+		const endReason = event.reason === "clear" || event.reason === "resume" ? event.reason : undefined;
+		const connection = endReason !== undefined
 			? this.#nativeMcpClearRecoverable(record, run, lane, scope)
 			: undefined;
 		if (connection !== undefined) {
@@ -9025,6 +9221,7 @@ export class InstanceManager {
 				connection,
 				endDispatch: true,
 				endAccepted: false,
+				endReason,
 			};
 			return "end";
 		}
@@ -9178,6 +9375,17 @@ export class InstanceManager {
 				}
 				if (lane.spentToolUseIds.has(toolUseId) || successor.pending.has(toolUseId)) {
 					successor.pending.delete(toolUseId);
+					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
+					return;
+				}
+				const relayStarted = event.relayStartedAtMs;
+				if (successor.quarantineUntil !== undefined
+					&& (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
+						|| relayStarted < successor.quarantineUntil || relayStarted > nativeMcpClearNow())) {
+					// #839: in a revisited conversation only an edge whose relay began after
+					// the quarantine and after this revisit can be this activation's; a late
+					// arrival never makes an older edge fresh. It grants nothing and is
+					// spent; the transport stays.
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}

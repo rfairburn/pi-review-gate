@@ -711,7 +711,7 @@ async function startTask(harness: Harness, rowId: string, title: string) {
   assert.deepEqual(listed.map((tool) => tool.name), harness.manager.nativeCodexCallbackSender(rowId) === undefined ? BASELINE_TOOLS : WITH_WATCH);
   acquiring.abort();
   const starting = new AbortController();
-  const started = await endpoint.callTool({ name: "SubtasksStart", arguments: { tasks: [queuedTask(title)] }, signal: starting.signal });
+  const started = await endpoint.callTool({ name: "SubtasksStart", arguments: { tasks: [queuedTask(title)] }, threadId: THREAD_A, signal: starting.signal });
   assert.equal(started?.isError, false, text(started));
   starting.abort();
   const manager = harness.owners.managers.at(-1)!;
@@ -821,7 +821,7 @@ test("end to end: a current Codex run arms one Watch whose checkpoint takes the 
   const executionId = executionOf(manager, task.taskId);
   const endpoint = harness.endpoints.get(a.id)!;
 
-  const armed = await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId, after: "1s" }, signal: request().signal });
+  const armed = await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId, after: "1s" }, threadId: THREAD_A, signal: request().signal });
   assert.equal(armed?.isError, false, text(armed));
   assert.match(text(armed), new RegExp(`^SubtasksWatch armed for ${executionId}; if work is still active after 1s, one checkpoint notification will trigger a turn\\.`), "the canonical Pi Watch wording");
   assert.deepEqual([...armedWatches(manager).keys()], [executionId], "one watch, on the controller's own timer");
@@ -840,7 +840,7 @@ test("end to end: a current Codex run arms one Watch whose checkpoint takes the 
   assert.equal(task.state === "landed", false, "the checkpoint changed no work");
 
   // A later watch is superseded by the canonical completion: it never fires.
-  const rearmed = await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId, after: "1h" }, signal: request().signal });
+  const rearmed = await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId, after: "1h" }, threadId: THREAD_A, signal: request().signal });
   assert.equal(rearmed?.isError, false, text(rearmed));
   assert.equal(armedWatches(manager).size, 1);
   writeFileSync(scratch.release, "go\n");
@@ -964,7 +964,7 @@ test("an unverified or unsupported receipt authorizes no sender; Claude launches
   // Without a verified sender Watch is neither listed (startTask) nor armed.
   const declinedManager = harness.owners.managers.at(-1)!;
   const refused = await harness.endpoints.get(declined.id)!.callTool({
-    name: "SubtasksWatch", arguments: { executionId: executionOf(declinedManager, sinkTask.taskId), after: "1s" }, signal: request().signal,
+    name: "SubtasksWatch", arguments: { executionId: executionOf(declinedManager, sinkTask.taskId), after: "1s" }, threadId: THREAD_A, signal: request().signal,
   });
   assert.equal(refused?.isError, true);
   assert.match(text(refused), /SubtasksWatch is not allowed by this owner's live call policy/);
@@ -1254,7 +1254,7 @@ test("candidate seam: a platform-declined run has no sender or Watch until its o
   const manager = harness.owners.managers.at(-1)!;
   const endpoint = harness.endpoints.get(a.id)!;
   const executionId = executionOf(manager, task.taskId);
-  const refused = await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId, after: "1s" }, signal: request().signal });
+  const refused = await endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId, after: "1s" }, threadId: THREAD_A, signal: request().signal });
   assert.equal(refused?.isError, true);
   assert.match(text(refused), /SubtasksWatch is not allowed by this owner's live call policy/);
   assert.equal(armedWatches(manager).size, 0, "Watch is never armed before proof");
@@ -1549,7 +1549,7 @@ test("cold single list: exactly one tools/list after the genuine version handsha
   const ready = await row.lease.relayed!.readiness;
   let lists = 0;
   const call = (name: string, args: Record<string, unknown>) =>
-    endpoint.callTool({ name, arguments: args, signal: request().signal });
+    endpoint.callTool({ name, arguments: args, threadId: THREAD_A, signal: request().signal });
 
   const { tui, rpc } = await genuineTui(scratch, ready, row.lease.token);
   await rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
@@ -1616,7 +1616,7 @@ test("cold single list: the early catalog is the baseline before the handshake, 
   await rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
   assert.deepEqual(await names(), EARLY_WITH_WATCH);
   await assert.rejects(
-    endpoint.callTool({ name: "SubtasksStart", arguments: { tasks: [queuedTask("too early")] }, signal: request().signal }),
+    endpoint.callTool({ name: "SubtasksStart", arguments: { tasks: [queuedTask("too early")] }, threadId: THREAD_A, signal: request().signal }),
     /no current proved conversation/,
   );
   assert.deepEqual(await names(), EARLY_WITH_WATCH, "a refused call never withdraws the early catalog");
@@ -1626,7 +1626,7 @@ test("cold single list: the early catalog is the baseline before the handshake, 
   assert.deepEqual(await names(), EARLY_WITH_WATCH, "the same early catalog until the lane binds");
   assert.equal(harness.manager.nativeCodexCallbackSender(row.id), undefined, "the lane has not bound a conversation");
   await assert.rejects(
-    endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId: "none", after: "1s" }, signal: request().signal }),
+    endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId: "none", after: "1s" }, threadId: THREAD_A, signal: request().signal }),
     /no current proved conversation/,
   );
   assert.equal(harness.owners.created.length, 0, "nothing reached an owner");
@@ -1671,7 +1671,7 @@ test("cold single list: the early Watch needs the exact supported handshake of t
   // It never makes a sender, and no call is admitted.
   assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined);
   await assert.rejects(
-    endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId: "none", after: "1s" }, signal: request().signal }),
+    endpoint.callTool({ name: "SubtasksWatch", arguments: { executionId: "none", after: "1s" }, threadId: THREAD_A, signal: request().signal }),
     /no current proved conversation/,
   );
   assert.equal(harness.owners.created.length, 0);
@@ -1686,7 +1686,7 @@ test("cold single list: the early Watch needs the exact supported handshake of t
   assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined, "no root-bound handshake: no sender");
   const manager = harness.owners.managers.at(-1)!;
   const refused = await endpoint.callTool({
-    name: "SubtasksWatch", arguments: { executionId: executionOf(manager, task.taskId), after: "1s" }, signal: request().signal,
+    name: "SubtasksWatch", arguments: { executionId: executionOf(manager, task.taskId), after: "1s" }, threadId: THREAD_A, signal: request().signal,
   });
   assert.equal(refused?.isError, true);
   assert.match(text(refused), /SubtasksWatch is not allowed by this owner's live call policy/);
@@ -1736,7 +1736,7 @@ test("cold single list: unchanged off the seam — other probe outcomes, the Lin
   assert.deepEqual(await listNames(on, verified.id), EARLY_WITH_WATCH);
   assert.equal(verified.lease.discoveryVersionReads, 0);
   await assert.rejects(
-    on.endpoints.get(verified.id)!.callTool({ name: "SubtasksWatch", arguments: { executionId: "none", after: "1s" }, signal: request().signal }),
+    on.endpoints.get(verified.id)!.callTool({ name: "SubtasksWatch", arguments: { executionId: "none", after: "1s" }, threadId: THREAD_A, signal: request().signal }),
     /no current proved conversation/,
   );
   // Claude never reads a Codex proof and keeps its baseline here (no inbox receipt).
@@ -1783,7 +1783,7 @@ test("candidate startup list: the genuine TUI's one tools/list after the lane bo
   const ready = await row.lease.relayed!.readiness;
   let lists = 0;
   const call = (name: string, args: Record<string, unknown>) =>
-    endpoint.callTool({ name, arguments: args, signal: request().signal });
+    endpoint.callTool({ name, arguments: args, threadId: THREAD_A, signal: request().signal });
 
   // The real startup ordering: handshake, the root's thread/start, then the lane binds A.
   const { tui, rpc } = await genuineTui(scratch, ready, row.lease.token);
@@ -2035,7 +2035,7 @@ test("probe candidate startup list: the genuine TUI's one tools/list after the l
   const ready = await row.lease.relayed!.readiness;
   let lists = 0;
   const call = (name: string, args: Record<string, unknown>) =>
-    endpoint.callTool({ name, arguments: args, signal: request().signal });
+    endpoint.callTool({ name, arguments: args, threadId: THREAD_A, signal: request().signal });
 
   // The real Linux 0.171.0 ordering: handshake, the root's thread/start, then the lane binds A.
   const { tui, rpc } = await genuineTui(scratch, ready, row.lease.token);

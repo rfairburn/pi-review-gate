@@ -39,7 +39,9 @@ dates.
   sender: no completion turns, and `SubtasksWatch` was refused by the live
   call policy. On Windows custody rows, a proved root `SessionStart` now
   re-confirms the same conversation during its own dispatch, so the host
-  rebinds the sender from that hook's candidate. Linux and macOS, where
+  rebinds the sender from that hook's candidate. The working sender stays
+  until that candidate's fresh credit arrives, so a hook whose candidate never
+  reaches the supervisor leaves it current. Linux and macOS, where
   compaction never replaced the sender, keep their existing same-conversation
   behavior. An unproved boundary still withdraws the identity.
 

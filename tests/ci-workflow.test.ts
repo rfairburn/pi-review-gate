@@ -460,16 +460,16 @@ test("full-suite always provides the Pi agent-core runtime for the native outer-
   const manifest = JSON.parse(readFileSync(join(projectRoot, "scripts", "ci", "pi-agent-runtime", "package.json"), "utf8")) as {
     dependencies?: Record<string, string>;
   };
-  assert.equal(manifest.dependencies?.["@earendil-works/pi-agent-core"], "1.6.0",
-    "the runtime must be pinned to exact Pi 1.6.0 in the canonical manifest");
+  assert.equal(manifest.dependencies?.["@earendil-works/pi-agent-core"], "1.7.0",
+    "the runtime must be pinned to exact Pi 1.7.0 in the canonical manifest");
   const lock = JSON.parse(readFileSync(join(projectRoot, "scripts", "ci", "pi-agent-runtime", "package-lock.json"), "utf8")) as {
     packages?: Record<string, { version?: string }>;
   };
   assert.equal(lock.packages?.["node_modules/@earendil-works/pi-agent-core"]?.version,
     manifest.dependencies?.["@earendil-works/pi-agent-core"],
     "the lock must freeze the exact pinned runtime version, not a drifted one");
-  assert.equal(lock.packages?.["node_modules/@earendil-works/pi-agent-core"]?.version, "1.6.0",
-    "the lock must freeze exact Pi 1.6.0, not a drifted version");
+  assert.equal(lock.packages?.["node_modules/@earendil-works/pi-agent-core"]?.version, "1.7.0",
+    "the lock must freeze exact Pi 1.7.0, not a drifted version");
   assert.match(full, /PI_BROWSER_AGENT_RUNTIME=\$RUNNER_TEMP\/pi-agent-runtime\/node_modules\/@earendil-works\/pi-agent-core\/dist\/index\.js/,
     "the regression points at the installed agent-core entry, not a mock");
   assert.doesNotMatch(full, /continue-on-error/, "the runtime step must not be an optional skip");
@@ -1644,13 +1644,13 @@ test("engine floor, CI minimum, and locked Pi fixtures stay consistent", () => {
   assert.match(source, /^          node-version: 22\.23\.5$/m,
     "the native Windows floor job must exercise the same patched Node 22 engine floor");
   // The independently useful agent-core fixture stays pinned to its own verified
-  // Pi 1.6.0 release; the full UI fixture tracks the alpha's Pi 1.7.0 pin, above
+  // Pi 1.7.0 release; the full UI fixture tracks the alpha's Pi 1.7.0 pin, above
   // its stable 1.0.4 minimum.
   const agentManifest = JSON.parse(
     readFileSync(join(projectRoot, "scripts", "ci", "pi-agent-runtime", "package.json"), "utf8"),
   ) as { dependencies?: Record<string, string> };
-  assert.equal(agentManifest.dependencies?.["@earendil-works/pi-agent-core"], "1.6.0",
-    "the agent-core runtime must stay pinned to the exact Pi 1.6.0 release");
+  assert.equal(agentManifest.dependencies?.["@earendil-works/pi-agent-core"], "1.7.0",
+    "the agent-core runtime must stay pinned to the exact Pi 1.7.0 release");
   assert.equal(readPiUiRuntimeManifest().dependencies?.["@earendil-works/pi-coding-agent"], "1.7.0",
     "the Pi UI runtime must stay pinned to the exact Pi 1.7.0 release");
   // The sidebar's managed fallback default, the shipped TUI alias, and the

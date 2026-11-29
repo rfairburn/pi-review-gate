@@ -30,6 +30,16 @@ dates.
   only the controller's retry guidance and `SubtasksInspect`, and the generic
   refusal still discloses no foreign gate detail. Recovery advice for every
   other action is unchanged.
+- **Claude callbacks survive auto-compaction (#839):** Claude Code's
+  compaction re-runs the root `SessionStart` hook (`source: "compact"`) for
+  the same conversation. On Windows, that hook hands the custody supervisor a
+  new callback candidate, which ends the old binding. The Claude status
+  observer did not report a conversation id the host already held, so the
+  host never bound the new candidate. The row was left with no delivery
+  sender: no completion turns, and `SubtasksWatch` was refused by the live
+  call policy. A proved root `SessionStart` now re-confirms the same
+  conversation during its own dispatch, so the host rebinds the sender from
+  that hook's candidate. An unproved boundary still withdraws the identity.
 
 ## [0.1.0-dev.341]
 

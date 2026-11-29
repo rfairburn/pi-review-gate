@@ -1320,7 +1320,11 @@ export class NativeClaudeAcquisitionController {
       this.#boundIdentity = this.#provesRootContext(event) ? eventSession : null;
       this.#identitySuspended = false;
       this.#conversationEnded = false;
-      this.#syncIdentity();
+      // #839: a proved root start of the SAME conversation (auto-compaction's
+      // `source: "compact"`, for example) re-confirms the identity during this
+      // dispatch. That re-confirmation is what lets the owner rebind the callback
+      // sender this very hook's new supervisor candidate replaced.
+      this.#syncIdentity(true);
     } else if (isRoot
       && this.#boundIdentity !== null
       && this.#sessionId !== null
@@ -1796,10 +1800,12 @@ export class NativeClaudeAcquisitionController {
    * Bring the owner's view of this run's identity in line with the current root
    * binding: the proved UUID, or an explicit `null` only when something this
    * controller previously reported is no longer current. A value the owner
-   * already accepted is never sent twice, and an unproved binding that was never
-   * reported sends nothing.
+   * already accepted is never sent twice, except that `reconfirm` (a proved root
+   * `SessionStart` of the same conversation, #839) offers it once more, with no
+   * effect on the title ledger. An unproved binding that was never reported
+   * sends nothing.
    */
-  #syncIdentity(): void {
+  #syncIdentity(reconfirm = false): void {
     if (this.#disposed) return;
     const target = this.#identitySuspended ? null : this.#boundIdentity;
     if (target === null) {
@@ -1826,6 +1832,8 @@ export class NativeClaudeAcquisitionController {
     }
     if (target === this.#reportedIdentity) {
       this.#identityOfferPending = false;
+      // The owner already holds this id, so its answer changes nothing here.
+      if (reconfirm) this.#offerIdentity(target);
       return;
     }
     // A proved conversation is the boundary that says which conversation the bound

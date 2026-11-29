@@ -7368,13 +7368,35 @@ test("restoration: activation, then the run's own root resume of the expected id
   assert.ok(h.snapshots.slice(0, -1).every(isAllUnknown), "nothing was stated before the proof");
   assert.deepEqual(h.gaps, []);
 
-  // A repeat of the same boundary re-proves the same id: never a duplicate report,
-  // and it neither resets nor re-mints the baseline. A repeated activation is inert.
+  // A repeat of the same boundary re-proves the same id: it is re-confirmed once
+  // (#839), and it neither resets nor re-mints the baseline. A repeated activation is inert.
   h.hook("SessionStart", { source: "resume", cwd: workspace });
   h.controller.observeOwnedStartup();
   await settle(30);
-  assert.deepEqual(identity.calls, [SESSION]);
+  assert.deepEqual(identity.calls, [SESSION, SESSION]);
   assert.ok(isOwnedBaseline(h.latest()));
+  h.controller.dispose();
+});
+
+test("#839: auto-compaction's root SessionStart re-confirms the same conversation during that dispatch; an unproved one withdraws it", async () => {
+  const workspace = await makeWorkspace();
+  const elsewhere = await makeWorkspace();
+  const identity = identityRecorder();
+  const h = await restoredHarness(workspace, identity);
+  h.hook("SessionStart", { source: "resume", cwd: workspace });
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  assert.deepEqual(identity.calls, [SESSION]);
+
+  // The compaction boundary is a proved root start of the SAME conversation: the
+  // owner hears the same id again, synchronously, inside that hook's dispatch.
+  h.hook("SessionStart", { source: "compact", cwd: workspace });
+  assert.deepEqual(identity.calls, [SESSION, SESSION]);
+  // A child's compaction never touches the root identity.
+  h.hook("SessionStart", { source: "compact", cwd: workspace, agent_id: "agent-1" });
+  assert.deepEqual(identity.calls, [SESSION, SESSION]);
+  // An unproved compaction boundary (another workspace) still withdraws it.
+  h.hook("SessionStart", { source: "compact", cwd: elsewhere });
+  assert.deepEqual(identity.calls, [SESSION, SESSION, null]);
   h.controller.dispose();
 });
 
@@ -7910,7 +7932,9 @@ test("switches: a proved root boundary after the restored id follows it; an unpr
   const beforeEnd = identity.calls.length;
   assert.deepEqual(identity.calls.at(-1), SESSION);
   h.hook("SessionStart", { source: "resume", cwd: workspace });
-  assert.equal(identity.calls.length, beforeEnd, "the same conversation again is no new report");
+  // #839: the same conversation's proved root start re-confirms (never withdraws) it.
+  assert.equal(identity.calls.length, beforeEnd + 1);
+  assert.deepEqual(identity.calls.at(-1), SESSION, "the same conversation again is re-confirmed, not changed");
   // A clear's end states the conversation is being replaced in this live process.
   h.hook("SessionEnd", { reason: "clear" });
   assert.deepEqual(identity.calls.at(-1), null);

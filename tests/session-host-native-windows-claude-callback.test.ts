@@ -816,6 +816,39 @@ test("/clear revokes the old authority at once; the successor binds only through
   assert.deepEqual(h.supervisor.sends, ["wake B"]);
 });
 
+for (const order of ["root start first", "candidate first"] as const) {
+  test(`a compaction restart of the same conversation rebinds a fresh sender (${order})`, async (t) => {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    const id = await launchClaude(h);
+    rootStart(h, id, SESSION_A);
+    await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+    const first = await boundSender(h, id, SESSION_A);
+
+    // Claude Code's auto-compaction re-runs the root SessionStart hook for the SAME
+    // conversation, so the supervisor receives a new candidate (which ends its bound
+    // one) and the host receives the same session id with source "compact".
+    if (order === "root start first") {
+      rootStart(h, id, SESSION_A, { source: "compact" });
+      await h.supervisor.line(`SUP_CAND 2 ${SESSION_A}`);
+    } else {
+      await h.supervisor.line(`SUP_CAND 2 ${SESSION_A}`);
+      rootStart(h, id, SESSION_A, { source: "compact" });
+    }
+    await waitFor(() => {
+      const sender = h.manager.nativeClaudeInboxSender(id);
+      return sender !== undefined && sender !== first;
+    }, "a fresh sender binds after compaction");
+    const second = h.manager.nativeClaudeInboxSender(id)!;
+    assert.equal(second.conversationId, SESSION_A);
+    assert.equal(count(h.supervisor.commands(), "BIND 2\n"), 1, "exactly one BIND for the compaction candidate");
+    assert.equal(first.isCurrent(), false);
+    assert.equal(second.isCurrent(), true);
+    assert.equal((await sendClaudeInboxMessage(second.capability, "wake after compact")).disposition, "sent_unconfirmed");
+    assert.deepEqual(h.supervisor.sends, ["wake after compact"]);
+  });
+}
+
 test("wrong, unrelated, or unproved hooks never bind; STALE and UNKNOWN end authority without a retry", async (t) => {
   const h = makeHarness();
   t.after(() => h.dispose());

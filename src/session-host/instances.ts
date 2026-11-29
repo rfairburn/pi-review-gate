@@ -129,6 +129,7 @@ import type {
 	NativeHookArtifactLease,
 	NativeHookLaunchOutcome,
 } from "./native-hook-launch-prep";
+import { NATIVE_HOOK_TIMEOUT_SECONDS } from "./native-hook-launch-prep";
 import type {
 	NativeHookBootstrap,
 	NativeHookEvent,
@@ -2751,6 +2752,12 @@ interface OwnedNativeMcpLane {
 	 */
 	readonly retiredConversations: Set<string>;
 	/**
+	 * #839: when (monotonic, {@linkcode nativeMcpClearNow}) each served conversation's
+	 * newest scope ended; a `/resume` back to it is quarantined from that moment.
+	 * Bounded by {@linkcode retiredConversations}.
+	 */
+	readonly conversationEndedAt: Map<string, number>;
+	/**
 	 * Every tool-use id a post-clear correlation of this lane ever recorded, consumed,
 	 * or invalidated, for the transport's whole lifetime: none is ever admitted again.
 	 * Bounded; reaching the bound revokes the lane rather than forgetting any.
@@ -2803,12 +2810,14 @@ interface NativeMcpClearSuccessor {
 	/** Unconsumed correlations by provider tool-use id, in insertion order. */
 	readonly pending: Map<string, NativeMcpClearCorrelation>;
 	/**
-	 * #839: true for a `/resume` back to a conversation this lane already served.
-	 * Claude's hooks carry no activation identity, so nothing tells this activation's
-	 * tool edges from a delayed edge of an earlier one: the scope keeps the transport
-	 * for a later replacement, but no `PreToolUse` ever correlates in it.
+	 * #839: for a `/resume` back to a conversation this lane already served, the
+	 * monotonic time ({@linkcode nativeMcpClearNow}) before which no `PreToolUse`
+	 * correlates: that conversation's previous scope end plus
+	 * {@linkcode NATIVE_MCP_REVISIT_QUARANTINE_MS}. Claude's hooks carry no activation
+	 * identity, so until then a tool edge may be a delayed edge of the earlier
+	 * activation; it is spent. Absent for every other scope.
 	 */
-	readonly revisit?: boolean;
+	readonly quarantineUntil?: number;
 }
 
 interface NativeMcpClearCorrelation {
@@ -3318,6 +3327,17 @@ export const NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS = 4096;
  * it is not recovered (the lane is revoked), so no retired id is ever forgotten.
  */
 export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
+
+/**
+ * #839: how long after a conversation's scope ended a `/resume` back to it grants no
+ * calls. Claude's hooks carry no activation identity, but every Claude hook this host
+ * registers runs under Claude's own {@linkcode NATIVE_HOOK_TIMEOUT_SECONDS} limit and
+ * fires only while its conversation is current. A hook of the earlier activation
+ * therefore reaches the host within that limit of the old scope's end, or never; the
+ * margin covers host scheduling. Past it, a revisited scope correlates like any
+ * successor, and every edge it saw earlier stays spent.
+ */
+export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
 
 
 function nativeMcpClearNow(): number {
@@ -8189,6 +8209,7 @@ export class InstanceManager {
 			revoked: false,
 			everBound: false,
 			retiredConversations: new Set(),
+			conversationEndedAt: new Map(),
 			spentToolUseIds: new Set(),
 			requiresOwnedBackend: backend === "codex",
 		};
@@ -8285,7 +8306,15 @@ export class InstanceManager {
 				lane.scope = {
 					conversationId,
 					controller: new AbortController(),
-					successor: served ? { pending: new Map(), revisit: true } : { pending: new Map() },
+					successor: served
+						? {
+							pending: new Map(),
+							// A served conversation's scope always ended before; if its end
+							// were somehow unrecorded, the quarantine runs from now.
+							quarantineUntil: (lane.conversationEndedAt.get(conversationId) ?? nativeMcpClearNow())
+								+ NATIVE_MCP_REVISIT_QUARANTINE_MS,
+						}
+						: { pending: new Map() },
 					connection: clear.connection,
 					ended: false,
 				};
@@ -8948,6 +8977,7 @@ export class InstanceManager {
 			return;
 		}
 		scope.ended = true;
+		lane.conversationEndedAt.set(scope.conversationId, nativeMcpClearNow());
 		const successor = scope.successor;
 		if (successor !== undefined) {
 			const unconsumed = [...successor.pending.keys()];
@@ -9272,10 +9302,10 @@ export class InstanceManager {
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}
-				if (successor.revisit === true) {
-					// #839: the hook protocol cannot tell this activation of a revisited
-					// conversation from an earlier one, so no edge grants authority here;
-					// it is spent. The transport stays for a later replacement.
+				if (successor.quarantineUntil !== undefined && nativeMcpClearNow() < successor.quarantineUntil) {
+					// #839: inside the quarantine a revisited conversation's edge may still
+					// be a delayed edge of its earlier activation: it grants nothing and is
+					// spent. Past it, no such edge can still arrive.
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}

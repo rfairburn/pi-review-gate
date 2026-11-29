@@ -29,10 +29,12 @@ dates.
   not its `SessionEnd(reason=resume)` arrived first. A `/clear` whose end the
   lane never saw now recovers the same way. As after `/clear`, each successor
   call still needs its own exact `PreToolUse`. A `/resume` back to a
-  conversation the row already served keeps the transport but grants no
-  calls until a later `/resume` or `/clear` to a conversation it never
-  served: Claude's hooks carry no activation identity, so a delayed hook from
-  that conversation's earlier activation cannot be told apart. The host's own
+  conversation the row already served works too, after a narrow quarantine:
+  for 15 seconds after the row left that conversation (Claude's 5-second hook
+  timeout plus a margin), its tool calls are refused, because Claude's hooks
+  carry no activation identity and a delayed hook from the earlier visit could
+  still arrive. A return after that, such as one 30 minutes later, has its
+  tools at once. The host's own
   `--resume` launch now also admits each call only through its exact
   `PreToolUse`, because a matching id proves the restore target, not that
   the start was the launch. A start the observer does not accept, a

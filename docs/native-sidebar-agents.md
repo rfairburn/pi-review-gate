@@ -1209,10 +1209,10 @@ arrived. Recovery tools operate on work owned by that conversation;
 reusing a sidebar row does not transfer old handles. On a supported, proved
 Claude `/clear` or `/resume`, the new conversation regains tool access without
 inheriting the old one's work. A `/resume` back to a conversation the row
-already ran keeps the connection, but its tool calls are refused until a later
-`/clear` or `/resume` to a conversation the row has not run: Claude's hooks
-cannot tell that conversation's new activity from delayed activity of its
-earlier visit. Configured Pi workers and in-scope Pi reviewers use the Pi
+already ran works the same way, except within 15 seconds of leaving it: Claude's
+hooks cannot tell that conversation's new activity from delayed activity of its
+earlier visit, so its tool calls are refused until that window has passed.
+Configured Pi workers and in-scope Pi reviewers use the Pi
 executable the host admitted, not a different `pi` found on `PATH`.
 
 Automatic completion delivery and one-shot `SubtasksWatch` depend on the exact

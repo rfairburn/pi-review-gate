@@ -10,6 +10,7 @@ import {
   InstanceManager,
   NATIVE_MCP_CLAUDE_CLEAR_RECOVERY_MIN_CLI_VERSION,
   NATIVE_MCP_CLEAR_CORRELATION_TTL_MS,
+  NATIVE_MCP_REVISIT_QUARANTINE_MS,
   NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS,
   type CreateInstanceOptions,
   type InstanceManagerOptions,
@@ -1673,35 +1674,67 @@ test("#839: a /resume whose SessionEnd(reason=resume) arrives first keeps the tr
 
 const UUID_E = "5c4b3a29-1807-4f6e-9d5c-4b3a29180716";
 
-test("#839: /resume back to a served conversation keeps the transport but grants no calls; /clear never may", async () => {
+test("#839: /resume back to a served conversation grants calls only after a narrow quarantine; /clear never may", async () => {
   await withHarness("resume-back", async (harness) => {
-    const row = await clearableClaude(harness);
-    const { source } = row;
-    startResume(row, harness, UUID_C);
-    await assertSuccessorServes(row, harness, UUID_C, "toolu_b1", "away to C");
-    // Back to B, which this lane served: the hooks carry no activation identity, so
-    // nothing tells B's new tool edges from a delayed edge of its first stretch.
-    startResume(row, harness, UUID_B);
-    assert.equal(source.releaseCount, 0, "the transport is kept for a later replacement");
-    assert.equal(harness.manager.readNativeConversationIdentity(row.id)?.conversationId, UUID_B);
-    const before = harness.delegate.calls.length;
-    await assertRefused(call(source), "an uncorrelated call is refused");
-    row.handlers.onEvent(hook({ hook_event_name: "UserPromptSubmit", session_id: UUID_B, prompt_id: "p-b-new" }));
-    row.handlers.onEvent(preToolUse(UUID_B, "toolu_b2", "Echo", { prompt_id: "p-b-new" }));
-    await assertRefused(callWith(source, "toolu_b2"), "even a fresh-looking prompt and edge grant nothing in a revisited scope");
-    row.handlers.onEvent(preToolUse(UUID_B, "toolu_b2", "Echo", { prompt_id: "p-b-new" }));
-    await assertRefused(callWith(source, "toolu_b2"), "and its key stays spent");
-    assert.equal(harness.delegate.calls.length, before, "nothing in the revisited scope reaches the delegate");
-    // A later replacement to a conversation the lane never served serves again.
-    startResume(row, harness, UUID_D);
-    await assertSuccessorServes(row, harness, UUID_D, "toolu_b3", "on to D");
-    endResume(row, UUID_D);
-    startResume(row, harness, UUID_E);
-    await assertSuccessorServes(row, harness, UUID_E, "toolu_b4", "on to E after an end");
-    // A /clear successor must still name a conversation the lane never served.
-    endClear(row, UUID_E);
-    startClear(row, harness, UUID_B);
-    assert.equal(source.releaseCount, 1, "a /clear back to a served conversation revokes");
+    let now = 1_000_000;
+    instancesTest.setNativeMcpClearClockForTests(() => now);
+    try {
+      assert.equal(NATIVE_MCP_REVISIT_QUARANTINE_MS, 15_000, "Claude's 5 s hook timeout plus a 10 s margin");
+      const row = await clearableClaude(harness);
+      const { source } = row;
+      startResume(row, harness, UUID_C);
+      await assertSuccessorServes(row, harness, UUID_C, "toolu_b1", "away to C");
+      // Back to B within the window: B's scope ended when the row left it, and a
+      // hook of that earlier activation may still be in flight.
+      now += 2_000;
+      startResume(row, harness, UUID_B);
+      assert.equal(source.releaseCount, 0, "the transport is kept");
+      assert.equal(harness.manager.readNativeConversationIdentity(row.id)?.conversationId, UUID_B);
+      const before = harness.delegate.calls.length;
+      await assertRefused(call(source), "an uncorrelated call is refused");
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_in_window"));
+      await assertRefused(callWith(source, "toolu_in_window"), "an edge inside the quarantine grants nothing");
+      // Just before the window closes, still refused.
+      now += NATIVE_MCP_REVISIT_QUARANTINE_MS - 2_000 - 1;
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_edge_of_window"));
+      await assertRefused(callWith(source, "toolu_edge_of_window"), "one millisecond before the window closes is still inside it");
+      assert.equal(harness.delegate.calls.length, before, "nothing inside the window reaches the delegate");
+      // Once the window has closed, B correlates like any successor; edges spent
+      // inside the window stay spent.
+      now += 1;
+      row.handlers.onEvent(preToolUse(UUID_B, "toolu_in_window"));
+      await assertRefused(callWith(source, "toolu_in_window"), "a key spent inside the window never revives");
+      await assertSuccessorServes(row, harness, UUID_B, "toolu_b2", "back to B after the window");
+      // A later replacement to a conversation the lane never served serves at once.
+      startResume(row, harness, UUID_D);
+      await assertSuccessorServes(row, harness, UUID_D, "toolu_b3", "on to D");
+      // A /clear successor must still name a conversation the lane never served.
+      endClear(row, UUID_D);
+      startClear(row, harness, UUID_B);
+      assert.equal(source.releaseCount, 1, "a /clear back to a served conversation revokes");
+    } finally {
+      instancesTest.setNativeMcpClearClockForTests(undefined);
+    }
+  }, CLEARABLE);
+});
+
+test("#839: a /resume back after a long time away has tool calls at once", async () => {
+  await withHarness("resume-back-later", async (harness) => {
+    let now = 1_000_000;
+    instancesTest.setNativeMcpClearClockForTests(() => now);
+    try {
+      const row = await clearableClaude(harness);
+      startResume(row, harness, UUID_C);
+      await assertSuccessorServes(row, harness, UUID_C, "toolu_l1", "away to C");
+      now += 30 * 60_000; // Thirty minutes on C.
+      startResume(row, harness, UUID_B);
+      await assertSuccessorServes(row, harness, UUID_B, "toolu_l2", "back to B thirty minutes later");
+      now += 30 * 60_000; // And back to C after thirty minutes on B.
+      startResume(row, harness, UUID_C);
+      await assertSuccessorServes(row, harness, UUID_C, "toolu_l3", "back to C thirty minutes later");
+    } finally {
+      instancesTest.setNativeMcpClearClockForTests(undefined);
+    }
   }, CLEARABLE);
 });
 
@@ -2378,7 +2411,7 @@ test("the real Claude observer: a same-session transcript rebind retires the old
   });
 });
 
-test("#839 the real Claude observer: hooks of an earlier activation, first seen after a /resume back, never reach the delegate", async () => {
+test("#839 the real Claude observer: hooks of an earlier activation, first seen after a quick /resume back, never reach the delegate", async () => {
   await withHarness("resume-back-real-observer", async (harness) => {
     const id = await createClaude(harness);
     const source = sourceFor(harness, id);
@@ -2403,35 +2436,54 @@ test("#839 the real Claude observer: hooks of an earlier activation, first seen 
         cwd: harness.workspace, ...(promptId === undefined ? {} : { prompt_id: promptId }),
       }));
 
-    start(UUID_B, tB, "startup");
-    assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "the real observer proved the startup");
-    start(UUID_C, tC, "resume");
-    assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, "the real observer followed /resume to C");
-    start(UUID_B, tB, "resume");
-    assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "and back to B");
-    assert.equal(source.releaseCount, 0, "both resumes keep the one transport");
-    const before = harness.delegate.calls.length;
+    let now = 1_000_000;
+    instancesTest.setNativeMcpClearClockForTests(() => now);
+    try {
+      start(UUID_B, tB, "startup");
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "the real observer proved the startup");
+      start(UUID_C, tC, "resume");
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_C, "the real observer followed /resume to C");
+      now += 1_000; // Back to B within the quarantine.
+      start(UUID_B, tB, "resume");
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B, "and back to B");
+      assert.equal(source.releaseCount, 0, "both resumes keep the one transport");
+      const before = harness.delegate.calls.length;
 
-    // A prompt and its tool hook from B's FIRST activation, neither delivered
-    // before the row left B, arrive only now: the real observer takes the prompt
-    // as a new boundary, so nothing in the hooks marks them as old.
-    prompt(UUID_B, tB, "p-b-first-activation");
-    pre(UUID_B, tB, "toolu_old_activation", "p-b-first-activation");
-    await assertRefused(callWith(source, "toolu_old_activation"), "a hook of an earlier activation is refused");
-    pre(UUID_B, tB, "toolu_old_unprompted");
-    await assertRefused(callWith(source, "toolu_old_unprompted"), "with or without a prompt");
-    await assertRefused(call(source), "and no uncorrelated call runs");
-    assert.equal(harness.delegate.calls.length, before, "stale or ambiguous proof never reaches the delegate");
+      // A prompt and its tool hook from B's FIRST activation, neither delivered
+      // before the row left B, arrive only now: the real observer takes the prompt
+      // as a new boundary, so nothing in the hooks marks them as old.
+      prompt(UUID_B, tB, "p-b-first-activation");
+      pre(UUID_B, tB, "toolu_old_activation", "p-b-first-activation");
+      await assertRefused(callWith(source, "toolu_old_activation"), "a hook of an earlier activation is refused");
+      pre(UUID_B, tB, "toolu_old_unprompted");
+      await assertRefused(callWith(source, "toolu_old_unprompted"), "with or without a prompt");
+      await assertRefused(call(source), "and no uncorrelated call runs");
+      assert.equal(harness.delegate.calls.length, before, "stale or ambiguous proof never reaches the delegate");
 
-    // A later replacement to a conversation the lane never served works again.
-    start(UUID_D, tD, "resume");
-    assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_D);
-    prompt(UUID_D, tD, "p-d");
-    pre(UUID_D, tD, "toolu_d", "p-d");
-    assert.deepEqual(await callWith(source, "toolu_d"), { content: [{ type: "text", text: `result for ${UUID_D}` }] },
-      "a fresh successor call on a never-served conversation works");
-    assert.equal(harness.delegate.calls.length, before + 1);
-    assert.equal(source.releaseCount, 0);
+      // Once the quarantine since B's earlier scope ended has passed, no hook of that
+      // activation can still arrive: a fresh turn of this activation works, and the
+      // keys spent inside the window stay spent.
+      now += NATIVE_MCP_REVISIT_QUARANTINE_MS;
+      prompt(UUID_B, tB, "p-b-second-activation");
+      pre(UUID_B, tB, "toolu_old_activation", "p-b-second-activation");
+      await assertRefused(callWith(source, "toolu_old_activation"), "a key spent inside the window never revives");
+      pre(UUID_B, tB, "toolu_b_after_window", "p-b-second-activation");
+      assert.deepEqual(await callWith(source, "toolu_b_after_window"), { content: [{ type: "text", text: `result for ${UUID_B}` }] },
+        "after the window, the revisited conversation's fresh call works");
+      assert.equal(harness.delegate.calls.length, before + 1);
+
+      // A later replacement to a conversation the lane never served works at once.
+      start(UUID_D, tD, "resume");
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_D);
+      prompt(UUID_D, tD, "p-d");
+      pre(UUID_D, tD, "toolu_d", "p-d");
+      assert.deepEqual(await callWith(source, "toolu_d"), { content: [{ type: "text", text: `result for ${UUID_D}` }] },
+        "a fresh successor call on a never-served conversation works");
+      assert.equal(harness.delegate.calls.length, before + 2);
+      assert.equal(source.releaseCount, 0);
+    } finally {
+      instancesTest.setNativeMcpClearClockForTests(undefined);
+    }
   }, {
     ...CLEARABLE,
     extra: { ...CLEARABLE.extra, nativeStatusObserverFactory: createNativeStatusObserverFactory() },

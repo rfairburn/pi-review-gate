@@ -15,6 +15,15 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.340]
+
+### Fixed
+
+- **Subtask landing in CRLF checkouts (#806):** ordinary reviewed landing and
+  force merge no longer report conflicts solely because Git checked out an LF
+  blob with CRLF line endings. Landed text follows the path's checkout line
+  endings; genuine edits still follow the existing conflict and resolution rules.
+
 ## [0.1.0-dev.339]
 
 ### Fixed

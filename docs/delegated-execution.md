@@ -828,6 +828,12 @@ worktrees are preserved for diagnosis. This is worktree and instruction
 isolation, not an OS sandbox — see
 [Security model](security-model.md#isolation-limits).
 
+Ordinary landing and force merge distinguish Git's checkout line-ending
+conversion from edits to the file. Landed text and materialized conflict
+markers follow the target path's Git line-ending settings, including explicit
+`eol` attributes. Binary and `-text` paths are not converted. This does not
+change when a genuine edit requires manual resolution.
+
 **Worker workspace contract**: Each managed worktree is a detached-HEAD worktree
 at a synthetic captured base commit whose tree already includes the target
 workspace's uncommitted content. The named issue branch

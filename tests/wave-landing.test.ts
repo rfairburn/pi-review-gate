@@ -121,6 +121,11 @@ test("native Windows wave landing applies a worker edit with handle-bound source
   const artifactDir = await mkTmp("pi-wl-win-artifact-");
   try {
     await git(["init", "--quiet"], sourceDir);
+    // This case pins line-ending behaviour: it asserts the landed file keeps the
+    // blob's exact LF bytes, so the runner's default `core.autocrlf` must not
+    // decide the outcome now that landing follows the checkout form Git would
+    // produce for the path.
+    await git(["config", "core.autocrlf", "false"], sourceDir);
     await writeFile(join(sourceDir, "readme.md"), "before\n", "utf8");
     await git(["add", "readme.md"], sourceDir);
     await git(["commit", "--quiet", "-m", "base"], sourceDir);
@@ -2243,4 +2248,266 @@ test("wave-landing — cat-file spawn error settles once and does not throw", as
 
   await settled;
   assert.equal(rejected, spawnError, "must reject with the spawn error");
+});
+
+// ── #806: Git-equivalent classification, byte-exact transactions ────────────
+
+test("wave landing — a historical CRLF index entry is not treated as the captured LF base", async (t) => {
+  for (const mode of ["core.autocrlf", "text=auto"] as const) {
+    await t.test(mode, async () => {
+      const artifactDir = await mkTmp("pi-wl-eol-stage0-");
+      const sourceDir = await mkTmp("pi-wl-eol-stage0-src-");
+      try {
+        await git(["init", "--quiet"], sourceDir);
+        // The repository stores line feeds; the checkout works in carriage
+        // returns, through either of the two auto modes.
+        if (mode === "core.autocrlf") {
+          await git(["config", "core.autocrlf", "true"], sourceDir);
+        } else {
+          await writeFile(join(sourceDir, ".gitattributes"), "* text=auto\n", "utf8");
+          await git(["add", ".gitattributes"], sourceDir);
+        }
+        await writeFile(join(sourceDir, "readme.md"), "base\n", "utf8");
+        await git(["add", "readme.md"], sourceDir);
+        await git(["commit", "--quiet", "-m", "base"], sourceDir);
+
+        const capture = await captureWaveBase({
+          cwd: sourceDir, maxSnapshotBytes: 1_000_000, waveId: "eol-stage0-wave", artifactDir,
+        });
+        const worker = await createWorkerWorktree(capture, "task-eol-stage0");
+        await writeFile(join(worker.worktreeRoot, "readme.md"), "worker\n", "utf8");
+        const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-eol-stage0", "worker edit");
+        await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-eol-stage0" });
+        const integrated = await integrateWave(capture, [{ taskId: "task-eol-stage0", commitSha: candidate.commitSha }]);
+        assert.equal(integrated.status, "integrated");
+        if (integrated.status !== "integrated") return;
+
+        // The historical state: the index entry for this path itself stores CRLF
+        // content, so Git would check these working-tree bytes in verbatim.
+        const crlf = Buffer.from("base\r\n", "utf8");
+        const objectFile = join(artifactDir, "historical-crlf.bin");
+        await writeFile(objectFile, crlf);
+        const oid = await git(["hash-object", "--no-filters", "-w", "--", objectFile], sourceDir);
+        await git(["update-index", "--add", "--cacheinfo", `100644,${oid},readme.md`], sourceDir);
+        await writeFile(join(sourceDir, "readme.md"), crlf);
+
+        const plan = await planWaveLanding(capture, integrated.finalCommitSha, sourceDir);
+        // The working tree is not the captured base and not the worker result, so
+        // the path must be reported instead of being overwritten.
+        assert.deepEqual(plan.conflicts.map((entry) => entry.path), ["readme.md"]);
+        const entry = plan.paths.find((p) => p.path === "readme.md")!;
+        assert.equal(entry.action, "conflict");
+
+        const landed = await executeWaveLanding(plan, capture);
+        assert.equal(landed.status, "conflicted", JSON.stringify(landed, null, 2));
+        assert.deepEqual(await readFile(join(sourceDir, "readme.md")), crlf,
+          "the workspace content must survive untouched");
+      } finally {
+        await rm(sourceDir, { recursive: true, force: true });
+        await rm(artifactDir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("wave landing — a line-ending-only rewrite of a later target is refused as drift", async () => {
+  const artifactDir = await mkTmp("pi-wl-eol-drift-");
+  const sourceDir = await mkTmp("pi-wl-eol-drift-src-");
+  try {
+    await git(["init", "--quiet"], sourceDir);
+    await git(["config", "core.autocrlf", "true"], sourceDir);
+    await writeFile(join(sourceDir, "a-first.txt"), "first\n", "utf8");
+    await writeFile(join(sourceDir, "b-second.txt"), "second\n", "utf8");
+    await git(["add", "."], sourceDir);
+    await git(["commit", "--quiet", "-m", "base"], sourceDir);
+
+    const capture = await captureWaveBase({
+      cwd: sourceDir, maxSnapshotBytes: 1_000_000, waveId: "eol-drift-wave", artifactDir,
+    });
+    const worker = await createWorkerWorktree(capture, "task-eol-drift");
+    await writeFile(join(worker.worktreeRoot, "a-first.txt"), "first worker\n", "utf8");
+    await writeFile(join(worker.worktreeRoot, "b-second.txt"), "second worker\n", "utf8");
+    const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-eol-drift", "worker edits");
+    await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-eol-drift" });
+    const integrated = await integrateWave(capture, [{ taskId: "task-eol-drift", commitSha: candidate.commitSha }]);
+    assert.equal(integrated.status, "integrated");
+    if (integrated.status !== "integrated") return;
+
+    // The source checkout works in carriage returns, so both destinations are
+    // CRLF files whose canonical form still matches the base blobs.
+    await writeFile(join(sourceDir, "a-first.txt"), "first\r\n", "utf8");
+    await writeFile(join(sourceDir, "b-second.txt"), "second\r\n", "utf8");
+
+    const plan = await planWaveLanding(capture, integrated.finalCommitSha, sourceDir);
+    assert.deepEqual(plan.conflicts, []);
+    assert.deepEqual(plan.paths.map((p) => p.path), ["a-first.txt", "b-second.txt"]);
+
+    // While the first path is being installed, another process rewrites the
+    // second one with bare line feeds. The content is still canonically equal
+    // to the base, but it is no longer the bytes landing observed.
+    const rewritten = Buffer.from("second\n", "utf8");
+    const landed = await executeWaveLanding(plan, capture, undefined, {
+      afterApplyPath: async (relPath: string, destPath: string) => {
+        if (relPath === "a-first.txt") await writeFile(join(sourceDir, "b-second.txt"), rewritten);
+        void destPath;
+      },
+    });
+
+    assert.equal(landed.status, "rolled_back", JSON.stringify(landed, null, 2));
+    // The rewritten file keeps the concurrent writer's bytes: landing never
+    // overwrites content it cannot match byte for byte.
+    assert.deepEqual(await readFile(join(sourceDir, "b-second.txt")), rewritten);
+    // The path that was already installed is rolled back to its own backup.
+    assert.deepEqual(await readFile(join(sourceDir, "a-first.txt")), Buffer.from("first\r\n", "utf8"));
+  } finally {
+    await rm(sourceDir, { recursive: true, force: true });
+    await rm(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test("wave landing — a concurrent creation of a later addition is refused as drift", async () => {
+  const artifactDir = await mkTmp("pi-wl-eol-add-drift-");
+  const sourceDir = await mkTmp("pi-wl-eol-add-drift-src-");
+  try {
+    await git(["init", "--quiet"], sourceDir);
+    // A forced carriage-return checkout, so a concurrent creation of the
+    // addition is canonically equal to the worker's line feed content while
+    // being different raw bytes.
+    await git(["config", "core.autocrlf", "false"], sourceDir);
+    await writeFile(join(sourceDir, ".gitattributes"), "* text eol=crlf\n", "utf8");
+    await writeFile(join(sourceDir, "a-first.txt"), "first\n", "utf8");
+    await git(["add", "."], sourceDir);
+    await git(["commit", "--quiet", "-m", "base"], sourceDir);
+
+    const capture = await captureWaveBase({
+      cwd: sourceDir, maxSnapshotBytes: 1_000_000, waveId: "eol-add-drift-wave", artifactDir,
+    });
+    const worker = await createWorkerWorktree(capture, "task-eol-add-drift");
+    await writeFile(join(worker.worktreeRoot, "a-first.txt"), "first worker\n", "utf8");
+    await writeFile(join(worker.worktreeRoot, "b-added.txt"), "added by the worker\n", "utf8");
+    const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-eol-add-drift", "worker edits");
+    await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-eol-add-drift" });
+    const integrated = await integrateWave(capture, [{ taskId: "task-eol-add-drift", commitSha: candidate.commitSha }]);
+    assert.equal(integrated.status, "integrated");
+    if (integrated.status !== "integrated") return;
+
+    const plan = await planWaveLanding(capture, integrated.finalCommitSha, sourceDir);
+    assert.deepEqual(plan.conflicts, []);
+    assert.deepEqual(plan.paths.map((p) => p.path), ["a-first.txt", "b-added.txt"]);
+    const addition = plan.paths.find((p) => p.path === "b-added.txt")!;
+    assert.equal(addition.base, null, "the second path is an addition with no base state");
+
+    // Another process creates the addition while the first path is installed.
+    // Its bytes are what this checkout's line endings would look like, so they
+    // are equivalent only after normalization — the last gate before the write
+    // demands the exact result blob regardless.
+    const created = Buffer.from("added by the worker\r\n", "utf8");
+    const landed = await executeWaveLanding(plan, capture, undefined, {
+      afterApplyPath: async (relPath: string) => {
+        if (relPath === "a-first.txt") await writeFile(join(sourceDir, "b-added.txt"), created);
+      },
+    });
+
+    assert.equal(landed.status, "rolled_back", JSON.stringify(landed, null, 2));
+    // The concurrent writer's file is left exactly as it was created: landing
+    // never claims a file it did not install.
+    assert.deepEqual(await readFile(join(sourceDir, "b-added.txt")), created);
+    // The path installed before the drift is rolled back to its own backup.
+    assert.deepEqual(await readFile(join(sourceDir, "a-first.txt")), Buffer.from("first\n", "utf8"));
+  } finally {
+    await rm(sourceDir, { recursive: true, force: true });
+    await rm(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test("wave landing — an incoming file follows core.eol when no attribute names the ending", async () => {
+  const artifactDir = await mkTmp("pi-wl-eol-coreeol-");
+  const sourceDir = await mkTmp("pi-wl-eol-coreeol-src-");
+  try {
+    await git(["init", "--quiet"], sourceDir);
+    // A bare `text` rule converts, and only core.eol says which ending the
+    // checkout uses — git check-attr never reports that default.
+    await git(["config", "core.autocrlf", "false"], sourceDir);
+    await git(["config", "core.eol", "crlf"], sourceDir);
+    await writeFile(join(sourceDir, ".gitattributes"), "* text\n", "utf8");
+    await writeFile(join(sourceDir, "readme.md"), "base\n", "utf8");
+    await git(["add", "."], sourceDir);
+    await git(["commit", "--quiet", "-m", "base"], sourceDir);
+
+    const capture = await captureWaveBase({
+      cwd: sourceDir, maxSnapshotBytes: 1_000_000, waveId: "eol-coreeol-wave", artifactDir,
+    });
+    const worker = await createWorkerWorktree(capture, "task-eol-coreeol");
+    // One path already exists in the source index, the other is brand new and
+    // has no entry there at all.
+    await writeFile(join(worker.worktreeRoot, "readme.md"), "changed\n", "utf8");
+    await writeFile(join(worker.worktreeRoot, "brand-new.md"), "added by the worker\n", "utf8");
+    const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-eol-coreeol", "worker edit");
+    await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-eol-coreeol" });
+    const integrated = await integrateWave(capture, [{ taskId: "task-eol-coreeol", commitSha: candidate.commitSha }]);
+    assert.equal(integrated.status, "integrated");
+    if (integrated.status !== "integrated") return;
+
+    const plan = await planWaveLanding(capture, integrated.finalCommitSha, sourceDir);
+    const landed = await executeWaveLanding(plan, capture);
+    assert.equal(landed.status, "landed", JSON.stringify(landed, null, 2));
+
+    // Both paths install the checkout's own line ending: the repository stores
+    // line feeds, this checkout works in carriage returns.
+    assert.deepEqual(await readFile(join(sourceDir, "readme.md")), Buffer.from("changed\r\n", "utf8"));
+    assert.deepEqual(await readFile(join(sourceDir, "brand-new.md")), Buffer.from("added by the worker\r\n", "utf8"));
+    // The repository-side form is unaffected by any of this.
+    assert.deepEqual(
+      await gitCatFileBlob(capture.repositoryPath, (await git(["rev-parse", `${integrated.finalCommitSha}:brand-new.md`], capture.repositoryPath)).trim()),
+      Buffer.from("added by the worker\n", "utf8"),
+    );
+  } finally {
+    await rm(sourceDir, { recursive: true, force: true });
+    await rm(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test("wave landing — a result-blob read that does not match its object ID is refused before anything is replaced", async () => {
+  const artifactDir = await mkTmp("pi-wl-eol-blobid-");
+  const sourceDir = await mkTmp("pi-wl-eol-blobid-src-");
+  try {
+    await git(["init", "--quiet"], sourceDir);
+    await writeFile(join(sourceDir, "readme.md"), "base\n", "utf8");
+    await git(["add", "."], sourceDir);
+    await git(["commit", "--quiet", "-m", "base"], sourceDir);
+
+    const capture = await captureWaveBase({
+      cwd: sourceDir, maxSnapshotBytes: 1_000_000, waveId: "eol-blobid-wave", artifactDir,
+    });
+    const worker = await createWorkerWorktree(capture, "task-eol-blobid");
+    await writeFile(join(worker.worktreeRoot, "readme.md"), "worker\n", "utf8");
+    const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-eol-blobid", "worker edit");
+    await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-eol-blobid" });
+    const integrated = await integrateWave(capture, [{ taskId: "task-eol-blobid", commitSha: candidate.commitSha }]);
+    assert.equal(integrated.status, "integrated");
+    if (integrated.status !== "integrated") return;
+
+    const plan = await planWaveLanding(capture, integrated.finalCommitSha, sourceDir);
+    const destination = join(sourceDir, "readme.md");
+    const before = await readFile(destination);
+
+    // A read that succeeds but returns the wrong bytes: the tree blob id is the
+    // only thing authenticating the install, so it must be checked.
+    const landed = await executeWaveLanding(plan, capture, undefined, {
+      substituteResultBlob: () => Buffer.from("trunc", "utf8"),
+    });
+    assert.equal(landed.status, "rolled_back", JSON.stringify(landed, null, 2));
+    if (landed.status !== "rolled_back") return;
+    assert.match(landed.failureReason, /does not match its object ID/);
+    assert.deepEqual(landed.appliedPaths, [], "nothing was installed");
+
+    // The destination still holds the user's bytes, and no transaction artifact
+    // survived in the source checkout.
+    assert.deepEqual(await readFile(destination), before);
+    const leftovers = (await git(["status", "--porcelain"], sourceDir)).split("\n").filter((l) => l !== "");
+    assert.deepEqual(leftovers, [], `no landing leftovers expected, got ${JSON.stringify(leftovers)}`);
+  } finally {
+    await rm(sourceDir, { recursive: true, force: true });
+    await rm(artifactDir, { recursive: true, force: true });
+  }
 });

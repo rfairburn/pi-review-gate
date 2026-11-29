@@ -11,6 +11,12 @@ export type { SourceIdentity } from "./source-identity";
 import { readSourceRootIdentity, type WaveCaptureResult } from "./wave-repository";
 import { integrationRefName } from "./wave-worktrees";
 import { GIT_NO_LOCKS_ENV as GIT_ENV, validateSafeId } from "./wave-validation";
+import {
+  createLandingEolPolicyReader,
+  hashGitBlob,
+  worktreeEolBytes,
+  type LandingEolPolicyReader,
+} from "./landing-eol";
 
 const execFileAsync = promisify(execFile);
 const readlinkBuffer = promisify(fsReadlink);
@@ -98,9 +104,18 @@ export interface RecoveryPathEntry {
   originalState: "present" | "absent" | "symlink";
   /** Git mode of the integrated content. */
   mode: string;
-  /** Blob SHA of the integrated content. */
+  /**
+   * Raw blob id of the bytes this transaction installs. For a path Git does
+   * not line-end-convert this is the integrated tree blob id; for a converted
+   * path it is the hash of the working-tree form actually written, so recovery
+   * can still recognise its own install byte for byte (#806).
+   */
   blobId: string;
-  /** Blob SHA of the base content (for modifications/deletions), or null for additions. */
+  /**
+   * Raw blob id of the original working-tree bytes this transaction backs up
+   * (for modifications/deletions), or null for additions. It equals the base
+   * tree blob id whenever Git stores the original bytes unchanged (#806).
+   */
   baseBlobId: string | null;
 }
 
@@ -339,8 +354,7 @@ async function gitOutBuffer(args: string[], cwd: string, signal?: AbortSignal): 
 
 /** Hash a blob using the repository's Git object format. */
 function hashBlob(data: Buffer, algorithm: "sha1" | "sha256"): string {
-  const header = `blob ${data.length}\0`;
-  return createHash(algorithm).update(header).update(data).digest("hex");
+  return hashGitBlob(data, algorithm);
 }
 
 function objectHashForOid(oid: string): "sha1" | "sha256" {
@@ -428,6 +442,16 @@ async function lookupTreeEntry(
 // ── filesystem inspection ────────────────────────────────────────────────────
 
 /**
+ * Observed state of one source path: the raw blob id of its current bytes and
+ * its Git mode, plus the raw bytes themselves for regular files (null for
+ * symlinks). The bytes exist so the classifier can test Git-equivalent
+ * line-ending equality without reading the file a second time. Every gate that
+ * guards mutation still decides on the raw `blobId` or on a normalized form
+ * that Git itself would store as the compared blob.
+ */
+type SourceState = { blobId: string; mode: string; data: Buffer | null };
+
+/**
  * Inspect a file on the source filesystem and return its state.
  * Returns null if the file does not exist.
  * Rejects directories, special entries, and symlinked ancestors.
@@ -437,7 +461,7 @@ async function inspectSourceFile(
   relPath: string,
   objectHash: "sha1" | "sha256",
   signal?: AbortSignal,
-): Promise<{ blobId: string; mode: string } | null> {
+): Promise<SourceState | null> {
   throwIfAborted(signal);
   const fullPath = join(sourceRoot, relPath);
 
@@ -506,7 +530,7 @@ async function inspectSourceFile(
     // symlink failures and allows exact comparison with Git tree entries).
     const targetBuffer = (await readlinkBuffer(fullPath, { encoding: null })) as unknown as Buffer;
     const blobId = hashBlob(targetBuffer, objectHash);
-    return { blobId, mode: "120000" };
+    return { blobId, mode: "120000", data: null };
   } else {
     // Regular file: verify the resolved path stays under sourceRoot.
     const resolvedPath = await fs.realpath(fullPath);
@@ -519,8 +543,35 @@ async function inspectSourceFile(
     const blobId = hashBlob(data, objectHash);
     const isExecutable = (lstat.mode & 0o111) !== 0;
     const mode = isExecutable ? "100755" : "100644";
-    return { blobId, mode };
+    return { blobId, mode, data };
   }
+}
+
+/**
+ * Whether the current source content equals a tree blob: byte for byte, or
+ * through Git's own line-ending conversion for the path (#806).
+ *
+ * Raw equality is always tried first, so an exact match never depends on the
+ * policy probe and a tree blob that is itself non-canonical (a CRLF blob from a
+ * private-capture or worker write) still matches a CRLF working tree exactly.
+ * The normalized form is only accepted when Git itself would store the current
+ * working-tree bytes as exactly that blob — including Git's stage-0 safeguard,
+ * which keeps a path whose index blob already carries carriage returns
+ * byte-exact under the auto modes. That is the one difference, and the only
+ * difference, that may be ignored.
+ */
+async function sourceContentMatchesBlob(
+  current: SourceState,
+  blobId: string | undefined,
+  relPath: string,
+  eolPolicies: LandingEolPolicyReader,
+  objectHash: "sha1" | "sha256",
+): Promise<boolean> {
+  if (blobId === undefined) return false;
+  if (current.blobId === blobId) return true;
+  if (current.data === null) return false;
+  const canonical = await eolPolicies.canonicalEquivalenceBlobId(relPath, current.data, objectHash);
+  return canonical !== null && canonical === blobId;
 }
 
 // ── path safety ──────────────────────────────────────────────────────────────
@@ -658,6 +709,19 @@ export async function planWaveLanding(
   }
 
   // ── Step 4: Inspect source filesystem and classify each path ──
+  // #806: the source checkout's own line-ending policy decides whether working
+  // tree bytes that differ from a tree blob only by Git's line-ending
+  // conversion count as a source change. It is probed lazily, per path, and
+  // only after that path's raw bytes and ancestors have been validated.
+  const objectHash = objectHashForOid(baseCommit);
+  const eolPolicies = createLandingEolPolicyReader({
+    sourceRoot: resolvedSourceRoot,
+    enabled: capture.discovery.isGit,
+    // An incoming path with no entry in the source index and no file on disk yet
+    // still gets Git's own attribute answer, read from the integrated tree.
+    incomingTree: { repositoryPath, treeish: integratedCommitSha },
+    signal,
+  });
   const paths: LandingPath[] = [];
   const conflicts: LandingConflict[] = [];
   const changedPathsList: string[] = [];
@@ -668,9 +732,9 @@ export async function planWaveLanding(
     const resultEntry = resultEntries.get(path)!;
 
     // Inspect the current source filesystem.
-    let current: { blobId: string; mode: string } | null;
+    let current: SourceState | null;
     try {
-      current = await inspectSourceFile(resolvedSourceRoot, path, objectHashForOid(baseCommit), signal);
+      current = await inspectSourceFile(resolvedSourceRoot, path, objectHash, signal);
     } catch (err) {
       if (err instanceof Error && (
         err.message.includes("directory") ||
@@ -718,7 +782,8 @@ export async function planWaveLanding(
         // Base: absent, Result: present → new file.
         // Source has the file → check if it matches the result.
         const currentMatchesResult =
-          current.blobId === resultEntry.blobId && current.mode === resultEntry.mode;
+          current.mode === resultEntry.mode
+          && await sourceContentMatchesBlob(current, resultEntry.blobId, path, eolPolicies, objectHash);
         if (currentMatchesResult) {
           // Source has the exact result content → already applied.
           action = "already_applied";
@@ -731,7 +796,8 @@ export async function planWaveLanding(
         // Base: present, Result: absent → delete.
         // Source has the file → check if it matches base before deleting.
         const currentMatchesBase =
-          current.blobId === baseEntry!.blobId && current.mode === baseEntry!.mode;
+          current.mode === baseEntry!.mode
+          && await sourceContentMatchesBlob(current, baseEntry!.blobId, path, eolPolicies, objectHash);
         if (currentMatchesBase) {
           // Source matches base → safe to delete.
           action = "apply";
@@ -743,10 +809,10 @@ export async function planWaveLanding(
       } else {
         // Base: present, Result: present → modify or mode change.
         // Compare current to base and result.
-        const currentMatchesBase =
-          current.blobId === baseEntry.blobId && current.mode === baseEntry.mode;
-        const currentMatchesResult =
-          current.blobId === resultEntry.blobId && current.mode === resultEntry.mode;
+        const matchesBaseContent = await sourceContentMatchesBlob(current, baseEntry.blobId, path, eolPolicies, objectHash);
+        const matchesResultContent = await sourceContentMatchesBlob(current, resultEntry.blobId, path, eolPolicies, objectHash);
+        const currentMatchesBase = matchesBaseContent && current.mode === baseEntry.mode;
+        const currentMatchesResult = matchesResultContent && current.mode === resultEntry.mode;
 
         if (currentMatchesResult) {
           // Current == result → already applied → no-op.
@@ -757,13 +823,13 @@ export async function planWaveLanding(
         } else {
           // Current differs from both base and result → conflict.
           const reasons: string[] = [];
-          if (current.blobId !== baseEntry.blobId) {
+          if (!matchesBaseContent) {
             reasons.push("content differs from base");
           }
           if (current.mode !== baseEntry.mode) {
             reasons.push("mode differs from base");
           }
-          if (current.blobId !== resultEntry.blobId) {
+          if (!matchesResultContent) {
             reasons.push("content differs from result");
           }
           if (current.mode !== resultEntry.mode) {
@@ -827,6 +893,12 @@ export interface WaveLandingHooks {
   failAfterNPaths?: number;
   failAfterBackupOf?: string;
   afterApplyPath?: (relPath: string, destPath: string) => Promise<void> | void;
+  /**
+   * Replace the bytes a result-blob read returned, while the read itself
+   * succeeded — the truncated or substituted `cat-file` response that the blob
+   * identity check must refuse before anything is staged or installed.
+   */
+  substituteResultBlob?: (relPath: string, blobId: string) => Buffer;
 }
 
 /**
@@ -941,11 +1013,16 @@ async function updateManifestPhase(
   relPath: string,
   phase: "planned" | "backup_created" | "replacement_installed" | "rolled_back" | "cleanup",
   key: Buffer,
+  extra?: { baseBlobId?: string | undefined },
 ): Promise<void> {
   const data = JSON.parse(await fs.readFile(manifestPath, "utf8"));
   const entry = data.paths.find((e: RecoveryPathEntry) => e.path === relPath);
   if (entry) {
     entry.phase = phase;
+    // Keep the recorded backup hash identical to the bytes actually backed up
+    // (#806): the just-in-time observation of the destination is authoritative
+    // and, for a line-ending-converted path, is not the base tree blob.
+    if (extra?.baseBlobId !== undefined) entry.baseBlobId = extra.baseBlobId;
   }
   await signAndWriteManifest(manifestPath, data, key);
 }
@@ -1101,14 +1178,35 @@ export async function executeWaveLanding(
   const applyPaths = executionPaths.filter((p) => p.action === "apply");
   const alreadyAppliedPaths = executionPaths.filter((p) => p.action === "already_applied");
 
+  // #806: the same line-ending policy governs the pre-write revalidation, the
+  // just-in-time revalidation, and the bytes that get installed, so a path is
+  // never classified against one rule and written under another.
+  const objectHash = objectHashForOid(freshPlan.baseCommit);
+  const eolPolicies = createLandingEolPolicyReader({
+    sourceRoot: resolvedSourceRoot,
+    enabled: capture.discovery.isGit,
+    incomingTree: { repositoryPath, treeish: integratedCommitSha },
+    signal,
+  });
+  // #806: the raw bytes observed before any mutation, pinned per existing apply
+  // target. Two things depend on them. The recovery manifest records them so its
+  // gates compare against the bytes the backup actually holds — the original
+  // working-tree form, which under line-ending conversion is not the tree blob.
+  // And the final pre-write check demands these exact bytes again: a path may be
+  // classified against the tree with Git's own line-ending equivalence, but once
+  // landing is about to overwrite it, only the bytes it actually observed count
+  // as unchanged, so a concurrent edit that is invisible to the canonical
+  // comparison (a CRLF file rewritten with LF, for instance) is still refused.
+  const pinnedRawState = new Map<string, { blobId: string; mode: string }>();
+
   // Re-inspect every path (apply + already_applied) on the source filesystem.
   const revalidatedApply: LandingPath[] = [];
   const revalidatedAlreadyApplied: LandingPath[] = [];
 
   for (const lp of [...applyPaths, ...alreadyAppliedPaths]) {
-    let current: { blobId: string; mode: string } | null;
+    let current: SourceState | null;
     try {
-      current = await inspectSourceFile(resolvedSourceRoot, lp.path, objectHashForOid(freshPlan.baseCommit), signal);
+      current = await inspectSourceFile(resolvedSourceRoot, lp.path, objectHash, signal);
     } catch (err) {
       if (err instanceof Error && (
         err.message.includes("directory") ||
@@ -1125,6 +1223,7 @@ export async function executeWaveLanding(
     }
 
     // Re-classify.
+    if (current) pinnedRawState.set(lp.path, { blobId: current.blobId, mode: current.mode });
     if (lp.result === null) {
       // Deletion.
       if (current === null) {
@@ -1132,7 +1231,8 @@ export async function executeWaveLanding(
         revalidatedAlreadyApplied.push(lp);
         continue;
       }
-      if (current.blobId !== lp.base!.blobId || current.mode !== lp.base!.mode) {
+      if (current.mode !== lp.base!.mode
+        || !await sourceContentMatchesBlob(current, lp.base!.blobId, lp.path, eolPolicies, objectHash)) {
         return {
           status: "conflicted",
           conflicts: [{
@@ -1145,7 +1245,8 @@ export async function executeWaveLanding(
     } else if (lp.base === null) {
       // Addition.
       if (current !== null) {
-        if (current.blobId === lp.result.blobId && current.mode === lp.result.mode) {
+        if (current.mode === lp.result.mode
+          && await sourceContentMatchesBlob(current, lp.result.blobId, lp.path, eolPolicies, objectHash)) {
           // Already applied.
           revalidatedAlreadyApplied.push(lp);
           continue;
@@ -1170,12 +1271,14 @@ export async function executeWaveLanding(
           }],
         };
       }
-      if (current.blobId === lp.result.blobId && current.mode === lp.result.mode) {
+      if (current.mode === lp.result.mode
+        && await sourceContentMatchesBlob(current, lp.result.blobId, lp.path, eolPolicies, objectHash)) {
         // Already applied.
         revalidatedAlreadyApplied.push(lp);
         continue;
       }
-      if (current.blobId !== lp.base.blobId || current.mode !== lp.base.mode) {
+      if (current.mode !== lp.base.mode
+        || !await sourceContentMatchesBlob(current, lp.base.blobId, lp.path, eolPolicies, objectHash)) {
         return {
           status: "conflicted",
           conflicts: [{
@@ -1212,6 +1315,11 @@ export async function executeWaveLanding(
   const tx = txId();
   const tempFiles: Map<string, string> = new Map();
   const createdDirs: string[] = [];
+  // Raw blob id of the bytes this transaction installs, per path. Recovery and
+  // rollback compare the destination against these, never against the
+  // repository-side blob id, so a line-ending-converted install is still
+  // recognised byte for byte (#806).
+  const installedRawBlobIds = new Map<string, string>();
 
   try {
     for (const lp of effectiveApplyPaths) {
@@ -1244,10 +1352,25 @@ export async function executeWaveLanding(
       const tempName = `.pi-landing-tmp-${tx}-${artifactKey(lp.path)}`;
       const tempPath = join(dir, tempName);
 
+      // Read the integrated blob once, and prove the read really is the bound
+      // tree content before anything is derived from it: the tree blob id
+      // authenticates the input to line-ending conversion, and the raw hash
+      // recorded below authenticates the bytes this transaction installs. A
+      // truncated or substituted read that still exits successfully must never
+      // become the trusted install.
+      const blobData = await gitCatFileBlob(repositoryPath, lp.result.blobId!, signal);
+      const resultBytes = hooks.substituteResultBlob
+        ? hooks.substituteResultBlob(lp.path, lp.result.blobId!)
+        : blobData;
+      if (hashBlob(resultBytes, objectHash) !== lp.result.blobId) {
+        throw new Error(
+          `Integrated blob content does not match its object ID for ${lp.path}.`,
+        );
+      }
+
       if (lp.result.mode === "120000") {
         // Symlink: validate target is confined to source root before creating.
-        const blobData = await gitCatFileBlob(repositoryPath, lp.result.blobId!, signal);
-        const symlinkTarget = blobData.toString("utf8");
+        const symlinkTarget = resultBytes.toString("utf8");
         if (!isSymlinkTargetSafe(symlinkTarget, dir, resolvedSourceRoot)) {
           // Clean up temp files and directories created so far.
           for (const tempPath of tempFiles.values()) {
@@ -1265,10 +1388,15 @@ export async function executeWaveLanding(
           };
         }
         await fs.symlink(symlinkTarget, tempPath);
+        installedRawBlobIds.set(lp.path, hashBlob(resultBytes, objectHash));
       } else {
-        // Regular file: materialize blob content with exclusive write.
-        const blobData = await gitCatFileBlob(repositoryPath, lp.result.blobId!, signal);
-        await fs.writeFile(tempPath, blobData, { flag: "wx" });
+        // Regular file: materialize blob content with exclusive write. The
+        // bytes follow the checkout's own form for the path (#806), so a text
+        // path in a CRLF checkout is written with the checkout's line endings
+        // instead of the repository-side bytes verbatim.
+        const worktreeBytes = worktreeEolBytes(await eolPolicies.policyFor(lp.path), resultBytes);
+        installedRawBlobIds.set(lp.path, hashBlob(worktreeBytes, objectHash));
+        await fs.writeFile(tempPath, worktreeBytes, { flag: "wx" });
         // Set the correct mode.
         if (lp.result.mode === "100755") {
           await fs.chmod(tempPath, 0o755);
@@ -1317,8 +1445,11 @@ export async function executeWaveLanding(
         phase: "planned",
         originalState,
         mode: lp.result?.mode ?? "",
-        blobId: lp.result?.blobId ?? "",
-        baseBlobId: lp.base?.blobId ?? null,
+        // Raw hashes of the bytes this transaction installs and of the bytes
+        // it backs up. For a path Git does not line-end-convert these are the
+        // base and result tree blob ids, exactly as before #806.
+        blobId: lp.result === null ? "" : installedRawBlobIds.get(lp.path) ?? lp.result.blobId ?? "",
+        baseBlobId: lp.base === null ? null : pinnedRawState.get(lp.path)?.blobId ?? lp.base.blobId ?? null,
       });
     }
 
@@ -1342,7 +1473,9 @@ export async function executeWaveLanding(
 
     // ── Step 6: Apply each path with backups and just-in-time revalidation ──
     // Journal: tracks paths that have been mutated (backup done) for rollback.
-    const journal: Array<{ path: string; lp: LandingPath; backupPath: string | null }> = [];
+    // `installedBlobId` is the raw hash of the bytes this transaction wrote,
+    // which is what a later rollback gate must find to restore safely.
+    const journal: Array<{ path: string; lp: LandingPath; backupPath: string | null; installedBlobId: string }> = [];
     // Track the current path being processed for accurate failedAtPath diagnostics.
     let activePath: string | null = null;
 
@@ -1356,9 +1489,9 @@ export async function executeWaveLanding(
         const destPath = join(resolvedSourceRoot, lp.path);
 
         // Just-in-time state revalidation before mutation.
-        let current: { blobId: string; mode: string } | null;
+        let current: SourceState | null;
         try {
-          current = await inspectSourceFile(resolvedSourceRoot, lp.path, objectHashForOid(freshPlan.baseCommit), signal);
+          current = await inspectSourceFile(resolvedSourceRoot, lp.path, objectHash, signal);
         } catch (err) {
           if (err instanceof Error && (
             err.message.includes("directory") ||
@@ -1372,9 +1505,20 @@ export async function executeWaveLanding(
         }
 
         // Revalidate state matches what we expect.
+        //
+        // Classification is allowed to use Git's line-ending equivalence, but
+        // this last gate before the overwrite is not: it demands the exact raw
+        // bytes landing observed during preflight. Comparing canonically here
+        // would let a concurrent rewrite that only changes line endings (or any
+        // other content Git would normalize away) pass as "still matches base",
+        // and landing would overwrite it while recording the *new* bytes as its
+        // own backup hash (#806). The same holds for a file that appeared after
+        // preflight: an addition created concurrently in a different line-ending
+        // form is drift, not an already-applied result.
+        const pinned = pinnedRawState.get(lp.path);
         if (lp.result === null) {
           if (current === null) continue;
-          if (current.blobId !== lp.base!.blobId || current.mode !== lp.base!.mode) {
+          if (!pinned || current.blobId !== pinned.blobId || current.mode !== pinned.mode) {
             throw new Error(`Path drift: ${lp.path} no longer matches base.`);
           }
         } else if (lp.base === null) {
@@ -1384,10 +1528,19 @@ export async function executeWaveLanding(
           }
         } else {
           if (current === null) throw new Error(`Path drift: ${lp.path} is now absent.`);
-          if (current.blobId !== lp.base.blobId || current.mode !== lp.base.mode) {
+          if (!pinned || current.blobId !== pinned.blobId || current.mode !== pinned.mode) {
             throw new Error(`Path drift: ${lp.path} no longer matches base.`);
           }
         }
+
+        // The pinned observation is the authoritative content of the backup this
+        // transaction is about to make. Under line-ending conversion the raw
+        // bytes can differ from the base tree blob, so the manifest keeps that
+        // raw hash and its recovery gate stays byte-exact (#806).
+        const recordedBaseBlobId = lp.base === null ? undefined : pinned?.blobId;
+        const installedBlobId = lp.result === null
+          ? ""
+          : installedRawBlobIds.get(lp.path) ?? lp.result.blobId ?? "";
 
         // ── Test seam: inject failure after N paths ──
         if (hooks.failAfterNPaths !== undefined && journal.length >= hooks.failAfterNPaths) {
@@ -1403,19 +1556,19 @@ export async function executeWaveLanding(
           await fs.rename(destPath, backupPath);
           // Journal immediately after backup rename so rollback knows about this path
           // even if the manifest phase update below fails.
-          journal.push({ path: lp.path, lp, backupPath });
-          await updateManifestPhase(manifestPath, lp.path, "backup_created", authKey);
+          journal.push({ path: lp.path, lp, backupPath, installedBlobId });
+          await updateManifestPhase(manifestPath, lp.path, "backup_created", authKey, { baseBlobId: recordedBaseBlobId });
         } else if (lp.result.mode === "120000") {
           // Symlink: backup existing (if any), then rename temp symlink into place.
           if (current !== null) {
             await fs.rename(destPath, backupPath);
             // Journal immediately after backup rename so rollback knows about this path
             // even if the manifest phase update below fails.
-            journal.push({ path: lp.path, lp, backupPath });
-            await updateManifestPhase(manifestPath, lp.path, "backup_created", authKey);
+            journal.push({ path: lp.path, lp, backupPath, installedBlobId });
+            await updateManifestPhase(manifestPath, lp.path, "backup_created", authKey, { baseBlobId: recordedBaseBlobId });
           } else {
             // Addition: journal before the replacement rename.
-            journal.push({ path: lp.path, lp, backupPath: null });
+            journal.push({ path: lp.path, lp, backupPath: null, installedBlobId });
           }
 
           // ── Test seam: inject failure after backup rename ──
@@ -1434,11 +1587,11 @@ export async function executeWaveLanding(
             await fs.rename(destPath, backupPath);
             // Journal immediately after backup rename so rollback knows about this path
             // even if the manifest phase update below fails.
-            journal.push({ path: lp.path, lp, backupPath });
-            await updateManifestPhase(manifestPath, lp.path, "backup_created", authKey);
+            journal.push({ path: lp.path, lp, backupPath, installedBlobId });
+            await updateManifestPhase(manifestPath, lp.path, "backup_created", authKey, { baseBlobId: recordedBaseBlobId });
           } else {
             // Addition: journal before the replacement rename.
-            journal.push({ path: lp.path, lp, backupPath: null });
+            journal.push({ path: lp.path, lp, backupPath: null, installedBlobId });
           }
 
           // ── Test seam: inject failure after backup rename ──
@@ -1528,13 +1681,16 @@ export async function executeWaveLanding(
         //   Check if it matches the transaction result (concurrent coincidence) or differs (concurrent mod).
         // - If changed concurrently (phase not replacement_installed and dest differs from result) →
         //   stop rollback, preserve everything, mark recovery_required.
+        // "Matches the transaction result" is strict raw-byte identity against
+        // the bytes this transaction installed, never a canonical comparison:
+        // a concurrent edit must never be mistaken for our own install (#806).
         for (let i = journal.length - 1; i >= 0; i--) {
           const entry = journal[i];
           const destPath = join(resolvedSourceRoot, entry.path);
           const currentPhase = phaseMap.get(entry.path) ?? "planned";
 
           // Inspect the current destination state.
-          let currentDest: { blobId: string; mode: string } | null;
+          let currentDest: SourceState | null;
           try {
             currentDest = await inspectSourceFile(resolvedSourceRoot, entry.path, objectHashForOid(plan.baseCommit));
           } catch (inspectErr) {
@@ -1565,7 +1721,7 @@ export async function executeWaveLanding(
             // Check if the destination still matches what we installed.
             const destMatchesResult =
               currentDest !== null &&
-              currentDest.blobId === entry.lp.result!.blobId &&
+              currentDest.blobId === entry.installedBlobId &&
               currentDest.mode === entry.lp.result!.mode;
 
             if (currentDest === null) {
@@ -1603,7 +1759,7 @@ export async function executeWaveLanding(
             if (entry.backupPath) {
               const destMatchesResult =
                 currentDest !== null &&
-                currentDest.blobId === entry.lp.result!.blobId &&
+                currentDest.blobId === entry.installedBlobId &&
                 currentDest.mode === entry.lp.result!.mode;
 
               if (currentDest === null) {
@@ -1625,7 +1781,7 @@ export async function executeWaveLanding(
               // No backup (addition). Check if destination matches result.
               const destMatchesResult =
                 currentDest !== null &&
-                currentDest.blobId === entry.lp.result!.blobId &&
+                currentDest.blobId === entry.installedBlobId &&
                 currentDest.mode === entry.lp.result!.mode;
 
               if (currentDest === null) {
@@ -2187,6 +2343,15 @@ export async function recoverLandingManifest(
 
 /**
  * Recover a single path from a manifest entry.
+ *
+ * Every gate here compares the destination against raw bytes: `entry.blobId`
+ * is the raw hash of what the transaction installed and `entry.baseBlobId` the
+ * raw hash of what it backed up. Recovery never applies a line-ending
+ * canonicalization of its own — a canonical comparison could mistake a
+ * concurrent edit for the transaction's own installed bytes. A manifest from
+ * before #806 stays recoverable because for any path Git does not line-end
+ * convert, the installed bytes are the tree blob verbatim, so the recorded
+ * hashes are the tree blob ids it already carries.
  */
 async function recoverSinglePath(
   entry: RecoveryPathEntry,
@@ -2206,7 +2371,7 @@ async function recoverSinglePath(
   }
 
   // Inspect current destination state.
-  let currentDest: { blobId: string; mode: string } | null;
+  let currentDest: SourceState | null;
   try {
     currentDest = await inspectSourceFile(resolvedSourceRoot, entry.path, objectHashForOid(comparisonOid));
   } catch (err) {

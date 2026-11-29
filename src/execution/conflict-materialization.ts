@@ -2,15 +2,26 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { Transform } from "node:stream";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { WaveCaptureResult } from "./wave-repository";
 import type { LandingPath, LandingPlan, TreeEntry } from "./wave-landing";
 import { validatePathSafe } from "./wave-landing";
+import {
+  createLandingEolPolicyReader,
+  createWorktreeEolTransform,
+  worktreeEolBytes,
+  worktreeEolFromCanonicalBytes,
+  type LandingEolPolicyReader,
+  type WorktreeEolTransform,
+} from "./landing-eol";
 
 const execFileAsync = promisify(execFile);
 const MAX_CONFLICT_BYTES = 32 * 1024 * 1024;
 const MAX_MERGED_BYTES = MAX_CONFLICT_BYTES * 4;
+const NEWLINE = Buffer.from("\n", "utf8");
+const EMPTY = Buffer.alloc(0);
 
 export interface MaterializedConflictResult {
   paths: string[];
@@ -161,11 +172,20 @@ export async function materializeLandingConflicts(
   const streamCleanBlobs = Boolean(options.binarySidecars || options.preserveUnrepresentable);
 
   const prepared: PreparedPath[] = [];
+  // #806: the source checkout's own line-ending policy decides the form of
+  // every staged byte — clean copies are written in the working-tree form the
+  // checkout uses, and conflicts merge in one convention so a difference in
+  // line endings alone never becomes a conflict block.
+  const eolPolicies = createLandingEolPolicyReader({
+    sourceRoot,
+    enabled: capture.discovery.isGit,
+    incomingTree: { repositoryPath: capture.repositoryPath, treeish: plan.integratedCommitSha },
+  });
   for (const entry of plan.paths) {
     if (entry.action === "already_applied") continue;
     prepared.push(entry.action === "conflict"
-      ? await prepareConflictPath(capture, sourceRoot, entry, label, stagedDir, backupDir, reserved, representations.get(entry.path))
-      : await prepareAppliedPath(capture, sourceRoot, entry, stagedDir, backupDir, streamCleanBlobs));
+      ? await prepareConflictPath(capture, sourceRoot, entry, label, stagedDir, backupDir, reserved, representations.get(entry.path), eolPolicies)
+      : await prepareAppliedPath(capture, sourceRoot, entry, stagedDir, backupDir, streamCleanBlobs, eolPolicies));
   }
 
   const installed: PreparedPath[] = [];
@@ -389,7 +409,8 @@ async function prepareConflictPath(
   stagedDir: string,
   backupDir: string,
   reserved: Set<string>,
-  representation?: ConflictRepresentation,
+  representation: ConflictRepresentation | undefined,
+  eolPolicies: LandingEolPolicyReader,
 ): Promise<PreparedPath> {
   validatePathSafe(entry.path);
   const destination = resolve(sourceRoot, entry.path);
@@ -460,15 +481,68 @@ async function prepareConflictPath(
     throw new Error(`Symlink conflict cannot carry ordinary text markers for ${entry.path}.`);
   }
 
+  // #806: merge the three sides in one line-ending convention. In a checkout
+  // where Git converts line endings, the current workspace side carries the
+  // working-tree form while the base and worker sides come from Git in the
+  // repository form, so a raw merge sees every line as changed and wraps the
+  // whole file in one conflict block. When Git would normalize this path and
+  // all three sides, they are compared and merged in the repository form, and
+  // the merged result is written back in the checkout's own form. The decision
+  // is the shared, index-gated one the classifier uses, so marker preparation
+  // can never grant an equivalence classification refused — including Git's
+  // historical-content safeguard for a stage-0 blob that already carries
+  // carriage returns. If any side must stay byte-exact, the raw merge is kept
+  // exactly as it was: no line ending of such a side is touched.
+  const policy = await eolPolicies.policyFor(entry.path);
+  const currentCanonical = await eolPolicies.canonicalComparisonBytes(entry.path, current);
+  const baseCanonical = await eolPolicies.canonicalComparisonBytes(entry.path, base);
+  const resultCanonical = await eolPolicies.canonicalComparisonBytes(entry.path, result);
+  const normalizes = policy.kind === "eol"
+    && currentCanonical !== null && baseCanonical !== null && resultCanonical !== null
+    && !(currentCanonical.equals(current) && baseCanonical.equals(base) && resultCanonical.equals(result));
+  // Whether the installed result is rendered in the checkout's own line ending.
+  // This is decided by the path's policy, not by whether the merge inputs
+  // happened to need normalizing: three sides that all arrive as line feeds in a
+  // CRLF checkout still have to install CRLF markers, or the file would mix two
+  // line endings within one conflict block (#806).
+  const renderWorktreeEol = policy.kind === "eol"
+    && policy.worktreeEol === "crlf"
+    && currentCanonical !== null && baseCanonical !== null && resultCanonical !== null;
+  // Git's forced clean pass removes only the last carriage return of `\r\r\n`,
+  // so a carriage return that survives canonicalization is content, not part of
+  // a terminator. The renderer that turns the merged canonical bytes back into
+  // the checkout's form cannot tell the two apart, so on that one path the
+  // retained carriage returns are marked as content first — by giving them the
+  // terminator they will be read as — and come through unchanged. Sides that
+  // are not normalized, LF output, and clean writes never see this (#806).
+  // A CR at EOF is content too. Keep the input line unterminated for diff3,
+  // but shield its CR from a separator added by merge-file or the fallback.
+  const sides = [currentCanonical, baseCanonical, resultCanonical];
+  let terminalCrTag: Buffer | undefined;
+  if (renderWorktreeEol && sides.some((side) => side?.at(-1) === 0x0d)) {
+    do {
+      terminalCrTag = Buffer.from(`\x01${randomUUID()}\x02`);
+    } while (sides.some((side) => side?.includes(terminalCrTag!)) || label.includes(terminalCrTag.toString()));
+  }
+  const mergeBytes = (raw: Buffer, canonical: Buffer | null): Buffer => {
+    const bytes = normalizes && canonical !== null
+      ? renderWorktreeEol ? protectLiteralCrBeforeLf(canonical) : canonical
+      : raw;
+    return terminalCrTag && bytes.at(-1) === 0x0d ? Buffer.concat([bytes, terminalCrTag]) : bytes;
+  };
+  const mergeCurrent = mergeBytes(current, currentCanonical);
+  const mergeBase = mergeBytes(base, baseCanonical);
+  const mergeResult = mergeBytes(result, resultCanonical);
+
   const token = randomUUID();
   const currentPath = join(stagedDir, `${token}.current`);
   const basePath = join(stagedDir, `${token}.base`);
   const resultPath = join(stagedDir, `${token}.result`);
   const staged = join(stagedDir, `${token}.merged`);
   await Promise.all([
-    writeFile(currentPath, current),
-    writeFile(basePath, base),
-    writeFile(resultPath, result),
+    writeFile(currentPath, mergeCurrent),
+    writeFile(basePath, mergeBase),
+    writeFile(resultPath, mergeResult),
   ]);
   let merged: Buffer;
   let hasConflicts = false;
@@ -502,19 +576,25 @@ async function prepareConflictPath(
     throw new Error(`Missing conflict markers in git merge-file output for ${entry.path}.`);
   }
   if (!mergedText.includes("<<<<<<< current workspace")) {
-    merged = Buffer.from([
-      "<<<<<<< current workspace\n",
-      current.toString("utf8"),
-      current.length > 0 && current.at(-1) !== 10 ? "\n" : "",
-      "||||||| subtask base\n",
-      base.toString("utf8"),
-      base.length > 0 && base.at(-1) !== 10 ? "\n" : "",
-      "=======\n",
-      result.toString("utf8"),
-      result.length > 0 && result.at(-1) !== 10 ? "\n" : "",
-      `>>>>>>> ${label}\n`,
-    ].join(""), "utf8");
+    // A path the landing plan classified as a conflict always carries markers,
+    // even when merge-file merged the sides cleanly. The three sides are spliced
+    // in as their own bytes — only the marker lines are encoded — so content
+    // that is not valid UTF-8 survives the fallback unchanged (#806).
+    merged = Buffer.concat([
+      Buffer.from("<<<<<<< current workspace\n", "utf8"),
+      mergeCurrent,
+      mergeCurrent.length > 0 && mergeCurrent.at(-1) !== 10 ? NEWLINE : EMPTY,
+      Buffer.from("||||||| subtask base\n", "utf8"),
+      mergeBase,
+      mergeBase.length > 0 && mergeBase.at(-1) !== 10 ? NEWLINE : EMPTY,
+      Buffer.from("=======\n", "utf8"),
+      mergeResult,
+      mergeResult.length > 0 && mergeResult.at(-1) !== 10 ? NEWLINE : EMPTY,
+      Buffer.from(`>>>>>>> ${label}\n`, "utf8"),
+    ]);
   }
+  if (renderWorktreeEol) merged = worktreeEolFromCanonicalBytes(policy, merged);
+  if (terminalCrTag) merged = removeTerminalCrTags(merged, terminalCrTag);
   await writeFile(staged, merged, { mode: 0o600 });
 
   let backup: string | undefined;
@@ -535,6 +615,39 @@ async function prepareConflictPath(
   };
 }
 
+/**
+ * Mark every carriage return that survived canonicalization as content by
+ * giving it the carriage-return terminator the final renderer will read it as.
+ *
+ * Only used immediately before `git merge-file` on the canonical-to-CRLF path,
+ * where the extra byte is consumed again by that renderer. Without it, a
+ * workspace line ending in `\r\r\n` — whose retained carriage return is content
+ * — would be written back as `\r\n`, silently dropping one of the user's bytes.
+ */
+function protectLiteralCrBeforeLf(bytes: Buffer): Buffer {
+  if (!bytes.includes("\r\n")) return bytes;
+  // Any CR immediately before LF survived the clean pass and is content.
+  // Restore the checkout's terminator here, before it becomes ambiguous.
+  const out = Buffer.alloc(bytes.length * 2);
+  let written = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0x0a && bytes[i - 1] === 0x0d) out[written++] = 0x0d;
+    out[written++] = bytes[i]!;
+  }
+  return out.subarray(0, written);
+}
+
+function removeTerminalCrTags(bytes: Buffer, tag: Buffer): Buffer {
+  let read = 0;
+  let written = 0;
+  for (let next = bytes.indexOf(tag); next !== -1; next = bytes.indexOf(tag, read)) {
+    written += bytes.copy(bytes, written, read, next);
+    read = next + tag.length;
+  }
+  written += bytes.copy(bytes, written, read);
+  return bytes.subarray(0, written);
+}
+
 async function prepareAppliedPath(
   capture: WaveCaptureResult,
   sourceRoot: string,
@@ -542,6 +655,7 @@ async function prepareAppliedPath(
   stagedDir: string,
   backupDir: string,
   streamCleanBlobs: boolean,
+  eolPolicies: LandingEolPolicyReader,
 ): Promise<PreparedPath> {
   validatePathSafe(entry.path);
   const destination = resolve(sourceRoot, entry.path);
@@ -581,9 +695,21 @@ async function prepareAppliedPath(
   if (!streamCleanBlobs || entry.result.mode === "120000" || !entry.result.blobId) {
     const content = await blob(capture.repositoryPath, entry.result);
     if (content.length > MAX_CONFLICT_BYTES) throw new Error(`Clean result is too large to apply transactionally for ${entry.path}.`);
-    await writeFile(staged, content, { mode: 0o600 });
+    // #806: a clean copy lands in the form the checkout uses for the path, so
+    // it matches its neighbours instead of introducing a second line ending.
+    // Symlink targets are never line-ending content.
+    await writeFile(staged, entry.result.mode === "120000"
+      ? content
+      : worktreeEolBytes(await eolPolicies.policyFor(entry.path), content), { mode: 0o600 });
   } else {
-    await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged);
+    const transform = createWorktreeEolTransform(await eolPolicies.policyFor(entry.path));
+    await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged, transform);
+    if (transform.needsRawRestream()) {
+      // The blob already carried carriage returns on some lines, so Git would
+      // check it out verbatim; replace the converted copy with the blob's own
+      // bytes instead of normalizing content Git leaves alone.
+      await streamBlobToStaged(capture.repositoryPath, entry.result.blobId, staged);
+    }
   }
   return {
     path: entry.path,
@@ -686,8 +812,15 @@ async function blob(repositoryPath: string, entry: TreeEntry | null): Promise<Bu
 
 /** Stream a blob straight to a staged file without buffering it in memory:
  * preserved worker content may exceed the text-materialization size limit.
- * Fails closed — the partial file is removed — on any git or I/O error. */
-async function streamBlobToStaged(repositoryPath: string, blobId: string, destination: string): Promise<void> {
+ * Fails closed — the partial file is removed — on any git or I/O error. An
+ * EOL transform converts while streaming (#806); the caller learns from the
+ * transform whether the result was faithful enough to keep. */
+async function streamBlobToStaged(
+  repositoryPath: string,
+  blobId: string,
+  destination: string,
+  transform?: WorktreeEolTransform,
+): Promise<void> {
   const child = spawn("git", ["cat-file", "blob", blobId], { cwd: repositoryPath });
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
@@ -718,7 +851,16 @@ async function streamBlobToStaged(repositoryPath: string, blobId: string, destin
       out.on("error", (error) => settle(error));
       child.stdout.on("error", (error) => settle(error));
       child.on("error", (error) => settle(error));
-      child.stdout.pipe(out);
+      if (transform?.converts) {
+        const eolStream = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            callback(null, transform.push(chunk));
+          },
+        });
+        child.stdout.pipe(eolStream).pipe(out);
+      } else {
+        child.stdout.pipe(out);
+      }
     });
     // A non-zero or signal exit means git failed; the partial file must not be kept.
     const code = await exited;

@@ -245,6 +245,30 @@
         }
       ]
     },
+    "tests/landing-eol-policy.test.ts": {
+      "triage": "b",
+      "reason": "Both native EOL defaults are tested as inputs and Git policy is compared against real repositories on Linux; POSIX-only pathname and process probes are conditional. Native checkout and landing behavior runs in landing-line-endings.test.ts."
+    },
+    "tests/landing-line-endings.test.ts": {
+      "triage": "a",
+      "reason": "Native Windows verification of ordinary landing, force merge, and CRLF conflict gate handling in a real Git checkout with core.autocrlf=true.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "fixture: an explicit core.autocrlf=true checkout keeps the index LF and the worktree CRLF before any landing",
+        "ordinary reviewed landing applies a clean subtask edit to an unchanged CRLF-checkout path",
+        "mechanical force-merge applies an interrupted subtask's checkpoint to an unchanged CRLF-checkout path",
+        "a clean landing to an explicit eol=lf path keeps exact LF bytes in an autocrlf checkout",
+        "a clean landing to an explicit eol=crlf path keeps exact CRLF bytes",
+        "a clean landing to a -text (binary) path transfers exact bytes and converts nothing",
+        "a real overlapping CRLF edit writes one minimal CRLF diff3 block that MarkClean refuses until that exact conflict is resolved",
+        "a genuinely diverged path keeps the existing path-level conflict policy even when the edits are disjoint"
+      ]
+    },
     "tests/launcher-cmd.test.ts": {
       "triage": "a",
       "reason": "win32-only native cases drive the real .cmd entry point through cmd.exe and PowerShell (isWindows, L23): exit codes, packaged mode, DDGS provisioning.",

@@ -15,6 +15,22 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.341]
+
+### Fixed
+
+- **Native row managed tools survive a slow host startup (#836):** the native
+  MCP relay now waits up to 120 seconds for the session host's connection and
+  `ready` (previously 2 s and 2.5 s), and the host's authentication deadline
+  for a new connection is also 120 seconds (previously 2 s, started at
+  accept). While the host was busy relaunching rows at startup, the relay gave
+  up after consuming its one-shot bootstrap. Claude Code's automatic restart
+  and `/mcp` reconnect then failed with `bootstrap_invalid`, and the row lost
+  its pi-review-gate tools for the rest of the session. The provider's own
+  startup budget now decides how long to wait. The 32-connection cap on
+  pending unauthenticated connections is unchanged. Reconnecting after a real
+  first-attempt failure still needs the larger #836 fix.
+
 ## [0.1.0-dev.340]
 
 ### Fixed

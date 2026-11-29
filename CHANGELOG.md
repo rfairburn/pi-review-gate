@@ -15,6 +15,38 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.346]
+
+### Fixed
+
+- **Claude `/resume` keeps the managed tools (#839):** a Claude row's managed
+  MCP lane served only its first conversation and the successor of a proved
+  `/clear`, so `/resume` to another conversation revoked the lane and every
+  managed Subtasks tool disappeared from the row. A root
+  `SessionStart(source=resume)`, accepted during its own dispatch on the same
+  live launch and the same live authenticated relay connection, now opens a
+  fresh scope for the resumed conversation on the same transport, whether or
+  not its `SessionEnd(reason=resume)` arrived first. A `/clear` whose end the
+  lane never saw now recovers the same way. As after `/clear`, each successor
+  call still needs its own exact `PreToolUse`. A `/resume` back to a
+  conversation the row already served works too, after a narrow quarantine:
+  for 15 seconds after the row left that conversation (Claude's 5-second hook
+  timeout plus a margin), its tool calls are refused, because Claude's hooks
+  carry no activation identity and a delayed hook from the earlier visit could
+  still arrive. Each hook relay now records when it started, so even after
+  that window a call needs a hook whose relay began after the window and after
+  the return; a late-delivered hook from the earlier visit never counts. Nor
+  does that visit's own late `SessionEnd`: one whose relay began before the
+  relay of the returning `SessionStart` no longer ends the returned
+  conversation's tools; without both stamps, an end keeps its ordinary effect. A return after
+  that, such as one 30 minutes later, has its tools at once. The host's own
+  `--resume` launch now also admits each call only through its exact
+  `PreToolUse`, because a matching id proves the restore target, not that
+  the start was the launch. A start the observer does not accept, a
+  mismatched end and start, a run below the recovery floor, or a `/resume`
+  on a lane that never proved its first conversation (other than that
+  launch) still revokes the lane.
+
 ## [0.1.0-dev.345]
 
 ### Fixed

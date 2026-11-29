@@ -834,6 +834,12 @@ markers follow the target path's Git line-ending settings, including explicit
 `eol` attributes. Binary and `-text` paths are not converted. This does not
 change when a genuine edit requires manual resolution.
 
+When the same landing also changes `.gitattributes` or the file named by
+`core.attributesFile`, the worktree gets the bytes Git would write under the
+installed rule, and the stored blob is not rewritten. While a
+rule file's own final content stays undecided — it conflicts, for instance —
+the files it governs keep their stored bytes verbatim.
+
 **Worker workspace contract**: Each managed worktree is a detached-HEAD worktree
 at a synthetic captured base commit whose tree already includes the target
 workspace's uncommitted content. The named issue branch

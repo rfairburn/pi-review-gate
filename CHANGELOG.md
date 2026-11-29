@@ -26,17 +26,19 @@ dates.
   `SessionStart(source=resume)`, accepted during its own dispatch on the same
   live launch and the same live authenticated relay connection, now opens a
   fresh scope for the resumed conversation on the same transport, whether or
-  not its `SessionEnd(reason=resume)` arrived first. `/resume` may return to a
-  conversation the row served before. A `/clear` whose end the lane never saw
-  now recovers the same way, and still needs a conversation the row never
-  served. As after `/clear`, each successor call still needs its own exact
-  `PreToolUse`. After a `/resume` back to a conversation the row served
-  before, that `PreToolUse` must also carry the prompt of a
-  `UserPromptSubmit` first seen in the new scope, so a delayed hook from an
-  earlier activation never serves it. A start the observer does not accept, a
-  mismatched end and start, or a run below the recovery floor still revokes
-  the lane, and so does a `/resume` on a lane that never proved its first
-  conversation, unless it is the host's own `--resume` launch.
+  not its `SessionEnd(reason=resume)` arrived first. A `/clear` whose end the
+  lane never saw now recovers the same way. As after `/clear`, each successor
+  call still needs its own exact `PreToolUse`. A `/resume` back to a
+  conversation the row already served keeps the transport but grants no
+  calls until a later `/resume` or `/clear` to a conversation it never
+  served: Claude's hooks carry no activation identity, so a delayed hook from
+  that conversation's earlier activation cannot be told apart. The host's own
+  `--resume` launch now also admits each call only through its exact
+  `PreToolUse`, because a matching id proves the restore target, not that
+  the start was the launch. A start the observer does not accept, a
+  mismatched end and start, a run below the recovery floor, or a `/resume`
+  on a lane that never proved its first conversation (other than that
+  launch) still revokes the lane.
 
 ## [0.1.0-dev.344]
 

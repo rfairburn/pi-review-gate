@@ -2756,12 +2756,6 @@ interface OwnedNativeMcpLane {
 	 * Bounded; reaching the bound revokes the lane rather than forgetting any.
 	 */
 	readonly spentToolUseIds: Set<string>;
-	/**
-	 * #839: every root `UserPromptSubmit` `prompt_id` any scope of this lane saw, for
-	 * the transport's whole lifetime (bounded by
-	 * {@linkcode NATIVE_MCP_MAX_SEEN_PROMPT_IDS}; nothing is forgotten).
-	 */
-	readonly seenPromptIds: Set<string>;
 	/** The root `PreToolUse` being dispatched to the observer right now, if any. */
 	toolDispatch?: NativeMcpToolDispatch;
 	/**
@@ -2809,17 +2803,12 @@ interface NativeMcpClearSuccessor {
 	/** Unconsumed correlations by provider tool-use id, in insertion order. */
 	readonly pending: Map<string, NativeMcpClearCorrelation>;
 	/**
-	 * #839: true for a `/resume` back to a conversation this lane already served. Its
-	 * conversation id alone cannot tell this activation's hooks from a delayed hook of
-	 * an earlier one, so a `PreToolUse` correlates only under {@linkcode promptId}.
+	 * #839: true for a `/resume` back to a conversation this lane already served.
+	 * Claude's hooks carry no activation identity, so nothing tells this activation's
+	 * tool edges from a delayed edge of an earlier one: the scope keeps the transport
+	 * for a later replacement, but no `PreToolUse` ever correlates in it.
 	 */
 	readonly revisit?: boolean;
-	/**
-	 * #839: the `prompt_id` of the newest root `UserPromptSubmit` of this scope's
-	 * conversation delivered while this scope is current — positive evidence of this
-	 * activation. Absent until one arrives, and reset by a same-conversation root start.
-	 */
-	promptId?: string;
 }
 
 interface NativeMcpClearCorrelation {
@@ -3330,13 +3319,6 @@ export const NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS = 4096;
  */
 export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
 
-/**
- * #839: root prompt ids one lane remembers for its whole transport lifetime, so a
- * `/resume` back to a served conversation never takes a delayed prompt of an earlier
- * activation as its own. Nothing is forgotten: once full, a revisited scope accepts
- * no prompt evidence (its tool calls are refused) rather than forgetting any.
- */
-export const NATIVE_MCP_MAX_SEEN_PROMPT_IDS = 4096;
 
 function nativeMcpClearNow(): number {
 	return nativeMcpClearClockForTests?.() ?? performance.now();
@@ -8208,7 +8190,6 @@ export class InstanceManager {
 			everBound: false,
 			retiredConversations: new Set(),
 			spentToolUseIds: new Set(),
-			seenPromptIds: new Set(),
 			requiresOwnedBackend: backend === "codex",
 		};
 		const delegate = owner.delegate;
@@ -8326,7 +8307,18 @@ export class InstanceManager {
 				}
 				lane.ownedBackend = resource;
 			}
-			lane.scope = { conversationId, controller: new AbortController(), ended: false };
+			// #839: the launch's expected `--resume` id proves the restore target, not that
+			// this start was the launch boundary (a missed first proof and an in-process
+			// resume back to it look the same), so a Claude restore's first scope admits
+			// calls only through exact per-call correlation, like a successor.
+			const correlateFirstResume = run.backend === "claude"
+				&& record.nativeResumeConversationId === conversationId;
+			lane.scope = {
+				conversationId,
+				controller: new AbortController(),
+				ended: false,
+				...(correlateFirstResume ? { successor: { pending: new Map() } } : {}),
+			};
 			lane.everBound = true;
 			lane.retiredConversations.add(conversationId);
 			return;
@@ -9244,15 +9236,6 @@ export class InstanceManager {
 	): void {
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		const successor = scope?.successor;
-		// #839: every root prompt id is remembered for the lane's lifetime, in every
-		// scope; only one never seen before can be a revisited scope's evidence.
-		let freshPrompt = false;
-		if (!lane.revoked && event.agent_id === undefined && event.hook_event_name === "UserPromptSubmit"
-			&& typeof event.prompt_id === "string") {
-			const room = lane.seenPromptIds.size < NATIVE_MCP_MAX_SEEN_PROMPT_IDS;
-			freshPrompt = room && !lane.seenPromptIds.has(event.prompt_id);
-			if (room) lane.seenPromptIds.add(event.prompt_id);
-		}
 		// A root tool edge for this server in any conversation this lane served OTHER
 		// than the current successor — the first conversation included — reserves its
 		// key as a veto for the lane's lifetime (#682). It never creates a correlation
@@ -9289,11 +9272,10 @@ export class InstanceManager {
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}
-				if (successor.revisit === true
-					&& (successor.promptId === undefined || event.prompt_id !== successor.promptId)) {
-					// #839: a revisited conversation's tool edge proves this activation only
-					// under a prompt submitted in this scope; anything else may be a delayed
-					// edge of an earlier activation of the same conversation, so it is spent.
+				if (successor.revisit === true) {
+					// #839: the hook protocol cannot tell this activation of a revisited
+					// conversation from an earlier one, so no edge grants authority here;
+					// it is spent. The transport stays for a later replacement.
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}
@@ -9330,7 +9312,6 @@ export class InstanceManager {
 			}
 			case "UserPromptSubmit": {
 				const promptId = typeof event.prompt_id === "string" ? event.prompt_id : undefined;
-				successor.promptId = successor.revisit === true && !freshPrompt ? undefined : promptId;
 				for (const [toolUseId, entry] of [...successor.pending]) {
 					if (promptId === undefined || entry.promptId !== promptId) {
 						successor.pending.delete(toolUseId);
@@ -9344,11 +9325,7 @@ export class InstanceManager {
 			case "StopFailure": {
 				// A same-conversation root start (for example a resume of this id) resets
 				// the observer's scope without an identity change; like the end of a turn,
-				// it retires every unconsumed correlation. A same-conversation start also
-				// ends the activation a revisit's prompt evidence named (#839).
-				if (event.hook_event_name === "SessionStart") {
-					successor.promptId = undefined;
-				}
+				// it retires every unconsumed correlation.
 				const unconsumed = [...successor.pending.keys()];
 				successor.pending.clear();
 				for (const toolUseId of unconsumed) {

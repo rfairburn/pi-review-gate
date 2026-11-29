@@ -76,7 +76,8 @@ export function createNativeStatusObserver(context: NativeObserverFactoryContext
     return Object.freeze({
       support: NATIVE_CLAUDE_ACQUISITION_SUPPORT,
       // Keep hook dispatch synchronous: Claude takes its read barrier before the broker ACK.
-      acceptHook: (event: NativeHookEvent): void => controller.acceptHook(event),
+      acceptHook: (event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void =>
+        controller.acceptHook(event, reconfirmRootStartIdentity),
       acceptFailure: (failure: NativeHookFailure): void => controller.acceptFailure(failure),
       invalidate: (): void => controller.invalidate(),
       // The one baseline the host may state from its own spawn. Only the Claude

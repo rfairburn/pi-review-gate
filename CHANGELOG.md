@@ -15,14 +15,85 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.341]
+## [0.1.0-dev.345]
 
 ### Fixed
 
 - **Subtask landing in CRLF checkouts (#806):** ordinary reviewed landing and
   force merge no longer report conflicts solely because Git checked out an LF
-  blob with CRLF line endings. Landed text follows the path's checkout line
-  endings; genuine edits still follow the existing conflict and resolution rules.
+  blob with CRLF line endings. Workers use the source checkout's effective EOL
+  settings. Genuine edits still follow the existing conflict and resolution rules.
+
+## [0.1.0-dev.344]
+
+### Fixed
+
+- **Session-host graphics Base64 validation (#809):** the two graphics payload
+  validators — the session-host frame writer's PNG image check and the Kitty
+  graphics `isBase64WithinLimit` check — now share the one linear-time strict
+  Base64 scan already used by durable checkpoint records. The previous
+  repeated-group regular expression caused a confirmed stack overflow in the
+  checkpoint loader (#299). No overflow was reproduced in either graphics path
+  at the 4 MiB-character cap on Linux with Node 22, 24, or 26. The linear scan
+  removes that latent stack-exhaustion risk in graphics. Nothing accepted or
+  refused changes: the 4 MiB-character and 3 MiB decoded-byte caps, the
+  multiple-of-four bound, padding syntax, PNG signature/header checks, pixel and
+  dimension bounds, and the `Buffer` round-trip are all retained, and oversized
+  or malformed images still degrade to Pi's native image fallback text. New
+  boundary regressions at the exact cap — a well-formed PNG plus same-length
+  payloads with a late invalid character and with misplaced padding — run on
+  every supported Node line in CI.
+
+## [0.1.0-dev.343]
+
+### Fixed
+
+- **Claude callbacks survive auto-compaction (#839):** Claude Code's
+  compaction re-runs the root `SessionStart` hook (`source: "compact"`) for
+  the same conversation. On Windows, that hook hands the custody supervisor a
+  new callback candidate, which ends the old binding. The Claude status
+  observer did not report a conversation id the host already held, so the
+  host never bound the new candidate. The row was left with no delivery
+  sender: no completion turns, and `SubtasksWatch` was refused by the live
+  call policy. On Windows custody rows, a proved root `SessionStart` now
+  re-confirms the same conversation during its own dispatch, so the host
+  rebinds the sender from that hook's candidate. The working sender stays
+  until that candidate's fresh credit arrives, so a hook whose candidate never
+  reaches the supervisor leaves it current. Linux and macOS, where
+  compaction never replaced the sender, keep their existing same-conversation
+  behavior. An unproved boundary still withdraws the identity.
+
+## [0.1.0-dev.342]
+
+### Fixed
+
+- **Scoped ForceMerge recovery advice (#834):** a failed `SubtasksForceMerge`
+  refused only by another session's conflict gate no longer advises resolving
+  conflict markers in main and calling `SubtasksMarkClean` — this session can
+  neither resolve those files nor clear that gate, and the refusal already says
+  to retry once the gate is cleared. The advice now follows the resolved
+  target's already-captured scoped conflict context instead of the failure
+  message's wording: an own-gate refusal keeps `resolve_then_SubtasksMarkClean`
+  in the result text and in `details.recovery`, a foreign-only refusal keeps
+  only the controller's retry guidance and `SubtasksInspect`, and the generic
+  refusal still discloses no foreign gate detail. Recovery advice for every
+  other action is unchanged.
+
+## [0.1.0-dev.341]
+
+### Fixed
+
+- **Native row managed tools survive a slow host startup (#836):** the native
+  MCP relay now waits up to 120 seconds for the session host's connection and
+  `ready` (previously 2 s and 2.5 s), and the host's authentication deadline
+  for a new connection is also 120 seconds (previously 2 s, started at
+  accept). While the host was busy relaunching rows at startup, the relay gave
+  up after consuming its one-shot bootstrap. Claude Code's automatic restart
+  and `/mcp` reconnect then failed with `bootstrap_invalid`, and the row lost
+  its pi-review-gate tools for the rest of the session. The provider's own
+  startup budget now decides how long to wait. The 32-connection cap on
+  pending unauthenticated connections is unchanged. Reconnecting after a real
+  first-attempt failure still needs the larger #836 fix.
 
 ## [0.1.0-dev.340]
 

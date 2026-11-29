@@ -89,7 +89,7 @@ interface Harness {
   readonly controller: NativeClaudeAcquisitionController;
   readonly snapshots: NativeClaudeAcquisitionSnapshot[];
   readonly gaps: NativeClaudeAcquisitionGapReason[];
-  hook(name: string, extra?: Record<string, unknown>): void;
+  hook(name: string, extra?: Record<string, unknown>, reconfirmRootStartIdentity?: boolean): void;
   append(row: string): Promise<void>;
   latest(): NativeClaudeAcquisitionSnapshot;
   readySnapshots(): NativeClaudeAcquisitionSnapshot[];
@@ -142,13 +142,13 @@ async function createHarness(options: {
     controller,
     snapshots,
     gaps,
-    hook: (name, extra = {}) => controller.acceptHook({
+    hook: (name, extra = {}, reconfirmRootStartIdentity) => controller.acceptHook({
       backend: "claude",
       hook_event_name: name as NativeHookEvent["hook_event_name"],
       session_id: SESSION,
       ...(bind ? { transcript_path: transcript } : {}),
       ...extra,
-    }),
+    }, reconfirmRootStartIdentity),
     append: (row) => fs.appendFile(transcript, row, "utf8"),
     latest: () => snapshots[snapshots.length - 1] as NativeClaudeAcquisitionSnapshot,
     // Any published `busy: false`, which in a trace with an open question also
@@ -7375,6 +7375,31 @@ test("restoration: activation, then the run's own root resume of the expected id
   await settle(30);
   assert.deepEqual(identity.calls, [SESSION]);
   assert.ok(isOwnedBaseline(h.latest()));
+  h.controller.dispose();
+});
+
+test("#839: a requested re-confirmation makes auto-compaction's root SessionStart re-offer the same conversation; without it the id stays deduplicated", async () => {
+  const workspace = await makeWorkspace();
+  const elsewhere = await makeWorkspace();
+  const identity = identityRecorder();
+  const h = await restoredHarness(workspace, identity);
+  h.hook("SessionStart", { source: "resume", cwd: workspace });
+  h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  assert.deepEqual(identity.calls, [SESSION]);
+
+  // Without the owner's request (every owner but Windows custody), the same
+  // conversation's compaction start is deduplicated exactly as before.
+  h.hook("SessionStart", { source: "compact", cwd: workspace });
+  assert.deepEqual(identity.calls, [SESSION]);
+  // With it, the owner hears the same id again, synchronously, inside that dispatch.
+  h.hook("SessionStart", { source: "compact", cwd: workspace }, true);
+  assert.deepEqual(identity.calls, [SESSION, SESSION]);
+  // A child's compaction never touches the root identity, even when requested.
+  h.hook("SessionStart", { source: "compact", cwd: workspace, agent_id: "agent-1" }, true);
+  assert.deepEqual(identity.calls, [SESSION, SESSION]);
+  // An unproved compaction boundary (another workspace) still withdraws it.
+  h.hook("SessionStart", { source: "compact", cwd: elsewhere }, true);
+  assert.deepEqual(identity.calls, [SESSION, SESSION, null]);
   h.controller.dispose();
 });
 

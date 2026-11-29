@@ -3,13 +3,17 @@
  * (extracted from git-checkpoint.ts). Stable format tags, the owned ref and
  * scratch layout, strict record/descriptor encode/decode, and the pure
  * validators (OID/base64/window-id/arm-id/path/stat-identity) that malformed
- * data fails closed against.
+ * data fails closed against. The Base64 validators live in the shared
+ * dependency-free module and are re-exported here unchanged.
  */
 
 import { createHash } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 
+import { isStrictBase64 } from "../base64";
 import { GitCheckpointError } from "./errors";
+
+export { isCanonicalBase64, isStrictBase64 } from "../base64";
 
 // ── Record format ────────────────────────────────────────────────────────────
 
@@ -89,39 +93,6 @@ export interface GitCheckpointArmStats {
 
 export const OID_RE_40 = /^[0-9a-f]{40}$/;
 export const OID_RE_64 = /^[0-9a-f]{64}$/;
-
-/** 6-bit base64 index of each ASCII character (-1 outside the alphabet). */
-const BASE64_INDEX: Int8Array = (() => {
-  const table = new Int8Array(256).fill(-1);
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  for (let i = 0; i < alphabet.length; i += 1) table[alphabet.charCodeAt(i)] = i;
-  return table;
-})();
-
-/**
- * Linear-time strict base64 validation for durable record fields. The
- * previous group-repetition regex stack-overflows on the multi-megabyte
- * patch and untracked payloads this module reloads (8+ MiB base64); this
- * scan accepts exactly what `Buffer.toString("base64")` emits: the empty
- * string, or a multiple of four characters over [A-Za-z0-9+/] with at most
- * two trailing "=" padding characters.
- */
-export function isStrictBase64(value: string): boolean {
-  const len = value.length;
-  if (len % 4 !== 0) return false;
-  let i = 0;
-  for (; i < len; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code === 61 /* "=" */) break; // padding begins here
-    if (code >= BASE64_INDEX.length || BASE64_INDEX[code] < 0) return false;
-  }
-  // Padding may only occupy the final one or two positions.
-  if (i < len - 2) return false;
-  for (; i < len; i += 1) {
-    if (value.charCodeAt(i) !== 61 /* "=" */) return false;
-  }
-  return true;
-}
 
 function isObjectFormat(value: unknown): value is GitCheckpointObjectFormat {
   return value === "sha1" || value === "sha256";
@@ -433,24 +404,4 @@ function decodeStrictBase64(
 ): string {
   if (typeof value !== "string" || !isStrictBase64(value)) return malformed(`${label} is not valid base64`);
   return value;
-}
-
-/**
- * Strict plus canonical: the unused low bits of the final data character
- * must be zero, so the encoding is exactly what `Buffer.toString("base64")`
- * would emit for its decoded bytes. Linear-time like isStrictBase64.
- */
-export function isCanonicalBase64(value: string): boolean {
-  if (!isStrictBase64(value)) return false;
-  const len = value.length;
-  if (len === 0) return true;
-  if (value.charCodeAt(len - 1) !== 61 /* "=" */) return true; // no padding: fully canonical
-  if (value.charCodeAt(len - 2) === 61 /* "=" */) {
-    // "XX==": the low 4 bits of the last data character must be zero.
-    const index = BASE64_INDEX[value.charCodeAt(len - 3)];
-    return index >= 0 && (index & 0x0f) === 0;
-  }
-  // "XXX=": the low 2 bits of the last data character must be zero.
-  const index = BASE64_INDEX[value.charCodeAt(len - 2)];
-  return index >= 0 && (index & 0x03) === 0;
 }

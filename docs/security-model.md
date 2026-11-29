@@ -71,7 +71,7 @@ filesystem-permission boundary.
 Both transports retain the same per-child random token and host-generation
 checks, authentication-before-status handling, strict sequence and
 request/session fences, bounded newline framing, and connection limits: at most
-32 unauthenticated pending connections with a two-second authentication
+32 unauthenticated pending connections with a 120-second authentication
 deadline. These controls reduce but do not eliminate
 connection/resource-exhaustion risk. The named pipe is not encrypted; token
 authentication does not protect traffic from interception, and neither transport

@@ -1604,7 +1604,11 @@ test("duplicate active registration fails before the token is overwritten", asyn
   await waitFor(() => recorded.statuses.length === 1);
 });
 
-test("unauthenticated connections are dropped after a short auth deadline", async () => {
+test("unauthenticated connections are dropped after the auth deadline", async (t) => {
+  // The production deadline is deliberately long (#836); this case pins the
+  // drop behavior itself with a short deadline.
+  brokerTest.setAuthDeadlineForTests(2000);
+  t.after(() => brokerTest.setAuthDeadlineForTests(undefined));
   const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
   const recorded = recording();
   broker.register(INSTANCE_A, recorded.handlers);

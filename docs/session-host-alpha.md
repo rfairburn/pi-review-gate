@@ -174,7 +174,7 @@ The Windows validation path uses plain Node named pipes with the existing
 per-instance token authorization and the platform's default pipe ACL behavior.
 It adds no custom ACL guarantee, explicit remote-client rejection, or
 encryption; this is not a same-user sandbox. The broker retains its
-32-connection unauthenticated backlog cap and 2-second authentication deadline,
+32-connection unauthenticated backlog cap and 120-second authentication deadline,
 but those bounds do not prevent resource-exhaustion attempts or promise
 availability. Node source staging likewise relies on inherited OS ACLs:
 requested POSIX mode bits do not establish Windows privacy. Setup uses a fresh

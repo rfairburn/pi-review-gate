@@ -83,6 +83,13 @@ jobs:
         run: node scripts/release/pr-candidate.cjs
       - name: Fast tests
         run: npm run test:fast
+      - name: Session-host graphics Base64 bounds tests
+        # Issue 809: both graphics payload validators share one linear strict
+        # Base64 syntax check, and their 4 MiB-character cap sits inside the
+        # range where a repeated-group regex could exhaust the JavaScript stack.
+        # These bounds regressions run on every supported Node line, not only on
+        # the full-suite leg.
+        run: node --test dist-test/tests/session-host-frame-writer.test.js dist-test/tests/session-host-kitty-graphics.test.js
       - name: CI workflow contract tests
         # The Windows coverage manifest contract (issue 776) runs with the
         # workflow contracts: a Windows-named, win32-branching, or helper-

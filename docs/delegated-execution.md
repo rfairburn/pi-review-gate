@@ -901,6 +901,14 @@ A failed `SubtasksForceMerge` reports conflict paths and resolution instructions
 only for this session's gates blocking the resolved target workspace, including
 gates from another execution on the same or an overlapping workspace. An
 unknown or ambiguous target reports no conflict paths or resolution instructions.
+Its recovery advice follows that same scoped context, never the failure
+message's wording: the resolve-and-clear advice
+(`resolve_then_SubtasksMarkClean`) appears only when the resolved target has
+this session's own gate. When only another session's gate blocks the
+workspace, the result keeps the controller's retry guidance and
+`SubtasksInspect` and never advises resolving markers or calling
+`SubtasksMarkClean`, because this session can neither resolve those files nor
+clear that gate.
 `SubtasksMarkClean` still validates all of the session's outstanding gates.
 
 **Interrupt feedback for the model** (#191): `/subtask-interrupt` still reports

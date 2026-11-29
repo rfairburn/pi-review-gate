@@ -628,8 +628,14 @@ export interface NativeReviewStatusBroker extends NativeMcpStatusBroker {
 /** Maximum unauthenticated connections held in parallel (beyond the registered active connections). */
 const MAX_PENDING_UNAUTH_CONNECTIONS = 32;
 
-/** Short authentication deadline; later a connection without a valid hello is closed. */
-const AUTH_DEADLINE_MS = 2000;
+/**
+ * Authentication deadline; later a connection without a valid hello is closed.
+ * Deliberately long (#836): the timer starts at accept, so while the host is
+ * busy at startup it fired before a promptly sent hello was even read, and
+ * the native MCP relay lost its one-shot bootstrap. Pending unauthenticated
+ * connections stay bounded by {@link MAX_PENDING_UNAUTH_CONNECTIONS}.
+ */
+const AUTH_DEADLINE_MS = 120_000;
 const RENAME_TIMEOUT_MS = 5000;
 const SHUTDOWN_TIMEOUT_MS = 5000;
 const ACTIVITY_TIMEOUT_MS = 5000;
@@ -1092,6 +1098,7 @@ let activityTimeoutMsForTests: number | undefined;
 let nativeHookDeliveryLimitForTests: number | undefined;
 let nativeMcpInFlightLimitForTests: number | undefined;
 let nativeReviewInFlightLimitForTests: number | undefined;
+let authDeadlineMsForTests: number | undefined;
 
 /** Narrow seams for protocol policy tests and root-bound socket fixtures. */
 export const __test = Object.freeze({
@@ -1119,6 +1126,10 @@ export const __test = Object.freeze({
   },
   setActivityTimeoutForTests(timeoutMs: number | undefined): void {
     activityTimeoutMsForTests = timeoutMs;
+  },
+  /** Auth-deadline test seam; absence keeps the long production deadline (#836). */
+  setAuthDeadlineForTests(timeoutMs: number | undefined): void {
+    authDeadlineMsForTests = timeoutMs;
   },
   /** Focused native-lane admission test seam; absence keeps the production bound. */
   setNativeHookDeliveryLimitForTests(limit: number | undefined): void {
@@ -2407,12 +2418,12 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     this.#unauthCount += 1;
     conn.pending = true;
     socket.setNoDelay(true);
-    // Short auth deadline: the socket must present a valid hello promptly.
-    // There is deliberately no idle-TTL/heartbeat eviction afterwards, since
-    // a legitimate reporter may stay idle for hours.
+    // Auth deadline: the socket must present a valid hello within it (long,
+    // see AUTH_DEADLINE_MS). There is deliberately no idle-TTL/heartbeat
+    // eviction afterwards, since a legitimate reporter may stay idle for hours.
     conn.authTimer = setTimeout(() => {
       this.#destroyConnection(conn);
-    }, AUTH_DEADLINE_MS);
+    }, authDeadlineMsForTests ?? AUTH_DEADLINE_MS);
     socket.on("data", (chunk: Buffer) => this.#onData(conn, chunk));
     socket.on("end", () => {
       // An authenticated native MCP lane needs both directions: once the peer

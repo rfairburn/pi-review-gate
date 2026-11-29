@@ -175,11 +175,17 @@ export function windowsNativeMcpClaimPath(bootstrapPath: string): string {
   return join(dirname(bootstrapPath), `${NATIVE_MCP_BOOTSTRAP_FILE_NAME}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`);
 }
 
-/** Upper bound for establishing the broker connection. */
-export const NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS = 2000;
+/**
+ * Upper bound for establishing the broker connection. Deliberately long
+ * (#836): the session host can be busy for many seconds at startup while it
+ * relaunches rows, and the provider already bounds how long it waits for this
+ * server, so a short relay deadline only turned a slow startup into a relay
+ * that exited after consuming its one-shot bootstrap.
+ */
+export const NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS = 120_000;
 
-/** Upper bound for the broker's `ready` after the hello (the broker's own auth deadline is 2 s). */
-export const NATIVE_MCP_RELAY_READY_TIMEOUT_MS = 2500;
+/** Upper bound for the broker's `ready` after the hello; long for the same reason (#836). */
+export const NATIVE_MCP_RELAY_READY_TIMEOUT_MS = 120_000;
 
 /**
  * Upper bound for flushing output already accepted by stdout before the

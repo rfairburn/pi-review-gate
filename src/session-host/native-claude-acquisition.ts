@@ -1143,9 +1143,12 @@ export class NativeClaudeAcquisitionController {
   /**
    * Consume one already-authenticated hook event for this owned run. Events for
    * another backend, and every event after disposal, are ignored without effect.
+   * `reconfirmRootStartIdentity` (#839, the Windows custody callback owner only)
+   * makes a proved root `SessionStart` of the conversation the owner already holds
+   * re-confirm it during this dispatch; every other owner keeps the deduplication.
    */
-  acceptHook(event: NativeHookEvent): void {
-    this.#acceptHook(event, false);
+  acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity = false): void {
+    this.#acceptHook(event, false, reconfirmRootStartIdentity);
   }
 
   /**
@@ -1156,7 +1159,7 @@ export class NativeClaudeAcquisitionController {
    * background snapshot is known-refused, so membership is withdrawn instead of
    * read. Nothing else about the lane is given up.
    */
-  #acceptHook(event: NativeHookEvent, rejectedBackgroundSnapshot: boolean): void {
+  #acceptHook(event: NativeHookEvent, rejectedBackgroundSnapshot: boolean, reconfirmRootStartIdentity = false): void {
     if (this.#disposed) return;
     if (!isRecord(event) || event.backend !== this.#backend) return;
 
@@ -1320,7 +1323,11 @@ export class NativeClaudeAcquisitionController {
       this.#boundIdentity = this.#provesRootContext(event) ? eventSession : null;
       this.#identitySuspended = false;
       this.#conversationEnded = false;
-      this.#syncIdentity();
+      // #839: the Windows custody callback owner asks for a fresh verdict on a proved
+      // root start of the SAME conversation (auto-compaction's `source: "compact"`),
+      // so it can bind the new supervisor candidate this very hook produced. Every
+      // other owner keeps deduplicating an identity it already accepted.
+      this.#syncIdentity(reconfirmRootStartIdentity);
     } else if (isRoot
       && this.#boundIdentity !== null
       && this.#sessionId !== null
@@ -1796,10 +1803,12 @@ export class NativeClaudeAcquisitionController {
    * Bring the owner's view of this run's identity in line with the current root
    * binding: the proved UUID, or an explicit `null` only when something this
    * controller previously reported is no longer current. A value the owner
-   * already accepted is never sent twice, and an unproved binding that was never
-   * reported sends nothing.
+   * already accepted is never sent twice, except that `reconfirm` (a proved root
+   * `SessionStart` of the same conversation on the Windows custody callback slot,
+   * #839) offers it once more, with no effect on the title ledger. An unproved
+   * binding that was never reported sends nothing.
    */
-  #syncIdentity(): void {
+  #syncIdentity(reconfirm = false): void {
     if (this.#disposed) return;
     const target = this.#identitySuspended ? null : this.#boundIdentity;
     if (target === null) {
@@ -1826,6 +1835,8 @@ export class NativeClaudeAcquisitionController {
     }
     if (target === this.#reportedIdentity) {
       this.#identityOfferPending = false;
+      // The owner already holds this id, so its answer changes nothing here.
+      if (reconfirm) this.#offerIdentity(target);
       return;
     }
     // A proved conversation is the boundary that says which conversation the bound

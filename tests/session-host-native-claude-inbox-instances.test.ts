@@ -688,6 +688,30 @@ test("real Claude observer: an accepted startup binds; a deduplicated repeat nei
   }, { observer: "real" });
 });
 
+test("#839 real Claude observer: a same-session compaction leaves the POSIX sender unchanged", linuxOnly, async () => {
+  await withHarness(async (harness) => {
+    const id = await createClaude(harness);
+    deliverRootStart(harness, id);
+    await allSettled(harness);
+    assert.deepEqual(harness.binds, ["started", "bound"]);
+    const first = harness.manager.nativeClaudeInboxSender(id);
+    assert.ok(first);
+    assert.equal(first.conversationId, SESSION_A);
+
+    // Without an announcement, with one naming a missing socket, or with a valid
+    // one: a same-conversation compaction start never drops or replaces the
+    // working POSIX sender (the re-confirmation is Windows custody only).
+    const deliveries: Delivery[] = [{ announce: false }, { socketPath: join(harness.root, "missing.sock") }, {}];
+    for (const delivery of deliveries) {
+      deliverRootStart(harness, id, { ...delivery, source: "compact" });
+      await allSettled(harness);
+      assert.deepEqual(harness.binds, ["started", "bound"], "same-ID compaction starts no POSIX bind");
+      assert.equal(first.isCurrent(), true, "the same-conversation sender stays current");
+      assert.equal(harness.manager.nativeClaudeInboxSender(id), first);
+    }
+  }, { observer: "real" });
+});
+
 test("real Claude observer: a foreign late SessionEnd keeps the binding and the bound session's own end ends it", linuxOnly, async () => {
   await withHarness(async (harness) => {
     const id = await createClaude(harness);

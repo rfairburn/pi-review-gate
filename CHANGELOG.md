@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.343]
+## [0.1.0-dev.344]
 
 ### Fixed
 
@@ -34,6 +34,25 @@ dates.
   boundary regressions at the exact cap — a well-formed PNG plus same-length
   payloads with a late invalid character and with misplaced padding — run on
   every supported Node line in CI.
+
+## [0.1.0-dev.343]
+
+### Fixed
+
+- **Claude callbacks survive auto-compaction (#839):** Claude Code's
+  compaction re-runs the root `SessionStart` hook (`source: "compact"`) for
+  the same conversation. On Windows, that hook hands the custody supervisor a
+  new callback candidate, which ends the old binding. The Claude status
+  observer did not report a conversation id the host already held, so the
+  host never bound the new candidate. The row was left with no delivery
+  sender: no completion turns, and `SubtasksWatch` was refused by the live
+  call policy. On Windows custody rows, a proved root `SessionStart` now
+  re-confirms the same conversation during its own dispatch, so the host
+  rebinds the sender from that hook's candidate. The working sender stays
+  until that candidate's fresh credit arrives, so a hook whose candidate never
+  reaches the supervisor leaves it current. Linux and macOS, where
+  compaction never replaced the sender, keep their existing same-conversation
+  behavior. An unproved boundary still withdraws the identity.
 
 ## [0.1.0-dev.342]
 

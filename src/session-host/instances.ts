@@ -1633,8 +1633,13 @@ export interface NativeStatusObserver {
 	 * observer that declares nothing leaves the row on the legacy unknown path.
 	 */
 	readonly support?: NativeStatusSupportMap;
-	/** One authenticated, sanitized hook event for this run's own backend. */
-	acceptHook(event: NativeHookEvent): void;
+	/**
+	 * One authenticated, sanitized hook event for this run's own backend.
+	 * `reconfirmRootStartIdentity` is set only for a root `SessionStart` on the
+	 * exact Windows custody callback slot (#839): a proved start of the conversation
+	 * the owner already holds then re-confirms it during this dispatch.
+	 */
+	acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void;
 	/** One closed failure report from this run's own authenticated relay. */
 	acceptFailure(failure: NativeHookFailure): void;
 	/**
@@ -2867,6 +2872,12 @@ interface OwnedNativeClaudeInbox {
 	dispatch?: ClaudeInboxStartDispatch;
 	/** The current binding attempt or bound sender, if any. */
 	binding?: OwnedNativeClaudeInboxBinding;
+	/**
+	 * #839 Windows custody only: a proved root start still waiting for a matching
+	 * fresh supervisor credit. It never touches `binding` until that credit exists,
+	 * so a start whose candidate never arrives cannot revoke a working sender.
+	 */
+	windowsCallbackAttempt?: OwnedNativeClaudeInboxBinding;
 	revoked: boolean;
 }
 
@@ -6751,9 +6762,13 @@ export class InstanceManager {
 		let dispatch: ClaudeInboxStartDispatch | undefined;
 		if (inbox !== undefined) {
 			const root = event.backend === "claude" && event.agent_id === undefined;
-			if (root && event.hook_event_name === "SessionEnd"
-				&& inbox.binding !== undefined && event.session_id === inbox.binding.sessionId) {
-				this.#dropClaudeInboxBinding(inbox);
+			if (root && event.hook_event_name === "SessionEnd") {
+				if (inbox.windowsCallbackAttempt !== undefined && event.session_id === inbox.windowsCallbackAttempt.sessionId) {
+					this.#cancelWindowsClaudeCallbackAttempt(inbox);
+				}
+				if (inbox.binding !== undefined && event.session_id === inbox.binding.sessionId) {
+					this.#dropClaudeInboxBinding(inbox);
+				}
 			}
 			// #682: a later root SessionStart supersedes a Windows callback start deferred
 			// to readiness (a new one may replace it below); a root SessionEnd closes only
@@ -6784,8 +6799,16 @@ export class InstanceManager {
 		// provider is allowed to do — and a throwing coordinator can no more disturb the row
 		// than a throwing observer can.
 		this.#noteNativeReviewToolActivity(run, event);
+		// #839: only the exact Windows custody callback slot asks for a same-conversation
+		// re-confirmation. Its compaction hook hands the supervisor a new candidate that
+		// ends the old binding, so the host must bind that candidate. Every other owner
+		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
+		// same-conversation announcement whose endpoint is not yet proved.
+		const windowsCallback = record.nativeWindowsClaudeCustody?.callback;
+		const reconfirmRootStartIdentity = rootStart !== undefined && windowsCallback !== undefined
+			&& windowsCallback.statusRun === run && windowsCallback.inbox === inbox;
 		try {
-			observer.acceptHook(event);
+			observer.acceptHook(event, reconfirmRootStartIdentity);
 		} catch {
 			// A status source can never break the row it reports on — but it also cannot
 			// leave that row displaying facts it just failed to produce.
@@ -6815,13 +6838,17 @@ export class InstanceManager {
 		// an existing binding stays exactly as it was.
 		if (rootStart !== undefined && inbox !== undefined && dispatch?.acceptedConversationId === rootStart.sessionId
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
-			this.#dropClaudeInboxBinding(inbox);
 			inbox.pendingRootStart = rootStart;
 			// #682: on a Windows custody row with the callback channel, the same accepted
 			// root start is paired with that supervisor's candidate instead of a broker
-			// announcement (there is none on that platform).
-			if (record.nativeWindowsClaudeCustody?.callback?.inbox === inbox) {
+			// announcement (there is none on that platform). #839: the established sender
+			// is kept until that candidate's fresh credit replaces it; a different
+			// conversation already dropped it when its identity was accepted.
+			const callback = record.nativeWindowsClaudeCustody?.callback;
+			if (callback?.inbox === inbox && callback.statusRun === run) {
 				this.#beginWindowsClaudeCallback(record, run, inbox);
+			} else {
+				this.#dropClaudeInboxBinding(inbox);
 			}
 		} else if (rootStart !== undefined && inbox !== undefined && !run.activated
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
@@ -6952,7 +6979,9 @@ export class InstanceManager {
 			// An observed identity loss ends this run's MCP lane for good (#682), except
 			// the observer's own withdrawal inside an accepted `/clear` end dispatch.
 			this.#noteNativeMcpConversationLoss(run);
-			// And it ends this run's current Claude inbox binding (#682).
+			// And it ends this run's current Claude inbox binding (#682), and any
+			// Windows candidate wait (#839).
+			this.#cancelWindowsClaudeCallbackAttempt(run.claudeInbox);
 			this.#dropClaudeInboxBinding(run.claudeInbox);
 			if (record.nativeConversationId === undefined) {
 				return true;
@@ -6980,6 +7009,9 @@ export class InstanceManager {
 		// A Claude inbox binding belongs to exactly one conversation (#682), and an
 		// accepted identity during a root SessionStart dispatch is that event's verdict.
 		const inbox = run.claudeInbox;
+		if (inbox?.windowsCallbackAttempt !== undefined && inbox.windowsCallbackAttempt.sessionId !== conversationId) {
+			this.#cancelWindowsClaudeCallbackAttempt(inbox);
+		}
 		if (inbox?.binding !== undefined && inbox.binding.sessionId !== conversationId) {
 			this.#dropClaudeInboxBinding(inbox);
 		}
@@ -7367,7 +7399,6 @@ export class InstanceManager {
 		if (deferred !== undefined && inbox !== undefined && readiness?.acceptedConversationId === deferred.sessionId
 			&& performance.now() < deferred.receivedAt + WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS
 			&& !inbox.revoked && run.claudeInbox === inbox && !run.retired && record.nativeStatusRun === run) {
-			this.#dropClaudeInboxBinding(inbox);
 			inbox.pendingRootStart = deferred;
 			this.#beginWindowsClaudeCallback(record, run, inbox);
 		}
@@ -9516,6 +9547,25 @@ export class InstanceManager {
 		}
 	}
 
+	/**
+	 * #839: end only a Windows candidate wait, never the established sender. The
+	 * attempt wrote nothing the supervisor holds (no BIND before its credit), so
+	 * there is nothing to revoke there.
+	 */
+	#cancelWindowsClaudeCallbackAttempt(inbox: OwnedNativeClaudeInbox | undefined): void {
+		const attempt = inbox?.windowsCallbackAttempt;
+		if (inbox === undefined || attempt === undefined) {
+			return;
+		}
+		inbox.windowsCallbackAttempt = undefined;
+		attempt.dropped = true;
+		try {
+			attempt.controller?.abort();
+		} catch {
+			// Cancellation is local; a faulting listener cannot restore the attempt.
+		}
+	}
+
 	/** Revoke one slot, once and terminally: no pending proof, no binding, no rebinding. */
 	#revokeClaudeInbox(inbox: OwnedNativeClaudeInbox | undefined): void {
 		if (inbox === undefined || inbox.revoked) {
@@ -9524,6 +9574,7 @@ export class InstanceManager {
 		inbox.revoked = true;
 		inbox.pendingRootStart = undefined;
 		inbox.dispatch = undefined;
+		this.#cancelWindowsClaudeCallbackAttempt(inbox);
 		this.#dropClaudeInboxBinding(inbox);
 	}
 
@@ -11199,9 +11250,11 @@ export class InstanceManager {
 	 * dispatch) with this custody row's supervisor candidate for the same session.
 	 * The pending start is consumed here; its `cwd` must be an absolute path that
 	 * resolves to the row's canonical workspace and its session the run's live
-	 * accepted conversation. A fresh binding
-	 * replaces any earlier one (whose authority is revoked at once), and the bounded
-	 * correlation starts. Nothing binds from a candidate alone.
+	 * accepted conversation. The bounded correlation then waits, as a staged attempt
+	 * (#839), for a fresh credit before it replaces an established sender: the
+	 * ordinary hook and the supervisor's candidate travel independently, so a start
+	 * whose candidate never arrives cannot revoke a working same-session sender.
+	 * Nothing binds from a candidate alone.
 	 */
 	#beginWindowsClaudeCallback(
 		record: ManagedInstance,
@@ -11216,6 +11269,8 @@ export class InstanceManager {
 			return;
 		}
 		inbox.pendingRootStart = undefined;
+		// A newer root start supersedes any earlier candidate wait.
+		this.#cancelWindowsClaudeCallbackAttempt(inbox);
 		// The authenticated CWD must be an absolute path that RESOLVES to the row's
 		// canonical workspace — the same rule launch admission applies to the child's
 		// cwd — never a raw-spelling comparison, a relative path, or a case fold.
@@ -11229,7 +11284,8 @@ export class InstanceManager {
 		if (!isNativeWindowsClaudeCustodyControlAdapter(adapter)) {
 			return;
 		}
-		this.#dropClaudeInboxBinding(inbox);
+		// An established sender, or an unfinished BIND, stays in place: a newer start
+		// only stages its own attempt (#839), which waits for that BIND to settle.
 		let boundSequence: number | undefined;
 		const rootAt = pending.receivedAt;
 		const binding: OwnedNativeClaudeInboxBinding = {
@@ -11248,7 +11304,7 @@ export class InstanceManager {
 					&& observed.binding.sessionId === binding.sessionId;
 			},
 		};
-		inbox.binding = binding;
+		inbox.windowsCallbackAttempt = binding;
 		noteClaudeInboxBindForTests("started");
 		void this.#bindWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, binding, rootAt, (sequence) => {
 			boundSequence = sequence;
@@ -11276,10 +11332,19 @@ export class InstanceManager {
 		rootAt: number,
 		noteBound: (sequence: number) => void,
 	): Promise<void> {
-		const isCurrent = (): boolean => this.#claudeInboxBindingCurrent(record, run, inbox, binding);
+		const isBindingCurrent = (): boolean => this.#claudeInboxBindingCurrent(record, run, inbox, binding);
 		const signal = binding.controller!.signal;
+		// #839: while staged, the attempt is current on the run, custody, and live
+		// conversation fences alone; once promoted it is held to the binding fences.
+		const isCurrent = (): boolean => inbox.windowsCallbackAttempt === binding
+			? !binding.dropped && !signal.aborted && this.#claudeInboxRunCurrent(record, run, inbox)
+				&& this.#nativeWindowsClaudeCustodyCurrent(record, slot) && slot.callback === callback
+				&& record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
+			: isBindingCurrent();
 		const drop = (): void => {
-			if (inbox.binding === binding) this.#dropClaudeInboxBinding(inbox);
+			// A staged attempt ends alone: the established sender is never touched by it.
+			if (inbox.windowsCallbackAttempt === binding) this.#cancelWindowsClaudeCallbackAttempt(inbox);
+			else if (inbox.binding === binding) this.#dropClaudeInboxBinding(inbox);
 			else binding.dropped = true;
 			noteClaudeInboxBindForTests("dropped");
 		};
@@ -11295,11 +11360,29 @@ export class InstanceManager {
 			for (;;) {
 				if (!isCurrent()) return drop();
 				if (!inWindow()) return drop();
+				// #839: a newer proof alone never aborts an already-credited BIND. The
+				// control lane could not write a second BIND before that reply drains
+				// anyway; once it settles, this attempt looks for a fresh credit within
+				// its own deadline.
+				const active = inbox.binding;
+				if (inbox.windowsCallbackAttempt === binding && active !== undefined && active.sender === undefined
+					&& !active.dropped) {
+					await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
+					continue;
+				}
 				const observed = adapter.observeHookCandidateCredit(slot.run);
 				if (observed.status === "refused") return drop();
 				if (observed.status === "candidate" && observed.candidate.sequence > callback.spentSequence
 					&& observed.candidate.sessionId === binding.sessionId
 					&& observed.creditedAt >= earliestCredit && observed.creditedAt < deadline) {
+					// #839: a fresh matching credit exists, and the supervisor already ended
+					// its previous binding when it took this candidate: only now does the
+					// staged attempt replace the established sender.
+					if (inbox.windowsCallbackAttempt === binding) {
+						inbox.windowsCallbackAttempt = undefined;
+						this.#dropClaudeInboxBinding(inbox);
+						inbox.binding = binding;
+					}
 					const attempt = observed.candidate;
 					const attemptSequence = attempt.sequence;
 					// From here a drop also revokes whatever the supervisor may bind for it.
@@ -11344,7 +11427,7 @@ export class InstanceManager {
 			// receipt. The drop revokes exactly this bound sequence on the supervisor.
 			if (!windowsClaudeImageCurrent(inbox.windowsImage, slot.target)) return drop();
 			const version = inbox.version;
-			const senderCurrent = isCurrent;
+			const senderCurrent = isBindingCurrent;
 			const created = version === undefined
 				? undefined
 				: createClaudeWindowsCustodyInboxSendCapability({

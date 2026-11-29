@@ -72,6 +72,7 @@ import {
   parseWindowsClaudeHookMarker,
 } from "../src/session-host/native-windows-claude-hook-relay";
 import { createWindowsClaudeCallbackCustodyComposition } from "../src/session-host/native-windows-claude-host-composition";
+import { createNativeStatusObserver } from "../src/session-host/native-observer-factory";
 import type { BigIntStats } from "node:fs";
 import {
   nativeManagedHostLaneDeliveryTools,
@@ -382,6 +383,8 @@ type Receipt = "verified" | "declined";
 
 interface HarnessOptions {
   readonly receipt?: Receipt;
+  /** #839: drive the PRODUCTION Claude observer instead of the synthetic spy. */
+  readonly realObserver?: boolean;
   /** Whether the provider reports the root status hook prepared (default true). */
   readonly hookPrepared?: boolean;
   /** Whether the manager has a managed MCP lane owner (default true). */
@@ -567,7 +570,9 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         return { bootstrap, release: () => undefined };
       },
     },
-    nativeStatusObserverFactory: (context: NativeStatusObserverContext) => new SpyObserver(context),
+    nativeStatusObserverFactory: (context: NativeStatusObserverContext) => options.realObserver === true
+      ? createNativeStatusObserver(context)
+      : new SpyObserver(context),
     nativeClaudeInbox: true,
     ...(options.lane === false ? {} : {
       nativeMcpLane: laneOwner(lane, options.catalog === true
@@ -817,8 +822,8 @@ test("/clear revokes the old authority at once; the successor binds only through
 });
 
 for (const order of ["root start first", "candidate first"] as const) {
-  test(`a compaction restart of the same conversation rebinds a fresh sender (${order})`, async (t) => {
-    const h = makeHarness();
+  test(`a compaction restart of the same conversation rebinds a fresh sender through the real observer (${order})`, async (t) => {
+    const h = makeHarness({ realObserver: true });
     t.after(() => h.dispose());
     const id = await launchClaude(h);
     rootStart(h, id, SESSION_A);

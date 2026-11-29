@@ -6815,7 +6815,14 @@ export class InstanceManager {
 		// an existing binding stays exactly as it was.
 		if (rootStart !== undefined && inbox !== undefined && dispatch?.acceptedConversationId === rootStart.sessionId
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
-			this.#dropClaudeInboxBinding(inbox);
+			// #839: a re-confirmed start of the SAME conversation (auto-compaction, for
+			// example) keeps a non-custody sender until a proved announcement replaces it,
+			// because that announcement is optional. A Windows custody binding is dropped
+			// here as before: this same hook's new supervisor candidate has already ended it.
+			const windowsCallback = record.nativeWindowsClaudeCustody?.callback?.inbox === inbox;
+			if (windowsCallback || inbox.binding?.sessionId !== rootStart.sessionId) {
+				this.#dropClaudeInboxBinding(inbox);
+			}
 			inbox.pendingRootStart = rootStart;
 			// #682: on a Windows custody row with the callback channel, the same accepted
 			// root start is paired with that supervisor's candidate instead of a broker

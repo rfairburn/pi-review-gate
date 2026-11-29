@@ -39,7 +39,9 @@ dates.
   sender: no completion turns, and `SubtasksWatch` was refused by the live
   call policy. A proved root `SessionStart` now re-confirms the same
   conversation during its own dispatch, so the host rebinds the sender from
-  that hook's candidate. An unproved boundary still withdraws the identity.
+  that hook's candidate. On Linux and macOS, where the announcement is
+  optional, the current sender for that conversation stays until a proved
+  announcement replaces it. An unproved boundary still withdraws the identity.
 
 ## [0.1.0-dev.341]
 

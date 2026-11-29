@@ -688,6 +688,36 @@ test("real Claude observer: an accepted startup binds; a deduplicated repeat nei
   }, { observer: "real" });
 });
 
+test("#839 real Claude observer: a compaction start keeps the sender without an announcement and rebinds with one", linuxOnly, async () => {
+  await withHarness(async (harness) => {
+    const id = await createClaude(harness);
+    deliverRootStart(harness, id);
+    await allSettled(harness);
+    assert.deepEqual(harness.binds, ["started", "bound"]);
+    const first = harness.manager.nativeClaudeInboxSender(id);
+    assert.ok(first);
+    assert.equal(first.conversationId, SESSION_A);
+
+    // The announcement is optional: a re-confirmed compaction start of the same
+    // conversation without one leaves the working sender exactly as it was.
+    deliverRootStart(harness, id, { source: "compact", announce: false });
+    await allSettled(harness);
+    assert.deepEqual(harness.binds, ["started", "bound"], "no attempt starts without an announcement");
+    assert.equal(first.isCurrent(), true, "the same-conversation sender stays current");
+    assert.equal(harness.manager.nativeClaudeInboxSender(id), first);
+
+    // With a proved announcement, the same start replaces it with a fresh sender.
+    deliverRootStart(harness, id, { source: "compact" });
+    await allSettled(harness);
+    assert.deepEqual(harness.binds, ["started", "bound", "started", "bound"]);
+    const second = harness.manager.nativeClaudeInboxSender(id);
+    assert.ok(second);
+    assert.notEqual(second, first);
+    assert.equal(second.conversationId, SESSION_A);
+    assert.equal(first.isCurrent(), false, "the replaced sender never becomes current again");
+  }, { observer: "real" });
+});
+
 test("real Claude observer: a foreign late SessionEnd keeps the binding and the bound session's own end ends it", linuxOnly, async () => {
   await withHarness(async (harness) => {
     const id = await createClaude(harness);

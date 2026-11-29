@@ -16,12 +16,11 @@ const BASE64_INDEX: Int8Array = (() => {
 })();
 
 /**
- * Linear-time strict base64 validation. The previous group-repetition regex
- * (`/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/`)
- * recurses in V8 and stack-overflows on the multi-megabyte payloads durable
- * records reload and the session host accepts, so a maximum-size input could
- * raise `RangeError: Maximum call stack size exceeded` instead of a clean
- * accept or reject. This scan is linear and checks the complete encoding's
+ * Linear-time strict base64 validation. The previous repeated-group regex
+ * caused a confirmed stack overflow in the checkpoint loader (#299). No
+ * overflow was reproduced at the 4 MiB-character cap in either graphics path
+ * on Linux with Node 22, 24, or 26; the linear scan removes that latent
+ * stack-exhaustion risk. It checks the complete encoding's
  * alphabet, length, and padding placement only: the empty string, or a
  * multiple of four characters over [A-Za-z0-9+/] with at most two trailing
  * "=" padding characters. A syntactically complete encoding whose final data

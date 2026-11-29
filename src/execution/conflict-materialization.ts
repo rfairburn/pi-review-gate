@@ -1,16 +1,18 @@
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, open, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { Transform } from "node:stream";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { WaveCaptureResult } from "./wave-repository";
 import type { LandingPath, LandingPlan, TreeEntry } from "./wave-landing";
-import { validatePathSafe } from "./wave-landing";
+import { inspectSourceFile, objectHashForOid, validatePathSafe } from "./wave-landing";
 import {
   createLandingEolPolicyReader,
   createWorktreeEolTransform,
+  gatherGitTextStats,
+  isGitAutoBinary,
   worktreeEolBytes,
   worktreeEolFromCanonicalBytes,
   type LandingEolPolicyReader,
@@ -87,6 +89,10 @@ interface PreparedPath {
   backupMode: number;
   kind: "file" | "symlink" | "delete" | "sidecar" | "preserve";
   conflicted: boolean;
+  /** Clean-path write fence, bound to the planner's raw observation. */
+  revalidate?: () => Promise<void>;
+  /** Exact clean install owned by this transaction (null for a deletion). */
+  installedFingerprint?: string | null;
   /** Worker-side tree mode for preserved non-text representations. */
   workerMode?: string;
   /** Concrete limit that kept this path from carrying text markers. */
@@ -198,8 +204,16 @@ export async function materializeLandingConflicts(
       installed.push(item);
     }
   } catch (error) {
+    const rollbackErrors: string[] = [];
     for (const item of installed.reverse()) {
-      await restorePrepared(item).catch(() => undefined);
+      try {
+        await restorePrepared(item, sourceRoot);
+      } catch (rollbackError) {
+        rollbackErrors.push(`${item.path}: ${String(rollbackError)}`);
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      throw new Error(`${String(error)} Rollback incomplete; artifacts retained at ${recoveryDir}: ${rollbackErrors.join("; ")}`, { cause: error });
     }
     throw error;
   }
@@ -486,53 +500,35 @@ async function prepareConflictPath(
   // working-tree form while the base and worker sides come from Git in the
   // repository form, so a raw merge sees every line as changed and wraps the
   // whole file in one conflict block. When Git would normalize this path and
-  // all three sides, they are compared and merged in the repository form, and
-  // the merged result is written back in the checkout's own form. The decision
-  // is the shared, index-gated one the classifier uses, so marker preparation
-  // can never grant an equivalence classification refused — including Git's
-  // historical-content safeguard for a stage-0 blob that already carries
-  // carriage returns. If any side must stay byte-exact, the raw merge is kept
-  // exactly as it was: no line ending of such a side is touched.
+  // current bytes, merge using the checkout's line ending. Only the workspace
+  // is a clean-conversion input. Base and worker blobs may contain committed
+  // CRs even in an LF checkout; never run the clean conversion on them again.
   const policy = await eolPolicies.policyFor(entry.path);
-  const currentCanonical = await eolPolicies.canonicalComparisonBytes(entry.path, current);
-  const baseCanonical = await eolPolicies.canonicalComparisonBytes(entry.path, base);
-  const resultCanonical = await eolPolicies.canonicalComparisonBytes(entry.path, result);
-  const normalizes = policy.kind === "eol"
-    && currentCanonical !== null && baseCanonical !== null && resultCanonical !== null
-    && !(currentCanonical.equals(current) && baseCanonical.equals(base) && resultCanonical.equals(result));
-  // Whether the installed result is rendered in the checkout's own line ending.
-  // This is decided by the path's policy, not by whether the merge inputs
-  // happened to need normalizing: three sides that all arrive as line feeds in a
-  // CRLF checkout still have to install CRLF markers, or the file would mix two
-  // line endings within one conflict block (#806).
+  // Checkout does not remove CRs on LF paths. The clean conversion is for
+  // comparisons to the index, not for rewriting the current side here.
+  const currentCanonical = policy.kind === "eol" && policy.worktreeEol === "crlf"
+    ? await eolPolicies.canonicalComparisonBytes(entry.path, current)
+    : null;
   const renderWorktreeEol = policy.kind === "eol"
     && policy.worktreeEol === "crlf"
-    && currentCanonical !== null && baseCanonical !== null && resultCanonical !== null;
-  // Git's forced clean pass removes only the last carriage return of `\r\r\n`,
-  // so a carriage return that survives canonicalization is content, not part of
-  // a terminator. The renderer that turns the merged canonical bytes back into
-  // the checkout's form cannot tell the two apart, so on that one path the
-  // retained carriage returns are marked as content first — by giving them the
-  // terminator they will be read as — and come through unchanged. Sides that
-  // are not normalized, LF output, and clean writes never see this (#806).
-  // A CR at EOF is content too. Keep the input line unterminated for diff3,
-  // but shield its CR from a separator added by merge-file or the fallback.
-  const sides = [currentCanonical, baseCanonical, resultCanonical];
+    && currentCanonical !== null
+    // Historical mixed blobs are checked out verbatim in auto mode. Adding
+    // CR to their bare LF would change a stored side, so use the raw merge.
+    && (!policy.autoText || [base, result].every((side) =>
+      !isGitAutoBinary(gatherGitTextStats(side))
+      && (!side.includes(0x0d) || !side.some((byte, i) => byte === 0x0a && side[i - 1] !== 0x0d))));
+  const sides = renderWorktreeEol
+    ? [protectLiteralCrBeforeLf(currentCanonical!), base, result].map((side) => worktreeEolFromCanonicalBytes(policy, side))
+    : [current, base, result];
+  // Shield a literal CR at EOF from a newline added by merge-file or fallback.
   let terminalCrTag: Buffer | undefined;
-  if (renderWorktreeEol && sides.some((side) => side?.at(-1) === 0x0d)) {
+  if (renderWorktreeEol && sides.some((side) => side.at(-1) === 0x0d)) {
     do {
       terminalCrTag = Buffer.from(`\x01${randomUUID()}\x02`);
-    } while (sides.some((side) => side?.includes(terminalCrTag!)) || label.includes(terminalCrTag.toString()));
+    } while (sides.some((side) => side.includes(terminalCrTag!)) || label.includes(terminalCrTag.toString()));
   }
-  const mergeBytes = (raw: Buffer, canonical: Buffer | null): Buffer => {
-    const bytes = normalizes && canonical !== null
-      ? renderWorktreeEol ? protectLiteralCrBeforeLf(canonical) : canonical
-      : raw;
-    return terminalCrTag && bytes.at(-1) === 0x0d ? Buffer.concat([bytes, terminalCrTag]) : bytes;
-  };
-  const mergeCurrent = mergeBytes(current, currentCanonical);
-  const mergeBase = mergeBytes(base, baseCanonical);
-  const mergeResult = mergeBytes(result, resultCanonical);
+  const [mergeCurrent, mergeBase, mergeResult] = sides.map((side) =>
+    terminalCrTag && side.at(-1) === 0x0d ? Buffer.concat([side, terminalCrTag]) : side);
 
   const token = randomUUID();
   const currentPath = join(stagedDir, `${token}.current`);
@@ -619,8 +615,8 @@ async function prepareConflictPath(
  * Mark every carriage return that survived canonicalization as content by
  * giving it the carriage-return terminator the final renderer will read it as.
  *
- * Only used immediately before `git merge-file` on the canonical-to-CRLF path,
- * where the extra byte is consumed again by that renderer. Without it, a
+ * Only used to render the current side before `git merge-file` on the CRLF
+ * path, where the renderer does not add a second CR to existing pairs. A
  * workspace line ending in `\r\r\n` — whose retained carriage return is content
  * — would be written back as `\r\n`, silently dropping one of the user's bytes.
  */
@@ -661,6 +657,16 @@ async function prepareAppliedPath(
   const destination = resolve(sourceRoot, entry.path);
   if (!inside(sourceRoot, destination)) throw new Error(`Landing path escapes source root: ${entry.path}`);
   await ensureSafeParent(sourceRoot, entry.path);
+  const objectHash = objectHashForOid(capture.baseCommit);
+  const expected = entry.applySource;
+  const revalidate = async () => {
+    const current = await inspectSourceFile(sourceRoot, entry.path, objectHash);
+    if (expected === undefined || (expected === null ? current !== null
+      : current?.blobId !== expected.blobId || current.mode !== expected.mode)) {
+      throw new Error(`Path drift: ${entry.path} changed after landing planning.`);
+    }
+  };
+  await revalidate();
   const stat = await lstat(destination).catch(() => undefined);
   if (stat && !stat.isFile() && !stat.isSymbolicLink()) {
     throw new Error(`Cannot transactionally apply a clean file result over non-file path: ${entry.path}`);
@@ -685,6 +691,7 @@ async function prepareAppliedPath(
       backupMode: stat ? stat.mode & 0o777 : 0o644,
       kind: "delete",
       conflicted: false,
+      revalidate,
     };
   }
   const staged = join(stagedDir, `${token}.result`);
@@ -722,6 +729,7 @@ async function prepareAppliedPath(
     backupMode: stat ? stat.mode & 0o777 : 0o644,
     kind: entry.result.mode === "120000" ? "symlink" : "file",
     conflicted: false,
+    revalidate,
   };
 }
 
@@ -729,7 +737,9 @@ async function installPrepared(item: PreparedPath, hooks: MaterializeConflictHoo
   if (item.kind === "preserve") return; // record-only: nothing is installed
   if (!item.destination) throw new Error(`Prepared landing destination is missing for ${item.path}.`);
   if (item.kind === "delete") {
+    await item.revalidate?.();
     await rm(item.destination, { force: true });
+    item.installedFingerprint = null;
     return;
   }
   if (!item.staged) throw new Error(`Prepared landing content is missing for ${item.path}.`);
@@ -777,6 +787,14 @@ async function installPrepared(item: PreparedPath, hooks: MaterializeConflictHoo
       await rm(install, { force: true }).catch(() => undefined);
       return;
     }
+    if (item.revalidate) {
+      // Fingerprint the temp we are about to rename, not the destination:
+      // another writer could change the destination as soon as it appears.
+      const fingerprint = await rawInstallFingerprint(install);
+      if (fingerprint === null) throw new Error(`Missing staged install for ${item.path}`);
+      item.installedFingerprint = fingerprint;
+      await item.revalidate();
+    }
     await rename(install, item.destination);
   } catch (error) {
     // Never leave the same-directory temp behind when an install fails.
@@ -785,10 +803,47 @@ async function installPrepared(item: PreparedPath, hooks: MaterializeConflictHoo
   }
 }
 
-async function restorePrepared(item: PreparedPath): Promise<void> {
+async function rawInstallFingerprint(path: string): Promise<string | null> {
+  const stat = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (stat === null) return null;
+  const identity = `${stat.dev}:${stat.ino}:${stat.mode}`;
+  const hash = createHash("sha256");
+  if (stat.isSymbolicLink()) {
+    hash.update(await readlink(path, { encoding: "buffer" }));
+  } else {
+    if (!stat.isFile()) throw new Error(`Not a regular file: ${path}`);
+    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = await file.stat({ bigint: true });
+      if (!opened.isFile() || `${opened.dev}:${opened.ino}:${opened.mode}` !== identity) {
+        throw new Error(`File changed while opening: ${path}`);
+      }
+      for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+    } finally {
+      await file.close();
+    }
+  }
+  const after = await lstat(path, { bigint: true });
+  if (`${after.dev}:${after.ino}:${after.mode}` !== identity || after.size !== stat.size
+    || after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs) {
+    throw new Error(`File changed while reading: ${path}`);
+  }
+  return `${identity}:${hash.digest("hex")}`;
+}
+
+async function restorePrepared(item: PreparedPath, sourceRoot: string): Promise<void> {
   // Record-only entries installed nothing; any other missing destination means
   // there is nothing to roll back either.
   if (item.kind === "preserve" || !item.destination) return;
+  if (item.revalidate) {
+    await ensureSafeParent(sourceRoot, item.path);
+    if (await rawInstallFingerprint(item.destination) !== item.installedFingerprint) {
+      throw new Error("Destination changed after install; preserving the current path and its backup");
+    }
+  }
   await rm(item.destination, { force: true });
   if (!item.existed) return;
   if (item.backupLinkTarget !== undefined) {

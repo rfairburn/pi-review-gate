@@ -453,7 +453,9 @@ export function createLandingEolPolicyReader(input: {
       // tree overlay.
       const record = await indexRecord(relPath);
       if (record === null) return null;
-      return record.indexEol === "" || STAGE_ZERO_CONVERTIBLE.has(record.indexEol) ? canonical : null;
+      if (record.indexEol === "" || STAGE_ZERO_CONVERTIBLE.has(record.indexEol)) return canonical;
+      if (record.indexEol === "-text" && await binaryStageZeroHasNoCrlf(input.sourceRoot, relPath, input.signal)) return canonical;
+      return null;
     },
 
     async canonicalEquivalenceBlobId(relPath, bytes, algorithm): Promise<string | null> {
@@ -465,12 +467,10 @@ export function createLandingEolPolicyReader(input: {
 }
 
 /**
- * Index blob classes under which Git still normalizes on check-in. `i/-text`
- * is Git's *content* class for binary bytes, not the `-text` attribute: such a
- * blob has no carriage-return line ending to protect, so it does not trigger
- * the historical-content safeguard. `i/crlf` and `i/mixed` do.
+ * Index classes that prove the blob has no CRLF. `i/-text` is a binary content
+ * classification, not the `-text` attribute or evidence about line endings.
  */
-const STAGE_ZERO_CONVERTIBLE = new Set(["lf", "none", "-text"]);
+const STAGE_ZERO_CONVERTIBLE = new Set(["lf", "none"]);
 
 /**
  * Git blob hash of `data` in the repository's object format. Shared by the
@@ -1025,25 +1025,42 @@ async function readIndexEolRecord(
  * object store.
  */
 async function stageZeroBlobIsReadable(sourceRoot: string, relPath: string, signal?: AbortSignal): Promise<boolean> {
-  const stdout = await runProbe(
-    ["--literal-pathspecs", "ls-files", "-s", "-z", "--", relPath],
-    indexProbeOptions(sourceRoot, signal),
-  );
-  const entries = stdout.split("\0").filter((line) => line !== "");
-  if (entries.length !== 1) return false;
-  const entry = entries[0]!;
-  const tab = entry.indexOf("\t");
-  if (tab < 0 || entry.slice(tab + 1) !== relPath) return false;
-  const oid = entry.slice(0, tab).split(/\s+/)[1] ?? "";
-  if (!/^[0-9a-f]{40,64}$/.test(oid)) return false;
+  const oid = await stageZeroBlobOid(sourceRoot, relPath, signal);
+  if (!oid) return false;
   try {
-    // The `^{blob}` peel also rejects a submodule entry, whose object id names a
-    // commit rather than content that could be line-ending converted.
+    // Reject submodule entries, which name a commit rather than a blob.
     await runProbe(["cat-file", "-e", `${oid}^{blob}`], indexProbeOptions(sourceRoot, signal));
     return true;
   } catch {
     return false;
   }
+}
+
+async function binaryStageZeroHasNoCrlf(sourceRoot: string, relPath: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const oid = await stageZeroBlobOid(sourceRoot, relPath, signal);
+    if (!oid) return false;
+    // The bounded probe fails closed on unreadable or oversized blobs. UTF-8
+    // decoding preserves the ASCII CR/LF pair even in binary data.
+    const contents = await runProbe(["cat-file", "blob", oid], indexProbeOptions(sourceRoot, signal));
+    return !contents.includes("\r\n");
+  } catch {
+    return false;
+  }
+}
+
+async function stageZeroBlobOid(sourceRoot: string, relPath: string, signal?: AbortSignal): Promise<string | null> {
+  const stdout = await runProbe(
+    ["--literal-pathspecs", "ls-files", "-s", "-z", "--", relPath],
+    indexProbeOptions(sourceRoot, signal),
+  );
+  const entries = stdout.split("\0").filter((line) => line !== "");
+  if (entries.length !== 1) return null;
+  const entry = entries[0]!;
+  const tab = entry.indexOf("\t");
+  if (tab < 0 || entry.slice(tab + 1) !== relPath) return null;
+  const [, oid, stage] = entry.slice(0, tab).split(/\s+/);
+  return stage === "0" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid ?? "") ? oid! : null;
 }
 
 /** Directories whose `.gitattributes` can govern a repository-relative path. */

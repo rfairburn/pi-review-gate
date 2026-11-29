@@ -266,7 +266,9 @@
         "a clean landing to an explicit eol=crlf path keeps exact CRLF bytes",
         "a clean landing to a -text (binary) path transfers exact bytes and converts nothing",
         "a real overlapping CRLF edit writes one minimal CRLF diff3 block that MarkClean refuses until that exact conflict is resolved",
-        "a genuinely diverged path keeps the existing path-level conflict policy even when the edits are disjoint"
+        "a genuinely diverged path keeps the existing path-level conflict policy even when the edits are disjoint",
+        "an LF diff3 conflict preserves a carriage return stored in the worker blob",
+        "ForceMerge refuses post-plan drift on a clean CRLF path alongside a conflict"
       ]
     },
     "tests/launcher-cmd.test.ts": {

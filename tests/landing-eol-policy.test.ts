@@ -1180,25 +1180,27 @@ test("statistics finalize at end of input for both the buffered and the streamin
 
 // ── the binary index content class is not the -text attribute (#806) ─────────
 
-test("a binary stage-0 blob without carriage-return line endings does not trigger the safeguard", async () => {
+test("binary stage-0 content requires proof of absent CRLF before ignoring line endings", async () => {
   const repo = await mkRepo("pi-eol-stage0-binary-", { autocrlf: "true" });
   try {
     // A stage-0 blob Git classifies as binary content (`i/-text`) because of its
     // NUL byte, while its line endings are line feeds. Such content has no
     // carriage-return line ending for Git to protect.
-    const binary = Buffer.from("first line\x00second line\n", "latin1");
-    const binaryOid = gitWithInput(repo, ["hash-object", "-w", "--stdin"], binary);
-    await git(repo, "update-index", "--add", "--cacheinfo", `100644,${binaryOid},f.txt`);
-    assert.match(await git(repo, "ls-files", "--eol", "--", "f.txt"), /^i\/-text/);
+    for (const ending of ["\n", "\r\n"]) {
+      const binary = Buffer.from(`first line\x00second line${ending}`, "latin1");
+      const binaryOid = gitWithInput(repo, ["hash-object", "-w", "--stdin"], binary);
+      await git(repo, "update-index", "--add", "--cacheinfo", `100644,${binaryOid},f.txt`);
+      await writeFile(join(repo, "f.txt"), CRLF);
+      assert.match(await git(repo, "ls-files", "--eol", "--", "f.txt"), /^i\/-text/);
 
-    // Git normalizes these working-tree bytes despite that stage-0 class.
-    await writeFile(join(repo, "f.txt"), CRLF);
-    await git(repo, "add", "-f", "--", "f.txt");
-    assert.deepEqual(await gitRaw(repo, "cat-file", "blob", ":f.txt"), LF, "git normalizes the text bytes");
-
-    const reader = createLandingEolPolicyReader({ sourceRoot: repo, enabled: true });
-    assert.deepEqual(await reader.canonicalComparisonBytes("f.txt", CRLF), LF,
-      "the helper grants the same canonical form git would store");
+      const reader = createLandingEolPolicyReader({ sourceRoot: repo, enabled: true });
+      assert.deepEqual(await reader.canonicalComparisonBytes("f.txt", CRLF), ending === "\n" ? LF : null);
+      await git(repo, "add", "-f", "--", "f.txt");
+      const stored = await gitRaw(repo, "cat-file", "blob", ":f.txt");
+      if (ending === "\n") assert.deepEqual(stored, LF, "Git converts text when the prior binary blob has no CRLF");
+      else assert.ok(stored.equals(LF) || stored.equals(CRLF),
+        "regardless of Git version's binary-index safeguard, landing declines unproven equivalence");
+    }
   } finally {
     await rm(repo, { recursive: true, force: true });
   }

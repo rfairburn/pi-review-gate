@@ -44,6 +44,8 @@ export interface LandingPath {
   base: TreeEntry | null;
   /** State in the integrated (result) tree. */
   result: TreeEntry | null;
+  /** Byte-exact source observation required before a clean path can be written. */
+  applySource?: { blobId: string; mode: string } | null;
   /** Reason for conflict, or undefined if not a conflict. */
   conflictReason?: string;
 }
@@ -357,7 +359,7 @@ function hashBlob(data: Buffer, algorithm: "sha1" | "sha256"): string {
   return hashGitBlob(data, algorithm);
 }
 
-function objectHashForOid(oid: string): "sha1" | "sha256" {
+export function objectHashForOid(oid: string): "sha1" | "sha256" {
   if (/^[0-9a-f]{40}$/.test(oid)) return "sha1";
   if (/^[0-9a-f]{64}$/.test(oid)) return "sha256";
   throw new Error(`Unsupported Git object ID: ${oid}`);
@@ -456,7 +458,7 @@ type SourceState = { blobId: string; mode: string; data: Buffer | null };
  * Returns null if the file does not exist.
  * Rejects directories, special entries, and symlinked ancestors.
  */
-async function inspectSourceFile(
+export async function inspectSourceFile(
   sourceRoot: string,
   relPath: string,
   objectHash: "sha1" | "sha256",
@@ -847,6 +849,9 @@ export async function planWaveLanding(
       base: baseEntry,
       result: resultEntry,
       conflictReason,
+      ...(action === "apply" ? {
+        applySource: current && { blobId: current.blobId, mode: current.mode },
+      } : {}),
     };
     paths.push(landingPath);
 

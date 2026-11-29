@@ -451,33 +451,34 @@ test("force-merge sidecar install failure keeps an unowned occupant and rolls ba
 // Shared setup for the unsupported-atomic-link regressions: one clean apply
 // (sorts first, installs before the sidecar) plus one binary conflict that
 // force-merge represents as a sidecar.
-async function setupSidecarInstallWave(prefix: string) {
+async function setupSidecarInstallWave(prefix: string, binaryPath = "z.bin", laterCleanPath?: string) {
   const source = await realpath(await mkdtemp(join(tmpdir(), `pi-review-${prefix}-`)));
   const artifacts = await mkdtemp(join(tmpdir(), `pi-review-${prefix}-art-`));
   try {
     await initRepo(source);
     await writeFile(join(source, "a-clean.txt"), "clean base\n", "utf8");
-    await writeFile(join(source, "z.bin"), "base\n", "utf8");
+    await writeFile(join(source, binaryPath), "base\n", "utf8");
+    if (laterCleanPath) await writeFile(join(source, laterCleanPath), "late base\n");
     await execFileAsync("git", ["add", "."], { cwd: source });
     await execFileAsync("git", ["commit", "-qm", "base"], { cwd: source });
     const capture = await captureWaveBase({ cwd: source, maxSnapshotBytes: 1_000_000, artifactDir: artifacts, waveId: prefix });
     const worker = await createWorkerWorktree(capture, "task-one");
     const workerBytes = Buffer.from([0x00, 0xfe, 0xed]);
-    await writeFile(join(worker.worktreeRoot, "z.bin"), workerBytes);
+    await writeFile(join(worker.worktreeRoot, binaryPath), workerBytes);
     await writeFile(join(worker.worktreeRoot, "a-clean.txt"), "clean worker\n", "utf8");
+    if (laterCleanPath) await writeFile(join(worker.worktreeRoot, laterCleanPath), "late worker\n");
     const candidate = await normalizeCandidate(capture, worker.worktreeRoot, "task-one", "worker result");
     await pinCommit(capture, candidate.commitSha, { type: "worker", taskId: "task-one" });
     const integration = await integrateWave(capture, [{ taskId: "task-one", commitSha: candidate.commitSha }]);
     assert.equal(integration.status, "integrated");
     if (integration.status !== "integrated") throw new Error("setup: expected an integrated wave");
-    // z.bin drifts to incompatible binary content → sidecar conflict; the
-    // clean modify sorts first and installs before the sidecar.
-    await writeFile(join(source, "z.bin"), Buffer.from([0x09, 0x08]));
+    await writeFile(join(source, binaryPath), Buffer.from([0x09, 0x08]));
     const plan = await planWaveLanding(capture, integration.finalCommitSha, source);
     assert.deepEqual(plan.paths.map(({ path, action }) => [path, action]), [
       ["a-clean.txt", "apply"],
-      ["z.bin", "conflict"],
-    ]);
+      [binaryPath, "conflict"],
+      ...(laterCleanPath ? [[laterCleanPath, "apply"]] : []),
+    ].sort(([left], [right]) => left.localeCompare(right)));
     return { source, artifacts, capture, plan };
   } catch (error) {
     await rm(source, { recursive: true, force: true });
@@ -485,6 +486,65 @@ async function setupSidecarInstallWave(prefix: string) {
     throw error;
   }
 }
+
+test("a mixed conflict transaction refuses clean-path drift after staging", async () => {
+  const { source, artifacts, capture, plan } = await setupSidecarInstallWave("sidecar-clean-drift", "0-conflict.bin");
+  try {
+    const cleanPath = join(source, "a-clean.txt");
+    const concurrent = Buffer.from("clean base\r\n");
+    let sidecar: string | undefined;
+    await assert.rejects(materializeLandingConflicts(capture, plan, "forced subtask task-one", { binarySidecars: true }, {
+      beforeSidecarInstall: async (destination) => {
+        sidecar = destination;
+        await writeFile(cleanPath, concurrent);
+      },
+    }), /Path drift: a-clean\.txt/);
+    assert.deepEqual(await readFile(cleanPath), concurrent);
+    assert.ok(sidecar, "the drift was injected after staging, just before the earlier sidecar install");
+    await assert.rejects(access(sidecar), { code: "ENOENT" });
+    assert.deepEqual(await readFile(join(source, "0-conflict.bin")), Buffer.from([0x09, 0x08]));
+  } finally {
+    await rm(source, { recursive: true, force: true });
+    await rm(artifacts, { recursive: true, force: true });
+  }
+});
+
+test("mixed rollback preserves an edit to an earlier clean install when a later clean path drifts", async () => {
+  const { source, artifacts, capture, plan } = await setupSidecarInstallWave("sidecar-rollback-drift", "b-conflict.bin", "c-clean.txt");
+  let sidecar: string | undefined;
+  let recoveryDir: string | undefined;
+  try {
+    const early = join(source, "a-clean.txt");
+    const late = join(source, "c-clean.txt");
+    const earlyEdit = Buffer.from("clean worker\r\n");
+    const lateEdit = Buffer.from("late base\r\n");
+    await assert.rejects(materializeLandingConflicts(capture, plan, "forced subtask task-one", { binarySidecars: true }, {
+      beforeSidecarInstall: async (destination) => {
+        sidecar = destination;
+        assert.deepEqual(await readFile(early), Buffer.from("clean worker\n"));
+        await writeFile(early, earlyEdit);
+        await writeFile(late, lateEdit);
+      },
+    }), (error: Error) => {
+      assert.match(error.message, /Path drift: c-clean\.txt/);
+      assert.match(error.message, /a-clean\.txt: .*Destination changed after install/);
+      recoveryDir = /Rollback incomplete; artifacts retained at (.+?): a-clean\.txt:/.exec(error.message)?.[1];
+      assert.ok(recoveryDir?.startsWith(join(capture.waveRoot, "conflict-")));
+      return true;
+    });
+    assert.deepEqual(await readFile(early), earlyEdit);
+    assert.deepEqual(await readFile(late), lateEdit);
+    assert.ok(sidecar);
+    await assert.rejects(access(sidecar), { code: "ENOENT" });
+    assert.deepEqual(await readFile(join(source, "b-conflict.bin")), Buffer.from([0x09, 0x08]));
+    const backups = join(recoveryDir!, "backups");
+    const retained = await Promise.all((await readdir(backups)).map((file) => readFile(join(backups, file), "utf8")));
+    assert.ok(retained.includes("clean base\n"), "the original content remains available for manual recovery");
+  } finally {
+    await rm(source, { recursive: true, force: true });
+    await rm(artifacts, { recursive: true, force: true });
+  }
+});
 
 test("force-merge sidecar install refuses an unsupported atomic link instead of renaming over a free destination", async () => {
   // Deterministic fault-path regression for the removed lstat-then-rename
@@ -663,6 +723,43 @@ test("CRLF conflicts preserve an unterminated literal CR in both marker paths", 
     assert.deepEqual(await readFile(join(source, "overlap.txt")), Buffer.from(
       `first\r\nsecond\r\nthird\r\nfourth\r\n<<<<<<< current workspace\r\nlast user\r\r\n||||||| subtask base\r\nlast\r\n=======\r\nlast worker\r\n>>>>>>> ${label}\r\n`,
     ));
+  } finally {
+    await rm(source, { recursive: true, force: true });
+    await rm(artifacts, { recursive: true, force: true });
+  }
+});
+
+test("CRLF auto mode preserves a mixed stored side that Git checks out verbatim", async () => {
+  const source = await mkdtemp(join(tmpdir(), "prg-mixed-eol-src-"));
+  const artifacts = await mkdtemp(join(tmpdir(), "prg-mixed-eol-art-"));
+  try {
+    await initRepo(source);
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "true"], { cwd: source });
+    const path = "mixed.txt";
+    const base = "first\nsecond\nthird\nfourth\nlast\n";
+    await writeFile(join(source, path), base);
+    await execFileAsync("git", ["add", "--", path], { cwd: source });
+    await execFileAsync("git", ["commit", "-qm", "base"], { cwd: source });
+    const capture = await captureWaveBase({ cwd: source, maxSnapshotBytes: 1_000_000, artifactDir: artifacts, waveId: "mixed-stored-eol" });
+    const taskId = "task-mixed";
+    const worker = await createWorkerWorktree(capture, taskId);
+    // The private worker tree can store bytes that the source's checkout does
+    // not normalize again. Pin only this disposable repository's staging rule.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: worker.worktreeRoot });
+    const mixed = "first worker\r\nsecond worker\nthird\nfourth\nlast\n";
+    await writeFile(join(worker.worktreeRoot, path), mixed);
+    const candidate = await normalizeCandidate(capture, worker.worktreeRoot, taskId, "worker result");
+    await pinCommit(capture, candidate.commitSha, { type: "worker", taskId });
+    const integration = await integrateWave(capture, [{ taskId, commitSha: candidate.commitSha }]);
+    assert.equal(integration.status, "integrated");
+    if (integration.status !== "integrated") return;
+    const stored = await execFileAsync("git", ["show", `${integration.finalCommitSha}:${path}`], { cwd: capture.repositoryPath });
+    assert.equal(stored.stdout, mixed);
+    await writeFile(join(source, path), base.replace("first\nsecond", "first user\nsecond user"));
+    const plan = await planWaveLanding(capture, integration.finalCommitSha, source);
+    assert.deepEqual(plan.conflicts.map((item) => item.path), [path]);
+    await materializeLandingConflicts(capture, plan, `subtask ${taskId}`);
+    assert.ok((await readFile(join(source, path))).includes(Buffer.from("=======\nfirst worker\r\nsecond worker\n>>>>>>> subtask task-mixed\n")));
   } finally {
     await rm(source, { recursive: true, force: true });
     await rm(artifacts, { recursive: true, force: true });

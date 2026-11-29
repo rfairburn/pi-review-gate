@@ -361,7 +361,7 @@ async function startFixture(
   name: string,
   actions: ExecutorAction[],
   files: Record<string, Bytes> = BASE_FILES,
-  options?: { passingReviewer?: boolean },
+  options?: { passingReviewer?: boolean; beforeConflictMaterialization?: (repo: string) => Promise<void> },
 ): Promise<Fixture> {
   const created = await mkdtemp(join(tmpdir(), "eol-"));
   // Registered before the path is canonicalized: from this point the allocated
@@ -394,6 +394,7 @@ async function startFixture(
     config: executionConfig(script, options),
     state: createState(),
     cwd: () => repo,
+    faults: { materializeLandingConflicts: () => options?.beforeConflictMaterialization?.(repo) },
   });
   const started = await controller.start([task(name, name.toUpperCase())], "execute", repo);
   const taskId = started.tasks[0]!.taskId;
@@ -707,4 +708,51 @@ test("a genuinely diverged path keeps the existing path-level conflict policy ev
 
   // And the gate keeps refusing until that real conflict is resolved.
   await assert.rejects(controller.markClean(), /Conflict markers remain in: .*notes\.txt/);
+});
+
+test("an LF diff3 conflict preserves a carriage return stored in the worker blob", async (t) => {
+  const { repo, controller, started, taskId } = await startFixture(t, "stored-cr", [{
+    sentinel: "STORED-CR",
+    workerFiles: { "eol-lf.txt": "lf one\nlf worker\r\r\nlf three\n" },
+    sourceFiles: { "<repo>/eol-lf.txt": "lf one\nlf user\r\nlf three\n" },
+  }]);
+  await waitUntil(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "conflicted", "the LF conflict to materialize");
+  assert.deepEqual(await readFile(join(repo, "eol-lf.txt")), Buffer.from([
+    "lf one\n<<<<<<< current workspace\nlf user\r\n||||||| subtask base\nlf two\n=======\n",
+    `lf worker\r\n>>>>>>> subtask ${taskId}\nlf three\n`,
+  ].join("")));
+});
+
+test("ForceMerge refuses post-plan drift on a clean CRLF path alongside a conflict", async (t) => {
+  const concurrent = NOTES_CRLF.replace("delta line", "edited after planning");
+  let hookRan = false;
+  const fixture = await startFixture(t, "mixed-drift", [{
+    sentinel: "MIXED-DRIFT",
+    workerFiles: {
+      "notes.txt": NOTES_LF.replace("delta line", "worker edit"),
+      "eol-lf.txt": EOL_LF_TEXT.replace("lf two", "worker conflict"),
+    },
+    sourceFiles: { "<repo>/eol-lf.txt": EOL_LF_TEXT.replace("lf two", "user conflict") },
+    holdMs: 30_000,
+  }], undefined, {
+    beforeConflictMaterialization: async (repo) => {
+      assert.deepEqual(await readFile(join(repo, "notes.txt")), bytes(NOTES_CRLF));
+      await writeFile(join(repo, "notes.txt"), concurrent);
+      hookRan = true;
+    },
+  });
+  const { repo, controller, started, taskId } = fixture;
+  await waitForWorkerEdit(fixture, "notes.txt", "worker edit");
+  await waitForWorkerEdit(fixture, "eol-lf.txt", "worker conflict");
+  const interrupted = await controller.interrupt({
+    executionId: started.executionId, taskId, mode: "interrupt_as_failure", instructionId: "mixed-drift-interrupt", actor: "user",
+  });
+  assert.equal(interrupted.tasks[0]?.state, "interrupted");
+  await assert.rejects(controller.forceMerge({
+    executionId: started.executionId, taskId, mergeAnyhow: false, instructionId: "mixed-drift-merge", actor: "user",
+  }), /Path drift: notes\.txt/);
+  assert.equal(hookRan, true);
+  assert.deepEqual(await readFile(join(repo, "notes.txt")), bytes(concurrent));
+  assert.deepEqual(await readFile(join(repo, "eol-lf.txt")), bytes(EOL_LF_TEXT.replace("lf two", "user conflict")));
+  assert.equal(controller.inspect(started.executionId, taskId).conflictGate, undefined);
 });

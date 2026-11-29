@@ -875,6 +875,24 @@ test("#839 real observer: a compaction start whose candidate never arrives leave
   assert.deepEqual(h.supervisor.sends, ["wake"]);
 });
 
+test("#839 real observer: a compaction hook without a candidate preserves an in-flight Windows bind", async (t) => {
+  const h = makeHarness({ realObserver: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+
+  await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+  rootStart(h, id, SESSION_A);
+  // The BIND is written; the fake supervisor's reply is still queued.
+  assert.equal(count(h.supervisor.commands(), "BIND 1\n"), 1);
+  rootStart(h, id, SESSION_A, { source: "compact" }); // No candidate from this hook.
+
+  const sender = await boundSender(h, id, SESSION_A);
+  assert.equal(count(h.supervisor.commands(), "BIND 1\n"), 1);
+  assert.equal(count(h.supervisor.commands(), "DROP 1\n"), 0, "the in-flight bind was never revoked");
+  assert.equal((await sendClaudeInboxMessage(sender.capability, "wake")).disposition, "sent_unconfirmed");
+  assert.deepEqual(h.supervisor.sends, ["wake"]);
+});
+
 test("wrong, unrelated, or unproved hooks never bind; STALE and UNKNOWN end authority without a retry", async (t) => {
   const h = makeHarness();
   t.after(() => h.dispose());

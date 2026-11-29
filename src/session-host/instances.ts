@@ -11284,9 +11284,8 @@ export class InstanceManager {
 		if (!isNativeWindowsClaudeCustodyControlAdapter(adapter)) {
 			return;
 		}
-		// Supersede an unfinished BIND, but leave an established sender in place: its
-		// own sequence fence ends it once the supervisor credits a newer candidate.
-		if (inbox.binding !== undefined && inbox.binding.sender === undefined) this.#dropClaudeInboxBinding(inbox);
+		// An established sender, or an unfinished BIND, stays in place: a newer start
+		// only stages its own attempt (#839), which waits for that BIND to settle.
 		let boundSequence: number | undefined;
 		const rootAt = pending.receivedAt;
 		const binding: OwnedNativeClaudeInboxBinding = {
@@ -11361,6 +11360,16 @@ export class InstanceManager {
 			for (;;) {
 				if (!isCurrent()) return drop();
 				if (!inWindow()) return drop();
+				// #839: a newer proof alone never aborts an already-credited BIND. The
+				// control lane could not write a second BIND before that reply drains
+				// anyway; once it settles, this attempt looks for a fresh credit within
+				// its own deadline.
+				const active = inbox.binding;
+				if (inbox.windowsCallbackAttempt === binding && active !== undefined && active.sender === undefined
+					&& !active.dropped) {
+					await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
+					continue;
+				}
 				const observed = adapter.observeHookCandidateCredit(slot.run);
 				if (observed.status === "refused") return drop();
 				if (observed.status === "candidate" && observed.candidate.sequence > callback.spentSequence

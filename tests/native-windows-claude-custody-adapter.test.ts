@@ -1675,7 +1675,7 @@ test("opt-in hook control forwards reofferHookCandidate behind the adapter's own
   assert.deepEqual(control.observeHookBinding(RUN), { status: "none" }, "authority ends before the reply");
   await h.supervisor.line(`SUP_CAND 2 ${UUID_A}`);
   await h.supervisor.line("SUP_REOFFER 1 OK");
-  assert.deepEqual(await reoffer, { status: "reoffered", sequence: 1 });
+  assert.deepEqual(await reoffer, { status: "reoffered", sequence: 1, candidate: { sequence: 2, sessionId: UUID_A } });
   assert.deepEqual(control.observeHookBinding(RUN), { status: "none" }, "OK never binds: the host still BINDs itself");
 
   const binding2 = Object.freeze({ sequence: 2, sessionId: UUID_A });

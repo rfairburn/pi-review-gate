@@ -504,15 +504,27 @@ export type NativeWindowsClaudeCustodyHookCandidateObservation =
     };
 
 /**
+ * #839: who announced the latest credited candidate, as the transport can tell
+ * from the wire alone. `hook` was announced while no `REOFFER` was unanswered,
+ * or during one that answered `STALE` (which never announces). `reoffer` is the
+ * exact candidate a `REOFFER ... OK` announced immediately before its reply.
+ * `pending` was announced while a `REOFFER` is still unanswered, so its origin
+ * is not known yet. While that is so, the lane is busy and no `BIND` can be
+ * written.
+ */
+export type NativeWindowsClaudeCustodyHookCandidateOrigin = "hook" | "reoffer" | "pending";
+
+/**
  * Opt-in hook mode: the latest credited candidate plus the transport's own
- * LOCAL monotonic (`performance.now()`) time at which it was credited. The
- * time is host metadata only; it never crosses the wire.
+ * LOCAL monotonic (`performance.now()`) time at which it was credited, and its
+ * origin. The time and origin are host metadata only; they never cross the wire.
  */
 export type NativeWindowsClaudeCustodyHookCandidateCredit =
   | {
       readonly status: "candidate";
       readonly candidate: NativeWindowsClaudeCustodyHookCandidate;
       readonly creditedAt: number;
+      readonly origin: NativeWindowsClaudeCustodyHookCandidateOrigin;
     }
   | Exclude<NativeWindowsClaudeCustodyHookCandidateObservation, { readonly status: "candidate" }>;
 
@@ -658,8 +670,16 @@ export type NativeWindowsClaudeCustodyDropResult =
   | NativeWindowsClaudeCustodyFailure;
 
 export type NativeWindowsClaudeCustodyReofferResult =
-  /** The supervisor re-proved its row and re-announced a fresh same-session candidate. */
-  | { readonly status: "reoffered"; readonly sequence: number }
+  /**
+   * The supervisor re-proved its row and re-announced a fresh same-session
+   * candidate: `candidate` is exactly that announcement. Only that sequence is
+   * the repair's to bind.
+   */
+  | {
+      readonly status: "reoffered";
+      readonly sequence: number;
+      readonly candidate: NativeWindowsClaudeCustodyHookCandidate;
+    }
   /** Nothing was written. */
   | { readonly status: "refused"; readonly code: NativeWindowsClaudeCustodyControlRefusal }
   /** Written and answered `STALE`: nothing was re-announced, and nothing poisoned. */
@@ -1280,6 +1300,10 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
   private latestCandidate: NativeWindowsClaudeCustodyHookCandidate | null = null;
   /** Local monotonic credit time of {@linkcode latestCandidate}; host metadata only. */
   private latestCandidateCreditedAt = 0;
+  /** #839: who announced {@linkcode latestCandidate}; host metadata only. */
+  private latestCandidateOrigin: NativeWindowsClaudeCustodyHookCandidateOrigin = "hook";
+  /** #839: the candidate the last `REOFFER ... OK` announced, keyed by its echoed sequence. */
+  private reofferAnnounced: { readonly echo: number; readonly candidate: NativeWindowsClaudeCustodyHookCandidate } | null = null;
   /** Stdout bytes of accepted candidate (and control reply) lines, excluded from the lifetime grammar bound. */
   private candidateBytes = 0;
   private candidatesCredited = 0;
@@ -1504,6 +1528,9 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
     } else {
       this.latestCandidate = Object.freeze({ sequence, sessionId });
       this.latestCandidateCreditedAt = performance.now();
+      // #839: during an unanswered REOFFER, the supervisor's own re-announcement
+      // and a hook's candidate look alike on the wire until the reply settles it.
+      this.latestCandidateOrigin = awaiting !== null && awaiting.replyKind === "reoffer" ? "pending" : "hook";
       this.candidatesCredited += 1;
     }
     return true;
@@ -1585,6 +1612,15 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
       }
       // `OK` deliberately establishes NO local binding: the host still BINDs
       // the freshly re-announced candidate through the normal path.
+      if (reply.outcome === "OK" && announced !== null) {
+        // The supervisor writes its re-announcement immediately before this
+        // reply: that exact candidate is the repair's, never a hook's.
+        if (this.latestCandidate?.sequence === announced.sequence) this.latestCandidateOrigin = "reoffer";
+        this.reofferAnnounced = Object.freeze({ echo: op.echo, candidate: announced });
+      } else if (this.latestCandidateOrigin === "pending") {
+        // `STALE` never announces: anything credited meanwhile was a hook's.
+        this.latestCandidateOrigin = "hook";
+      }
     } else if (reply.kind === "sent") {
       // A delivery outcome other than STALE means the supervisor still held
       // this binding: no newer candidate can have been announced before it.
@@ -2381,7 +2417,13 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
     if (end.type === "cancelled") return { status: "unknown", code: "cancelled" } as const;
     // The reply echoed this command exactly (or the lane already poisoned).
     if (end.reply.kind !== "reoffer" || end.reply.outcome !== "OK") return { status: "not-offered", code: "stale" } as const;
-    return { status: "reoffered", sequence } as const;
+    // The reply was validated as the second half of exactly this announcement.
+    const announced = this.reofferAnnounced;
+    if (announced === null || announced.echo !== sequence) {
+      this.poisonWith("control-reply");
+      return this.poisoned("control-reply");
+    }
+    return { status: "reoffered", sequence, candidate: announced.candidate } as const;
   }
 
   observeHookBinding(context: NativeWindowsClaudeCustodyRun): NativeWindowsClaudeCustodyHookBindingObservation {
@@ -2412,7 +2454,12 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
     if (observed.status !== "candidate") return observed;
     // Same synchronous turn as the observation: the held candidate and its time agree.
     return observed.candidate === this.latestCandidate
-      ? { status: "candidate", candidate: observed.candidate, creditedAt: this.latestCandidateCreditedAt }
+      ? {
+          status: "candidate",
+          candidate: observed.candidate,
+          creditedAt: this.latestCandidateCreditedAt,
+          origin: this.latestCandidateOrigin,
+        }
       : { status: "refused", code: "custody-not-current" };
   }
 

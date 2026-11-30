@@ -1287,7 +1287,7 @@ test("reoffer writes REOFFER <seq> once, revokes local authority at issue, and n
 
   await h.fake.line(`SUP_CAND 2 ${UUID_A}`);
   await h.fake.line("SUP_REOFFER 1 OK");
-  assert.deepEqual(await pending, { status: "reoffered", sequence: 1 });
+  assert.deepEqual(await pending, { status: "reoffered", sequence: 1, candidate: { sequence: 2, sessionId: UUID_A } });
   assert.equal(h.transport.diagnostics().poisonCode, null);
   assert.deepEqual(h.transport.observeHookBinding(RUN), { status: "none" }, "OK never establishes the binding");
   assert.deepEqual(h.transport.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 2, sessionId: UUID_A } });
@@ -1322,7 +1322,7 @@ test("reoffer accepts OK only for a fresh same-session higher candidate credited
   await settleIo();
   together.fake.stdout.write(`SUP_CAND 2 ${UUID_A}\nSUP_REOFFER 1 OK\n`);
   await settleIo();
-  assert.deepEqual(await merged, { status: "reoffered", sequence: 1 });
+  assert.deepEqual(await merged, { status: "reoffered", sequence: 1, candidate: { sequence: 2, sessionId: UUID_A } });
   assert.equal(together.transport.diagnostics().poisonCode, null);
   assert.deepEqual(together.transport.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 2, sessionId: UUID_A } });
 
@@ -1367,6 +1367,45 @@ test("reoffer accepts OK only for a fresh same-session higher candidate credited
   await settleIo();
   await lower.fake.line("SUP_REOFFER 1 OK");
   assert.deepEqual(await backwards, { status: "failed", code: "control-reply", poisoned: true });
+});
+
+test("#839 candidate origin: a REOFFER's own announcement is told apart from a hook's candidate", async () => {
+  const originOf = (h: ReturnType<typeof attachHook>): unknown => {
+    const credit = h.transport.observeHookCandidateCredit(RUN);
+    return credit.status === "candidate" ? [credit.candidate.sequence, credit.origin] : credit.status;
+  };
+
+  // Outside any REOFFER a candidate is a hook's. During one it is pending until
+  // the reply: OK makes the announcement the repair's, and a later one is a hook's.
+  const ok = attachHook();
+  await bind1(ok);
+  assert.deepEqual(originOf(ok), [1, "hook"], "the bound candidate was a hook's");
+  const reoffer = ok.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  await ok.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  assert.deepEqual(originOf(ok), [2, "pending"], "unknown until the reply");
+  assert.deepEqual(
+    await ok.transport.bindHookCandidate(RUN, { sequence: 2, sessionId: UUID_A }, yes),
+    { status: "refused", code: "control-busy" },
+    "no BIND while the origin is pending",
+  );
+  await ok.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await reoffer, { status: "reoffered", sequence: 1, candidate: { sequence: 2, sessionId: UUID_A } });
+  assert.deepEqual(originOf(ok), [2, "reoffer"]);
+  await ok.fake.line(`SUP_CAND 3 ${UUID_A}`);
+  assert.deepEqual(originOf(ok), [3, "hook"], "a candidate after the reply is a hook's");
+
+  // STALE never announces: a candidate credited while it was unanswered is a hook's.
+  const stale = attachHook();
+  await bind1(stale);
+  const refused = stale.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  await stale.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  assert.deepEqual(originOf(stale), [2, "pending"]);
+  await stale.fake.line("SUP_REOFFER 1 STALE");
+  assert.deepEqual(await refused, { status: "not-offered", code: "stale" });
+  assert.deepEqual(originOf(stale), [2, "hook"]);
+  assert.equal(stale.transport.diagnostics().poisonCode, null);
 });
 
 test("reoffer STALE resolves as not-offered without poisoning and leaves the lane usable", async () => {
@@ -1613,7 +1652,7 @@ test("a successful REOFFER pair drains across SETTLE without losing the witness"
   await settleIo();
   await after.fake.line(`SUP_CAND 2 ${UUID_A}`);
   await after.fake.line("SUP_REOFFER 1 OK");
-  assert.deepEqual(await reofferAfter, { status: "reoffered", sequence: 1 });
+  assert.deepEqual(await reofferAfter, { status: "reoffered", sequence: 1, candidate: { sequence: 2, sessionId: UUID_A } });
   assert.equal(after.transport.diagnostics().poisonCode, null, "a valid pair is not a fault");
   assert.deepEqual(
     after.transport.observeHookCandidate(RUN),
@@ -1640,7 +1679,7 @@ test("a successful REOFFER pair drains across SETTLE without losing the witness"
   const settledBetween = between.transport.settle();
   await settleIo();
   await between.fake.line("SUP_REOFFER 1 OK");
-  assert.deepEqual(await reofferBetween, { status: "reoffered", sequence: 1 });
+  assert.deepEqual(await reofferBetween, { status: "reoffered", sequence: 1, candidate: { sequence: 2, sessionId: UUID_A } });
   assert.equal(between.transport.diagnostics().poisonCode, null);
   await between.fake.line("SUP_SETTLED ACTIVE=0 LISTED=0");
   await between.fake.line("SUP_BYE");

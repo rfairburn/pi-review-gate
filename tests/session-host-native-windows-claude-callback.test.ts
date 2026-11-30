@@ -145,6 +145,9 @@ class ControlSupervisor extends EventEmitter {
   /** While true, DROP replies are withheld (the command stays unanswered). */
   holdDrops = false;
   private readonly heldDrops: string[] = [];
+  /** While true, BIND replies are withheld (the bind stays unanswered). */
+  holdBinds = false;
+  private readonly heldBinds: string[] = [];
   /** While true, SEND replies are withheld (the attempt stays outstanding). */
   holdSends = false;
   private readonly heldSends: string[] = [];
@@ -189,7 +192,8 @@ class ControlSupervisor extends EventEmitter {
       let consumed = end + 1;
       let match: RegExpExecArray | null;
       if ((match = /^BIND (\d+)$/u.exec(line)) !== null) {
-        this.reply(`SUP_BIND ${match[1]} ${this.bindReply}`);
+        if (this.holdBinds) this.heldBinds.push(`SUP_BIND ${match[1]} ${this.bindReply}`);
+        else this.reply(`SUP_BIND ${match[1]} ${this.bindReply}`);
       } else if ((match = /^REOFFER (\d+)$/u.exec(line)) !== null) {
         if (this.reofferReply === "HOLD") this.heldReoffers.push(match[1]!);
         else this.answerReoffer(match[1]!, this.reofferReply);
@@ -214,26 +218,43 @@ class ControlSupervisor extends EventEmitter {
     }
   }
 
+  releaseBinds(): void {
+    this.holdBinds = false;
+    for (const line of this.heldBinds.splice(0)) this.reply(line);
+  }
+
   releaseSends(): void {
     this.holdSends = false;
     for (const line of this.heldSends.splice(0)) this.reply(line);
   }
 
-  private answerReoffer(sequence: string, reply: "OK" | "STALE"): void {
+  /**
+   * `trailing`, when given, is one more `SUP_CAND` line (a hook's own candidate)
+   * written in the SAME write right after the reply.
+   */
+  private answerReoffer(sequence: string, reply: "OK" | "STALE", trailing?: string): void {
     const session = this.candidateSessions.get(Number(sequence));
+    // Noted only after any fresh candidate, so sequences stay ordered.
+    const after = (): string => (trailing === undefined ? "" : `\n${this.noteLine(trailing)}`);
     if (reply !== "OK" || session === undefined) {
-      this.reply(`SUP_REOFFER ${sequence} STALE`);
+      this.reply(`SUP_REOFFER ${sequence} STALE${after()}`);
       return;
     }
     const fresh = this.lastCandidate + 1;
     this.noteCandidate(fresh, session);
     // One write: the fresh candidate immediately precedes its OK.
-    this.reply(`SUP_CAND ${fresh} ${session}\nSUP_REOFFER ${sequence} OK`);
+    this.reply(`SUP_CAND ${fresh} ${session}\nSUP_REOFFER ${sequence} OK${after()}`);
   }
 
-  releaseReoffers(reply: "OK" | "STALE"): void {
+  releaseReoffers(reply: "OK" | "STALE", trailing?: string): void {
     this.reofferReply = reply;
-    for (const sequence of this.heldReoffers.splice(0)) this.answerReoffer(sequence, reply);
+    for (const sequence of this.heldReoffers.splice(0)) this.answerReoffer(sequence, reply, trailing);
+  }
+
+  private noteLine(text: string): string {
+    const candidate = /^SUP_CAND (\d+) (\S+)$/u.exec(text);
+    if (candidate !== null) this.noteCandidate(Number(candidate[1]), candidate[2]!);
+    return text;
   }
 
   private noteCandidate(sequence: number, session: string): void {
@@ -253,9 +274,7 @@ class ControlSupervisor extends EventEmitter {
   }
 
   async line(text: string): Promise<void> {
-    const candidate = /^SUP_CAND (\d+) (\S+)$/u.exec(text);
-    if (candidate !== null) this.noteCandidate(Number(candidate[1]), candidate[2]!);
-    this.stdout.write(`${text}\n`);
+    this.stdout.write(`${this.noteLine(text)}\n`);
     await settleIo();
   }
 
@@ -1523,6 +1542,84 @@ test("#839 tier 2: a root start during a pending REOFFER wins; the re-offer neve
   assert.equal(count(h.supervisor.commands(), "BIND 2\n"), 1, "the hook-paired candidate binds once");
   assert.ok(!h.supervisor.commands().includes("BIND 3"), "nothing re-announced binds");
   assert.equal(hooked.conversationId, SESSION_A);
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+});
+
+/** One established sender whose send answered UNKNOWN, with its REOFFER written and held. */
+async function pendingReoffer(h: Harness, id: string): Promise<RepairSender> {
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "HOLD";
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("REOFFER 1\n"), "the re-offer is pending");
+  return first;
+}
+
+test("#839 tier 2: a re-offered candidate that drains after a newer root start never binds as that start's hook candidate", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await pendingReoffer(h, id);
+
+  // The newer root start arrives BEFORE its own candidate and supersedes the
+  // repair; the cancelled REOFFER's OK still drains and announces SUP_CAND 2.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  h.supervisor.releaseReoffers("OK");
+  await new Promise<void>((resolve) => setTimeout(resolve, 200));
+  assert.ok(!h.supervisor.commands().includes("BIND 2\n"), "a root start never binds the repair's candidate");
+
+  // The root start's own hook candidate still binds, and stays bound.
+  await h.supervisor.line(`SUP_CAND 3 ${SESSION_A}`);
+  const hooked = await senderOtherThan(h, id, first);
+  assert.equal(count(h.supervisor.commands(), "BIND 3\n"), 1, "the hook-paired candidate binds once");
+  assert.ok(!h.supervisor.commands().includes("BIND 2\n"));
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+  assert.equal(hooked.isCurrent(), true);
+});
+
+test("#839 tier 2: a hook candidate right after REOFFER OK is never consumed by the repair; its root start binds it", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await pendingReoffer(h, id);
+
+  // OK (announcing SUP_CAND 2) and, in the same write, a hook's own SUP_CAND 3,
+  // whose root start has not arrived yet.
+  h.supervisor.releaseReoffers("OK", `SUP_CAND 3 ${SESSION_A}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 200));
+  const commands = h.supervisor.commands();
+  assert.ok(!commands.includes("BIND 3\n"), "the repair binds only the candidate its REOFFER announced");
+  assert.ok(!commands.includes("BIND 2\n"), "a superseded re-announcement never binds");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  const hooked = await senderOtherThan(h, id, first);
+  assert.equal(count(h.supervisor.commands(), "BIND 3\n"), 1, "the root start binds its own hook candidate");
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+});
+
+test("#839 tier 2: a newer root start during the repair's BIND wins; the late BIND OK never publishes a sender", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "OK";
+  h.supervisor.holdBinds = true;
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("BIND 2\n"), "the repair's BIND is written");
+
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  h.supervisor.releaseBinds();
+  await waitFor(() => h.supervisor.commands().includes("DROP 2\n"), "the superseded repair's bind is revoked");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the late BIND OK publishes no sender");
+
+  // The newer root start's own candidate still binds.
+  await h.supervisor.line(`SUP_CAND 3 ${SESSION_A}`);
+  const hooked = await senderOtherThan(h, id, first);
+  assert.equal(count(h.supervisor.commands(), "BIND 3\n"), 1);
   assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
 });
 

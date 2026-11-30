@@ -894,14 +894,18 @@ class Adapter implements NativeWindowsClaudeCustodyControlAdapter {
       const sequence: unknown = observed.candidate.sequence;
       const sessionId: unknown = observed.candidate.sessionId;
       const creditedAt: unknown = observed.creditedAt;
+      const origin: unknown = observed.origin;
       if (
         typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1
         || typeof sessionId !== "string" || !HOOK_SESSION_ID_PATTERN.test(sessionId)
         || typeof creditedAt !== "number" || !Number.isFinite(creditedAt)
+        || (origin !== "hook" && origin !== "reoffer" && origin !== "pending")
       ) {
         return controlRefused("custody-not-current");
       }
-      return Object.freeze({ status: "candidate", candidate: Object.freeze({ sequence, sessionId }), creditedAt } as const);
+      return Object.freeze({
+        status: "candidate", candidate: Object.freeze({ sequence, sessionId }), creditedAt, origin,
+      } as const);
     } catch {
       return controlRefused("custody-not-current");
     }

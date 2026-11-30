@@ -3136,6 +3136,12 @@ interface OwnedNativeWindowsClaudeCallback {
 	/** #839: when the last REOFFER rebind started (`performance.now()`). */
 	lastRebindAt?: number;
 	/**
+	 * #839: root starts this slot accepted, counted. A rebind records it when it
+	 * starts, and any later root start supersedes the rebind until its sender
+	 * is published, including while its BIND is already written.
+	 */
+	rootStarts?: number;
+	/**
 	 * The ONE authenticated root `SessionStart` the observer received while this
 	 * slot's run was still starting (before positive child establishment), when the
 	 * manager could not yet accept its identity. It is finished only by the observer's
@@ -11705,6 +11711,7 @@ export class InstanceManager {
 		// authority (#839): its own bind mints a fresh entitlement.
 		this.#cancelWindowsClaudeCallbackAttempt(inbox);
 		callback.rebindSessionId = undefined;
+		callback.rootStarts = (callback.rootStarts ?? 0) + 1;
 		// The authenticated CWD must be an absolute path that RESOLVES to the row's
 		// canonical workspace — the same rule launch admission applies to the child's
 		// cwd — never a raw-spelling comparison, a relative path, or a case fold.
@@ -11722,7 +11729,7 @@ export class InstanceManager {
 		// only stages its own attempt (#839), which waits for that BIND to settle.
 		const staged = this.#stageWindowsClaudeCallback(record, slot, callback, adapter, inbox, pending.sessionId);
 		void this.#bindWindowsClaudeCallback(
-			record, run, inbox, slot, callback, adapter, staged.binding, pending.receivedAt, staged.noteBound, "hook",
+			record, run, inbox, slot, callback, adapter, staged.binding, pending.receivedAt, staged.noteBound, { origin: "hook" },
 		);
 	}
 
@@ -11786,17 +11793,25 @@ export class InstanceManager {
 		binding: OwnedNativeClaudeInboxBinding,
 		rootAt: number,
 		noteBound: (sequence: number) => void,
-		origin: "hook" | "rebind",
+		mode:
+			| { readonly origin: "hook" }
+			| { readonly origin: "rebind"; readonly sequence: number; readonly fence: () => boolean },
 	): Promise<void> {
+		const origin = mode.origin;
 		const isBindingCurrent = (): boolean => this.#claudeInboxBindingCurrent(record, run, inbox, binding);
 		const signal = binding.controller!.signal;
+		// #839: a rebind also stays fenced by its preconditions, including that no
+		// newer root start was accepted, until its sender is published. Once the
+		// attempt is promoted, a root start no longer cancels it, so a late BIND OK
+		// must find this fence false.
+		const fence = mode.origin === "rebind" ? mode.fence : (): boolean => true;
 		// #839: while staged, the attempt is current on the run, custody, and live
 		// conversation fences alone; once promoted it is held to the binding fences.
-		const isCurrent = (): boolean => inbox.windowsCallbackAttempt === binding
+		const isCurrent = (): boolean => (inbox.windowsCallbackAttempt === binding
 			? !binding.dropped && !signal.aborted && this.#claudeInboxRunCurrent(record, run, inbox)
 				&& this.#nativeWindowsClaudeCustodyCurrent(record, slot) && slot.callback === callback
 				&& record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
-			: isBindingCurrent();
+			: isBindingCurrent()) && fence();
 		const drop = (): void => {
 			// A staged attempt ends alone: the established sender is never touched by it.
 			if (inbox.windowsCallbackAttempt === binding) this.#cancelWindowsClaudeCallbackAttempt(inbox);
@@ -11830,7 +11845,15 @@ export class InstanceManager {
 				}
 				const observed = adapter.observeHookCandidateCredit(slot.run);
 				if (observed.status === "refused") return drop();
-				if (observed.status === "candidate" && observed.candidate.sequence > callback.spentSequence
+				// #839: provenance. A root start binds only a hook's own candidate, never a
+				// re-announcement. A rebind binds only the exact candidate its REOFFER
+				// announced. That candidate was credited before the reply, so anything else
+				// means a newer candidate already superseded it.
+				const provenance = observed.status === "candidate" && (mode.origin === "rebind"
+					? observed.origin === "reoffer" && observed.candidate.sequence === mode.sequence
+					: observed.origin === "hook");
+				if (mode.origin === "rebind" && !provenance) return drop();
+				if (observed.status === "candidate" && provenance && observed.candidate.sequence > callback.spentSequence
 					&& observed.candidate.sessionId === binding.sessionId
 					&& observed.creditedAt >= earliestCredit && observed.creditedAt < deadline) {
 					// #839: a fresh matching credit exists, and the supervisor already ended
@@ -11961,11 +11984,14 @@ export class InstanceManager {
 			const sessionId = binding.sessionId;
 			// The same live conversation, run, custody slot, verified image, and the
 			// entitlement a hook-paired bind minted for exactly this session.
+			// No root start accepted since this rebind began: it supersedes the rebind
+			// through REOFFER, BIND, and up to sender publication.
+			const rootStarts = callback.rootStarts ?? 0;
 			const preconditions = (): boolean => this.#claudeInboxRunCurrent(record, run, inbox)
 				&& this.#nativeWindowsClaudeCustodyCurrent(record, slot) && slot.callback === callback
 				&& record.nativeConversationLive === true && record.nativeConversationId === sessionId
 				&& windowsClaudeImageCurrent(inbox.windowsImage, slot.target)
-				&& callback.rebindSessionId === sessionId;
+				&& callback.rebindSessionId === sessionId && (callback.rootStarts ?? 0) === rootStarts;
 			const now = performance.now();
 			const sessionCount = callback.rebindsBySession?.get(sessionId) ?? 0;
 			if (typeof adapter.reofferHookCandidate !== "function" || inbox.binding !== binding || binding.sender === undefined
@@ -12028,8 +12054,11 @@ export class InstanceManager {
 				}
 				if (result.status !== "reoffered" || !current()) return;
 				rebinding = true;
+				// Only the exact candidate this REOFFER announced, and only while no newer
+				// root start (or any other precondition change) has superseded the repair.
 				await this.#bindWindowsClaudeCallback(
-					record, run, inbox, slot, callback, adapter, attempt, issuedAt, staged.noteBound, "rebind",
+					record, run, inbox, slot, callback, adapter, attempt, issuedAt, staged.noteBound,
+					{ origin: "rebind", sequence: result.candidate.sequence, fence: preconditions },
 				);
 				return;
 			}

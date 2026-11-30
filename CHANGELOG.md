@@ -29,11 +29,14 @@ dates.
   separate copy of the bound record from the last `BIND`, re-proves the live
   child and that the retained inbox endpoint's server is the same child (it opens
   the pipe and closes it without writing), and re-announces the same session as a
-  fresh candidate, which the host binds through the normal `BIND`. Only a
-  candidate credited after the `REOFFER`, for the same live conversation, can
-  bind. Only a sender minted from a hook-paired bind can be repaired this way;
-  repairs are limited to 2 per conversation and 4 per run, at least one
-  correlation window apart, and a newer root start always wins. `CUSTODY`,
+  fresh candidate, which the host binds through the normal `BIND`. The repair
+  binds only the exact candidate its `REOFFER` announced, credited after the
+  `REOFFER` and for the same live conversation. A root start never binds that
+  re-announcement, and a root start accepted while the repair is still in
+  progress (even with its `BIND` already written) ends the repair before it
+  publishes a sender. Only a sender minted from a hook-paired bind can be
+  repaired this way; repairs are limited to 2 per conversation and 4 per run,
+  at least one correlation window apart. `CUSTODY`,
   `STALE`, unsettled writes, timeouts, and transport failures still end the
   sender, and a `REOFFER` that is refused or answered `STALE` falls back to the
   previous `DROP`.

@@ -745,6 +745,25 @@
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test candidate copy into owned fixture roots.",
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
+    "tests/session-host-native-claude-acquisition.test.ts": {
+      "triage": "a",
+      "reason": "The three transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by the parked hydration reader before installing its replacement. Other acquisition cases still run in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": [
+            "^a transcript gap withdraws only the claim it supported, keeping the hook census$",
+            "^lost transcript settlement coverage withdraws an exact census a later census restores$",
+            "^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "a transcript gap withdraws only the claim it supported, keeping the hook census",
+        "lost transcript settlement coverage withdraws an exact census a later census restores",
+        "title: a file replaced or truncated behind an in-flight hydration read publishes nothing"
+      ]
+    },
     "tests/session-host-native-claude-darwin-inbox-endpoint.test.ts": {
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."

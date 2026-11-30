@@ -33,7 +33,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
-import { captureReviewCheckpoint, loadReviewCheckpoint, rawReviewCheckpointRecordPath, type ReviewCheckpointDescriptor } from "../src/review-checkpoint";
+import { captureReviewCheckpoint, loadReviewCheckpoint, locallyArmedGitWorkspace, rawReviewCheckpointRecordPath, type ReviewCheckpointDescriptor } from "../src/review-checkpoint";
 import { decodeGitCheckpointDescriptor, encodeGitCheckpointDescriptor } from "../src/git-checkpoint";
 import { SCRATCH_SUBDIR } from "../src/checkpoint/record";
 import {
@@ -323,12 +323,23 @@ test("#875 Git -> lost: a window whose own Git metadata left the root still disp
     owned.roots.push(fixture);
     execFileSync("git", ["clone", fixture, "."], { cwd: root });
     const state = parentState();
-    const owners = await armWindow(state, root, "875-git-window");
-    assert.equal(owners[0]!.kind, "git", "a Git workspace arms a Git checkpoint");
-    await rename(join(root, ".git"), join(moved, "gitdir"));
-    await writeFile(join(root, "tracked.txt"), EDIT, "utf8");
+    const armed = await armWindow(state, root, "875-git-window");
     const script = await writeExecutor(scripts, EDIT);
     owned.controller = new BackgroundExecutionController({ config: reviewedConfig(script), state, cwd: () => root, pi: {} });
+    const prior = await owned.controller.start([task("ordinary reviewed landing", "WRITE_LANDED")]);
+    const priorRecord = await settled(owned.controller, prior, prior.tasks[0]!.taskId);
+    assert.equal(priorRecord.state, "landed", taskText(priorRecord));
+    assert.deepEqual(await reviewedCandidatePaths(priorRecord), ["landed.txt"]);
+    const owners = [ownerOf(state.reviewWindow?.baseline)!, ownerOf(activeExchangeBaseline(state))!];
+    for (const [i, owner] of owners.entries()) {
+      assert.equal(owner?.kind, "git");
+      assert.notEqual(owner, armed[i], "the prior reviewed landing advanced this owner");
+      if (owner?.kind === "git") assert.equal(locallyArmedGitWorkspace(owner.checkpoint), undefined,
+        "the fresh-dispatch successor does not gain Primary live-arm provenance");
+    }
+    await assertOwnersIntact(state, root, owners);
+    await rename(join(root, ".git"), join(moved, "gitdir"));
+    await writeFile(join(root, "tracked.txt"), EDIT, "utf8");
     const started = await owned.controller.start([task("sees the dispatch edit", "DISPATCH_SEEN")]);
     const record = await settled(owned.controller, started, started.tasks[0]!.taskId);
     await assertOrdinaryReviewedLanding(record, root);
@@ -367,9 +378,23 @@ test("#875 control: a normal no-transition fresh landing still advances its raw 
     const started = await owned.controller.start([task("sees the dispatch edit", "DISPATCH_SEEN")]);
     const record = await settled(owned.controller, started, started.tasks[0]!.taskId);
     await assertOrdinaryReviewedLanding(record, root);
-    assert.notEqual(ownerOf(state.reviewWindow?.baseline), owners[0],
+    const advancedOwners = [ownerOf(state.reviewWindow?.baseline)!, ownerOf(activeExchangeBaseline(state))!];
+    assert.notEqual(advancedOwners[0], owners[0],
       `an ordinarily reviewed landing in an unchanged workspace must still advance its parent owner: ${taskText(record)}`);
-    assert.notEqual(ownerOf(activeExchangeBaseline(state)), owners[1], "and the exchange owner too");
+    assert.notEqual(advancedOwners[1], owners[1], "and the exchange owner too");
+    const displaced = await disposable("pi-review-875-raw-original-");
+    owned.roots.push(displaced);
+    await rename(root, join(displaced, "original"));
+    await mkdir(root);
+    const fixture = await fixtureRepository();
+    owned.roots.push(fixture);
+    execFileSync("git", ["clone", fixture, "."], { cwd: root });
+    // The external records still verify for this pathname. They must not
+    // transfer live workspace identity to the new directory at that path.
+    await assertOwnersIntact(state, root, advancedOwners);
+    const startedAfterReplacement = await owned.controller.start([task("refused", "DISPATCH_SEEN")]);
+    await assertRefusedBeforeCapture(owned.controller, startedAfterReplacement, /not the directory this checkpoint was armed in/);
+    await assertOwnersIntact(state, root, advancedOwners);
   } finally {
     await assertOwnedCleanup(owned)();
   }
@@ -404,8 +429,8 @@ test("#875 control: a Git parent owner this process did not arm still refuses fr
     const state = parentState();
     await armWindow(state, root, "875-git-reload");
     await rename(join(root, ".git"), join(moved, "gitdir"));
-    // A descriptor reloaded from storage (or composed by an earlier advance) is
-    // a different object with no arm-time provenance: it stays unverified, and
+    // A descriptor reloaded from storage is a different object with no live
+    // provenance: it stays unverified, and
     // the transition path must not rescue it.
     const reloaded = (baseline: ReviewBaseline | undefined): Extract<ReviewBaseline, { kind: "checkpoint" }> => {
       if (baseline?.kind !== "checkpoint" || baseline.descriptor.kind !== "git") throw new Error("expected a git checkpoint baseline");

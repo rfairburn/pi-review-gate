@@ -25,7 +25,7 @@ import { basename, dirname, join, resolve, relative, isAbsolute, sep } from "nod
 import { promisify } from "node:util";
 import {
   GitCheckpointError,
-  armGitCheckpoint, loadGitCheckpoint, compareGitCheckpoints, releaseGitCheckpointPin,
+  armGitCheckpoint, advanceGitCheckpoint, loadGitCheckpoint, compareGitCheckpoints, releaseGitCheckpointPin,
   gitCheckpointDiscoveryEnv, isSafeWindowId, type GitCheckpointDescriptor, type GitCheckpointOptions,
   type GitCheckpointResult, type GitCheckpointRecord, type GitCheckpointUntrackedEntry,
 } from "./git-checkpoint";
@@ -672,8 +672,8 @@ async function assertRawAfterGitEligibility(dir: string, options: ReviewCheckpoi
  * #758: arm-time identity of a Git checkpoint armed in THIS process whose
  * metadata was the workspace's own direct `.git`. Runtime-only and bounded: the
  * WeakMap is keyed by the exact compact descriptor object the arm returned and
- * holds only the canonical workspace root plus its device and inode. No second
- * descriptor, record, or durable data is kept, and nothing is written.
+ * holds the canonical workspace root plus its device and inode. Fresh dispatch
+ * also binds the arm-time descriptor fields in memory. Nothing is written.
  *
  * A descriptor reloaded from storage after a restart is a different object, so
  * it has no entry: the loss classifier then reports "unknown" and the caller
@@ -695,6 +695,17 @@ interface GitArmProvenance {
   readonly fields: GitCheckpointDescriptor;
 }
 const locallyArmedGitCheckpoints = new WeakMap<GitCheckpointDescriptor, GitArmProvenance>();
+// A composed owner may inherit identity for fresh dispatch, not for Primary's
+// live-arm-only lost-window settlement.
+const advancedGitDispatchCheckpoints = new WeakMap<GitCheckpointDescriptor, GitArmProvenance>();
+
+function gitDispatchProvenance(descriptor: GitCheckpointDescriptor): GitArmProvenance | undefined {
+  return locallyArmedGitCheckpoints.get(descriptor) ?? advancedGitDispatchCheckpoints.get(descriptor);
+}
+
+export function freshGitCheckpointWorkspace(descriptor: GitCheckpointDescriptor): LocallyArmedGitWorkspace | undefined {
+  return gitDispatchProvenance(descriptor)?.workspace;
+}
 
 /** The workspace this exact descriptor object was armed in, or `undefined` when
  * it was not armed here with a root-local `.git`. */
@@ -702,13 +713,13 @@ export function locallyArmedGitWorkspace(descriptor: GitCheckpointDescriptor): L
   return locallyArmedGitCheckpoints.get(descriptor)?.workspace;
 }
 
-/** #875: the descriptor field values recorded at arm time for this exact
- * descriptor object, or `undefined` when this process armed no provenance for
+/** #875: the descriptor field values recorded for this exact live arm or
+ * verified dispatch successor, or `undefined` when this process has no provenance for
  * it. This is a comparison of in-memory values only: it says nothing about the
  * bytes of a checkpoint whose durable record is gone, and it never revalidates
  * a pin, a patch, or a digest against a repository that no longer exists. */
 export function armedGitCheckpointFields(descriptor: GitCheckpointDescriptor): GitCheckpointDescriptor | undefined {
-  return locallyArmedGitCheckpoints.get(descriptor)?.fields;
+  return gitDispatchProvenance(descriptor)?.fields;
 }
 
 /**
@@ -749,6 +760,26 @@ async function observeWorkspaceIdentity(root: string): Promise<WorkspaceIdentity
   } catch {
     return undefined;
   }
+}
+
+/** Advance normally. Only a successful, verified successor can inherit the
+ * original local workspace identity, bracketed across the entire advance. */
+export async function advanceParentGitReviewCheckpoint(
+  root: string, descriptor: GitCheckpointDescriptor, paths: readonly string[], checkpointId: string,
+): ReturnType<typeof advanceGitCheckpoint> {
+  const armed = gitDispatchProvenance(descriptor)?.workspace;
+  const before = armed?.root === root ? await observeWorkspaceIdentity(root) : undefined;
+  const result = await advanceGitCheckpoint(root, descriptor, paths, checkpointId);
+  if (result.status === "ok" && armed && before && before.dev === armed.dev && before.ino === armed.ino
+    && result.value.descriptor.gitDir === join(root, ".git")) {
+    const after = await observeWorkspaceIdentity(root);
+    if (after && after.dev === before.dev && after.ino === before.ino
+      && after.gitDirDev === before.gitDirDev && after.gitDirIno === before.gitDirIno) {
+      const successor = result.value.descriptor;
+      advancedGitDispatchCheckpoints.set(successor, { workspace: armed, fields: { ...successor } });
+    }
+  }
+  return result;
 }
 
 /**
@@ -1114,8 +1145,8 @@ function gitOptions(options: ReviewCheckpointOptions): GitCheckpointOptions {
  * the trusted session store, not the identity of the directory now sitting at
  * that path. Where this process did arm the owner, a caller can therefore tell a
  * legitimate same-root workspace apart from one recreated at the same path;
- * where it did not (a descriptor reloaded after a restart, or a composed
- * generation from an ordinary advance), no such claim is available and the
+ * where it did not (for example a descriptor reloaded after a restart),
+ * no such claim is available and the
  * caller keeps the established raw trust boundary — the digest-verified record
  * bound to the live session and the canonical root.
  */
@@ -1124,9 +1155,9 @@ export interface LocallyArmedRawWorkspace {
   readonly dev: bigint;
   readonly ino: bigint;
 }
-/** `null` is a DISTINCT outcome from "no entry": this process armed the owner
- * and its own capture bracket saw the workspace replaced. A restored or composed
- * descriptor has no entry at all and keeps the established raw trust boundary. */
+/** `null` is a DISTINCT outcome from "no entry": local continuity could not be
+ * verified. Restored owners have no such observation. Known identity or failure
+ * follows their live-armed counterparts through verified selective advances. */
 const locallyArmedRawCheckpoints = new WeakMap<RawDescriptor, LocallyArmedRawWorkspace | null>();
 
 /** No-follow identity of one already-canonical workspace directory, or
@@ -1144,10 +1175,8 @@ async function observeRawWorkspaceIdentity(root: string): Promise<{ dev: bigint;
 
 /** Whether an already-canonical directory is still the one a live raw arm
  * recorded, for the fresh transition path only. Three outcomes are distinct:
- * no entry (this process never armed the owner — a restored or composed
- * descriptor, which keeps the established verified-record fallback, so it is not
- * a refusal); `null` (this process DID arm it and its own bracket saw the
- * workspace replaced, which is a known failure of continuity and refuses); and a
+ * no entry (no local lineage, which keeps the established verified-record
+ * fallback); `null` (a known failure of continuity and refuses); and a
  * recorded identity, which must still match the directory and path at hand. */
 async function matchesArmedRawWorkspace(root: string, descriptor: RawDescriptor): Promise<boolean> {
   const armed = locallyArmedRawCheckpoints.get(descriptor);
@@ -1612,6 +1641,8 @@ export async function advanceRawReviewCheckpoint(
     const dir = await ensureRoot(root);
     if (dir !== descriptor.root) throw new Error("wrong root");
     if ((await gitRoot(dir)).kind !== "raw") throw new Error("raw root became a Git repository during advancement");
+    const armed = locallyArmedRawCheckpoints.get(descriptor);
+    const before = armed ? await observeRawWorkspaceIdentity(dir) : undefined;
     const location = await sessionStore(scope, dir, false);
     checkingAssociation = false;
     const files: string[] = [], ignores: string[] = [];
@@ -1664,6 +1695,12 @@ export async function advanceRawReviewCheckpoint(
     await publishRecord(directory, payload);
     const finalOld = await verifyOwner();
     if (finalOld.status !== "ok") return failed(finalOld);
+    if (armed !== undefined) {
+      const after = armed && before ? await observeRawWorkspaceIdentity(dir) : undefined;
+      locallyArmedRawCheckpoints.set(result, armed && armed.root === dir && before && after
+        && before.dev === armed.dev && before.ino === armed.ino
+        && after.dev === armed.dev && after.ino === armed.ino ? armed : null);
+    }
     checkAbort(options);
     return { status: "ok", value: result };
   } catch (error) {
@@ -1800,9 +1837,8 @@ export async function freshRawCheckpointGuard(
         : "broken Git metadata; refusing raw root comparison");
     }
     // A raw descriptor binds its owner to a canonical root PATH. Where this
-    // process armed the owner, the directory must still be the armed one; where
-    // it did not (a descriptor reloaded after a restart, or a composed
-    // generation from an ordinary advance), no stronger claim is available and
+    // process knows its live lineage, the directory must still be the armed one;
+    // for a descriptor reloaded after a restart, no stronger claim is available and
     // the established raw trust boundary — the digest-verified generation bound
     // to the live session and this canonical root — governs.
     if (!(await matchesArmedRawWorkspace(dir, descriptor))) {

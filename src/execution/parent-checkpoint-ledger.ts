@@ -41,10 +41,10 @@ import {
   type ReviewWindow,
   type UnifiedReviewBaseline,
 } from "../state";
-import { advanceGitCheckpoint, compareToGitCheckpoint, loadGitCheckpoint } from "../git-checkpoint";
-import { advanceRawReviewCheckpoint, changedRawCheckpointPaths, freshRawCheckpointGuard, loadReviewCheckpoint, releaseReviewCheckpoint, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type SameRootGitHead } from "../review-checkpoint";
+import { compareToGitCheckpoint, loadGitCheckpoint } from "../git-checkpoint";
+import { advanceParentGitReviewCheckpoint, advanceRawReviewCheckpoint, changedRawCheckpointPaths, freshGitCheckpointWorkspace, freshRawCheckpointGuard, loadReviewCheckpoint, releaseReviewCheckpoint, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type SameRootGitHead } from "../review-checkpoint";
 import { isProvenLostLiveArmedGitCheckpoint } from "../review-checkpoint-transition";
-import { locallyArmedGitWorkspace, reviewCheckpointGitAbsence } from "../review-checkpoint";
+import { reviewCheckpointGitAbsence } from "../review-checkpoint";
 import { reviewCheckpointDescriptorIdentity, type ExecutionAssociationsSnapshot } from "../session-state";
 import type { BackgroundFaultContext, BackgroundFaultHooks } from "./background-controller";
 import type { LandedReviewStatus } from "./force-merge-salvage";
@@ -240,7 +240,7 @@ export class ParentCheckpointLedger {
             provenAbsent.add(baseline.descriptor);
             // The identity the loss proof itself required: this exact descriptor
             // object's live arm at this canonical root.
-            const armed = locallyArmedGitWorkspace(descriptor);
+            const armed = freshGitCheckpointWorkspace(descriptor);
             recordWorkspace(armed?.root === canonicalSource ? armed : undefined);
             continue;
           }
@@ -330,7 +330,9 @@ export class ParentCheckpointLedger {
         || (provenHead.kind === "commit"
           ? source.headCommit === provenHead.commit && !source.headUnborn
           : source.headUnborn);
-      if (source.requestedCwd !== canonicalSource || source.captureRoot !== canonicalSource
+      // Git for Windows can spell the same top level with forward slashes.
+      const captureRoot = await realpath(source.captureRoot).catch(() => undefined);
+      if (source.requestedCwd !== canonicalSource || captureRoot !== canonicalSource
         || source.isGit !== (observedMode === "git") || !headMatches) {
         throw new Error("Parent checkpoint guard refused: wave source no longer matches the verified workspace transition.");
       }
@@ -654,9 +656,9 @@ export class ParentCheckpointLedger {
       // advance boundary. The selector paths are already repository-relative,
       // as are the comparison results; only the checkpoint root is resolved.
       const checkpointRoot = await reviewCheckpointWorkspaceRoot(sourceRoot, old.descriptor);
-      let advanced: Awaited<ReturnType<typeof advanceGitCheckpoint>>;
+      let advanced: Awaited<ReturnType<typeof advanceParentGitReviewCheckpoint>>;
       try {
-        advanced = await advanceGitCheckpoint(checkpointRoot, old.descriptor.checkpoint, eligiblePaths, checkpointId);
+        advanced = await advanceParentGitReviewCheckpoint(checkpointRoot, old.descriptor.checkpoint, eligiblePaths, checkpointId);
       } catch (error) {
         const detail = messageOf(error);
         this.reportParentCheckpointCleanupUnconfirmed(context, "advanceGitCheckpoint", "cleanup status not reported after throw", checkpointId);

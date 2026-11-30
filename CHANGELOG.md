@@ -23,7 +23,9 @@ dates.
   and review the live workspace after a proven same-root transition, such as a
   clone into `.` or the loss of local Git metadata. Parent evidence stays
   untouched; unverified transitions still fail closed. Continuation, force-merge,
-  and ordinary review and landing checks are unchanged.
+  and ordinary review and landing checks are unchanged. Fresh dispatch compares
+  canonical Windows paths and retains verified workspace identity across selective
+  parent checkpoint advances. Native Windows CI runs the real clone regression.
 
 ## [0.1.0-dev.356]
 

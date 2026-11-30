@@ -531,6 +531,13 @@ jobs:
         # and root-relative resolution on the launch volume.
         timeout-minutes: 8
         run: node --test dist-test/tests/cli-launch-preparation.test.js
+      - name: Fresh execute dispatch after cloning into the workspace (native)
+        # Use real Git for Windows, whose top-level spelling differs from Node's.
+        timeout-minutes: 8
+        run: >-
+          node --test
+          --test-name-pattern="#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"
+          dist-test/tests/background-controller-fresh-dispatch-checkpoint-transition.test.js
       - name: Session-host launch resolver (native)
         # Native drive/PATHEXT resolution through the session-host launch path.
         timeout-minutes: 8

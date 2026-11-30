@@ -11867,13 +11867,21 @@ export class InstanceManager {
 					const attempt = observed.candidate;
 					const attemptSequence = attempt.sequence;
 					// From here a drop also revokes whatever the supervisor may bind for it.
-					binding.onDrop = () => {
-						void adapter.dropHookCandidate(slot.run, attemptSequence).catch(() => undefined);
-					};
+					// #839: a rebind's cleanup has ONE owner, its REOFFER, until its sender is
+					// published. A DROP issued while this BIND still owns the lane would be
+					// refused as busy and lost.
+					if (origin === "hook") {
+						binding.onDrop = () => {
+							void adapter.dropHookCandidate(slot.run, attemptSequence).catch(() => undefined);
+						};
+					}
 					// The fence is read synchronously right before the BIND write: expiry too.
+					// #839: a rebind's cancellation ends it through that fence alone. A written
+					// BIND's reply is still observed, so cleanup follows it once the lane is
+					// free. The transport's control deadline bounds that wait.
 					result = await adapter.bindHookCandidate(slot.run, attempt, {
 						isBindingCurrent: () => inWindow() && isCurrent(),
-						signal,
+						signal: origin === "hook" ? signal : undefined,
 					});
 					// Another command (for example the previous binding's DROP across a
 					// `/clear`) is still unanswered: nothing was written, so keep waiting
@@ -11898,7 +11906,10 @@ export class InstanceManager {
 				// the reply has settled. A refusal wrote nothing, so there is nothing to revoke.
 				binding.onDrop = undefined;
 				drop();
-				if (result.status !== "refused") void adapter.dropHookCandidate(slot.run, sequence).catch(() => undefined);
+				// A rebind's REOFFER owner drops this exact sequence once nothing was published.
+				if (origin === "hook" && result.status !== "refused") {
+					void adapter.dropHookCandidate(slot.run, sequence).catch(() => undefined);
+				}
 				return;
 			}
 			noteBound(sequence);
@@ -11947,6 +11958,13 @@ export class InstanceManager {
 					},
 				});
 			if (created === undefined || !created.ok || !isCurrent()) return drop();
+			// #839: once published, a rebound sender is revoked like any other: its
+			// drop revokes exactly this bound sequence.
+			if (origin === "rebind") {
+				binding.onDrop = () => {
+					void adapter.dropHookCandidate(slot.run, sequence).catch(() => undefined);
+				};
+			}
 			binding.sender = Object.freeze({
 				conversationId: binding.sessionId,
 				capability: created.capability,
@@ -12020,9 +12038,15 @@ export class InstanceManager {
 	 * #839: the one `REOFFER` of a rebind attempt, then the normal bind of the
 	 * re-announced candidate. A busy lane is waited out within one correlation
 	 * window. `STALE`, any refusal or failure, a superseding root start, or any
-	 * precondition turning false ends the attempt and DROPs the old sequence, as a
-	 * plain revocation would have. Only a candidate credited after the REOFFER
-	 * write, for the same live conversation, can then bind.
+	 * precondition turning false ends the attempt. Only a candidate credited after
+	 * the REOFFER write, for the same live conversation, can then bind.
+	 *
+	 * This function is the attempt's ONE cleanup owner until a sender is
+	 * published. Cancellation ends the attempt through its fence. A written
+	 * REOFFER's (or BIND's) reply is still observed, within the transport's
+	 * control deadline, so the cleanup DROP is written only once the lane is
+	 * free. It names the old sequence when nothing was re-announced, or the exact
+	 * announced one when that never published a sender.
 	 */
 	async #reofferWindowsClaudeCallback(
 		record: ManagedInstance,
@@ -12040,6 +12064,7 @@ export class InstanceManager {
 		const current = (): boolean => inbox.windowsCallbackAttempt === attempt && !attempt.dropped && !signal.aborted
 			&& preconditions();
 		let rebinding = false;
+		let cleanupSequence = sequence;
 		try {
 			const deadline = performance.now() + WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
 			for (;;) {
@@ -12047,12 +12072,15 @@ export class InstanceManager {
 				// Read before the call: the transport writes synchronously once its gates
 				// pass, so any candidate credited at or after this instant followed the write.
 				const issuedAt = performance.now();
-				const result = await adapter.reofferHookCandidate(slot.run, sequence, { isBindingCurrent: current, signal });
+				const result = await adapter.reofferHookCandidate(slot.run, sequence, { isBindingCurrent: current });
 				if (result.status === "refused" && result.code === "control-busy") {
 					await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
 					continue;
 				}
-				if (result.status !== "reoffered" || !current()) return;
+				if (result.status !== "reoffered") return;
+				// The supervisor already moved its binding to this re-announcement.
+				cleanupSequence = result.candidate.sequence;
+				if (!current()) return;
 				rebinding = true;
 				// Only the exact candidate this REOFFER announced, and only while no newer
 				// root start (or any other precondition change) has superseded the repair.
@@ -12069,7 +12097,9 @@ export class InstanceManager {
 				if (inbox.windowsCallbackAttempt === attempt) this.#cancelWindowsClaudeCallbackAttempt(inbox);
 				attempt.dropped = true;
 				noteClaudeInboxBindForTests("dropped");
-				void adapter.dropHookCandidate(slot.run, sequence).catch(() => undefined);
+			}
+			if (attempt.sender === undefined) {
+				void adapter.dropHookCandidate(slot.run, cleanupSequence).catch(() => undefined);
 			}
 		}
 	}

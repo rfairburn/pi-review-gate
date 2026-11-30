@@ -1566,7 +1566,8 @@ test("#839 tier 2: a re-offered candidate that drains after a newer root start n
   // repair; the cancelled REOFFER's OK still drains and announces SUP_CAND 2.
   rootStart(h, id, SESSION_A, { source: "compact" });
   h.supervisor.releaseReoffers("OK");
-  await new Promise<void>((resolve) => setTimeout(resolve, 200));
+  // Once the drained reply frees the lane, the abandoned re-announcement is revoked.
+  await waitFor(() => h.supervisor.commands().includes("DROP 2\n"), "the unbound re-announcement is dropped");
   assert.ok(!h.supervisor.commands().includes("BIND 2\n"), "a root start never binds the repair's candidate");
 
   // The root start's own hook candidate still binds, and stays bound.
@@ -1597,6 +1598,48 @@ test("#839 tier 2: a hook candidate right after REOFFER OK is never consumed by 
   const hooked = await senderOtherThan(h, id, first);
   assert.equal(count(h.supervisor.commands(), "BIND 3\n"), 1, "the root start binds its own hook candidate");
   assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+});
+
+test("#839 tier 2: a root start without a candidate during a held REOFFER still revokes the old binding once STALE drains", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "HOLD";
+  h.supervisor.sentReply = "PEER";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("REOFFER 1\n"), "the re-offer is pending");
+
+  // No new candidate clears the supervisor's bound record here: only the DROP,
+  // written once the REOFFER's own reply has freed the lane, revokes it.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  h.supervisor.releaseReoffers("STALE");
+  await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the old binding is dropped after the reply");
+  const commands = h.supervisor.commands();
+  assert.ok(commands.indexOf("REOFFER 1\n") < commands.indexOf("DROP 1\n"));
+  assert.equal(count(commands, "DROP 1\n"), 1);
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+});
+
+test("#839 tier 2: a SessionEnd during the repair's BIND revokes the late-bound sequence and publishes no sender", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "OK";
+  h.supervisor.holdBinds = true;
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("BIND 2\n"), "the repair's BIND is written");
+
+  deliver(h, id, { hook_event_name: "SessionEnd", session_id: SESSION_A, cwd: h.workspace, reason: "other" } as Partial<NativeHookEvent> & Pick<NativeHookEvent, "hook_event_name">);
+  h.supervisor.releaseBinds();
+  await waitFor(() => h.supervisor.commands().includes("DROP 2\n"), "the late-bound sequence is dropped after its reply");
+  const commands = h.supervisor.commands();
+  assert.ok(commands.indexOf("BIND 2\n") < commands.indexOf("DROP 2\n"));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the late BIND OK publishes no sender");
 });
 
 test("#839 tier 2: a newer root start during the repair's BIND wins; the late BIND OK never publishes a sender", async (t) => {

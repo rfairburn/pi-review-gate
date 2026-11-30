@@ -1143,6 +1143,198 @@ test("a CUSTODY reply ends exactly the binding that sent it; a later send writes
   assert.equal((await sendClaudeInboxMessage(successor.capability, "wake B")).disposition, "sent_unconfirmed");
 });
 
+/* ----------------------------------------- #839 repair: a drop is not the end of the conversation */
+
+type RepairSender = NonNullable<ReturnType<InstanceManager["nativeClaudeInboxSender"]>>;
+
+/**
+ * #839 repair: ONE repairable drop ends exactly one sender — never the row, its
+ * custody, or the live conversation. Each case drives a real drop of the current
+ * sender for conversation C, proves no current sender (and no Watch) is left, and
+ * then requires that C's NEXT proved root `SessionStart` plus its own fresh
+ * supervisor candidate mints exactly one new `BIND` and a fresh current sender.
+ */
+interface RepairCase {
+  readonly name: string;
+  /** A failed initial `BIND` has no established sender to drop. */
+  readonly established: boolean;
+  /** Drive the drop; `sender` is the established one, absent when none was ever minted. */
+  readonly drop: (h: Harness, id: string, sender: RepairSender | undefined) => Promise<void>;
+  /** The sequence of the SAME conversation's fresh candidate. */
+  readonly next: number;
+  /** The `source` of the SAME conversation's next proved root start. */
+  readonly source: string;
+}
+
+const REPAIRABLE_DROPS: readonly RepairCase[] = [
+  {
+    name: "a send the supervisor answers UNKNOWN",
+    established: true,
+    async drop(h, _id, sender) {
+      h.supervisor.sentReply = "UNKNOWN";
+      assert.equal((await sendClaudeInboxMessage(sender!.capability, "wake")).disposition, "unknown");
+      assert.equal(sender!.isCurrent(), false, "an uncertain write ends exactly the sender that sent it");
+      await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the supervisor-side authority is dropped");
+      h.supervisor.sentReply = "SENT";
+    },
+    next: 2,
+    source: "compact",
+  },
+  {
+    name: "a send the supervisor answers CUSTODY",
+    established: true,
+    async drop(h, _id, sender) {
+      h.supervisor.sentReply = "CUSTODY";
+      assert.deepEqual(await sendClaudeInboxMessage(sender!.capability, "wake"), { disposition: "refused", reason: "not_current" });
+      assert.equal(sender!.isCurrent(), false, "custody proof failure ends exactly the sender that sent it");
+      await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the supervisor-side authority is dropped");
+      h.supervisor.sentReply = "SENT";
+    },
+    next: 2,
+    source: "compact",
+  },
+  {
+    name: "a BIND the supervisor answers STALE",
+    established: false,
+    async drop(h, id) {
+      h.supervisor.bindReply = "STALE";
+      rootStart(h, id, SESSION_A);
+      await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+      await waitFor(() => h.supervisor.commands().includes("BIND 1\n"), "the one exact BIND");
+      await waitFor(() => h.binds.filter((event) => event === "dropped").length === 1, "the stale bind is dropped");
+      assert.equal(count(h.supervisor.commands(), "BIND 1\n"), 1, "a spent sequence is never bound again");
+      h.supervisor.bindReply = "OK";
+    },
+    next: 2,
+    source: "resume",
+  },
+  {
+    name: "a newer candidate for another conversation",
+    established: true,
+    async drop(h, _id, sender) {
+      // No hook at all: the supervisor's own newer candidate ends the bound sender.
+      await h.supervisor.line(`SUP_CAND 2 ${SESSION_B}`);
+      assert.equal(sender!.isCurrent(), false, "a newer candidate ends exactly the superseded binding");
+      assert.ok(!h.supervisor.commands().includes("BIND 2"), "a candidate alone is never bound");
+    },
+    next: 3,
+    source: "compact",
+  },
+];
+
+/**
+ * Each repair runs through BOTH observers: the synthetic spy and the PRODUCTION Claude
+ * acquisition controller. Only that controller's #839 reconfirmation of a proved root
+ * start of the SAME conversation lets a dropped conversation rebind at all, so a matrix
+ * on the spy alone would be blind to a regression that stopped re-confirming it.
+ */
+const REPAIR_OBSERVERS: readonly { readonly name: string; readonly options: HarnessOptions }[] = [
+  { name: "spy observer", options: { catalog: true } },
+  { name: "real observer", options: { catalog: true, realObserver: true } },
+];
+
+const REPAIR_CASES = REPAIRABLE_DROPS.flatMap((repair) => REPAIR_OBSERVERS.map((observer) => ({ repair, observer })));
+
+for (const { repair, observer } of REPAIR_CASES) {
+  test(`#839 repair: (${observer.name}) ${repair.name}; the same conversation's next proved root start binds a fresh sender`, async (t) => {
+    const h = makeHarness(observer.options);
+    t.after(() => h.dispose());
+    const id = await launchClaude(h);
+    const watch = "SubtasksWatch";
+
+    // Conversation C is live and served by one current sender (or its first bind fails).
+    let first: RepairSender | undefined;
+    if (repair.established) {
+      rootStart(h, id, SESSION_A);
+      await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+      first = await boundSender(h, id, SESSION_A);
+      assert.equal((await listedNames(h, id)).includes(watch), true, "Watch serves the established sender");
+    }
+    await repair.drop(h, id, first);
+
+    // The drop ends authority for exactly that sender: the row hosts no current sender,
+    // the old one never becomes current again, and the lane offers no Watch.
+    assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the dropped sender is no longer the row's sender");
+    if (first !== undefined) {
+      assert.equal(first.isCurrent(), false, "the dropped sender is not current");
+      assert.deepEqual(await sendClaudeInboxMessage(first.capability, "late"), { disposition: "refused", reason: "not_current" });
+    }
+    assert.equal((await listedNames(h, id)).includes(watch), false, "Watch is unavailable while no sender is current");
+
+    // The row, its custody, and conversation C are all still live: C's next proved root
+    // start plus its own fresh candidate mint exactly one new BIND and a fresh sender.
+    rootStart(h, id, SESSION_A, { source: repair.source });
+    await h.supervisor.line(`SUP_CAND ${repair.next} ${SESSION_A}`);
+    const rebound = await boundSender(h, id, SESSION_A);
+    assert.equal(count(h.supervisor.commands(), `BIND ${repair.next}\n`), 1, `exactly one BIND ${repair.next}`);
+    assert.equal(rebound.conversationId, SESSION_A, "the fresh sender serves the same live conversation");
+    assert.equal(rebound.isCurrent(), true);
+    if (first !== undefined) {
+      assert.notEqual(rebound, first, "a repair mints a fresh sender, never revives the dropped one");
+      assert.notEqual(rebound.capability, first.capability);
+      assert.equal(first.isCurrent(), false, "and the dropped sender stays ended");
+    }
+    assert.equal((await listedNames(h, id)).includes(watch), true, "Watch serves the rebound sender");
+    assert.equal((await sendClaudeInboxMessage(rebound.capability, "wake after repair")).disposition, "sent_unconfirmed");
+    assert.deepEqual(h.supervisor.sends.filter((body) => body === "wake after repair"), ["wake after repair"], "one attempt");
+  });
+}
+
+test("#839 repair: after a drop, a candidate alone never binds and another conversation's candidate never binds the live one", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  rootStart(h, id, SESSION_A);
+  await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+  const sender = await boundSender(h, id, SESSION_A);
+  h.supervisor.sentReply = "UNKNOWN";
+  assert.equal((await sendClaudeInboxMessage(sender.capability, "wake")).disposition, "unknown");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the drop ended the row's authority");
+  h.supervisor.sentReply = "SENT";
+
+  // A fresh candidate naming ANOTHER conversation, with no proved root start behind it.
+  await h.supervisor.line(`SUP_CAND 2 ${SESSION_B}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "a foreign candidate alone mints nothing");
+  assert.ok(!h.supervisor.commands().includes("BIND 2"), "no BIND for an unpaired foreign candidate");
+
+  // C's own proved root start, still paired only with a credit naming ANOTHER
+  // conversation: the pairing is exact, so the live conversation mints nothing and
+  // the lane still offers no Watch.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "another conversation's candidate never binds the live one");
+  assert.ok(!h.supervisor.commands().includes("BIND 2"), "the mismatched candidate is never bound");
+  assert.equal((await listedNames(h, id)).includes("SubtasksWatch"), false, "still no Watch");
+
+  // A second foreign candidate while C's proved start is pending changes nothing.
+  await h.supervisor.line(`SUP_CAND 3 ${SESSION_B}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "a foreign candidate is never the live conversation's");
+  assert.ok(!h.supervisor.commands().includes("BIND 3"), "no BIND for the second mismatched candidate");
+
+  // C's own fresh candidate then binds it, exactly once.
+  await h.supervisor.line(`SUP_CAND 4 ${SESSION_A}`);
+  const rebound = await boundSender(h, id, SESSION_A);
+  assert.equal(count(h.supervisor.commands(), "BIND 4\n"), 1, "exactly one BIND for the matching fresh candidate");
+  assert.ok(!h.supervisor.commands().includes("BIND 2") && !h.supervisor.commands().includes("BIND 3"),
+    "neither foreign candidate was ever bound");
+  assert.equal(rebound.conversationId, SESSION_A);
+  assert.equal(rebound.isCurrent(), true);
+  assert.equal((await listedNames(h, id)).includes("SubtasksWatch"), true, "Watch serves the rebound sender");
+  assert.equal((await sendClaudeInboxMessage(rebound.capability, "wake after repair")).disposition, "sent_unconfirmed");
+
+  // The repaired authority is still exact: a fresh candidate for C with NO new proved
+  // root start ends this binding (the supervisor invalidates its own bound candidate)
+  // and never rebinds it.
+  await h.supervisor.line(`SUP_CAND 5 ${SESSION_A}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(rebound.isCurrent(), false, "a newer candidate ends the current binding");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "a candidate alone mints nothing");
+  assert.ok(!h.supervisor.commands().includes("BIND 5"), "a candidate alone is never bound");
+  assert.deepEqual(await sendClaudeInboxMessage(rebound.capability, "late"), { disposition: "refused", reason: "not_current" });
+  assert.deepEqual(h.supervisor.sends.filter((body) => body === "wake after repair"), ["wake after repair"], "never resent");
+});
 test("the shared send deadline holds on both sides of the commit boundary", async (t) => {
   // Before the commit can write: an attempt whose deadline passes inside the
   // host's synchronous checks is refused, and the commit port is never reached.

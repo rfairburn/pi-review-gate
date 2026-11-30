@@ -299,9 +299,11 @@
  *     publishing no snapshot, arming no read, retiring nothing, and leaving the
  *     status floor exactly where it was, so no older activity, count, or terminal
  *     witness replays. It is armed only on boundaries that already exist (a proved
- *     conversation identity, a scan floor re-established for this scope), never on
- *     a timer, a poll, or a watcher, and it is deduplicated per bound file identity
- *     and root session. The provider's own fold takes the LAST title row of each
+ *     conversation identity, a scan floor re-established for this scope, and a root
+ *     `Stop` whose status barrier would leave already-written rows unread — which
+ *     never moves or lowers that barrier), never on a timer, a poll, or a watcher,
+ *     and it is deduplicated per bound file identity and root session. The
+ *     provider's own fold takes the LAST title row of each
  *     kind in the file and ranks a custom title over a generated one, so a window
  *     that does not reach the file's first record can still prove the file's LAST
  *     CUSTOM title (nothing after it went unread) but can never prove the generated
@@ -718,6 +720,24 @@ interface TitleFacts {
    * starts later can prove a custom title EXISTS, but never that one is absent.
    */
   readonly wholeFile: boolean;
+  /**
+   * The absolute offset of the first complete record this read positively returned,
+   * or -1 when it returned none. With {@link TitleFacts.coveredThrough} this is the
+   * exact span one read proved, which is what lets a bounded window that overlaps
+   * what earlier reads already proved close a gap those earlier reads left.
+   */
+  readonly coveredFrom: number;
+  /**
+   * The offset through which this read positively covered the file. A coverage claim
+   * is only as current as the bytes it reached: a read that stopped before newer
+   * rows were appended says nothing about what those rows hold.
+   */
+  readonly coveredThrough: number;
+  /**
+   * True when this read consumed through the file's LAST byte, so nothing sits
+   * unread after {@link TitleFacts.coveredThrough}.
+   */
+  readonly reachedEnd: boolean;
   readonly custom: { readonly value: string; readonly offset: number } | null;
   readonly ai: { readonly value: string; readonly offset: number } | null;
 }
@@ -922,8 +942,15 @@ export class NativeClaudeAcquisitionController {
   #titleHydratedKey: string | null = null;
   /** One in-flight metadata-only title read, or null. */
   #titleRead: TitleMetadataRead | null = null;
-  /** True when a hydration was asked for while one was already in flight. */
-  #titleReadAgain = false;
+  /**
+   * A metadata-only title read asked for while one was already in flight, kept as
+   * the request it was: the exact file it was armed for (null when an independent
+   * boundary asked for whatever is current) and the title epoch it was armed in.
+   * Draining it revalidates both, so a queued look can never adopt a transcript that
+   * replaced the file it was armed for, nor survive the boundary that retired the
+   * epoch it belonged to.
+   */
+  #titleReadAgain: { readonly identity: NativeJsonlFileIdentity | null; readonly scope: number } | null = null;
   /**
    * The title lane's own scope epoch. It moves ONLY where this controller loses
    * standing on the transcript lane outright — a new scope or file, a lost read, an
@@ -943,6 +970,44 @@ export class NativeClaudeAcquisitionController {
    * field this host never read.
    */
   #customTitleCeilingKnown = false;
+  /**
+   * The offset a read must positively cover THROUGH before its whole-file coverage
+   * may re-establish the custom-title ceiling. 0 when nothing is outstanding.
+   *
+   * The ceiling is a claim about COVERAGE, and a skipped gap under a `Stop` barrier
+   * takes it away: rows this run has not read may hold a custom title. Only a read
+   * that actually reached past those rows can put the claim back, so a whole-file
+   * snapshot taken BEFORE the gap — an older metadata read still in flight, which
+   * lands after the barrier's own window already recorded a generated title — can
+   * never transiently rank that generated title over a custom row it never saw.
+   */
+  #titleCeilingThrough = 0;
+  /**
+   * The file that incurred the obligation above, or null when none is outstanding.
+   * A skipped-gap offset only means something for the file whose own `Stop` sized it:
+   * it is kept tied to that dev/ino, independently of which file last committed title
+   * facts, so neither a replacement behind the same path nor the first commit of the
+   * file a newer barrier was taken from can silently cancel it — or quietly settle it
+   * with another file's coverage.
+   */
+  #titleCeilingIdentity: NativeJsonlFileIdentity | null = null;
+  /**
+   * The offset through which this lane has read the CURRENT bound file CONTIGUOUSLY
+   * from its first record (0 when nothing is proven). A gap left under a `Stop`
+   * barrier is closed once this prefix runs THROUGH the barrier — by a bounded window
+   * that starts inside it, or by several reads whose verified spans touch. Coverage
+   * is therefore decided by which bytes were actually read and parsed, and never by
+   * the order the reads happened to land in.
+   */
+  #titleProvenThrough = 0;
+  /**
+   * Verified spans of the CURRENT bound file that lie ABOVE the proven prefix, kept
+   * while a `Stop` gap is open. More than one turn can verify its own stretch before
+   * any recovery read lands, so these are kept as a disjoint set ordered from the
+   * prefix outward, and each is absorbed the moment the prefix reaches it. Absorbing
+   * spans never bridges a stretch nobody read.
+   */
+  #titlePendingSpans: { from: number; through: number }[] = [];
   /**
    * The file the held title facts came from, and the offset of the last row of each
    * kind applied from it (-1 when that kind was never applied). Offsets are only
@@ -1764,8 +1829,12 @@ export class NativeClaudeAcquisitionController {
     this.#reportedTitle = undefined;
     this.#titleHydratedKey = null;
     this.#titleRead = null;
-    this.#titleReadAgain = false;
+    this.#titleReadAgain = null;
     this.#customTitleCeilingKnown = false;
+    this.#titleCeilingThrough = 0;
+    this.#titleCeilingIdentity = null;
+    this.#titleProvenThrough = 0;
+    this.#titlePendingSpans = [];
     this.#titleSource = null;
   }
 
@@ -1914,15 +1983,21 @@ export class NativeClaudeAcquisitionController {
    * RESUMED conversation, which the prior-history status floor deliberately never
    * reads and which must not have to wait for a fresh `/rename`. It is armed on the
    * boundaries that already exist and nowhere else: never a timer, a poll, a
-   * watcher, or a second source. Nothing here reads, arms, retires, or publishes a
-   * status fact, and the scan floor stays exactly where it was.
+   * watcher, or a second source. A root `Stop` arms it too, and only for the rows
+   * its own status barrier leaves unread (see `#offerBytesBelowBarrierToTitleLane`),
+   * which changes nothing about that barrier. Nothing here reads, arms, retires, or
+   * publishes a status fact, and the scan floor stays exactly where it was.
    *
    * It needs the two things a title can be attributed to and nothing more: the ONE
    * transcript path the provider itself named for this run's root scope, and this
    * run's own positively proved conversation. Without either, a title row would be
    * a string with no owner, so nothing is read.
+   *
+   * A caller that arms this read FOR one exact file may pass that file's identity:
+   * the read is then scoped to it, and a replacement behind the same path is refused
+   * here instead of being adopted through this boundary's own fresh look at it.
    */
-  #syncTitleHydration(): void {
+  #syncTitleHydration(scopedIdentity?: NativeJsonlFileIdentity): void {
     if (this.#disposed) return;
     const path = this.#transcriptPath;
     const sessionId = this.#sessionId;
@@ -1933,6 +2008,10 @@ export class NativeClaudeAcquisitionController {
     // scheduled for it. The boundary that makes this file readable arms this again.
     if ("gap" in stat) return;
     const identity: NativeJsonlFileIdentity = { dev: stat.stats.dev, ino: stat.stats.ino };
+    // Scoped to one exact file: the file behind the binding now is not that file, so
+    // this boundary's fact describes something else and nothing is read for it.
+    if (scopedIdentity !== undefined
+      && (scopedIdentity.dev !== identity.dev || scopedIdentity.ino !== identity.ino)) return;
     const key = `${path}\u0000${identity.dev}:${identity.ino}\u0000${sessionId}`;
     // This exact file, for this exact conversation, is already accounted for: the
     // request is satisfied and must NOT queue another pass over the same bytes.
@@ -1940,8 +2019,11 @@ export class NativeClaudeAcquisitionController {
     if (this.#titleRead !== null) {
       // Asked about something genuinely different while one is in flight: the request
       // is for whatever is current when that read lands, so it is drained then rather
-      // than dropped.
-      this.#titleReadAgain = true;
+      // than dropped — as the SAME request it was, file identity and epoch included.
+      this.#titleReadAgain = {
+        identity: scopedIdentity === undefined ? null : { dev: scopedIdentity.dev, ino: scopedIdentity.ino },
+        scope: this.#titleScope,
+      };
       return;
     }
     const read: TitleMetadataRead = {
@@ -1955,6 +2037,16 @@ export class NativeClaudeAcquisitionController {
     this.#titleHydratedKey = key;
     this.#titleRead = read;
     void this.#readTitleMetadata(read);
+  }
+
+  /**
+   * Whether the outstanding `Stop` obligation was incurred by this exact file. Only
+   * that file's coverage can settle it, and only its own boundaries may cancel it.
+   */
+  #ceilingOwedByName(dev: number, ino: number): boolean {
+    const owed = this.#titleCeilingIdentity;
+    return this.#titleCeilingThrough !== 0
+      && owed !== null && owed.dev === dev && owed.ino === ino;
   }
 
   /**
@@ -1975,8 +2067,21 @@ export class NativeClaudeAcquisitionController {
     const source = held !== null && held.dev === facts.identity.dev && held.ino === facts.identity.ino
       ? held
       // A different file behind this binding is a different source: its rows are
-      // neither older nor newer than the old file's, so its own offsets start here.
+      // neither older nor newer than the old file's, so its own offsets start here,
+      // and so do the coverage facts that were true of the old file alone.
       : { dev: facts.identity.dev, ino: facts.identity.ino, customOffset: -1, aiOffset: -1 };
+    if (held !== null && source !== held) {
+      // A DIFFERENT file behind this binding: coverage proven of the old one says
+      // nothing of the new one. The first commit for a file is not a replacement, so
+      // an obligation THIS file's own `Stop` incurred survives it; one the old file
+      // incurred does not travel to the new one.
+      this.#titleProvenThrough = 0;
+      this.#titlePendingSpans = [];
+      if (!this.#ceilingOwedByName(source.dev, source.ino)) {
+        this.#titleCeilingThrough = 0;
+        this.#titleCeilingIdentity = null;
+      }
+    }
     if (facts.custom !== null && facts.custom.offset >= source.customOffset) {
       this.#customTitle = facts.custom.value;
       source.customOffset = facts.custom.offset;
@@ -1986,7 +2091,56 @@ export class NativeClaudeAcquisitionController {
       source.aiOffset = facts.ai.offset;
     }
     this.#titleSource = source;
-    if (facts.custom !== null || facts.wholeFile) this.#customTitleCeilingKnown = true;
+    // Coverage, in the order the facts actually build on each other:
+    // 1. Accept coverage separately from deciding what it settles. Every span this
+    //    read positively returned is offered to the ledger: one that starts at or
+    //    inside the proven prefix joins it, and any kept span the grown prefix now
+    //    touches is absorbed with it, in one pass. While a `Stop` gap is open, spans
+    //    above the prefix are KEPT — more than one, because two turns can each verify
+    //    their own stretch before any recovery read lands, and a later one must not
+    //    discard an earlier one it does not touch.
+    const gapOpen = this.#ceilingOwedByName(facts.identity.dev, facts.identity.ino);
+    const contiguous = facts.coveredFrom >= 0 && facts.coveredFrom <= this.#titleProvenThrough;
+    if (facts.coveredFrom >= 0 && (contiguous || gapOpen)) {
+      const spans = [...this.#titlePendingSpans, { from: facts.coveredFrom, through: facts.coveredThrough }]
+        .sort((a, b) => a.from - b.from);
+      const pending: { from: number; through: number }[] = [];
+      for (const span of spans) {
+        if (span.from <= this.#titleProvenThrough) {
+          this.#titleProvenThrough = Math.max(this.#titleProvenThrough, span.through);
+        } else {
+          const last = pending.at(-1);
+          if (last !== undefined && span.from <= last.through) {
+            last.through = Math.max(last.through, span.through);
+          } else {
+            pending.push({ ...span });
+          }
+        }
+      }
+      // Bound the ledger while a read is stalled; the spans nearest the prefix are the
+      // only ones a later read can ever be reached from.
+      this.#titlePendingSpans = pending.slice(0, 16);
+    }
+    // 2. The custom-title ceiling — the claim that this file's last custom row is
+    //    known, which is what makes a GENERATED title publishable at all — is put back
+    //    by a custom row this window reached; by verified coverage that now runs
+    //    THROUGH every byte a skipped gap left unread, up to the highest barrier still
+    //    owed; or, with no gap open, by a read that covered the file end to end. A
+    //    span is claimed only through its last COMPLETE record, so a partially
+    //    appended row is never part of a proof: not one the barrier sits inside (the
+    //    coverage stops short of the barrier), and not one above it (its bytes are
+    //    simply unclaimed). A read that covered the file BEFORE rows were appended
+    //    below it, or one with unread or unreadable bytes in between, settles nothing.
+    const closesGap = gapOpen && this.#titleProvenThrough >= this.#titleCeilingThrough;
+    if (facts.custom !== null || closesGap
+      || (!gapOpen && (facts.wholeFile || (contiguous && facts.reachedEnd)))) {
+      this.#customTitleCeilingKnown = true;
+    }
+    if (closesGap) {
+      this.#titleCeilingThrough = 0;
+      this.#titleCeilingIdentity = null;
+      this.#titlePendingSpans = [];
+    }
   }
 
   /**
@@ -2000,18 +2154,22 @@ export class NativeClaudeAcquisitionController {
    *
    * Coverage is decided by what the provider's own fold actually claims. It takes the
    * LAST title row of each kind in the file and ranks a custom title over a generated
-   * one, and a bounded window always reaches the end of the file — so a custom row
-   * inside this window IS the file's last custom row, while a generated row could
-   * still be outranked by a custom title sitting in the unread head. A window that
-   * starts past byte 0 therefore hydrates a custom title and nothing else; only a
-   * window that covers the file end to end can settle the generated kind. A malformed
-   * or oversized row, a replaced file, or any other read failure publishes nothing.
+   * one, and a bounded window runs to the end of the file — so a custom row inside
+   * this window IS the file's last custom row, while a generated row could still be
+   * outranked by a custom title sitting in the unread head. A window that starts past
+   * byte 0 therefore hydrates a custom title on its own terms; what a generated title
+   * needs instead is the coverage ledger — this window's verified span joining what
+   * earlier reads of this SAME file already proved, contiguously from its first record
+   * through the barrier a skipped gap left. A malformed or oversized row, a replaced
+   * file, or any other read failure publishes nothing.
    */
   async #readTitleMetadata(read: TitleMetadataRead): Promise<void> {
     let custom: { value: string; offset: number } | null = null;
     let ai: { value: string; offset: number } | null = null;
     let wholeFile = false;
     let readEnd = 0;
+    let coveredFrom = -1;
+    let reachedEnd = false;
     let usable = false;
     try {
       const result = await readNativeJsonlTail({
@@ -2029,10 +2187,11 @@ export class NativeClaudeAcquisitionController {
         // count inside `scannedTo`. Deriving the position from the bytes actually
         // returned is the same arithmetic the watched read uses, and an offset is only
         // meaningful when it is the row's real position in this file.
-        let recordOffset = result.scannedTo - result.records.reduce(
+        const recordSpan = result.records.reduce(
           (bytes, record) => bytes + Buffer.byteLength(record, "utf8") + 1,
           0,
         );
+        let recordOffset = result.scannedTo - recordSpan;
         for (const record of result.records) {
           const recordStart = recordOffset;
           recordOffset += Buffer.byteLength(record, "utf8") + 1;
@@ -2056,8 +2215,34 @@ export class NativeClaudeAcquisitionController {
           && !result.skippedBefore
           && !result.droppedLeadingPartial
           && !result.trailingPartial;
-        usable = malformed === 0 && (wholeFile || custom !== null);
         readEnd = result.scannedTo;
+        coveredFrom = result.records.length === 0 ? -1 : result.scannedTo - recordSpan;
+        reachedEnd = !result.trailingPartial && result.scannedTo === result.fileSize;
+        // A read that found no title row is still worth committing when its span
+        // joins the coverage a skipped gap still needs: that is what makes a generated
+        // title publishable again, and it is a fact about THIS file. It is admitted on
+        // its own verified span, NOT on reaching the end of the file — a row the
+        // provider was still appending above the barrier is no reason to discard bytes
+        // this read did read and parse.
+        // The proven prefix is a fact about the file that EARNED it, so it may only
+        // admit this read when this read's own file is that file. Checking the
+        // identity afterwards, at commit, is too late: the old file's prefix has
+        // already qualified a replacement's bounded tail.
+        const earned = this.#titleSource;
+        const sameFile = earned !== null
+          && earned.dev === read.identity.dev && earned.ino === read.identity.ino;
+        // The obligation is a fact about the file whose own `Stop` incurred it, and
+        // only that file's coverage can settle it. A span starting at byte 0 proves
+        // its own prefix and needs no earlier title read — but it may settle a gap
+        // only for the file the gap belongs to, and a bounded span may borrow the
+        // open gap for that same file alone.
+        const owedHere = this.#ceilingOwedByName(read.identity.dev, read.identity.ino);
+        const firstRecoverySpan = coveredFrom === 0 && owedHere;
+        usable = malformed === 0
+          && (wholeFile || custom !== null || firstRecoverySpan
+            || (sameFile && coveredFrom >= 0
+              && coveredFrom <= this.#titleProvenThrough
+              && (owedHere || reachedEnd)));
       }
     } catch {
       usable = false;
@@ -2089,16 +2274,30 @@ export class NativeClaudeAcquisitionController {
         || now.stats.size < readEnd;
     }
     if (!stale && usable) {
-      this.#applyTitleFacts({ identity: read.identity, wholeFile, custom, ai });
+      this.#applyTitleFacts({
+        identity: read.identity,
+        wholeFile,
+        coveredFrom,
+        coveredThrough: readEnd,
+        reachedEnd,
+        custom,
+        ai,
+      });
       this.#syncTitle();
     } else if (this.#titleHydratedKey === read.key) {
       // Nothing was learned, so this read is not a completed look at this file.
       // The next real boundary may take one; nothing schedules it.
       this.#titleHydratedKey = null;
     }
-    if (this.#titleReadAgain) {
-      this.#titleReadAgain = false;
-      this.#syncTitleHydration();
+    if (this.#titleReadAgain !== null) {
+      const again = this.#titleReadAgain;
+      this.#titleReadAgain = null;
+      // The queued look is only ever for the file and the epoch it was armed under.
+      // A replacement behind the bound path, or a boundary that moved the title
+      // epoch since, is a different fact, and only THAT boundary may read it.
+      if (again.scope === this.#titleScope) {
+        this.#syncTitleHydration(again.identity ?? undefined);
+      }
     }
   }
 
@@ -2301,6 +2500,10 @@ export class NativeClaudeAcquisitionController {
       this.#titleScope += 1;
       this.#titleHydratedKey = null;
       this.#customTitleCeilingKnown = false;
+      this.#titleCeilingThrough = 0;
+      this.#titleCeilingIdentity = null;
+      this.#titleProvenThrough = 0;
+      this.#titlePendingSpans = [];
       // The byte-offset ledger is a fact about THIS file's coverage too. Retiring the
       // title values while keeping their offsets would let stale positions reject the
       // very next read of the same conversation — and a transcript rewritten during
@@ -3020,6 +3223,73 @@ export class NativeClaudeAcquisitionController {
       promptId,
     };
     if (this.#identity === null) this.#identity = identity;
+    this.#offerBytesBelowBarrierToTitleLane(stat.stats.size, identity);
+  }
+
+  /**
+   * Hand the rows a root `Stop` barrier leaves unread to the TITLE lane, and to the
+   * title lane alone.
+   *
+   * The barrier is a STATUS floor and stays one: a row that begins before it can
+   * never be shown to belong to the turn this `Stop` closes, so the terminal read
+   * starts AT it. That is right for a terminal witness and wrong for a title, which
+   * is a fact about the conversation rather than about one turn (issue #690). The
+   * provider starts its own title request when a turn begins, so a title row can be
+   * appended after this run's last scanned byte and still land before the `Stop`
+   * this host admits — and when the ONE watcher notification for that append is
+   * delivered only after the whole Stop pass, the row sits strictly below the
+   * barrier, no status window ever starts that early, and the title is lost with no
+   * gap and a normal `Ready`.
+   *
+   * So exactly those already-written bytes get the one existing bounded,
+   * scope-fenced metadata read: the read-once look at this file is dropped so the
+   * existing in-flight rerun path takes one fresh pass, under every fence that read
+   * already carries. No status reader gains or loses authority — the cursor, the
+   * barrier, the arm, and every published axis are untouched, and a summary or any
+   * other row below the barrier stays exactly as inadmissible as it was.
+   *
+   * The offer is scoped to the file this run's own scan position describes. A
+   * `Stop` sizes the bound path synchronously, and that fresh stat is not evidence
+   * that the bytes behind the path are the transcript this run scanned, so a
+   * replacement the run's own file identity contradicts is never adopted from here;
+   * the title lane takes the current file through its own fenced read on a real
+   * boundary instead.
+   */
+  #offerBytesBelowBarrierToTitleLane(barrierSize: number, barrierIdentity: NativeJsonlFileIdentity): void {
+    const cursor = this.#cursor;
+    // No established floor means nothing is known to have been skipped, and the
+    // boundary that establishes one already arms this same read.
+    if (cursor === null) return;
+    // Nothing went unread below the barrier: the watched window already covers every
+    // row appended since the last scan, so there is nothing here to hand over.
+    if (cursor >= barrierSize) return;
+    const scanned = this.#identity;
+    if (scanned !== null
+      && (scanned.dev !== barrierIdentity.dev || scanned.ino !== barrierIdentity.ino)) return;
+    // The ceiling is a claim about COVERAGE: "a read established what this file's
+    // last custom row is". Rows this run has never read now sit below the barrier,
+    // and one of them may be a custom title, so an older whole-file read no longer
+    // establishes it. Until a read that actually reached past those rows lands, a
+    // generated title in a window above the barrier is therefore not publishable
+    // from ANY source — which is exactly the rule this lane already applies to a
+    // generated title over an unread head, and what stops that row from transiently
+    // outranking a custom title sitting in the skipped bytes.
+    this.#customTitleCeilingKnown = false;
+    // The obligation belongs to the file this `Stop` sized it from. A newer barrier on
+    // another file re-incurs it rather than inheriting the old file's offset.
+    const owed = this.#titleCeilingIdentity;
+    if (barrierSize > this.#titleCeilingThrough
+      || (owed !== null
+        && (owed.dev !== barrierIdentity.dev || owed.ino !== barrierIdentity.ino))) {
+      this.#titleCeilingThrough = barrierSize;
+      this.#titleCeilingIdentity = { dev: barrierIdentity.dev, ino: barrierIdentity.ino };
+    }
+    this.#titleHydratedKey = null;
+    // The read is armed FOR this exact file: the identity the barrier was sized on,
+    // which is the file this run's own scan position describes. A replacement behind
+    // the same path between this boundary and the read's own look at it is therefore
+    // refused by that read rather than adopted through it.
+    this.#syncTitleHydration(barrierIdentity);
   }
 
   /**
@@ -3156,10 +3426,13 @@ export class NativeClaudeAcquisitionController {
     // This read covered the file from byte 0, so it also establishes the custom-title
     // ceiling a generated title needs, and its rows are applied by position like every
     // other title source.
-    if ((freshCustomTitle !== null || freshAiTitle !== null) && readIdentity !== null) {
+    if ((freshCustomTitle !== null || freshAiTitle !== null) && readIdentity !== null && scannedTo !== null) {
       this.#applyTitleFacts({
         identity: readIdentity,
         wholeFile: true,
+        coveredFrom: 0,
+        coveredThrough: scannedTo,
+        reachedEnd: true,
         custom: freshCustomTitle,
         ai: freshAiTitle,
       });
@@ -3519,6 +3792,9 @@ export class NativeClaudeAcquisitionController {
         this.#applyTitleFacts({
           identity: readIdentity,
           wholeFile: wholeFileCoverage,
+          coveredFrom: windowRecords.length === 0 ? -1 : windowStart,
+          coveredThrough: scannedTo,
+          reachedEnd: windowFileSize === scannedTo,
           custom: scan.customTitle === null
             ? null
             : { value: scan.customTitle, offset: scan.customTitleOffset },

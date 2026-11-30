@@ -227,11 +227,16 @@ function assertOwnedCleanup(owned: Owned): () => Promise<void> {
     }
     const temp = await realpath(tmpdir());
     for (const [root, receipt] of bundles) {
-      const current = await lstat(root, { bigint: true });
-      assert.ok(dirname(root) === temp && basename(root).startsWith("pi-review-gate-") && await realpath(root) === root
-        && current.isDirectory() && String(current.dev) === receipt.dev && String(current.ino) === receipt.ino,
-      `refusing to remove an unverified fixture review bundle: ${root}`);
-      await rm(root, { recursive: true, force: true });
+      const name = basename(root);
+      const refused = `refusing to remove an unverified fixture review bundle: ${root}`;
+      // GitHub's Windows TEMP can be an 8.3 spelling of the same directory.
+      // Canonicalize only the parent, then check the final entry without
+      // following a symlink or trusting the path spelling from the child.
+      assert.ok(name.startsWith("pi-review-gate-") && await realpath(dirname(root)) === temp, refused);
+      const canonical = join(temp, name);
+      const current = await lstat(canonical, { bigint: true });
+      assert.ok(current.isDirectory() && String(current.dev) === receipt.dev && String(current.ino) === receipt.ino, refused);
+      await rm(canonical, { recursive: true, force: true });
     }
     for (const root of owned.roots) await rm(root, { recursive: true, force: true });
   };

@@ -2305,3 +2305,68 @@ test("a create probe that settles after its subscription was replaced on the SAM
     await h.stop();
   }
 });
+
+// ------------------------------------------------- #822 callback-health lane
+
+/** A viewer that offered exactly `offered`, answered by an owner that acknowledged exactly `acknowledged`. */
+function callbackHealthViewer(offered: readonly string[], acknowledged: readonly string[]): { readonly viewer: RosterBridgeViewer; readonly channel: Loopback } {
+  const channel = new Loopback("viewer-only", "viewer-key");
+  const viewer = attachRosterBridgeViewer({ channel, ...(offered.length === 0 ? {} : { capabilities: offered }) });
+  channel.deliver(encodeRosterBridgeFrame({
+    type: "hello_ack",
+    service: ROSTER_BRIDGE_SERVICE,
+    major: ROSTER_BRIDGE_MAJOR,
+    minor: ROSTER_BRIDGE_MINOR,
+    capabilities: acknowledged,
+  }));
+  return { viewer, channel };
+}
+
+function callbackHealthFrames(subscriptionId: string): readonly Buffer[] {
+  const degraded = { ...ownerRow("row-1"), callbackDelivery: { state: "degraded" as const, undelivered: 2 } };
+  return buildRosterBridgeTransfer({
+    subscriptionId,
+    transferId: "transfer-callback",
+    hostRunId: OWNER_RUN,
+    revision: 1,
+    rows: [toRemoteSessionMetadata(degraded, { callbackDelivery: true })],
+  }).frames;
+}
+
+test("#822 a callback-delivery row on a channel that never acknowledged the lane fails closed before staging", async () => {
+  const r = callbackHealthViewer([], [ROSTER_BRIDGE_REQUIRED_CAPABILITY]);
+  try {
+    await r.viewer.hello;
+    assert.equal(r.viewer.supportsCallbackHealth, false);
+    const pending = r.viewer.subscribe();
+    for (const bytes of callbackHealthFrames(await liveSubscriptionId(r.channel))) r.channel.deliver(bytes);
+    await assert.rejects(() => pending);
+    const after = r.viewer.projection;
+    assert.notEqual(after.state, "current", "an unnegotiated extension never becomes current");
+    assert.deepEqual(after.rows, [], "the row was never staged");
+    await settle();
+    assert.ok(r.channel.attemptedFrames().some((frame) => frame.type === "error"),
+      "the viewer reports the unnegotiated extension as a protocol violation");
+    await r.channel.closed;
+  } finally {
+    await r.viewer.stop().catch(() => undefined);
+  }
+});
+
+test("#822 a callback-delivery row on an acknowledged lane is accepted with its exact state", async () => {
+  const r = callbackHealthViewer(
+    [ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY],
+    [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY],
+  );
+  try {
+    await r.viewer.hello;
+    assert.equal(r.viewer.supportsCallbackHealth, true);
+    const pending = r.viewer.subscribe();
+    for (const bytes of callbackHealthFrames(await liveSubscriptionId(r.channel))) r.channel.deliver(bytes);
+    const current = await pending;
+    assert.equal(current.state, "current");
+    assert.deepEqual(current.rows.map((row) => [row.id, row.callbackDelivery]), [["row-1", { state: "degraded", undelivered: 2 }]]);
+  } finally {
+    await r.viewer.stop().catch(() => undefined);
+  }
+});

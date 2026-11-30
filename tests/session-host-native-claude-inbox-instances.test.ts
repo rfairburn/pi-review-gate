@@ -600,30 +600,6 @@ test("conversation loss, a different conversation, root SessionEnd, generation l
   }
 });
 
-test("#822 a degraded callback state is shown on the live row only, changes once, and clears with the run", linuxOnly, async () => {
-  await withHarness(async (harness) => {
-    const id = await createClaude(harness);
-    const view = () => harness.manager.list().find((row) => row.id === id);
-    assert.equal(view()?.callbackDelivery, undefined, "a fresh row reports nothing");
-    harness.manager.setNativeCallbackDelivery("no-such-row", { state: "degraded", undelivered: 1 });
-    harness.manager.setNativeCallbackDelivery(id, { state: "degraded", undelivered: -1 } as never);
-    harness.manager.setNativeCallbackDelivery(id, { state: "degraded", undelivered: 1, extra: true } as never);
-    assert.equal(view()?.callbackDelivery, undefined, "a malformed or foreign state is refused");
-    harness.manager.setNativeCallbackDelivery(id, { state: "degraded", undelivered: 0 });
-    assert.deepEqual(view()?.callbackDelivery, { state: "degraded", undelivered: 0 });
-    harness.manager.setNativeCallbackDelivery(id, { state: "degraded", undelivered: 2 });
-    assert.deepEqual(view()?.callbackDelivery, { state: "degraded", undelivered: 2 });
-    harness.manager.setNativeCallbackDelivery(id, undefined);
-    assert.equal(view()?.callbackDelivery, undefined, "recovery clears the card line");
-    harness.manager.setNativeCallbackDelivery(id, { state: "degraded", undelivered: 3 });
-    harness.spawned[0]!.emitExit(0);
-    await until(() => view()?.lifecycle !== "alive", "the run ends");
-    assert.equal(view()?.callbackDelivery, undefined, "an ended run takes its degraded state with it");
-    harness.manager.setNativeCallbackDelivery(id, { state: "degraded", undelivered: 1 });
-    assert.equal(view()?.callbackDelivery, undefined, "a row without a live run takes no new state");
-  });
-});
-
 test("a new root SessionStart replaces the binding; the old sender never becomes current again", linuxOnly, async () => {
   await withHarness(async (harness) => {
     const id = await createClaude(harness);

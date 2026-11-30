@@ -2334,8 +2334,14 @@ interface ManagedInstance {
 	backgroundShells: number | null;
 	activeTasks: number | null;
 	activeShells: number | null;
-	/** #822: the row's degraded callback-delivery state, cleared when its run ends. */
+	/**
+	 * #822: the row's degraded callback-delivery state. It belongs to the exact MCP
+	 * conversation scope that was current when it was set, and is cleared when that
+	 * scope ends (a proved /clear, /resume, or Codex successor root) or the run ends.
+	 */
 	callbackDelivery?: NativeCallbackDeliveryState;
+	/** #822: the conversation scope {@link callbackDelivery} belongs to. */
+	callbackDeliveryScope?: OwnedNativeMcpLaneScope;
 	/** Automatic fresh-census attempt budget for the CURRENT unknown episode. */
 	activityRefreshAttempts: number;
 	activityRefreshEpisodeOpen: boolean;
@@ -7392,24 +7398,35 @@ export class InstanceManager {
 	/**
 	 * #822: set (or, with `undefined`, clear) one hosted provider row's degraded
 	 * callback-delivery state, shown on its session card and carried to viewers that
-	 * negotiated it. Only a native CLI row with a live run takes it; an unknown,
-	 * Pi, or ended row is left unchanged. A change notifies like any row fact; an
-	 * identical state notifies nothing. Never throws.
+	 * negotiated it. A state is taken only by a native CLI row whose live run has a
+	 * current MCP conversation scope, and it is bound to that exact scope: when the
+	 * scope ends (a proved /clear, /resume, or Codex successor root) the state is
+	 * cleared, so a successor conversation never inherits its predecessor's outage.
+	 * An unknown, Pi, or ended row is left unchanged. A change notifies like any row
+	 * fact; an identical state notifies nothing. Never throws.
 	 */
 	setNativeCallbackDelivery(instanceId: string, state: NativeCallbackDeliveryState | undefined): void {
 		try {
 			const record = this.#records.get(instanceId);
 			if (record === undefined || !isNativeCliBackend(record.backend)) return;
-			if (state !== undefined && (record.nativeStatusRun === undefined || record.nativeStatusRun.retired)) return;
 			let next: NativeCallbackDeliveryState | undefined;
+			let scope: OwnedNativeMcpLaneScope | undefined;
 			if (state !== undefined) {
+				const run = record.nativeStatusRun;
+				const lane = run?.mcpLane;
+				if (run === undefined || run.retired || lane === undefined) return;
+				scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+				if (scope === undefined) return;
 				const read = readNativeCallbackDelivery(state);
 				if (read.status !== "valid") return;
 				next = read.value;
 			}
 			const previous = record.callbackDelivery;
-			if (previous?.undelivered === next?.undelivered && (previous === undefined) === (next === undefined)) return;
+			if (record.callbackDeliveryScope === scope && previous?.undelivered === next?.undelivered
+				&& (previous === undefined) === (next === undefined)) return;
 			record.callbackDelivery = next;
+			record.callbackDeliveryScope = scope;
+			if ((previous === undefined) === (next === undefined) && previous?.undelivered === next?.undelivered) return;
 			this.#safeChanged(record.id);
 		} catch {
 			// A display fact never escapes into the caller.
@@ -9330,6 +9347,24 @@ export class InstanceManager {
 		return runScope;
 	}
 
+	/**
+	 * #822: a degraded card state belongs to one conversation scope; when that scope
+	 * ends, the row's card returns to normal (and viewers are notified). Never throws.
+	 */
+	#clearCallbackDeliveryOfScope(scope: OwnedNativeMcpLaneScope): void {
+		try {
+			for (const record of this.#records.values()) {
+				if (record.callbackDeliveryScope !== scope) continue;
+				const hadState = record.callbackDelivery !== undefined;
+				record.callbackDelivery = undefined;
+				record.callbackDeliveryScope = undefined;
+				if (hadState) this.#safeChanged(record.id);
+			}
+		} catch {
+			// A display fact never escapes into scope teardown.
+		}
+	}
+
 	/** End one conversation scope, once: its calls and its run object are aborted for good. */
 	#endNativeMcpLaneScope(lane: OwnedNativeMcpLane, scope: OwnedNativeMcpLaneScope | undefined): void {
 		if (scope === undefined || scope.ended) {
@@ -9337,6 +9372,7 @@ export class InstanceManager {
 		}
 		scope.ended = true;
 		lane.conversationEndedAt.set(scope.conversationId, nativeMcpClearNow());
+		this.#clearCallbackDeliveryOfScope(scope);
 		const successor = scope.successor;
 		if (successor !== undefined) {
 			const unconsumed = [...successor.pending.keys()];
@@ -11365,6 +11401,7 @@ export class InstanceManager {
 			// liveness until it settles on its own.
 			this.#retireOwnedCodexBackend(record.nativeCodexBackend);
 			record.callbackDelivery = undefined;
+			record.callbackDeliveryScope = undefined;
 			record.busy = null;
 			record.pendingInput = null;
 			record.inputSurface = false;
@@ -13619,6 +13656,7 @@ export class InstanceManager {
 		// row ends here, and its retained last frame stays readable until removal.
 		this.#retireViewerTargets(record.id);
 		record.callbackDelivery = undefined;
+		record.callbackDeliveryScope = undefined;
 		record.busy = null;
 		record.pendingInput = null;
 		record.inputSurface = false;

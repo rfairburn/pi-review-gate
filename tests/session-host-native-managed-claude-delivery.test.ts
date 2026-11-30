@@ -1398,11 +1398,16 @@ async function taskCountDropsOnCompletion(t: TestHooks, seed: KindCase): Promise
   // for this same row recorded after the release, awaited under a finite bound. With
   // the native channel pinned at 0, this is the same row's count going 1 to 0 as the
   // census stops counting the reported task.
-  const afterRelease = () => harness.redraws.slice(redrawsAtRelease).filter((entry) => entry.id === row).at(-1);
+  const sameRowAfterRelease = () => harness.redraws.slice(redrawsAtRelease).filter((entry) => entry.id === row);
+  const afterRelease = () => sameRowAfterRelease().at(-1);
   await waitFor(() => afterRelease()?.activeTasks === 0, 20_000);
   assert.deepEqual(afterRelease(), { id: row, activeTasks: 0 }, "the row's own post-release redraw excludes the completed task");
-  assert.equal(harness.redraws.slice(redrawsAtRelease).filter((entry) => entry.id === row && entry.activeTasks === 1).length, 0,
-    "the contribution never came back after the completion");
+  // The census may legitimately redraw this row's 1 a few times before it first
+  // reports 0, so [1, 0] and [1, 1, 0] after the release are both legal. The rebound
+  // under test is a return to 1 STRICTLY AFTER this row's first observed 0.
+  const firstZero = sameRowAfterRelease().findIndex((entry) => entry.activeTasks === 0);
+  assert.equal(sameRowAfterRelease().slice(firstZero + 1).filter((entry) => entry.activeTasks === 1).length, 0,
+    "the contribution never came back after the first observed drop to 0");
   assert.deepEqual({ tasks: view().activeTasks, shells: view().activeShells, busy: view().busy }, { tasks: 0, shells: 0, busy: true },
     "the current projection agrees, and the still-open provider turn is the only thing that did not move");
 

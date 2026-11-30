@@ -680,26 +680,24 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * #839: threads other than the current queue thread that published question
    * metadata (bounded). Such a thread may become an in-session successor whose
    * live questions arrived before its selection response; that evidence never
-   * touches the current root, and a matching re-arm starts the successor's
-   * queue as an unattributed gap (unknown, never pending) for its own live
-   * terminal to resolve.
+   * touches the current root, and a matching re-arm marks the successor's queue
+   * unproved ({@link #successorGapAt}).
    */
-  readonly #unselectedQuestionTurns = new Map<string, string | null>();
-  /**
-   * #839: before the successor's first turn binds, only this exact turn's live
-   * terminal may retire the gap its re-arm inherited. `null`: the evidence named
-   * no single turn, so only a confirmed current turn's terminal may. `undefined`:
-   * no guard was armed for this selection. An armed guard lasts until binding.
-   */
-  #successorGapTurn: string | null | undefined;
-  /**
-   * #839: the first observed position of each guarded terminal (bounded), kept
-   * until the successor's first turn binds. That exact turn's confirmation makes
-   * its terminal the queue boundary it was, for evidence observed before it.
-   */
-  readonly #successorTerminals = new Map<string, number>();
+  readonly #unselectedQuestionThreads = new Set<string>();
   /** #839: more unselected threads published questions than the bound retains. */
   #unselectedQuestionOverflow = false;
+  /**
+   * #839: the relay sequence of the selection that re-armed on a successor whose
+   * queue may not be empty. While present the queue is unknown, never pending
+   * and never none. It is kept apart from every terminal rule on purpose: any
+   * terminal before or around the selection may be a stale copy, so only the
+   * live terminal of a root turn this connection's own `turn/start` began
+   * provably AFTER the selection (its request's `requestAfterSequence` at or
+   * past this sequence; such a turn id cannot be stale) resolves it.
+   */
+  #successorGapAt: number | undefined;
+  /** #839: confirmed root turns whose own request provably followed the selection (bounded). */
+  readonly #successorFreshTurns: string[] = [];
   /**
    * Monotonic count of ingested metadata events: this source's own observed
    * order, never a provider id or wire sequence. It only orders retained
@@ -790,7 +788,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#withdrawn = reason;
     // A withdrawn source never carries stale root facts.
     this.#discardRootFacts();
-    this.#unselectedQuestionTurns.clear();
+    this.#unselectedQuestionThreads.clear();
     this.#backendVersion = null;
     this.#publish();
   }
@@ -801,40 +799,26 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * empty-backend witness, and the backend version proof stay: the new thread
    * is this generation's next candidate, bound only by its own first turn.
    * Question evidence the successor thread published before its selection (or
-   * the same thread's unresolved queue, when it is re-selected) is carried as
-   * an unattributed gap: unknown until the successor's own live terminal.
+   * the same thread's unresolved queue, when it is re-selected) leaves its queue
+   * unproved ({@link #successorGapAt}) until a provably newer own turn ends.
    */
-  #rearm(threadId: string): void {
-    const deferredTurn = this.#unselectedQuestionTurns.get(threadId);
-    this.#unselectedQuestionTurns.delete(threadId);
-    const queueUnproved = deferredTurn !== undefined || this.#unselectedQuestionOverflow
+  #rearm(threadId: string, sequence: number): void {
+    const queueUnproved = this.#unselectedQuestionThreads.delete(threadId) || this.#unselectedQuestionOverflow
       || (threadId === this.#queueThread() && this.#asyncInput() !== "none");
     this.#discardRootFacts();
-    if (queueUnproved) {
-      this.#gapUnattributedAt = this.#ingested;
-      this.#successorGapTurn = deferredTurn ?? null;
-    }
+    if (queueUnproved) this.#successorGapAt = sequence;
     this.#selection += 1;
     this.#candidateThreadId = threadId;
     this.#publish();
   }
 
-  /**
-   * #839: remember (bounded) that an unselected thread published questions, with
-   * the one turn they named, or `null` once its evidence names more than one or
-   * none.
-   */
-  #noteUnselectedQuestion(threadId: string, turnId: string | undefined): void {
-    const observedTurn = turnId ?? null;
-    const previous = this.#unselectedQuestionTurns.get(threadId);
-    if (previous !== undefined) {
-      if (previous !== observedTurn) this.#unselectedQuestionTurns.set(threadId, null);
-      return;
-    }
-    if (this.#unselectedQuestionTurns.size >= MAX_SUCCESSOR_REARMS) {
+  /** #839: remember (bounded) that an unselected thread published questions. */
+  #noteUnselectedQuestion(threadId: string): void {
+    if (this.#unselectedQuestionThreads.has(threadId)) return;
+    if (this.#unselectedQuestionThreads.size >= MAX_SUCCESSOR_REARMS) {
       this.#unselectedQuestionOverflow = true;
     } else {
-      this.#unselectedQuestionTurns.set(threadId, observedTurn);
+      this.#unselectedQuestionThreads.add(threadId);
     }
   }
 
@@ -849,8 +833,8 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#provisional = undefined;
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
-    this.#successorGapTurn = undefined;
-    this.#successorTerminals.clear();
+    this.#successorGapAt = undefined;
+    this.#successorFreshTurns.length = 0;
     this.#retiredTurns.length = 0;
     this.#activity = UNKNOWN_ACTIVITY;
     this.#activityEvidenceAt = Number.NEGATIVE_INFINITY;
@@ -1030,7 +1014,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       // Helper or foreign thread: never this root's. It may still become an
       // in-session successor, so its evidence is remembered (#839).
       if (this.#candidateThreadId !== undefined && event.questionCount !== 0) {
-        this.#noteUnselectedQuestion(event.threadId, event.turnId);
+        this.#noteUnselectedQuestion(event.threadId);
       }
       return;
     }
@@ -1145,7 +1129,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     }
     if (event.threadId !== undefined && event.threadId !== root) {
       if (this.#candidateThreadId !== undefined && event.source === "questions") {
-        this.#noteUnselectedQuestion(event.threadId, event.turnId);
+        this.#noteUnselectedQuestion(event.threadId);
       }
       return;
     }
@@ -1228,35 +1212,6 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // A repeated terminal never rewinds retirement state.
     if (this.#retiredTurns.includes(turnId)) return;
     const current = this.#rootTurnId;
-    // #839: before the successor's first turn binds, a terminal for any turn but
-    // the one its inherited evidence named is no current boundary: it may be a
-    // stale copy, so it cannot retire that inherited gap.
-    const guarded = current === undefined && this.#successorGapTurn !== undefined
-      && this.#successorGapTurn !== turnId;
-    const held = this.#successorTerminals.has(turnId);
-    if (guarded || held) {
-      // It may be stale, or the successor's own first turn ending before its
-      // start response. Its FIRST position is kept (never evicted, so a replay
-      // can never move it) for that exact turn's confirmation, which alone may
-      // retire the queue. Until then it retires only that turn's questions
-      // already tracked, keeping their identities so a replay stays retired,
-      // and it fences nothing, so a later publication of the turn still counts.
-      // A repeat only makes that turn's questions finite uncertainty.
-      if (!held) {
-        if (this.#successorTerminals.size >= RETIRED_TURN_FENCE) return;
-        this.#successorTerminals.set(turnId, this.#ingested);
-      }
-      let tracked = false;
-      for (const item of this.#questions.values()) {
-        if (item.turnId !== turnId || !isUnresolved(item)) continue;
-        tracked = true;
-        if (held) invalidateQuestionItem(item);
-        else retireQuestionItem(item);
-      }
-      if (!held && tracked) this.#gapTurns.delete(turnId);
-      this.#publish();
-      return;
-    }
     const isCurrent = current === undefined || turnId === current;
     const isProvisional = this.#provisional?.turnId === turnId;
     // Only a confirmed question record authenticates a non-current turn's
@@ -1318,14 +1273,37 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         this.#gapUnattributedAt = undefined;
       }
     }
-    if (!this.#retiredTurns.includes(turnId)) {
-      this.#retiredTurns.push(turnId);
-      if (this.#retiredTurns.length > RETIRED_TURN_FENCE) this.#retiredTurns.shift();
+    this.#retiredTurns.push(turnId);
+    if (this.#retiredTurns.length > RETIRED_TURN_FENCE) this.#retiredTurns.shift();
+    // #839: a provably newer own turn's live whole-queue boundary.
+    if (whole && this.#successorFreshTurns.includes(turnId)) this.#successorGapAt = undefined;
+  }
+
+  /**
+   * #839: a confirmed root turn this connection's own `turn/start` began
+   * provably after the successor's selection (request order at or past it).
+   * Its turn id cannot be a stale copy, so its live terminal resolves the
+   * unproved queue: at once if that terminal was already applied (it can
+   * precede the start response), otherwise when it is.
+   */
+  #noteSuccessorWork(event: TurnWorkTargetEvent): void {
+    const gapAt = this.#successorGapAt;
+    const after = event.requestAfterSequence;
+    if (gapAt === undefined || typeof after !== "number" || !Number.isSafeInteger(after)
+      || after < 0 || after >= event.sequence || after < gapAt) {
+      return;
     }
+    if (this.#retiredTurns.includes(event.turnId)) {
+      this.#successorGapAt = undefined;
+      return;
+    }
+    if (this.#successorFreshTurns.includes(event.turnId)) return;
+    this.#successorFreshTurns.push(event.turnId);
+    if (this.#successorFreshTurns.length > RETIRED_TURN_FENCE) this.#successorFreshTurns.shift();
   }
 
   #asyncInput(): NativeCodexTuiRootAsyncInput {
-    let unknown = this.#gapUnattributedAt !== undefined || this.#gapTurns.size > 0;
+    let unknown = this.#successorGapAt !== undefined || this.#gapUnattributedAt !== undefined || this.#gapTurns.size > 0;
     for (const item of this.#questions.values()) {
       if (item.pending.size > 0) return "pending";
       if (item.uncertain.size > 0 || item.gap !== undefined) unknown = true;
@@ -1423,7 +1401,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       this.withdraw(primaryStart ? "second-primary-thread-start" : "thread-selection-advanced");
       return;
     }
-    this.#rearm(event.threadId);
+    this.#rearm(event.threadId, evidenceSequence(event));
   }
 
   /**
@@ -1491,12 +1469,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       }
       this.#pendingTool = undefined;
       this.#confirmQueueTurn(event.turnId);
-      // #839: a guarded terminal of exactly this first turn was its live queue
-      // boundary; it retires only what was observed before it.
-      const terminalAt = this.#successorTerminals.get(event.turnId);
-      this.#successorTerminals.clear();
-      this.#successorGapTurn = undefined;
-      if (terminalAt !== undefined) this.#retireQueue(event.turnId, true, terminalAt);
+      this.#noteSuccessorWork(event);
       this.#trackOwnWork(event);
       this.#publish();
       return;
@@ -1504,6 +1477,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 
     if (this.#rootTurnId === event.turnId) return;
     this.#confirmQueueTurn(event.turnId);
+    this.#noteSuccessorWork(event);
     this.#trackOwnWork(event);
     // A new root turn replaces the previous turn's current tool. A rooted tool
     // start already observed for THIS newly confirmed turn (its item notification

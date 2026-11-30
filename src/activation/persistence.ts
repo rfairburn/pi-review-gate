@@ -3,13 +3,40 @@ import { releaseReviewCheckpoint } from "../review-checkpoint";
 import { type ExecutionAssociationsSnapshot, type SessionStateStore } from "../session-state";
 import { ownedReviewCheckpointDescriptors, type ReviewGateState } from "../state";
 import { reviewCheckpointDescriptorIdentity } from "../session-state";
+import { sendLocalWarning } from "../pi";
 import { sendNoticeUnlessItThrows } from "./diagnostics";
 
 type Owner = ReturnType<typeof ownedReviewCheckpointDescriptors>[number];
 
+const SAFE_RELEASE_TOKEN = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
+const MAX_RELEASE_REASONS = 4;
+
+/** Only a fixed-shape result code is disclosed; release details may carry paths. */
+function safeReleaseReason(reason: unknown): string {
+  return typeof reason === "string" && SAFE_RELEASE_TOKEN.test(reason) ? reason : "unrecognized_failure";
+}
+
+/** A thrown release discloses only a fixed reason. The thrown value is never
+ * inspected: a hostile getter/proxy could otherwise reject after the save. */
+const RELEASE_THREW = "threw";
+
+function summarizeReasons(reasons: string[]): string {
+  const distinct = [...new Set(reasons)];
+  const shown = distinct.slice(0, MAX_RELEASE_REASONS);
+  if (distinct.length > shown.length) shown.push(`+${distinct.length - shown.length} more`);
+  return shown.join(", ");
+}
+
 export interface SessionPersistenceDependencies {
   /** Host object for best-effort persistence notices. */
   pi: unknown;
+  /**
+   * User-only warning through the live session UI for a checkpoint owner
+   * retirement that failed after a successful durable save. Best-effort: a
+   * failure to warn never invalidates that save. The activation root always
+   * supplies it; absent (isolated callers), the host object is warned locally.
+   */
+  warnRetirementFailure?(message: string): void | Promise<void>;
   /** Canonical review-gate state, sampled when each queued save executes. */
   state: ReviewGateState;
   isSessionActive: () => boolean;
@@ -34,11 +61,19 @@ export interface SessionPersistence {
    * a real write must be acknowledged.
    */
   persist(force?: boolean): Promise<void>;
-  /** True only when a real durable save plus owner retirement completed. */
+  /**
+   * True only when a real durable save completed through the serialized
+   * writer, which owns retirement of unreferenced checkpoint owners. A failed
+   * retirement does not make this false: it is warned and the owner stays in
+   * this writer's ledger for retry on a later save.
+   */
   persistConfirmed(): Promise<boolean>;
   /** Durable-boolean save used by the automatic-delivery uncertainty gate. */
   persistAutomaticDelivery(): Promise<boolean>;
-  /** The serialized save-and-release operation itself (admission-sampled). */
+  /**
+   * The serialized save-and-release operation itself (admission-sampled).
+   * Resolves the durable-save outcome; retirement failures are nonblocking.
+   */
   saveAndRetire(store: SessionStateStore): Promise<boolean>;
   /** Drop all ledger entries for a new session. */
   resetLedger(): void;
@@ -51,7 +86,8 @@ export interface SessionPersistence {
 export function createSessionPersistence(deps: SessionPersistenceDependencies): SessionPersistence {
   let stateStore: SessionStateStore | undefined;
   // Only verified, durably written owners enter this ledger. Retain failed
-  // releases for retry; a quarantined/damaged restore never enters it.
+  // releases for retry by this writer's later saves; a quarantined/damaged
+  // restore never enters it.
   let durableOwners = new Map<string, Owner>();
   let ownerSaveTail = Promise.resolve();
   let latestSavedOwners = new Map<string, Owner>();
@@ -82,17 +118,38 @@ export function createSessionPersistence(deps: SessionPersistenceDependencies): 
         }
         return false;
       }
+      // The durable save above is authoritative and has succeeded. Retiring
+      // unreferenced owners is nonblocking cleanup: a failed (non-ok or
+      // thrown) release keeps its verified owner in the ledger for a later
+      // save by this same serialized writer, warns without implying cleanup
+      // passed, and never unwinds the saved state, its verdict, or delivery.
+      // Each owner is attempted at most once per save.
       latestSavedOwners = savedOwners;
       for (const [id, owner] of savedOwners) durableOwners.set(id, owner);
-      for (const [id, owner] of durableOwners) {
+      const retained: string[] = [];
+      for (const [id, owner] of [...durableOwners]) {
         if (latestSavedOwners.has(id) || ownersOf().has(id)) continue;
-        const released = await releaseReviewCheckpoint(owner.cwd, owner.descriptor, { scope: deps.state.checkpointScope });
-        if (released.status !== "ok") {
-          await sendNoticeUnlessItThrows(deps.pi, `review gate: retained checkpoint owner; release failed (${released.reason}). Inspect the checkpoint store and retry after repairing storage; no review success is implied`);
-          throw new Error(`review gate: retained checkpoint owner; release failed (${released.reason}): ${released.detail}`);
+        let reason: string;
+        try {
+          const released = await releaseReviewCheckpoint(owner.cwd, owner.descriptor, { scope: deps.state.checkpointScope });
+          if (released.status === "ok") {
+            durableOwners.delete(id);
+            retiredOwnerIds.add(id);
+            continue;
+          }
+          reason = safeReleaseReason(released.reason);
+        } catch {
+          reason = RELEASE_THREW;
         }
-        durableOwners.delete(id);
-        retiredOwnerIds.add(id);
+        retained.push(reason);
+      }
+      if (retained.length > 0) {
+        try {
+          const warn = deps.warnRetirementFailure ?? ((message: string) => sendLocalWarning(deps.pi, message));
+          await warn(`review gate: session state saved, but checkpoint owner retirement failed for ${retained.length} owner(s) (operation: release; reason: ${summarizeReasons(retained)}); the owners stay retained for retry on a later save. Cleanup did not complete; inspect the checkpoint store and repair storage. The saved review state is unaffected`);
+        } catch {
+          // A failed warning cannot invalidate the durable save.
+        }
       }
       return true;
     });

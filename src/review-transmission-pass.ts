@@ -84,6 +84,7 @@ export function recordReviewTransmissionPass(input: {
     source: input.source,
     disposition: input.disposition,
     reviewedBaseline: input.output.reviewedBaseline!,
+    snapshotCompared: input.output.evidenceMethod === "snapshot",
     displayLabels: input.output.reviewerDisplayLabels,
   });
 }

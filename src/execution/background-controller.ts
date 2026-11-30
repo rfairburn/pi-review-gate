@@ -16,6 +16,7 @@ import { expandHomePath } from "../apply-patch/paths";
 import { createWorkspaceSnapshot, type WorkspaceSnapshot } from "../capture";
 import { activeExchangeBaseline, type ReviewBaseline, type ReviewGateState } from "../state";
 import { type ReviewCheckpointDescriptor } from "../review-checkpoint";
+import { rememberReviewCheckpointFailure } from "../review-checkpoint-failure";
 import { configDigest, type ExecutionAssociationsSnapshot } from "../session-state";
 import { materializeLandingConflicts } from "./conflict-materialization";
 import { ConflictGateStore, cloneConflictGate, type ConflictGate as BackgroundConflictGate, type ConflictGateEntry } from "./conflict-gate-store";
@@ -1150,6 +1151,7 @@ export class BackgroundExecutionController {
       cwd: () => this.input.cwd(),
       notify: (message) => this.input.notify?.(message),
       onAssociationsChanged: (associations) => this.input.onAssociationsChanged?.(associations),
+      onReviewCheckpointAdvanceFailure: rememberReviewCheckpointFailure,
       associationsSnapshot: () => this.associations(),
       addActivityContext: (context, phase, message) => {
         const group = context.executionId ? this.groups.get(context.executionId) : undefined;

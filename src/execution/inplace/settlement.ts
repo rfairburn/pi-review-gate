@@ -23,8 +23,10 @@ async function writeInPlaceResult(artifactDir: string, result: InPlaceLifecycleR
         omissions: result.baseline.snapshot?.omissions.length,
         omissionsTruncated: result.baseline.snapshot?.omissionsTruncated,
       },
-      evidenceMethod: result.evidenceMethod ?? "snapshot",
+      // A review-disabled settlement has no evidence method that covered it.
+      evidenceMethod: result.reviewEvidenceUnavailable ? result.evidenceMethod : result.evidenceMethod ?? "snapshot",
       evidenceCoverageNotice: result.evidenceCoverageNotice,
+      ...(result.reviewEvidenceUnavailable ? { reviewEvidenceUnavailable: result.reviewEvidenceUnavailable } : {}),
       changedSinceLaunch: result.changedSinceLaunch,
       observedExternalPaths: result.observedExternalPaths ?? [],
       toolObservabilityNotes: result.toolObservabilityNotes ?? [],
@@ -80,7 +82,8 @@ async function operationStateFor(input: Pick<InPlaceLifecycleInput, "taskId" | "
 export async function settleInPlace(input: InPlaceLifecycleInput, result: InPlaceLifecycleResult): Promise<InPlaceLifecycleResult> {
   const evidence = createEvidenceState();
   await restoreObservedToolEvidence(evidence, result.artifactDir, result.workspaceRoot, {
-    required: result.automaticReviewNotArmed !== undefined
+    // #803: a review-disabled settlement relies on the retained observations.
+    required: result.automaticReviewNotArmed !== undefined || result.reviewEvidenceUnavailable !== undefined
       || result.baseline.mode === "tool" || input.task.reviewEvidencePolicy?.toolOnly === true
       || result.evidenceMethod === "tool-only" || result.evidenceMethod === "tool-only-fallback",
   });
@@ -121,7 +124,13 @@ export async function settleInPlace(input: InPlaceLifecycleInput, result: InPlac
   // fails the delta is reported as UNKNOWN via attributionError instead of
   // zero. Reviewed/unreviewed/no_changes already carry a settled delta.
   const toolBasis = result.baseline.mode === "tool" || (result.evidenceMethod !== undefined && result.evidenceMethod !== "snapshot");
-  if (toolBasis) {
+  if (result.reviewEvidenceUnavailable) {
+    // #803 fallback Off: the live capture/comparison just failed (or no launch
+    // snapshot exists). Never retry a whole-root capture here, never report a
+    // fabricated empty delta, and never describe it as Tools only.
+    result.changedSinceLaunch = [];
+    result.attributionError = `not snapshot-captured: ${result.reviewEvidenceUnavailable.operation} failed (${result.reviewEvidenceUnavailable.reason}); absence of listed paths is not proof of no changes`;
+  } else if (toolBasis) {
     // No whole-root capture, even during failure/cancellation settlement.
     result.changedSinceLaunch = [];
     result.attributionError = `not captured under ${TOOLS_ONLY_LABEL}; absence of observed paths is not proof of no effects`;

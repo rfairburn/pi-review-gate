@@ -11,6 +11,7 @@ import {
 import type { ReviewGateConfig } from "../../config";
 import type { EvidenceState } from "../../evidence";
 import { acquireReviewWorkspaceSnapshot, type ReviewEvidenceMethod } from "../../review-evidence";
+import { InPlaceSnapshotComparisonFailure, isOperationalComparisonFailure } from "./evidence-failure";
 
 // ── launch-time baseline and attribution ─────────────────────────────────────
 
@@ -39,14 +40,23 @@ export interface InPlaceToolBasis {
   mode: "tool";
   capturedAt: string;
   fallback?: boolean;
+  /**
+   * #803: the launch snapshot could not be captured and the task's captured
+   * snapshot-failure fallback is Off. A legitimate no-snapshot-at-launch
+   * basis, never a Tools only assessment basis: work in this attribution
+   * window settles unreviewed, and nothing is ever re-baselined over it.
+   * Mutually exclusive with `fallback`.
+   */
+  reviewDisabled?: boolean;
   snapshot?: never;
   gitHead?: never;
   gitRepositoryRoot?: never;
 }
 export type InPlaceBasis = InPlaceBaseline | InPlaceToolBasis;
 
-export function createInPlaceToolBasis(workspaceRoot: string, fallback = false): InPlaceToolBasis {
-  return { workspaceRoot: resolve(workspaceRoot), mode: "tool", capturedAt: new Date().toISOString(), ...(fallback ? { fallback: true } : {}) };
+export function createInPlaceToolBasis(workspaceRoot: string, origin?: "fallback" | "review_disabled"): InPlaceToolBasis {
+  return { workspaceRoot: resolve(workspaceRoot), mode: "tool", capturedAt: new Date().toISOString(),
+    ...(origin === "fallback" ? { fallback: true } : origin === "review_disabled" ? { reviewDisabled: true } : {}) };
 }
 
 /** Retained calls with possible effects/unknown scope matter even without lexical paths.
@@ -140,7 +150,23 @@ export async function computeInPlaceAttribution(
   signal?: AbortSignal,
 ): Promise<InPlaceAttribution> {
   const snapshotAfter = await acquireReviewWorkspaceSnapshot(baseline.workspaceRoot, config, signal, baseline.snapshot);
-  const changes = compareSnapshots(baseline.snapshot, snapshotAfter);
+  // Identity is verified outside the operational comparison boundary below.
+  if (resolve(snapshotAfter.cwd) !== resolve(baseline.workspaceRoot) || resolve(baseline.snapshot.cwd) !== resolve(baseline.workspaceRoot)) {
+    throw new Error("InPlace snapshot comparison root mismatch.");
+  }
+  if (baseline.snapshot === snapshotAfter || !(baseline.snapshot.files instanceof Map)
+    || !(snapshotAfter.files instanceof Map) || !Array.isArray(baseline.snapshot.omissions)
+    || !Array.isArray(snapshotAfter.omissions)) {
+    throw new Error("InPlace snapshot comparison requires two valid snapshots.");
+  }
+  let changes: ChangedFile[];
+  try {
+    changes = compareSnapshots(baseline.snapshot, snapshotAfter);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!isOperationalComparisonFailure(error)) throw error;
+    throw new InPlaceSnapshotComparisonFailure("Review-evidence workspace snapshot comparison failed.", { cause: error });
+  }
   if (baseline.mode !== "git" || baseline.gitHead === undefined) {
     return { baseline, changes, snapshotAfter };
   }

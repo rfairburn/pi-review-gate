@@ -10,9 +10,9 @@ import { constants, type Stats } from "node:fs";
 import { copyFile, lstat, open, readlink, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, fsCodeOf, messageOf } from "./errors";
+import { GitCheckpointError, SettledGitIndexCorruption, fsCodeOf, messageOf } from "./errors";
 import { OID_RE_40, OID_RE_64, isSafeRelativePath, sameStatIdentity, statIdentityOf, type GitCheckpointUntrackedEntry, type StatIdentity } from "./record";
-import { runGit, type GitRunOutput, type GitRunSpec } from "./run-git";
+import { isSettledGitIndexCorruption, runGit, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
 
 /**
@@ -85,7 +85,8 @@ export async function captureDiff(
     }
   }
   if (out.code !== 0 && out.code !== 1) {
-    throw new GitCheckpointError(`git diff exited ${out.code}: ${out.stderr}`, "git_failed");
+    const Refusal = isSettledGitIndexCorruption(out) ? SettledGitIndexCorruption : GitCheckpointError;
+    throw new Refusal(`git diff exited ${out.code}: ${out.stderr}`, "git_failed");
   }
   if (out.stderr.trim().length > 0) {
     // Any warning during capture is uncertainty — fail closed.
@@ -144,7 +145,8 @@ export async function snapshotIndexTree(
   }
   if (out.code !== 0 || out.stderr.trim().length > 0) {
     // Any warning during capture is uncertainty — fail closed.
-    throw new GitCheckpointError(`git write-tree failed or warned: ${out.stderr || `exit ${out.code}`}`, "git_warning");
+    const Refusal = isSettledGitIndexCorruption(out) ? SettledGitIndexCorruption : GitCheckpointError;
+    throw new Refusal(`git write-tree failed or warned: ${out.stderr || `exit ${out.code}`}`, "git_warning");
   }
   const treeId = out.stdout.toString("utf8").trim();
   // An empty or malformed id would make both snapshots trivially equal and
@@ -180,6 +182,9 @@ export async function snapshotLiveIndexTree(
  */
 export const UNTRACKED_READ_CHUNK_BYTES = 8 * 1024 * 1024;
 
+/** A settled Git listing contains a path the checkpoint cannot represent. */
+export class UnrepresentableGitUntrackedPath extends GitCheckpointError {}
+
 /** Non-ignored untracked paths (files, symlinks, and special entries). */
 export async function listUntrackedPaths(gitPath: string, root: string, spec: GitRunSpec): Promise<string[]> {
   let out: GitRunOutput;
@@ -193,12 +198,14 @@ export async function listUntrackedPaths(gitPath: string, root: string, spec: Gi
   }
   if (out.code !== 0 || out.stderr.trim().length > 0) {
     // stderr on ls-files -o means unreadable directories — a silent gap.
-    throw new GitCheckpointError(`git ls-files -o failed or warned: ${out.stderr || `exit ${out.code}`}`, "git_warning");
+    const Refusal = isSettledGitIndexCorruption(out) ? SettledGitIndexCorruption : GitCheckpointError;
+    throw new Refusal(`git ls-files -o failed or warned: ${out.stderr || `exit ${out.code}`}`, "git_warning");
   }
   const paths = out.stdout.toString("utf8").split("\0").filter((p) => p.length > 0);
   for (const path of paths) {
     if (!isSafeRelativePath(path)) {
-      throw new GitCheckpointError(`unsafe untracked path from ls-files: ${JSON.stringify(path)}`, "git_warning");
+      const Refusal = isSafeRelativePath(path.replaceAll("\uFFFD", "_")) ? UnrepresentableGitUntrackedPath : GitCheckpointError;
+      throw new Refusal(`unsafe untracked path from ls-files: ${JSON.stringify(path)}`, "git_warning");
     }
   }
   return paths;

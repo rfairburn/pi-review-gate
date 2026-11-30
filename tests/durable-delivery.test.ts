@@ -42,3 +42,33 @@ test("durable deliveries persist queued, dispatching, delivered, and uncertain t
     deliver: async () => true,
   }), /cannot be duplicated automatically/);
 });
+
+test("a delivery whose caller lost its context during the dispatching persist is cancelled, never sent", async () => {
+  const state = createState();
+  const delivery = queueModelDelivery(state, {
+    kind: "review_transmission",
+    channel: "follow_up",
+    message: "reviewer feedback for a window that no longer exists",
+  });
+  let owned = true;
+  const persisted: string[] = [];
+  let sends = 0;
+  const delivered = await dispatchModelDelivery({
+    delivery,
+    persist: () => {
+      persisted.push(delivery.status);
+      // The `dispatching` record is persisted, and its await is where the
+      // originating review window is cleared before anything is handed to the
+      // transport.
+      if (delivery.status === "dispatching") owned = false;
+    },
+    canDeliver: () => owned,
+    deliver: async () => { sends += 1; return true; },
+  });
+  assert.equal(delivered, false, "the cancelled dispatch reports no delivery");
+  assert.equal(sends, 0, "nothing was handed to the transport");
+  assert.equal(delivery.status, "cancelled", "the record is cancelled, never an uncertain dispatch");
+  assert.equal(delivery.dispatchStartedAt, undefined, "the record carries no in-flight dispatch marker");
+  assert.match(delivery.diagnostic ?? "", /originating review window changed/);
+  assert.deepEqual(persisted, ["dispatching", "cancelled"], "both the claim and its cancellation are durable");
+});

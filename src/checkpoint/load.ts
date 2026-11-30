@@ -105,10 +105,8 @@ export async function loadGitCheckpoint(
     // corner and leaves margin for the envelope. The pre-read `stat` runs
     // first because OPENING a planted FIFO would block, and it rejects any
     // non-regular target (a symlink to /dev/zero reports size 0 but reads
-    // unbounded). The file is then opened O_NOFOLLOW — publishRecordDurable
-    // only ever publishes a regular file, so a symlinked path is planted —
-    // and the type/size checks re-run via fstat on the open handle, so the
-    // bound applies to the exact inode that is read (no stat-to-read swap).
+    // unbounded). Open without following symlinks or blocking on a raced
+    // FIFO, and recheck the type/size on the handle before reading any bytes.
     // Callers with pathological untracked entry counts can raise the bound
     // via options.
     const loadCap = 2 * (2 * (options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES) + (options.maxUntrackedBytes ?? DEFAULT_MAX_UNTRACKED_BYTES));
@@ -122,7 +120,7 @@ export async function loadGitCheckpoint(
       if (fsCodeOf(error) === "ELOOP") {
         return { status: "failed", reason: "malformed_record", detail: truncateDetail(`checkpoint record ${recordPath} is a symlink loop, not the regular file published at arm time`) };
       }
-      return { status: "failed", reason: "git_failed", detail: truncateDetail(`cannot stat checkpoint record: ${messageOf(error)}`) };
+      return { status: "failed", reason: "checkpoint_record_unreadable", detail: truncateDetail(`cannot stat checkpoint record: ${messageOf(error)}`) };
     }
     if (!recordStat.isFile()) {
       return { status: "failed", reason: "malformed_record", detail: truncateDetail(`checkpoint record ${recordPath} is not a regular file; refusing to read it`) };
@@ -137,7 +135,7 @@ export async function loadGitCheckpoint(
 
     let bytes: Buffer;
     try {
-      const handle = await open(recordPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const handle = await open(recordPath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
       try {
         const opened = await handle.stat();
         if (!opened.isFile()) {
@@ -161,7 +159,7 @@ export async function loadGitCheckpoint(
       if (fsCodeOf(error) === "ELOOP") {
         return { status: "failed", reason: "malformed_record", detail: truncateDetail(`checkpoint record ${recordPath} is a symlink, not the regular file published at arm time`) };
       }
-      return { status: "failed", reason: "git_failed", detail: truncateDetail(`cannot read checkpoint record: ${messageOf(error)}`) };
+      return { status: "failed", reason: "checkpoint_record_unreadable", detail: truncateDetail(`cannot read checkpoint record: ${messageOf(error)}`) };
     }
 
     // Gate 4a: the stored bytes must be exactly the published ones.

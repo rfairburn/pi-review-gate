@@ -47,6 +47,7 @@ export type GitCheckpointFailureReason =
   | "malformed_descriptor"
   | "wrong_repository"
   | "checkpoint_data_missing"
+  | "checkpoint_record_unreadable"
   | "checkpoint_digest_mismatch"
   | "pin_generation_mismatch"
   | "descriptor_record_mismatch"
@@ -89,11 +90,60 @@ export class GitCheckpointError extends Error {
   }
 }
 
+/**
+ * #803: settlement-only provenance for a failed review-evidence capture or
+ * frozen comparison. Set by the producing operation only after its own owned
+ * cleanup was positively confirmed and never for a cancellation. It never
+ * widens `evidenceCaptureFailure` (initial/native capture eligibility): only
+ * the shared review settlement reads it, and only for its own operation.
+ * - `ignore_policy`: the capture could not evaluate the workspace ignore policy.
+ * - `capture_integrity`: capture detected a race or could not represent or verify the state.
+ * - `record_publication`: the capture's own record could not be published.
+ * - `frozen_comparison`: two verified frozen records could not be compared.
+ */
+export type ReviewEvidenceUnavailableStage = "ignore_policy" | "capture_integrity" | "record_publication" | "frozen_comparison";
+
+/**
+ * A refusal derived from the output of a Git command whose close was observed
+ * (`runGit`/`runGitWithInput` resolve only on close). Same reason and message
+ * as an ordinary `GitCheckpointError`; it only lets the frozen comparison tell
+ * a settled refusal apart from a runner rejection (timeout, cap overflow,
+ * spawn or kill), which never proves its child settled (#803).
+ */
+export class SettledGitRefusal extends GitCheckpointError {}
+
+/** A completed capture command explicitly refused a corrupt index. */
+export class SettledGitIndexCorruption extends GitCheckpointError {}
+
 /** Discriminated outcome of every public operation (no silent gaps). */
 export type GitCheckpointResult<T> =
   | { status: "ok"; value: T }
-  | { status: "unsupported"; reason: GitCheckpointUnsupportedReason; detail?: string }
-  | { status: "failed"; reason: GitCheckpointFailureReason; detail?: string; evidenceCaptureFailure?: true };
+  | { status: "unsupported"; reason: GitCheckpointUnsupportedReason; detail?: string;
+      repositoryDiscoveryFailure?: "git_config_invalid"; settledCaptureAuditRefusal?: true }
+  | { status: "failed"; reason: GitCheckpointFailureReason; detail?: string; evidenceCaptureFailure?: true; evidenceUnavailableStage?: ReviewEvidenceUnavailableStage };
+
+/** An advance's outcome plus the two facts its caller must never have to infer
+ * from diagnostic text: WHICH generation the failing check was verifying (our
+ * original owner, or the generation the advance itself composed), and whether
+ * the advance's own cleanup left something behind. Both are set by the check
+ * that produced them. */
+export type CheckpointAdvanceResult<R> = R & {
+  verification?: "original-owner" | "composite";
+  cleanupUnconfirmed?: string;
+};
+
+/** Run an advance's own cleanup around an already-failed result, carrying any
+ * refusal or throw in a separate field instead of replacing the original
+ * failure (or swallowing it). The caller keeps the original result. */
+export async function preserveAdvanceFailure<R>(
+  result: CheckpointAdvanceResult<R>,
+  cleanup: () => Promise<string | undefined>,
+): Promise<CheckpointAdvanceResult<R>> {
+  let detail: string | undefined;
+  try { detail = await cleanup(); }
+  catch (error) { detail = messageOf(error); }
+  return detail === undefined ? result : { ...result, cleanupUnconfirmed: truncateDetail(detail) };
+}
 
 export function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw abortError(signal);

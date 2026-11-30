@@ -130,13 +130,15 @@ test("shared lifecycle guidance is derived from the wake state tables", () => {
   assert.ok(line.includes("Noisy mode additionally triggers RUNNING (steerable) and REVIEWING (steering can supersede review)."));
   assert.ok(line.includes(`${passiveStateList()} remain visible in SubtasksInspect and /subtasks-view but do not trigger turns.`));
   assert.equal(passiveStateList(), "CAPTURING, ACCEPTED, WAITING_TO_LAND, and LANDING");
-  assert.ok(line.includes("there is no need to poll for them"));
+  assert.ok(line.includes("you don't have to poll for them"));
   assert.ok(line.includes("continue other useful work or yield"));
-  assert.ok(line.includes("Keep waiting or repeated monitoring in the background"));
-  assert.ok(line.includes("use a purposeful status check when it informs a decision"));
-  assert.ok(line.includes("do not treat a harmless check alone as a violation to correct"));
+  assert.ok(line.includes("periodic ones, a background monitor, and SubtasksWatch rearmed for a cadence are ordinary supervision"));
+  assert.ok(line.includes("a harmless check alone is never a violation to correct"));
+  assert.ok(line.includes("Use SubtasksInspect whenever a current diagnostic snapshot is useful for a decision, including on a cadence."));
+  assert.ok(line.includes("Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available."));
   assert.ok(!line.includes("DO NOT POLL"), "guidance is advisory rather than a hard polling ban");
   assert.ok(!line.includes("waiting surrogate"), "guidance does not invent a correction-worthy waiting surrogate");
+  assert.ok(!/never (arm|check|inspect)|do not check in|not a recurring heartbeat/i.test(line), "lifecycle guidance forbids no repeated check-in");
   assert.equal(quietTurnWakeStateList(), QUIET_TURN_WAKE_STATE_LABELS.join(", "));
   assert.equal(quietTurnWakeStateList(), "LANDED, REPORTED, FAILED, CONFLICTED");
   assert.equal(interactiveWakeStateList(), "RUNNING and REVIEWING");
@@ -160,9 +162,9 @@ test("terminal wake guidance separates completion/failure/conflict turns from no
   // synchronous landings confirmed by their own tool result.
   assert.ok(line.includes(synchronousLandingNotificationCarveOut()));
   assert.ok(line.includes("Ordinary running/reviewing transitions do so only in noisy mode."));
-  assert.ok(line.includes("a purposeful check is fine"));
-  assert.ok(line.includes("prefer event notifications when sufficient"));
-  assert.ok(line.includes("move repeated monitoring to the background to keep the foreground responsive"));
+  assert.ok(line.includes("purposeful checks are fine, including periodic ones — notifications mean you don't have to poll, not that you must not"));
+  assert.ok(line.includes("Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available"));
+  assert.ok(!line.includes("move repeated monitoring to the background"), "repeat supervision is not framed as something that must leave the foreground");
 });
 
 test("notification mode prose is derived from the policy state lists", () => {
@@ -412,6 +414,8 @@ test("formatWatchEvent renders a deliberate checkpoint for active tasks only", (
   assert.ok(text.startsWith("[pi-review-subtask-watch]"));
   assert.ok(text.includes("The requested one-shot checkpoint for execution exec-w is due while work remains active."));
   assert.ok(text.includes("This is a deliberate checkpoint, not a completion or failure event."));
+  assert.ok(text.includes("a check-in alone is never a reason to steer or correct a worker"));
+  assert.ok(text.includes("Call SubtasksWatch again to arm the next checkpoint — checkpoints on a cadence are fine."));
   assert.ok(text.includes("1 active task(s), revision 3."));
   assert.ok(text.includes("elapsed 1m5s;"));
   assert.ok(!text.includes("Settled"), "settled tasks are omitted from checkpoint text");

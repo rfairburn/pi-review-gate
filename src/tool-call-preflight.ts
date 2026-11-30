@@ -979,7 +979,7 @@ function toolSpecificNextStep(name: string, earlierResultObserved: boolean): str
     case "SubtasksStart":
       return undefined;
     case "SubtasksInspect":
-      return "No inspection snapshot was taken by this member. There is no need to poll when event-driven completion notifications provide the signal; a purposeful status check is fine, or use SubtasksWatch for one decision-relevant, one-shot callback while work continues.";
+      return "No inspection snapshot was taken by this member. Event-driven completion notifications mean you don't have to poll; a purposeful status check is fine whenever it informs a decision, including a periodic one, and SubtasksWatch can arm a future checkpoint while work continues — call it again after it fires to arm the next one.";
     case "ApplyPatch":
       return "Revalidate the intended patch against the current file contents and any prior patch outcome before making further edits.";
     case "bash":

@@ -15,6 +15,17 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.351]
+
+### Changed
+
+- **Orchestration check-ins are optional, not discouraged (#864):** shipped
+  guidance now says notifications make polling optional, and that explicitly
+  rearming one-shot watches and inspecting at intervals are normal. Steer when
+  findings warrant it, not because someone checked in. The foreground advice
+  is about blocking sleeps and loops; watch mechanics and notification delivery
+  are unchanged.
+
 ## [0.1.0-dev.350]
 
 ### Fixed

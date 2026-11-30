@@ -184,6 +184,19 @@ test("early MCP metadata is exactly Pi's registered name, description, and schem
       );
       assert.doesNotMatch(descriptor.description, RETIRED_NATIVE_CAVEATS, `${action}: no transport-specific caveat`);
     }
+    // #864: shared descriptor parity. This canonical description — not Pi-only
+    // prompt guidance — is the wording a host advertises, so the Watch descriptor
+    // itself must state the one-shot mechanics as facts and plainly allow a
+    // cadence of checkpoints. The next test adds metadata parity for the actions
+    // its fixture supplies (Watch included even where its delivery proof refuses);
+    // whether native listTools advertises Watch at all is covered by the Watch
+    // binding test in tests/session-host-native-managed-conversation-owner.test.ts,
+    // which calls the owner's listTools.
+    const watchDescriptor = sharedManagedToolDescriptor("watch");
+    assert.match(watchDescriptor.description, /fires at most once/, "the shared Watch description keeps the one-shot mechanics");
+    assert.match(watchDescriptor.description, /Call it again after it fires to arm the next checkpoint/, "the shared Watch description shows rearming as the normal next step");
+    assert.match(watchDescriptor.description, /checkpoints on a cadence are fine/, "the shared Watch description allows a cadence");
+    assert.doesNotMatch(watchDescriptor.description, /not a recurring heartbeat|never turn it into|only when|never/i, "the shared Watch description states mechanics, not a prohibition");
   } finally {
     await pi.dispose();
   }
@@ -207,6 +220,9 @@ test("proved native metadata equals Pi in every callback state, and reading the 
         for (const action of options.actions) {
           const { name, description, parameters } = native.shared(action);
           assert.deepEqual({ name, description, parameters }, piMetadata(pi, action), `${label} ${action}: proved listing equals Pi`);
+          if (action === "watch") {
+            assert.match(description, /checkpoints on a cadence are fine/, `${label} ${action}: the cadence wording reaches the native listing`);
+          }
           assert.deepEqual({ name, description, parameters }, sharedManagedToolDescriptor(action), `${label} ${action}: proved listing equals early listing`);
         }
         assert.equal(native.sinkCalls, 0, `${label}: listing sends nothing`);
@@ -231,6 +247,7 @@ test("for identical facts, native Start/Add/Watch results use Pi's ordinary word
   const piAdd = wording(expected.add);
   const piWatch = wording(expected.watch!);
   assert.match(piStart, /Completion and meaningful state changes arrive as notifications/, "Pi Start keeps its notification guidance");
+  assert.match(piStart, /periodic SubtasksInspect and a background monitor are ordinary supervision, as is SubtasksWatch rearmed for a cadence when SubtasksWatch is available/, "Pi Start makes periodic Inspect unconditional and names Watch only as an available-tool option, and native Start carries the same text");
   assert.match(piWatch, /one checkpoint notification will trigger a turn\./, "Pi Watch keeps its arm wording");
 
   // #805: Start/Add must not promise notification turns when the owner has no
@@ -261,7 +278,7 @@ test("for identical facts, native Start/Add/Watch results use Pi's ordinary word
         for (const [name, result, pi] of [["Start", results.start, piStart], ["Add", results.add, piAdd]] as const) {
           const text = result.content[0].text as string;
           assert.ok(text.includes(unavailable), `${label}: ${name} says delivery is unavailable`);
-          assert.doesNotMatch(text, /no need to poll|triggers a turn when it/, `${label}: ${name} promises no turn`);
+          assert.doesNotMatch(text, /no need to poll|you don't have to poll for them|triggers a turn when it/, `${label}: ${name} promises no turn`);
           assert.notEqual(wording(result), pi, `${label}: ${name} differs from Pi only by the delivery contract`);
           // Everything before the contract is Pi's text: same acceptance, scheduler, and handles.
           const [piLead] = pi.split("Quiet notification mode is active:");

@@ -197,6 +197,29 @@ test("operation-specific execution tools expose exact durable schemas", () => {
   const watch = executionTool(tools, "SubtasksWatch").parameters;
   assert.deepEqual(watch.required, ["executionId", "after"]);
   assert.match(watch.properties.after.description, /one-shot delay/i);
+  // #864: the Watch card text native MCP `listTools` shows states the one-shot
+  // mechanics as facts and shows a cadence as an ordinary option, never as a
+  // limit on how often a checkpoint may be armed.
+  const watchTool = executionTool(tools, "SubtasksWatch");
+  const watchDescription = String(watchTool.description);
+  assert.match(watchDescription, /fires at most once/, "the Watch description keeps the one-shot mechanics");
+  assert.match(watchDescription, /replaces any prior watch for that execution and an earlier actionable event cancels it/, "the Watch description keeps replacement and cancellation");
+  assert.match(watchDescription, /Call it again after it fires to arm the next checkpoint/, "the Watch description shows rearming as the normal next step");
+  assert.match(watchDescription, /checkpoints on a cadence are fine/, "the Watch description plainly allows a cadence");
+  assert.doesNotMatch(watchDescription, /not a recurring heartbeat|only when|never/i, "the Watch description states mechanics, not a prohibition");
+  const watchSnippet = String(executionTool(tools, "SubtasksWatch").promptSnippet);
+  assert.match(watchSnippet, /fires at most once, so call it again after it fires to arm the next one/);
+  assert.match(watchSnippet, /checkpoints on a cadence are fine/);
+  const inspectSnippet = String(executionTool(tools, "SubtasksInspect").promptSnippet);
+  assert.match(inspectSnippet, /purposeful checks are fine, including periodic ones/);
+  assert.match(inspectSnippet, /Keep blocking sleeps and waiting loops out of the foreground/);
+  assert.doesNotMatch(inspectSnippet, /move repeated monitoring to the background/, "repeat supervision is not framed as something that must leave the foreground");
+  const watchGuideline = String((watchTool.promptGuidelines as string[]).find((guideline: string) => guideline.startsWith("SubtasksWatch returns immediately")));
+  assert.match(watchGuideline, /fires at most once — so call it again to arm the next checkpoint/);
+  assert.match(watchGuideline, /Checking in on a cadence is ordinary supervision/);
+  assert.match(watchGuideline, /a check-in alone is never a violation to correct/);
+  assert.match(watchGuideline, /blocking foreground sleep or waiting loop/);
+  assert.doesNotMatch(watchGuideline, /not a recurring heartbeat|never turn it into|only when a future/, "the watch guideline no longer forbids repeated checks");
   // #53: inspection requires an explicit taskId; the other task-targeted tools
   // keep their optional-ID contract.
   const inspectParams = executionTool(tools, "SubtasksInspect").parameters;
@@ -497,15 +520,16 @@ test("SubtasksWatch replaces an earlier watch and emits one bounded checkpoint w
     assert.equal(replacement.isError, false);
     assert.equal(replacement.details.replaced, true);
     assert.match(replacement.content[0].text, /one checkpoint notification/);
-    assert.match(replacement.content[0].text, /There is no need to poll while it is armed/);
-    assert.match(replacement.content[0].text, /Call SubtasksWatch again after it fires if another checkpoint is useful/);
+    assert.match(replacement.content[0].text, /There is no need to poll while it is armed, and checking in anyway is fine/);
+    assert.match(replacement.content[0].text, /Call SubtasksWatch again after it fires to arm the next checkpoint — checkpoints on a cadence are normal supervision/);
 
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 1_200));
     const watchNotices = notices.filter((notice) => notice.includes("[pi-review-subtask-watch]"));
     assert.equal(watchNotices.length, 1);
     assert.match(watchNotices[0]!, /watched work · (queued|capturing|running)/);
     assert.match(watchNotices[0]!, /controls: inspect yes, steer yes/);
-    assert.match(watchNotices[0]!, /call SubtasksWatch again to request another checkpoint/);
+    assert.match(watchNotices[0]!, /Call SubtasksWatch again to arm the next checkpoint — checkpoints on a cadence are fine/);
+    assert.match(watchNotices[0]!, /a check-in alone is never a reason to steer or correct a worker/);
 
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 1_050));
     assert.equal(notices.filter((notice) => notice.includes("[pi-review-subtask-watch]")).length, 1);
@@ -774,11 +798,12 @@ test("SubtasksStart result explains that queued work may have startup delay", as
   assert.match(result.content[0].text, /Quiet notification mode is active/);
   assert.match(result.content[0].text, /Every task still triggers a turn when it lands/);
   assert.match(result.content[0].text, /Internal progress stays available in SubtasksInspect and \/subtasks-view without triggering turns/);
-  assert.match(result.content[0].text, /there is no need to poll for them/);
-  assert.match(result.content[0].text, /purposeful SubtasksInspect or background monitor is fine/);
-  assert.match(result.content[0].text, /a harmless status check alone is not a violation to correct/);
-  assert.match(result.content[0].text, /avoid a timer, sleep job, or tight repeated inspect loop/);
+  assert.match(result.content[0].text, /you don't have to poll for them/);
+  assert.match(result.content[0].text, /periodic SubtasksInspect and a background monitor are ordinary supervision, as is SubtasksWatch rearmed for a cadence when SubtasksWatch is available/);
+  assert.match(result.content[0].text, /a harmless status check alone is never a violation to correct/);
+  assert.match(result.content[0].text, /Keep blocking sleeps and waiting loops out of the foreground/);
   assert.doesNotMatch(result.content[0].text, /DO NOT POLL/);
+  assert.doesNotMatch(result.content[0].text, /not a recurring heartbeat|never turn it into|only when a future one-shot/, "acceptance prose keeps no prohibition on repeated checks");
   assert.match(result.content[0].text, new RegExp(result.details.tasks[0].taskId));
   assert.match(result.content[0].text, /Task handles \(retain these for SubtasksSteer, SubtasksInterrupt, and SubtasksInspect\)/);
   assert.match(result.content[0].text, /executor assigned; startup in progress/);

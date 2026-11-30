@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import test, { mock } from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
-import { captureWaveBase } from "../src/execution/wave-repository";
+import { captureWaveBase, readWaveCaptureRecord } from "../src/execution/wave-repository";
 import { createWorkerWorktree } from "../src/execution/wave-worktrees";
 import { runWaveWorkerLifecycle } from "../src/execution/wave-worker-lifecycle";
+import { executeWave } from "../src/execution/wave-controller";
 import type { ExecutorAdapter, ExecutorRequest } from "../src/execution/types";
 import { BackgroundExecutionController } from "../src/execution/background-controller";
 import { armReviewResponseExchange, beginAgentRun, createState, recordReviewerFeedback, rememberUserRequest, setReviewWindowCheckpointBaseline } from "../src/state";
@@ -248,11 +249,20 @@ for (const newUnknownObservation of [false, true]) {
 
 // A real git diff child fails only the evidence acquisition command. Parent,
 // candidate/checkpoint, construction, and landing plumbing remain real.
-async function diffRefusal(root: string) {
+// An optional `tamper` moves the given ref to the given commit just before the
+// refusal, so an independent identity gate observes a suspect candidate. With
+// `hold`, the first post-refusal cycle-alias identity read creates `held` and
+// blocks until `release` exists, holding the settlement checks open.
+async function diffRefusal(root: string, tamper?: { ref: string; to: string }, hold = false) {
   const original = (await exec("which", ["git"])).stdout.trim();
   const bin = join(root, "bin"); await mkdir(bin);
   const marker = join(root, "refuse-evidence"); await writeFile(marker, "yes");
-  await writeFile(join(bin, "git"), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --name-only ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then exec '${process.execPath}' -e "process.stdout.write('x'.repeat(70*1024*1024))"; fi\nexec '${original}' "$@"\n`); await chmod(join(bin, "git"), 0o755);
+  const tamperLine = tamper ? `'${original}' update-ref '${tamper.ref}' '${tamper.to}' || exit 91; ` : "";
+  const refused = join(root, "refused"), held = join(root, "held"), release = join(root, "release");
+  const holdLines = hold
+    ? `if [ "$1" = rev-parse ] && [ "$2" = --verify ] && [ -f '${refused}' ] && [ ! -f '${release}' ]; then case "$3" in */review-candidates/*) : > '${held}'; while [ ! -f '${release}' ]; do sleep 0.05; done;; esac; fi\n`
+    : "";
+  await writeFile(join(bin, "git"), `#!/bin/sh\n${holdLines}if [ "$1" = diff ] && [ "$2" = --name-only ] && [ "$3" = -z ] && [ "$4" = --no-renames ] && [ -f '${marker}' ]; then ${tamperLine}: > '${refused}'; exec '${process.execPath}' -e "process.stdout.write('x'.repeat(70*1024*1024))"; fi\nexec '${original}' "$@"\n`); await chmod(join(bin, "git"), 0o755);
   process.env.PATH = `${bin}:${process.env.PATH}`;
   return marker;
 }
@@ -265,10 +275,32 @@ for (const fallback of [false, true]) {
       const warnings: string[] = [];
       const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: false, snapshotFailureFallback: fallback } }, config: config(f.root), onUpdate: update => { if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); } });
       if (!fallback) {
-        assert.equal(result.status, "review_error"); assert.equal(result.acceptedRef, undefined); assert.equal(adapter.turns(), 1); assert.equal(warnings.length, 0);
+        // #803: a handled, warned, recoverable non-landing stop. No reviewer,
+        // no Tools only substitute, no fabricated review cycle or incident.
+        assert.equal(result.status, "review_error"); assert.equal(result.acceptedRef, undefined); assert.equal(result.acceptedCommitSha, undefined);
+        assert.equal(result.unreviewed, undefined); assert.equal(adapter.turns(), 1); assert.equal(warnings.length, 0);
+        assert.deepEqual(result.reviewCycles, []);
+        assert.match(result.error!, /^WARNING: Isolated worktree task observed: review not run\. The candidate review patch could not be acquired \(candidate_changed_paths: output_limit_exceeded\) and the snapshot-failure fallback is Off, so no reviewer and no Tools only substitute ran\. The candidate is unreviewed and will not land\./);
+        assert.ok(result.summary.startsWith(`${result.error!}\n\n`) || result.summary === result.error, "the warning leads the outcome");
+        await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"), "the reviewer is never invoked");
+        await assert.rejects(readFile(join(f.artifactDir, "reviews", f.capture.waveId, "cycle-000001.json"), "utf8"), "no review cycle record");
+        // Retained verified recovery candidate under the canonical checkpoint.
+        const checkpoint = result.checkpoint!;
+        assert.ok(checkpoint.verified); assert.match(result.error!, new RegExp(`retained at recovery checkpoint ${checkpoint.ref}\\.`));
+        assert.equal(await git(f.capture.repositoryPath, "rev-parse", "--verify", checkpoint.ref), checkpoint.commitSha);
+        assert.equal(await git(f.capture.repositoryPath, "show", `${checkpoint.commitSha}:SCRIPT`), "CURRENT-SCRIPT");
+        await assert.rejects(git(f.capture.repositoryPath, "rev-parse", "--verify", `refs/pi-review-gate/waves/${f.capture.waveId}/workers/observed`), "no worker landing ref");
+        const operation = JSON.parse(await readFile(join(f.artifactDir, "operation.json"), "utf8"));
+        assert.equal(operation.state, "paused_recoverable");
+        assert.equal(operation.incidents.filter((incident: { cause: string }) => incident.cause === "review_error").length, 0, "not a reviewer incident");
+        const durable = JSON.parse(await readFile(join(f.artifactDir, "result.json"), "utf8"));
+        assert.equal(durable.status, "review_error"); assert.equal(durable.acceptedRef, undefined); assert.deepEqual(durable.reviewCycles, []);
+        assert.equal(durable.evidenceMethod, undefined); assert.match(durable.summary, /^WARNING: Isolated worktree/);
+        assert.equal(readFileSync(join(f.source, "SCRIPT"), "utf8"), "before\n", "parent untouched");
       } else {
         assert.equal(result.status, "accepted_with_warnings"); assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
         assert.equal(warnings.length, 1); assert.match(warnings[0]!, /^WARNING: Isolated worktree/);
+        assert.match(warnings[0]!, /Candidate review patch acquisition failed \(candidate_changed_paths: output_limit_exceeded\); no exact candidate patch is supplied\./);
         assert.match(result.summary, /WARNING: Isolated worktree.*Tools only \(snapshot-failure fallback\)/);
         const input = (await proof(f.root))[0]!; assert.match(input.prompt, /CURRENT-SCRIPT/); assert.match(input.md, /CURRENT-SCRIPT/); assert.match(input.request, /Tools only \(snapshot-failure fallback\)/);
         assert.match(adapter.feedback[1]!, /Tools only \(snapshot-failure fallback\)/);
@@ -276,6 +308,160 @@ for (const fallback of [false, true]) {
         assert.equal(durable.evidenceMethod, "tool-only-fallback"); assert.match(durable.summary, /WARNING: Isolated worktree/);
       }
     } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+}
+
+// #803: fallback On with no structured observations still takes the existing
+// Tools only fallback: the reviewer receives no snapshot patch and a truthful
+// disclosure that no observations were collected.
+test("actual isolated diff acquisition failure: fallback On without structured observations supplies no snapshot patch", { skip: process.platform === "win32" }, async () => {
+  const f = await fixture(); const oldPath = process.env.PATH;
+  try {
+    await diffRefusal(f.root);
+    installAdapter(async (request, turn) => { if (turn === 1) await writeFile(join(request.cwd, "SCRIPT"), "UNOBSERVED-SCRIPT\n"); });
+    const warnings: string[] = [];
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: false, snapshotFailureFallback: true } }, config: config(f.root), onUpdate: update => { if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); } });
+    const input = (await proof(f.root))[0]!;
+    assert.deepEqual(input.evidence.events, []);
+    assert.doesNotMatch(input.patch, /UNOBSERVED-SCRIPT|diff --git/, "no snapshot/exact patch is supplied");
+    assert.doesNotMatch(input.prompt, /UNOBSERVED-SCRIPT/);
+    assert.match(input.request, /Tools only \(snapshot-failure fallback\)/);
+    assert.match(`${input.prompt}\n${input.md}`, /No structured tool observations were collected for this assessment/);
+    assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
+    assert.equal(result.reviewCycles[0]!.verdict, "pass");
+    assert.match(warnings[0]!, /^WARNING: Isolated worktree.*Tools only \(snapshot-failure fallback\).*candidate_changed_paths: output_limit_exceeded.*No structured tool observations were collected/);
+    assert.equal(result.status, "accepted_with_warnings");
+    assert.match(result.summary, /WARNING: Isolated worktree.*Tools only \(snapshot-failure fallback\)/);
+    // Candidate/alias identity was independently verified around review.
+    assert.equal(await git(f.capture.repositoryPath, "rev-parse", "--verify", result.reviewCycles[0]!.candidateRef), result.reviewCycles[0]!.candidateCommit);
+  } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+
+// #803: actual wave settlement. On lands the Tools only fallback-reviewed
+// candidate with its warning; Off settles a warned non-landing recoverable stop
+// with the verified candidate retained and the parent untouched.
+for (const fallback of [false, true]) {
+  test(`actual wave settlement after isolated diff acquisition failure: fallback ${fallback ? "On" : "Off"}`, { skip: process.platform === "win32" }, async () => {
+    const root = await mkdtemp(join(tmpdir(), "wave-evidence-settle-")); const oldPath = process.env.PATH;
+    try {
+      const source = join(root, "source"); await mkdir(source);
+      await git(source, "init", "-q"); await writeFile(join(source, "SCRIPT"), "before\n");
+      await git(source, "add", "."); await git(source, "commit", "-qm", "fixture");
+      const head = await git(source, "rev-parse", "HEAD");
+      await mkdir(join(root, "artifacts"));
+      const marker = await diffRefusal(root);
+      // The refusal covers review acquisition only: after the fallback review
+      // passed, the confirmation turn lifts it so landing's own planning runs.
+      const adapter = installAdapter(async (request, turn) => {
+        if (turn === 1) await observedWrite(request, "WAVE-SCRIPT\n");
+        if (turn === 2) await rm(marker);
+      });
+      const result = await executeWave({ cwd: source, tasks: [{ ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: false, snapshotFailureFallback: fallback } }],
+        config: config(root), artifactDir: join(root, "artifacts"), waveId: `settle-${fallback ? "on" : "off"}` });
+      const worker = result.taskResults[0]!;
+      assert.equal(await git(source, "rev-parse", "HEAD"), head, "landing never commits in the parent");
+      if (!fallback) {
+        const manifest = JSON.parse(await readFile(join(result.waveRoot, "wave-manifest.json"), "utf8"));
+        assert.equal(manifest.tasks[0].reviewCycle, undefined, "evidence preparation is not a review cycle");
+        assert.equal(worker.status, "review_error"); assert.equal(worker.acceptedRef, undefined); assert.equal(worker.acceptedCommitSha, undefined);
+        assert.deepEqual(worker.reviewCycles ?? [], []); assert.equal(adapter.turns(), 1);
+        assert.match(worker.summary, /^WARNING: Isolated worktree task task-0: review not run\..*snapshot-failure fallback is Off/);
+        assert.equal(result.landing?.status === "landed", false);
+        assert.deepEqual(result.landing?.appliedPaths ?? [], []);
+        assert.equal(readFileSync(join(source, "SCRIPT"), "utf8"), "before\n", "parent untouched");
+        assert.equal(await git(source, "status", "--porcelain"), "");
+        const checkpoint = worker.checkpoint!;
+        assert.ok(checkpoint.verified);
+        const repository = (await readWaveCaptureRecord(result.waveRoot)).repositoryPath;
+        assert.equal(await git(repository, "rev-parse", "--verify", checkpoint.ref), checkpoint.commitSha, "verified recovery candidate retained");
+        assert.equal(await git(repository, "show", `${checkpoint.commitSha}:SCRIPT`), "WAVE-SCRIPT");
+        await assert.rejects(git(repository, "rev-parse", "--verify", `refs/pi-review-gate/waves/${result.waveId}/workers/task-0`), "no worker landing ref");
+        await assert.rejects(readFile(join(root, "proof.jsonl"), "utf8"), "the reviewer is never invoked");
+      } else {
+        assert.equal(worker.status, "accepted_with_warnings");
+        assert.equal(worker.reviewCycles?.at(-1)?.verdict, "pass");
+        assert.match(worker.summary, /WARNING: Isolated worktree.*Tools only \(snapshot-failure fallback\).*candidate_changed_paths: output_limit_exceeded/);
+        assert.equal(result.landing?.status, "landed");
+        assert.equal(readFileSync(join(source, "SCRIPT"), "utf8"), "WAVE-SCRIPT\n");
+      }
+    } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(root, { recursive: true, force: true }); }
+  });
+}
+
+// #803: an independent identity gate stays fail closed under both flags. A
+// cycle alias moved during the refused acquisition is the ordinary blocking
+// identity failure: never the handled Off stop, and never an On fallback
+// warning or reviewer invocation.
+for (const fallback of [false, true]) {
+  test(`fallback ${fallback ? "On" : "Off"} never turns a suspect candidate alias into fallback or the handled review-evidence stop`, { skip: process.platform === "win32" }, async () => {
+    const f = await fixture(); const oldPath = process.env.PATH;
+    try {
+      await diffRefusal(f.root, { ref: `refs/pi-review-gate/waves/${f.capture.waveId}/review-candidates/observed/cycle-000001`, to: f.capture.baseCommit });
+      installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "SUSPECT-SCRIPT\n"); });
+      const warnings: string[] = [];
+      const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: false, snapshotFailureFallback: fallback } }, config: config(f.root),
+        onUpdate: update => { if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); } });
+      assert.equal(result.status, "review_error"); assert.equal(result.acceptedRef, undefined); assert.deepEqual(result.reviewCycles, []);
+      if (!fallback) assert.match(result.summary, /^Review cycle identity could not be verified\./);
+      assert.match(`${result.summary}\n${result.error}`, /Review cycle alias .* points to /);
+      assert.doesNotMatch(`${result.summary}\n${result.error}`, /review not run|WARNING: Isolated worktree|snapshot-failure fallback\)/);
+      assert.deepEqual(warnings, [], "no fallback warning");
+      await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"), "the reviewer is never invoked");
+      assert.equal(readFileSync(join(f.source, "SCRIPT"), "utf8"), "before\n");
+    } finally { process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+  });
+}
+
+// #803: steering or cancellation arriving while post-refusal identity checks
+// are in flight (the Off stop's settlement checks, or the On pre-fallback
+// re-verification) is arbitrated after the review control closes: steering
+// reaches the executor, cancellation settles as cancelled.
+for (const [fallback, arrival, reason] of [
+  [false, "steer", undefined],
+  [false, "cancel", new Error("cancel during held identity check")],
+  [true, "cancel", new Error("cancel during held identity check")],
+  // Any abort reason is valid, including falsy ones; none may be dropped.
+  [true, "cancel with null reason", null],
+  [true, "cancel with NaN reason", NaN],
+] as const) {
+  test(`fallback ${fallback ? "On" : "Off"} honours ${arrival} during post-refusal identity checks`, { skip: process.platform === "win32" }, async () => {
+    const f = await fixture(); const oldPath = process.env.PATH;
+    try {
+      await diffRefusal(f.root, undefined, true);
+      const adapter = installAdapter(async (request, turn) => { if (turn === 1) await observedWrite(request, "HELD-SCRIPT\n"); });
+      const abort = new AbortController();
+      let reviewControl: import("../src/execution/types").ExecutorLiveControl | undefined;
+      const warnings: string[] = [];
+      const running = runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: false, snapshotFailureFallback: fallback } }, config: config(f.root), signal: abort.signal,
+        onUpdate: update => { if (update.reviewEvidenceWarning) warnings.push(update.reviewEvidenceWarning.message); },
+        onLiveControl: control => { if (control?.adapter === "review-gate") reviewControl = control; } });
+      const deadline = Date.now() + 20_000;
+      while (!(await readFile(join(f.root, "held")).then(() => true, () => false))) {
+        assert.ok(Date.now() < deadline, "identity check hold deadline"); await new Promise(done => setTimeout(done, 20));
+      }
+      if (arrival === "steer") {
+        const ack = await reviewControl!.steer!("Also record HELD-STEER in SCRIPT.", "steer-held-1");
+        assert.equal(ack.status, "acknowledged");
+      } else abort.abort(reason);
+      await writeFile(join(f.root, "release"), "yes");
+      const result = await running;
+      assert.equal(result.acceptedRef, undefined); assert.deepEqual(result.reviewCycles, []);
+      assert.equal(readFileSync(join(f.source, "SCRIPT"), "utf8"), "before\n", "parent untouched");
+      if (arrival === "steer") {
+        assert.equal(adapter.turns(), 2, "acknowledged steering reached the executor");
+        assert.match(adapter.feedback[1]!, /\[steer-held-1\] Also record HELD-STEER in SCRIPT\./);
+        // The steered candidate re-enters review and, still Off, stops handled.
+        assert.equal(result.status, "review_error");
+        assert.match(result.error!, /^WARNING: Isolated worktree task observed: review not run\./);
+      } else {
+        assert.equal(result.status, "cancelled"); assert.equal(adapter.turns(), 1);
+        assert.doesNotMatch(`${result.summary}\n${result.error}`, /review not run|snapshot-failure fallback\)/);
+        assert.deepEqual(warnings, [], "no fallback warning");
+        const operation = JSON.parse(await readFile(join(f.artifactDir, "operation.json"), "utf8"));
+        assert.equal(operation.state, "cancelled");
+      }
+      await assert.rejects(readFile(join(f.root, "proof.jsonl"), "utf8"), "the reviewer is never invoked");
+    } finally { await writeFile(join(f.root, "release"), "yes").catch(() => undefined); process.env.PATH = oldPath; mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
   });
 }
 

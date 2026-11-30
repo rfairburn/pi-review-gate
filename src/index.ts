@@ -24,6 +24,7 @@ import {
   closeReviewWindow,
   createState,
   freezeReviewWindowConfig,
+  keepsForwardOnlyRawBasis,
   reconcileRestoredReviewWindows,
   reconcileWindowReviewerSelection,
   rememberUserRequest,
@@ -506,6 +507,9 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   // and onAssociationsChanged below).
   const sessionPersistence = createSessionPersistence({
     pi,
+    // Retirement failures are user-only local warnings on the live session UI
+    // (localUiTarget is assigned below, before any save can run).
+    warnRetirementFailure: (message) => sendLocalWarning(localUiTarget, message),
     state,
     isSessionActive: () => sessionActive,
     associations: () => executionTools?.associations(),
@@ -526,8 +530,8 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // #682: live top-level call policy for sharedManagedTool only; Pi calls keep their tool_call observer.
     liveToolCallAllowed: (toolName) => deferredTools.toolCallAllowed(toolName, false),
     notify: (message) => sendLocalWarning(localUiTarget, message),
-    // The session writer serializes save AND owner retirement. Distinguish its
-    // completed retirement from a standalone controller's bare durable save.
+    // The session writer owns retirement and retries, even when a release fails.
+    // A standalone controller's bare durable save carries no such receipt.
     onAssociationsChanged: () => acknowledgeOwnerRetiringSave(() => sessionPersistence.persistConfirmed()),
     onExpandedViewChanged: async (expanded) => {
       if (!loaded.path) {
@@ -938,8 +942,18 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
         pi,
         state,
         persist: () => sessionPersistence.persist(),
-        isSessionActive: () => sessionActive,
+        // #758: a replacement `session_start` advances the epoch before it swaps
+        // the restored window, so the window and exchange numbers this record names
+        // can still match while the next session is already starting. Recovery is
+        // bound to this restore generation as well as to the exchange.
+        isSessionActive: () => sessionActive && sessionEpoch === restoreSessionEpoch,
         notify: (message) => sendNotice(context ?? pi, message),
+        // #758: a guarded automatic transmission may have been requeued after a
+        // transport refusal and survived a restart. Its response exchange is the
+        // authority that was live when it was recorded, so recovery re-checks it
+        // here instead of steering the model with obsolete feedback.
+        ownsDeliveryContext: ({ windowId, exchangeSequence }) => state.reviewWindow?.id === windowId
+          && state.reviewWindow.activeExchange?.sequence === exchangeSequence,
       });
       if (!damagedReviewRestart) {
         await sendNotice(context ?? pi, `review gate: restored conversation state revision ${restoredRevision}`);
@@ -1061,7 +1075,11 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     const lastReview = window?.reviewHistory.at(-1);
     const response = window?.exchanges.at(-1);
     if (text.trim() && window && !window.activeExchange && lastReview?.verdict === "pass"
-      && response?.causedByReviewSequence === lastReview.sequence && response.reviewResponseMode === "observation") {
+      && response?.causedByReviewSequence === lastReview.sequence && response.reviewResponseMode === "observation"
+      // A Git-loss gap's response exchange has the same pass-loop shape, but its
+      // interval was never measured and the window sits on the forward-only
+      // replacement basis: ordinary rollover stays for every other case.
+      && !keepsForwardOnlyRawBasis(window, currentCwd)) {
       // A finished same-pass loop can remain available for explicit review of
       // unattributed drift, but never supplies approval/context to a new task.
       closeReviewWindow(state, true);
@@ -1276,7 +1294,14 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
   // The coordinator settlement handler (verbatim move): agent_settled is the
   // only boundary where Pi guarantees no automatic continuation remains, so
   // the review window is finalized there and only there.
-  registerHook(pi, "agent_settled", (...args) => reviewTurn.onAgentSettled(args));
+  registerHook(pi, "agent_settled", (...args) => {
+    // #758: the settlement is bound to the session generation it started in. A
+    // replacement `session_start` advances the epoch before it swaps the restored
+    // window, so liveness alone can still read true while a superseded settlement
+    // is saving its `dispatching` record.
+    const settlementEpoch = sessionEpoch;
+    return reviewTurn.onAgentSettled(args, () => sessionActive && sessionEpoch === settlementEpoch);
+  });
 
   // Command-driven reviews bypass before_agent_start. Guard their handlers at
   // registration, before a reviewer, checkpoint, notice or delivery can run.
@@ -1323,6 +1348,21 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     // the settlement input hold, steers the model to pause, and waits for
     // the agent_settled boundary that collects the paused exchange.
     prepareReviewerQuestion: (commandName, ctx) => reviewTurn.prepareReviewerQuestion(commandName, ctx),
+    // #758: the same tracked-writer readiness the automatic settlement gates
+    // before calling runReview. A manual review may move a lost Git before-state
+    // onto a replacement file snapshot only once ShellStart process groups and
+    // delegated subtasks have stopped; while any is running or unverifiable, the
+    // manual run defers that adoption.
+    backgroundWriterReadiness: () => {
+      const background = reviewTurn.currentBackgroundReadiness();
+      return {
+        running: [
+          ...background.running.map((job) => `${job.id}: ${job.label}`),
+          ...executionTools.reviewReadiness().map((task) => `${task.taskId}: ${task.kind} [${task.state}]`),
+        ],
+        unverifiable: background.unverifiable,
+      };
+    },
   });
 
   registerReviewSettings({

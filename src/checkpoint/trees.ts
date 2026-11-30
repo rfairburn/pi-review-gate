@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, messageOf } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, messageOf } from "./errors";
 import { OID_RE_40, OID_RE_64, SCRATCH_SUBDIR, isPathSelected, isSafeRelativePath, type GitCheckpointObjectFormat, type GitCheckpointRecord } from "./record";
 import { ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
@@ -57,7 +57,7 @@ export async function buildArmedTrees(
 
   // Step 1: temp index = base tree.
   let out = await runGit(gitPath, repo.root, ["read-tree", baseTree], { ...spec, extraEnv: { GIT_INDEX_FILE: tempIndexPath } });
-  if (out.code !== 0) throw new GitCheckpointError(`read-tree failed: ${out.stderr}`, "git_failed");
+  if (out.code !== 0) throw new SettledGitRefusal(`read-tree failed: ${out.stderr}`, "git_failed");
 
   // Step 2: apply the staged delta into the temp index.
   const stagedPatch = Buffer.from(record.stagedPatchB64, "base64");
@@ -74,7 +74,7 @@ export async function buildArmedTrees(
   } catch (error) {
     throw error instanceof GitCheckpointError ? error : new GitCheckpointError(messageOf(error), "git_failed");
   }
-  if (writeOut.code !== 0) throw new GitCheckpointError(`write-tree failed: ${writeOut.stderr}`, "git_failed");
+  if (writeOut.code !== 0) throw new SettledGitRefusal(`write-tree failed: ${writeOut.stderr}`, "git_failed");
   const armedIndexTree = writeOut.stdout.toString("utf8").trim();
 
   // Step 3: second temp index = armed index + unstaged delta.
@@ -85,7 +85,7 @@ export async function buildArmedTrees(
   } catch (error) {
     throw error instanceof GitCheckpointError ? error : new GitCheckpointError(messageOf(error), "git_failed");
   }
-  if (wtOut.code !== 0) throw new GitCheckpointError(`read-tree of armed index failed: ${wtOut.stderr}`, "git_failed");
+  if (wtOut.code !== 0) throw new SettledGitRefusal(`read-tree of armed index failed: ${wtOut.stderr}`, "git_failed");
   const unstagedPatch = Buffer.from(record.unstagedPatchB64, "base64");
   if (unstagedPatch.length > 0) {
     const applied = await runGitWithInput(gitPath, repo.root, ["apply", "--cached"], unstagedPatch, spec, { GIT_INDEX_FILE: worktreeIndexPath });
@@ -98,7 +98,7 @@ export async function buildArmedTrees(
   } catch (error) {
     throw error instanceof GitCheckpointError ? error : new GitCheckpointError(messageOf(error), "git_failed");
   }
-  if (writeOut.code !== 0) throw new GitCheckpointError(`write-tree failed: ${writeOut.stderr}`, "git_failed");
+  if (writeOut.code !== 0) throw new SettledGitRefusal(`write-tree failed: ${writeOut.stderr}`, "git_failed");
   const armedWorktreeTree = writeOut.stdout.toString("utf8").trim();
 
   return { scratchDir, tempIndexPath, worktreeIndexPath, armedIndexTree, armedWorktreeTree };

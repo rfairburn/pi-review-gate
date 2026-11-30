@@ -15,6 +15,19 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.352]
+
+### Fixed
+
+- **Review checkpoint failures (#803):** when review snapshot evidence is
+  unavailable, the gate warns and honors the Tools-only fallback setting
+  instead of throwing. Checkpoint cleanup failures no longer discard a valid
+  review. Recovery and landing still require their own verification.
+- **Git/raw review transitions (#758):** a raw review window can still compare
+  against its original snapshot if Git appears. If the Git before-state is lost,
+  the gate records and warns about the gap. A later file snapshot covers only
+  subsequent work.
+
 ## [0.1.0-dev.351]
 
 ### Changed

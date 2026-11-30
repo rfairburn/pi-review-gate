@@ -150,6 +150,13 @@ export interface GitRunOutput {
   code: number;
 }
 
+/** Call only on a completed Git command that reads an index. */
+export function isSettledGitIndexCorruption(out: GitRunOutput): boolean {
+  if (out.code !== 128 || out.stdout.length !== 0) return false;
+  return /^(?:error: bad signature 0x[0-9a-f]{1,8}\r?\n)?fatal: index file corrupt\r?\n?$/u.test(out.stderr)
+    || /^fatal: [^\r\n]+: index file smaller than expected\r?\n?$/u.test(out.stderr);
+}
+
 const STDERR_CAP_BYTES = 8_192;
 
 /**

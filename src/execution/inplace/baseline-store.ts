@@ -53,7 +53,8 @@ export const INPLACE_BASELINE_FILE = "baseline.json";
 export async function persistInPlaceBasis(basis: InPlaceBasis, taskId: string, artifactDir: string): Promise<string> {
   if (basis.mode !== "tool") return persistInPlaceBaseline(basis, taskId, artifactDir);
   const unsigned = { version: 2, taskId, workspaceRoot: basis.workspaceRoot, mode: "tool", capturedAt: basis.capturedAt,
-    ...(basis.fallback ? { fallback: true } : {}) };
+    ...(basis.fallback ? { fallback: true } : {}), ...(basis.reviewDisabled ? { reviewDisabled: true } : {}) };
+  if (basis.fallback && basis.reviewDisabled) throw new Error("InPlace tool basis cannot be both a fallback and a review-disabled basis.");
   const path = join(artifactDir, INPLACE_BASELINE_FILE);
   await atomicWriteExclusive(path, JSON.stringify({ ...unsigned,
     integritySha256: createHash("sha256").update(JSON.stringify(unsigned)).digest("hex"),
@@ -73,11 +74,14 @@ export async function loadInPlaceBasis(taskId: string, artifactDir: string, work
   if (value.taskId !== taskId || value.workspaceRoot !== resolve(workspaceRoot) || value.mode !== "tool"
     || typeof value.capturedAt !== "string" || Number.isNaN(Date.parse(value.capturedAt))
     || (value.fallback !== undefined && value.fallback !== true)
-    || Object.keys(unsigned).some((key) => !["version", "taskId", "workspaceRoot", "mode", "capturedAt", "fallback"].includes(key))
+    || (value.reviewDisabled !== undefined && value.reviewDisabled !== true)
+    || (value.fallback === true && value.reviewDisabled === true)
+    || Object.keys(unsigned).some((key) => !["version", "taskId", "workspaceRoot", "mode", "capturedAt", "fallback", "reviewDisabled"].includes(key))
     || integritySha256 !== createHash("sha256").update(JSON.stringify(unsigned)).digest("hex")) {
     throw new Error("In-place continuation refused: persisted tool basis is malformed, foreign, or tampered.");
   }
-  return { workspaceRoot: value.workspaceRoot, mode: "tool", capturedAt: value.capturedAt, ...(value.fallback ? { fallback: true } : {}) };
+  return { workspaceRoot: value.workspaceRoot, mode: "tool", capturedAt: value.capturedAt,
+    ...(value.fallback ? { fallback: true } : {}), ...(value.reviewDisabled ? { reviewDisabled: true } : {}) };
 }
 
 /** Serialize the launch baseline for durable retention (exact, self-hashed doc). */

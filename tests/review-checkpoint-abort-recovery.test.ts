@@ -746,7 +746,7 @@ test("a genuine no-review artifact-sync failure preserves its error and releases
   } finally { await rm(repo, { recursive: true, force: true }); }
 });
 
-test("recovery cancellation whose release fails stays visible and leaves the pin", { timeout: 15000 }, async (t) => {
+test("recovery cancellation whose release fails stays a cancellation and leaves the pin", { timeout: 15000 }, async (t) => {
   const repo = await initRepo();
   const promptPath = join(repo, "prompt.md");
   const invocationPath = join(repo, "reviewer-invocations.log");
@@ -765,19 +765,29 @@ test("recovery cancellation whose release fails stays visible and leaves the pin
       releases += 1;
       return { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "fixture recovery release uncertainty" };
     });
-    await assert.rejects(
-      runReview({
-        cwd: repo,
-        request: "release failure recovery",
-        before: tool,
-        window,
-        config,
-        signal: controller.signal,
-        evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" },
-      }),
-      /additionally failed to release the ephemeral after-checkpoint.*fixture recovery release uncertainty/,
-      "an unconfirmed recovery release cannot be hidden by cancellation",
-    );
+    const notices: string[] = [];
+    const output = await runReview({
+      cwd: repo,
+      request: "release failure recovery",
+      before: tool,
+      window,
+      config,
+      signal: controller.signal,
+      notify: (message: string): void => { notices.push(message); },
+      evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" },
+    });
+    // Cleanup never replaces a proven cancellation: the deliberate cancellation
+    // keeps its existing aborted result, and the unconfirmed release is a
+    // warning on top of it rather than an extension failure (#803).
+    assert.equal(output.result?.error, "aborted");
+    assert.equal(output.result?.processSettlement, "confirmed");
+    assert.equal(output.reviewedBaseline, undefined, "no recovered basis is promoted");
+    assert.equal(output.bundleDir, undefined);
+    assert.equal(output.error, undefined, "the cleanup problem is not reported as a review error");
+    const warnings = notices.filter((message) => message.startsWith("WARNING: Review checkpoint cleanup:"));
+    assert.equal(warnings.length, 1, `one cleanup warning, got ${JSON.stringify(notices)}`);
+    assert.match(warnings[0]!, /releasing the recovered review checkpoint failed/);
+    assert.match(warnings[0]!, /fixture recovery release uncertainty/);
     assert.equal(releases, 1);
     assert.equal(window.baseline, tool);
     assert.equal(window.activeExchange?.baseline, tool);
@@ -821,11 +831,12 @@ test("a genuine Git baseline failure stays visible even when the same signal abo
     // Real damage: the owned pin is gone. loadGitCheckpoint fails genuinely.
     await git(repo, "update-ref", "-d", baselineRef(baseline));
     const refsBefore = await checkpointRefs(repo);
-    await assert.rejects(
-      runReview({ cwd: repo, request: "control failure", before: baseline, config }),
-      /verifying baseline failed \(pin_ref_missing\)/,
-      "the ordinary control still reports the real Git failure",
-    );
+    // #803 control: without an abort the same damage is a typed evidence
+    // outcome (fallback Off here, so no reviewer runs), never a stack trace.
+    const control = await runReview({ cwd: repo, request: "control failure", before: baseline, config,
+      evidencePolicy: { toolOnly: false, snapshotFailureFallback: false, scope: "primary" } });
+    assert.equal(control.noReviewReason, "snapshot_evidence_unavailable");
+    assert.deepEqual(control.evidenceFailure, { operation: "baseline_verification", reason: "pin_ref_missing" });
     const controller = new AbortController();
     const realLoad = checkpoints.loadReviewCheckpoint;
     t.mock.method(checkpoints, "loadReviewCheckpoint", async (...args: Parameters<typeof realLoad>) => {
@@ -843,7 +854,7 @@ test("a genuine Git baseline failure stays visible even when the same signal abo
   } finally { await rm(repo, { recursive: true, force: true }); }
 });
 
-test("a release failure after a proven cancellation stays an extension-visible failure", async (t) => {
+test("a release failure after a proven cancellation stays a cancellation with a release warning", async (t) => {
   const repo = await initRepo();
   const scope = testCheckpointScope(disposableAgentDir(), "release-uncertainty");
   const promptPath = join(repo, "prompt.md");
@@ -851,6 +862,7 @@ test("a release failure after a proven cancellation stays an extension-visible f
   const config = reviewerConfig(promptPath, invocationPath);
   try {
     const baseline = await unifiedBaseline(repo, scope);
+    const baselineRef = baseline.descriptor.kind === "git" ? baseline.descriptor.checkpoint.ref : undefined;
     await writeFile(join(repo, "changed.txt"), "release failure change\n");
     const controller = new AbortController();
     const realCompare = checkpoints.compareReviewCheckpoints;
@@ -864,13 +876,38 @@ test("a release failure after a proven cancellation stays an extension-visible f
       releases += 1;
       return { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "fixture owned release uncertainty" };
     });
-    await assert.rejects(
-      runReview({ cwd: repo, request: "release failure", before: baseline, config, signal: controller.signal }),
-      /releasing after-checkpoint failed \(raw_checkpoint_failed\): fixture owned release uncertainty/,
-      "a cancellation cannot hide an unconfirmed owned release",
-    );
+    const notices: string[] = [];
+    const output = await runReview({
+      cwd: repo,
+      request: "release failure",
+      before: baseline,
+      config,
+      signal: controller.signal,
+      notify: (message: string): void => { notices.push(message); },
+    });
+    // The proven cancellation is the outcome; the unconfirmed owned release is
+    // reported beside it as a warning, and the record is retained (#803).
+    assert.equal(output.result?.error, "aborted");
+    assert.equal(output.result?.processSettlement, "confirmed");
+    assert.equal(output.reviewedBaseline, undefined);
+    assert.equal(output.bundleDir, undefined);
+    assert.equal(output.error, undefined, "the cleanup problem is not reported as a review error");
+    const warnings = notices.filter((message) => message.startsWith("WARNING: Review checkpoint cleanup:"));
+    assert.equal(warnings.length, 1, `one cleanup warning, got ${JSON.stringify(notices)}`);
+    assert.match(warnings[0]!, /releasing the ephemeral after-checkpoint failed/);
+    assert.match(warnings[0]!, /fixture owned release uncertainty/);
+    // The failed release is honest about what it does not know: it never claims
+    // the record survived, because a failed release outcome cannot establish it.
+    assert.match(warnings[0]!, /The release could not be confirmed/);
+    assert.doesNotMatch(warnings[0]!, /was retained|was not deleted/);
     assert.equal(releases, 1);
     assert.equal(await reviewerRan(invocationPath), false);
+    if (baselineRef !== undefined) {
+      const refs = await checkpointRefs(repo);
+      assert.equal(refs.length, 2, "the release-uncertain after-checkpoint pin is retained for later cleanup");
+      assert.ok(refs.includes(baselineRef), "the owned baseline pin is untouched");
+    }
+    assert.equal((await loadReviewCheckpoint(repo, baseline.descriptor, { scope })).status, "ok", "the original baseline remains loadable");
   } finally { await rm(repo, { recursive: true, force: true }); }
 });
 
@@ -1068,9 +1105,10 @@ test("repeated cancelled prompts followed by a completed review preserve the cum
     wrapper = await blockAfterCheckpointDiff();
     const baselineRefName = baselineRef(baseline);
     const captureSignals: AbortSignal[] = [];
-    const realCapture = checkpoints.captureReviewCheckpoint;
-    t.mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof realCapture>) => {
-      const signal = args[2]?.signal;
+    // #758: settlement binds its after-capture to the verified before descriptor.
+    const realCapture = checkpoints.captureReviewAfterCheckpoint;
+    t.mock.method(checkpoints, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof realCapture>) => {
+      const signal = args[3]?.signal;
       assert.ok(signal, "each settlement supplies its owning review signal");
       assert.equal(signal.aborted, false, "new capture never inherits a stale abort");
       captureSignals.push(signal);

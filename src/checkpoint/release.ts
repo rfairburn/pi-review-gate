@@ -5,10 +5,10 @@
  * through proof, deletion, and cleanup.
  */
 
-import { rm, rmdir } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, rm, rmdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
-import { resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { fsCodeOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { OID_RE_40, OID_RE_64, SCRATCH_SUBDIR, checkpointRefForWindow, isSafeArmId, isSafeWindowId } from "./record";
 import { DEFAULT_TIMEOUT_MS, runGit, type GitRunOutput, type GitRunSpec } from "./run-git";
 import { resolveRepo } from "./audit";
@@ -36,6 +36,10 @@ export interface GitCheckpointReleaseOptions extends GitCheckpointOptions {
    * generation fails with `release_owner_stale` and removes nothing.
    */
   armId: string;
+  /** Report unconfirmed removal of this arm's scratch to the caller. */
+  confirmScratchRemoval?: true;
+  /** Reverify the published checkpoint record under the pin lock. */
+  verifyPublishedOwner?: (root: string) => Promise<GitCheckpointResult<unknown>>;
 }
 
 /**
@@ -113,6 +117,7 @@ export async function releaseGitCheckpointPin(
       return resultFromError(error);
     }
     const hadRef = checkOut.code === 0;
+    const armScratch = join(repo.gitDir, SCRATCH_SUBDIR, windowId, `arm-${armId}`);
     if (hadRef) {
       const pinned = checkOut.stdout.toString("utf8").trim();
       if (pinned !== expectedBase) {
@@ -147,6 +152,10 @@ export async function releaseGitCheckpointPin(
       // The per-window lock holds through proof, deletion, AND cleanup; the
       // expected-base CAS alone cannot protect a same-base re-arm.
       await options?.faultHooks?.beforePinReleaseDelete?.();
+      if (options?.verifyPublishedOwner) {
+        const verified = await options.verifyPublishedOwner(repo.root);
+        if (verified.status !== "ok") return verified;
+      }
       let delOut: GitRunOutput;
       try {
         delOut = await runGit(gitPath, repo.root, ["update-ref", "--no-deref", "-m", "prg-git-checkpoint release", "-d", ref, expectedBase], spec);
@@ -176,12 +185,24 @@ export async function releaseGitCheckpointPin(
     } else {
       // Release of an already-gone pin: the window scratch may belong to a
       // live same-id arm, so it is left in place as well.
+      if (options?.confirmScratchRemoval) {
+        const remains = await lstat(armScratch).then(() => true, (error: unknown) => {
+          if (fsCodeOf(error) === "ENOENT") return false;
+          throw error;
+        });
+        if (remains) {
+          return { status: "failed", reason: "cleanup_unconfirmed", detail: "pin was absent; arm scratch was retained without ownership proof" };
+        }
+      }
       return { status: "ok", value: { released: false } };
     }
     await options?.faultHooks?.afterPinReleaseDelete?.();
     // Remove only this arm's record. An older interrupted arm may still
     // have scratch here; neither it nor a later arm is ours to delete.
-    await removeWindowScratch(repo.gitDir, windowId, armId);
+    const scratchRemoved = await removeWindowScratch(armScratch);
+    if (!scratchRemoved && options?.confirmScratchRemoval) {
+      return { status: "failed", reason: "cleanup_unconfirmed", detail: "pin released but arm scratch removal failed" };
+    }
     return { status: "ok", value: { released: hadRef } };
     } finally {
       await unlockPin();
@@ -191,11 +212,12 @@ export async function releaseGitCheckpointPin(
   }
 }
 
-/** Remove the owned scratch directory for a window (idempotent). */
-async function removeWindowScratch(gitDir: string, windowId: string, armId: string): Promise<void> {
-  const windowDir = join(gitDir, SCRATCH_SUBDIR, windowId);
-  try {
-    await rm(join(windowDir, `arm-${armId}`), { recursive: true, force: true });
-    await rmdir(windowDir); // only when no other generation has scratch
-  } catch { /* best effort — release still succeeds if the ref is gone */ }
+/** Remove exactly this arm's scratch directory (idempotent) and drop the shared
+ * window directory only once it is empty. Reports whether the arm removal was
+ * confirmed; the shared parent being nonempty always counts as confirmed. */
+async function removeWindowScratch(armScratch: string): Promise<boolean> {
+  try { await rm(armScratch, { recursive: true, force: true }); }
+  catch { return false; }
+  try { await rmdir(dirname(armScratch)); } catch { /* shared parent may be nonempty */ }
+  return true;
 }

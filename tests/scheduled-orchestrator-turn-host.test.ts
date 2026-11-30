@@ -120,6 +120,8 @@ class HostMachine {
   rejectsEvent: ReadonlySet<string> = new Set();
   /** Whether the host exposes Pi's native tool registry API. */
   exposesToolRegistry = true;
+  /** Local notices matching this predicate fail delivery (other notices stay available). */
+  failsNotice: (message: string) => boolean = () => false;
   private readonly dir: string;
   private readonly sessionFile: string;
   private readonly followUps: MachineMessage[] = [];
@@ -166,6 +168,7 @@ class HostMachine {
         setActiveTools: (names: string[]) => machine.setActive(names),
       } : {}),
       notify(message: string): void {
+        if (machine.failsNotice(message)) throw new Error("injected local notice delivery failure");
         machine.notices.push(message);
       },
       appendEntry(type: string, data: unknown): void {
@@ -259,7 +262,10 @@ class HostMachine {
         getSessionFile: () => this.sessionFile,
         getCwd: () => this.dir,
       },
-      ui: { notify: (message: string) => this.notices.push(message) },
+      ui: { notify: (message: string) => {
+        if (this.failsNotice(message)) throw new Error("injected local notice delivery failure");
+        return this.notices.push(message);
+      } },
     };
   }
 
@@ -961,11 +967,14 @@ test(`a message_start arming failure blocks tool calls and never counts an unrev
       if (results.some((result) => isRecord(result) && result.block === true)) blockedCalls += 1;
     }, variant);
     host = started.machine;
-    // Force the checkpoint capture to fail closed after activation (at
-    // message_start, and on Pi 1.2 already at the custom before_agent_start):
-    // unreadable Git metadata at the workspace root makes the capture refuse
-    // its raw fallback. Delivery itself remains otherwise available.
+    // Force a genuine arming failure after activation (at message_start, and
+    // on Pi 1.2 already at the custom before_agent_start): unreadable Git
+    // metadata at the workspace root makes the capture refuse its raw
+    // fallback, and (#803) the then-required snapshot-failure fallback
+    // notification cannot be delivered, so the fallback is never admitted.
+    // Every other local notice remains available.
     writeFileSync(join(dir, ".git"), `gitdir: ${join(dir, "missing-git-dir")}\n`, "utf8");
+    host.failsNotice = (message) => message.startsWith("WARNING: Review evidence method: Tools only (snapshot-failure fallback)");
     started.advanceMinute();
     await waitForCondition(() => host.sendMessageDeliveries.some((delivery) => delivery.customType === "pi-review-scheduled-orchestrator-turn"));
     await waitForCondition(() => blockedCalls === 1);
@@ -977,6 +986,8 @@ test(`a message_start arming failure blocks tool calls and never counts an unrev
       `blocked by the review/auth fail-closed gate, not merely by tool authorization: ${JSON.stringify(blockReasons)}`);
     assert.ok(host.notices.some((notice) => notice.includes("could not reassert the review baseline")),
       `the message_start arming failure was reported: ${JSON.stringify(host.notices)}`);
+    assert.equal(host.notices.some((notice) => notice.includes("snapshot-failure fallback")), false,
+      "an undelivered fallback notification never admits the fallback");
     assert.equal(readFileSync(editedPath, "utf8"), "before\n", "no unreviewed workspace change escaped the gate");
     assert.equal(invocationCount(started.invocationMarker), 0, "no reviewer pass is fabricated without a baseline");
     const customEvents = host.beforeAgentStartEvents.filter((event) => event.customType !== undefined);
@@ -985,7 +996,7 @@ test(`a message_start arming failure blocks tool calls and never counts an unrev
       // running (as Pi 1.2's runner does); message_start stays the
       // fail-closed fallback that blocked the tool call above.
       assert.equal(customEvents.length, 1);
-      assert.ok(customEvents[0]!.errors.some((error) => error.includes("baseline capture failed")),
+      assert.ok(customEvents[0]!.errors.some((error) => error.includes("injected local notice delivery failure")),
         `the custom before_agent_start arming failure surfaced as a host-reported error: ${JSON.stringify(customEvents)}`);
       assert.equal(customEvents[0]!.results.some(injectedContent), false, "no prompt injection on the failed custom run");
     } else {

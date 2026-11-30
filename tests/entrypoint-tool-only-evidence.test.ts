@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, truncate, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test, { mock } from "node:test";
 import { activate } from "../src/index";
@@ -23,6 +23,7 @@ import { setMenuTuiHost } from "../src/settings/menu";
 import { createTuiSettingsContext, KEY_DOWN, KEY_ENTER } from "./menu-tui-fakes";
 const fsPromises = require("node:fs/promises") as typeof import("node:fs/promises");
 import * as checkpoints from "../src/review-checkpoint";
+import * as checkpointFailures from "../src/review-checkpoint-failure";
 import { SessionStateStore } from "../src/session-state";
 import { DEFAULT_MAX_UNTRACKED_BYTES } from "../src/checkpoint/run-git";
 import { ScheduledTaskRuntime } from "../src/scheduling/dispatcher";
@@ -514,11 +515,13 @@ for (const strategy of ["raw", "git"] as const) {
 
 for (const initial of [true, false]) {
   for (const enabled of [false, true]) {
-    test(`${initial ? "initial" : "settlement"} acquisition failure: fallback ${enabled ? "On preserves evidence with durable truthful basis" : initial ? "Off warns review disabled and continues unreviewed" : "Off blocks"}`, async () => {
+    test(`${initial ? "initial" : "settlement"} acquisition failure: fallback ${enabled ? "On preserves evidence with durable truthful basis" : initial ? "Off warns review disabled and continues unreviewed" : "Off warns and settles unreviewed"}`, async () => {
       const f = await fixture({ snapshotFailureFallback: enabled });
       try {
         if (!initial) { await f.start(); await f.writeScript("CURRENT_WORK_SURVIVES\n"); }
-        const failure = mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
+        // #803: settlement acquires its frozen after-checkpoint separately from arming.
+        const failed = async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const });
+        const failure = initial ? mock.method(checkpoints, "captureReviewCheckpoint", failed) : mock.method(checkpoints, "captureReviewAfterCheckpoint", failed);
         if (initial && !enabled) {
           // #491: explicit Off no longer blocks the prompt. Work continues
           // honestly unreviewed: no Tools only substitute, reviewer, or pass.
@@ -543,13 +546,17 @@ for (const initial of [true, false]) {
           assert.match(f.warnings.join("\n"), /Tools only \(snapshot-failure fallback\)/);
           await f.writeScript("CURRENT_WORK_SURVIVES\n");
         }
-        if (enabled) await f.end();
-        else await assert.rejects(f.end(), /acquisition failed/);
+        // #803: a typed settlement failure warns and settles; it never throws.
+        await f.end();
         failure.mock.restore();
         if (!enabled) {
           await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
-          assert.doesNotMatch(f.rt.notices.join("\n"), /Tools only \(snapshot-failure fallback\)/);
-          assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint");
+          assert.doesNotMatch(f.rt.notices.join("\n"), /Tools only \(snapshot-failure fallback\)|review gate: (passed|reviewer failed|no changes)/);
+          assert.match(f.warnings.at(-1)!, /^WARNING: Review disabled: review snapshot evidence was unavailable \(settlement_capture: patch_too_large\)/);
+          assert.equal(f.rt.sent.length, 0);
+          const window = (await f.restored())!.state.reviewWindow!;
+          assert.equal(window.baseline?.kind, "checkpoint");
+          assert.equal(window.reviewHistory.length, 0, "no result is invented");
           return;
         }
         assert.equal(await readFile(f.calls, "utf8"), "1");
@@ -575,7 +582,7 @@ for (const reason of ["aborted", "checkpoint_digest_mismatch", "capture_inconsis
     try {
       await f.start();
       await f.writeScript("MUST_STAY_PENDING\n");
-      mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason }));
+      mock.method(checkpoints, "captureReviewAfterCheckpoint", async () => ({ status: "failed" as const, reason }));
       await assert.rejects(f.end(), /capturing after-checkpoint failed/);
       await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
       assert.doesNotMatch(f.rt.notices.join("\n"), /Tools only \(snapshot-failure fallback\)/);
@@ -707,17 +714,16 @@ test("explicit fallback Off: re-arming the review-disabled turn before settlemen
   } finally { await f.dispose(); }
 });
 
-for (const boundary of ["warning", "cancelled", "ineligible"] as const) {
-  test(`explicit fallback Off still blocks the prompt on ${boundary === "warning" ? "a failed mandatory warning" : boundary === "cancelled" ? "cancellation" : "an ineligible capture failure"}`, async () => {
+for (const boundary of ["warning", "cancelled"] as const) {
+  test(`explicit fallback Off still blocks the prompt on ${boundary === "warning" ? "a failed mandatory warning" : "cancellation"}`, async () => {
     const f = await fixture({ snapshotFailureFallback: false });
     try {
       const controller = new AbortController();
       mock.method(checkpoints, "captureReviewCheckpoint", async () => {
         if (boundary === "cancelled") controller.abort(new Error("cancelled during baseline capture"));
-        return boundary === "ineligible"
-          ? { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "injected storage failure" }
-          : { status: "failed" as const, reason: "untracked_too_large" as const, detail: "injected eligible failure", evidenceCaptureFailure: true as const };
+        return { status: "failed" as const, reason: "untracked_too_large" as const, detail: "injected eligible failure", evidenceCaptureFailure: true as const };
       });
+      const remembered = mock.method(checkpointFailures, "rememberReviewCheckpointFailure");
       if (boundary === "warning") {
         const notify = f.rt.ctx.ui.notify;
         mock.method(f.rt.ctx.ui, "notify", (message: string, type?: unknown) => {
@@ -727,9 +733,8 @@ for (const boundary of ["warning", "cancelled", "ineligible"] as const) {
       }
       await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: "change SCRIPT" }, f.rt.ctx);
       await assert.rejects(trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd, signal: controller.signal }, f.rt.ctx),
-        boundary === "warning" ? /injected review-disabled warning failure/
-          : boundary === "cancelled" ? /baseline capture failed \(untracked_too_large\)/
-            : /baseline capture failed \(raw_checkpoint_failed\)/);
+        boundary === "warning" ? /injected review-disabled warning failure/ : /baseline capture failed \(untracked_too_large\)/);
+      assert.equal(remembered.mock.callCount(), 0, "a blocked start queues no failure");
       assert.equal(f.warnings.filter((warning) => warning.startsWith("WARNING: Review disabled")).length, 0);
       assert.doesNotMatch(f.warnings.join("\n"), /snapshot-failure fallback\)/);
       assert.equal((await f.restored())!.state.reviewWindow?.baseline, undefined);
@@ -743,64 +748,474 @@ for (const boundary of ["warning", "cancelled", "ineligible"] as const) {
   });
 }
 
-test("actual raw content-open failure qualifies; raw storage and record-publication failures do not", async () => {
-  for (const stage of ["content", "storage", "publication"] as const) {
-    const f = await fixture({ snapshotFailureFallback: true });
+// #803: with fallback Off, every non-cancelled initial capture failure class —
+// not only acquisition — takes the same mandatory review-disabled path, with its
+// bounded cause, a queued originating failure, and no re-arm before settlement.
+for (const failure of ["ineligible", "unsupported", "rejection"] as const) {
+  test(`explicit fallback Off: ${failure} initial capture failure warns review disabled, queues it, and retries only on the next fresh prompt`, async () => {
+    const f = await fixture({ snapshotFailureFallback: false });
     try {
-      const open = fsPromises.open;
-      const mkdirOriginal = fsPromises.mkdir;
-      const rename = fsPromises.rename;
-      if (stage === "content") mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
-        if (String(args[0]) === join(f.cwd, "SCRIPT")) throw Object.assign(new Error("injected acquisition EACCES"), { code: "EACCES" });
-        return open(...args);
-      });
-      if (stage === "storage") mock.method(fsPromises, "mkdir", async (...args: Parameters<typeof mkdirOriginal>) => {
-        if (String(args[0]).includes("/checkpoints")) throw Object.assign(new Error("injected storage EACCES"), { code: "EACCES" });
-        return mkdirOriginal(...args);
-      });
-      if (stage === "publication") mock.method(fsPromises, "rename", async (...args: Parameters<typeof rename>) => {
-        if (String(args[1]).endsWith("/record.json")) throw Object.assign(new Error("injected publication EIO"), { code: "EIO" });
-        return rename(...args);
-      });
-      if (stage !== "content") {
-        await assert.rejects(f.start(), /baseline capture failed/);
-        assert.equal(f.warnings.length, 0);
-        continue;
-      }
-      await f.start();
-      assert.ok(f.warnings.some((warning) => warning.includes("Tools only (snapshot-failure fallback)")));
-      mock.restoreAll();
-      // #465: the eligible fallback applies Tools only for the session; a
-      // repaired workspace is not re-captured until a new session.
+      let fail = true;
       const capture = checkpoints.captureReviewCheckpoint;
-      const retries = mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof capture>) => capture(...args));
-      await f.writeScript("REAL_CAPTURE_FALLBACK_WORK\n");
+      const attempts = mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof capture>) => {
+        if (!fail) return capture(...args);
+        if (failure === "rejection") throw new Error("injected capture rejection\nsecond line");
+        return failure === "unsupported"
+          ? { status: "unsupported" as const, reason: "submodule_tracked" as const, detail: "injected unsupported" }
+          : { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "injected storage failure" };
+      });
+      const queued: Array<{ window: unknown; detail: string }> = [];
+      const remember = checkpointFailures.rememberReviewCheckpointFailure;
+      mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+        queued.push({ window, detail });
+        return remember(window, detail);
+      });
+      const disabled = () => f.warnings.filter((warning) => warning.startsWith("WARNING: Review disabled for this turn"));
+      await trigger(f.rt.hooks, "agent_start", { type: "agent_start" }, f.rt.ctx);
+      await f.start();
+      const cause = failure === "rejection" ? /Cause: baseline capture failed \(rejected\): injected capture rejection second line\./
+        : failure === "unsupported" ? /Cause: baseline capture failed \(submodule_tracked\): injected unsupported\./
+          : /Cause: baseline capture failed \(raw_checkpoint_failed\): injected storage failure\./;
+      assert.equal(disabled().length, 1);
+      assert.match(disabled()[0]!, cause);
+      assert.match(disabled()[0]!, /snapshot-failure fallback is Off/);
+      assert.match(disabled()[0]!, /No snapshot coverage is available/);
+      assert.match(disabled()[0]!, /will not be reviewed or reported as reviewed/);
+      assert.doesNotMatch(disabled()[0]!, /\n/);
+      assert.doesNotMatch(disabled()[0]!, REVIEWER_PROSE);
+      assert.doesNotMatch(f.warnings.join("\n"), /Tools only \(snapshot-failure fallback\)/);
+      assert.deepEqual(f.modelInputs, [], "the warning is local only");
+      assert.equal(queued.length, 1);
+      assert.match(queued[0]!.detail, /^baseline capture failed \(/);
+      assert.equal(checkpointFailures.reviewCheckpointFailureFor(queued[0]!.window as Parameters<typeof remember>[0]), queued[0]!.detail);
+      const restored = (await f.restored())!.state;
+      assert.equal(restored.reviewWindow?.baseline, undefined, "no Tools only substitute baseline");
+      assert.equal(restored.primarySnapshotFallback, undefined, "nothing latches");
+      assert.doesNotMatch(JSON.stringify(restored), /injected/, "the queued failure is runtime-only, not persisted");
+      await f.writeScript("UNREVIEWED_WORK\n");
+      // Repaired mid-turn: re-arming the same window still never captures.
+      fail = false;
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      assert.equal(attempts.mock.callCount(), 1, "no re-arm before settlement");
+      assert.equal(disabled().length, 1);
       await f.end();
-      assert.equal(await readFile(f.calls, "utf8"), "1");
-      assert.equal(retries.mock.callCount(), 0, "no snapshot retry after the session fallback");
-      assert.match(f.rt.sent[0]!.message, /Review evidence method: Tools only \(snapshot-failure fallback\)/);
-      const latched = (await f.restored())!.state.reviewWindow!.baseline;
-      assert.ok(latched?.kind === "tool" && latched.fallback);
-      assert.doesNotMatch(f.warnings.join("\n"), /Snapshot capture recovered/);
-      assert.equal(f.warnings.filter((warning) => warning.includes("snapshot-failure fallback")).length, 1);
+      await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, "no reviewer runs");
+      assert.equal((await f.restored())!.state.reviewWindow, undefined);
+      await f.start("fresh prompt after repair");
+      assert.equal(attempts.mock.callCount(), 2, "the next fresh prompt tries a snapshot again");
+      assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint");
+      assert.equal(queued.length, 1, "a successful capture queues nothing");
     } finally { await f.dispose(); }
-  }
-});
+  });
+}
 
-test("fallback cannot rescue a damaged existing baseline or a reviewer error", async () => {
+/** This fixture's raw checkpoint directory in the shared test agent store. */
+async function rawRecordDirectories(cwd: string): Promise<string[]> {
+  const scope = { agentDir: testAgentDir, sessionId: "primary-evidence" };
+  const workspace = dirname(dirname(checkpoints.rawReviewCheckpointRecordPath(scope, await realpath(cwd), { windowId: "w", owner: "o" })));
+  try { return (await readdir(workspace)).sort(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+}
+
+// #803: actual raw capture failures at the content, storage and record-
+// publication stages all take the initial fallback (On) or the review-disabled
+// path (Off). The capture's own owned-record cleanup still runs: no partial or
+// unpublished record remains in the session store.
+for (const enabled of [true, false]) {
+  test(`actual raw content, storage and publication capture failures with fallback ${enabled ? "On" : "Off"} ${enabled ? "fall back to Tools only once" : "disable review"} and leave no owned record`, async () => {
+    for (const stage of ["content", "storage", "publication"] as const) {
+      const f = await fixture({ snapshotFailureFallback: enabled });
+      try {
+        const open = fsPromises.open;
+        const mkdirOriginal = fsPromises.mkdir;
+        const rename = fsPromises.rename;
+        if (stage === "content") mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
+          if (String(args[0]) === join(f.cwd, "SCRIPT")) throw Object.assign(new Error("injected acquisition EACCES"), { code: "EACCES" });
+          return open(...args);
+        });
+        if (stage === "storage") mock.method(fsPromises, "mkdir", async (...args: Parameters<typeof mkdirOriginal>) => {
+          if (String(args[0]).includes("/checkpoints")) throw Object.assign(new Error("injected storage EACCES"), { code: "EACCES" });
+          return mkdirOriginal(...args);
+        });
+        if (stage === "publication") mock.method(fsPromises, "rename", async (...args: Parameters<typeof rename>) => {
+          if (String(args[1]).endsWith("/record.json")) throw Object.assign(new Error("injected publication EIO"), { code: "EIO" });
+          return rename(...args);
+        });
+        const queued: string[] = [];
+        const remember = checkpointFailures.rememberReviewCheckpointFailure;
+        mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+          queued.push(detail);
+          return remember(window, detail);
+        });
+        await f.start();
+        assert.deepEqual(await rawRecordDirectories(f.cwd), [], `${stage}: no owned record remains after the failed capture`);
+        assert.equal(queued.length, 1, `${stage}: the originating failure is queued once`);
+        assert.match(queued[0]!, /^baseline capture failed \(raw_checkpoint_failed\): /);
+        if (stage === "storage") assert.match(queued[0]!, /injected storage EACCES/);
+        if (stage === "publication") assert.match(queued[0]!, /injected publication EIO/);
+        if (!enabled) {
+          assert.equal(f.warnings.filter((warning) => warning.startsWith("WARNING: Review disabled for this turn")).length, 1);
+          assert.doesNotMatch(f.warnings.join("\n"), /snapshot-failure fallback\)/);
+          assert.equal((await f.restored())!.state.reviewWindow?.baseline, undefined);
+          assert.equal((await f.restored())!.state.primarySnapshotFallback, undefined);
+          continue;
+        }
+        const fallback = f.warnings.filter((warning) => warning.includes("Tools only (snapshot-failure fallback)"));
+        assert.equal(fallback.length, 1, `${stage}: one prominent local fallback warning`);
+        assert.ok(fallback[0]!.startsWith("WARNING: Review evidence method: Tools only (snapshot-failure fallback)."));
+        assert.match(fallback[0]!, /Cause: baseline capture failed \(raw_checkpoint_failed\)/);
+        assert.match(fallback[0]!, /No snapshot coverage is available/);
+        assert.match(fallback[0]!, /rest of this session; snapshot capture is not retried/, "the latch transition is disclosed");
+        assert.doesNotMatch(fallback[0]!, REVIEWER_PROSE);
+        const latched = (await f.restored())!.state;
+        assert.equal(latched.primarySnapshotFallback, undefined, "the session latch is runtime-only");
+        assert.ok(latched.reviewWindow!.baseline?.kind === "tool" && latched.reviewWindow!.baseline.fallback);
+        mock.restoreAll();
+        // #465: the fallback applies Tools only for the session; a repaired
+        // workspace is not re-captured until a new session.
+        const capture = checkpoints.captureReviewCheckpoint;
+        const retries = mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof capture>) => capture(...args));
+        const laterQueued = mock.method(checkpointFailures, "rememberReviewCheckpointFailure");
+        await f.writeScript("REAL_CAPTURE_FALLBACK_WORK\n");
+        await f.end();
+        assert.equal(await readFile(f.calls, "utf8"), "1");
+        await f.start("later prompt under the session latch");
+        assert.equal(retries.mock.callCount(), 0, "no snapshot retry after the session fallback");
+        assert.equal(laterQueued.mock.callCount(), 0, "the later latch alone queues no fresh fallback failure");
+        assert.equal(f.warnings.filter((warning) => warning.startsWith("WARNING: Review evidence method: Tools only (snapshot-failure fallback). The workspace snapshot could not be captured")).length, 1);
+        assert.deepEqual(await rawRecordDirectories(f.cwd), []);
+      } finally { await f.dispose(); }
+    }
+  });
+}
+
+test("fallback cannot rescue a reviewer error; a damaged existing baseline is never trusted as fallback basis", async () => {
   const f = await fixture({ snapshotFailureFallback: true });
   try {
     await f.start();
     await f.writeScript("PENDING\n");
-    const loaded = mock.method(checkpoints, "loadReviewCheckpoint", async () => ({ status: "failed" as const, reason: "checkpoint_digest_mismatch" as const }));
-    await assert.rejects(f.end(), /verifying baseline/);
-    assert.doesNotMatch(f.rt.notices.join("\n"), /Tools only \(snapshot-failure fallback\)/);
-    loaded.mock.restore();
-    mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> => ({ reviewerId: request.id, verdict: "error", summary: "injected reviewer failure", findings: [], error: "invalid_output" }));
+    const reviewer = mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> => ({ reviewerId: request.id, verdict: "error", summary: "injected reviewer failure", findings: [], error: "invalid_output" }));
     await f.commands.get("review-now")!("", f.rt.ctx);
     assert.match(f.rt.sent[0]!.message, /injected reviewer failure/);
     assert.doesNotMatch(f.rt.sent[0]!.message, /Tools only \(snapshot-failure fallback\)/);
     assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint");
+    reviewer.mock.restore();
+    // #803: a typed damaged-baseline verification failure settles through the
+    // disclosed fallback with a fresh tool basis, never the damaged record.
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await f.writeScript("PENDING_AFTER_DAMAGE\n");
+    const loaded = mock.method(checkpoints, "loadReviewCheckpoint", async () => ({ status: "failed" as const, reason: "checkpoint_digest_mismatch" as const }));
+    await f.end();
+    loaded.mock.restore();
+    const warning = f.warnings.find((message) => message.includes("Tools only (snapshot-failure fallback)"));
+    assert.ok(warning);
+    assert.match(warning, /Cause: (re-)?verifying baseline failed \(checkpoint_digest_mismatch\)/);
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+    assert.match(f.rt.sent.at(-1)!.message, /Tools only \(snapshot-failure fallback\)/);
+    const baseline = (await f.restored())!.state.reviewWindow!.baseline;
+    assert.ok(baseline?.kind === "tool" && baseline.fallback, "never the damaged checkpoint");
+  } finally { await f.dispose(); }
+});
+
+// #803: fallback Off typed settlement outcomes over the real hooks and manual
+// commands: a local review-disabled warning, never a pass, no-change close or
+// reviewer error, and the window, obligation and history are kept.
+test("fallback Off unavailable evidence settles automatic, /review-now and /ask-reviewer without a fabricated outcome", async () => {
+  const f = await fixture({ snapshotFailureFallback: false });
+  try {
+    await f.start();
+    await f.writeScript("UNREVIEWED_OFF_WORK\n");
+    const afterCapture = mock.method(checkpoints, "captureReviewAfterCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
+    const disabled = () => f.warnings.filter((warning) => warning.startsWith("WARNING: Review disabled: review snapshot evidence was unavailable (settlement_capture: patch_too_large)"));
+    const fabricated = /review gate: (passed|reviewer failed|no changes detected|changes requested)|ask-reviewer failed/;
+    await f.end();
+    assert.equal(disabled().length, 1, "the automatic settlement warns through the local warning sink");
+    await f.commands.get("review-now")!("", f.rt.ctx);
+    assert.equal(disabled().length, 2);
+    assert.match(f.rt.notices.at(-1)!, /^review gate: \/review-now ran no reviewer because review snapshot evidence was unavailable/);
+    await f.commands.get("ask-reviewer")!("is this safe?", f.rt.ctx);
+    assert.equal(disabled().length, 3);
+    assert.match(f.rt.notices.at(-1)!, /^review gate: \/ask-reviewer ran no reviewer because review snapshot evidence was unavailable/);
+    assert.equal(afterCapture.mock.callCount(), 3);
+    assert.doesNotMatch(f.rt.notices.join("\n"), fabricated);
+    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, "no reviewer runs");
+    assert.equal(f.rt.sent.length, 0);
+    assert.deepEqual(f.modelInputs, []);
+    const window = (await f.restored())!.state.reviewWindow!;
+    assert.equal(window.baseline?.kind, "checkpoint", "the obligation keeps its own basis");
+    assert.equal(window.reviewHistory.length, 0, "no result is invented");
+    assert.ok(window.evidence.events.length > 0, "retained tool evidence is kept");
+    // Once evidence is available again, the same window reviews normally.
+    afterCapture.mock.restore();
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await f.writeScript("REVIEWED_AFTER_REPAIR\n");
+    await f.end();
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+    assert.match(await readFile(f.prompt, "utf8"), /UNREVIEWED_OFF_WORK|REVIEWED_AFTER_REPAIR/);
+  } finally { await f.dispose(); }
+});
+
+test("a queued fallback Off settings capture failure skips exactly one automatic settlement without a rebase", async () => {
+  const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: false });
+  try {
+    await f.start();
+    await f.writeScript("TOOLS_ONLY_WORK\n");
+    await f.end();
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+    const queued: Array<Parameters<typeof checkpointFailures.rememberReviewCheckpointFailure>[0]> = [];
+    const remember = checkpointFailures.rememberReviewCheckpointFailure;
+    mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+      queued.push(window);
+      return remember(window, detail);
+    });
+    const capture = mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "capture_inconsistent" as const, detail: "injected race" }));
+    await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+    assert.equal(queued.length, 1);
+    const before = (await f.restored())!.state.reviewWindow!;
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await f.writeScript("UNREVIEWED_AFTER_TRANSITION\n");
+    await f.end();
+    assert.equal(capture.mock.callCount(), 1, "the skipped settlement captures no new baseline");
+    assert.equal(await readFile(f.calls, "utf8"), "1", "no reviewer runs for the skipped settlement");
+    assert.match(f.warnings.at(-1)!, /^WARNING: Review disabled: review snapshot evidence was unavailable \(checkpoint_capture: capture_inconsistent\) and the snapshot-failure fallback is Off\. Cause: Primary Tools only → Tools \+ workspace changes snapshot baseline capture failed \(capture_inconsistent\): injected race\./);
+    assert.doesNotMatch(f.rt.notices.slice(-3).join("\n"), /review gate: (passed|reviewer failed|no changes detected)/);
+    assert.equal(checkpointFailures.reviewCheckpointFailureFor(queued[0]), undefined, "the queued failure is consumed");
+    const after = (await f.restored())!.state.reviewWindow!;
+    assert.deepEqual(after.baseline, before.baseline, "no substitute or rebase");
+    assert.deepEqual(after.reviewHistory, before.reviewHistory);
+    // The next settlement is ordinary again: the tool basis retries capture.
+    capture.mock.restore();
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await f.writeScript("REVIEWED_AGAIN\n");
+    await f.end();
+    assert.equal(await readFile(f.calls, "utf8"), "2");
+  } finally { await f.dispose(); }
+});
+
+/** Queue a fallback Off Tools only → Tools + workspace changes capture failure
+ * on a reviewed window; returns the live window the record is keyed by. */
+async function queueOffTransitionFailure(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.start();
+  await f.writeScript("TOOLS_ONLY_WORK\n");
+  await f.end();
+  assert.equal(await readFile(f.calls, "utf8"), "1");
+  const queued: Array<Parameters<typeof checkpointFailures.rememberReviewCheckpointFailure>[0]> = [];
+  const remember = checkpointFailures.rememberReviewCheckpointFailure;
+  mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+    queued.push(window);
+    return remember(window, detail);
+  });
+  const capture = mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "capture_inconsistent" as const, detail: "injected race" }));
+  await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+  assert.equal(queued.length, 1);
+  assert.ok(checkpointFailures.reviewCheckpointFailureFor(queued[0]));
+  return { window: queued[0]!, capture };
+}
+
+test("a queued fallback Off settings failure: /ask-reviewer honors it unconsumed; /review-now settles it without a replacement or reviewer", async () => {
+  const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: false });
+  try {
+    const { window, capture } = await queueOffTransitionFailure(f);
+    const before = (await f.restored())!.state.reviewWindow!;
+    const disabled = () => f.warnings.filter((warning) => warning.startsWith("WARNING: Review disabled: review snapshot evidence was unavailable (checkpoint_capture: capture_inconsistent)"));
+    await f.commands.get("ask-reviewer")!("is this safe?", f.rt.ctx);
+    assert.match(f.rt.notices.at(-1)!, /^review gate: \/ask-reviewer ran no reviewer/);
+    assert.equal(disabled().length, 1);
+    assert.ok(checkpointFailures.reviewCheckpointFailureFor(window), "a question never consumes the queued failure");
+    await f.commands.get("review-now")!("", f.rt.ctx);
+    assert.match(f.rt.notices.at(-1)!, /^review gate: \/review-now ran no reviewer/);
+    assert.equal(disabled().length, 2);
+    assert.equal(checkpointFailures.reviewCheckpointFailureFor(window), undefined, "the manual settlement consumes it");
+    assert.equal(capture.mock.callCount(), 1, "no replacement capture by the question or manual review");
+    assert.equal(await readFile(f.calls, "utf8"), "1", "no reviewer runs");
+    assert.doesNotMatch(f.rt.notices.join("\n"), /review gate: (reviewer failed|no changes detected)|ask-reviewer failed/);
+    const after = (await f.restored())!.state.reviewWindow!;
+    assert.deepEqual(after.baseline, before.baseline, "no substitute or rebase");
+    assert.deepEqual(after.reviewHistory, before.reviewHistory);
+  } finally { await f.dispose(); }
+});
+
+test("a rejecting review-disabled warning keeps the queued failure and does not strand held user input", async () => {
+  const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: false });
+  try {
+    const { window } = await queueOffTransitionFailure(f);
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await f.writeScript("UNREVIEWED_AFTER_TRANSITION\n");
+    const notify = f.rt.ctx.ui.notify as (message: string, type?: unknown) => unknown;
+    let rejected = 0;
+    f.rt.ctx.ui.notify = (async (message: string, type?: unknown) => {
+      if (message.startsWith("WARNING: Review disabled: review snapshot evidence was unavailable (checkpoint_capture")) {
+        rejected += 1;
+        // Input arrives while the owned review holds settlement input.
+        await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: "HELD_DURING_WARNING" }, f.rt.ctx);
+        throw new Error("injected warning transport failure");
+      }
+      return notify(message, type);
+    }) as unknown as typeof f.rt.ctx.ui.notify;
+    await assert.rejects(f.end(), /injected warning transport failure/);
+    f.rt.ctx.ui.notify = notify as typeof f.rt.ctx.ui.notify;
+    assert.equal(rejected, 1);
+    assert.ok(checkpointFailures.reviewCheckpointFailureFor(window), "the failure stays queued");
+    assert.ok(f.rt.sent.some((entry) => entry.message === "HELD_DURING_WARNING"), "held input is released");
+    const state = (await f.restored())!.state;
+    assert.deepEqual(state.queuedUserInputsDuringReview, []);
+    assert.equal(state.reviewInProgress, false);
+    assert.equal(await readFile(f.calls, "utf8"), "1", "no reviewer runs");
+    // The next settlement handles and consumes it through the same path.
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await f.end();
+    assert.match(f.warnings.at(-1)!, /^WARNING: Review disabled: review snapshot evidence was unavailable \(checkpoint_capture: capture_inconsistent\)/);
+    assert.equal(checkpointFailures.reviewCheckpointFailureFor(window), undefined);
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+  } finally { await f.dispose(); }
+});
+
+test("/ask-reviewer cancelled during status cleanup after unavailable evidence completes as a cancellation", async () => {
+  const f = await fixture({ snapshotFailureFallback: false });
+  try {
+    await f.start();
+    await f.writeScript("QUESTION_WORK\n");
+    mock.method(checkpoints, "captureReviewAfterCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
+    await f.end();
+    const controller = new AbortController();
+    const ui = { ...f.rt.ctx.ui, setStatus: (key: string, text: string | undefined) => {
+      // The shared question has already returned when its status clears.
+      if (key === "review-gate" && text === undefined) controller.abort("escape");
+    } };
+    const noticeCount = f.rt.notices.length;
+    await f.commands.get("ask-reviewer")!("is this safe?", { ...f.rt.ctx, ui, signal: controller.signal });
+    assert.ok(controller.signal.aborted);
+    const added = f.rt.notices.slice(noticeCount).join("\n");
+    assert.match(added, /cancel/i);
+    assert.doesNotMatch(added, /ran no reviewer|reviewer failed|ask-reviewer failed/);
+    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
+  } finally { await f.dispose(); }
+});
+
+async function settleUntil(condition: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 500 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.ok(condition(), what);
+}
+
+test("a busy /ask-reviewer over an initial fallback Off arm failure warns, runs no reviewer, and leaves the failure queued", async () => {
+  const f = await fixture({ snapshotFailureFallback: false });
+  try {
+    const queued: Array<Parameters<typeof checkpointFailures.rememberReviewCheckpointFailure>[0]> = [];
+    const remember = checkpointFailures.rememberReviewCheckpointFailure;
+    mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+      queued.push(window);
+      return remember(window, detail);
+    });
+    const capture = mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "injected storage failure" }));
+    await f.start();
+    assert.equal(queued.length, 1);
+    assert.equal((await f.restored())!.state.reviewWindow!.baseline, undefined);
+    await f.writeScript("UNREVIEWED_BUSY_QUESTION\n");
+    const steering = () => f.rt.sent.filter((entry) => entry.message.startsWith("Reviewer consultation requested"));
+    const question = f.commands.get("ask-reviewer")!("is this safe?", f.rt.ctx);
+    await settleUntil(() => steering().length === 1, "the active turn is asked to pause");
+    await f.end(); // settles the paused turn, then the question proceeds
+    await question;
+    assert.ok(f.warnings.some((warning) => warning.startsWith("WARNING: Review disabled: review snapshot evidence was unavailable (checkpoint_capture: raw_checkpoint_failed)")));
+    assert.match(f.rt.notices.at(-1)!, /^review gate: \/ask-reviewer ran no reviewer/);
+    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, "no reviewer runs");
+    assert.deepEqual(f.rt.sent.filter((entry) => !steering().includes(entry)), [], "no answer is steered into the turn");
+    assert.equal(capture.mock.callCount(), 1, "no replacement capture");
+    assert.ok(checkpointFailures.reviewCheckpointFailureFor(queued[0]), "a question never consumes the queued failure");
+    // The live window: a baseline-less window holding tool evidence is not a
+    // restorable persisted shape (pre-existing persistence invariant).
+    assert.equal(queued[0]!.baseline, undefined, "no basis is installed");
+    assert.equal(queued[0]!.activeExchange?.baseline, undefined);
+    assert.equal((await f.restored())?.state.reviewWindow, undefined, "only the waiting question keeps the retired window");
+    assert.equal((await f.restored())?.state.lastQuestionWindow, undefined, "never kept as a question window");
+    // The next fresh prompt opens a new window, retries capture and reviews.
+    capture.mock.restore();
+    await f.start("fresh prompt after the disabled turn");
+    const fresh = (await f.restored())!.state.reviewWindow!;
+    assert.notEqual(fresh.id, queued[0]!.id);
+    assert.equal(fresh.baseline?.kind, "checkpoint", "the next prompt retries capture");
+    await f.writeScript("FRESH_REVIEWED_EDIT\n");
+    await f.end();
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+    assert.match(f.rt.sent.at(-1)!.message, /Review evidence method: Tools \+ workspace changes/);
+  } finally { await f.dispose(); }
+});
+
+test("a late cancellation of a no-invocation queued On outcome wins over no-change handling in /review-now and the automatic hook", async () => {
+  const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: true });
+  try {
+    await f.start();
+    await f.writeScript("TOOLS_ONLY_WORK\n");
+    await f.end();
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+    const queued: Array<Parameters<typeof checkpointFailures.rememberReviewCheckpointFailure>[0]> = [];
+    const remember = checkpointFailures.rememberReviewCheckpointFailure;
+    mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+      queued.push(window);
+      return remember(window, detail);
+    });
+    mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
+    await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+    assert.equal(queued.length, 1);
+    const window = queued[0]!;
+    const noChange = /review gate: no changes detected|Unattributed changes/;
+    // /review-now: the queued On outcome invokes no reviewer; cancel during status cleanup.
+    const manual = new AbortController();
+    const manualUi = { ...f.rt.ctx.ui, setStatus: (key: string, text: string | undefined) => {
+      if (key === "review-gate" && text === undefined) manual.abort("escape");
+    } };
+    let mark = f.rt.notices.length;
+    await f.commands.get("review-now")!("", { ...f.rt.ctx, ui: manualUi, signal: manual.signal });
+    assert.ok(manual.signal.aborted);
+    assert.doesNotMatch(f.rt.notices.slice(mark).join("\n"), noChange);
+    assert.match(f.rt.notices.slice(mark).join("\n"), /cancel/i);
+    assert.ok((await f.restored())!.state.reviewWindow, "the window is not closed");
+    assert.ok(checkpointFailures.reviewCheckpointFailureFor(window), "a cancelled outcome keeps the failure queued");
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+    // Automatic: an empty response turn. Input arrives while the owned review
+    // holds it; /review-cancel lands during status cleanup, after the outcome.
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    const setStatus = (f.rt.ctx.ui as { setStatus?: unknown }).setStatus;
+    let heldInput: Promise<void> | undefined;
+    let cancelRequest: Promise<void> | undefined;
+    (f.rt.ctx.ui as { setStatus?: unknown }).setStatus = (key: string, text: string | undefined) => {
+      if (key !== "review-gate") return;
+      if (text !== undefined) heldInput ??= trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: "HELD_THEN_CANCELLED" }, f.rt.ctx);
+      else cancelRequest ??= f.commands.get("review-cancel")!("", f.rt.ctx);
+    };
+    mark = f.rt.notices.length;
+    try {
+      await f.end();
+      await heldInput;
+      await cancelRequest;
+    } finally {
+      (f.rt.ctx.ui as { setStatus?: unknown }).setStatus = setStatus;
+    }
+    assert.ok(heldInput && cancelRequest, "status updated and cleared");
+    assert.doesNotMatch(f.rt.notices.slice(mark).join("\n"), /no active review to cancel/, "the cancellation reached the owned review");
+    assert.doesNotMatch(f.rt.notices.slice(mark).join("\n"), noChange);
+    assert.ok(!f.rt.sent.some((entry) => entry.message === "HELD_THEN_CANCELLED"), "cancelled held input is not resent");
+    assert.ok((await f.restored())!.state.reviewWindow, "the window is not closed");
+    assert.ok(checkpointFailures.reviewCheckpointFailureFor(window), "the failure stays queued");
+    assert.equal(await readFile(f.calls, "utf8"), "1");
+  } finally { await f.dispose(); }
+});
+
+test("an explicit Tools only reset retires a stale queued capture failure; a later successful snapshot switch reviews the next edit", async () => {
+  const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: false });
+  try {
+    const { window, capture } = await queueOffTransitionFailure(f);
+    capture.mock.restore();
+    await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+    assert.equal(checkpointFailures.reviewCheckpointFailureFor(window), undefined, "the reset retires the old diagnostic");
+    await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+    assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint", "a valid snapshot baseline is installed");
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    await f.writeScript("SNAPSHOT_REVIEWED_EDIT\n");
+    await f.end();
+    assert.equal(await readFile(f.calls, "utf8"), "2");
+    assert.match(f.rt.sent.at(-1)!.message, /Review evidence method: Tools \+ workspace changes/);
+    assert.doesNotMatch(f.warnings.slice(-2).join("\n"), /Review disabled: review snapshot evidence was unavailable/);
   } finally { await f.dispose(); }
 });
 
@@ -897,7 +1312,12 @@ test("an eligible fallback applies Tools only for the session: one local warning
   try {
     await f.start();
     await f.writeScript("FALLBACK_ONE\n");
-    const capture = mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
+    // #803: settlement capture is the frozen after-checkpoint; any later arm
+    // capture attempt is counted as a retry too.
+    const failed = async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const });
+    const afterCapture = mock.method(checkpoints, "captureReviewAfterCheckpoint", failed);
+    const armCapture = mock.method(checkpoints, "captureReviewCheckpoint", failed);
+    const capture = { mock: { callCount: () => afterCapture.mock.callCount() + armCapture.mock.callCount(), restore: () => { afterCapture.mock.restore(); armCapture.mock.restore(); } } };
     await f.end();
     assert.equal(capture.mock.callCount(), 1);
     assert.equal(await readFile(f.calls, "utf8"), "1");
@@ -1077,7 +1497,11 @@ test("worker acquisition handoff cannot bypass fallback Off, cancellation, or a 
       evidenceCaptureFailure: new ReviewEvidenceCaptureFailure("actual preceding evidence acquisition failure"),
       checkpointScope: { agentDir: testAgentDir, sessionId: "primary-evidence" },
     };
-    await assert.rejects(runReview({ ...input, evidencePolicy: { toolOnly: false, snapshotFailureFallback: false, scope: "worktree" } }), /preceding evidence acquisition failure/);
+    // #803: fallback Off settles typed and unreviewed instead of throwing.
+    const off = await runReview({ ...input, evidencePolicy: { toolOnly: false, snapshotFailureFallback: false, scope: "worktree" } });
+    assert.equal(off.noReviewReason, "snapshot_evidence_unavailable");
+    assert.equal(off.result, undefined);
+    assert.deepEqual(off.evidenceFailure, { operation: "evidence_acquisition", reason: "acquisition_failed" });
     const controller = new AbortController(); controller.abort(new Error("cancelled before handoff"));
     const cancelled = await runReview({ ...input, signal: controller.signal, evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" } });
     assert.equal(cancelled.changed, true);
@@ -1088,35 +1512,130 @@ test("worker acquisition handoff cannot bypass fallback Off, cancellation, or a 
     const window = (await f.restored())!.state.reviewWindow!;
     const wrongKind = await createWorkspaceSnapshot(f.cwd, config);
     await assert.rejects(runReview({ ...input, before: wrongKind, window, evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" } }), /mixed evidence baseline kinds/);
-    mock.method(checkpoints, "loadReviewCheckpoint", async () => ({ status: "failed" as const, reason: "checkpoint_digest_mismatch" as const }));
-    await assert.rejects(runReview({ ...input, evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" } }), /verifying baseline/);
     await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
+    mock.method(checkpoints, "loadReviewCheckpoint", async () => ({ status: "failed" as const, reason: "checkpoint_digest_mismatch" as const }));
+    // #803: the damaged typed baseline is never trusted as the fallback basis.
+    const damaged = await runReview({ ...input, evidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "worktree" } });
+    assert.deepEqual(damaged.evidenceFailure, { operation: "baseline_verification", reason: "checkpoint_digest_mismatch" });
+    assert.equal(damaged.evidenceMethod, "tool-only-fallback");
+    assert.equal(damaged.reviewedBaseline?.kind, "tool");
   } finally { await f.dispose(); }
 });
 
-test("Primary Tools only → Tools + workspace changes capture failure names methods and retains evidence fail-closed", async () => {
-  // Explicit Off: an absent fallback is On (#491) and would fall back instead.
+// #803: with fallback Off, a Tools only → Tools + workspace changes capture
+// failure of any class no longer blocks work. The mandatory local warning names
+// the cause; prior observations/history are retained without a Tools only
+// substitute or rebase, and the queued failure is left for settlement.
+for (const failure of ["acquisition", "ineligible", "rejection"] as const) {
+  test(`Primary Tools only → Tools + workspace changes ${failure} capture failure with fallback Off warns, retains evidence, and queues the failure`, async () => {
+    const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: false }, false);
+    try {
+      await f.start();
+      await f.writeScript("RETAIN_WHEN_SNAPSHOT_FAILS\n");
+      await f.end();
+      const before = (await f.restored())!.state.reviewWindow!;
+      const diskBefore = await readFile(f.configPath, "utf8");
+      const attempts = mock.method(checkpoints, "captureReviewCheckpoint", async () => {
+        if (failure === "rejection") throw new Error("injected policy capture rejection");
+        return failure === "acquisition"
+          ? { status: "failed" as const, reason: "patch_too_large" as const, detail: "injected acquisition", evidenceCaptureFailure: true as const }
+          : { status: "failed" as const, reason: "capture_inconsistent" as const, detail: "injected race" };
+      });
+      const queued: Array<{ window: unknown; detail: string }> = [];
+      const remember = checkpointFailures.rememberReviewCheckpointFailure;
+      mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+        queued.push({ window, detail });
+        return remember(window, detail);
+      });
+      await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+      assert.equal(attempts.mock.callCount(), 1);
+      const warning = f.warnings.at(-1)!;
+      assert.ok(warning.startsWith("WARNING: Review disabled for this turn"));
+      assert.match(warning, /snapshot-failure fallback is Off/);
+      assert.match(warning, /No snapshot coverage is available/);
+      assert.match(warning, /will not be reviewed or reported as reviewed/);
+      assert.match(warning, /Primary evidence preference changed: Tools only → Tools \+ workspace changes; existing Tools only observations and history are retained, not substituted or rebased\./);
+      assert.match(warning, failure === "rejection" ? /Cause: Primary Tools only → Tools \+ workspace changes snapshot baseline capture failed \(rejected\): injected policy capture rejection\./
+        : failure === "acquisition" ? /\(patch_too_large\): injected acquisition\./ : /\(capture_inconsistent\): injected race\./);
+      assert.doesNotMatch(warning, /snapshot-failure fallback\)|RESET/);
+      assert.doesNotMatch(warning, REVIEWER_PROSE);
+      const after = (await f.restored())!.state;
+      assert.deepEqual(after.reviewWindow!.baseline, before.baseline, "no substitute or rebase");
+      assert.deepEqual(after.reviewWindow!.evidence, before.evidence, "prior observations retained");
+      assert.equal(after.primarySnapshotFallback, undefined, "nothing latches with fallback Off");
+      assert.doesNotMatch(JSON.stringify(after), /injected/, "the queued failure is runtime-only, not persisted");
+      assert.equal(queued.length, 1);
+      assert.equal(checkpointFailures.reviewCheckpointFailureFor(queued[0]!.window as Parameters<typeof remember>[0]), queued[0]!.detail);
+      // The next start is admitted, never re-captures for this window, and
+      // does not repeat the transition warning.
+      const warningCount = f.warnings.length;
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      assert.equal(attempts.mock.callCount(), 1, "no re-arm or rebase before settlement");
+      assert.equal(f.warnings.length, warningCount);
+      assert.deepEqual((await f.restored())!.state.reviewWindow!.baseline, before.baseline);
+      assert.deepEqual(f.modelInputs, []);
+      assert.equal(await readFile(f.configPath, "utf8"), diskBefore);
+    } finally { await f.dispose(); }
+  });
+}
+
+// #803: input can open a baseline-less window before it arms. A fallback Off
+// settings failure in that interval queues the failure; arming must honor it
+// and never capture a late baseline for the window declared unreviewed.
+test("fallback Off settings failure does not re-arm a window opened by input", async () => {
   const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: false }, false);
   try {
-    await f.start();
-    await f.writeScript("RETAIN_WHEN_SNAPSHOT_FAILS\n");
+    await trigger(f.rt.hooks, "input", { cwd: f.cwd, source: "user", text: "change SCRIPT" }, f.rt.ctx);
+    const capture = checkpoints.captureReviewCheckpoint;
+    let attempts = 0;
+    mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof capture>) =>
+      ++attempts === 1
+        ? { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "injected settings failure" }
+        : capture(...args));
+    await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+    assert.equal(attempts, 1, "the settings transition attempted one capture for the open window");
+    await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+    assert.equal(attempts, 1, "arming must not retry the failed settings capture");
+    assert.equal((await f.restored())!.state.reviewWindow!.baseline, undefined);
+    assert.equal(f.warnings.filter((warning) => warning.startsWith("WARNING: Review disabled for this turn")).length, 1);
+    // A queued triggering message re-arms the same run before settlement.
+    await trigger(f.rt.hooks, "agent_start", { type: "agent_start" }, f.rt.ctx);
+    await trigger(f.rt.hooks, "message_start", { type: "message_start",
+      message: { role: "custom", customType: "pi-review-background-ready", content: "background work ready" } }, f.rt.ctx);
+    assert.equal(attempts, 1, "still no late capture for the same window before settlement");
+    await f.writeScript("UNREVIEWED_AFTER_SETTINGS_FAILURE\n");
     await f.end();
-    const before = (await f.restored())!.state.reviewWindow!;
-    const warningsBefore = [...f.warnings];
-    mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
-    await assert.rejects(f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]), (error: Error) => {
-      assert.match(error.message, /Primary Tools only → Tools \+ workspace changes could not establish a new snapshot baseline/);
-      assert.match(error.message, /prior evidence retained; repair and retry before further work/);
-      assert.doesNotMatch(error.message, /disabling|disabled|Off|On/);
-      return true;
-    });
-    const after = (await f.restored())!.state.reviewWindow!;
-    assert.deepEqual(after.baseline, before.baseline);
-    assert.deepEqual(after.evidence, before.evidence);
-    await assert.rejects(trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx), /Tools only → Tools \+ workspace changes could not establish/);
-    assert.deepEqual(f.warnings, warningsBefore, "failed transition must not disclose fallback or a successful method change");
+    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, "no reviewer runs");
+    assert.equal((await f.restored())!.state.reviewWindow, undefined, "settlement closes the disabled window without review");
+    // The next fresh prompt opens a new window and captures normally.
+    await f.start("fresh prompt");
+    assert.equal(attempts, 2);
+    assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint");
+    assert.equal(f.warnings.filter((warning) => warning.startsWith("WARNING: Review disabled for this turn")).length, 1);
     assert.deepEqual(f.modelInputs, []);
   } finally { await f.dispose(); }
+});
+
+test("Primary Tools only → Tools + workspace changes with no open window attempts no record; the next fresh prompt captures", async () => {
+  for (const enabled of [true, false]) {
+    const f = await fixture({ primaryToolOnly: true, snapshotFailureFallback: enabled }, false);
+    try {
+      assert.equal((await f.restored())?.state.reviewWindow, undefined);
+      const capture = checkpoints.captureReviewCheckpoint;
+      const attempts = mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof capture>) => capture(...args));
+      const queued = mock.method(checkpointFailures, "rememberReviewCheckpointFailure");
+      await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
+      assert.equal(attempts.mock.callCount(), 0, "no unnecessary capture attempt");
+      assert.equal(queued.mock.callCount(), 0);
+      assert.match(f.warnings.at(-1)!, /Primary evidence method changed: Tools only → Tools \+ workspace changes\. No review window is open; the next prompt captures a new snapshot baseline\./);
+      assert.equal((await f.restored())?.state.reviewWindow, undefined, "no invented work or window");
+      assert.deepEqual(await rawRecordDirectories(f.cwd), [], "no attempted record");
+      await f.start();
+      assert.equal(attempts.mock.callCount(), 1);
+      assert.equal((await f.restored())!.state.reviewWindow!.baseline?.kind, "checkpoint");
+      assert.deepEqual(f.modelInputs, []);
+    } finally { await f.dispose(); }
+  }
 });
 
 test("Tools only → Tools + workspace changes acquisition fallback keeps retained work and applies Tools only for the session without retry", async () => {
@@ -1128,8 +1647,14 @@ test("Tools only → Tools + workspace changes acquisition fallback keeps retain
     const count = (await f.restored())!.state.reviewWindow!.evidence.events.length;
     const diskBefore = await readFile(f.configPath, "utf8");
     const failed = mock.method(checkpoints, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
+    const queued = mock.method(checkpointFailures, "rememberReviewCheckpointFailure");
     await f.settings(["Reviewers", "Evidence methods", "Primary /", "Back", "Back", undefined]);
     assert.equal(failed.mock.callCount(), 1);
+    assert.equal(queued.mock.callCount(), 1, "the originating failure is queued for the retained window");
+    assert.match(String(queued.mock.calls[0]!.arguments[1]), /snapshot baseline capture failed \(patch_too_large\): no detail$/);
+    assert.match(f.warnings.at(-1)!, /Cause: Primary Tools only → Tools \+ workspace changes snapshot baseline capture failed \(patch_too_large\): no detail\./);
+    assert.match(f.warnings.at(-1)!, /No snapshot coverage is available/);
+    queued.mock.restore();
     const fallback = (await f.restored())!.state.reviewWindow!;
     assert.equal(fallback.evidence.events.length, count);
     assert.ok(fallback.baseline?.kind === "tool" && fallback.baseline.fallback);
@@ -1277,11 +1802,16 @@ for (const stage of ["persist", "warning"] as const) {
   });
 }
 
+// #803: an optional response checkpoint failure during capped /review-continue
+// never throws out of the command or fabricates a pass. On keeps the current
+// tool evidence and Tools only latches; Off warns and continues the requested
+// correction without a substitute. Proven cancellation stays blocking.
 for (const scenario of [
-  "off", "on", "storage", "cleanup", "integrity", "corrupt-retained-basis", "cancelled",
+  "off", "off-rejection", "off-corrupt-retained-basis", "on", "storage", "cleanup", "integrity", "rejection", "corrupt-retained-basis", "cancelled",
 ] as const) {
-  test(`capped /review-continue ${scenario}: acquisition fallback preserves authority and fails closed outside its scope`, async () => {
-    const f = await fixture({ snapshotFailureFallback: scenario !== "off" }, true, 1);
+  const fallbackOn = !scenario.startsWith("off");
+  test(`capped /review-continue ${scenario}: response checkpoint failure preserves authority without a fabricated pass`, async () => {
+    const f = await fixture({ snapshotFailureFallback: fallbackOn }, true, 1);
     try {
       let reviews = 0;
       mock.method(GenericCliAdapter.prototype, "run", async (request: ModelAdapterRequest): Promise<ReviewResult> => {
@@ -1301,53 +1831,112 @@ for (const scenario of [
       assert.equal(beforeWindow.correctionCycles, 1);
       assert.equal(beforeWindow.reviewHistory.at(-1)!.disposition, "sent_at_cap");
       const controller = new AbortController();
-      mock.method(checkpoints, "captureReviewCheckpoint", async () => {
+      const reason = scenario === "storage" ? "raw_checkpoint_failed" : scenario === "cleanup" ? "untracked_unreadable"
+        : scenario === "integrity" ? "checkpoint_digest_mismatch" : scenario.endsWith("rejection") ? "rejected" : "patch_too_large";
+      const capture = mock.method(checkpoints, "captureReviewCheckpoint", async () => {
         if (scenario === "cancelled") controller.abort(new Error("cancelled during continuation acquisition"));
+        if (scenario.endsWith("rejection")) throw new Error("injected capture rejection");
         return scenario === "storage"
           ? { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "injected storage failure" }
           : scenario === "cleanup"
             ? { status: "failed" as const, reason: "untracked_unreadable" as const, detail: "unconfirmed cleanup" }
             : { status: "failed" as const, reason: scenario === "integrity" ? "checkpoint_digest_mismatch" as const : "patch_too_large" as const, evidenceCaptureFailure: true as const };
       });
-      let restoreLoad: (() => void) | undefined;
-      if (scenario === "corrupt-retained-basis") {
-        const fault = mock.method(checkpoints, "loadReviewCheckpoint", async () => ({ status: "failed" as const, reason: "checkpoint_digest_mismatch" as const }));
-        restoreLoad = () => fault.mock.restore();
-      }
+      const corrupt = scenario.endsWith("corrupt-retained-basis");
+      const load = corrupt ? mock.method(checkpoints, "loadReviewCheckpoint", async () => ({ status: "failed" as const, reason: "checkpoint_digest_mismatch" as const })) : undefined;
+      const release = mock.method(checkpoints, "releaseReviewCheckpoint");
+      const queued: string[] = [];
+      const remember = checkpointFailures.rememberReviewCheckpointFailure;
+      mock.method(checkpointFailures, "rememberReviewCheckpointFailure", (window: Parameters<typeof remember>[0], detail: string) => {
+        queued.push(detail);
+        return remember(window, detail);
+      });
+      const warningCount = f.warnings.length;
       const continuation = f.commands.get("review-continue")!("", { ...f.rt.ctx, signal: controller.signal });
-      if (scenario === "on") await continuation;
-      else await assert.rejects(continuation, scenario === "corrupt-retained-basis" ? /verifying continuation basis/ : /response checkpoint failed/);
-      restoreLoad?.();
+      if (scenario === "cancelled") await assert.rejects(continuation, /response checkpoint capture failed \(patch_too_large\)/);
+      else await continuation;
+      load?.mock.restore();
+      assert.equal(release.mock.callCount(), 0, "no historical or damaged record is released by the continuation");
       const after = (await f.restored())!.state;
       const afterWindow = after.reviewWindow!;
+      // Never rebased over prior work and never reset: the retained bases and
+      // current tool evidence are exactly as reviewed at the cap.
       assert.deepEqual(afterWindow.evidence, beforeWindow.evidence);
       assert.deepEqual(afterWindow.baseline, beforeWindow.baseline);
       assert.deepEqual(afterWindow.activeExchange!.baseline, beforeWindow.activeExchange!.baseline);
       assert.deepEqual(after.pendingModelDeliveries.slice(0, before.pendingModelDeliveries.length), before.pendingModelDeliveries);
-      if (scenario === "on") {
-        assert.equal(afterWindow.lastCappedFollowUp, undefined);
-        assert.equal(afterWindow.correctionCycles, 0);
-        assert.equal(afterWindow.activeExchange!.reviewResponseMode, "correction");
-        assert.equal(afterWindow.reviewHistory.at(-1)!.disposition, "held_then_sent");
-        assert.match(f.warnings.at(-1)!, /\/review-continue: WARNING: Review evidence method: Tools only \(snapshot-failure fallback\)/);
-        assert.match(f.warnings.at(-1)!, /\/review-clear/);
-        // #465: the warning is local only; the authorization carries only the
-        // capped correction follow-up to the model, sent and persisted alike.
-        const authorization = f.rt.sent.at(-1)!.message;
-        assert.match(authorization, /correction authorization for the implementing model/);
-        assert.doesNotMatch(authorization, /WARNING|snapshot-failure fallback|\/review-clear/);
-        assert.equal(after.pendingModelDeliveries.at(-1)!.message, authorization);
-        assert.deepEqual(f.modelInputs, []);
-        assert.equal(after.pendingModelDeliveries.at(-1)!.kind, "review_authorization");
-        assert.equal(after.pendingModelDeliveries.at(-1)!.status, "delivered");
-      } else {
+      assert.equal(reviews, 2, "continuation authorization must not invoke a reviewer itself");
+      const added = f.warnings.slice(warningCount);
+      if (scenario === "cancelled") {
         assert.equal(afterWindow.lastCappedFollowUp, beforeWindow.lastCappedFollowUp);
         assert.equal(afterWindow.correctionCycles, beforeWindow.correctionCycles);
         assert.deepEqual(afterWindow.reviewHistory, beforeWindow.reviewHistory);
         assert.equal(after.pendingModelDeliveries.length, before.pendingModelDeliveries.length);
-        assert.doesNotMatch(f.warnings.join("\n"), /Tools only \(snapshot-failure fallback\)/);
+        assert.deepEqual(added, [], "a cancelled continuation warns, records and latches nothing");
+        assert.deepEqual(queued, []);
+        // Ordinary retry after cancellation captures and authorizes normally.
+        capture.mock.restore();
+        await f.commands.get("review-continue")!("", f.rt.ctx);
+        const retried = (await f.restored())!.state.reviewWindow!;
+        assert.equal(retried.lastCappedFollowUp, undefined);
+        assert.equal(retried.activeExchange!.baseline?.kind, "checkpoint");
+        assert.notDeepEqual(retried.activeExchange!.baseline, beforeWindow.activeExchange!.baseline);
+        return;
       }
-      assert.equal(reviews, 2, "continuation authorization must not invoke a reviewer itself");
+      assert.equal(afterWindow.lastCappedFollowUp, undefined);
+      assert.equal(afterWindow.correctionCycles, 0);
+      assert.equal(afterWindow.activeExchange!.reviewResponseMode, "correction");
+      assert.equal(afterWindow.reviewHistory.at(-1)!.disposition, "held_then_sent");
+      assert.equal(afterWindow.reviewHistory.at(-1)!.verdict, "needs_changes", "outstanding findings stay unresolved");
+      assert.equal(added.length, 1);
+      assert.match(added[0]!, new RegExp(`Cause: response checkpoint capture failed \\(${reason}\\)`));
+      if (corrupt) assert.match(added[0]!, /not used as review evidence and is retained unchanged: continuation basis verification failed \(checkpoint_digest_mismatch\)/);
+      assert.doesNotMatch(added[0]!, REVIEWER_PROSE);
+      if (fallbackOn) {
+        assert.match(added[0]!, /^Primary \/review-continue: WARNING: Review evidence method: Tools only \(snapshot-failure fallback\)/);
+        assert.match(added[0]!, /\/review-clear/);
+      } else {
+        assert.match(added[0]!, /^WARNING: Primary \/review-continue: .*snapshot-failure fallback is Off/);
+        assert.doesNotMatch(added[0]!, /Tools only \(snapshot-failure fallback\)/);
+      }
+      assert.equal(queued.length, 1, "the originating failure is queued once for the shared settlement");
+      assert.match(queued[0]!, new RegExp(`^response checkpoint capture failed \\(${reason}\\)`));
+      assert.doesNotMatch(JSON.stringify(after), /injected/, "the queued failure is runtime-only, not persisted");
+      // #465: the warning is local only; the authorization carries only the
+      // capped correction follow-up to the model, sent and persisted alike.
+      const authorization = f.rt.sent.at(-1)!.message;
+      assert.match(authorization, /correction authorization for the implementing model/);
+      assert.doesNotMatch(authorization, /WARNING|snapshot-failure fallback|\/review-clear/);
+      assert.equal(after.pendingModelDeliveries.at(-1)!.message, authorization);
+      assert.equal(after.pendingModelDeliveries.at(-1)!.kind, "review_authorization");
+      assert.equal(after.pendingModelDeliveries.at(-1)!.status, "delivered");
+      assert.deepEqual(f.modelInputs, []);
+      // The subsequent correction activity under the same window.
+      const capturesBefore = capture.mock.callCount();
+      const sentBefore = f.rt.sent.length;
+      await trigger(f.rt.hooks, "before_agent_start", { cwd: f.cwd }, f.rt.ctx);
+      await f.writeScript("CORRECTION_THREE\n");
+      // Off: the shared settlement owns whether the unavailable evidence skips
+      // or blocks the review; either way it is never a substitute or a pass.
+      const settlementError = await f.end().then(() => undefined, (error: unknown) => error);
+      if (fallbackOn) assert.equal(settlementError, undefined);
+      else if (settlementError) assert.match(String(settlementError), /acquisition failed|injected capture rejection/);
+      const settled = (await f.restored())!.state.reviewWindow;
+      const transmissions = f.rt.sent.slice(sentBefore).map((entry) => entry.message).join("\n");
+      if (fallbackOn) {
+        // Tools only for the rest of the session: no capture retry, and the
+        // correction is reviewed with the disclosed fallback evidence.
+        assert.equal(capture.mock.callCount(), capturesBefore, "no snapshot retry after the session fallback");
+        assert.equal(reviews, 3);
+        assert.match(transmissions, /Tools only \(snapshot-failure fallback\)/);
+        assert.equal(settled!.reviewHistory.at(-1)!.verdict, "needs_changes");
+      } else {
+        // No Tools only substitute ever runs for the Off correction.
+        assert.equal(reviews, 2);
+        assert.doesNotMatch(transmissions, /Tools only/);
+        assert.notEqual(settled?.reviewHistory.at(-1)?.verdict, "pass");
+      }
+      assert.deepEqual(f.modelInputs, []);
     } finally { await f.dispose(); }
   });
 }
@@ -1402,7 +1991,10 @@ test("capped continuation after a session fallback stays Tools only without retr
   } finally { await f.dispose(); }
 });
 
-test("disabling releases an unused capture when automatic review acquires ownership during capture", async () => {
+// #803: releasing the unused settings checkpoint is warning-only; a failed
+// release never blocks the deferred transition or the owned review.
+for (const releaseOutcome of ["released", "release-failed"] as const) {
+test(`disabling releases an unused capture when automatic review acquires ownership during capture (${releaseOutcome})`, async () => {
   const f = await fixture({ primaryToolOnly: true });
   const captured = gate(), releaseCapture = gate(), owned = gate();
   let changing: Promise<void> | undefined;
@@ -1428,6 +2020,7 @@ test("disabling releases an unused capture when automatic review acquires owners
     });
     mock.method(checkpoints, "releaseReviewCheckpoint", async (...args: Parameters<typeof release>) => {
       released.push(args[1]);
+      if (releaseOutcome === "release-failed" && args[1] === unused) return { status: "failed" as const, reason: "git_failed" as const, detail: "injected release failure" };
       return release(...args);
     });
     const beginOwned = reviewActivity.beginOwnedReviewActivity;
@@ -1456,7 +2049,13 @@ test("disabling releases an unused capture when automatic review acquires owners
     await Promise.all([changing, ending]);
     assert.equal(observedOwnedBasis, true);
     assert.equal(released.filter((descriptor) => descriptor === unused).length, 1);
-    const load = await checkpoints.loadReviewCheckpoint(f.cwd, unused!, { scope: { agentDir: testAgentDir, sessionId: "primary-evidence" } });
+    const scope = { scope: { agentDir: testAgentDir, sessionId: "primary-evidence" } };
+    if (releaseOutcome === "release-failed") {
+      assert.match(f.warnings.join("\n"), /WARNING: review gate: unused policy baseline release failed \(git_failed\): injected release failure; the unused snapshot record may remain/);
+      // Owned test cleanup: this invocation positively owns the injected-leak record.
+      assert.equal((await release(f.cwd, unused!, scope)).status, "ok");
+    } else assert.doesNotMatch(f.warnings.join("\n"), /release failed/);
+    const load = await checkpoints.loadReviewCheckpoint(f.cwd, unused!, scope);
     assert.notEqual(load.status, "ok", "the unused policy checkpoint must not leak");
     assert.equal(await readFile(f.calls, "utf8"), "1");
     const bundle = extractBundleDir(f.rt.sent[0]!.message, 1);
@@ -1473,6 +2072,7 @@ test("disabling releases an unused capture when automatic review acquires owners
     await f.dispose();
   }
 });
+}
 
 test("initial fallback notification failure leaves initialization unarmed and retries the warning before work", async () => {
   const f = await fixture({ snapshotFailureFallback: true });
@@ -1527,7 +2127,7 @@ test("initial fallback notification failure leaves initialization unarmed and re
 for (const shape of ["single", "cumulative"] as const) {
   for (const initial of [true, false]) {
     for (const enabled of [false, true]) {
-      test(`real arm ${shape} untracked over budget at ${initial ? "initial" : "settlement"} capture: fallback ${enabled ? "On reviews retained tool evidence" : initial ? "Off warns review disabled and continues unreviewed" : "Off blocks"}`, async () => {
+      test(`real arm ${shape} untracked over budget at ${initial ? "initial" : "settlement"} capture: fallback ${enabled ? "On reviews retained tool evidence" : initial ? "Off warns review disabled and continues unreviewed" : "Off warns and settles unreviewed"}`, async () => {
         const f = await fixture({ snapshotFailureFallback: enabled }, true, indexTestConfig.maxCorrectionCycles as number, async (stage, owned) => {
           if (stage === "beforeActivation") await initGitRepo(join(owned.root, "workspace"), { SCRIPT: "BEFORE_SCRIPT\n" });
         });
@@ -1555,10 +2155,17 @@ for (const shape of ["single", "cumulative"] as const) {
             }
             return handle;
           });
-          // Pass-through observation of the actual production capture result.
+          // Pass-through observation of the actual production capture result:
+          // arming, and (#803) the separate settlement after-checkpoint.
           const capture = checkpoints.captureReviewCheckpoint;
           mock.method(checkpoints, "captureReviewCheckpoint", async (...args: Parameters<typeof capture>) => {
             const outcome = await capture(...args);
+            outcomes.push(outcome);
+            return outcome;
+          });
+          const afterCapture = checkpoints.captureReviewAfterCheckpoint;
+          mock.method(checkpoints, "captureReviewAfterCheckpoint", async (...args: Parameters<typeof afterCapture>) => {
+            const outcome = await afterCapture(...args);
             outcomes.push(outcome);
             return outcome;
           });
@@ -1598,9 +2205,10 @@ for (const shape of ["single", "cumulative"] as const) {
           await f.writeScript("RETAINED_TOOL_WORK\n");
           if (!initial) await oversize();
           if (!enabled) {
-            await assert.rejects(f.end(), /acquisition failed/);
+            await f.end();
             await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
-            assert.doesNotMatch(`${f.rt.notices.join("\n")}\n${f.warnings.join("\n")}`, /Tools only \(snapshot-failure fallback\)/);
+            assert.doesNotMatch(`${f.rt.notices.join("\n")}\n${f.warnings.join("\n")}`, /Tools only \(snapshot-failure fallback\)|review gate: (passed|reviewer failed|no changes)/);
+            assert.match(f.warnings.at(-1)!, /^WARNING: Review disabled: review snapshot evidence was unavailable \(settlement_capture: untracked_too_large\)/);
             const window = (await f.restored())!.state.reviewWindow!;
             assert.equal(window.baseline?.kind, "checkpoint");
             assert.ok(window.evidence.events.length > 0, "blocked work keeps its retained tool evidence");
@@ -1632,7 +2240,10 @@ for (const shape of ["single", "cumulative"] as const) {
 // Git arm. An eligible over-budget capture with fallback On is a LOCAL warning
 // only; empty and read-only turns invoke no reviewer and no model turn, and
 // Tools only applies for the rest of the session without capture retries.
-test("real arm over budget with fallback On: local warning only; empty/read-only turns run no reviewer or model turn; edits still review", async () => {
+// #803: the arm failure is queued for that window's first settlement, which is
+// its one typed context-only fallback assessment (no repeated warning). Later
+// session-latched empty/read-only turns carry no failure and keep #461.
+test("real arm over budget with fallback On: one local warning; the initial turn gets one context-only fallback assessment; later empty/read-only turns run no reviewer; edits still review", async () => {
   const f = await fixture({ snapshotFailureFallback: true }, true, indexTestConfig.maxCorrectionCycles as number, async (stage, owned) => {
     if (stage === "beforeActivation") await initGitRepo(join(owned.root, "workspace"), { SCRIPT: "BEFORE_SCRIPT\n" });
   });
@@ -1670,30 +2281,39 @@ test("real arm over budget with fallback On: local warning only; empty/read-only
     assert.match(f.warnings[0]!, /rest of this session; snapshot capture is not retried/);
     assert.doesNotMatch(f.warnings[0]!, REVIEWER_PROSE);
     await f.end();
-    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/, "zero reviewer invocations");
-    assert.equal(f.rt.sent.length, 0, "no follow-up, steering, or review transmission");
+    assert.equal(await readFile(f.calls, "utf8"), "1", "one typed initial fallback assessment");
+    const initialPrompt = await readFile(f.prompt, "utf8");
+    assert.match(initialPrompt, /Tools only \(snapshot-failure fallback\)/);
+    assert.match(initialPrompt, /checkpoint_capture: untracked_too_large/);
+    assert.match(initialPrompt, /No structured tool observations were collected/);
+    assert.equal(f.rt.sent.length, 1, "only that assessment's review transmission");
     assert.deepEqual(f.modelInputs, [], "no custom/system model message or triggered turn");
-    // A read-only turn.
+    // A later, merely session-latched empty turn and a read-only turn.
+    await f.start("explain the build again");
+    await f.end();
     await f.start("inspect SCRIPT");
     await trigger(f.rt.hooks, "tool_call", { toolName: "read", input: { path: "SCRIPT" } }, f.rt.ctx);
     await trigger(f.rt.hooks, "tool_result", { toolName: "read", input: { path: "SCRIPT" }, result: { content: [{ type: "text", text: "BEFORE_SCRIPT" }] } }, f.rt.ctx);
     await trigger(f.rt.hooks, "tool_result", { toolName: "read", input: { path: "MISSING" }, isError: true, result: { content: [{ type: "text", text: "ENOENT" }] } }, f.rt.ctx);
     await f.end();
-    await assert.rejects(readFile(f.calls, "utf8"), /ENOENT/);
-    assert.equal(f.rt.sent.length, 0);
+    assert.equal(await readFile(f.calls, "utf8"), "1", "later latched turns obey #461");
+    assert.equal(f.rt.sent.length, 1);
     // An actual edit reviews retained tool bytes with truthful fallback labels.
     await f.start("change SCRIPT");
     await f.writeScript("REAL_ARM_EDIT\n");
     await f.end();
-    assert.equal(await readFile(f.calls, "utf8"), "1");
-    assert.match(f.rt.sent[0]!.message, /Tools only \(snapshot-failure fallback\)/);
-    assert.match(f.rt.sent[0]!.message, /NOT certification of an exact workspace snapshot/);
-    const bundle = extractBundleDir(f.rt.sent[0]!.message, 1);
-    const side = await readFile(join(bundle, "reviews/0001/side-effect.patch.diff"), "utf8");
+    assert.equal(await readFile(f.calls, "utf8"), "2");
+    const editMessage = f.rt.sent.at(-1)!.message;
+    assert.match(editMessage, /Tools only \(snapshot-failure fallback\)/);
+    assert.match(editMessage, /NOT certification of an exact workspace snapshot/);
+    const editSequence = (await f.restored())!.state.reviewWindow!.reviewHistory.at(-1)!.sequence;
+    const editDir = `reviews/${String(editSequence).padStart(4, "0")}`;
+    const bundle = extractBundleDir(editMessage, editSequence);
+    const side = await readFile(join(bundle, `${editDir}/side-effect.patch.diff`), "utf8");
     assert.match(side, /BEFORE_SCRIPT/);
     assert.match(side, /REAL_ARM_EDIT/);
-    assert.doesNotMatch(await readFile(join(bundle, "reviews/0001/patch.diff"), "utf8").catch(() => ""), /z-big\.bin/, "no fake full snapshot");
-    const metadata = JSON.parse(await readFile(join(bundle, "reviews/0001/metadata.json"), "utf8"));
+    assert.doesNotMatch(await readFile(join(bundle, `${editDir}/patch.diff`), "utf8").catch(() => ""), /z-big\.bin/, "no fake full snapshot");
+    const metadata = JSON.parse(await readFile(join(bundle, `${editDir}/metadata.json`), "utf8"));
     assert.equal(metadata.evidenceMethod, "tool-only-fallback");
     assert.equal(metadata.exactSnapshotReviewed, false);
     assert.equal(outcomes.length, 1, "only the first prompt attempted capture");
@@ -1744,6 +2364,11 @@ for (const outcome of ["success", "refail"] as const) {
         assert.ok(baseline?.kind === "tool" && baseline.fallback);
         assert.equal(fallbackWarnings().length, 2, "a re-failure warns once more");
         await f.end();
+        // #803: the re-failed window's first settlement is its one typed
+        // context-only fallback assessment; later latched turns obey #461.
+        assert.equal(await readFile(f.calls, "utf8"), "2");
+        assert.match(await readFile(f.prompt, "utf8"), /No structured tool observations were collected/);
+        assert.equal(fallbackWarnings().length, 2, "the assessment repeats no warning");
         for (const text of ["question three", "question four"]) { await f.start(text); await f.end(); }
         assert.equal(attempts.mock.callCount(), 2, "back to Tools only for the session; no retry loop");
         assert.equal(fallbackWarnings().length, 2);
@@ -1751,7 +2376,7 @@ for (const outcome of ["success", "refail"] as const) {
         await f.writeScript("TOOLS_ONLY_AFTER_REFAIL\n");
         await f.end();
         assert.match(f.rt.sent.at(-1)!.message, /Tools only \(snapshot-failure fallback\)/);
-        assert.equal(await readFile(f.calls, "utf8"), "2");
+        assert.equal(await readFile(f.calls, "utf8"), "3");
       }
       assert.equal(await readFile(f.configPath, "utf8"), diskBefore, "saved defaults are unchanged");
       assert.deepEqual(f.modelInputs, []);

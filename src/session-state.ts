@@ -10,6 +10,7 @@ import {
   type DeciderConfig,
   type ReviewGateConfig,
 } from "./config";
+import { MAX_REVIEW_EVIDENCE_NOTES } from "./evidence";
 import type { EvidenceCandidate, EvidenceState } from "./evidence";
 import type { ReattachmentBundle } from "./execution/operation-record";
 import { decodeGitCheckpointDescriptor, GIT_CHECKPOINT_DESCRIPTOR_FORMAT, isSafeWindowId } from "./git-checkpoint";
@@ -291,6 +292,7 @@ interface PersistedReviewWindow {
   reviewerSessions: Array<[string, ReviewerSession]>;
   retainBundleAfterClose: boolean;
   nextExchangeRequestIndex: number;
+  forwardOnlyGap?: number;
 }
 
 interface PersistedWorkspaceSnapshot {
@@ -365,6 +367,11 @@ interface PersistedEvidenceState {
   }]>;
   finalAssistantSummaries: string[];
   acceptedReviewerQuestions: EvidenceState["acceptedReviewerQuestions"];
+  /** #758: durable review-evidence gap records, such as a proven loss of the
+   * Git metadata a review window was armed in. Recorded notes are already
+   * redacted and bounded; a persisted document is still treated as untrusted. */
+  reviewEvidenceNotes?: string[];
+  reviewEvidenceNotesTruncated?: true;
 }
 
 export interface RestoredSessionState {
@@ -806,6 +813,7 @@ function serializeWindow(window: ReviewWindow): PersistedReviewWindow {
     reviewerSessions: [...window.reviewerSessions.entries()].map(([key, value]) => [key, { ...value }]),
     retainBundleAfterClose: window.retainBundleAfterClose,
     nextExchangeRequestIndex: window.nextExchangeRequestIndex,
+    forwardOnlyGap: window.forwardOnlyGap,
   };
 }
 
@@ -855,6 +863,7 @@ function deserializeWindow(window: PersistedReviewWindow): ReviewWindow {
     reviewerSessions: new Map(window.reviewerSessions.map(([key, value]) => [key, { ...value }])),
     retainBundleAfterClose: window.retainBundleAfterClose,
     nextExchangeRequestIndex: window.nextExchangeRequestIndex,
+    forwardOnlyGap: window.forwardOnlyGap,
   };
 }
 
@@ -984,6 +993,10 @@ function serializeEvidence(evidence: EvidenceState): PersistedEvidenceState {
     }]),
     finalAssistantSummaries: [...evidence.finalAssistantSummaries],
     acceptedReviewerQuestions: evidence.acceptedReviewerQuestions.map((entry) => ({ ...entry })),
+    ...(evidence.reviewEvidenceNotes?.length
+      ? { reviewEvidenceNotes: evidence.reviewEvidenceNotes.slice(-MAX_REVIEW_EVIDENCE_NOTES) }
+      : {}),
+    ...(evidence.reviewEvidenceNotesTruncated ? { reviewEvidenceNotesTruncated: true as const } : {}),
   };
 }
 
@@ -1002,6 +1015,14 @@ function deserializeEvidence(evidence: PersistedEvidenceState): EvidenceState {
     }])),
     finalAssistantSummaries: [...evidence.finalAssistantSummaries],
     acceptedReviewerQuestions: evidence.acceptedReviewerQuestions.map((entry) => ({ ...entry })),
+    ...(Array.isArray(evidence.reviewEvidenceNotes) && evidence.reviewEvidenceNotes.length > 0
+      ? {
+          reviewEvidenceNotes: evidence.reviewEvidenceNotes
+            .filter((note): note is string => typeof note === "string")
+            .slice(-MAX_REVIEW_EVIDENCE_NOTES),
+        }
+      : {}),
+    ...(evidence.reviewEvidenceNotesTruncated === true ? { reviewEvidenceNotesTruncated: true as const } : {}),
   };
 }
 
@@ -1082,6 +1103,9 @@ function isPersistedSessionState(value: unknown): value is PersistedSessionState
 
 function isValidPersistedReviewWindow(value: unknown, version: 1 | 2 | 3 | 4): boolean {
   if (!isRecord(value)) return false;
+  // The Git-loss forward-only snapshot boundary is an exchange sequence number.
+  if (value.forwardOnlyGap !== undefined && (typeof value.forwardOnlyGap !== "number"
+    || !Number.isSafeInteger(value.forwardOnlyGap) || value.forwardOnlyGap < 0)) return false;
   if (value.baseline !== undefined && !isPersistedBaseline(value.baseline, version)) return false;
   if (version === SESSION_STATE_VERSION && (typeof value.baselineArmed !== "boolean"
     || (value.baselineArmed && value.baseline === undefined)

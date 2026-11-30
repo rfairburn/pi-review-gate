@@ -1,6 +1,7 @@
 import { dispatchModelDelivery, isNotificationDeliveryKind, queueModelDelivery } from "../durable-delivery";
 import { sendFollowUp, sendNotice, sendSteeringPrompt } from "../pi";
 import { type ReviewRunOutput } from "../review";
+import type { PendingModelDelivery } from "../state";
 import { deliverReviewTransmission, hasReviewDeliveryReceipt, type ReviewTransmissionAction } from "../transmission";
 import { rememberUserRequest, type ReviewGateState } from "../state";
 import { boundDeliveryDiagnostic, sendNoticeWhileSessionActive } from "./diagnostics";
@@ -14,14 +15,24 @@ export async function deliverAutomaticTransmission(
   message: string,
   isSessionActive: () => boolean,
   persist: () => boolean | Promise<boolean>,
+  /** Ownership of the review context that produced this transmission, rechecked
+   * before the record is queued and again inside the dispatch after the
+   * `dispatching` persist yields. A stale automatic review cancels its own record
+   * instead of steering the model with obsolete feedback. */
+  canDeliver?: () => boolean,
+  /** The review context this guarded transmission belongs to, persisted with the
+   * record. A transport failure can leave the record `queued` across a restart,
+   * where no callback survives; recovery re-checks this identity instead. */
+  reviewContext?: NonNullable<PendingModelDelivery["reviewContext"]>,
 ): Promise<void> {
-  if (!output.invocationDir) return;
+  if (!output.invocationDir || canDeliver?.() === false) return;
   const delivery = queueModelDelivery(state, {
     kind: "review_transmission",
     channel: "follow_up",
     invocationDir: output.invocationDir,
     action,
     message,
+    ...(reviewContext ? { reviewContext } : {}),
   });
   await persist();
   if (!isSessionActive()) return;
@@ -36,6 +47,7 @@ export async function deliverAutomaticTransmission(
   try {
     await dispatchModelDelivery({
       delivery,
+      canDeliver,
       persist: async () => {
         const persisted = await persist();
         if (persisted && delivery.status === "uncertain") durablyUncertain = true;
@@ -69,6 +81,10 @@ export async function recoverPendingModelDeliveries(input: {
   persist: () => void | Promise<void>;
   isSessionActive: () => boolean;
   notify: (message: string) => void | Promise<void>;
+  /** Whether the live window still carries the review context a restored record
+   * names. A guarded automatic transmission whose response exchange was replaced
+   * while it sat queued is cancelled on recovery, never sent. */
+  ownsDeliveryContext?: (context: NonNullable<PendingModelDelivery["reviewContext"]>) => boolean;
 }): Promise<void> {
   for (const delivery of input.state.pendingModelDeliveries) {
     if (delivery.status === "delivered" || delivery.status === "cancelled") continue;
@@ -102,9 +118,18 @@ export async function recoverPendingModelDeliveries(input: {
     // as stored. The allowlist above already rejected unknown kinds, and
     // genuine review-held user input is skipped and released separately.
     const sendPending = () => sendSteeringPrompt(input.pi, delivery.message);
+    // A restored record that names a review context is re-authorized against the
+    // live window at the dispatch boundary, after its `dispatching` claim is
+    // persisted: obsolete feedback is cancelled without being sent, exactly as the
+    // live path would have refused it.
+    const reviewContext = delivery.reviewContext;
     try {
       await dispatchModelDelivery({
         delivery,
+        ...(reviewContext !== undefined
+          ? { canDeliver: () => input.isSessionActive()
+              && input.ownsDeliveryContext?.(reviewContext) === true }
+          : {}),
         persist: input.persist,
         deliver: () => delivery.invocationDir && delivery.action
           ? deliverReviewTransmission({

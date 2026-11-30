@@ -132,6 +132,8 @@ export async function cleanupAfterFailedArm(
   armId: string,
   armScratchDir: string,
   spec: GitRunSpec,
+  // Published composites also require record proof while the pin lock is held.
+  verifyPublishedOwner?: () => Promise<boolean>,
 ): Promise<boolean> {
   // Cleanup must run even when the caller's signal is already aborted,
   // otherwise a canceled arm leaks the owned pin ref (and its objects).
@@ -151,7 +153,11 @@ export async function cleanupAfterFailedArm(
     try {
       genOut = await runGit(gitPath, repo.root, ["log", "-g", "-1", "--format=%gs", checkpointRefForWindow(windowId)], cleanupSpec);
     } catch { /* best effort — no proof, so no delete */ }
-    if (genOut !== undefined && genOut.code === 0 && genOut.stdout.toString("utf8").trim() === pinGenerationMessage(armId)) {
+    const ownsPin = genOut !== undefined && genOut.code === 0 && genOut.stdout.toString("utf8").trim() === pinGenerationMessage(armId);
+    // For a published composite, a refused record proof is as disqualifying as
+    // a lost pin: nothing under this arm path gets removed.
+    if (verifyPublishedOwner && (!ownsPin || !(await verifyPublishedOwner()))) return false;
+    if (ownsPin) {
       try {
         const removed = await runGit(
           gitPath,
@@ -162,6 +168,8 @@ export async function cleanupAfterFailedArm(
         pinRemoved = removed.code === 0 && removed.stderr.trim() === "";
       } catch { /* best effort */ }
     }
+    // Keep a published record if its pin deletion could not be confirmed.
+    if (verifyPublishedOwner && !pinRemoved) return false;
 
     try {
       await rm(armScratchDir, { recursive: true, force: true });

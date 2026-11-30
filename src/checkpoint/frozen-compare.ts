@@ -8,7 +8,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { SCRATCH_SUBDIR, isCanonicalBase64, isSafeRelativePath, oidMatchesFormat, type GitCheckpointDescriptor, type GitCheckpointObjectFormat, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import { resolveRepo } from "./audit";
@@ -37,13 +37,13 @@ async function checkpointTreeEntries(
   }
   const out = await runGit(gitPath, root, ["ls-tree", "-r", "-z", tree], { ...spec, maxBytes: 64 * 1024 * 1024 });
   if (out.code !== 0 || out.stderr.trim().length > 0) {
-    throw new GitCheckpointError(`cannot enumerate reconstructed tree: ${out.stderr || `exit ${out.code}`}`, "git_failed");
+    throw new SettledGitRefusal(`cannot enumerate reconstructed tree: ${out.stderr || `exit ${out.code}`}`, "git_failed");
   }
   const entries = new Map<string, CheckpointTreeEntry>();
   for (const record of out.stdout.subarray(0).toString("binary").split("\0")) {
     if (record.length === 0) continue;
     const tab = record.indexOf("\t");
-    if (tab < 0) throw new GitCheckpointError("unparseable reconstructed ls-tree record", "git_failed");
+    if (tab < 0) throw new SettledGitRefusal("unparseable reconstructed ls-tree record", "git_failed");
     const fields = record.slice(0, tab).split(" ");
     const mode = fields[0] ?? "";
     const type = fields[1] ?? "";
@@ -55,15 +55,15 @@ async function checkpointTreeEntries(
       throw new GitCheckpointError("reconstructed tree contains a path that is not valid UTF-8", "malformed_record");
     }
     if (!isSafeRelativePath(path)) {
-      throw new GitCheckpointError(`unsafe path in reconstructed tree: ${JSON.stringify(path)}`, "git_failed");
+      throw new SettledGitRefusal(`unsafe path in reconstructed tree: ${JSON.stringify(path)}`, "git_failed");
     }
     if (type !== "blob" || !["100644", "100755", "120000"].includes(mode)) {
       throw new GitCheckpointError(`unsupported reconstructed tree entry ${mode} ${type} at ${path}`, "malformed_record");
     }
     if (!oidMatchesFormat(blob, objectFormat)) {
-      throw new GitCheckpointError(`invalid blob id for reconstructed path ${path}`, "git_failed");
+      throw new SettledGitRefusal(`invalid blob id for reconstructed path ${path}`, "git_failed");
     }
-    if (entries.has(path)) throw new GitCheckpointError(`duplicate reconstructed tree path ${path}`, "git_failed");
+    if (entries.has(path)) throw new SettledGitRefusal(`duplicate reconstructed tree path ${path}`, "git_failed");
     entries.set(path, { mode, blob });
   }
   return entries;
@@ -88,17 +88,17 @@ async function verifyCheckpointTreeBlobs(
     {},
   );
   if (out.code !== 0 || out.stderr.trim().length > 0) {
-    throw new GitCheckpointError(`cannot verify reconstructed blobs: ${out.stderr || `exit ${out.code}`}`, "git_failed");
+    throw new SettledGitRefusal(`cannot verify reconstructed blobs: ${out.stderr || `exit ${out.code}`}`, "git_failed");
   }
   const lines = out.stdout.toString("ascii").split("\n");
   if (lines.at(-1) === "") lines.pop();
   if (lines.length !== blobs.length) {
-    throw new GitCheckpointError("blob verification returned an incomplete object list", "git_failed");
+    throw new SettledGitRefusal("blob verification returned an incomplete object list", "git_failed");
   }
   for (let i = 0; i < blobs.length; i += 1) {
     const [oid, type, size, extra] = (lines[i] ?? "").split(" ");
     if (oid !== blobs[i] || type !== "blob" || !/^\d+$/.test(size ?? "") || extra !== undefined) {
-      throw new GitCheckpointError(`reconstructed blob ${blobs[i]} is missing or has an invalid object type`, "git_failed");
+      throw new SettledGitRefusal(`reconstructed blob ${blobs[i]} is missing or has an invalid object type`, "git_failed");
     }
   }
 }
@@ -186,6 +186,7 @@ export async function compareGitCheckpoints(
   let scratchDir: string | undefined;
   let result: GitCheckpointResult<GitCheckpointComparisonReport> | undefined;
   let cleanupError: unknown;
+  let refused = false;
   try {
     throwIfAborted(spec.signal);
     // loadGitCheckpoint verifies both descriptors, repository associations,
@@ -219,10 +220,18 @@ export async function compareGitCheckpoints(
 
     const beforeTracked = await checkpointTreeEntries(gitPath, repo.root, beforeTrees.armedWorktreeTree, before.objectFormat, spec);
     const afterTracked = await checkpointTreeEntries(gitPath, repo.root, afterTrees.armedWorktreeTree, after.objectFormat, spec);
-    await Promise.all([
+    // Both checks settle before either outcome is chosen; a runner rejection
+    // (which never proves its child closed) wins over a settled refusal.
+    const blobChecks = await Promise.allSettled([
       verifyCheckpointTreeBlobs(gitPath, repo.root, beforeTracked, spec),
       verifyCheckpointTreeBlobs(gitPath, repo.root, afterTracked, spec),
     ]);
+    for (const check of blobChecks) {
+      if (check.status === "rejected" && !(check.reason instanceof SettledGitRefusal)) throw check.reason;
+    }
+    for (const check of blobChecks) {
+      if (check.status === "rejected") throw check.reason;
+    }
     const beforeUntracked = checkpointUntrackedMap(before, beforeTracked);
     const afterUntracked = checkpointUntrackedMap(after, afterTracked);
 
@@ -299,6 +308,7 @@ export async function compareGitCheckpoints(
       value: { trackedChanges, untrackedAdded, untrackedRemoved, untrackedModified, untrackedChanges },
     };
   } catch (error) {
+    refused = error instanceof SettledGitRefusal;
     result = resultFromError(error);
   } finally {
     if (scratchDir !== undefined) {
@@ -315,6 +325,13 @@ export async function compareGitCheckpoints(
       reason: "git_failed",
       detail: truncateDetail(`cannot remove disposable comparison indexes: ${messageOf(cleanupError)}`),
     };
+  }
+  // #803 settlement-only provenance: a settled-output refusal of two verified
+  // records whose disposable indexes were removed. Load, repository, runner
+  // (timeout/kill/cap) and writer failures, and anything racing cancellation,
+  // never carry it.
+  if (refused && result?.status === "failed" && scratchDir !== undefined && result.reason !== "aborted" && !spec.signal?.aborted) {
+    return { ...result, evidenceUnavailableStage: "frozen_comparison" };
   }
   return result ?? { status: "failed", reason: "git_failed", detail: "comparison completed without a result" };
 }

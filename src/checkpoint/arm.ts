@@ -9,12 +9,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { GitCheckpointError, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, SettledGitIndexCorruption, messageOf, resultFromError, throwIfAborted, truncateDetail, type GitCheckpointResult } from "./errors";
 import { GIT_CHECKPOINT_DESCRIPTOR_FORMAT, GIT_CHECKPOINT_RECORD_FORMAT, OID_RE_40, OID_RE_64, SCRATCH_SUBDIR, checkpointRefForWindow, encodeGitCheckpointRecord, isSafeWindowId, type GitCheckpointArmStats, type GitCheckpointDescriptor, type GitCheckpointObjectFormat, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import { assertAuditProofStable, auditRepository, resolveRepo, runAfterInitialAuditHook, type ResolvedRepo } from "./audit";
 import { acquireWindowPinLock, cleanupAfterFailedArm, createPinIfMissing, reconcileCancelledPin } from "./pin";
-import { captureDiff, captureUntrackedEntry, listUntrackedPaths, snapshotIndexTree } from "./capture";
+import { UnrepresentableGitUntrackedPath, captureDiff, captureUntrackedEntry, listUntrackedPaths, snapshotIndexTree } from "./capture";
 import { publishRecordDurable, syncAncestorChain, syncLooseGitObject } from "./durability";
 import type { GitCheckpointOptions } from "./types";
 
@@ -134,7 +134,7 @@ async function createSyntheticEmptyBaseline(
  * cleanup the result is reported as `cleanup_unconfirmed`, so a caller can
  * never treat a leaked pin or scratch directory as an ordinary cancel.
  */
-function armFailureResult(error: unknown, cleanupConfirmed: boolean): GitCheckpointResult<never> {
+function armFailureResult(error: unknown, cleanupConfirmed: boolean, signal: AbortSignal | undefined): GitCheckpointResult<never> {
   const result = resultFromError(error);
   if (result.status !== "failed") return result;
   const { evidenceCaptureFailure, ...blocked } = result;
@@ -145,8 +145,24 @@ function armFailureResult(error: unknown, cleanupConfirmed: boolean): GitCheckpo
       detail: `${blocked.detail ?? "arm cancelled"}; owned checkpoint pin or scratch cleanup was not confirmed after the cancellation`,
     };
   }
-  return cleanupConfirmed && (evidenceCaptureFailure || result.reason === "patch_too_large" || result.reason === "untracked_too_large")
-    ? { ...blocked, evidenceCaptureFailure: true } : blocked;
+  if (!cleanupConfirmed) return blocked;
+  if (evidenceCaptureFailure || result.reason === "patch_too_large" || result.reason === "untracked_too_large") {
+    return { ...blocked, evidenceCaptureFailure: true };
+  }
+  // #803 settlement-only provenance, never initial-capture eligibility: an
+  // race or format refusal detected from settled reads, with this
+  // generation's pin and scratch removal positively confirmed. A failure that
+  // raced this arm's own cancellation never carries it. A record publication
+  // failure stays unmarked: the shared durable publisher cannot distinguish a
+  // write failure from an unconfirmed handle close or temp-file removal.
+  if (result.reason === "aborted" || signal?.aborted) return blocked;
+  if (result.reason === "capture_inconsistent" || result.reason === "untracked_capture_race"
+    || result.reason === "unsupported_untracked_entry"
+    || error instanceof UnrepresentableGitUntrackedPath
+    || error instanceof SettledGitIndexCorruption) {
+    return { ...blocked, evidenceUnavailableStage: "capture_integrity" };
+  }
+  return blocked;
 }
 
 export interface GitCheckpointArmOutcome {
@@ -213,6 +229,8 @@ export async function armGitCheckpoint(
     }
 
     const audit = await auditRepository(gitPath, repo.root, spec);
+    // The initial audit runs before allocating a pin or scratch record.
+    if (audit.status === "unsupported") return { ...audit, settledCaptureAuditRefusal: true };
     if (audit.status !== "ok") return audit;
     const initialAuditProof = audit.value;
     // Freeze the probed EOL semantics for every capture command below.
@@ -313,7 +331,7 @@ export async function armGitCheckpoint(
       await syncAncestorChain(scratchDir, repo.gitDir);
     } catch (error) {
       const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed);
+      return armFailureResult(error, cleanupConfirmed, spec.signal);
     }
 
     const maxPatchBytes = options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
@@ -378,7 +396,7 @@ export async function armGitCheckpoint(
       }
     } catch (error) {
       const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed);
+      return armFailureResult(error, cleanupConfirmed, spec.signal);
     }
 
     let untracked: GitCheckpointUntrackedEntry[];
@@ -410,15 +428,24 @@ export async function armGitCheckpoint(
       }
     } catch (error) {
       const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed);
+      return armFailureResult(error, cleanupConfirmed, spec.signal);
     }
 
+    let finalAudit: Awaited<ReturnType<typeof auditRepository>> | undefined;
     try {
-      const finalAudit = await auditRepository(gitPath, repo.root, spec);
+      finalAudit = await auditRepository(gitPath, repo.root, spec);
       assertAuditProofStable(initialAuditProof, finalAudit);
     } catch (error) {
       const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed);
+      const result = armFailureResult(error, cleanupConfirmed, spec.signal);
+      if (cleanupConfirmed && !spec.signal?.aborted) {
+        if (finalAudit?.status === "unsupported" && result.status === "unsupported") {
+          return { ...result, settledCaptureAuditRefusal: true };
+        }
+        if (finalAudit?.status === "failed" && finalAudit.evidenceUnavailableStage === "capture_integrity"
+          && result.status === "failed") return { ...result, evidenceUnavailableStage: "capture_integrity" };
+      }
+      return result;
     }
 
     const record: GitCheckpointRecord = {
@@ -440,7 +467,7 @@ export async function armGitCheckpoint(
       await publishRecordDurable(scratchDir, encoded);
     } catch (error) {
       const cleanupConfirmed = await cleanupAfterFailedArm(gitPath, repo, windowId, base, armId, scratchDir, spec);
-      return armFailureResult(error, cleanupConfirmed);
+      return armFailureResult(error, cleanupConfirmed, spec.signal);
     }
 
     // Compact descriptor: identity + integrity only, never record content.

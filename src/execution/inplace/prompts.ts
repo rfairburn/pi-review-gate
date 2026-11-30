@@ -36,6 +36,10 @@ export function buildInPlaceReviewRequest(task: WaveWorkerTask, attribution: InP
   lines.push("", renderWorkerContractForReviewer("inplace"));
   const baseline = attribution.baseline;
   const toolOnly = attribution.evidenceMethod !== undefined && attribution.evidenceMethod !== "snapshot";
+  // A snapshot-failure fallback never omitted snapshotting: the capture or the
+  // comparison actually ran and failed. Only the explicit Tools only policy
+  // leaves snapshotting out by selection, so the two disclose differently.
+  const snapshotFailureFallback = attribution.evidenceMethod === "tool-only-fallback";
   const baselineSummary = baseline.mode === "tool"
     ? "No pre-work workspace snapshot exists. This task has a durable tool-evidence basis, not an empty workspace snapshot."
     : baseline.toolOnlyHistory
@@ -57,7 +61,9 @@ export function buildInPlaceReviewRequest(task: WaveWorkerTask, attribution: InP
     `The worker ran and wrote directly in the launch-selected workspace ${baseline.workspaceRoot}. No candidate commit, wave capture, or landing exists for this task, and review is not a gate over those writes: they already happened where performed.`,
     baselineSummary,
     ...(toolOnly
-      ? [`Workspace delta not captured under the selected ${TOOLS_ONLY_LABEL} method; an empty observed set is NOT proof of no changes or no effects.`]
+      ? [snapshotFailureFallback
+        ? `No verified workspace delta is supplied for this assessment: the task's ${WORKSPACE_CHANGES_LABEL} capture or comparison failed for the reviewed interval, and an empty observed set is NOT proof of no changes or no effects.`
+        : `Workspace delta not captured under the selected ${TOOLS_ONLY_LABEL} method; an empty observed set is NOT proof of no changes or no effects.`]
       : [`Recorded workspace delta ${baseline.mode !== "tool" && baseline.toolOnlyHistory ? "since recovery baseline (subsequent work only)" : "since launch"} (${changedEntries.length} path(s) changed):`, ...(changedEntries.length === 0 ? ["- (none)"] : clipped.lines)]),
     ...(attribution.evidenceCoverageNotice ? [attribution.evidenceCoverageNotice] : []),
     ...(attribution.baseline.snapshot?.omissionsTruncated
@@ -75,7 +81,10 @@ export function buildInPlaceReviewRequest(task: WaveWorkerTask, attribution: InP
     "A review verdict here is a post-hoc evaluation only: it never represents a pre-write gate, a rollback, or an undo of external side effects (network or API actions, processes, writes outside the workspace). Your review scope is the evidence supplied for this InPlace task under its captured policy, independently of the Primary evidence setting.",
     "",
     "Workspace snapshot disclosure:",
-    toolOnly ? "Filesystem/Git review snapshotting was omitted. Retained bounded candidate after-content is an observation, not a verified before/after diff."
+    toolOnly
+      ? snapshotFailureFallback
+        ? `No verified snapshot delta is supplied for this assessment: ${WORKSPACE_CHANGES_LABEL} capture or comparison failed for the reviewed interval rather than being skipped. Retained bounded candidate after-content is an observation, not a verified before/after diff.`
+        : "Filesystem/Git review snapshotting was omitted. Retained bounded candidate after-content is an observation, not a verified before/after diff."
       : "The recorded baseline is a bounded content snapshot; files the snapshot policy skips (ignored directories, oversized files) are excluded from the delta.",
   );
   // #266: the evidence bundle — including the worker's completed final

@@ -18,6 +18,10 @@
       "triage": "c",
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."
     },
+    "tests/background-controller-landed-review.test.ts": {
+      "triage": "b",
+      "reason": "Parent checkpoint and landed review cases are platform-neutral except for a raw directory permission fixture that skips on win32."
+    },
     "tests/background-controller-persistence.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
@@ -560,6 +564,17 @@
       "triage": "c",
       "reason": "posixOnly cases skip on win32 (L60)."
     },
+    "tests/review-checkpoint-after-capture.test.ts": {
+      "triage": "a",
+      "reason": "Native Windows Git must not receive a lowercase trace redirect during raw after-capture.",
+      "nativeCases": ["raw-after ignore matching never writes under the live Git directory"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": ["raw-after ignore matching never writes under the live Git directory"]
+        }
+      ]
+    },
     "tests/review-checkpoint-session-storage.test.ts": {
       "triage": "a",
       "reason": "Windows-only expected result on the real filesystem (L363-364: window-9-x and window-1-y record visibility equals platform !== win32).",
@@ -576,6 +591,10 @@
       "nativeCases": [
         "agent-data and .pi-parent workspaces capture, compare and release without record recursion; Git is unchanged"
       ]
+    },
+    "tests/review-checkpoint-transition.test.ts": {
+      "triage": "c",
+      "reason": "POSIX-only Git fixtures (skip === win32 at the suite wrapper): they rename a live workspace and compare directory device/inode identity."
     },
     "tests/review-checkpoint-windows.test.ts": {
       "triage": "a",
@@ -599,6 +618,10 @@
       "triage": "b",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases are pure Git checkpoint and fixture logic.",
       "via": "tests/helpers/scratch-fixture-base.ts"
+    },
+    "tests/review-evidence-settlement-failure.test.ts": {
+      "triage": "b",
+      "reason": "Shared settlement outcomes use synthetic checkpoint failures; POSIX permissions, raw-byte filenames and symlink targets, and FIFO fixtures skip on Windows."
     },
     "tests/review-git-baseline.test.ts": {
       "triage": "b",

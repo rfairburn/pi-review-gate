@@ -696,8 +696,26 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * past this sequence; such a turn id cannot be stale) resolves it.
    */
   #successorGapAt: number | undefined;
-  /** #839: confirmed root turns whose own request provably followed the selection (bounded). */
-  readonly #successorFreshTurns: string[] = [];
+  /**
+   * #839: the relay sequence of this successor's selection, present on every
+   * re-armed selection. A successor thread has history, so any of its terminals
+   * may be a stale copy: on a successor a terminal is a queue boundary only for
+   * a root turn this connection's own `turn/start` began provably after the
+   * selection. The initial root's terminal rules are unchanged.
+   */
+  #successorSelectionAt: number | undefined;
+  /** #839: the current confirmed turn's own request order, when it followed the selection. */
+  #successorWorkAfter = Number.NEGATIVE_INFINITY;
+  /**
+   * #839: each not-yet-authenticated successor terminal's FIRST relay sequence
+   * and ingestion position (bounded). A replay never moves either.
+   */
+  readonly #successorTerminals = new Map<string, { readonly sequence: number; readonly at: number }>();
+  /**
+   * #839: the latest relay sequence of an evicted witness. A turn whose request
+   * is ordered at or after it cannot have supplied that omitted terminal.
+   */
+  #successorTerminalDroppedThrough = Number.NEGATIVE_INFINITY;
   /**
    * Monotonic count of ingested metadata events: this source's own observed
    * order, never a provider id or wire sequence. It only orders retained
@@ -806,6 +824,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const queueUnproved = this.#unselectedQuestionThreads.delete(threadId) || this.#unselectedQuestionOverflow
       || (threadId === this.#queueThread() && this.#asyncInput() !== "none");
     this.#discardRootFacts();
+    this.#successorSelectionAt = sequence;
     if (queueUnproved) this.#successorGapAt = sequence;
     this.#selection += 1;
     this.#candidateThreadId = threadId;
@@ -834,7 +853,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
     this.#successorGapAt = undefined;
-    this.#successorFreshTurns.length = 0;
+    this.#successorSelectionAt = undefined;
+    this.#successorWorkAfter = Number.NEGATIVE_INFINITY;
+    this.#successorTerminals.clear();
+    this.#successorTerminalDroppedThrough = Number.NEGATIVE_INFINITY;
     this.#retiredTurns.length = 0;
     this.#activity = UNKNOWN_ACTIVITY;
     this.#activityEvidenceAt = Number.NEGATIVE_INFINITY;
@@ -1211,6 +1233,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const turnId = event.turnId;
     // A repeated terminal never rewinds retirement state.
     if (this.#retiredTurns.includes(turnId)) return;
+    // #839: a successor's terminals follow the post-selection rule alone.
+    if (this.#successorSelectionAt !== undefined) {
+      this.#observeSuccessorTerminal(event);
+      return;
+    }
     const current = this.#rootTurnId;
     const isCurrent = current === undefined || turnId === current;
     const isProvisional = this.#provisional?.turnId === turnId;
@@ -1275,31 +1302,74 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     }
     this.#retiredTurns.push(turnId);
     if (this.#retiredTurns.length > RETIRED_TURN_FENCE) this.#retiredTurns.shift();
-    // #839: a provably newer own turn's live whole-queue boundary.
-    if (whole && this.#successorFreshTurns.includes(turnId)) this.#successorGapAt = undefined;
   }
 
   /**
-   * #839: a confirmed root turn this connection's own `turn/start` began
-   * provably after the successor's selection (request order at or past it).
-   * Its turn id cannot be a stale copy, so its live terminal resolves the
-   * unproved queue: at once if that terminal was already applied (it can
-   * precede the start response), otherwise when it is.
+   * #839: apply one successor terminal as the whole-queue boundary it was, at
+   * its own first ingestion position `at`, only for a turn whose own request
+   * (`after`) followed the selection, preceded the terminal, and is ordered at or
+   * after every evicted witness. That boundary also resolves the inherited queue.
+   */
+  #applySuccessorTerminal(turnId: string, after: number, sequence: number, at: number): boolean {
+    if (after < 0 || after < this.#successorTerminalDroppedThrough
+      || !Number.isFinite(sequence) || sequence <= after) {
+      return false;
+    }
+    this.#retireQueue(turnId, true, at);
+    this.#successorGapAt = undefined;
+    return true;
+  }
+
+  /**
+   * #839: a terminal on a successor selection. The current turn's, when that
+   * turn is authenticated by post-selection request order, is its live boundary
+   * now. Any other is held at its first position for that exact turn's later
+   * authentication; meanwhile it only makes that turn's questions finite
+   * uncertainty (never erased, never pending proof). A repeat changes nothing.
+   */
+  #observeSuccessorTerminal(event: TurnTerminalEvent): void {
+    const { turnId } = event;
+    if (this.#successorTerminals.has(turnId)) return;
+    const sequence = evidenceSequence(event);
+    if (turnId === this.#rootTurnId
+      && this.#applySuccessorTerminal(turnId, this.#successorWorkAfter, sequence, this.#ingested)) {
+      this.#publish();
+      return;
+    }
+    if (this.#successorTerminals.size >= RETIRED_TURN_FENCE) {
+      const oldest = this.#successorTerminals.entries().next();
+      if (!oldest.done) {
+        const [id, witness] = oldest.value;
+        this.#successorTerminalDroppedThrough = Math.max(this.#successorTerminalDroppedThrough, witness.sequence);
+        this.#successorTerminals.delete(id);
+      }
+    }
+    this.#successorTerminals.set(turnId, { sequence, at: this.#ingested });
+    for (const item of this.#allItems()) {
+      if (item.turnId === turnId) invalidateQuestionItem(item);
+    }
+    this.#publish();
+  }
+
+  /**
+   * #839: a confirmed root turn on a successor selection. Only a request ordered
+   * after the selection authenticates it; then a terminal it already reported
+   * (it can precede the start response) is applied at its own first position.
    */
   #noteSuccessorWork(event: TurnWorkTargetEvent): void {
-    const gapAt = this.#successorGapAt;
+    const selectionAt = this.#successorSelectionAt;
+    if (selectionAt === undefined) return;
+    this.#successorWorkAfter = Number.NEGATIVE_INFINITY;
     const after = event.requestAfterSequence;
-    if (gapAt === undefined || typeof after !== "number" || !Number.isSafeInteger(after)
-      || after < 0 || after >= event.sequence || after < gapAt) {
+    if (typeof after !== "number" || !Number.isSafeInteger(after)
+      || after < selectionAt || after >= event.sequence) {
       return;
     }
-    if (this.#retiredTurns.includes(event.turnId)) {
-      this.#successorGapAt = undefined;
-      return;
+    this.#successorWorkAfter = after;
+    const terminal = this.#successorTerminals.get(event.turnId);
+    if (terminal !== undefined && !this.#retiredTurns.includes(event.turnId)) {
+      this.#applySuccessorTerminal(event.turnId, after, terminal.sequence, terminal.at);
     }
-    if (this.#successorFreshTurns.includes(event.turnId)) return;
-    this.#successorFreshTurns.push(event.turnId);
-    if (this.#successorFreshTurns.length > RETIRED_TURN_FENCE) this.#successorFreshTurns.shift();
   }
 
   #asyncInput(): NativeCodexTuiRootAsyncInput {

@@ -346,6 +346,21 @@ test("#839: a provably newer first turn that ends before its start response reso
   assert.equal(early.current().asyncInput, "unknown");
 });
 
+test("#839: an old terminal replay cannot erase a gap after a fresh early terminal", () => {
+  const binder = boundBinder();
+  binder.observe({ ...questionsEvent("thread-b", "call-old", 1, "turn-old"), sequence: 4 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-old"), sequence: 5 });
+  binder.observe({ ...selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }), sequence: 6 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-b1"), sequence: 7 });
+  binder.observe({ ...unreadableEvent("questions", undefined), sequence: 8 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-old"), sequence: 9 });
+  binder.observe(orderedWork("thread-b", "turn-b1", 6, 10));
+  assert.equal(binder.current().asyncInput, "unknown", "the gap came after the authenticated boundary");
+  binder.observe(orderedWork("thread-b", "turn-b2", 10, 11));
+  binder.observe({ ...terminalEvent("thread-b", "turn-b2"), sequence: 12 });
+  assert.equal(binder.current().asyncInput, "none", "the later live boundary covers the gap");
+});
+
 test("#839: stale terminals and replays never resolve the inherited queue", () => {
   // Another turn binding, then a replay of an old terminal.
   const replay = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
@@ -356,10 +371,12 @@ test("#839: stale terminals and replays never resolve the inherited queue", () =
   assert.equal(replay.current().asyncInput, "unknown");
   // Many stale terminals before binding change nothing.
   const crowded = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
-  for (let index = 0; index < 12; index += 1) crowded.observe(terminalEvent("thread-b", `turn-old-${index}`));
+  for (let index = 0; index < 12; index += 1) {
+    crowded.observe({ ...terminalEvent("thread-b", `turn-old-${index}`), sequence: 3 + index });
+  }
   assert.equal(crowded.current().asyncInput, "unknown");
-  crowded.observe(orderedWork("thread-b", "turn-b1", 2));
-  crowded.observe(terminalEvent("thread-b", "turn-b1"));
+  crowded.observe(orderedWork("thread-b", "turn-b1", 14, 15));
+  crowded.observe({ ...terminalEvent("thread-b", "turn-b1"), sequence: 16 });
   assert.equal(crowded.current().asyncInput, "none");
   // A later provably newer turn recovers when the first one was unordered.
   const later = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
@@ -367,7 +384,7 @@ test("#839: stale terminals and replays never resolve the inherited queue", () =
   later.observe(terminalEvent("thread-b", "turn-b1"));
   assert.equal(later.current().asyncInput, "unknown");
   later.observe(orderedWork("thread-b", "turn-b2", 14, 15));
-  later.observe(terminalEvent("thread-b", "turn-b2"));
+  later.observe({ ...terminalEvent("thread-b", "turn-b2"), sequence: 16 });
   assert.equal(later.current().asyncInput, "none");
 });
 

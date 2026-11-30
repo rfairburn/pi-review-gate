@@ -230,7 +230,15 @@ invocation runner does not remove those or ordinary build outputs and caches.
   private bare repositories, plumbing commands, and `git merge-file`), matching
   what the production code invokes.
 - **`shellcheck` on `PATH`** for `npm run check:static`, which runs
-  `shellcheck scripts/*.sh`.
+  `node scripts/check-shell.cjs`: that stage enumerates the flat, non-hidden
+  `scripts/*.sh` set itself and invokes `shellcheck` with an explicit argv and
+  no shell, so the same stage works on native Windows (where `cmd.exe` never
+  expands a glob) as on Linux, and it fails closed when `shellcheck` is missing
+  or nothing matches. On Windows it reports findings as ShellCheck's UTF-8
+  `json1` output (including locations and suggested fixes) to avoid the native
+  TTY formatter's encoding failures. POSIX output is unchanged.
+  `.gitattributes` pins `*.sh` to `eol=lf` so a Windows checkout with
+  `core.autocrlf=true` cannot turn those scripts into CRLF files ShellCheck rejects.
 - **Bash and Unix utilities** for launcher and background-process tests; some
   paths require `/bin/bash` and POSIX process-group behavior. These suites are
   not evidence of native Windows compatibility. **`tar` on `PATH`** is used to
@@ -1139,7 +1147,9 @@ completion callbacks.
 
 ## Static checks and docs validation
 
-`npm run check:static` runs `tsc --noEmit`, `shellcheck scripts/*.sh`, and
+`npm run check:static` runs `tsc --noEmit`, `node scripts/check-shell.cjs`
+(the ShellCheck stage over the flat, non-hidden `scripts/*.sh` set, invoked with
+an explicit argv and no shell so no platform's shell has to expand a glob), and
 `node scripts/check-docs.cjs`. The docs check is deterministic and covers:
 
 - Every relative link in `README.md`, the root governance docs

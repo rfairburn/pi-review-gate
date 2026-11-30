@@ -15,6 +15,30 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.357]
+
+### Fixed
+
+- **The static shell-lint stage on native Windows (#845):** the `check:static`
+  stage was the package-script fragment `shellcheck scripts/*.sh`, and npm runs
+  package scripts through `cmd.exe` on Windows, which never expands a glob:
+  ShellCheck received the literal `scripts/*.sh` and exited 2, so every native
+  Windows run failed the static gate while linting no shell script at all, and
+  the docs validation behind it never ran. The stage is now
+  `node scripts/check-shell.cjs`, which enumerates the same flat, non-hidden
+  `scripts/*.sh` set from its own location (so the stage is independent of the
+  invocation cwd), launches `shellcheck` with an explicit argv and no shell,
+  forwards its diagnostics, and forwards its numeric exit status. POSIX output
+  is unchanged. Windows uses ShellCheck's UTF-8 `json1` format to preserve
+  findings and suggested fixes when the TTY formatter would fail to encode
+  them. A missing `shellcheck`, a signal-killed run, or a script set with no
+  match fails closed with a clear message. `.gitattributes` now pins
+  `*.sh` to `eol=lf`, so a Windows checkout with `core.autocrlf=true` keeps the
+  LF bytes these shipped scripts carry instead of handing ShellCheck CRLF copies
+  it reports as `SC1017` (literal carriage return) on every line. Linux CI lints
+  the same scripts with the same arguments and gate; no workflow, CI job, or
+  shell-script content changed.
+
 ## [0.1.0-dev.356]
 
 ### Tests

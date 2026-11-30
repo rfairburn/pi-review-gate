@@ -15,6 +15,43 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.350]
+
+### Fixed
+
+- **Codex `/new`, `/resume`, and `/fork` keep the managed tools (#839):** an
+  owned Codex row served managed tools only for its first thread. An in-session
+  `/new`, `/resume`, or `/fork` permanently withdrew the row's root facts and
+  live status, revoked its managed MCP lane, and left the new thread's own MCP
+  server unable to connect, because the native Codex CLI starts one stdio server
+  per loaded thread while the broker admitted one connection per launch. The
+  TUI's own non-helper primary `thread/start`, exact `thread/resume`, or
+  `thread/fork` on the same connection now re-arms the root facts on the new
+  thread under a newer selection epoch. The status observer follows it with a
+  fresh read-only observer and the same workspace check, and the lane ends the
+  previous thread's scope and opens the new thread's scope on the same
+  registration. Until that scope opens, the new thread's own MCP server can
+  still list the fixed tool catalog, but no call is served. A restored row
+  follows the same way, including a switch made before the restored thread was
+  confirmed. A Codex registration admits a bounded number of authenticated
+  connections, and every Codex call must name, in its `_meta.threadId`, the
+  row's current root thread: a previous thread, a subagent thread, or a call
+  naming no thread is refused. A return to an earlier thread needs no waiting
+  period. The callback sender is now proved per scope, so the new thread gets
+  its own. Parented or ephemeral resumes and forks, inexact resumes, work on
+  another thread, a second connection, metadata loss, and a closed generation
+  still withdraw for good, and Claude keeps its one-connection rule.
+
+### Changed
+
+- **The Linux full-suite CI step gets a 25-minute window
+  ([#863](https://github.com/rfairburn/pi-review-gate/issues/863)):** CI only; no
+  product behavior changed. The `Full test suite` step had a 15-minute cap and ran
+  in 670–899 s across ten consecutive runs, so a slow runner could time out a suite
+  whose tests all passed. The step cap is now 25 minutes and the job cap 40 (up
+  from 30), keeping the provisioning headroom from #523. The command, test glob,
+  concurrency, per-test bound, and coverage are unchanged.
+
 ## [0.1.0-dev.349]
 
 ### Fixed

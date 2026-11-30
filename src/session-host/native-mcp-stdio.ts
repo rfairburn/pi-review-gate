@@ -23,7 +23,11 @@
  * {@link NativeMcpCallToolRequest.toolUseId} matching key (#682). It is never
  * authority: the trusted owner may only compare it against an exact
  * authenticated provider hook of its own, and a malformed value is simply not
- * forwarded. It opens no listener and creates no second IPC channel.
+ * forwarded. Likewise (#839), a well-formed `_meta.threadId` on `tools/call` —
+ * the provider thread the native Codex CLI names for the call — is forwarded as
+ * the opaque {@link NativeMcpCallToolRequest.threadId} matching key, which the
+ * trusted owner may only compare against its own bound root thread. It opens no
+ * listener and creates no second IPC channel.
  *
  * Fail-closed lifecycle:
  * - Closing is terminal: once closed, nothing is dispatched or written and
@@ -81,6 +85,27 @@ export const NATIVE_MCP_CLAUDE_TOOL_USE_ID_META_KEY = "claudecode/toolUseId";
 export const NATIVE_MCP_MAX_TOOL_USE_ID_LENGTH = 128;
 
 const TOOL_USE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * The `tools/call` `_meta` key under which the native Codex CLI names the
+ * provider thread the call belongs to (#839). It is a matching key only.
+ */
+export const NATIVE_MCP_CODEX_THREAD_ID_META_KEY = "threadId";
+
+/** Longest accepted thread matching key, in characters. */
+export const NATIVE_MCP_MAX_THREAD_ID_LENGTH = 128;
+
+/**
+ * One bounded provider thread id shape (#839): 1..128 ASCII letters, digits,
+ * `_`, or `-` (a Codex thread id is a UUID). A value of any other shape is
+ * never forwarded or matched.
+ */
+export function isValidNativeMcpThreadId(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length >= 1
+    && value.length <= NATIVE_MCP_MAX_THREAD_ID_LENGTH
+    && TOOL_USE_ID_PATTERN.test(value);
+}
 
 /**
  * One bounded provider tool-use id shape (#682): 1..128 ASCII letters, digits,
@@ -175,6 +200,13 @@ export interface NativeMcpCallToolRequest {
    * identity, and never sufficient on its own.
    */
   toolUseId?: string;
+  /**
+   * #839: the client's well-formed `_meta.threadId`, when one was sent;
+   * otherwise absent. An opaque matching key the trusted owner may compare
+   * against its own bound root thread — never authority and never sufficient on
+   * its own.
+   */
+  threadId?: string;
   /** Aborted when the session closes or the client cancels the request. */
   signal: AbortSignal;
 }
@@ -259,9 +291,10 @@ function isRequestId(value: unknown): value is JsonRpcId {
 /**
  * Common MCP params envelope: absent, or an object whose optional `_meta` is
  * an object with an optional string/integer `progressToken`. `_meta` is
- * validated for shape only; apart from the one bounded `tools/call` tool-use
- * matching key (see {@link NativeMcpCallToolRequest.toolUseId}) it is never
- * interpreted further or passed on.
+ * validated for shape only; apart from the bounded `tools/call` tool-use and
+ * thread matching keys (see {@link NativeMcpCallToolRequest.toolUseId} and
+ * {@link NativeMcpCallToolRequest.threadId}) it is never interpreted further or
+ * passed on.
  */
 function validEnvelopeParams(value: unknown): value is Record<string, unknown> | undefined {
   if (value === undefined) return true;
@@ -749,20 +782,25 @@ export class NativeMcpStdioSession {
       return;
     }
     const name = params.name;
-    // Only the name, the arguments, and one bounded tool-use matching key
-    // cross: the rest of `_meta`, the request id, and any other field never
-    // reach the endpoint. A malformed key is dropped, never refused, so a call
-    // without one behaves exactly as before.
+    // Only the name, the arguments, and the bounded tool-use and thread
+    // matching keys cross: the rest of `_meta`, the request id, and any other
+    // field never reach the endpoint. A malformed key is dropped, never refused,
+    // so a call without one behaves exactly as before.
     const args = (params.arguments ?? {}) as Record<string, unknown>;
     const meta = params._meta;
     const rawToolUseId = isRecord(meta) && Object.prototype.hasOwnProperty.call(meta, NATIVE_MCP_CLAUDE_TOOL_USE_ID_META_KEY)
       ? meta[NATIVE_MCP_CLAUDE_TOOL_USE_ID_META_KEY]
       : undefined;
     const toolUseId = isValidNativeMcpToolUseId(rawToolUseId) ? rawToolUseId : undefined;
+    const rawThreadId = isRecord(meta) && Object.prototype.hasOwnProperty.call(meta, NATIVE_MCP_CODEX_THREAD_ID_META_KEY)
+      ? meta[NATIVE_MCP_CODEX_THREAD_ID_META_KEY]
+      : undefined;
+    const threadId = isValidNativeMcpThreadId(rawThreadId) ? rawThreadId : undefined;
     this.delegate(id, (signal) => this.endpoint.callTool({
       name,
       arguments: args,
       ...(toolUseId === undefined ? {} : { toolUseId }),
+      ...(threadId === undefined ? {} : { threadId }),
       signal,
     }), (value) => {
       if (value === undefined) {

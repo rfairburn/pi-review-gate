@@ -19,7 +19,7 @@
  * - broker -> relay, once, only after authentication and admission:
  *   `native_mcp_ready`. Refusal of any kind is a silent close, never a reason.
  * - relay -> broker: `native_mcp_request` {seq, op:"list"} or
- *   {seq, op:"call", name, arguments, toolUseId?}; `native_mcp_cancel` {seq}.
+ *   {seq, op:"call", name, arguments, toolUseId?, threadId?}; `native_mcp_cancel` {seq}.
  * - broker -> relay: exactly one `native_mcp_response` per accepted request
  *   seq, carrying either `result` or one closed error `code`.
  *
@@ -29,9 +29,10 @@
  * version crosses this wire: the endpoint sees only the operation, the tool
  * name, the arguments object, an abort signal, and — for a call whose client
  * sent one — the single bounded `toolUseId` matching key the stdio adapter
- * took from `_meta["claudecode/toolUseId"]` (#682). That key is never
- * authority; the trusted owner only compares it with its own authenticated
- * provider evidence.
+ * took from `_meta["claudecode/toolUseId"]` (#682), or the single bounded
+ * `threadId` matching key it took from a Codex call's `_meta.threadId` (#839).
+ * Neither key is ever authority; the trusted owner only compares it with its
+ * own authenticated provider evidence.
  *
  * Delivery versus completion. The response codes distinguish what the
  * transport knows:
@@ -51,7 +52,7 @@ import { Buffer } from "node:buffer";
 import { posix as posixPath } from "node:path";
 import { MEBIBYTE } from "../jsonl";
 import { isRecord } from "../record-guard";
-import { NATIVE_MCP_MAX_TOOL_NAME_LENGTH, isValidNativeMcpToolUseId } from "./native-mcp-stdio";
+import { NATIVE_MCP_MAX_TOOL_NAME_LENGTH, isValidNativeMcpThreadId, isValidNativeMcpToolUseId } from "./native-mcp-stdio";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
 export const NATIVE_MCP_BROKER_PROTOCOL_VERSION = 1;
@@ -132,6 +133,8 @@ export type NativeMcpRequestFrame =
     readonly arguments: Record<string, unknown>;
     /** Optional bounded tool-use matching key (#682); never authority. */
     readonly toolUseId?: string;
+    /** Optional bounded provider thread matching key (#839); never authority. */
+    readonly threadId?: string;
   };
 
 export interface NativeMcpCancelFrame {
@@ -159,7 +162,7 @@ const BOOTSTRAP_KEYS: ReadonlySet<string> = new Set(["version", "type", "socketP
 const HELLO_KEYS: ReadonlySet<string> = new Set(["version", "type", "instanceId", "generation", "backend", "token"]);
 const READY_KEYS: ReadonlySet<string> = new Set(["version", "type"]);
 const LIST_KEYS: ReadonlySet<string> = new Set(["version", "type", "seq", "op"]);
-const CALL_KEYS: ReadonlySet<string> = new Set(["version", "type", "seq", "op", "name", "arguments", "toolUseId"]);
+const CALL_KEYS: ReadonlySet<string> = new Set(["version", "type", "seq", "op", "name", "arguments", "toolUseId", "threadId"]);
 const CANCEL_KEYS: ReadonlySet<string> = new Set(["version", "type", "seq"]);
 const RESULT_KEYS: ReadonlySet<string> = new Set(["version", "type", "seq", "outcome", "result"]);
 const ERROR_KEYS: ReadonlySet<string> = new Set(["version", "type", "seq", "outcome", "code"]);
@@ -337,6 +340,7 @@ export function decodeNativeMcpClientFrame(line: string): NativeMcpClientFrame |
     if (!hasOnlyKeys(value, CALL_KEYS) || !isValidNativeMcpToolName(value.name) || !isRecord(value.arguments)) return undefined;
     // A present key must be well formed; a malformed one is a protocol violation.
     if (value.toolUseId !== undefined && !isValidNativeMcpToolUseId(value.toolUseId)) return undefined;
+    if (value.threadId !== undefined && !isValidNativeMcpThreadId(value.threadId)) return undefined;
     return {
       version: 1,
       type: "native_mcp_request",
@@ -345,6 +349,7 @@ export function decodeNativeMcpClientFrame(line: string): NativeMcpClientFrame |
       name: value.name,
       arguments: value.arguments,
       ...(value.toolUseId === undefined ? {} : { toolUseId: value.toolUseId }),
+      ...(value.threadId === undefined ? {} : { threadId: value.threadId }),
     };
   }
   return undefined;

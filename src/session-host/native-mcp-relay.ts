@@ -139,6 +139,7 @@ import {
 } from "./native-mcp-protocol";
 import {
   NativeMcpStdioSession,
+  isValidNativeMcpThreadId,
   isValidNativeMcpToolUseId,
   type NativeMcpCallToolRequest,
   type NativeMcpCallToolResult,
@@ -604,15 +605,19 @@ export class NativeMcpBrokerLane implements NativeMcpToolEndpoint {
   #resolveClosed!: () => void;
   /** #682: forward the Claude tool-use matching key only on an authenticated Claude lane. */
   readonly #forwardClaudeToolUseId: boolean;
+  /** #839: forward the Codex thread matching key only on an authenticated Codex lane. */
+  readonly #forwardCodexThreadId: boolean;
 
   /**
    * Takes ownership of a socket on which `ready` was already received and nothing
    * else. `forwardClaudeToolUseId` is true only when the authenticated bootstrap's
-   * backend is Claude; every other lane sends exactly the frames it always did.
+   * backend is Claude, and `forwardCodexThreadId` only when it is Codex; every
+   * other lane sends exactly the frames it always did.
    */
-  constructor(socket: Socket, forwardClaudeToolUseId = false) {
+  constructor(socket: Socket, forwardClaudeToolUseId = false, forwardCodexThreadId = false) {
     this.#socket = socket;
     this.#forwardClaudeToolUseId = forwardClaudeToolUseId === true;
+    this.#forwardCodexThreadId = forwardCodexThreadId === true && !this.#forwardClaudeToolUseId;
     this.closed = new Promise((resolve) => { this.#resolveClosed = resolve; });
     socket.on("data", (chunk: Buffer) => this.#onData(chunk));
     socket.on("error", () => this.close());
@@ -662,6 +667,10 @@ export class NativeMcpBrokerLane implements NativeMcpToolEndpoint {
     const toolUseId = this.#forwardClaudeToolUseId && isValidNativeMcpToolUseId(request.toolUseId)
       ? request.toolUseId
       : undefined;
+    // Likewise the one bounded thread matching key (#839) crosses only on a Codex lane.
+    const threadId = this.#forwardCodexThreadId && isValidNativeMcpThreadId(request.threadId)
+      ? request.threadId
+      : undefined;
     const response = await this.#request(
       (seq) => ({
         version: 1,
@@ -671,6 +680,7 @@ export class NativeMcpBrokerLane implements NativeMcpToolEndpoint {
         name,
         arguments: args,
         ...(toolUseId === undefined ? {} : { toolUseId }),
+        ...(threadId === undefined ? {} : { threadId }),
       }),
       signal,
     );
@@ -938,7 +948,7 @@ export function openNativeMcpBrokerLane(
       }
       settled = true;
       cleanup();
-      resolve({ ok: true, lane: new NativeMcpBrokerLane(socket, bootstrap.backend === "claude") });
+      resolve({ ok: true, lane: new NativeMcpBrokerLane(socket, bootstrap.backend === "claude", bootstrap.backend === "codex") });
     };
     const onError = (): void => fail(connected ? "refused" : "unreachable");
     const onClose = (): void => fail(connected ? "refused" : "unreachable");

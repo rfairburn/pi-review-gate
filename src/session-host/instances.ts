@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
 import { spawnSync as nodeSpawnSync, type ChildProcess, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
@@ -984,6 +985,11 @@ export interface NativeInstanceView {
 	 * while a supported-but-unobserved category stays unknown and never becomes 0.
 	 */
 	readonly statusSupport?: NativeStatusSupportMap;
+	/**
+	 * #822: present only while this row's managed-subtask callback channel is in a
+	 * degraded episode; absence is never a claim that callbacks work.
+	 */
+	readonly callbackDelivery?: NativeCallbackDeliveryState;
 	/** True only while this manager still owns a PTY without a confirmed exit. */
 	readonly hasLiveProcess: boolean;
 	readonly activity: readonly string[];
@@ -1807,6 +1813,8 @@ export interface NativeCallbackSenderLoss {
 	readonly lostAt?: number;
 }
 
+export type { NativeCallbackDeliveryState } from "./native-callback-delivery-state";
+
 export interface NativeClaudeInboxSender {
 	/** The exact conversation (Claude `session_id`) this inbox was proved for. */
 	readonly conversationId: string;
@@ -2326,6 +2334,8 @@ interface ManagedInstance {
 	backgroundShells: number | null;
 	activeTasks: number | null;
 	activeShells: number | null;
+	/** #822: the row's degraded callback-delivery state, cleared when its run ends. */
+	callbackDelivery?: NativeCallbackDeliveryState;
 	/** Automatic fresh-census attempt budget for the CURRENT unknown episode. */
 	activityRefreshAttempts: number;
 	activityRefreshEpisodeOpen: boolean;
@@ -5052,6 +5062,7 @@ export class InstanceManager {
 				...(record.nativeStatusSupport === undefined
 					? {}
 					: { statusSupport: record.nativeStatusSupport }),
+				...(record.callbackDelivery === undefined ? {} : { callbackDelivery: record.callbackDelivery }),
 			};
 			if (record.exitCode !== undefined) {
 				view.exitCode = record.exitCode;
@@ -7376,6 +7387,33 @@ export class InstanceManager {
 			return undefined;
 		}
 		return sender;
+	}
+
+	/**
+	 * #822: set (or, with `undefined`, clear) one hosted provider row's degraded
+	 * callback-delivery state, shown on its session card and carried to viewers that
+	 * negotiated it. Only a native CLI row with a live run takes it; an unknown,
+	 * Pi, or ended row is left unchanged. A change notifies like any row fact; an
+	 * identical state notifies nothing. Never throws.
+	 */
+	setNativeCallbackDelivery(instanceId: string, state: NativeCallbackDeliveryState | undefined): void {
+		try {
+			const record = this.#records.get(instanceId);
+			if (record === undefined || !isNativeCliBackend(record.backend)) return;
+			if (state !== undefined && (record.nativeStatusRun === undefined || record.nativeStatusRun.retired)) return;
+			let next: NativeCallbackDeliveryState | undefined;
+			if (state !== undefined) {
+				const read = readNativeCallbackDelivery(state);
+				if (read.status !== "valid") return;
+				next = read.value;
+			}
+			const previous = record.callbackDelivery;
+			if (previous?.undelivered === next?.undelivered && (previous === undefined) === (next === undefined)) return;
+			record.callbackDelivery = next;
+			this.#safeChanged(record.id);
+		} catch {
+			// A display fact never escapes into the caller.
+		}
 	}
 
 	/**
@@ -11326,6 +11364,7 @@ export class InstanceManager {
 			// requested now, and an unsettled one keeps its record, its files, and this row's
 			// liveness until it settles on its own.
 			this.#retireOwnedCodexBackend(record.nativeCodexBackend);
+			record.callbackDelivery = undefined;
 			record.busy = null;
 			record.pendingInput = null;
 			record.inputSurface = false;
@@ -13579,6 +13618,7 @@ export class InstanceManager {
 		// A finished child displays nothing: every surface's participation in this
 		// row ends here, and its retained last frame stays readable until removal.
 		this.#retireViewerTargets(record.id);
+		record.callbackDelivery = undefined;
 		record.busy = null;
 		record.pendingInput = null;
 		record.inputSurface = false;

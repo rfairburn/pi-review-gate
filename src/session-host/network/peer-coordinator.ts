@@ -337,6 +337,7 @@ import {
 	ROSTER_BRIDGE_NATIVE_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
 	ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
+	ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
 	ROSTER_BRIDGE_RENAME_CAPABILITY,
 	ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
 	ROSTER_BRIDGE_ROSTER_SLOT_CAPABILITY,
@@ -3575,6 +3576,10 @@ class OwnedPeerCoordinator implements
 					// only — an owner acknowledges it solely when it can answer honestly, and an
 					// owner that never declares anything keeps sending the exact rows it sent before.
 					ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
+					// #822: this side decodes the optional per-row callback-delivery state and
+					// draws it on the card; an owner that never acknowledges it keeps sending
+					// the exact rows it sent before.
+					ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
 					// Destination workspace creation is offered because this side knows the
 					// optional request field. An owner acknowledges it only with its explicit
 					// declaration and beside a creation lane; otherwise this side never sends

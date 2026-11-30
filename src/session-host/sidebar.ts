@@ -218,6 +218,11 @@ import {
   type NativeStatusSupportMap,
 } from "./native-status";
 import {
+  nativeCallbackDeliveryCardValue,
+  readNativeCallbackDelivery,
+  type NativeCallbackDeliveryState,
+} from "./native-callback-delivery-state";
+import {
   isNativeCliBackend,
   isNativeCliTargetId,
   isNativeDisplayName,
@@ -361,6 +366,11 @@ export interface SidebarItem {
    * reading the conservative ownership pair above.
    */
   readonly statusSupport?: NativeStatusSupportMap;
+  /**
+   * #822: present only while the row's managed-subtask callback channel is
+   * degraded. The card shows it as one extra line under the background counts.
+   */
+  readonly callbackDelivery?: NativeCallbackDeliveryState;
 }
 
 /**
@@ -3714,6 +3724,20 @@ function sanitizeCount(value: unknown): number | null {
  * can only ever return the row to its legacy `unknown` rendering: a copy path can
  * never invent a not-applicable claim the owner did not state.
  */
+/**
+ * #822: the row's degraded callback-delivery state, or honest absence. A
+ * malformed value is dropped rather than guessed; it can only hide the line.
+ */
+function callbackDeliveryOf(value: unknown): NativeCallbackDeliveryState | undefined {
+  const read = readNativeCallbackDelivery(value);
+  return read.status === "valid" ? read.value : undefined;
+}
+
+function copyCallbackDeliveryFields(value: unknown): { callbackDelivery?: NativeCallbackDeliveryState } {
+  const state = callbackDeliveryOf(value);
+  return state === undefined ? {} : { callbackDelivery: state };
+}
+
 function copyStatusSupportFields(value: unknown): { statusSupport?: NativeStatusSupportMap } {
   const read = readNativeStatusSupport(value);
   return read.status === "declared" ? { statusSupport: read.support } : {};
@@ -3853,6 +3877,7 @@ function copyItem(item: SidebarItem): SidebarItem {
     activeTasks: sanitizeCount(item.activeTasks),
     activeShells: sanitizeCount(item.activeShells),
     ...copyStatusSupportFields(item.statusSupport),
+    ...copyCallbackDeliveryFields(item.callbackDelivery),
   };
 }
 
@@ -3986,6 +4011,8 @@ function copyPeerRosterRow(value: unknown): PeerRosterRow | null {
     // unknown rendering, and nothing here ever declares a category unreportable on
     // an owner's behalf.
     ...copyStatusSupportFields(source.statusSupport),
+    // #822: the owner's degraded callback-delivery state, only when it sent one.
+    ...copyCallbackDeliveryFields(source.callbackDelivery),
     ...(displayNumber(source.exitCode) === undefined ? {} : { exitCode: displayNumber(source.exitCode) }),
     ...(displayText(source.error) === undefined ? {} : { error: displayText(source.error) }),
   };
@@ -9031,18 +9058,24 @@ export class SidebarController {
     }
   }
 
-  /** Rendered height of one entry: local cards are 3/5 rows, remote cards 4/6, actions 1. */
+  /**
+   * Rendered height of one entry: local cards are 3/5 rows, remote cards 4/6,
+   * actions 1. A card whose row reports degraded callbacks (#822) is one row
+   * taller, expanded or collapsed.
+   */
   private entryHeight(entry: SidebarEntry | undefined): number {
     if (entry?.kind === "diagnostics") return DIAGNOSTICS_ENTRY_ROWS;
     if (entry?.kind === "remote") {
-      return this.collapsedRemoteEntryKeys.has(entry.key)
+      const callback = entry.remote !== undefined && callbackDeliveryOf(entry.remote.row.callbackDelivery) !== undefined ? 1 : 0;
+      return (this.collapsedRemoteEntryKeys.has(entry.key)
         ? REMOTE_CARD_COLLAPSED_ROWS
-        : REMOTE_CARD_EXPANDED_ROWS;
+        : REMOTE_CARD_EXPANDED_ROWS) + callback;
     }
     if (entry?.kind !== "item" || entry.item === undefined) {
       return 1;
     }
-    return this.collapsedItemIds.has(entry.item.id) ? CARD_COLLAPSED_ROWS : CARD_EXPANDED_ROWS;
+    const callback = callbackDeliveryOf(entry.item.callbackDelivery) !== undefined ? 1 : 0;
+    return (this.collapsedItemIds.has(entry.item.id) ? CARD_COLLAPSED_ROWS : CARD_EXPANDED_ROWS) + callback;
   }
 
   /**
@@ -11981,6 +12014,18 @@ export class SidebarController {
     // ellipsis behavior rather than moving the count row into the activity shape.
     const indent = cols >= 34 ? Math.min(2, Math.max(0, cols - visibleWidth(text))) : 2;
     return `${" ".repeat(indent)}${text}`;
+  }
+
+  /**
+   * #822: the card's callback line, directly under the background counts and at
+   * their indent, or nothing when the row is not degraded. The `callbacks ` label
+   * stays on the neutral canvas like every card label; only the value takes the
+   * same `statusError` role as `error` and a 7+ activity count.
+   */
+  private cardCallbackLine(value: unknown, cols: number): string | undefined {
+    const state = callbackDeliveryOf(value);
+    if (state === undefined) return undefined;
+    return wrapRow(`  callbacks ${this.paint("statusError")}${nativeCallbackDeliveryCardValue(state)}\x1b[0m`, cols);
   }
 
   /**
@@ -17600,6 +17645,8 @@ export class SidebarController {
         wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(item)}`, cols),
         wrapRow(this.cardBackgroundLine(item, cols), cols),
       ];
+      const callback = this.cardCallbackLine(item.callbackDelivery, cols);
+      if (callback !== undefined) lines.push(callback);
       if (!this.collapsedItemIds.has(item.id)) {
         const activity = renderActivityLines(item.activity, cols);
         while (activity.length < ACTIVITY_LINES_MAX) {
@@ -17700,6 +17747,8 @@ export class SidebarController {
       wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(facts)}`, cols),
       wrapRow(this.cardBackgroundLine(facts, cols), cols),
     ];
+    const callback = this.cardCallbackLine(remote.row.callbackDelivery, cols);
+    if (callback !== undefined) lines.push(callback);
     if (!this.collapsedRemoteEntryKeys.has(entry.key)) {
       const activity = renderActivityLines(remote.row.activity, cols);
       while (activity.length < ACTIVITY_LINES_MAX) {

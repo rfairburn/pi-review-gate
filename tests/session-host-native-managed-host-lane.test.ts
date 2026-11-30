@@ -1689,21 +1689,28 @@ test("Main hands the real manager the native lane from host facts and drains its
   assert.equal(options.nativeCodexCallbackHandshakeVersion, undefined, "Linux never takes the handshake seam");
   assert.ok(input.codexCallback, "Main wires the run-bound Codex completion sink");
   assert.deepEqual(input.codexCallback.lossFor?.("row-main"), { reason: "row-unknown" }, "#822: the loss label is the manager's own");
-  // #822: a callback-delivery report is recorded in the private diagnostics log.
+  // #822: a callback-delivery report is recorded in the private diagnostics log,
+  // and an episode's state reaches the row's own card through the manager. No
+  // sidebar notice line is ever used for it.
   assert.equal(typeof input.onCallbackDelivery, "function");
-  // A miss that opens an episode reports `degraded` and `undelivered` in one
-  // synchronous stretch; the rendered sidebar notice must still say the channel
-  // is degraded, not only the count.
-  // A production-shaped slot (a UUID) at the docked roster's real width.
+  const cardStates: Array<[string, unknown]> = [];
+  const realSetCallback = inboxManager.setNativeCallbackDelivery.bind(inboxManager);
+  inboxManager.setNativeCallbackDelivery = (rowId, state) => { cardStates.push([rowId, state]); realSetCallback(rowId, state); };
   const since = Date.now();
-  const slotId = "1d6f2b9e-3c4a-4e5f-9a0b-1c2d3e4f5a6b";
-  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId, report: { kind: "degraded", reason: "unbound", since } });
-  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId, report: { kind: "undelivered", reason: "unbound", event: "task", episode: true, undelivered: 1, since } });
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "degraded", reason: "unbound", since } });
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "undelivered", reason: "unbound", event: "task", episode: true, undelivered: 1, since } });
+  input.onCallbackDelivery!({ backend: "codex", rowId: "row-main", slotId: "slot-main", report: { kind: "uncertain", reason: "delivery-unknown", event: "task" } });
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "undelivered", reason: "no-run", event: "task", episode: false, undelivered: 0 } });
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "restored", since, until: since + 1, undelivered: 1 } });
+  assert.deepEqual(cardStates, [
+    ["row-main", { state: "degraded", undelivered: 0 }],
+    ["row-main", { state: "degraded", undelivered: 1 }],
+    ["row-main", undefined],
+  ], "uncertain and log-only reports leave the card unchanged");
   const sidebar = run.sidebar();
   assert.ok(sidebar, "Main created its sidebar");
-  const rendered = sidebar.renderRoster(35, 24).lines.join(" ").replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
-  assert.match(rendered, /Claude Code row 1d6f2b9e-3c4a: Subtask callbacks still degraded: 1 event\(s\) missed\./);
-  input.onCallbackDelivery!({ backend: "codex", rowId: "row-main", slotId: "slot-main", report: { kind: "uncertain", reason: "delivery-unknown", event: "task" } });
+  const rendered = sidebar.renderRoster(35, 24).lines.join(" ").replace(/\x1b\[[0-9;]*m/g, "");
+  assert.doesNotMatch(rendered, /Subtask callbacks/, "no sidebar notice line");
 
   // The manager's lane delegate is the composed one: a proved run dispatches canonically.
   const identity = { rowId: "row-main", backend: "claude" as const, workspace: root.workspace, conversationId: CONVERSATION };
@@ -1748,6 +1755,8 @@ test("Main hands the real manager the native lane from host facts and drains its
     ["row-main", "callback-degraded", { backend: "claude", reason: "unbound", since: (logged[0]!.callback as { since: string }).since }],
     ["row-main", "callback-undelivered", { backend: "claude", reason: "unbound", event: "task", episode: true, undelivered: 1, since: (logged[0]!.callback as { since: string }).since }],
     ["row-main", "callback-uncertain", { backend: "codex", reason: "delivery-unknown", event: "task" }],
+    ["row-main", "callback-undelivered", { backend: "claude", reason: "no-run", event: "task", episode: false, undelivered: 0 }],
+    ["row-main", "callback-restored", { backend: "claude", since: (logged[0]!.callback as { since: string }).since, until: (logged[4]!.callback as { until: string }).until, undelivered: 1 }],
     // The started task's own exit-time event found no sender for this never-bound row:
     // logged, never announced.
     ["row-main", "callback-undelivered", { backend: "claude", reason: "row-unknown", event: "task", episode: false, undelivered: 0 }],

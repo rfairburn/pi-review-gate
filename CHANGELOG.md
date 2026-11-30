@@ -26,14 +26,18 @@ dates.
   The host now treats it as a degraded episode:
   - It starts when a managed tool call finds the sender missing after it had
     worked, or when an event is positively not delivered.
-  - The sidebar shows one notice and then an updated miss count. Every managed
+  - The row's session card shows `callbacks down` under its background
+    counts, then `callbacks down · N missed`, in the same red as a busy
+    activity count. It reaches remote viewers through a new negotiated
+    `roster-callback-health-v1` roster capability; a viewer that doesn't
+    offer it receives exactly the rows it received before. Every managed
     or session tool result in that conversation ends with a short notice: when
     delivery stopped, its reason code, how many events were missed, and to use
     `SubtasksInspect`.
   - A later send that reaches the conversation ends the episode, as does a
     missing sender coming back. A sender that is merely still current never
-    clears an episode in which one of its sends failed. The sidebar then says
-    so, and the next tool result says once how many events were missed.
+    clears an episode in which one of its sends failed. The card line then
+    clears, and the next tool result says once how many events were missed.
   - Each undelivered or uncertain event, and each episode's start and end, is
     recorded in the private diagnostics log under a new `callback-delivery`
     category. Records carry fixed reason codes, such as why the Claude inbox

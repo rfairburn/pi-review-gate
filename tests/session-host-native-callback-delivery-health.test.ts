@@ -23,7 +23,6 @@ import type {
 } from "../src/session-host/instances";
 import {
   createNativeCallbackDeliveryHealth,
-  nativeCallbackHumanNotice,
   nativeCallbackReasonCode,
   type NativeCallbackDeliveryHealthReport,
 } from "../src/session-host/native-callback-delivery-health";
@@ -57,7 +56,6 @@ test("#822 a channel that never worked made no promise: nothing is announced, mi
   health.noteUndelivered({ reason: "no-sender" }, "task", "absent");
   assert.deepEqual(reports, [{ kind: "undelivered", reason: "no-sender", event: "task", episode: false, undelivered: 0 }]);
   assert.equal(health.modelNotice(), undefined);
-  assert.equal(nativeCallbackHumanNotice(reports[0]!), undefined, "a log-only miss shows no sidebar notice");
 });
 
 test("#822 a lost channel opens one episode, counts each miss, ignores uncertain sends, and closes with one restored notice", () => {
@@ -216,16 +214,11 @@ test("#822 a faulting report sink, clock, or loss label never escapes", () => {
   assert.match(health.modelNotice() ?? "", /reason: unclassified\), and 1 task or Watch event/);
 });
 
-test("#822 reason codes are bounded lowercase kebab; human notices exist only for announced reports", () => {
+test("#822 reason codes are bounded lowercase kebab", () => {
   assert.equal(nativeCallbackReasonCode("Supervisor Refused: run_not_current"), "supervisor-refused-run-not-current");
   assert.equal(nativeCallbackReasonCode("x".repeat(200)).length, 64);
   assert.equal(nativeCallbackReasonCode("!!!"), "unclassified");
   assert.equal(nativeCallbackReasonCode(undefined), "unclassified");
-  assert.equal(nativeCallbackHumanNotice({ kind: "degraded", reason: "unbound", since: 0 }), "Subtask callbacks degraded. Tasks keep running; check SubtasksInspect.");
-  assert.equal(nativeCallbackHumanNotice({ kind: "undelivered", reason: "no-sender", event: "task", episode: true, undelivered: 3 }), "Subtask callbacks still degraded: 3 event(s) missed. Tasks keep running; check SubtasksInspect.");
-  assert.equal(nativeCallbackHumanNotice({ kind: "uncertain", reason: "delivery-unknown", event: "task" }), undefined);
-  assert.match(nativeCallbackHumanNotice({ kind: "restored", since: 0, until: 1, undelivered: 0 }) ?? "", /no events were missed/);
-  assert.match(nativeCallbackHumanNotice({ kind: "restored", since: 0, until: 1, undelivered: 2 }) ?? "", /2 missed event\(s\) are not resent/);
 });
 
 test("#822 the diagnostics record carries only fixed codes, counts, and times", () => {
@@ -447,17 +440,21 @@ test("#822 lane: every Codex sink outcome reaches the tracker; a revoked run's e
   const sinks: Array<(event: ManagedNativeEvent) => void | Promise<void>> = [];
   let current = true;
   let outcome: "sent" | "not-delivered" | "unknown" = "sent";
+  let beforeReply: (() => Promise<void>) | undefined;
   const sender: NativeCodexCallbackSender = Object.freeze({
     conversationId: THREAD_A,
     leaseId: "lease-a",
     generation: 1,
     version: "0.171.0",
     isCurrent: () => current,
-    deliver: async () => (outcome === "sent"
+    deliver: async () => {
+      await beforeReply?.();
+      return (outcome === "sent"
       ? { route: "composed", outcome: { route: "fault", delivery: "unknown" }, delivery: "sent-unconfirmed", socketClosed: Promise.resolve() }
       : outcome === "unknown"
         ? { route: "composed", outcome: { route: "fault", delivery: "unknown" }, delivery: "unknown", socketClosed: Promise.resolve() }
-        : { route: "precheck-declined", reason: "user-stopped", delivery: "not-delivered" }) as never,
+        : { route: "precheck-declined", reason: "user-stopped", delivery: "not-delivered" }) as never;
+    },
   });
   const armed = createNativeManagedHostLane(laneInput(scratch, {
     codexCallback: { senderFor: () => (current ? sender : undefined), lossFor: () => (current ? undefined : { reason: "successor-root" }) },
@@ -510,6 +507,21 @@ test("#822 lane: every Codex sink outcome reaches the tracker; a revoked run's e
   assert.equal(reports.at(-1)!.report.kind, "restored");
   assert.match(texts(await inspect()).at(-1)!, /works again\. .*2 task or Watch event\(s\) were not delivered and are not resent/);
 
+  // A send in flight whose sender is withdrawn (and seen withdrawn) before its
+  // reply never restores the channel; the outage stays one episode.
+  beforeReply = async () => {
+    beforeReply = undefined;
+    current = false;
+    assert.match(texts(await inspect()).at(-1)!, /degraded: .*\(reason: successor-root\)/);
+  };
+  const restoredBefore = reports.filter(({ report }) => report.kind === "restored").length;
+  const degradedBefore = reports.filter(({ report }) => report.kind === "degraded").length;
+  await sink(EVENT);
+  assert.equal(reports.filter(({ report }) => report.kind === "restored").length, restoredBefore, "no recovery from a withdrawn sender's reply");
+  assert.match(texts(await inspect()).at(-1)!, /degraded: .*\(reason: successor-root\)/, "still the same outage");
+  assert.equal(reports.filter(({ report }) => report.kind === "degraded").length, degradedBefore + 1, "one episode, not two");
+  current = true;
+
   owned.revoke();
   await assert.rejects(Promise.resolve(sink(EVENT)), /no longer current/);
   assert.deepEqual(reports.at(-1)!.report, { kind: "undelivered", reason: "run-not-current", event: "task", episode: false, undelivered: 0 });
@@ -547,6 +559,42 @@ test("#822 review: a sender seen only at proved discovery arms the tracker; its 
   assert.ok(listed.includes("SubtasksWatch"), "the listing's Watch check saw the live sender");
 
   const result = texts(await delegate.callTool(laneContext(claude, run), { name: "SubtasksInspect", arguments: {} }));
+  assert.match(result.at(-1)!, /^Subtask callback delivery to this conversation is degraded: .*\(reason: dropped-session-end\)/);
+  assert.deepEqual(reports.map(({ report }) => report.kind), ["degraded"]);
+});
+
+test("#822 review: a sender proved by Watch admission arms the tracker; its loss before the result is announced", async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  const reports: NativeManagedHostLaneCallbackReport[] = [];
+  const senders = new Map<string, NativeClaudeInboxSender>();
+  const armed = createNativeManagedHostLane(laneInput(scratch, {
+    claudeInbox: { senderFor: (rowId) => senders.get(rowId), lossFor: () => ({ reason: "dropped-session-end" }) },
+    onCallbackDelivery: (report) => { reports.push(report); },
+  }));
+  assert.equal(armed.status, "armed", JSON.stringify(armed));
+  if (armed.status !== "armed") return;
+  const drainArmed = armed.host.drain;
+  scratch.defer(() => drainArmed());
+  const claude = { rowId: "row-a", backend: "claude" as const, workspace: scratch.workspace, conversationId: SESSION_A };
+  const { run } = makeRun();
+
+  // No listing first: the Watch call's own live admission sees the sender, which
+  // is withdrawn in the next microtask, before the result is composed.
+  const live = claudeSender(SESSION_A);
+  senders.set("row-a", Object.freeze({
+    ...live.sender,
+    isCurrent: () => {
+      const current = live.sender.isCurrent();
+      if (current) queueMicrotask(live.revoke);
+      return current;
+    },
+  }));
+  const result = texts(await armed.host.lane.delegate.callTool(laneContext(claude, run), {
+    name: "SubtasksWatch",
+    arguments: { executionId: "missing", after: "30s" },
+  }));
+  assert.match(result.join("\n"), /Unknown execution group missing/, "the call passed live sender admission");
   assert.match(result.at(-1)!, /^Subtask callback delivery to this conversation is degraded: .*\(reason: dropped-session-end\)/);
   assert.deepEqual(reports.map(({ report }) => report.kind), ["degraded"]);
 });

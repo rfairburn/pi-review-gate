@@ -191,26 +191,6 @@ export function nativeCallbackRestoredModelNotice(
   return `Subtask callback delivery to this conversation works again. While it was down (${isoOf(since)} to ${isoOf(until)}), ${missed}.${earlierSentence(earlier)}${check}`;
 }
 
-/** The human sidebar notice for one report, or undefined when it is log-only. */
-export function nativeCallbackHumanNotice(report: NativeCallbackDeliveryHealthReport): string | undefined {
-  switch (report.kind) {
-    // Short, with no reason code: the docked roster is narrow. Reason codes stay
-    // in the diagnostics log and the model's notice.
-    case "degraded":
-      return "Subtask callbacks degraded. Tasks keep running; check SubtasksInspect.";
-    case "undelivered":
-      return report.episode
-        ? `Subtask callbacks still degraded: ${report.undelivered} event(s) missed. Tasks keep running; check SubtasksInspect.`
-        : undefined;
-    case "restored":
-      return report.undelivered === 0
-        ? "Subtask callbacks work again; no events were missed."
-        : `Subtask callbacks work again; ${report.undelivered} missed event(s) are not resent. Check SubtasksInspect.`;
-    case "uncertain":
-      return undefined;
-  }
-}
-
 interface Episode {
   readonly since: number;
   readonly reason: string;

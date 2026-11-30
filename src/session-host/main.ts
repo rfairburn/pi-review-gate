@@ -281,7 +281,6 @@ import {
   terminalDiagnosticsHeaderNotice,
   type TerminalDiagnosticEvent,
 } from "./terminal-diagnostics";
-import { nativeCallbackHumanNotice } from "./native-callback-delivery-health";
 import {
   TerminalDiagnosticsLog,
   collectTerminalDiagnosticsIdentity,
@@ -1731,6 +1730,8 @@ function toSidebarItem(view: NativeInstanceView): SidebarItem {
     // The row's own declared applicability, carried only when the row declared
     // something. This host never declares a category unreportable on a row's behalf.
     ...(view.statusSupport === undefined ? {} : { statusSupport: view.statusSupport }),
+    // #822: the row's degraded callback-delivery state, only while degraded.
+    ...(view.callbackDelivery === undefined ? {} : { callbackDelivery: view.callbackDelivery }),
     activity: view.activity,
     nativeSession,
   };
@@ -11099,22 +11100,26 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
           // #822: a lost callback sender is logged to the private diagnostics log
           // and, when it affects a promised channel, shown on the sidebar. The
           // model's notice rides the lane's own tool results.
-          onCallbackDelivery: ({ backend, rowId, slotId, report }) => {
+          onCallbackDelivery: ({ backend, rowId, report }) => {
             try {
               diagnosticsLog?.appendDiagnostic(rowId, nativeCallbackDiagnosticRecord(backend, report));
             } catch {
               // Diagnostics are best effort.
             }
-            const notice = nativeCallbackHumanNotice(report);
-            if (notice === undefined || shutdownRequested) return;
-            const label = backend === "claude" ? "Claude Code" : "Codex";
-            const row = printableRosterRow(slotId);
-            if (sidebar) {
-              // The docked roster wraps by word and refuses any word wider than
-              // its pane, so the sidebar gets a short row reference.
-              sidebar.showError(`${label} row ${row.slice(0, 13)}: ${notice}`);
-              scheduleRedraw();
-            } else safeReport(dependencies, `${label} row ${row}: ${notice}`);
+            // The human sees the episode on the row's own session card (and on
+            // every viewer that negotiated it); counts are the episode's own.
+            // Uncertain sends and stale-run events change nothing on the card.
+            let state: { readonly state: "degraded"; readonly undelivered: number } | undefined | null = null;
+            if (report.kind === "degraded") state = { state: "degraded", undelivered: 0 };
+            else if (report.kind === "undelivered" && report.episode) state = { state: "degraded", undelivered: report.undelivered };
+            else if (report.kind === "restored") state = undefined;
+            if (state === null || shutdownRequested) return;
+            try {
+              const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "setNativeCallbackDelivery">>) | undefined;
+              if (typeof current?.setNativeCallbackDelivery === "function") current.setNativeCallbackDelivery(rowId, state);
+            } catch {
+              // A display fact never escapes into the lane.
+            }
           },
           settings: {
             env: snapshot.env,

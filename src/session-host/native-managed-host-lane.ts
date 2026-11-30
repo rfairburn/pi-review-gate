@@ -176,7 +176,6 @@ import { realpathSync } from "node:fs";
 import { externalAgentCatalog, externalAgentSupportsExecution, resolvedWorkerResources, type ReviewGateConfig } from "../config";
 import type { HostActivityCensus, HostActivityCensusRead } from "../execution/background-controller";
 import { sharedManagedToolDescriptor, type SharedManagedToolAction } from "../execution/tool";
-import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { SESSION_HOSTS_TOOL_NAME, sessionHostsToolMetadata } from "./hosts-tool";
 import type { ManagedNativeEvent, ManagedNativeEventSink } from "../execution/wake-delivery";
 import {
@@ -929,6 +928,8 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         health.noteUndelivered(loss(), kind, "absent");
         throw new Error("session-host: the Claude run has no current inbox sender for its conversation; nothing was sent");
       }
+      // The sender was proved current: record it (never a recovery by itself).
+      health.arm();
       const result = await sendClaudeInboxMessage(sender.capability, event.content, { signal: run.signal });
       if (result.disposition === "refused") {
         if (runCurrent(run)) health.noteUndelivered({ reason: `inbox-refused-${result.reason}` }, kind, "failed");
@@ -940,8 +941,11 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         throw new Error(`session-host: the Claude inbox send outcome is unknown (${result.reason}); it is not resent`);
       }
       // `sent_unconfirmed`: handed to the endpoint; delivery, placement, and
-      // acknowledgment are never claimed.
-      health.noteSent();
+      // acknowledgment are never claimed. An in-flight send can finish after its
+      // sender was withdrawn: only the same sender, still current, restores health.
+      if (runCurrent(run) && slotOf(rowId) === slotId && currentSender(inbox, rowId, conversationId) === sender) {
+        health.noteSent();
+      }
     };
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
@@ -989,6 +993,8 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         throw new Error("session-host: the Codex run has no current verified callback sender for its root thread; nothing was sent");
       }
       pinned = sender;
+      // The sender was proved current: record it (never a recovery by itself).
+      health.arm();
       const result = await sender.deliver({
         clientUserMessageId: `pi-managed-${randomUUID()}`,
         text: event.content,
@@ -1009,8 +1015,11 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         throw new Error("session-host: the Codex callback outcome is unknown; it is not resent");
       }
       // `sent-unconfirmed` (an accepted steer) or `turn-started` (our queued row
-      // started a turn): never a read receipt, placement, or acknowledgment.
-      health.noteSent();
+      // started a turn): never a read receipt, placement, or acknowledgment. A
+      // reply for a withdrawn sender cannot restore this hold's channel.
+      if (runCurrent(run) && slotOf(rowId) === slotId && currentCodexSender(callback, rowId, conversationId) === sender) {
+        health.noteSent();
+      }
     };
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
@@ -1056,7 +1065,17 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       settings,
       pi,
       ...(scopedModels === undefined ? {} : { scopedModels }),
-      ...(delivery === undefined ? {} : { nativeEventSink: delivery.sink, watchDeliveryCurrent: delivery.current }),
+      ...(delivery === undefined ? {} : {
+        nativeEventSink: delivery.sink,
+        // #822: the owner's live Watch predicate (Watch discovery and admission,
+        // and Start/Add/Continue delivery wording) records a positive proof as it
+        // happens; it never declares recovery, sends, or changes the answer.
+        watchDeliveryCurrent: (): boolean => {
+          const current = delivery.current();
+          if (current) delivery.health.arm();
+          return current;
+        },
+      }),
       ...(ceiling === undefined ? {} : { testHooks: { ceiling } }),
     };
     let hold: NativeManagedOwnerHold;
@@ -1118,7 +1137,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
    * runtime row still resolves to the hold's slot) and return that delivery.
    * Acquires nothing; a run without a hold or sink observes nothing. Never throws.
    */
-  const observeDelivery = (context: NativeMcpLaneContext, provedWatch = false): RunDelivery | undefined => {
+  const observeDelivery = (context: NativeMcpLaneContext): RunDelivery | undefined => {
     try {
       const run = provedRun(context);
       const binding = run === undefined ? undefined : holds.get(run);
@@ -1127,9 +1146,6 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         || !runCurrent(run) || slotOf(binding.rowId) !== binding.slotId) {
         return undefined;
       }
-      // A Watch entry in the owner's own proved listing already proved a current
-      // sender: that arms the tracker even if the sender is gone by the fresh read.
-      if (provedWatch) delivery.health.arm();
       delivery.health.observe(delivery.current(), delivery.loss);
       return delivery;
     } catch {
@@ -1206,17 +1222,11 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   // #822: every proved call result (managed or session tool) carries the held
   // run's lost-sender notice, if any; the call itself is unchanged.
   const disclosingDelegate: NativeMcpLaneDelegate = Object.freeze({
-    // A proved listing observes too (it can expose Watch from a live sender), so a
-    // sender seen only at discovery arms the tracker; the listing is unchanged.
+    // A proved listing checks for a loss too; the listing itself is unchanged.
+    // (Its Watch check already armed the tracker through the live predicate.)
     async listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> {
       const tools = await delegate.listTools(context);
-      let provedWatch = false;
-      try {
-        provedWatch = tools.some((tool) => tool.name === EXECUTION_TOOL_NAMES.watch);
-      } catch {
-        provedWatch = false;
-      }
-      observeDelivery(context, provedWatch);
+      observeDelivery(context);
       return tools;
     },
     async callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined> {

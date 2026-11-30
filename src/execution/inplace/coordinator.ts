@@ -45,6 +45,18 @@ import {
   type InPlaceReviewActivity,
 } from "./review-records";
 import { settleInPlace as settleResult } from "./settlement";
+import {
+  describeInPlaceEvidenceFailure,
+  inPlaceFallbackWarning,
+  inPlaceReviewDisabledWarning,
+  INPLACE_COMPARISON_FALLBACK_COVERAGE,
+  INPLACE_LAUNCH_FALLBACK_COVERAGE,
+  INPLACE_NO_LAUNCH_SNAPSHOT_REASON,
+  INPLACE_RECOVERY_FALLBACK_COVERAGE,
+  InPlaceSnapshotComparisonFailure,
+  isInPlaceLiveEvidenceFailure,
+  type InPlaceReviewEvidenceUnavailable,
+} from "./evidence-failure";
 
 function reportLifecycleProgress(input: InPlaceLifecycleInput, update: Omit<SubtaskProgressUpdate, "subtaskId">): void {
   input.onUpdate?.({ subtaskId: input.taskId, ...update });
@@ -158,38 +170,83 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
   const { window } = createWorkerReviewState();
   let method: ReviewEvidenceMethod = evidencePolicy.toolOnly ? "tool-only" : "snapshot";
   let coverageNotice: string | undefined;
-  let launchFallback = false;
+  /** Actual launch-baseline acquisition failure in THIS run (fallback On). */
+  let launchFallback: ReviewEvidenceCaptureFailure | undefined;
+  /** Actual launch-baseline acquisition failure in THIS run (fallback Off). */
+  let launchReviewDisabled: InPlaceReviewEvidenceUnavailable | undefined;
+  /**
+   * #803 fallback Off: the current attribution has no snapshot coverage
+   * because a live review-evidence-only operation failed (or the launch basis
+   * is the review-disabled basis). No reviewer runs while this is set.
+   */
+  let reviewUnavailable: InPlaceReviewEvidenceUnavailable | undefined;
   let capturedFreshBasis = false;
-  const warnFallback = async () => {
-    const warning = `WARNING: InPlace snapshot-failure fallback. ${evidenceMethodNotice("tool-only-fallback")}`;
-    recordReviewEvidenceNote(window.evidence, warning);
+  const recordInPlaceNotice = (notice: string) => {
+    // A missing recovery basis is retryable only before one was established:
+    // keep that durable marker out of the rolling display-note eviction.
+    const notes = window.evidence.reviewEvidenceNotes;
+    const historyIndex = notes?.indexOf(TOOL_ONLY_HISTORY_NOTICE) ?? -1;
+    if (historyIndex >= 0) notes!.splice(historyIndex, 1);
+    recordReviewEvidenceNote(window.evidence, notice);
+    if (historyIndex >= 0) recordReviewEvidenceNote(window.evidence, TOOL_ONLY_HISTORY_NOTICE);
+  };
+  const deliverWarning = async (warning: string) => {
+    recordInPlaceNotice(warning);
     await persistObservedToolEvidence(window.evidence, resolvedArtifactDir);
     reportLifecycleProgress(input, { phase: "reviewing", message: warning, artifactDir: resolvedArtifactDir });
     await input.onEvidenceWarning?.(warning);
   };
+  const warnFallback = (failure: InPlaceReviewEvidenceUnavailable, coverage: string) =>
+    deliverWarning(inPlaceFallbackWarning(taskId, failure, coverage));
+  const warnReviewDisabled = (failure: InPlaceReviewEvidenceUnavailable) =>
+    deliverWarning(inPlaceReviewDisabledWarning(taskId, failure));
   const captureBasis = async (): Promise<InPlaceBasis> => {
     signal?.throwIfAborted();
     capturedFreshBasis = true;
     if (evidencePolicy.toolOnly) return createInPlaceToolBasis(workspaceRoot);
     try { return await createInPlaceBaseline(workspaceRoot, config, signal); }
     catch (error) {
-      if (!(error instanceof ReviewEvidenceCaptureFailure) || !evidencePolicy.snapshotFailureFallback || signal?.aborted) throw error;
-      method = "tool-only-fallback";
-      launchFallback = true;
-      return createInPlaceToolBasis(workspaceRoot, true);
+      // Only the typed acquisition stage is eligible; validation, cancellation
+      // and every other failure stay blocking before any executor work.
+      if (!isInPlaceLiveEvidenceFailure(error) || signal?.aborted) throw error;
+      if (evidencePolicy.snapshotFailureFallback) {
+        method = "tool-only-fallback";
+        launchFallback = error;
+        return createInPlaceToolBasis(workspaceRoot, "fallback");
+      }
+      launchReviewDisabled = describeInPlaceEvidenceFailure("launch baseline capture", error);
+      return createInPlaceToolBasis(workspaceRoot, "review_disabled");
     }
   };
-  const settleInPlace = async (settleInput: InPlaceLifecycleInput, result: InPlaceLifecycleResult) => settleResult(settleInput, {
-    ...result, evidenceMethod: method, evidenceCoverageNotice: coverageNotice,
-  });
+  const warnLaunchFailure = async () => {
+    if (launchFallback) await warnFallback(describeInPlaceEvidenceFailure("launch baseline capture", launchFallback), INPLACE_LAUNCH_FALLBACK_COVERAGE);
+    else if (launchReviewDisabled) await warnReviewDisabled(launchReviewDisabled);
+  };
+  const settleInPlace = async (settleInput: InPlaceLifecycleInput, result: InPlaceLifecycleResult) => {
+    const unavailable = reviewUnavailable ?? launchReviewDisabled
+      ?? (result.baseline.mode === "tool" && result.baseline.reviewDisabled
+        ? { operation: "launch baseline capture", reason: INPLACE_NO_LAUNCH_SNAPSHOT_REASON } : undefined);
+    return settleResult(settleInput, {
+      ...result,
+      // A review-disabled settlement had no covering evidence method.
+      evidenceMethod: unavailable ? undefined : method,
+      evidenceCoverageNotice: unavailable
+        ? result.evidenceCoverageNotice ?? "No snapshot coverage for unreviewed work: the snapshot-failure fallback is Off, so no reviewer ran on it and no verdict accepts it."
+        : coverageNotice,
+      ...(unavailable ? { reviewEvidenceUnavailable: unavailable } : {}),
+    });
+  };
 
   // Fail fast on an invalid subtask selection before any baseline is captured.
   try {
     freezeReviewers(config, scopedModels ?? []);
   } catch (error) {
+    // A blocked continuation never acquires or publishes a replacement launch
+    // basis: the original-basis checks below must decide its retained state.
+    if (input.continuation) throw error;
     const blockedBaseline = await captureBasis();
     await persistInPlaceBasis(blockedBaseline, taskId, resolvedArtifactDir);
-    if (launchFallback) await warnFallback();
+    if (launchFallback || launchReviewDisabled) await warnLaunchFailure();
     else if (blockedBaseline.mode === "tool") await persistObservedToolEvidence(window.evidence, resolvedArtifactDir);
     return await settleInPlace(input, {
       status: "reviewer_blocked",
@@ -251,9 +308,15 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
           if (retained === "present") return await loadInPlaceBasis(taskId, resolvedArtifactDir, workspaceRoot);
           // Retained evidence is not a substitute for its missing launch basis,
           // even when no operation/result context survived to prove prior turns.
+          // Any surviving observation ledger, review-activity boundary, or
+          // terminal result proves earlier work: never capture or dispatch.
           let retainedEvidence = false;
-          try { await stat(join(resolvedArtifactDir, OBSERVED_TOOL_EVIDENCE_FILE)); retainedEvidence = true; }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+          for (const name of [OBSERVED_TOOL_EVIDENCE_FILE, INPLACE_REVIEW_ACTIVITY_FILE, "result.json", join("snapshot-recovery", INPLACE_BASELINE_FILE)]) {
+            try { await stat(join(resolvedArtifactDir, name)); retainedEvidence = true; }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+          }
+          // Durable review-cycle records (published or .unpublished) also prove earlier work.
+          if (await nextInPlaceReviewCycle(resolvedArtifactDir) > 1) retainedEvidence = true;
           if (retainedEvidence) throw new Error("In-place continuation refused: persisted launch basis is missing while task evidence remains.");
           const captured = await captureBasis();
           await persistInPlaceBasis(captured, taskId, resolvedArtifactDir);
@@ -266,6 +329,37 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       })()
   );
   const baseline = restoredBaseline;
+  // A tool-mode basis records WHY no launch snapshot exists. Its origin must
+  // match the task's captured policy before any executor or reviewer runs: a
+  // fallback basis never authorizes Tools only review under fallback Off, and
+  // a review-disabled basis never becomes a Tools only assessment basis.
+  if (baseline.mode === "tool") {
+    const matches = baseline.fallback ? !evidencePolicy.toolOnly && evidencePolicy.snapshotFailureFallback
+      : baseline.reviewDisabled ? !evidencePolicy.toolOnly && !evidencePolicy.snapshotFailureFallback
+        : evidencePolicy.toolOnly;
+    if (!matches) {
+      throw new Error(`In-place continuation refused: the persisted ${baseline.fallback ? "snapshot-failure fallback" : baseline.reviewDisabled ? "review-disabled" : "Tools only"} launch basis does not match the task's captured review-evidence policy.`);
+    }
+    // A verified retained fallback basis records an actual failed launch baseline
+    // capture: every interval until a recovery baseline exists stays a
+    // snapshot-failure fallback, across lifecycles.
+    if (baseline.fallback) method = "tool-only-fallback";
+  } else if (baseline.toolOnlyHistory) {
+    // A subsequent-work recovery snapshot covers later work only; in the
+    // original launch slot it would silently re-attribute earlier work.
+    throw new Error("In-place continuation refused: the launch basis slot holds a subsequent-work recovery snapshot, not the original launch basis.");
+  } else if (evidencePolicy.toolOnly) {
+    throw new Error("In-place continuation refused: the persisted snapshot launch basis does not match the task's captured Tools only review-evidence policy.");
+  } else {
+    // A recovery basis only ever follows a no-snapshot launch basis; beside a
+    // snapshot launch basis it means the launch slot was replaced.
+    try {
+      await stat(join(resolvedArtifactDir, "snapshot-recovery", INPLACE_BASELINE_FILE));
+      throw new Error("In-place continuation refused: a subsequent-work recovery basis survives beside a snapshot launch basis; the original launch basis cannot be verified.");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
   // The review window exists from the very first turn so corrections, steering
   // evidence, and pass observation share one serial state like execute runs.
   const retainedEvidenceExpected = input.initialResult !== undefined || recoveredContinuation?.hadPriorExecution === true
@@ -283,13 +377,24 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       || evidencePolicy.toolOnly || evidencePolicy.snapshotFailureFallback || baseline.mode === "tool"),
   });
   if (resolve(baseline.workspaceRoot) !== resolve(workspaceRoot)) throw new Error("InPlace evidence basis root mismatch.");
-  if (launchFallback) await warnFallback();
-  if (evidencePolicy.toolOnly || baseline.mode === "tool") {
-    recordReviewEvidenceNote(window.evidence, `InPlace: ${evidenceMethodNotice(method)}`);
+  const reviewDisabledBasis = baseline.mode === "tool" && baseline.reviewDisabled === true;
+  await warnLaunchFailure();
+  if (reviewDisabledBasis) {
+    // Never a Tools only assessment basis and never re-baselined: a recovery
+    // snapshot over earlier unreviewed work would be silent re-attribution.
+    try {
+      await stat(join(resolvedArtifactDir, "snapshot-recovery", INPLACE_BASELINE_FILE));
+      throw new Error("In-place continuation refused: a review-disabled launch basis has an unexpected recovery snapshot basis.");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    await persistObservedToolEvidence(window.evidence, resolvedArtifactDir);
+  } else if (evidencePolicy.toolOnly || baseline.mode === "tool") {
+    recordInPlaceNotice(`InPlace: ${evidenceMethodNotice(method)}`);
     await persistObservedToolEvidence(window.evidence, resolvedArtifactDir);
   }
   let snapshotBasis: InPlaceBaseline | undefined = baseline.mode === "tool" ? undefined : baseline;
-  if (baseline.mode === "tool" && !evidencePolicy.toolOnly) {
+  if (baseline.mode === "tool" && !evidencePolicy.toolOnly && !reviewDisabledBasis) {
     try {
       await stat(join(resolvedArtifactDir, "snapshot-recovery", INPLACE_BASELINE_FILE));
       snapshotBasis = await loadInPlaceBaseline(taskId, join(resolvedArtifactDir, "snapshot-recovery"), workspaceRoot);
@@ -318,6 +423,9 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
   let lastReview: InPlaceReviewActivity["lastReview"] = activityKnown ? restoredActivity?.lastReview : undefined;
   let unobservedSinceReview = restoredActivity?.unobservedSinceReview === true;
   let qualifyingSinceReview = restoredActivity?.qualifyingSinceReview === true;
+  // #803: durably consumes the first-fallback-assessment exception, including
+  // across continuations after a review interrupted before publication.
+  let reviewAttempted = restoredActivity?.reviewAttempted === true;
   let passResponseFinal = false;
   // #759: what the final pass-response turn itself reported, for wording only.
   let passResponseTurn: { structured: boolean; toolObservations?: number; reviewableToolObservations?: number } | undefined;
@@ -327,6 +435,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
     // until a completed review in this run supplies a replacement.
     inFlight: inFlight || (!activityKnown && !lastReview),
     unobservedSinceReview, qualifyingSinceReview, ...(lastReview ? { lastReview } : {}),
+    ...(reviewAttempted ? { reviewAttempted: true as const } : {}),
   });
   type InPlaceTurnInput = Omit<Parameters<typeof runInplaceTurnWorker>[0], "executorAssignment" | "evidence" | "baseline">;
   const runTurn = async (turnInput: InPlaceTurnInput): Promise<InPlaceWorkerResult> => {
@@ -628,8 +737,23 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
     evidenceCoverageNotice: coverageNotice, toolIdentity: inPlaceToolIdentity(window.evidence) });
   const baselineFor = async (): Promise<InPlaceAttribution> => {
     acquisitionFailure = undefined;
+    reviewUnavailable = undefined;
     signal?.throwIfAborted();
     if (evidencePolicy.toolOnly) { method = "tool-only"; return toolAttribution(); }
+    if (reviewDisabledBasis) {
+      // No launch snapshot exists to compare against, and fallback Off allows
+      // no Tools only substitute: this window stays unreviewed. Warn once per
+      // run (the launch failure itself already warned in its own run).
+      const failure = launchReviewDisabled ?? { operation: "launch baseline capture", reason: INPLACE_NO_LAUNCH_SNAPSHOT_REASON };
+      if (!launchReviewDisabled && !window.evidence.reviewEvidenceNotes?.includes(inPlaceReviewDisabledWarning(taskId, failure))) {
+        await warnReviewDisabled(failure);
+      }
+      reviewUnavailable = failure;
+      return toolAttribution();
+    }
+    const operationFor = (error: ReviewEvidenceCaptureFailure) => !snapshotBasis
+      ? "subsequent-work recovery snapshot capture"
+      : `workspace snapshot ${error instanceof InPlaceSnapshotComparisonFailure ? "comparison with" : "capture for comparison with"} the ${snapshotBasis.toolOnlyHistory ? "subsequent-work recovery" : "launch"} basis after executor turn ${lastExecutorTurn}`;
     try {
       if (!snapshotBasis) {
         const recovered = await createInPlaceBaseline(workspaceRoot, config, signal);
@@ -643,19 +767,31 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
         return { ...captured, evidenceMethod: method, evidenceCoverageNotice: coverageNotice };
       }
     } catch (error) {
-      if (!(error instanceof ReviewEvidenceCaptureFailure) || !evidencePolicy.snapshotFailureFallback || signal?.aborted) throw error;
+      // Typed live acquisition only: root/limit validation, identity, durable
+      // basis/evidence publication and cancellation never reach this boundary.
+      if (!isInPlaceLiveEvidenceFailure(error) || signal?.aborted) throw error;
+      const failure = describeInPlaceEvidenceFailure(operationFor(error), error);
+      if (!evidencePolicy.snapshotFailureFallback) {
+        // Fallback Off: no reviewer and no Tools only substitute. The original
+        // durable basis and retained observations stay untouched.
+        reviewUnavailable = failure;
+        await warnReviewDisabled(failure);
+        return toolAttribution();
+      }
       acquisitionFailure = error;
       method = "tool-only-fallback";
       coverageNotice = baseline.mode === "tool" ? TOOL_ONLY_HISTORY_NOTICE : undefined;
-      await warnFallback();
+      await warnFallback(failure, !snapshotBasis || snapshotBasis.toolOnlyHistory ? INPLACE_RECOVERY_FALLBACK_COVERAGE : INPLACE_COMPARISON_FALLBACK_COVERAGE);
       return toolAttribution();
     }
     await persistInPlaceBaseline(snapshotBasis!, taskId, join(resolvedArtifactDir, "snapshot-recovery"));
-    coverageNotice = TOOL_ONLY_HISTORY_NOTICE;
+    coverageNotice = `Launch baseline capture failed; the recovery capture cannot measure the interval that just ended. ${TOOL_ONLY_HISTORY_NOTICE}`;
     window.evidence.requiresReview = true;
-    recordReviewEvidenceNote(window.evidence, coverageNotice);
+    recordReviewEvidenceNote(window.evidence, TOOL_ONLY_HISTORY_NOTICE);
     await persistObservedToolEvidence(window.evidence, resolvedArtifactDir);
-    method = "tool-only"; // The just-captured state is only the NEXT interval's baseline.
+    // Only a verified fallback basis can reach first recovery. The new snapshot
+    // cannot turn the interval it followed into a snapshot assessment.
+    method = "tool-only-fallback";
     return toolAttribution();
   };
 
@@ -719,7 +855,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
     const changedPaths = attribution.changes.map((change) => ({ status: change.status, path: change.path }));
     const currentDeltaIdentity = inPlaceDeltaIdentity(attribution);
     if (!passResponseFinal && method === "snapshot" && correctionCount === 0 && changedPaths.length === 0 && !window.evidence.requiresReview
-      && !snapshotBasis?.toolOnlyHistory && baseline.mode !== "tool") {
+      && !snapshotBasis?.toolOnlyHistory && baseline.mode !== "tool" && !reviewUnavailable) {
       // The empty-delta upper bound still invokes no reviewer, but restored
       // unresolved findings are never reported as a successful no_changes.
       // An unverifiable retained boundary (absent, corrupt, or in flight) may
@@ -777,6 +913,29 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       });
     }
 
+    // A cancellation delivered while an earlier await was in flight (for example
+    // an awaited post-turn evidence warning) is a cancellation, never a completed
+    // settlement — including when automatic subtask review is disabled.
+    if (signal?.aborted) {
+      return await settleInPlace(input, {
+        status: "cancelled",
+        taskId,
+        title: task.title,
+        summary: "In-place lifecycle cancelled.",
+        adapter: currentResult.adapter,
+        model: currentResult.model,
+        error: "Cancelled.",
+        workspaceRoot,
+        baseline,
+        changedSinceLaunch: changedPaths,
+        reviewCycles,
+        artifactDir: resolvedArtifactDir,
+        operationRecord: currentResult.operationRecord,
+        lastExecutorTurn,
+        session: currentResult.session,
+      });
+    }
+
     if (!frozen.enabled) {
       // Automatic subtask review is off: the writes remain in place with no
       // verdict. Settled as reviewed by nobody, never as "accepted".
@@ -799,19 +958,42 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       });
     }
 
-    if (signal?.aborted) {
+    if (reviewUnavailable) {
+      // #803 fallback Off: no reviewer runs and nothing is accepted. Writes
+      // remain in place and settle explicitly unreviewed; an earlier verdict
+      // survives only for the interval it reviewed, and unresolved findings
+      // stay unresolved. The failure itself never arms or repeats a review.
+      const unavailable = reviewUnavailable;
+      const unknownBoundary = !activityKnown && reviewCycles.length === 0;
+      // A pass reviewed in THIS run keeps its own cycle; it covers nothing later.
+      const passedCycle = lastReview?.verdict === "pass"
+        ? reviewCycles.find((cycle) => cycle.cycle === lastReview!.cycle && cycle.verdict === "pass")
+        : undefined;
+      const disclosure = `No review ran: ${unavailable.operation} failed (${unavailable.reason}) and the snapshot-failure fallback is Off; work after ${lastReview ? `review cycle ${lastReview.cycle}` : input.continuation ? "this continuation began" : "launch"} is not reviewed and has no snapshot coverage.`;
+      // Never "reviewed": no verdict covers the interval after the failure, so
+      // an earlier pass stays only in its own cycle and the task is unreviewed.
+      const status: InPlaceLifecycleStatus = lastReview?.verdict === "needs_changes" || unknownBoundary ? "correction_cap" : "unreviewed";
       return await settleInPlace(input, {
-        status: "cancelled",
+        status,
         taskId,
         title: task.title,
-        summary: "In-place lifecycle cancelled.",
+        summary: lastReview?.verdict === "needs_changes"
+          ? `${currentResult.summary}\n\nThe findings of review cycle ${lastReview.cycle} remain unresolved. ${disclosure}`
+          : unknownBoundary
+            ? `${currentResult.summary}\n\nThe retained review-activity boundary cannot be verified; prior findings may remain unresolved. ${disclosure}`
+            : passedCycle
+              ? `${currentResult.summary}\n\nReview cycle ${passedCycle.cycle} passed only the delta it reviewed; later work is unreviewed and not certified by that pass. ${disclosure}`
+              : `${currentResult.summary}\n\n${lastReview ? `Review cycle ${lastReview.cycle} passed only an earlier delta in a prior run. ` : ""}${disclosure}`,
         adapter: currentResult.adapter,
         model: currentResult.model,
-        error: "Cancelled.",
+        usage: currentResult.usage,
+        ...(lastReview?.verdict === "needs_changes" ? { error: "Review evidence unavailable with snapshot-failure fallback Off; review findings unresolved." }
+          : unknownBoundary ? { error: "Retained review-activity boundary is unverifiable; successful completion refused." } : {}),
         workspaceRoot,
         baseline,
-        changedSinceLaunch: changedPaths,
+        changedSinceLaunch: [],
         reviewCycles,
+        ...(passedCycle ? { evidenceCoverageNotice: `Review cycle ${passedCycle.cycle} passed only the delta it reviewed. No snapshot coverage for later work: the snapshot-failure fallback is Off, so no reviewer ran on it and no verdict accepts it.` } : {}),
         artifactDir: resolvedArtifactDir,
         operationRecord: currentResult.operationRecord,
         lastExecutorTurn,
@@ -819,10 +1001,18 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
       });
     }
 
+    // #803: an actual snapshot-failure fallback before any completed review
+    // boundary is the task's initial assessment and reaches the reviewer even
+    // without observations. After a completed (or unverifiable) boundary the
+    // failure alone never arms or repeats a review.
+    const initialFallbackReview = (acquisitionFailure !== undefined || launchFallback !== undefined)
+      // The cycle counter advances before every invocation (including reviews
+      // abandoned for steering) and starts above one after any recorded cycle.
+      && activityKnown && !lastReview && !reviewAttempted && nextReviewCycle === 1 && !passResponseFinal;
     // Retention/uncertainty flags (a full ledger, clipped inputs) are disclosed
     // but are not new calls: qualifying calls are counted per observation
     // before any ledger discard.
-    if ((passResponseFinal || !unobservedSinceReview) && !qualifyingSinceReview) {
+    if (!initialFallbackReview && (passResponseFinal || !unobservedSinceReview) && !qualifyingSinceReview) {
       // Not armed: settle honestly from the last completed review, never as a new verdict.
       const unknownBoundary = !activityKnown && reviewCycles.length === 0;
       const since = lastReview ? `since review cycle ${lastReview.cycle}` : input.continuation ? "in this continuation" : "since launch";
@@ -910,6 +1100,7 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
     }
 
     const reviewCycle = nextReviewCycle++;
+    reviewAttempted = true;
     await saveActivity(true); // Until this review completes, the boundary is uncertain.
     const reviewerLabels = resolveReviewers(frozen.frozenConfig).reviewers.map(reviewerProgressLabel);
     reportLifecycleProgress(input, {
@@ -961,9 +1152,16 @@ export async function runInplaceLifecycle(input: InPlaceLifecycleInput): Promise
             ? attribution.baseline.snapshot
             : baseline.snapshot ?? { kind: "tool", cwd: workspaceRoot, capturedAt: baseline.capturedAt },
           evidencePolicy: method === "tool-only" ? { ...evidencePolicy, toolOnly: true } : evidencePolicy,
-          evidenceCaptureFailure: acquisitionFailure,
+          // A verified retained fallback basis records an actual launch capture failure.
+          evidenceCaptureFailure: acquisitionFailure
+            ?? (method === "tool-only-fallback" && baseline.mode === "tool" && baseline.fallback
+              ? launchFallback ?? new ReviewEvidenceCaptureFailure("The retained launch basis records a failed launch baseline capture.")
+              : undefined),
           ...(attribution.snapshotAfter && attribution.baseline.snapshot ? { preparedSnapshots: {
             before: attribution.baseline.snapshot, after: attribution.snapshotAfter,
+            // This worker already compared exactly this pair; the shared reviewer
+            // reuses that validated delta instead of re-comparing the pair.
+            changes: attribution.changes,
             toolOnlyHistory: attribution.baseline.toolOnlyHistory,
           } } : {}),
           config: frozen.frozenConfig,

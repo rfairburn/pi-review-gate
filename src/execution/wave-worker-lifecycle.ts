@@ -31,6 +31,7 @@ import {
 } from "./wave-worker";
 import {
   buildCandidateReviewPatch,
+  CandidateReviewPatchAcquisitionFailure,
   pinReviewCycleCandidate,
   reviewCycleAliasRefName,
   verifyReviewCycleIdentity,
@@ -382,6 +383,32 @@ export function buildReviewRequest(task: WaveWorkerTask, toolOnly: boolean): str
   return lines.join("\n");
 }
 
+/** Operation and bounded reason of a typed optional review-patch acquisition failure (#803). */
+function reviewPatchFailureDetail(failure: ReviewEvidenceCaptureFailure): { operation: string; reason: string } {
+  return failure instanceof CandidateReviewPatchAcquisitionFailure
+    ? { operation: failure.operation, reason: failure.reason }
+    : { operation: "candidate_review_patch", reason: "acquisition_failed" };
+}
+
+/**
+ * #803: a typed optional review-patch acquisition failure with the
+ * admission-pinned snapshot-failure fallback Off. No reviewer and no Tools
+ * only substitute runs. The lifecycle settles it as a handled, warned,
+ * non-landing stop; it is never a review verdict, a review cycle, or a
+ * retryable reviewer incident. Module-private: no other path can raise it.
+ */
+class IsolatedReviewEvidenceUnavailable extends Error {
+  readonly operation: string;
+  readonly reason: string;
+  constructor(failure: ReviewEvidenceCaptureFailure) {
+    const { operation, reason } = reviewPatchFailureDetail(failure);
+    super(`Isolated worktree review evidence unavailable (${operation}: ${reason}); snapshot-failure fallback is Off.`);
+    this.name = "IsolatedReviewEvidenceUnavailable";
+    this.operation = operation;
+    this.reason = reason;
+  }
+}
+
 /** Review a verified candidate under its admission-pinned evidence method. */
 async function runCandidateReview(
   frozenConfig: ReviewGateConfig,
@@ -397,6 +424,8 @@ async function runCandidateReview(
   baseSnapshot: WorkspaceSnapshot | ReviewBaseline,
   maxPatchBytes: number,
   correctionAttemptCount: number,
+  /** Announces the numbered review cycle once a review can actually run (#803). */
+  onReviewReady: () => void,
   signal?: AbortSignal,
   onUpdate?: (message: string) => void,
   onEvidenceWarning?: (message: string) => void,
@@ -425,19 +454,38 @@ async function runCandidateReview(
       // hook. Never catch verification, construction, or the reviewer here.
       signal?.throwIfAborted();
       if (!(error instanceof ReviewEvidenceCaptureFailure)) throw error;
+      // #803: fallback Off never invokes the shared review path or any
+      // substitute method; the lifecycle settles a handled non-landing stop.
+      if (!policy.snapshotFailureFallback) throw new IsolatedReviewEvidenceUnavailable(error);
       evidenceCaptureFailure = error;
     }
   }
+  if (evidenceCaptureFailure) {
+    // The candidate/alias may have moved while acquisition failed. Re-verify
+    // before any fallback warning or reviewer invocation (#803); a suspect
+    // identity is the ordinary blocking failure, never fallback.
+    await verifyReviewCycleIdentity(capture, taskId, aliasRef, candidate);
+    signal?.throwIfAborted();
+  }
+  // The actual acquisition failure that selected fallback, stated with its
+  // operation and bounded reason in the worker's own warning (#803).
+  const acquisitionFailureNotice = evidenceCaptureFailure
+    ? (({ operation, reason }) => `Candidate review patch acquisition failed (${operation}: ${reason}); no exact candidate patch is supplied.`)(reviewPatchFailureDetail(evidenceCaptureFailure))
+    : undefined;
 
   let fallbackDisclosed = false;
   const assessmentSequence = window.nextReviewSequence;
   const disclose = async (method: "tool-only" | "tool-only-fallback", coverageNotice?: string): Promise<void> => {
-    const notice = `WARNING: Isolated worktree task ${taskId}, assessment ${assessmentSequence}${method === "tool-only-fallback" ? ` at ${new Date().toISOString()}` : ""}: ${evidenceMethodNotice(method)}${coverageNotice ? ` ${coverageNotice}` : ""}`;
+    const failureNotice = method === "tool-only-fallback" ? acquisitionFailureNotice : undefined;
+    const notice = `WARNING: Isolated worktree task ${taskId}, assessment ${assessmentSequence}${method === "tool-only-fallback" ? ` at ${new Date().toISOString()}` : ""}: ${evidenceMethodNotice(method)}${failureNotice ? ` ${failureNotice}` : ""}${coverageNotice ? ` ${coverageNotice}` : ""}`;
     recordReviewEvidenceNote(evidence, notice);
     await persistObservedToolEvidence(evidence, artifactDir);
     if (method === "tool-only-fallback" && onEvidenceWarning) onEvidenceWarning(notice);
     else onUpdate?.(notice);
   };
+  // Evidence is acquired, or the fallback candidate is re-verified: only now
+  // does this attempt become a numbered review cycle (#803).
+  onReviewReady();
   const output = await runReview({
     cwd: worktreeRoot,
     request: buildReviewRequest(task, policy.toolOnly || evidenceCaptureFailure !== undefined),
@@ -489,17 +537,24 @@ export async function runCandidateReviewWithRecovery(
   let lastMessage = "Review failed.";
   for (;;) {
     let output: ReviewRunOutput | undefined;
+    // Track the throw separately from its value: an abort reason may be any
+    // value, including null or NaN, and must never be dropped (#803).
+    let didThrow = false;
     let thrown: unknown;
     try {
       output = await invoke();
     } catch (error) {
+      didThrow = true;
       thrown = error;
     }
     if (signal?.aborted || output?.result?.error === "aborted") {
-      if (thrown) throw thrown;
+      if (didThrow) throw thrown;
       return output!;
     }
-    const failed = thrown !== undefined || output?.result?.verdict === "error" || Boolean(output?.error);
+    // #803: a handled fallback-Off evidence stop is not a reviewer failure;
+    // it is neither retried nor recorded as a review incident.
+    if (thrown instanceof IsolatedReviewEvidenceUnavailable) throw thrown;
+    const failed = didThrow || output?.result?.verdict === "error" || Boolean(output?.error);
     if (!failed) {
       await resolveReviewIncidents(artifactDir);
       return output!;
@@ -511,7 +566,7 @@ export async function runCandidateReviewWithRecovery(
     priorMessage = lastMessage;
     await recordReviewIncident(artifactDir, lastMessage, retries + 1, retries < policy.maxRetries && repeated <= policy.maxSameIncidentRepeats);
     if (retries >= policy.maxRetries || repeated > policy.maxSameIncidentRepeats) {
-      if (thrown) throw thrown;
+      if (didThrow) throw thrown;
       return output!;
     }
     retries += 1;
@@ -831,6 +886,71 @@ function executionMetadata(result: WaveWorkerResult): Pick<
     incidents: result.incidents,
     checkpoint: result.checkpoint,
     attempts: result.attempts,
+  };
+}
+
+/**
+ * #803: settle a fallback-Off review-evidence stop. Execution finished and the
+ * verified candidate stays retained under its canonical recovery checkpoint;
+ * the existing stopped/recoverable `review_error` status (paused_recoverable,
+ * never integration-eligible) carries a truthful warning. No accepted/worker
+ * ref, review cycle, review record, or reviewer feedback is created, so
+ * ordinary landing still requires a completed review.
+ *
+ * The cycle alias and checkpoint are verified again after the failure. Any
+ * suspect identity is the ordinary blocking identity failure, never this
+ * handled outcome.
+ */
+async function settleReviewEvidenceUnavailable(input: {
+  error: IsolatedReviewEvidenceUnavailable;
+  capture: WaveIdentityCapture;
+  taskId: string;
+  title: string;
+  reviewAliasRef: string;
+  candidate: CandidateCommit;
+  checkpoint?: RecoveryCheckpoint;
+  adapter: string;
+  model?: string;
+  reviewCycles: ReviewCycle[];
+  artifactDir: string;
+}): Promise<WaveWorkerLifecycleResult> {
+  const { capture, taskId, candidate, checkpoint } = input;
+  try {
+    await verifyReviewCycleIdentity(capture, taskId, input.reviewAliasRef, {
+      commitSha: candidate.commitSha,
+      treeSha: candidate.treeSha,
+    });
+    if (!checkpoint?.verified || checkpoint.commitSha !== candidate.commitSha || checkpoint.treeSha !== candidate.treeSha) {
+      throw new Error("Recovery checkpoint does not record the verified candidate.");
+    }
+    const pinned = (await execFileAsync("git", ["rev-parse", "--verify", checkpoint.ref], {
+      cwd: capture.repositoryPath, env: { ...process.env, ...GIT_ENV }, timeout: 30_000,
+    })).stdout.trim();
+    if (pinned !== candidate.commitSha) throw new Error(`Recovery checkpoint ${checkpoint.ref} does not pin the verified candidate.`);
+  } catch (error) {
+    return {
+      status: "review_error",
+      taskId,
+      title: input.title,
+      summary: "Review cycle identity could not be verified.",
+      adapter: input.adapter,
+      model: input.model,
+      error: error instanceof Error ? error.message : "review cycle identity verification failed",
+      reviewCycles: input.reviewCycles,
+      artifactDir: input.artifactDir,
+    };
+  }
+  const warning = `WARNING: Isolated worktree task ${taskId}: review not run. The candidate review patch could not be acquired (${input.error.operation}: ${input.error.reason}) and the snapshot-failure fallback is Off, so no reviewer and no ${TOOLS_ONLY_LABEL} substitute ran. The candidate is unreviewed and will not land. Execution finished; the verified candidate ${candidate.commitSha} is retained at recovery checkpoint ${checkpoint.ref}. The task is paused and recoverable.`;
+  return {
+    status: "review_error",
+    taskId,
+    title: input.title,
+    summary: warning,
+    adapter: input.adapter,
+    model: input.model,
+    error: warning,
+    reviewCycles: input.reviewCycles,
+    artifactDir: input.artifactDir,
   };
 }
 
@@ -1288,13 +1408,27 @@ export async function runWaveWorkerLifecycle(
     const reviewCycle = nextReviewCycleNumber;
     nextReviewCycleNumber += 1;
     const reviewerLabels = resolveReviewers(frozen.frozenConfig).reviewers.map(reviewerProgressLabel);
+    // Keep the resolved reviewer selection visible on the live row during
+    // preparation. The numbered cycle is published only when review is ready;
+    // labels identify the planned reviewers, not a completed invocation.
     reportProgress(input, {
       phase: "reviewing",
-      message: `review cycle ${reviewCycle}`,
+      message: "preparing candidate review evidence",
       artifactDir: resolvedArtifactDir,
-      reviewCycle,
       reviewers: reviewerLabels,
     });
+    let reviewAnnounced = false;
+    const onReviewReady = (): void => {
+      if (reviewAnnounced) return;
+      reviewAnnounced = true;
+      reportProgress(input, {
+        phase: "reviewing",
+        message: `review cycle ${reviewCycle}`,
+        artifactDir: resolvedArtifactDir,
+        reviewCycle,
+        reviewers: reviewerLabels,
+      });
+    };
 
     // A change-request steer takes precedence over review. Expose a temporary
     // control that aborts only this review invocation, then hands the collected
@@ -1338,6 +1472,10 @@ export async function runWaveWorkerLifecycle(
 
     // Run review on the current candidate (with error handling).
     let reviewOutput: ReviewRunOutput;
+    // #803: a fallback-Off evidence stop is staged here and published only
+    // after the review control closes, so steering or cancellation that
+    // arrives during its identity checks is never acknowledged and dropped.
+    let evidenceStop: { staged?: WaveWorkerLifecycleResult } | undefined;
     try {
       reviewOutput = await runCandidateReviewWithRecovery(
         () => runCandidateReview(
@@ -1354,6 +1492,7 @@ export async function runWaveWorkerLifecycle(
           baseSnapshot,
           config.maxPatchBytes,
           correctionCount,
+          onReviewReady,
           reviewSignal,
           (message) => reportProgress(input, {
             phase: "reviewing",
@@ -1373,7 +1512,21 @@ export async function runWaveWorkerLifecycle(
         reviewSignal,
       );
     } catch (error) {
-      if (reviewSteering.length > 0 && !signal?.aborted) {
+      if (error instanceof IsolatedReviewEvidenceUnavailable) {
+        evidenceStop = !reviewSignal.aborted
+          ? { staged: await settleReviewEvidenceUnavailable({
+            error, capture, taskId, title: task.title, reviewAliasRef, candidate: currentCandidate,
+            checkpoint: currentResult.checkpoint, adapter: currentResult.adapter, model: currentResult.model,
+            reviewCycles, artifactDir: resolvedArtifactDir,
+          }) }
+          : {};
+      }
+      // Only the review signal's own cancellation reason settles as cancelled;
+      // unrelated identity/infrastructure errors still fail closed below.
+      const cancelled = signal?.aborted === true && Object.is(error, reviewSignal.reason);
+      if (evidenceStop || cancelled || (reviewSteering.length > 0 && !signal?.aborted)) {
+        // Cancellation and steering settle below, after the control closes;
+        // an evidence stop never consumes either.
         reviewOutput = {
           changed: true,
           changes: [],
@@ -1397,6 +1550,27 @@ export async function runWaveWorkerLifecycle(
     } finally {
       publishLiveControl(undefined);
       await steeringEvidence.flush();
+    }
+
+    // #803: the review control is closed. Queued steering takes the ordinary
+    // executor handoff below; cancellation settles as cancelled; only then is
+    // the staged evidence stop published.
+    if (evidenceStop && !(reviewSteering.length > 0 && !signal?.aborted)) {
+      const result: WaveWorkerLifecycleResult = signal?.aborted || !evidenceStop.staged
+        ? {
+          status: "cancelled",
+          taskId,
+          title: task.title,
+          summary: "Review was aborted.",
+          adapter: currentResult.adapter,
+          model: currentResult.model,
+          error: "aborted",
+          reviewCycles,
+          artifactDir: resolvedArtifactDir,
+        }
+        : evidenceStop.staged;
+      await writeResult(resolvedArtifactDir, result);
+      return result;
     }
 
     if (reviewSteering.length > 0 && !signal?.aborted) {

@@ -1589,7 +1589,7 @@ test("a child added after removal verification survives and keeps the refusal pe
   }
 });
 
-test("a late child during a successful release keeps the wrapped refusal pending", async () => {
+test("a late child during release reports unconfirmed cleanup and keeps the wrapped refusal pending", async () => {
   for (const preserve of [false, true]) {
     const priorPreserve = process.env.PI_TEST_SCRATCH_PRESERVE;
     if (preserve) process.env.PI_TEST_SCRATCH_PRESERVE = "1";
@@ -1628,7 +1628,8 @@ test("a late child during a successful release keeps the wrapped refusal pending
           };
           const released = await releaseReviewCheckpoint(repository, checkpoint, opts());
           releaseStatus = released.status;
-          assert.equal(released.status, "ok", "release's best-effort scratch cleanup still reports success");
+          assert.equal(released.status, "failed", "deleting the pin does not confirm scratch cleanup");
+          assert.equal(released.reason, "cleanup_unconfirmed");
           assert.equal(existsSync(latePath), true, "the late child remains after the release");
         }, (path, current, resolver) => {
           rootPath = path;
@@ -1637,7 +1638,7 @@ test("a late child during a successful release keeps the wrapped refusal pending
         }),
         /fixture ownership verification failed/,
       );
-      assert.equal(releaseStatus, "ok");
+      assert.equal(releaseStatus, "failed");
       assert.equal(existsSync(latePath), true, `the late release child survives ${preserve ? "preserve" : "default"} teardown`);
       assert.deepEqual(readFileSync(latePath), lateBytes, "the late release child bytes are retained exactly");
       assert.equal(ownership?.has(latePath), false, "the late release child is never receipted");

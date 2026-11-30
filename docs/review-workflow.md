@@ -65,16 +65,14 @@ eligible entries in a non-Git workspace, retain their raw bytes. Git checkpoint
 capture checks each untracked file's size against the untracked byte budget
 still remaining before it allocates or reads the file, and reads it in bounded
 chunks. An untracked set that cannot fit fails with a typed size-limit capture
-failure. That failure follows
-[Snapshot-failure fallback](#snapshot-failure-fallback) when the failure
-qualifies: with fallback On (the default) it uses that fallback, and with
-fallback explicitly Off a Primary baseline failure warns that review is disabled
-for that turn. Otherwise it blocks. An initialized repository with a verified
+failure. See [Snapshot-failure fallback](#snapshot-failure-fallback) for what
+happens when that or another review checkpoint failure leaves snapshot evidence
+unavailable. An initialized repository with a verified
 unborn symbolic `HEAD` uses a checkpoint-owned synthetic parentless commit with
 an empty tree as its baseline. This does not create the user's first commit,
 move `HEAD`, change branch refs, or write the live index; staged, unstaged, and
 non-ignored untracked content still follows the ordinary review path. Corrupt or
-otherwise unverified `HEAD` state remains fail-closed. On Windows, checkpoint
+otherwise unverified `HEAD` state is never used as snapshot evidence. On Windows, checkpoint
 Git commands use the effective `core.autocrlf` value without enabling other
 system/global Git settings. Unreliable worktree-only executable-bit differences
 are ignored; staged mode changes remain captured. For a Windows path stat that
@@ -85,6 +83,15 @@ exists, global Git excludes apply throughout the capture root, while without one
 there are no global excludes. Comparisons use the frozen after-checkpoint
 against separate window and exchange baselines; a checkpoint is not itself a
 passing review or a substitute for either baseline.
+
+If a raw review window gains Git at the same root, the comparison keeps the
+window's raw capture rules and original before-state. If Git metadata and the
+Git before-state disappear, the gap is recorded in review evidence and warned
+in the UI. An available file snapshot covers only work after that capture;
+the earlier interval uses the configured fallback outcome. Adding, losing, or
+mixing checkpoint types does not reset retained tool observations or move the
+last-review boundary for qualifying tool calls. This transition does not keep
+Primary in Tools only when a sound file snapshot is available.
 
 ### Non-Git checkpoint storage
 
@@ -265,20 +272,11 @@ the host's answer. Then:
 - On `UserPromptSubmit` the host opens or continues the conversation's review
   window and captures the workspace baseline with the same checkpoint capture
   as Pi. The submitted prompt becomes the request the reviewer checks the work
-  against. When the snapshot fails the way the
-  [snapshot-failure fallback](#snapshot-failure-fallback) covers (for example an
-  unreadable directory), the turn continues unreviewed, as in Pi. That window is
-  never armed afterwards — a later prompt into it captures no baseline, so the
-  unreviewed work is never certified by a later one — and it closes at that
-  turn's `Stop`, so the next prompt opens a fresh window and tries the snapshot
-  again there. With the fallback Off, every such prompt warns, as Pi does. With
-  it On, the conversation is warned once and later prompts retry quietly; a
-  later failure after a snapshot has succeeded warns again. Unlike Pi, the host
-  does not switch the session to Tools only, because Tools only cannot review a
-  native session (see **Review evidence** below). A
-  failure outside the fallback's scope, such as an unusable checkpoint store,
-  blocks the prompt with a notice that turning the provider's toggle Off
-  continues unreviewed.
+  against. If the review checkpoint cannot be captured, the host warns and
+  honors [snapshot-failure fallback](#snapshot-failure-fallback). Off allows
+  the turn unreviewed. On can assess the request and assistant's claims at
+  settlement, without claiming snapshot or structured tool coverage. A later
+  prompt does not capture a baseline over work already done in that window.
 - On `Stop` the host first applies the
   [automatic review trigger](#automatic-review-trigger): the row must have made
   a qualifying tool call since the preceding review. For Claude Code that is any
@@ -287,11 +285,11 @@ the host's answer. Then:
   shell the row owns is still running, review is deferred with a notice, and
   when the background state cannot be verified the turn is not reviewed and a
   notice says so. Otherwise the configured primary reviewers review the change
-  since the baseline, exactly as for Pi. An eligible snapshot acquisition failure
-  at that comparison is handled the same way as at the prompt: the turn ends
-  unreviewed with the notice its fallback setting calls for, the window and its
-  baseline stay open, and the next `Stop` retries the comparison. A settlement
-  failure outside that scope keeps the ordinary automatic-review-failed notice.
+  since the baseline. If snapshot evidence fails at settlement, On allows a
+  Tools-only fallback with explicit coverage limits; Off warns and does not
+  run a substitute reviewer. An initial fallback can run without structured
+  observations after the host verifies writer settlement. A failure alone
+  does not restart an existing review-response loop.
 - A `pass` continues the turn once with the passing transmission, so the model
   sees the confirmation, as it does in Pi. `needs_changes` continues the turn
   with the reviewer's findings as a correction, under the same
@@ -314,11 +312,13 @@ baseline, the user's prompt, and the provider's final answer. A native
 session's tool calls are counted for the trigger above but are not recorded as
 tool events, and every native review request says so, so the reviewer does not
 read an empty tool record as "nothing ran" — the assistant's statements about
-what it ran are treated as unverified claims. For the same reason, **Primary
-review evidence: Tools only** cannot review a native session: with it selected,
-the first prompt of each conversation says the session's turns are not
-reviewed. A configured `pi` reviewer is resolved against the host's Pi model
-scope when one is configured (`--models` or `enabledModels`), as in Pi; with no
+what it ran are treated as unverified claims. An explicit **Primary review
+evidence: Tools only** selection still disables ordinary native-row review and
+the first prompt says so. A snapshot-failure fallback is separate: it can
+assess supplied context, but discloses that there are no structured tool
+observations and no snapshot coverage. A configured `pi` reviewer is resolved
+against the host's Pi model scope when one is configured (`--models` or
+`enabledModels`), as in Pi; with no
 scope configured Pi resolves no model at all, so no `pi` reviewer resolves. A
 reviewer configured in `externalAgents` still resolves without a Pi model scope;
 when nothing resolves, a turn that would otherwise be reviewed gets the same
@@ -452,28 +452,33 @@ reviewer selections.
 **On** when absent; an explicit `false` (**Off**) stays Off and is never
 rewritten.
 
-With fallback Off, an eligible Primary review-baseline capture failure before
-work does not block the prompt. A prominent local warning says that review is
-disabled for that turn and no snapshot coverage is available, and the work
-continues unreviewed. No **Tools only** substitute is used, no reviewer runs,
-and nothing is reported as reviewed or passed. The decision covers that whole
-turn: re-arming it before settlement (for example a queued triggering message)
-never captures a later baseline, and settlement closes it without review.
-Nothing latches for the session, so the next fresh prompt tries a snapshot
-again. If that warning cannot be shown, the prompt still blocks. Other capture
-failures with fallback Off block: ineligible or cancelled captures, settlement
-captures, worker captures, and settings transitions.
+These rules apply when review cannot capture, verify, compare, or advance its
+checkpoint evidence. A damaged or mismatched record is not evidence: it is
+neither used nor deleted without ownership proof. A later capture cannot replace
+the original before-state for work that already happened.
 
-On allows an eligible **review-evidence-only** snapshot capture failure to use
-retained current tool evidence instead, with a durable, truthfully labelled
-**Tools only (snapshot-failure fallback)** basis. It is allowed even on the
-**first Primary or InPlace review-baseline capture before work**: an absent
-initial snapshot is disclosed, not fabricated, and actual fallback records its
-tool-only basis durably. This is different from losing or corrupting a
-previously persisted basis.
+With fallback **On**, a review that supports Tools only uses the retained
+observations and supplied context instead. It is labelled **Tools only
+(snapshot-failure fallback)** and identifies missing snapshot coverage. This
+includes an initial review with no structured observations; the reviewer is
+told that summaries and supplied context are claims, not verified actions or
+evidence that nothing happened. A checkpoint failure by itself does not start
+another review in a response loop, override an unresolved finding, or establish
+that background writers have stopped.
 
-Every actual fallback emits a prominent warning identifying the originating
-context (Primary, isolated worktree, or InPlace), and labels the reviewer input
+With fallback **Off**, a prominent warning names the failed operation and its
+reason and says the affected interval was not reviewed. Work can continue
+without a Tools only substitute or a pass. At Primary turn start the local
+warning prerequisite is unchanged. An unreviewed start is not re-armed over
+work from that turn. When review is required for ordinary isolated landing, a
+worker can finish and keep its verified candidate, but cannot land it unreviewed.
+
+Release and cleanup failures are separate from review evidence. They warn and
+leave the record for later inspection or cleanup. They do not replace an
+otherwise valid verdict, make a review fail, or turn cancellation into review.
+
+Every actual fallback emits a prominent warning identifying the failed operation,
+its reason, and the originating context, and labels the reviewer input
 with the actual **Tools only (snapshot-failure fallback)** basis and failed
 snapshot coverage. A Primary evidence warning is a local warning-level notice to
 the user only: it is never sent to the model as a custom message, steering, or
@@ -485,15 +490,14 @@ substitute for this actual-use warning. Fallback neither approves the work nor
 creates a snapshot-equivalent verdict: the configured reviewer still has to run
 and return a usable result under the ordinary gate.
 
-Primary fallback applies for the session. After the first eligible Primary fallback,
-Primary acts as **Tools only** for the rest of the session: later turns, reviews, and
-continuations make no snapshot capture attempt and show no further fallback warning,
-while actual reviews stay labelled **Tools only (snapshot-failure fallback)**. This
-runtime state is never saved: the configured preference, its menu value, and Save are
-unaffected. `/review-clear` (which also discards the current review window) or a new
-session ends it; the next prompt's ordinary capture then tries the configured snapshot
-preference once, and an eligible failure warns again and returns to **Tools only**. While
-fallback is Off this session state does not apply (see the Off behavior above).
+In Pi, Primary normally acts as **Tools only** for the rest of the session after
+the first actual fallback: later turns do not retry snapshot capture or repeat
+the warning. Reviews stay labelled **Tools only (snapshot-failure fallback)**.
+This runtime state does not change the stored preference or menu value.
+`/review-clear` (which also discards the current review window) or a new session
+lets the next prompt try snapshots again. This session state does not apply
+while fallback is Off. A verified Git-to-raw transition can instead keep a file
+snapshot for later work without claiming snapshot coverage of the lost interval.
 
 Worker fallback is not sticky: when the captured worker policy prefers
 snapshots, retry snapshot capture on later review cycles and continuations,
@@ -503,13 +507,12 @@ evidence, including when the first baseline was unavailable. Missing structured
 observations do not block degraded review; the evidence and limitations must
 remain explicit as above.
 
-Fallback cannot substitute tool history for durability. Missing or corrupt
-persisted evidence, cancellation, reviewer execution errors, isolated
-construction input capture, checkpoint staging/verification, and landing
-failures remain blocking under their normal rules. An isolated stage shared with
-checkpoint or landing may still have to block even when its output would also
-have supplied review evidence. Not every error containing the word “snapshot” is
-eligible. See [Recovery](recovery.md#review-evidence-failure-and-fallback) and
+Fallback cannot substitute tool history for durability. Proven cancellation,
+reviewer execution errors, isolated construction, candidate checkpoint
+staging/verification, recovery ownership, and landing failures keep their
+ordinary behavior. An operation shared with recovery or landing may still need
+to succeed for those independent purposes, even when it also supplies review
+evidence. See [Recovery](recovery.md#review-evidence-failure-and-fallback) and
 [Security model](security-model.md#review-evidence-is-not-a-durability-bypass).
 
 ### Manual exercise in an inactive candidate
@@ -561,20 +564,18 @@ harness to be available and authenticated; menu-only checks need no model call.
    scheduled task captures at actual firing/admission. Verify missing structured
    observations permit review with retained evidence and disclosed limits,
    without claiming clean work or no effects.
-5. In a controlled test setup that induces only a review-evidence capture
-   failure, compare fallback Off (Primary baseline: warning and unreviewed
-   continuation; other captures: blocked) with On (tool-only review plus the
+5. In a controlled test setup that induces only a review checkpoint evidence
+   failure, compare fallback Off (warning and unreviewed continuation) with On (tool-only review plus the
    actual origin-correct warning and reviewer disclosure). Include a first
    Primary and first InPlace baseline failure before work. For Primary, verify
-   the warning is local only (no model turn), a no-change or read-only response
+   the warning is local only (no model turn), a later no-change or read-only response
    runs no reviewer, and later turns make no capture attempt until
    `/review-clear` or a new session. For workers, restore capture and verify
    later cycles/continuations retry snapshots without losing retained tool
    evidence or inventing earlier coverage; each repeated actual worker fallback
-   must warn again. Do not simulate an eligible failure by deleting saved
-   evidence or breaking construction/checkpoint/landing: those must still block.
-   A capture fault that cannot be isolated from durability is not a successful
-   fallback exercise.
+   must warn again. Use only owned disposable records to exercise a damaged
+   review baseline. Verify it is not used or removed. A fault in construction,
+   recovery checkpoint verification, or landing is not a fallback exercise.
 
 ## Tool-derived file evidence: coverage and limits
 

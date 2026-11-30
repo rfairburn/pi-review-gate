@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -10,8 +10,9 @@ import { normalizeConfig, resolvedExecutorPool } from "../src/config";
 import { MAX_OBSERVED_TOOL_EVENTS } from "../src/evidence";
 import { runInplaceLifecycle, type InPlaceLifecycleInput, type InPlaceLifecycleResult } from "../src/execution/inplace-worker";
 import { setDurableWriteFaultInjectionForTesting } from "../src/execution/durable-write";
-import { buildInPlaceCompletionLines } from "../src/execution/inplace-task-lifecycle";
-import { ReviewEvidenceCaptureFailure } from "../src/review-evidence";
+import { buildInPlaceCompletionLines, inPlaceReviewDisposition } from "../src/execution/inplace-task-lifecycle";
+import { inPlaceEvidenceFailureReason } from "../src/execution/inplace/evidence-failure";
+import { ReviewEvidenceCaptureFailure, TOOL_ONLY_HISTORY_NOTICE } from "../src/review-evidence";
 import type { ExecutorAdapter, ExecutorRequest } from "../src/execution/types";
 import { BackgroundExecutionController } from "../src/execution/background-controller";
 import { createState } from "../src/state";
@@ -522,11 +523,86 @@ test("snapshot default shares one frozen attribution/reviewer pair and keeps ord
   }), /invalid prepared snapshot/);
 });
 
-test("default-Off first acquisition failure blocks before executor work", async (t) => {
+test("#803 fallback-Off initial acquisition failure lets work proceed and settles explicitly unreviewed without a reviewer", async (t) => {
+  const f = await fixture(t, { toolOnly: false });
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", async () => { captures++; throw new Error("injected acquisition fault"); });
+  const result = await runInplaceLifecycle(f.input);
+  assert.equal(result.status, "unreviewed", result.error);
+  assert.equal(f.requests.length, 1, "the executor still ran in place");
+  assert.equal(await readFile(join(f.workspaceRoot, "SCRIPT"), "utf8"), scriptContent, "writes remain in place");
+  assert.deepEqual(await f.captured(), [], "no reviewer ran");
+  assert.equal(result.reviewCycles.length, 0);
+  assert.equal(captures, 1, "no capture is retried over the review-disabled launch basis");
+  assert.equal(f.warnings.length, 1);
+  assert.match(f.warnings[0]!, /^WARNING: InPlace review disabled \(task tool-evidence-303\): launch baseline capture failed \(injected acquisition fault\) and the snapshot-failure fallback is Off/);
+  assert.doesNotMatch(f.warnings[0]!, /\n\s+at |Tools only \(snapshot-failure fallback\)/);
+  assert.equal(result.evidenceMethod, undefined, "no evidence method covered this work");
+  assert.deepEqual(result.reviewEvidenceUnavailable, { operation: "launch baseline capture", reason: "injected acquisition fault" });
+  assert.match(result.attributionError!, /not snapshot-captured: launch baseline capture failed/);
+  assert.doesNotMatch(result.attributionError!, /Tools only/);
+  assert.equal(result.baseline.mode, "tool");
+  const basis = JSON.parse(await readFile(join(f.artifactDir, "baseline.json"), "utf8"));
+  assert.equal(basis.reviewDisabled, true); assert.equal(basis.fallback, undefined); assert.equal(basis.files, undefined);
+  const durable = JSON.parse(await readFile(join(f.artifactDir, "result.json"), "utf8"));
+  assert.equal(durable.status, "unreviewed"); assert.equal(durable.evidenceMethod, undefined);
+  assert.equal(durable.reviewEvidenceUnavailable.operation, "launch baseline capture");
+  const lines = buildInPlaceCompletionLines(result).join("\n");
+  assert.match(lines, /WARNING: InPlace review disabled/);
+  assert.doesNotMatch(lines, /Review: passed|snapshot-failure fallback\)/);
+  // A continuation never captures over earlier unreviewed work and stays unreviewed.
+  const continued = await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue in place" } });
+  assert.equal(continued.status, "unreviewed", continued.error);
+  assert.equal(captures, 1);
+  assert.deepEqual(await f.captured(), []);
+  assert.match(continued.summary, /no launch snapshot was captured for this task at its first dispatch/);
+  assert.equal(f.warnings.length, 2);
+});
+
+test("#803 continuation over a review-disabled basis still refuses corrupt, mismatched or policy-mismatched persisted state", async (t) => {
   const f = await fixture(t, { toolOnly: false });
   t.mock.method(capture, "createWorkspaceSnapshot", async () => { throw new Error("injected acquisition fault"); });
-  await assert.rejects(runInplaceLifecycle(f.input), ReviewEvidenceCaptureFailure);
-  assert.equal(f.requests.length, 0); assert.equal(f.warnings.length, 0);
+  assert.equal((await runInplaceLifecycle(f.input)).status, "unreviewed");
+  const next = { ...f.input, continuation: { instructions: "Continue" } };
+  const basisPath = join(f.artifactDir, "baseline.json"), evidencePath = join(f.artifactDir, "observed-tool-evidence.json");
+  const basis = await readFile(basisPath, "utf8"), evidence = await readFile(evidencePath, "utf8");
+  await writeFile(basisPath, "{corrupt"); await assert.rejects(runInplaceLifecycle(next), /could not be read/); await writeFile(basisPath, basis);
+  await writeFile(basisPath, basis.replace('"reviewDisabled": true', '"fallback": true')); await assert.rejects(runInplaceLifecycle(next), /malformed, foreign, or tampered/); await writeFile(basisPath, basis);
+  await rm(evidencePath); await assert.rejects(runInplaceLifecycle(next), /missing/); await writeFile(evidencePath, evidence);
+  await assert.rejects(runInplaceLifecycle({ ...next, task: { ...next.task, reviewEvidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "inplace" } } }),
+    /does not match the task's captured review-evidence policy/);
+  await mkdir(join(f.artifactDir, "snapshot-recovery"));
+  await writeFile(join(f.artifactDir, "snapshot-recovery", "baseline.json"), "{}");
+  await assert.rejects(runInplaceLifecycle(next), /unexpected recovery snapshot basis/);
+  await rm(join(f.artifactDir, "snapshot-recovery"), { recursive: true });
+  assert.deepEqual(await f.captured(), [], "no refusal ever became a review");
+  assert.equal((await runInplaceLifecycle(next)).status, "unreviewed");
+});
+
+test("#803 configuration and cancellation failures stay blocking under both fallback settings", async (t) => {
+  for (const fallback of [false, true]) {
+    const invalid = await fixture(t, { toolOnly: false, fallback });
+    invalid.input.config.maxFileBytes = -1;
+    await assert.rejects(runInplaceLifecycle(invalid.input), /Invalid review snapshot limits/);
+    assert.equal(invalid.requests.length, 0); assert.equal(invalid.warnings.length, 0);
+    // An abort-classified capture error becomes the owned signal's reason; a
+    // genuine error that raced the abort stays visible. Both stay blocking.
+    for (const racedAnotherError of [false, true]) {
+      const cancelled = await fixture(t, { toolOnly: false, fallback });
+      const abort = new AbortController();
+      const mocked = t.mock.method(capture, "createWorkspaceSnapshot", async () => {
+        abort.abort(new Error("cancelled during capture"));
+        const interrupted = new Error("capture interrupted");
+        if (!racedAnotherError) interrupted.name = "AbortError";
+        throw interrupted;
+      });
+      await assert.rejects(runInplaceLifecycle({ ...cancelled.input, signal: abort.signal }),
+        racedAnotherError ? /capture interrupted/ : /cancelled during capture/);
+      assert.equal(cancelled.requests.length, 0); assert.equal(cancelled.warnings.length, 0);
+      assert.equal(existsSync(join(cancelled.artifactDir, "baseline.json")), false, "no basis is published for a cancelled capture");
+      mocked.mock.restore();
+    }
+  }
 });
 
 test("production tool-only completion notification stays truthful without the unreviewed-work warning after unobserved sibling writes", async (t) => {
@@ -640,22 +716,654 @@ test("enabled initial/later repeated fallback warns on each actual use, preserve
   assert.match(buildInPlaceCompletionLines(result).join("\n"), /WARNING: InPlace/);
 });
 
-test("later capture fault default-Off blocks without reviewer approval; enabled fallback preserves existing snapshot basis", async (t) => {
+test("later capture fault: fallback Off settles unreviewed without a reviewer and retries on continuation; enabled fallback preserves existing snapshot basis", async (t) => {
   for (const fallback of [false, true]) {
     const f = await fixture(t, { toolOnly: false, fallback });
     const original = capture.createWorkspaceSnapshot;
-    let captures = 0;
+    let captures = 0, failing = true;
     const mocked = t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
-      if (++captures > 1) throw new Error("later acquisition fault");
+      if (++captures > 1 && failing) throw new Error("later acquisition fault");
       return original(...args);
     });
-    if (!fallback) await assert.rejects(runInplaceLifecycle(f.input), ReviewEvidenceCaptureFailure);
-    else {
+    const savedBasis = async () => readFile(join(f.artifactDir, "baseline.json"), "utf8");
+    if (!fallback) {
+      const result = await runInplaceLifecycle(f.input);
+      const basis = await savedBasis();
+      assert.equal(result.status, "unreviewed", result.error);
+      assert.deepEqual(await f.captured(), [], "no reviewer approval without evidence");
+      assert.equal(result.baseline.mode, "non_git", "the original launch snapshot basis is preserved");
+      assert.equal(f.warnings.length, 1);
+      assert.match(f.warnings[0]!, /workspace snapshot capture for comparison with the launch basis after executor turn 1 failed \(later acquisition fault\)/);
+      assert.equal(result.reviewEvidenceUnavailable?.reason, "later acquisition fault");
+      assert.deepEqual(result.changedSinceLaunch, []); assert.match(result.attributionError!, /not snapshot-captured/);
+      assert.match(await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8"), /actual retained SCRIPT body 303/, "retained observations survive");
+      // Fallback is not sticky: a continuation retries capture against the same basis.
+      failing = false;
+      const resumed = await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } });
+      assert.equal(resumed.status, "reviewed", resumed.error);
+      assert.equal(resumed.evidenceMethod, "snapshot"); assert.equal(resumed.reviewEvidenceUnavailable, undefined);
+      assert.equal((await f.captured()).length, 1);
+      assert.equal(await savedBasis(), basis, "the durable launch basis was never re-captured");
+    } else {
       const result = await runInplaceLifecycle(f.input);
       assert.equal(result.status, "reviewed", result.error); assert.equal(result.baseline.mode, "non_git");
       assert.equal(f.warnings.length, 1); await assertContent(result);
+      assert.match(f.warnings[0]!, /^WARNING: InPlace snapshot-failure fallback \(task tool-evidence-303\): workspace snapshot capture for comparison with the launch basis after executor turn 1 failed \(later acquisition fault\)\. WARNING: Review evidence method: Tools only \(snapshot-failure fallback\)/);
+      assert.match(f.warnings[0]!, /original launch snapshot is preserved/);
     }
     mocked.mock.restore();
+  }
+});
+
+test("#803 actual initial fallback reaches the reviewer even without observations; a prior completed review is never repeated by failure alone", async (t) => {
+  for (const launchFails of [true, false]) {
+    const f = await fixture(t, { toolOnly: false, fallback: true });
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+      if (++captures > 1 || launchFails) throw new Error("no snapshot available");
+      return original(...args);
+    });
+    f.setAction(async () => {});
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.status, "reviewed", result.error);
+    assert.equal((await f.captured()).length, 1, "the initial fallback assessment reached the reviewer");
+    assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
+    assert.ok(f.warnings.some((w) => w.includes(launchFails ? "launch baseline capture failed (no snapshot available)" : "after executor turn 1 failed (no snapshot available)")));
+    assert.match((await f.captured())[0]!, /WARNING: InPlace snapshot-failure fallback/);
+    t.mock.restoreAll();
+  }
+  for (const verdict of ["pass", "needs_changes"]) {
+    const f = await fixture(t, { toolOnly: false, fallback: true, verdicts: [verdict] });
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+      if (++captures > 2) throw new Error("post-review capture fault");
+      return original(...args);
+    });
+    f.setAction(async (request, n) => { if (n === 1) await f.edit(request, scriptContent); });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal((await f.captured()).length, 1, "the failure alone never starts a repeat review");
+    assert.equal(result.status, verdict === "pass" ? "reviewed" : "correction_cap", result.error);
+    assert.equal(f.warnings.length, 1);
+    if (verdict === "needs_changes") assert.match(result.summary, /No progress: the findings of review cycle 1 remain unresolved/);
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 fallback Off after a valid review keeps the pass only for its reviewed interval and keeps findings unresolved", async (t) => {
+  for (const verdict of ["pass", "needs_changes"]) {
+    const f = await fixture(t, { toolOnly: false, verdicts: [verdict] });
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+      if (++captures > 2) throw new Error("post-review capture fault");
+      return original(...args);
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal((await f.captured()).length, 1, "no reviewer ran after the failure");
+    assert.equal(f.warnings.length, 1);
+    assert.match(f.warnings[0]!, /WARNING: InPlace review disabled .*after executor turn 2 failed \(post-review capture fault\)/);
+    assert.equal(result.reviewEvidenceUnavailable?.reason, "post-review capture fault");
+    if (verdict === "pass") {
+      assert.equal(result.status, "unreviewed", "no verdict covers the interval after the failure");
+      assert.equal(result.reviewCycles[0]!.verdict, "pass", "the earlier pass stays in its own cycle");
+      assert.equal(inPlaceReviewDisposition(result), "disabled");
+      assert.match(result.summary, /Review cycle 1 passed only the delta it reviewed; later work is unreviewed and not certified by that pass/);
+      assert.match(result.evidenceCoverageNotice!, /Review cycle 1 passed only the delta it reviewed/);
+    } else {
+      assert.equal(result.status, "correction_cap");
+      assert.match(result.error!, /review findings unresolved/);
+      assert.match(result.summary, /findings of review cycle 1 remain unresolved/);
+    }
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 an operational comparison failure after both snapshots are acquired settles under both settings; programmer errors stay blocking", async (t) => {
+  for (const fallback of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback });
+    let compares = 0;
+    const originalCompare = capture.compareSnapshots;
+    t.mock.method(capture, "compareSnapshots", (...args: Parameters<typeof originalCompare>) => {
+      if (++compares === 1) throw new RangeError("comparison exhausted");
+      return originalCompare(...args);
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(compares >= 1, true);
+    assert.equal(f.warnings.length, 1);
+    assert.match(f.warnings[0]!, /workspace snapshot comparison with the launch basis after executor turn 1 failed \(comparison exhausted\)/);
+    assert.doesNotMatch(f.warnings[0]!, /snapshot capture failed|capture for comparison/i, "a comparison failure never reports a capture failure");
+    assert.match(f.warnings[0]!, fallback ? /^WARNING: InPlace snapshot-failure fallback/ : /^WARNING: InPlace review disabled/);
+    assert.equal(result.baseline.mode, "non_git", "the verified launch basis is preserved");
+    if (fallback) {
+      assert.equal(result.status, "reviewed", result.error);
+      assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
+      assert.equal((await f.captured()).length, 1);
+      await assertContent(result);
+    } else {
+      assert.equal(result.status, "unreviewed", result.error);
+      assert.deepEqual(await f.captured(), []);
+      assert.equal(result.reviewEvidenceUnavailable?.reason, "comparison exhausted");
+    }
+    t.mock.restoreAll();
+    for (const fault of [new TypeError("compare bug"), new assert.AssertionError({ message: "compare invariant" }), new Error("ordinary compare bug")]) {
+      const programmer = await fixture(t, { toolOnly: false, fallback });
+      t.mock.method(capture, "compareSnapshots", () => { throw fault; });
+      await assert.rejects(runInplaceLifecycle(programmer.input), (error) => error === fault);
+      assert.deepEqual(await programmer.captured(), []); assert.equal(programmer.warnings.length, 0);
+      t.mock.restoreAll();
+    }
+    // A programmer fault thrown INSIDE acquisition is wrapped by the shared API but stays blocking.
+    for (const failingCapture of [1, 2]) {
+      const wrapped = await fixture(t, { toolOnly: false, fallback });
+      const original = capture.createWorkspaceSnapshot;
+      let captures = 0;
+      t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+        if (++captures === failingCapture) throw new TypeError("capture implementation bug");
+        return original(...args);
+      });
+      await assert.rejects(runInplaceLifecycle(wrapped.input), (error: unknown) =>
+        error instanceof ReviewEvidenceCaptureFailure && error.cause instanceof TypeError);
+      assert.equal(wrapped.requests.length, failingCapture === 1 ? 0 : 1);
+      assert.deepEqual(await wrapped.captured(), []); assert.equal(wrapped.warnings.length, 0);
+      t.mock.restoreAll();
+    }
+  }
+});
+
+test("#803 the actual reviewer input names the failed operation, truthfully for capture versus comparison, under both settings", async (t) => {
+  for (const fallback of [false, true]) {
+    for (const kind of ["capture", "comparison"] as const) {
+      const f = await fixture(t, { toolOnly: false, fallback });
+      const original = capture.createWorkspaceSnapshot;
+      const originalCompare = capture.compareSnapshots;
+      let captures = 0, compares = 0;
+      if (kind === "capture") {
+        t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+          if (++captures > 1) throw new Error("injected capture fault");
+          return original(...args);
+        });
+      } else {
+        t.mock.method(capture, "compareSnapshots", (...args: Parameters<typeof originalCompare>) => {
+          if (++compares === 1) throw new RangeError("injected comparison fault");
+          return originalCompare(...args);
+        });
+      }
+      const operation = kind === "capture"
+        ? "workspace snapshot capture for comparison with the launch basis after executor turn 1 failed (injected capture fault)"
+        : "workspace snapshot comparison with the launch basis after executor turn 1 failed (injected comparison fault)";
+      // A comparison never reports a capture failure, and a capture failure is
+      // never relabelled as a comparison of two acquired snapshots.
+      const miswording = kind === "capture" ? /snapshot comparison with/ : /capture for comparison|snapshot capture failed/i;
+      const result = await runInplaceLifecycle(f.input);
+      assert.equal(f.warnings.length, 1);
+      assert.ok(f.warnings[0]!.includes(operation), `${kind}: ${f.warnings[0]}`);
+      assert.doesNotMatch(f.warnings[0]!, miswording, `${kind}: warning names only the operation that failed`);
+      if (!fallback) {
+        assert.equal(result.status, "unreviewed", result.error);
+        assert.deepEqual(await f.captured(), [], "fallback Off runs no reviewer at all");
+        assert.equal(result.reviewEvidenceUnavailable?.reason, `injected ${kind} fault`);
+      } else {
+        assert.equal(result.status, "reviewed", result.error);
+        const prompts = await f.captured();
+        assert.equal(prompts.length, 1);
+        // The real reviewer transmission (the fixture reviewer's own stdin),
+        // not only the delivered UI warning.
+        assert.ok(prompts[0]!.includes(`WARNING: InPlace snapshot-failure fallback (task tool-evidence-303): ${operation}`),
+          `${kind}: reviewer input: ${prompts[0]!.slice(0, 600)}`);
+        assert.doesNotMatch(prompts[0]!, miswording, `${kind}: reviewer input names only the operation that failed`);
+        // A failed capture or comparison never claims snapshotting was omitted
+        // or that Tools only was the selected method for this interval.
+        assert.doesNotMatch(prompts[0]!, /snapshotting was omitted|not captured under the selected Tools only method/,
+          `${kind}: reviewer input never claims snapshotting was skipped`);
+        assert.match(prompts[0]!, /No verified snapshot delta is supplied for this assessment/, `${kind}: truthful snapshot disclosure`);
+        assert.match(prompts[0]!, /No verified workspace delta is supplied for this assessment/, `${kind}: truthful delta disclosure`);
+      }
+      t.mock.restoreAll();
+    }
+  }
+});
+
+test("#803 the attributed delta reaches the reviewer and the exact prepared pair is never re-compared under both settings", async (t) => {
+  for (const fallback of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback });
+    const originalCompare = capture.compareSnapshots;
+    const compared: Array<{ before: Parameters<typeof originalCompare>[0]; after: Parameters<typeof originalCompare>[1] }> = [];
+    t.mock.method(capture, "compareSnapshots", (...args: Parameters<typeof originalCompare>) => {
+      compared.push({ before: args[0], after: args[1] });
+      return originalCompare(...args);
+    });
+    const result = await runInplaceLifecycle(f.input);
+    assert.equal(result.status, "reviewed", result.error);
+    assert.equal(result.evidenceMethod, "snapshot", "both settings review the actual snapshot delta");
+    assert.ok(compared.length >= 1, "the worker compared the workspace for attribution");
+    for (let index = 1; index < compared.length; index++) {
+      for (let earlier = 0; earlier < index; earlier++) {
+        assert.ok(compared[index]!.before !== compared[earlier]!.before || compared[index]!.after !== compared[earlier]!.after,
+          "the shared reviewer never re-compares an already validated before→after pair");
+      }
+    }
+    // The reviewer assessed the attributed delta, not a re-derived or empty one.
+    const prompt = (await f.captured())[0]!;
+    assert.match(prompt, /Recorded workspace delta since launch \([1-9]\d* path\(s\) changed\)/);
+    assert.match(prompt, /modified: SCRIPT/);
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 a launch capture failure assessed by a successful later recovery stays a fallback, never ordinary Tools only", async (t) => {
+  const f = await fixture(t, { toolOnly: false, fallback: true });
+  const original = capture.createWorkspaceSnapshot;
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+    // Only the launch baseline capture fails; the first recovery capture succeeds.
+    if (++captures === 1) throw new Error("launch capture unavailable");
+    return original(...args);
+  });
+  const result = await runInplaceLifecycle(f.input);
+  assert.equal(result.status, "reviewed", result.error);
+  assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback",
+    "the durable cycle agrees with the fallback warning for the uncovered interval");
+  const prompt = (await f.captured())[0]!;
+  assert.match(prompt, /Review evidence method: Tools only \(snapshot-failure fallback\)/, "the reviewer header names the fallback");
+  assert.doesNotMatch(prompt, /Review evidence method: Tools only\. /, "never relabelled as ordinary Tools only");
+  assert.match(prompt, /launch baseline capture failed \(launch capture unavailable\)/);
+  const recovery = JSON.parse(await readFile(join(f.artifactDir, "snapshot-recovery", "baseline.json"), "utf8"));
+  assert.equal(recovery.toolOnlyHistory, true, "the recovered snapshot stays only for subsequent comparisons");
+  t.mock.restoreAll();
+});
+
+test("#803 first recovery on continuation preserves the retained launch fallback provenance", async (t) => {
+  const f = await fixture(t, { toolOnly: false, fallback: true, verdicts: ["error", "pass"] });
+  const original = capture.createWorkspaceSnapshot;
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+    if (++captures <= 2) throw new Error("capture unavailable before continuation");
+    return original(...args);
+  });
+  f.setAction(async (request, n) => {
+    if (n <= 2) await f.edit(request, `${scriptContent}# turn ${n}\n`);
+  });
+  const stopped = await runInplaceLifecycle(f.input);
+  assert.equal(stopped.status, "review_error");
+  const resumed = await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue with retained work" } });
+  assert.equal(resumed.status, "reviewed", resumed.error);
+  const prompt = (await f.captured()).at(-1)!;
+  assert.match(prompt, /Review evidence method: Tools only \(snapshot-failure fallback\)/);
+  assert.doesNotMatch(prompt, /snapshotting was omitted|not captured under the selected Tools only method/);
+  const durable = JSON.parse(await readFile(join(f.artifactDir, "result.json"), "utf8"));
+  assert.equal(durable.reviewCycles[0].evidenceMethod, "tool-only-fallback");
+  t.mock.restoreAll();
+});
+
+test("#803 cancellation during an awaited post-turn evidence warning settles cancelled with automatic review disabled under both settings", async (t) => {
+  for (const fallback of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback });
+    f.input.config.review!.subtaskEnabled = false; // Automatic subtask review is Off.
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+      if (++captures > 1) throw new Error("post-turn capture fault");
+      return original(...args);
+    });
+    const abort = new AbortController();
+    const result = await runInplaceLifecycle({ ...f.input, signal: abort.signal, onEvidenceWarning: async (message) => {
+      f.warnings.push(message);
+      abort.abort(new Error("cancelled while the post-turn warning was delivered"));
+    } });
+    assert.equal(result.status, "cancelled", result.error);
+    assert.equal(f.warnings.length, 1);
+    assert.deepEqual(await f.captured(), [], "no reviewer ran");
+    assert.equal(await readFile(join(f.workspaceRoot, "SCRIPT"), "utf8"), scriptContent, "writes already performed stay in place");
+    assert.ok(existsSync(join(f.workspaceRoot, "REPORT-1")), "the worker's other write is preserved");
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 a multiline quoted credential in an evidence fault never survives into the warning, durable evidence, or reviewer input", async (t) => {
+  const f = await fixture(t, { toolOnly: false, fallback: true });
+  const original = capture.createWorkspaceSnapshot;
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+    if (++captures > 1) {
+      throw new Error('failed to read the evidence config token="first-fragment-value\nsecond-fragment-line"\n    at loadFrame (config.js:9:9)');
+    }
+    return original(...args);
+  });
+  const result = await runInplaceLifecycle(f.input);
+  assert.equal(result.status, "reviewed", result.error);
+  assert.equal(f.warnings.length, 1);
+  assert.match(f.warnings[0]!, /token="\[REDACTED\]"/, f.warnings[0]!);
+  const evidence = await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8");
+  const surfaces: Array<[string, string]> = [
+    ["warning", f.warnings[0]!],
+    ["durable evidence", evidence],
+    ["reviewer input", (await f.captured()).join("\n")],
+  ];
+  for (const [surface, body] of surfaces) {
+    assert.doesNotMatch(body, /first-fragment-value|second-fragment-line|loadFrame/, `${surface} leaks the credential or a stack frame`);
+  }
+  t.mock.restoreAll();
+});
+
+test("#803 production controller reports a fallback-Off failure after a pass as unreviewed, never accepted", async (t) => {
+  const f = await fixture(t, { toolOnly: false });
+  f.input.config.review!.evidence!.inplaceToolOnly = false;
+  f.input.config.review!.evidence!.snapshotFailureFallback = false;
+  f.setAction(async (request, turn) => { if (turn === 1) await f.edit(request, scriptContent); });
+  const original = capture.createWorkspaceSnapshot;
+  t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+    if (existsSync(f.prompts)) throw new Error("post-pass capture fault");
+    return original(...args);
+  });
+  t.mock.method(executorAdapters, "createExecutorAdapter", (...args: Parameters<typeof executorAdapters.createExecutorAdapter>) => {
+    assert.ok(args[1]);
+    return f.input.adapterFactory!(args[0], args[1]);
+  });
+  const notices: string[] = [];
+  let complete!: () => void;
+  const completed = new Promise<void>((resolve) => { complete = resolve; });
+  const controller = new BackgroundExecutionController({
+    pi: { sendMessage: (message: { content: unknown }) => {
+      const text = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+      notices.push(text);
+      if (text.includes("finished in place")) complete();
+    } }, config: f.input.config, state: createState(), cwd: () => f.workspaceRoot, notify() {},
+  });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const started = await controller.start([{ title: "SCRIPT", instructions: "Update SCRIPT", acceptanceCriteria: ["SCRIPT updated"] }], "inplace");
+    await Promise.race([completed, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("completion deadline")), 20000); })]);
+    const task = controller.inspect(started.executionId).tasks[0]!;
+    assert.equal((await f.captured()).length, 1, "one real review; the failure never repeats it");
+    const structured = task.result!.taskResults[0]!;
+    assert.equal(structured.status, "completed_unreviewed");
+    assert.equal(structured.unreviewed, true);
+    assert.notEqual(structured.status, "accepted");
+    const notification = notices.find((notice) => notice.includes("finished in place"))!;
+    assert.match(notification, /Review: disabled\./);
+    assert.doesNotMatch(notification, /Review: passed/);
+    assert.match(notification, /Review cycle 1 passed only the delta it reviewed\. No snapshot coverage for later work/);
+    assert.match(notification, /WARNING: InPlace review disabled .*post-pass capture fault/);
+  } finally {
+    if (timer) clearTimeout(timer);
+    await controller.shutdown(); await controller.detach();
+  }
+});
+
+test("#803 a recorded prior reviewer invocation (error verdict, published or unpublished) is never repeated by a no-observation fallback continuation", async (t) => {
+  for (const unpublished of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback: true, verdicts: ["error", "pass"] });
+    t.mock.method(capture, "createWorkspaceSnapshot", async () => { throw new Error("no snapshot available"); });
+    f.setAction(async () => {});
+    if (unpublished) {
+      setDurableWriteFaultInjectionForTesting((stage, path) => {
+        if (stage === "before_rename" && /cycle-\d+\.json$/.test(path)) throw new Error("cycle publication fault");
+      });
+    }
+    let stopped: InPlaceLifecycleResult;
+    try { stopped = await runInplaceLifecycle(f.input); }
+    finally { setDurableWriteFaultInjectionForTesting(undefined); }
+    assert.equal(stopped.status, "review_error");
+    assert.equal((await f.captured()).length, 1, "the first fallback assessment reached the reviewer");
+    const names = await readdir(join(f.artifactDir, "reviews", "inplace"));
+    assert.ok(names.some((name) => (unpublished ? /^cycle-000001\.json\.unpublished$/ : /^cycle-000001\.json$/).test(name)), names.join(","));
+    const continued = await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Confirm" } });
+    assert.equal((await f.captured()).length, 1, "no second reviewer without qualifying activity");
+    assert.equal(continued.status, "unreviewed", continued.error);
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 fallback-Off settlement refuses when the observed-tool checkpoint disappears after the warning", async (t) => {
+  const f = await fixture(t, { toolOnly: false });
+  const original = capture.createWorkspaceSnapshot;
+  let captures = 0, removed = false;
+  t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+    if (++captures > 1) throw new Error("later capture unavailable");
+    return original(...args);
+  });
+  setDurableWriteFaultInjectionForTesting(async (stage, path) => {
+    if (!removed && stage === "after_rename" && path.endsWith("observed-tool-evidence.json")
+      && (await readFile(path, "utf8")).includes("WARNING: InPlace review disabled")) {
+      removed = true;
+      await rm(path);
+    }
+  });
+  try {
+    await assert.rejects(runInplaceLifecycle(f.input), /Persisted tool evidence .* is missing/);
+    assert.equal(removed, true);
+    assert.deepEqual(await f.captured(), []);
+    assert.equal(existsSync(join(f.artifactDir, "result.json")), false, "no successful result is published without required evidence");
+  } finally { setDurableWriteFaultInjectionForTesting(undefined); }
+});
+
+test("#803 an intact tool-mode basis whose origin mismatches the captured policy is refused before executor or reviewer", async (t) => {
+  const fallbackTask = await fixture(t, { toolOnly: false, fallback: true, verdicts: ["error"] });
+  t.mock.method(capture, "createWorkspaceSnapshot", async () => { throw new Error("no snapshot available"); });
+  assert.equal((await runInplaceLifecycle(fallbackTask.input)).status, "review_error");
+  assert.equal(JSON.parse(await readFile(join(fallbackTask.artifactDir, "baseline.json"), "utf8")).fallback, true);
+  const requests = fallbackTask.requests.length, prompts = (await fallbackTask.captured()).length;
+  await assert.rejects(runInplaceLifecycle({ ...fallbackTask.input, continuation: { instructions: "Continue" },
+    task: { ...fallbackTask.input.task, reviewEvidencePolicy: { toolOnly: false, snapshotFailureFallback: false, scope: "inplace" } } }),
+  /persisted snapshot-failure fallback launch basis does not match the task's captured review-evidence policy/);
+  assert.equal(fallbackTask.requests.length, requests, "no executor turn ran");
+  assert.equal((await fallbackTask.captured()).length, prompts, "no reviewer ran");
+  t.mock.restoreAll();
+  const toolTask = await fixture(t, { verdicts: ["error"] });
+  assert.equal((await runInplaceLifecycle(toolTask.input)).status, "review_error");
+  const toolRequests = toolTask.requests.length;
+  await assert.rejects(runInplaceLifecycle({ ...toolTask.input, continuation: { instructions: "Continue" },
+    task: { ...toolTask.input.task, reviewEvidencePolicy: { toolOnly: false, snapshotFailureFallback: true, scope: "inplace" } } }),
+  /persisted Tools only launch basis does not match/);
+  assert.equal(toolTask.requests.length, toolRequests);
+});
+
+test("#803 a continuation blocked by reviewer selection never acquires or publishes a replacement launch basis", async (t) => {
+  const f = await fixture(t, { toolOnly: false });
+  assert.equal((await runInplaceLifecycle(f.input)).status, "reviewed");
+  const basisPath = join(f.artifactDir, "baseline.json");
+  await rm(basisPath);
+  assert.ok(existsSync(join(f.artifactDir, "observed-tool-evidence.json")) && existsSync(join(f.artifactDir, "operation.json")), "prior execution evidence is retained");
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", async () => { captures++; throw new Error("injected acquisition fault"); });
+  const requests = f.requests.length, prompts = (await f.captured()).length;
+  const blocked = { ...f.input.config, review: { ...f.input.config.review!, subtaskReviewers: [{ source: "external" as const, id: "missing-reviewer" }] } };
+  await assert.rejects(runInplaceLifecycle({ ...f.input, config: blocked, continuation: { instructions: "Continue" } }), /Blocked reviewer selection/);
+  assert.equal(captures, 0, "no capture was attempted");
+  assert.equal(f.requests.length, requests, "no executor turn was dispatched");
+  assert.equal((await f.captured()).length, prompts);
+  assert.equal(existsSync(basisPath), false, "no replacement basis was published");
+  // With reviewer configuration repaired, the lost original basis is still refused.
+  await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } }), /could not be read/);
+  assert.equal(captures, 0);
+});
+
+test("#803 a missing launch basis is never recovered while review-activity or terminal-result state survives", async (t) => {
+  for (const survivor of ["review-activity.json", "result.json"]) {
+    const f = await fixture(t, { toolOnly: false });
+    assert.equal((await runInplaceLifecycle(f.input)).status, "reviewed");
+    for (const name of ["baseline.json", "operation.json", "observed-tool-evidence.json", "review-activity.json", "result.json"]) {
+      if (name !== survivor) await rm(join(f.artifactDir, name), { force: true });
+    }
+    assert.ok(existsSync(join(f.artifactDir, survivor)));
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => { captures++; return original(...args); });
+    const requests = f.requests.length;
+    await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } }), /launch basis is missing while task evidence remains/);
+    assert.equal(captures, 0, `no capture with surviving ${survivor}`);
+    assert.equal(f.requests.length, requests, `no dispatch with surviving ${survivor}`);
+    assert.equal(existsSync(join(f.artifactDir, "baseline.json")), false);
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 a missing launch basis is never recovered while a review-cycle record or recovery basis survives", async (t) => {
+  const others = ["baseline.json", "operation.json", "observed-tool-evidence.json", "review-activity.json", "result.json"];
+  for (const survivor of ["cycle", "unpublished-cycle", "recovery"] as const) {
+    const f = await fixture(t, { toolOnly: false, fallback: survivor === "recovery" });
+    const original = capture.createWorkspaceSnapshot;
+    let captures = 0;
+    t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
+      // The recovery fixture's launch capture fails, so a real recovery basis is published.
+      if (++captures === 1 && survivor === "recovery") throw new Error("launch capture unavailable");
+      return original(...args);
+    });
+    await runInplaceLifecycle(f.input);
+    for (const name of others) await rm(join(f.artifactDir, name), { force: true });
+    const reviews = join(f.artifactDir, "reviews", "inplace");
+    if (survivor === "recovery") {
+      await rm(join(f.artifactDir, "reviews"), { recursive: true, force: true });
+      assert.ok(existsSync(join(f.artifactDir, "snapshot-recovery", "baseline.json")));
+    } else {
+      await rm(join(f.artifactDir, "snapshot-recovery"), { recursive: true, force: true });
+      const names = await readdir(reviews);
+      assert.ok(names.includes("cycle-000001.json"), names.join(","));
+      if (survivor === "unpublished-cycle") {
+        for (const name of names) await rm(join(reviews, name));
+        await writeFile(join(reviews, "cycle-000001.json.unpublished"), "{}\n");
+      }
+    }
+    const capturesBefore = captures, requests = f.requests.length;
+    await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } }), /launch basis is missing while task evidence remains/);
+    assert.equal(captures, capturesBefore, `no capture with a surviving ${survivor}`);
+    assert.equal(f.requests.length, requests, `no dispatch with a surviving ${survivor}`);
+    assert.equal(existsSync(join(f.artifactDir, "baseline.json")), false);
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 a recovery basis beside a snapshot launch basis is refused before capture or dispatch", async (t) => {
+  const f = await fixture(t, { toolOnly: false });
+  assert.equal((await runInplaceLifecycle(f.input)).status, "reviewed");
+  await mkdir(join(f.artifactDir, "snapshot-recovery"));
+  await writeFile(join(f.artifactDir, "snapshot-recovery", "baseline.json"), await readFile(join(f.artifactDir, "baseline.json"), "utf8"));
+  const original = capture.createWorkspaceSnapshot;
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => { captures++; return original(...args); });
+  const requests = f.requests.length;
+  await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } }), /recovery basis survives beside a snapshot launch basis/);
+  assert.equal(captures, 0); assert.equal(f.requests.length, requests);
+});
+
+test("#803 pre-dispatch cancellation after an earlier attempt's unverified child keeps ownership and records failed_critical", async (t) => {
+  const f = await fixture(t, { toolOnly: false });
+  f.input.config.execution!.retryPolicy = { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitter: false, maxSameIncidentRepeats: 1 };
+  const abort = new AbortController();
+  let runs = 0;
+  const adapter: ExecutorAdapter = { kind: "pi-model", toolEventObservability: { mode: "structured", description: "bounded test observations" },
+    async run(request) {
+      runs++;
+      // A child starts and never reports a verified exit; the attempt then fails retryably.
+      await request.onProcessStart?.({ pid: 2_147_483_000 });
+      return { text: "", session: { adapter: "pi-model", id: "session" }, stdoutPath: "", stderrPath: "", code: 1, timedOut: false, aborted: false };
+    },
+  };
+  let aborted = false;
+  setDurableWriteFaultInjectionForTesting(async (stage, path) => {
+    if (aborted || stage !== "after_rename" || !path.endsWith("operation.json")) return;
+    const record = JSON.parse(await readFile(path, "utf8")) as { attempts: unknown[] };
+    if (record.attempts.length === 2) { aborted = true; abort.abort(new Error("cancelled during the next attempt record write")); }
+  });
+  try {
+    await runInplaceLifecycle({ ...f.input, adapterFactory: () => adapter, signal: abort.signal });
+  } finally { setDurableWriteFaultInjectionForTesting(undefined); }
+  assert.equal(aborted, true);
+  assert.equal(runs, 1, "the adapter is not dispatched again after cancellation");
+  const operation = JSON.parse(await readFile(join(f.artifactDir, "operation.json"), "utf8")) as {
+    state: string; owner?: { status: string }; incidents: Array<{ stage: string; terminalCode?: string }>;
+  };
+  assert.equal(operation.state, "failed_critical");
+  assert.equal(operation.owner?.status, "active", "ownership is retained while the writer may be live");
+  assert.equal(operation.incidents.at(-1)?.stage, "executor_shutdown");
+  assert.equal(operation.incidents.at(-1)?.terminalCode, "recovery_state_corrupt_or_unverifiable");
+});
+
+test("#803 an intact snapshot launch basis paired with a captured Tools only policy is refused before capture or dispatch", async (t) => {
+  const f = await fixture(t, { toolOnly: false });
+  assert.equal((await runInplaceLifecycle(f.input)).status, "reviewed");
+  const original = capture.createWorkspaceSnapshot;
+  let captures = 0;
+  t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => { captures++; return original(...args); });
+  const requests = f.requests.length;
+  await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" },
+    task: { ...f.input.task, reviewEvidencePolicy: { toolOnly: true, snapshotFailureFallback: false, scope: "inplace" } } }),
+  /snapshot launch basis does not match the task's captured Tools only/);
+  assert.equal(captures, 0); assert.equal(f.requests.length, requests);
+});
+
+test("#803 cancellation during an awaited launch-failure warning is honored before the writer dispatches", async (t) => {
+  for (const fallback of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback });
+    t.mock.method(capture, "createWorkspaceSnapshot", async () => { throw new Error("injected acquisition fault"); });
+    const abort = new AbortController();
+    const result = await runInplaceLifecycle({ ...f.input, signal: abort.signal, onEvidenceWarning: async (message) => {
+      f.warnings.push(message);
+      abort.abort(new Error("cancelled while the warning was delivered"));
+    } });
+    assert.equal(result.status, "cancelled", result.error);
+    assert.equal(f.warnings.length, 1);
+    assert.equal(f.requests.length, 0, "the writer adapter never ran");
+    assert.deepEqual(await f.captured(), []);
+    assert.equal(await readFile(join(f.workspaceRoot, "SCRIPT"), "utf8"), "old script\n");
+    t.mock.restoreAll();
+  }
+});
+
+test("#803 failure reasons are single-line, bounded and redacted, never a stack", () => {
+  const cause = Object.assign(new Error(`permission denied reading token=ghp_${"a".repeat(36)} ${"x".repeat(400)}\n    at secretFrame (internal.js:1:1)`), { code: "EACCES" });
+  const reason = inPlaceEvidenceFailureReason(new ReviewEvidenceCaptureFailure("Review-evidence workspace snapshot acquisition failed.", { cause }));
+  assert.ok(reason.startsWith("EACCES: permission denied"), reason);
+  assert.ok(reason.length <= 200);
+  assert.doesNotMatch(reason, /ghp_a{36}|secretFrame|\n/);
+  assert.equal(inPlaceEvidenceFailureReason(new ReviewEvidenceCaptureFailure("Acquisition failed.")), "Acquisition failed.");
+  const malformed = Object.assign(new Error("first line\rsecond line at hiddenFrame"), { code: "EIO\n    at codeFrame (x.js:1:1)" });
+  const malformedReason = inPlaceEvidenceFailureReason(new ReviewEvidenceCaptureFailure("wrapped", { cause: malformed }));
+  assert.equal(malformedReason, "first line", "a malformed code is dropped and a bare CR ends the line");
+  const codeOnly = Object.assign(new Error(""), { code: "ENOSPC" });
+  assert.equal(inPlaceEvidenceFailureReason(new ReviewEvidenceCaptureFailure("wrapped", { cause: codeOnly })), "ENOSPC");
+  assert.equal(inPlaceEvidenceFailureReason(new ReviewEvidenceCaptureFailure("outer line\u2028inner", { cause: Object.assign(new Error(""), { code: "bad code" }) })), "outer line");
+  // A quoted value spanning lines loses its closing delimiter at the break, so
+  // redaction must see the complete message before the first line is taken.
+  const quoted = new Error('failed to read the evidence config token="first-fragment-value\nsecond-fragment-line"\n    at loadFrame (config.js:9:9)');
+  const quotedReason = inPlaceEvidenceFailureReason(new ReviewEvidenceCaptureFailure("Review-evidence workspace snapshot acquisition failed.", { cause: quoted }));
+  assert.doesNotMatch(quotedReason, /first-fragment-value|second-fragment-line|loadFrame/, quotedReason);
+  assert.match(quotedReason, /token="\[REDACTED\]"/, quotedReason);
+  const pem = new Error("reader failed: -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\nAAAAAAAAAAAAAAAAAAAAAAAA\n-----END OPENSSH PRIVATE KEY-----\n    at pemFrame (io.js:2:2)");
+  const pemReason = inPlaceEvidenceFailureReason(new ReviewEvidenceCaptureFailure("Review-evidence workspace snapshot acquisition failed.", { cause: pem }));
+  assert.doesNotMatch(pemReason, /b3BlbnNzaC1rZXk|BEGIN OPENSSH|pemFrame/, pemReason);
+});
+
+test("#803 a review interrupted for steering consumes the first-assessment exception; qualifying steering still uses the normal gate", async (t) => {
+  for (const qualifying of [false, true]) {
+    const f = await fixture(t, { toolOnly: false, fallback: true });
+    t.mock.method(capture, "createWorkspaceSnapshot", async () => { throw new Error("no snapshot available"); });
+    f.setAction(async (request, n) => { if (qualifying && n === 2) await f.edit(request, scriptContent); });
+    let steered = false;
+    const result = await runInplaceLifecycle({ ...f.input, onLiveControl: (control) => {
+      if (control?.adapter === "review-gate" && !steered) { steered = true; void control.steer("Revise the task", "steer-1"); }
+    } });
+    assert.equal(steered, true, "the first fallback review was interrupted for steering");
+    assert.ok(f.requests.length >= 2 && f.requests[1]!.includes("Revise the task"), "the steered turn ran");
+    if (qualifying) {
+      assert.equal(result.status, "reviewed", result.error);
+      assert.equal(result.reviewCycles.length, 1);
+      assert.equal((await f.captured()).length, 1, "qualifying steering activity is reviewed through the normal gate");
+    } else {
+      assert.equal(result.status, "unreviewed", result.error);
+      assert.equal(result.reviewCycles.length, 0);
+      assert.ok((await f.captured()).length <= 1, "no second reviewer is launched for the steered turn");
+      assert.equal(f.requests.length, 2);
+      const activity = JSON.parse(await readFile(join(f.artifactDir, "review-activity.json"), "utf8"));
+      assert.equal(activity.reviewAttempted, true, "the attempt is durable even without a cycle record");
+      const priorPrompts = await f.captured();
+      const continued = await runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue without changes" } });
+      assert.equal(continued.status, "unreviewed", continued.error);
+      assert.deepEqual(await f.captured(), priorPrompts, "capture failure alone cannot repeat the interrupted review on continuation");
+    }
+    t.mock.restoreAll();
   }
 });
 
@@ -686,7 +1394,12 @@ test("no-observation tool-only history stays reviewable after snapshot recovery 
   const result = await runInplaceLifecycle(f.input);
   assert.equal(result.status, "reviewed", result.error);
   assert.deepEqual(result.reviewCycles.map((cycle) => cycle.verdict), ["needs_changes", "pass"]);
-  assert.deepEqual(result.reviewCycles.map((cycle) => cycle.reviewOutput.evidenceMethod), ["tool-only", "snapshot"]);
+  // The first cycle covers the interval the failed launch capture left
+  // uncovered, so it stays the snapshot-failure fallback the delivered warning
+  // named; only the recovered subsequent-work baseline reviews as a snapshot.
+  assert.deepEqual(result.reviewCycles.map((cycle) => cycle.reviewOutput.evidenceMethod), ["tool-only-fallback", "snapshot"]);
+  assert.ok(f.warnings.some((warning) => /WARNING: InPlace snapshot-failure fallback .*launch baseline capture failed \(initial snapshot unavailable\)/.test(warning)),
+    "the fallback warning and the durable cycle agree for that interval");
   assert.equal(result.reviewCycles[1]!.changedSinceLaunch.length, 0, "the subsequent-work snapshot delta really is empty");
   const prompts = await f.captured();
   assert.equal(prompts.length, 2, "correction still reaches an ordinary reviewer");
@@ -732,9 +1445,10 @@ test("later fallback with a snapshot launch basis refuses settlement after requi
 test("preferred snapshot recovery starts a subsequent-work baseline and retains earlier tool evidence and coverage disclosure", async (t) => {
   const f = await fixture(t, { toolOnly: false, fallback: true });
   const original = capture.createWorkspaceSnapshot;
-  let captures = 0;
+  let captures = 0, failLater = false;
   t.mock.method(capture, "createWorkspaceSnapshot", async (...args: Parameters<typeof original>) => {
     if (++captures <= 2) throw new Error("temporary capture failure");
+    if (failLater) throw new Error(`distinct later capture failure ${captures}`);
     return original(...args);
   });
   f.setAction(async (request, n) => { if (n <= 3) await f.edit(request, scriptContent + `# turn ${n}\n`); });
@@ -742,20 +1456,44 @@ test("preferred snapshot recovery starts a subsequent-work baseline and retains 
   assert.equal(result.status, "reviewed", result.error);
   assert.equal(f.warnings.length, 2); assert.equal(result.reviewCycles.length, 3);
   assert.equal(result.reviewCycles[0]!.reviewOutput.evidenceMethod, "tool-only-fallback");
-  assert.equal(result.reviewCycles[1]!.reviewOutput.evidenceMethod, "tool-only");
+  assert.equal(result.reviewCycles[1]!.reviewOutput.evidenceMethod, "tool-only-fallback",
+    "the interval ending at the first successful recovery keeps fallback provenance");
+  assert.match((await f.captured())[1]!, /Review evidence method: Tools only \(snapshot-failure fallback\)/);
+  assert.doesNotMatch((await f.captured())[1]!, /snapshotting was omitted|not captured under the selected Tools only method/);
   assert.equal(result.reviewCycles[2]!.reviewOutput.evidenceMethod, "snapshot");
   assert.match(result.reviewCycles[2]!.reviewOutput.evidenceCoverageNotice!, /subsequent work only/);
   const last = (await f.captured()).at(-1)!;
   assert.ok(last.includes("actual retained SCRIPT body 303")); assert.match(last, /Earlier work used Tools only/);
   const recovery = JSON.parse(await readFile(join(f.artifactDir, "snapshot-recovery", "baseline.json"), "utf8"));
   assert.equal(recovery.toolOnlyHistory, true);
+  // Distinct post-recovery fallback warnings roll the bounded note ledger over;
+  // the recovery marker must survive so later checkpoint loss stays refused.
+  failLater = true;
+  for (let index = 0; index < 22; index++) {
+    await runInplaceLifecycle({ ...f.input, continuation: { instructions: `Continue ${index}` } });
+  }
+  const notes = JSON.parse(await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8")).reviewEvidenceNotes as string[];
+  assert.ok(f.warnings.length > 22, "each post-recovery failure warned");
+  assert.ok(notes.length >= 20 && notes.includes(TOOL_ONLY_HISTORY_NOTICE), "the recovery marker is not evicted by rolling warnings");
+  failLater = false;
   const recoveryPath = join(f.artifactDir, "snapshot-recovery", "baseline.json");
   const savedRecovery = await readFile(recoveryPath, "utf8");
+  // An intact subsequent-work recovery snapshot in the original launch slot is refused.
+  const launchPath = join(f.artifactDir, "baseline.json");
+  const savedLaunch = await readFile(launchPath, "utf8");
+  await writeFile(launchPath, savedRecovery);
+  const slotCaptures = captures, slotRequests = f.requests.length;
+  await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } }), /launch basis slot holds a subsequent-work recovery snapshot/);
+  assert.equal(captures, slotCaptures); assert.equal(f.requests.length, slotRequests);
+  await writeFile(launchPath, savedLaunch);
   await writeFile(recoveryPath, "{corrupt");
   await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } }), /could not be read/);
   await writeFile(recoveryPath, savedRecovery);
   await rm(recoveryPath);
+  const capturesBefore = captures, requestsBefore = f.requests.length;
   await assert.rejects(runInplaceLifecycle({ ...f.input, continuation: { instructions: "Continue" } }), /recovery snapshot basis is missing/);
+  assert.equal(captures, capturesBefore, "no replacement recovery snapshot was captured");
+  assert.equal(f.requests.length, requestsBefore, "no executor turn was dispatched");
 });
 
 test("continuation honors captured policy despite live settings change and verifies missing/corrupt/foreign persisted tool basis and evidence", async (t) => {

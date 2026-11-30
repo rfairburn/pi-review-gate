@@ -336,6 +336,26 @@ export async function runInplaceTurnLoop(input: {
       };
       const warning = input.evidence.reviewEvidenceNotes?.filter((note) => note.startsWith("WARNING: InPlace")).at(-1);
       if (warning && !prompt.includes(warning)) prompt = `${warning}\n\n${prompt}`;
+      // Cancellation that arrived while earlier awaited steps ran (for example
+      // a delivered evidence warning) is honored before the writer dispatches.
+      if (input.signal?.aborted) {
+        attemptRecord.endedAt = new Date().toISOString();
+        if (unmatchedChildExit || childProcesses.some((child) => child.exitedAt === undefined)) {
+          // #310: an earlier attempt's child never reported a verified exit, so
+          // the writer may still be live: same fail-closed settlement as a
+          // post-dispatch cancellation, retaining ownership.
+          retainOwner = true;
+          attemptRecord.outcome = "failed";
+          const incident = recordUnverifiedChildShutdown(input.operation, attemptRecord.attempt);
+          incidents.push(incident);
+          await writeOperationRecord(input.operation);
+          return { status: "failed", error: incident.message, lastTurnNumber: turnNumber, incidents, childProcesses, unmatchedChildExit };
+        }
+        attemptRecord.outcome = "cancelled";
+        input.operation.state = "cancelled";
+        await writeOperationRecord(input.operation);
+        return { status: "cancelled", error: "Executor was cancelled before dispatch.", lastTurnNumber: turnNumber, incidents, childProcesses, unmatchedChildExit };
+      }
       try {
         turn = await input.adapter.run({
           cwd: input.workspaceRoot,

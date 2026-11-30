@@ -116,6 +116,13 @@ export interface InPlaceLifecycleResult {
   baseline: InPlaceBasis;
   evidenceMethod?: import("../../review-evidence").ReviewEvidenceMethod;
   evidenceCoverageNotice?: string;
+  /**
+   * #803: set when a live review-evidence-only capture/comparison failed with
+   * the task's captured snapshot-failure fallback Off (or the launch basis is
+   * the review-disabled no-snapshot basis). No reviewer ran for the affected
+   * work, no snapshot covers it, and no verdict accepts it.
+   */
+  reviewEvidenceUnavailable?: import("./evidence-failure").InPlaceReviewEvidenceUnavailable;
   /** Final recorded delta at lifecycle settlement. */
   changedSinceLaunch: Array<{ status: ChangedFile["status"]; path: string }>;
   /** Absolute tool-observed external path candidates, separate from the selected-root delta. */

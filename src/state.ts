@@ -94,6 +94,17 @@ export interface ReviewWindow {
   reviewHistory: ReviewFeedbackContext[];
   exchanges: ReviewExchangeContext[];
   activeExchange?: ActiveReviewExchange;
+  /**
+   * #758: the forward-only boundary of a Git-loss replacement basis that was
+   * adopted with no live exchange to complete. The boundary normally lives on
+   * the completed gap exchange as `activityCutoff`; with no exchange to close
+   * there is nothing to mark, so the window carries the last allocated exchange
+   * sequence at adoption (`0` when the window had none). This marks snapshot
+   * coverage, not which tool calls count since the last review. It never
+   * relabels a previously measured exchange's classification or patch, and
+   * a recorded snapshot pass retires it together with the exchange markers.
+   */
+  forwardOnlyGap?: number;
   nextExchangeSequence: number;
   bundleDir?: string;
   nextReviewSequence: number;
@@ -130,6 +141,10 @@ export interface ReviewExchangeContext {
   causedByReviewSequence?: number;
   causedByReviewVerdict?: ReviewResult["verdict"];
   reviewResponseMode?: "correction" | "observation" | "deferred";
+  /** #758: boundary for forward-only snapshot coverage, not tool eligibility. */
+  activityCutoff?: true;
+  /** Affirmative tool capture from a committed Git-loss gap, not a verdict. */
+  capturedGapPassActivity?: true;
   actingUsage?: TokenUsage;
 }
 
@@ -177,6 +192,10 @@ export interface PendingModelDelivery {
   dispatchStartedAt?: string;
   deliveredAt?: string;
   diagnostic?: string;
+  /** #758: the review context a guarded automatic transmission belongs to. The
+   * live ownership callback cannot survive a restart, so a recovered dispatch
+   * re-checks this identity against the restored window before anything is sent. */
+  reviewContext?: { windowId: number; exchangeSequence: number };
 }
 
 export interface UserRequestContext {
@@ -454,20 +473,36 @@ export function checkpointReviewWindow(state: ReviewGateState, snapshot: Workspa
   }
 }
 
-export function completeActiveExchange(
+interface ExchangeCompletionInput {
+  workspaceChanges: ChangedFile[];
+  sideEffectChanges: ChangedFile[];
+  workspacePatch: string;
+  sideEffectPatch: string;
+  actingUsage?: TokenUsage;
+  activityCutoff?: true;
+}
+
+export function completeActiveExchange(window: ReviewWindow, input: ExchangeCompletionInput): ReviewExchangeContext | undefined {
+  return prepareActiveExchangeCompletion(window, input)?.commit();
+}
+
+/**
+ * Build the completed-exchange record for the active exchange WITHOUT mutating
+ * the window. A settlement that may still be cancelled or refused — the staged
+ * Git-loss transition — uses this so no provisional completion is ever visible
+ * to session persistence or to another owner, and commits that exact record
+ * only after its own ownership recheck. `commit()` refuses if the active
+ * exchange is no longer the one this record was prepared from.
+ */
+export function prepareActiveExchangeCompletion(
   window: ReviewWindow,
-  input: {
-    workspaceChanges: ChangedFile[];
-    sideEffectChanges: ChangedFile[];
-    workspacePatch: string;
-    sideEffectPatch: string;
-    actingUsage?: TokenUsage;
-  },
-): ReviewExchangeContext | undefined {
+  input: ExchangeCompletionInput,
+): { exchange: ReviewExchangeContext; commit(): ReviewExchangeContext } | undefined {
   const active = window.activeExchange;
   if (!active) {
     return undefined;
   }
+  const requestEnd = window.requestHistory.length;
   const exchange: ReviewExchangeContext = {
     sequence: active.sequence,
     startedAt: active.startedAt,
@@ -478,16 +513,23 @@ export function completeActiveExchange(
     sideEffectPatch: input.sideEffectPatch,
     evidenceEvents: window.evidence.events.slice(active.evidenceEventStart),
     assistantSummaries: window.evidence.finalAssistantSummaries.slice(active.assistantSummaryStart),
-    userRequests: window.requestHistory.slice(active.requestHistoryStart).map((request) => ({ ...request })),
+    userRequests: window.requestHistory.slice(active.requestHistoryStart, requestEnd).map((request) => ({ ...request })),
     causedByReviewSequence: active.causedByReviewSequence,
     causedByReviewVerdict: active.causedByReviewVerdict,
     reviewResponseMode: active.reviewResponseMode,
+    activityCutoff: input.activityCutoff,
     actingUsage: input.actingUsage,
   };
-  window.exchanges.push(exchange);
-  window.nextExchangeRequestIndex = window.requestHistory.length;
-  window.activeExchange = undefined;
-  return exchange;
+  return {
+    exchange,
+    commit() {
+      if (window.activeExchange !== active) throw new Error("review gate: exchange ownership changed before completion");
+      window.exchanges.push(exchange);
+      window.nextExchangeRequestIndex = requestEnd;
+      window.activeExchange = undefined;
+      return exchange;
+    },
+  };
 }
 
 export function hasUnresolvedReview(window: ReviewWindow | undefined): boolean {
@@ -495,6 +537,22 @@ export function hasUnresolvedReview(window: ReviewWindow | undefined): boolean {
     return false;
   }
   return window.reviewHistory.at(-1)?.verdict === "needs_changes";
+}
+
+/** Keep the same-root replacement until a recorded snapshot pass retires its
+ * cutoff. `causedByReviewSequence` identifies the review that opened an exchange,
+ * not the one that assessed it, so a Tools-only pass must not end this: only the
+ * recorded snapshot pass removes the cutoff, and its own review sequence then
+ * supplies the activity boundary. An unchanged settlement records no such pass,
+ * so closing the window there would arm a fresh baseline and silently absorb
+ * everything written after the settlement. */
+export function keepsForwardOnlyRawBasis(window: ReviewWindow, cwd: string): boolean {
+  const basis = window.baseline;
+  if (!(basis?.kind === "checkpoint" && basis.descriptor.kind === "raw" && basis.cwd === cwd)) return false;
+  // The boundary sits on the completed gap exchange when there was one, and on
+  // the window itself when the settlement had no live exchange to complete.
+  return window.forwardOnlyGap !== undefined
+    || window.exchanges.some((exchange) => exchange.activityCutoff === true);
 }
 
 export function closeReviewWindow(state: ReviewGateState, preserveForReviewerQuestions = false): void {
@@ -590,11 +648,22 @@ export function recordReviewerFeedbackAndArmExchange(
     disposition: ReviewFeedbackDisposition;
     /** The reviewed after-baseline (snapshot or Git checkpoint) the response exchange reviews against. */
     reviewedBaseline: WorkspaceSnapshot | ReviewBaseline;
+    /** True only when the recorded review actually compared workspace snapshots. */
+    snapshotCompared?: boolean;
     displayLabels?: Record<string, string>;
   },
 ): void {
   recordReviewerFeedback(state, input);
   armReviewResponseExchange(state, input.reviewedBaseline);
+  const window = state.reviewWindow;
+  const basis = window?.baseline;
+  if (window && input.snapshotCompared && input.result.verdict === "pass"
+    && basis?.kind === "checkpoint" && basis.descriptor.kind === "raw") {
+    // The recorded snapshot pass now separates earlier activity from its response.
+    // Keep the loss note and gap artifacts; retire only the snapshot boundary.
+    for (const exchange of window.exchanges) delete exchange.activityCutoff;
+    delete window.forwardOnlyGap;
+  }
 }
 
 export function markCappedFeedbackSent(

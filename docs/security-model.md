@@ -1021,32 +1021,31 @@ or acceptance rules. Tool-only omits only filesystem/Git review snapshots
 subject to outside-writer contamination; bounded tool/path/content observations,
 targeted candidate capture, and reviewer read-only inspection remain. It neither
 sandboxes execution nor prohibits file reads. The separate
-snapshot-failure fallback defaults On (an explicit `false` stays Off). Failure
-stays blocking unless it qualifies as review-evidence-only capture. With
-fallback explicitly Off, an eligible Primary baseline failure warns that review
-is disabled for that turn and the work continues unreviewed. That is never a
-Tools only substitute or a reviewed or passed result.
+snapshot-failure fallback defaults On (an explicit `false` stays Off). When
+review checkpoint evidence is unavailable, Off warns and continues without a
+substitute review or a passing result. This does not authorize isolated work to
+land unreviewed where a review is required. Cleanup failure warns without
+invalidating valid evidence or releasing an unverified record.
 
-An eligible fallback uses retained current tool evidence with a durable,
-truthful basis. This includes an enabled fallback on the first Primary or
-InPlace review-baseline capture before work; it does not permit replacing
-missing/corrupt persisted evidence. Every actual fallback requires a prominent
-origin-correct warning and a truthful **Tools only (snapshot-failure fallback)**
-label for the reviewer, not just a settings description, log entry, or optional
-notice. It never claims approval or full snapshot coverage. A Primary evidence
-warning is local to the user only: it is never model input and never triggers a
-model turn, and neither the warning nor the evidence method alone causes an
-automatic review. An eligible Primary fallback makes Primary act as Tools only
-for the rest of the session without capture retries; this runtime state is never
-written to configuration, and `/review-clear` or a new session ends it. Worker
+On uses retained current tool evidence where supported, including an initial
+failed review with no structured observations. It never trusts missing, corrupt,
+or mismatched records or re-baselines over already-completed work. Every actual
+fallback requires a prominent warning with the failed operation and a truthful
+**Tools only (snapshot-failure fallback)** label for the reviewer, not just a
+settings description, log entry, or optional notice. It never claims snapshot
+coverage. A Primary evidence warning is local to the user only: it is never
+model input and never triggers a model turn. A checkpoint failure alone does
+not restart a review-response loop. In Pi, Primary fallback normally makes Primary
+act as Tools only for the rest of the session without capture retries. This runtime
+state is never written to configuration; `/review-clear` or a new session ends it. Worker
 fallback warnings also reach the worker's implementing model, and
 snapshot-preferring captured worker policy retries capture on later
 cycles/continuations. Later success cannot invent earlier coverage or discard
 retained current-work tool evidence, even after an unavailable first baseline.
-Cancellation, review execution errors, isolated construction input capture,
-checkpoint and landing requirements, integrity failures, and recovery gates stay
-fail-closed. Shared isolated stages may remain blocking where checkpoint/landing
-needs them; tool history cannot substitute for durability.
+Proven cancellation, writer settlement, reviewer execution errors, isolated
+construction input capture, candidate checkpoint verification, landing, and
+recovery keep their fail-closed rules. Shared stages may remain blocking where
+recovery or landing needs them; tool history cannot substitute for durability.
 
 In the same passing-review confirmation/follow-up loop, both Primary and every
 InPlace adapter require new originating-session/task captured reviewable

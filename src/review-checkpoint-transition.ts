@@ -68,13 +68,20 @@
  * is gone at this root": the loss is surfaced with the existing evidence notes
  * and UI, and verified file-based capture applies to *subsequent* work only —
  * never as a substitute for the lost interval.
+ *
+ * #875 adds one caller-side form of the same proof,
+ * {@linkcode isProvenLostLiveArmedGitCheckpoint}, for a fresh execute dispatch
+ * that must decide whether an old parent Git owner merely lost its metadata to a
+ * same-root transition. It is the classifier above plus a binding to the exact
+ * descriptor field values recorded at arm time; it grants nothing the classifier
+ * does not already prove, and it changes nothing for review settlement.
  */
 
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
 import type { GitCheckpointDescriptor } from "./git-checkpoint";
-import { isGitNoRepositoryDiagnostic, locallyArmedGitWorkspace, reviewCheckpointGitAbsence } from "./review-checkpoint";
+import { armedGitCheckpointFields, freshGitCheckpointWorkspace, hasAmbientGitCheckpointRedirect, isGitNoRepositoryDiagnostic, locallyArmedGitWorkspace, reviewCheckpointGitAbsence, type LocallyArmedGitWorkspace } from "./review-checkpoint";
 
 /** The reload outcome this classification is defined for. `detail` is the
  * loader's own diagnostic, which must be Git's no-repository report. */
@@ -97,16 +104,6 @@ function isReloadNoRepositoryDiagnostic(detail: string | undefined): boolean {
   const boundary = /^fatal: not a git repository \(or any parent up to mount point ([^\r\n]+)\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.(?:\r?\n)?$/u.exec(detail);
   return boundary !== null && isAbsolute(boundary[1]!);
 }
-
-/** Ambient Git environment that could redirect discovery or object access. */
-const AMBIENT_GIT_REDIRECTS = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_INDEX_FILE",
-] as const;
 
 /** No-follow observation of one supplied workspace path, canonicalized. */
 interface WorkspaceObservation {
@@ -157,6 +154,13 @@ export async function isLostLocalGitReviewCheckpoint(
   failure: ReviewCheckpointTransitionFailure,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  return proveLocalGitLoss(cwd, descriptor, failure, locallyArmedGitWorkspace(descriptor), signal);
+}
+
+async function proveLocalGitLoss(
+  cwd: string, descriptor: GitCheckpointDescriptor, failure: ReviewCheckpointTransitionFailure,
+  armed: LocallyArmedGitWorkspace | undefined, signal?: AbortSignal,
+): Promise<boolean> {
   // Gate 1: an actual not-a-repository reload outcome, with Git's own
   // no-repository or filesystem-boundary diagnostic — never the ambiguous reason
   // tag alone. A boundary diagnostic only licenses the strict probe below.
@@ -164,11 +168,8 @@ export async function isLostLocalGitReviewCheckpoint(
     || !isReloadNoRepositoryDiagnostic(failure.detail)) return false;
   // Gate 2: a cancellation or an ambient redirect proves nothing.
   if (signal?.aborted) return false;
-  for (const key of AMBIENT_GIT_REDIRECTS) {
-    if ((process.env[key] ?? "") !== "") return false;
-  }
+  if (hasAmbientGitCheckpointRedirect()) return false;
   // Gate 3: this exact object must have been armed here, at a root-local `.git`.
-  const armed = locallyArmedGitWorkspace(descriptor);
   if (!armed || descriptor.gitDir !== join(armed.root, ".git")) return false;
   // Gate 4/5: open the bracket on the supplied workspace, then require positive
   // Git absence at that same canonical directory.
@@ -193,4 +194,54 @@ export async function isLostLocalGitReviewCheckpoint(
   if (after.dev !== armed.dev || after.ino !== armed.ino) return false;
   // The cancellation check belongs after the last awaited observation.
   return !signal?.aborted;
+}
+
+/** The descriptor field values this process recorded when it armed this exact
+ * object, compared field by field. A descriptor is a mutable plain object, so
+ * object identity alone does not prove its values are still the armed ones. */
+function matchesArmedDescriptorFields(descriptor: GitCheckpointDescriptor): boolean {
+  const armed = armedGitCheckpointFields(descriptor);
+  if (!armed) return false;
+  return armed.format === descriptor.format
+    && armed.windowId === descriptor.windowId
+    && armed.armId === descriptor.armId
+    && armed.gitDir === descriptor.gitDir
+    && armed.base === descriptor.base
+    && armed.ref === descriptor.ref
+    && armed.objectFormat === descriptor.objectFormat
+    && armed.digest === descriptor.digest;
+}
+
+/**
+ * #875: the fresh-dispatch form of the {@linkcode isLostLocalGitReviewCheckpoint}
+ * proof, for a caller that has to decide whether an existing parent Git review
+ * checkpoint merely lost its metadata to a genuine same-root transition — and
+ * that therefore must not accept a classification it cannot stand behind.
+ *
+ * It is exactly the shared classifier plus one extra binding, checked on BOTH
+ * sides of the awaited proof: this exact descriptor object must come from a
+ * verified local arm or its live successor and still carry its recorded fields when the
+ * proof finishes. The descriptor is a mutable object and the proof awaits, so a
+ * value changed while it was pending is refused too. Once the repository's own
+ * metadata is gone, the descriptor's durable record, pin, and digest are
+ * unreachable, so nothing about the lost bytes can be reverified; the binding
+ * keeps an altered descriptor from being classified as this workspace's loss,
+ * and it is never a claim that the moved or absent bytes were checked.
+ *
+ * `true` still authorizes no comparison, re-baseline, advancement, release, or
+ * recovery. A caller that accepts it has established only that the before-state
+ * is unavailable at this root, and its sound use is to retain the parent's
+ * evidence untouched and keep the new work ineligible for selective advancement.
+ */
+export async function isProvenLostLiveArmedGitCheckpoint(
+  cwd: string,
+  descriptor: GitCheckpointDescriptor,
+  failure: ReviewCheckpointTransitionFailure,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!matchesArmedDescriptorFields(descriptor)) return false;
+  if (!await proveLocalGitLoss(cwd, descriptor, failure, freshGitCheckpointWorkspace(descriptor), signal)) return false;
+  // The proof awaited; the live object is mutable. It must still be the armed
+  // descriptor, or the classification it just earned does not belong to it.
+  return matchesArmedDescriptorFields(descriptor);
 }

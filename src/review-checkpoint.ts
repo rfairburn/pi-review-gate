@@ -25,7 +25,7 @@ import { basename, dirname, join, resolve, relative, isAbsolute, sep } from "nod
 import { promisify } from "node:util";
 import {
   GitCheckpointError,
-  armGitCheckpoint, loadGitCheckpoint, compareGitCheckpoints, releaseGitCheckpointPin,
+  armGitCheckpoint, advanceGitCheckpoint, loadGitCheckpoint, compareGitCheckpoints, releaseGitCheckpointPin,
   gitCheckpointDiscoveryEnv, isSafeWindowId, type GitCheckpointDescriptor, type GitCheckpointOptions,
   type GitCheckpointResult, type GitCheckpointRecord, type GitCheckpointUntrackedEntry,
 } from "./git-checkpoint";
@@ -390,6 +390,22 @@ async function publishRecord(owned: string, payload: Buffer, beforeRename?: () =
   await syncDirectory(owned);
 }
 
+/** Ambient Git settings that can redirect repository discovery or object access
+ * for a process. The checkpoint probes run under a sanitized Git environment, so
+ * a proof made under them says nothing about what a caller that INHERITS these
+ * settings — wave capture, for instance — will actually read. Anything that
+ * certifies a workspace for later inherited-environment work must refuse it. */
+export function hasAmbientGitCheckpointRedirect(): boolean {
+  return [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE",
+  ].some((key) => (process.env[key] ?? "") !== "");
+}
+
 type GitRoot =
   | { kind: "git"; root: string }
   | { kind: "raw" }
@@ -484,30 +500,84 @@ async function isDefinitelyMissingRef(dir: string, ref: string, env: NodeJS.Proc
 /** Read-only integrity proof for Git metadata at the exact raw-after root.
  * Discovery alone is insufficient: a detached HEAD may name a missing commit,
  * and a present but malformed index is still an unusable repository state. */
-async function assertSameRootGitEligibility(dir: string, options: ReviewCheckpointOptions): Promise<void> {
-  checkAbort(options);
-  const env = { ...gitCheckpointDiscoveryEnv(), GIT_ALLOW_PROTOCOL: "" };
+/** The effective HEAD of a same-root repository, as #870's Git integrity proof
+ * reads it: a resolved commit object id, or a symbolic HEAD whose direct target
+ * is verified absent (unborn). */
+export type SameRootGitHead =
+  | { readonly kind: "commit"; readonly commit: string }
+  | { readonly kind: "unborn"; readonly ref: string };
+const sameSameRootGitHead = (a: SameRootGitHead, b: SameRootGitHead): boolean =>
+  a.kind === b.kind
+  && (a.kind === "commit" ? b.kind === "commit" && a.commit === b.commit : b.kind === "unborn" && a.ref === b.ref);
+
+/** The verified-unborn form of HEAD: a valid symbolic ref whose direct target is
+ * absent, or `undefined` when HEAD is not that. */
+async function verifiedUnbornHeadRef(dir: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const symbolic = await command(dir, ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"], env);
+  const text = symbolic.stdout;
+  const headRef = text.endsWith("\n") ? text.slice(0, -1) : text;
+  const wellFormed = symbolic.code === 0 && symbolic.stderr.trim() === ""
+    && headRef.startsWith("refs/") && !headRef.includes("\n") && text === `${headRef}\n`;
+  if (!wellFormed) return undefined;
+  const refFormat = await command(dir, ["check-ref-format", headRef], env);
+  if (refFormat.code !== 0 || refFormat.stderr.trim() !== "") return undefined;
+  return await isDefinitelyMissingRef(dir, headRef, env) ? headRef : undefined;
+}
+
+/** Resolve the effective HEAD the way the integrity proof does, WITHOUT its tree
+ * and index probes: this is how the proof re-observes HEAD afterwards. A branch
+ * target can move while the file itself, the index, and every directory identity
+ * stay untouched, so the stamps alone cannot notice. */
+async function resolveSameRootGitHead(dir: string, env: NodeJS.ProcessEnv): Promise<SameRootGitHead | undefined> {
   const head = await command(dir, ["rev-parse", "--verify", "HEAD^{commit}"], env);
   if (head.code === 0) {
     const commit = head.stdout.trim();
-    if (head.stderr.trim() !== "" || !GIT_OBJECT_ID.test(commit))
+    if (head.stderr.trim() !== "" || !GIT_OBJECT_ID.test(commit)) return undefined;
+    return { kind: "commit", commit };
+  }
+  const ref = await verifiedUnbornHeadRef(dir, env);
+  return ref === undefined ? undefined : { kind: "unborn", ref };
+}
+
+/** Whether fresh admission can certify the object view wave capture will see.
+ * Capture computes source overlays against the live workspace's effective HEAD,
+ * but seeds its private index from a bare clone, which does not carry
+ * `refs/replace/*`. A replacement ref therefore changes the paths and contents
+ * the source considers part of HEAD — while `HEAD^{commit}` keeps printing the
+ * original object ID — in a way the private base cannot reproduce, so a readable
+ * replacement tree is not enough: this path refuses the view entirely. The ref
+ * store is asked through Git itself, which covers loose AND packed refs, and the
+ * integrity probe never enables object replacement to do it. */
+async function hasVerifiableWaveObjectView(dir: string): Promise<boolean> {
+  if (process.env.GIT_NO_REPLACE_OBJECTS === "1") return true;
+  if (process.env.GIT_REPLACE_REF_BASE !== undefined) return false;
+  const refs = await command(dir, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace"],
+    { ...gitCheckpointDiscoveryEnv(), GIT_ALLOW_PROTOCOL: "" }).catch(() => undefined);
+  return refs?.code === 0 && refs.stdout === "" && refs.stderr === "";
+}
+
+async function assertSameRootGitEligibility(dir: string, options: ReviewCheckpointOptions): Promise<SameRootGitHead> {
+  checkAbort(options);
+  const env = { ...gitCheckpointDiscoveryEnv(), GIT_ALLOW_PROTOCOL: "" };
+  let head: SameRootGitHead;
+  const resolved = await command(dir, ["rev-parse", "--verify", "HEAD^{commit}"], env);
+  if (resolved.code === 0) {
+    const commit = resolved.stdout.trim();
+    if (resolved.stderr.trim() !== "" || !GIT_OBJECT_ID.test(commit))
       throw new RawEvidenceUnavailable("Git HEAD does not name a valid commit; refusing incompatible after-capture", "capture_integrity");
     await assertGitProbe(dir, ["ls-tree", "-r", "-z", `${commit}^{tree}`], env,
       "Git HEAD tree is missing or unreadable; refusing incompatible after-capture");
+    head = { kind: "commit", commit };
   } else {
     // Only a valid symbolic HEAD whose direct target is absent is unborn.
-    const symbolic = await command(dir, ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"], env);
-    const text = symbolic.stdout;
-    const headRef = text.endsWith("\n") ? text.slice(0, -1) : text;
-    const wellFormed = symbolic.code === 0 && symbolic.stderr.trim() === ""
-      && headRef.startsWith("refs/") && !headRef.includes("\n") && text === `${headRef}\n`;
-    const refFormat = wellFormed ? await command(dir, ["check-ref-format", headRef], env) : undefined;
-    if (refFormat?.code !== 0 || refFormat.stderr.trim() !== ""
-      || !(await isDefinitelyMissingRef(dir, headRef, env)))
+    const headRef = await verifiedUnbornHeadRef(dir, env);
+    if (headRef === undefined)
       throw new RawEvidenceUnavailable("Git HEAD is neither a valid commit nor a verified unborn symbolic ref; refusing incompatible after-capture", "capture_integrity");
+    head = { kind: "unborn", ref: headRef };
   }
   await assertRawAfterIndex(dir, env, options);
   checkAbort(options);
+  return head;
 }
 
 async function assertRawAfterIndex(dir: string, env: NodeJS.ProcessEnv, options: ReviewCheckpointOptions): Promise<void> {
@@ -602,8 +672,8 @@ async function assertRawAfterGitEligibility(dir: string, options: ReviewCheckpoi
  * #758: arm-time identity of a Git checkpoint armed in THIS process whose
  * metadata was the workspace's own direct `.git`. Runtime-only and bounded: the
  * WeakMap is keyed by the exact compact descriptor object the arm returned and
- * holds only the canonical workspace root plus its device and inode. No second
- * descriptor, record, or durable data is kept, and nothing is written.
+ * holds the canonical workspace root plus its device and inode. Fresh dispatch
+ * also binds the arm-time descriptor fields in memory. Nothing is written.
  *
  * A descriptor reloaded from storage after a restart is a different object, so
  * it has no entry: the loss classifier then reports "unknown" and the caller
@@ -615,12 +685,41 @@ export interface LocallyArmedGitWorkspace {
   readonly dev: bigint;
   readonly ino: bigint;
 }
-const locallyArmedGitCheckpoints = new WeakMap<GitCheckpointDescriptor, LocallyArmedGitWorkspace>();
+/** The arm-time record: the workspace identity plus the descriptor's own field
+ * values as they were when this process armed them. #875: a caller that has to
+ * accept a loss it cannot reverify (the durable record lived inside the vanished
+ * `.git`) can at least require that this exact object still carries the field
+ * values it was armed with. */
+interface GitArmProvenance {
+  readonly workspace: LocallyArmedGitWorkspace;
+  readonly fields: GitCheckpointDescriptor;
+}
+const locallyArmedGitCheckpoints = new WeakMap<GitCheckpointDescriptor, GitArmProvenance>();
+// A composed owner may inherit identity for fresh dispatch, not for Primary's
+// live-arm-only lost-window settlement.
+const advancedGitDispatchCheckpoints = new WeakMap<GitCheckpointDescriptor, GitArmProvenance>();
+
+function gitDispatchProvenance(descriptor: GitCheckpointDescriptor): GitArmProvenance | undefined {
+  return locallyArmedGitCheckpoints.get(descriptor) ?? advancedGitDispatchCheckpoints.get(descriptor);
+}
+
+export function freshGitCheckpointWorkspace(descriptor: GitCheckpointDescriptor): LocallyArmedGitWorkspace | undefined {
+  return gitDispatchProvenance(descriptor)?.workspace;
+}
 
 /** The workspace this exact descriptor object was armed in, or `undefined` when
  * it was not armed here with a root-local `.git`. */
 export function locallyArmedGitWorkspace(descriptor: GitCheckpointDescriptor): LocallyArmedGitWorkspace | undefined {
-  return locallyArmedGitCheckpoints.get(descriptor);
+  return locallyArmedGitCheckpoints.get(descriptor)?.workspace;
+}
+
+/** #875: the descriptor field values recorded for this exact live arm or
+ * verified dispatch successor, or `undefined` when this process has no provenance for
+ * it. This is a comparison of in-memory values only: it says nothing about the
+ * bytes of a checkpoint whose durable record is gone, and it never revalidates
+ * a pin, a patch, or a digest against a repository that no longer exists. */
+export function armedGitCheckpointFields(descriptor: GitCheckpointDescriptor): GitCheckpointDescriptor | undefined {
+  return gitDispatchProvenance(descriptor)?.fields;
 }
 
 /**
@@ -661,6 +760,26 @@ async function observeWorkspaceIdentity(root: string): Promise<WorkspaceIdentity
   } catch {
     return undefined;
   }
+}
+
+/** Advance normally. Only a successful, verified successor can inherit the
+ * original local workspace identity, bracketed across the entire advance. */
+export async function advanceParentGitReviewCheckpoint(
+  root: string, descriptor: GitCheckpointDescriptor, paths: readonly string[], checkpointId: string,
+): ReturnType<typeof advanceGitCheckpoint> {
+  const armed = gitDispatchProvenance(descriptor)?.workspace;
+  const before = armed?.root === root ? await observeWorkspaceIdentity(root) : undefined;
+  const result = await advanceGitCheckpoint(root, descriptor, paths, checkpointId);
+  if (result.status === "ok" && armed && before && before.dev === armed.dev && before.ino === armed.ino
+    && result.value.descriptor.gitDir === join(root, ".git")) {
+    const after = await observeWorkspaceIdentity(root);
+    if (after && after.dev === before.dev && after.ino === before.ino
+      && after.gitDirDev === before.gitDirDev && after.gitDirIno === before.gitDirIno) {
+      const successor = result.value.descriptor;
+      advancedGitDispatchCheckpoints.set(successor, { workspace: armed, fields: { ...successor } });
+    }
+  }
+  return result;
 }
 
 /**
@@ -1013,6 +1132,185 @@ function gitOptions(options: ReviewCheckpointOptions): GitCheckpointOptions {
   const { scope: _scope, ...git } = options;
   return git;
 }
+/**
+ * #875: arm-time identity of a raw review checkpoint armed in THIS process.
+ * Runtime-only and bounded exactly like the Git arm record above: the WeakMap is
+ * keyed by the exact descriptor object the arm published and holds only the
+ * canonical workspace root plus its device and inode, observed in a bracket
+ * around the capture (both observations must agree, or nothing is recorded).
+ * Nothing is persisted and no descriptor is copied.
+ *
+ * It exists for one narrow reason. A raw descriptor binds its owner to a
+ * canonical root PATH, and the record's verification proves the generation in
+ * the trusted session store, not the identity of the directory now sitting at
+ * that path. Where this process did arm the owner, a caller can therefore tell a
+ * legitimate same-root workspace apart from one recreated at the same path;
+ * where it did not (for example a descriptor reloaded after a restart),
+ * no such claim is available and the
+ * caller keeps the established raw trust boundary — the digest-verified record
+ * bound to the live session and the canonical root.
+ */
+export interface LocallyArmedRawWorkspace {
+  readonly root: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+/** `null` is a DISTINCT outcome from "no entry": local continuity could not be
+ * verified. Restored owners have no such observation. Known identity or failure
+ * follows their live-armed counterparts through verified selective advances. */
+const locallyArmedRawCheckpoints = new WeakMap<RawDescriptor, LocallyArmedRawWorkspace | null>();
+
+/** No-follow identity of one already-canonical workspace directory, or
+ * `undefined` when it cannot be observed. Failing to observe never changes
+ * capture behavior; it only withholds provenance. */
+async function observeRawWorkspaceIdentity(root: string): Promise<{ dev: bigint; ino: bigint } | undefined> {
+  try {
+    const dir = await lstat(root, { bigint: true });
+    if (!dir.isDirectory() || dir.ino === 0n) return undefined;
+    return { dev: dir.dev, ino: dir.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether an already-canonical directory is still the one a live raw arm
+ * recorded, for the fresh transition path only. Three outcomes are distinct:
+ * no entry (no local lineage, which keeps the established verified-record
+ * fallback); `null` (a known failure of continuity and refuses); and a
+ * recorded identity, which must still match the directory and path at hand. */
+async function matchesArmedRawWorkspace(root: string, descriptor: RawDescriptor): Promise<boolean> {
+  const armed = locallyArmedRawCheckpoints.get(descriptor);
+  if (armed === undefined) return true;
+  if (armed === null || armed.root !== root) return false;
+  const now = await observeRawWorkspaceIdentity(root);
+  return now !== undefined && now.dev === armed.dev && now.ino === armed.ino;
+}
+
+/** No-follow identity of an already-canonical workspace directory AND its
+ * direct `.git` entry (of either type), or `undefined` when either cannot be
+ * observed. The raw-to-Git proof needs both: a `.git` swapped in between its
+ * probes is invisible to a workspace device/inode comparison alone whenever the
+ * replacement metadata reports the very same repository top level. */
+interface RawTransitionIdentity {
+  readonly dir: { readonly dev: bigint; readonly ino: bigint };
+  readonly git: { readonly dev: bigint; readonly ino: bigint; readonly ctimeNs: bigint };
+  readonly metadata: { readonly path: string; readonly dev: bigint; readonly ino: bigint };
+  readonly headPath: string;
+  readonly headStamp: string;
+  readonly indexPath: string;
+  readonly indexStamp: string | null;
+  readonly sharedIndexStamps: string;
+}
+/** A stamp of one effective metadata file: `null` only when it is absent, and a
+ * THROWN observation for anything else that cannot be bound (unreadable, or not
+ * a regular file). An absent index is ordinary and stays allowed; an absent HEAD
+ * is not, and the caller refuses. */
+async function observeRawTransitionFile(path: string): Promise<string | null> {
+  try {
+    const file = await lstat(path, { bigint: true });
+    if (!file.isFile() || file.ino === 0n) throw new Error("cannot observe Git metadata file");
+    return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":");
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+}
+
+/** The backing files a split index stores beside its primary index — exactly the
+ * names #870's index probe copies and validates. */
+const SHARED_INDEX_FILE = /^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** A directory crowded past this many backing files is not something this proof
+ * can bind completely, so it refuses rather than sampling. */
+const MAX_BOUND_SHARED_INDEX_FILES = 128;
+
+/** Stamp every `sharedindex.*` backing file beside the index, in a fixed order.
+ * A split index keeps most of its entries in that file: rewriting it in place
+ * leaves the primary index, HEAD, and every directory identity untouched, yet
+ * wave capture can no longer read the index. An addition, removal, or vanished
+ * entry changes the aggregate too, and an unobservable or overcrowded directory
+ * yields `undefined` so the proof refuses. */
+async function observeRawSharedIndexStamps(indexDirectory: string): Promise<string | undefined> {
+  let names: string[];
+  try {
+    names = (await readdir(indexDirectory, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && SHARED_INDEX_FILE.test(entry.name))
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return undefined;
+  }
+  if (names.length > MAX_BOUND_SHARED_INDEX_FILES) return undefined;
+  const stamps: string[] = [];
+  for (const name of names) {
+    const stamp = await observeRawTransitionFile(join(indexDirectory, name));
+    if (stamp === null) return undefined;
+    stamps.push(`${name}=${stamp}`);
+  }
+  return stamps.join("|");
+}
+async function observeRawTransitionIdentity(
+  root: string, paths?: Pick<RawTransitionIdentity, "headPath" | "indexPath">,
+): Promise<RawTransitionIdentity | undefined> {
+  try {
+    // The metadata directory Git actually uses for this worktree: the direct
+    // `.git` entry can be a FILE whose target moves while the file itself, and
+    // the reported top level, stay exactly where they are. A recheck of an
+    // already-bound proof passes the paths it bound, which keeps that pass
+    // stat-only: no new discovery, no eligibility scan.
+    const env = gitCheckpointDiscoveryEnv();
+    const head = paths?.headPath ?? await gitMetadataPath(root, "HEAD", env);
+    // Recognizing the directory is not the same as HEAD still naming the commit
+    // the integrity probe checked: HEAD can be rewritten in place to a valid but
+    // nonexistent object while every directory identity stays put.
+    const headStamp = await observeRawTransitionFile(head);
+    if (headStamp === null) return undefined;
+    const indexPath = paths?.indexPath ?? await gitMetadataPath(root, "index", env);
+    const path = await realpath(dirname(head));
+    const metadata = await lstat(path, { bigint: true });
+    if (!metadata.isDirectory() || metadata.ino === 0n) return undefined;
+    const dir = await lstat(root, { bigint: true });
+    if (!dir.isDirectory() || dir.ino === 0n) return undefined;
+    const git = await lstat(join(root, ".git"), { bigint: true });
+    if (git.ino === 0n) return undefined;
+    // The very index the eligibility probe reads is stamped LAST. Overwriting an
+    // existing index in place leaves the metadata directory's identity and change
+    // time alone, so this observation has to sit nearest the comparison — and it
+    // is taken after the awaited HEAD resolution, never before it.
+    const indexStamp = await observeRawTransitionFile(indexPath);
+    // A split index's backing files belong to that same index: the integrity
+    // probe copies and validates them, so the bound identity covers them too.
+    const sharedIndexStamps = await observeRawSharedIndexStamps(dirname(indexPath));
+    if (sharedIndexStamps === undefined) return undefined;
+    return {
+      dir: { dev: dir.dev, ino: dir.ino },
+      git: { dev: git.dev, ino: git.ino, ctimeNs: git.ctimeNs },
+      metadata: { path, dev: metadata.dev, ino: metadata.ino },
+      headPath: head,
+      headStamp,
+      indexPath,
+      indexStamp,
+      sharedIndexStamps,
+    };
+  } catch {
+    return undefined;
+  }
+}
+const sameRawTransitionIdentity = (a: RawTransitionIdentity | undefined, b: RawTransitionIdentity | undefined): boolean =>
+  a !== undefined && b !== undefined
+  && a.dir.dev === b.dir.dev && a.dir.ino === b.dir.ino
+  && a.git.dev === b.git.dev && a.git.ino === b.git.ino && a.git.ctimeNs === b.git.ctimeNs
+  && a.metadata.path === b.metadata.path && a.metadata.dev === b.metadata.dev && a.metadata.ino === b.metadata.ino
+  && a.headPath === b.headPath && a.headStamp === b.headStamp
+  && a.indexPath === b.indexPath && a.indexStamp === b.indexStamp
+  && a.sharedIndexStamps === b.sharedIndexStamps;
+
+/** Whether one already-canonical directory still discovers the SAME-ROOT usable
+ * repository it was proven in; a refusal detail, or `undefined` when it does. */
+async function sameRootGitStillThere(dir: string, detail: string): Promise<string | undefined> {
+  const settled = await gitRoot(dir);
+  return settled.kind === "git" && settled.root === dir ? undefined : detail;
+}
+
 function rawPayload(scope: ReviewCheckpointScope, root: string, windowId: string, owner: string, entries: GitCheckpointUntrackedEntry[]): Buffer {
   return Buffer.from(JSON.stringify({ format: FORMAT, sessionId: scope.sessionId, root, windowId, owner, entries } satisfies RawRecord));
 }
@@ -1029,6 +1327,7 @@ async function captureRawReviewCheckpoint(
   let writerUnsettled = false;
   try {
     const scope = validateScope(options.scope);
+    const armedBefore = await observeRawWorkspaceIdentity(dir);
     const location = await sessionStore(scope, dir, true);
     const owner = randomBytes(16).toString("hex");
     owned = join(location.store, `${windowId}-${owner}`);
@@ -1091,7 +1390,16 @@ async function captureRawReviewCheckpoint(
         acquisitionStage = "publication";
       }));
       published = true;
-      return { status: "ok", value: { kind: "raw", format: FORMAT, sessionId: scope.sessionId, root: dir, windowId, owner, digest: sha(payload) } };
+      const descriptor: RawDescriptor = { kind: "raw", format: FORMAT, sessionId: scope.sessionId, root: dir, windowId, owner, digest: sha(payload) };
+      // #875: keep a failed live-arm bracket distinct from a restored owner
+      // without local provenance. Neither outcome changes the published raw
+      // record: the descriptor still publishes and still verifies.
+      const armedAfter = await observeRawWorkspaceIdentity(dir);
+      locallyArmedRawCheckpoints.set(descriptor,
+        armedBefore && armedAfter && armedBefore.dev === armedAfter.dev && armedBefore.ino === armedAfter.ino
+          ? { root: dir, dev: armedBefore.dev, ino: armedBefore.ino }
+          : null);
+      return { status: "ok", value: descriptor };
     } catch (error) {
       // Only unambiguous acquisition failures qualify for initial-capture
       // eligibility. Race/identity errors, publication, verification and
@@ -1231,7 +1539,10 @@ async function captureReviewCheckpointForBasis(
           && settled.dev === armed0.dev && settled.ino === armed0.ino
           && settled.gitDirDev === armed0.gitDirDev && settled.gitDirIno === armed0.gitDirIno
         ) {
-          locallyArmedGitCheckpoints.set(armed.value.descriptor, { root: dir, dev: armed0.dev, ino: armed0.ino });
+          locallyArmedGitCheckpoints.set(armed.value.descriptor, {
+            workspace: { root: dir, dev: armed0.dev, ino: armed0.ino },
+            fields: { ...armed.value.descriptor },
+          });
         }
       }
       return armed.status === "ok" ? { status: "ok", value: { kind: "git", checkpoint: armed.value.descriptor } } : armed;
@@ -1330,6 +1641,8 @@ export async function advanceRawReviewCheckpoint(
     const dir = await ensureRoot(root);
     if (dir !== descriptor.root) throw new Error("wrong root");
     if ((await gitRoot(dir)).kind !== "raw") throw new Error("raw root became a Git repository during advancement");
+    const armed = locallyArmedRawCheckpoints.get(descriptor);
+    const before = armed ? await observeRawWorkspaceIdentity(dir) : undefined;
     const location = await sessionStore(scope, dir, false);
     checkingAssociation = false;
     const files: string[] = [], ignores: string[] = [];
@@ -1382,6 +1695,12 @@ export async function advanceRawReviewCheckpoint(
     await publishRecord(directory, payload);
     const finalOld = await verifyOwner();
     if (finalOld.status !== "ok") return failed(finalOld);
+    if (armed !== undefined) {
+      const after = armed && before ? await observeRawWorkspaceIdentity(dir) : undefined;
+      locallyArmedRawCheckpoints.set(result, armed && armed.root === dir && before && after
+        && before.dev === armed.dev && before.ino === armed.ino
+        && after.dev === armed.dev && after.ino === armed.ino ? armed : null);
+    }
     checkAbort(options);
     return { status: "ok", value: result };
   } catch (error) {
@@ -1401,13 +1720,27 @@ export async function changedRawCheckpointPaths(root: string, descriptor: RawDes
     if (old.status !== "ok") return old;
     if (old.value.kind !== "raw") throw new Error("expected raw checkpoint");
     const dir = await ensureRoot(root);
+    return await rawWorkspaceChangesAgainst(root, dir, descriptor, old.value.entries, options);
+  } catch (error) { return failureFromError(error, options); }
+}
+
+/** The ordinary raw comparison against an ALREADY VERIFIED owner: one
+ * verification path, reused by the pre-task guard and by the fresh-dispatch
+ * admission, so a caller that has proved its owner never loads or enumerates it
+ * twice. The final owner re-verification still runs against the caller-supplied
+ * root, exactly as the pre-task guard always did, so a retargeted ancestor is
+ * caught by re-resolving the path the caller actually handed over. */
+async function rawWorkspaceChangesAgainst(
+  root: string, dir: string, descriptor: RawDescriptor, entries: GitCheckpointUntrackedEntry[], options: ReviewCheckpointOptions,
+): Promise<ReviewCheckpointResult<Set<string>>> {
+  try {
     if ((await gitRoot(dir)).kind !== "raw") throw new Error("raw root became a Git repository");
     const files: string[] = [], ignores: string[] = [];
     await walk(dir, "", files, ignores, options);
     const excluded = await ignoredPaths(dir, files, ignores.length > 0);
     const current = new Set(files.filter((path) => !excluded.has(path)));
     const changed = new Set<string>();
-    const previous = new Map(old.value.entries.map((entry) => [entry.path, entry]));
+    const previous = new Map(entries.map((entry) => [entry.path, entry]));
     for (const path of current) {
       const prior = previous.get(path);
       if (!prior) { changed.add(path); continue; }
@@ -1424,6 +1757,175 @@ export async function changedRawCheckpointPaths(root: string, descriptor: RawDes
     if (verified.status !== "ok") return verified;
     return { status: "ok", value: changed };
   } catch (error) { return failureFromError(error, options); }
+}
+
+/**
+ * #875: the raw pre-task guard for a FRESH execute dispatch, in a workspace that
+ * may have gained Git since the raw parent owner was armed.
+ *
+ * {@linkcode changedRawCheckpointPaths} refuses a root that has become a Git
+ * repository, which is right for a comparison and wrong as a verdict on the
+ * dispatch: a legitimate same-root transition (for example `git clone <repo> .`
+ * into the very workspace the review window was armed in) does not make the
+ * parent owner corrupt, foreign, or unverified. This is that guard with exactly
+ * one added outcome, and it verifies its owner once and compares once:
+ *
+ * - `compared` — the verified owner's canonical root is still non-Git, so the
+ *   ordinary raw comparison ran, unchanged, and its change set is returned.
+ * - `same-root-git` — the owner loaded and verified through the trusted live
+ *   session scope, its canonical root is still the descriptor's own root, the
+ *   directory is still the one this process armed it in wherever that arm is
+ *   observable here, and that same directory positively carries usable,
+ *   same-root Git metadata: #870's own Git integrity proof
+ *   (`assertSameRootGitEligibility`: HEAD or verified-unborn HEAD, and the
+ *   index probe) ran against it, and the bracket it ran inside re-discovered the
+ *   SAME root and re-observed the same directory identity on both sides. A
+ *   repository that appeared or vanished during the proof, or a directory
+ *   swapped in at that path, is not accepted.
+ * - `refused` — everything else, with the real typed reason and diagnostic kept
+ *   rather than flattened: an unverified, damaged, foreign-session or
+ *   foreign-root owner; a workspace replaced at the path it was armed in; Git
+ *   metadata that is broken or that encloses a different root; an unrelated Git
+ *   failure; or a cancelled call. The caller keeps its existing fail-closed
+ *   refusal.
+ *
+ * `same-root-git` licenses nothing about the parent's earlier evidence. The raw
+ * before-state stays exactly what it is — Primary settlement keeps its own
+ * #870 raw-after handling for it — and this caller's only sound use is to leave
+ * that owner and its evidence untouched and to make the new work ineligible for
+ * SELECTIVE ADVANCEMENT of that owner. Nothing here writes, publishes, releases,
+ * retires, or re-baselines anything.
+ */
+export type FreshRawCheckpointGuard =
+  | { readonly kind: "compared"; readonly changed: Set<string> }
+  | {
+      readonly kind: "same-root-git";
+      readonly head: SameRootGitHead;
+      /** The workspace directory identity THIS proof established — not a later
+       * sample of the path — for the caller to compare across owner proofs. */
+      readonly workspace: RawTransitionIdentity["dir"];
+      /** Recheck the object view and metadata after the caller's final discovery.
+       * This does not rerun eligibility or lock the later capture. */
+      readonly recheckMetadata: () => Promise<boolean>;
+    }
+  | { readonly kind: "refused"; readonly reason: string; readonly detail: string };
+
+export async function freshRawCheckpointGuard(
+  root: string, descriptor: ReviewCheckpointDescriptor, options: ReviewCheckpointOptions = {},
+): Promise<FreshRawCheckpointGuard> {
+  const refused = (detail: string): FreshRawCheckpointGuard => ({ kind: "refused", reason: "raw_checkpoint_failed", detail });
+  try {
+    checkAbort(options);
+    const dir = await ensureRoot(root);
+    validateDescriptor(descriptor);
+    // Prove the owner first: the trusted live session, the descriptor's own
+    // canonical root, the published digest, and the record's own binding. A
+    // descriptor value alone never justifies a transition.
+    const old = await loadReviewCheckpoint(dir, descriptor, options);
+    if (old.status !== "ok") return { kind: "refused", reason: old.reason, detail: old.detail ?? "no detail" };
+    if (old.value.kind !== "raw") return refused("expected raw checkpoint");
+    const strategy = await gitRoot(dir);
+    if (strategy.kind === "raw") {
+      const compared = await rawWorkspaceChangesAgainst(root, dir, descriptor, old.value.entries, options);
+      return compared.status === "ok"
+        ? { kind: "compared", changed: compared.value }
+        : { kind: "refused", reason: compared.reason, detail: compared.detail ?? "no detail" };
+    }
+    if (strategy.kind !== "git" || strategy.root !== dir) {
+      return refused(strategy.kind === "git"
+        ? "raw root became a Git repository of a different root"
+        : "broken Git metadata; refusing raw root comparison");
+    }
+    // A raw descriptor binds its owner to a canonical root PATH. Where this
+    // process knows its live lineage, the directory must still be the armed one;
+    // for a descriptor reloaded after a restart, no stronger claim is available and
+    // the established raw trust boundary — the digest-verified generation bound
+    // to the live session and this canonical root — governs.
+    if (!(await matchesArmedRawWorkspace(dir, descriptor))) {
+      return refused("raw root is not the directory this checkpoint was armed in");
+    }
+    // The Git-specific proof, bracketed around every awaited step. The integrity
+    // probes are the ones #870 already requires of a raw capture at a same-root
+    // repository, and the raw-or-Git wrapper is never used as a boolean here.
+    const probed = await observeRawTransitionIdentity(dir);
+    if (!probed) return refused("cannot observe the raw root and its Git metadata");
+    const eligibleHead = await assertSameRootGitEligibility(dir, options);
+    // The private wave base is a bare clone, which carries no replacement refs.
+    // A replacement view is therefore something this proof cannot reproduce,
+    // regardless of whether the replaced tree happens to be readable.
+    if (!await hasVerifiableWaveObjectView(dir)) {
+      return refused("Git replacement refs prevent verifying the wave capture object view");
+    }
+    const afterProbes = await sameRootGitStillThere(dir, "Git repository at the raw root changed during eligibility verification");
+    if (afterProbes) return refused(afterProbes);
+    if (!(await matchesArmedRawWorkspace(dir, descriptor))) {
+      return refused("raw root is not the directory this checkpoint was armed in");
+    }
+    // Re-bind the path the caller supplied and re-verify the owner itself: an
+    // ancestor retargeted, or the generation deleted or replaced while the proof
+    // was awaited, is discovered here and refuses.
+    if (await ensureRoot(root) !== dir) return refused("the supplied workspace no longer resolves to the verified raw root");
+    const verified = await loadReviewCheckpoint(root, descriptor, options);
+    if (verified.status !== "ok") return { kind: "refused", reason: verified.reason, detail: verified.detail ?? "no detail" };
+    if (verified.value.kind !== "raw") return refused("expected raw checkpoint");
+    // The bracket closes AFTER the last await. The directory must still discover
+    // the same-root repository it was probed in; the workspace, its direct `.git`
+    // entry, and the metadata directory Git actually resolves through it must
+    // still carry the identities observed before the probes; and the path the
+    // CALLER supplied must still resolve to that directory. Re-resolving the
+    // supplied path LAST matters because the observations above are all made on
+    // the canonical directory: an ancestor retargeted during the final Git
+    // subprocess would otherwise be invisible while wave capture follows the
+    // supplied spelling elsewhere.
+    const closed = await sameRootGitStillThere(dir, "Git metadata at the raw root changed during verification");
+    if (closed) return refused(closed);
+    // Resolve the effective HEAD FIRST, under the same isolated environment the
+    // integrity probe used, and only then take the closing metadata stamps: a
+    // rewrite during that await must be caught by stamps taken after it. Stamping
+    // the HEAD FILE alone is not enough either — a normal clone's symbolic branch
+    // can be retargeted while the file, the index, and every directory identity
+    // stay untouched, and the wave would capture against a commit nothing verified.
+    const settledHead = await resolveSameRootGitHead(dir, { ...gitCheckpointDiscoveryEnv(), GIT_ALLOW_PROTOCOL: "" });
+    if (!sameRawTransitionIdentity(probed, await observeRawTransitionIdentity(dir))) {
+      return refused("raw root or its Git metadata changed during verification");
+    }
+    if (settledHead === undefined || !sameSameRootGitHead(eligibleHead, settledHead)) {
+      return refused("Git HEAD no longer names the state the integrity probe verified");
+    }
+    if (!(await matchesArmedRawWorkspace(dir, descriptor))) {
+      return refused("raw root is not the directory this checkpoint was armed in");
+    }
+    if (await ensureRoot(root) !== dir) return refused("the supplied workspace changed during verification");
+    checkAbort(options);
+    // The probes above ran under a sanitized Git environment; wave capture does
+    // not. Ambient redirects or injected config would let the wave read a
+    // different repository, worktree, object store, index, or config than the one
+    // just certified, so a proven local clone certifies nothing about the capture.
+    if (hasAmbientGitCheckpointRedirect()
+      || (process.env.GIT_CONFIG_PARAMETERS ?? "") !== ""
+      || !["", "0"].includes(process.env.GIT_CONFIG_COUNT ?? "")) {
+      return refused("ambient Git settings can redirect wave capture; refusing raw-to-Git admission");
+    }
+    return {
+      kind: "same-root-git",
+      head: settledHead,
+      workspace: probed.dir,
+      recheckMetadata: async (): Promise<boolean> => {
+        if (options.signal?.aborted || !await hasVerifiableWaveObjectView(dir)) return false;
+        // A symbolic branch target can move while `HEAD` itself, the index, and
+        // every bound stamp stay exactly as they were, so the effective commit is
+        // resolved again — after the object-view check, before the stamps.
+        const head = await resolveSameRootGitHead(dir, {
+          ...gitCheckpointDiscoveryEnv(), GIT_ALLOW_PROTOCOL: "",
+        }).catch(() => undefined);
+        if (!head || !sameSameRootGitHead(settledHead, head)) return false;
+        const metadata = await observeRawTransitionIdentity(dir, probed);
+        return !options.signal?.aborted && sameRawTransitionIdentity(probed, metadata);
+      },
+    };
+  } catch (error) {
+    return refused(errorOf(error));
+  }
 }
 
 const DESCRIPTOR_KEYS = ["digest", "format", "kind", "owner", "root", "sessionId", "windowId"].join(",");

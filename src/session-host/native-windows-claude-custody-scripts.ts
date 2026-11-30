@@ -15,8 +15,8 @@
  *   `SUP_CAND` metadata — never a binding, callback, or inbox open (see
  *   {@link WINDOWS_CLAUDE_CUSTODY_HOOK_CHANNEL_CONTRACT}). Only the further
  *   OPT-IN control mode (`hookPipe` + `hookControl`) adds owner-driven exact
- *   `BIND`/`DROP`/`SEND` commands that may hand ONE callback text per attempt
- *   to the landed fixed inbox writer against the supervisor's own bound
+ *   `BIND`/`DROP`/`REOFFER`/`SEND` commands that may hand ONE callback text per
+ *   attempt to the landed fixed inbox writer against the supervisor's own bound
  *   candidate (see {@link WINDOWS_CLAUDE_CUSTODY_CONTROL_CONTRACT});
  * - it never resolves `powershell.exe`: the caller's production resolver passes
  *   the trusted, absolute, parent-`SystemRoot` `System32\WindowsPowerShell\v1.0\
@@ -1196,10 +1196,19 @@ const CONTROL_INTEROP_DECLARATIONS: readonly string[] = (() => {
 if (WINDOWS_CLAUDE_INBOX_WRITE_FUNCTION !== "SupInboxSend") throw new Error("fixed writer entry name changed");
 
 /** Control state; `Wcx` script names and `x` locals are distinct (ignoring case) from every other name. */
-const CONTROL_STATE = String.raw`$WcxBound=$null;$WcxBoundSeq=[long]0;$WcxAttempt=[long]0;$WcxDead=$false;$WcxLastBind=[long]0;$WcxLastDrop=[long]0`;
+const CONTROL_STATE = String.raw`$WcxBound=$null;$WcxBoundSeq=[long]0;$WcxAttempt=[long]0;$WcxDead=$false;$WcxLastBind=[long]0;$WcxLastDrop=[long]0;$WcxRebind=$null;$WcxRebindSeq=[long]0;$WcxLastReoffer=[long]0`;
 
 /** Drop the one bound candidate (clearing its in-memory record). Never throws. */
 const CONTROL_UNBIND = String.raw`function SupWcxUnbind{if($null -ne $WcxBound){try{$WcxBound.Clear()}catch{}};$script:WcxBound=$null;$script:WcxBoundSeq=[long]0}`;
+
+/**
+ * Drop the one RETAINED rebind record (the separate three-key copy taken at
+ * `BIND` time, plus its sequence). Never throws and never touches the bound
+ * slot: `SupWcxUnbind` clears the bound hashtable, which is exactly why the
+ * retained copy is a different object. `SupWcxRebindClear` is defined before
+ * `SupWckStop` so every stop, refusal, and settlement route can call it.
+ */
+const CONTROL_REBIND_CLEAR = String.raw`function SupWcxRebindClear{$script:WcxRebind=$null;$script:WcxRebindSeq=[long]0}`;
 
 /**
  * The control commands, dispatched only from `SupCommand`, only in `run`,
@@ -1219,7 +1228,35 @@ const CONTROL_UNBIND = String.raw`function SupWcxUnbind{if($null -ne $WcxBound){
  *   `<seq>` is exactly the latest announced sequence and that candidate is
  *   still held; otherwise it answers `STALE` (or `DEAD` after an unsettled
  *   write). A sequence never announced is a protocol violation.
- * - `DROP <seq>` clears whichever slot holds `<seq>` and always answers.
+ * - `DROP <seq>` clears whichever slot holds `<seq>`, drops the retained rebind
+ *   record, and always answers.
+ * - Every successful `BIND` additionally retains a SEPARATE three-key copy of
+ *   the bound record (`$WcxRebind`, sequence `$WcxRebindSeq`) so it survives the
+ *   `SupWcxUnbind` that clears the bound hashtable. That copy is dropped by
+ *   `SupWckStop` (settlement, any refusal, owner EOF), by any newly announced
+ *   hook candidate, by any `DROP`, by an `UNSETTLED` `SEND`, and when a
+ *   `REOFFER` consumes it (including one that answers `STALE`). An `UNKNOWN` or
+ *   `PEER` `SEND` deliberately KEEPS it: those are the repairable outcomes.
+ * - `REOFFER <seq>` re-announces the retained copy of the binding named by
+ *   `<seq>` as a fresh candidate, for the host to bind again through the normal
+ *   `BIND` path. `<seq>` must be at most the latest announced sequence and
+ *   strictly greater than any earlier `REOFFER` (otherwise `control-invalid`),
+ *   and is named at most once. It first checks the owner read like every other
+ *   command, then answers `SUP_REOFFER <seq> STALE` (dropping the retained
+ *   copy, never a refusal) when writes are dead, no record is retained, its
+ *   sequence is not `<seq>`, or its session id no longer re-matches the
+ *   canonical lowercase UUID. Otherwise it RE-PROVES liveness: `SupPeerHeld`
+ *   must return `ok`, then exactly one `SupPeerOpen` of the retained endpoint
+ *   must return `ok`, and the probe handle that call handed the caller is
+ *   closed exactly once — any failure, including a failed close, answers
+ *   `STALE` and drops the record. On success it clears whichever slot names
+ *   `<seq>`, replaces whatever unbound candidate existed (a replaced record is
+ *   always cleared, never orphaned), makes the retained record the unbound
+ *   candidate at `<latest announced> + 1`, drops the retained copy, and emits
+ *   `SUP_CAND <newSeq> <uuid>` immediately followed by `SUP_REOFFER <seq> OK`.
+ *   `REOFFER` reads no body and writes no byte to any inbox: it opens the
+ *   retained endpoint only to prove its peer, then closes that probe handle.
+ *   It never prints an endpoint or a token.
  * - `SEND <attempt> <boundSeq> <n>` first reads exactly `<n>` canonical base64
  *   characters and one LF through the one startup reader (the already armed
  *   one-character read supplies the first), inside the fixed body deadline;
@@ -1249,13 +1286,30 @@ if($WcxDead){SupOut ('SUP_BIND '+[string]$xseq+' DEAD');return}
 if($null -eq $WckCand -or $xseq -ne $WckSeq){SupOut ('SUP_BIND '+[string]$xseq+' STALE');return}
 SupWcxUnbind
 $script:WcxBound=$WckCand;$script:WcxBoundSeq=$xseq;$script:WckCand=$null
+$script:WcxRebind=@{SessionId=[string]$WcxBound.SessionId;Endpoint=[string]$WcxBound.Endpoint;Token=[string]$WcxBound.Token};$script:WcxRebindSeq=$xseq
 SupOut ('SUP_BIND '+[string]$xseq+' OK')}
 function SupWcxDrop([long]$xseq){
 if($xseq -gt $WckSeq -or $xseq -le $WcxLastDrop){SupFail 'control-invalid' 47}
 $script:WcxLastDrop=$xseq
 if($null -ne $WcxBound -and $WcxBoundSeq -eq $xseq){SupWcxUnbind}
 if($null -ne $WckCand -and $WckSeq -eq $xseq){SupWckClear}
+SupWcxRebindClear
 SupOut ('SUP_DROP '+[string]$xseq)}
+function SupWcxReoffer([long]$xseq){
+SupWcxRequireOwner
+if($xseq -gt $WckSeq -or $xseq -le $WcxLastReoffer){SupFail 'control-invalid' 47}
+$script:WcxLastReoffer=$xseq
+if($WcxDead -or $null -eq $WcxRebind -or $WcxRebindSeq -ne $xseq -or $WcxRebind.SessionId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'){SupWcxRebindClear;SupOut ('SUP_REOFFER '+[string]$xseq+' STALE');return}
+$xrec=$WcxRebind;$xep=$xrec.Endpoint;$xph=$Z;$xheld='none';$xopen='none';$xclose=$false
+try{$xheld=SupPeerHeld $K $CH $ChildPid $Job}catch{$xheld='none'}
+if($xheld -ceq 'ok'){try{$xopen=SupPeerOpen $K $CH $ChildPid $Job $xep ([ref]$xph)}catch{$xopen='none'}}
+if($xheld -ceq 'ok' -and $xopen -ceq 'ok'){try{$xclose=[bool]$K::CloseHandle($xph)}catch{$xclose=$false}}
+if($xheld -cne 'ok' -or $xopen -cne 'ok' -or -not $xclose){SupWcxRebindClear;$xrec=$null;$xep=$null;SupOut ('SUP_REOFFER '+[string]$xseq+' STALE');return}
+if($null -ne $WcxBound -and $WcxBoundSeq -eq $xseq){SupWcxUnbind}
+SupWckClear
+$script:WckSeq++;$script:WckCand=$xrec;$xrec=$null;$xep=$null;SupWcxRebindClear
+SupOut ('SUP_CAND '+[string]$WckSeq+' '+[string]$WckCand.SessionId)
+SupOut ('SUP_REOFFER '+[string]$xseq+' OK')}
 function SupWcxBody([int]$xn){
 $xclock=[Diagnostics.Stopwatch]::StartNew();$xbuf=$null;$xbytes=$null;$xs=$null
 try{
@@ -1298,7 +1352,7 @@ elseif($xr.StartsWith('not-sent-peer-',[StringComparison]::Ordinal)){$xo='PEER'}
 elseif($xr.StartsWith('not-sent-held-',[StringComparison]::Ordinal) -or ($xr -ceq 'not-sent-server')){$xo='CUSTODY'}
 elseif(($xr -ceq 'not-sent-timeout') -or ($xr -ceq 'not-sent-cancelled')){$xo='LIMIT'}
 elseif($xr.StartsWith('not-sent-',[StringComparison]::Ordinal)){$xo='OTHER'}}
-if($xo -ceq 'UNSETTLED'){$script:WcxDead=$true;SupWcxUnbind;SupWckClear}
+if($xo -ceq 'UNSETTLED'){$script:WcxDead=$true;SupWcxUnbind;SupWckClear;SupWcxRebindClear}
 else{if($xo -ceq 'UNKNOWN'){SupWcxUnbind};if($null -ne $xcts){try{$xcts.Dispose()}catch{}}}
 SupOut ('SUP_SENT '+[string]$xatt+' '+$xo)}
 function SupWcxCommand([string]$xcmd){
@@ -1306,6 +1360,7 @@ if($Phase -cne 'run' -or $null -eq $K -or $CH -eq $Z -or $Job -eq $Z -or $ChildP
 SupWcxRequireOwner
 if($xcmd -cmatch '^BIND ([1-9][0-9]{0,15})\z'){SupWcxBind ([long]$Matches[1]);return}
 if($xcmd -cmatch '^DROP ([1-9][0-9]{0,15})\z'){SupWcxDrop ([long]$Matches[1]);return}
+if($xcmd -cmatch '^REOFFER ([1-9][0-9]{0,15})\z'){SupWcxReoffer ([long]$Matches[1]);return}
 if($xcmd -cmatch '^SEND ([1-9][0-9]{0,15}) ([1-9][0-9]{0,15}) ([1-9][0-9]{0,4})\z'){SupWcxSend ([long]$Matches[1]) ([long]$Matches[2]) ([int]$Matches[3]);return}
 SupFail 'control-invalid' 47}
 `.trim();
@@ -1320,12 +1375,12 @@ SupFail 'control-invalid' 47}
 export const WINDOWS_CLAUDE_CUSTODY_CONTROL_SUPERVISOR_SOURCE_TEMPLATE: string = (() => {
   let t = WINDOWS_CLAUDE_CUSTODY_HOOK_SUPERVISOR_SOURCE_TEMPLATE;
   t = spliceOnce(t, `${HOOK_STATE}\n`, `${CONTROL_STATE}\n`, "after");
-  t = spliceOnce(t, "function SupWckClear{", `${CONTROL_UNBIND}\n`, "before");
-  t = spliceOnce(t, "function SupWckStop{SupWckClear;", "SupWcxUnbind;", "after");
+  t = spliceOnce(t, "function SupWckClear{", `${CONTROL_UNBIND}\n${CONTROL_REBIND_CLEAR}\n`, "before");
+  t = spliceOnce(t, "function SupWckStop{SupWckClear;", "SupWcxUnbind;SupWcxRebindClear;", "after");
   t = spliceOnce(t, "SupDef 'GetHandleInformation' $TF @($TI,$TA)\n", `${CONTROL_INTEROP_DECLARATIONS.join("\n")}\n`, "after");
   t = spliceOnce(t, "$InBuf=[char[]]::new(1);$InLine='';$MaxCmd=18;SupStdinArm\n", `$MaxCmd=${WINDOWS_CLAUDE_CUSTODY_CONTROL_LIMITS.maxCommandChars}\n`, "after");
-  t = spliceOnce(t, "$script:WckSeq++;$script:WckCand=$wgot", "SupWcxUnbind;", "before");
-  t = spliceOnce(t, "function SupCommand([string]$cmd){\n", "if($cmd -cmatch '^(?:BIND|DROP|SEND) '){SupWcxCommand $cmd;return}\n", "after");
+  t = spliceOnce(t, "$script:WckSeq++;$script:WckCand=$wgot", "SupWcxUnbind;SupWcxRebindClear;", "before");
+  t = spliceOnce(t, "function SupCommand([string]$cmd){\n", "if($cmd -cmatch '^(?:BIND|DROP|REOFFER|SEND) '){SupWcxCommand $cmd;return}\n", "after");
   t = spliceOnce(t, "\nwhile($true){\n", `\n${CONTROL_FUNCTIONS}`, "before");
   return t;
 })();
@@ -1431,8 +1486,8 @@ export const WINDOWS_CLAUDE_CUSTODY_HOOK_CHANNEL_CONTRACT = Object.freeze({
 /**
  * The ONE implementation contract of the opt-in hook CONTROL mode
  * (documentation data; nothing here activates anything). It is the
- * candidate-only hook channel plus exact owner-driven bind/drop/send against
- * the supervisor's own retained candidate. The host performs every
+ * candidate-only hook channel plus exact owner-driven bind/drop/reoffer/send
+ * against the supervisor's own retained candidate. The host performs every
  * correlation (authenticated broker status, live root/session/CWD, a
  * subsequent generation) BEFORE asking for a bind; `SUP_CAND` metadata alone
  * never binds, and the token and endpoint never leave supervisor memory.
@@ -1443,13 +1498,14 @@ export const WINDOWS_CLAUDE_CUSTODY_CONTROL_CONTRACT = Object.freeze({
   commands: Object.freeze({
     bind: "BIND <seq>\\n",
     drop: "DROP <seq>\\n",
+    reoffer: "REOFFER <seq>\\n",
     send: "SEND <attempt> <boundSeq> <n>\\n<n canonical base64 characters>\\n",
     /** `<seq>`, `<attempt>`: `[1-9][0-9]{0,15}`; `<n>`: `[1-9][0-9]{0,4}`, a multiple of 4, at most `maxBodyChars`. */
     numbers: "seq/attempt [1-9][0-9]{0,15}; n [1-9][0-9]{0,4}, multiple of 4, <= maxBodyChars",
     body: "canonical base64 of 1..65536 bytes of strict UTF-8 (lone surrogates refused), decoded fatally",
     phase: "run-only; any control command elsewhere is control-phase",
     /** Each verb names a sequence at most once, increasing; reuse is control-invalid. */
-    sequences: "per-verb strictly increasing; BIND and DROP each spend a sequence once",
+    sequences: "per-verb strictly increasing; BIND, DROP, and REOFFER each spend a sequence once",
     /** Non-blocking check of the armed owner read at entry and after the SEND body; EOF/fault => stdin-closed. */
     owner: "completed owner EOF or read fault at control entry or after the SEND body => stdin-closed; pending reads and buffered bytes untouched",
     maxCommandChars: WINDOWS_CLAUDE_CUSTODY_CONTROL_LIMITS.maxCommandChars,
@@ -1457,17 +1513,42 @@ export const WINDOWS_CLAUDE_CUSTODY_CONTROL_CONTRACT = Object.freeze({
   replies: Object.freeze({
     bind: "SUP_BIND <seq> OK|STALE|DEAD",
     drop: "SUP_DROP <seq>",
+    reoffer: "SUP_REOFFER <seq> OK|STALE",
     send: "SUP_SENT <attempt> SENT|UNKNOWN|UNSETTLED|STALE|PEER|CUSTODY|LIMIT|OTHER",
     /** Exactly one reply per command, in command order; a reply never carries text, token, or endpoint. */
     order: "one-reply-per-command-in-command-order",
+    /** A REOFFER OK is preceded, in the same answer, by exactly one fresh `SUP_CAND <latest+1> <uuid>`. */
+    reofferSuccess: "SUP_CAND <latest+1> <uuid> then SUP_REOFFER <seq> OK; STALE never carries a SUP_CAND",
   }),
   memory: Object.freeze({
-    /** At most the latest unbound candidate and one bound candidate. */
-    slots: "latest-unbound-plus-one-bound",
+    /** At most the latest unbound candidate, one bound candidate, and one retained rebind copy. */
+    slots: "latest-unbound-plus-one-bound-plus-one-retained-rebind-copy",
     /** A newly accepted candidate drops the bound one; only an exact rebind restores write authority. */
     newCandidate: "drops-bound-until-exact-rebind",
     /** Stop, every refusal, owner EOF, DROP, and UNKNOWN/UNSETTLED clear the bound candidate. */
     cleared: Object.freeze(["DROP", "new-candidate", "SETTLE", "refusal", "stdin-eof", "UNKNOWN", "UNSETTLED"] as const),
+    /** A successful BIND copies the bound record's three keys into a SEPARATE hashtable, so clearing the bound slot cannot clear it. */
+    rebindRetention: "separate-three-key-copy-taken-at-bind-with-its-own-sequence",
+    /** What drops the retained rebind copy; a STALE REOFFER drops it as well. */
+    rebindCleared: Object.freeze(["DROP", "new-candidate", "SETTLE", "refusal", "stdin-eof", "UNSETTLED", "REOFFER-STALE", "REOFFER-consumed"] as const),
+    /** Repairable SEND outcomes deliberately KEEP the retained copy so a REOFFER can still repair it. */
+    rebindKept: Object.freeze(["UNKNOWN", "PEER"] as const),
+  }),
+  reoffer: Object.freeze({
+    /** `<seq>` names the BIND sequence being repaired, never the new candidate sequence. */
+    names: "the-bound-sequence-being-repaired",
+    /** At most the latest announced sequence, strictly increasing, spent once; otherwise control-invalid. */
+    sequences: "<= latest announced candidate sequence; strictly increasing; spent once",
+    /** Liveness is re-proved before anything is re-announced, in this exact order, with one close. */
+    proof: "SupPeerHeld-then-exactly-one-SupPeerOpen-of-the-retained-endpoint-then-exactly-one-CloseHandle",
+    /** Any proof failure, including a failed close, is a STALE answer plus a dropped retained copy; never a refusal. */
+    onProofFailure: "stale-and-drop-retained-copy-never-refusal",
+    /** Success replaces whatever unbound candidate existed (the replaced record is cleared, never orphaned). */
+    success: "clear-slots-naming-seq-then-clear-unbound-slot-then-announce-retained-record-as-latest-candidate",
+    /** The re-announced candidate carries the retained record's own session id. */
+    sessionId: "the retained record's own re-matched canonical lowercase UUID",
+    /** REOFFER reads no body and writes no byte: it opens the retained endpoint only to prove its peer, then closes that probe handle. */
+    never: "no-body-read-no-inbox-byte-peer-proof-open-closed-without-a-write-no-endpoint-or-token-on-the-wire",
   }),
   send: Object.freeze({
     function: WINDOWS_CLAUDE_INBOX_WRITE_FUNCTION,
@@ -1527,10 +1608,10 @@ export interface WindowsClaudeCustodySupervisorLaunchInput {
   /**
    * OPT-IN hook CONTROL (requires `hookPipe`): omitted or `false` renders the
    * candidate-only hook supervisor byte for byte. `true` additionally renders
-   * the exact `BIND`/`DROP`/`SEND` control commands against the supervisor's
-   * own candidate memory and composes the landed peer-open and inbox-write
-   * sources (see {@link WINDOWS_CLAUDE_CUSTODY_CONTROL_CONTRACT}). The
-   * transport must then also be attached with `hookControl: true`.
+   * the exact `BIND`/`DROP`/`REOFFER`/`SEND` control commands against the
+   * supervisor's own candidate memory and composes the landed peer-open and
+   * inbox-write sources (see {@link WINDOWS_CLAUDE_CUSTODY_CONTROL_CONTRACT}).
+   * The transport must then also be attached with `hookControl: true`.
    */
   readonly hookControl?: boolean;
 }

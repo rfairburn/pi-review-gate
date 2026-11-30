@@ -131,7 +131,7 @@
  * Without the option every byte, record, phase, bound, and result above is
  * exactly the default or candidate-only contract. With it (matching a
  * supervisor rendered with `hookPipe` and `hookControl`), and only in phase
- * `child`, the owner may write exactly three more commands, ONE unanswered
+ * `child`, the owner may write exactly four more commands, ONE unanswered
  * command at a time and never while supervisor output is mid-record:
  *
  * - `BIND <seq>\n` ({@linkcode NativeWindowsClaudeCustodyTransport.bindHookCandidate}):
@@ -143,6 +143,19 @@
  * - `DROP <seq>\n` ({@linkcode NativeWindowsClaudeCustodyTransport.dropHookCandidate}):
  *   for the exact run only (a foreign run or generation changes nothing),
  *   local authority for `<seq>` is revoked before anything else, on every path.
+ * - `REOFFER <seq>\n` ({@linkcode NativeWindowsClaudeCustodyTransport.reofferHookCandidate}):
+ *   repair the binding named by `<seq>` — a sequence already announced whose
+ *   session this transport still records. Local write authority for `<seq>` is
+ *   revoked the moment the command is issued, and the supervisor re-proves its
+ *   live child and inbox pipe server and re-announces a fresh candidate for the
+ *   SAME session: `SUP_CAND <newSeq> <uuid>` (newSeq exactly previous + 1)
+ *   immediately precedes the exact `SUP_REOFFER <seq> OK`; any refusal is
+ *   exactly `SUP_REOFFER <seq> STALE` with no candidate. `OK` never binds — the
+ *   host still `BIND`s the new candidate through the normal path.
+ *   The pair is retained ON the pending command: a `settle()` that began while
+ *   the command was unanswered still drains a valid pair (its candidate stays
+ *   unpublished and unbound, as nothing is credited after a stop begins), while
+ *   a missing or mismatched pair still poisons.
  * - `SEND <attempt> <boundSeq> <n>\n<n canonical base64 chars>\n` (a
  *   control-mode `commit(payload, fence)`): the payload is produced once,
  *   only after the binding, an idle lane, and the caller's fence pass; the
@@ -155,7 +168,7 @@
  * cancelled `BIND <seq>` still spends `<seq>` for `BIND`), so no reply can be
  * matched to a later command with the same number; a repeated `DROP` revokes
  * locally and writes nothing. The replies are fixed records: `SUP_BIND <seq> OK|STALE|DEAD`,
- * `SUP_DROP <seq>`, and `SUP_SENT <attempt> SENT|UNKNOWN|UNSETTLED|STALE|PEER|CUSTODY|LIMIT|OTHER`.
+ * `SUP_DROP <seq>`, `SUP_REOFFER <seq> OK|STALE`, and `SUP_SENT <attempt> SENT|UNKNOWN|UNSETTLED|STALE|PEER|CUSTODY|LIMIT|OTHER`.
  * Each is admissible only as the reply to the one unanswered command (in
  * `child`, or in flight across a stop before `SUP_SETTLED`), must echo its
  * exact sequence or attempt, and must not contradict known state; anything
@@ -167,6 +180,10 @@
  * Authority: a newly credited candidate, `DROP`, `settle()`, any poison, and
  * a `STALE`/`UNKNOWN` send reply clear the local binding; `UNSETTLED` also
  * clears the held candidate and refuses every later bind (`lane-poisoned`).
+ * A written `REOFFER` clears the local binding for the sequence it names
+ * immediately, before its reply; its `OK` establishes no binding, and an `OK`
+ * not preceded by that fresh higher-sequence same-session `SUP_CAND` poisons
+ * (`control-reply`).
  * A dispatched attempt resolves `sent-unconfirmed` only for `SENT`,
  * `not-sent` only for a typed pre-write refusal, and `unknown` for anything
  * after the frame was handed over (caller abort, deadline, framing fault,
@@ -288,6 +305,8 @@ const BIND_OUTCOMES = ["OK", "STALE", "DEAD"] as const;
 const SENT_OUTCOMES = ["SENT", "UNKNOWN", "UNSETTLED", "STALE", "PEER", "CUSTODY", "LIMIT", "OTHER"] as const;
 const BIND_LINE = /^SUP_BIND ([1-9][0-9]{0,15}) (OK|STALE|DEAD)$/;
 const DROP_LINE = /^SUP_DROP ([1-9][0-9]{0,15})$/;
+const REOFFER_OUTCOMES = ["OK", "STALE"] as const;
+const REOFFER_LINE = /^SUP_REOFFER ([1-9][0-9]{0,15}) (OK|STALE)$/;
 const SENT_LINE = /^SUP_SENT ([1-9][0-9]{0,15}) (SENT|UNKNOWN|UNSETTLED|STALE|PEER|CUSTODY|LIMIT|OTHER)$/;
 const MAX_PID = 0xffff_ffff;
 /** Canonical lowercase UUID shape, position by position: `h` hex digit, `-` hyphen. */
@@ -485,15 +504,27 @@ export type NativeWindowsClaudeCustodyHookCandidateObservation =
     };
 
 /**
+ * #839: who announced the latest credited candidate, as the transport can tell
+ * from the wire alone. `hook` was announced while no `REOFFER` was unanswered,
+ * or during one that answered `STALE` (which never announces). `reoffer` is the
+ * exact candidate a `REOFFER ... OK` announced immediately before its reply.
+ * `pending` was announced while a `REOFFER` is still unanswered, so its origin
+ * is not known yet. While that is so, the lane is busy and no `BIND` can be
+ * written.
+ */
+export type NativeWindowsClaudeCustodyHookCandidateOrigin = "hook" | "reoffer" | "pending";
+
+/**
  * Opt-in hook mode: the latest credited candidate plus the transport's own
- * LOCAL monotonic (`performance.now()`) time at which it was credited. The
- * time is host metadata only; it never crosses the wire.
+ * LOCAL monotonic (`performance.now()`) time at which it was credited, and its
+ * origin. The time and origin are host metadata only; they never cross the wire.
  */
 export type NativeWindowsClaudeCustodyHookCandidateCredit =
   | {
       readonly status: "candidate";
       readonly candidate: NativeWindowsClaudeCustodyHookCandidate;
       readonly creditedAt: number;
+      readonly origin: NativeWindowsClaudeCustodyHookCandidateOrigin;
     }
   | Exclude<NativeWindowsClaudeCustodyHookCandidateObservation, { readonly status: "candidate" }>;
 
@@ -638,6 +669,25 @@ export type NativeWindowsClaudeCustodyDropResult =
   | { readonly status: "unknown"; readonly code: "cancelled" }
   | NativeWindowsClaudeCustodyFailure;
 
+export type NativeWindowsClaudeCustodyReofferResult =
+  /**
+   * The supervisor re-proved its row and re-announced a fresh same-session
+   * candidate: `candidate` is exactly that announcement. Only that sequence is
+   * the repair's to bind.
+   */
+  | {
+      readonly status: "reoffered";
+      readonly sequence: number;
+      readonly candidate: NativeWindowsClaudeCustodyHookCandidate;
+    }
+  /** Nothing was written. */
+  | { readonly status: "refused"; readonly code: NativeWindowsClaudeCustodyControlRefusal }
+  /** Written and answered `STALE`: nothing was re-announced, and nothing poisoned. */
+  | { readonly status: "not-offered"; readonly code: "stale" }
+  /** Written; the caller stopped waiting. Local authority was revoked at issue. */
+  | { readonly status: "unknown"; readonly code: "cancelled" }
+  | NativeWindowsClaudeCustodyFailure;
+
 export type NativeWindowsClaudeCustodyHookBindingObservation =
   | { readonly status: "bound"; readonly binding: NativeWindowsClaudeCustodyHookCandidate }
   | { readonly status: "none" }
@@ -706,6 +756,33 @@ export interface NativeWindowsClaudeCustodyTransport {
     sequence: number,
     options?: NativeWindowsClaudeCustodyStepOptions,
   ): Promise<NativeWindowsClaudeCustodyDropResult>;
+  /**
+   * Opt-in hook control: ask the supervisor to re-prove its live child and
+   * inbox pipe server and re-announce a fresh candidate for the SAME session
+   * as the announced binding `<seq>` this transport still records. Every
+   * bind/drop gate is re-proved before any byte, `<seq>` is spent once and
+   * only in increasing order for this verb, local write authority for `<seq>`
+   * is revoked the moment the command is issued, and `fence` is read
+   * synchronously right before the write. `SUP_REOFFER <seq> OK` is admissible
+   * only immediately after that fresh higher-sequence same-session `SUP_CAND`
+   * and never establishes a local binding — the host still `BIND`s it.
+   * The pair is retained on the pending command, so a `settle()` that began
+   * while this command was unanswered still drains a valid pair (its candidate
+   * is published nowhere and binds nothing) and still poisons a missing or
+   * mismatched one.
+   */
+  reofferHookCandidate(
+    context: NativeWindowsClaudeCustodyRun,
+    sequence: number,
+    fence: NativeWindowsClaudeCustodyHookBindingFence,
+    /**
+     * Optional owner (the adapter's) liveness read, consulted after BOTH the
+     * caller's binding fence and the final host run read, and before the single
+     * write: caller code that stops its own adapter during either predicate
+     * cannot slip this command past a stop whose teardown is still queued.
+     */
+    isCustodyLive?: () => boolean,
+  ): Promise<NativeWindowsClaudeCustodyReofferResult>;
   /** Opt-in hook control: the current local binding, read-only. */
   observeHookBinding(context: NativeWindowsClaudeCustodyRun): NativeWindowsClaudeCustodyHookBindingObservation;
   /** Poison (`disposed`) unless terminal, then wait for the owned process to close. Never kills twice. */
@@ -900,6 +977,13 @@ function classifyControlReply(line: string): ControlReply | undefined | null {
     const sequence = match ? number(match[1]!) : undefined;
     return match && sequence !== undefined ? { kind: "drop", sequence } : undefined;
   }
+  if (line.startsWith("SUP_REOFFER ")) {
+    const match = REOFFER_LINE.exec(line);
+    const sequence = match ? number(match[1]!) : undefined;
+    return match && sequence !== undefined
+      ? { kind: "reoffer", sequence, outcome: match[2] as (typeof REOFFER_OUTCOMES)[number] }
+      : undefined;
+  }
   if (line.startsWith("SUP_SENT ")) {
     const match = SENT_LINE.exec(line);
     const sequence = match ? number(match[1]!) : undefined;
@@ -910,7 +994,7 @@ function classifyControlReply(line: string): ControlReply | undefined | null {
 
 type RecordKind = "ready" | "wrapper" | "go" | "child" | "settled" | "bye" | "cand" | ControlReplyKind;
 /** Opt-in hook control reply records. */
-type ControlReplyKind = "bind" | "drop" | "sent";
+type ControlReplyKind = "bind" | "drop" | "reoffer" | "sent";
 
 /** Which record each phase accepts; every other record is unsolicited (or a duplicate). */
 const EXPECTED: Readonly<Partial<Record<NativeWindowsClaudeCustodyPhase, RecordKind>>> = {
@@ -942,6 +1026,7 @@ const RECORD_GRAMMAR: Readonly<Record<RecordKind, readonly RecordToken[]>> = {
   // Opt-in hook control only; admissible only as the reply to the one unanswered command.
   bind: ["SUP_BIND ", "#seq", " ", { oneOf: BIND_OUTCOMES }],
   drop: ["SUP_DROP ", "#seq"],
+  reoffer: ["SUP_REOFFER ", "#seq", " ", { oneOf: REOFFER_OUTCOMES }],
   sent: ["SUP_SENT ", "#seq", " ", { oneOf: SENT_OUTCOMES }],
 };
 
@@ -949,7 +1034,7 @@ const RECORD_GRAMMAR: Readonly<Record<RecordKind, readonly RecordToken[]>> = {
 const DEFAULT_RECORD_KINDS: readonly RecordKind[] = ["ready", "wrapper", "go", "child", "settled", "bye"];
 /** Opt-in hook mode record kinds (candidate-only); control adds its replies. */
 const HOOK_RECORD_KINDS: readonly RecordKind[] = [...DEFAULT_RECORD_KINDS, "cand"];
-const CONTROL_RECORD_KINDS: readonly RecordKind[] = [...HOOK_RECORD_KINDS, "bind", "drop", "sent"];
+const CONTROL_RECORD_KINDS: readonly RecordKind[] = [...HOOK_RECORD_KINDS, "bind", "drop", "reoffer", "sent"];
 
 /**
  * `complete`: `text` is exactly a valid record of this kind. `prefix`: some
@@ -1038,6 +1123,7 @@ interface Waiter {
 type ControlReply =
   | { readonly kind: "bind"; readonly sequence: number; readonly outcome: (typeof BIND_OUTCOMES)[number] }
   | { readonly kind: "drop"; readonly sequence: number }
+  | { readonly kind: "reoffer"; readonly sequence: number; readonly outcome: (typeof REOFFER_OUTCOMES)[number] }
   | { readonly kind: "sent"; readonly sequence: number; readonly outcome: (typeof SENT_OUTCOMES)[number] };
 
 /** How one control command ended for its caller. */
@@ -1053,8 +1139,18 @@ interface ControlOp {
   readonly echo: number;
   /** The candidate sequence it names (bind/drop) or the bound sequence (send). */
   readonly sequence: number;
-  /** Bind only: the caller's correlated session id. */
+  /**
+   * Bind: the caller's correlated session id. Reoffer: the session this
+   * transport still records for the reoffered sequence. Its reply must agree.
+   */
   readonly sessionId: string | null;
+  /**
+   * Reoffer only: the last candidate announced while THIS command was
+   * unanswered. Its `OK` is admissible only as that candidate's second half,
+   * so the pair survives a stop that began in between (when no later candidate
+   * is credited or held any more). Never published, never a binding.
+   */
+  reofferCandidate: { readonly sequence: number; readonly sessionId: string } | null;
   /** Resolves the caller once; null once the caller stopped waiting (the reply then drains). */
   finish: ((end: ControlEnd) => void) | null;
   timer: NodeJS.Timeout | undefined;
@@ -1196,6 +1292,7 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
    */
   private lastBindSeq = 0;
   private lastDropSeq = 0;
+  private lastReofferSeq = 0;
 
   /** Opt-in hook mode: last accepted `SUP_CAND` sequence (credited or not). */
   private candidateSeq = 0;
@@ -1203,6 +1300,10 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
   private latestCandidate: NativeWindowsClaudeCustodyHookCandidate | null = null;
   /** Local monotonic credit time of {@linkcode latestCandidate}; host metadata only. */
   private latestCandidateCreditedAt = 0;
+  /** #839: who announced {@linkcode latestCandidate}; host metadata only. */
+  private latestCandidateOrigin: NativeWindowsClaudeCustodyHookCandidateOrigin = "hook";
+  /** #839: the candidate the last `REOFFER ... OK` announced, keyed by its echoed sequence. */
+  private reofferAnnounced: { readonly echo: number; readonly candidate: NativeWindowsClaudeCustodyHookCandidate } | null = null;
   /** Stdout bytes of accepted candidate (and control reply) lines, excluded from the lifetime grammar bound. */
   private candidateBytes = 0;
   private candidatesCredited = 0;
@@ -1361,7 +1462,9 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
       return false;
     }
     if (parsed.kind === "cand") return this.onCandidate(parsed.sequence, parsed.sessionId);
-    if (parsed.kind === "bind" || parsed.kind === "drop" || parsed.kind === "sent") return this.onControlReply(parsed);
+    if (parsed.kind === "bind" || parsed.kind === "drop" || parsed.kind === "reoffer" || parsed.kind === "sent") {
+      return this.onControlReply(parsed);
+    }
     // Every command is answered before SETTLE is read: a settlement record
     // while one is still unanswered contradicts the supervisor's order.
     if (parsed.kind === "settled" && this.controlOp !== null) {
@@ -1413,11 +1516,21 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
     // A newly accepted candidate invalidates local write authority until an
     // exact rebind (the supervisor drops its bound candidate the same way).
     this.bound = null;
+    // A REOFFER awaiting its reply keeps the candidate announced for it, so a
+    // stop that began meanwhile (which credits and holds nothing) can still
+    // tell that the supervisor's own pair arrived: published nowhere, never bound.
+    const awaiting = this.controlOp;
+    if (awaiting !== null && awaiting.replyKind === "reoffer") {
+      awaiting.reofferCandidate = Object.freeze({ sequence, sessionId });
+    }
     if (this.settleRequested || this.currentPhase !== "child") {
       this.candidatesUncredited += 1;
     } else {
       this.latestCandidate = Object.freeze({ sequence, sessionId });
       this.latestCandidateCreditedAt = performance.now();
+      // #839: during an unanswered REOFFER, the supervisor's own re-announcement
+      // and a hook's candidate look alike on the wire until the reply settles it.
+      this.latestCandidateOrigin = awaiting !== null && awaiting.replyKind === "reoffer" ? "pending" : "hook";
       this.candidatesCredited += 1;
     }
     return true;
@@ -1473,6 +1586,41 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
       ) {
         this.bound = Object.freeze({ sequence: op.sequence, sessionId: op.sessionId! });
       }
+    } else if (reply.kind === "reoffer") {
+      // `OK` is only ever the second half of a re-offer: the supervisor must
+      // have announced a fresh candidate for the SAME session, with a sequence
+      // above the binding it was asked to repair, immediately before it. That
+      // pair is kept ON the command, so a stop that began while the command was
+      // unanswered — which credits and holds nothing — neither erases it nor
+      // excuses a missing one. `STALE` is a plain refusal: nothing re-announced,
+      // nothing contradicted, no poison.
+      const announced = op.reofferCandidate;
+      if (
+        reply.outcome === "OK"
+        && !(
+          announced !== null && this.candidateSeq > op.sequence
+          && announced.sequence === this.candidateSeq && announced.sessionId === op.sessionId
+          // The wire pair alone is not enough while custody is live: the credit
+          // it produced must still stand (a local DROP revokes it even though
+          // this command still owns the wire slot). Retained evidence serves the
+          // settlement drain, where nothing is credited any more.
+          && (this.settleRequested || this.latestCandidate?.sequence === announced.sequence)
+        )
+      ) {
+        this.poisonWith("control-reply");
+        return false;
+      }
+      // `OK` deliberately establishes NO local binding: the host still BINDs
+      // the freshly re-announced candidate through the normal path.
+      if (reply.outcome === "OK" && announced !== null) {
+        // The supervisor writes its re-announcement immediately before this
+        // reply: that exact candidate is the repair's, never a hook's.
+        if (this.latestCandidate?.sequence === announced.sequence) this.latestCandidateOrigin = "reoffer";
+        this.reofferAnnounced = Object.freeze({ echo: op.echo, candidate: announced });
+      } else if (this.latestCandidateOrigin === "pending") {
+        // `STALE` never announces: anything credited meanwhile was a hook's.
+        this.latestCandidateOrigin = "hook";
+      }
     } else if (reply.kind === "sent") {
       // A delivery outcome other than STALE means the supervisor still held
       // this binding: no newer candidate can have been announced before it.
@@ -1520,7 +1668,10 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
       resolveEnd = resolve;
     });
     let release: Disposable | undefined;
-    const op: ControlOp = { replyKind, echo, sequence, sessionId, finish: null, timer: undefined, expiresAt: Number.POSITIVE_INFINITY };
+    const op: ControlOp = {
+      replyKind, echo, sequence, sessionId, reofferCandidate: null,
+      finish: null, timer: undefined, expiresAt: Number.POSITIVE_INFINITY,
+    };
     this.controlOp = op;
     if (!this.write(bytes, onWritten)) {
       this.controlOp = null;
@@ -2191,6 +2342,90 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
     return { status: "dropped", sequence } as const;
   }
 
+  /**
+   * Opt-in hook control: the session this transport still records for an
+   * announced sequence — its current binding or its one held candidate for
+   * that exact sequence — and undefined when it records neither. A reoffer
+   * repairs a binding, so it only ever proceeds for a sequence whose session
+   * this transport can still check the reply against.
+   */
+  private knownSessionOf(sequence: number): string | undefined {
+    const bound = this.bound;
+    if (bound !== null && bound.sequence === sequence) return bound.sessionId;
+    const latest = this.latestCandidate;
+    if (latest !== null && latest.sequence === sequence) return latest.sessionId;
+    return undefined;
+  }
+
+  async reofferHookCandidate(
+    context: NativeWindowsClaudeCustodyRun,
+    sequence: number,
+    fence: NativeWindowsClaudeCustodyHookBindingFence,
+    isCustodyLive?: () => boolean,
+  ): Promise<NativeWindowsClaudeCustodyReofferResult> {
+    const refused = (code: NativeWindowsClaudeCustodyControlRefusal) => ({ status: "refused", code } as const);
+    if (!this.controlMode) return refused("control-disabled");
+    if (typeof fence !== "object" || fence === null || typeof fence.isBindingCurrent !== "function") return refused("options-invalid");
+    // The caller's cancellation is read exactly once: validation, both abort
+    // gates, and the reply-listener registration all use this same captured
+    // value, so a caller-controlled accessor cannot pass validation with an
+    // aborted signal and then reach the wire with another (or with none).
+    const signal = fence.signal;
+    if (signal !== undefined && !(signal instanceof AbortSignal)) return refused("options-invalid");
+    const refusal = (): NativeWindowsClaudeCustodyControlRefusal | undefined => {
+      const state = this.controlStateRefusal();
+      if (state !== undefined) return state;
+      if (this.laneDead) return "lane-poisoned";
+      // The verb repairs an ALREADY announced binding, and only one this
+      // transport can still match a reply against: its session must be recorded.
+      if (!isSequence(sequence) || sequence > this.candidateSeq) return "binding-not-current";
+      if (this.knownSessionOf(sequence) === undefined) return "binding-not-current";
+      // Like BIND and DROP, this verb spends a sequence once and only upward.
+      if (sequence <= this.lastReofferSeq) return "binding-not-current";
+      return undefined;
+    };
+    const run = this.sendRefusal(context);
+    if (run !== undefined) return refused(run);
+    const early = refusal();
+    if (early !== undefined) return refused(early);
+    if (signal?.aborted) return refused("cancelled");
+    if (!readFence(fence)) return refused("binding-not-current");
+    // Caller code ran: re-read the exact current run, then every internal
+    // fact synchronously; no await before the write.
+    const lateRun = this.sendRefusal(context);
+    if (lateRun !== undefined) return refused(lateRun);
+    // Last caller code has run (the fence and the host predicate may have stopped
+    // the owner): its liveness is re-read here, so no write follows a stop.
+    if (isCustodyLive !== undefined && isCustodyLive() !== true) return refused("custody-not-current");
+    const late = refusal();
+    if (late !== undefined) return refused(late);
+    // Caller code may have superseded the binding or dropped the candidate.
+    const sessionId = this.knownSessionOf(sequence);
+    if (sessionId === undefined) return refused("binding-not-current");
+    if (signal?.aborted) return refused("cancelled");
+    // Local write authority for the reoffered sequence is revoked at issue,
+    // synchronously before the one write and so long before any reply.
+    if (this.bound?.sequence === sequence) this.bound = null;
+    const ended = this.issueControl(
+      "reoffer", sequence, sequence, sessionId,
+      Buffer.from(`REOFFER ${sequence}\n`, "ascii"), signal, this.controlDeadlines.controlMs,
+    );
+    if (ended === undefined) return refused("custody-not-current");
+    this.lastReofferSeq = sequence;
+    const end = await ended;
+    if (end.type === "poison") return this.poisoned(end.code);
+    if (end.type === "cancelled") return { status: "unknown", code: "cancelled" } as const;
+    // The reply echoed this command exactly (or the lane already poisoned).
+    if (end.reply.kind !== "reoffer" || end.reply.outcome !== "OK") return { status: "not-offered", code: "stale" } as const;
+    // The reply was validated as the second half of exactly this announcement.
+    const announced = this.reofferAnnounced;
+    if (announced === null || announced.echo !== sequence) {
+      this.poisonWith("control-reply");
+      return this.poisoned("control-reply");
+    }
+    return { status: "reoffered", sequence, candidate: announced.candidate } as const;
+  }
+
   observeHookBinding(context: NativeWindowsClaudeCustodyRun): NativeWindowsClaudeCustodyHookBindingObservation {
     if (!this.controlMode) return { status: "refused", code: "control-disabled" };
     const refusal = this.sendRefusal(context);
@@ -2219,7 +2454,12 @@ class CustodyTransport implements NativeWindowsClaudeCustodyTransport {
     if (observed.status !== "candidate") return observed;
     // Same synchronous turn as the observation: the held candidate and its time agree.
     return observed.candidate === this.latestCandidate
-      ? { status: "candidate", candidate: observed.candidate, creditedAt: this.latestCandidateCreditedAt }
+      ? {
+          status: "candidate",
+          candidate: observed.candidate,
+          creditedAt: this.latestCandidateCreditedAt,
+          origin: this.latestCandidateOrigin,
+        }
       : { status: "refused", code: "custody-not-current" };
   }
 

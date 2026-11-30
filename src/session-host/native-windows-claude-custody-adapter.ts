@@ -124,10 +124,12 @@
  * floored at the paired control default
  * ({@linkcode NATIVE_WINDOWS_CLAUDE_CUSTODY_CONTROL_DEFAULT_SETTLE_MS}), and
  * the returned {@linkcode NativeWindowsClaudeCustodyControlAdapter} forwards
- * exactly the transport's own `BIND`/`DROP`/binding observation and its
- * two-phase send commit, each only for the exact bound run under the same
+ * exactly the transport's own `BIND`/`DROP`/`REOFFER`/binding observation and
+ * its two-phase send commit, each only for the exact bound run under the same
  * adapter-owned liveness that gates candidate publication (`DROP` excepted:
  * the transport's local revocation must stay reachable while stopping). The
+ * transport rechecks adapter liveness for `REOFFER` after the caller's
+ * binding and run predicates, before its single write. The
  * adapter adds no correlation, retry, queue, fallback, or authority of its
  * own: the caller supplies the candidate it ALREADY correlated and its own
  * fences, a refusal writes nothing, and a dispatched attempt keeps the
@@ -149,6 +151,7 @@ import {
   type NativeWindowsClaudeCustodyAttachRefusal,
   type NativeWindowsClaudeCustodyBindResult,
   type NativeWindowsClaudeCustodyDropResult,
+  type NativeWindowsClaudeCustodyReofferResult,
   type NativeWindowsClaudeCustodyHookBindingFence,
   type NativeWindowsClaudeCustodyHookBindingObservation,
   type NativeWindowsClaudeCustodySendCommit,
@@ -424,6 +427,16 @@ export interface NativeWindowsClaudeCustodyControlAdapter extends NativeWindowsC
     context: NativeWindowsClaudeCustodyRun,
     sequence: number,
   ): Promise<NativeWindowsClaudeCustodyDropResult | NativeWindowsClaudeCustodyAdapterControlRefusal>;
+  /**
+   * The transport's `REOFFER` of an announced binding it can still match a
+   * reply against: the supervisor re-proves its row and re-announces a fresh
+   * same-session candidate, which the caller still `BIND`s itself.
+   */
+  reofferHookCandidate(
+    context: NativeWindowsClaudeCustodyRun,
+    sequence: number,
+    fence: NativeWindowsClaudeCustodyHookBindingFence,
+  ): Promise<NativeWindowsClaudeCustodyReofferResult | NativeWindowsClaudeCustodyAdapterControlRefusal>;
   /** The transport's current local binding, read-only. */
   observeHookBinding(context: NativeWindowsClaudeCustodyRun): NativeWindowsClaudeCustodyHookBindingObservation;
   /**
@@ -826,6 +839,26 @@ class Adapter implements NativeWindowsClaudeCustodyControlAdapter {
     }
   }
 
+  async reofferHookCandidate(
+    context: NativeWindowsClaudeCustodyRun,
+    sequence: number,
+    fence: NativeWindowsClaudeCustodyHookBindingFence,
+  ): Promise<NativeWindowsClaudeCustodyReofferResult | NativeWindowsClaudeCustodyAdapterControlRefusal> {
+    try {
+      const transport = this.controlTransport(context);
+      if (!isTransport(transport)) return transport;
+      // Always the pinned run object; the transport re-proves everything else,
+      // and rechecks this adapter's liveness after the caller's binding fence
+      // AND its final host run read, so caller code that stops this adapter from
+      // either predicate refuses the write instead of racing the queued stop.
+      return await transport.reofferHookCandidate(
+        this.run!, sequence, fence, () => this.hookCustodyLive(),
+      );
+    } catch {
+      return controlRefused("custody-not-current");
+    }
+  }
+
   observeHookBinding(context: NativeWindowsClaudeCustodyRun): NativeWindowsClaudeCustodyHookBindingObservation {
     try {
       const transport = this.controlTransport(context);
@@ -861,14 +894,18 @@ class Adapter implements NativeWindowsClaudeCustodyControlAdapter {
       const sequence: unknown = observed.candidate.sequence;
       const sessionId: unknown = observed.candidate.sessionId;
       const creditedAt: unknown = observed.creditedAt;
+      const origin: unknown = observed.origin;
       if (
         typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1
         || typeof sessionId !== "string" || !HOOK_SESSION_ID_PATTERN.test(sessionId)
         || typeof creditedAt !== "number" || !Number.isFinite(creditedAt)
+        || (origin !== "hook" && origin !== "reoffer" && origin !== "pending")
       ) {
         return controlRefused("custody-not-current");
       }
-      return Object.freeze({ status: "candidate", candidate: Object.freeze({ sequence, sessionId }), creditedAt } as const);
+      return Object.freeze({
+        status: "candidate", candidate: Object.freeze({ sequence, sessionId }), creditedAt, origin,
+      } as const);
     } catch {
       return controlRefused("custody-not-current");
     }

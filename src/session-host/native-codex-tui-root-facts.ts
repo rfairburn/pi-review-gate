@@ -1096,12 +1096,15 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * then that turn's live terminal, and this confirmation is what makes it
    * usable: it is the native UI's complete queue boundary at the point it was
    * observed, so everything held from before it retires now, while anything
-   * first observed after it keeps its own knowledge. Another turn's
-   * confirmation discards the slot together with its terminal witness.
+   * first observed after it keeps its own knowledge. On the initial root,
+   * another turn's confirmation discards the slot and its terminal witness.
+   * #839: on a successor an unmatched slot is kept, so an authenticated
+   * terminal retires only the evidence its cutoff actually covers.
    */
   #confirmQueueTurn(turnId: string): void {
     const provisional = this.#provisional;
     if (provisional === undefined) return;
+    if (this.#successorSelectionAt !== undefined && provisional.turnId !== turnId) return;
     this.#provisional = undefined;
     if (provisional.turnId !== turnId || this.#retiredTurns.includes(turnId)) return;
     for (const [itemId, item] of provisional.items) {

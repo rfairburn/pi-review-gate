@@ -361,6 +361,25 @@ test("#839: an old terminal replay cannot erase a gap after a fresh early termin
   assert.equal(binder.current().asyncInput, "none", "the later live boundary covers the gap");
 });
 
+test("#839: an early terminal preserves a later turn's item-scoped gap", () => {
+  const binder = boundBinder();
+  binder.observe({ ...selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }), sequence: 4 });
+  binder.observe(orderedWork("thread-b", "turn-b1", 4, 5));
+  binder.observe({ ...terminalEvent("thread-b", "turn-b1"), sequence: 6 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-b2"), sequence: 7 });
+  binder.observe({
+    kind: "async-input-unreadable", connectionId: C, sequence: 8,
+    source: "questions", threadId: "thread-b", turnId: "turn-b3", itemId: "call-b3",
+  });
+  assert.equal(binder.current().asyncInput, "unknown");
+  binder.observe(orderedWork("thread-b", "turn-b2", 6, 9));
+  assert.equal(binder.current().asyncInput, "unknown", "the gap arrived after b2's terminal");
+  binder.observe(orderedWork("thread-b", "turn-b3", 7, 10));
+  assert.equal(binder.current().asyncInput, "unknown", "b3's gap survives promotion");
+  binder.observe({ ...terminalEvent("thread-b", "turn-b3"), sequence: 11 });
+  assert.equal(binder.current().asyncInput, "none");
+});
+
 test("#839: stale terminals and replays never resolve the inherited queue", () => {
   // Another turn binding, then a replay of an old terminal.
   const replay = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);

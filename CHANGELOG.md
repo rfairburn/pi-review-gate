@@ -15,6 +15,16 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.357]
+
+### Fixed
+
+- **Execute subtasks after Git/raw transitions (#875):** a fresh task can capture
+  and review the live workspace after a proven same-root transition, such as a
+  clone into `.` or the loss of local Git metadata. Parent evidence stays
+  untouched; unverified transitions still fail closed. Continuation, force-merge,
+  and ordinary review and landing checks are unchanged.
+
 ## [0.1.0-dev.356]
 
 ### Tests

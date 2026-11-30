@@ -97,7 +97,18 @@ export async function runWaveTaskFresh(
   const reviewWindowId = deps.state().reviewWindow?.id;
   const parentBaseline = activeExchangeBaseline(deps.state());
   const snapshotBaseline = parentBaseline?.kind === "snapshot" ? parentBaseline.snapshot : undefined;
-  const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await deps.ledger.preTaskParentChanges(group.cwd)
+  // #875: only a FRESH dispatch asks the transition-tolerant admission question,
+  // and only because the parent's checkpoint format can change under an
+  // already-open review window (an empty workspace cloned into, or a clone whose
+  // Git metadata was moved away). The task still captures the live workspace at
+  // dispatch exactly as before. A positively proven same-root transition returns
+  // no guard provenance at all, which makes this task ineligible for the
+  // selective parent advance: the parent's owners and their evidence stay
+  // untouched, and the landed diff remains ordinary review-window evidence.
+  // Every other owner condition (corrupt, foreign, unverified, indeterminate)
+  // still refuses here, and the continuation, force-merge, and landing-refresh
+  // guards stay strict.
+  const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await deps.ledger.admitFreshTaskParentProvenance(group.cwd, abort.signal)
     : snapshotBaseline ? await createWorkspaceSnapshot(group.cwd, {
     // #682: the group's admitted capture budgets (live for unpinned groups).
     maxFileBytes: deps.config.groupBase(group).maxFileBytes,

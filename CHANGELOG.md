@@ -30,8 +30,10 @@ dates.
     or session tool result in that conversation ends with a short notice: when
     delivery stopped, its reason code, how many events were missed, and to use
     `SubtasksInspect`.
-  - When the sender works again, the sidebar says so, and the next tool result
-    says once how many events were missed.
+  - A later send that reaches the conversation ends the episode, as does a
+    missing sender coming back. A sender that is merely still current never
+    clears an episode in which one of its sends failed. The sidebar then says
+    so, and the next tool result says once how many events were missed.
   - Each undelivered or uncertain event, and each episode's start and end, is
     recorded in the private diagnostics log under a new `callback-delivery`
     category. Records carry fixed reason codes, such as why the Claude inbox

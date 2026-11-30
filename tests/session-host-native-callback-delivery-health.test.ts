@@ -54,7 +54,7 @@ test("#822 a channel that never worked made no promise: nothing is announced, mi
   const { health, reports } = tracker();
   health.observe(false, () => LOSS);
   assert.deepEqual(reports, [], "no episode without a channel that worked");
-  health.noteUndelivered({ reason: "no-sender" }, "task");
+  health.noteUndelivered({ reason: "no-sender" }, "task", "absent");
   assert.deepEqual(reports, [{ kind: "undelivered", reason: "no-sender", event: "task", episode: false, undelivered: 0 }]);
   assert.equal(health.modelNotice(), undefined);
   assert.equal(nativeCallbackHumanNotice(reports[0]!), undefined, "a log-only miss shows no sidebar notice");
@@ -71,21 +71,21 @@ test("#822 a lost channel opens one episode, counts each miss, ignores uncertain
   health.observe(false, () => { lossReads += 1; return LOSS; });
   assert.deepEqual(reports, [{ kind: "degraded", reason: "dropped-conversation-changed", since: 1_001_000, lostAt: 999_000 }]);
   const degraded = health.modelNotice();
-  assert.match(degraded ?? "", /^Subtask callback delivery to this conversation is degraded: it stopped working at 1970-01-01T00:16:41\.000Z \(reason: dropped-conversation-changed\), and no task or Watch event has been missed yet\./);
+  assert.match(degraded ?? "", /^Subtask callback delivery to this conversation is degraded: it stopped working at 1970-01-01T00:16:41\.000Z \(reason: dropped-conversation-changed\), and no task or Watch event has been missed since then\./);
   assert.match(degraded ?? "", /SubtasksInspect/);
 
   // A second observation of the same loss neither re-reads nor re-announces.
   health.observe(false, () => { lossReads += 1; return LOSS; });
   assert.equal(lossReads, 1);
-  health.noteUndelivered({ reason: "no-sender" }, "task");
-  health.noteUndelivered({ reason: "inbox refused: Not Current!" }, "watch");
+  health.noteUndelivered({ reason: "no-sender" }, "task", "absent");
+  health.noteUndelivered({ reason: "Missing Sender!" }, "watch", "absent");
   health.noteUncertain({ reason: "inbox-unknown-timeout" }, "task");
   assert.deepEqual(reports.slice(1), [
     { kind: "undelivered", reason: "no-sender", event: "task", episode: true, undelivered: 1, since: 1_001_000 },
-    { kind: "undelivered", reason: "inbox-refused-not-current", event: "watch", episode: true, undelivered: 2, since: 1_001_000 },
+    { kind: "undelivered", reason: "missing-sender", event: "watch", episode: true, undelivered: 2, since: 1_001_000 },
     { kind: "uncertain", reason: "inbox-unknown-timeout", event: "task" },
   ]);
-  assert.match(health.modelNotice() ?? "", /2 task or Watch event\(s\) were not delivered and will not be resent/);
+  assert.match(health.modelNotice() ?? "", /2 task or Watch event\(s\) since then were not delivered and will not be resent/);
   assert.match(health.modelNotice() ?? "", /degraded/, "the degraded notice repeats on every call while the episode lasts");
 
   tick(5000);
@@ -93,7 +93,7 @@ test("#822 a lost channel opens one episode, counts each miss, ignores uncertain
   assert.deepEqual(reports.at(-1), { kind: "restored", since: 1_001_000, until: 1_006_000, undelivered: 2 });
   assert.equal(
     health.modelNotice(),
-    "Subtask callback delivery to this conversation works again. While it was down (1970-01-01T00:16:41.000Z to 1970-01-01T00:16:46.000Z), 2 task or Watch event(s) were not delivered and are not resent: check SubtasksInspect for the current state of any task you were waiting on.",
+    "Subtask callback delivery to this conversation works again. While it was down (1970-01-01T00:16:41.000Z to 1970-01-01T00:16:46.000Z), 2 task or Watch event(s) were not delivered and are not resent. Check SubtasksInspect for the current state of any task you were waiting on.",
   );
   assert.equal(health.modelNotice(), undefined, "the restored notice is given once");
 });
@@ -111,23 +111,61 @@ test("#822 a send that reached the endpoint arms and restores; an unseen, missle
 test("#822 a positive miss on a working channel starts the episode itself", () => {
   const { health, reports } = tracker();
   health.observe(true, () => LOSS);
-  health.noteUndelivered({ reason: "not-delivered-user-stopped" }, "task");
+  health.noteUndelivered({ reason: "not-delivered-user-stopped" }, "task", "failed");
   assert.deepEqual(reports.map((report) => report.kind), ["degraded", "undelivered"]);
   assert.equal(reports[0]!.kind === "degraded" && reports[0]!.reason, "not-delivered-user-stopped");
 });
 
-test("#822 misses of an episode the model never heard about fold into the next episode's notice", () => {
-  const { health, tick } = tracker();
+test("#822 review: a failed send with a still-current sender is not cleared by currency; only a later successful send ends it", () => {
+  const { health, reports, tick } = tracker();
   health.observe(true, () => LOSS);
-  health.observe(false, () => LOSS);
-  health.noteUndelivered({ reason: "no-sender" }, "task");
+  health.noteUndelivered({ reason: "not-delivered-transport-unavailable" }, "task", "failed");
+  for (const call of [1, 2]) {
+    tick(100);
+    health.observe(true, () => LOSS);
+    assert.match(health.modelNotice() ?? "", /is degraded: .*reason: not-delivered-transport-unavailable\), and 1 task or Watch event\(s\) since then/, `result ${call} still says degraded`);
+  }
+  assert.deepEqual(reports.map((report) => report.kind), ["degraded", "undelivered"], "no false recovery");
+  health.noteSent();
+  assert.deepEqual(reports.at(-1), { kind: "restored", since: 1_000_000, until: 1_000_200, undelivered: 1 });
+  assert.match(health.modelNotice() ?? "", /works again\. .*1 task or Watch event\(s\) were not delivered/);
+});
+
+test("#822 review: a failed send arms a channel that no send had reached yet", () => {
+  const { health, reports } = tracker();
+  health.noteUndelivered({ reason: "inbox-refused-busy" }, "task", "failed");
+  assert.deepEqual(reports.map((report) => report.kind === "undelivered" ? [report.kind, report.episode] : [report.kind]), [["degraded"], ["undelivered", true]]);
+});
+
+test("#822 review: counts stay in their own episode; unread earlier misses reach the model labelled with their own window", () => {
+  const { health, reports, tick } = tracker();
+  health.observe(true, () => LOSS);
+  health.observe(false, () => LOSS); // first outage at 1_000_000
+  health.noteUndelivered({ reason: "no-sender" }, "task", "absent");
   tick(10);
-  health.observe(true, () => LOSS);
+  health.observe(true, () => LOSS); // recovered at 1_000_010; the model has read nothing
   tick(10);
-  health.observe(false, () => ({ reason: "unbound" }));
-  assert.match(health.modelNotice() ?? "", /reason: unbound\), and 1 task or Watch event\(s\) were not delivered/);
-  health.observe(true, () => LOSS);
-  assert.match(health.modelNotice() ?? "", /1 task or Watch event\(s\) were not delivered and are not resent/);
+  health.observe(false, () => ({ reason: "unbound" })); // second outage at 1_000_020, no miss
+  tick(10);
+  health.observe(true, () => LOSS); // recovered at 1_000_030
+  assert.deepEqual(reports.filter((report) => report.kind === "restored"), [
+    { kind: "restored", since: 1_000_000, until: 1_000_010, undelivered: 1 },
+    { kind: "restored", since: 1_000_020, until: 1_000_030, undelivered: 0 },
+  ], "the second episode reports no miss of its own");
+  assert.equal(
+    health.modelNotice(),
+    "Subtask callback delivery to this conversation works again. While it was down (1970-01-01T00:16:40.020Z to 1970-01-01T00:16:40.030Z), no task or Watch event was missed. An earlier outage (1970-01-01T00:16:40.000Z to 1970-01-01T00:16:40.010Z) also missed 1 task or Watch event(s), which are not resent. Check SubtasksInspect for the current state of any task you were waiting on.",
+  );
+
+  // While a later episode is still open, the degraded notice labels the earlier window too.
+  const second = tracker();
+  second.health.observe(true, () => LOSS);
+  second.health.noteUndelivered({ reason: "no-sender" }, "watch", "absent");
+  second.tick(10);
+  second.health.observe(true, () => LOSS);
+  second.tick(10);
+  second.health.observe(false, () => ({ reason: "unbound" }));
+  assert.match(second.health.modelNotice() ?? "", /reason: unbound\), and no task or Watch event has been missed since then\. An earlier outage \(1970-01-01T00:16:40\.000Z to 1970-01-01T00:16:40\.010Z\) also missed 1 task or Watch event\(s\)/);
 });
 
 test("#822 events of a run that is no longer current are logged only, and never open an episode", () => {
@@ -145,7 +183,7 @@ test("#822 a faulting report sink, clock, or loss label never escapes", () => {
   });
   health.observe(true, () => LOSS);
   health.observe(false, () => { throw new Error("label"); });
-  health.noteUndelivered({ reason: "no-sender" }, "task");
+  health.noteUndelivered({ reason: "no-sender" }, "task", "absent");
   assert.match(health.modelNotice() ?? "", /reason: unclassified\), and 1 task or Watch event/);
 });
 
@@ -155,7 +193,7 @@ test("#822 reason codes are bounded lowercase kebab; human notices exist only fo
   assert.equal(nativeCallbackReasonCode("!!!"), "unclassified");
   assert.equal(nativeCallbackReasonCode(undefined), "unclassified");
   assert.match(nativeCallbackHumanNotice({ kind: "degraded", reason: "unbound", since: 0 }) ?? "", /^Subtask callbacks stopped reaching this conversation \(unbound\)/);
-  assert.match(nativeCallbackHumanNotice({ kind: "undelivered", reason: "no-sender", event: "task", episode: true, undelivered: 3 }) ?? "", /^3 subtask event\(s\) not delivered/);
+  assert.match(nativeCallbackHumanNotice({ kind: "undelivered", reason: "no-sender", event: "task", episode: true, undelivered: 3 }) ?? "", /^Subtask callbacks are still not reaching this conversation \(no-sender\): 3 event\(s\) not delivered so far\./);
   assert.equal(nativeCallbackHumanNotice({ kind: "uncertain", reason: "delivery-unknown", event: "task" }), undefined);
   assert.match(nativeCallbackHumanNotice({ kind: "restored", since: 0, until: 1, undelivered: 0 }) ?? "", /no events were missed/);
   assert.match(nativeCallbackHumanNotice({ kind: "restored", since: 0, until: 1, undelivered: 2 }) ?? "", /2 event\(s\) missed while they were down are not resent/);
@@ -324,7 +362,7 @@ test("#822 lane: a Claude sender lost mid-session is announced once, labelled by
   first.revoke();
   const degraded = texts(await inspect());
   assert.deepEqual(degraded.slice(0, -1), baseline, "the call's own result is unchanged");
-  assert.match(degraded.at(-1)!, /^Subtask callback delivery to this conversation is degraded: .*\(reason: dropped-conversation-changed\), and no task or Watch event has been missed yet\./);
+  assert.match(degraded.at(-1)!, /^Subtask callback delivery to this conversation is degraded: .*\(reason: dropped-conversation-changed\), and no task or Watch event has been missed since then\./);
   assert.deepEqual(reports.map(({ backend, rowId, slotId, report }) => [backend, rowId, slotId, report.kind]), [["claude", "row-a", "slot-a", "degraded"]]);
   assert.equal(reports[0]!.report.kind === "degraded" && reports[0]!.report.lostAt, 1234);
 
@@ -333,7 +371,7 @@ test("#822 lane: a Claude sender lost mid-session is announced once, labelled by
   assert.equal(sinks.length, 1);
   await assert.rejects(Promise.resolve(sinks[0]!(EVENT)), /no current inbox sender/);
   assert.deepEqual(reports.at(-1)!.report, { kind: "undelivered", reason: "unbound", event: "task", episode: true, undelivered: 1, since: (reports[0]!.report as { since: number }).since });
-  assert.match(texts(await inspect()).at(-1)!, /degraded: .*and 1 task or Watch event\(s\) were not delivered/, "repeated on every proved call");
+  assert.match(texts(await inspect()).at(-1)!, /degraded: .*and 1 task or Watch event\(s\) since then were not delivered/, "repeated on every proved call");
 
   senders.set("row-a", claudeSender(SESSION_A).sender);
   loss = undefined;
@@ -426,10 +464,16 @@ test("#822 lane: every Codex sink outcome reaches the tracker; a revoked run's e
   await assert.rejects(Promise.resolve(sink(WATCH_EVENT)), /outcome is unknown/);
   assert.deepEqual(kinds().slice(2), ["uncertain:delivery-unknown"], "an uncertain send is never a miss");
 
+  // A failed send with a still-current sender: proved results keep saying degraded.
+  for (const call of [1, 2]) {
+    assert.match(texts(await inspect()).at(-1)!, /degraded: .*\(reason: not-delivered-user-stopped\), and 1 task or Watch event\(s\) since then/, `result ${call}`);
+  }
+  assert.equal(reports.some(({ report }) => report.kind === "restored"), false, "currency alone never reports recovery from a failed send");
+
   current = false;
   await assert.rejects(Promise.resolve(sink(EVENT)), /no current verified callback sender/);
   assert.equal((reports.at(-1)!.report as { reason?: string }).reason, "successor-root");
-  assert.match(texts(await inspect()).at(-1)!, /degraded: .*\(reason: not-delivered-user-stopped\), and 2 task or Watch event\(s\) were not delivered/);
+  assert.match(texts(await inspect()).at(-1)!, /degraded: .*\(reason: not-delivered-user-stopped\), and 2 task or Watch event\(s\) since then were not delivered/);
 
   current = true;
   outcome = "sent";
@@ -440,4 +484,33 @@ test("#822 lane: every Codex sink outcome reaches the tracker; a revoked run's e
   owned.revoke();
   await assert.rejects(Promise.resolve(sink(EVENT)), /no longer current/);
   assert.deepEqual(reports.at(-1)!.report, { kind: "undelivered", reason: "run-not-current", event: "task", episode: false, undelivered: 0 });
+});
+
+test("#822 review: a sender seen only at proved discovery arms the tracker; its loss before any result or send is announced", async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  const reports: NativeManagedHostLaneCallbackReport[] = [];
+  const senders = new Map<string, NativeClaudeInboxSender>();
+  const armed = createNativeManagedHostLane(laneInput(scratch, {
+    claudeInbox: { senderFor: (rowId) => senders.get(rowId), lossFor: () => ({ reason: "dropped-session-end" }) },
+    onCallbackDelivery: (report) => { reports.push(report); },
+  }));
+  assert.equal(armed.status, "armed", JSON.stringify(armed));
+  if (armed.status !== "armed") return;
+  const drainArmed = armed.host.drain;
+  scratch.defer(() => drainArmed());
+  const { delegate } = armed.host.lane;
+  const claude = { rowId: "row-a", backend: "claude" as const, workspace: scratch.workspace, conversationId: SESSION_A };
+  const { run } = makeRun();
+
+  const live = claudeSender(SESSION_A);
+  senders.set("row-a", live.sender);
+  const listed = (await delegate.listTools(laneContext(claude, run))).map((tool) => tool.name);
+  assert.equal(listed.includes("SubtasksInspect"), true, "the proved listing is unchanged");
+  assert.equal(reports.length, 0);
+
+  live.revoke();
+  const result = texts(await delegate.callTool(laneContext(claude, run), { name: "SubtasksInspect", arguments: {} }));
+  assert.match(result.at(-1)!, /^Subtask callback delivery to this conversation is degraded: .*\(reason: dropped-session-end\)/);
+  assert.deepEqual(reports.map(({ report }) => report.kind), ["degraded"]);
 });

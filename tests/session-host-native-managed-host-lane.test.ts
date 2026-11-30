@@ -72,6 +72,7 @@ import type { NativeCliBackend } from "../src/session-host/session-backend";
 import type { SessionHostSpawnCapability } from "../src/session-host/spawn-capability";
 import { sessionSpawnToolDefinition } from "../src/session-host/spawn-tool";
 import { __test as mainTest, type SessionHostOptions } from "../src/session-host/main";
+import { SidebarController } from "../src/session-host/sidebar";
 import {
   createNativeManagedConversationOwner,
   type NativeManagedConversationOwnerOptions,
@@ -1506,6 +1507,8 @@ interface MainRun {
   laneInputs: NativeManagedHostLaneInput[];
   owners: ReturnType<typeof recordingOwners>;
   hostBroker: StatusBroker;
+  /** The real sidebar Main created, if any. */
+  sidebar(): SidebarController | undefined;
 }
 
 function nextTurn(): Promise<void> {
@@ -1536,6 +1539,7 @@ function startMain(root: Root, options: {
   hostBroker.dispose = async () => { events.push("broker.dispose"); await originalDispose(); };
   let captured: InstanceManagerOptions | undefined;
   let createdManager: InstanceManager | undefined;
+  let createdSidebar: SidebarController | undefined;
   const hostOptions: SessionHostOptions = {
     packageRoot: process.cwd(),
     stateRoot: join(root.root, "broker-root"),
@@ -1559,6 +1563,10 @@ function startMain(root: Root, options: {
     createTerminal: () => terminal as never,
     createObserver: () => observer as never,
     createWriter: () => new FakeWriter() as never,
+    createSidebar: (sidebarOptions) => {
+      createdSidebar = new SidebarController(sidebarOptions);
+      return createdSidebar;
+    },
     createSessionSetup: () => ({
       nativeSetup: true,
       nativeAgentDir: root.agentDir,
@@ -1598,7 +1606,7 @@ function startMain(root: Root, options: {
     reportError: (message) => reports.push(message),
   };
   const result = mainTest.runWithDependencies(hostOptions, dependencies);
-  return { result, terminal, observer, events, reports, managerOptions: () => captured, manager: () => createdManager, laneInputs, owners, hostBroker };
+  return { result, terminal, observer, events, reports, managerOptions: () => captured, manager: () => createdManager, laneInputs, owners, hostBroker, sidebar: () => createdSidebar };
 }
 
 async function mainReady(run: MainRun): Promise<InstanceManagerOptions> {
@@ -1683,7 +1691,16 @@ test("Main hands the real manager the native lane from host facts and drains its
   assert.deepEqual(input.codexCallback.lossFor?.("row-main"), { reason: "row-unknown" }, "#822: the loss label is the manager's own");
   // #822: a callback-delivery report is recorded in the private diagnostics log.
   assert.equal(typeof input.onCallbackDelivery, "function");
-  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "degraded", reason: "unbound", since: Date.now() } });
+  // A miss that opens an episode reports `degraded` and `undelivered` in one
+  // synchronous stretch; the rendered sidebar notice must still say the channel
+  // is degraded, not only the count.
+  const since = Date.now();
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "degraded", reason: "unbound", since } });
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "undelivered", reason: "unbound", event: "task", episode: true, undelivered: 1, since } });
+  const sidebar = run.sidebar();
+  assert.ok(sidebar, "Main created its sidebar");
+  const rendered = sidebar.renderRoster(400, 40).lines.join(" ").replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
+  assert.match(rendered, /Subtask callbacks are still not reaching this conversation \(unbound\): 1 event\(s\) not delivered so far\./);
   input.onCallbackDelivery!({ backend: "codex", rowId: "row-main", slotId: "slot-main", report: { kind: "uncertain", reason: "delivery-unknown", event: "task" } });
 
   // The manager's lane delegate is the composed one: a proved run dispatches canonically.
@@ -1727,6 +1744,7 @@ test("Main hands the real manager the native lane from host facts and drains its
     .filter((record) => record.category === "callback-delivery");
   assert.deepEqual(logged.map((record) => [record.instance, record.messageId, record.callback]), [
     ["row-main", "callback-degraded", { backend: "claude", reason: "unbound", since: (logged[0]!.callback as { since: string }).since }],
+    ["row-main", "callback-undelivered", { backend: "claude", reason: "unbound", event: "task", episode: true, undelivered: 1, since: (logged[0]!.callback as { since: string }).since }],
     ["row-main", "callback-uncertain", { backend: "codex", reason: "delivery-unknown", event: "task" }],
     // The started task's own exit-time event found no sender for this never-bound row:
     // logged, never announced.

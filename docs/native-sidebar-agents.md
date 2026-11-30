@@ -1288,8 +1288,13 @@ missing, or when an event is positively not delivered. The sidebar then shows
 one notice, plus an updated count for each event the conversation misses. Every
 managed or session tool result in that conversation ends with a short notice
 that callback delivery is degraded, when it stopped, its reason code, and how
-many events were missed. When the sender works again, the sidebar says so, and
-the next tool result says once how many events were missed. Missed events are
+many events were missed. A later send that reaches the conversation ends the
+episode. A sender that was missing and is current again also ends it, unless a
+send from a current sender failed during the episode: a current sender alone
+never proves that a failed transport recovered. The sidebar then says so, and
+the next tool result says once how many events were missed. Misses from an
+earlier outage that the model has not yet been told about are reported to it
+with that outage's own time window. Missed events are
 not resent or summarized, so check `SubtasksInspect` for the tasks you were
 waiting on. An outcome that is only uncertain is never counted as missed. A
 launch that never had a working sender keeps the "notification delivery is

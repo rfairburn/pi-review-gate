@@ -26,8 +26,14 @@
  *   promise: its Start/Add results already said delivery is unavailable, so its
  *   failures are logged but not announced.
  * - An episode starts when that channel is observed missing, or when an event
- *   is positively not delivered. It ends when the channel is observed current
- *   again or a later send reaches the endpoint.
+ *   is positively not delivered. A later send that reaches the endpoint always
+ *   ends it. Observing the sender current again ends it only while no send has
+ *   failed with a current sender during the episode: a current sender is
+ *   evidence that a missing one came back, never that a failed transport
+ *   recovered.
+ * - Counts and times in reports belong to one episode. Misses of an earlier
+ *   episode whose recovery the model has not read yet are carried into the
+ *   model's notice only, labelled with their own window.
  * - An unknown outcome is never counted as a miss and never starts an episode:
  *   it may have been delivered. It is logged only.
  * - Events of a run that is no longer current are logged only: they belong to a
@@ -39,6 +45,9 @@ import type { NativeCallbackSenderLoss } from "./instances";
 
 /** Which managed event a delivery attempt carried. */
 export type NativeCallbackDeliveryEvent = "task" | "watch";
+
+/** Why one event was not delivered: no current sender, or a current sender's send failed. */
+export type NativeCallbackMissCause = "absent" | "failed";
 
 /** One health transition or delivery failure, for the caller's log and notices. */
 export type NativeCallbackDeliveryHealthReport =
@@ -83,11 +92,17 @@ export interface NativeCallbackDeliveryHealth {
   /**
    * Record whether the run's sender is current right now. Only a caller that has
    * already proved the run current and its row still on the hold's slot calls
-   * this; `loss` is read only when a new episode starts.
+   * this; `loss` is read only when a new episode starts. A current sender arms
+   * the tracker and ends an episode opened by absence alone, never one in which
+   * a current sender's send failed.
    */
   observe(current: boolean, loss: () => NativeCallbackSenderLoss): void;
-  /** One event of the CURRENT run was positively not delivered. */
-  noteUndelivered(loss: NativeCallbackSenderLoss, event: NativeCallbackDeliveryEvent): void;
+  /**
+   * One event of the CURRENT run was positively not delivered. `cause` is
+   * `absent` when no current sender existed for it, `failed` when a current
+   * sender's send was refused or not delivered.
+   */
+  noteUndelivered(loss: NativeCallbackSenderLoss, event: NativeCallbackDeliveryEvent, cause: NativeCallbackMissCause): void;
   /** One event belonged to a run that is no longer current; logged only. */
   noteStale(loss: NativeCallbackSenderLoss, event: NativeCallbackDeliveryEvent): void;
   /** One send's outcome is unknown; logged only. */
@@ -124,20 +139,46 @@ function isoOf(epochMs: number): string {
   }
 }
 
+/** Misses of earlier episodes the model has not read about yet, with their own window. */
+export interface NativeCallbackEarlierMisses {
+  readonly since: number;
+  readonly until: number;
+  readonly undelivered: number;
+}
+
+function earlierSentence(earlier: NativeCallbackEarlierMisses | undefined): string {
+  return earlier === undefined
+    ? ""
+    : ` An earlier outage (${isoOf(earlier.since)} to ${isoOf(earlier.until)}) also missed ${earlier.undelivered} task or Watch event(s), which are not resent.`;
+}
+
 /** The model notice while a degraded episode lasts. */
-export function nativeCallbackDegradedModelNotice(since: number, reason: string, undelivered: number): string {
+export function nativeCallbackDegradedModelNotice(
+  since: number,
+  reason: string,
+  undelivered: number,
+  earlier?: NativeCallbackEarlierMisses,
+): string {
   const missed = undelivered === 0
-    ? "no task or Watch event has been missed yet"
-    : `${undelivered} task or Watch event(s) were not delivered and will not be resent`;
-  return `Subtask callback delivery to this conversation is degraded: it stopped working at ${isoOf(since)} (reason: ${reason}), and ${missed}. Until it recovers, task completion, failure, conflict, recovery, and Watch checkpoints will not trigger turns here; the tasks themselves continue normally. Check progress with SubtasksInspect instead of waiting for a notification.`;
+    ? "no task or Watch event has been missed since then"
+    : `${undelivered} task or Watch event(s) since then were not delivered and will not be resent`;
+  return `Subtask callback delivery to this conversation is degraded: it stopped working at ${isoOf(since)} (reason: ${reason}), and ${missed}.${earlierSentence(earlier)} Until it recovers, task completion, failure, conflict, recovery, and Watch checkpoints will not trigger turns here; the tasks themselves continue normally. Check progress with SubtasksInspect instead of waiting for a notification.`;
 }
 
 /** The one-shot model notice after an episode ends. */
-export function nativeCallbackRestoredModelNotice(since: number, until: number, undelivered: number): string {
+export function nativeCallbackRestoredModelNotice(
+  since: number,
+  until: number,
+  undelivered: number,
+  earlier?: NativeCallbackEarlierMisses,
+): string {
   const missed = undelivered === 0
     ? "no task or Watch event was missed"
-    : `${undelivered} task or Watch event(s) were not delivered and are not resent: check SubtasksInspect for the current state of any task you were waiting on`;
-  return `Subtask callback delivery to this conversation works again. While it was down (${isoOf(since)} to ${isoOf(until)}), ${missed}.`;
+    : `${undelivered} task or Watch event(s) were not delivered and are not resent`;
+  const check = undelivered > 0 || earlier !== undefined
+    ? " Check SubtasksInspect for the current state of any task you were waiting on."
+    : "";
+  return `Subtask callback delivery to this conversation works again. While it was down (${isoOf(since)} to ${isoOf(until)}), ${missed}.${earlierSentence(earlier)}${check}`;
 }
 
 /** The human sidebar notice for one report, or undefined when it is log-only. */
@@ -147,7 +188,7 @@ export function nativeCallbackHumanNotice(report: NativeCallbackDeliveryHealthRe
       return `Subtask callbacks stopped reaching this conversation (${report.reason}). Tasks keep running; the model is told on its next managed tool call. Check task state with SubtasksInspect.`;
     case "undelivered":
       return report.episode
-        ? `${report.undelivered} subtask event(s) not delivered to this conversation (${report.reason}). Tasks keep running; check SubtasksInspect.`
+        ? `Subtask callbacks are still not reaching this conversation (${report.reason}): ${report.undelivered} event(s) not delivered so far. Tasks keep running; the model is told on its next managed tool call. Check task state with SubtasksInspect.`
         : undefined;
     case "restored":
       return report.undelivered === 0
@@ -161,10 +202,25 @@ export function nativeCallbackHumanNotice(report: NativeCallbackDeliveryHealthRe
 interface Episode {
   readonly since: number;
   readonly reason: string;
-  /** Misses carried over from an earlier episode whose restored notice the model never saw. */
-  readonly carried: number;
+  /** Misses of earlier episodes whose recovery the model never read (model text only). */
+  readonly earlier: NativeCallbackEarlierMisses | undefined;
   undelivered: number;
+  /** A current sender's send failed during this episode: only a later successful send ends it. */
+  transportFailed: boolean;
   modelTold: boolean;
+}
+
+interface Restored extends NativeCallbackEarlierMisses {
+  readonly earlier: NativeCallbackEarlierMisses | undefined;
+}
+
+/** One window covering an unread recovery and anything it already carried. */
+function foldEarlier(restored: Restored | undefined): NativeCallbackEarlierMisses | undefined {
+  if (restored === undefined) return undefined;
+  const { earlier } = restored;
+  const undelivered = restored.undelivered + (earlier?.undelivered ?? 0);
+  if (undelivered === 0) return undefined;
+  return { since: earlier?.since ?? restored.since, until: restored.until, undelivered };
 }
 
 export function createNativeCallbackDeliveryHealth(options: NativeCallbackDeliveryHealthOptions): NativeCallbackDeliveryHealth {
@@ -185,16 +241,17 @@ export function createNativeCallbackDeliveryHealth(options: NativeCallbackDelive
   };
   let armed = false;
   let episode: Episode | undefined;
-  let restored: { readonly since: number; readonly until: number; readonly undelivered: number } | undefined;
+  let restored: Restored | undefined;
 
   const begin = (loss: NativeCallbackSenderLoss): Episode => {
     const since = now();
     const reason = nativeCallbackReasonCode(loss.reason);
-    // A restored notice the model has not seen yet folds into the new episode,
-    // so its misses are never lost from the model's view.
-    const carried = restored?.undelivered ?? 0;
+    // A recovery the model has not read yet is carried into the new episode's
+    // model text, in its own window, so its misses are never lost from the
+    // model's view; reports keep counting this episode only.
+    const earlier = foldEarlier(restored);
     restored = undefined;
-    episode = { since, reason, carried, undelivered: 0, modelTold: false };
+    episode = { since, reason, earlier, undelivered: 0, transportFailed: false, modelTold: false };
     const lostAt = typeof loss.lostAt === "number" && Number.isFinite(loss.lostAt) ? loss.lostAt : undefined;
     emit({ kind: "degraded", reason, since, ...(lostAt === undefined ? {} : { lostAt }) });
     return episode;
@@ -205,15 +262,17 @@ export function createNativeCallbackDeliveryHealth(options: NativeCallbackDelive
     if (ended === undefined) return;
     episode = undefined;
     const until = now();
-    const undelivered = ended.carried + ended.undelivered;
-    emit({ kind: "restored", since: ended.since, until, undelivered });
-    if (ended.modelTold || undelivered > 0) restored = { since: ended.since, until, undelivered };
+    emit({ kind: "restored", since: ended.since, until, undelivered: ended.undelivered });
+    if (ended.modelTold || ended.undelivered > 0 || ended.earlier !== undefined) {
+      restored = { since: ended.since, until, undelivered: ended.undelivered, earlier: ended.earlier };
+    }
   };
 
   return Object.freeze({
     observe(current: boolean, loss: () => NativeCallbackSenderLoss): void {
       if (current) {
-        end();
+        // A current sender proves only that a missing one is back.
+        if (episode?.transportFailed !== true) end();
         return;
       }
       if (!armed || episode !== undefined) return;
@@ -225,15 +284,19 @@ export function createNativeCallbackDeliveryHealth(options: NativeCallbackDelive
       }
       begin(label);
     },
-    noteUndelivered(loss: NativeCallbackSenderLoss, event: NativeCallbackDeliveryEvent): void {
+    noteUndelivered(loss: NativeCallbackSenderLoss, event: NativeCallbackDeliveryEvent, cause: NativeCallbackMissCause): void {
       const reason = nativeCallbackReasonCode(loss.reason);
+      // A current sender whose send failed proves the channel worked, even if
+      // no send had reached the endpoint yet.
+      if (cause === "failed") armed = true;
       if (!armed) {
         emit({ kind: "undelivered", reason, event, episode: false, undelivered: 0 });
         return;
       }
       const current = episode ?? begin(loss);
       current.undelivered += 1;
-      emit({ kind: "undelivered", reason, event, episode: true, undelivered: current.carried + current.undelivered, since: current.since });
+      if (cause === "failed") current.transportFailed = true;
+      emit({ kind: "undelivered", reason, event, episode: true, undelivered: current.undelivered, since: current.since });
     },
     noteStale(loss: NativeCallbackSenderLoss, event: NativeCallbackDeliveryEvent): void {
       emit({ kind: "undelivered", reason: nativeCallbackReasonCode(loss.reason), event, episode: false, undelivered: 0 });
@@ -247,11 +310,11 @@ export function createNativeCallbackDeliveryHealth(options: NativeCallbackDelive
     modelNotice(): string | undefined {
       if (episode !== undefined) {
         episode.modelTold = true;
-        return nativeCallbackDegradedModelNotice(episode.since, episode.reason, episode.carried + episode.undelivered);
+        return nativeCallbackDegradedModelNotice(episode.since, episode.reason, episode.undelivered, episode.earlier);
       }
       const ended = restored;
       restored = undefined;
-      return ended === undefined ? undefined : nativeCallbackRestoredModelNotice(ended.since, ended.until, ended.undelivered);
+      return ended === undefined ? undefined : nativeCallbackRestoredModelNotice(ended.since, ended.until, ended.undelivered, ended.earlier);
     },
   });
 }

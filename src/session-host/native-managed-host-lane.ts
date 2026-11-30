@@ -141,8 +141,8 @@
  *
  * Lost-sender disclosure (#822). Each hold with a sink also gets one
  * {@linkcode NativeCallbackDeliveryHealth} tracker. The sink reports every
- * attempt's outcome to it, and every proved managed or session tool call of a
- * held run observes the sink's `current` predicate first. A channel that was
+ * attempt's outcome to it, and every proved listing and every proved managed or
+ * session tool call of a held run observes the sink's `current` predicate. A channel that was
  * observed working and is then missing, or that positively fails an event,
  * starts a degraded episode: the host's `onCallbackDelivery` receives each
  * report (for its private diagnostics log and sidebar notice), and the tool
@@ -925,12 +925,12 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       }
       const sender = currentSender(inbox, rowId, conversationId);
       if (sender === undefined) {
-        health.noteUndelivered(loss(), kind);
+        health.noteUndelivered(loss(), kind, "absent");
         throw new Error("session-host: the Claude run has no current inbox sender for its conversation; nothing was sent");
       }
       const result = await sendClaudeInboxMessage(sender.capability, event.content, { signal: run.signal });
       if (result.disposition === "refused") {
-        if (runCurrent(run)) health.noteUndelivered({ reason: `inbox-refused-${result.reason}` }, kind);
+        if (runCurrent(run)) health.noteUndelivered({ reason: `inbox-refused-${result.reason}` }, kind, "failed");
         else health.noteStale({ reason: `inbox-refused-${result.reason}` }, kind);
         throw new Error(`session-host: the Claude inbox refused the send (${result.reason}); nothing was sent`);
       }
@@ -984,7 +984,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       }
       const sender = currentCodexSender(callback, rowId, conversationId);
       if (sender === undefined || (pinned !== undefined && sender !== pinned)) {
-        health.noteUndelivered(sender === undefined ? loss() : { reason: "sender-replaced" }, kind);
+        health.noteUndelivered(sender === undefined ? loss() : { reason: "sender-replaced" }, kind, "absent");
         throw new Error("session-host: the Codex run has no current verified callback sender for its root thread; nothing was sent");
       }
       pinned = sender;
@@ -999,7 +999,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
           : result.route === "transport-unavailable"
             ? result.code
             : result.outcome.route === "declined" ? result.outcome.reason : result.outcome.route;
-        if (runCurrent(run)) health.noteUndelivered({ reason: `not-delivered-${String(reason)}` }, kind);
+        if (runCurrent(run)) health.noteUndelivered({ reason: `not-delivered-${String(reason)}` }, kind, "failed");
         else health.noteStale({ reason: `not-delivered-${String(reason)}` }, kind);
         throw new Error(`session-host: the Codex callback was not delivered (${reason}); nothing is pending`);
       }
@@ -1112,12 +1112,12 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   };
 
   /**
-   * #822: for a proved call of a run whose hold has a sink, observe the sink's
-   * own `current` predicate (only while the run is current and its runtime row
-   * still resolves to the hold's slot) and return the tracker's model notice.
-   * Acquires nothing; a run without a hold or sink has no notice. Never throws.
+   * #822: for a proved request of a run whose hold has a sink, observe the
+   * sink's own `current` predicate (only while the run is current and its
+   * runtime row still resolves to the hold's slot) and return that delivery.
+   * Acquires nothing; a run without a hold or sink observes nothing. Never throws.
    */
-  const deliveryNotice = (context: NativeMcpLaneContext): string | undefined => {
+  const observeDelivery = (context: NativeMcpLaneContext): RunDelivery | undefined => {
     try {
       const run = provedRun(context);
       const binding = run === undefined ? undefined : holds.get(run);
@@ -1127,7 +1127,16 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         return undefined;
       }
       delivery.health.observe(delivery.current(), delivery.loss);
-      return delivery.health.modelNotice();
+      return delivery;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** #822: observe, then the tracker's model notice for this call's result. Never throws. */
+  const deliveryNotice = (context: NativeMcpLaneContext): string | undefined => {
+    try {
+      return observeDelivery(context)?.health.modelNotice();
     } catch {
       return undefined;
     }
@@ -1193,7 +1202,13 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   // #822: every proved call result (managed or session tool) carries the held
   // run's lost-sender notice, if any; the call itself is unchanged.
   const disclosingDelegate: NativeMcpLaneDelegate = Object.freeze({
-    listTools: (context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> => delegate.listTools(context),
+    // A proved listing observes too (it can expose Watch from a live sender), so a
+    // sender seen only at discovery arms the tracker; the listing is unchanged.
+    async listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> {
+      const tools = await delegate.listTools(context);
+      observeDelivery(context);
+      return tools;
+    },
     async callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined> {
       const result = await delegate.callTool(context, call);
       return result === undefined ? undefined : withModelNotice(result, deliveryNotice(context));

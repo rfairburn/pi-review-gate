@@ -90,6 +90,11 @@ export type NativeCallbackDeliveryHealthReport =
 
 export interface NativeCallbackDeliveryHealth {
   /**
+   * Record that a current sender was already proved (for example, by the Watch
+   * check of a proved listing) without declaring recovery from anything.
+   */
+  arm(): void;
+  /**
    * Record whether the run's sender is current right now. Only a caller that has
    * already proved the run current and its row still on the hold's slot calls
    * this; `loss` is read only when a new episode starts. A current sender arms
@@ -139,17 +144,22 @@ function isoOf(epochMs: number): string {
   }
 }
 
-/** Misses of earlier episodes the model has not read about yet, with their own window. */
+/** Unread misses of earlier episodes and the bounds of the outages that contributed them. */
 export interface NativeCallbackEarlierMisses {
   readonly since: number;
   readonly until: number;
   readonly undelivered: number;
+  /** The window covers more than one miss-bearing outage, not one continuous one. */
+  readonly spansMultipleOutages?: true;
 }
 
 function earlierSentence(earlier: NativeCallbackEarlierMisses | undefined): string {
-  return earlier === undefined
-    ? ""
-    : ` An earlier outage (${isoOf(earlier.since)} to ${isoOf(earlier.until)}) also missed ${earlier.undelivered} task or Watch event(s), which are not resent.`;
+  if (earlier === undefined) return "";
+  const window = `${isoOf(earlier.since)} to ${isoOf(earlier.until)}`;
+  const source = earlier.spansMultipleOutages === true
+    ? `Earlier outages within ${window} together`
+    : `An earlier outage (${window}) also`;
+  return ` ${source} missed ${earlier.undelivered} task or Watch event(s), which are not resent.`;
 }
 
 /** The model notice while a degraded episode lasts. */
@@ -184,16 +194,18 @@ export function nativeCallbackRestoredModelNotice(
 /** The human sidebar notice for one report, or undefined when it is log-only. */
 export function nativeCallbackHumanNotice(report: NativeCallbackDeliveryHealthReport): string | undefined {
   switch (report.kind) {
+    // Short, with no reason code: the docked roster is narrow. Reason codes stay
+    // in the diagnostics log and the model's notice.
     case "degraded":
-      return `Subtask callbacks stopped reaching this conversation (${report.reason}). Tasks keep running; the model is told on its next managed tool call. Check task state with SubtasksInspect.`;
+      return "Subtask callbacks degraded. Tasks keep running; check SubtasksInspect.";
     case "undelivered":
       return report.episode
-        ? `Subtask callbacks are still not reaching this conversation (${report.reason}): ${report.undelivered} event(s) not delivered so far. Tasks keep running; the model is told on its next managed tool call. Check task state with SubtasksInspect.`
+        ? `Subtask callbacks still degraded: ${report.undelivered} event(s) missed. Tasks keep running; check SubtasksInspect.`
         : undefined;
     case "restored":
       return report.undelivered === 0
-        ? "Subtask callbacks reach this conversation again; no events were missed."
-        : `Subtask callbacks reach this conversation again; ${report.undelivered} event(s) missed while they were down are not resent. Check SubtasksInspect.`;
+        ? "Subtask callbacks work again; no events were missed."
+        : `Subtask callbacks work again; ${report.undelivered} missed event(s) are not resent. Check SubtasksInspect.`;
     case "uncertain":
       return undefined;
   }
@@ -214,13 +226,21 @@ interface Restored extends NativeCallbackEarlierMisses {
   readonly earlier: NativeCallbackEarlierMisses | undefined;
 }
 
-/** One window covering an unread recovery and anything it already carried. */
+/**
+ * The unread history after one more recovery: a missless outage leaves the
+ * existing window unchanged; a miss-bearing one extends it and, when combined
+ * with an earlier one, marks it as spanning several outages.
+ */
 function foldEarlier(restored: Restored | undefined): NativeCallbackEarlierMisses | undefined {
   if (restored === undefined) return undefined;
   const { earlier } = restored;
-  const undelivered = restored.undelivered + (earlier?.undelivered ?? 0);
-  if (undelivered === 0) return undefined;
-  return { since: earlier?.since ?? restored.since, until: restored.until, undelivered };
+  if (restored.undelivered === 0) return earlier;
+  return {
+    since: earlier?.since ?? restored.since,
+    until: restored.until,
+    undelivered: restored.undelivered + (earlier?.undelivered ?? 0),
+    ...(earlier === undefined ? {} : { spansMultipleOutages: true as const }),
+  };
 }
 
 export function createNativeCallbackDeliveryHealth(options: NativeCallbackDeliveryHealthOptions): NativeCallbackDeliveryHealth {
@@ -269,6 +289,9 @@ export function createNativeCallbackDeliveryHealth(options: NativeCallbackDelive
   };
 
   return Object.freeze({
+    arm(): void {
+      armed = true;
+    },
     observe(current: boolean, loss: () => NativeCallbackSenderLoss): void {
       if (current) {
         // A current sender proves only that a missing one is back.

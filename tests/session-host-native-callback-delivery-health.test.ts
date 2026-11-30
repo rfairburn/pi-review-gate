@@ -157,6 +157,35 @@ test("#822 review: counts stay in their own episode; unread earlier misses reach
     "Subtask callback delivery to this conversation works again. While it was down (1970-01-01T00:16:40.020Z to 1970-01-01T00:16:40.030Z), no task or Watch event was missed. An earlier outage (1970-01-01T00:16:40.000Z to 1970-01-01T00:16:40.010Z) also missed 1 task or Watch event(s), which are not resent. Check SubtasksInspect for the current state of any task you were waiting on.",
   );
 
+  // A third outage after the unread zero-miss second keeps the first outage's own window.
+  const third = tracker();
+  third.health.observe(true, () => LOSS);
+  third.health.observe(false, () => LOSS); // 1_000_000
+  third.health.noteUndelivered({ reason: "no-sender" }, "task", "absent");
+  third.tick(10);
+  third.health.observe(true, () => LOSS); // 1_000_010
+  third.tick(10);
+  third.health.observe(false, () => LOSS); // 1_000_020, no miss
+  third.tick(10);
+  third.health.observe(true, () => LOSS); // 1_000_030
+  third.tick(10);
+  third.health.observe(false, () => ({ reason: "unbound" })); // 1_000_040
+  assert.match(third.health.modelNotice() ?? "", /An earlier outage \(1970-01-01T00:16:40\.000Z to 1970-01-01T00:16:40\.010Z\) also missed 1 task or Watch event\(s\)/);
+
+  // Two miss-bearing earlier outages are labelled as several outages, not one.
+  const several = tracker();
+  several.health.observe(true, () => LOSS);
+  several.health.noteUndelivered({ reason: "no-sender" }, "task", "absent"); // 1_000_000
+  several.tick(10);
+  several.health.observe(true, () => LOSS); // 1_000_010
+  several.tick(10);
+  several.health.noteUndelivered({ reason: "no-sender" }, "watch", "absent"); // 1_000_020
+  several.tick(10);
+  several.health.observe(true, () => LOSS); // 1_000_030
+  several.tick(10);
+  several.health.observe(false, () => ({ reason: "unbound" }));
+  assert.match(several.health.modelNotice() ?? "", /Earlier outages within 1970-01-01T00:16:40\.000Z to 1970-01-01T00:16:40\.030Z together missed 2 task or Watch event\(s\)/);
+
   // While a later episode is still open, the degraded notice labels the earlier window too.
   const second = tracker();
   second.health.observe(true, () => LOSS);
@@ -192,11 +221,11 @@ test("#822 reason codes are bounded lowercase kebab; human notices exist only fo
   assert.equal(nativeCallbackReasonCode("x".repeat(200)).length, 64);
   assert.equal(nativeCallbackReasonCode("!!!"), "unclassified");
   assert.equal(nativeCallbackReasonCode(undefined), "unclassified");
-  assert.match(nativeCallbackHumanNotice({ kind: "degraded", reason: "unbound", since: 0 }) ?? "", /^Subtask callbacks stopped reaching this conversation \(unbound\)/);
-  assert.match(nativeCallbackHumanNotice({ kind: "undelivered", reason: "no-sender", event: "task", episode: true, undelivered: 3 }) ?? "", /^Subtask callbacks are still not reaching this conversation \(no-sender\): 3 event\(s\) not delivered so far\./);
+  assert.equal(nativeCallbackHumanNotice({ kind: "degraded", reason: "unbound", since: 0 }), "Subtask callbacks degraded. Tasks keep running; check SubtasksInspect.");
+  assert.equal(nativeCallbackHumanNotice({ kind: "undelivered", reason: "no-sender", event: "task", episode: true, undelivered: 3 }), "Subtask callbacks still degraded: 3 event(s) missed. Tasks keep running; check SubtasksInspect.");
   assert.equal(nativeCallbackHumanNotice({ kind: "uncertain", reason: "delivery-unknown", event: "task" }), undefined);
   assert.match(nativeCallbackHumanNotice({ kind: "restored", since: 0, until: 1, undelivered: 0 }) ?? "", /no events were missed/);
-  assert.match(nativeCallbackHumanNotice({ kind: "restored", since: 0, until: 1, undelivered: 2 }) ?? "", /2 event\(s\) missed while they were down are not resent/);
+  assert.match(nativeCallbackHumanNotice({ kind: "restored", since: 0, until: 1, undelivered: 2 }) ?? "", /2 missed event\(s\) are not resent/);
 });
 
 test("#822 the diagnostics record carries only fixed codes, counts, and times", () => {
@@ -503,13 +532,20 @@ test("#822 review: a sender seen only at proved discovery arms the tracker; its 
   const claude = { rowId: "row-a", backend: "claude" as const, workspace: scratch.workspace, conversationId: SESSION_A };
   const { run } = makeRun();
 
+  // The sender is withdrawn in the microtask right after the listing's own Watch
+  // check saw it current: before the tracker's fresh read.
   const live = claudeSender(SESSION_A);
-  senders.set("row-a", live.sender);
+  senders.set("row-a", Object.freeze({
+    ...live.sender,
+    isCurrent: () => {
+      const current = live.sender.isCurrent();
+      if (current) queueMicrotask(live.revoke);
+      return current;
+    },
+  }));
   const listed = (await delegate.listTools(laneContext(claude, run))).map((tool) => tool.name);
-  assert.equal(listed.includes("SubtasksInspect"), true, "the proved listing is unchanged");
-  assert.equal(reports.length, 0);
+  assert.ok(listed.includes("SubtasksWatch"), "the listing's Watch check saw the live sender");
 
-  live.revoke();
   const result = texts(await delegate.callTool(laneContext(claude, run), { name: "SubtasksInspect", arguments: {} }));
   assert.match(result.at(-1)!, /^Subtask callback delivery to this conversation is degraded: .*\(reason: dropped-session-end\)/);
   assert.deepEqual(reports.map(({ report }) => report.kind), ["degraded"]);

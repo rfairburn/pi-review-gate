@@ -1292,9 +1292,11 @@ many events were missed. A later send that reaches the conversation ends the
 episode. A sender that was missing and is current again also ends it, unless a
 send from a current sender failed during the episode: a current sender alone
 never proves that a failed transport recovered. The sidebar then says so, and
-the next tool result says once how many events were missed. Misses from an
-earlier outage that the model has not yet been told about are reported to it
-with that outage's own time window. Missed events are
+the next tool result says once how many events were missed. Misses from
+earlier outages that the model has not yet been told about are labelled
+separately, with either that outage's own window or the range covering several
+earlier outages. The sidebar notices are kept short for the narrow roster; the
+reason code appears in the model's notice and the diagnostics log. Missed events are
 not resent or summarized, so check `SubtasksInspect` for the tasks you were
 waiting on. An outcome that is only uncertain is never counted as missed. A
 launch that never had a working sender keeps the "notification delivery is

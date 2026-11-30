@@ -11107,11 +11107,14 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
             }
             const notice = nativeCallbackHumanNotice(report);
             if (notice === undefined || shutdownRequested) return;
-            const text = `${backend === "claude" ? "Claude Code" : "Codex"} row ${printableRosterRow(slotId)}: ${notice}`;
+            const label = backend === "claude" ? "Claude Code" : "Codex";
+            const row = printableRosterRow(slotId);
             if (sidebar) {
-              sidebar.showError(text);
+              // The docked roster wraps by word and refuses any word wider than
+              // its pane, so the sidebar gets a short row reference.
+              sidebar.showError(`${label} row ${row.slice(0, 13)}: ${notice}`);
               scheduleRedraw();
-            } else safeReport(dependencies, text);
+            } else safeReport(dependencies, `${label} row ${row}: ${notice}`);
           },
           settings: {
             env: snapshot.env,

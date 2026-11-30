@@ -176,6 +176,7 @@ import { realpathSync } from "node:fs";
 import { externalAgentCatalog, externalAgentSupportsExecution, resolvedWorkerResources, type ReviewGateConfig } from "../config";
 import type { HostActivityCensus, HostActivityCensusRead } from "../execution/background-controller";
 import { sharedManagedToolDescriptor, type SharedManagedToolAction } from "../execution/tool";
+import { EXECUTION_TOOL_NAMES } from "../execution/tool-names";
 import { SESSION_HOSTS_TOOL_NAME, sessionHostsToolMetadata } from "./hosts-tool";
 import type { ManagedNativeEvent, ManagedNativeEventSink } from "../execution/wake-delivery";
 import {
@@ -1117,7 +1118,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
    * runtime row still resolves to the hold's slot) and return that delivery.
    * Acquires nothing; a run without a hold or sink observes nothing. Never throws.
    */
-  const observeDelivery = (context: NativeMcpLaneContext): RunDelivery | undefined => {
+  const observeDelivery = (context: NativeMcpLaneContext, provedWatch = false): RunDelivery | undefined => {
     try {
       const run = provedRun(context);
       const binding = run === undefined ? undefined : holds.get(run);
@@ -1126,6 +1127,9 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         || !runCurrent(run) || slotOf(binding.rowId) !== binding.slotId) {
         return undefined;
       }
+      // A Watch entry in the owner's own proved listing already proved a current
+      // sender: that arms the tracker even if the sender is gone by the fresh read.
+      if (provedWatch) delivery.health.arm();
       delivery.health.observe(delivery.current(), delivery.loss);
       return delivery;
     } catch {
@@ -1206,7 +1210,13 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     // sender seen only at discovery arms the tracker; the listing is unchanged.
     async listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> {
       const tools = await delegate.listTools(context);
-      observeDelivery(context);
+      let provedWatch = false;
+      try {
+        provedWatch = tools.some((tool) => tool.name === EXECUTION_TOOL_NAMES.watch);
+      } catch {
+        provedWatch = false;
+      }
+      observeDelivery(context, provedWatch);
       return tools;
     },
     async callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined> {

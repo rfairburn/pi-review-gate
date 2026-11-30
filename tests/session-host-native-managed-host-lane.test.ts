@@ -1694,13 +1694,15 @@ test("Main hands the real manager the native lane from host facts and drains its
   // A miss that opens an episode reports `degraded` and `undelivered` in one
   // synchronous stretch; the rendered sidebar notice must still say the channel
   // is degraded, not only the count.
+  // A production-shaped slot (a UUID) at the docked roster's real width.
   const since = Date.now();
-  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "degraded", reason: "unbound", since } });
-  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "undelivered", reason: "unbound", event: "task", episode: true, undelivered: 1, since } });
+  const slotId = "1d6f2b9e-3c4a-4e5f-9a0b-1c2d3e4f5a6b";
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId, report: { kind: "degraded", reason: "unbound", since } });
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId, report: { kind: "undelivered", reason: "unbound", event: "task", episode: true, undelivered: 1, since } });
   const sidebar = run.sidebar();
   assert.ok(sidebar, "Main created its sidebar");
-  const rendered = sidebar.renderRoster(400, 40).lines.join(" ").replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
-  assert.match(rendered, /Subtask callbacks are still not reaching this conversation \(unbound\): 1 event\(s\) not delivered so far\./);
+  const rendered = sidebar.renderRoster(35, 24).lines.join(" ").replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ");
+  assert.match(rendered, /Claude Code row 1d6f2b9e-3c4a: Subtask callbacks still degraded: 1 event\(s\) missed\./);
   input.onCallbackDelivery!({ backend: "codex", rowId: "row-main", slotId: "slot-main", report: { kind: "uncertain", reason: "delivery-unknown", event: "task" } });
 
   // The manager's lane delegate is the composed one: a proved run dispatches canonically.

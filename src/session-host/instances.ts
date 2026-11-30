@@ -3123,6 +3123,19 @@ interface OwnedNativeWindowsClaudeCallback {
 	/** Highest supervisor candidate sequence ever taken for a bind; never reused. */
 	spentSequence: number;
 	/**
+	 * #839: the one rebind entitlement, as the session it is pinned to. Only a sender
+	 * minted from a hook-paired bind (an authenticated root `SessionStart` plus its
+	 * candidate) creates it; a rebound sender keeps the one it was repaired under.
+	 * Every root start, conversation change or end, and revocation clears it.
+	 * Correlation state only: no endpoint, no token, never published.
+	 */
+	rebindSessionId?: string;
+	/** #839: REOFFER rebinds started on this run, in total and per conversation. */
+	rebindsStarted?: number;
+	rebindsBySession?: Map<string, number>;
+	/** #839: when the last REOFFER rebind started (`performance.now()`). */
+	lastRebindAt?: number;
+	/**
 	 * The ONE authenticated root `SessionStart` the observer received while this
 	 * slot's run was still starting (before positive child establishment), when the
 	 * manager could not yet accept its identity. It is finished only by the observer's
@@ -3143,6 +3156,16 @@ const WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS = WINDOWS_CLAUDE_HOOK_RELAY_BUDGET_
 
 /** #682: re-read interval of the transport's synchronous candidate observation inside that wait. */
 const WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS = 20;
+
+/**
+ * #839: bounds of the REOFFER repair of a dropped Windows sender. A run starts at
+ * most this many rebinds per conversation and in total, each at least one
+ * correlation window after the previous one. Past them the row waits for the next
+ * root `SessionStart`, as before.
+ */
+const WINDOWS_CLAUDE_REBINDS_PER_SESSION = 2;
+const WINDOWS_CLAUDE_REBINDS_PER_RUN = 4;
+const WINDOWS_CLAUDE_REBIND_SPACING_MS = WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
 
 /** Abortable bounded wait used only by the callback correlation. */
 function windowsCallbackPause(ms: number, signal: AbortSignal): Promise<void> {
@@ -3172,6 +3195,18 @@ function windowsCallbackPause(ms: number, signal: AbortSignal): Promise<void> {
 function windowsCallbackOutcomeRevokes(outcome: NativeWindowsClaudeCustodySendOutcome): boolean {
 	if (outcome.status === "not-sent") return outcome.code === "custody" || outcome.code === "peer" || outcome.code === "stale";
 	return outcome.status === "unknown" && outcome.code !== "cancelled";
+}
+
+/**
+ * #839: the revoking outcomes a REOFFER may repair: the inbox server was not proved
+ * to be the child at write time (`peer`), or the write itself was uncertain. Every
+ * other revoking outcome stays terminal: `custody` (the child or job proof failed),
+ * `stale` (a newer candidate exists, and its own wait is the repair), and an
+ * unsettled write, transport failure, or timeout (the lane is not safe to reuse).
+ */
+function windowsCallbackOutcomeRepairable(outcome: NativeWindowsClaudeCustodySendOutcome): boolean {
+	return (outcome.status === "not-sent" && outcome.code === "peer")
+		|| (outcome.status === "unknown" && outcome.code === "write-uncertain");
 }
 
 /**
@@ -6878,6 +6913,7 @@ export class InstanceManager {
 				if (inbox.binding !== undefined && event.session_id === inbox.binding.sessionId) {
 					this.#dropClaudeInboxBinding(inbox);
 				}
+				this.#endWindowsClaudeRebindEntitlement(inbox, (sessionId) => sessionId === event.session_id);
 			}
 			// #682: a later root SessionStart supersedes a Windows callback start deferred
 			// to readiness (a new one may replace it below); a root SessionEnd closes only
@@ -7093,6 +7129,7 @@ export class InstanceManager {
 			// Windows candidate wait (#839).
 			this.#cancelWindowsClaudeCallbackAttempt(run.claudeInbox);
 			this.#dropClaudeInboxBinding(run.claudeInbox);
+			this.#endWindowsClaudeRebindEntitlement(run.claudeInbox, () => true);
 			if (record.nativeConversationId === undefined) {
 				return true;
 			}
@@ -7127,6 +7164,7 @@ export class InstanceManager {
 		if (inbox?.binding !== undefined && inbox.binding.sessionId !== conversationId) {
 			this.#dropClaudeInboxBinding(inbox);
 		}
+		this.#endWindowsClaudeRebindEntitlement(inbox, (sessionId) => sessionId !== conversationId);
 		if (inbox?.dispatch !== undefined) {
 			inbox.dispatch.acceptedConversationId = conversationId;
 		}
@@ -9951,6 +9989,20 @@ export class InstanceManager {
 		inbox.dispatch = undefined;
 		this.#cancelWindowsClaudeCallbackAttempt(inbox);
 		this.#dropClaudeInboxBinding(inbox);
+		this.#endWindowsClaudeRebindEntitlement(inbox, () => true);
+	}
+
+	/**
+	 * #839: clear the Windows rebind entitlement held for this inbox's callback when
+	 * `ends` says the conversation it is pinned to has ended or changed.
+	 */
+	#endWindowsClaudeRebindEntitlement(inbox: OwnedNativeClaudeInbox | undefined, ends: (sessionId: string) => boolean): void {
+		if (inbox === undefined) return;
+		for (const record of this.#records.values()) {
+			const callback = record.nativeWindowsClaudeCustody?.callback;
+			if (callback?.inbox !== inbox || callback.rebindSessionId === undefined) continue;
+			if (ends(callback.rebindSessionId)) callback.rebindSessionId = undefined;
+		}
 	}
 
 	/**
@@ -11649,8 +11701,10 @@ export class InstanceManager {
 			return;
 		}
 		inbox.pendingRootStart = undefined;
-		// A newer root start supersedes any earlier candidate wait.
+		// A newer root start supersedes any earlier candidate wait, and any rebind
+		// authority (#839): its own bind mints a fresh entitlement.
 		this.#cancelWindowsClaudeCallbackAttempt(inbox);
+		callback.rebindSessionId = undefined;
 		// The authenticated CWD must be an absolute path that RESOLVES to the row's
 		// canonical workspace — the same rule launch admission applies to the child's
 		// cwd — never a raw-spelling comparison, a relative path, or a case fold.
@@ -11666,10 +11720,28 @@ export class InstanceManager {
 		}
 		// An established sender, or an unfinished BIND, stays in place: a newer start
 		// only stages its own attempt (#839), which waits for that BIND to settle.
+		const staged = this.#stageWindowsClaudeCallback(record, slot, callback, adapter, inbox, pending.sessionId);
+		void this.#bindWindowsClaudeCallback(
+			record, run, inbox, slot, callback, adapter, staged.binding, pending.receivedAt, staged.noteBound, "hook",
+		);
+	}
+
+	/**
+	 * Stage one Windows callback attempt for `sessionId` in the slot's single attempt
+	 * place. A hook start and a REOFFER rebind (#839) share it, so a newer root start
+	 * always supersedes a rebind.
+	 */
+	#stageWindowsClaudeCallback(
+		record: ManagedInstance,
+		slot: OwnedNativeWindowsClaudeCustody,
+		callback: OwnedNativeWindowsClaudeCallback,
+		adapter: NativeWindowsClaudeCustodyControlAdapter,
+		inbox: OwnedNativeClaudeInbox,
+		sessionId: string,
+	): { readonly binding: OwnedNativeClaudeInboxBinding; readonly noteBound: (sequence: number) => void } {
 		let boundSequence: number | undefined;
-		const rootAt = pending.receivedAt;
 		const binding: OwnedNativeClaudeInboxBinding = {
-			sessionId: pending.sessionId,
+			sessionId,
 			launchId: `claude-inbox-${randomBytes(12).toString("hex")}`,
 			dropped: false,
 			controller: new AbortController(),
@@ -11686,9 +11758,12 @@ export class InstanceManager {
 		};
 		inbox.windowsCallbackAttempt = binding;
 		noteClaudeInboxBindForTests("started");
-		void this.#bindWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, binding, rootAt, (sequence) => {
-			boundSequence = sequence;
-		});
+		return {
+			binding,
+			noteBound: (sequence) => {
+				boundSequence = sequence;
+			},
+		};
 	}
 
 	/**
@@ -11711,6 +11786,7 @@ export class InstanceManager {
 		binding: OwnedNativeClaudeInboxBinding,
 		rootAt: number,
 		noteBound: (sequence: number) => void,
+		origin: "hook" | "rebind",
 	): Promise<void> {
 		const isBindingCurrent = (): boolean => this.#claudeInboxBindingCurrent(record, run, inbox, binding);
 		const signal = binding.controller!.signal;
@@ -11733,7 +11809,9 @@ export class InstanceManager {
 			// arrival orders: the candidate must have been credited within it on either
 			// side, and no BIND is written once it has passed.
 			const deadline = rootAt + WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
-			const earliestCredit = rootAt - WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
+			// #839: a rebind anchors at its REOFFER and binds only a candidate credited
+			// after it, never one that was already waiting.
+			const earliestCredit = origin === "rebind" ? rootAt : rootAt - WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
 			const inWindow = (): boolean => performance.now() < deadline;
 			let candidate: NativeWindowsClaudeCustodyHookCandidate | undefined;
 			let result: Awaited<ReturnType<NativeWindowsClaudeCustodyControlAdapter["bindHookCandidate"]>> | undefined;
@@ -11831,9 +11909,15 @@ export class InstanceManager {
 							// unsettled write) revokes exactly this binding — never a successor —
 							// through its existing DROP path.
 							void committed.outcome.then((outcome) => {
-								if (windowsCallbackOutcomeRevokes(outcome) && inbox.binding === binding) {
-									this.#dropClaudeInboxBinding(inbox);
+								if (!windowsCallbackOutcomeRevokes(outcome) || inbox.binding !== binding) return;
+								// #839: a repairable failure asks the supervisor to re-prove and re-offer
+								// this exact binding instead of discarding it. Anything else, or a
+								// repair whose preconditions do not hold, revokes it as before.
+								if (windowsCallbackOutcomeRepairable(outcome)
+									&& this.#rebindWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, binding, sequence)) {
+									return;
 								}
+								this.#dropClaudeInboxBinding(inbox);
 							}, () => undefined);
 						}
 						return committed;
@@ -11845,9 +11929,119 @@ export class InstanceManager {
 				capability: created.capability,
 				isCurrent: senderCurrent,
 			});
+			// #839: only a hook-paired bind mints the rebind entitlement. A rebound
+			// sender keeps the one it was repaired under.
+			if (origin === "hook") callback.rebindSessionId = binding.sessionId;
 			noteClaudeInboxBindForTests("bound");
 		} catch {
 			drop();
+		}
+	}
+
+	/**
+	 * #839: repair ONE established Windows sender that a repairable send outcome
+	 * ended, without a new root `SessionStart`. Every precondition is read
+	 * synchronously here. When any fails it returns false, and the caller revokes the
+	 * binding as before. Otherwise the sender ends locally WITHOUT its `DROP` (which
+	 * would discard the copy the supervisor re-offers), a rebind attempt takes the
+	 * slot's single attempt place, and `REOFFER <sequence>` asks the supervisor to
+	 * re-prove the live child and its inbox server and re-announce the same session.
+	 */
+	#rebindWindowsClaudeCallback(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		inbox: OwnedNativeClaudeInbox,
+		slot: OwnedNativeWindowsClaudeCustody,
+		callback: OwnedNativeWindowsClaudeCallback,
+		adapter: NativeWindowsClaudeCustodyControlAdapter,
+		binding: OwnedNativeClaudeInboxBinding,
+		sequence: number,
+	): boolean {
+		try {
+			const sessionId = binding.sessionId;
+			// The same live conversation, run, custody slot, verified image, and the
+			// entitlement a hook-paired bind minted for exactly this session.
+			const preconditions = (): boolean => this.#claudeInboxRunCurrent(record, run, inbox)
+				&& this.#nativeWindowsClaudeCustodyCurrent(record, slot) && slot.callback === callback
+				&& record.nativeConversationLive === true && record.nativeConversationId === sessionId
+				&& windowsClaudeImageCurrent(inbox.windowsImage, slot.target)
+				&& callback.rebindSessionId === sessionId;
+			const now = performance.now();
+			const sessionCount = callback.rebindsBySession?.get(sessionId) ?? 0;
+			if (typeof adapter.reofferHookCandidate !== "function" || inbox.binding !== binding || binding.sender === undefined
+				|| binding.dropped || inbox.windowsCallbackAttempt !== undefined || !preconditions()
+				|| sessionCount >= WINDOWS_CLAUDE_REBINDS_PER_SESSION
+				|| (callback.rebindsStarted ?? 0) >= WINDOWS_CLAUDE_REBINDS_PER_RUN
+				|| (callback.lastRebindAt !== undefined && now - callback.lastRebindAt < WINDOWS_CLAUDE_REBIND_SPACING_MS)) {
+				return false;
+			}
+			callback.rebindsStarted = (callback.rebindsStarted ?? 0) + 1;
+			(callback.rebindsBySession ??= new Map()).set(sessionId, sessionCount + 1);
+			callback.lastRebindAt = now;
+			// REOFFER itself revokes the supervisor's write authority for this sequence.
+			// Every ending that does not rebind DROPs it after all.
+			binding.onDrop = undefined;
+			this.#dropClaudeInboxBinding(inbox);
+			const staged = this.#stageWindowsClaudeCallback(record, slot, callback, adapter, inbox, sessionId);
+			void this.#reofferWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, staged, sequence, preconditions);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * #839: the one `REOFFER` of a rebind attempt, then the normal bind of the
+	 * re-announced candidate. A busy lane is waited out within one correlation
+	 * window. `STALE`, any refusal or failure, a superseding root start, or any
+	 * precondition turning false ends the attempt and DROPs the old sequence, as a
+	 * plain revocation would have. Only a candidate credited after the REOFFER
+	 * write, for the same live conversation, can then bind.
+	 */
+	async #reofferWindowsClaudeCallback(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		inbox: OwnedNativeClaudeInbox,
+		slot: OwnedNativeWindowsClaudeCustody,
+		callback: OwnedNativeWindowsClaudeCallback,
+		adapter: NativeWindowsClaudeCustodyControlAdapter,
+		staged: { readonly binding: OwnedNativeClaudeInboxBinding; readonly noteBound: (sequence: number) => void },
+		sequence: number,
+		preconditions: () => boolean,
+	): Promise<void> {
+		const attempt = staged.binding;
+		const signal = attempt.controller!.signal;
+		const current = (): boolean => inbox.windowsCallbackAttempt === attempt && !attempt.dropped && !signal.aborted
+			&& preconditions();
+		let rebinding = false;
+		try {
+			const deadline = performance.now() + WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
+			for (;;) {
+				if (!current() || performance.now() >= deadline) return;
+				// Read before the call: the transport writes synchronously once its gates
+				// pass, so any candidate credited at or after this instant followed the write.
+				const issuedAt = performance.now();
+				const result = await adapter.reofferHookCandidate(slot.run, sequence, { isBindingCurrent: current, signal });
+				if (result.status === "refused" && result.code === "control-busy") {
+					await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
+					continue;
+				}
+				if (result.status !== "reoffered" || !current()) return;
+				rebinding = true;
+				await this.#bindWindowsClaudeCallback(
+					record, run, inbox, slot, callback, adapter, attempt, issuedAt, staged.noteBound, "rebind",
+				);
+				return;
+			}
+		} catch {
+			// Ends below, like any other failure.
+		} finally {
+			if (!rebinding) {
+				if (inbox.windowsCallbackAttempt === attempt) this.#cancelWindowsClaudeCallbackAttempt(inbox);
+				attempt.dropped = true;
+				noteClaudeInboxBindForTests("dropped");
+				void adapter.dropHookCandidate(slot.run, sequence).catch(() => undefined);
+			}
 		}
 	}
 

@@ -107,7 +107,9 @@ test("execution skill covers background shells, the workspace contract, and hone
     "event notifications and wakes",
     "there is no need to poll, sleep, or spin on handles",
     "a purposeful `ShellLog` or status read is fine",
-    "preferable to a foreground `sleep 300` or a long polling loop",
+    "effort saved, not a ban",
+    "and so is checking on a cadence while a long job runs",
+    "preferable to a foreground `sleep 300` or another long blocking loop that stops interaction and other useful work",
     // Delegated execution workspace contract: detached HEAD, harness-owned.
     "detached-HEAD managed worktrees",
     "Never check out, create, switch, or delete Git branches",
@@ -129,11 +131,11 @@ test("execution skill covers background shells, the workspace contract, and hone
   }
 });
 
-test("shipped orchestration and execution guidance keeps the foreground responsive with advisory monitoring (#668)", async () => {
+test("shipped orchestration and execution guidance allows cadence supervision and keeps the foreground responsive (#668, #864)", async () => {
   // Wording and wiring checks on shipped model-facing guidance. They pin the
-  // positive background/event-driven preference, the permission for useful
-  // monitoring, and the unchanged one-shot watch contract; they are not evidence
-  // of model behavior or token savings.
+  // positive background/event-driven preference, the explicit permission for
+  // cadence checks and rearmed watches, and the unchanged one-shot watch
+  // mechanics; they are not evidence of model behavior or token savings.
   const skill = await readSkillFlat("pi-review-gate-orchestrator");
   const execution = await readSkillFlat("pi-review-gate-execution");
   const prompt = await readRepoFileFlat(path.join("scripts", "orchestrator-system-prompt.md"));
@@ -141,6 +143,7 @@ test("shipped orchestration and execution guidance keeps the foreground responsi
   const recovery = await readRepoFileFlat(path.join("skills", "pi-review-gate-orchestrator", "references", "recovery.md"));
   const readme = await readRepoFileFlat("README.md");
   const docs = await readRepoFileFlat(path.join("docs", "delegated-execution.md"));
+  const evidence = await readRepoFileFlat(path.join("docs", "subtask-evidence.md"));
 
   for (const [name, text] of [
     ["orchestrator skill", skill],
@@ -152,39 +155,69 @@ test("shipped orchestration and execution guidance keeps the foreground responsi
     // the foreground kept available for interaction and meaningful work.
     assert.match(text, /background (shell|shells)|background shell\/task|background shells\/tasks/, `${name} must recommend background work`);
     assert.match(text, /completion signal|completion wake|event notifications|automatic notifications/, `${name} must recommend completion signals or events`);
+    // Notifications save effort; they never forbid looking (#864).
     assert.match(text, /no need to poll/, `${name} must state that polling is unnecessary when notifications suffice`);
+    assert.match(text, /effort saved, not a (limit on supervision|ban)/, `${name} must say the saved polling is not a prohibition`);
+    assert.match(text, /cadence/, `${name} must allow checking in on a cadence`);
+    // Foreground advice targets blocking sleeps and long blocking loops only.
     assert.match(text, /foreground `sleep 300`|foreground sleep/, `${name} must illustrate the foreground sleep case`);
-    // Monitoring remains permitted; the orchestrator surfaces also state that
-    // harmless monitoring alone is not a correction-worthy violation.
+    assert.match(text, /long blocking loop/, `${name} must tie the foreground advice to long blocking loops`);
+    assert.doesNotMatch(text, /long polling loop/, `${name} must not frame repeated checks as a polling-loop violation`);
+    // Monitoring remains permitted.
     assert.match(text, /purposeful status check|purposeful `ShellLog`|purposeful SubtasksInspect/, `${name} must allow purposeful monitoring`);
   }
   for (const [name, text] of [
     ["orchestrator skill", skill],
+    ["execution skill", execution],
     ["orchestrator prompt", prompt],
+    ["execution prompt", executionPrompt],
   ] as const) {
-    assert.match(text, /harmless monitoring alone is not|not itself a violation|not a reason to steer/, `${name} must not treat harmless monitoring as a violation`);
+    // Both execution surfaces delegate too, so both must say a check-in is not a
+    // violation: steering follows what is observed, not the fact that one looked.
+    assert.match(text, /never a reason to steer|never by itself a violation to correct|not merely because you checked in/, `${name} must not treat a check-in as a violation`);
   }
-  // The recovery runbook keeps the same advisory boundary without banning a
-  // useful check.
+  // The recovery runbook keeps the same boundary: events carry ordinary
+  // progress, checking is allowed, and a check-in alone is never a problem.
   assert.match(recovery, /There is no need to poll for ordinary progress/);
-  assert.match(recovery, /purposeful status check or background monitor remains allowed/);
+  assert.match(recovery, /on a cadence you find useful/);
+  assert.match(recovery, /check-in alone is never a reason to steer or correct a worker/);
   assert.doesNotMatch(recovery, /Do not poll for ordinary progress/);
-  // Public docs prefer a background completion signal/one-shot watch over a
-  // foreground sleep or long poll, while keeping useful checks allowed.
+  // Public docs prefer a background completion signal or watch checkpoint over a
+  // blocking foreground sleep or loop, while keeping cadence checks ordinary.
   assert.match(readme, /Keep the foreground responsive/);
-  assert.match(readme, /one explicit checkpoint rather than a recurring heartbeat/);
-  assert.match(readme, /purposeful status checks and background monitoring remain allowed/);
+  assert.match(readme, /arms an explicit checkpoint that fires at most once — rearm it whenever another look would be useful/);
+  assert.match(readme, /periodic status checks and background monitoring are ordinary supervision, never a reason to correct a worker/);
   assert.match(docs, /Foreground responsiveness and monitoring/);
-  assert.match(docs, /one-shot `SubtasksWatch` checkpoint/);
-  assert.match(docs, /harmless monitoring alone is not a reason to correct or steer a worker/);
-  assert.match(docs, /a foreground `sleep 300` or a long polling loop/);
+  assert.ok(docs.includes("a `SubtasksWatch` checkpoint"), "delegated-execution docs must document the watch checkpoint");
+  assert.ok(docs.includes("rearm it whenever another check would be useful"), "delegated-execution docs must present rearming as normal");
+  assert.ok(docs.includes("Arming watch after watch on a cadence is ordinary supervision of long-running work, not something the guidance discourages"), "delegated-execution docs must call cadence watches ordinary supervision");
+  assert.match(docs, /check-in alone is never a reason to correct or steer a worker/);
+  assert.match(docs, /another long blocking loop that stops interaction and other useful work/);
   assert.match(docs, /there is no need to poll when those notifications provide the signal/);
+  assert.doesNotMatch(docs, /long polling loop|recurring heartbeat/, "delegated-execution docs must not keep the prohibition framing");
+  // The evidence doc keeps the same mechanics with rearming stated as normal
+  // (readRepoFileFlat normalizes whitespace, so phrases are single-line).
+  assert.ok(evidence.includes("it does not wait synchronously or rearm itself, so arm it again whenever another check would be useful"), "subtask-evidence docs must present rearming as normal");
+  assert.ok(evidence.includes("and so is checking on a cadence"), "subtask-evidence docs must allow cadence checks");
+  assert.doesNotMatch(evidence, /never waits synchronously or rearms itself/, "subtask-evidence docs must not keep the prohibition framing");
 
-  // The watch remains one-shot and explicitly rearmed; no runtime contract was
-  // relaxed into a recurring heartbeat.
-  assert.match(skill, /use `SubtasksWatch`\. It returns immediately, replaces the execution's prior watch, cancels on an earlier completion\/failure\/conflict\/recovery event, and fires at most once/);
-  assert.match(skill, /Never turn it into a recurring heartbeat/);
-  assert.match(prompt, /one-shot, is cancelled by an earlier actionable event, and must be explicitly rearmed/);
+  // The watch mechanics stay accurate — one-shot firing, prior-watch
+  // replacement, cancellation by an earlier event, and explicit rearming — now
+  // stated as facts with rearming shown as a normal option.
+  assert.match(skill, /use `SubtasksWatch`\. It returns immediately, replaces that execution's prior watch, cancels on an earlier completion\/failure\/conflict\/recovery event, and fires at most once\. Rearm it after it fires whenever another check would be useful/);
+  assert.match(prompt, /fires at most once, an earlier actionable event cancels it, and a newer watch replaces it, so rearm it after it fires whenever another check would be useful\. Checking in on a cadence is fine/);
+  for (const [name, text] of [
+    ["orchestrator skill", skill],
+    ["execution skill", execution],
+    ["orchestrator prompt", prompt],
+    ["execution prompt", executionPrompt],
+    ["recovery runbook", recovery],
+    ["README", readme],
+    ["delegated-execution docs", docs],
+  ] as const) {
+    // No prohibition framing survives on the guidance surfaces.
+    assert.doesNotMatch(text, /recurring heartbeat|must be explicitly rearmed|only when another checkpoint|Never turn it into/, `${name} still forbids repeated checks`);
+  }
   assert.match(execution, /Only genuinely quick commands — seconds, not minutes — belong in the foreground/);
 });
 

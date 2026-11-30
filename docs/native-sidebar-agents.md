@@ -1271,7 +1271,9 @@ malformed, and older versions get no callbacks. The minimums are the tested
 releases; newer releases are accepted without separate testing, and every other
 eligibility check still applies. A watch requires a current sender and requests
 one progress notification if the work is still active. Earlier actionable
-outcomes cancel it. When a conversation has no outcome delivery at all, or would
+outcomes cancel it. Rearming for another check is fine whenever a cadence is
+useful: the one-shot mechanics describe how a watch fires, not a limit on how
+often you check in. When a conversation has no outcome delivery at all, or would
 offer `SubtasksWatch` but has no current sender, `SubtasksStart`, `SubtasksAdd`,
 and `SubtasksContinue` say that notification delivery is unavailable instead of
 promising completion turns; the tasks continue under their usual rules, and

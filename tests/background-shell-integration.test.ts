@@ -113,12 +113,16 @@ describe("bg-shell against real processes", () => {
     expect(started).toContain("currently running");
     expect(started).toContain("Future wake triggers (not current events): exit.");
     // The description promises the model it does not need to poll; the start
-    // message must say so too, while still allowing a purposeful status read.
+    // message must say so too, while allowing purposeful and periodic reads and
+    // tying the foreground caution to blocking waits rather than to checking.
     expect(started).toContain("there is no need to poll");
-    expect(started).toContain("A purposeful status read is fine");
-    expect(tools.ShellStart.description).toContain("there is no need to poll the job in a loop");
-    expect(tools.ShellStart.description).toContain("keep the foreground available for other work");
+    expect(started).toContain("A purposeful status read is fine, including a periodic one");
+    expect(started).toContain("keep blocking sleeps and waiting loops out of the foreground");
+    expect(tools.ShellStart.description).toContain("there is no need to poll for it");
+    expect(tools.ShellStart.description).toContain("A status read is fine whenever it informs a decision, including a periodic one");
+    expect(tools.ShellStart.description).toContain("keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available");
     expect(tools.ShellStart.description).not.toContain("do NOT poll");
+    expect(/never poll|don't poll|must not poll|stop checking/i.test(tools.ShellStart.description as string)).toBe(false);
     readiness.observeToolResult("ShellStart", result);
     expect(readiness.snapshot().running.length).toBe(1);
 

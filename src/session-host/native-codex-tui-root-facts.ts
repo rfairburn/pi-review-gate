@@ -44,9 +44,11 @@
  *
  * Withdrawal is sticky and never rebinds: a second genuine TUI connection, any
  * closed generation, any metadata loss (message or connection scope), a native
- * non-helper `thread/resume` or `thread/fork` (for restore mode's mirrored
- * fences see "Exact restored root" below), a second native primary
- * `thread/start`, or work on a thread other than A. Positive native helper
+ * non-helper `thread/resume` or `thread/fork` BEFORE this connection's own
+ * initial candidate (for restore mode's mirrored fences see "Exact restored
+ * root" below), a parented or ephemeral resume or fork, an inexact resume, or
+ * work on a thread other than the current candidate/root. A later primary
+ * selection re-arms instead (see "In-session successor root"). Positive native helper
  * traffic (the relay's own `native-helper` request-id classifier plus a
  * parentless/non-ephemeral start shape) is ignored and never withdraws an
  * ordinary root, because helpers are concurrent internals, not a selection.
@@ -162,11 +164,12 @@
  * as a fresh candidate, so the owner can save the identity and start its
  * read-only observation before any prompt. The first own successful
  * `turn/start` on B binds it exactly as a fresh A is bound. Every fresh fence
- * still applies, mirrored for the mode: a primary `thread/start`, any
- * `thread/fork`, a second non-helper resume (of B or of any other thread, such
- * as an attached child), a requested/response/expected mismatch or a child or
- * ephemeral resume shape, work on another thread, a second connection, metadata
- * loss, and a closed generation each withdraw permanently. Native helper
+ * still applies, mirrored for the mode: before the exact restore, a primary
+ * `thread/start`, any `thread/fork`, and a requested/response/expected
+ * mismatch or a child or ephemeral resume shape withdraw permanently, as do
+ * work on another thread, a second connection, metadata loss, and a closed
+ * generation at any time. After it, a later primary selection is an
+ * in-session successor root (#839) exactly as in fresh mode. Native helper
  * traffic stays ignored. Nothing is adopted from a read, a list, history, the
  * newest thread, or the UI. This module validates only that B is a bounded
  * opaque id; whether B is a well-formed provider id and belongs to the saved
@@ -184,6 +187,27 @@
  * while that witness is still missing cannot be attributed exactly and becomes
  * the existing unattributed publication gap (unknown), never pending or none.
  * There is no second queue, history, timer, or ordering of its own.
+ *
+ * ## In-session successor root (#839)
+ *
+ * Once this connection's own initial candidate exists (fresh or restored),
+ * the genuine TUI selecting another primary thread on the SAME connection — a
+ * native non-helper `thread/start` (`/new`), an exact `thread/resume` whose
+ * request's own `params.threadId` equals the response's `thread.id`
+ * (`/resume`), or a `thread/fork` (`/fork`), each parentless and
+ * non-ephemeral — RE-ARMS this source instead of withdrawing it: every retained
+ * root fact is discarded at once exactly as a withdrawal discards it, and the
+ * response's thread becomes the new candidate under the SAME connection
+ * generation, empty-backend witness, and backend version proof. Its first own
+ * successful `turn/start` binds it exactly as the first root was bound; every
+ * fence above keeps applying to it. Each re-arm advances the published
+ * `selection` epoch, so a consumer can tell a successor candidate from the
+ * root it adopted. The genuine TUI disables `/new`, `/resume`, and `/fork`
+ * while a turn is running and detaches the previous thread when it switches,
+ * so a re-arm never overlaps the previous root's work. Re-arms are bounded per
+ * generation; past the bound the source withdraws as before. Nothing is adopted
+ * from history, a list, a read, or the UI, and a parented or ephemeral resume
+ * or fork (a child or helper structure) still withdraws.
  *
  * ## Closed generation evidence
  *
@@ -334,6 +358,13 @@ export interface NativeCodexTuiRootFactsSnapshot {
   readonly phase: NativeCodexTuiRootPhase;
   /** First genuine TUI connection generation; the consumer's opaque fence. */
   readonly connectionId?: string;
+  /**
+   * #839: the in-session selection epoch of the current candidate/root, present
+   * with a named candidate or a bound root once a successor re-arm advanced it
+   * (see "In-session successor root"). Absent means this connection's initial
+   * root (epoch `0`), so a source that never re-armed publishes what it always did.
+   */
+  readonly selection?: number;
   /**
    * Owner-private fresh candidate thread A, present only in the `candidate`
    * phase and only once the empty-backend witness, the genuine connection, and
@@ -579,6 +610,9 @@ function invalidateQuestionItem(item: QuestionItem): void {
  */
 const RETIRED_TURN_FENCE = 8;
 
+/** #839: successor re-arms one connection generation may make before it withdraws. */
+const MAX_SUCCESSOR_REARMS = 64;
+
 const EMPTY_SNAPSHOT: NativeCodexTuiRootFactsSnapshot = Object.freeze({ phase: "empty" as const });
 
 /** Construction options for {@linkcode createNativeCodexTuiRootFactsBinder}. */
@@ -623,6 +657,8 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #connectionId: string | undefined;
   #candidateThreadId: string | undefined;
   #rootThreadId: string | undefined;
+  /** #839: successor re-arms on this generation; the published selection epoch. */
+  #selection = 0;
   #rootTurnId: string | undefined;
   #tool: NativeCodexTuiRootToolFact | undefined;
   #pendingTool: NativeCodexTuiRootToolFact | undefined;
@@ -640,6 +676,46 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * attributed to one turn of the root, while one is unresolved.
    */
   #gapUnattributedAt: number | undefined;
+  /**
+   * #839: threads other than the current queue thread that published question
+   * metadata (bounded). Such a thread may become an in-session successor whose
+   * live questions arrived before its selection response; that evidence never
+   * touches the current root, and a matching re-arm marks the successor's queue
+   * unproved ({@link #successorGapAt}).
+   */
+  readonly #unselectedQuestionThreads = new Set<string>();
+  /** #839: more unselected threads published questions than the bound retains. */
+  #unselectedQuestionOverflow = false;
+  /**
+   * #839: the relay sequence of the selection that re-armed on a successor whose
+   * queue may not be empty. While present the queue is unknown, never pending
+   * and never none. It is kept apart from every terminal rule on purpose: any
+   * terminal before or around the selection may be a stale copy, so only the
+   * live terminal of a root turn this connection's own `turn/start` began
+   * provably AFTER the selection (its request's `requestAfterSequence` at or
+   * past this sequence; such a turn id cannot be stale) resolves it.
+   */
+  #successorGapAt: number | undefined;
+  /**
+   * #839: the relay sequence of this successor's selection, present on every
+   * re-armed selection. A successor thread has history, so any of its terminals
+   * may be a stale copy: on a successor a terminal is a queue boundary only for
+   * a root turn this connection's own `turn/start` began provably after the
+   * selection. The initial root's terminal rules are unchanged.
+   */
+  #successorSelectionAt: number | undefined;
+  /** #839: the current confirmed turn's own request order, when it followed the selection. */
+  #successorWorkAfter = Number.NEGATIVE_INFINITY;
+  /**
+   * #839: each not-yet-authenticated successor terminal's FIRST relay sequence
+   * and ingestion position (bounded). A replay never moves either.
+   */
+  readonly #successorTerminals = new Map<string, { readonly sequence: number; readonly at: number }>();
+  /**
+   * #839: the latest relay sequence of an evicted witness. A turn whose request
+   * is ordered at or after it cannot have supplied that omitted terminal.
+   */
+  #successorTerminalDroppedThrough = Number.NEGATIVE_INFINITY;
   /**
    * Monotonic count of ingested metadata events: this source's own observed
    * order, never a provider id or wire sequence. It only orders retained
@@ -729,6 +805,44 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (this.#withdrawn !== undefined) return;
     this.#withdrawn = reason;
     // A withdrawn source never carries stale root facts.
+    this.#discardRootFacts();
+    this.#unselectedQuestionThreads.clear();
+    this.#backendVersion = null;
+    this.#publish();
+  }
+
+  /**
+   * #839: one in-session successor root. Every retained root fact is discarded
+   * exactly as a withdrawal discards it, but the connection generation, the
+   * empty-backend witness, and the backend version proof stay: the new thread
+   * is this generation's next candidate, bound only by its own first turn.
+   * Question evidence the successor thread published before its selection (or
+   * the same thread's unresolved queue, when it is re-selected) leaves its queue
+   * unproved ({@link #successorGapAt}) until a provably newer own turn ends.
+   */
+  #rearm(threadId: string, sequence: number): void {
+    const queueUnproved = this.#unselectedQuestionThreads.delete(threadId) || this.#unselectedQuestionOverflow
+      || (threadId === this.#queueThread() && this.#asyncInput() !== "none");
+    this.#discardRootFacts();
+    this.#successorSelectionAt = sequence;
+    if (queueUnproved) this.#successorGapAt = sequence;
+    this.#selection += 1;
+    this.#candidateThreadId = threadId;
+    this.#publish();
+  }
+
+  /** #839: remember (bounded) that an unselected thread published questions. */
+  #noteUnselectedQuestion(threadId: string): void {
+    if (this.#unselectedQuestionThreads.has(threadId)) return;
+    if (this.#unselectedQuestionThreads.size >= MAX_SUCCESSOR_REARMS) {
+      this.#unselectedQuestionOverflow = true;
+    } else {
+      this.#unselectedQuestionThreads.add(threadId);
+    }
+  }
+
+  /** Clears every retained root and callback fact; identity-free state stays. */
+  #discardRootFacts(): void {
     this.#candidateThreadId = undefined;
     this.#rootThreadId = undefined;
     this.#rootTurnId = undefined;
@@ -738,6 +852,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#provisional = undefined;
     this.#gapTurns.clear();
     this.#gapUnattributedAt = undefined;
+    this.#successorGapAt = undefined;
+    this.#successorSelectionAt = undefined;
+    this.#successorWorkAfter = Number.NEGATIVE_INFINITY;
+    this.#successorTerminals.clear();
+    this.#successorTerminalDroppedThrough = Number.NEGATIVE_INFINITY;
     this.#retiredTurns.length = 0;
     this.#activity = UNKNOWN_ACTIVITY;
     this.#activityEvidenceAt = Number.NEGATIVE_INFINITY;
@@ -745,8 +864,6 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#rootStop = noStopEvidence();
     this.#provisionalStop.clear();
     this.#ownWorkAfter = Number.NEGATIVE_INFINITY;
-    this.#backendVersion = null;
-    this.#publish();
   }
 
   observe(event: NativeCodexTuiRelayMetadataEvent): void {
@@ -915,7 +1032,14 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       this.#absorbUnprovableRestoreGap(event.threadId);
       return;
     }
-    if (event.threadId !== undefined && event.threadId !== root) return; // Helper or foreign thread.
+    if (event.threadId !== undefined && event.threadId !== root) {
+      // Helper or foreign thread: never this root's. It may still become an
+      // in-session successor, so its evidence is remembered (#839).
+      if (this.#candidateThreadId !== undefined && event.questionCount !== 0) {
+        this.#noteUnselectedQuestion(event.threadId);
+      }
+      return;
+    }
     const turnId = event.turnId;
     if (event.threadId === undefined || turnId === undefined) {
       // Questions this source cannot attribute to one root turn might be this
@@ -972,12 +1096,15 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * then that turn's live terminal, and this confirmation is what makes it
    * usable: it is the native UI's complete queue boundary at the point it was
    * observed, so everything held from before it retires now, while anything
-   * first observed after it keeps its own knowledge. Another turn's
-   * confirmation discards the slot together with its terminal witness.
+   * first observed after it keeps its own knowledge. On the initial root,
+   * another turn's confirmation discards the slot and its terminal witness.
+   * #839: on a successor an unmatched slot is kept, so an authenticated
+   * terminal retires only the evidence its cutoff actually covers.
    */
   #confirmQueueTurn(turnId: string): void {
     const provisional = this.#provisional;
     if (provisional === undefined) return;
+    if (this.#successorSelectionAt !== undefined && provisional.turnId !== turnId) return;
     this.#provisional = undefined;
     if (provisional.turnId !== turnId || this.#retiredTurns.includes(turnId)) return;
     for (const [itemId, item] of provisional.items) {
@@ -1025,7 +1152,12 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       if (event.source === "questions") this.#absorbUnprovableRestoreGap(event.threadId);
       return;
     }
-    if (event.threadId !== undefined && event.threadId !== root) return;
+    if (event.threadId !== undefined && event.threadId !== root) {
+      if (this.#candidateThreadId !== undefined && event.source === "questions") {
+        this.#noteUnselectedQuestion(event.threadId);
+      }
+      return;
+    }
     if (event.source === "questions") {
       const turnId = event.threadId === undefined ? undefined : event.turnId;
       if (turnId !== undefined && this.#retiredTurns.includes(turnId)) return; // Late.
@@ -1104,6 +1236,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const turnId = event.turnId;
     // A repeated terminal never rewinds retirement state.
     if (this.#retiredTurns.includes(turnId)) return;
+    // #839: a successor's terminals follow the post-selection rule alone.
+    if (this.#successorSelectionAt !== undefined) {
+      this.#observeSuccessorTerminal(event);
+      return;
+    }
     const current = this.#rootTurnId;
     const isCurrent = current === undefined || turnId === current;
     const isProvisional = this.#provisional?.turnId === turnId;
@@ -1170,8 +1307,76 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (this.#retiredTurns.length > RETIRED_TURN_FENCE) this.#retiredTurns.shift();
   }
 
+  /**
+   * #839: apply one successor terminal as the whole-queue boundary it was, at
+   * its own first ingestion position `at`, only for a turn whose own request
+   * (`after`) followed the selection, preceded the terminal, and is ordered at or
+   * after every evicted witness. That boundary also resolves the inherited queue.
+   */
+  #applySuccessorTerminal(turnId: string, after: number, sequence: number, at: number): boolean {
+    if (after < 0 || after < this.#successorTerminalDroppedThrough
+      || !Number.isFinite(sequence) || sequence <= after) {
+      return false;
+    }
+    this.#retireQueue(turnId, true, at);
+    this.#successorGapAt = undefined;
+    return true;
+  }
+
+  /**
+   * #839: a terminal on a successor selection. The current turn's, when that
+   * turn is authenticated by post-selection request order, is its live boundary
+   * now. Any other is held at its first position for that exact turn's later
+   * authentication; meanwhile it only makes that turn's questions finite
+   * uncertainty (never erased, never pending proof). A repeat changes nothing.
+   */
+  #observeSuccessorTerminal(event: TurnTerminalEvent): void {
+    const { turnId } = event;
+    if (this.#successorTerminals.has(turnId)) return;
+    const sequence = evidenceSequence(event);
+    if (turnId === this.#rootTurnId
+      && this.#applySuccessorTerminal(turnId, this.#successorWorkAfter, sequence, this.#ingested)) {
+      this.#publish();
+      return;
+    }
+    if (this.#successorTerminals.size >= RETIRED_TURN_FENCE) {
+      const oldest = this.#successorTerminals.entries().next();
+      if (!oldest.done) {
+        const [id, witness] = oldest.value;
+        this.#successorTerminalDroppedThrough = Math.max(this.#successorTerminalDroppedThrough, witness.sequence);
+        this.#successorTerminals.delete(id);
+      }
+    }
+    this.#successorTerminals.set(turnId, { sequence, at: this.#ingested });
+    for (const item of this.#allItems()) {
+      if (item.turnId === turnId) invalidateQuestionItem(item);
+    }
+    this.#publish();
+  }
+
+  /**
+   * #839: a confirmed root turn on a successor selection. Only a request ordered
+   * after the selection authenticates it; then a terminal it already reported
+   * (it can precede the start response) is applied at its own first position.
+   */
+  #noteSuccessorWork(event: TurnWorkTargetEvent): void {
+    const selectionAt = this.#successorSelectionAt;
+    if (selectionAt === undefined) return;
+    this.#successorWorkAfter = Number.NEGATIVE_INFINITY;
+    const after = event.requestAfterSequence;
+    if (typeof after !== "number" || !Number.isSafeInteger(after)
+      || after < selectionAt || after >= event.sequence) {
+      return;
+    }
+    this.#successorWorkAfter = after;
+    const terminal = this.#successorTerminals.get(event.turnId);
+    if (terminal !== undefined && !this.#retiredTurns.includes(event.turnId)) {
+      this.#applySuccessorTerminal(event.turnId, after, terminal.sequence, terminal.at);
+    }
+  }
+
   #asyncInput(): NativeCodexTuiRootAsyncInput {
-    let unknown = this.#gapUnattributedAt !== undefined || this.#gapTurns.size > 0;
+    let unknown = this.#successorGapAt !== undefined || this.#gapUnattributedAt !== undefined || this.#gapTurns.size > 0;
     for (const item of this.#questions.values()) {
       if (item.pending.size > 0) return "pending";
       if (item.uncertain.size > 0 || item.gap !== undefined) unknown = true;
@@ -1222,6 +1427,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // internal, never a root; it must not withdraw a healthy ordinary root.
     if (event.requestIdKind === "native-helper") return;
 
+    if (this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined) {
+      this.#observeSuccessorThreadCandidate(event);
+      return;
+    }
+
     if (this.#expectedThreadId !== undefined) {
       this.#observeRestoreThreadCandidate(event, this.#expectedThreadId);
       return;
@@ -1238,13 +1448,33 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // thread-start candidate.
     if (event.parentThreadId !== undefined || event.ephemeral === true) return;
 
-    if (this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined) {
-      this.withdraw("second-primary-thread-start");
-      return;
-    }
-
     this.#candidateThreadId = event.threadId;
     this.#publish();
+  }
+
+  /**
+   * #839: a non-helper thread selection AFTER this connection's own initial
+   * candidate. A parentless, non-ephemeral primary start, exact resume, or fork
+   * re-arms the source on the response's thread (see "In-session successor
+   * root"). A parented or ephemeral start stays ignored child/helper structure;
+   * a parented or ephemeral resume or fork, an inexact resume, and a re-arm past
+   * the bound withdraw exactly as before.
+   */
+  #observeSuccessorThreadCandidate(event: ThreadCandidateEvent): void {
+    const primaryStart = event.origin === "thread-start";
+    if (event.parentThreadId !== undefined || event.ephemeral === true) {
+      if (!primaryStart) this.withdraw("thread-selection-advanced");
+      return;
+    }
+    if (event.origin === "thread-resume" && event.requestedThreadId !== event.threadId) {
+      this.withdraw("thread-selection-advanced");
+      return;
+    }
+    if (this.#selection >= MAX_SUCCESSOR_REARMS) {
+      this.withdraw(primaryStart ? "second-primary-thread-start" : "thread-selection-advanced");
+      return;
+    }
+    this.#rearm(event.threadId, evidenceSequence(event));
   }
 
   /**
@@ -1255,21 +1485,18 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    * a duplicate event.
    */
   #observeRestoreThreadCandidate(event: ThreadCandidateEvent, expected: string): void {
+    // Only the initial selection reaches here: once the exact restore named its
+    // candidate, later selections are successor re-arms (#839).
     if (event.origin === "thread-start") {
       // A parented or ephemeral start is child/helper structure, ignored
-      // exactly as in fresh mode. A primary start is a fresh selection, which
-      // a restored root never adopts.
+      // exactly as in fresh mode. A primary start before the exact restore is a
+      // fresh selection, which a restored root never adopts.
       if (event.parentThreadId !== undefined || event.ephemeral === true) return;
-      this.withdraw(
-        this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined
-          ? "second-primary-thread-start"
-          : "thread-selection-advanced",
-      );
+      this.withdraw("thread-selection-advanced");
       return;
     }
-    if (event.origin === "thread-fork" || this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined) {
-      // A fork, or any later non-helper resume (of B again, a child, or any
-      // other thread), advances selection beyond the one exact restore.
+    if (event.origin === "thread-fork") {
+      // A fork before the exact restore advances selection beyond it.
       this.withdraw("thread-selection-advanced");
       return;
     }
@@ -1315,6 +1542,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       }
       this.#pendingTool = undefined;
       this.#confirmQueueTurn(event.turnId);
+      this.#noteSuccessorWork(event);
       this.#trackOwnWork(event);
       this.#publish();
       return;
@@ -1322,6 +1550,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 
     if (this.#rootTurnId === event.turnId) return;
     this.#confirmQueueTurn(event.turnId);
+    this.#noteSuccessorWork(event);
     this.#trackOwnWork(event);
     // A new root turn replaces the previous turn's current tool. A rooted tool
     // start already observed for THIS newly confirmed turn (its item notification
@@ -1584,6 +1813,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       return Object.freeze({
         phase: "bound" as const,
         ...(connectionId === undefined ? {} : { connectionId }),
+        ...(this.#selection === 0 ? {} : { selection: this.#selection }),
         rootThreadId,
         ...(rootTurnId === undefined ? {} : { rootTurnId }),
         ...(tool === undefined ? {} : { tool }),
@@ -1599,7 +1829,9 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       return Object.freeze({
         phase: "candidate" as const,
         ...(connectionId === undefined ? {} : { connectionId }),
-        ...(fresh ? { candidateThreadId, asyncInput: this.#asyncInput() } : {}),
+        ...(fresh
+          ? { ...(this.#selection === 0 ? {} : { selection: this.#selection }), candidateThreadId, asyncInput: this.#asyncInput() }
+          : {}),
       });
     }
     if (connectionId !== undefined) return Object.freeze({ phase: "connected" as const, connectionId });
@@ -1610,6 +1842,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 function sameSnapshot(a: NativeCodexTuiRootFactsSnapshot, b: NativeCodexTuiRootFactsSnapshot): boolean {
   return a.phase === b.phase
     && a.connectionId === b.connectionId
+    && a.selection === b.selection
     && a.rootThreadId === b.rootThreadId
     && a.rootTurnId === b.rootTurnId
     && a.candidateThreadId === b.candidateThreadId

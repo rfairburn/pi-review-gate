@@ -537,10 +537,10 @@ test("wrong, stale, released, cross-family, and mismatched proofs never reach th
   assert.equal(otherEndpoint.listCalls.length, 1);
 });
 
-test("the first authenticated connection wins: no takeover and no re-admission after close", async () => {
+test("a non-Codex lane: the first authenticated connection wins, with no takeover and no re-admission after close", async () => {
   const broker = await makeBroker();
   const endpoint = new RecordingEndpoint();
-  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint);
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint);
   const first = await authenticate(registration.bootstrap);
   endpoint.hold = true;
   first.request(1, "call", "SubtasksStart");
@@ -556,6 +556,69 @@ test("the first authenticated connection wins: no takeover and no re-admission a
   await waitFor(() => laneCounts(broker).activeConnections === 0, "lane closed");
   await expectRefused(broker.socketPath, encodeNativeMcpHello(registration.bootstrap), "re-hello after close");
   assert.equal(endpoint.calls.length, 1);
+});
+
+test("#839: a Codex lane admits one connection per provider thread within its bounds; none takes over another", async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint);
+  const first = await authenticate(registration.bootstrap);
+  endpoint.hold = true;
+  first.request(1, "call", "SubtasksStart");
+  await waitFor(() => endpoint.calls.length === 1, "first call delivered");
+
+  // The native Codex CLI starts one stdio server per loaded thread: a further
+  // authenticated hello is admitted beside the first, which is untouched.
+  const second = await authenticate(registration.bootstrap);
+  assert.equal(first.closed, false);
+  assert.equal(endpoint.calls[0]!.signal.aborted, false, "a further connection does not disturb in-flight work");
+  second.write(encodeNativeMcpClientFrame({
+    version: 1, type: "native_mcp_request", seq: 1, op: "call", name: "SubtasksInspect", arguments: {}, threadId: "thread-b",
+  }));
+  await waitFor(() => endpoint.calls.length === 2, "second connection's call delivered");
+  assert.deepEqual(Object.keys(endpoint.calls[1]!).sort(), ["arguments", "name", "signal", "threadId"]);
+  assert.equal(endpoint.calls[1]!.threadId, "thread-b");
+  assert.equal("threadId" in endpoint.calls[0]!, false, "a call without the key carries none");
+  endpoint.held[0]!.resolve({ content: [{ type: "text", text: "done" }] });
+  endpoint.held[1]!.resolve({ content: [{ type: "text", text: "done" }] });
+  await waitFor(() => first.response(1) !== undefined && second.response(1) !== undefined, "both responses");
+
+  // At most 16 open at once; closing one makes room for another.
+  const more: RawClient[] = [];
+  for (let index = 2; index < 16; index += 1) more.push(await authenticate(registration.bootstrap));
+  assert.equal(laneCounts(broker).activeConnections, 16);
+  await expectRefused(broker.socketPath, encodeNativeMcpHello(registration.bootstrap), "a seventeenth connection");
+  assert.equal(first.closed, false);
+  second.socket.destroy();
+  await waitFor(() => laneCounts(broker).activeConnections === 15, "one connection closed");
+  more.push(await authenticate(registration.bootstrap));
+
+  // Release closes every connection of the registration and admits none after.
+  registration.release();
+  await waitFor(() => first.closed && more.every((client) => client.closed), "every connection closed");
+  await expectRefused(broker.socketPath, encodeNativeMcpHello(registration.bootstrap), "a hello after release");
+});
+
+test("#839: the Codex thread key is Codex-only at the broker, and its shape is closed", async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint);
+  const raw = await authenticate(registration.bootstrap);
+  raw.write(encodeNativeMcpClientFrame({ version: 1, type: "native_mcp_request", seq: 1, op: "call", name: "SubtasksStart", arguments: {}, threadId: "thread-a" }));
+  await waitFor(() => raw.closed, "a non-Codex lane closes on the extra field");
+  assert.equal(endpoint.calls.length, 0, "the endpoint is never reached");
+
+  assert.deepEqual(decodeNativeMcpClientFrame(`{"version":1,"type":"native_mcp_request","seq":3,"op":"call","name":"X","arguments":{},"threadId":"019a0000-0000-7000-8000-00000000000b"}`),
+    { version: 1, type: "native_mcp_request", seq: 3, op: "call", name: "X", arguments: {}, threadId: "019a0000-0000-7000-8000-00000000000b" });
+  for (const line of [
+    `{"version":1,"type":"native_mcp_request","seq":1,"op":"call","name":"X","arguments":{},"threadId":""}`,
+    `{"version":1,"type":"native_mcp_request","seq":1,"op":"call","name":"X","arguments":{},"threadId":"a b"}`,
+    `{"version":1,"type":"native_mcp_request","seq":1,"op":"call","name":"X","arguments":{},"threadId":7}`,
+    `{"version":1,"type":"native_mcp_request","seq":1,"op":"call","name":"X","arguments":{},"threadId":"${"t".repeat(129)}"}`,
+    `{"version":1,"type":"native_mcp_request","seq":1,"op":"list","threadId":"thread-a"}`,
+  ]) {
+    assert.equal(decodeNativeMcpClientFrame(line), undefined, line);
+  }
 });
 
 test("registration is separate, revocable, and refused beside a Pi row or a duplicate lane", async () => {
@@ -1621,6 +1684,28 @@ test("#682: the Claude tool-use key is Claude-only — a Codex relay never forwa
     if (backend === "claude") assert.equal(endpoint.calls[0]!.toolUseId, "toolu_01META");
     client.input.end();
     await relay.outcome;
+  }
+
+  // #839: the Codex thread key is Codex-only in the other direction: a Claude relay
+  // never forwards `_meta.threadId`, and a Codex relay forwards only that key.
+  for (const backend of ["claude", "codex"] as const) {
+    const threadBroker = await makeBroker();
+    const threadEndpoint = new RecordingEndpoint();
+    const threadRegistration = threadBroker.registerNativeMcpSource(INSTANCE_A, backend, threadEndpoint);
+    const threadClient = new StdioClient();
+    const threadRelay = startRelay(writeBootstrapFile(threadRegistration.bootstrap), threadClient);
+    await threadRelay.started;
+    await threadClient.initialize();
+    threadClient.send({
+      jsonrpc: "2.0", id: "thread-call", method: "tools/call",
+      params: { name: "SubtasksStart", arguments: {}, _meta: { threadId: "019a0000-0000-7000-8000-00000000000b", sessionId: "s", callId: "c" } },
+    });
+    assert.deepEqual((await threadClient.response("thread-call")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+    assert.deepEqual(Object.keys(threadEndpoint.calls[0]!).sort(),
+      backend === "codex" ? ["arguments", "name", "signal", "threadId"] : ["arguments", "name", "signal"], backend);
+    if (backend === "codex") assert.equal(threadEndpoint.calls[0]!.threadId, "019a0000-0000-7000-8000-00000000000b");
+    threadClient.input.end();
+    await threadRelay.outcome;
   }
 
   // At the broker, a Codex lane still treats the field as an unexpected one.

@@ -49,6 +49,22 @@
  * connected-only, an empty, a candidate without the fresh binding, or a withdrawn
  * source publishes nothing beyond the switch's single unknown snapshot.
  *
+ * ## In-session successor root (#839)
+ *
+ * The source RE-ARMS, instead of withdrawing, when the genuine TUI selects
+ * another primary thread on the SAME connection (`/new`, an exact `/resume`,
+ * or `/fork`): it publishes the new thread as a candidate under an advanced
+ * `selection` epoch. Only that exact shape — the adopted connection, a strictly
+ * newer selection, a named fresh candidate or bound root — follows the source:
+ * the current observer is closed (its epoch fenced, so no late census of the
+ * previous thread publishes), one complete unknown snapshot is published, a
+ * previously accepted identity is reported lost (`null`), and ONE new
+ * read-only observer is dialed for the successor under the same workspace
+ * corroboration. Its own validated root read is again the only thing that
+ * reports the successor's identity. A restore consumer's exact-B rule governs
+ * only its initial selection. Any other connection, an older selection, or a
+ * different thread under the same selection is still a loss and withdraws.
+ *
  * ## What the facts may and may not say
  *
  * The relay attributes a tool fact only to the bound root, so a helper or child
@@ -73,7 +89,8 @@
  * restore without the row's workspace is never dialed and withdraws instead.
  * The binder (configured with the same B by the composite) is what proves that
  * the genuine TUI's own resume of B on this connection produced the candidate;
- * this consumer adds no second root proof, no rebind, and no history read.
+ * this consumer adds no second root proof, no rebind of its own (an in-session
+ * successor follows the source, see below), and no history read.
  *
  * When the row's `workspace` is known, the ONE read-only observer is dialed with
  * it as its expected workspace, so the census's existing root `thread/read`
@@ -320,6 +337,8 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
    */
   #boundConnectionId: string | undefined;
   #boundRootThreadId: string | undefined;
+  /** #839: the source's selection epoch the current observer was dialed under. */
+  #boundSelection = 0;
   /** True once the adopted thread's first own turn bound it as the root. */
   #rootBound = false;
   /**
@@ -512,12 +531,26 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
       return;
     }
 
+    const selection = typeof snapshot.selection === "number" && Number.isSafeInteger(snapshot.selection)
+      && snapshot.selection >= 0
+      ? snapshot.selection
+      : 0;
+    if (this.#rpc !== undefined && connectionId === this.#boundConnectionId && selection > this.#boundSelection) {
+      // #839: the genuine TUI's own in-session successor on the adopted
+      // connection. The previous thread's observer and identity end here; the
+      // successor is dialed exactly as the first root was.
+      this.#followSuccessor(threadId, connectionId, selection, bound, snapshot);
+      return;
+    }
+
     if (this.#restoreMode
-      && (this.#restoreConversationId === undefined
-        || threadId !== this.#restoreConversationId
-        || this.#workspace === undefined)) {
-      // A restoring row observes only its exact admitted B, and only where the
-      // workspace can be proved. Anything else is never dialed or retained.
+      && (this.#workspace === undefined
+        || (selection === 0
+          && (this.#restoreConversationId === undefined || threadId !== this.#restoreConversationId)))) {
+      // A restoring row observes only where the workspace can be proved, and its
+      // initial selection only as its exact admitted B (a later in-session
+      // successor, #839, is the genuine TUI's own selection). Anything else is
+      // never dialed or retained.
       this.#withdraw();
       return;
     }
@@ -526,16 +559,18 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
     const asyncInput = snapshot.asyncInput ?? "unknown";
     if (this.#rpc === undefined) {
       this.#rootBound = bound;
+      this.#boundSelection = selection;
       this.#reportRootToolStart(threadId, tool);
       this.#startRpc(threadId, connectionId, tool, asyncInput);
       return;
     }
-    // The adopted connection generation and thread are the whole identity of
-    // what this card describes. A later snapshot naming either differently is not
-    // an update to apply and never a reason to re-dial: it is the loss of the
-    // fresh premise this observer was built on. A bound root never regresses.
+    // The adopted connection generation, selection, and thread are the whole
+    // identity of what this card describes. A later snapshot naming any of them
+    // differently (other than the successor above) is not an update to apply and
+    // never a reason to re-dial: it is the loss of the premise this observer was
+    // built on. A bound root never regresses.
     if (this.#boundConnectionId !== connectionId || this.#boundRootThreadId !== threadId
-      || (this.#rootBound && !bound)) {
+      || this.#boundSelection !== selection || (this.#rootBound && !bound)) {
       this.#withdraw();
       return;
     }
@@ -554,6 +589,40 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
     this.#reportRootToolStart(threadId, tool);
     this.#applyTool(tool);
     this.#applyAsyncInput(asyncInput);
+  }
+
+  /**
+   * #839: follow the source's in-session successor on the adopted connection.
+   * The previous observer closes under a bumped epoch, one unknown snapshot
+   * replaces the previous thread's card, a previously accepted identity is
+   * reported lost, and one new observer is dialed for the successor.
+   */
+  #followSuccessor(
+    threadId: string,
+    connectionId: string,
+    selection: number,
+    bound: boolean,
+    snapshot: NativeCodexTuiRootFactsSnapshot,
+  ): void {
+    const lostIdentity = this.#acceptedIdentity !== undefined;
+    this.#epoch += 1;
+    this.#closeRpc();
+    this.#acceptedIdentity = undefined;
+    this.#acceptedTitle = undefined;
+    this.#validatedRootId = undefined;
+    this.#currentTool = undefined;
+    this.#boundConnectionId = undefined;
+    this.#boundRootThreadId = undefined;
+    this.#publish(ownedUnknownObservation());
+    if (lostIdentity) this.#reportIdentityLoss();
+    // The owner's loss handling is synchronous and cannot retire this consumer
+    // here, but every later step stays fenced against it all the same.
+    if (this.#retired || this.#disposed || this.#withdrawn) return;
+    const tool = bound ? snapshot.tool : undefined;
+    this.#rootBound = bound;
+    this.#boundSelection = selection;
+    this.#reportRootToolStart(threadId, tool);
+    this.#startRpc(threadId, connectionId, tool, snapshot.asyncInput ?? "unknown");
   }
 
   /**
@@ -659,7 +728,9 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
   #onRootValidated(rootThreadId: string, epoch: number): void {
     if (this.#disposed || this.#retired || this.#withdrawn || epoch !== this.#epoch) return;
     if (this.#rpc === undefined || this.#boundRootThreadId !== rootThreadId) return;
-    if (this.#restoreMode && rootThreadId !== this.#restoreConversationId) return;
+    // A restoring row's exact-B rule governs only its initial selection; a later
+    // in-session successor (#839) is the genuine TUI's own selection.
+    if (this.#restoreMode && this.#boundSelection === 0 && rootThreadId !== this.#restoreConversationId) return;
     this.#validatedRootId = rootThreadId;
     this.#reportIdentity();
   }
@@ -850,6 +921,7 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
     this.#currentTool = undefined;
     this.#boundConnectionId = undefined;
     this.#boundRootThreadId = undefined;
+    this.#boundSelection = 0;
     this.#rootBound = false;
     this.#closeRpc();
     if (!hold) this.#detachFacts();

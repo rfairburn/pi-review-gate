@@ -71,6 +71,15 @@ function advancedCandidate(
   };
 }
 
+/** #839: a non-helper resume or fork candidate with its own exact request shape. */
+function selectedCandidate(
+  threadId: string,
+  origin: "thread-resume" | "thread-fork",
+  extra: { readonly requestedThreadId?: string; readonly parentThreadId?: string; readonly ephemeral?: boolean } = {},
+): NativeCodexTuiRelayMetadataEvent {
+  return { kind: "thread-candidate", connectionId: C, sequence: 2, origin, requestIdKind: "native", threadId, ...extra };
+}
+
 function work(
   threadId: string,
   turnId: string,
@@ -225,31 +234,234 @@ test("helper and child traffic never becomes the root and never withdraws an ord
   assert.equal(binder.current().rootTurnId, "turn-1");
 });
 
-test("a second primary start and advanced thread selection withdraw permanently", () => {
-  const secondStart = attested();
-  secondStart.observe(initialize());
-  secondStart.observe(startCandidate(A));
-  secondStart.observe(startCandidate("thread-b"));
-  assert.deepEqual(secondStart.current(), {
-    phase: "withdrawn",
-    connectionId: C,
-    withdrawal: "second-primary-thread-start",
-  });
-  secondStart.observe(work(A, "turn-late"));
-  assert.equal(secondStart.current().phase, "withdrawn");
-  assert.equal("rootThreadId" in secondStart.current(), false);
-
-  for (const origin of ["thread-resume", "thread-fork"] as const) {
+test("#839: a later primary start, exact resume, or fork re-arms on the successor; the old root never returns", () => {
+  const selections: Array<{ readonly label: string; readonly event: NativeCodexTuiRelayMetadataEvent }> = [
+    { label: "/new", event: startCandidate("thread-b") },
+    { label: "/resume", event: selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }) },
+    { label: "/fork", event: selectedCandidate("thread-b", "thread-fork", { requestedThreadId: A }) },
+  ];
+  for (const { label, event } of selections) {
     const binder = boundBinder();
-    binder.observe(advancedCandidate("thread-other", origin));
+    binder.observe(item(A, "command", "started", { itemId: "tool-a", turnId: "turn-1" }));
+    binder.observe(event);
+    // Every root fact of A is gone at once; B is a candidate, never yet a root.
     assert.deepEqual(binder.current(), {
-      phase: "withdrawn",
+      phase: "candidate",
       connectionId: C,
-      withdrawal: "thread-selection-advanced",
-    });
-    assert.equal("rootThreadId" in binder.current(), false);
-    assert.equal("rootTurnId" in binder.current(), false);
+      selection: 1,
+      candidateThreadId: "thread-b",
+      asyncInput: "none",
+    }, label);
+    assert.equal(binder.callbackFacts(), null, `${label}: no callback root before the successor binds`);
+    // Its own first turn binds it exactly as the first root was bound.
+    binder.observe(work("thread-b", "turn-b1"));
+    assert.deepEqual(binder.current(), {
+      phase: "bound",
+      connectionId: C,
+      selection: 1,
+      rootThreadId: "thread-b",
+      rootTurnId: "turn-b1",
+      asyncInput: "none",
+    }, label);
+    assert.equal(binder.callbackFacts()?.threadId, "thread-b", label);
+    // Work on the previous root afterwards is foreign work: a permanent withdrawal.
+    binder.observe(work(A, "turn-late"));
+    assert.deepEqual(binder.current(), { phase: "withdrawn", connectionId: C, withdrawal: "work-on-another-thread" }, label);
   }
+
+  // A re-arm before the first root ever bound follows the same rule.
+  const unbound = attested();
+  unbound.observe(initialize());
+  unbound.observe(startCandidate(A));
+  unbound.observe(startCandidate("thread-b"));
+  assert.deepEqual(unbound.current(), {
+    phase: "candidate",
+    connectionId: C,
+    selection: 1,
+    candidateThreadId: "thread-b",
+    asyncInput: "none",
+  });
+
+  // Back to the first thread is one more selection, never the old epoch.
+  const back = boundBinder();
+  back.observe(startCandidate("thread-b"));
+  back.observe(selectedCandidate(A, "thread-resume", { requestedThreadId: A }));
+  assert.equal(back.current().candidateThreadId, A);
+  assert.equal(back.current().selection, 2);
+});
+
+/** This connection's own successful root `turn/start`, ordered after relay sequence `after`. */
+function orderedWork(threadId: string, turnId: string, after: number, sequence = after + 1): NativeCodexTuiRelayMetadataEvent {
+  return { kind: "turn-work-target", connectionId: C, sequence, requestAfterSequence: after, requestIdKind: "native", threadId, turnId };
+}
+
+/** A bound A, then B's question evidence, then the exact resume of B (relay sequence 2). */
+function resumedWithEvidence(evidence: readonly NativeCodexTuiRelayMetadataEvent[]): ReturnType<typeof boundBinder> {
+  const binder = boundBinder();
+  for (const event of evidence) binder.observe(event);
+  assert.equal(binder.current().asyncInput, "none", "B's evidence never changes A");
+  binder.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+  assert.equal(binder.current().candidateThreadId, "thread-b");
+  assert.equal(binder.current().asyncInput, "unknown", "never pending, never a false none");
+  return binder;
+}
+
+test("#839: pre-response questions on a resumed thread stay unknown until a provably newer own turn ends", () => {
+  for (const evidence of [questionsEvent("thread-b", "call-q", 1, "turn-g"), unreadableEvent("questions", "thread-b", "turn-g")]) {
+    const binder = resumedWithEvidence([evidence]);
+    // Any terminal from before or around the selection may be a stale copy,
+    // including the evidence's own turn: none of them is proof.
+    for (const turn of ["turn-old", "turn-g"]) {
+      binder.observe(terminalEvent("thread-b", turn));
+      assert.equal(binder.current().asyncInput, "unknown", `${turn}'s terminal is not proof`);
+    }
+    // An own turn without request-order evidence proves nothing either.
+    const unordered = resumedWithEvidence([evidence]);
+    unordered.observe(work("thread-b", "turn-b1"));
+    unordered.observe(terminalEvent("thread-b", "turn-b1"));
+    assert.equal(unordered.current().asyncInput, "unknown", "an unordered turn's terminal is not proof");
+    // The first own turn started after the selection: its live terminal is.
+    binder.observe(orderedWork("thread-b", "turn-b1", 2));
+    assert.equal(binder.current().rootTurnId, "turn-b1");
+    assert.equal(binder.current().asyncInput, "unknown");
+    binder.observe(terminalEvent("thread-b", "turn-b1"));
+    assert.equal(binder.current().asyncInput, "none", "a provably newer own turn's live terminal resolves it");
+  }
+});
+
+test("#839: a provably newer first turn that ends before its start response resolves the inherited queue", () => {
+  for (const lateGap of [false, true]) {
+    const binder = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
+    binder.observe(terminalEvent("thread-b", "turn-b1"));
+    assert.equal(binder.current().asyncInput, "unknown", "the terminal alone is not proof");
+    if (lateGap) binder.observe(unreadableEvent("questions", undefined));
+    binder.observe(orderedWork("thread-b", "turn-b1", 2));
+    assert.equal(binder.current().asyncInput, lateGap ? "unknown" : "none",
+      lateGap ? "evidence after that terminal keeps its own knowledge" : "the confirmed turn's earlier live terminal resolves it");
+  }
+  // A request ordered BEFORE the selection is not provably newer.
+  const early = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
+  early.observe(terminalEvent("thread-b", "turn-b1"));
+  early.observe(orderedWork("thread-b", "turn-b1", 1, 3));
+  assert.equal(early.current().asyncInput, "unknown");
+});
+
+test("#839: an old terminal replay cannot erase a gap after a fresh early terminal", () => {
+  const binder = boundBinder();
+  binder.observe({ ...questionsEvent("thread-b", "call-old", 1, "turn-old"), sequence: 4 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-old"), sequence: 5 });
+  binder.observe({ ...selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }), sequence: 6 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-b1"), sequence: 7 });
+  binder.observe({ ...unreadableEvent("questions", undefined), sequence: 8 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-old"), sequence: 9 });
+  binder.observe(orderedWork("thread-b", "turn-b1", 6, 10));
+  assert.equal(binder.current().asyncInput, "unknown", "the gap came after the authenticated boundary");
+  binder.observe(orderedWork("thread-b", "turn-b2", 10, 11));
+  binder.observe({ ...terminalEvent("thread-b", "turn-b2"), sequence: 12 });
+  assert.equal(binder.current().asyncInput, "none", "the later live boundary covers the gap");
+});
+
+test("#839: an early terminal preserves a later turn's item-scoped gap", () => {
+  const binder = boundBinder();
+  binder.observe({ ...selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }), sequence: 4 });
+  binder.observe(orderedWork("thread-b", "turn-b1", 4, 5));
+  binder.observe({ ...terminalEvent("thread-b", "turn-b1"), sequence: 6 });
+  binder.observe({ ...terminalEvent("thread-b", "turn-b2"), sequence: 7 });
+  binder.observe({
+    kind: "async-input-unreadable", connectionId: C, sequence: 8,
+    source: "questions", threadId: "thread-b", turnId: "turn-b3", itemId: "call-b3",
+  });
+  assert.equal(binder.current().asyncInput, "unknown");
+  binder.observe(orderedWork("thread-b", "turn-b2", 6, 9));
+  assert.equal(binder.current().asyncInput, "unknown", "the gap arrived after b2's terminal");
+  binder.observe(orderedWork("thread-b", "turn-b3", 7, 10));
+  assert.equal(binder.current().asyncInput, "unknown", "b3's gap survives promotion");
+  binder.observe({ ...terminalEvent("thread-b", "turn-b3"), sequence: 11 });
+  assert.equal(binder.current().asyncInput, "none");
+});
+
+test("#839: stale terminals and replays never resolve the inherited queue", () => {
+  // Another turn binding, then a replay of an old terminal.
+  const replay = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
+  replay.observe(terminalEvent("thread-b", "turn-old"));
+  replay.observe(orderedWork("thread-b", "turn-b1", 2));
+  replay.observe(terminalEvent("thread-b", "turn-old"));
+  replay.observe(terminalEvent("thread-b", "turn-g"));
+  assert.equal(replay.current().asyncInput, "unknown");
+  // Many stale terminals before binding change nothing.
+  const crowded = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
+  for (let index = 0; index < 12; index += 1) {
+    crowded.observe({ ...terminalEvent("thread-b", `turn-old-${index}`), sequence: 3 + index });
+  }
+  assert.equal(crowded.current().asyncInput, "unknown");
+  crowded.observe(orderedWork("thread-b", "turn-b1", 14, 15));
+  crowded.observe({ ...terminalEvent("thread-b", "turn-b1"), sequence: 16 });
+  assert.equal(crowded.current().asyncInput, "none");
+  // A later provably newer turn recovers when the first one was unordered.
+  const later = resumedWithEvidence([questionsEvent("thread-b", "call-q", 1, "turn-g")]);
+  later.observe(work("thread-b", "turn-b1"));
+  later.observe(terminalEvent("thread-b", "turn-b1"));
+  assert.equal(later.current().asyncInput, "unknown");
+  later.observe(orderedWork("thread-b", "turn-b2", 14, 15));
+  later.observe({ ...terminalEvent("thread-b", "turn-b2"), sequence: 16 });
+  assert.equal(later.current().asyncInput, "none");
+});
+
+test("#839: selection evidence is per thread and bounded", () => {
+  // A selected thread that published nothing starts with an empty queue.
+  const quiet = boundBinder();
+  quiet.observe(questionsEvent("thread-b", "call-q", 1, "turn-g"));
+  quiet.observe(startCandidate("thread-c"));
+  assert.equal(quiet.current().asyncInput, "none");
+  // Evidence is consumed by its own selection only, and survives other ones.
+  quiet.observe(selectedCandidate("thread-b", "thread-resume", { requestedThreadId: "thread-b" }));
+  assert.equal(quiet.current().asyncInput, "unknown");
+
+  // Past the bound, every later selection is conservatively unknown.
+  const crowded = boundBinder();
+  for (let index = 0; index <= 64; index += 1) crowded.observe(questionsEvent(`thread-q${index}`, `call-${index}`, 1, "turn-g"));
+  assert.equal(crowded.current().asyncInput, "none");
+  crowded.observe(startCandidate("thread-fresh"));
+  assert.equal(crowded.current().asyncInput, "unknown");
+
+  // A withdrawal forgets everything.
+  const gone = boundBinder();
+  gone.observe(questionsEvent("thread-b", "call-q", 1, "turn-g"));
+  gone.observe(work("thread-other", "turn-x"));
+  assert.equal(gone.current().phase, "withdrawn");
+});
+
+test("#839: an inexact or parented resume, a parented fork, and a re-arm past the bound withdraw permanently", () => {
+  const inexact = boundBinder();
+  inexact.observe(advancedCandidate("thread-other", "thread-resume"));
+  assert.deepEqual(inexact.current(), { phase: "withdrawn", connectionId: C, withdrawal: "thread-selection-advanced" });
+  const mismatch = boundBinder();
+  mismatch.observe(selectedCandidate("thread-other", "thread-resume", { requestedThreadId: "thread-asked" }));
+  assert.deepEqual(mismatch.current(), { phase: "withdrawn", connectionId: C, withdrawal: "thread-selection-advanced" });
+  for (const origin of ["thread-resume", "thread-fork"] as const) {
+    for (const shape of [{ parentThreadId: A }, { ephemeral: true }]) {
+      const binder = boundBinder();
+      binder.observe(selectedCandidate("thread-child", origin, { requestedThreadId: "thread-child", ...shape }));
+      assert.deepEqual(binder.current(), { phase: "withdrawn", connectionId: C, withdrawal: "thread-selection-advanced" });
+      assert.equal("rootThreadId" in binder.current(), false);
+    }
+  }
+  // A parented or ephemeral START stays ignored child/helper structure.
+  const child = boundBinder();
+  child.observe(startCandidate("thread-child", { parentThreadId: A }));
+  child.observe(startCandidate("thread-eph", { ephemeral: true }));
+  assert.equal(child.current().rootThreadId, A);
+  assert.equal(child.current().selection, undefined);
+
+  const bounded = boundBinder();
+  for (let index = 1; index <= 64; index += 1) {
+    bounded.observe(startCandidate(`thread-${index}`));
+    assert.equal(bounded.current().selection, index);
+  }
+  bounded.observe(startCandidate("thread-65"));
+  assert.deepEqual(bounded.current(), { phase: "withdrawn", connectionId: C, withdrawal: "second-primary-thread-start" });
+  bounded.observe(work("thread-65", "turn-x"));
+  assert.equal(bounded.current().phase, "withdrawn");
 });
 
 test("work on another thread or work without a fresh start withdraws", () => {
@@ -663,12 +875,18 @@ test("the fresh candidate binding is named only with the whole fresh proof and s
   assert.equal(binder.current().rootThreadId, A);
   assert.equal("candidateThreadId" in binder.current(), false);
 
-  // Second primary, advanced selection, and foreign work withdraw before binding.
+  // A second primary re-arms on its thread (#839); foreign work withdraws before binding.
   const second = attested();
   second.observe(initialize());
   second.observe(startCandidate(A));
   second.observe(startCandidate("thread-b"));
-  assert.deepEqual(second.current(), { phase: "withdrawn", connectionId: C, withdrawal: "second-primary-thread-start" });
+  assert.deepEqual(second.current(), {
+    phase: "candidate",
+    connectionId: C,
+    selection: 1,
+    candidateThreadId: "thread-b",
+    asyncInput: "none",
+  });
   const foreign = attested();
   foreign.observe(initialize());
   foreign.observe(startCandidate(A));
@@ -2020,14 +2238,21 @@ test("requested, response, and expected ids must all be B with a primary root sh
   }
 });
 
-test("restore mode never adopts a start or fork, and helpers stay ignored in both modes", () => {
+test("restore mode never adopts a start or fork before its exact restore, and helpers stay ignored in both modes", () => {
   const startFirst = restoring();
   startFirst.observe(startCandidate(A));
   assert.deepEqual(startFirst.current(), withdrawnWith("thread-selection-advanced"));
 
+  // After the exact restore, a primary start is an in-session successor (#839).
   const startAfter = restored();
   startAfter.observe(startCandidate(A));
-  assert.deepEqual(startAfter.current(), withdrawnWith("second-primary-thread-start"));
+  assert.deepEqual(startAfter.current(), {
+    phase: "candidate",
+    connectionId: C,
+    selection: 1,
+    candidateThreadId: A,
+    asyncInput: "none",
+  });
 
   const forkFirst = restoring();
   forkFirst.observe(resumeCandidate(B, { origin: "thread-fork" }));
@@ -2056,13 +2281,19 @@ test("restore mode never adopts a start or fork, and helpers stay ignored in bot
   assert.equal(helpers.current().rootThreadId, B);
 });
 
-test("one candidate per restore: a second resume, other work, another connection, or loss withdraws", () => {
+test("one candidate per restore: a second resume re-arms; a child resume, other work, another connection, or loss withdraws", () => {
   // A native pagination retry projects one success (the relay drops the error
   // response), so exactly one candidate event names B; a second success is a
-  // second selection.
+  // second selection — an in-session successor (#839), even of B itself.
   const again = restored();
   again.observe(resumeCandidate(B));
-  assert.deepEqual(again.current(), withdrawnWith("thread-selection-advanced"));
+  assert.deepEqual(again.current(), {
+    phase: "candidate",
+    connectionId: C,
+    selection: 1,
+    candidateThreadId: B,
+    asyncInput: "none",
+  });
 
   const child = restored();
   child.observe(work(B, "turn-1"));

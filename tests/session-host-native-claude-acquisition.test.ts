@@ -47,7 +47,7 @@
  */
 
 import assert from "node:assert/strict";
-import { appendFileSync, promises as fsPromises, watch } from "node:fs";
+import { appendFileSync, promises as fsPromises, renameSync, watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -374,6 +374,19 @@ async function committed(reads: readonly ObservedOpen[]): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+async function drainObservedReads(list: () => readonly ObservedOpen[]): Promise<number> {
+  const maxRounds = 8;
+  let previous = -1;
+  let reads = list();
+  for (let round = 0; round < maxRounds && reads.length !== previous; round += 1) {
+    previous = reads.length;
+    await committed(reads);
+    reads = list();
+  }
+  assert.equal(reads.length, previous, "transcript reads settle instead of re-arming forever");
+  return reads.length;
+}
+
 /**
  * Settle every read the monitoring lane started against a bound path that does not
  * exist yet, and report how many opens it made.
@@ -390,17 +403,24 @@ async function committed(reads: readonly ObservedOpen[]): Promise<void> {
 async function settleMissingFileProbes(
   opens: ReturnType<typeof observeOpens>,
   target: string,
-  maxRounds = 8,
 ): Promise<number> {
-  let previous = -1;
-  let reads = opens.of(target);
-  for (let round = 0; round < maxRounds && reads.length !== previous; round += 1) {
-    previous = reads.length;
-    await committed(reads);
-    reads = opens.of(target);
+  return drainObservedReads(() => opens.of(target));
+}
+
+/** Change the file identity behind the bound path while observer reads are controlled. */
+async function replaceTranscript(h: Harness, contents: string): Promise<void> {
+  const replacement = path.join(h.dir, "replacement.jsonl");
+  await fs.writeFile(replacement, contents, "utf8");
+  if (process.platform === "win32") {
+    // Node cannot rename *over* a destination held open by the tail reader
+    // on Windows, but can move that file to a vacant name. The test uses a
+    // manual watch and has drained other reads, so none sees the path vacant
+    // between the moves. The parked hydration still holds the original file.
+    renameSync(h.transcript, path.join(h.dir, "retired.jsonl"));
+    renameSync(replacement, h.transcript);
+  } else {
+    await fs.rename(replacement, h.transcript);
   }
-  assert.equal(reads.length, previous, "reads of the absent path settle instead of re-arming forever");
-  return reads.length;
 }
 
 /** Start one owned turn: root SessionStart then the accepted root prompt. */
@@ -2714,36 +2734,44 @@ test("a tool-result row without its envelope and a task-notification row are not
 /* ------------------------------------------- per-lane withdrawal of one claim */
 
 test("a transcript gap withdraws only the claim it supported, keeping the hook census", async () => {
-  const h = await createHarness();
-  await beginTurn(h, "prompt-1");
-  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
-  h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
-  assert.equal(h.latest().pendingInput, false, "the hook lane vouched the census");
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  const opens = observeOpens();
+  const reads = () => opens.of(h.transcript);
+  try {
+    await beginTurn(h, "prompt-1");
+    h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+    h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+    assert.equal(h.latest().pendingInput, false, "the hook lane vouched the census");
 
-  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 } });
-  await h.append(summaryRow());
-  await waitFor(() => h.readySnapshots().length > 0, "Ready should land");
-  assert.equal(h.latest().pendingInput, false);
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 } });
+    await h.append(summaryRow());
+    readNow(received);
+    await drainObservedReads(reads);
+    assert.ok(h.readySnapshots().length > 0, "Ready should land");
+    assert.equal(h.latest().pendingInput, false);
 
-  // The bound file is replaced: the Ready was READ from it, so it goes; the
-  // question census and the run's foreground lane came from elsewhere and stay.
-  const replacement = path.join(h.dir, "replacement.jsonl");
-  await fs.writeFile(replacement, priorHistory(), "utf8");
-  await fs.rename(replacement, h.transcript);
-  h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
+    // The bound file is replaced: the Ready was READ from it, so it goes; the
+    // question census and the run's foreground lane came from elsewhere and stay.
+    await replaceTranscript(h, priorHistory());
+    h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
 
-  await waitFor(() => h.gaps.includes("replaced"), "a replacement should be reported");
-  const after = h.latest();
-  assert.equal(after.busy, null, "a transcript-derived Ready cannot survive its file");
-  assert.deepEqual(after.activity, []);
-  assert.equal(after.pendingInput, false, "an unreadable transcript never voids the hook census");
-  assert.equal(after.activeTasks, 1, "a hook-payload count is not a transcript claim");
+    await waitFor(() => h.gaps.includes("replaced"), "a replacement should be reported");
+    const after = h.latest();
+    assert.equal(after.busy, null, "a transcript-derived Ready cannot survive its file");
+    assert.deepEqual(after.activity, []);
+    assert.equal(after.pendingInput, false, "an unreadable transcript never voids the hook census");
+    assert.equal(after.activeTasks, 1, "a hook-payload count is not a transcript claim");
 
-  // And the same live observer recovers on fresh evidence of its own.
-  h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
-  assert.equal(h.latest().busy, true);
-  assert.equal(h.latest().pendingInput, false);
-  h.controller.dispose();
+    // And the same live observer recovers on fresh evidence of its own.
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    assert.equal(h.latest().busy, true);
+    assert.equal(h.latest().pendingInput, false);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+    await committed(reads());
+  }
 });
 
 /* ------------------------- idle claims contradicted by the monitored file */
@@ -3470,40 +3498,46 @@ test("a completion written before a later foreground hook is still read, not ski
 });
 
 test("lost transcript settlement coverage withdraws an exact census a later census restores", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-a",
-    prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  const h = await createHarness({ watchFile: manualWatch([]) });
+  const opens = observeOpens();
+  const reads = () => opens.of(h.transcript);
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    h.hook("PostToolUse", {
+      tool_name: "Bash",
+      tool_use_id: "tool-a",
+      prompt_id: "prompt-1",
+      background_started: { id: SHELL_1, kind: "shell" },
+    });
+    h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+    await drainObservedReads(reads);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
 
-  // The bound file is replaced: any completion it held can never be read again,
-  // so an exact active set can no longer claim to be one.
-  const replacement = path.join(h.dir, "replacement.jsonl");
-  await fs.writeFile(replacement, "", "utf8");
-  await fs.rename(replacement, h.transcript);
-  h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
+    // The bound file is replaced: any completion it held can never be read again,
+    // so an exact active set can no longer claim to be one.
+    await replaceTranscript(h, "");
+    h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
 
-  await waitFor(() => h.gaps.includes("replaced"), "the replacement is reported");
-  const lost = h.latest();
-  assert.equal(lost.activeShells, null, "an exact set cannot stay exact across lost settlement coverage");
-  assert.equal(lost.activeTasks, null);
-  assert.equal(lost.pendingInput, true, "the hook lane's question census survives");
-  assert.equal(lost.busy, false, "the hook lane's stopped-on-input foreground survives");
+    await waitFor(() => h.gaps.includes("replaced"), "the replacement is reported");
+    const lost = h.latest();
+    assert.equal(lost.activeShells, null, "an exact set cannot stay exact across lost settlement coverage");
+    assert.equal(lost.activeTasks, null);
+    assert.equal(lost.pendingInput, true, "the hook lane's question census survives");
+    assert.equal(lost.busy, false, "the hook lane's stopped-on-input foreground survives");
 
-  // The provider's own complete root census re-anchors exactness.
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 0, shells: 1 },
-    background_members: [{ id: SHELL_1, kind: "shell" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
-  h.controller.dispose();
+    // The provider's own complete root census re-anchors exactness.
+    h.hook("Stop", {
+      prompt_id: "prompt-1",
+      background_counts: { tasks: 0, shells: 1 },
+      background_members: [{ id: SHELL_1, kind: "shell" }],
+    });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+    await committed(reads());
+  }
 });
 
 test("a child or foreign row naming a member cannot settle or withdraw this run's census", async () => {
@@ -8922,30 +8956,35 @@ test("title: a file replaced or truncated behind an in-flight hydration read pub
   // at the path again, so only a revalidation at commit can catch this.
   const replaced = await parkedTitleHarness(priorHistory() + titleRow("customTitle", "The first file's title"));
   try {
-    const elsewhere = path.join(replaced.h.dir, "replacement.jsonl");
-    await fs.writeFile(elsewhere,
-      priorHistory() + titleRow("customTitle", "A different file's title"), "utf8");
-    await fs.rename(elsewhere, replaced.h.transcript);
+    await replaced.first.closing;
+    await drainObservedReads(() => replaced.opens.of(replaced.h.transcript).filter((read) => read !== replaced.first));
+    await replaceTranscript(replaced.h, priorHistory() + titleRow("customTitle", "A different file's title"));
     replaced.first.release();
-    await settle(150);
+    await committed([replaced.first]);
     assert.equal(replaced.titles.calls.length, 0,
       "bytes read from a file that is no longer behind the bound path name nothing");
   } finally {
-    replaced.opens.restore();
     replaced.h.controller.dispose();
+    replaced.opens.restore();
+    replaced.first.release();
+    await committed(replaced.opens.of(replaced.h.transcript));
   }
 
   // A truncation: the same inode, but the bytes this read took are no longer there.
   const truncated = await parkedTitleHarness(priorHistory() + titleRow("customTitle", "A title in the truncated file"));
   try {
+    await truncated.first.closing;
+    await drainObservedReads(() => truncated.opens.of(truncated.h.transcript).filter((read) => read !== truncated.first));
     await fs.truncate(truncated.h.transcript, 0);
     truncated.first.release();
-    await settle(150);
+    await committed([truncated.first]);
     assert.equal(truncated.titles.calls.length, 0,
       "bytes the file no longer holds are not evidence, and nothing is claimed");
   } finally {
-    truncated.opens.restore();
     truncated.h.controller.dispose();
+    truncated.opens.restore();
+    truncated.first.release();
+    await committed(truncated.opens.of(truncated.h.transcript));
   }
 });
 

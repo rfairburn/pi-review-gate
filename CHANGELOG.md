@@ -15,6 +15,16 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.356]
+
+### Tests
+
+- **Claude transcript replacement fixtures run in native Windows CI (#844):**
+  the Ready and exact-census withdrawal tests and the stale title hydration
+  no-publish test install a distinct transcript without renaming over an open
+  file on Windows. Their withdrawal, recovery, and no-publish assertions and
+  production behavior are unchanged.
+
 ## [0.1.0-dev.355]
 
 ### Fixed

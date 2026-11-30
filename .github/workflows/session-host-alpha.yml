@@ -283,6 +283,14 @@ jobs:
         # fakes and also run here; its Unix-socket case skips on Windows.
         timeout-minutes: 5
         run: node --test dist-test/tests/native-windows-claude-hook-forwarder.test.js
+      - name: Claude transcript replacement regressions
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^a transcript gap withdraws only the claim it supported, keeping the hook census$"
+          --test-name-pattern="^lost transcript settlement coverage withdraws an exact census a later census restores$"
+          --test-name-pattern="^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$"
+          dist-test/tests/session-host-native-claude-acquisition.test.js
       - name: Trusted PowerShell console-attachment probe (opt-in, fail-closed)
         # Real ConPTY plus trusted PowerShell console attachment; the opt-in
         # makes a missing prerequisite a hard failure instead of a skip.

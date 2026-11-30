@@ -108,18 +108,17 @@ jobs:
     if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     # Deliberately bounded: a runaway Linux full-suite run must fail instead of
-    # occupying the runner for close to an hour. The complete, unfiltered suite
-    # needs roughly ten minutes of runner time, but this job provisions first
-    # (Chromium with Linux OS dependencies, the pinned Pi runtimes, the test
-    # bundle), and that setup can consume a large share of a 20-minute job cap:
-    # about fifteen minutes of setup left the suite only five minutes of its
-    # own 15-minute step allowance. The 30-minute job cap gives provisioning
-    # that headroom, so the suite can use its full 15-minute step cap while the
-    # job still fails the run overall at 30 minutes. This is job provisioning
-    # headroom only: coverage, the step cap, and every other job or step
-    # deadline are unchanged. Raise these only alongside the focused workflow
-    # contract test that asserts both limits.
-    timeout-minutes: 30
+    # occupying the runner indefinitely. The complete, unfiltered suite step
+    # takes about 11 to 15 minutes of runner time (670-899 s across ten
+    # consecutive runs, #863), and this job provisions first (Chromium with
+    # Linux OS dependencies, the pinned Pi runtimes, the test bundle); setup
+    # has taken up to about fifteen minutes (#523). The 40-minute job cap keeps
+    # that provisioning headroom on top of the suite's own 25-minute step cap,
+    # so a green suite on a slow runner is never cut off by either limit.
+    # Coverage and every other job or step deadline are unchanged. When the
+    # suite grows past its window, raise these limits (with the focused
+    # workflow contract test that asserts both) rather than trimming tests.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -220,20 +219,20 @@ jobs:
       - name: Build test bundle
         run: npm run build:test
       - name: Full test suite
-        # Step-level cap inside the 30-minute job cap above: a hung suite step
-        # fails here at 15 minutes instead of consuming the whole job budget.
+        # Step-level cap inside the 40-minute job cap above: a hung suite step
+        # fails here at 25 minutes instead of consuming the whole job budget.
         # The suite coverage is exactly the local `npm run test:run` command —
         # same dist-test/tests/*.test.js glob, same four-file concurrency — with
         # two additive, CI-only diagnostics and nothing else:
         # - --test-timeout=300000 bounds any single hung test at 5 minutes so it
         #   fails the run instead of stalling; module-load hangs, parent-runner
-        #   stalls, and leaked exit handles still need the 15-minute step cap.
+        #   stalls, and leaked exit handles still need the 25-minute step cap.
         # - a second, stderr-bound reporter (scripts/ci/test-file-progress.cjs)
         #   prints one immediate start/complete line per test file while the spec
         #   reporter keeps writing stdout. Unmatched start lines identify files
         #   with no observed completion, not proof their processes remain alive.
         #   Local commands in package.json are unchanged.
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: node --test --test-concurrency=4 --test-timeout=300000 --test-reporter=spec --test-reporter=./scripts/ci/test-file-progress.cjs --test-reporter-destination=stdout --test-reporter-destination=stderr dist-test/tests/*.test.js
 
   windows-launcher:

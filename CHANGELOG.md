@@ -42,6 +42,16 @@ dates.
   another thread, a second connection, metadata loss, and a closed generation
   still withdraw for good, and Claude keeps its one-connection rule.
 
+### Changed
+
+- **The Linux full-suite CI step gets a 25-minute window
+  ([#863](https://github.com/rfairburn/pi-review-gate/issues/863)):** CI only; no
+  product behavior changed. The `Full test suite` step had a 15-minute cap and ran
+  in 670–899 s across ten consecutive runs, so a slow runner could time out a suite
+  whose tests all passed. The step cap is now 25 minutes and the job cap 40 (up
+  from 30), keeping the provisioning headroom from #523. The command, test glob,
+  concurrency, per-test bound, and coverage are unchanged.
+
 ## [0.1.0-dev.349]
 
 ### Fixed

@@ -535,7 +535,12 @@ async function assertRawAfterIndex(dir: string, env: NodeJS.ProcessEnv, options:
       }
     };
     await copyProbeIndex(indexPath, join(scratch, "index"));
-    for (const entry of await readdir(dirname(indexPath), { withFileTypes: true })) {
+    const indexEntries = await readdir(dirname(indexPath), { withFileTypes: true }).catch((error: unknown) => {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "EACCES" && code !== "EPERM") throw error;
+      throw new RawEvidenceUnavailable("Git index directory could not be listed for verification; refusing incompatible after-capture", "capture_integrity");
+    });
+    for (const entry of indexEntries) {
       checkAbort(options);
       if (entry.isFile() && /^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) {
         await copyProbeIndex(join(dirname(indexPath), entry.name), join(scratch, entry.name));

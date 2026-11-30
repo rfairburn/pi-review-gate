@@ -118,7 +118,9 @@ async function writeExecutor(dir: string, expected: string): Promise<string> {
     "process.stdin.on('end',()=>{",
     "if(prompt.includes('DISPATCH_SEEN')){",
     "let seen='MISSING';try{seen=fs.readFileSync('tracked.txt','utf8');}catch(e){seen='MISSING '+e.code;}",
-    `fs.writeFileSync('seen.txt',seen===${JSON.stringify(EDIT)}?'MATCH':'MISMATCH '+JSON.stringify(seen));`,
+    // Git may check out the same tracked text as CRLF on native Windows.
+    // Compare the full text, ignoring only the line-ending representation.
+    `fs.writeFileSync('seen.txt',seen.replace(/\\r\\n/g,'\\n')===${JSON.stringify(expected)}?'MATCH':'MISMATCH '+JSON.stringify(seen));`,
     "}",
     "if(prompt.includes('WRITE_LANDED')){fs.writeFileSync('landed.txt','landed\\n');}",
     "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));",

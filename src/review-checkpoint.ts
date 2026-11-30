@@ -433,8 +433,8 @@ async function gitRoot(root: string, strict = false): Promise<GitRoot> {
       await lstat(join(dir, ".git"));
       const diagnostic = out.stderr.replace(/\r?\n$/u, "");
       const malformedLocalConfig = isMalformedRootGitConfigDiagnostic(dir, diagnostic);
-      // Git 2.56 names the gitfile itself instead of its missing destination.
-      const invalidGitfile = /^fatal: gitfile does not point to a valid repository: ([^\r\n]+)$/u.exec(diagnostic);
+      // Git can name the gitfile itself for a missing or empty destination.
+      const invalidGitfile = /^fatal: (?:gitfile does not point to a valid repository|no path in gitfile): ([^\r\n]+)$/u.exec(diagnostic);
       const invalidLocalGitfile = invalidGitfile !== null && resolve(dir, invalidGitfile[1]!) === join(dir, ".git");
       // A present local entry and Git's own refusal establish damaged
       // metadata, not an absent repo or permission to change capture roots.

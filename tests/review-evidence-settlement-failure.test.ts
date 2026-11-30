@@ -1105,7 +1105,7 @@ for (const fallback of [true, false]) {
     });
   });
 
-  for (const scenario of ["broken .git pointer", "malformed Git config", "missing HEAD commit", "malformed HEAD ref", "directory at index path"] as const) {
+  for (const scenario of ["broken .git pointer", "empty .git pointer", "malformed Git config", "missing HEAD commit", "malformed HEAD ref", "directory at index path"] as const) {
     test(`same-root Git with ${scenario} honors fallback ${mode}`, async () => {
       await fixture(async (f) => {
         await writeFile(join(f.root, "index.ts"), "before\n");
@@ -1114,13 +1114,14 @@ for (const fallback of [true, false]) {
         const recordPath = rawReviewCheckpointRecordPath(f.scope, f.root, baseline.descriptor);
         const beforeRecord = await readFile(recordPath);
         const window = windowWith(f, baseline);
-        if (scenario !== "broken .git pointer") await f.git("init", "-q");
+        const isBrokenGitfile = scenario === "broken .git pointer" || scenario === "empty .git pointer";
+        if (!isBrokenGitfile) await f.git("init", "-q");
         const gitDir = join(f.root, ".git");
         let damaged = join(gitDir, "index");
         let invalidBytes: string | undefined;
-        if (scenario === "broken .git pointer") {
+        if (isBrokenGitfile) {
           damaged = gitDir;
-          invalidBytes = "gitdir: missing\n";
+          invalidBytes = scenario === "empty .git pointer" ? "gitdir: \n" : "gitdir: missing\n";
         } else if (scenario === "malformed Git config") {
           damaged = join(gitDir, "config");
           invalidBytes = "[broken\n";

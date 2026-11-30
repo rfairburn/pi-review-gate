@@ -885,6 +885,7 @@ test("end to end: a user stop, unknown activity, or stale facts send nothing and
   await assert.rejects(Promise.resolve(sink(event)), /not delivered \(facts-unknown\)/);
   a.lease.facts = busy(THREAD_B);
   await assert.rejects(Promise.resolve(sink(event)), /no current verified callback sender/);
+  assert.deepEqual(harness.manager.nativeCodexCallbackSenderLoss(a.id), { reason: "facts-thread-mismatch" }, "#822: the loss is labelled");
   assert.equal(harness.app.upgrades, 0);
 });
 
@@ -921,6 +922,7 @@ test("end to end: a withdrawn root revokes the run; nothing is sent and no socke
   const sink = harness.owners.created[0]!.nativeEventSink!;
   const sender = harness.manager.nativeCodexCallbackSender(a.id);
   assert.ok(sender);
+  assert.equal(harness.manager.nativeCodexCallbackSenderLoss(a.id), undefined, "#822: a current sender has no loss label");
 
   // The owned root withdraws (a second connection, a closed generation, ...):
   // the lane and its run are revoked; the backend keeps running.
@@ -928,6 +930,7 @@ test("end to end: a withdrawn root revokes the run; nothing is sent and no socke
   a.lease.snapshot = Object.freeze({ phase: "withdrawn" as const, withdrawal: "second-connection" as const });
   assert.equal(sender.isCurrent(), false);
   assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined);
+  assert.ok(["lane-revoked", "root-withdrawn"].includes(harness.manager.nativeCodexCallbackSenderLoss(a.id)?.reason ?? ""), "#822: the loss is labelled");
   assert.equal(a.lease.stopRequested, false, "the backend itself is untouched");
   const event: ManagedNativeEvent = Object.freeze({
     customType: "pi-review-subtask-event", kind: "completion", executionId: "exec", taskId: task.taskId, state: "landed",

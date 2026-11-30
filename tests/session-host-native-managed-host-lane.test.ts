@@ -1674,11 +1674,17 @@ test("Main hands the real manager the native lane from host facts and drains its
   inboxManager.nativeClaudeInboxSender = (rowId) => { senderLookups.push(rowId); return realSender(rowId); };
   assert.equal(claudeInbox.senderFor("row-main"), undefined, "no row, no sender");
   assert.deepEqual(senderLookups, ["row-main"], "the lookup is the manager's own, by the runtime row id");
+  assert.deepEqual(claudeInbox.lossFor?.("row-main"), { reason: "row-unknown" }, "#822: the loss label is the manager's own");
   // Codex callback (#682): Linux keeps its bounded probe receipt path only; the
   // macOS/Windows handshake seam is never opted into here.
   assert.equal(options.nativeCodexCallback, true, "the armed Linux lane opts owned Codex runs in");
   assert.equal(options.nativeCodexCallbackHandshakeVersion, undefined, "Linux never takes the handshake seam");
   assert.ok(input.codexCallback, "Main wires the run-bound Codex completion sink");
+  assert.deepEqual(input.codexCallback.lossFor?.("row-main"), { reason: "row-unknown" }, "#822: the loss label is the manager's own");
+  // #822: a callback-delivery report is recorded in the private diagnostics log.
+  assert.equal(typeof input.onCallbackDelivery, "function");
+  input.onCallbackDelivery!({ backend: "claude", rowId: "row-main", slotId: "slot-main", report: { kind: "degraded", reason: "unbound", since: Date.now() } });
+  input.onCallbackDelivery!({ backend: "codex", rowId: "row-main", slotId: "slot-main", report: { kind: "uncertain", reason: "delivery-unknown", event: "task" } });
 
   // The manager's lane delegate is the composed one: a proved run dispatches canonically.
   const identity = { rowId: "row-main", backend: "claude" as const, workspace: root.workspace, conversationId: CONVERSATION };
@@ -1716,6 +1722,16 @@ test("Main hands the real manager the native lane from host facts and drains its
   assert.equal(controller.groups.size, 0);
   assert.equal(existsSync(hostOwnershipPath(root.agentDir)), false, "ownership is released only after a clean drain");
   assert.deepEqual(await lane.delegate.listTools(laneContext(identity, makeRun().run).context), [], "nothing is exposed after shutdown");
+  const logged = readFileSync(join(sessionHostStateDir(root.agentDir), "terminal-diagnostics.jsonl"), "utf8")
+    .split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((record) => record.category === "callback-delivery");
+  assert.deepEqual(logged.map((record) => [record.instance, record.messageId, record.callback]), [
+    ["row-main", "callback-degraded", { backend: "claude", reason: "unbound", since: (logged[0]!.callback as { since: string }).since }],
+    ["row-main", "callback-uncertain", { backend: "codex", reason: "delivery-unknown", event: "task" }],
+    // The started task's own exit-time event found no sender for this never-bound row:
+    // logged, never announced.
+    ["row-main", "callback-undelivered", { backend: "claude", reason: "row-unknown", event: "task", episode: false, undelivered: 0 }],
+  ], "#822: only fixed codes, counts, and times are persisted");
 });
 
 test("a drain that does not hand off cleanly keeps agent-directory ownership", async (t) => {

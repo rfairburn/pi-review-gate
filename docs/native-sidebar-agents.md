@@ -1278,7 +1278,25 @@ offer `SubtasksWatch` but has no current sender, `SubtasksStart`, `SubtasksAdd`,
 and `SubtasksContinue` say that notification delivery is unavailable instead of
 promising completion turns; the tasks continue under their usual rules, and
 `SubtasksInspect` reports their progress. Sending is not proof that the conversation consumed the
-message, and uncertain sends aren't retried automatically. `SessionHosts` and
+message, and uncertain sends aren't retried automatically.
+
+A sender that worked can stop working mid-session, and the conversation then
+runs in a degraded mode: the tasks continue, but their outcomes and Watch
+checkpoints no longer trigger turns. The host discloses this instead of failing
+silently. The episode starts when a managed tool call finds the row's sender
+missing, or when an event is positively not delivered. The sidebar then shows
+one notice, plus an updated count for each event the conversation misses. Every
+managed or session tool result in that conversation ends with a short notice
+that callback delivery is degraded, when it stopped, its reason code, and how
+many events were missed. When the sender works again, the sidebar says so, and
+the next tool result says once how many events were missed. Missed events are
+not resent or summarized, so check `SubtasksInspect` for the tasks you were
+waiting on. An outcome that is only uncertain is never counted as missed. A
+launch that never had a working sender keeps the "notification delivery is
+unavailable" wording above, and its failures are only logged. Each undelivered
+or uncertain event, and each episode's start and end, is recorded with its
+reason code in the private
+[diagnostics log](session-host-alpha.md#terminal-parser-diagnostics). `SessionHosts` and
 `SessionSpawn` return direct results only; a successful spawn confirms launch,
 not completion of the child's prompt.
 

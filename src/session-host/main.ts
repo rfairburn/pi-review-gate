@@ -276,10 +276,12 @@ import { createDestinationHostKeyOccupancy } from "../host-keybindings";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
   HostClipboardDiagnosticCollector,
+  nativeCallbackDiagnosticRecord,
   TerminalDiagnosticsWarning,
   terminalDiagnosticsHeaderNotice,
   type TerminalDiagnosticEvent,
 } from "./terminal-diagnostics";
+import { nativeCallbackHumanNotice } from "./native-callback-delivery-health";
 import {
   TerminalDiagnosticsLog,
   collectTerminalDiagnosticsIdentity,
@@ -11094,6 +11096,23 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
               scheduleRedraw();
             } else safeReport(dependencies, report);
           },
+          // #822: a lost callback sender is logged to the private diagnostics log
+          // and, when it affects a promised channel, shown on the sidebar. The
+          // model's notice rides the lane's own tool results.
+          onCallbackDelivery: ({ backend, rowId, slotId, report }) => {
+            try {
+              diagnosticsLog?.appendDiagnostic(rowId, nativeCallbackDiagnosticRecord(backend, report));
+            } catch {
+              // Diagnostics are best effort.
+            }
+            const notice = nativeCallbackHumanNotice(report);
+            if (notice === undefined || shutdownRequested) return;
+            const text = `${backend === "claude" ? "Claude Code" : "Codex"} row ${printableRosterRow(slotId)}: ${notice}`;
+            if (sidebar) {
+              sidebar.showError(text);
+              scheduleRedraw();
+            } else safeReport(dependencies, text);
+          },
           settings: {
             env: snapshot.env,
             agentDir: managedLaneAgentDir,
@@ -11129,6 +11148,11 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
                 const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeClaudeInboxSender">>) | undefined;
                 return typeof current?.nativeClaudeInboxSender === "function" ? current.nativeClaudeInboxSender(rowId) : undefined;
               },
+              // #822: a diagnostic label for a missing sender; never a fence.
+              lossFor: (rowId: string) => {
+                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeClaudeInboxSenderLoss">>) | undefined;
+                return typeof current?.nativeClaudeInboxSenderLoss === "function" ? current.nativeClaudeInboxSenderLoss(rowId) : undefined;
+              },
             },
           } : {}),
           // Canonical completion events of a managed owned Codex run go to THAT
@@ -11140,6 +11164,11 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
               senderFor: (rowId: string) => {
                 const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeCodexCallbackSender">>) | undefined;
                 return typeof current?.nativeCodexCallbackSender === "function" ? current.nativeCodexCallbackSender(rowId) : undefined;
+              },
+              // #822: a diagnostic label for a missing sender; never a fence.
+              lossFor: (rowId: string) => {
+                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeCodexCallbackSenderLoss">>) | undefined;
+                return typeof current?.nativeCodexCallbackSenderLoss === "function" ? current.nativeCodexCallbackSenderLoss(rowId) : undefined;
               },
             },
           } : {}),

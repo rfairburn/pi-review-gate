@@ -41,6 +41,7 @@ import {
   type WindowsClaudeInboxPeerOpenResult,
 } from "../src/session-host/native-windows-claude-inbox-peer";
 import {
+  WINDOWS_CLAUDE_CUSTODY_CONTROL_SUPERVISOR_SOURCE_TEMPLATE,
   WINDOWS_CLAUDE_CUSTODY_HOOK_SUPERVISOR_SOURCE_TEMPLATE,
   WINDOWS_CLAUDE_CUSTODY_MAX_SOURCE_BYTES,
   WINDOWS_CLAUDE_CUSTODY_SUPERVISOR_SOURCE_TEMPLATE,
@@ -53,7 +54,10 @@ const INACTIVE_COMPOSER_PATH = join(PROJECT_ROOT, "src", "session-host", "native
 /**
  * The custody renderer: its candidate-only hook mode composes ONLY the fixed held check; its
  * opt-in hook control mode composes the whole fixed source verbatim (by import, never by name)
- * for the landed inbox writer. It never redefines or names the fixed functions itself.
+ * for the landed inbox writer, and calls the fixed open exactly once itself — the control-only
+ * `REOFFER` liveness probe, which proves the retained endpoint's peer and closes the handle it
+ * is handed without writing a byte. It never redefines a fixed function and never declares or
+ * calls `CreateFileW` itself.
  */
 const HELD_COMPOSER_PATH = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-custody-scripts.ts");
 const SOURCE = WINDOWS_CLAUDE_INBOX_PEER_OPEN_SOURCE;
@@ -609,7 +613,8 @@ test("inactive: closed export surface, no imports, no runtime capability, and no
   // The root hook relay imports only the pure endpoint parser. The inactive
   // inbox writer calls, but does not define, the fixed functions. The custody
   // renderer's candidate-only hook mode composes the held check only; its opt-in
-  // control mode composes the whole fixed source verbatim for the inbox writer.
+  // control mode composes the whole fixed source verbatim for the inbox writer,
+  // and additionally calls the fixed open once as its `REOFFER` peer probe.
   const srcRoot = join(PROJECT_ROOT, "src");
   // The #682 Windows root hook relay helper imports only the pure endpoint
   // parser (never the fixed functions) to validate a record's endpoint.
@@ -625,8 +630,23 @@ test("inactive: closed export surface, no imports, no runtime capability, and no
     }
     if (file === HELD_COMPOSER_PATH) {
       assert.doesNotMatch(text, /function SupPeer(?:Open|Held)\b/u, "the composer never redefines the fixed functions");
-      assert.ok(!text.includes("SupPeerOpen") && !text.includes("CreateFileW"), "the composer never opens an inbox itself");
-      assert.ok(!WINDOWS_CLAUDE_CUSTODY_HOOK_SUPERVISOR_SOURCE_TEMPLATE.includes("SupPeerOpen"), "the candidate-only hook template never opens an inbox");
+      assert.ok(!text.includes("CreateFileW"), "the composer never declares or calls the open's own interop");
+      // The one allowed call is the control template's `REOFFER` liveness probe: it proves the
+      // retained endpoint's peer and closes exactly the handle that call handed back, writing no
+      // byte. The default and candidate-only hook renders still never mention the fixed open.
+      const count = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+      const openCall = `${WINDOWS_CLAUDE_INBOX_PEER_OPEN_FUNCTION} `;
+      const control = WINDOWS_CLAUDE_CUSTODY_CONTROL_SUPERVISOR_SOURCE_TEMPLATE;
+      const probeAt = control.indexOf("function SupWcxReoffer(");
+      const probeEnd = control.indexOf("\nfunction ", probeAt + 1);
+      assert.ok(probeAt >= 0 && probeEnd > probeAt, "the control template renders SupWcxReoffer");
+      const probe = control.slice(probeAt, probeEnd);
+      assert.equal(count(control, `function ${WINDOWS_CLAUDE_INBOX_PEER_OPEN_FUNCTION}(`), 0, "the composer never redefines the fixed open");
+      assert.equal(count(control, openCall), 1, "the control template calls the fixed open exactly once");
+      assert.ok(probe.includes(openCall), "that single call is the REOFFER peer probe");
+      assert.ok(probe.includes("SupPeerHeld ") && probe.includes("CloseHandle"), "the probe proves liveness and releases its handle");
+      assert.ok(!probe.includes("WriteFile") && !probe.includes("SupInboxSend"), "the probe never writes to the inbox");
+      assert.ok(!WINDOWS_CLAUDE_CUSTODY_HOOK_SUPERVISOR_SOURCE_TEMPLATE.includes(WINDOWS_CLAUDE_INBOX_PEER_OPEN_FUNCTION), "the candidate-only hook template never opens an inbox");
       assert.ok(!WINDOWS_CLAUDE_CUSTODY_SUPERVISOR_SOURCE_TEMPLATE.includes("SupPeer"), "the default template stays peer-free");
       continue;
     }

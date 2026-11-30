@@ -1644,3 +1644,145 @@ test("opt-in hook control composes the landed control mode and forwards exact bi
   assert.deepEqual(await malformed.adapter.launch(), { status: "failed", code: "options-invalid" });
   assert.equal(malformed.supervisorLaunches.length, 0);
 });
+
+test("opt-in hook control forwards reofferHookCandidate behind the adapter's own liveness gates", async () => {
+  let current = true;
+  const h = makeHarness({ hookChannel: { ...HOOK, control: true }, isRunCurrent: () => current });
+  const control = h.adapter as unknown as NativeWindowsClaudeCustodyControlAdapter;
+  const fence = Object.freeze({ isBindingCurrent: () => true });
+
+  // Before any launch there is no transport and no lane, and a foreign run or
+  // generation never reaches the transport at all.
+  assert.deepEqual(await control.reofferHookCandidate(RUN, 1, fence), { status: "refused", code: "custody-not-current" });
+  assert.deepEqual(
+    await control.reofferHookCandidate({ runId: "run-682-other", generation: RUN.generation }, 1, fence),
+    { status: "refused", code: "run-not-current" },
+  );
+
+  const launching = h.adapter.launch();
+  await waitFor(() => h.supervisor.writtenText.length > 0, "supervisor boot frame");
+  await advanceToChild(h, launching);
+  await h.supervisor.line(`SUP_CAND 1 ${UUID_A}`);
+  const first = control.bindHookCandidate(RUN, { sequence: 1, sessionId: UUID_A }, fence);
+  await waitFor(() => commandsWritten(h.supervisor).endsWith("BIND 1\n"), "BIND write");
+  await h.supervisor.line("SUP_BIND 1 OK");
+  assert.deepEqual(await first, { status: "bound", binding: { sequence: 1, sessionId: UUID_A } });
+
+  // The pinned run reaches the wire as the closed command, and local authority
+  // ends at issue rather than at the reply.
+  const reoffer = control.reofferHookCandidate(RUN, 1, fence);
+  await waitFor(() => commandsWritten(h.supervisor).endsWith("REOFFER 1\n"), "REOFFER write");
+  assert.deepEqual(control.observeHookBinding(RUN), { status: "none" }, "authority ends before the reply");
+  await h.supervisor.line(`SUP_CAND 2 ${UUID_A}`);
+  await h.supervisor.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await reoffer, { status: "reoffered", sequence: 1 });
+  assert.deepEqual(control.observeHookBinding(RUN), { status: "none" }, "OK never binds: the host still BINDs itself");
+
+  const binding2 = Object.freeze({ sequence: 2, sessionId: UUID_A });
+  const rebound = control.bindHookCandidate(RUN, binding2, fence);
+  await waitFor(() => commandsWritten(h.supervisor).endsWith("BIND 2\n"), "BIND 2 write");
+  await h.supervisor.line("SUP_BIND 2 OK");
+  assert.deepEqual(await rebound, { status: "bound", binding: binding2 });
+
+  // A refusal is a closed answer, not a fault: the row stays live and usable.
+  const stale = control.reofferHookCandidate(RUN, 2, fence);
+  await waitFor(() => commandsWritten(h.supervisor).endsWith("REOFFER 2\n"), "second REOFFER write");
+  await h.supervisor.line("SUP_REOFFER 2 STALE");
+  assert.deepEqual(await stale, { status: "not-offered", code: "stale" });
+  assert.deepEqual(control.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 2, sessionId: UUID_A } });
+
+  // The host's own current-run read gates the call, and a refusal writes nothing.
+  current = false;
+  const before = commandsWritten(h.supervisor);
+  assert.deepEqual(await control.reofferHookCandidate(RUN, 2, fence), { status: "refused", code: "run-not-current" });
+  assert.equal(commandsWritten(h.supervisor), before, "no REOFFER byte for a stale run");
+  current = true;
+
+  const stopping = h.adapter.stop();
+  assert.deepEqual(await control.reofferHookCandidate(RUN, 2, fence), { status: "refused", code: "custody-not-current" });
+  assert.equal(commandsWritten(h.supervisor), before, "no REOFFER byte while stopping");
+  const stopped = await finishSettlement(h, stopping);
+  assert.equal((stopped as { status: string }).status, "witnessed-empty");
+  assert.equal(
+    commandsWritten(h.supervisor),
+    `${KEY_FRAME}CONFIRM ${WRAP_PID}\nBIND 1\nREOFFER 1\nBIND 2\nREOFFER 2\nSETTLE\n`,
+    "each verb writes exactly once, in order",
+  );
+  assert.equal(occurrences(h.supervisor.writtenText, HOOK_KEY), 1, "the key still crossed the private pipe once");
+  assertNoKeySurface(h.adapter, "reoffer mode");
+
+  // Without the control opt-in the verb does not exist.
+  for (const overrides of [{ hookChannel: HOOK }, {}] as const) {
+    const plain = makeHarness(overrides);
+    const plainControl = plain.adapter as unknown as NativeWindowsClaudeCustodyControlAdapter;
+    assert.deepEqual(await plainControl.reofferHookCandidate(RUN, 1, fence), { status: "refused", code: "control-disabled" });
+    assert.equal((await plain.adapter.stop()).status, "no-child-possible");
+  }
+});
+
+test("a reoffer fence that stops the adapter writes nothing and the one settlement still succeeds", async () => {
+  const h = makeHarness({ hookChannel: { ...HOOK, control: true } });
+  const control = h.adapter as unknown as NativeWindowsClaudeCustodyControlAdapter;
+  const launching = h.adapter.launch();
+  await waitFor(() => h.supervisor.writtenText.length > 0, "supervisor boot frame");
+  await advanceToChild(h, launching);
+  await h.supervisor.line(`SUP_CAND 1 ${UUID_A}`);
+  const first = control.bindHookCandidate(RUN, { sequence: 1, sessionId: UUID_A }, { isBindingCurrent: () => true });
+  await waitFor(() => commandsWritten(h.supervisor).endsWith("BIND 1\n"), "BIND write");
+  await h.supervisor.line("SUP_BIND 1 OK");
+  assert.deepEqual(await first, { status: "bound", binding: { sequence: 1, sessionId: UUID_A } });
+
+  // The final adapter liveness read must catch this stop even though
+  // settlement is still queued.
+  let stopping: Promise<unknown> | undefined;
+  let reads = 0;
+  assert.deepEqual(
+    await control.reofferHookCandidate(RUN, 1, {
+      isBindingCurrent: () => {
+        reads += 1;
+        stopping ??= h.adapter.stop();
+        return true;
+      },
+    }),
+    { status: "refused", code: "custody-not-current" },
+  );
+  assert.equal(reads, 1, "the caller's fence was read exactly once");
+  assert.ok(!commandsWritten(h.supervisor).includes("REOFFER"), "no REOFFER byte raced the stop");
+  const stopped = await finishSettlement(h, stopping!);
+  assert.equal((stopped as { status: string }).status, "witnessed-empty");
+  assert.equal(commandsWritten(h.supervisor), `${KEY_FRAME}CONFIRM ${WRAP_PID}\nBIND 1\nSETTLE\n`, "one stop, one settlement");
+});
+
+test("REOFFER cannot write after the final host run read starts an adapter stop", async () => {
+  let onRunRead: (() => void) | undefined;
+  const h = makeHarness({
+    hookChannel: { ...HOOK, control: true },
+    isRunCurrent: () => {
+      onRunRead?.();
+      return true;
+    },
+  });
+  const control = h.adapter as unknown as NativeWindowsClaudeCustodyControlAdapter;
+  const launching = h.adapter.launch();
+  await waitFor(() => h.supervisor.writtenText.length > 0, "supervisor boot frame");
+  await advanceToChild(h, launching);
+  await h.supervisor.line(`SUP_CAND 1 ${UUID_A}`);
+  let stopping: ReturnType<typeof h.adapter.stop> | undefined;
+  // The binding fence arms the trap; the transport reads the host's run
+  // predicate once more after it, and that is where the stop starts. The
+  // adapter's liveness is consulted after BOTH caller predicates, so the
+  // command is refused before its one write.
+  const result = await control.reofferHookCandidate(RUN, 1, {
+    isBindingCurrent: () => {
+      onRunRead = () => {
+        stopping ??= h.adapter.stop();
+      };
+      return true;
+    },
+  });
+  assert.deepEqual(result, { status: "refused", code: "custody-not-current" });
+  assert.ok(stopping, "the host predicate really started the one stop");
+  assert.ok(!commandsWritten(h.supervisor).includes("REOFFER"), "no REOFFER byte raced the stop");
+  assert.equal((await finishSettlement(h, stopping) as { status: string }).status, "witnessed-empty");
+  assert.equal(commandsWritten(h.supervisor), `${KEY_FRAME}CONFIRM ${WRAP_PID}\nSETTLE\n`);
+});

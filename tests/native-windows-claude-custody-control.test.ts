@@ -138,7 +138,7 @@ test("renderer: default and candidate-only hook renders are byte-identical; hook
   assert.equal(hook.sourceSha256, HOOK_SOURCE_SHA256);
   assert.equal(sha256(hook.bootstrap), HOOK_BOOTSTRAP_SHA256);
   assert.equal(buildWindowsClaudeCustodySupervisorLaunch({ ...BASE, hookPipe: HOOK_PIPE, hookControl: false }).sourceSha256, HOOK_SOURCE_SHA256);
-  for (const needle of ["Wcx", "SUP_BIND", "SUP_DROP", "SUP_SENT", "SupInboxSend", "SupPeerOpen", "CreateFileW", "WriteFile", "$MaxCmd=48"]) {
+  for (const needle of ["Wcx", "SUP_BIND", "SUP_DROP", "SUP_SENT", "REOFFER", "SUP_REOFFER", "WcxRebind", "WcxLastReoffer", "SupInboxSend", "SupPeerOpen", "CreateFileW", "WriteFile", "$MaxCmd=48"]) {
     assert.ok(!def.source.includes(needle) && !hook.source.includes(needle), `no ${needle} without hookControl`);
     assert.ok(!WINDOWS_CLAUDE_CUSTODY_HOOK_SUPERVISOR_SOURCE_TEMPLATE.includes(needle), `hook template has no ${needle}`);
   }
@@ -156,8 +156,8 @@ test("renderer: the control body keeps every hook line in order and composes the
   let at = 0;
   for (const line of hookSrc.split("\n")) {
     let want = line;
-    if (line.startsWith("function SupWckStop{")) want = line.replace("{SupWckClear;", "{SupWckClear;SupWcxUnbind;");
-    if (line.startsWith("SupWckClear;$script:WckSeq++;")) want = line.replace("SupWckClear;$script:WckSeq++;", "SupWckClear;SupWcxUnbind;$script:WckSeq++;");
+    if (line.startsWith("function SupWckStop{")) want = line.replace("{SupWckClear;", "{SupWckClear;SupWcxUnbind;SupWcxRebindClear;");
+    if (line.startsWith("SupWckClear;$script:WckSeq++;")) want = line.replace("SupWckClear;$script:WckSeq++;", "SupWckClear;SupWcxUnbind;SupWcxRebindClear;$script:WckSeq++;");
     while (at < lines.length && lines[at] !== want) at += 1;
     assert.ok(at < lines.length, `hook line survives in order: ${line.slice(0, 70)}`);
     at += 1;
@@ -206,23 +206,27 @@ test("renderer: interop adds exactly the peer-open and writer contracts' missing
 test("renderer: control commands dispatch only from SupCommand, only in run, only as exact lines", () => {
   const src = controlLaunch().source;
   const command = fn(src, "SupCommand");
-  assert.ok(command.startsWith("function SupCommand([string]$cmd){\nif($cmd -cmatch '^(?:BIND|DROP|SEND) '){SupWcxCommand $cmd;return}\nif($cmd -cmatch '^CONFIRM "));
+  assert.ok(command.startsWith("function SupCommand([string]$cmd){\nif($cmd -cmatch '^(?:BIND|DROP|REOFFER|SEND) '){SupWcxCommand $cmd;return}\nif($cmd -cmatch '^CONFIRM "));
   assert.equal(occurrences(src, "SupWcxCommand $cmd"), 1, "dispatched from SupCommand only");
   const dispatch = fn(src, "SupWcxCommand");
   assertOrdered(dispatch, [
     "if($Phase -cne 'run' -or $null -eq $K -or $CH -eq $Z -or $Job -eq $Z -or $ChildPid -le 0){SupFail 'control-phase' 46}\nSupWcxRequireOwner\n",
     String.raw`'^BIND ([1-9][0-9]{0,15})\z'`,
     String.raw`'^DROP ([1-9][0-9]{0,15})\z'`,
+    String.raw`'^REOFFER ([1-9][0-9]{0,15})\z'`,
     String.raw`'^SEND ([1-9][0-9]{0,15}) ([1-9][0-9]{0,15}) ([1-9][0-9]{0,4})\z'`,
     "SupFail 'control-invalid' 47}",
   ], "SupWcxCommand");
+  assert.ok(occurrences(src, String.raw`if($xcmd -cmatch '^REOFFER ([1-9][0-9]{0,15})\z'){SupWcxReoffer ([long]$Matches[1]);return}`) === 1, "REOFFER dispatches exactly like BIND and DROP");
+  assert.equal(occurrences(src, "function SupWcxReoffer("), 1, "defined once");
+  assert.equal(occurrences(src, "SupWcxReoffer "), 1, "called from the dispatch only");
   // The wider owner command bound is set once, after the default line, before the loop.
   assertOrdered(src, ["$InBuf=[char[]]::new(1);$InLine='';$MaxCmd=18;SupStdinArm\n$MaxCmd=48\n", "\nwhile($true){"], "MaxCmd");
   assert.equal(WINDOWS_CLAUDE_CUSTODY_CONTROL_LIMITS.maxCommandChars, NATIVE_WINDOWS_CLAUDE_CUSTODY_CONTROL_MAX_COMMAND_CHARS);
   // Control functions are defined before the loop that can call them, after the fixed sources.
-  assertOrdered(src, ["function SupInboxSend(", "function SupWckTurn{", "function SupWcxBind(", "function SupWcxCommand(", "\nwhile($true){"], "definition order");
-  // SupWcxUnbind exists before SupFail, so every early refusal can call it.
-  assertOrdered(src, ["function SupWcxUnbind{", "function SupWckClear{", "function SupWckStop{SupWckClear;SupWcxUnbind;", "function SupFail("], "unbind first");
+  assertOrdered(src, ["function SupInboxSend(", "function SupWckTurn{", "function SupWcxBind(", "function SupWcxReoffer(", "function SupWcxCommand(", "\nwhile($true){"], "definition order");
+  // SupWcxUnbind and the retained-copy clearer exist before SupWckClear/SupFail, so every early refusal can call them.
+  assertOrdered(src, ["function SupWcxUnbind{", "function SupWcxRebindClear{", "function SupWckClear{", "function SupWckStop{SupWckClear;SupWcxUnbind;SupWcxRebindClear;", "function SupFail("], "unbind first");
 });
 
 test("renderer: bind/drop act only on the supervisor's own exact slots", () => {
@@ -233,26 +237,96 @@ test("renderer: bind/drop act only on the supervisor's own exact slots", () => {
     "if($null -eq $WckCand -or $xseq -ne $WckSeq){SupOut ('SUP_BIND '+[string]$xseq+' STALE');return}",
     "SupWcxUnbind",
     "$script:WcxBound=$WckCand;$script:WcxBoundSeq=$xseq;$script:WckCand=$null",
+    String.raw`$script:WcxRebind=@{SessionId=[string]$WcxBound.SessionId;Endpoint=[string]$WcxBound.Endpoint;Token=[string]$WcxBound.Token};$script:WcxRebindSeq=$xseq`,
     "SupOut ('SUP_BIND '+[string]$xseq+' OK')}",
   ], "SupWcxBind");
   assertOrdered(fn(src, "SupWcxDrop"), [
     "if($xseq -gt $WckSeq -or $xseq -le $WcxLastDrop){SupFail 'control-invalid' 47}\n$script:WcxLastDrop=$xseq\n",
     "if($null -ne $WcxBound -and $WcxBoundSeq -eq $xseq){SupWcxUnbind}",
     "if($null -ne $WckCand -and $WckSeq -eq $xseq){SupWckClear}",
-    "SupOut ('SUP_DROP '+[string]$xseq)}",
+    "SupWcxRebindClear\nSupOut ('SUP_DROP '+[string]$xseq)}",
   ], "SupWcxDrop");
   // A new candidate drops the bound one before it is announced; stop and refusal clear both.
-  assertOrdered(fn(src, "SupWckTurn"), ["SupWckClear;SupWcxUnbind;$script:WckSeq++;$script:WckCand=$wgot", "SupOut ('SUP_CAND '"], "turn");
+  assertOrdered(fn(src, "SupWckTurn"), ["SupWckClear;SupWcxUnbind;SupWcxRebindClear;$script:WckSeq++;$script:WckCand=$wgot", "SupOut ('SUP_CAND '"], "turn");
   assert.ok(fn(src, "SupSettle").startsWith("function SupSettle{\nSupWckStop\n"));
   assert.ok(fn(src, "SupFail").startsWith("function SupFail([string]$stage,[int]$code){SupWckStop;"));
   assert.ok(fn(src, "SupWcxUnbind").includes("$WcxBound.Clear()"));
-  // Memory: exactly two candidate slots exist.
+  // Memory: exactly two candidate slots exist, and the retained rebind copy is a separate hashtable.
   assert.deepEqual([...new Set([...src.matchAll(/\$script:(Wck(?:Cand)|WcxBound)=([^;}\n]+)/gu)].map((m) => `${m[1]}=${m[2]}`))].sort(), [
     "WckCand=$null",
     "WckCand=$wgot",
+    "WckCand=$xrec",
     "WcxBound=$WckCand",
     "WcxBound=$null",
   ]);
+  assert.ok(!src.includes("$WcxRebind=$WcxBound") && !src.includes("$WcxRebind=$WckCand"), "the retained copy is never an alias of a slot");
+  assert.ok(!fn(src, "SupWcxUnbind").includes("WcxRebind"), "clearing the bound slot cannot clear the retained copy");
+});
+
+test("renderer: REOFFER retains a separate copy, re-proves it, and re-announces it without an inbox write or a secret", () => {
+  const src = controlLaunch().source;
+  const def = buildWindowsClaudeCustodySupervisorLaunch(BASE).source;
+  const hookSrc = buildWindowsClaudeCustodySupervisorLaunch({ ...BASE, hookPipe: HOOK_PIPE }).source;
+  for (const [what, text] of [["default render", def], ["candidate-only hook render", hookSrc], ["hook template", WINDOWS_CLAUDE_CUSTODY_HOOK_SUPERVISOR_SOURCE_TEMPLATE]] as const) {
+    for (const needle of ["REOFFER", "SUP_REOFFER", "WcxRebind", "WcxRebindSeq", "WcxLastReoffer", "SupWcxReoffer", "SupWcxRebindClear"]) {
+      assert.ok(!text.includes(needle), `${needle} is control-only (${what})`);
+    }
+  }
+  // State: the retained copy, its sequence, and the spent-REOFFER watermark.
+  assert.ok(src.includes("$WcxRebind=$null;$WcxRebindSeq=[long]0;$WcxLastReoffer=[long]0"), "control state carries the retained record");
+  assert.equal(fn(src, "SupWcxRebindClear"), "function SupWcxRebindClear{$script:WcxRebind=$null;$script:WcxRebindSeq=[long]0}");
+  const reoffer = fn(src, "SupWcxReoffer");
+  assertOrdered(reoffer, [
+    "function SupWcxReoffer([long]$xseq){\nSupWcxRequireOwner\n",
+    "if($xseq -gt $WckSeq -or $xseq -le $WcxLastReoffer){SupFail 'control-invalid' 47}\n$script:WcxLastReoffer=$xseq\n",
+    String.raw`if($WcxDead -or $null -eq $WcxRebind -or $WcxRebindSeq -ne $xseq -or $WcxRebind.SessionId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'){SupWcxRebindClear;SupOut ('SUP_REOFFER '+[string]$xseq+' STALE');return}`,
+    "try{$xheld=SupPeerHeld $K $CH $ChildPid $Job}catch{$xheld='none'}",
+    "if($xheld -ceq 'ok'){try{$xopen=SupPeerOpen $K $CH $ChildPid $Job $xep ([ref]$xph)}catch{$xopen='none'}}",
+    "if($xheld -ceq 'ok' -and $xopen -ceq 'ok'){try{$xclose=[bool]$K::CloseHandle($xph)}catch{$xclose=$false}}",
+    "if($xheld -cne 'ok' -or $xopen -cne 'ok' -or -not $xclose){SupWcxRebindClear;$xrec=$null;$xep=$null;SupOut ('SUP_REOFFER '+[string]$xseq+' STALE');return}",
+    "if($null -ne $WcxBound -and $WcxBoundSeq -eq $xseq){SupWcxUnbind}",
+    "SupWckClear\n$script:WckSeq++;$script:WckCand=$xrec;$xrec=$null;$xep=$null;SupWcxRebindClear",
+    String.raw`SupOut ('SUP_CAND '+[string]$WckSeq+' '+[string]$WckCand.SessionId)`,
+    "SupOut ('SUP_REOFFER '+[string]$xseq+' OK')}",
+  ], "SupWcxReoffer");
+  // The rendered command pattern is as strict as BIND's and DROP's.
+  const pattern = psPattern(src, "REOFFER ");
+  for (const good of ["REOFFER 1", "REOFFER 9999999999999999"]) assert.match(good, pattern);
+  for (const bad of ["REOFFER 0", "REOFFER 01", "REOFFER 12345678901234567", "REOFFER 1 ", "REOFFER", "REOFFER  1", "XREOFFER 1"]) {
+    assert.ok(!pattern.test(bad), `${bad} is never a command`);
+  }
+  // Re-proof: one held check, then one open of the retained endpoint, then exactly one close.
+  assert.equal(occurrences(reoffer, "SupPeerHeld "), 1);
+  assert.equal(occurrences(reoffer, "SupPeerOpen "), 1);
+  assert.equal(occurrences(reoffer, "CloseHandle"), 1, "the probe handle the open handed back is closed exactly once");
+  assert.ok(reoffer.indexOf("SupPeerHeld ") < reoffer.indexOf("SupPeerOpen ") && reoffer.indexOf("SupPeerOpen ") < reoffer.indexOf("CloseHandle"), "held, then open, then close");
+  assert.ok(reoffer.includes("$xep=$xrec.Endpoint") && reoffer.includes("SupPeerOpen $K $CH $ChildPid $Job $xep ([ref]$xph)"), "the open uses the retained endpoint and the caller's own handle slot");
+  // The repair path never opens or writes an inbox and never reads a body.
+  for (const needle of ["WriteFile", "SupInboxSend", "SupInboxGuard", "SupInboxPoll", "FlushFileBuffers", "ReadBlockAsync", "$StdIn", "SupStdinArm", "CreateFileW"]) {
+    assert.ok(!reoffer.includes(needle), `the repair path never does ${needle}`);
+  }
+  // Its only stdout records are one fresh candidate and the closed reply; no secret is ever printed.
+  const outs = [...reoffer.matchAll(/SupOut (\([^;{}]*?\))/gu)].map((m) => m[1]!);
+  assert.deepEqual(outs, [
+    String.raw`('SUP_REOFFER '+[string]$xseq+' STALE')`,
+    String.raw`('SUP_REOFFER '+[string]$xseq+' STALE')`,
+    String.raw`('SUP_CAND '+[string]$WckSeq+' '+[string]$WckCand.SessionId)`,
+    String.raw`('SUP_REOFFER '+[string]$xseq+' OK')`,
+  ]);
+  for (const arg of outs) assert.doesNotMatch(arg, /Endpoint|Token|xep|xrec|WcxRebind|WckKey|WckRun/u, `no secret in output: ${arg}`);
+  assert.ok(!reoffer.includes(".Token") && !reoffer.includes("$xep)"), "the retained token and endpoint never leave the re-proof");
+  // Every refusal route answers instead of failing closed, and drops the retained copy.
+  assert.equal(occurrences(reoffer, "SupFail"), 1, "only the sequence watermark check may refuse");
+  assert.equal(occurrences(reoffer, "'SUP_REOFFER '+[string]$xseq+' STALE'"), 2, "dead/absent/mismatched and unprovable both answer STALE");
+  assert.equal(occurrences(reoffer, "SupWcxRebindClear"), 3, "both STALE routes and the consumption drop the retained copy");
+  // Clearing sites outside the repair path.
+  assert.ok(src.includes("function SupWckStop{SupWckClear;SupWcxUnbind;SupWcxRebindClear;"), "settle, refusal, and owner EOF clear it");
+  assert.ok(src.includes("SupWckClear;SupWcxUnbind;SupWcxRebindClear;$script:WckSeq++;"), "a new hook candidate clears it");
+  assert.ok(fn(src, "SupWcxDrop").includes("\nSupWcxRebindClear\n"), "every DROP clears it");
+  const send = fn(src, "SupWcxSend");
+  assert.ok(send.includes("if($xo -ceq 'UNSETTLED'){$script:WcxDead=$true;SupWcxUnbind;SupWckClear;SupWcxRebindClear}"), "UNSETTLED clears it");
+  assert.ok(send.includes("else{if($xo -ceq 'UNKNOWN'){SupWcxUnbind};"), "UNKNOWN keeps it");
+  assert.ok(!/UNKNOWN'\)\{SupWcxUnbind;[A-Za-z]*Rebind/u.test(send), "UNKNOWN never clears the retained copy");
 });
 
 test("renderer: SEND reads one bounded canonical body, then calls the landed writer once against the bound slot", () => {
@@ -293,7 +367,7 @@ test("renderer: SEND reads one bounded canonical body, then calls the landed wri
     "$xtext=$null;$xo='UNSETTLED'",
     "if($xr -ceq 'sent-unconfirmed'){if($xsent -gt 0){$xo='SENT'}else{$xo='UNKNOWN'}}",
     "elseif(($xr -ceq 'unknown-unsettled') -or ($xr -ceq 'unknown-unexpected')){$xo='UNSETTLED'}",
-    "if($xo -ceq 'UNSETTLED'){$script:WcxDead=$true;SupWcxUnbind;SupWckClear}",
+    "if($xo -ceq 'UNSETTLED'){$script:WcxDead=$true;SupWcxUnbind;SupWckClear;SupWcxRebindClear}",
     "else{if($xo -ceq 'UNKNOWN'){SupWcxUnbind};",
     "SupOut ('SUP_SENT '+[string]$xatt+' '+$xo)}",
   ], "SupWcxSend");
@@ -318,12 +392,15 @@ test("renderer: replies carry only a number and a closed word; no secret reaches
   }
   assert.equal(occurrences(src, "[Console]::Out"), 2, "stdout is written only by SupOut");
   assert.deepEqual(
-    [...src.matchAll(/SupOut \(?'([A-Z_]+)/gu)].map((m) => m[1]).filter((r) => /^SUP_(BIND|DROP|SENT)$/u.test(r!)),
-    ["SUP_BIND", "SUP_BIND", "SUP_BIND", "SUP_DROP", "SUP_SENT", "SUP_SENT"],
+    [...src.matchAll(/SupOut \(?'([A-Z_]+)/gu)].map((m) => m[1]).filter((r) => /^SUP_(BIND|DROP|SENT|REOFFER)$/u.test(r!)),
+    ["SUP_BIND", "SUP_BIND", "SUP_BIND", "SUP_DROP", "SUP_REOFFER", "SUP_REOFFER", "SUP_REOFFER", "SUP_SENT", "SUP_SENT"],
   );
   // Rendered reply shapes match the transport's closed patterns.
   const bind = /^SUP_BIND ([1-9][0-9]{0,15}) (OK|STALE|DEAD)$/u;
   for (const word of ["OK", "STALE", "DEAD"]) assert.ok(src.includes(`SupOut ('SUP_BIND '+[string]$xseq+' ${word}')`) && bind.test(`SUP_BIND 7 ${word}`));
+  const reoffer = /^SUP_REOFFER ([1-9][0-9]{0,15}) (OK|STALE)$/u;
+  for (const word of ["OK", "STALE"]) assert.ok(src.includes(`SupOut ('SUP_REOFFER '+[string]$xseq+' ${word}')`) && reoffer.test(`SUP_REOFFER 7 ${word}`));
+  assert.equal(occurrences(src, "SupOut ('SUP_CAND '"), 2, "a new hook candidate and a reoffer are the only SUP_CAND sources");
 });
 
 test("renderer: control names never collide with supervisor, hook, receiver, peer, writer, or automatic variables", () => {
@@ -368,6 +445,14 @@ test("renderer: control refusal stages are fresh, classified, and control-only",
   }
   const contract = WINDOWS_CLAUDE_CUSTODY_CONTROL_CONTRACT;
   assert.ok(Object.isFrozen(contract) && Object.isFrozen(contract.send.outcomes) && Object.isFrozen(contract.memory.cleared));
+  assert.ok(Object.isFrozen(contract.reoffer) && Object.isFrozen(contract.memory.rebindCleared) && Object.isFrozen(contract.memory.rebindKept));
+  assert.equal(contract.commands.reoffer, "REOFFER <seq>\\n");
+  assert.equal(contract.replies.reoffer, "SUP_REOFFER <seq> OK|STALE");
+  assert.equal(contract.replies.reofferSuccess, "SUP_CAND <latest+1> <uuid> then SUP_REOFFER <seq> OK; STALE never carries a SUP_CAND");
+  assert.deepEqual([...contract.memory.rebindKept], ["UNKNOWN", "PEER"], "the repairable SEND outcomes keep the retained copy");
+  for (const verb of ["DROP", "new-candidate", "SETTLE", "refusal", "stdin-eof", "UNSETTLED", "REOFFER-STALE", "REOFFER-consumed"] as const) {
+    assert.ok(contract.memory.rebindCleared.includes(verb), `${verb} clears the retained copy`);
+  }
   assert.equal(contract.send.maxBlockingMs, WINDOWS_CLAUDE_CUSTODY_CONTROL_LIMITS.maxBlockingMs);
   // The transport's default reply deadlines cover the supervisor's worst case ahead of each reply.
   assert.ok(DEFAULT_NATIVE_WINDOWS_CLAUDE_CUSTODY_CONTROL_DEADLINES.controlMs > WINDOWS_CLAUDE_CUSTODY_HOOK_MAX_BLOCKING_MS);
@@ -1016,13 +1101,14 @@ test("renderer: a completed owner EOF or read fault is checked without waiting a
   ].join("\n"));
   // Non-blocking and non-consuming: no Wait, no re-arm, no buffer read, so a queued SETTLE stays queued.
   assert.doesNotMatch(owner, /Wait\(|SupStdinArm|InBuf|ReadAsync|ReadBlockAsync/u);
-  assert.equal(occurrences(src, "SupWcxRequireOwner\n"), 2, "called at control entry and after the SEND body only");
+  assert.equal(occurrences(src, "SupWcxRequireOwner\n"), 3, "called at control entry, by REOFFER, and after the SEND body only");
   assertOrdered(fn(src, "SupWcxCommand"), ["SupFail 'control-phase' 46}", "SupWcxRequireOwner", "'^BIND "], "entry guard");
   assertOrdered(fn(src, "SupWcxSend"), ["$xtext=SupWcxBody $xn", "SupFail 'control-body' 49}", "SupWcxRequireOwner", "SupOut ('SUP_SENT '+[string]$xatt+' STALE')", "SupInboxSend $K"], "post-body guard before the writer");
   // The body reader re-arms the one-character read before returning, so the post-body guard observes it.
   assertOrdered(fn(src, "SupWcxBody"), ["$xtext=[Text.UTF8Encoding]::new($false,$true).GetString($xbytes)", "SupStdinArm", "return $xtext"], "re-arm");
   assert.equal(WINDOWS_CLAUDE_CUSTODY_SUPERVISOR_FAIL_STAGES["stdin-closed"], 10);
   assert.ok(src.includes("$WcxLastBind=[long]0;$WcxLastDrop=[long]0"));
+  assert.ok(src.includes("$WcxRebind=$null;$WcxRebindSeq=[long]0;$WcxLastReoffer=[long]0"));
 });
 
 test("transport: BIND and DROP each spend a sequence once, even when their caller stopped waiting", async () => {

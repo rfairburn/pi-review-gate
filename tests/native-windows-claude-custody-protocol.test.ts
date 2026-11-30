@@ -16,6 +16,7 @@ import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import {
   NATIVE_WINDOWS_CLAUDE_CUSTODY_BOOT_HEADER_BYTES,
+  NATIVE_WINDOWS_CLAUDE_CUSTODY_KEY_FRAME_MAGIC,
   NATIVE_WINDOWS_CLAUDE_CUSTODY_MAX_SOURCE_BYTES,
   NATIVE_WINDOWS_CLAUDE_CUSTODY_MAX_STDERR_BYTES,
   attachNativeWindowsClaudeCustodyTransport,
@@ -1184,4 +1185,488 @@ test("every proper prefix of each valid record is admissible in its own phase", 
   for (const bad of ["SUP_SETTLED ACTIVE=00", "SUP_SETTLED ACTIVE=0 LISTED=0 ", "SUP_SETTLED ACTIVE=0\r", "SUP_SETTLED  "]) {
     await probe(inSettling, bad, "frame-invalid");
   }
+});
+
+/* ------------------------------- opt-in hook control: REOFFER (#839 slice A) */
+
+/**
+ * `REOFFER <seq>` asks the supervisor to re-prove its live child and inbox pipe
+ * server and re-announce a fresh candidate for the SAME session as the announced
+ * binding `<seq>`, which the host then binds through the normal BIND path. These
+ * tests reuse this file's fake supervisor with the opt-in hook control options
+ * (the same in-memory harness the dedicated control suite uses).
+ */
+
+const HOOK_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const UUID_A = "01234567-89ab-cdef-0123-456789abcdef";
+const UUID_B = "fedcba98-7654-3210-fedc-ba9876543210";
+const KEY_FRAME = `${NATIVE_WINDOWS_CLAUDE_CUSTODY_KEY_FRAME_MAGIC}${HOOK_KEY} ${RUN.runId}\n`;
+const yes = Object.freeze({ isBindingCurrent: () => true });
+
+interface HookHarness {
+  readonly fake: FakeSupervisor;
+  readonly transport: NativeWindowsClaudeCustodyTransport;
+  /** Caller state: the host's `isRunCurrent` answer, flipped by a test. */
+  current: boolean;
+}
+
+function attachHook(overrides: Partial<NativeWindowsClaudeCustodyTransportOptions> = {}): HookHarness {
+  const fake = new FakeSupervisor();
+  const harness = { fake, current: true } as HookHarness;
+  const transport = attach(fake, {
+    hookCandidates: true,
+    hookControl: true,
+    controlDeadlines: { controlMs: 500, sendMs: 500 },
+    isRunCurrent: () => harness.current,
+    ...overrides,
+  });
+  (harness as { transport: NativeWindowsClaudeCustodyTransport }).transport = transport;
+  return harness;
+}
+
+/** Drive a hook-control transport to `child`, writing the private key frame once. */
+async function toHookedChild(h: HookHarness): Promise<void> {
+  const started = h.transport.start(SOURCE, { hookKey: HOOK_KEY });
+  await settleIo();
+  await h.fake.line(`SUP_READY ${SUP_PID}`);
+  assert.deepEqual(await started, { status: "ready-for-pty-spawn", supervisorPid: SUP_PID });
+  await h.fake.line(`SUP_WRAPPER ${WRAPPER_PID} PROVISIONAL`);
+  const confirmed = h.transport.confirmPeer(() => WRAPPER_PID);
+  await settleIo();
+  await h.fake.line(`SUP_GO ${WRAPPER_PID}`);
+  assert.deepEqual(await confirmed, { status: "peer-confirmed", wrapperPid: WRAPPER_PID });
+  await h.fake.line(`SUP_CHILD ${CHILD_PID}`);
+  assert.deepEqual(await h.transport.awaitChild(), { status: "child-established", childPid: CHILD_PID });
+}
+
+/** Everything written after the boot and key frames. */
+function hookCommands(fake: FakeSupervisor): string {
+  const text = fake.writtenText;
+  const at = text.indexOf(KEY_FRAME);
+  return at < 0 ? "" : text.slice(at + KEY_FRAME.length);
+}
+
+/** Drive to `child` and credit candidate 1. */
+async function candidate1(h: HookHarness, sessionId = UUID_A): Promise<void> {
+  await toHookedChild(h);
+  await h.fake.line(`SUP_CAND 1 ${sessionId}`);
+}
+
+/** Drive to `child`, credit candidate 1, and bind it exactly. */
+async function bind1(h: HookHarness, sessionId = UUID_A): Promise<void> {
+  await candidate1(h);
+  const pending = h.transport.bindHookCandidate(RUN, { sequence: 1, sessionId }, yes);
+  await settleIo();
+  await h.fake.line("SUP_BIND 1 OK");
+  assert.deepEqual(await pending, { status: "bound", binding: { sequence: 1, sessionId } });
+}
+
+/** Drive to `child`, bind candidate 1, and end its SEND unsettled (a dead lane). */
+async function unsettledLane(h: HookHarness): Promise<void> {
+  await bind1(h);
+  const prepared = h.transport.prepareSend(RUN);
+  assert.equal(prepared.status, "prepared");
+  if (prepared.status !== "prepared") throw new Error("unreachable");
+  const commit = prepared.attempt.commit(() => "wake", { binding: { sequence: 1, sessionId: UUID_A }, isBindingCurrent: () => true });
+  assert.equal(commit.status, "dispatched");
+  await settleIo();
+  await h.fake.line("SUP_SENT 1 UNSETTLED");
+  assert.deepEqual(
+    await (commit.status === "dispatched" ? commit.outcome : undefined),
+    { status: "unknown", attemptId: 1, code: "write-unsettled" },
+  );
+}
+
+test("reoffer writes REOFFER <seq> once, revokes local authority at issue, and never binds on OK", async () => {
+  const h = attachHook();
+  await bind1(h);
+  const pending = h.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  assert.ok(hookCommands(h.fake).endsWith("REOFFER 1\n"), "exactly the closed command");
+  assert.deepEqual(h.transport.observeHookBinding(RUN), { status: "none" }, "authority is gone before any reply");
+
+  await h.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  await h.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await pending, { status: "reoffered", sequence: 1 });
+  assert.equal(h.transport.diagnostics().poisonCode, null);
+  assert.deepEqual(h.transport.observeHookBinding(RUN), { status: "none" }, "OK never establishes the binding");
+  assert.deepEqual(h.transport.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 2, sessionId: UUID_A } });
+
+  // The host still binds the re-announced candidate through the normal path.
+  const binding2 = Object.freeze({ sequence: 2, sessionId: UUID_A });
+  const binding = h.transport.bindHookCandidate(RUN, binding2, yes);
+  await settleIo();
+  assert.ok(hookCommands(h.fake).endsWith("BIND 2\n"));
+  await h.fake.line("SUP_BIND 2 OK");
+  assert.deepEqual(await binding, { status: "bound", binding: binding2 });
+
+  const stopping = h.transport.settle();
+  await settleIo();
+  await h.fake.line("SUP_SETTLED ACTIVE=0 LISTED=0");
+  await h.fake.line("SUP_BYE");
+  await h.fake.exit(0);
+  assert.equal((await stopping).status, "settled");
+  assert.equal(
+    hookCommands(h.fake),
+    `CONFIRM ${WRAPPER_PID}\nBIND 1\nREOFFER 1\nBIND 2\nSETTLE\n`,
+    "one REOFFER line, in order, and nothing else",
+  );
+});
+
+test("reoffer accepts OK only for a fresh same-session higher candidate credited just before it", async () => {
+  // Both records in ONE chunk: the candidate is credited first, so the OK is the
+  // second half of the same re-offer.
+  const together = attachHook();
+  await bind1(together);
+  const merged = together.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  together.fake.stdout.write(`SUP_CAND 2 ${UUID_A}\nSUP_REOFFER 1 OK\n`);
+  await settleIo();
+  assert.deepEqual(await merged, { status: "reoffered", sequence: 1 });
+  assert.equal(together.transport.diagnostics().poisonCode, null);
+  assert.deepEqual(together.transport.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 2, sessionId: UUID_A } });
+
+  // OK with no fresh candidate at all contradicts the supervisor's own order.
+  const none = attachHook();
+  await bind1(none);
+  const bare = none.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  await none.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await bare, { status: "failed", code: "control-reply", poisoned: true });
+
+  // A fresh candidate for ANOTHER session is not a re-offer of this binding.
+  const other = attachHook();
+  await bind1(other);
+  const foreign = other.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  await other.fake.line(`SUP_CAND 2 ${UUID_B}`);
+  await other.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await foreign, { status: "failed", code: "control-reply", poisoned: true });
+
+  // The retained wire pair is evidence, not a credit: while custody is live the
+  // candidate it announced must still stand. DROP revokes that credit locally
+  // even though the REOFFER still owns the wire slot.
+  const revoked = attachHook();
+  await bind1(revoked);
+  const pending = revoked.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  await revoked.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  assert.deepEqual(await revoked.transport.dropHookCandidate(RUN, 2), { status: "refused", code: "control-busy" });
+  assert.deepEqual(revoked.transport.observeHookCandidate(RUN), { status: "none" }, "the credit is gone");
+  await revoked.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await pending, { status: "failed", code: "control-reply", poisoned: true });
+  assert.equal(revoked.transport.diagnostics().poisonCode, "control-reply");
+
+  // The retained pair stays valid for the separate SETTLE drain cases, where
+  // nothing is credited any more (see the settlement drain test).
+  // A REOFFER of the transport's held candidate whose reply names a lower
+  // sequence (so no candidate can be above it) poisons the same way.
+  const lower = attachHook();
+  await candidate1(lower);
+  const backwards = lower.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  await lower.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await backwards, { status: "failed", code: "control-reply", poisoned: true });
+});
+
+test("reoffer STALE resolves as not-offered without poisoning and leaves the lane usable", async () => {
+  const h = attachHook();
+  await bind1(h);
+  const first = h.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  assert.deepEqual(h.transport.observeHookBinding(RUN), { status: "none" }, "revoked at issue, whatever the answer");
+  await h.fake.line("SUP_REOFFER 1 STALE");
+  assert.deepEqual(await first, { status: "not-offered", code: "stale" });
+  assert.equal(h.transport.diagnostics().poisonCode, null, "a refusal is not a fault");
+  assert.deepEqual(h.transport.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 1, sessionId: UUID_A } }, "the held candidate survives");
+
+  // This verb spends a sequence once and only upward...
+  assert.deepEqual(await h.transport.reofferHookCandidate(RUN, 1, yes), { status: "refused", code: "binding-not-current" });
+  // ...while a higher announced sequence is still offerable, and BIND/DROP keep
+  // their own independent per-verb counters.
+  await h.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  const second = h.transport.reofferHookCandidate(RUN, 2, yes);
+  await settleIo();
+  assert.ok(hookCommands(h.fake).endsWith("REOFFER 1\nREOFFER 2\n"), "nothing was written by the refused repeat");
+  await h.fake.line("SUP_REOFFER 2 STALE");
+  assert.deepEqual(await second, { status: "not-offered", code: "stale" });
+  const binding = h.transport.bindHookCandidate(RUN, { sequence: 2, sessionId: UUID_A }, yes);
+  await settleIo();
+  await h.fake.line("SUP_BIND 2 OK");
+  assert.deepEqual(await binding, { status: "bound", binding: { sequence: 2, sessionId: UUID_A } });
+});
+
+test("reoffer is refused before any byte by every bind/drop gate plus its own gates", async () => {
+  // Without the control lane the verb does not exist.
+  const off = attachHook({ hookControl: false, controlDeadlines: undefined });
+  await toHookedChild(off);
+  await off.fake.line(`SUP_CAND 1 ${UUID_A}`);
+  assert.deepEqual(await off.transport.reofferHookCandidate(RUN, 1, yes), { status: "refused", code: "control-disabled" });
+  assert.equal(hookCommands(off.fake), `CONFIRM ${WRAPPER_PID}\n`);
+
+  const h = attachHook();
+  await candidate1(h);
+  let before = hookCommands(h.fake);
+  const refusedWith = async (sequence: unknown, fence: unknown, code: string): Promise<void> => {
+    assert.deepEqual(await h.transport.reofferHookCandidate(RUN, sequence as never, fence as never), { status: "refused", code });
+    assert.equal(hookCommands(h.fake), before, "nothing was written");
+  };
+
+  // Malformed fence and options-invalid.
+  for (const fence of [null, undefined, {}, { isBindingCurrent: 1 }, { isBindingCurrent: () => true, signal: "x" }]) {
+    await refusedWith(1, fence, "options-invalid");
+  }
+  // A sequence must be a positive integer already announced...
+  for (const sequence of [0, -1, 1.5, Number.NaN, "1", null, undefined, 2, Number.MAX_SAFE_INTEGER]) {
+    await refusedWith(sequence, yes, "binding-not-current");
+  }
+  // ...and one this transport can still match a reply against: after DROP 1 it
+  // records no session for 1, so a repair of 1 is refused rather than guessed.
+  const dropped = h.transport.dropHookCandidate(RUN, 1);
+  await settleIo();
+  await h.fake.line("SUP_DROP 1");
+  assert.deepEqual(await dropped, { status: "dropped", sequence: 1 });
+  before = hookCommands(h.fake);
+  await refusedWith(1, yes, "binding-not-current");
+  await refusedWith(0, yes, "binding-not-current");
+
+  // The exact run only, and only while the host says it is current.
+  await h.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  assert.deepEqual(
+    await h.transport.reofferHookCandidate({ runId: "run-682-a", generation: 4 }, 2, yes),
+    { status: "refused", code: "run-not-current" },
+  );
+  h.current = false;
+  assert.deepEqual(await h.transport.reofferHookCandidate(RUN, 2, yes), { status: "refused", code: "run-not-current" });
+  h.current = true;
+
+  // Cancellation and the caller's synchronous binding read.
+  const aborted = new AbortController();
+  aborted.abort();
+  await refusedWith(2, { isBindingCurrent: () => true, signal: aborted.signal }, "cancelled");
+  // The cancellation is read exactly once: an accessor that hands back the
+  // aborted signal only on the first read cannot pass validation and then reach
+  // the wire with none.
+  let signalReads = 0;
+  await refusedWith(2, {
+    isBindingCurrent: () => true,
+    get signal() { return ++signalReads === 1 ? aborted.signal : undefined; },
+  }, "cancelled");
+  assert.equal(signalReads, 1, "the cancelled signal was read exactly once");
+  await refusedWith(2, { isBindingCurrent: () => false }, "binding-not-current");
+  await refusedWith(2, { isBindingCurrent: () => { throw new Error("caller fault"); } }, "binding-not-current");
+  // The fence is caller code: a run invalidated inside it stops the write.
+  await refusedWith(2, { isBindingCurrent: () => { h.current = false; return true; } }, "run-not-current");
+  h.current = true;
+
+  // One unanswered command at a time, for every verb.
+  const pending = h.transport.reofferHookCandidate(RUN, 2, yes);
+  await settleIo();
+  assert.ok(hookCommands(h.fake).endsWith("REOFFER 2\n"));
+  assert.deepEqual(await h.transport.reofferHookCandidate(RUN, 2, yes), { status: "refused", code: "control-busy" });
+  assert.deepEqual(await h.transport.bindHookCandidate(RUN, { sequence: 2, sessionId: UUID_A }, yes), { status: "refused", code: "control-busy" });
+  assert.deepEqual(await h.transport.dropHookCandidate(RUN, 2), { status: "refused", code: "control-busy" });
+  await h.fake.line("SUP_REOFFER 2 STALE");
+  assert.deepEqual(await pending, { status: "not-offered", code: "stale" });
+
+  // A lane with an unsettled write never re-offers anything.
+  const dead = attachHook();
+  await unsettledLane(dead);
+  await dead.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  assert.deepEqual(await dead.transport.reofferHookCandidate(RUN, 2, yes), { status: "refused", code: "lane-poisoned" });
+  assert.ok(!hookCommands(dead.fake).includes("REOFFER"), "a dead lane writes nothing");
+
+  // Custody that is not live refuses, and a foreign sequence never spends a slot.
+  const stopping = attachHook();
+  await candidate1(stopping);
+  const settling = stopping.transport.settle();
+  await settleIo();
+  assert.deepEqual(await stopping.transport.reofferHookCandidate(RUN, 1, yes), { status: "refused", code: "custody-not-current" });
+  await stopping.fake.line("SUP_SETTLED ACTIVE=0 LISTED=0");
+  await stopping.fake.line("SUP_BYE");
+  await stopping.fake.exit(0);
+  assert.equal((await settling).status, "settled");
+  assert.ok(!hookCommands(stopping.fake).includes("REOFFER"));
+
+  // `control-busy` also covers an otherwise idle lane holding a partial stdout
+  // record: an admissible candidate fragment with no LF yet is output mid-record,
+  // and no command may be written past it.
+  const partial = attachHook();
+  await candidate1(partial);
+  const idle = hookCommands(partial.fake);
+  partial.fake.stdout.emit("data", Buffer.from(`SUP_CAND 2 ${UUID_A.slice(0, 9)}`, "ascii"));
+  assert.equal(partial.transport.diagnostics().poisonCode, null, "the fragment itself stays pending, not poisoned");
+  assert.deepEqual(await partial.transport.reofferHookCandidate(RUN, 1, yes), { status: "refused", code: "control-busy" });
+  assert.deepEqual(
+    await partial.transport.bindHookCandidate(RUN, { sequence: 1, sessionId: UUID_A }, yes),
+    { status: "refused", code: "control-busy" },
+  );
+  assert.equal(hookCommands(partial.fake), idle, "no byte is written past a pending record");
+  // Completing the record frees the lane again.
+  await partial.fake.line(UUID_A.slice(9));
+  assert.deepEqual(partial.transport.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 2, sessionId: UUID_A } });
+  const freed = partial.transport.reofferHookCandidate(RUN, 2, yes);
+  await settleIo();
+  assert.ok(hookCommands(partial.fake).endsWith("REOFFER 2\n"));
+  await partial.fake.line("SUP_REOFFER 2 STALE");
+  assert.deepEqual(await freed, { status: "not-offered", code: "stale" });
+});
+
+test("reoffer replies: wrong echo, unsolicited, malformed, and deadline all poison", async () => {
+  for (const reply of ["SUP_REOFFER 2 OK", "SUP_REOFFER 0 OK", "SUP_REOFFER 1 FRESH", "SUP_REOFFER OK", "SUP_REOFFER 1 OK EXTRA", "SUP_BIND 1 OK", "SUP_DROP 1"]) {
+    const h = attachHook();
+    await candidate1(h);
+    const pending = h.transport.reofferHookCandidate(RUN, 1, yes);
+    await settleIo();
+    await h.fake.line(reply);
+    const end = await pending;
+    assert.equal(end.status, "failed", reply);
+    assert.ok(h.transport.diagnostics().poisonCode !== null, `${reply} poisons`);
+  }
+
+  // A REOFFER reply with nothing unanswered is unsolicited.
+  const unsolicited = attachHook();
+  await candidate1(unsolicited);
+  await unsolicited.fake.line("SUP_REOFFER 1 STALE");
+  assert.equal(unsolicited.transport.diagnostics().poisonCode, "frame-unsolicited");
+
+  // Silence poisons on the control deadline, and the verb is still spent.
+  const slow = attachHook({ controlDeadlines: { controlMs: 40, sendMs: 500 } });
+  await candidate1(slow);
+  assert.deepEqual(await slow.transport.reofferHookCandidate(RUN, 1, yes), { status: "failed", code: "timeout", poisoned: true });
+  assert.equal(slow.transport.diagnostics().poisonCode, "timeout");
+});
+
+test("reoffer after the caller stopped waiting drains its exact reply and is never retargeted", async () => {
+  const h = attachHook();
+  await bind1(h);
+  const controller = new AbortController();
+  const pending = h.transport.reofferHookCandidate(RUN, 1, { isBindingCurrent: () => true, signal: controller.signal });
+  await settleIo();
+  assert.ok(hookCommands(h.fake).endsWith("REOFFER 1\n"));
+  controller.abort();
+  assert.deepEqual(await pending, { status: "unknown", code: "cancelled" });
+
+  // The exact reply still drains, with its validation intact.
+  await h.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  await h.fake.line("SUP_REOFFER 1 OK");
+  assert.equal(h.transport.diagnostics().poisonCode, null, "a drained valid OK is not a fault");
+  assert.equal(h.transport.diagnostics().hookControlDrained, 1);
+  assert.deepEqual(h.transport.observeHookCandidate(RUN), { status: "candidate", candidate: { sequence: 2, sessionId: UUID_A } });
+  assert.deepEqual(h.transport.observeHookBinding(RUN), { status: "none" }, "a drained OK never binds either");
+
+  // The spent sequence is still spent: the caller cannot re-issue it, and the
+  // fresh candidate is bound by the normal BIND path.
+  assert.deepEqual(await h.transport.reofferHookCandidate(RUN, 1, yes), { status: "refused", code: "binding-not-current" });
+  const binding = h.transport.bindHookCandidate(RUN, { sequence: 2, sessionId: UUID_A }, yes);
+  await settleIo();
+  await h.fake.line("SUP_BIND 2 OK");
+  assert.deepEqual(await binding, { status: "bound", binding: { sequence: 2, sessionId: UUID_A } });
+
+  // A drained OK that contradicts the supervisor's order still poisons.
+  const bad = attachHook();
+  await candidate1(bad);
+  const late = new AbortController();
+  const latePending = bad.transport.reofferHookCandidate(RUN, 1, { isBindingCurrent: () => true, signal: late.signal });
+  await settleIo();
+  late.abort();
+  assert.deepEqual(await latePending, { status: "unknown", code: "cancelled" });
+  await bad.fake.line("SUP_REOFFER 1 OK");
+  assert.equal(bad.transport.diagnostics().poisonCode, "control-reply");
+});
+
+test("settle drains an unanswered REOFFER before the witnessed settlement", async () => {
+  const h = attachHook();
+  await bind1(h);
+  const reoffer = h.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  const settled = h.transport.settle();
+  await settleIo();
+  assert.ok(hookCommands(h.fake).endsWith("REOFFER 1\nSETTLE\n"), "SETTLE follows the command it must not pass");
+  await h.fake.line("SUP_REOFFER 1 STALE");
+  assert.deepEqual(await reoffer, { status: "not-offered", code: "stale" }, "the stop does not swallow the answer");
+  await h.fake.line("SUP_SETTLED ACTIVE=0 LISTED=0");
+  await h.fake.line("SUP_BYE");
+  await h.fake.exit(0);
+  assert.deepEqual(await settled, { status: "settled", witness: { supervisorPid: SUP_PID, jobActive: 0, jobListed: 0, exitCode: 0 } });
+
+  // A settlement record while the REOFFER is still unanswered contradicts it.
+  const skipped = attachHook();
+  await candidate1(skipped);
+  const unanswered = skipped.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  const stopping = skipped.transport.settle();
+  await settleIo();
+  await skipped.fake.line("SUP_SETTLED ACTIVE=0 LISTED=0");
+  assert.deepEqual(await unanswered, { status: "failed", code: "control-reply", poisoned: true });
+  assert.equal((await stopping).status, "failed");
+});
+
+test("a successful REOFFER pair drains across SETTLE without losing the witness", async () => {
+  // The candidate arrives AFTER the stop began: nothing is credited or held any
+  // more, yet the supervisor's own pair must still be accepted as valid.
+  const after = attachHook();
+  await bind1(after);
+  const reofferAfter = after.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  const settledAfter = after.transport.settle();
+  await settleIo();
+  await after.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  await after.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await reofferAfter, { status: "reoffered", sequence: 1 });
+  assert.equal(after.transport.diagnostics().poisonCode, null, "a valid pair is not a fault");
+  assert.deepEqual(
+    after.transport.observeHookCandidate(RUN),
+    { status: "refused", code: "custody-not-current" },
+    "the retained pair is never published",
+  );
+  assert.deepEqual(after.transport.observeHookBinding(RUN), { status: "refused", code: "custody-not-current" }, "and never binds");
+  await after.fake.line("SUP_SETTLED ACTIVE=0 LISTED=0");
+  await after.fake.line("SUP_BYE");
+  await after.fake.exit(0);
+  assert.deepEqual(
+    await settledAfter,
+    { status: "settled", witness: { supervisorPid: SUP_PID, jobActive: 0, jobListed: 0, exitCode: 0 } },
+    "the settlement witness survives its own re-offer",
+  );
+
+  // The stop begins BETWEEN the candidate and its OK: the held candidate is
+  // cleared, but the pair the command already saw still validates.
+  const between = attachHook();
+  await bind1(between);
+  const reofferBetween = between.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  await between.fake.line(`SUP_CAND 2 ${UUID_A}`);
+  const settledBetween = between.transport.settle();
+  await settleIo();
+  await between.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await reofferBetween, { status: "reoffered", sequence: 1 });
+  assert.equal(between.transport.diagnostics().poisonCode, null);
+  await between.fake.line("SUP_SETTLED ACTIVE=0 LISTED=0");
+  await between.fake.line("SUP_BYE");
+  await between.fake.exit(0);
+  assert.equal((await settledBetween).status, "settled");
+
+  // Across a stop the pair is still required: OK with nothing announced poisons.
+  const missing = attachHook();
+  await candidate1(missing);
+  const reofferMissing = missing.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  const settledMissing = missing.transport.settle();
+  await settleIo();
+  await missing.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await reofferMissing, { status: "failed", code: "control-reply", poisoned: true });
+  assert.equal((await settledMissing).status, "failed");
+
+  // ...and so does a same-stop pair for another session.
+  const foreign = attachHook();
+  await candidate1(foreign);
+  const reofferForeign = foreign.transport.reofferHookCandidate(RUN, 1, yes);
+  await settleIo();
+  const settledForeign = foreign.transport.settle();
+  await settleIo();
+  await foreign.fake.line(`SUP_CAND 2 ${UUID_B}`);
+  await foreign.fake.line("SUP_REOFFER 1 OK");
+  assert.deepEqual(await reofferForeign, { status: "failed", code: "control-reply", poisoned: true });
+  assert.equal((await settledForeign).status, "failed");
 });

@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { rmSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
@@ -85,14 +85,15 @@ const GIT_REDIRECTIONS = new Set([
 ]);
 /** Fixture Git writes stay inside this repository: no ambient redirection,
  * config, template, hook, signing, or prompt surface can reach outside it. */
-function fixtureGitEnv(): NodeJS.ProcessEnv {
+function fixtureGitEnv(root: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
     if (GIT_REDIRECTIONS.has(key) || key.startsWith("GIT_CONFIG_")) delete env[key];
   }
   return Object.assign(env, {
-    GIT_CONFIG_GLOBAL: devNull,
-    GIT_CONFIG_SYSTEM: devNull,
+    // Git for Windows rejects Node's Win32 null-device path. A nonexistent
+    // file in the isolated fixture disables ambient global configuration.
+    GIT_CONFIG_GLOBAL: join(root, ".git", "absent-fixture-config"),
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_OPTIONAL_LOCKS: "0",
     GIT_TERMINAL_PROMPT: "0",
@@ -110,7 +111,7 @@ async function git(root: string, ...args: string[]): Promise<string> {
     "-c", "tag.gpgsign=false",
     "-c", `core.hooksPath=${join(root, ".git", "no-hooks")}`,
     ...command,
-  ], { cwd: root, env: fixtureGitEnv() });
+  ], { cwd: root, env: fixtureGitEnv(root) });
   return stdout;
 }
 

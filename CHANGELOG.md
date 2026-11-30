@@ -15,6 +15,29 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.352]
+
+### Fixed
+
+- **A dropped Windows Claude callback sender repairs itself without a new
+  session start (#839):** on native Windows, a callback send that the custody
+  supervisor answered `PEER` (the inbox server was not proved to be the child at
+  write time) or an uncertain `UNKNOWN` write ended the row's sender, and the row
+  stayed without `SubtasksWatch` callbacks until Claude Code happened to fire
+  another root `SessionStart`. The host now asks the supervisor to re-prove the
+  binding with a new control-only `REOFFER` command. The supervisor keeps a
+  separate copy of the bound record from the last `BIND`, re-proves the live
+  child and that the retained inbox endpoint's server is the same child (it opens
+  the pipe and closes it without writing), and re-announces the same session as a
+  fresh candidate, which the host binds through the normal `BIND`. Only a
+  candidate credited after the `REOFFER`, for the same live conversation, can
+  bind. Only a sender minted from a hook-paired bind can be repaired this way;
+  repairs are limited to 2 per conversation and 4 per run, at least one
+  correlation window apart, and a newer root start always wins. `CUSTODY`,
+  `STALE`, unsettled writes, timeouts, and transport failures still end the
+  sender, and a `REOFFER` that is refused or answered `STALE` falls back to the
+  previous `DROP`.
+
 ## [0.1.0-dev.351]
 
 ### Changed

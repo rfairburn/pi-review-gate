@@ -79,6 +79,7 @@ import {
   type RosterBridgeSavedDeleteRequestFrame,
   type RosterBridgeSavedListRequestFrame,
   type RosterBridgeSavedResumeRequestFrame,
+  ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
 } from "../src/session-host/network/roster-bridge-protocol";
 import type { OwnerCloseFacts, OwnerCloseHandler, OwnerCloseRequest } from "../src/session-host/network/peer-close";
 import type { OwnerCreateFacts, OwnerCreateHandler, OwnerCreateRequest } from "../src/session-host/network/peer-create";
@@ -2205,7 +2206,8 @@ test("Close is an optional capability with fixed framing and no version or metad
       ROSTER_BRIDGE_NATIVE_STATUS_CAPABILITY,
       ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
       ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
-      ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY]);
+      ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
+      ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY]);
   const decision = negotiateRosterBridgeHello(helloFrame([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_CLOSE_CAPABILITY]));
   assert.equal(decision.ok, true);
   assert.deepEqual(decision.ok ? decision.capabilities : null, [ROSTER_BRIDGE_CLOSE_CAPABILITY]);

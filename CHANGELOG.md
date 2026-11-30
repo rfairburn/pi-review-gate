@@ -15,6 +15,39 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.354]
+
+### Changed
+
+- **A lost subtask callback sender is disclosed instead of failing silently
+  (#822):** when a native Claude or Codex row's callback sender stopped working
+  mid-session, task outcomes and Watch checkpoints stopped triggering turns and
+  nothing said so. The model and the human found out only by inspecting tasks.
+  The host now treats it as a degraded episode:
+  - It starts when a managed tool call finds the sender missing after it had
+    worked, or when an event is positively not delivered.
+  - The row's session card shows `callbacks down` under its background
+    counts, then `callbacks down · N missed`, in the same red as a busy
+    activity count. It reaches remote viewers through a new negotiated
+    `roster-callback-health-v1` roster capability; a viewer that doesn't
+    offer it receives exactly the rows it received before. Every managed
+    or session tool result in that conversation ends with a short notice: when
+    delivery stopped, its reason code, how many events were missed, and to use
+    `SubtasksInspect`.
+  - A later send that reaches the conversation ends the episode, as does a
+    missing sender coming back. A sender that is merely still current never
+    clears an episode in which one of its sends failed. The card line then
+    clears, and the next tool result says once how many events were missed.
+  - Each undelivered or uncertain event, and each episode's start and end, is
+    recorded in the private diagnostics log under a new `callback-delivery`
+    category. Records carry fixed reason codes, such as why the Claude inbox
+    binding ended or which Codex sender check failed, plus counts and times
+    only.
+
+  Nothing is queued, resent, or summarized, and no fallback channel was added.
+  An uncertain send is never counted as missed. A launch that never had a
+  working sender only logs its failures.
+
 ## [0.1.0-dev.353]
 
 ### Fixed

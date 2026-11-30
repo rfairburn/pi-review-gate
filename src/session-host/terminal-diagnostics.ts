@@ -34,11 +34,19 @@
  * (#466, `HostClipboardDiagnosticCollector`): fixed category/message codes
  * under the same rate bound and deferred delivery, with no payload or stack.
  *
+ * It also carries native subtask callback-delivery health (#822,
+ * `callback-delivery`): a fixed message code per report, the backend, a fixed
+ * kebab-case reason code, and counts and times only — never event content,
+ * task text, endpoints, or credentials. These records feed no terminal
+ * warning; their human notice is the sidebar's.
+ *
  * Pure module: no filesystem, process, or terminal I/O. Persistence lives in
  * `terminal-diagnostics-log.ts`; host warning state is `TerminalDiagnosticsWarning`.
  */
 
 import { homedir } from "node:os";
+
+import { nativeCallbackReasonCode, type NativeCallbackDeliveryHealthReport } from "./native-callback-delivery-health";
 
 /** xterm logger levels (the pinned `ILogger` interface). */
 export type TerminalDiagnosticLevel = "trace" | "debug" | "info" | "warn" | "error";
@@ -48,7 +56,7 @@ export type TerminalDiagnosticLevel = "trace" | "debug" | "info" | "warn" | "err
  * `host-clipboard` is a host routing failure for a verified native copy
  * request (#466), never an xterm report.
  */
-export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard";
+export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery";
 
 /** Bounded parser state copied from an xterm parse-error report. */
 export interface TerminalParserStateSnapshot {
@@ -110,6 +118,23 @@ export interface TerminalDiagnosticRecord {
 	 * xterm's transition table: there is no originating exception or child stack.
 	 */
 	readonly originatingStack: "not-applicable-parser-state-report" | "not-captured" | "logged-error-stack";
+	/** #822 `callback-delivery` records only: the bounded report fields. */
+	readonly callback?: NativeCallbackDiagnosticFields;
+}
+
+/** #822: the bounded fields of one callback-delivery record. */
+export interface NativeCallbackDiagnosticFields {
+	readonly backend: "claude" | "codex";
+	/** Fixed kebab-case code, at most 64 characters. */
+	readonly reason?: string;
+	readonly event?: "task" | "watch";
+	/** Whether the record counts toward an announced degraded episode. */
+	readonly episode?: boolean;
+	readonly undelivered?: number;
+	/** ISO-8601 times. */
+	readonly since?: string;
+	readonly until?: string;
+	readonly lostAt?: string;
 }
 
 /** One post-parse delivery from a surface: detailed records plus counted overflow. */
@@ -800,4 +825,57 @@ export function terminalDiagnosticsHeaderNotice(view: TerminalDiagnosticsWarning
 	const saved = view.logStatus === "ok" ? "" : `; ${terminalDiagnosticsFailurePhrase(view.logFailure)}`;
 	const count = view.count > 0 ? `: ${view.count > 9999 ? "9999+" : view.count}` : "";
 	return `! Terminal diagnostics${count}${saved} (clear in sidebar)`;
+}
+
+/** #822: the fixed message code of each callback-delivery report kind. */
+const CALLBACK_DELIVERY_MESSAGES: Readonly<Record<NativeCallbackDeliveryHealthReport["kind"], { readonly id: string; readonly level: TerminalDiagnosticLevel }>> = {
+	degraded: { id: "callback-degraded", level: "warn" },
+	undelivered: { id: "callback-undelivered", level: "warn" },
+	uncertain: { id: "callback-uncertain", level: "info" },
+	restored: { id: "callback-restored", level: "info" },
+};
+
+function callbackIso(epochMs: number | undefined): string | undefined {
+	if (typeof epochMs !== "number" || !Number.isFinite(epochMs)) return undefined;
+	try {
+		return new Date(epochMs).toISOString();
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * #822: one bounded `callback-delivery` record for a callback-delivery health
+ * report. Only fixed codes, counts, and times are copied; nothing else.
+ */
+export function nativeCallbackDiagnosticRecord(
+	backend: "claude" | "codex",
+	report: NativeCallbackDeliveryHealthReport,
+	now: () => number = Date.now,
+): TerminalDiagnosticRecord {
+	const message = CALLBACK_DELIVERY_MESSAGES[report.kind];
+	const fields: { -readonly [K in keyof NativeCallbackDiagnosticFields]: NativeCallbackDiagnosticFields[K] } = { backend: backend === "codex" ? "codex" : "claude" };
+	if (report.kind !== "restored") {
+		fields.reason = nativeCallbackReasonCode(report.reason);
+	}
+	if (report.kind === "undelivered" || report.kind === "uncertain") fields.event = report.event === "watch" ? "watch" : "task";
+	if (report.kind === "undelivered") fields.episode = report.episode === true;
+	if ((report.kind === "undelivered" || report.kind === "restored") && Number.isSafeInteger(report.undelivered)) {
+		fields.undelivered = report.undelivered;
+	}
+	const since = callbackIso(report.kind === "uncertain" ? undefined : report.since);
+	if (since !== undefined) fields.since = since;
+	const until = callbackIso(report.kind === "restored" ? report.until : undefined);
+	if (until !== undefined) fields.until = until;
+	const lostAt = callbackIso(report.kind === "degraded" ? report.lostAt : undefined);
+	if (lostAt !== undefined) fields.lostAt = lostAt;
+	return {
+		time: callbackIso(now()) ?? new Date(0).toISOString(),
+		level: message.level,
+		category: "callback-delivery",
+		messageId: message.id,
+		suppressedBefore: 0,
+		originatingStack: "not-captured",
+		callback: fields,
+	};
 }

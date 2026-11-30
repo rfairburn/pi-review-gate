@@ -42,6 +42,7 @@
 import { isRecord } from "../../record-guard";
 import { redactSensitiveText } from "../../redaction";
 import type { InstanceLifecycle, NativeInstanceView } from "../instances";
+import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "../native-callback-delivery-state";
 import { readNativeStatusSupport, type NativeStatusSupportMap } from "../native-status";
 import { isSessionBackend, type SessionBackend } from "../session-backend";
 import {
@@ -159,6 +160,14 @@ export interface RemoteSessionMetadata {
    * declaration dropped into absence.
    */
   readonly statusSupport?: NativeStatusSupportMap;
+  /**
+   * #822: the owner row's degraded callback-delivery state, present only while
+   * that row's managed-subtask callback channel is degraded AND the peer
+   * negotiated the callback-health capability. It carries a fixed word and a
+   * bounded count only. Absence is the legacy row and never a claim that
+   * callbacks work; a malformed value is a malformed row.
+   */
+  readonly callbackDelivery?: NativeCallbackDeliveryState;
 }
 
 /** Owner-side projection options for one roster row. */
@@ -183,6 +192,12 @@ export interface RemoteSessionMetadataProjectionOptions {
    * reports — it never declares a category unreportable on the owner's behalf.
    */
   readonly statusSupport?: boolean;
+  /**
+   * #822: carry the owner row's degraded callback-delivery state. The owner sets
+   * this only for a peer that negotiated the callback-health capability; absent
+   * or false keeps the legacy row shape exactly.
+   */
+  readonly callbackDelivery?: boolean;
 }
 
 export type RemoteSessionMetadataErrorCode = "ROSTER_ROW_INVALID" | "ROSTER_ROW_TOO_LARGE";
@@ -307,6 +322,13 @@ function readStatusSupport(value: unknown): NativeStatusSupportMap | undefined {
   const read = readNativeStatusSupport(value);
   if (read.status === "invalid") invalidRow();
   return read.status === "declared" ? read.support : undefined;
+}
+
+/** #822: the row's degraded callback-delivery state, honest absence, or a malformed row. */
+function readCallbackDelivery(value: unknown): NativeCallbackDeliveryState | undefined {
+  const read = readNativeCallbackDelivery(value);
+  if (read.status === "invalid") invalidRow();
+  return read.status === "valid" ? read.value : undefined;
 }
 
 function readLifecycle(value: unknown): InstanceLifecycle {
@@ -590,6 +612,7 @@ const ALLOWED_ROW_KEYS: ReadonlySet<string> = new Set([
   "activeTasks",
   "activeShells",
   "statusSupport",
+  "callbackDelivery",
   "exitCode",
   "error",
 ]);
@@ -616,7 +639,12 @@ const REQUIRED_ROW_KEYS: readonly string[] = [
 function buildRow(
   row: object,
   rejectUnknownNativeKeys: boolean,
-  carry: { readonly rosterSlotId: boolean; readonly backend: boolean; readonly statusSupport: boolean },
+  carry: {
+    readonly rosterSlotId: boolean;
+    readonly backend: boolean;
+    readonly statusSupport: boolean;
+    readonly callbackDelivery: boolean;
+  },
 ): RemoteSessionMetadata {
   const record = row as Record<string, unknown>;
   const exitCode = readExitCode(ownField(record, "exitCode"));
@@ -624,6 +652,7 @@ function buildRow(
   const rosterSlotId = carry.rosterSlotId ? readRosterSlotId(ownField(record, "rosterSlotId")) : undefined;
   const backend = carry.backend ? readBackend(ownField(record, "backend")) : undefined;
   const statusSupport = carry.statusSupport ? readStatusSupport(ownField(record, "statusSupport")) : undefined;
+  const callbackDelivery = carry.callbackDelivery ? readCallbackDelivery(ownField(record, "callbackDelivery")) : undefined;
   return {
     id: requiredText(ownField(record, "id"), MAX_REMOTE_ROW_ID_BYTES),
     ...(rosterSlotId === undefined ? {} : { rosterSlotId }),
@@ -642,6 +671,7 @@ function buildRow(
     activeTasks: readCount(ownField(record, "activeTasks")),
     activeShells: readCount(ownField(record, "activeShells")),
     ...(statusSupport === undefined ? {} : { statusSupport }),
+    ...(callbackDelivery === undefined ? {} : { callbackDelivery }),
     ...(exitCode === undefined ? {} : { exitCode }),
     ...(error === undefined ? {} : { error }),
   };
@@ -669,6 +699,7 @@ export function toRemoteSessionMetadata(
       rosterSlotId: options?.rosterSlotId === true,
       backend: options?.backend === true,
       statusSupport: options?.statusSupport === true,
+      callbackDelivery: options?.callbackDelivery === true,
     });
   } catch (error) {
     if (error instanceof RemoteSessionMetadataError) throw error;
@@ -696,7 +727,7 @@ export function parseRemoteSessionMetadata(value: unknown): RemoteSessionMetadat
     // The strict decoder accepts the optional native fields so a negotiated
     // transfer round-trips; an un-negotiated owner never emits them, and an
     // unknown backend value is still a malformed row rather than a guess.
-    return buildRow(record, true, { rosterSlotId: true, backend: true, statusSupport: true });
+    return buildRow(record, true, { rosterSlotId: true, backend: true, statusSupport: true, callbackDelivery: true });
   } catch {
     return null;
   }

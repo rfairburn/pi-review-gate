@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
 import { spawnSync as nodeSpawnSync, type ChildProcess, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
@@ -984,6 +985,11 @@ export interface NativeInstanceView {
 	 * while a supported-but-unobserved category stays unknown and never becomes 0.
 	 */
 	readonly statusSupport?: NativeStatusSupportMap;
+	/**
+	 * #822: present only while this row's managed-subtask callback channel is in a
+	 * degraded episode; absence is never a claim that callbacks work.
+	 */
+	readonly callbackDelivery?: NativeCallbackDeliveryState;
 	/** True only while this manager still owns a PTY without a confirmed exit. */
 	readonly hasLiveProcess: boolean;
 	readonly activity: readonly string[];
@@ -1795,6 +1801,20 @@ export type NativeStatusObserverFactory = (
  * same frozen object is returned for the life of one binding, and a fresh one for any
  * later binding, so an owner may key binding-scoped state to its identity.
  */
+/**
+ * #822: a diagnostic label for a missing callback sender, from
+ * {@linkcode InstanceManager.nativeClaudeInboxSenderLoss} or
+ * {@linkcode InstanceManager.nativeCodexCallbackSenderLoss}. `reason` is a short
+ * fixed kebab-case code; `lostAt` (epoch milliseconds) is present only when the
+ * manager recorded when the binding ended. Never a fence or a delivery claim.
+ */
+export interface NativeCallbackSenderLoss {
+	readonly reason: string;
+	readonly lostAt?: number;
+}
+
+export type { NativeCallbackDeliveryState } from "./native-callback-delivery-state";
+
 export interface NativeClaudeInboxSender {
 	/** The exact conversation (Claude `session_id`) this inbox was proved for. */
 	readonly conversationId: string;
@@ -2314,6 +2334,14 @@ interface ManagedInstance {
 	backgroundShells: number | null;
 	activeTasks: number | null;
 	activeShells: number | null;
+	/**
+	 * #822: the row's degraded callback-delivery state. It belongs to the exact MCP
+	 * conversation scope that was current when it was set, and is cleared when that
+	 * scope ends (a proved /clear, /resume, or Codex successor root) or the run ends.
+	 */
+	callbackDelivery?: NativeCallbackDeliveryState;
+	/** #822: the conversation scope {@link callbackDelivery} belongs to. */
+	callbackDeliveryScope?: OwnedNativeMcpLaneScope;
 	/** Automatic fresh-census attempt budget for the CURRENT unknown episode. */
 	activityRefreshAttempts: number;
 	activityRefreshEpisodeOpen: boolean;
@@ -2942,7 +2970,30 @@ interface OwnedNativeClaudeInbox {
 	 */
 	windowsCallbackAttempt?: OwnedNativeClaudeInboxBinding;
 	revoked: boolean;
+	/**
+	 * #822: why and when this slot last ended a binding, for the lost-sender
+	 * diagnostic only ({@linkcode InstanceManager.nativeClaudeInboxSenderLoss}).
+	 * It labels a loss that already happened; nothing reads it as a fence.
+	 */
+	lastDrop?: { readonly reason: ClaudeInboxDropReason; readonly at: number };
 }
+
+/** #822: the closed set of reasons a Claude inbox binding ends (diagnostic labels only). */
+type ClaudeInboxDropReason =
+	| "session-end"
+	| "root-start-unpaired"
+	| "conversation-lost"
+	| "conversation-changed"
+	| "replaced"
+	| "endpoint-unavailable"
+	| "sender-create-failed"
+	| "revoked"
+	| "bind-failed"
+	| "send-not-sent-custody"
+	| "send-not-sent-peer"
+	| "send-not-sent-stale"
+	| "send-unknown"
+	| "rebind";
 
 interface ClaudeInboxStartDispatch {
 	acceptedConversationId?: string;
@@ -2970,6 +3021,11 @@ interface OwnedNativeClaudeInboxBinding {
 	 * supervisor's exact live binding. Part of this binding's currency.
 	 */
 	readonly custodyCurrent?: () => boolean;
+	/**
+	 * #822 Windows custody binding only: which part of {@linkcode custodyCurrent}
+	 * fails right now, as a diagnostic label; undefined while it holds. Never a fence.
+	 */
+	readonly custodyLoss?: () => string | undefined;
 	/** #682 Windows custody binding only: ends its in-flight correlation/bind wait. */
 	readonly controller?: AbortController;
 	/** #682 Windows custody binding only: revokes the supervisor-side authority, once. */
@@ -3213,6 +3269,14 @@ function windowsCallbackOutcomeRevokes(outcome: NativeWindowsClaudeCustodySendOu
 function windowsCallbackOutcomeRepairable(outcome: NativeWindowsClaudeCustodySendOutcome): boolean {
 	return (outcome.status === "not-sent" && outcome.code === "peer")
 		|| (outcome.status === "unknown" && outcome.code === "write-uncertain");
+}
+
+/** #822: the diagnostic label of a revoking send outcome (see {@linkcode windowsCallbackOutcomeRevokes}). */
+function windowsCallbackOutcomeDropReason(outcome: NativeWindowsClaudeCustodySendOutcome): ClaudeInboxDropReason {
+	if (outcome.status === "not-sent") {
+		return outcome.code === "custody" ? "send-not-sent-custody" : outcome.code === "peer" ? "send-not-sent-peer" : "send-not-sent-stale";
+	}
+	return "send-unknown";
 }
 
 /**
@@ -5004,6 +5068,7 @@ export class InstanceManager {
 				...(record.nativeStatusSupport === undefined
 					? {}
 					: { statusSupport: record.nativeStatusSupport }),
+				...(record.callbackDelivery === undefined ? {} : { callbackDelivery: record.callbackDelivery }),
 			};
 			if (record.exitCode !== undefined) {
 				view.exitCode = record.exitCode;
@@ -6917,7 +6982,7 @@ export class InstanceManager {
 					this.#cancelWindowsClaudeCallbackAttempt(inbox);
 				}
 				if (inbox.binding !== undefined && event.session_id === inbox.binding.sessionId) {
-					this.#dropClaudeInboxBinding(inbox);
+					this.#dropClaudeInboxBinding(inbox, "session-end");
 				}
 				this.#endWindowsClaudeRebindEntitlement(inbox, (sessionId) => sessionId === event.session_id);
 			}
@@ -6999,7 +7064,7 @@ export class InstanceManager {
 			if (callback?.inbox === inbox && callback.statusRun === run) {
 				this.#beginWindowsClaudeCallback(record, run, inbox);
 			} else {
-				this.#dropClaudeInboxBinding(inbox);
+				this.#dropClaudeInboxBinding(inbox, "root-start-unpaired");
 			}
 		} else if (rootStart !== undefined && inbox !== undefined && !run.activated
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
@@ -7134,7 +7199,7 @@ export class InstanceManager {
 			// And it ends this run's current Claude inbox binding (#682), and any
 			// Windows candidate wait (#839).
 			this.#cancelWindowsClaudeCallbackAttempt(run.claudeInbox);
-			this.#dropClaudeInboxBinding(run.claudeInbox);
+			this.#dropClaudeInboxBinding(run.claudeInbox, "conversation-lost");
 			this.#endWindowsClaudeRebindEntitlement(run.claudeInbox, () => true);
 			if (record.nativeConversationId === undefined) {
 				return true;
@@ -7168,7 +7233,7 @@ export class InstanceManager {
 			this.#cancelWindowsClaudeCallbackAttempt(inbox);
 		}
 		if (inbox?.binding !== undefined && inbox.binding.sessionId !== conversationId) {
-			this.#dropClaudeInboxBinding(inbox);
+			this.#dropClaudeInboxBinding(inbox, "conversation-changed");
 		}
 		this.#endWindowsClaudeRebindEntitlement(inbox, (sessionId) => sessionId !== conversationId);
 		if (inbox?.dispatch !== undefined) {
@@ -7328,6 +7393,82 @@ export class InstanceManager {
 			return undefined;
 		}
 		return sender;
+	}
+
+	/**
+	 * #822: set (or, with `undefined`, clear) one hosted provider row's degraded
+	 * callback-delivery state, shown on its session card and carried to viewers that
+	 * negotiated it. A state is taken only by a native CLI row whose live run has a
+	 * current MCP conversation scope, and it is bound to that exact scope: when the
+	 * scope ends (a proved /clear, /resume, or Codex successor root) the state is
+	 * cleared, so a successor conversation never inherits its predecessor's outage.
+	 * An unknown, Pi, or ended row is left unchanged. A change notifies like any row
+	 * fact; an identical state notifies nothing. Never throws.
+	 */
+	setNativeCallbackDelivery(instanceId: string, state: NativeCallbackDeliveryState | undefined): void {
+		try {
+			const record = this.#records.get(instanceId);
+			if (record === undefined || !isNativeCliBackend(record.backend)) return;
+			let next: NativeCallbackDeliveryState | undefined;
+			let scope: OwnedNativeMcpLaneScope | undefined;
+			if (state !== undefined) {
+				const run = record.nativeStatusRun;
+				const lane = run?.mcpLane;
+				if (run === undefined || run.retired || lane === undefined) return;
+				scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+				if (scope === undefined) return;
+				const read = readNativeCallbackDelivery(state);
+				if (read.status !== "valid") return;
+				next = read.value;
+			}
+			const previous = record.callbackDelivery;
+			if (record.callbackDeliveryScope === scope && previous?.undelivered === next?.undelivered
+				&& (previous === undefined) === (next === undefined)) return;
+			record.callbackDelivery = next;
+			record.callbackDeliveryScope = scope;
+			if ((previous === undefined) === (next === undefined) && previous?.undelivered === next?.undelivered) return;
+			this.#safeChanged(record.id);
+		} catch {
+			// A display fact never escapes into the caller.
+		}
+	}
+
+	/**
+	 * #822: a diagnostic label for why {@linkcode nativeClaudeInboxSender} has no
+	 * sender for this row right now, or `undefined` when it has one. Labels only:
+	 * it re-reads the same in-memory facts in a fixed order and names the first one
+	 * that fails. It is never consulted as a fence, sends and changes nothing, and
+	 * carries no conversation text, endpoint, or credential.
+	 */
+	nativeClaudeInboxSenderLoss(instanceId: string): NativeCallbackSenderLoss | undefined {
+		const record = this.#records.get(instanceId);
+		if (record === undefined) return { reason: "row-unknown" };
+		const run = record.nativeStatusRun;
+		if (run === undefined) return { reason: "no-run" };
+		const inbox = run.claudeInbox;
+		if (inbox === undefined) return { reason: "no-inbox" };
+		if (inbox.revoked) return { reason: "inbox-revoked" };
+		if (inbox.version === undefined) return { reason: "version-unverified" };
+		if (!this.#claudeInboxRunCurrent(record, run, inbox)) return { reason: "run-not-current" };
+		const binding = inbox.binding;
+		if (binding === undefined) {
+			return inbox.lastDrop === undefined
+				? { reason: "unbound" }
+				: { reason: `dropped-${inbox.lastDrop.reason}`, lostAt: inbox.lastDrop.at };
+		}
+		if (binding.sender === undefined) return { reason: "binding-pending" };
+		if (record.nativeConversationLive !== true) return { reason: "conversation-not-live" };
+		if (record.nativeConversationId !== binding.sessionId) return { reason: "conversation-changed" };
+		if (binding.custodyCurrent !== undefined && !nativeWindowsCallbackFenceHolds(binding.custodyCurrent)) {
+			let label: string | undefined;
+			try {
+				label = binding.custodyLoss?.();
+			} catch {
+				label = undefined;
+			}
+			return { reason: label ?? "custody-fence" };
+		}
+		return undefined;
 	}
 
 	/**
@@ -9206,6 +9347,24 @@ export class InstanceManager {
 		return runScope;
 	}
 
+	/**
+	 * #822: a degraded card state belongs to one conversation scope; when that scope
+	 * ends, the row's card returns to normal (and viewers are notified). Never throws.
+	 */
+	#clearCallbackDeliveryOfScope(scope: OwnedNativeMcpLaneScope): void {
+		try {
+			for (const record of this.#records.values()) {
+				if (record.callbackDeliveryScope !== scope) continue;
+				const hadState = record.callbackDelivery !== undefined;
+				record.callbackDelivery = undefined;
+				record.callbackDeliveryScope = undefined;
+				if (hadState) this.#safeChanged(record.id);
+			}
+		} catch {
+			// A display fact never escapes into scope teardown.
+		}
+	}
+
 	/** End one conversation scope, once: its calls and its run object are aborted for good. */
 	#endNativeMcpLaneScope(lane: OwnedNativeMcpLane, scope: OwnedNativeMcpLaneScope | undefined): void {
 		if (scope === undefined || scope.ended) {
@@ -9213,6 +9372,7 @@ export class InstanceManager {
 		}
 		scope.ended = true;
 		lane.conversationEndedAt.set(scope.conversationId, nativeMcpClearNow());
+		this.#clearCallbackDeliveryOfScope(scope);
 		const successor = scope.successor;
 		if (successor !== undefined) {
 			const unconsumed = [...successor.pending.keys()];
@@ -9828,7 +9988,7 @@ export class InstanceManager {
 		if (record.nativeConversationLive !== true || record.nativeConversationId !== announced.sessionId) {
 			return;
 		}
-		this.#dropClaudeInboxBinding(inbox);
+		this.#dropClaudeInboxBinding(inbox, "replaced");
 		const binding: OwnedNativeClaudeInboxBinding = {
 			sessionId: announced.sessionId,
 			launchId: `claude-inbox-${randomBytes(12).toString("hex")}`,
@@ -9862,7 +10022,7 @@ export class InstanceManager {
 		const version = inbox.version;
 		if (endpoint === undefined || version === undefined || !this.#claudeInboxBindingCurrent(record, run, inbox, binding)) {
 			if (inbox.binding === binding) {
-				this.#dropClaudeInboxBinding(inbox);
+				this.#dropClaudeInboxBinding(inbox, "endpoint-unavailable");
 			}
 			noteClaudeInboxBindForTests("dropped");
 			return;
@@ -9881,7 +10041,7 @@ export class InstanceManager {
 				isCurrent,
 			});
 		if (created === undefined || !created.ok) {
-			this.#dropClaudeInboxBinding(inbox);
+			this.#dropClaudeInboxBinding(inbox, "sender-create-failed");
 			noteClaudeInboxBindForTests("dropped");
 			return;
 		}
@@ -9933,7 +10093,7 @@ export class InstanceManager {
 			}, proved.proof);
 		if (created === undefined || !created.ok) {
 			if (inbox.binding === binding) {
-				this.#dropClaudeInboxBinding(inbox);
+				this.#dropClaudeInboxBinding(inbox, "sender-create-failed");
 			}
 			noteClaudeInboxBindForTests("dropped");
 			return;
@@ -9947,13 +10107,14 @@ export class InstanceManager {
 	}
 
 	/** End the slot's current binding (if any); its sender's `isCurrent` turns false for good. */
-	#dropClaudeInboxBinding(inbox: OwnedNativeClaudeInbox | undefined): void {
+	#dropClaudeInboxBinding(inbox: OwnedNativeClaudeInbox | undefined, reason: ClaudeInboxDropReason): void {
 		const binding = inbox?.binding;
 		if (inbox === undefined || binding === undefined) {
 			return;
 		}
 		binding.dropped = true;
 		inbox.binding = undefined;
+		inbox.lastDrop = { reason, at: Date.now() };
 		// #682 Windows custody binding only: end its wait and revoke the supervisor's
 		// local authority immediately (absent on every other binding).
 		const onDrop = binding.onDrop;
@@ -9994,7 +10155,7 @@ export class InstanceManager {
 		inbox.pendingRootStart = undefined;
 		inbox.dispatch = undefined;
 		this.#cancelWindowsClaudeCallbackAttempt(inbox);
-		this.#dropClaudeInboxBinding(inbox);
+		this.#dropClaudeInboxBinding(inbox, "revoked");
 		this.#endWindowsClaudeRebindEntitlement(inbox, () => true);
 	}
 
@@ -10542,6 +10703,58 @@ export class InstanceManager {
 		});
 		this.#codexCallbackSenders.set(scope, sender);
 		return sender;
+	}
+
+	/**
+	 * #822: a diagnostic label for why {@linkcode nativeCodexCallbackSender} has no
+	 * current sender for this row right now, or `undefined` when nothing below
+	 * fails. Labels only: it re-reads the same in-memory facts in a fixed order and
+	 * names the first one that fails. It is never consulted as a fence, mints no
+	 * sender, and changes nothing.
+	 */
+	nativeCodexCallbackSenderLoss(instanceId: string): NativeCallbackSenderLoss | undefined {
+		if (!this.#nativeCodexCallback) return { reason: "callback-disabled" };
+		const record = this.#records.get(instanceId);
+		if (record === undefined) return { reason: "row-unknown" };
+		const run = record.nativeStatusRun;
+		if (run === undefined) return { reason: "no-run" };
+		const lane = run.mcpLane;
+		if (lane === undefined) return { reason: "no-lane" };
+		if (record.backend !== "codex" || !lane.requiresOwnedBackend) return { reason: "not-owned-codex" };
+		if (lane.revoked) return { reason: "lane-revoked" };
+		if (!this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
+			const resource = lane.ownedBackend;
+			if (resource !== undefined && nativeMcpCodexRootWithdrawn(resource)) return { reason: "root-withdrawn" };
+			if (resource === undefined || record.nativeCodexBackend !== resource || !nativeMcpOwnedBackendLive(resource)) {
+				return { reason: "backend-not-live" };
+			}
+			return { reason: "run-not-current" };
+		}
+		if (lane.clear !== undefined) return { reason: "clear-pending" };
+		const scope = lane.scope;
+		if (scope === undefined) return { reason: "unbound" };
+		if (scope.ended) return { reason: lane.codexSuccessor !== undefined ? "successor-root" : "scope-ended" };
+		if (record.nativeConversationLive !== true) return { reason: "conversation-not-live" };
+		if (record.nativeConversationId !== scope.conversationId) return { reason: "conversation-changed" };
+		if (scope.connection !== undefined && this.#nativeMcpLiveConnection(lane) !== scope.connection) {
+			return { reason: "connection-changed" };
+		}
+		const resource = lane.ownedBackend;
+		const reader = resource === undefined ? undefined : this.#codexCallbackFacts.get(resource);
+		if (reader === undefined) return { reason: "no-callback-facts" };
+		let facts: ReturnType<NativeCodexTuiRootCallbackFactsReader["callbackFacts"]> | null;
+		try {
+			facts = reader.callbackFacts();
+		} catch {
+			facts = null;
+		}
+		if (facts === null) return { reason: "facts-unavailable" };
+		if (facts.threadId !== scope.conversationId) return { reason: "facts-thread-mismatch" };
+		const existing = this.#codexCallbackSenders.get(scope);
+		if (existing === undefined) {
+			return this.#codexCallbackVersions.get(run) === undefined ? { reason: "version-unverified" } : undefined;
+		}
+		return existing.isCurrent() ? undefined : { reason: "sender-not-current" };
 	}
 
 	/**
@@ -11187,6 +11400,8 @@ export class InstanceManager {
 			// requested now, and an unsettled one keeps its record, its files, and this row's
 			// liveness until it settles on its own.
 			this.#retireOwnedCodexBackend(record.nativeCodexBackend);
+			record.callbackDelivery = undefined;
+			record.callbackDeliveryScope = undefined;
 			record.busy = null;
 			record.pendingInput = null;
 			record.inputSurface = false;
@@ -11762,6 +11977,17 @@ export class InstanceManager {
 				return observed.status === "bound" && observed.binding.sequence === boundSequence
 					&& observed.binding.sessionId === binding.sessionId;
 			},
+			// #822: the same checks, labelled; a diagnostic only, never consulted as a fence.
+			custodyLoss: () => {
+				if (!this.#nativeWindowsClaudeCustodyCurrent(record, slot)) return "custody-not-current";
+				if (slot.callback !== callback) return "custody-callback-replaced";
+				if (boundSequence === undefined) return undefined;
+				const observed = adapter.observeHookBinding(slot.run);
+				if (observed.status === "none") return "supervisor-binding-ended";
+				if (observed.status === "refused") return `supervisor-refused-${observed.code}`;
+				if (observed.binding.sequence !== boundSequence) return "supervisor-sequence-moved";
+				return observed.binding.sessionId === binding.sessionId ? undefined : "supervisor-session-moved";
+			},
 		};
 		inbox.windowsCallbackAttempt = binding;
 		noteClaudeInboxBindForTests("started");
@@ -11815,7 +12041,7 @@ export class InstanceManager {
 		const drop = (): void => {
 			// A staged attempt ends alone: the established sender is never touched by it.
 			if (inbox.windowsCallbackAttempt === binding) this.#cancelWindowsClaudeCallbackAttempt(inbox);
-			else if (inbox.binding === binding) this.#dropClaudeInboxBinding(inbox);
+			else if (inbox.binding === binding) this.#dropClaudeInboxBinding(inbox, "bind-failed");
 			else binding.dropped = true;
 			noteClaudeInboxBindForTests("dropped");
 		};
@@ -11861,7 +12087,7 @@ export class InstanceManager {
 					// staged attempt replace the established sender.
 					if (inbox.windowsCallbackAttempt === binding) {
 						inbox.windowsCallbackAttempt = undefined;
-						this.#dropClaudeInboxBinding(inbox);
+						this.#dropClaudeInboxBinding(inbox, "replaced");
 						inbox.binding = binding;
 					}
 					const attempt = observed.candidate;
@@ -11951,7 +12177,7 @@ export class InstanceManager {
 									&& this.#rebindWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, binding, sequence)) {
 									return;
 								}
-								this.#dropClaudeInboxBinding(inbox);
+								this.#dropClaudeInboxBinding(inbox, windowsCallbackOutcomeDropReason(outcome));
 							}, () => undefined);
 						}
 						return committed;
@@ -12025,7 +12251,7 @@ export class InstanceManager {
 			// REOFFER itself revokes the supervisor's write authority for this sequence.
 			// Every ending that does not rebind DROPs it after all.
 			binding.onDrop = undefined;
-			this.#dropClaudeInboxBinding(inbox);
+			this.#dropClaudeInboxBinding(inbox, "rebind");
 			const staged = this.#stageWindowsClaudeCallback(record, slot, callback, adapter, inbox, sessionId);
 			void this.#reofferWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, staged, sequence, preconditions);
 			return true;
@@ -13429,6 +13655,8 @@ export class InstanceManager {
 		// A finished child displays nothing: every surface's participation in this
 		// row ends here, and its retained last frame stays readable until removal.
 		this.#retireViewerTargets(record.id);
+		record.callbackDelivery = undefined;
+		record.callbackDeliveryScope = undefined;
 		record.busy = null;
 		record.pendingInput = null;
 		record.inputSurface = false;

@@ -139,6 +139,16 @@
  * attempt (never a guaranteed turn), with no retry. Watch never rides the
  * session tools, and a hold without a sink has no Watch.
  *
+ * Lost-sender disclosure (#822). Each hold with a sink also gets one
+ * {@linkcode NativeCallbackDeliveryHealth} tracker. The sink reports every
+ * attempt's outcome to it, and every proved listing and every proved managed or
+ * session tool call of a held run observes the sink's `current` predicate. A channel that was
+ * observed working and is then missing, or that positively fails an event,
+ * starts a degraded episode: the host's `onCallbackDelivery` receives each
+ * report (for its private diagnostics log and sidebar notice), and the tool
+ * result carries the tracker's model notice. This adds no delivery path:
+ * nothing is queued, resent, or summarized, and no fallback channel exists.
+ *
  * Managed activity projection. The lane's optional `activity` view
  * ({@linkcode NativeMcpLaneActivity}) reports each exact held run's managed task
  * contribution from the owning controller's canonical census
@@ -158,7 +168,7 @@
  * so the manager redraws only the row whose current run it is. Nothing here
  * polls or changes Stop, ownership, or any handoff.
  *
- * Out of scope: new settings, delivery retry, and any launch approval change.
+ * Out of scope: new settings, delivery retry or fallback, and any launch approval change.
  */
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -168,7 +178,14 @@ import type { HostActivityCensus, HostActivityCensusRead } from "../execution/ba
 import { sharedManagedToolDescriptor, type SharedManagedToolAction } from "../execution/tool";
 import { SESSION_HOSTS_TOOL_NAME, sessionHostsToolMetadata } from "./hosts-tool";
 import type { ManagedNativeEvent, ManagedNativeEventSink } from "../execution/wake-delivery";
+import {
+  createNativeCallbackDeliveryHealth,
+  type NativeCallbackDeliveryEvent,
+  type NativeCallbackDeliveryHealth,
+  type NativeCallbackDeliveryHealthReport,
+} from "./native-callback-delivery-health";
 import type {
+  NativeCallbackSenderLoss,
   NativeClaudeInboxSender,
   NativeCodexCallbackSender,
   NativeMcpLaneActivity,
@@ -271,6 +288,11 @@ export interface NativeManagedHostLaneSessionToolFacts {
  */
 export interface NativeManagedHostLaneClaudeInbox {
   readonly senderFor: (rowId: string) => NativeClaudeInboxSender | undefined;
+  /**
+   * OPTIONAL #822 diagnostic label for a missing sender (the manager's
+   * `nativeClaudeInboxSenderLoss`). Never a fence; absent means unlabelled.
+   */
+  readonly lossFor?: (rowId: string) => NativeCallbackSenderLoss | undefined;
 }
 
 /**
@@ -281,6 +303,21 @@ export interface NativeManagedHostLaneClaudeInbox {
  */
 export interface NativeManagedHostLaneCodexCallback {
   readonly senderFor: (rowId: string) => NativeCodexCallbackSender | undefined;
+  /**
+   * OPTIONAL #822 diagnostic label for a missing sender (the manager's
+   * `nativeCodexCallbackSenderLoss`). Never a fence; absent means unlabelled.
+   */
+  readonly lossFor?: (rowId: string) => NativeCallbackSenderLoss | undefined;
+}
+
+/** #822: one callback-delivery health report of one held run, for the host's log and notices. */
+export interface NativeManagedHostLaneCallbackReport {
+  readonly backend: NativeMcpLaneContext["backend"];
+  /** The runtime row id (the host's instance id). */
+  readonly rowId: string;
+  /** The durable roster slot of that row. */
+  readonly slotId: string;
+  readonly report: NativeCallbackDeliveryHealthReport;
 }
 
 /** The OPTIONAL native SessionHosts/SessionSpawn wiring of the armed lane. */
@@ -314,6 +351,11 @@ export interface NativeManagedHostLaneInput {
   readonly resolveSlotId: (rowId: string) => string | undefined;
   /** One bounded restore notice per affected current owner, separate from tool discovery. */
   readonly onRestoreNotice?: (backend: NativeMcpLaneContext["backend"], slotId: string, message: string) => void;
+  /**
+   * OPTIONAL #822 lost-sender disclosure: every callback-delivery health report
+   * of a held run with a sink (see the module note). A throw is contained.
+   */
+  readonly onCallbackDelivery?: (report: NativeManagedHostLaneCallbackReport) => void;
   /** Host settings source: startup env snapshot and canonical native agent directory. */
   readonly settings: PersistedReviewGateSource;
   /** The host's resolved Pi executable, admitted version, and forwarded arguments. */
@@ -430,8 +472,9 @@ function bindSessionTools(value: unknown): NativeManagedHostLaneSessionTools | u
 function bindClaudeInbox(value: unknown): NativeManagedHostLaneClaudeInbox | undefined {
   try {
     if (typeof value !== "object" || value === null) return undefined;
-    const { senderFor } = value as Partial<NativeManagedHostLaneClaudeInbox>;
-    return typeof senderFor === "function" ? Object.freeze({ senderFor }) : undefined;
+    const { senderFor, lossFor } = value as Partial<NativeManagedHostLaneClaudeInbox>;
+    if (typeof senderFor !== "function") return undefined;
+    return Object.freeze({ senderFor, ...(typeof lossFor === "function" ? { lossFor } : {}) });
   } catch {
     return undefined;
   }
@@ -441,8 +484,9 @@ function bindClaudeInbox(value: unknown): NativeManagedHostLaneClaudeInbox | und
 function bindCodexCallback(value: unknown): NativeManagedHostLaneCodexCallback | undefined {
   try {
     if (typeof value !== "object" || value === null) return undefined;
-    const { senderFor } = value as Partial<NativeManagedHostLaneCodexCallback>;
-    return typeof senderFor === "function" ? Object.freeze({ senderFor }) : undefined;
+    const { senderFor, lossFor } = value as Partial<NativeManagedHostLaneCodexCallback>;
+    if (typeof senderFor !== "function") return undefined;
+    return Object.freeze({ senderFor, ...(typeof lossFor === "function" ? { lossFor } : {}) });
   } catch {
     return undefined;
   }
@@ -482,6 +526,39 @@ function currentSender(inbox: NativeManagedHostLaneClaudeInbox, rowId: string, c
     return sender.conversationId === conversationId && sender.isCurrent() === true ? sender : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** #822: the accessor's diagnostic label for a missing sender, or a fixed fallback. Never throws. */
+function senderLoss(
+  accessor: { readonly lossFor?: (rowId: string) => NativeCallbackSenderLoss | undefined },
+  rowId: string,
+  fallback: string,
+): NativeCallbackSenderLoss {
+  try {
+    const loss = accessor.lossFor?.(rowId);
+    if (typeof loss === "object" && loss !== null && typeof loss.reason === "string") {
+      return typeof loss.lostAt === "number" ? { reason: loss.reason, lostAt: loss.lostAt } : { reason: loss.reason };
+    }
+  } catch {
+    // Unlabelled.
+  }
+  return { reason: fallback };
+}
+
+/** #822: which managed event an attempt carried. */
+function eventKindOf(event: ManagedNativeEvent): NativeCallbackDeliveryEvent {
+  return event.customType === "pi-review-subtask-watch" ? "watch" : "task";
+}
+
+/** #822: a tool result with one model notice appended as a final text block. Never throws. */
+function withModelNotice(result: NativeMcpCallToolResult | undefined, notice: string | undefined): NativeMcpCallToolResult | undefined {
+  if (result === undefined || notice === undefined) return result;
+  try {
+    if (!Array.isArray(result.content)) return result;
+    return { ...result, content: [...result.content, { type: "text", text: notice }] };
+  } catch {
+    return result;
   }
 }
 
@@ -758,12 +835,14 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     ...(createOwner === undefined ? {} : { testHooks: { createOwner } }),
   });
   const ceiling = input.testHooks?.ceiling;
-  const { resolveSlotId, onRestoreNotice } = input;
+  const { resolveSlotId, onRestoreNotice, onCallbackDelivery } = input;
   /** One run's hold, pinned to the runtime row that acquired it and that row's slot. */
   interface Binding {
     readonly rowId: string;
     readonly slotId: string;
     readonly hold: NativeManagedOwnerHold;
+    /** #822: the hold's sink, Watch predicate, and health, when it has a sink. */
+    readonly delivery?: RunDelivery;
   }
   const holds = new WeakMap<NativeMcpLaneRunScope, Binding>();
   const claudeInbox = bindClaudeInbox(input.claudeInbox);
@@ -800,11 +879,25 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     }
   };
 
-  /** One hold's run-bound sink and its side-effect-free Watch sender predicate. */
+  /** One hold's run-bound sink, its side-effect-free Watch sender predicate, and its #822 health. */
   interface RunDelivery {
     readonly sink: ManagedNativeEventSink;
     readonly current: () => boolean;
+    readonly health: NativeCallbackDeliveryHealth;
+    /** The accessor's label for the row's missing sender (diagnostic only). */
+    readonly loss: () => NativeCallbackSenderLoss;
   }
+
+  /** #822: one hold's health tracker, reporting to the host with the hold's captured identity. */
+  const healthFor = (
+    backend: NativeMcpLaneContext["backend"],
+    rowId: string,
+    slotId: string,
+  ): NativeCallbackDeliveryHealth => createNativeCallbackDeliveryHealth({
+    report: (report) => {
+      onCallbackDelivery?.(Object.freeze({ backend, rowId, slotId, report }));
+    },
+  });
 
   /**
    * One Claude hold's run-bound sink (see the module note). Every target fact is
@@ -822,23 +915,37 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     conversationId: string,
   ): RunDelivery => {
     let tail: Promise<unknown> = Promise.resolve();
+    const health = healthFor("claude", rowId, slotId);
+    const loss = (): NativeCallbackSenderLoss => senderLoss(inbox, rowId, "no-sender");
     const deliver = async (event: ManagedNativeEvent): Promise<void> => {
+      const kind = eventKindOf(event);
       if (!runCurrent(run) || slotOf(rowId) !== slotId) {
+        health.noteStale({ reason: "run-not-current" }, kind);
         throw new Error("session-host: the Claude run this event belongs to is no longer current; nothing was sent");
       }
       const sender = currentSender(inbox, rowId, conversationId);
       if (sender === undefined) {
+        health.noteUndelivered(loss(), kind, "absent");
         throw new Error("session-host: the Claude run has no current inbox sender for its conversation; nothing was sent");
       }
+      // The sender was proved current: record it (never a recovery by itself).
+      health.arm();
       const result = await sendClaudeInboxMessage(sender.capability, event.content, { signal: run.signal });
       if (result.disposition === "refused") {
+        if (runCurrent(run)) health.noteUndelivered({ reason: `inbox-refused-${result.reason}` }, kind, "failed");
+        else health.noteStale({ reason: `inbox-refused-${result.reason}` }, kind);
         throw new Error(`session-host: the Claude inbox refused the send (${result.reason}); nothing was sent`);
       }
       if (result.disposition === "unknown") {
+        health.noteUncertain({ reason: `inbox-unknown-${result.reason}` }, kind);
         throw new Error(`session-host: the Claude inbox send outcome is unknown (${result.reason}); it is not resent`);
       }
       // `sent_unconfirmed`: handed to the endpoint; delivery, placement, and
-      // acknowledgment are never claimed.
+      // acknowledgment are never claimed. An in-flight send can finish after its
+      // sender was withdrawn: only the same sender, still current, restores health.
+      if (runCurrent(run) && slotOf(rowId) === slotId && currentSender(inbox, rowId, conversationId) === sender) {
+        health.noteSent();
+      }
     };
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
@@ -847,6 +954,8 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         return attempt;
       },
       current: () => runCurrent(run) && slotOf(rowId) === slotId && currentSender(inbox, rowId, conversationId) !== undefined,
+      health,
+      loss,
     });
   };
 
@@ -867,18 +976,25 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   ): RunDelivery => {
     let tail: Promise<unknown> = Promise.resolve();
     let pinned: NativeCodexCallbackSender | undefined;
+    const health = healthFor("codex", rowId, slotId);
+    const loss = (): NativeCallbackSenderLoss => senderLoss(callback, rowId, "no-sender");
     const deliver = async (event: ManagedNativeEvent): Promise<void> => {
       if (event.customType !== "pi-review-subtask-event" && event.customType !== "pi-review-subtask-watch") {
         throw new Error("session-host: a Codex run receives canonical managed events only; nothing was sent");
       }
+      const kind = eventKindOf(event);
       if (!runCurrent(run) || slotOf(rowId) !== slotId) {
+        health.noteStale({ reason: "run-not-current" }, kind);
         throw new Error("session-host: the Codex run this event belongs to is no longer current; nothing was sent");
       }
       const sender = currentCodexSender(callback, rowId, conversationId);
       if (sender === undefined || (pinned !== undefined && sender !== pinned)) {
+        health.noteUndelivered(sender === undefined ? loss() : { reason: "sender-replaced" }, kind, "absent");
         throw new Error("session-host: the Codex run has no current verified callback sender for its root thread; nothing was sent");
       }
       pinned = sender;
+      // The sender was proved current: record it (never a recovery by itself).
+      health.arm();
       const result = await sender.deliver({
         clientUserMessageId: `pi-managed-${randomUUID()}`,
         text: event.content,
@@ -890,13 +1006,20 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
           : result.route === "transport-unavailable"
             ? result.code
             : result.outcome.route === "declined" ? result.outcome.reason : result.outcome.route;
+        if (runCurrent(run)) health.noteUndelivered({ reason: `not-delivered-${String(reason)}` }, kind, "failed");
+        else health.noteStale({ reason: `not-delivered-${String(reason)}` }, kind);
         throw new Error(`session-host: the Codex callback was not delivered (${reason}); nothing is pending`);
       }
       if (result.delivery === "unknown") {
+        health.noteUncertain({ reason: "delivery-unknown" }, kind);
         throw new Error("session-host: the Codex callback outcome is unknown; it is not resent");
       }
       // `sent-unconfirmed` (an accepted steer) or `turn-started` (our queued row
-      // started a turn): never a read receipt, placement, or acknowledgment.
+      // started a turn): never a read receipt, placement, or acknowledgment. A
+      // reply for a withdrawn sender cannot restore this hold's channel.
+      if (runCurrent(run) && slotOf(rowId) === slotId && currentCodexSender(callback, rowId, conversationId) === sender) {
+        health.noteSent();
+      }
     };
     return Object.freeze({
       sink: (event: ManagedNativeEvent): Promise<void> => {
@@ -908,6 +1031,11 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         if (!runCurrent(run) || slotOf(rowId) !== slotId) return false;
         const sender = currentCodexSender(callback, rowId, conversationId);
         return sender !== undefined && (pinned === undefined || sender === pinned);
+      },
+      health,
+      loss: () => {
+        const sender = currentCodexSender(callback, rowId, conversationId);
+        return sender !== undefined && pinned !== undefined && sender !== pinned ? { reason: "sender-replaced" } : loss();
       },
     });
   };
@@ -937,7 +1065,17 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       settings,
       pi,
       ...(scopedModels === undefined ? {} : { scopedModels }),
-      ...(delivery === undefined ? {} : { nativeEventSink: delivery.sink, watchDeliveryCurrent: delivery.current }),
+      ...(delivery === undefined ? {} : {
+        nativeEventSink: delivery.sink,
+        // #822: the owner's live Watch predicate (Watch discovery and admission,
+        // and Start/Add/Continue delivery wording) records a positive proof as it
+        // happens; it never declares recovery, sends, or changes the answer.
+        watchDeliveryCurrent: (): boolean => {
+          const current = delivery.current();
+          if (current) delivery.health.arm();
+          return current;
+        },
+      }),
       ...(ceiling === undefined ? {} : { testHooks: { ceiling } }),
     };
     let hold: NativeManagedOwnerHold;
@@ -946,7 +1084,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     } catch {
       return undefined;
     }
-    const binding: Binding = Object.freeze({ rowId, slotId, hold });
+    const binding: Binding = Object.freeze({ rowId, slotId, hold, ...(delivery === undefined ? {} : { delivery }) });
     holds.set(run, binding);
     runActivity.set(run, trackRunActivity(run, hold, () => activityChanged(run), (result) => {
       if (onRestoreNotice === undefined || !runCurrent(run) || slotOf(rowId) !== slotId) return;
@@ -990,6 +1128,37 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       return outcome.status === "ready";
     } finally {
       if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+    }
+  };
+
+  /**
+   * #822: for a proved request of a run whose hold has a sink, observe the
+   * sink's own `current` predicate (only while the run is current and its
+   * runtime row still resolves to the hold's slot) and return that delivery.
+   * Acquires nothing; a run without a hold or sink observes nothing. Never throws.
+   */
+  const observeDelivery = (context: NativeMcpLaneContext): RunDelivery | undefined => {
+    try {
+      const run = provedRun(context);
+      const binding = run === undefined ? undefined : holds.get(run);
+      const delivery = binding?.delivery;
+      if (run === undefined || binding === undefined || delivery === undefined || binding.rowId !== context.rowId
+        || !runCurrent(run) || slotOf(binding.rowId) !== binding.slotId) {
+        return undefined;
+      }
+      delivery.health.observe(delivery.current(), delivery.loss);
+      return delivery;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** #822: observe, then the tracker's model notice for this call's result. Never throws. */
+  const deliveryNotice = (context: NativeMcpLaneContext): string | undefined => {
+    try {
+      return observeDelivery(context)?.health.modelNotice();
+    } catch {
+      return undefined;
     }
   };
 
@@ -1050,10 +1219,28 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
       managedDelegate.discoveryAwaitsDeliverySender?.(context) === true,
   });
 
+  // #822: every proved call result (managed or session tool) carries the held
+  // run's lost-sender notice, if any; the call itself is unchanged.
+  const disclosingDelegate: NativeMcpLaneDelegate = Object.freeze({
+    // A proved listing checks for a loss too; the listing itself is unchanged.
+    // (Its Watch check already armed the tracker through the live predicate.)
+    async listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> {
+      const tools = await delegate.listTools(context);
+      observeDelivery(context);
+      return tools;
+    },
+    async callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined> {
+      const result = await delegate.callTool(context, call);
+      return result === undefined ? undefined : withModelNotice(result, deliveryNotice(context));
+    },
+    discoveryAwaitsDeliverySender: (context: NativeMcpLaneContext): boolean =>
+      delegate.discoveryAwaitsDeliverySender?.(context) === true,
+  });
+
   const lane: NativeMcpLaneOwner = Object.freeze({
     registrar,
     serverName: named.serverName,
-    delegate,
+    delegate: disclosingDelegate,
     preProofTools: Object.freeze(nativeManagedHostLanePreProofTools(sessionTools?.startup)),
     // Receipt-gated metadata only: listed by the instance manager solely for a
     // run holding its own verified delivery receipt; the owner decides calls.

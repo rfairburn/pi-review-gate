@@ -561,11 +561,13 @@ test("mismatched or unproved announcements expose no sender", linuxOnly, async (
 });
 
 test("conversation loss, a different conversation, root SessionEnd, generation loss, exit, and disposal invalidate", linuxOnly, async () => {
-  const losses: { name: string; lose: (harness: Harness, id: string) => Promise<void> | void }[] = [
-    { name: "explicit identity loss", lose: (h, id) => { assert.equal(observerFor(h, id).identity(null), true); } },
-    { name: "a different accepted conversation", lose: (h, id) => { assert.equal(observerFor(h, id).identity(SESSION_B), true); } },
+  // #822: the diagnostic label the manager gives each loss, where it is exact.
+  const losses: { name: string; label?: string; lose: (harness: Harness, id: string) => Promise<void> | void }[] = [
+    { name: "explicit identity loss", label: "dropped-conversation-lost", lose: (h, id) => { assert.equal(observerFor(h, id).identity(null), true); } },
+    { name: "a different accepted conversation", label: "dropped-conversation-changed", lose: (h, id) => { assert.equal(observerFor(h, id).identity(SESSION_B), true); } },
     {
       name: "its own root SessionEnd",
+      label: "dropped-session-end",
       lose: (h, id) => handlersFor(h, id).onEvent({ backend: "claude", hook_event_name: "SessionEnd", session_id: SESSION_A, reason: "other" }),
     },
     {
@@ -576,13 +578,21 @@ test("conversation loss, a different conversation, root SessionEnd, generation l
     { name: "confirmed stop", lose: async (h, id) => { await h.manager.stop(id, { confirmed: true }); } },
     { name: "manager disposal", lose: async (h) => { await h.manager.dispose(); } },
   ];
-  for (const { name, lose } of losses) {
+  for (const { name, label, lose } of losses) {
     await withHarness(async (harness) => {
       const id = await createClaude(harness);
       const sender = await bound(harness, id);
+      assert.equal(harness.manager.nativeClaudeInboxSenderLoss(id), undefined, `${name}: a bound sender has no loss label`);
+      const before = Date.now();
       await lose(harness, id);
       assert.equal(sender.isCurrent(), false, `${name}: the old sender is no longer current`);
       assert.equal(harness.manager.nativeClaudeInboxSender(id), undefined, `${name}: no sender is exposed`);
+      const loss = harness.manager.nativeClaudeInboxSenderLoss(id);
+      assert.equal(typeof loss?.reason, "string", `${name}: the loss is labelled`);
+      if (label !== undefined) {
+        assert.equal(loss?.reason, label, name);
+        assert.ok(typeof loss?.lostAt === "number" && loss.lostAt >= before, `${name}: the drop time is recorded`);
+      }
       // The capability itself refuses before any endpoint I/O.
       const result = await sendClaudeInboxMessage(sender.capability, "wake");
       assert.deepEqual(result, { disposition: "refused", reason: "not_current" }, name);

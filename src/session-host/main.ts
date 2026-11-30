@@ -276,6 +276,7 @@ import { createDestinationHostKeyOccupancy } from "../host-keybindings";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
   HostClipboardDiagnosticCollector,
+  nativeCallbackDiagnosticRecord,
   TerminalDiagnosticsWarning,
   terminalDiagnosticsHeaderNotice,
   type TerminalDiagnosticEvent,
@@ -1729,6 +1730,8 @@ function toSidebarItem(view: NativeInstanceView): SidebarItem {
     // The row's own declared applicability, carried only when the row declared
     // something. This host never declares a category unreportable on a row's behalf.
     ...(view.statusSupport === undefined ? {} : { statusSupport: view.statusSupport }),
+    // #822: the row's degraded callback-delivery state, only while degraded.
+    ...(view.callbackDelivery === undefined ? {} : { callbackDelivery: view.callbackDelivery }),
     activity: view.activity,
     nativeSession,
   };
@@ -11094,6 +11097,30 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
               scheduleRedraw();
             } else safeReport(dependencies, report);
           },
+          // #822: a lost callback sender is logged to the private diagnostics log
+          // and, when it affects a promised channel, shown on the sidebar. The
+          // model's notice rides the lane's own tool results.
+          onCallbackDelivery: ({ backend, rowId, report }) => {
+            try {
+              diagnosticsLog?.appendDiagnostic(rowId, nativeCallbackDiagnosticRecord(backend, report));
+            } catch {
+              // Diagnostics are best effort.
+            }
+            // The human sees the episode on the row's own session card (and on
+            // every viewer that negotiated it); counts are the episode's own.
+            // Uncertain sends and stale-run events change nothing on the card.
+            let state: { readonly state: "degraded"; readonly undelivered: number } | undefined | null = null;
+            if (report.kind === "degraded") state = { state: "degraded", undelivered: 0 };
+            else if (report.kind === "undelivered" && report.episode) state = { state: "degraded", undelivered: report.undelivered };
+            else if (report.kind === "restored") state = undefined;
+            if (state === null || shutdownRequested) return;
+            try {
+              const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "setNativeCallbackDelivery">>) | undefined;
+              if (typeof current?.setNativeCallbackDelivery === "function") current.setNativeCallbackDelivery(rowId, state);
+            } catch {
+              // A display fact never escapes into the lane.
+            }
+          },
           settings: {
             env: snapshot.env,
             agentDir: managedLaneAgentDir,
@@ -11129,6 +11156,11 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
                 const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeClaudeInboxSender">>) | undefined;
                 return typeof current?.nativeClaudeInboxSender === "function" ? current.nativeClaudeInboxSender(rowId) : undefined;
               },
+              // #822: a diagnostic label for a missing sender; never a fence.
+              lossFor: (rowId: string) => {
+                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeClaudeInboxSenderLoss">>) | undefined;
+                return typeof current?.nativeClaudeInboxSenderLoss === "function" ? current.nativeClaudeInboxSenderLoss(rowId) : undefined;
+              },
             },
           } : {}),
           // Canonical completion events of a managed owned Codex run go to THAT
@@ -11140,6 +11172,11 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
               senderFor: (rowId: string) => {
                 const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeCodexCallbackSender">>) | undefined;
                 return typeof current?.nativeCodexCallbackSender === "function" ? current.nativeCodexCallbackSender(rowId) : undefined;
+              },
+              // #822: a diagnostic label for a missing sender; never a fence.
+              lossFor: (rowId: string) => {
+                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeCodexCallbackSenderLoss">>) | undefined;
+                return typeof current?.nativeCodexCallbackSenderLoss === "function" ? current.nativeCodexCallbackSenderLoss(rowId) : undefined;
               },
             },
           } : {}),

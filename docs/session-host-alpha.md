@@ -3797,6 +3797,16 @@ schema marker `pi-review-gate.session-host.terminal-diagnostics.v1`:
   identifiers, level, the fixed message identifier, the suppressed count, and
   `not-captured` in place of a stack: no geometry, parser state, stack, error
   name, or exception text;
+- `diagnostic` records in the `callback-delivery` category for native subtask
+  callbacks: when an episode of lost callback delivery starts
+  (`callback-degraded`) or ends (`callback-restored`), and when one task or
+  Watch event is not delivered (`callback-undelivered`) or has an uncertain
+  outcome (`callback-uncertain`). They carry only time, session-row identifier,
+  level, the fixed message identifier, the backend, a fixed reason code, the
+  event type, the miss count, and the episode's times. They never include event
+  content, task text, endpoints, or credentials, and they don't raise the
+  terminal warning; the sidebar's own callback notice covers that (see
+  [Native sidebar agents](native-sidebar-agents.md));
 - `dropped`, `diagnostic-omitted`, and `host-run-end` summary records.
 
 Logger message text, arbitrary logger arguments, raw terminal bytes,

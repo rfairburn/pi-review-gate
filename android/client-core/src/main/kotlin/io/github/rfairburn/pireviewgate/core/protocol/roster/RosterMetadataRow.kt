@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import java.math.BigDecimal
 
 /** Display labels follow the canonical native title bound. */
 const val MAX_REMOTE_LABEL_CHARS: Int = 256
@@ -76,6 +77,7 @@ object RosterMetadataRow {
         "backgroundShells",
         "activeTasks",
         "activeShells",
+        "callbackDelivery",
         "exitCode",
         "error",
     )
@@ -91,6 +93,14 @@ object RosterMetadataRow {
 
     /** Native current-file authority (and any other private key) never crosses. */
     private val NATIVE_SESSION_KEYS: Set<String> = setOf("sessionId", "epoch", "name", "persistence")
+
+    /** The callback-delivery object carries exactly these keys, both required. */
+    private val CALLBACK_DELIVERY_KEYS: Set<String> = setOf("state", "undelivered")
+
+    /** RFC 8259 number grammar; anything else the tree reader passed through is refused. */
+    private val JSON_NUMBER: Regex = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
+    private val MAX_SAFE_INTEGER_DECIMAL: BigDecimal = BigDecimal.valueOf(MAX_SAFE_INTEGER)
 
     /** `null` means this row cannot be represented, so the whole frame is refused. */
     fun parse(element: JsonElement?): RemoteSessionMetadata? = try {
@@ -121,6 +131,7 @@ object RosterMetadataRow {
             backgroundShells = count(record["backgroundShells"]),
             activeTasks = count(record["activeTasks"]),
             activeShells = count(record["activeShells"]),
+            callbackDelivery = callbackDelivery(record),
             exitCode = exitCode(record["exitCode"]),
             error = errorText(record["error"]),
         )
@@ -215,6 +226,55 @@ object RosterMetadataRow {
         if (RosterJson.utf8Length(value) > MAX_REMOTE_ROSTER_SLOT_ID_BYTES) reject()
         if (RosterText.isUnsafeText(value)) reject()
         return value
+    }
+
+    /**
+     * The owner's degraded callback-delivery state (#822), mirroring the owner's
+     * reader. An ABSENT key is the normal row. A present value must be an object
+     * with exactly `state: "degraded"` and a nonnegative safe-integer
+     * `undelivered`; an explicit `null`, extra or missing keys, another state, or a
+     * string, boolean, fractional, malformed, or out-of-range count is a malformed
+     * row, never honest absence.
+     */
+    private fun callbackDelivery(record: JsonObject): RemoteCallbackDelivery? {
+        if (!record.containsKey("callbackDelivery")) return null
+        val delivery = record["callbackDelivery"] as? JsonObject ?: reject()
+        if (delivery.keys != CALLBACK_DELIVERY_KEYS) reject()
+        val state = RemoteCallbackDeliveryState.fromWireName(stringOf(delivery["state"]) ?: reject()) ?: reject()
+        val undelivered = exactNonNegativeSafeInteger(delivery["undelivered"]) ?: reject()
+        return RemoteCallbackDelivery(state = state, undelivered = undelivered)
+    }
+
+    /**
+     * A JSON number literal whose EXACT decimal value is an integer in
+     * `0..MAX_SAFE_INTEGER`. The literal must follow the JSON number grammar, and
+     * it is compared exactly rather than through a double, so a fraction or an
+     * out-of-range value can never round into an accepted count. Spellings of the
+     * same integer (`1.0`, `1e2`, `-0`) are the same number the owner's reader
+     * accepts.
+     */
+    internal fun exactNonNegativeSafeInteger(element: JsonElement?): Long? {
+        val raw = element as? JsonPrimitive ?: return null
+        if (raw is JsonNull || raw.isString) return null
+        val text = raw.content
+        if (!JSON_NUMBER.matches(text)) return null
+        // A zero significand is zero at any exponent, including one beyond
+        // BigDecimal's scale range, exactly as the owner's reader sees it.
+        if (text.substringBefore('e').substringBefore('E').all { it == '0' || it == '-' || it == '.' }) return 0L
+        val value = try {
+            BigDecimal(text)
+        } catch (ignored: NumberFormatException) {
+            return null
+        } catch (ignored: ArithmeticException) {
+            return null
+        }
+        if (value.signum() == 0) return 0L
+        if (value.signum() < 0 || value > MAX_SAFE_INTEGER_DECIMAL) return null
+        return try {
+            value.longValueExact()
+        } catch (ignored: ArithmeticException) {
+            null
+        }
     }
 
     private fun activity(element: JsonElement?): List<String> {
@@ -323,6 +383,15 @@ object RosterMetadataRow {
         fields += "backgroundShells" to writeCount(row.backgroundShells)
         fields += "activeTasks" to writeCount(row.activeTasks)
         fields += "activeShells" to writeCount(row.activeShells)
+        row.callbackDelivery?.let { delivery ->
+            if (delivery.undelivered < 0L || delivery.undelivered > MAX_SAFE_INTEGER) {
+                fail(RosterFailureCode.INVALID_FRAME)
+            }
+            fields += "callbackDelivery" to (
+                "{${RosterJson.stringOf("state")}:${RosterJson.stringOf(delivery.state.wireName)}," +
+                    "${RosterJson.stringOf("undelivered")}:${delivery.undelivered}}"
+                )
+        }
         row.exitCode?.let { code ->
             if (code.isNaN() || code.isInfinite()) fail(RosterFailureCode.INVALID_FRAME)
             fields += "exitCode" to RosterJson.numberString(code)

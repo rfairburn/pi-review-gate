@@ -83,12 +83,14 @@ import io.github.rfairburn.pireviewgate.core.client.ui.RenameTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.RosterFreshness
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionActionTarget
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionCardBackground
+import io.github.rfairburn.pireviewgate.core.client.ui.SessionCardCallbacks
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionCardDrag
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionCardOpenKey
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionDragHover
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionDragItemSpan
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionIdentityIndex
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionRowKey
+import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusRole
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusStyle
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionStatusTheme
 import io.github.rfairburn.pireviewgate.core.client.ui.SessionUiState
@@ -96,6 +98,7 @@ import io.github.rfairburn.pireviewgate.core.client.ui.UiCoverage
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardAccessibleMoves
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardActivityLine
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardBackground
+import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardCallbacks
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCardStatusRoles
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionCountStatusRole
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionDragEdgeScroll
@@ -827,6 +830,12 @@ private fun SessionCard(
                 }
             }
 
+            // The desktop card's callback-delivery line (#822), only while the owner
+            // reports a degraded episode; absence is ordinary and draws nothing.
+            sessionCardCallbacks(row.metadata)?.let { callbacks ->
+                StatusValueChip(callbacksChipText(callbacks, theme))
+            }
+
             // One compact line of the owner's own activity, the same fact the desktop
             // card shows. Only the first nonblank delivered line is drawn here; the
             // full delivered list stays untouched in the details expansion, which
@@ -977,6 +986,20 @@ private fun backgroundChipTexts(
         ),
     )
 }
+
+/**
+ * The degraded callback-delivery chip: neutral "callbacks" label, then "down" or
+ * "down · N missed" painted with the same [SessionStatusRole.ERROR] style as the
+ * highest background-count band, so the line reads exactly like the desktop card's.
+ */
+@Composable
+private fun callbacksChipText(callbacks: SessionCardCallbacks, theme: SessionStatusTheme): AnnotatedString =
+    sessionStatusChipText(
+        stringResource(R.string.session_card_callbacks_label),
+        callbacks.missed?.let { stringResource(R.string.session_card_callbacks_down_missed, it) }
+            ?: stringResource(R.string.session_card_callbacks_down),
+        SessionStatusRole.ERROR.style(theme),
+    )
 
 /**
  * Every current owner fact for one row except the durable roster slot.

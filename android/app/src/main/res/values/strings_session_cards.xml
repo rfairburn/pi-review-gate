@@ -21,6 +21,14 @@
     <string name="session_card_value_pending">pending</string>
     <string name="session_card_value_none">none</string>
     <string name="session_card_value_unknown">unknown</string>
+    <!--
+      Callback delivery (#822): drawn only while the owner reports a degraded
+      episode. The label stays neutral; the value is painted like a 7+ count.
+      %1$s is the missed-event count, already capped at 9999+.
+    -->
+    <string name="session_card_callbacks_label">callbacks</string>
+    <string name="session_card_callbacks_down">down</string>
+    <string name="session_card_callbacks_down_missed">down · %1$s missed</string>
     <!-- Spoken while a card is being dragged; the drag itself is local until release. -->
     <string name="session_card_dragging">Moving</string>
 </resources>

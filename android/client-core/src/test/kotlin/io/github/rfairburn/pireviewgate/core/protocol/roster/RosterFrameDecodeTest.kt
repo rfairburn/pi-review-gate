@@ -452,6 +452,20 @@ class RosterFrameDecodeTest {
     }
 
     @Test
+    fun `a page carries the degraded callback-delivery state beside a normal row and round trips it`() {
+        val json = RosterFixtures.snapshotPageJson("${RosterFixtures.rowJson("row-1")},${RosterFixtures.degradedRowJson("row-4", 12L)}")
+        val page = assertIs<RosterFrame.SnapshotPage>(assertRoundTrip(json))
+        assertNull(page.rows[0].callbackDelivery)
+        assertEquals(RosterFixtures.degradedRow("row-4", 12L), page.rows[1])
+        assertEquals(
+            RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, 12L),
+            page.rows[1].callbackDelivery,
+        )
+        // This side writes the owner's exact page text back.
+        assertEquals(json, RosterProtocol.encode(page).decodeToString())
+    }
+
+    @Test
     fun `every frame round trips through one decode and one encode`() {
         for (frame in RosterFixtures.allFrames()) {
             val first = RosterProtocol.decode(RosterProtocol.encode(frame))

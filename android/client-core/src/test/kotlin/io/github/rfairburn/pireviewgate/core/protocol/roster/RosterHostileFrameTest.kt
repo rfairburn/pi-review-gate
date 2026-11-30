@@ -155,6 +155,30 @@ class RosterHostileFrameTest {
     }
 
     @Test
+    fun `refuses a whole page when any row carries a malformed callback-delivery state`() {
+        val malformed = listOf(
+            "null",
+            "{}",
+            """{"state":"degraded","undelivered":1,"reason":"sender-lost"}""",
+            """{"state":"recovered","undelivered":0}""",
+            """{"state":"degraded","undelivered":"1"}""",
+            """{"state":"degraded","undelivered":false}""",
+            """{"state":"degraded","undelivered":-1}""",
+            """{"state":"degraded","undelivered":2.5}""",
+            """{"state":"degraded","undelivered":9007199254740990.5}""",
+            """{"state":"degraded","undelivered":9007199254740992}""",
+        )
+        for (value in malformed) {
+            val hostile = RosterFixtures.rowJson("row-2").removeSuffix("}") + ",\"callbackDelivery\":$value}"
+            // A valid neighbouring row cannot carry a malformed one past the boundary.
+            assertBadFrame(
+                pageJson("${RosterFixtures.degradedRowJson("row-1")},$hostile"),
+                "callbackDelivery $value",
+            )
+        }
+    }
+
+    @Test
     fun `refuses a page that carries more rows than the negotiated page bound`() {
         val bounds = RosterBounds(maxRowsPerPage = 1L)
         val twoRows = "${RosterFixtures.rowJson("row-1")},${RosterFixtures.rowJson("row-2")}"

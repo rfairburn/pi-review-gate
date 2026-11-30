@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.355]
+## [0.1.0-dev.357]
 
 ### Fixed
 
@@ -38,6 +38,54 @@ dates.
   it reports as `SC1017` (literal carriage return) on every line. Linux CI lints
   the same scripts with the same arguments and gate; no workflow, CI job, or
   shell-script content changed.
+
+## [0.1.0-dev.356]
+
+### Tests
+
+- **Claude transcript replacement fixtures run in native Windows CI (#844):**
+  the Ready and exact-census withdrawal tests and the stale title hydration
+  no-publish test install a distinct transcript without renaming over an open
+  file on Windows. Their withdrawal, recovery, and no-publish assertions and
+  production behavior are unchanged.
+
+## [0.1.0-dev.355]
+
+### Fixed
+
+- **A Claude conversation title persisted below the run's own `Stop` barrier is no
+  longer skipped (Refs #872):** the owned-run Claude observer reads its bound
+  transcript from a byte barrier taken when this run's root `Stop` is admitted, so a
+  row that begins below that barrier can never be shown to belong to the turn being
+  closed. That rule is what keeps an older turn's summary from closing a newer one,
+  and it was also serving as a floor for the conversation's TITLE: the provider
+  starts its own title request when a turn begins, so a generated-title row can be
+  appended after this host's last scanned byte and still land before the `Stop` it
+  is admitted under — and when the one watcher notification for that append is
+  delivered only after the whole Stop pass, the row sits strictly below the barrier,
+  no status window ever starts that early, and the title is lost with no source gap
+  and a normal `Ready`. That same boundary now hands exactly those already-written
+  bytes to the title lane alone, through the one bounded, scope-fenced metadata read
+  that already hydrates an existing conversation's recorded title. No status reader
+  changes: the barrier, the scan cursor, the armed pass, and every published axis
+  stay as they were, and a summary below the barrier stays exactly as inadmissible.
+  Because those skipped bytes may hold a custom title, the claim that this file's
+  last custom row is known is dropped until verified coverage runs THROUGH them:
+  spans that touch, from the file's first record up to the highest barrier still
+  owed, accepted in any completion order. So a generated title above the barrier
+  never transiently outranks a custom title sitting in the skipped bytes, not even
+  when an older whole-file title read finishes after the gap. Only complete records
+  are claimed, so a row the provider was still appending is never part of a proof —
+  and never a reason to discard the bytes a read did parse below the barrier. And a
+  `Stop` whose sizing is contradicted by the file this run scanned arms no title read
+  at all: a replacement behind the same path is followed by the title lane's own
+  fenced read on a later real boundary, never adopted from that one fresh stat, and a
+  replacement's bounded tail never counts as coverage on the proof the replaced file
+  earned. Confirmed on an owned Linux fixture that appends
+  the provider's own generated-title row to the exact bound transcript with a late
+  watcher notification; the last working build, the exact Claude Code version, and
+  whether every affected run persisted a title are still unestablished in #872, so
+  this closes one evidenced missed-title path rather than the whole report.
 
 ## [0.1.0-dev.354]
 

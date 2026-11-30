@@ -47,7 +47,7 @@
  */
 
 import assert from "node:assert/strict";
-import { appendFileSync, promises as fsPromises, watch } from "node:fs";
+import { appendFileSync, promises as fsPromises, renameSync, watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -374,6 +374,19 @@ async function committed(reads: readonly ObservedOpen[]): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+async function drainObservedReads(list: () => readonly ObservedOpen[]): Promise<number> {
+  const maxRounds = 8;
+  let previous = -1;
+  let reads = list();
+  for (let round = 0; round < maxRounds && reads.length !== previous; round += 1) {
+    previous = reads.length;
+    await committed(reads);
+    reads = list();
+  }
+  assert.equal(reads.length, previous, "transcript reads settle instead of re-arming forever");
+  return reads.length;
+}
+
 /**
  * Settle every read the monitoring lane started against a bound path that does not
  * exist yet, and report how many opens it made.
@@ -390,17 +403,24 @@ async function committed(reads: readonly ObservedOpen[]): Promise<void> {
 async function settleMissingFileProbes(
   opens: ReturnType<typeof observeOpens>,
   target: string,
-  maxRounds = 8,
 ): Promise<number> {
-  let previous = -1;
-  let reads = opens.of(target);
-  for (let round = 0; round < maxRounds && reads.length !== previous; round += 1) {
-    previous = reads.length;
-    await committed(reads);
-    reads = opens.of(target);
+  return drainObservedReads(() => opens.of(target));
+}
+
+/** Change the file identity behind the bound path while observer reads are controlled. */
+async function replaceTranscript(h: Harness, contents: string): Promise<void> {
+  const replacement = path.join(h.dir, "replacement.jsonl");
+  await fs.writeFile(replacement, contents, "utf8");
+  if (process.platform === "win32") {
+    // Node cannot rename *over* a destination held open by the tail reader
+    // on Windows, but can move that file to a vacant name. The test uses a
+    // manual watch and has drained other reads, so none sees the path vacant
+    // between the moves. The parked hydration still holds the original file.
+    renameSync(h.transcript, path.join(h.dir, "retired.jsonl"));
+    renameSync(replacement, h.transcript);
+  } else {
+    await fs.rename(replacement, h.transcript);
   }
-  assert.equal(reads.length, previous, "reads of the absent path settle instead of re-arming forever");
-  return reads.length;
 }
 
 /** Start one owned turn: root SessionStart then the accepted root prompt. */
@@ -2714,36 +2734,44 @@ test("a tool-result row without its envelope and a task-notification row are not
 /* ------------------------------------------- per-lane withdrawal of one claim */
 
 test("a transcript gap withdraws only the claim it supported, keeping the hook census", async () => {
-  const h = await createHarness();
-  await beginTurn(h, "prompt-1");
-  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
-  h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
-  assert.equal(h.latest().pendingInput, false, "the hook lane vouched the census");
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  const opens = observeOpens();
+  const reads = () => opens.of(h.transcript);
+  try {
+    await beginTurn(h, "prompt-1");
+    h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+    h.hook("PostToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+    assert.equal(h.latest().pendingInput, false, "the hook lane vouched the census");
 
-  h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 } });
-  await h.append(summaryRow());
-  await waitFor(() => h.readySnapshots().length > 0, "Ready should land");
-  assert.equal(h.latest().pendingInput, false);
+    h.hook("Stop", { prompt_id: "prompt-1", background_counts: { tasks: 1, shells: 1 } });
+    await h.append(summaryRow());
+    readNow(received);
+    await drainObservedReads(reads);
+    assert.ok(h.readySnapshots().length > 0, "Ready should land");
+    assert.equal(h.latest().pendingInput, false);
 
-  // The bound file is replaced: the Ready was READ from it, so it goes; the
-  // question census and the run's foreground lane came from elsewhere and stay.
-  const replacement = path.join(h.dir, "replacement.jsonl");
-  await fs.writeFile(replacement, priorHistory(), "utf8");
-  await fs.rename(replacement, h.transcript);
-  h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
+    // The bound file is replaced: the Ready was READ from it, so it goes; the
+    // question census and the run's foreground lane came from elsewhere and stay.
+    await replaceTranscript(h, priorHistory());
+    h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
 
-  await waitFor(() => h.gaps.includes("replaced"), "a replacement should be reported");
-  const after = h.latest();
-  assert.equal(after.busy, null, "a transcript-derived Ready cannot survive its file");
-  assert.deepEqual(after.activity, []);
-  assert.equal(after.pendingInput, false, "an unreadable transcript never voids the hook census");
-  assert.equal(after.activeTasks, 1, "a hook-payload count is not a transcript claim");
+    await waitFor(() => h.gaps.includes("replaced"), "a replacement should be reported");
+    const after = h.latest();
+    assert.equal(after.busy, null, "a transcript-derived Ready cannot survive its file");
+    assert.deepEqual(after.activity, []);
+    assert.equal(after.pendingInput, false, "an unreadable transcript never voids the hook census");
+    assert.equal(after.activeTasks, 1, "a hook-payload count is not a transcript claim");
 
-  // And the same live observer recovers on fresh evidence of its own.
-  h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
-  assert.equal(h.latest().busy, true);
-  assert.equal(h.latest().pendingInput, false);
-  h.controller.dispose();
+    // And the same live observer recovers on fresh evidence of its own.
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    assert.equal(h.latest().busy, true);
+    assert.equal(h.latest().pendingInput, false);
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+    await committed(reads());
+  }
 });
 
 /* ------------------------- idle claims contradicted by the monitored file */
@@ -3470,40 +3498,46 @@ test("a completion written before a later foreground hook is still read, not ski
 });
 
 test("lost transcript settlement coverage withdraws an exact census a later census restores", async () => {
-  const h = await createHarness();
-  h.controller.observeOwnedStartup();
-  await beginTurn(h, "prompt-1");
-  h.hook("PostToolUse", {
-    tool_name: "Bash",
-    tool_use_id: "tool-a",
-    prompt_id: "prompt-1",
-    background_started: { id: SHELL_1, kind: "shell" },
-  });
-  h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  const h = await createHarness({ watchFile: manualWatch([]) });
+  const opens = observeOpens();
+  const reads = () => opens.of(h.transcript);
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "prompt-1");
+    h.hook("PostToolUse", {
+      tool_name: "Bash",
+      tool_use_id: "tool-a",
+      prompt_id: "prompt-1",
+      background_started: { id: SHELL_1, kind: "shell" },
+    });
+    h.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "q-1", prompt_id: "prompt-1" });
+    await drainObservedReads(reads);
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
 
-  // The bound file is replaced: any completion it held can never be read again,
-  // so an exact active set can no longer claim to be one.
-  const replacement = path.join(h.dir, "replacement.jsonl");
-  await fs.writeFile(replacement, "", "utf8");
-  await fs.rename(replacement, h.transcript);
-  h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
+    // The bound file is replaced: any completion it held can never be read again,
+    // so an exact active set can no longer claim to be one.
+    await replaceTranscript(h, "");
+    h.hook("PostToolUse", { tool_name: "Read", tool_use_id: "tool-after-replace" });
 
-  await waitFor(() => h.gaps.includes("replaced"), "the replacement is reported");
-  const lost = h.latest();
-  assert.equal(lost.activeShells, null, "an exact set cannot stay exact across lost settlement coverage");
-  assert.equal(lost.activeTasks, null);
-  assert.equal(lost.pendingInput, true, "the hook lane's question census survives");
-  assert.equal(lost.busy, false, "the hook lane's stopped-on-input foreground survives");
+    await waitFor(() => h.gaps.includes("replaced"), "the replacement is reported");
+    const lost = h.latest();
+    assert.equal(lost.activeShells, null, "an exact set cannot stay exact across lost settlement coverage");
+    assert.equal(lost.activeTasks, null);
+    assert.equal(lost.pendingInput, true, "the hook lane's question census survives");
+    assert.equal(lost.busy, false, "the hook lane's stopped-on-input foreground survives");
 
-  // The provider's own complete root census re-anchors exactness.
-  h.hook("Stop", {
-    prompt_id: "prompt-1",
-    background_counts: { tasks: 0, shells: 1 },
-    background_members: [{ id: SHELL_1, kind: "shell" }],
-  });
-  assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
-  h.controller.dispose();
+    // The provider's own complete root census re-anchors exactness.
+    h.hook("Stop", {
+      prompt_id: "prompt-1",
+      background_counts: { tasks: 0, shells: 1 },
+      background_members: [{ id: SHELL_1, kind: "shell" }],
+    });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 });
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+    await committed(reads());
+  }
 });
 
 test("a child or foreign row naming a member cannot settle or withdraw this run's census", async () => {
@@ -8922,30 +8956,35 @@ test("title: a file replaced or truncated behind an in-flight hydration read pub
   // at the path again, so only a revalidation at commit can catch this.
   const replaced = await parkedTitleHarness(priorHistory() + titleRow("customTitle", "The first file's title"));
   try {
-    const elsewhere = path.join(replaced.h.dir, "replacement.jsonl");
-    await fs.writeFile(elsewhere,
-      priorHistory() + titleRow("customTitle", "A different file's title"), "utf8");
-    await fs.rename(elsewhere, replaced.h.transcript);
+    await replaced.first.closing;
+    await drainObservedReads(() => replaced.opens.of(replaced.h.transcript).filter((read) => read !== replaced.first));
+    await replaceTranscript(replaced.h, priorHistory() + titleRow("customTitle", "A different file's title"));
     replaced.first.release();
-    await settle(150);
+    await committed([replaced.first]);
     assert.equal(replaced.titles.calls.length, 0,
       "bytes read from a file that is no longer behind the bound path name nothing");
   } finally {
-    replaced.opens.restore();
     replaced.h.controller.dispose();
+    replaced.opens.restore();
+    replaced.first.release();
+    await committed(replaced.opens.of(replaced.h.transcript));
   }
 
   // A truncation: the same inode, but the bytes this read took are no longer there.
   const truncated = await parkedTitleHarness(priorHistory() + titleRow("customTitle", "A title in the truncated file"));
   try {
+    await truncated.first.closing;
+    await drainObservedReads(() => truncated.opens.of(truncated.h.transcript).filter((read) => read !== truncated.first));
     await fs.truncate(truncated.h.transcript, 0);
     truncated.first.release();
-    await settle(150);
+    await committed([truncated.first]);
     assert.equal(truncated.titles.calls.length, 0,
       "bytes the file no longer holds are not evidence, and nothing is claimed");
   } finally {
-    truncated.opens.restore();
     truncated.h.controller.dispose();
+    truncated.opens.restore();
+    truncated.first.release();
+    await committed(truncated.opens.of(truncated.h.transcript));
   }
 });
 
@@ -9178,6 +9217,805 @@ test("title: a captioned row keeps its caption — a refused hydrated title is o
   assert.equal(titles.calls.length, offered,
     "a refused title is never re-offered on a timer of its own, so a captioned row keeps its caption");
   h.controller.dispose();
+});
+
+/**
+ * The generated-title row exactly as Claude Code 2.1.332 persists it: `type` is the
+ * row's own marker, the title is a top-level field of that same row, and `sessionId`
+ * is the root fence. Nothing in this host reads any other field of it.
+ */
+function providerAiTitleRow(title: string): string {
+  return jsonRow({ type: "ai-title", aiTitle: title, sessionId: SESSION });
+}
+
+/**
+ * A host-owned fresh run whose exact root conversation is proved, whose initial
+ * title hydration has settled, and whose ONE watcher is driven by the test, so a
+ * notification can be held back until after a whole `Stop` pass.
+ */
+async function lateWatchTitleHarness(workspace: string, titles: TitleRecorder, seed: string, maxTailBytes?: number): Promise<{
+  readonly h: Harness;
+  readonly received: NativeClaudeWatchHandlers[];
+}> {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({
+    workspace,
+    seed,
+    watchFile: manualWatch(received),
+    ...(maxTailBytes === undefined ? {} : { maxTailBytes }),
+    onConversationIdentity: identityRecorder().report,
+    onConversationTitle: titles.report,
+  });
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "startup", cwd: workspace });
+  await settle(150);
+  assert.equal(titles.calls.length, 0, "nothing is named before the provider names anything");
+  return { h, received };
+}
+
+test("title: a title row the provider appended below a Stop barrier is offered when the one watcher notification lands late", async () => {
+  const workspace = await makeWorkspace();
+  const titles = titleRecorder();
+  const f = await lateWatchTitleHarness(workspace, titles, priorHistory());
+
+  f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  // The provider starts its own title request when the turn begins and appends the
+  // row it produced BEFORE the `Stop` this host admits, so the row begins strictly
+  // below the byte offset that `Stop`'s status barrier takes.
+  await f.h.append(providerAiTitleRow("Debug flaky session host tests"));
+  f.h.hook("Stop", { prompt_id: "prompt-1" });
+  // The closing pass's own rows, then the terminal record the barrier exists for.
+  await f.h.append(rootAssistantTextRow());
+  await f.h.append(summaryRow());
+  // The one watcher notification for these appends lands only now — after the whole
+  // Stop pass. The status read it drives starts AT the barrier, so the title row
+  // below it is inside no status window, ever.
+  readNow(f.received);
+  await settle(150);
+
+  assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "Debug flaky session host tests" }],
+    "the row below the barrier reaches the title lane, which is the only lane that may read it");
+  const state = f.h.latest();
+  assert.equal(state.busy, false, "the same Stop still publishes Ready from its own summary");
+  assert.deepEqual(f.h.gaps, [], "and none of this is reported as a source gap");
+  assert.equal(JSON.stringify(f.h.snapshots).includes("Debug flaky session host tests"), false,
+    "the title still travels on its own channel, never inside a status snapshot");
+  f.h.controller.dispose();
+});
+
+test("title: the title below a Stop barrier lands while an older summary below that same barrier stays inadmissible", async () => {
+  const workspace = await makeWorkspace();
+  const titles = titleRecorder();
+  const f = await lateWatchTitleHarness(workspace, titles, priorHistory());
+
+  f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  assert.equal(f.h.latest().busy, true, "the turn is running before any boundary");
+  const readyBefore = f.h.readySnapshots().length;
+  // An OLDER turn's summary and this turn's generated title both land below the
+  // barrier this run's own `Stop` is about to take.
+  await f.h.append(summaryRow({ uuid: "summary-row-of-an-older-turn" }));
+  await f.h.append(providerAiTitleRow("Named below the barrier"));
+  f.h.hook("Stop", { prompt_id: "prompt-1" });
+  readNow(f.received);
+  await settle(150);
+
+  assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "Named below the barrier" }],
+    "the skipped bytes are admitted for the title and for nothing else");
+  assert.equal(f.h.readySnapshots().length, readyBefore,
+    "an older summary below the barrier is still never a witness");
+  assert.equal(f.h.latest().busy, true, "so the turn stays running rather than being closed by it");
+  assert.deepEqual(f.h.gaps, []);
+
+  // The turn's own terminal record, above the barrier, still closes it: reading the
+  // skipped bytes for a title did not spend the armed pass or move the barrier.
+  await f.h.append(summaryRow({ uuid: "summary-row-of-this-turn" }));
+  readNow(f.received);
+  await waitFor(() => f.h.readySnapshots().length > readyBefore,
+    "the summary above the barrier still confirms Ready");
+  assert.equal(JSON.stringify(f.h.snapshots).includes("Named below the barrier"), false);
+  f.h.controller.dispose();
+});
+
+test("title: a generated title above a Stop barrier never outranks a custom title sitting in the bytes it skipped", async () => {
+  const workspace = await makeWorkspace();
+  const titles = titleRecorder();
+  const f = await lateWatchTitleHarness(workspace, titles, priorHistory());
+  f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+  await settle(60);
+
+  // The operator names the conversation inside the provider, in the bytes this
+  // run's own `Stop` is about to leave below its status barrier. The earlier
+  // whole-file title read found no custom row, so it is that now-stale coverage
+  // claim that could let a generated row above the barrier win.
+  await f.h.append(titleRow("customTitle", "Named by the operator below the barrier"));
+
+  // From here the FIRST read issued is the title read this `Stop` arms for the bytes
+  // its barrier skips; parking it after its window is read leaves the status read as
+  // the only read that can commit first.
+  const opens = observeOpens([f.h.transcript]);
+  try {
+    f.h.hook("Stop", { prompt_id: "prompt-1" });
+    // A generated title for the same turn and the terminal record, both ABOVE the
+    // barrier, delivered by the one watcher notification that lands after the pass.
+    await f.h.append(providerAiTitleRow("A generated title above the barrier"));
+    await f.h.append(summaryRow());
+    const readyBefore = f.h.readySnapshots().length;
+    readNow(f.received);
+    await settle(150);
+
+    assert.ok(opens.of(f.h.transcript).length >= 2,
+      `the Stop armed its title read and the barrier's own read ran: ${opens.of(f.h.transcript).length}`);
+    assert.equal(JSON.stringify(titles.calls).includes("A generated title above the barrier"), false,
+      "a generated title is not publishable while a custom row sits unread below the barrier");
+    assert.ok(f.h.readySnapshots().length > readyBefore,
+      "and the status read still closes the turn as before");
+
+    // The skipped bytes are read now: the custom row in them is what names the
+    // conversation, and it is the only title this row ever reported.
+    opens.of(f.h.transcript)[0]!.release();
+    await committed(opens.of(f.h.transcript));
+    await settle(150);
+    assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "Named by the operator below the barrier" }],
+      "the custom title in the skipped bytes is what names the conversation");
+  } finally {
+    opens.restore();
+    f.h.controller.dispose();
+  }
+});
+
+test("title: a whole-file title read that covered the file BEFORE a skipped gap never re-opens the ceiling over a custom row in that gap", async () => {
+  // The run's one hydration read is parked, so its snapshot of the file predates
+  // everything below, and the read this `Stop` asks for is queued behind it.
+  const f = await parkedTitleHarness(priorHistory());
+  try {
+    f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    // The parked read has read its window and is held only at its close, so nothing
+    // appended from here can be inside the snapshot it will commit.
+    await f.first.closing;
+    // The operator names the conversation inside the provider, in the bytes the
+    // barrier is about to skip; the parked read never saw this row.
+    await f.h.append(titleRow("customTitle", "Named by the operator below the barrier"));
+    f.h.hook("Stop", { prompt_id: "prompt-1" });
+    // A generated title for the same turn, and the terminal record: both ABOVE the
+    // barrier, delivered by the one watcher notification that lands after the pass.
+    await f.h.append(providerAiTitleRow("A generated title above the barrier"));
+    await f.h.append(summaryRow());
+    const readyBefore = f.h.readySnapshots().length;
+    readNow(f.received);
+    await settle(150);
+
+    assert.ok(f.h.readySnapshots().length > readyBefore,
+      "the barrier's own summary still closes the turn");
+    assert.deepEqual(f.titles.calls, [],
+      "a generated title is not publishable while the skipped bytes are still unread");
+
+    // The older whole-file read lands now. It covered the file end to end AT ITS
+    // TIME, which says nothing about rows appended since, so it cannot make the
+    // generated title publishable; the queued read of the file as it is now is what
+    // names the conversation, and it finds the operator's name.
+    f.first.release();
+    await settle(250);
+    assert.deepEqual(f.titles.calls, [{ conversationId: SESSION, title: "Named by the operator below the barrier" }],
+      "only a read that reached past the skipped bytes settles the title");
+  } finally {
+    f.opens.restore();
+    f.h.controller.dispose();
+  }
+});
+
+/**
+ * One `keep-alive` row whose serialized bytes INCLUDING the newline are exactly
+ * `bytes`, so a bounded-window fixture can state its own arithmetic.
+ */
+function keepAliveRowOfBytes(uuid: string, bytes: number): string {
+  const skeleton = `${JSON.stringify({ type: "system", subtype: "keep-alive", uuid, pad: "" })}\n`;
+  const row = `${JSON.stringify({
+    type: "system", subtype: "keep-alive", uuid, pad: "z".repeat(bytes - Buffer.byteLength(skeleton, "utf8")),
+  })}\n`;
+  assert.equal(Buffer.byteLength(row, "utf8"), bytes, `the ${uuid} row is exactly ${bytes} bytes`);
+  return row;
+}
+
+test("title: a bounded recovery read that closes the skipped gap still lets a generated title above the barrier land", async () => {
+  const workspace = await makeWorkspace();
+  const titles = titleRecorder();
+  // A head that the run's one whole-file title read covers end to end, so its
+  // coverage is proven from byte 0, and one small row appended below the barrier
+  // that pushes the file past the one bounded window: the recovery read can no
+  // longer start at byte 0, yet it still covers every skipped record.
+  let head = priorHistory();
+  for (let index = 0; Buffer.byteLength(head, "utf8") < 500; index += 1) {
+    head += keepAliveRowOfBytes(`head-row-${index}`, 120);
+  }
+  const headBytes = Buffer.byteLength(head, "utf8");
+  const belowBarrier = keepAliveRowOfBytes("appended-below-the-barrier", 120);
+  assert.ok(headBytes <= 600, `the head fits the one bounded window: ${headBytes}`);
+  assert.ok(headBytes + Buffer.byteLength(belowBarrier, "utf8") > 600,
+    "and the appended row pushes the file past it");
+
+  const f = await lateWatchTitleHarness(workspace, titles, head, 600);
+  // Observed, not parked: this test needs the recovery read to land on its own.
+  const opens = observeOpens();
+  try {
+    f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await f.h.append(belowBarrier);
+    f.h.hook("Stop", { prompt_id: "prompt-1" });
+    // The recovery read this `Stop` armed lands first: it starts inside the coverage
+    // already proven from the file's first record and runs to the last byte, so the
+    // gap under the barrier is closed even though no window can reach byte 0 again.
+    const issued = opens.of(f.h.transcript);
+    assert.ok(issued.length >= 1, `the Stop armed its title recovery read: ${issued.length}`);
+    assert.equal(f.h.latest().busy, true, "the admitted turn is still Running before the late read");
+    await committed(issued);
+
+    // A generated title for the same turn and the terminal record, both ABOVE the
+    // barrier, delivered by the one watcher notification that lands after the pass.
+    await f.h.append(providerAiTitleRow("A generated title above the barrier"));
+    await f.h.append(summaryRow());
+    readNow(f.received);
+    await waitFor(() => titles.calls.length > 0, "the generated title is not suppressed by the skipped gap");
+
+    assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "A generated title above the barrier" }]);
+    assert.ok(f.h.latest().busy === false, "the barrier's own summary still closes the turn");
+    assert.deepEqual(f.h.gaps, [], "and a window that could not start at byte 0 is not reported as a gap");
+  } finally {
+    opens.restore();
+    f.h.controller.dispose();
+  }
+});
+
+test("title: a replacement's bounded tail is not coverage the replaced file earned", async () => {
+  const workspace = await makeWorkspace();
+  const cap = 610;
+  const titles = titleRecorder();
+  const identity = identityRecorder(false);
+  const received: NativeClaudeWatchHandlers[] = [];
+  // FILE A: small enough that the run's one title read covers it end to end, and it
+  // holds no title row. That read therefore proves coverage of every byte of A.
+  const a = priorHistory() + keepAliveRowOfBytes("a-row-0", 120);
+  const aBytes = Buffer.byteLength(a, "utf8");
+  // FILE B: the same path holding a rewritten transcript. Its head occupies EXACTLY
+  // as many bytes as A, so the record boundary the run proved for A lands on a record
+  // boundary here too — but B's head is different rows, and one of them is a CUSTOM
+  // title that no window will ever reach. B's GENERATED title sits in its bounded
+  // tail, whose first complete record starts exactly where A's proven prefix ended.
+  const customRow = titleRow("customTitle", "A custom title in the replacement's unread head");
+  const padBytes = aBytes - Buffer.byteLength(customRow, "utf8") - 120;
+  assert.ok(padBytes >= 80, `the replacement's head closes on a real row: ${padBytes}`);
+  const aiRow = providerAiTitleRow("A generated title in the replacement's tail");
+  const b = customRow + keepAliveRowOfBytes("b-head-0", 120) + keepAliveRowOfBytes("b-head-pad", padBytes)
+    + aiRow + keepAliveRowOfBytes("b-tail-0", 120);
+  assert.ok(aBytes <= cap && aBytes > cap - 120, `A fits the one bounded window: ${aBytes}`);
+  assert.ok(Buffer.byteLength(b, "utf8") > cap, "B does not");
+  assert.ok(Buffer.byteLength(b, "utf8") - cap <= aBytes,
+    "so B's window starts at the boundary A's read proved, not below it");
+  assert.ok(Buffer.byteLength(customRow, "utf8") < aBytes,
+    "and B's custom row is inside the bytes no window of B will ever read");
+
+  const h = await createHarness({
+    workspace,
+    seed: a,
+    maxTailBytes: cap,
+    watchFile: manualWatch(received),
+    onConversationIdentity: identity.report,
+    onConversationTitle: titles.report,
+  });
+  const opens = observeOpens();
+  try {
+    // The owner has not activated yet, so it refuses this conversation; the title read
+    // this boundary arms is still A's own, and it finishes without a title.
+    h.hook("SessionStart", { source: "startup", cwd: workspace });
+    await settle(150);
+    assert.deepEqual(titles.calls, [], "A holds no title, and nothing was guessed");
+    assert.deepEqual(identity.calls, [SESSION], "offered once, and refused");
+
+    // The transcript is replaced behind the same path, with no watcher notification.
+    const replacement = path.join(h.dir, "replacement.jsonl");
+    await fs.writeFile(replacement, b, "utf8");
+    await fs.rename(replacement, h.transcript);
+
+    // Activation retries the one identity this owner refused. That boundary arms the
+    // title read of whatever is behind the path NOW — B, whose bounded tail starts on
+    // a boundary the OLD file's read had proven.
+    identity.accept = true;
+    const before = opens.of(h.transcript).length;
+    h.controller.observeOwnedStartup();
+    await waitFor(() => opens.of(h.transcript).length > before,
+      "activation armed a title read of the file behind the path now");
+    await committed(opens.of(h.transcript).slice(before));
+    await settle(150);
+
+    assert.deepEqual(titles.calls, [],
+      "a replacement's bounded tail is not coverage the replaced file earned, so its generated row names nothing");
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("title: a replacement's own Stop obligation is not cancelled by its first title commit", async () => {
+  const workspace = await makeWorkspace();
+  const cap = 2048;
+  const titles = titleRecorder();
+  const identity = identityRecorder(false);
+  const received: NativeClaudeWatchHandlers[] = [];
+  // FILE A: read whole by startup hydration, which finishes BEFORE this owner
+  // activates, so its title facts — and its coverage — are the ones held so far.
+  const a = priorHistory() + keepAliveRowOfBytes("a-row-0", 120);
+  // FILE B: another transcript behind the same path, small enough that its own
+  // hydration read covers it end to end. It holds no title row of its own yet.
+  const b = priorHistory() + keepAliveRowOfBytes("b-row-0", 120);
+  const h = await createHarness({
+    workspace,
+    seed: a,
+    maxTailBytes: cap,
+    watchFile: manualWatch(received),
+    onConversationIdentity: identity.report,
+    onConversationTitle: titles.report,
+  });
+  let parked: ObservedOpen | undefined;
+  let opens: ReturnType<typeof observeOpens> | null = null;
+  try {
+    // No activation before the start notice, so this run has published nothing: the
+    // hydration read of A lands and commits, and no scan floor exists yet.
+    h.hook("SessionStart", { source: "startup", cwd: workspace });
+    await settle(150);
+    assert.deepEqual(titles.calls, [], "A holds no title, and nothing was guessed");
+
+    // The transcript is replaced behind the same path, with no watcher notification.
+    const replacement = path.join(h.dir, "replacement.jsonl");
+    await fs.writeFile(replacement, b, "utf8");
+    await fs.rename(replacement, h.transcript);
+
+    // Activation retries the refused identity, which arms B's hydration read, and
+    // establishes this run's scan floor against B. B's hydration read is held here.
+    identity.accept = true;
+    opens = observeOpens([h.transcript]);
+    h.controller.observeOwnedStartup();
+    await waitFor(() => opens!.of(h.transcript).length >= 1, "activation armed B's hydration read");
+    [parked] = opens.of(h.transcript);
+    assert.ok(parked !== undefined, "activation armed B's hydration read");
+    await parked.closing;
+
+    // The operator names the conversation inside the provider, in the bytes B's `Stop`
+    // is about to skip, and the turn closes above that barrier.
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await h.append(titleRow("customTitle", "Named by the operator below the barrier"));
+    h.hook("Stop", { prompt_id: "prompt-1" });
+    await h.append(providerAiTitleRow("A generated title above the barrier"));
+    await h.append(summaryRow());
+    const readyBefore = h.readySnapshots().length;
+    readNow(received);
+    await waitFor(() => h.readySnapshots().length > readyBefore,
+      "B's post-`Stop` window records its generated title and confirms Ready");
+    assert.deepEqual(titles.calls, [],
+      "the generated title is not publishable while a custom row sits unread below B's barrier");
+
+    // B's older whole-file hydration lands now. It is a complete look at B — from
+    // BEFORE that custom row existed — and its commit is the first title fact this
+    // file ever had, so it may not cancel the obligation B's own `Stop` incurred.
+    parked.release();
+    await committed(opens!.of(h.transcript));
+    await settle(250);
+    assert.deepEqual(titles.calls,
+      [{ conversationId: SESSION, title: "Named by the operator below the barrier" }],
+      "the whole file read that predates the custom row never ranks the generated title over it, and the recovery read names the custom row");
+    assert.deepEqual(h.gaps, [], "and none of this is reported as a source gap");
+  } finally {
+    parked?.release();
+    opens?.restore();
+    h.controller.dispose();
+  }
+});
+
+test("title: a verified window that lands before the gap's own read is still coverage at the next Stop", async () => {
+  const workspace = await makeWorkspace();
+  const cap = 610;
+  const titles = titleRecorder();
+  const received: NativeClaudeWatchHandlers[] = [];
+  // The head fits the one bounded window, so the run's title read proves it whole.
+  const head = priorHistory() + keepAliveRowOfBytes("head-row-0", 120);
+  const h = await createHarness({
+    workspace,
+    seed: head,
+    maxTailBytes: cap,
+    watchFile: manualWatch(received),
+    onConversationIdentity: identityRecorder().report,
+    onConversationTitle: titles.report,
+  });
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "startup", cwd: workspace });
+  await settle(150);
+  assert.deepEqual(titles.calls, [], "nothing is named before the provider names anything");
+
+  const below = `${keepAliveRowOfBytes("below-1", 120)}${keepAliveRowOfBytes("below-2", 120)}`
+    + keepAliveRowOfBytes("below-3", 120);
+  const size = async (): Promise<number> => (await fs.stat(h.transcript)).size;
+
+  let opens = observeOpens();
+  try {
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await committed(opens.of(h.transcript));
+    opens.restore();
+
+    await h.append(below);
+    const barrier1 = await size();
+    assert.ok(barrier1 > cap, `the first barrier already leaves bytes no window can start at: ${barrier1}`);
+    // A fresh observer, so the FIRST open from here is this `Stop`'s recovery read —
+    // parked after its window is read, and held until everything above the barrier
+    // has been read and committed by the status lane.
+    opens = observeOpens([h.transcript]);
+    h.hook("Stop", { prompt_id: "prompt-1" });
+    await waitFor(() => opens.of(h.transcript).length >= 1, "the Stop armed its title recovery read");
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked !== undefined, "the Stop armed its title recovery read");
+    await parked.closing;
+
+    await h.append(providerAiTitleRow("A generated title above the first barrier"));
+    await h.append(summaryRow());
+    const ready1 = h.readySnapshots().length;
+    readNow(received);
+    await waitFor(() => h.readySnapshots().length > ready1,
+      "the barrier's own summary closes the first turn while its recovery read is still parked");
+    assert.deepEqual(titles.calls, [],
+      "and the generated title above the barrier is not publishable while the gap under it is unread");
+
+    // The recovery read lands LAST, and it only ever covers the bytes under the first
+    // barrier. The window above it was read and parsed successfully all the same.
+    parked.release();
+    await committed(opens.of(h.transcript));
+    await settle(150);
+    assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "A generated title above the first barrier" }],
+      "the gap under the first barrier is closed, so the generated title above it lands");
+
+    // A second turn, whose barrier skips more rows. Its recovery window starts inside
+    // the stretch the status lane had already verified, and beyond the first barrier.
+    const verifiedThrough = await size();
+    const opens2 = opens;
+    const before2 = opens2.of(h.transcript).length;
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    await committed(opens2.of(h.transcript).slice(before2));
+    await h.append(below);
+    const barrier2 = await size();
+    assert.ok(barrier2 - cap > barrier1, `the new window starts beyond the first barrier: ${barrier2 - cap}`);
+    assert.ok(barrier2 - cap <= verifiedThrough,
+      `and inside the stretch already verified: ${barrier2 - cap} <= ${verifiedThrough}`);
+    h.hook("Stop", { prompt_id: "prompt-2" });
+    await waitFor(() => opens2.of(h.transcript).length > before2, "the second Stop armed its recovery read");
+    await committed(opens2.of(h.transcript).slice(before2));
+    await settle(150);
+
+    await h.append(providerAiTitleRow("A generated title above the second barrier"));
+    await h.append(summaryRow());
+    const ready2 = h.readySnapshots().length;
+    readNow(received);
+    await waitFor(() => titles.calls.length > 1, "the generated title above the second barrier is offered");
+    assert.deepEqual(titles.calls[1],
+      { conversationId: SESSION, title: "A generated title above the second barrier" });
+    await waitFor(() => h.readySnapshots().length > ready2,
+      "and this turn's own summary still confirms Ready");
+    assert.deepEqual(h.gaps, [], "and none of this is reported as a source gap");
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+/**
+ * Append `row` to `target` at the exact moment the tail reader next opens it, BEFORE
+ * the handle exists, so that read's own window contains the appended bytes. A row the
+ * provider was still writing DURING a read cannot be landed any other way: an ordinary
+ * awaited append and the read's own I/O have no order between them.
+ */
+function appendOnNextOpen(target: string, row: string): { readonly fired: () => boolean; restore(): void } {
+  const original = fsPromises.open;
+  let seen = false;
+  const mocked = mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+    if (!seen && String(args[0]) === target) {
+      seen = true;
+      await fs.appendFile(target, row, "utf8");
+    }
+    return original(...args);
+  });
+  return { fired: () => seen, restore: () => mocked.mock.restore() };
+}
+
+test("title: two turns whose verified spans do not touch still close one gap for the latest barrier", async () => {
+  const workspace = await makeWorkspace();
+  const cap = 610;
+  const titles = titleRecorder();
+  const received: NativeClaudeWatchHandlers[] = [];
+  const head = priorHistory() + keepAliveRowOfBytes("head-row-0", 120);
+  const h = await createHarness({
+    workspace,
+    seed: head,
+    maxTailBytes: cap,
+    watchFile: manualWatch(received),
+    onConversationIdentity: identityRecorder().report,
+    onConversationTitle: titles.report,
+  });
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "startup", cwd: workspace });
+  await settle(150);
+  assert.deepEqual(titles.calls, [], "nothing is named before the provider names anything");
+
+  const below = keepAliveRowOfBytes("below-a", 120) + keepAliveRowOfBytes("below-b", 120);
+  const size = async (): Promise<number> => (await fs.stat(h.transcript)).size;
+
+  let opens = observeOpens();
+  try {
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await committed(opens.of(h.transcript));
+    opens.restore();
+
+    // Turn 1: the recovery read this `Stop` arms is parked and STAYS parked while the
+    // second turn runs to its own `Stop`, so two turns verify two disjoint stretches
+    // above the prefix before any recovery read commits.
+    await h.append(below);
+    const barrier1 = await size();
+    opens = observeOpens([h.transcript]);
+    h.hook("Stop", { prompt_id: "prompt-1" });
+    await waitFor(() => opens.of(h.transcript).length >= 1, "the first Stop armed its recovery read");
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked !== undefined, "the first Stop armed its recovery read");
+    await parked.closing;
+
+    await h.append(providerAiTitleRow("A generated title above the first barrier"));
+    await h.append(summaryRow());
+    const ready1 = h.readySnapshots().length;
+    readNow(received);
+    await waitFor(() => h.readySnapshots().length > ready1,
+      "the first turn's summary closes it while the first recovery read is still parked");
+    const span1Through = await size();
+
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+    await committed(opens.of(h.transcript).filter((read) => read !== parked));
+    await h.append(below);
+    const barrier2 = await size();
+    assert.ok(barrier2 > span1Through, `the second barrier sits past the first turn's verified stretch: ${barrier2}`);
+    h.hook("Stop", { prompt_id: "prompt-2" });
+    // The second recovery cannot open yet — the first is still in flight — so it is
+    // queued behind it, armed for the second barrier's exact file.
+
+    await h.append(providerAiTitleRow("A generated title above the second barrier"));
+    readNow(received);
+    await settle(150);
+    const span2From = barrier2;
+    const fileNow = await size();
+    assert.ok(span2From > span1Through, "the second verified span does not touch the first");
+    assert.ok(fileNow - cap > barrier1 && fileNow - cap <= span1Through,
+      `the queued recovery starts inside the FIRST verified span: ${fileNow - cap} in (${barrier1}, ${span1Through}]`);
+    assert.deepEqual(titles.calls, [],
+      "and neither generated title is publishable while the bytes between the barriers stay unread");
+
+    // The first recovery lands now. It only ever covers the bytes under the FIRST
+    // barrier, but it absorbs the first turn's verified stretch, and the queued second
+    // recovery — which starts inside that stretch — finishes the job.
+    parked.release();
+    const beforeRelease = opens.of(h.transcript).length;
+    await waitFor(() => opens.of(h.transcript).length > beforeRelease,
+      "the queued second recovery read opens once the first lands");
+    await committed(opens.of(h.transcript));
+    await settle(150);
+    assert.deepEqual(titles.calls,
+      [{ conversationId: SESSION, title: "A generated title above the second barrier" }],
+      "coverage through the latest barrier is what settles the ceiling, so the latest generated title lands");
+
+    await h.append(summaryRow());
+    readNow(received);
+    await waitFor(() => h.readySnapshots().length > ready1, "and the second turn's own summary confirms Ready");
+    assert.deepEqual(h.gaps, [], "and none of this is reported as a source gap");
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("title: a title below the barrier survives a recovery whose snapshot ends in a partial row", async () => {
+  const workspace = await makeWorkspace();
+  const cap = 610;
+  const titles = titleRecorder();
+  const received: NativeClaudeWatchHandlers[] = [];
+  const head = priorHistory() + keepAliveRowOfBytes("head-row-0", 120);
+  const h = await createHarness({
+    workspace,
+    seed: head,
+    maxTailBytes: cap,
+    watchFile: manualWatch(received),
+    onConversationIdentity: identityRecorder().report,
+    onConversationTitle: titles.report,
+  });
+  h.controller.observeOwnedStartup();
+  h.hook("SessionStart", { source: "startup", cwd: workspace });
+  await settle(150);
+
+  let late: { readonly fired: () => boolean; restore(): void } | null = null;
+  try {
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await settle(150);
+    // The provider writes its title for this turn, then this host admits the `Stop`
+    // whose barrier lands exactly at that row's last byte.
+    await h.append(providerAiTitleRow("A generated title the provider wrote before the Stop"));
+    // The provider is still writing the closing turn's summary when the recovery read
+    // this `Stop` arms opens the file: its snapshot ends in that half-written row.
+    late = appendOnNextOpen(h.transcript, summaryRow().slice(0, -1));
+    h.hook("Stop", { prompt_id: "prompt-1" });
+    await settle(300);
+
+    assert.deepEqual(titles.calls,
+      [{ conversationId: SESSION, title: "A generated title the provider wrote before the Stop" }],
+      "a partial row ABOVE the barrier does not discard bytes this read did read and parse");
+    assert.equal(h.latest().busy, true,
+      "and a half-written summary neither closes the turn nor becomes a source gap");
+
+    // The row completes, the late watcher notification lands, and the unchanged status
+    // reader closes the turn from the same barrier.
+    await h.append("\n");
+    const readyBefore = h.readySnapshots().length;
+    readNow(received);
+    await waitFor(() => h.readySnapshots().length > readyBefore,
+      "the completed summary confirms Ready from the same barrier");
+    assert.equal(late.fired(), true, "the fixture landed the partial row inside the recovery read's own open");
+    assert.deepEqual(h.gaps, [], "and a trailing partial row is not reported as a source gap");
+  } finally {
+    late?.restore();
+    h.controller.dispose();
+  }
+});
+
+test("title: a first byte-0 recovery span proves its own prefix when no earlier title read committed", async () => {
+  const workspace = await makeWorkspace();
+  const cap = 2048;
+  const titles = titleRecorder();
+  const received: NativeClaudeWatchHandlers[] = [];
+  // The seed's last row is missing its newline, so EVERY read that finishes against
+  // this seed ends in a partial suffix: startup hydration proves nothing and commits
+  // nothing, so no title fact — and no proven prefix — exists before the recovery read.
+  const seed = priorHistory() + keepAliveRowOfBytes("seed-tail", 100).slice(0, -1);
+  const h = await createHarness({
+    workspace,
+    seed,
+    maxTailBytes: cap,
+    watchFile: manualWatch(received),
+    onConversationIdentity: identityRecorder().report,
+    onConversationTitle: titles.report,
+  });
+  // No activation before the start notice, so this run has published nothing and the
+  // start's own monitoring read never runs; the hydration read that does run finds the
+  // partial seed and commits nothing.
+  h.hook("SessionStart", { source: "startup", cwd: workspace });
+  await settle(150);
+  assert.deepEqual(titles.calls, [], "the partial seed named nothing, and proved nothing");
+  // Activation establishes this run's scan floor — the file the status cursor names —
+  // and accepts the identity this owner had not activated for yet.
+  h.controller.observeOwnedStartup();
+  await settle(150);
+  const readyBaseline = h.readySnapshots().length;
+
+  let parked: ObservedOpen | undefined;
+  let late: { readonly fired: () => boolean; restore(): void } | null = null;
+  const opens = observeOpens([h.transcript]);
+  try {
+    // The prompt's monitoring read is the next open, and it is held at its close: it
+    // never commits, so no status read has named this file either.
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await waitFor(() => opens.of(h.transcript).length >= 1,
+      "the accepted prompt issued its monitoring read");
+    [parked] = opens.of(h.transcript);
+    assert.ok(parked !== undefined, "the accepted prompt issued its monitoring read");
+    await parked.closing;
+
+    await h.append("\n");
+    await h.append(providerAiTitleRow("A generated title the provider wrote before the Stop"));
+    late = appendOnNextOpen(h.transcript, summaryRow().slice(0, -1));
+    h.hook("Stop", { prompt_id: "prompt-1" });
+    await settle(300);
+
+    assert.deepEqual(titles.calls,
+      [{ conversationId: SESSION, title: "A generated title the provider wrote before the Stop" }],
+      "a byte-0 span proves its own prefix, so a partial row above the barrier does not discard the complete bytes below it");
+    assert.equal(h.readySnapshots().length, readyBaseline,
+      "and the half-written summary, with the monitoring read still parked, closes nothing");
+
+    await h.append("\n");
+    parked.release();
+    await committed(opens.of(h.transcript));
+    readNow(received);
+    await waitFor(() => h.readySnapshots().length > readyBaseline,
+      "only the completed summary produces a new Ready snapshot");
+    assert.equal(late.fired(), true, "the fixture landed the partial row inside the recovery read's own open");
+    assert.deepEqual(h.gaps, [], "and a trailing partial row is not reported as a source gap");
+  } finally {
+    late?.restore();
+    parked?.release();
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("title: a Stop's queued title rerun never adopts a transcript that replaced the file it was armed for", async () => {
+  const workspace = await makeWorkspace();
+  const titles = titleRecorder();
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({
+    workspace,
+    seed: priorHistory(),
+    watchFile: manualWatch(received),
+    onConversationIdentity: identityRecorder().report,
+    onConversationTitle: titles.report,
+  });
+  // The run's one hydration read of file A is parked, so the recovery this `Stop`
+  // asks for is QUEUED behind it, and a replacement can land in between.
+  const opens = observeOpens([h.transcript]);
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup", cwd: workspace });
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked !== undefined, "the identity proof armed a title read");
+    h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+    await parked.closing;
+    await h.append(providerAiTitleRow("A title of the first file"));
+    h.hook("Stop", { prompt_id: "prompt-1" });
+
+    // Let the ordinary Stop reads finish, then replace the bound path with another
+    // file — without any watcher notification reaching this run.
+    const issued = opens.of(h.transcript).slice(1);
+    assert.ok(issued.length >= 1, `the Stop's own read ran: ${issued.length}`);
+    await committed(issued);
+    const replacement = path.join(h.dir, "replacement.jsonl");
+    await fs.writeFile(replacement,
+      priorHistory() + providerAiTitleRow("A title of the replacement file"), "utf8");
+    await fs.rename(replacement, h.transcript);
+
+    // A's read lands now and rejects itself at commit, as it must. What it leaves
+    // behind is the QUEUED recovery — and that request was armed for A, so it cannot
+    // be spent on the file that replaced it: no new boundary ever named that file.
+    parked.release();
+    await settle(250);
+    assert.deepEqual(titles.calls, [],
+      "the queued recovery neither publishes the old file's rows nor adopts the replacement's");
+  } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("title: a Stop whose barrier sizes a replaced file arms no title read of that replacement", async () => {
+  const workspace = await makeWorkspace();
+  const titles = titleRecorder();
+  const f = await lateWatchTitleHarness(workspace, titles, priorHistory());
+  f.h.hook("UserPromptSubmit", { prompt_id: "prompt-1" });
+
+  // The bound path now holds a DIFFERENT file. This run's scan cursor and file
+  // identity still describe the file it actually scanned.
+  const before = await fs.stat(f.h.transcript);
+  const replacement = path.join(f.h.dir, "replacement.jsonl");
+  await fs.writeFile(replacement, priorHistory() + providerAiTitleRow("A replacement's title"), "utf8");
+  await fs.rename(replacement, f.h.transcript);
+  const after = await fs.stat(f.h.transcript);
+  assert.notEqual(after.ino, before.ino, "the same path, another file");
+
+  f.h.hook("Stop", { prompt_id: "prompt-1" });
+  await settle(150);
+
+  // A `Stop` sizes the bound path synchronously, and that one fresh stat is not
+  // evidence that the bytes behind the path are the transcript this run scanned, so
+  // the skipped bytes are never handed to the title lane over another file.
+  assert.equal(titles.calls.length, 0,
+    "the Stop's own stat alone never adopts a replacement's title");
+  assert.deepEqual(f.h.gaps, [], "and the barrier's own read is unchanged by this");
+
+  // The title lane still follows the file it is bound to, with its own fenced read
+  // taken AFTER a real boundary: the hook lane fails, this run's own admitted root
+  // hook proves the same conversation again, and that read — not the `Stop`'s stat —
+  // is what names the conversation. No title is cached across that boundary.
+  f.h.controller.acceptFailure({ backend: "claude", reason: "input-timeout" });
+  await settle(60);
+  f.h.hook("UserPromptSubmit", { prompt_id: "prompt-2" });
+  await settle(150);
+  assert.deepEqual(titles.calls, [{ conversationId: SESSION, title: "A replacement's title" }],
+    "the current file is titled by a read of it, never from a stale position");
+  f.h.controller.dispose();
 });
 
 test("#682: the root tool-request verdict names only applied root work of the proved conversation, never a stale-prompt edge", async () => {

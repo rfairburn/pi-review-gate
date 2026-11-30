@@ -1176,6 +1176,38 @@ for (const fallback of [true, false]) {
     });
   });
 
+  test(`an unreadable same-root Git index honors fallback ${mode}`, async (t) => {
+    await fixture(async (f) => {
+      await writeFile(join(f.root, "index.ts"), "before\n");
+      const baseline = await rawBaseline(f, "raw-before-unreadable-index");
+      const window = windowWith(f, baseline);
+      await f.git("init", "-q");
+      await f.git("add", "index.ts");
+      const indexPath = join(f.root, ".git", "index");
+      const originalIndex = await readFile(indexPath);
+      const stored = await storeFiles(f.agentDir);
+      const copy = fsp.copyFile;
+      let probe: string | undefined;
+      t.mock.method(fsp, "copyFile", async (...args: Parameters<typeof copy>) => {
+        if (String(args[0]) === indexPath) {
+          probe = dirname(String(args[1]));
+          throw Object.assign(new Error("fixture denied index copy"), { code: "EACCES" });
+        }
+        return copy(...args);
+      });
+      await writeFile(join(f.root, "index.ts"), "after\n");
+      const notices: string[] = [];
+      const output = await runReview({ cwd: f.root, request: "review the edit", before: baseline, config: f.config, window,
+        checkpointScope: f.scope, evidencePolicy: policy(fallback), notify: (message) => { notices.push(message); } });
+      await assertSettled(f, fallback, output, notices, { operation: "settlement_capture", reason: "capture_integrity" }, 0);
+      assert.ok(probe, "the index copy was attempted");
+      await assert.rejects(lstat(probe), { code: "ENOENT" });
+      assert.deepEqual(await storeFiles(f.agentDir), stored, "no after-checkpoint was published");
+      assert.equal(window.baseline, baseline);
+      assert.deepEqual(await readFile(indexPath), originalIndex, "the live index was untouched");
+    });
+  });
+
   test(`raw capture race at settlement capture settles as capture integrity (fallback ${mode})`, async (t) => {
     await fixture(async (f) => {
       await writeFile(join(f.root, "index.ts"), "before\n");

@@ -1246,8 +1246,9 @@ export function registerBackgroundShell(
       "syntax. Use this instead of the foreground shell tool for anything that takes minutes " +
       "(training, builds, installs, servers, watchers). Declare what is worth interrupting you for " +
       "in wake_on; you will be told automatically when it happens, so there is no need to poll " +
-      "the job in a loop. Check its status when you need the output or a decision, and keep the " +
-      "foreground available for other work.",
+      "for it. A status read is fine whenever it informs a decision, including a periodic one, and " +
+      "a harmless check is never a violation; keep blocking sleeps and waiting loops out of the " +
+      "foreground so interaction and other work stay available.",
     parameters: objectSchema({
       command: stringSchema("Shell command to run in the background"),
       label: stringSchema("Short name for this job, e.g. 'finetune'"),
@@ -1376,7 +1377,7 @@ export function registerBackgroundShell(
         `Started "${label}" as ${id} (pid ${proc.pid ?? "?"}); currently running.\n` +
           `${describeContainmentSelection(shellSelection)}` +
           `Future wake triggers (not current events): ${watchingSummary || "nothing"}.\n` +
-          `You will be notified automatically; there is no need to poll. A purposeful status read is fine.`,
+          `You will be notified automatically; there is no need to poll. A purposeful status read is fine, including a periodic one, and a harmless check is never a violation; keep blocking sleeps and waiting loops out of the foreground.`,
         false,
         shellResultDetails("ShellStart", {
           event: "started",

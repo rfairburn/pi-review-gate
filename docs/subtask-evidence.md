@@ -269,10 +269,11 @@ an invalid read mutates neither the task record nor the workspace, and an
 in-range index with a limit beyond the remaining entries (or a filtered read
 with no matches) is a valid clamped/empty result, not an error.
 
-Use `SubtasksWatch` for a deliberate future checkpoint when a state change matters
-(it returns immediately and arms one future checkpoint while work remains active; it
-never waits synchronously or rearms itself). A purposeful status check or background
-monitor is fine when it informs a decision; use evidence-mode `SubtasksInspect` when
-you need to understand *what happened* — locating a failure, checking whether a
-command result was observed versus merely claimed, reading reviewer findings, or
-confirming unlanded changes.
+Use `SubtasksWatch` for a future checkpoint when a state change matters (it returns
+immediately and arms one future checkpoint while work remains active; it does not wait
+synchronously or rearm itself, so arm it again whenever another check would be useful).
+A purposeful status check or background monitor is fine when it informs a decision, and
+so is checking on a cadence; use evidence-mode `SubtasksInspect` when you need to
+understand *what happened* — locating a failure, checking whether a command result was
+observed versus merely claimed, reading reviewer findings, or confirming unlanded
+changes.

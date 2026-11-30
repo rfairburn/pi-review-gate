@@ -172,8 +172,8 @@ export function lifecycleWakeGuidanceLine(): string {
     "The start/add result reports queued tasks.",
     `Quiet mode (the default) triggers orchestrator turns for each ${quietTurnWakeStateList()}, or other recovery-required task; Noisy mode additionally triggers ${interactive}.`,
     `${passiveStateList()} remain visible in SubtasksInspect and /subtasks-view but do not trigger turns.`,
-    "Completion and meaningful state changes arrive as notifications, so there is no need to poll for them; continue other useful work or yield. Keep waiting or repeated monitoring in the background, use a purposeful status check when it informs a decision, and do not treat a harmless check alone as a violation to correct.",
-    "Use SubtasksInspect only when a current diagnostic snapshot is independently useful for a decision.",
+    "Completion and meaningful state changes arrive as notifications, so you don't have to poll for them; continue other useful work or yield. Purposeful checks are fine whenever they inform a decision — periodic ones, a background monitor, and SubtasksWatch rearmed for a cadence are ordinary supervision — and a harmless check alone is never a violation to correct.",
+    "Use SubtasksInspect whenever a current diagnostic snapshot is useful for a decision, including on a cadence. Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available.",
   ].join(" ");
 }
 
@@ -188,13 +188,13 @@ export function synchronousLandingNotificationCarveOut(): string {
   return "Synchronous landings you trigger yourself (SubtasksForceMerge, SubtasksInterrupt interrupt_with_merge, or a gate cleared by your SubtasksMarkClean) are confirmed by their direct tool result instead of a separate completion notification; that result carries the group aggregate (complete verdict or not-yet-complete siblings plus top-off opportunity).";
 }
 
-/** Shared prompt-guidance sentence about terminal wakes versus passive polling. */
+/** Shared prompt-guidance sentence about terminal wakes and permitted check-ins. */
 export function terminalWakeGuidanceLine(): string {
   return [
     "Each task completion, failure, and critical conflict triggers a model notification.",
     synchronousLandingNotificationCarveOut(),
     `Ordinary ${NOISY_INTERACTIVE_WAKE_STATES.map((state) => state.label.toLowerCase()).join("/") } transitions do so only in noisy mode.`,
-    "Use SubtasksInspect when you need current status or diagnostics; a purposeful check is fine — prefer event notifications when sufficient, and move repeated monitoring to the background to keep the foreground responsive.",
+    "Use SubtasksInspect when you need current status or diagnostics; purposeful checks are fine, including periodic ones — notifications mean you don't have to poll, not that you must not. Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available.",
   ].join(" ");
 }
 
@@ -464,7 +464,7 @@ export function formatWatchEvent(inspections: SubtaskWatchInspectionSnapshot[], 
     inspections.length === 1
       ? `The requested one-shot checkpoint for execution ${inspections[0]!.executionId} is due while work remains active.`
       : `${inspections.length} requested one-shot subtask checkpoints became due together while work remains active.`,
-    "This is a deliberate checkpoint, not a completion or failure event. Act only if the snapshot warrants it; call SubtasksWatch again to request another checkpoint.",
+    "This is a deliberate checkpoint, not a completion or failure event. Act on it only if what the snapshot shows warrants it; a check-in alone is never a reason to steer or correct a worker. Call SubtasksWatch again to arm the next checkpoint — checkpoints on a cadence are fine.",
   ];
   const now = Date.now();
   for (const inspection of inspections) {

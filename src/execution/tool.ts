@@ -116,7 +116,7 @@ const SHARED_PROMPT_GUIDELINES = [
   "Use SubtasksAdd to top off a running execution without waiting for slower tasks.",
   "Each task captures main independently when dispatched and lands independently when accepted.",
   "Use SubtasksInspect for durable state and recent activity; artifact paths permit deeper rg-based investigation.",
-  "Use SubtasksWatch only when a future one-shot checkpoint would be decision-relevant. It returns immediately, replaces any prior watch for that execution, cancels when an earlier completion/failure/conflict/recovery event arrives, and must be explicitly rearmed after firing. It arms one future checkpoint, not a recurring heartbeat.",
+  "SubtasksWatch returns immediately, replaces any prior watch for that execution, cancels when an earlier completion/failure/conflict/recovery event arrives, and fires at most once — so call it again to arm the next checkpoint. Checking in on a cadence is ordinary supervision: rearming a watch for each planned check-in, inspecting at intervals, and steering when what you see warrants it are all fine, and a check-in alone is never a violation to correct. What costs interaction and other useful work is a blocking foreground sleep or waiting loop, not a watch or a periodic check.",
   "Use SubtasksSteer for queued, starting, or live tasks: queued steering is durably incorporated before startup and live steering uses the executor transport.",
   "SubtasksSteer accepts an optional interrupt boolean: true interrupts the task's active executor turn first and delivers the instructions to the same task and workspace without cancelling, landing, or terminating it; omitted or false preserves normal steering. If the adapter cannot interrupt an in-flight turn, the request reports a concrete unsupported status instead of claiming interruption.",
   "Steering wins over review: a steer received while reviewing interrupts that review, resumes the executor with the changed request, and reviews the replacement result.",
@@ -140,7 +140,7 @@ function toolDescription(action: Action): string {
     case "inspect":
       return "Inspect durable execution-subtask state, recent activity, live controls, and artifact locations for an explicitly named task; taskId is required.";
     case "watch":
-      return "Request one future one-shot checkpoint if an execution is still active after a specified duration.";
+      return "Arm one future checkpoint that fires at most once if an execution is still active after a specified duration; it replaces any prior watch for that execution and an earlier actionable event cancels it. Call it again after it fires to arm the next checkpoint, so checkpoints on a cadence are fine.";
     case "continue":
       return "Continue a stopped background subtask from its verified checkpoint, optionally using an explicit reattachment bundle. Explicit inPlace: true instead continues a stopped execute task without a verified checkpoint in its exact retained worktree.";
     case "steer":
@@ -158,8 +158,8 @@ function toolPromptSnippet(action: Action): string {
   switch (action) {
     case "start": return "Start bounded background implementation work with SubtasksStart.";
     case "add": return "Top off an existing background execution with SubtasksAdd.";
-    case "inspect": return "Use SubtasksInspect for a decision-relevant diagnostic snapshot; purposeful checks are fine, and prefer event notifications when sufficient, moving repeated monitoring to the background to keep the foreground responsive.";
-    case "watch": return "Use SubtasksWatch for one deliberate future checkpoint; it is one-shot and must be explicitly rearmed.";
+    case "inspect": return "Use SubtasksInspect for a decision-relevant diagnostic snapshot; purposeful checks are fine, including periodic ones, and event notifications mean you don't have to poll. Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available.";
+    case "watch": return "Use SubtasksWatch for a deliberate future checkpoint; it fires at most once, so call it again after it fires to arm the next one — checkpoints on a cadence are fine.";
     case "continue": return "Resume stopped work from a verified checkpoint with SubtasksContinue.";
     case "steer": return "Change queued or in-flight work with SubtasksSteer, optionally interrupting the active turn first (interrupt: true); steering supersedes review.";
     case "interrupt": return "Stop work with SubtasksInterrupt and choose the requested landing semantics explicitly.";
@@ -1585,7 +1585,7 @@ export class ExecutionToolManager {
           const subscription = this.controller.watch(normalized.executionId, normalized.afterMs!);
           const replacement = subscription.replaced ? " It replaced the prior watch for this execution." : "";
           return result(
-            `SubtasksWatch armed for ${subscription.executionId}; if work is still active after ${formatDuration(subscription.afterMs)}, one checkpoint notification will trigger a turn.${replacement} An earlier completion, failure, conflict, or recovery notification cancels it. There is no need to poll while it is armed. Call SubtasksWatch again after it fires if another checkpoint is useful.`,
+            `SubtasksWatch armed for ${subscription.executionId}; if work is still active after ${formatDuration(subscription.afterMs)}, one checkpoint notification will trigger a turn.${replacement} An earlier completion, failure, conflict, or recovery notification cancels it. There is no need to poll while it is armed, and checking in anyway is fine. Call SubtasksWatch again after it fires to arm the next checkpoint — checkpoints on a cadence are normal supervision.`,
             { action: "watch", ...subscription },
             false,
           );
@@ -2205,7 +2205,7 @@ function backgroundResult(
   // #805: never promise turns this conversation cannot receive.
   const notificationContract = deliveryUnavailable
     ? notificationDeliveryUnavailableProse()
-    : `${notificationModeContractProse(notificationMode, successVerb)} Internal progress stays available in SubtasksInspect and /subtasks-view without triggering turns. Completion and meaningful state changes arrive as notifications, so there is no need to poll for them; continue other useful work or yield. A purposeful SubtasksInspect or background monitor is fine when it informs a decision, and a harmless status check alone is not a violation to correct; avoid a timer, sleep job, or tight repeated inspect loop that occupies the foreground.`;
+    : `${notificationModeContractProse(notificationMode, successVerb)} Internal progress stays available in SubtasksInspect and /subtasks-view without triggering turns. Completion and meaningful state changes arrive as notifications, so you don't have to poll for them; continue other useful work or yield. Purposeful checks are fine: periodic SubtasksInspect and a background monitor are ordinary supervision, as is SubtasksWatch rearmed for a cadence when SubtasksWatch is available, and a harmless status check alone is never a violation to correct. Keep blocking sleeps and waiting loops out of the foreground so interaction and other work stay available.`;
   const scheduling = inspection.scheduling;
   const schedulingSummary = action === "start" || action === "add"
     ? ` Scheduler at acceptance: ${scheduling.dispatchAssigned} task(s) assigned and starting, ${scheduling.dispatchPending} still pending dispatch; ${scheduling.activeWorkers}/${scheduling.configuredWorkerLimit} global workers and ${scheduling.activePoolLeases}/${scheduling.configuredPoolCapacity} executor-pool slots are occupied; ${scheduling.estimatedImmediatelyAvailableSlots} slot(s) appear immediately available. Assignment is not proof that executor startup has completed.`

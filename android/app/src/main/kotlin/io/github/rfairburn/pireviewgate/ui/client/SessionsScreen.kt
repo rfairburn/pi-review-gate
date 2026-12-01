@@ -104,6 +104,7 @@ import io.github.rfairburn.pireviewgate.core.client.ui.sessionCountStatusRole
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionDragEdgeScroll
 import io.github.rfairburn.pireviewgate.core.client.ui.sessionDragHover
 import io.github.rfairburn.pireviewgate.core.client.ui.style
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteNativePersistence
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterWire
@@ -1002,13 +1003,22 @@ private fun callbacksChipText(callbacks: SessionCardCallbacks, theme: SessionSta
     )
 
 /**
- * Every current owner fact for one row except the durable roster slot.
+ * The expanded owner facts for one row, beneath the card's still-visible summary.
  *
- * Nothing else is summarised away: workspace, live process, busy and pending-input
- * observations, the input surface, both ownership counts and both activity-intent
- * counts, exit code, error text, and the native identity with its epoch, name, and
- * persistence. Absences are spelled out instead of blanked. The roster slot is an
- * internal presentation identity and is not rendered on the card.
+ * Drawn: owner label, workspace, live process, busy and pending-input observations,
+ * the input surface, both ownership counts and both activity-intent counts, exit
+ * code, error text, the provider when known, the native identity with its epoch,
+ * name, and persistence, and the full delivered activity list. Unknown observations
+ * and missing native identity or activity are spelled out instead of blanked.
+ *
+ * A degraded callback-delivery episode (#822) adds one `Callback delivery` fact
+ * with the exact, uncapped missed-event count, including zero; it is derived from
+ * the same delivered metadata as the summary chip, which keeps its capped text.
+ * Without that fact no row is drawn, and absence never claims callbacks work.
+ *
+ * Not repeated here: the lifecycle, which the summary chip already shows. Not
+ * rendered at all: internal identities such as the row id and the durable roster
+ * slot, which are presentation and action keys rather than owner facts.
  */
 @Composable
 private fun SessionDetails(row: SessionUiState) {
@@ -1029,6 +1039,15 @@ private fun SessionDetails(row: SessionUiState) {
     FactRow(stringResource(R.string.fact_background_shells), countOrUnknown(metadata.backgroundShells))
     FactRow(stringResource(R.string.fact_active_tasks), countOrUnknown(metadata.activeTasks))
     FactRow(stringResource(R.string.fact_active_shells), countOrUnknown(metadata.activeShells))
+    // The exact delivered count, never the summary chip's 9999+ cap; zero is spelled out.
+    metadata.callbackDelivery
+        ?.takeIf { it.state == RemoteCallbackDeliveryState.DEGRADED }
+        ?.let { delivery ->
+            FactRow(
+                stringResource(R.string.fact_callback_delivery),
+                stringResource(R.string.session_card_callbacks_down_missed, delivery.undelivered.toString()),
+            )
+        }
     FactRow(
         stringResource(R.string.fact_exit_code),
         metadata.exitCode?.let { it.toInt().toString() } ?: stringResource(R.string.value_unknown),

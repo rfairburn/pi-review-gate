@@ -66,8 +66,8 @@ import org.junit.runner.RunWith
  * never an error status — while the count chips' surface, label, wording, and
  * non-interactivity stay neutral. A degraded callback-delivery row (#822) adds one
  * neutral-labeled "callbacks down" line painted like the red count band, and only
- * while the owner reports it. Invented component inputs only; fixtures are local
- * to this file.
+ * while the owner reports it; its expanded details add the exact, uncapped count.
+ * Invented component inputs only; fixtures are local to this file.
  */
 @RunWith(AndroidJUnit4::class)
 class SessionCardStatusComponentTest {
@@ -589,5 +589,70 @@ class SessionCardStatusComponentTest {
         // The sibling keeps its own line unchanged.
         compose.onNode(hasText("callbacks down · 5 missed") and hasAnyAncestor(card("Status callbacks-sibling")))
             .performScrollTo().assertIsDisplayed()
+    }
+
+    /**
+     * Show details adds one `Callback delivery` fact with the exact, uncapped count —
+     * zero included — while the capped summary chip stays visible above it; both
+     * derive from the same delivered metadata. Clearing that metadata removes the chip
+     * and the fact together and leaves every other text of the expanded card
+     * unchanged. One card carries every state, so no assertion depends on a lazy list
+     * keeping a second expanded card composed.
+     */
+    @Test fun expandedDetailsShowExactCallbackCountBesideCappedSummary() {
+        val id = "callbacks-exact"
+        val base = row(id, activeTasks = 2, activeShells = 1, activity = listOf("Ready"))
+        fun withDelivery(delivery: RemoteCallbackDelivery?) =
+            base.copy(metadata = base.metadata.copy(callbackDelivery = delivery))
+        fun deliver(delivery: RemoteCallbackDelivery?) {
+            compose.runOnIdle { shown = listOf(withDelivery(delivery)) }
+            compose.waitForIdle()
+        }
+        fun inCard(text: String) = compose.onNode(hasText(text) and hasAnyAncestor(card("Status $id")))
+        fun countInCard(text: String) = compose.onAllNodes(
+            hasText(text) and hasAnyAncestor(card("Status $id")),
+        ).fetchSemanticsNodes().size
+
+        show(listOf(withDelivery(degraded(10_000))))
+        reveal("Status $id")
+
+        // Collapsed: the summary chips only, with no details fact.
+        inCard("callbacks down · 9999+ missed").assertIsDisplayed()
+        assertEquals(0, countInCard("Callback delivery"))
+        assertEquals(0, countInCard("down · 10000 missed"))
+
+        inCard("Actions").performClick()
+        compose.onNodeWithText("Show details").performClick()
+        compose.waitForIdle()
+
+        // Expanded: capped summary and exact details value at the same time.
+        inCard("callbacks down · 9999+ missed").performScrollTo().assertIsDisplayed()
+        inCard("Callback delivery").performScrollTo().assertIsDisplayed()
+        inCard("down · 10000 missed").performScrollTo().assertIsDisplayed()
+        val over = cardTexts("Status $id")
+        assertEquals(1, over.count { it == "callbacks down · 9999+ missed" })
+        assertEquals(1, over.count { it == "Callback delivery" })
+        assertEquals(1, over.count { it == "down · 10000 missed" })
+        assertTrue(over.none { it.contains("9999 missed") || it.contains("callbacks down · 10000") })
+
+        // Zero: the summary still says only "down"; details spell out the exact zero.
+        deliver(degraded(0))
+        inCard("callbacks down").performScrollTo().assertIsDisplayed()
+        inCard("Callback delivery").performScrollTo().assertIsDisplayed()
+        inCard("down · 0 missed").performScrollTo().assertIsDisplayed()
+        val zero = cardTexts("Status $id")
+        assertEquals(
+            (over - "callbacks down · 9999+ missed" - "down · 10000 missed" + "callbacks down" + "down · 0 missed")
+                .sorted(),
+            zero,
+        )
+        assertTrue(zero.none { it == "callbacks down · 0 missed" })
+
+        // Cleared: both views go, every neighbouring fact of the still-expanded card stays.
+        deliver(null)
+        val after = cardTexts("Status $id")
+        assertEquals(over - "callbacks down · 9999+ missed" - "Callback delivery" - "down · 10000 missed", after)
+        assertTrue(after.none { it.contains("callbacks down") || it == "Callback delivery" || it.contains("missed") })
+        inCard("Workspace").performScrollTo().assertIsDisplayed()
     }
 }

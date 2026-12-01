@@ -24,7 +24,8 @@
     <!--
       Callback delivery (#822): drawn only while the owner reports a degraded
       episode. The label stays neutral; the value is painted like a 7+ count.
-      %1$s is the missed-event count, already capped at 9999+.
+      %1$s is the missed-event count: capped at 9999+ on the summary chip, exact
+      (including 0) in the expanded Callback delivery fact.
     -->
     <string name="session_card_callbacks_label">callbacks</string>
     <string name="session_card_callbacks_down">down</string>

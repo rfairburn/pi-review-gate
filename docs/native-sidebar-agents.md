@@ -1290,7 +1290,8 @@ row's session card shows one extra line under its background counts:
 the value in the same red as a busy activity count. The line is part of the
 row, so a viewer on another host that supports it shows it on the remote card
 too, and the Android client shows the same line, with the same red value, on
-its session card; an older viewer shows the card without it. Every
+its session card, and its expanded details add a `Callback delivery` fact with
+the exact missed-event count; an older viewer shows the card without it. Every
 managed or session tool result in that conversation ends with a short notice
 that callback delivery is degraded, when it stopped, its reason code, and how
 many events were missed. A later send that reaches the conversation ends the

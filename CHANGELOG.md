@@ -27,8 +27,11 @@ dates.
   neutral and the value is painted in the same red as a busy background count.
   The line disappears when the owner's metadata clears the episode, and a row
   without the fact, including every row from an older owner that does not
-  offer it, shows the card exactly as before. The card's other content,
-  details, actions, and input are unchanged.
+  offer it, shows the card exactly as before. While the episode lasts, Show
+  details also lists a `Callback delivery` fact with the exact number of
+  missed events, uncapped and including zero (`down · 0 missed`), beneath the
+  still-visible capped line; it clears together with the line. The card's
+  other content, other details, actions, and input are unchanged.
 
 ## [0.1.0-dev.358]
 

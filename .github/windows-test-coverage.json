@@ -50,6 +50,28 @@
       "triage": "b",
       "reason": "Parent checkpoint and landed review cases are platform-neutral except for a raw directory permission fixture that skips on win32."
     },
+    "tests/background-controller-lifecycle.test.ts": {
+      "triage": "a",
+      "reason": "The launch-rejection case runs the fault-scenario Node executor on native Windows, requires a real landing, and verifies that a later launch rejection preserves it.",
+      "nativeCases": ["launch rejection never regresses a terminal state even with a pending interruption mode"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^launch rejection never regresses a terminal state even with a pending interruption mode$"]
+        }
+      ]
+    },
+    "tests/background-controller-owner-transition.test.ts": {
+      "triage": "a",
+      "reason": "The crossed force-merge case launches and interrupts the shared Node executor on native Windows before checking that the merge drains under its original owner.",
+      "nativeCases": ["a force-merge that crossed into the workspace drains under its owner before a restore installs the next owner's same-root gate (#682)"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a force-merge that crossed into the workspace drains under its owner before a restore installs the next owner\\x27s same-root gate \\(#682\\)$"]
+        }
+      ]
+    },
     "tests/background-controller-persistence.test.ts": {
       "triage": "b",
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."

@@ -546,6 +546,19 @@ jobs:
       - name: Agentic reviewer adapters (native .cmd fixtures)
         timeout-minutes: 5
         run: node --test dist-test/tests/agentic-reviewer-adapters.test.js
+      - name: Controller interrupted force-merge ownership handoff (native)
+        # The manifest parser strips quotes, so match the title's apostrophe with \x27.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^a force-merge that crossed into the workspace drains under its owner before a restore installs the next owner\x27s same-root gate \(#682\)$"
+          dist-test/tests/background-controller-owner-transition.test.js
+      - name: Controller landed outcome after launch rejection (native)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^launch rejection never regresses a terminal state even with a pending interruption mode$"
+          dist-test/tests/background-controller-lifecycle.test.js
       - name: Fresh execute dispatch after cloning into the workspace (native)
         # Use real Git for Windows, whose top-level spelling differs from Node's.
         timeout-minutes: 8

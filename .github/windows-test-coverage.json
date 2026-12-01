@@ -6,6 +6,17 @@
       "triage": "b",
       "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
     },
+    "tests/agentic-reviewer-adapters.test.ts": {
+      "triage": "a",
+      "reason": "Four real reviewer adapter cases launch native .cmd fixtures; the sandbox preflight resolves an absolute extensionless codex spelling through PATHEXT and stops before a reviewer turn.",
+      "nativeCases": [
+        "CodexCliAdapter runs with read-only sandbox and review bundle access",
+        "CodexCliAdapter reports a read-only sandbox startup failure explicitly",
+        "CodexCliAdapter preflights the platform sandbox before spending a reviewer turn",
+        "ClaudeCliAdapter limits reviewers to read-only tools, exposes the bundle, and retains its session"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/android-native-acceptance-child-resize.test.ts": {
       "triage": "a",
       "reason": "The real PTY resize and owned-child teardown exercise the pinned Windows ConPTY implementation and its native exit notification.",

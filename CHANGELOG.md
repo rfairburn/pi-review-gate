@@ -15,6 +15,16 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.363]
+
+### Tests
+
+- **Agentic reviewer adapters on native Windows (#833):** the four Codex and
+  Claude adapter integration cases now run in Windows CI using native `.cmd`
+  fixtures. The Codex preflight case verifies that a failed sandbox probe is
+  the only invocation, so no reviewer turn starts. POSIX launch fixtures and
+  product behavior are unchanged.
+
 ## [0.1.0-dev.362]
 
 ### Tests

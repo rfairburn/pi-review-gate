@@ -6,6 +6,12 @@
       "triage": "b",
       "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
     },
+    "tests/android-native-acceptance-child-resize.test.ts": {
+      "triage": "a",
+      "reason": "The real PTY resize and owned-child teardown exercise the pinned Windows ConPTY implementation and its native exit notification.",
+      "nativeCases": ["the owned child repaints its own TTY when the real PTY resizes"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/application-command.test.ts": {
       "triage": "b",
       "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
@@ -121,6 +127,26 @@
         }
       ]
     },
+    "tests/browser-owned-process.test.ts": {
+      "triage": "a",
+      "reason": "A real Chromium tree must disappear after the owned force-close path while the test owner remains alive.",
+      "nativeCases": [
+        "real local Chromium hung graceful close forces owned process tree after five seconds with owner alive",
+        "a recorded descendant whose intermediate parent exited first is still verified, and a failed probe proves nothing"
+      ],
+      "invocations": [{
+        "job": "ci.yml#windows-shell", "filter": "full",
+        "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+      }]
+    },
+    "tests/browser-owner-death.test.ts": {
+      "triage": "a",
+      "reason": "The real owner, Chromium, and broker are observed through native process identity and socket settlement, not browser disconnect alone.",
+      "invocations": [{
+        "job": "ci.yml#windows-shell", "filter": "full",
+        "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+      }]
+    },
     "tests/capture-rejection-recovery.test.ts": {
       "triage": "c",
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
@@ -149,8 +175,10 @@
       ]
     },
     "tests/codex-stdin-error.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch only picks the fixture cleanup policy (L225, \"never claimed as a native-Windows cleanup assurance\")."
+      "triage": "a",
+      "reason": "The simulated stdin failure checks real adapter-owned child exit and pipe closure with Windows termination status. The three live-child POSIX fd 0 EPIPE cases skip on Windows; the unverified-live-child refusal control still runs.",
+      "nativeCases": ["Codex app-server simulated stdin failure latches before turn-wait registration and stops every post-latch input write (#268)"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/codex-terminal-cancellation.test.ts": {
       "triage": "c",

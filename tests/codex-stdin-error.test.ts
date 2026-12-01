@@ -16,6 +16,22 @@ import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl } from "..
 // the resulting async Writable EPIPE has no listener and crashes the host;
 // on the fix it must settle through the existing failed executor outcome.
 //
+// Platform applicability of that rendezvous (#876): "the child closes fd 0 and
+// the parent's next stdin write then fails asynchronously with EPIPE" is a
+// POSIX kernel behavior, so the three fd0 fixtures below are POSIX-only.
+// Measured natively on Windows (Node 26, disposable owned Job): the child's
+// `closeSync(0)` succeeds while it stays alive, the parent's awaited write
+// callback completes with no error, no stdin 'error' event ever arrives, and
+// the child is still alive — so nothing latches, the outstanding turn wait runs
+// to the scenario's own bounded guard, and the finally-path cleanup then fails
+// closed exactly as designed (Windows cannot verify a live child's cwd, so it
+// sends no signal and retains the fixture root). That chain — a guard timeout
+// followed by an unverified-identity cleanup receipt, not a product defect — is
+// the #833 symptom. Skipping those three fixtures on Windows removes no
+// coverage: the portable simulated latch oracle below runs natively on Windows
+// and asserts that platform's real adapter teardown, and the Windows cleanup
+// refusal stays asserted process-free at the end of this file.
+//
 // Hardened finally-path owned-child cleanup (fixture-only, #268): the child's
 // identity is captured at spawn time — the actual handle, its initial pid, the
 // process-group id, the launched cwd, and this fixture's own exit AND close
@@ -45,7 +61,11 @@ import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl } from "..
 //
 // Fourth case — simulated #268 latch oracle (test-only, deliberately NOT
 // kernel evidence): the three cases above close the child's real stdin read
-// side and rely on the kernel EPIPE. This case spawns a healthy owned child
+// side and rely on the kernel EPIPE, so they are POSIX-only. This case is the
+// portable transport-latch control and runs on every platform, including native
+// Windows, where the adapter terminates its own live child with
+// `taskkill /T /F` (numeric exit status, no signal) instead of the POSIX
+// process-group SIGTERM. It spawns a healthy owned child
 // that never closes anything, and at the adapter's public synchronous
 // onLiveControl boundary — the one instant where every startup RPC has
 // resolved and run() has not yet registered its turn wait — the fixture
@@ -55,6 +75,42 @@ import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl } from "..
 // evidence (no reply to a post-latch server request, no steering write)
 // rather than an incidental dead-stream refusal, and the not-yet-registered
 // turn wait can only settle through the latched transport state.
+
+/** The exit status Node reports for a settled child, as asserted by these fixtures. */
+interface ChildExitExpectation {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
+/**
+ * How a child the adapter terminated itself settles, per platform.
+ *
+ * POSIX: the adapter signals the child's own detached process group
+ * (`terminateProcessTree` → `process.kill(-pid, "SIGTERM")`), so the close
+ * carries `code: null, signal: "SIGTERM"`.
+ * Windows: there is no process-group handle and no signal delivery at all. The
+ * same owned-child teardown runs `taskkill /PID <pid> /T /F`, which
+ * force-terminates the live root, and TerminateProcess's status surfaces as an
+ * ordinary exit code (1) with no signal. Both spellings are the same guarantee
+ * — the adapter terminated its own child and this fixture observed that child's
+ * actual close on the captured handle — so the portable latch oracle asserts one
+ * shared expectation per platform instead of POSIX-only signal semantics.
+ */
+const TERMINATED_BY_ADAPTER: ChildExitExpectation = process.platform === "win32"
+  ? { code: 1, signal: null }
+  : { code: null, signal: "SIGTERM" };
+
+/**
+ * Skip option for the fixtures whose mechanism IS the POSIX fd0/EPIPE kernel
+ * behavior. Only the platform branch is classified: on POSIX these run exactly
+ * as before with unchanged assertions, and Windows keeps its transport-latch
+ * coverage from the simulated oracle plus the process-free refusal stub below.
+ */
+const POSIX_ONLY_FD0 = {
+  skip: process.platform === "win32"
+    ? "POSIX fd0/EPIPE kernel rendezvous: measured on Windows, closeSync(0) in a live child produces no parent-side write error (write callback succeeds, no stdin 'error' event, child stays alive), so this scenario can only reach its bounded guard and then fail closed on the unqueryable live cwd. The simulated latch oracle and the process-free win32 refusal stub keep the Windows coverage."
+    : false,
+};
 
 // ===== prg268-probe-extract:begin =====
 
@@ -441,7 +497,7 @@ function failPendingOwnedChildCleanup(primaryError: unknown, cleanup: OwnedChild
   throw new Error(message);
 }
 
-test("Codex app-server stdin EPIPE settles as a failed executor outcome without crashing the host (#268)", async () => {
+test("Codex app-server stdin EPIPE settles as a failed executor outcome without crashing the host (#268)", POSIX_ONLY_FD0, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-stdin-epipe-"));
   let cleanup: OwnedChildCleanupReceipt | undefined;
   let cleanupBarrier: StdinClosedBarrier | undefined;
@@ -529,7 +585,7 @@ test("Codex app-server stdin EPIPE settles as a failed executor outcome without 
   }
 });
 
-test("Codex app-server stdin EPIPE settles an in-flight turn wait and pending RPC work (#268)", async () => {
+test("Codex app-server stdin EPIPE settles an in-flight turn wait and pending RPC work (#268)", POSIX_ONLY_FD0, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-stdin-epipe-turn-"));
   let cleanup: OwnedChildCleanupReceipt | undefined;
   let cleanupBarrier: StdinClosedBarrier | undefined;
@@ -627,7 +683,7 @@ test("Codex app-server stdin EPIPE settles an in-flight turn wait and pending RP
   }
 });
 
-test("Codex app-server stdin EPIPE between turn-start resolution and turn-wait registration settles without stranding work (#268)", async () => {
+test("Codex app-server stdin EPIPE between turn-start resolution and turn-wait registration settles without stranding work (#268)", POSIX_ONLY_FD0, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-stdin-epipe-late-"));
   let cleanup: OwnedChildCleanupReceipt | undefined;
   let cleanupBarrier: StdinClosedBarrier | undefined;
@@ -737,8 +793,9 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
   // public stdin 'error' listener the adapter installs, and the public stdout
   // consumer. No private constructor or field is touched, no global Promise is
   // patched, and this fixture itself issues no OS signal — the child is
-  // settled by the adapter's own SIGTERM path exactly like the three natural
-  // kernel-EPIPE cases above (the shared settleOwnedChild observes it).
+  // settled by the adapter's own teardown path (process-group SIGTERM on POSIX,
+  // `taskkill /T /F` on Windows) exactly like the three natural kernel-EPIPE
+  // cases above (the shared settleOwnedChild observes it).
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-stdin-latch-"));
   let cleanup: OwnedChildCleanupReceipt | undefined;
   let latchChild: StdinCountingChildBarrier | undefined;
@@ -870,13 +927,22 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
       // and no teardown write.
       assert.equal(barrier.stdinWriteCount(), oracle.writesAtLatch, "no input write may be attempted after the latch");
 
-      // The owned child was settled exactly once by the adapter's own SIGTERM
-      // termination path (never by this fixture).
+      // The owned child was settled exactly once by the adapter's own teardown
+      // path — process-group SIGTERM on POSIX, `taskkill /T /F` on Windows —
+      // and never by this fixture. The fixture's own close observation on the
+      // captured handle is the settlement authority here: the adapter's reported
+      // exit alone would not prove the child actually closed.
       assert.ok(barrier.captured.pid !== undefined, "the wrapper must have observed the real spawned child");
       assert.equal(exits.length, 1, "the owned child exit must be settled exactly once through onProcessExit");
       assert.equal(exits[0]!.pid, barrier.captured.pid);
-      assert.equal(exits[0]!.code, null);
-      assert.equal(exits[0]!.signal, "SIGTERM");
+      assert.equal(exits[0]!.code, TERMINATED_BY_ADAPTER.code, "the adapter's own termination must surface the platform's real exit code");
+      assert.equal(exits[0]!.signal, TERMINATED_BY_ADAPTER.signal, "the adapter's own termination must surface the platform's real signal");
+      assert.equal(barrier.captured.closeObserved, true, "this fixture must have observed the captured child handle's actual close");
+      assert.deepEqual(
+        { code: barrier.captured.code, signal: barrier.captured.signal },
+        TERMINATED_BY_ADAPTER,
+        "the close observed on the captured handle must carry the platform's real adapter-termination status",
+      );
     } finally {
       if (latchChild) {
         latchChild.restore();
@@ -885,8 +951,10 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
         cleanup = { settled: true, action: "no-child", detail: "setup failed before the spawn wrapper was installed; no owned child was ever created" };
       }
     }
-    // Finally-path cleanup must observe the child already settled by the
-    // adapter's SIGTERM path and must not signal anything new.
+    // Scenario termination stays distinct from cleanup: the adapter's teardown
+    // path settled the child (process-group SIGTERM on POSIX, `taskkill /T /F`
+    // on Windows), so the finally-path cleanup may only observe that already
+    // settled state and must not signal anything new of its own.
     assert.ok(
       cleanup !== undefined && cleanup.action === "already-settled",
       `finally-path cleanup must observe an already-settled owned child without signaling (${
@@ -894,8 +962,8 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
       })`,
     );
     if (cleanup !== undefined && cleanup.action === "already-settled") {
-      assert.equal(cleanup.code, null, "already-settled cleanup must report the observed exit code unchanged");
-      assert.equal(cleanup.signal, "SIGTERM", "already-settled cleanup must report the observed signal unchanged");
+      assert.equal(cleanup.code, TERMINATED_BY_ADAPTER.code, "already-settled cleanup must report the observed exit code unchanged");
+      assert.equal(cleanup.signal, TERMINATED_BY_ADAPTER.signal, "already-settled cleanup must report the observed signal unchanged");
     }
   } catch (error) {
     primaryError = error;

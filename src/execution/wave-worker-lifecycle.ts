@@ -58,6 +58,7 @@ import {
 import {
   captureObservedToolPathAfterStates,
   createEvidenceState,
+  evidenceEventsSince,
   rememberFinalAssistantSummaryText,
   recordReviewEvidenceNote,
   type EvidenceState,
@@ -1060,6 +1061,14 @@ export async function runWaveWorkerLifecycle(
       signal,
     });
   const { state: reviewState, window } = createWorkerReviewState();
+  // #831: this isolated execute lane alone opts into a rolling observed-event
+  // ledger. The admission limit stays 200 redacted events; what changes is that
+  // a correction's own newest observations replace the oldest retained ones
+  // instead of being discarded, so the reviewer of a correction can inspect the
+  // verification the correction actually ran. Runtime-only: it is never
+  // persisted, and Primary, InPlace, and native evidence keep their existing
+  // behavior.
+  window.evidence.observedEventRolling = true;
   if ("kind" in baseSnapshot) setReviewWindowCheckpointBaseline(reviewState, baseSnapshot);
   else setReviewWindowBaseline(reviewState, baseSnapshot);
   if (input.initialResult) {
@@ -2218,7 +2227,7 @@ export async function runWaveWorkerLifecycle(
     const activeExchange = window.activeExchange;
     if (toolMethod && activeExchange
       && (activeExchange.reviewResponseMode === "observation" || activeExchange.reviewResponseMode === "deferred")
-      && window.evidence.events.length === activeExchange.evidenceEventStart) {
+      && evidenceEventsSince(window.evidence, activeExchange.evidenceEventStart).length === 0) {
       delete activeExchange.reviewResponseMode;
     }
     currentResult = confirmResult;

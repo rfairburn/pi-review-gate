@@ -15,6 +15,25 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.366]
+
+### Fixed
+
+- **An isolated execute correction's own evidence reaches its reviewer (#831):**
+  once a worker's first exchange had filled the admitted 200 redacted observed
+  events, every later observation was discarded, so a correction's verification
+  command and result appeared in neither its review bundle nor the latest
+  exchange artifact and the reviewer could not see the check it had asked for.
+  The isolated execute lane now rolls that same window forward — the newest
+  observation replaces an older retained one, oldest first and attribution-free
+  ones before path-bearing ones — and the correction bundle focuses on that
+  bounded ledger instead of concatenating a first exchange with the latest one,
+  which could exceed the limit and on a first correction has no earlier exchange
+  to concatenate. The admitted event count, redaction, sticky truncation
+  wording, `requiresReview`, the per-overflow external-observation revision, and
+  the candidate map's prestate and after-state limits are unchanged, and
+  Primary, InPlace, and native evidence keep their existing behavior.
+
 ## [0.1.0-dev.365]
 
 ### Tests

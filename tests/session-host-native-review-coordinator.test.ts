@@ -2897,26 +2897,44 @@ test("a review the overall deadline cancelled is retried by the next Stop of the
   // The deadline notice promises the change "stays pending for a later turn".
   // That is only true while the timed-out turn spent nothing: the very next Stop
   // — with no new qualifying call — has to reach the reviewer again.
-  const harness = await createHarness({ liveReviewerDelay: true, reviewerDelayMs: 6_000, deadlineMs: 1_500 });
+  const deadlineMs = 1_500;
+  const harness = await createHarness({ liveReviewerDelay: true, reviewerDelayMs: 6_000, deadlineMs });
+  const deadlines: ControlledDeadline[] = [];
+  const start = (event: NativeReviewRequest) => {
+    const request = takeOverRequestDeadline(deadlineMs,
+      () => harness.coordinator.onReviewRequest(event, newAbortSignal().signal));
+    deadlines.push(request.deadline);
+    return request;
+  };
+  const guard = hangGuard("retry after review deadline", 30_000);
   try {
-    await harness.coordinator.onReviewRequest(ups("session-u6-deadline"), newAbortSignal().signal);
+    const armed = await guard.watch(start(ups("session-u6-deadline")).result);
+    assert.deepEqual(armed, { action: "allow" });
+    assert.equal((await harness.records()).length, 1, "the prompt captured the baseline before the write");
     await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
     harness.coordinator.noteToolActivity("session-u6-deadline", { toolName: "Write", readOnly: false });
 
-    const timedOut = await harness.coordinator.onReviewRequest(stop("session-u6-deadline"), newAbortSignal().signal);
+    // The fake reviewer records its call after stdin closes. Expire this Stop
+    // only once it has reached the reviewer, not after an assumed startup time.
+    const first = start(stop("session-u6-deadline"));
+    await guard.watch(waitFor(async () => (await harness.calls()) === 1, 20_000));
+    first.deadline.fire();
+    const timedOut = await guard.watch(first.result);
     assert.equal(timedOut.action, "allow");
     assert.match(timedOut.userMessage ?? "", /time limit/);
     assert.equal(await harness.calls(), 1, "the timed-out attempt reached the reviewer");
 
-    // The SAME window, no new tool call anywhere, and a fast reviewer from here
-    // on: the unreviewed change is still pending, so it is still reviewed.
+    // Same window, no new tool call. Leave the retry's deadline unfired so
+    // queue drain and reviewer startup cannot decide whether the retry passes.
     assert.ok(harness.setDelay, "the harness exposes a live reviewer delay");
     await harness.setDelay(0);
-    const retry = await harness.coordinator.onReviewRequest(stop("session-u6-deadline"), newAbortSignal().signal);
-    assert.equal(retry.action, "block", "a review that recorded no verdict spent no activity");
+    const retry = await guard.watch(start(stop("session-u6-deadline")).result);
+    assert.equal(retry.action, "block", `a review that recorded no verdict spent no activity (${JSON.stringify(retry)})`);
     assert.match(retry.userMessage ?? "", /passed/);
     assert.equal(await harness.calls(), 2, "the timed-out attempt and the retry each reached the reviewer");
   } finally {
+    for (const deadline of deadlines) deadline.release();
+    guard.done();
     await harness.dispose();
   }
 });

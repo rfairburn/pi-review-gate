@@ -26,6 +26,10 @@ dates.
   and persistence tests still check exact bytes. Windows CI runs the crossed
   force-merge ownership handoff and the post-landing launch rejection checks.
   Product behavior is unchanged.
+- **Native review retry witness (#833):** expire the first Stop only after the
+  fake reviewer starts, then leave the same-window retry's deadline unfired.
+  The test still requires a passing review on retry without another qualifying
+  tool call, without racing the 1.5-second fixture deadline.
 
 ## [0.1.0-dev.363]
 

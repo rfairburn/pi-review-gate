@@ -1,0 +1,557 @@
+import {
+  isBoundedEvidenceText,
+  MAX_OBSERVED_CONTENT_CHARS,
+  MAX_OBSERVED_PATH_LENGTH,
+  MAX_OBSERVED_PATHS_PER_EVENT,
+  MAX_OBSERVED_TOOL_EVENTS,
+  recordToolEventObservability,
+  type EvidenceEvent,
+} from "../evidence";
+import { isReviewableToolObservation } from "../review-evidence";
+import type { ActiveReviewExchange, ReviewWindow } from "../state";
+import { MAX_NATIVE_REVIEW_ID_BYTES } from "./native-review-hook-protocol";
+
+type Fragment = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
+
+/** Private, already bounded and sanitized provider projection; never a raw hook payload. */
+export interface NativeReviewToolObservation {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly toolId: string;
+  /** Observation classification only; never substitutes for the status activity gate. */
+  readonly readOnly: boolean;
+  readonly call?: Fragment;
+  readonly result?: Fragment;
+  readonly incomplete?: boolean;
+}
+
+export function isNativeObservationId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= MAX_NATIVE_REVIEW_ID_BYTES
+    && Buffer.byteLength(value, "utf8") <= MAX_NATIVE_REVIEW_ID_BYTES
+    && !/[\x00-\x1f\x7f-\x9f\u2028\u2029\uD800-\uDFFF]/u.test(value);
+}
+
+// Never evict a still-replayable identity. Exhaustion disables admission of
+// new scopes, not automatic review or responses on an already bound scope.
+export const MAX_NATIVE_OBSERVATION_SCOPES = 4096;
+// IDs are replay fences, not payload. Keep a separate bound across same-turn
+// responses so making room for current payload never re-admits an old ID.
+const MAX_NATIVE_TURN_TOOL_IDS = 4096;
+
+function boundedList(value: unknown, count: number, length: number): value is string[] {
+  return Array.isArray(value) && value.length <= count && value.every((item) => isBoundedEvidenceText(item, length));
+}
+
+/** Take ownership of the canonical display fields only. No filesystem or raw input handling. */
+function copyFragment(event: Fragment, phase: Fragment["phase"]): Fragment | undefined {
+  if (!event || event.phase !== phase) return undefined;
+  const errorPrefix = "error: ";
+  // Pi bounds the summary before prepending the result error prefix.
+  const summaryLimit = 1000 + (phase === "tool_result" && event.isError === true
+    && typeof event.summary === "string" && event.summary.startsWith(errorPrefix) ? errorPrefix.length : 0);
+  const detailLimit = phase === "tool_call" ? MAX_OBSERVED_CONTENT_CHARS : 50_000;
+  if (!isBoundedEvidenceText(event.toolName, 200) || !isBoundedEvidenceText(event.summary, summaryLimit)
+    || (event.adapter !== undefined && !isBoundedEvidenceText(event.adapter, 100))
+    || (event.observationId !== undefined && !isBoundedEvidenceText(event.observationId, 200))
+    || (event.detail !== undefined && !isBoundedEvidenceText(event.detail, detailLimit))
+    || (event.isError !== undefined && typeof event.isError !== "boolean")
+    || !boundedList(event.candidatePaths, MAX_OBSERVED_PATHS_PER_EVENT, MAX_OBSERVED_PATH_LENGTH)
+    || !boundedList(event.riskSignals, 100, 200)) return undefined;
+  return {
+    phase, toolName: event.toolName, summary: event.summary,
+    ...(event.adapter === undefined ? {} : { adapter: event.adapter }),
+    ...(event.observationId === undefined ? {} : { observationId: event.observationId }),
+    ...(event.detail === undefined ? {} : { detail: event.detail }),
+    ...(event.isError === undefined ? {} : { isError: event.isError }),
+    candidatePaths: [...event.candidatePaths], riskSignals: [...event.riskSignals],
+  };
+}
+
+const CALL = 1;
+const RESULT = 2;
+interface SeenTool {
+  // Undefined: an identity first seen in a gap, never eligible for replay.
+  readonly exchangeSequence?: number;
+  phases: number;
+  disqualified?: true;
+  reviewable?: true;
+}
+
+interface Interval {
+  readonly window: ReviewWindow;
+  readonly exchange: ActiveReviewExchange;
+  readonly turnId: string;
+  readonly tools: Map<string, SeenTool>;
+  readonly response: boolean;
+  readonly rollingPayload: boolean;
+  readonly staged: Fragment[];
+  state: "open" | "sealed" | "discarded";
+  incomplete: boolean;
+  overflow: boolean;
+  exactGap: boolean;
+  scopedGap: boolean;
+  lateGap: boolean;
+  retainedPair?: true;
+  sealedBoundary?: {
+    readonly intakeId: symbol;
+    readonly start: number;
+    readonly incomplete: boolean;
+    readonly overflow: boolean;
+    provisionalNotes?: string[];
+  };
+}
+
+interface SealedIntake {
+  readonly id: symbol;
+  readonly window: ReviewWindow;
+  readonly exchange: ActiveReviewExchange;
+  readonly staged: Fragment[];
+  incomplete: boolean;
+  overflow: boolean;
+}
+
+interface Cut {
+  readonly turnId?: string;
+  readonly interval?: Interval;
+  /** Bounded gap knowledge as of this cut, never updated by late arrivals. */
+  readonly gap: boolean;
+  /** Payload-free loss frozen for this Stop, independent of the fragment intake. */
+  readonly exactGap: boolean;
+  readonly scopedGap: boolean;
+  readonly reviewablePair: boolean;
+  /** ID-only replay protection and payload-free loss while a known prompt is arming. */
+  readonly opening?: {
+    readonly tools: Map<string, SeenTool>;
+    pending: boolean;
+    superseded?: true;
+    exactGap: boolean;
+    ambiguousGap: boolean;
+  };
+}
+
+/** One conversation's observation admission, never a router or an eligibility source. */
+export class NativeReviewObservations {
+  private interval?: Interval;
+  // A positively cut batch belongs to the exchange, not the provider prompt
+  // or the particular Stop promise. A cancelled request may never run prepare.
+  private sealed?: SealedIntake;
+  private latest?: Cut;
+  private gap = false;
+  /** IDs only, retained across windows until the turn is claimed or the conversation ends. */
+  private readonly earlyTools = new Map<string, { turnId: string; toolId: string }>();
+  private earlyToolsOverflow = false;
+
+  /** A live Codex steering prompt shares the armed exchange. It cannot open
+   * or revive a cut, or move the captured cutoff or the replay ledger. */
+  preservePrompt(turnId: string, window: ReviewWindow | undefined): Cut | undefined {
+    const interval = this.interval;
+    if (interval?.state !== "open" || interval.turnId !== turnId || interval.window !== window
+      || window.activeExchange !== interval.exchange || !interval.exchange.baseline) return undefined;
+    return { turnId, gap: false, exactGap: false, scopedGap: false, reviewablePair: false };
+  }
+
+  /** Freeze at hook receipt, before any queued or in-flight settlement can yield. */
+  cut(event: "UserPromptSubmit" | "Stop", turnId: string | undefined, stopHookActive?: boolean): Cut {
+    const interval = this.interval;
+    const matches = event === "Stop" && interval !== undefined && interval.turnId === turnId && interval.state !== "discarded"
+      && (!interval.response || stopHookActive === true);
+    if (interval?.state === "open") {
+      interval.state = matches ? "sealed" : "discarded";
+      if (matches) {
+        const sealed = this.intakeFor(interval.window, interval.exchange) ?? {
+          id: Symbol(), window: interval.window, exchange: interval.exchange, staged: [], incomplete: false, overflow: false,
+        };
+        interval.sealedBoundary = {
+          intakeId: sealed.id, start: sealed.staged.length, incomplete: sealed.incomplete, overflow: sealed.overflow,
+        };
+        sealed.incomplete ||= interval.incomplete || [...interval.tools.values()].some((tool) =>
+          tool.exchangeSequence === interval.exchange.sequence && tool.phases !== (CALL | RESULT));
+        sealed.overflow ||= interval.overflow;
+        sealed.staged.push(...interval.staged);
+        interval.staged.length = 0;
+        this.sealed = sealed;
+      } else {
+        this.gap = true;
+        interval.staged.length = 0;
+      }
+    } else if (!matches && interval !== undefined) {
+      // The earlier matching cut still owns its sealed intake if it is queued,
+      // but no new cut can claim it after an intervening mismatched boundary.
+      this.gap = true;
+      this.interval = undefined;
+    }
+    const cut: Cut = {
+      turnId, interval: matches ? interval : undefined, gap: this.gap,
+      exactGap: matches && interval.exactGap,
+      scopedGap: matches && (interval.scopedGap || interval.lateGap),
+      reviewablePair: matches && [...interval.tools.values()].some((tool) =>
+        tool.exchangeSequence === interval.exchange.sequence && tool.phases === (CALL | RESULT)
+        && tool.reviewable && !tool.disqualified),
+      ...(event === "UserPromptSubmit" && turnId !== undefined
+        ? { opening: { tools: new Map<string, SeenTool>(), pending: true, exactGap: false, ambiguousGap: false } } : {}),
+    };
+    // Keep this bounded fact until window close: a Stop might abort while
+    // queued, before any reviewer note can carry the gap.
+    this.latest = cut;
+    return cut;
+  }
+
+  /** A pending prompt owns its opening even before its interval can be armed. */
+  pendingPromptTurn(): string | undefined {
+    return this.latest?.opening?.pending ? this.latest.turnId : undefined;
+  }
+
+  /** Remember the proved replacement on the old cut even if busy becomes idle before its arm resumes. */
+  supersedePendingPrompt(): void {
+    const opening = this.latest?.opening;
+    if (opening?.pending) opening.superseded = true;
+  }
+
+  armedTurn(): string | undefined {
+    return this.interval?.state === "discarded" ? undefined : this.interval?.turnId;
+  }
+
+  ownsOtherTurn(turnId: string): boolean {
+    const owner = this.pendingPromptTurn() ?? this.armedTurn();
+    return owner !== undefined && owner !== turnId;
+  }
+
+  /** A workspace-only Stop has no observation authority. It must not replace
+   * a newer opening or discard an interval until its queue slot is admitted. */
+  deferUnmatchedStop(): { receipt: Cut; admit: () => void } {
+    const latest = this.latest;
+    const interval = this.interval;
+    return {
+      receipt: { gap: this.gap || interval !== undefined, exactGap: false, scopedGap: false, reviewablePair: false },
+      admit: () => {
+        if (this.latest === latest && this.interval === interval) this.cut("Stop", undefined);
+      },
+    };
+  }
+
+  /** Finalize before a later prompt can append to this intake. Only the revoked
+   * interval's tail is unowned; prior retryable batches and committed exchanges stay. */
+  discardRevokedStop(cut: Cut): void {
+    const interval = cut.interval;
+    const boundary = interval?.sealedBoundary;
+    const intake = this.sealed;
+    if (!interval || interval.state !== "sealed" || interval.window.activeExchange !== interval.exchange
+      || !boundary || !intake || intake.id !== boundary.intakeId) return;
+    intake.staged.splice(boundary.start);
+    intake.incomplete = boundary.incomplete;
+    intake.overflow = boundary.overflow;
+    const notes = interval.window.evidence.toolObservabilityNotes;
+    if (notes && boundary.provisionalNotes) {
+      for (const note of boundary.provisionalNotes) {
+        const index = notes.indexOf(note);
+        if (index >= 0) notes.splice(index, 1);
+      }
+    }
+    interval.state = "discarded";
+    interval.retainedPair = undefined;
+    interval.sealedBoundary = undefined;
+    this.gap = true;
+  }
+
+  abandonPrompt(cut: Cut): void {
+    if (cut !== this.latest) return;
+    cut.opening?.tools.clear();
+    this.latest = undefined;
+  }
+
+  canBindPrompt(cut: Cut): boolean {
+    return cut === this.latest && cut.opening !== undefined && !this.earlyToolsOverflow;
+  }
+
+  matchesStop(cut: Cut, window: ReviewWindow): boolean {
+    const interval = cut.interval;
+    // A cancelled invocation may already have moved this exact exchange into
+    // history. Its matching retry still owns the observation until replaced.
+    return interval?.window === window && interval.state === "sealed"
+      && (window.activeExchange !== undefined ? window.activeExchange === interval.exchange
+        : window.exchanges.at(-1)?.sequence === interval.exchange.sequence);
+  }
+
+  hasReviewablePair(cut: Cut, window: ReviewWindow): boolean {
+    if (!cut.reviewablePair || !this.matchesStop(cut, window)) return false;
+    const interval = cut.interval!;
+    return interval.retainedPair === true || (window.activeExchange === interval.exchange
+      && (this.intakeFor(window, interval.exchange)?.staged.length ?? 0) > 0);
+  }
+
+  openPrompt(cut: Cut, window: ReviewWindow | undefined, rollingPayload = false): void {
+    if (cut !== this.latest) return;
+    if (cut.opening) cut.opening.pending = false;
+    if (cut.turnId === undefined || !window?.baseline || !window.activeExchange?.baseline) return;
+    if (this.interval?.staged.length) {
+      this.gap = true;
+      this.interval.staged.length = 0;
+    }
+    this.retainOnlyActiveIntake(window);
+    // An overflow can hide an early ID for any new turn. Leave the review
+    // armed, but do not open observation admission on an uncertain scope.
+    this.interval = undefined;
+    if (this.earlyToolsOverflow) {
+      this.gap = true;
+      return;
+    }
+    const tools = cut.opening?.tools ?? new Map<string, SeenTool>();
+    let overflow = false;
+    for (const [key, early] of this.earlyTools) {
+      if (early.turnId !== cut.turnId) continue;
+      this.earlyTools.delete(key);
+      if (tools.has(early.toolId)) continue;
+      if (tools.size >= MAX_OBSERVED_TOOL_EVENTS) overflow = true;
+      else tools.set(early.toolId, { phases: 0 });
+    }
+    if (tools.size > 0 || overflow) this.gap = true;
+    if (!overflow) {
+      const interval = this.open(window, window.activeExchange, cut.turnId, tools, false, rollingPayload);
+      interval.exactGap = cut.opening?.exactGap ?? false;
+      interval.scopedGap = cut.opening?.ambiguousGap ?? false;
+      this.interval = interval;
+    }
+  }
+
+  openResponse(cut: Cut, window: ReviewWindow, exchange: ActiveReviewExchange): void {
+    const previous = cut.interval;
+    if (previous === undefined || previous !== this.interval || previous.window !== window || previous.state !== "sealed") return;
+    // Even if another cut is already queued, this delivered block consumed
+    // the old interval. That queued request cannot reopen its stale binding.
+    previous.state = "discarded";
+    previous.staged.length = 0;
+    this.retainOnlyActiveIntake(window);
+    if (cut !== this.latest || !window.baseline || window.activeExchange !== exchange || !exchange.baseline
+      || exchange.sequence <= previous.exchange.sequence) return;
+    this.interval = this.open(window, exchange, previous.turnId, previous.tools, true, previous.rollingPayload);
+    this.interval.scopedGap = previous.lateGap;
+  }
+
+  private open(window: ReviewWindow, exchange: ActiveReviewExchange, turnId: string, tools: Map<string, SeenTool>, response: boolean, rollingPayload: boolean): Interval {
+    return { window, exchange, turnId, tools, response, rollingPayload, staged: [], state: "open", incomplete: false, overflow: false,
+      exactGap: false, scopedGap: false, lateGap: false };
+  }
+
+  private makePayloadRoom(interval: Interval): boolean {
+    const { window, exchange } = interval;
+    const first = window.evidence.events[0];
+    if (!interval.rollingPayload || first?.exchangeSequence === undefined || exchange.evidenceEventStart === 0) return false;
+    const previous = window.exchanges.find(({ sequence }) => sequence === first.exchangeSequence);
+    if (!previous) return false;
+    // Retire one whole older exchange's live tool payload. The current cut
+    // keeps its own observations, and completed bundle files are immutable.
+    // Drop the completed exchange's in-memory copy too so correction focus
+    // cannot put the omitted payload back or grow beyond the event cap.
+    const count = window.evidence.events.slice(0, exchange.evidenceEventStart)
+      .filter(({ exchangeSequence }) => exchangeSequence === previous.sequence).length;
+    if (count === 0) return false;
+    window.evidence.events.splice(0, count);
+    previous.evidenceEvents = [];
+    exchange.evidenceEventStart -= count;
+    window.evidence.toolObservationsTruncated = true;
+    recordToolEventObservability(window.evidence, "Native review", { mode: "structured",
+      description: "Earlier exchange observations were omitted from current evidence to retain work from this exchange; prior review artifacts are unchanged." });
+    return true;
+  }
+
+  private intakeFor(window: ReviewWindow, exchange: ActiveReviewExchange | undefined): SealedIntake | undefined {
+    return this.sealed?.window === window && this.sealed.exchange === exchange ? this.sealed : undefined;
+  }
+
+  private retainOnlyActiveIntake(window: ReviewWindow): void {
+    if (!this.intakeFor(window, window.activeExchange)) this.sealed = undefined;
+  }
+
+  close(endConversation = false): void {
+    this.sealed = undefined;
+    if (this.interval) this.interval.staged.length = 0;
+    this.interval = undefined;
+    // A newer prompt already queued behind this closure can still arm the
+    // next window; its receipt is not permission to collect for the old one.
+    if (endConversation) {
+      this.latest = undefined;
+      this.earlyTools.clear();
+      this.earlyToolsOverflow = false;
+    }
+    this.gap = false;
+  }
+
+  noteGap(window: ReviewWindow | undefined, turnId: string | undefined): void {
+    const interval = this.interval;
+    const cut = this.latest;
+    const opening = cut?.opening;
+    if (opening !== undefined && opening.tools !== interval?.tools) {
+      if (turnId === undefined) opening.ambiguousGap = true;
+      else if (turnId === cut?.turnId) opening.exactGap = true;
+      return;
+    }
+    if (interval === undefined || interval.window !== window || !window.baseline
+      || (turnId !== undefined && turnId !== interval.turnId)) return;
+    if (interval.state === "open" && window.activeExchange === interval.exchange && interval.exchange.baseline) {
+      if (turnId === undefined) interval.scopedGap = true;
+      else interval.exactGap = true;
+    } else if (interval.state === "sealed" && turnId !== undefined) {
+      // Do not change the sealed intake or the cut that owns it. Only a later
+      // matching Stop or a committed same-turn response can carry this loss.
+      interval.lateGap = true;
+    }
+  }
+
+  note(window: ReviewWindow | undefined, observation: NativeReviewToolObservation, unclaimedTurn: boolean): void {
+    const interval = this.interval;
+    const opening = this.latest?.opening?.tools;
+    if (opening !== undefined && opening !== interval?.tools && observation.turnId === this.latest?.turnId) {
+      if (isNativeObservationId(observation.toolId) && opening.size < MAX_OBSERVED_TOOL_EVENTS) {
+        opening.set(observation.toolId, { phases: 0 });
+      }
+      this.gap = true;
+      return;
+    }
+    // The live baselined window owns ID-only replay protection even after
+    // the core completes an exchange and before the verdict commits.
+    if (unclaimedTurn && window?.baseline && isNativeObservationId(observation.toolId)) {
+      const { turnId, toolId } = observation;
+      const key = JSON.stringify([turnId, toolId]);
+      if (!this.earlyToolsOverflow && !this.earlyTools.has(key)) {
+        if (this.earlyTools.size >= MAX_OBSERVED_TOOL_EVENTS) this.earlyToolsOverflow = true;
+        else this.earlyTools.set(key, { turnId, toolId });
+      }
+      this.gap = true;
+      return;
+    }
+    if (interval === undefined || interval.window !== window || !window.baseline) return;
+    if (observation.turnId !== interval.turnId || !isNativeObservationId(observation.toolId)) {
+      this.gap = true;
+      return;
+    }
+    const seen = interval.tools.get(observation.toolId);
+    const idLimit = interval.rollingPayload ? MAX_NATIVE_TURN_TOOL_IDS : MAX_OBSERVED_TOOL_EVENTS;
+    if (interval.state !== "open" || window.activeExchange !== interval.exchange || !interval.exchange.baseline) {
+      // In-flight settlements are immutable. Tombstone a first-seen ID in this
+      // gap, but carry its coverage loss only to a subsequent held boundary.
+      if (seen === undefined && interval.tools.size < idLimit) {
+        interval.tools.set(observation.toolId, { phases: 0 });
+      }
+      if (seen === undefined || (observation.call !== undefined && !(seen.phases & CALL))
+        || (observation.result !== undefined && !(seen.phases & RESULT))) this.gap = true;
+      return;
+    }
+    // An in-flight or queued Stop's payload is sealed before the next prompt
+    // can open, so rolling retention cannot mutate that invocation.
+    if (seen !== undefined && seen.exchangeSequence !== interval.exchange.sequence) {
+      if ((observation.call !== undefined && !(seen.phases & CALL))
+        || (observation.result !== undefined && !(seen.phases & RESULT))) interval.incomplete = true;
+      return;
+    }
+    if (seen === undefined && interval.tools.size >= idLimit) {
+      interval.overflow = true;
+      return;
+    }
+    // Within a same-turn response, an unpaired result may be the tail of the
+    // prior exchange. Even a later call with that ID may just be out of order.
+    if (interval.response && seen === undefined && observation.call === undefined) {
+      interval.tools.set(observation.toolId, { phases: 0 });
+      interval.incomplete = true;
+      return;
+    }
+    const tool = seen ?? { exchangeSequence: interval.exchange.sequence, phases: 0 };
+    interval.tools.set(observation.toolId, tool);
+    if (observation.incomplete || observation.readOnly) tool.disqualified = true;
+    if (observation.incomplete || (observation.call === undefined && observation.result === undefined)) interval.incomplete = true;
+    const pendingCount = this.intakeFor(window, interval.exchange)?.staged.length ?? 0;
+    const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): void => {
+      if (fragment === undefined || (tool.phases & bit)) return;
+      const copy = copyFragment(fragment, phase);
+      if (copy === undefined) {
+        tool.disqualified = true;
+        interval.incomplete = true;
+        return;
+      }
+      // Do not admit a result in a response if its purported start was invalid.
+      if (interval.response && bit === RESULT && !(tool.phases & CALL)) {
+        interval.incomplete = true;
+        return;
+      }
+      if (window.evidence.events.length + pendingCount + interval.staged.length >= MAX_OBSERVED_TOOL_EVENTS
+        && !this.makePayloadRoom(interval)) {
+        interval.overflow = true;
+        return;
+      }
+      tool.phases |= bit;
+      if (isReviewableToolObservation(copy)) tool.reviewable = true;
+      interval.staged.push(copy);
+    };
+    append(observation.call, "tool_call", CALL);
+    append(observation.result, "tool_result", RESULT);
+  }
+
+  /** Bind the sealed intake to this invocation, never to a different exchange. */
+  prepare(cut: Cut, window: ReviewWindow, promote: boolean): () => void {
+    this.retainOnlyActiveIntake(window);
+    const sealed = this.sealed;
+    const boundCut = cut.interval?.window === window && cut.interval.state === "sealed";
+    const matched = sealed !== undefined && boundCut && cut.interval.exchange === sealed.exchange;
+    const note = (description: string): void => recordToolEventObservability(window.evidence, "Native review", { mode: "structured", description });
+    const gapDescription = "Observations crossed an unmatched or closed boundary and were omitted; their scope or order could not be established.";
+    const incompleteDescription = "Some observations were incomplete, lacked a matching call or result, or could not be paired in this exchange.";
+    if (cut.gap) note(gapDescription);
+    const start = window.evidence.events.length;
+    const firstSequence = window.evidence.nextSequence;
+    const firstToolObservationRevision = window.evidence.toolObservationRevision;
+    const promoted = matched && promote ? sealed.staged.length : 0;
+    if (sealed?.staged.length) {
+      if (promoted > 0) {
+        for (const event of sealed.staged) {
+          window.evidence.events.push({ ...event, sequence: window.evidence.nextSequence++, exchangeSequence: sealed.exchange.sequence });
+          if (event.candidatePaths.length > 0) {
+            // Display provenance only; do not create candidates or count activity.
+            window.evidence.toolObservationRevision = (window.evidence.toolObservationRevision ?? 0) + 1;
+          }
+        }
+        if (cut.reviewablePair && boundCut) cut.interval.retainedPair = true;
+        sealed.staged.length = 0;
+      } else {
+        note("Some observations were withheld because their exchange or independent review eligibility could not be established for this Stop.");
+      }
+    }
+    if (window.evidence.events.length === start) {
+      note("No matching structured tool observations were retained for at least one interval; this does not establish that no tools ran.");
+    }
+    const boundary = matched ? cut.interval.sealedBoundary : undefined;
+    const noteIntakeFlag = (description: string, previous: boolean | undefined): void => {
+      const index = window.evidence.toolObservabilityNotes?.length ?? 0;
+      note(description);
+      const added = window.evidence.toolObservabilityNotes?.[index];
+      if (boundary && previous === false && added !== undefined) (boundary.provisionalNotes ??= []).push(added);
+    };
+    if (matched && sealed.incomplete) noteIntakeFlag(incompleteDescription, boundary?.incomplete);
+    if (matched && sealed.overflow) noteIntakeFlag("The native tool-observation limit was reached; additional observations were omitted.", boundary?.overflow);
+    // A retry of this held scope can disclose loss even if the core already
+    // consumed the fragment batch. Deduplicate against the durable notes first.
+    const scopedNoteStart = window.evidence.toolObservabilityNotes?.length ?? 0;
+    if (boundCut && cut.scopedGap) note(gapDescription);
+    if (boundCut && cut.exactGap) note(incompleteDescription);
+    const notes = window.evidence.toolObservabilityNotes;
+    const scopedNoteCount = (notes?.length ?? 0) - scopedNoteStart;
+    return () => {
+      // Only the invocation's immutable copy keeps these scope-specific notes.
+      if (scopedNoteCount > 0) notes?.splice(scopedNoteStart, scopedNoteCount);
+      if (!sealed) return;
+      if (window.activeExchange !== sealed.exchange) {
+        // The core completed the exchange: the promoted evidence has a single
+        // canonical home, and unpromoted data must not follow the next exchange.
+        if (this.sealed === sealed) this.sealed = undefined;
+      } else if (promoted > 0) {
+        // Restore the uncommitted cutoff for ordinary retries. Finalization
+        // removes only the revoked interval if provider ownership was lost.
+        const removed = window.evidence.events.splice(start, promoted);
+        if (this.sealed === sealed) {
+          for (const { sequence: _sequence, exchangeSequence: _exchange, ...event } of removed) sealed.staged.push(event);
+        }
+        window.evidence.nextSequence = firstSequence;
+        window.evidence.toolObservationRevision = firstToolObservationRevision;
+        if (boundCut) cut.interval.retainedPair = undefined;
+      }
+    };
+  }
+}

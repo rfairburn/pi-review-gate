@@ -270,13 +270,13 @@ separate from the status observer's — sends one bounded request, and waits for
 the host's answer. Then:
 
 - On `UserPromptSubmit` the host opens or continues the conversation's review
-  window and captures the workspace baseline with the same checkpoint capture
-  as Pi. The submitted prompt becomes the request the reviewer checks the work
-  against. If the review checkpoint cannot be captured, the host warns and
-  honors [snapshot-failure fallback](#snapshot-failure-fallback). Off allows
-  the turn unreviewed. On can assess the request and assistant's claims at
-  settlement, without claiming snapshot or structured tool coverage. A later
-  prompt does not capture a baseline over work already done in that window.
+  window. The submitted prompt becomes the request the reviewer checks the work
+  against. **Tools only** arms without a snapshot on a prepared capture route
+  with an exact prompt or turn identity. The workspace method uses Pi's
+  checkpoint capture. An eligible checkpoint failure warns and honors
+  [snapshot-failure fallback](#snapshot-failure-fallback); Off allows the turn
+  unreviewed. A later prompt does not capture a baseline over work already done
+  in that window.
 - On `Stop` the host first applies the
   [automatic review trigger](#automatic-review-trigger): the row must have made
   a qualifying tool call since the preceding review. For Claude Code that is any
@@ -287,9 +287,11 @@ the host's answer. Then:
   notice says so. Otherwise the configured primary reviewers review the change
   since the baseline. If snapshot evidence fails at settlement, On allows a
   Tools-only fallback with explicit coverage limits; Off warns and does not
-  run a substitute reviewer. An initial fallback can run without structured
-  observations after the host verifies writer settlement. A failure alone
-  does not restart an existing review-response loop.
+  run a substitute reviewer. Both Tools methods on a capture-capable route
+  need a matching, complete reviewable tool observation in addition to the
+  activity and background checks. Only routes without capture support retain
+  the initial context-only fallback. A failure alone does not restart an
+  existing review-response loop.
 - A `pass` continues the turn once with the passing transmission, so the model
   sees the confirmation, as it does in Pi. `needs_changes` continues the turn
   with the reviewer's findings as a correction, under the same
@@ -307,18 +309,17 @@ the host's answer. Then:
   The repeated-no-progress rule still applies, and prompting after that kind
   of deferral does not reset the budget.
 
-**Review evidence.** The reviewer sees the workspace change since the
-baseline, the user's prompt, and the provider's final answer. A native
-session's tool calls are counted for the trigger above but are not recorded as
-tool events, and every native review request says so, so the reviewer does not
-read an empty tool record as "nothing ran" — the assistant's statements about
-what it ran are treated as unverified claims. An explicit **Primary review
-evidence: Tools only** selection still disables ordinary native-row review and
-the first prompt says so. A snapshot-failure fallback is separate: it can
-assess supplied context, but discloses that there are no structured tool
-observations and no snapshot coverage. A configured `pi` reviewer is resolved
-against the host's Pi model scope when one is configured (`--models` or
-`enabledModels`), as in Pi; with no
+**Review evidence.** The reviewer sees the user's prompt, the provider's final
+answer, and the evidence the host could establish. The staged Claude Code
+review hooks and the owned Codex relay can supply bounded, redacted observations
+from the exact root scope. Missing events or phases do not prove nothing ran.
+**Tools only** does not certify a snapshot or review unobserved workspace
+changes, and is unavailable where capture support or scope cannot be proved.
+An eligible fallback on a proved capture route uses Tools only for the rest of
+that conversation while fallback remains On, without changing saved settings.
+A delivered correction continues in the same evidence mode. A configured `pi`
+reviewer is resolved against the host's Pi model scope when one is configured
+(`--models` or `enabledModels`), as in Pi; with no
 scope configured Pi resolves no model at all, so no `pi` reviewer resolves. A
 reviewer configured in `externalAgents` still resolves without a Pi model scope;
 when nothing resolves, a turn that would otherwise be reviewed gets the same
@@ -382,6 +383,35 @@ event and every other operator setting is unaffected. A Codex row this host does
 not front with its own backend gets no automatic review. On Windows, a Node or
 package path containing `%` or `!` cannot be named in the script, and that row
 is not armed.
+
+### Native tool-evidence acceptance
+
+Use an [owned inactive candidate stage](native-sidebar-agents.md#trying-one-in-an-owned-inactive-stage)
+and a synthetic workspace. The focused test suites exercise the Linux socket,
+macOS socket, and Windows named-pipe and loopback fixtures in CI; that is
+separate from live acceptance with the actual provider, native UI, and an
+authenticated account. For live acceptance, record the exact candidate commit,
+OS, Claude Code and Codex versions, and a separate outcome for each provider.
+Use only operator-approved authentication, review the exact Codex hooks through
+its own trust UI, and do not copy credentials into the test workspace or bypass
+the provider's approval or trust checks.
+
+For each provider, use a fresh native row and an ordinary prompt that makes a
+harmless file change and runs both a successful and an intentionally failing
+check. Inspect the actual review bundle: the check inputs, results, and failure
+are attributed to this row's root window. Witness a distinct marker in an
+excluded row or earlier window before checking that it does not appear in the
+target bundle. Use a synthetic credential value to test
+redaction. Verify a read-only or no-tool response does not by itself trigger a
+review, and that an incomplete record does not claim no tool ran. Repeat under
+**Tools only**, then with an owned workspace fixture that causes a review
+checkpoint to fail, comparing fallback On and Off. Record whether the failure
+occurred at arming or settlement; for settlement, first verify that arming
+succeeded. Check the actual review basis and the user notice separately from
+the model-facing verdict or feedback.
+Verify observable review and provider settlement before disposing of the staged
+workspace; do not publish raw tool output, session histories, or credentials as
+acceptance evidence.
 
 ## Review evidence methods
 
@@ -462,7 +492,10 @@ observations and supplied context instead. It is labelled **Tools only
 (snapshot-failure fallback)** and identifies missing snapshot coverage. This
 includes an initial review with no structured observations; the reviewer is
 told that summaries and supplied context are claims, not verified actions or
-evidence that nothing happened. A checkpoint failure by itself does not start
+evidence that nothing happened. A capture-capable hosted native row instead
+requires a matching, complete reviewable tool observation, as described under
+[automatic review of hosted native sessions](#automatic-review-of-hosted-native-sessions).
+A checkpoint failure by itself does not start
 another review in a response loop, override an unresolved finding, or establish
 that background writers have stopped.
 

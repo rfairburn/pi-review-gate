@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { effectiveReviewSettings, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { rememberFinalAssistantSummary } from "../evidence";
-import { primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback } from "../review-evidence";
-import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor, snapshotFallbackWarning, snapshotReviewDisabledWarning } from "../review-checkpoint-failure";
+import { primaryEvidencePolicy, evidenceMethodNotice, isReviewableToolObservation, latchPrimarySnapshotFallback, toolReviewBaseline } from "../review-evidence";
+import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, initialReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor } from "../review-checkpoint-failure";
 import { BackgroundProcessReadiness } from "../background-process-readiness";
 import { type BackgroundShellController, type BackgroundShellLifecycleEvent } from "../background-shell";
 import {
@@ -326,7 +326,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
     const policy = primaryEvidencePolicy(deps.config, deps.state);
     if (!existing && policy.toolOnly) {
       // A session-latched fallback (#465) acts as Tools only: no capture retry.
-      setReviewWindowCheckpointBaseline(deps.state, { kind: "tool", cwd: deps.cwd(), capturedAt: new Date().toISOString(), ...(policy.sessionFallback ? { fallback: true } : {}) });
+      setReviewWindowCheckpointBaseline(deps.state, toolReviewBaseline(deps.cwd(), policy.sessionFallback === true));
       freezeReviewWindowConfig(deps.state, deps.config, deps.scopedModels());
       await deps.persist();
       return "armed";
@@ -355,7 +355,8 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
       }
     }
     if (captureRejection || (captured && captured.status !== "ok")) {
-      const detail = describeReviewCheckpointFailure("baseline capture", captureRejection ? captureRejection.error : captured);
+      const { detail, warning } = initialReviewCheckpointFailure(captureRejection ? captureRejection.error : captured,
+        policy.snapshotFailureFallback, deps.state.primarySnapshotFallback !== true);
       // Cancellation is a lifecycle outcome, never a fallback or a disabled
       // review: the start stays blocked and nothing is latched or recorded.
       if (signal?.aborted) throw new Error(`review gate: ${detail}`);
@@ -369,10 +370,10 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // later start retries it instead of reusing an undisclosed fallback.
         // The local warning precedes the session latch (#465): Tools only then
         // applies for the rest of this session without further capture.
-        await deps.warnEvidenceMethod?.(snapshotFallbackWarning(detail, deps.state.primarySnapshotFallback !== true));
+        await deps.warnEvidenceMethod?.(warning);
         signal?.throwIfAborted();
         latchPrimarySnapshotFallback(deps.state);
-        setReviewWindowCheckpointBaseline(deps.state, { kind: "tool", cwd: deps.cwd(), capturedAt: new Date().toISOString(), fallback: true });
+        setReviewWindowCheckpointBaseline(deps.state, toolReviewBaseline(deps.cwd(), true));
         // Queue the originating failure for this window's actual first-turn
         // fallback settlement. A later session latch alone never queues one.
         if (deps.state.reviewWindow) rememberReviewCheckpointFailure(deps.state.reviewWindow, detail);
@@ -389,7 +390,7 @@ export function createReviewTurnCoordinator(deps: ReviewTurnDependencies): Revie
         // first; its failure or cancellation stays blocking and records nothing.
         // Required delivery: a missing local transport rejects instead of a
         // silent no-op, so undisclosed unreviewed work is never admitted.
-        await deps.warnEvidenceMethod(snapshotReviewDisabledWarning(detail), true);
+        await deps.warnEvidenceMethod(warning, true);
         signal?.throwIfAborted();
         reviewDisabledWindow = window;
         if (window) rememberReviewCheckpointFailure(window, detail);

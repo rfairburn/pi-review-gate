@@ -19,6 +19,8 @@ const helperModule = require(resolve("scripts/pi-review-gate-launcher.cjs")) as 
 };
 import {
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
+  CLAUDE_REVIEW_TOOL_EVENTS,
+  CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS,
   NATIVE_REVIEW_HOOK_EVENTS,
   parseNativeReviewBootstrapEnv,
   type NativeReviewBootstrap,
@@ -240,18 +242,18 @@ test("a Claude review launch stages one review-only plugin dir and adds exactly 
     const hooksFile = JSON.parse(readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")) as Record<string, unknown>;
     assert.deepEqual(Object.keys(hooksFile), ["hooks"], "only the hooks key: a plugin carries nothing else");
     const events = hooksFile.hooks as Record<string, { hooks: Record<string, unknown>[] }[]>;
-    assert.deepEqual(Object.keys(events), ["Stop", "UserPromptSubmit"], "exactly this lane's two events");
-    for (const event of ["Stop", "UserPromptSubmit"]) {
+    assert.deepEqual(Object.keys(events), ["Stop", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure"]);
+    for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
       const groups = events[event]!;
       assert.equal(groups.length, 1, "one matcher group per event");
-      assert.deepEqual(Object.keys(groups[0]!), ["hooks"], "no matcher: this lane answers every root turn");
+      assert.deepEqual(Object.keys(groups[0]!), ["hooks"], "scope is selected by the relay");
       assert.equal(groups[0]!.hooks.length, 1, "one handler per event");
       const handler = groups[0]!.hooks[0]!;
       assert.deepEqual(Object.keys(handler).sort(), ["args", "command", "timeout", "type"]);
       assert.equal(handler.type, "command");
       assert.equal(handler.command, node);
       assert.deepEqual(handler.args, [relay, event], "the exec form names this event to the relay");
-      assert.equal(handler.timeout, NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS);
+      assert.equal(handler.timeout, event.startsWith("PostToolUse") ? CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS : NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS);
       // No `onFailure`: the provider's own default is the correct reading of a
       // hook child that never answered, and this module adds no policy of its own.
       assert.equal(handler.onFailure, undefined);

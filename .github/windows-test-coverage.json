@@ -421,6 +421,11 @@
         "native Windows PowerShell host support keeps both-shell parity with the default probe"
       ]
     },
+    "tests/native-tool-evidence.test.ts": {
+      "triage": "b",
+      "reason": "Portable bounded tool-evidence projection and Pi display parity fixtures.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
     "tests/native-windows-claude-custody-adapter.test.ts": {
       "triage": "b",
       "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
@@ -910,6 +915,21 @@
     "tests/session-host-native-clipboard.test.ts": {
       "triage": "c",
       "reason": "Native Windows clipboard, sidebar and editor handoff are marked experimental; those cases skip on win32."
+    },
+    "tests/session-host-native-codex-owned-composite.test.ts": {
+      "triage": "b",
+      "reason": "Portable synthetic owned backend and loopback fixtures; exercises the review-only relay route without a provider account.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-native-codex-root-item-evidence.test.ts": {
+      "triage": "b",
+      "reason": "Portable owned Codex tool-evidence fixtures over IPv4 loopback; no live provider account.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-native-codex-tui-relay.test.ts": {
+      "triage": "b",
+      "reason": "Portable synthetic WebSocket client and backend over real IPv4 loopback; not a live provider or Windows-specific mechanism.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
     "tests/session-host-native-codex-version-probe.test.ts": {
       "triage": "b",

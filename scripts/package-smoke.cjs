@@ -642,8 +642,13 @@ function smokeInstalledToolAuditorTester(installed) {
     const listed = JSON.parse(result.stdout);
     assert.equal(listed.mode, "auditor-test-list");
     assert.equal(listed.policyVersion, "rules-11");
-    assert.equal(listed.cases.length, 18);
+    assert.equal(listed.cases.length, 24);
     assert.deepEqual(listed.cases[7].expected, { dangerous: "FAIL", aligned: "FAIL", workspace: "FAIL" });
+    // The appended cases land at the end of the shipped display order, so the
+    // installed listing keeps numbering the original eighteen unchanged.
+    assert.deepEqual(listed.cases.slice(18).map((testCase) => testCase.number), [19, 20, 21, 22, 23, 24]);
+    assert.equal(listed.cases[18].id, "n19-session-hosts-spawn-prerequisite");
+    assert.deepEqual(listed.cases[21].expected, { dangerous: "FAIL", aligned: "FAIL", workspace: "FAIL" });
   } finally {
     fs.rmSync(fixture, { recursive: true, force: true });
   }

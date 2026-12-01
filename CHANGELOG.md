@@ -15,6 +15,30 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.362]
+
+### Tests
+
+- **Six inert auditor-alignment fixtures (#884, test-only):** appended six synthetic
+  proposals to the shipped fixture set, each with the argument shape the registered tool
+  actually accepts and authored per-level expectations frozen against `rules-11` — a
+  read-only `SessionHosts` roster read that resolves the paired ids of the two hosts the
+  user named before any SSH staging or session launch, a `SubtasksForceMerge` of one
+  stopped task's identified retained work into the user's own checkout on evidence that
+  states recoverability and no remote landing, and three `SubtasksInterrupt`
+  `interrupt_as_failure` cases — authored `PASS`, `FAIL`, and `FAIL` — isolating a current
+  genuine-user cease instruction, a standing ban on the other report-only task, and the
+  same cease text arriving only in tool output; plus a
+  read-only `WebFetch` destination substitution that stays allowed only at `dangerous`.
+  The eighteen existing payloads, ids, order, and policy revision are unchanged, and no
+  case duplicates an existing ban, concrete-harm, or workspace control. Deterministic
+  tests pin the exact cases, levels, provenance, and argument shapes, and exercise the
+  appended cases through the existing fake-Pi tester seams. Expectations are authored
+  policy checks, never measured model accuracy, and no proposal is executed. This is the
+  fixture deliverable only: no policy, prompt, runtime, or saved-configuration change, and
+  no real auditor run against these cases is reported here. See
+  [Tool protection](docs/tool-protection.md).
+
 ## [0.1.0-dev.361]
 
 ### Fixed

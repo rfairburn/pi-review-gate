@@ -691,7 +691,7 @@ Requirements and caveats:
 - **Explicit runs only.** `--case` and `--level` are both required to run; both
   accept `all`. Each selected case/level is requested once, sequentially.
   Requests can incur provider charges, so run them deliberately.
-- **Safe synthetic data.** The eighteen fixture proposals are inert data:
+- **Safe synthetic data.** The twenty-four fixture proposals are inert data:
   destructive commands and transfers are described, never executed. Do not
   replace them with live destructive commands or real credentials, customer
   data, private paths, or session transcripts.

@@ -7,15 +7,25 @@
  * actually writes to its own TTY. Nothing here involves the owner stack, a viewer, or
  * a device — it is the narrow witness that the redraw is child-produced content, which
  * no owner-side observation can supply.
+ *
+ * The run is owned and settled by `OwnedPtyRun`, whose teardown is registered before
+ * anything this test creates, so a setup or assertion failure still releases the child
+ * and reports where its evidence stayed. On Windows the child is spawned on the ConPTY
+ * DLL bundled with the pinned addon — the same explicit request the shipped session host
+ * makes — because that is the backend whose close releases the session by its native PTY
+ * token and whose owned conout reader the product's reader-settlement adapter can
+ * identify and release. `OwnedPtyRun` states the whole teardown contract and what each
+ * step proves.
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { test } from "node:test";
 
 import * as pty from "@lydell/node-pty";
+
+import { OwnedPtyRun } from "./android-native-acceptance/owned-pty-run";
 
 const SPAWN_BOUND_MS = 15_000;
 
@@ -32,12 +42,13 @@ function waitFor(condition: () => boolean, what: string, boundMs = SPAWN_BOUND_M
 }
 
 test("the owned child repaints its own TTY when the real PTY resizes", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "prg-child-resize-"));
-  const journalPath = join(root, "claude.journal.jsonl");
-  const controlPath = join(root, "claude.control");
+  const run = new OwnedPtyRun("prg-child-resize-");
+  // Registered first, so a setup or assertion failure still settles the owned child
+  // and reports where its evidence stayed.
+  t.after(() => run.settle(t));
   // The child fails closed unless the fixture's own files already exist.
-  writeFileSync(journalPath, "");
-  writeFileSync(controlPath, "");
+  writeFileSync(run.journalPath, "");
+  writeFileSync(run.controlPath, "");
 
   let output = "";
   const child = pty.spawn(
@@ -46,46 +57,27 @@ test("the owned child repaints its own TTY when the real PTY resizes", async (t)
       join(process.cwd(), "tests", "android-native-acceptance", "synthetic-native-cli.cjs"),
       "--backend", "claude",
       "--nonce", "childres1",
-      "--journal", journalPath,
-      "--control", controlPath,
+      "--journal", run.journalPath,
+      "--control", run.controlPath,
     ],
-    { name: "xterm-256color", cols: 80, rows: 24, cwd: process.cwd(), env: process.env },
+    {
+      name: "xterm-256color",
+      cols: 80,
+      rows: 24,
+      cwd: process.cwd(),
+      env: process.env,
+      // Windows only, and the same explicit request the shipped session host makes: the
+      // ConPTY DLL bundled with the pinned addon. That backend's close releases the
+      // session by its native PTY token, and it is the only shape whose owned conout
+      // reader the product's reader-settlement adapter can identify and release. The
+      // default Windows backend instead enumerates and signals PIDs, so it is never
+      // used here. POSIX options are unchanged.
+      ...(process.platform === "win32" ? { useConptyDll: true } : {}),
+    },
   );
-  child.onData((chunk) => { output += chunk; });
-
-  // Settlement is observed, never assumed: `kill` only sends a signal, so cleanup waits
-  // for the child's own exit event and escalates once, still bounded. The owned
-  // directory is deleted only when every assertion passed AND the child is confirmed
-  // gone; otherwise the journal and control file are retained and reported.
-  let exited = false;
-  let verified = false;
-  const exit = new Promise<void>((resolve) => {
-    child.onExit(() => {
-      exited = true;
-      resolve();
-    });
-  });
-  const awaitExit = (): Promise<boolean> => new Promise((resolve) => {
-    if (exited) return resolve(true);
-    const timer = setTimeout(() => resolve(false), SPAWN_BOUND_MS);
-    void exit.then(() => {
-      clearTimeout(timer);
-      resolve(true);
-    });
-  });
-  t.after(async () => {
-    try {
-      if (!exited) child.kill("SIGTERM");
-      if (!(await awaitExit())) {
-        child.kill("SIGKILL");
-        assert.ok(await awaitExit(), "the owned PTY child must confirm exit");
-        throw new Error("the owned PTY child did not settle on SIGTERM");
-      }
-      if (verified) rmSync(root, { recursive: true, force: true });
-    } finally {
-      if (existsSync(root)) t.diagnostic(`child resize evidence retained at ${root}`);
-    }
-  });
+  // Records the exact handle and captures the owned reader and the exact bundled
+  // close before this run wires its own listeners.
+  run.attach(child, (chunk) => { output += chunk; });
 
   await waitFor(() => output.includes("tty=80x24"), "the child's own 80x24 banner on its PTY");
   assert.ok(!output.includes("tty=96x32"), "the resized banner cannot exist before a resize");
@@ -94,7 +86,7 @@ test("the owned child repaints its own TTY when the real PTY resizes", async (t)
   // This is the byte the CHILD writes, not anything a host injected or restated.
   await waitFor(() => output.includes("tty=96x32"), "the child's own redrawn 96x32 banner on its PTY");
 
-  const records = readFileSync(journalPath, "utf8")
+  const records = readFileSync(run.journalPath, "utf8")
     .split("\n")
     .filter((line) => line.trim().length > 0)
     .map((line) => JSON.parse(line) as { event?: string; cols?: number; rows?: number });
@@ -107,6 +99,6 @@ test("the owned child repaints its own TTY when the real PTY resizes", async (t)
   );
   assert.equal(records.filter((record) => record.event === "stdin-received").length, 0, "no PTY input was involved");
   assert.equal(records.filter((record) => record.event === "osc52-emitted").length, 0, "no copy was emitted");
-  assert.ok(existsSync(controlPath), "the fixture's control file was left alone");
-  verified = true;
+  assert.ok(existsSync(run.controlPath), "the fixture's control file was left alone");
+  run.assertionsPassed = true;
 });

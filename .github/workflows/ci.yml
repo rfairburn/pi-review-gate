@@ -521,6 +521,18 @@ jobs:
           node --test
           dist-test/tests/session-host-native-cli-windows-pty.test.js
           dist-test/tests/session-host-native-cli-windows-delivery.test.js
+      - name: Install Chromium for the native Windows lifecycle cases
+        id: windows_lifecycle_chromium
+        timeout-minutes: 5
+        run: npx playwright install chromium
+      - name: Native Windows ownership and teardown regressions (#876)
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=4
+          dist-test/tests/android-native-acceptance-child-resize.test.js
+          dist-test/tests/browser-owned-process.test.js
+          dist-test/tests/browser-owner-death.test.js
+          dist-test/tests/codex-stdin-error.test.js
       # Issue 776: class (a) suites whose real-Windows cases no Windows job ran
       # before. Each is classified with its reason in
       # .github/windows-test-coverage.json, whose contract test pins these

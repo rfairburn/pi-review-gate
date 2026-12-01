@@ -273,6 +273,8 @@ jobs:
         # review-checkpoint-session-storage carries a Windows-only expected record
         # visibility result on the real filesystem (issue 776, class a).
         run: node --test dist-test/tests/review-checkpoint-windows.test.js dist-test/tests/review-checkpoint-session-storage.test.js
+      - name: Windows raw after-capture ignore matcher isolation
+        run: node --test --test-name-pattern="raw-after ignore matching never writes under the live Git directory" dist-test/tests/review-checkpoint-after-capture.test.js
       - name: Windows exact source identity regressions
         run: node --test dist-test/tests/wave-source-identity.test.js
       - name: Protected peer state and native ACL storage (not terminal UI readiness)
@@ -529,6 +531,13 @@ jobs:
         # and root-relative resolution on the launch volume.
         timeout-minutes: 8
         run: node --test dist-test/tests/cli-launch-preparation.test.js
+      - name: Fresh execute dispatch after cloning into the workspace (native)
+        # Use real Git for Windows, whose top-level spelling differs from Node's.
+        timeout-minutes: 8
+        run: >-
+          node --test
+          --test-name-pattern="#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"
+          dist-test/tests/background-controller-fresh-dispatch-checkpoint-transition.test.js
       - name: Session-host launch resolver (native)
         # Native drive/PATHEXT resolution through the session-host launch path.
         timeout-minutes: 8

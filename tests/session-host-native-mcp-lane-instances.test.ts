@@ -1827,6 +1827,49 @@ async function assertSuccessorServes(row: ClearableRow, harness: Harness, sessio
   await assertRefused(callWith(source, toolUseId), `${label}: a correlation is used once`);
 }
 
+test("#822 a degraded card state belongs to its conversation scope: a /resume or /clear successor starts clean", async () => {
+  for (const [label, transition] of [
+    ["/resume", (row: ClearableRow, harness: Harness) => startResume(row, harness, UUID_C)],
+    ["/clear", (row: ClearableRow, harness: Harness) => { endClear(row, UUID_B); startClear(row, harness, UUID_C); }],
+  ] as const) {
+    await withHarness(`callback-card-${label.slice(1)}`, async (harness) => {
+      const row = await clearableClaude(harness);
+      const view = () => harness.manager.list().find((entry) => entry.id === row.id);
+      assert.deepEqual(await call(row.source), { content: [{ type: "text", text: `result for ${UUID_B}` }] });
+      harness.manager.setNativeCallbackDelivery("no-such-row", { state: "degraded", undelivered: 1 });
+      harness.manager.setNativeCallbackDelivery(row.id, { state: "degraded", undelivered: -1 } as never);
+      harness.manager.setNativeCallbackDelivery(row.id, { state: "degraded", undelivered: 1, extra: true } as never);
+      assert.equal(view()?.callbackDelivery, undefined, `${label}: a malformed or foreign state is refused`);
+      harness.manager.setNativeCallbackDelivery(row.id, { state: "degraded", undelivered: 0 });
+      assert.deepEqual(view()?.callbackDelivery, { state: "degraded", undelivered: 0 });
+      harness.manager.setNativeCallbackDelivery(row.id, { state: "degraded", undelivered: 2 });
+      assert.deepEqual(view()?.callbackDelivery, { state: "degraded", undelivered: 2 });
+      harness.manager.setNativeCallbackDelivery(row.id, undefined);
+      assert.equal(view()?.callbackDelivery, undefined, `${label}: recovery clears the card line`);
+      harness.manager.setNativeCallbackDelivery(row.id, { state: "degraded", undelivered: 3 });
+      assert.deepEqual(view()?.callbackDelivery, { state: "degraded", undelivered: 3 });
+      transition(row, harness);
+      assert.equal(view()?.lifecycle, "alive", `${label}: the process did not exit`);
+      assert.equal(view()?.callbackDelivery, undefined, `${label}: the successor conversation starts without the predecessor's outage`);
+    }, CLEARABLE);
+  }
+});
+
+test("#822 an ended run takes its degraded card state with it and takes no new one", async () => {
+  await withHarness("callback-card-exit", async (harness) => {
+    const row = await clearableClaude(harness);
+    const view = () => harness.manager.list().find((entry) => entry.id === row.id);
+    assert.deepEqual(await call(row.source), { content: [{ type: "text", text: `result for ${UUID_B}` }] });
+    harness.manager.setNativeCallbackDelivery(row.id, { state: "degraded", undelivered: 3 });
+    assert.deepEqual(view()?.callbackDelivery, { state: "degraded", undelivered: 3 });
+    harness.spawned[0]!.emitExit(0);
+    await until(() => view()?.lifecycle !== "alive", "the run ends");
+    assert.equal(view()?.callbackDelivery, undefined, "an ended run takes its degraded state with it");
+    harness.manager.setNativeCallbackDelivery(row.id, { state: "degraded", undelivered: 1 });
+    assert.equal(view()?.callbackDelivery, undefined, "a row without a live run takes no new state");
+  }, CLEARABLE);
+});
+
 test("#839: a start-only /resume keeps the one transport and opens a fresh scope for the resumed conversation", async () => {
   await withHarness("resume-start-only", async (harness) => {
     const row = await clearableClaude(harness);

@@ -13,7 +13,7 @@ import { GIT_CHECKPOINT_DESCRIPTOR_FORMAT } from "../src/git-checkpoint";
 import { activate } from "../src/index";
 import { SessionStateStore } from "../src/session-state";
 import { rawReviewCheckpointRecordPath, type ReviewCheckpointDescriptor } from "../src/review-checkpoint";
-import type { ReviewGateState } from "../src/state";
+import { ownedReviewCheckpointDescriptors, type ReviewGateState } from "../src/state";
 import { agentCatalog } from "./helpers";
 import {
   countingPassReviewerWithPromptDump,
@@ -41,7 +41,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 // The compiled test lives under ignored dist-test/tests. All temporary Git,
 // session, reviewer and bundle files stay beneath that ignored directory and
 // are removed even when the test fails; no fixture touches the source checkout.
-async function fixture(gitRoot: boolean) {
+async function fixture(gitRoot: boolean, snapshotFailureFallback?: boolean) {
   const root = await mkdtemp(join(__dirname, "unified-checkpoint-smoke-"));
   const cwd = join(root, "workspace");
   // Prevent the plain workspace from discovering the enclosing project Git
@@ -64,6 +64,7 @@ async function fixture(gitRoot: boolean) {
       primaryReviewers: [{ source: "external", id: "fake" }],
       subtaskReviewers: [{ source: "external", id: "fake" }],
       primaryEnabled: true,
+      ...(snapshotFailureFallback === undefined ? {} : { evidence: { snapshotFailureFallback } }),
     },
   }));
   process.env.PI_REVIEW_GATE_CONFIG = configPath;
@@ -189,26 +190,124 @@ for (const gitRoot of [true, false]) {
     }
   });
 
-  test(`${backend} root: a real session-owner release failure stays visible after the durable save`, async () => {
-    const f = await fixture(gitRoot);
-    const checkpointModule = require("../src/review-checkpoint") as typeof import("../src/review-checkpoint");
-    const originalRelease = checkpointModule.releaseReviewCheckpoint;
-    try {
-      const { rt, store, commands } = await start(f);
-      const baseline = (await store.restore(f.cwd))?.state.reviewWindow?.baseline;
-      assert.equal(baseline?.kind, "checkpoint");
-      if (baseline?.kind !== "checkpoint") throw new Error("checkpoint missing");
-      checkpointModule.releaseReviewCheckpoint = async () => ({ status: "failed", reason: "raw_checkpoint_failed", detail: "injected" });
-      await assert.rejects(async () => { await commands.get("review-clear")?.("", rt.ctx); }, /retained checkpoint owner; release failed/);
-      assert.equal((await store.restore(f.cwd))?.state.reviewWindow, undefined, "sidecar was saved before attempting release");
-      assert.equal(await ownerExists(f.cwd, baseline.descriptor), true, "failed release remains pinned for retry");
-      assert.match(rt.notices.join("\n"), /retained checkpoint owner; release failed/);
-    } finally {
-      checkpointModule.releaseReviewCheckpoint = originalRelease;
-      f.restoreGitCeiling();
-      await rm(f.root, { recursive: true, force: true });
-    }
-  });
+  for (const [mode, fallback] of [["failed", true], ["failed", false], ["throw", true], ["throw", false], ["hostile-throw", true], ["hostile-throw", false]] as const) {
+    const fallbackLabel = `fallback ${fallback ? "On" : "Off"}`;
+    // A thrown value whose `code` getter itself throws must not be inspected.
+    const hostileThrow = () => {
+      const value = new Error("hostile /private/secret/path");
+      Object.defineProperty(value, "code", { get() { throw new Error("code getter exploded"); } });
+      return value;
+    };
+    test(`${backend} root (${fallbackLabel}): a ${mode} session-owner release after the durable save warns, retains, and retries via the same writer`, async () => {
+      const f = await fixture(gitRoot, fallback);
+      const checkpointModule = require("../src/review-checkpoint") as typeof import("../src/review-checkpoint");
+      const originalRelease = checkpointModule.releaseReviewCheckpoint;
+      try {
+        const { rt, store, commands } = await start(f);
+        // Native Pi exposes notifications only on ctx.ui; the warning must reach it.
+        Reflect.deleteProperty(rt.pi, "notify");
+        const baseline = (await store.restore(f.cwd))?.state.reviewWindow?.baseline;
+        assert.equal(baseline?.kind, "checkpoint");
+        if (baseline?.kind !== "checkpoint") throw new Error("checkpoint missing");
+        let failedAttempts = 0;
+        checkpointModule.releaseReviewCheckpoint = async () => {
+          failedAttempts += 1;
+          if (mode === "throw") throw Object.assign(new Error("EIO: /private/secret/checkpoint-path detail"), { code: "EIO" });
+          if (mode === "hostile-throw") throw hostileThrow();
+          return { status: "failed", reason: "raw_checkpoint_failed", detail: "injected /private/secret/checkpoint-path" };
+        };
+        // Retirement-only failure no longer unwinds the successful durable save.
+        await commands.get("review-clear")?.("", rt.ctx);
+        assert.equal((await store.restore(f.cwd))?.state.reviewWindow, undefined, "sidecar was saved before attempting release");
+        assert.equal(await ownerExists(f.cwd, baseline.descriptor), true, "failed release remains pinned for retry");
+        assert.equal(failedAttempts, 1, "one attempt per owner per save; never retried within the same save");
+        const warnings = () => rt.notices.filter((notice) => /checkpoint owner retirement failed/.test(notice));
+        assert.equal(warnings().length, 1);
+        const reason = mode === "failed" ? "raw_checkpoint_failed" : "threw";
+        assert.match(warnings()[0]!, new RegExp(`session state saved, but checkpoint owner retirement failed for 1 owner\\(s\\) \\(operation: release; reason: ${reason}\\); the owners stay retained for retry on a later save\\. Cleanup did not complete`));
+        assert.doesNotMatch(rt.notices.join("\n"), /private\/secret|injected|EIO|exploded/, "release detail and thrown value stay redacted");
+        assert.doesNotMatch(rt.notices.join("\n"), /retirement (passed|completed)|cleanup (passed|completed)/i);
+
+        // The retained ledger entry is retried by a later save of the same writer.
+        await commands.get("review-gate-ping")?.("", rt.ctx);
+        assert.equal(failedAttempts, 2, "later save retried the retained owner");
+        assert.equal(await ownerExists(f.cwd, baseline.descriptor), true);
+        assert.equal(warnings().length, 2);
+
+        let okAttempts = 0;
+        checkpointModule.releaseReviewCheckpoint = async (...args) => {
+          okAttempts += 1;
+          return originalRelease(...args);
+        };
+        await commands.get("review-gate-ping")?.("", rt.ctx);
+        assert.equal(okAttempts, 1);
+        assert.equal(await ownerExists(f.cwd, baseline.descriptor), false, "same writer retired the retained owner once storage recovered");
+        await commands.get("review-gate-ping")?.("", rt.ctx);
+        assert.equal(okAttempts, 1, "a retired owner leaves the ledger and is never released again");
+        assert.equal(warnings().length, 2, "no warning once retirement succeeds");
+        assert.equal((await store.restore(f.cwd))?.state.reviewWindow, undefined);
+      } finally {
+        checkpointModule.releaseReviewCheckpoint = originalRelease;
+        f.restoreGitCeiling();
+        await rm(f.root, { recursive: true, force: true });
+      }
+    });
+
+    test(`${backend} root (${fallbackLabel}): a ${mode} retirement during a valid review keeps the verdict, delivery, and retained owners`, async () => {
+      const f = await fixture(gitRoot, fallback);
+      const checkpointModule = require("../src/review-checkpoint") as typeof import("../src/review-checkpoint");
+      const originalRelease = checkpointModule.releaseReviewCheckpoint;
+      try {
+        const { rt, store, commands } = await start(f);
+        // Native Pi exposes notifications only on ctx.ui; the warning must reach it.
+        Reflect.deleteProperty(rt.pi, "notify");
+        await finish(f, rt);
+        const prior = (await store.restore(f.cwd))?.state.reviewWindow;
+        await trigger(rt.hooks, "before_agent_start", { cwd: f.cwd }, rt.ctx);
+        await triggerAgentEnd(rt.hooks, { cwd: f.cwd, messages: [{ role: "assistant", content: "no further edits" }] }, rt.ctx);
+        // Every owner the sidecar holds immediately before replacement.
+        const beforeReplacement = (await store.restore(f.cwd))?.state;
+        assert.ok(beforeReplacement?.lastQuestionWindow);
+        const owners = ownedReviewCheckpointDescriptors(beforeReplacement);
+        assert.ok(owners.length >= 1);
+        for (const owner of owners) assert.equal(await ownerExists(f.cwd, owner.descriptor), true);
+        let failedAttempts = 0;
+        checkpointModule.releaseReviewCheckpoint = async () => {
+          failedAttempts += 1;
+          if (mode === "throw") throw new Error("release exploded at /private/secret/path");
+          if (mode === "hostile-throw") throw hostileThrow();
+          return { status: "failed", reason: "raw_checkpoint_failed", detail: "injected /private/secret/path" };
+        };
+        // Replacing the question window retires its owners after the durable
+        // save; the failure must neither throw from the hook nor block review.
+        await trigger(rt.hooks, "input", { cwd: f.cwd, source: "user", text: "a new request" }, rt.ctx);
+        await trigger(rt.hooks, "before_agent_start", { cwd: f.cwd }, rt.ctx);
+        assert.ok(failedAttempts >= 1, "the prior owners' retirement was attempted and failed");
+        for (const owner of owners) assert.equal(await ownerExists(f.cwd, owner.descriptor), true, "failed retirement keeps the owner pinned");
+        await writeFile(join(f.cwd, "work.txt"), "second reviewed edit\n");
+        await trigger(rt.hooks, "tool_call", { cwd: f.cwd, toolName: "bash", input: { command: "echo edit" } }, rt.ctx);
+        await triggerAgentEnd(rt.hooks, { cwd: f.cwd, messages: [{ role: "assistant", content: "second edit" }] }, rt.ctx);
+        assert.equal(await readFile(f.callsPath, "utf8"), "2", `second real review ran; notices: ${rt.notices.join(" | ")}`);
+        assert.equal(rt.notices.filter((notice) => /review gate: passed/.test(notice)).length, 2);
+        assert.equal(rt.sent.length, 2, "the confirmed pass notification was delivered despite retirement failure");
+        const saved = (await store.restore(f.cwd))?.state.reviewWindow;
+        assert.equal(saved?.reviewHistory.at(-1)?.verdict, "pass", "the valid verdict was durably saved, not lost");
+        assert.notEqual(saved?.id, prior?.id);
+        assert.match(rt.notices.join("\n"), /session state saved, but checkpoint owner retirement failed/);
+        assert.doesNotMatch(rt.notices.join("\n"), /private\/secret|injected|exploded/);
+        for (const owner of owners) assert.equal(await ownerExists(f.cwd, owner.descriptor), true, "retained owners survive the review");
+
+        checkpointModule.releaseReviewCheckpoint = originalRelease;
+        await commands.get("review-gate-ping")?.("", rt.ctx);
+        for (const owner of owners) assert.equal(await ownerExists(f.cwd, owner.descriptor), false, "a later save by the same writer retired them");
+        assert.equal((await store.restore(f.cwd))?.state.reviewWindow?.reviewHistory.at(-1)?.verdict, "pass");
+      } finally {
+        checkpointModule.releaseReviewCheckpoint = originalRelease;
+        f.restoreGitCeiling();
+        await rm(f.root, { recursive: true, force: true });
+      }
+    });
+  }
 
   for (const failure of ["unavailable", "throw"] as const) {
     test(`${backend} root: ${failure} sidecar save retains discarded owners`, async () => {

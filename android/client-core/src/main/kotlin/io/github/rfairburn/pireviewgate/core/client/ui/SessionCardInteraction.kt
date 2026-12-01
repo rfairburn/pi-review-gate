@@ -3,6 +3,7 @@ package io.github.rfairburn.pireviewgate.core.client.ui
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationIdentity
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationMovePosition
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationOwnerKind
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 
 // ---- Background line ------------------------------------------------------------
@@ -31,6 +32,45 @@ public fun sessionCardBackground(metadata: RemoteSessionMetadata): SessionCardBa
 
 /** Only a nonnegative count is an observation; everything else is unknown. */
 private fun reportedCount(value: Long?): Long? = value?.takeIf { it >= 0L }
+
+// ---- Callback-delivery line -------------------------------------------------------
+
+/**
+ * The callback-delivery line one normal session card shows while the owner reports
+ * a degraded callback-delivery episode for the row (#822).
+ *
+ * It mirrors the desktop card's `callbacks down` / `callbacks down · N missed`
+ * line. Only the language-neutral count text lives here; the words are the app's
+ * own resources. [missed] is `null` when no event was missed (the card says only
+ * "down"), the exact count from 1 through [SESSION_CARD_CALLBACKS_MISSED_CAP], or
+ * that cap followed by `+` above it, exactly like the desktop card.
+ */
+public data class SessionCardCallbacks(
+    public val missed: String?,
+)
+
+/** The largest missed-event count the card spells out; anything above is `9999+`. */
+public const val SESSION_CARD_CALLBACKS_MISSED_CAP: Long = 9999L
+
+/**
+ * The callback-delivery line for one row, or `null` when it draws none.
+ *
+ * Absence is the ordinary state: a row that reports no callback-delivery fact — an
+ * older peer, a peer that did not negotiate it, or an owner whose episode ended and
+ * whose metadata cleared it — draws no line, and absence never claims callbacks
+ * work. Only a reported [RemoteCallbackDeliveryState.DEGRADED] state draws one.
+ */
+public fun sessionCardCallbacks(metadata: RemoteSessionMetadata): SessionCardCallbacks? {
+    val delivery = metadata.callbackDelivery ?: return null
+    if (delivery.state != RemoteCallbackDeliveryState.DEGRADED) return null
+    val undelivered = delivery.undelivered
+    val missed = when {
+        undelivered <= 0L -> null
+        undelivered > SESSION_CARD_CALLBACKS_MISSED_CAP -> "$SESSION_CARD_CALLBACKS_MISSED_CAP+"
+        else -> undelivered.toString()
+    }
+    return SessionCardCallbacks(missed)
+}
 
 // ---- Activity line -------------------------------------------------------------
 

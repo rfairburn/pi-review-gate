@@ -11,13 +11,15 @@ import {
   getCorrectionAttemptCount,
   getReviewerQuestionWindow,
   markCappedFeedbackSent,
+  keepsForwardOnlyRawBasis,
   recordAcceptedReviewerQuestion,
   recordReviewerFeedbackAndArmExchange,
   type ReviewGateState,
   type ReviewBaseline,
 } from "./state";
 import { runAskReviewer, runReview } from "./review";
-import { primaryEvidencePolicy, evidenceMethodNotice, isEligibleReviewCaptureFailure, latchPrimarySnapshotFallback, primaryFallbackUserWarning, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE } from "./review-evidence";
+import { primaryEvidencePolicy, evidenceMethodNotice, latchPrimarySnapshotFallback, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, TOOLS_ONLY_LABEL } from "./review-evidence";
+import { clearReviewCheckpointFailure, describeReviewCheckpointFailure, isLocalReviewWarning, rememberReviewCheckpointFailure, reviewCheckpointFailureFor, snapshotFallbackWarning } from "./review-checkpoint-failure";
 import { sendPrimaryEvidenceWarning } from "./activation/primary-evidence";
 import { extractSignal, isEscapeTerminalInput, onTerminalInput, sendNotice, sendFollowUp, sendSteeringPrompt, createStatusTracker } from "./pi";
 import { reviewCancellationMessage, type ActiveReviewCancellation, type ReviewCancellationCoordinator } from "./review-cancellation";
@@ -37,9 +39,20 @@ export interface RegisterCommandsInput {
   isSessionActive?: () => boolean;
   sessionSignal?: AbortSignal;
   cancellation?: ReviewCancellationCoordinator;
-  prepareReviewerQuestion?: (commandName: string, ctx: unknown) => Promise<void>;
+  /** May resolve with a retired #491 review-disabled window for this question alone (#803). */
+  prepareReviewerQuestion?: (commandName: string, ctx: unknown) => Promise<void | ReviewGateState["reviewWindow"]>;
   onStateChanged?: () => void | Promise<void>;
   releaseQueuedUserInputs?: () => Promise<void>;
+  /**
+   * #758: tracked background writers that must reach an idle transition before a
+   * manual review may adopt a forward-only replacement basis for a lost Git
+   * before-state — the same readiness the automatic settlement gates before
+   * calling `runReview`. A writer that is idle while the replacement is captured
+   * and resumes afterwards makes that capture prove nothing about the lost
+   * interval, so adoption is deferred while anything is running or unverifiable.
+   * Absent, the host tracks no background writers.
+   */
+  backgroundWriterReadiness?: () => { running: readonly string[]; unverifiable: readonly string[] };
 }
 
 export function registerCommands(input: RegisterCommandsInput): void {
@@ -194,11 +207,37 @@ export function registerCommands(input: RegisterCommandsInput): void {
         getResult: () => output?.result,
       });
       const reviewSignal = combineAbortSignals(extractSignal([ctx]), reviewAbort.signal);
+      // #758: the exchange generation this run starts from, captured before the
+      // settlement can complete or arm anything. Together with the exchange the
+      // settlement itself completed, this is what the verdict is bound to.
+      const boundExchange = window.activeExchange;
+      const boundExchangeCount = window.exchanges.length;
       try {
         output = await runReview({
           evidencePolicy: primaryEvidencePolicy(input.config, input.state),
+          // #758: this is a supported Pi Primary flow, so a proven loss of the
+          // window's live-armed Git before-state may settle as the bounded
+          // forward-only gap. Other callers never adopt a replacement basis: for
+          // them a proven loss stays the ordinary #803 typed evidence outcome.
+          allowGitBaselineReplacement: true,
+          // #803: the window's queued originating failure settles through the
+          // shared typed path; it is consumed below only once handled.
+          queuedCheckpointFailure: reviewCheckpointFailureFor(window),
           cwd: input.cwd(),
           checkpointScope: input.state.checkpointScope,
+          // #758: adopting a replacement basis is only sound once this turn's
+          // tracked writers stopped. With one still running, adoption is deferred
+          // and the window keeps its proved-lost basis and its exchange intact.
+          allowGitBaselineAdoption: () => {
+            const readiness = input.backgroundWriterReadiness?.();
+            return readiness === undefined
+              || (readiness.running.length === 0 && readiness.unverifiable.length === 0);
+          },
+          // `/review-clear` does not wait for this command (it checks the flag the
+          // automatic and native runs set), so it can detach this window while the
+          // settlement awaits. A Git-loss settlement may only commit against the
+          // window the session still reviews.
+          ownsReviewWindow: () => input.state.reviewWindow === window,
           request: buildRequestContext(input.state) || "Manual /review-now request",
           before,
           config: reviewConfig,
@@ -206,7 +245,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
           correctionAttemptCount: getCorrectionAttemptCount(window),
           window,
           signal: reviewSignal,
-          notify: (message) => message.startsWith("WARNING: Review evidence method:") && isSessionActive()
+          notify: (message) => isLocalReviewWarning(message) && isSessionActive()
             ? sendPrimaryEvidenceWarning(ctx, message) : sendCommandNotice(ctx, message),
           onUpdate: (message) => statusTracker.update(message),
           onInvocationPrepared: () => input.onStateChanged?.(),
@@ -221,50 +260,181 @@ export function registerCommands(input: RegisterCommandsInput): void {
         await output.releaseReviewedBaseline?.();
         return;
       }
+      // `/review-clear`, `/review`, and `/review-undo` can detach this window
+      // object while this command awaits a warning, a reviewer, or a
+      // transmission. Whatever that settlement already committed stays with the
+      // window it belongs to, but a detached window's verdict is never recorded
+      // into the session's current window, never closes or re-arms one, and is
+      // never delivered as fresh reviewer feedback.
+      // Identity is asserted SYNCHRONOUSLY immediately before every state
+      // mutation: an async check would itself yield on the way to a false
+      // answer and open the very gap this guard exists to close.
+      const ownsWindow = () => input.state.reviewWindow === window;
+      let baselineHandedOff = false;
+      let detachedNoticeSent = false;
+      // #758: the window object cannot make this verdict current on its own. This
+      // run may commit its Git-loss gap, then await a reviewer, a transmission, or
+      // its own persistence — and another run can arm a newer exchange on the SAME
+      // window in that interval. `recordReviewerFeedbackAndArmExchange` would then
+      // relabel that newer exchange as a response to feedback that never reviewed
+      // it. So the verdict is bound to the exchange generation this run started
+      // from and the exchange its settlement completed.
+      const settledExchange = output.settledExchange;
+      const ownsSettledExchange = (): boolean => settledExchange !== undefined
+        ? window.activeExchange === undefined && window.exchanges.at(-1) === settledExchange
+        : window.activeExchange === boundExchange && window.exchanges.length === boundExchangeCount;
+      // After feedback arms this run's own response exchange, dispatch is bound to
+      // THAT exchange: a newer one armed during persistence is never delivered as
+      // this verdict's follow-up.
+      let responseExchange: typeof window.activeExchange;
+      const ownsResponseExchange = (): boolean => responseExchange === undefined
+        ? ownsSettledExchange()
+        : window.activeExchange === responseExchange;
+      const staleExchangeNoticeSent = { sent: false };
+      const reportStaleExchange = async (): Promise<void> => {
+        if (staleExchangeNoticeSent.sent) return;
+        staleExchangeNoticeSent.sent = true;
+        if (!baselineHandedOff) await output.releaseReviewedBaseline?.();
+        await sendCommandNotice(ctx, "review gate: /review-now finished against a review window whose exchange was armed or completed by newer work; its result was not recorded for that exchange");
+      };
+      const reportDetachedWindow = async (): Promise<void> => {
+        if (!detachedNoticeSent) {
+          detachedNoticeSent = true;
+          // A reviewed baseline the feedback path already handed to a window
+          // belongs to that window; this command never releases it twice.
+          if (!baselineHandedOff) await output.releaseReviewedBaseline?.();
+          await sendCommandNotice(ctx, "review gate: /review-now finished against a review window that was cleared or replaced; its result was not recorded for the current window");
+        }
+      };
+      // A Git-loss settlement that runs no reviewer records nothing through the
+      // feedback path, and an empty queued-input release never saves either, so
+      // the command itself persists the outcome it just committed: the durable
+      // loss note, the gap disclosure, and — when status cleanup observed a
+      // cancellation — a replacement basis that was already committed. This
+      // records no reviewer feedback and never turns a cancellation into a pass.
+      const gitLossWithoutReview = output.noReviewReason !== undefined
+        && output.evidenceFailure?.reason === "git_metadata_lost";
+      const committedRawOnCancellation = (reviewSignal?.aborted || output.result?.error === "aborted")
+        && before?.kind === "checkpoint" && before.descriptor.kind === "git"
+        && keepsForwardOnlyRawBasis(window, input.cwd());
+      if (input.state.reviewWindow === window && (gitLossWithoutReview || committedRawOnCancellation)) {
+        await input.onStateChanged?.();
+      }
+      // A cancellation that landed during status cleanup wins over the
+      // no-change close and queued-record consumption.
+      if (reviewSignal?.aborted || output.result?.error === "aborted") {
+        await output.releaseReviewedBaseline?.();
+        await reviewAbort.notifyCancellation();
+        return;
+      }
+      if (!ownsWindow()) { await reportDetachedWindow(); return; }
+      // #803: a non-cancelled outcome that handled the queued failure consumes it.
+      if (output.queuedCheckpointFailureHandled) clearReviewCheckpointFailure(window);
       if (!output.changed) {
-        await sendCommandNotice(ctx, "review gate: no changes detected");
-        closeReviewWindow(input.state, true);
+        // An unchanged manual run records no snapshot pass either, so it never
+        // retires the forward-only replacement basis a proven Git-loss gap left:
+        // the same predicate the automatic settlement uses decides this.
+        if (keepsForwardOnlyRawBasis(window, input.cwd())) {
+          await sendCommandNotice(ctx, "review gate: /review-now found no changes; the review window and its file-snapshot replacement basis are kept because the lost Git interval has no snapshot coverage yet");
+        } else {
+          await sendCommandNotice(ctx, "review gate: no changes detected");
+          // The notice is an await boundary, and closing is a state mutation: a
+          // window the session no longer reviews is never closed here.
+          if (!ownsWindow()) { await reportDetachedWindow(); return; }
+          // Neither is a window whose exchange generation this verdict did not
+          // settle: newer work armed or completed an exchange in the meantime, so
+          // closing would retire an interval this run never reviewed.
+          if (!ownsSettledExchange()) { await reportStaleExchange(); return; }
+          closeReviewWindow(input.state, true);
+        }
         await input.releaseQueuedUserInputs?.();
         return;
       }
-      if (reviewSignal?.aborted || output.result?.error === "aborted") {
-        await reviewAbort.notifyCancellation();
+      if (output.noReviewReason === "git_loss_adoption_deferred") {
+        // Tracked background work kept this run from replacing the lost Git
+        // before-state. Nothing was captured, published, settled or closed, so
+        // the window and its exchange are simply kept for a later retry.
+        await input.releaseQueuedUserInputs?.();
+        return;
+      }
+      if (output.noReviewReason === "git_loss_gap_without_review") {
+        // The Git-loss gap ran no reviewer and recorded no verdict. Its empty
+        // change arrays are empty because the interval was never measured, so
+        // this is never "no changes" and never closes the window or its
+        // forward-only basis.
+        await sendCommandNotice(ctx, "review gate: /review-now did not review the lost Git interval; the Tools-only assessment did not meet the review eligibility checks, and the review window and its history are kept");
+        await input.releaseQueuedUserInputs?.();
+        return;
+      }
+      if (output.noReviewReason === "snapshot_evidence_unavailable") {
+        // #803 fallback Off: the shared review already warned locally. No
+        // reviewer ran and nothing was recorded or closed: never "no changes",
+        // a pass, or a reviewer error.
+        await sendCommandNotice(ctx, "review gate: /review-now ran no reviewer because review snapshot evidence was unavailable and the snapshot-failure fallback is Off; nothing was reviewed or reported as reviewed, and the review window and its history are kept");
+        await input.releaseQueuedUserInputs?.();
         return;
       }
       const prepareTransmission = async (action: ReviewTransmissionAction): Promise<string> => {
         try { return await createCommandTransmission(output, action); }
         catch (error) { await output.releaseReviewedBaseline?.(); throw error; }
       };
-      const recordFeedback = async (details: Parameters<typeof recordReviewerFeedbackAndArmExchange>[1]): Promise<void> => {
+      const recordFeedback = async (details: Parameters<typeof recordReviewerFeedbackAndArmExchange>[1]): Promise<boolean> => {
+        // Recording arms a review exchange on the SESSION's current window, so it
+        // is only ever this run's window that receives it.
+        if (!ownsWindow()) { await reportDetachedWindow(); return false; }
+        // Newer work on this window's exchanges makes this verdict stale even
+        // though the window object itself is still current.
+        if (!ownsSettledExchange()) { await reportStaleExchange(); return false; }
         try {
           recordReviewerFeedbackAndArmExchange(input.state, details);
+          // #758: the correction budget and the capped continuation belong to the
+          // verdict that actually recorded. A stale verdict rejected above never
+          // reaches this line, so it can neither erase a newer exchange's
+          // `/review-continue` authorization nor reset its cycle count. Both
+          // mutations stay synchronous with the recording: no await opens here.
+          if (details.disposition === "sent_for_correction") {
+            window.correctionCycles = 0;
+            window.lastCappedFollowUp = undefined;
+          }
+          baselineHandedOff = window.activeExchange?.baseline === output.reviewedBaseline;
+          responseExchange = window.activeExchange;
           await input.onStateChanged?.();
         } catch (error) {
           if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
           throw error;
         }
+        // Persistence yields: a clear that landed during it must still stop the
+        // notice and the durable dispatch that follow.
+        if (!ownsWindow()) { await reportDetachedWindow(); return false; }
+        if (!ownsResponseExchange()) { await reportStaleExchange(); return false; }
+        return true;
+      };
+      const deliver = async (action: ReviewTransmissionAction, transmission: string): Promise<void> => {
+        if (!ownsWindow()) { await reportDetachedWindow(); return; }
+        if (!ownsResponseExchange()) { await reportStaleExchange(); return; }
+        const canDeliver = (): boolean => ownsWindow() && ownsResponseExchange();
+        await deliverCommandTransmission(input, output, action, transmission, isSessionActive, canDeliver);
       };
       if (output.result?.verdict === "pass") {
         const transmission = await prepareTransmission("passed");
-        await recordFeedback({
+        if (!await recordFeedback({
           result: output.result,
           reviewerResults: output.reviewerResults,
           reviewSequence: output.reviewSequence,
           source: "manual",
           disposition: "sent_for_observation",
           reviewedBaseline: output.reviewedBaseline!,
+          snapshotCompared: output.evidenceMethod === "snapshot",
           displayLabels: output.reviewerDisplayLabels,
-        });
+        })) return;
         await sendCommandNotice(
           ctx,
           `review gate: ${output.result.error === "partial_reviewer_error" ? "passed with reviewer warnings" : "passed"} (${formatTokenUsage(output.result.usage)})${output.evidenceMethod && output.evidenceMethod !== "snapshot" ? ` — ${evidenceMethodNotice(output.evidenceMethod)}` : ""}`,
         );
-        await deliverCommandTransmission(input, output, "passed", transmission, isSessionActive);
+        await deliver("passed", transmission);
       } else if (output.result?.verdict === "needs_changes") {
         const transmission = await prepareTransmission("correction_required");
-        window.correctionCycles = 0;
-        window.lastCappedFollowUp = undefined;
-        await recordFeedback({
+        if (!await recordFeedback({
           result: output.result,
           reviewerResults: output.reviewerResults,
           reviewSequence: output.reviewSequence,
@@ -272,14 +442,14 @@ export function registerCommands(input: RegisterCommandsInput): void {
           disposition: "sent_for_correction",
           reviewedBaseline: output.reviewedBaseline!,
           displayLabels: output.reviewerDisplayLabels,
-        });
+        })) return;
         await sendCommandNotice(ctx, `review gate: changes requested (${formatTokenUsage(output.result.usage)})`);
-        await deliverCommandTransmission(input, output, "correction_required", transmission, isSessionActive);
+        await deliver("correction_required", transmission);
       } else {
         const failed = `review gate: reviewer failed (${formatTokenUsage(output.result?.usage)})`;
         if (output.result) {
           const transmission = await prepareTransmission("review_error");
-          await recordFeedback({
+          if (!await recordFeedback({
             result: output.result,
             reviewerResults: output.reviewerResults,
             reviewSequence: output.reviewSequence,
@@ -287,9 +457,10 @@ export function registerCommands(input: RegisterCommandsInput): void {
             disposition: "sent_review_error",
             reviewedBaseline: output.reviewedBaseline!,
             displayLabels: output.reviewerDisplayLabels,
-          });
-          await deliverCommandTransmission(input, output, "review_error", transmission, isSessionActive);
+          })) return;
+          await deliver("review_error", transmission);
         }
+        if (!ownsWindow()) { await reportDetachedWindow(); return; }
         await sendCommandNotice(ctx, failed);
       }
       await input.releaseQueuedUserInputs?.();
@@ -322,24 +493,66 @@ export function registerCommands(input: RegisterCommandsInput): void {
         if (basis.kind !== "snapshot" && basis.cwd !== reviewCwd) throw new Error("review gate: continuation basis root mismatch");
       }
       signal?.throwIfAborted();
-      const captured = policy.toolOnly ? undefined : await captureReviewCheckpoint(reviewCwd, randomUUID(), { ...scope, signal });
+      // #803: typed handling of only this optional response capture; a
+      // rejection is a capture outcome, never a broad catch of state below.
+      let captured: Awaited<ReturnType<typeof captureReviewCheckpoint>> | undefined;
+      let captureFailure: string | undefined;
+      if (!policy.toolOnly) {
+        try {
+          captured = await captureReviewCheckpoint(reviewCwd, randomUUID(), { ...scope, signal });
+          if (captured.status !== "ok") captureFailure = describeReviewCheckpointFailure("response checkpoint capture", captured);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          captureFailure = describeReviewCheckpointFailure("response checkpoint capture", error);
+        }
+      }
+      // Releasing this invocation's own unused capture is warning-only: its
+      // failure retains the record and never replaces an originating error.
+      const releaseUnusedResponse = async (operation: string): Promise<void> => {
+        if (captured?.status !== "ok") return;
+        let failure: string | undefined;
+        try {
+          const released = await releaseReviewCheckpoint(reviewCwd, captured.value, scope);
+          if (released.status !== "ok") failure = describeReviewCheckpointFailure(operation, released);
+        } catch (error) {
+          failure = describeReviewCheckpointFailure(operation, error);
+        }
+        if (failure) await sendPrimaryEvidenceWarning(ctx, `WARNING: review gate: ${failure}; the unused response checkpoint record is retained for inspection or session cleanup.`).catch(() => undefined);
+      };
       let responseBaseline: ReviewBaseline;
       let evidenceNotice: string | undefined;
-      if (captured && captured.status !== "ok") {
-        if (!policy.snapshotFailureFallback || signal?.aborted || !isEligibleReviewCaptureFailure(captured)) throw new Error(`review gate: response checkpoint failed (${captured.reason}): ${captured.detail}`);
+      let evidenceNoticeRequired = false;
+      if (captureFailure) {
+        // Proven cancellation keeps its identity: nothing is recorded or latched.
+        if (signal?.aborted) throw new Error(`review gate: ${captureFailure}`);
         // A failed acquisition never substitutes for fresh verification of the
-        // historical bases retained for the correction. No evidence is reset.
+        // historical bases, and a damaged basis is never used as evidence. It is
+        // disclosed, retained (no ownership proof to release it) and not rebased.
+        let basisFailure: string | undefined;
         for (const basis of [before, exchangeBefore]) {
-          if (!basis) continue;
+          if (!basis || basisFailure) continue;
           signal?.throwIfAborted();
           if (basis.kind === "checkpoint" || basis.kind === "git") {
             const descriptor = basis.kind === "checkpoint" ? basis.descriptor : { kind: "git" as const, checkpoint: basis.descriptor };
-            const verified = await loadReviewCheckpoint(reviewCwd, descriptor, { ...scope, signal });
-            if (verified.status !== "ok") throw new Error(`review gate: verifying continuation basis failed (${verified.reason}): ${verified.detail}`);
+            try {
+              const verified = await loadReviewCheckpoint(reviewCwd, descriptor, { ...scope, signal });
+              if (verified.status !== "ok") basisFailure = describeReviewCheckpointFailure("continuation basis verification", verified);
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              basisFailure = describeReviewCheckpointFailure("continuation basis verification", error);
+            }
           }
         }
+        signal?.throwIfAborted();
+        const basisNote = basisFailure ? ` The saved continuation basis is not used as review evidence and is retained unchanged: ${basisFailure}.` : "";
+        // No evidence is reset and no fresh snapshot is taken over prior work.
         responseBaseline = exchangeBefore ?? before;
-        evidenceNotice = `Primary /review-continue: ${primaryFallbackUserWarning()}`;
+        evidenceNotice = policy.snapshotFailureFallback
+          ? `Primary /review-continue: ${snapshotFallbackWarning(captureFailure, input.state.primarySnapshotFallback !== true)}${basisNote}`
+          : `WARNING: Primary /review-continue: the response checkpoint could not be captured and the snapshot-failure fallback is Off. Cause: ${captureFailure}.${basisNote} The requested correction continues on the retained review bases without a ${TOOLS_ONLY_LABEL} substitute: no snapshot coverage starts at this continuation, outstanding reviewer findings remain unresolved, and nothing is reviewed or reported as reviewed or passed without usable snapshot evidence. Turn the snapshot-failure fallback On to review with ${TOOLS_ONLY_LABEL} instead.`;
+        // Either setting admits the continuation (and On its session latch)
+        // only after this mandatory local warning was actually delivered.
+        evidenceNoticeRequired = true;
       } else if (captured?.status === "ok") {
         const toolOnlyHistory = before.kind === "tool" || (before.kind === "checkpoint" && before.toolOnlyHistory);
         responseBaseline = { kind: "checkpoint", descriptor: captured.value, cwd: reviewCwd, capturedAt: new Date().toISOString(), ...(toolOnlyHistory ? { toolOnlyHistory: true } : {}) };
@@ -351,17 +564,14 @@ export function registerCommands(input: RegisterCommandsInput): void {
       };
       try {
         assertContinuationCurrent();
-        if (evidenceNotice) await sendPrimaryEvidenceWarning(ctx, evidenceNotice);
+        if (evidenceNotice) await sendPrimaryEvidenceWarning(ctx, evidenceNotice, evidenceNoticeRequired);
         assertContinuationCurrent();
       } catch (error) {
-        if (captured?.status === "ok") {
-          const released = await releaseReviewCheckpoint(reviewCwd, captured.value, scope);
-          if (released.status !== "ok") throw new Error(`${error instanceof Error ? error.message : "review gate: response setup failed"}; orphan release failed (${released.reason}): ${released.detail}`);
-        }
+        await releaseUnusedResponse("unused response checkpoint release");
         throw error;
       }
-      // The warned first eligible fallback applies Tools only for this session (#465).
-      if (captured && captured.status !== "ok") latchPrimarySnapshotFallback(input.state);
+      // The warned first actual fallback applies Tools only for this session (#465).
+      if (captureFailure && policy.snapshotFailureFallback) latchPrimarySnapshotFallback(input.state);
       // Recovery from an earlier tool-only basis changes both kinds together;
       // the retained tool evidence and outstanding correction remain intact.
       if (before.kind === "tool" && responseBaseline.kind === "checkpoint") {
@@ -385,24 +595,21 @@ export function registerCommands(input: RegisterCommandsInput): void {
           if (feedback) feedback.disposition = "sent_at_cap";
           window.lastCappedFollowUp = followUp;
           window.correctionCycles = oldCycles;
-          const released = captured?.status === "ok" ? await releaseReviewCheckpoint(reviewCwd, captured.value, scope) : { status: "ok" as const };
-          if (released.status !== "ok") throw new Error(`review gate: response arming failed; orphan release failed (${released.reason}): ${released.detail}`);
+          // Release directly only a capture that never entered window state;
+          // a recovered window basis still references it for the writer.
+          if (window.baseline !== responseBaseline && input.state.reviewWindow?.baseline !== responseBaseline) {
+            await releaseUnusedResponse("orphan response checkpoint release after arming failure");
+          }
         }
         throw error;
       }
-      try {
-        await input.onStateChanged?.();
-      } catch (error) {
-        if (window.activeExchange?.baseline !== responseBaseline) {
-          const unused = captured?.status === "ok" ? await releaseReviewCheckpoint(reviewCwd, captured.value, scope) : { status: "ok" as const };
-          if (unused.status !== "ok") throw new Error(`review gate: unused response checkpoint cleanup failed (${unused.reason}): ${unused.detail}`);
-        }
-        throw error;
-      }
-      if (window.activeExchange?.baseline !== responseBaseline) {
-        const unused = captured?.status === "ok" ? await releaseReviewCheckpoint(reviewCwd, captured.value, scope) : { status: "ok" as const };
-        if (unused.status !== "ok") throw new Error(`review gate: unused response checkpoint release failed (${unused.reason}): ${unused.detail}`);
-      }
+      // Queue the originating failure on this authorized window for the shared
+      // later settlement: disclosed with fallback On, skipped with fallback Off.
+      if (captureFailure) rememberReviewCheckpointFailure(window, captureFailure);
+      // Once armed, the descriptor is in window state (and possibly a durable
+      // save): retirement belongs to the serialized persistence writer, even
+      // when the exchange later changes or this save fails.
+      await input.onStateChanged?.();
       await sendCommandNotice(ctx, `review gate: continuing review; correction budget reset to ${reviewConfig.maxCorrectionCycles}`);
       await deliverDurableCommandMessage(input, {
         kind: "review_authorization",
@@ -441,11 +648,12 @@ export function registerCommands(input: RegisterCommandsInput): void {
       }
 
       await sendCommandNotice(ctx, `review gate: asking reviewer\n\nQuestion: ${question}`);
-      await input.prepareReviewerQuestion?.(commandName, ctx);
+      const disabledWindow = await input.prepareReviewerQuestion?.(commandName, ctx);
       if (!isSessionActive()) {
         return;
       }
-      const contextWindow = getReviewerQuestionWindow(input.state);
+      // A retired review-disabled window settles only this question, as Off.
+      const contextWindow = disabledWindow || getReviewerQuestionWindow(input.state);
       const reviewConfig = contextWindow?.reviewConfig ?? currentConfig();
       const statusTracker = createStatusTracker(ctx, "review-gate", "asking reviewer");
       let settleCommandReview!: () => void;
@@ -462,7 +670,11 @@ export function registerCommands(input: RegisterCommandsInput): void {
       const reviewSignal = combineAbortSignals(extractSignal([ctx]), reviewAbort.signal);
       try {
         output = await runAskReviewer({
-          evidencePolicy: primaryEvidencePolicy(input.config, input.state),
+          evidencePolicy: disabledWindow
+            ? { scope: "primary", toolOnly: false, snapshotFailureFallback: false }
+            : primaryEvidencePolicy(input.config, input.state),
+          // #803: honored, never consumed, by a reviewer question.
+          queuedCheckpointFailure: reviewCheckpointFailureFor(contextWindow),
           cwd: input.cwd(),
           checkpointScope: input.state.checkpointScope,
           question,
@@ -476,7 +688,7 @@ export function registerCommands(input: RegisterCommandsInput): void {
           correctionAttemptCount: getCorrectionAttemptCount(contextWindow),
           window: contextWindow,
           signal: reviewSignal,
-          notify: (message) => message.startsWith("WARNING: Review evidence method:") && isSessionActive()
+          notify: (message) => isLocalReviewWarning(message) && isSessionActive()
             ? sendPrimaryEvidenceWarning(ctx, message) : sendCommandNotice(ctx, message),
           onUpdate: (message) => statusTracker.update(message),
           onInvocationPrepared: () => input.onStateChanged?.(),
@@ -490,12 +702,20 @@ export function registerCommands(input: RegisterCommandsInput): void {
       if (!isSessionActive()) {
         return;
       }
-      if (!output.result) {
-        await sendCommandNotice(ctx, output.error ?? "review gate: reviewer failed");
+      // A cancellation that lands after the shared question returned (for
+      // example during status cleanup) completes as a cancellation first.
+      if (reviewSignal?.aborted || output.result?.error === "aborted") {
+        await reviewAbort.notifyCancellation();
         return;
       }
-      if (reviewSignal?.aborted || output.result.error === "aborted") {
-        await reviewAbort.notifyCancellation();
+      if (output.noReviewReason === "snapshot_evidence_unavailable") {
+        // #803 fallback Off: the shared question already warned locally; no
+        // reviewer ran, so this is neither an answer nor a reviewer failure.
+        await sendCommandNotice(ctx, `review gate: /${commandName} ran no reviewer because review snapshot evidence was unavailable and the snapshot-failure fallback is Off; no answer was produced`);
+        return;
+      }
+      if (!output.result) {
+        await sendCommandNotice(ctx, output.error ?? "review gate: reviewer failed");
         return;
       }
 
@@ -568,6 +788,7 @@ async function deliverCommandTransmission(
   action: ReviewTransmissionAction,
   message: string,
   isSessionActive: () => boolean,
+  canDeliver?: () => boolean,
 ): Promise<void> {
   if (!output.invocationDir || !isSessionActive()) {
     if (!output.invocationDir) return;
@@ -578,13 +799,14 @@ async function deliverCommandTransmission(
     invocationDir: output.invocationDir,
     action,
     message,
-  }, isSessionActive);
+  }, isSessionActive, canDeliver);
 }
 
 async function deliverDurableCommandMessage(
   input: RegisterCommandsInput,
   pending: Parameters<typeof queueModelDelivery>[1],
   isSessionActive: () => boolean,
+  canDeliver?: () => boolean,
 ): Promise<void> {
   const delivery = queueModelDelivery(input.state, pending);
   await input.onStateChanged?.();
@@ -602,6 +824,10 @@ async function deliverDurableCommandMessage(
   await dispatchModelDelivery({
     delivery,
     persist: () => input.onStateChanged?.(),
+    // The record is already marked `dispatching` and persisted at this point, so
+    // the guard is what stops a stale review transmission from reaching the
+    // model after its window was cleared.
+    canDeliver,
     deliver: () => delivery.invocationDir && delivery.action
       ? deliverReviewTransmission({
           invocationDir: delivery.invocationDir,

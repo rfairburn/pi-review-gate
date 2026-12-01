@@ -163,6 +163,8 @@ export interface InPlaceReviewActivity {
   /** Some turn since the last review ran on an adapter without a structured tool stream. */
   unobservedSinceReview: boolean;
   qualifyingSinceReview: boolean;
+  /** #803: a review was attempted, even if it was interrupted before any cycle record was published. */
+  reviewAttempted?: true;
   lastReview?: {
     cycle: number;
     verdict: "pass" | "needs_changes";
@@ -185,7 +187,8 @@ export async function loadInPlaceReviewActivity(artifactDir: string, taskId: str
   if (!value || typeof value !== "object") return undefined;
   const record = value as Record<string, unknown>;
   if (record.version !== 1 || record.taskId !== taskId || typeof record.inFlight !== "boolean"
-    || typeof record.unobservedSinceReview !== "boolean" || typeof record.qualifyingSinceReview !== "boolean") return undefined;
+    || typeof record.unobservedSinceReview !== "boolean" || typeof record.qualifyingSinceReview !== "boolean"
+    || (record.reviewAttempted !== undefined && record.reviewAttempted !== true)) return undefined;
   const last = record.lastReview as Record<string, unknown> | undefined;
   if (last !== undefined && (!last || typeof last !== "object"
     || !Number.isSafeInteger(last.cycle) || (last.verdict !== "pass" && last.verdict !== "needs_changes")

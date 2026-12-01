@@ -330,4 +330,11 @@ public data class RosterClientState(
      * row's own id stay the only selection, input, and action identity.
      */
     public val supportsRosterSlot: Boolean get() = capabilities.contains(RosterWire.ROSTER_SLOT_CAPABILITY)
+
+    /**
+     * True only when rows on this channel may carry the optional per-row
+     * `callbackDelivery` state (#822). Display metadata only: it grants nothing,
+     * and a row without the field is the normal row, never "callbacks work".
+     */
+    public val supportsCallbackHealth: Boolean get() = capabilities.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY)
 }

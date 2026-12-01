@@ -93,6 +93,16 @@ object RosterWire {
     const val CREATE_WORKSPACE_CAPABILITY: String = "roster-create-workspace-v1"
 
     /**
+     * Optional capability for the owner's per-row callback-health field (#822).
+     * Acknowledged, a row may carry the optional `callbackDelivery` object while
+     * that row's managed-subtask callback channel is degraded; a row without it is
+     * the normal row. It has no dependency, adds no frame, and grants nothing:
+     * display metadata only. Unacknowledged, a row carrying the field is a
+     * protocol violation, never a fact to silently drop.
+     */
+    const val CALLBACK_HEALTH_CAPABILITY: String = "roster-callback-health-v1"
+
+    /**
      * Optional capabilities this implementation knows. An identifier offered by a
      * peer is recorded only when it appears here and is otherwise ignored; an
      * acknowledgement additionally narrows to what the owner can really honour.
@@ -107,6 +117,7 @@ object RosterWire {
         NATIVE_NAME_CAPABILITY,
         NATIVE_AVAILABILITY_CAPABILITY,
         CREATE_WORKSPACE_CAPABILITY,
+        CALLBACK_HEALTH_CAPABILITY,
     )
 
     /**

@@ -1271,12 +1271,45 @@ malformed, and older versions get no callbacks. The minimums are the tested
 releases; newer releases are accepted without separate testing, and every other
 eligibility check still applies. A watch requires a current sender and requests
 one progress notification if the work is still active. Earlier actionable
-outcomes cancel it. When a conversation has no outcome delivery at all, or would
+outcomes cancel it. Rearming for another check is fine whenever a cadence is
+useful: the one-shot mechanics describe how a watch fires, not a limit on how
+often you check in. When a conversation has no outcome delivery at all, or would
 offer `SubtasksWatch` but has no current sender, `SubtasksStart`, `SubtasksAdd`,
 and `SubtasksContinue` say that notification delivery is unavailable instead of
 promising completion turns; the tasks continue under their usual rules, and
 `SubtasksInspect` reports their progress. Sending is not proof that the conversation consumed the
-message, and uncertain sends aren't retried automatically. `SessionHosts` and
+message, and uncertain sends aren't retried automatically.
+
+A sender that worked can stop working mid-session, and the conversation then
+runs in a degraded mode: the tasks continue, but their outcomes and Watch
+checkpoints no longer trigger turns. The host discloses this instead of failing
+silently. The episode starts when a managed tool call finds the row's sender
+missing, or when an event is positively not delivered. While it lasts, the
+row's session card shows one extra line under its background counts:
+`callbacks down`, then `callbacks down · N missed` as events are missed, with
+the value in the same red as a busy activity count. The line is part of the
+row, so a viewer on another host that supports it shows it on the remote card
+too, and the Android client shows the same line, with the same red value, on
+its session card, and its expanded details add a `Callback delivery` fact with
+the exact missed-event count; an older viewer shows the card without it. Every
+managed or session tool result in that conversation ends with a short notice
+that callback delivery is degraded, when it stopped, its reason code, and how
+many events were missed. A later send that reaches the conversation ends the
+episode. A sender that was missing and is current again also ends it, unless a
+send from a current sender failed during the episode: a current sender alone
+never proves that a failed transport recovered. The card line then clears, and
+the next tool result says once how many events were missed. Misses from
+earlier outages that the model has not yet been told about are labelled
+separately, with either that outage's own window or the range covering several
+earlier outages. The card carries no reason code; it appears in the model's
+notice and the diagnostics log. Missed events are
+not resent or summarized, so check `SubtasksInspect` for the tasks you were
+waiting on. An outcome that is only uncertain is never counted as missed. A
+launch that never had a working sender keeps the "notification delivery is
+unavailable" wording above, and its failures are only logged. Each undelivered
+or uncertain event, and each episode's start and end, is recorded with its
+reason code in the private
+[diagnostics log](session-host-alpha.md#terminal-parser-diagnostics). `SessionHosts` and
 `SessionSpawn` return direct results only; a successful spawn confirms launch,
 not completion of the child's prompt.
 

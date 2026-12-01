@@ -155,7 +155,10 @@ export function stripDisplayLabels(value: unknown): unknown {
  *  marker is written only once the release gate opens and the verdict is about
  *  to be emitted, giving the parent a deterministic not-yet-settled probe.
  *  Same poll-for-release pattern as the clean-exit-order decider fixture. */
-export function releaseGatedCountingPassReviewer(id: string, invocationPath: string, startedPath: string, releasePath: string, emittedPath: string) {
+export function releaseGatedCountingPassReviewer(
+  id: string, invocationPath: string, startedPath: string, releasePath: string, emittedPath: string,
+  verdict: "pass" | "needs_changes" = "pass",
+) {
   return {
     id,
     adapter: "generic-cli" as const,
@@ -174,7 +177,7 @@ export function releaseGatedCountingPassReviewer(id: string, invocationPath: str
           `if(!fs.existsSync(${JSON.stringify(releasePath)}))return;`,
           "clearInterval(timer);",
           `fs.writeFileSync(${JSON.stringify(emittedPath)},'emitted');`,
-          `process.stdout.write(JSON.stringify({verdict:'pass',summary:${JSON.stringify(`${id} passed`)},findings:[]}));`,
+          `process.stdout.write(JSON.stringify({verdict:${JSON.stringify(verdict)},summary:${JSON.stringify(verdict === "pass" ? `${id} passed` : `${id} requested changes`)},findings:[]}));`,
           "},10);",
         ].join(""),
 
@@ -234,11 +237,13 @@ export function createSessionRuntime(
   const notices: string[] = [];
   const entries: Array<{ type: string; data: unknown }> = [];
   const sent: Array<{ message: string; options: unknown }> = [];
+  const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
   const pi = {
     on(name: string, handler: (...args: unknown[]) => unknown) {
       hooks.set(name, [...(hooks.get(name) ?? []), handler]);
     },
     registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+      commands.set(name, options.handler);
       if (name === "review-settings") capture?.reviewSettings?.(options.handler);
     },
     appendEntry(type: string, data: unknown) { entries.push({ type, data }); },
@@ -254,7 +259,7 @@ export function createSessionRuntime(
       getCwd: () => cwd,
     },
   };
-  return { hooks, notices, entries, sent, pi, ctx };
+  return { hooks, notices, entries, sent, commands, pi, ctx };
 }
 
 /** Fire the hook pair Pi emits when a turn has no further automatic work:

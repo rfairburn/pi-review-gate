@@ -159,33 +159,27 @@ file, or cwd never silently adopts them.
 ## Review evidence failure and fallback
 
 The optional `review.evidence.snapshotFailureFallback` setting defaults **On**;
-an explicit `false` stays Off. A snapshot capture failure remains blocking
-unless the failed operation qualifies as review-evidence capture only. With
-fallback explicitly Off, an eligible Primary review-baseline failure warns that
-review is disabled for that turn and the work continues unreviewed, with no
-Tools only substitute or reviewed result; other failures with Off still block.
-When eligible and On, fallback uses retained current tool evidence with a
-durable, truthful tool-only basis and a prominent warning identifying the
-originating review context (for Primary, a local user-only warning that never
-becomes model input or starts a model turn; for workers, also delivered to the
-worker's implementing model); reviewer input discloses the same basis and
-missing snapshot coverage. A menu description, log entry, or optional notice
-alone is not the warning. A fallback is not approval, reconstructed snapshot
-coverage, or a successful recovery checkpoint. See
-[Review workflow](review-workflow.md#snapshot-failure-fallback).
+an explicit `false` stays Off. If capture, verification, comparison, or
+advancement leaves review checkpoint evidence unavailable, On allows a
+**Tools only (snapshot-failure fallback)** assessment where supported. A
+prominent warning names the failed operation and reason; the reviewer sees
+the retained tool evidence and disclosed lack of snapshot coverage. With
+fallback Off, the warning reports the work unreviewed; no Tools only substitute
+or review verdict is recorded for it. This does not open the isolated landing
+gate. See [Review workflow](review-workflow.md#snapshot-failure-fallback).
 
-Enabled fallback is allowed on the **first Primary or InPlace review-baseline
-capture before work**. That initial failure can establish a durable tool-only
-basis with the warning instead of blocking solely for the unavailable review
-snapshot. It must not be confused with losing an existing basis after execution:
-missing, corrupt, unverifiable, or mismatched persisted evidence remains
-blocking, including an InPlace continuation with no terminal result. Never
-delete a baseline to try to activate fallback or silently re-baseline over prior
-work.
+Never use a missing, damaged, or mismatched record as review evidence, delete a
+record whose ownership cannot be verified, or take a new baseline over work that
+already happened. A review-evidence failure is not proof that a recovery
+checkpoint or execution record is usable. InPlace continuation still requires
+its independently verified retained basis, including when there is no terminal
+result. A failed selective parent advance does not supersede the before-state
+or undo a completed landing. Failed release warns and leaves the record for
+inspection or cleanup; it does not invalidate an otherwise valid review.
 
-An eligible Primary fallback makes Primary act as Tools only for the rest of the
-session: no later capture retries or repeated warnings, and no automatic review
-for no-change or read-only turns. To try snapshots again within the session, use
+In Pi, an actual Primary fallback normally makes Primary act as Tools only for
+the rest of the session: no later capture retries, and later Tools only turns
+use their ordinary review triggers. To try snapshots again within the session, use
 `/review-clear` (it also discards the current review window); the next prompt
 captures once under the configured preference. A new session also resumes it.
 Worker fallback is not sticky: when captured worker policy prefers snapshots,
@@ -195,21 +189,21 @@ or discard retained current-work tool evidence. Missing/unavailable structured
 observations do not block degraded review: show as much retained evidence as
 collected, disclose adapter/capture limits, and permit assessment of clearly
 provenance-labelled claims/context. Absence of observations is not proof of
-clean work or no effects; it is distinct from the blocking integrity failures
-below.
+clean work or no effects. A checkpoint failure alone never restarts a
+review-response loop.
 
 The following remain governed by their ordinary fail-closed rules, not fallback:
 
-- cancellation and reviewer execution errors;
+- proven cancellation, active or unverified writers, and reviewer execution errors;
 - isolated construction input capture and workspace identity checks;
-- checkpoint staging, publication, integrity, and verification;
+- recovery and landing checkpoint staging, publication, integrity, and verification;
 - landing, conflict gates, and landing rollback/recovery;
-- missing or corrupt persisted evidence and session-state integrity failures.
+- session-state integrity and ownership failures.
 
 An isolated capture used by both review and checkpoint/landing may still block because
-its durable role cannot be replaced by tool history. Do not retry by treating every
-snapshot-related error as eligible. Ordinary reviewer aggregation is unchanged; fallback
-never converts an execution error into a verdict or suppresses any reviewer's result.
+its durable role cannot be replaced by tool history. Ordinary reviewer aggregation
+is unchanged; fallback never converts an execution error into a verdict or suppresses
+any reviewer's result.
 
 Retained evidence keeps its truthful recorded basis. Workers capture applicable
 evidence and fallback policy at firing/queue admission: each Start/Add task

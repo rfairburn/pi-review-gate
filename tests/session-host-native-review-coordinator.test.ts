@@ -16,10 +16,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
-import { access, mkdir, mkdtemp, readdir, rm, truncate, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, rename, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test, { afterEach } from "node:test";
+import { basename, dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import test, { afterEach, type TestContext } from "node:test";
 
 import type { ExternalAgentConfig, ReviewGateConfig } from "../src/config";
 import type { ReviewRunOutput } from "../src/review";
@@ -33,11 +34,21 @@ import {
   MAX_NATIVE_REVIEW_REASON_BYTES,
   MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES,
   parseNativeReviewVerdict,
+  NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
+  type NativeReviewBootstrap,
   type NativeReviewRequest,
   type NativeReviewVerdict,
 } from "../src/session-host/native-review-hook-protocol";
 import { NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-review-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_RELAY_DEADLINE_MS } from "../src/session-host/native-review-hook-relay";
+import { runNativeReviewHookRelay } from "../src/session-host/native-review-hook-relay";
+import {
+  createStatusBroker,
+  type NativeReviewRegistration,
+  type NativeReviewStatusBroker,
+} from "../src/session-host/broker";
+import * as reviewCheckpoint from "../src/review-checkpoint";
+import * as reviewTransmissionPass from "../src/review-transmission-pass";
 import {
   NATIVE_REVIEW_DEADLINE_MS,
   NATIVE_UNRESOLVED_FEEDBACK_NOTICE,
@@ -339,6 +350,22 @@ interface HarnessOptions {
    */
   readonly observeUnpublishedCheckpointRelease?: (released: boolean) => void | Promise<void>;
   /**
+   * Waits for the release of an OWNED checkpoint descriptor — a settlement's
+   * retirement or a conversation/window release — with whether that REAL release
+   * completed (see
+   * `NativeReviewCoordinatorDependencies.observeOwnedCheckpointRelease`).
+   */
+  readonly observeOwnedCheckpointRelease?: (released: boolean) => void | Promise<void>;
+  /**
+   * Records the evidence basis a settlement hands the shared run and whether it
+   * asked the shared core to allow an initial context-only fallback (see
+   * `NativeReviewCoordinatorDependencies.observeReviewEvidenceBasis`).
+   */
+  readonly observeReviewEvidenceBasis?: (facts: {
+    readonly writerCensusIdle: boolean;
+    readonly allowInitialContextOnlyFallback: boolean;
+  }) => void;
+  /**
    * Maps a completed run output before the settlement maps it (see
    * `NativeReviewCoordinatorDependencies.reviewOutputForTests`).
    */
@@ -492,6 +519,12 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
     ...(options.observeUnpublishedCheckpointRelease === undefined
       ? {}
       : { observeUnpublishedCheckpointRelease: options.observeUnpublishedCheckpointRelease }),
+    ...(options.observeOwnedCheckpointRelease === undefined
+      ? {}
+      : { observeOwnedCheckpointRelease: options.observeOwnedCheckpointRelease }),
+    ...(options.observeReviewEvidenceBasis === undefined
+      ? {}
+      : { observeReviewEvidenceBasis: options.observeReviewEvidenceBasis }),
     // Always mapped, so `noteActivityDuringNextReview` can fire from inside a
     // settlement; without a caller-supplied mapper this is the identity.
     reviewOutputForTests: (output) => {
@@ -543,6 +576,37 @@ async function exists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// #803: the shared core this file runs against
+//
+// The shared core honors the initial context-only ask (`ReviewRunInput
+// .allowInitialContextOnlyFallback`): an eligible snapshot-failure fallback whose
+// writer census was verified idle asks the reviewer to assess the request and the
+// assistant's claims, so an initial fallback turn GENUINELY REVIEWS — exactly once,
+// on the labelled Tools only basis, with its missing coverage disclosed. Every
+// fixture below asserts that landed contract against the real shared settlement;
+// there is no older-core mode and no environment switch.
+// ---------------------------------------------------------------------------
+
+/**
+ * The landed core's outcome for an eligible initial fallback: the reviewer really
+ * ran once on the Tools only (snapshot-failure fallback) basis, its real `pass`
+ * transmission was delivered, and the user channel names the basis and the
+ * coverage that basis cannot have. The reviewer's own input carries the same
+ * basis, and the assistant's claim is in the evidence it was given.
+ */
+async function assertInitialFallbackPass(harness: Harness, verdict: NativeReviewVerdict): Promise<void> {
+  assert.equal(verdict.action, "block", "the real passing transmission was delivered");
+  assert.equal(await harness.calls(), 1, "exactly one reviewer ran");
+  assert.match(verdict.userMessage ?? "", /^review gate: passed/);
+  assert.match(verdict.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
+  assert.match(verdict.userMessage ?? "", /No structured tool observations were collected/);
+  assert.match(verdict.userMessage ?? "", /NOT certification of an exact workspace snapshot/);
+  const pass = join(bundleDirOf(verdict.reason!), "reviews", "0001");
+  assert.match(await readText(join(pass, "request.md")), /Tools only \(snapshot-failure fallback\)/);
+  assert.match(await readText(join(pass, "evidence.json")), /I changed index\.ts\./);
 }
 
 // ---------------------------------------------------------------------------
@@ -975,35 +1039,49 @@ async function breakCapture(harness: Harness): Promise<() => Promise<void>> {
   return async () => { await rm(oversized, { force: true }); };
 }
 
-test("fallback On: a capture failure warns once per conversation, retries quietly, and warns again only after a recovery", async () => {
+/**
+ * #803: with the snapshot-failure fallback On — its default — an eligible
+ * capture failure at the prompt is the fallback the user configured, not
+ * automatically an unreviewed turn. The window arms on a Tools only basis, so:
+ *  - the turn's request, its claims, and its retained context still reach the
+ *    review path, with the missing snapshot coverage disclosed;
+ *  - no later prompt of that window captures a checkpoint over the work the
+ *    failed turn is already doing, because the basis IS its baseline;
+ *  - nothing is invented: no checkpoint record exists, no tool event is
+ *    synthesized from a reported call name, and the conversation is warned once
+ *    until a snapshot works again.
+ */
+test("fallback On: an eligible capture failure arms a Tools only basis, warns once, and never captures over the turn", async () => {
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
     undo = await breakCapture(harness);
     const first = await harness.coordinator.onReviewRequest(ups("session-fallback"), newAbortSignal().signal);
     assert.equal(first.action, "allow", "an eligible failure continues, as in Pi");
-    assert.match(first.userMessage ?? "", /snapshot could not be captured, so this session's turns are not reviewed until one succeeds/);
-    assert.deepEqual(await harness.records(), [], "nothing is armed");
+    assert.match(first.userMessage ?? "", /If this turn qualifies for review at Stop, it will use Tools only \(snapshot-failure fallback\)/,
+      "the fallback the setting asks for, said plainly and conditionally: only the Stop trigger can qualify the turn");
+    assert.match(first.userMessage ?? "", /baseline capture failed \(raw_checkpoint_failed\)/,
+      "the bounded cause, through the shared diagnostic");
+    assert.doesNotMatch(first.userMessage ?? "", /passed|reviewed the change/);
+    assert.deepEqual(await harness.records(), [], "no checkpoint was captured, and none is claimed");
 
     await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
     harness.coordinator.noteToolActivity("session-fallback", { toolName: "Write", readOnly: false });
-    assert.deepEqual(await harness.coordinator.onReviewRequest(stop("session-fallback"), newAbortSignal().signal), { action: "allow" },
-      "an unarmed turn is not reported as reviewed");
     assert.deepEqual(await harness.coordinator.onReviewRequest(ups("session-fallback", "again"), newAbortSignal().signal), { action: "allow" },
       "a repeated failure retries quietly: no second warning");
+    assert.deepEqual(await harness.records(), [], "and a later prompt never captures a baseline over this turn's work");
     assert.equal(await harness.calls(), 0);
 
-    // No Tools only latch: once the snapshot works again, a prompt arms. But a
-    // prompt never captures into a window whose arm already failed, so this Stop
-    // first closes the window that could not arm, and the prompt after it opens
-    // a fresh window that tries the snapshot again.
-    assert.deepEqual(await harness.coordinator.onReviewRequest(stop("session-fallback"), newAbortSignal().signal),
-      { action: "allow" }, "the window that could never arm closes quietly");
+    // No session latch: the NEXT window tries a real snapshot again. A new
+    // conversation id opens one — and closing a fallback window that still held
+    // unreviewed work is disclosed, exactly as any other such window is.
     await undo();
     undo = undefined;
-    assert.deepEqual(await harness.coordinator.onReviewRequest(ups("session-fallback", "recovered"), newAbortSignal().signal), { action: "allow" },
-      "recovery arms silently");
-    assert.equal((await harness.records()).length, 1, "the retried snapshot armed a real baseline");
+    const next = await harness.coordinator.onReviewRequest(ups("session-fallback-next-window"), newAbortSignal().signal);
+    assert.equal(next.action, "allow");
+    assert.match(next.userMessage ?? "", /window closed without reviewing its latest changes/,
+      "the abandoned fallback window is disclosed, never dropped silently");
+    assert.equal((await harness.records()).length, 1, "the next window armed a real baseline, not a Tools only one");
   } finally {
     await undo?.();
     await harness.dispose();
@@ -1019,11 +1097,19 @@ test("fallback Off: an eligible capture failure warns at each failing prompt and
     // The second prompt arrives while the first prompt's window is still open, so
     // it never re-attempts the capture that window already failed — and it still
     // warns, because every prompt of a window that cannot be reviewed is disclosed.
+    // Both warnings carry the SAME bounded operation/reason cause: the first from
+    // the capture it ran itself, the second from the per-window record that failed
+    // arm left behind.
+    let firstWarning: string | undefined;
     for (const prompt of ["first", "second"]) {
       const verdict = await harness.coordinator.onReviewRequest(ups("session-fallback-off", prompt), newAbortSignal().signal);
       assert.equal(verdict.action, "allow", "never blocked: Pi continues the turn unreviewed");
       assert.match(verdict.userMessage ?? "", /Review disabled for this turn/);
+      assert.match(verdict.userMessage ?? "", /baseline capture failed \(raw_checkpoint_failed\)/,
+        `the ${prompt} prompt names the capture that failed`);
       assert.doesNotMatch(verdict.userMessage ?? "", /Tools only/, "no advice to use Tools only, which cannot review a native row");
+      if (firstWarning === undefined) firstWarning = verdict.userMessage;
+      else assert.equal(verdict.userMessage, firstWarning, "the follow-up prompt repeats the same diagnostic");
     }
     assert.deepEqual(await harness.records(), []);
     assert.equal(await harness.calls(), 0);
@@ -1034,121 +1120,11 @@ test("fallback Off: an eligible capture failure warns at each failing prompt and
 });
 
 /**
- * #736 U14: the same snapshot failure at SETTLEMENT, on a window that armed
- * successfully. A native row records no tool evidence, so the shared Tools-only
- * fallback would review nothing, retire the window, and say “current tool
- * evidence is kept” — false here. Native turns the fallback off for the
- * settlement call, so the failure keeps the turn pending and retries at the next
- * `Stop`, exactly as an arm-time failure does.
+ * #803: the fallback is the user's setting, so the Off path stays exactly what
+ * it was — no fallback review, a warning naming the cause, the window and its
+ * baseline kept, and the comparison retried at the next `Stop`. Nothing about
+ * turning the fallback On may make the Off path quieter.
  */
-test("fallback On: a snapshot failure at settlement warns once, keeps the window, and reviews at the next Stop", async () => {
-  const harness = await createHarness({ git: false });
-  let undo: (() => Promise<void>) | undefined;
-  try {
-    const armed = await harness.coordinator.onReviewRequest(ups("session-settle-fallback"), newAbortSignal().signal);
-    assert.deepEqual(armed, { action: "allow" }, "the prompt arms normally");
-    assert.equal((await harness.records()).length, 1, "the window owns a real baseline");
-
-    // The snapshot breaks only AFTER the arm, so this is a settlement failure.
-    undo = await breakCapture(harness);
-    await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
-    harness.coordinator.noteToolActivity("session-settle-fallback", { toolName: "Write", readOnly: false });
-
-    const failed = await harness.coordinator.onReviewRequest(stop("session-settle-fallback"), newAbortSignal().signal);
-    assert.equal(failed.action, "allow", "the turn continues unreviewed rather than being certified");
-    assert.match(failed.userMessage ?? "", /snapshot could not be captured, so this session's turns are not reviewed until one succeeds/);
-    assert.match(failed.userMessage ?? "", /\(.+\)/, "the notice carries the closed capture reason");
-    assert.equal(await harness.calls(), 0, "no reviewer ran on an empty Tools-only record");
-    assert.equal((await harness.records()).length, 1, "the window keeps its baseline: nothing was released");
-
-    // Capture recovers. The failing settlement advanced no activity mark, so the
-    // next `Stop` retries the comparison with NO new tool call.
-    await undo();
-    undo = undefined;
-    const reviewed = await harness.coordinator.onReviewRequest(stop("session-settle-fallback"), newAbortSignal().signal);
-    assert.equal(reviewed.action, "block", "the pending change is reviewed at the next Stop");
-    assert.match(reviewed.userMessage ?? "", /^review gate: passed \(/);
-    assert.equal(await harness.calls(), 1);
-
-    const keptRecords = (await harness.records()).length;
-    // That successful settlement WAS the recovery, so a later capture failure in
-    // the SAME conversation warns again — with no new prompt arm in between,
-    // because an already-armed window never captures at arm time.
-    undo = await breakCapture(harness);
-    await writeFile(join(harness.workspace, "added-again.ts"), "more\n", "utf8");
-    harness.coordinator.noteToolActivity("session-settle-fallback", { toolName: "Write", readOnly: false });
-    const again = await harness.coordinator.onReviewRequest(stop("session-settle-fallback"), newAbortSignal().signal);
-    assert.equal(again.action, "allow", "the new failure again continues unreviewed");
-    assert.match(again.userMessage ?? "", /snapshot could not be captured/,
-      "the warning is re-armed by the successful capture, not spent for the conversation");
-    assert.equal(await harness.calls(), 1, "and still no reviewer ran on it");
-    assert.equal((await harness.records()).length, keptRecords, "the window and its baselines are still kept");
-  } finally {
-    await undo?.();
-    await harness.dispose();
-  }
-});
-
-test("fallback On: a Stop that compared the workspace before it was cancelled re-arms the snapshot warning", async () => {
-  const harness = await createHarness({ git: false, reviewerDelayMs: 400 });
-  let undo: (() => Promise<void>) | undefined;
-  try {
-    await harness.coordinator.onReviewRequest(ups("session-settle-cancelled-capture"), newAbortSignal().signal);
-    undo = await breakCapture(harness);
-    await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
-    harness.coordinator.noteToolActivity("session-settle-cancelled-capture", { toolName: "Write", readOnly: false });
-    const first = await harness.coordinator.onReviewRequest(stop("session-settle-cancelled-capture"), newAbortSignal().signal);
-    assert.match(first.userMessage ?? "", /snapshot could not be captured/, "the first failure warns");
-
-    // Capture recovers, and this Stop gets as far as LAUNCHING the reviewer —
-    // which can only happen after the workspace comparison succeeded — before it
-    // is cancelled, so the run never returns a verdict.
-    await undo();
-    undo = undefined;
-    const cancelling = newAbortSignal();
-    const running = harness.coordinator.onReviewRequest(stop("session-settle-cancelled-capture"), cancelling.signal);
-    await waitFor(async () => (await harness.calls()) === 1, 10_000);
-    cancelling.abort();
-    assert.deepEqual(await running, { action: "allow" }, "a cancelled Stop delivers nothing");
-
-    // Capture breaks again, with no new tool call and no new prompt arm. The
-    // warning is due again: the cancelled Stop's capture proved the snapshot
-    // works, and notice deduplication is all this resets.
-    undo = await breakCapture(harness);
-    const again = await harness.coordinator.onReviewRequest(stop("session-settle-cancelled-capture"), newAbortSignal().signal);
-    assert.equal(again.action, "allow");
-    assert.match(again.userMessage ?? "", /snapshot could not be captured/,
-      "a successful capture re-arms the notice even when that run never completed");
-    assert.equal(await harness.calls(), 1, "the failing Stop ran no reviewer");
-  } finally {
-    await undo?.();
-    await harness.dispose();
-  }
-});
-
-test("fallback On: a second failing settlement Stop in the same conversation is a quiet allow", async () => {
-  const harness = await createHarness({ git: false });
-  let undo: (() => Promise<void>) | undefined;
-  try {
-    await harness.coordinator.onReviewRequest(ups("session-settle-fallback-once"), newAbortSignal().signal);
-    undo = await breakCapture(harness);
-    await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
-    harness.coordinator.noteToolActivity("session-settle-fallback-once", { toolName: "Write", readOnly: false });
-
-    const first = await harness.coordinator.onReviewRequest(stop("session-settle-fallback-once"), newAbortSignal().signal);
-    assert.match(first.userMessage ?? "", /snapshot could not be captured/);
-    // The window is still open and its activity is still unspent, so the next
-    // `Stop` retries the comparison — and warns only once per conversation.
-    const second = await harness.coordinator.onReviewRequest(stop("session-settle-fallback-once"), newAbortSignal().signal);
-    assert.deepEqual(second, { action: "allow" }, "a repeated failure retries quietly, as at arm time");
-    assert.equal(await harness.calls(), 0);
-    assert.equal((await harness.records()).length, 1, "and the window is still kept");
-  } finally {
-    await undo?.();
-    await harness.dispose();
-  }
-});
-
 test("fallback Off: a snapshot failure at settlement warns at each failing Stop and keeps the window", async () => {
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
@@ -1164,38 +1140,19 @@ test("fallback Off: a snapshot failure at settlement warns at each failing Stop 
       const verdict = await harness.coordinator.onReviewRequest(stop("session-settle-fallback-off"), newAbortSignal().signal);
       assert.equal(verdict.action, "allow", `never blocked: the turn continues unreviewed (attempt ${attempt})`);
       assert.match(verdict.userMessage ?? "", /Review disabled for this turn/, "every failing turn is disclosed");
+      // #803: a settlement's notice is the STOP notice, not the prompt's: this
+      // window stays open with its baseline, so the retry it promises is a later
+      // `Stop`, never a recapture by the next prompt.
+      assert.match(verdict.userMessage ?? "", /its changes stay pending for a later Stop/, "the retry boundary that actually applies");
+      // The shared settlement records the cause as a typed operation/reason pair,
+      // and this lane discloses exactly those two bounded tokens.
+      assert.match(verdict.userMessage ?? "", /settlement_capture failed \(raw_checkpoint_failed\)/,
+        "with the cause the run gave");
+      assert.match(verdict.userMessage ?? "", /capturing after-checkpoint failed \(raw_checkpoint_failed\)/,
+        "and the shared warning's own bounded operation/reason line");
       assert.doesNotMatch(verdict.userMessage ?? "", /Tools only/, "no advice to use Tools only, which cannot review a native row");
       assert.equal(await harness.calls(), 0);
       assert.equal((await harness.records()).length, 1, "the window and its baseline survive each failing Stop");
-    }
-  } finally {
-    await undo?.();
-    await harness.dispose();
-  }
-});
-
-test("a settlement snapshot failure never tells a native row that its tool evidence was kept", async () => {
-  const harness = await createHarness({ git: false });
-  let undo: (() => Promise<void>) | undefined;
-  const userMessages: string[] = [];
-  try {
-    await harness.coordinator.onReviewRequest(ups("session-settle-no-tools-claim"), newAbortSignal().signal);
-    undo = await breakCapture(harness);
-    await writeFile(join(harness.workspace, "added.ts"), "new\n", "utf8");
-    harness.coordinator.noteToolActivity("session-settle-no-tools-claim", { toolName: "Write", readOnly: false });
-    for (const _attempt of [1, 2]) {
-      const verdict = await harness.coordinator.onReviewRequest(stop("session-settle-no-tools-claim"), newAbortSignal().signal);
-      assert.equal(verdict.action, "allow");
-      userMessages.push(verdict.userMessage ?? "");
-    }
-    await undo();
-    undo = undefined;
-    const reviewed = await harness.coordinator.onReviewRequest(stop("session-settle-no-tools-claim"), newAbortSignal().signal);
-    userMessages.push(reviewed.userMessage ?? "");
-    assert.equal(await harness.calls(), 1, "the recovered Stop really reviewed");
-    for (const message of userMessages) {
-      assert.doesNotMatch(message, /Tools only \(snapshot-failure fallback\)/,
-        "a native row has no tool evidence to keep, so that Pi warning is never true here");
     }
   } finally {
     await undo?.();
@@ -1208,10 +1165,12 @@ test("a window that never armed closes at its Stop, so the next prompt opens a f
   // closes such a window at settlement. It must not stay open to collect later
   // prompts: a prompt that piled in would be judged against the stale first
   // request the window had already remembered, and its own work would earn no
-  // baseline of its own.
+  // baseline of its own. This is the fallback-OFF path: with the fallback On the
+  // same arm arms a Tools only basis instead, and that window IS reviewable.
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
+    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
     undo = await breakCapture(harness);
     const failed = await harness.coordinator.onReviewRequest(ups("session-close-unarmed", "the first request"), newAbortSignal().signal);
     assert.match(failed.userMessage ?? "", /snapshot could not be captured/, "the failed arm still warns");
@@ -1251,24 +1210,26 @@ test("a prompt never captures into a window whose arm already failed", async () 
   // The failed turn's work is unreviewed, and a baseline captured later into the
   // SAME window would certify it as reviewed. So a later prompt into that window
   // answers exactly as it would have, minus the capture — even once capture works
-  // again — and only the NEXT window arms.
+  // again — and only the NEXT window arms. (Fallback Off: with the fallback On an
+  // arm that cannot capture still arms a Tools only basis, which is a basis the
+  // review can use, not a window that was never armed.)
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
+    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
     undo = await breakCapture(harness);
     const first = await harness.coordinator.onReviewRequest(ups("session-disabled-window", "first"), newAbortSignal().signal);
     assert.match(first.userMessage ?? "", /snapshot could not be captured/);
     assert.deepEqual(await harness.records(), [], "the first prompt armed nothing");
 
     // Capture would succeed now, and the window is still open: it still captures
-    // nothing into that window, and the prompt still proceeds unreviewed.
+    // nothing into that window, and the prompt still proceeds unreviewed — with
+    // its disclosure, because every prompt of an unreviewable Off window warns.
     await undo();
     undo = undefined;
-    assert.deepEqual(
-      await harness.coordinator.onReviewRequest(ups("session-disabled-window", "second"), newAbortSignal().signal),
-      { action: "allow" },
-      "the request proceeds quietly: this window's notice was already given",
-    );
+    const second = await harness.coordinator.onReviewRequest(ups("session-disabled-window", "second"), newAbortSignal().signal);
+    assert.equal(second.action, "allow");
+    assert.match(second.userMessage ?? "", /Review disabled for this turn/, "and is never silently unreviewed");
     assert.deepEqual(await harness.records(), [], "a later prompt never captures into the window that failed");
 
     // Its Stop closes the unreviewable window, and the window after it arms.
@@ -1295,6 +1256,7 @@ test("a disabled window still gives the notice its current settings call for", a
   const harness = await createHarness({ git: false });
   let undo: (() => Promise<void>) | undefined;
   try {
+    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
     undo = await breakCapture(harness);
     const first = await harness.coordinator.onReviewRequest(ups("session-disabled-notice", "first"), newAbortSignal().signal);
     assert.match(first.userMessage ?? "", /snapshot could not be captured/, "the failed arm warned about the fallback");
@@ -1344,8 +1306,8 @@ test("a disabled window keeps the capture failure it failed for across settings 
     // still never been told what that means while snapshots keep failing.
     harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: true } } };
     const third = await harness.coordinator.onReviewRequest(ups("session-disabled-fallback", "third"), newAbortSignal().signal);
-    assert.match(third.userMessage ?? "", /snapshot could not be captured, so this session's turns are not reviewed until one succeeds/,
-      "the conversation's first fallback-On notice survives the Tools-only prompt");
+    assert.match(third.userMessage ?? "", /review remains disabled for this window.*when a new review window opens/,
+      "the conversation's first fallback-On notice survives the Tools-only prompt, and names the retry boundary that applies");
     assert.deepEqual(await harness.records(), [], "still no capture attempt");
 
     const fourth = await harness.coordinator.onReviewRequest(ups("session-disabled-fallback", "fourth"), newAbortSignal().signal);
@@ -1441,25 +1403,40 @@ test("requests cancelled while queued still take their slots and leave the next 
   }
 });
 
-test("a baseline capture that cannot fall back fails CLOSED and blocks the prompt", async () => {
+test("a baseline capture that cannot fall back warns, disables the window, and never blocks the provider", async () => {
   const harness = await createHarness({ unusableAgentDir: true });
   try {
-    const verdict = await harness.coordinator.onReviewRequest(ups("session-failclosed"), newAbortSignal().signal);
-    assert.equal(verdict.action, "block", "no baseline means nothing this turn produces can be reviewed");
-    assert.match(verdict.reason ?? "", /could not capture the workspace baseline/);
-    assert.match(verdict.reason ?? "", /automatic review Off in Review settings/);
-    assert.match(verdict.reason ?? "", /raw_checkpoint_failed/, "the closed short detail is carried");
-    assert.match(verdict.userMessage ?? "", /this turn was not reviewed/);
-    assert.equal(await harness.calls(), 0);
+    // #803: capturing the baseline is optional work the provider never asked
+    // for, so a store that REFUSES the capture cannot stop the turn — with either
+    // setting. And a refusal is not a fallback: no Tools only basis is armed, no
+    // reviewer runs, and nothing is ever reported as reviewed.
+    for (const fallback of [true, false]) {
+      harness.config = {
+        ...harness.config,
+        review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
+      };
+      const id = `session-capture-refused-${fallback ? "on" : "off"}`;
+      const verdict = await harness.coordinator.onReviewRequest(ups(id), newAbortSignal().signal);
+      assert.equal(verdict.action, "allow", `the turn continues with the fallback ${fallback ? "On" : "Off"}`);
+      assert.match(verdict.userMessage ?? "", /this turn was not reviewed/, "the user is told the turn has no coverage");
+      assert.match(verdict.userMessage ?? "", /raw_checkpoint_failed/, "with the bounded cause");
+      assert.deepEqual(await harness.records(), [], "the store refused, so nothing was captured");
 
-    // With the snapshot-failure fallback explicitly Off, the same honest
-    // fail-closed answer stands: a native row has no manual review to resume.
-    harness.config = {
-      ...harness.config,
-      review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } },
-    };
-    const fallbackOff = await harness.coordinator.onReviewRequest(ups("session-failclosed-off"), newAbortSignal().signal);
-    assert.equal(fallbackOff.action, "block");
+      // A later prompt of the same window cannot capture over this turn either;
+      // it is disclosed again through the ordinary snapshot-failure notice.
+      const again = await harness.coordinator.onReviewRequest(ups(id, "and keep it bounded"), newAbortSignal().signal);
+      assert.equal(again.action, "allow", "the window stays disabled, never rearmed");
+      assert.match(again.userMessage ?? "", /Snapshot capture is retried when a new review window opens/,
+        "and the user is not promised a recapture this window will never try");
+
+      await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+      harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+      const settled = await harness.coordinator.onReviewRequest(stop(id, "I changed index.ts."), newAbortSignal().signal);
+      assert.equal(settled.action, "allow", "the turn is never blocked at settlement either");
+      assert.doesNotMatch(settled.userMessage ?? "", /passed/, "nothing is reported as reviewed");
+      assert.equal(await harness.calls(), 0, "a refused store never becomes a fallback review");
+      assert.deepEqual(await harness.records(), [], "and no checkpoint certifies the turn");
+    }
   } finally {
     await harness.dispose();
   }
@@ -1488,6 +1465,32 @@ test("configured Tools only arms nothing, says once that these turns are not rev
     const third = await harness.coordinator.onReviewRequest(ups("session-toolonly", "third"), newAbortSignal().signal);
     assert.deepEqual(third, { action: "allow" }, "the notice is per conversation, and no window arms");
     assert.deepEqual(await harness.records(), [], "Tools only never captures a baseline");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803: configured Tools only is not a snapshot failure. A healthy snapshot can
+ * arm, and only then does the user switch the method — so the run reports the
+ * ordinary `tool-only` method with no initial evidence, having never seen a
+ * capture failure. That settlement keeps its previous quiet completion: it is
+ * never labelled a snapshot-failure fallback, and its window is never retained
+ * under a false fallback label.
+ */
+test("switching to configured Tools only after arming is not a snapshot failure", async () => {
+  const harness = await createHarness({ git: false });
+  const id = "session-switch-to-tools-only";
+  try {
+    assert.deepEqual(await harness.coordinator.onReviewRequest(ups(id), newAbortSignal().signal), { action: "allow" });
+    assert.equal((await harness.records()).length, 1, "the baseline captured normally");
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { primaryToolOnly: true } } };
+    assert.deepEqual(await harness.coordinator.onReviewRequest(stop(id), newAbortSignal().signal), { action: "allow" },
+      "quiet, as it was before the fallback existed: no snapshot failed, so nothing warns about one");
+    assert.equal(await harness.calls(), 0);
+    assert.deepEqual(await harness.records(), [], "and the completed window closed rather than being kept open under a fallback label");
   } finally {
     await harness.dispose();
   }
@@ -3526,8 +3529,8 @@ test("a capture that could not be published and could not be released is disclos
     assert.match(verdict.userMessage ?? "", /automatic review failed/, "the arm failure is still reported");
     assert.match(
       verdict.userMessage ?? "",
-      /review gate: a temporary review checkpoint could not be removed/,
-      "and the release that failed with it is disclosed instead of dropped",
+      /review gate: automatic review could not remove a temporary review checkpoint it never published \(raw_checkpoint_failed/,
+      "and the release that failed with it is disclosed — its operation AND the reason the real release gave",
     );
     assert.ok(Buffer.byteLength(verdict.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
     assert.deepEqual(releases, [false], "the real release of the unpublished capture failed");
@@ -3611,11 +3614,10 @@ test("a release that fails after its conversation is gone is still said, whole, 
     const told = await guard.watch(harness.coordinator.onReviewRequest(stop("session-late-b"), newAbortSignal().signal));
     assert.equal(told.action, "allow");
     const lines = (told.userMessage ?? "").split("\n");
-    assert.equal(
-      lines.filter((line) => line === "review gate: a temporary review checkpoint could not be removed").length,
-      1,
-      "the cleanup line travels as one complete line",
-    );
+    const orphanLines = lines.filter((line) => line.includes("temporary review checkpoint it never published"));
+    assert.equal(orphanLines.length, 1, "the cleanup line travels as one complete line");
+    assert.match(orphanLines[0] ?? "", /\(raw_checkpoint_failed/,
+      "and that whole line carries the real refusal reason");
     assert.equal(
       lines.filter((line) => line.includes("reconciled to the updated reviewer settings")).length,
       1,
@@ -3633,6 +3635,339 @@ test("a release that fails after its conversation is gone is still said, whole, 
   } finally {
     releaseGate();
     guard.done();
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803: a settlement's own cleanup is not its verdict.
+ *
+ * The after-checkpoint the PREVIOUS settlement handed to the response exchange is
+ * retired by this one. When that release does not complete, the review that
+ * really ran still stands: the verdict keeps its action and its complete
+ * transmission, the record stays owned rather than being forgotten, and the
+ * failed cleanup is disclosed as one bounded operation/reason line on the same
+ * verdict. The damage below lands AFTER the settlement's own review produced a
+ * real verdict and BEFORE the outcome mapping, through the mapping seam.
+ */
+test("#803 a settlement whose owned checkpoint could not be released still delivers its needs_changes verdict", async () => {
+  let baselineRecord = "";
+  let beforeSecond: string[] = [];
+  let damaged: string[] = [];
+  let settlements = 0;
+  const releases: boolean[] = [];
+  const harness = await createHarness({
+    backend: "claude",
+    observeOwnedCheckpointRelease: (released) => { releases.push(released); },
+    reviewOutputForTests: (output) => {
+      settlements += 1;
+      // Only the SECOND settlement of this window, and only AFTER its own review
+      // produced a real verdict: this seam sits between the completed run and the
+      // outcome mapping, so the damage lands after the review and before the
+      // retirement that follows the transmission. Synchronous on purpose — the
+      // record has to be really damaged before the mapping continues.
+      if (settlements !== 2) return output;
+      damaged = beforeSecond.filter((record) => record !== baselineRecord);
+      assert.equal(damaged.length, 1, "the earlier settlement left exactly one owned after-checkpoint to retire");
+      for (const record of damaged) fs.writeFileSync(record, "damaged\n", "utf8");
+      return output;
+    },
+  });
+  try {
+    // Settlement 1: a real pass, which arms the response exchange — so the window
+    // now owns BOTH its baseline and the reviewed after-checkpoint.
+    await harness.coordinator.onReviewRequest(ups("session-retain"), newAbortSignal().signal);
+    baselineRecord = (await harness.records())[0]!;
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write", readOnly: false });
+    const passed = await harness.coordinator.onReviewRequest(stop("session-retain"), newAbortSignal().signal);
+    assert.equal(passed.action, "block");
+    assert.equal((await harness.records()).length, 2, "the window owns its baseline AND the reviewed after-checkpoint");
+
+    // Settlement 2: a real needs_changes, which retires settlement 1's record.
+    await harness.setMode("needs_changes");
+    await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
+    harness.coordinator.noteToolActivity("session-retain", { toolName: "Write", readOnly: false });
+    beforeSecond = await harness.records();
+    const second = await harness.coordinator.onReviewRequest(stop("session-retain", "I made the correction."), newAbortSignal().signal);
+
+    // The verdict survived the cleanup that failed after it.
+    assert.equal(second.action, "block", "a failed cleanup never reclassifies a real needs_changes");
+    assert.match(second.reason ?? "", /fix required/, "the complete transmission still reaches the model");
+    assert.match(second.userMessage ?? "", /review gate: changes requested/, "the verdict's own notice is intact");
+    assert.match(
+      second.userMessage ?? "",
+      /review gate: automatic review could not release a retired review checkpoint \(raw_checkpoint_failed/,
+      "the release that failed is disclosed with its operation and its closed reason",
+    );
+    const lines = (second.userMessage ?? "").split("\n");
+    assert.equal(lines.filter((line) => line.includes("could not release a retired review checkpoint")).length, 1,
+      "one bounded line, never duplicated by the settlement's own retry");
+    assert.ok(Buffer.byteLength(second.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES,
+      "the verdict with the cleanup line on top stays inside the transport bound");
+    assert.ok(parseNativeReviewVerdict({
+      action: second.action,
+      reason: second.reason,
+      userMessage: second.userMessage,
+    }), "and the broker still accepts the verdict, so the turn is not unreviewed");
+
+    // No fake success and no deleting on a failed release: the release really
+    // ran, really failed, and left the record this lane still owns in place. The
+    // damaged record can never release successfully, so the refusals counted here
+    // ARE the attempts made at it — exactly one, not "any number of them".
+    assert.equal(releases.filter((released) => released === false).length, 1,
+      "exactly one real release attempt at the refused descriptor, and it failed");
+    for (const record of damaged) {
+      assert.ok(await exists(record), "the still-owned record is retained, not deleted on a failed release");
+    }
+    assert.equal(await harness.calls(), 2, "both settlements really reached the reviewer");
+    assert.equal((await harness.records()).length, 3,
+      "the retained record sits next to the window's live baseline and after-checkpoint");
+
+    // #803 (review): the refused record stays OWNED, but no later settlement
+    // retries it — that retry would be post-verdict I/O which can outlive the
+    // request's own deadline and answer a recorded verdict with the unreviewed
+    // allow a cancellation gives. A later `Stop` settles, retires what it may,
+    // and touches nothing that was already refused.
+    const third = await harness.coordinator.onReviewRequest(stop("session-retain", "Still not corrected."), newAbortSignal().signal);
+    assert.match(third.userMessage ?? "", /earlier requested changes remain unresolved/, "the later Stop really settled");
+    assert.equal(releases.filter((released) => released === false).length, 1,
+      "a later settlement never retries the refused descriptor");
+    assert.ok(releases.includes(true), "and it still retires what it legitimately can");
+    assert.doesNotMatch(third.userMessage ?? "", /could not release a retired review checkpoint/, "and its warning is not repeated");
+    assert.deepEqual(await harness.coordinator.dispose(), { unreviewedConversations: 1 });
+  } finally {
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803: the same on the other backend and with the snapshot-failure fallback
+ * explicitly Off, on a PASS. The fallback setting decides nothing here — this
+ * settlement's snapshot really worked — so the reply must carry the pass and the
+ * cleanup line, and must not be turned into a snapshot warning.
+ */
+test("#803 fallback Off: a pass survives a release that failed, and the cleanup line is not a snapshot warning", async () => {
+  let baselineRecord = "";
+  let beforeSecond: string[] = [];
+  let damaged: string[] = [];
+  let settlements = 0;
+  const releases: boolean[] = [];
+  const harness = await createHarness({
+    backend: "codex",
+    observeOwnedCheckpointRelease: (released) => { releases.push(released); },
+    reviewOutputForTests: (output) => {
+      settlements += 1;
+      if (settlements !== 2) return output;
+      damaged = beforeSecond.filter((record) => record !== baselineRecord);
+      assert.equal(damaged.length, 1, "the earlier settlement left exactly one owned after-checkpoint to retire");
+      for (const record of damaged) fs.writeFileSync(record, "damaged\n", "utf8");
+      return output;
+    },
+  });
+  try {
+    // Fallback Off, read live by both turns: an unrelated setting must not
+    // swallow or reshape this disclosure.
+    harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } } };
+    await harness.coordinator.onReviewRequest({ ...ups("session-retain-codex"), backend: "codex" }, newAbortSignal().signal);
+    baselineRecord = (await harness.records())[0]!;
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-retain-codex", { toolName: "Write", readOnly: false });
+    assert.equal((await harness.coordinator.onReviewRequest({ ...stop("session-retain-codex"), backend: "codex" }, newAbortSignal().signal)).action, "block");
+    assert.equal((await harness.records()).length, 2);
+
+    await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
+    harness.coordinator.noteToolActivity("session-retain-codex", { toolName: "Write", readOnly: false });
+    beforeSecond = await harness.records();
+    const second = await harness.coordinator.onReviewRequest({ ...stop("session-retain-codex", "Still fine."), backend: "codex" }, newAbortSignal().signal);
+
+    assert.equal(second.action, "block", "a failed cleanup never turns a pass into anything else");
+    assert.match(second.userMessage ?? "", /^review gate: passed \(/, "the pass notice leads");
+    assert.match(second.userMessage ?? "", /automatic review could not release a retired review checkpoint/,
+      "and the cleanup the settlement could not complete is said with it");
+    assert.doesNotMatch(second.userMessage ?? "", /snapshot could not be captured|Review disabled for this turn/,
+      "a cleanup failure is never reported as a snapshot failure");
+    assert.ok(Buffer.byteLength(second.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
+    assert.equal(releases.filter((released) => released === false).length, 1,
+      "one real release attempt at the refused descriptor, refused, and never retried by a settlement");
+    for (const record of damaged) assert.ok(await exists(record), "the record stays owned rather than being forgotten");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803: the same disclosure where a window closes instead of a settlement
+ * retiring — `retireWindow`/`releaseConversation`. A toggle that went Off still
+ * has to release what the window owned, and a release that did not complete is
+ * neither retried into silence nor reported as done.
+ */
+test("#803 a window closing over a checkpoint it cannot release says so instead of calling it clean", async () => {
+  const releases: boolean[] = [];
+  const harness = await createHarness({
+    observeOwnedCheckpointRelease: (released) => { releases.push(released); },
+  });
+  try {
+    await harness.coordinator.onReviewRequest(ups("session-window-release"), newAbortSignal().signal);
+    const record = (await harness.records())[0]!;
+    assert.ok(record, "the armed window really owns a baseline");
+    // Damage it, so the release this window's close performs really fails.
+    fs.writeFileSync(record, "damaged\n", "utf8");
+
+    harness.config = { ...harness.config, enabled: false };
+    const off = await harness.coordinator.onReviewRequest(ups("session-window-release"), newAbortSignal().signal);
+    assert.equal(off.action, "allow", "off is still off: a failed cleanup never blocks a turn");
+    assert.match(off.userMessage ?? "", /review gate: automatic review could not release a review checkpoint \(raw_checkpoint_failed/,
+      "the window's own release failure is disclosed with its operation and reason");
+    assert.ok(Buffer.byteLength(off.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
+    assert.ok(releases.includes(false), "the real release ran and really failed");
+    assert.ok(await exists(record), "the record this lane still owns is retained");
+
+    // Said once: the next request has no failed cleanup of its own to add.
+    const following = await harness.coordinator.onReviewRequest(ups("session-window-release", "next"), newAbortSignal().signal);
+    assert.deepEqual(following, { action: "allow" }, "a quiet allow after the delivery stays quiet");
+
+    // #803 (review pass 2): a REFUSED record stays owned, but an unrelated later
+    // window close must not walk it again — otherwise every fresh window in this
+    // conversation waits on the old refusal, and a pile of them can eat the
+    // request's deadline. Open and settle a fresh window in the SAME conversation.
+    const refusals = releases.filter((released) => !released).length;
+    harness.config = { ...harness.config, enabled: true };
+    await harness.coordinator.onReviewRequest(ups("session-window-release"), newAbortSignal().signal);
+    assert.equal((await harness.records()).length, 2, "a fresh window owns a new baseline");
+    const freshStop = await harness.coordinator.onReviewRequest(stop("session-window-release"), newAbortSignal().signal);
+    assert.deepEqual(freshStop, { action: "allow" }, "an unrelated close does not repeat the old warning");
+    assert.equal(releases.filter((released) => !released).length, refusals,
+      "the fresh window never retries the previous window's refused release");
+    assert.deepEqual(await harness.records(), [record], "only the fresh baseline was released");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803: a request that cannot carry the warning must not consume it. Here the
+ * row hangs up between the settlement's failed retirement and the last
+ * cancellation check inside the transmission, so the answer this request gives is
+ * the documented quiet allow of a hang-up — and the owed line stays on the
+ * pending channel for the next answer that can deliver it.
+ */
+test("#803 a cleanup failure a hung-up settlement could not say is still said by a later answer", async () => {
+  let baselineRecord = "";
+  let beforeSecond: string[] = [];
+  let damaged: string[] = [];
+  let settlements = 0;
+  const releases: boolean[] = [];
+  const relay = newAbortSignal();
+  const harness = await createHarness({
+    observeOwnedCheckpointRelease: (released) => {
+      releases.push(released);
+      // The row hangs up right after the release failed and before the
+      // settlement's own cancellation check, which is the moment the answer
+      // becomes undeliverable.
+      if (!released) relay.abort(new Error("the row hung up"));
+    },
+    reviewOutputForTests: (output) => {
+      settlements += 1;
+      if (settlements !== 2) return output;
+      damaged = beforeSecond.filter((record) => record !== baselineRecord);
+      for (const record of damaged) fs.writeFileSync(record, "damaged\n", "utf8");
+      return output;
+    },
+  });
+  try {
+    await harness.coordinator.onReviewRequest(ups("session-hangup-cleanup"), newAbortSignal().signal);
+    baselineRecord = (await harness.records())[0]!;
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-hangup-cleanup", { toolName: "Write", readOnly: false });
+    assert.equal((await harness.coordinator.onReviewRequest(stop("session-hangup-cleanup"), newAbortSignal().signal)).action, "block");
+
+    await harness.setMode("needs_changes");
+    await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
+    harness.coordinator.noteToolActivity("session-hangup-cleanup", { toolName: "Write", readOnly: false });
+    beforeSecond = await harness.records();
+    const hung = await harness.coordinator.onReviewRequest(stop("session-hangup-cleanup", "I made the correction."), relay.signal);
+    assert.deepEqual(hung, { action: "allow" }, "a hang-up answers nothing, and consumes no warning it cannot show");
+    assert.ok(releases.includes(false), "the retirement really ran and really failed");
+    for (const record of damaged) assert.ok(await exists(record), "the still-owned record is retained");
+
+    // The next answer that can carry a notice says it — even a quiet allow.
+    const told = await harness.coordinator.onReviewRequest(ups("session-hangup-cleanup", "next"), newAbortSignal().signal);
+    assert.equal(told.action, "allow");
+    assert.match(told.userMessage ?? "", /automatic review could not release a retired review checkpoint/,
+      "the warning survives the request that could not deliver it");
+    assert.ok(Buffer.byteLength(told.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803 (review): a bounded channel may not quietly forget a warning nobody was
+ * told. When MORE distinct cleanups fail than the channel holds, the lines
+ * already owed keep their slots and the rest are coalesced into ONE further
+ * bounded line, which the next live answer exposes.
+ *
+ * Three genuinely distinct refusals are lined up on one answer: the window's
+ * baseline loses its owner directory, the after-checkpoint an earlier settlement
+ * was refused loses its record file, and the live after-checkpoint loses its
+ * record file too — three different closed reasons, so three different lines.
+ */
+test("#803 more cleanup failures than the channel holds are coalesced, never silently dropped", async () => {
+  let baselineRecord = "";
+  let beforeSecond: string[] = [];
+  let settlements = 0;
+  const harness = await createHarness({
+    reviewOutputForTests: (output) => {
+      settlements += 1;
+      // The SECOND settlement's retirement is refused: damage the after-checkpoint
+      // the first settlement handed to the response exchange.
+      if (settlements !== 2) return output;
+      const [record] = beforeSecond.filter((path) => path !== baselineRecord);
+      assert.ok(record, "the earlier settlement left exactly one owned after-checkpoint to retire");
+      fs.writeFileSync(record, "damaged\n", "utf8");
+      return output;
+    },
+  });
+  try {
+    await harness.coordinator.onReviewRequest(ups("session-overflow"), newAbortSignal().signal);
+    baselineRecord = (await harness.records())[0]!;
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-overflow", { toolName: "Write", readOnly: false });
+    assert.equal((await harness.coordinator.onReviewRequest(stop("session-overflow"), newAbortSignal().signal)).action, "block");
+
+    await harness.setMode("needs_changes");
+    await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
+    harness.coordinator.noteToolActivity("session-overflow", { toolName: "Write", readOnly: false });
+    beforeSecond = await harness.records();
+    const second = await harness.coordinator.onReviewRequest(stop("session-overflow", "I made the correction."), newAbortSignal().signal);
+    assert.match(second.userMessage ?? "", /could not release a retired review checkpoint/,
+      "the first refusal is disclosed with its own verdict, and is spent there");
+
+    // Two MORE distinct refusals, both owed at the same moment: this settlement's
+    // after-checkpoint loses its record file, and the window's baseline loses its
+    // owner directory. A conversation closing releases all three at once.
+    const live = await harness.records();
+    const afterSecond = live.find((path) => path !== baselineRecord && !beforeSecond.includes(path));
+    assert.ok(afterSecond, "the second settlement owns its own reviewed after-checkpoint");
+    fs.rmSync(afterSecond!, { force: true });
+    fs.rmSync(join(baselineRecord, ".."), { recursive: true, force: true });
+
+    harness.config = { ...harness.config, enabled: false };
+    const off = await harness.coordinator.onReviewRequest(ups("session-overflow"), newAbortSignal().signal);
+    assert.equal(off.action, "allow", "a pile of failed cleanups never blocks or fails the turn");
+    const lines = (off.userMessage ?? "").split("\n");
+    assert.equal(lines.filter((line) => line.includes("automatic review could not release a review checkpoint")).length, 2,
+      "the lines already owed keep their slots");
+    const overflow = lines.filter((line) => line.includes("further review cleanup step(s)"));
+    assert.equal(overflow.length, 1, "the failure that did not fit is coalesced into one further line");
+    assert.match(overflow[0] ?? "", /1 further review cleanup step/, "and that line says how many were withheld");
+    assert.ok(Buffer.byteLength(off.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES,
+      "two distinct notices plus the coalesced one still fit the transport bound");
+
+    const following = await harness.coordinator.onReviewRequest(ups("session-overflow", "next"), newAbortSignal().signal);
+    assert.deepEqual(following, { action: "allow" }, "what travelled is spent: the next answer stays quiet");
+  } finally {
     await harness.dispose();
   }
 });
@@ -4081,34 +4416,6 @@ test("an oversized deferred verdict still forbids an unauthorized correction", a
   }
 });
 
-test("review coverage lost on an unreviewable turn is disclosed instead of dropped", async () => {
-  const harness = await createHarness();
-  let undo: (() => Promise<void>) | undefined;
-  try {
-    await harness.coordinator.onReviewRequest(ups("session-lost"), newAbortSignal().signal);
-    assert.equal((await harness.records()).length, 1, "the baseline captured normally first");
-    // The after-capture at settlement is what fails now.
-    undo = await breakCapture(harness);
-    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
-    harness.coordinator.noteToolActivity("session-lost", { toolName: "Write", readOnly: false });
-    const verdict = await harness.coordinator.onReviewRequest(stop("session-lost"), newAbortSignal().signal);
-    await undo();
-    undo = undefined;
-    assert.equal(verdict.action, "allow");
-    // The notice is the only signal that this turn's review coverage changed;
-    // a no-verdict allow that discards it hides the loss from the user.
-    // #736 U14: on a native row that signal is this lane's own snapshot notice,
-    // because the shared Tools-only warning would claim tool evidence a native
-    // row never records.
-    assert.match(verdict.userMessage ?? "", /snapshot could not be captured/, "the snapshot-failure notice reaches the user");
-    assert.doesNotMatch(verdict.userMessage ?? "", /Review evidence method|Tools only/, "no Tools-only claim on a row with no tool evidence");
-    assert.equal((await harness.records()).length, 1, "the window stays open, so the unreviewed change is not closed over");
-  } finally {
-    await undo?.();
-    await harness.dispose();
-  }
-});
-
 test("a conversation is retired even when the incoming id cannot be a checkpoint path", async () => {
   const harness = await createHarness();
   try {
@@ -4473,3 +4780,1112 @@ test("nothing a cancellation can reach is committed before the verdict is delive
   assert.equal(body.includes("conversation.mark = activityCount("), false,
     "the watermark is sampled, never advanced, before delivery is proven");
 });
+
+// ---------------------------------------------------------------------------
+// #803: the snapshot-failure fallback on a hosted native row
+//
+// Real prompt, real workspace edit, real `Stop`, real checkpoint store — both
+// backends, both fallback settings, and both failure points: the prompt's
+// baseline capture and the settlement's after-checkpoint capture.
+//
+// Every fixture here asserts that landed contract against the real shared
+// settlement: an eligible fallback whose writer census was verified idle reviews
+// the turn once, on a labelled Tools only basis, and a declined fallback runs no
+// reviewer at all. There is no older-core mode and no environment switch.
+// ---------------------------------------------------------------------------
+
+/**
+ * Damage the window's OWN saved baseline record after acquisition: the loader's
+ * digest and identity verification fails at settlement, which is a true bad
+ * basis rather than a capture refusal. The path is this harness's own temporary
+ * agent directory and the content is synthetic.
+ */
+async function damageBaselineRecord(harness: Harness): Promise<string> {
+  const records = await harness.records();
+  assert.ok(records.length > 0, "the window owns a baseline record to damage");
+  const record = records[0]!;
+  await writeFile(record, "synthetic damaged checkpoint record\n", "utf8");
+  return record;
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#803: ${backend} with fallback On at the prompt reviews the turn once on a Tools only basis`, async () => {
+    const sessionId = `session-${backend}-fallback-prompt-landed`;
+    const harness = await createHarness({ backend, git: false });
+    const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
+    let undo: (() => Promise<void>) | undefined;
+    try {
+      undo = await breakCapture(harness);
+      const armed = await harness.coordinator.onReviewRequest(wire(ups(sessionId)), newAbortSignal().signal);
+      assert.equal(armed.action, "allow", "the fallback never blocks the prompt");
+      assert.match(armed.userMessage ?? "", /If this turn qualifies for review at Stop, it will use Tools only \(snapshot-failure fallback\)/,
+        "conditional: only the `Stop` trigger can qualify this turn");
+      assert.match(armed.userMessage ?? "", /baseline capture failed \(raw_checkpoint_failed\)/, "the bounded cause");
+      assert.deepEqual(await harness.records(), [], "no checkpoint exists, so none is claimed");
+
+      await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+
+      // The filesystem recovers BEFORE the first review. The follow-up prompt of
+      // the same window must still arm nothing: a healthy capture available now
+      // must not let a late snapshot replace the basis this window armed with,
+      // taken after the edit it would silently exclude.
+      await undo();
+      undo = undefined;
+      assert.deepEqual(await harness.coordinator.onReviewRequest(wire(ups(sessionId, "and keep it bounded")), newAbortSignal().signal),
+        { action: "allow" }, "warned once, and the window stays on the basis it armed with");
+      assert.deepEqual(await harness.records(), [], "no checkpoint over work this window already began reviewing");
+
+      const settled = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "I changed index.ts.")), newAbortSignal().signal);
+      await assertInitialFallbackPass(harness, settled);
+      assert.deepEqual(await harness.records(), [], "a fallback review captures no checkpoint to certify the turn");
+
+      // A following `Stop` with no new qualifying call earns no review at all, so
+      // the turn's one genuine review is all this conversation ever gets.
+      const quiet = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "Still the same change.")), newAbortSignal().signal);
+      assert.equal(await harness.calls(), 1, "the following Stop did not run another reviewer");
+      assert.doesNotMatch(quiet.userMessage ?? "", /passed/, "and never re-reports the pass");
+      assert.deepEqual(await harness.records(), []);
+    } finally {
+      await undo?.();
+      await harness.dispose();
+    }
+  });
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  test(`#803: ${backend} with fallback On at settlement reviews the turn once on a Tools only basis`, async () => {
+    const sessionId = `session-${backend}-fallback-settlement-landed`;
+    const harness = await createHarness({ backend, git: false });
+    const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
+    let undo: (() => Promise<void>) | undefined;
+    try {
+      const armed = await harness.coordinator.onReviewRequest(wire(ups(sessionId)), newAbortSignal().signal);
+      assert.deepEqual(armed, { action: "allow" }, "the prompt armed a real checkpoint baseline");
+      assert.equal((await harness.records()).length, 1);
+      const baselineRecord = (await harness.records())[0]!;
+
+      // The snapshot breaks only AFTER the arm: this is the settlement's
+      // after-checkpoint failing, not the prompt's capture.
+      undo = await breakCapture(harness);
+      await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+      const settled = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "I changed index.ts.")), newAbortSignal().signal);
+      await assertInitialFallbackPass(harness, settled);
+      assert.ok(await exists(baselineRecord), "the window keeps the checkpoint basis it armed with");
+
+      // A following `Stop` with no new qualifying call earns no review.
+      const quiet = await harness.coordinator.onReviewRequest(wire(stop(sessionId, "Still the same change.")), newAbortSignal().signal);
+      assert.equal(await harness.calls(), 1, "the following Stop did not run another reviewer");
+      assert.doesNotMatch(quiet.userMessage ?? "", /passed/, "and never re-reports the pass");
+    } finally {
+      await undo?.();
+      await harness.dispose();
+    }
+  });
+}
+
+// The fallback Off cells for the same two failure points: the setting declined
+// the substitute, so every such turn warns and NOTHING reviews. These hold on
+// either core, because nothing here ever asks for a context-only review.
+for (const backend of ["claude", "codex"] as const) {
+  for (const failurePoint of ["prompt", "settlement"] as const) {
+    test(`#803: ${backend} with fallback Off at ${failurePoint} warns without a reviewer`, async () => {
+      const id = `session-${backend}-fallback-off-${failurePoint}`;
+      const harness = await createHarness({ backend, git: false });
+      const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
+      let undo: (() => Promise<void>) | undefined;
+      try {
+        harness.config = {
+          ...harness.config,
+          review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } },
+        };
+        if (failurePoint === "prompt") undo = await breakCapture(harness);
+        const armed = await harness.coordinator.onReviewRequest(wire(ups(id)), newAbortSignal().signal);
+        assert.equal(armed.action, "allow", "never blocked: the turn continues unreviewed");
+        if (failurePoint === "settlement") {
+          assert.equal((await harness.records()).length, 1, "the prompt armed a real baseline");
+          undo = await breakCapture(harness);
+        }
+        await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+        harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+        const settled = await harness.coordinator.onReviewRequest(wire(stop(id, "I changed index.ts.")), newAbortSignal().signal);
+        assert.equal(settled.action, "allow", "and never blocked at settlement either");
+        const warning = failurePoint === "prompt" ? armed.userMessage : settled.userMessage;
+        assert.match(warning ?? "", /Review disabled for this turn/, "the setting's own warning is said");
+        if (failurePoint === "settlement") {
+          // The settlement's notice names the retry boundary it really has: this
+          // window and its baseline stay open, so a later `Stop` retries.
+          assert.match(settled.userMessage ?? "", /its changes stay pending for a later Stop/,
+            "a failed settlement stays pending for a later `Stop`, not a prompt recapture");
+        }
+        assert.doesNotMatch(settled.userMessage ?? "", /passed/, "nothing is reported as reviewed");
+        assert.doesNotMatch(settled.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/,
+          "a declined substitute is never used anyway");
+        assert.equal(await harness.calls(), 0, "and no reviewer runs");
+      } finally {
+        await undo?.();
+        await harness.dispose();
+      }
+    });
+  }
+}
+/**
+ * #803: the shared per-window capture-failure marker stays authoritative while the
+ * interval it describes is still pending — even when the user changes their mind
+ * about the fallback in between.
+ *
+ * The marker is the only thing that says "this window has no pre-work snapshot".
+ * A handled evidence stop assessed nothing and leaves the turn pending, so it must
+ * not consume it: if it did, the next `Stop` (with capture recovered, or after the
+ * setting was switched back On) could take the shared tool-baseline recovery path,
+ * compare against a basis captured AFTER the edit, find "no changes", and retire
+ * the window over work nobody reviewed.
+ */
+test("#803: a pending fallback window keeps its capture-failure marker across an On → Off → On setting switch", async () => {
+  const harness = await createHarness({ git: false });
+  let undo: (() => Promise<void>) | undefined;
+  try {
+    undo = await breakCapture(harness);
+    const armed = await harness.coordinator.onReviewRequest(ups("session-marker-toggle"), newAbortSignal().signal);
+    assert.match(armed.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/,
+      "the arm armed the fallback the setting asked for");
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-marker-toggle", { toolName: "Write", readOnly: false });
+
+    // The setting is switched Off BEFORE the first qualifying `Stop`.
+    harness.config = {
+      ...harness.config,
+      review: { ...harness.config.review!, evidence: { snapshotFailureFallback: false } },
+    };
+    for (const attempt of [1, 2]) {
+      const stopped = await harness.coordinator.onReviewRequest(
+        stop("session-marker-toggle", "I changed index.ts."),
+        newAbortSignal().signal,
+      );
+      assert.equal(stopped.action, "allow", `attempt ${attempt}: never blocked`);
+      assert.match(stopped.userMessage ?? "", /Review disabled for this turn/, "the declined substitute is disclosed");
+      assert.match(stopped.userMessage ?? "", /its changes stay pending for a later Stop/, "and the edit stays pending");
+      assert.equal(await harness.calls(), 0, "no reviewer runs");
+      assert.deepEqual(await harness.records(), [], "no checkpoint is claimed for a turn that began without one");
+    }
+
+    // Capture recovers while the setting is still Off. The pending interval is
+    // still the one with no pre-work snapshot, so nothing retires the window and
+    // no late basis is allowed to certify an edit it never saw.
+    await undo();
+    undo = undefined;
+    const recovered = await harness.coordinator.onReviewRequest(
+      stop("session-marker-toggle", "Still the same change."),
+      newAbortSignal().signal,
+    );
+    assert.equal(recovered.action, "allow", "a recovered capture does not close over the pending edit");
+    assert.match(recovered.userMessage ?? "", /its changes stay pending for a later Stop/);
+    assert.equal(await harness.calls(), 0, "and still no reviewer ran");
+    assert.deepEqual(await harness.records(), [], "and no recovered checkpoint became this window's basis");
+
+    // Back On, the SAME window's still-pending edit gets the disclosed
+    // context-only review it was promised at its prompt.
+    harness.config = {
+      ...harness.config,
+      review: { ...harness.config.review!, evidence: { snapshotFailureFallback: true } },
+    };
+    const reviewed = await harness.coordinator.onReviewRequest(
+      stop("session-marker-toggle", "I changed index.ts."),
+      newAbortSignal().signal,
+    );
+    await assertInitialFallbackPass(harness, reviewed);
+    assert.deepEqual(await harness.records(), [], "the review ran on the fallback basis, not a recovered snapshot");
+  } finally {
+    await undo?.();
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803 (review): a reviewer returning is NOT the native commit boundary. The lane
+ * can still hang up after the verdict — its last cancellation check lands after
+ * rendering completed — and then records no verdict, advances no watermark, and
+ * delivers nothing. If the window's queued capture-failure record had been
+ * consumed at the reviewer's return rather than at that boundary, the retry would
+ * no longer know its interval had no pre-work snapshot: with capture now working
+ * it would take the tool-baseline recovery path, answer `no_initial_changes`, and
+ * retire a review nobody was ever told about.
+ */
+test("#803: a fallback hung up after rendering keeps its marker, and the retry still reviews the interval", async (t) => {
+  const harness = await createHarness({ git: false });
+  try {
+    // Arm with capture broken, restore capture, report one qualifying write.
+    const undoCapture = await breakCapture(harness);
+    await harness.coordinator.onReviewRequest(ups("session-transmit-hangup"), newAbortSignal().signal);
+    await undoCapture();
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-transmit-hangup", { toolName: "Write", readOnly: false });
+
+    // Abort exactly once, from a one-shot wrapper, AFTER the real render
+    // completed: the settlement now sits between the reviewer's verdict and the
+    // lane's only commit boundary.
+    const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
+    const cancelling = newAbortSignal();
+    let once = true;
+    t.mock.method(reviewTransmissionPass, "renderReviewTransmissionMessage", async (...args: Parameters<typeof realRender>) => {
+      const rendered = await realRender(...args);
+      if (once) {
+        once = false;
+        cancelling.abort("deadline");
+      }
+      return rendered;
+    });
+
+    const first = await harness.coordinator.onReviewRequest(
+      stop("session-transmit-hangup", "I changed index.ts."),
+      cancelling.signal,
+    );
+    assert.deepEqual(first, { action: "allow" }, "a hung-up transmission delivers nothing");
+    assert.equal(await harness.calls(), 1, "and that reviewer ran once");
+
+    // No new tool call: the retry reviews this interval because the cancelled run
+    // never advanced the watermark, and it still reviews it on the FALLBACK
+    // because the window still carries its capture-failure record.
+    const second = await harness.coordinator.onReviewRequest(
+      stop("session-transmit-hangup", "I changed index.ts."),
+      newAbortSignal().signal,
+    );
+    assert.equal(second.action, "block", "the undelivered review is retried, not retired");
+    assert.match(second.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
+    assert.match(second.userMessage ?? "", /^review gate: passed/);
+    const retry = join(bundleDirOf(second.reason!), "reviews", "0001");
+    assert.match(await readText(join(retry, "request.md")), /Tools only \(snapshot-failure fallback\)/,
+      "the retry's own transmission is a real fallback pass");
+    assert.equal(await harness.calls(), 2, "the retry ran its own reviewer");
+    assert.deepEqual(await harness.records(), [], "the retry recovered no checkpoint: it never took the tool-baseline path");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803 (review): a fallback that starts because the window's OWN baseline failed
+ * verification has no prompt-time capture-failure marker to preserve, so the
+ * window's basis is the only thing that tells a retry the interval still has no
+ * trustworthy pre-work snapshot. Publishing the replacement Tools-only basis before
+ * delivery is therefore unsafe: a delivery cancelled after rendering leaves review
+ * history and the activity watermark untouched, but the next `Stop` would see an
+ * ordinary Tools-only baseline, capture a POST-EDIT checkpoint, and close the
+ * unreviewed interval as `no_initial_changes`.
+ */
+test("#803: a cancelled fallback from a damaged baseline is retried without a post-edit capture", async (t) => {
+  const harness = await createHarness({ git: false });
+  const session = "session-damaged-fallback-hangup";
+  try {
+    await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+    const damaged = await damageBaselineRecord(harness);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+
+    const cancelling = newAbortSignal();
+    const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
+    t.mock.method(reviewTransmissionPass, "renderReviewTransmissionMessage", async (...args: Parameters<typeof realRender>) => {
+      const rendered = await realRender(...args);
+      if (!cancelling.signal.aborted) cancelling.abort("deadline");
+      return rendered;
+    });
+
+    const first = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), cancelling.signal);
+    assert.deepEqual(first, { action: "allow" }, "a hung-up transmission delivers nothing");
+    assert.equal(await harness.calls(), 1);
+
+    // The retry re-discovers the unverifiable baseline — the damaged checkpoint is
+    // still the window's basis — and reviews the same interval on the fallback.
+    const retry = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), newAbortSignal().signal);
+    assert.equal(retry.action, "block", "the undelivered review is retried, not retired");
+    assert.match(retry.userMessage ?? "", /^review gate: passed/);
+    assert.match(retry.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
+    assert.equal(await harness.calls(), 2, "the retry ran its own reviewer");
+    assert.deepEqual(await harness.records(), [damaged], "no post-edit checkpoint replaced the missing evidence");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+/**
+ * #758 (review): the same delivery boundary governs a POSITIVELY LOST live-armed
+ * Git before-state, which this lane takes through the existing #803 Tools-only
+ * fallback. The shared core stages that Tools-only basis and returns it as this
+ * run's response basis; only this lane's commit boundary may publish it. Had the
+ * settlement published it before the reviewer ran, a delivery cancelled after
+ * rendering would hand the next `Stop` an ordinary Tools-only baseline, which
+ * captures a POST-EDIT checkpoint and closes the unreviewed interval as
+ * `no_initial_changes`. The retry must re-classify the same loss against the
+ * retained Git checkpoint and review the same interval on the fallback.
+ */
+test("#758: a cancelled Git-loss fallback is retried on the fallback without a post-edit capture", async (t) => {
+  const harness = await createHarness({ git: true });
+  const session = "session-git-loss-hangup";
+  const moved = join(harness.root, "saved-git-metadata");
+  try {
+    await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+    assert.deepEqual(await harness.records(), [], "a Git workspace pins a checkpoint, it never writes a raw record");
+    // The exact live-armed before-state is positively lost: strict discovery
+    // proves the repository is gone from this same canonical workspace.
+    await rename(join(harness.workspace, ".git"), moved);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+
+    const cancelling = newAbortSignal();
+    const realRender = reviewTransmissionPass.renderReviewTransmissionMessage;
+    t.mock.method(reviewTransmissionPass, "renderReviewTransmissionMessage", async (...args: Parameters<typeof realRender>) => {
+      const rendered = await realRender(...args);
+      if (!cancelling.signal.aborted) cancelling.abort("deadline");
+      return rendered;
+    });
+
+    const first = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), cancelling.signal);
+    assert.deepEqual(first, { action: "allow" }, "a hung-up transmission delivers nothing");
+    assert.equal(await harness.calls(), 1, "the fallback reviewer ran once");
+    assert.deepEqual(await harness.records(), [], "the cancelled run adopted no replacement basis");
+
+    // No new tool call. The retry still reviews this interval — the cancelled run
+    // advanced no watermark — and it reviews it on the FALLBACK, because the
+    // window still carries the retained Git checkpoint and re-classifies the same
+    // loss instead of recovering a post-edit snapshot.
+    const retry = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), newAbortSignal().signal);
+    assert.equal(retry.action, "block", "the undelivered review is retried, not retired");
+    assert.match(retry.userMessage ?? "", /^review gate: passed/);
+    assert.match(retry.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
+    assert.equal(await harness.calls(), 2, "the retry ran its own reviewer");
+    assert.deepEqual(await harness.records(), [], "no post-edit snapshot replaced the retained Git checkpoint");
+  } finally {
+    await harness.dispose();
+    await rm(moved, { recursive: true, force: true });
+  }
+});
+
+/**
+ * #758 (review pass 3): a native row deliberately adopts no replacement basis, so
+ * its Git-loss result must describe THIS assessment only. The bounded cause
+ * reaches this lane twice — in the settlement's typed warning and in its coverage
+ * notice — and a native row's single user channel says it once. Fallback On keeps
+ * the no-observations caveat without claiming a replacement capture that was never
+ * attempted; fallback Off keeps the later-`Stop` retry boundary and runs no
+ * reviewer.
+ */
+for (const snapshotFailureFallback of [false, true]) {
+  const fallback = snapshotFailureFallback ? "On" : "Off";
+
+  test(`#758: a native Git-loss fallback ${fallback} result states the lost Git before-state exactly once`, async () => {
+    const harness = await createHarness({ git: true });
+    const session = `session-git-loss-warning-${fallback}`;
+    const moved = join(harness.root, "saved-git-metadata");
+    try {
+      harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback } } };
+      await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+      assert.deepEqual(await harness.records(), [], "a Git workspace pins a checkpoint, it never writes a raw record");
+      await rename(join(harness.workspace, ".git"), moved);
+      await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+      harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+
+      const verdict = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), newAbortSignal().signal);
+      const userMessage = verdict.userMessage ?? "";
+      const causes = userMessage.split("git_metadata_lost").length - 1;
+      assert.equal(causes, 1, `the bounded cause travels exactly once, not ${causes}: ${JSON.stringify(userMessage)}`);
+      assert.doesNotMatch(userMessage, /git_metadata_lost.*git_metadata_lost/s, "no notice repeats it either");
+
+      if (snapshotFailureFallback) {
+        assert.match(userMessage, /No structured tool observations were collected/,
+          "the Tools-only assessment still says what it could not see");
+        assert.doesNotMatch(userMessage, /replacement snapshot|could not be captured|for later work/,
+          "a lane that adopted nothing never claims a failed replacement capture or a restriction on later work");
+        assert.match(userMessage, /The exact Git before-state is lost/, "and states the missing coverage for this interval");
+        assert.equal(await harness.calls(), 1, "the reviewer ran once with Tools only");
+      } else {
+        assert.match(userMessage, /later Stop/, "the retry boundary only this lane knows is still said");
+        assert.doesNotMatch(userMessage, /No structured tool observations were collected/,
+          "no reviewer ran, so no assessment coverage is claimed");
+        assert.equal(await harness.calls(), 0, "fallback Off runs no reviewer");
+      }
+      assert.deepEqual(await harness.records(), [], "the non-adopting lane captures no replacement record");
+    } finally {
+      await harness.dispose();
+      await rm(moved, { recursive: true, force: true });
+    }
+  });
+}
+
+/**
+ * #803 (review pass 4): replacing the window's checkpoint basis with a Tools-only
+ * fallback basis makes the record it superseded unreachable from state, so the
+ * settlement's own post-verdict sweep would otherwise release it BETWEEN a
+ * delivered verdict and the provider — one more uninterruptible filesystem call in
+ * the one place a request deadline can turn a recorded pass into the unreviewed
+ * allow a cancellation answers with. The verdict must come back with the request
+ * still live, and the superseded descriptor must still be released later.
+ *
+ * The observation point is the coordinator's OWN owned-release observer
+ * (`observeOwnedCheckpointRelease`), which fires once per release this lane
+ * actually attempted, with the real outcome. It is armed to abort the `Stop`, so
+ * the delivered verdict is only proven safe if nothing fires around it.
+ */
+test("#803: a delivered Tools-only fallback does not await releasing the baseline it superseded", async () => {
+  /** Every real owned-release outcome this lane attempted, in order. */
+  const releases: boolean[] = [];
+  /** Armed for the whole fixture: any observer firing aborts the `Stop`. */
+  let armed = false;
+  const cancelling = newAbortSignal();
+  const harness = await createHarness({
+    git: false,
+    observeOwnedCheckpointRelease: (released) => {
+      releases.push(released);
+      if (armed) cancelling.abort("deadline");
+    },
+  });
+  const session = "session-superseded-baseline-release";
+  try {
+    // ONE owned checkpoint for this conversation, so the only descriptor the
+    // observer can ever report is the baseline this fallback supersedes.
+    await harness.coordinator.onReviewRequest(ups(session), newAbortSignal().signal);
+    const baseline = (await harness.records())[0]!;
+    // Damage the LIVE raw baseline: settlement cannot verify it, so this is a real
+    // fallback that replaces the window's checkpoint basis.
+    await writeFile(baseline, "synthetic damaged checkpoint record\n", "utf8");
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+
+    armed = true;
+    const verdict = await harness.coordinator.onReviewRequest(stop(session, "I changed index.ts."), cancelling.signal);
+
+    assert.equal(verdict.action, "block", "the fallback verdict is delivered");
+    assert.match(verdict.userMessage ?? "", /^review gate: passed/);
+    assert.match(verdict.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/);
+    assert.equal(await harness.calls(), 1, "one reviewer produced it");
+    assert.deepEqual(releases, [], "the owned-release observer never fired around the delivery");
+    assert.equal(cancelling.signal.aborted, false, "and the request was still live when the verdict was returned");
+
+    // Deferral is not forgetting: disposal DOES attempt that release, so the
+    // observer fires there — and its abort lands on the same signal, proving the
+    // wiring that would have cancelled the verdict had it fired any earlier.
+    await harness.dispose();
+    assert.equal(releases.length, 1, "disposal fired the owned-release observer for the superseded descriptor");
+    assert.equal(cancelling.signal.aborted, true, "the observer's abort landed at disposal, not at delivery");
+  } finally {
+    armed = false;
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803: the shared tool-baseline recovery capture is the same uninterruptible
+ * filesystem work as a settlement capture, so it belongs inside the native lane's
+ * detachment boundary. A stalled recovery must release this conversation's
+ * serialized queue the moment its request is cancelled — and whatever the capture
+ * still produces is released through the shared warning-only cleanup path: never
+ * published as a basis, and never refused in silence.
+ */
+
+/**
+ * Arm a fallback window on a Tools only basis, then let ONE turn actually settle
+ * a review on it (`needs_changes` keeps the window open). A settled outcome is
+ * what consumes the window's queued capture failure, so the NEXT `Stop` of the
+ * same window is the one that reaches the shared tool-baseline recovery path.
+ */
+async function armRecoveryQueue(harness: Harness): Promise<void> {
+  await harness.setMode("needs_changes");
+  const undoCapture = await breakCapture(harness);
+  await harness.coordinator.onReviewRequest(ups("session-recovery-stall"), newAbortSignal().signal);
+  await undoCapture();
+  await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write", readOnly: false });
+  const corrected = await harness.coordinator.onReviewRequest(
+    stop("session-recovery-stall", "I changed index.ts."),
+    newAbortSignal().signal,
+  );
+  assert.equal(corrected.action, "block", "the fallback review ran and asked for a correction");
+  assert.equal((await harness.records()).length, 0, "and it still captured no checkpoint");
+  await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
+  harness.coordinator.noteToolActivity("session-recovery-stall", { toolName: "Write", readOnly: false });
+}
+
+/**
+ * Stall exactly ONE capture — the recovery capture the next `Stop` runs — AFTER
+ * the real capture has already succeeded, so what the detached cleanup is handed
+ * is a genuine, held, unpublished checkpoint record rather than a capture that
+ * only begins after the abort.
+ */
+function stallOneSuccessfulCapture(
+  t: TestContext,
+): { readonly entered: Promise<void>; release(): void; readonly count: { n: number } } {
+  const realCapture = reviewCheckpoint.captureReviewCheckpoint;
+  let entered!: () => void;
+  const enteredCapture = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const count = { n: 0 };
+  let stallNext = true;
+  t.mock.method(reviewCheckpoint, "captureReviewCheckpoint", async (...args: Parameters<typeof realCapture>) => {
+    if (!stallNext) return await realCapture(...args);
+    stallNext = false;
+    count.n += 1;
+    const result = await realCapture(...args);
+    assert.equal(result.status, "ok", "the stalled recovery capture really succeeded");
+    entered();
+    await released;
+    return result;
+  });
+  return { entered: enteredCapture, release: () => release(), count };
+}
+
+test("#803: a stalled Tools-only recovery capture releases the conversation instead of holding it", async (t) => {
+  const harness = await createHarness({ git: false });
+  let release: (() => void) | undefined;
+  try {
+    await armRecoveryQueue(harness);
+    const stalled = stallOneSuccessfulCapture(t);
+    release = stalled.release;
+
+    const cancelling = newAbortSignal();
+    const stopping = harness.coordinator.onReviewRequest(
+      stop("session-recovery-stall", "I changed index.ts."),
+      cancelling.signal,
+    );
+    await within("recovery captured", 5_000, stalled.entered);
+    cancelling.abort("deadline");
+
+    // The cancelled `Stop` settles while the successful capture's result is
+    // STILL held. Before the detachment boundary covered this path, the run could
+    // not return until the filesystem call finished, and every later request of
+    // this conversation queued behind it.
+    const settled = await within("cancelled Stop", 5_000, stopping);
+    assert.deepEqual(settled, { action: "allow" }, "a cancelled Stop delivers nothing");
+    assert.equal(stalled.count.n, 1, "and it settled with the recovery capture still outstanding");
+
+    // A real, unpublished recovery record exists, and the queue is free on the
+    // SAME conversation: this row's next prompt runs while that record is still
+    // held, so the serialized chain was never parked behind the stalled work.
+    const held = await harness.records();
+    assert.equal(held.length, 1, "a real unpublished recovery record exists");
+    const later = await within("same-conversation prompt", 5_000,
+      harness.coordinator.onReviewRequest(ups("session-recovery-stall"), newAbortSignal().signal));
+    assert.equal(later.action, "allow", "the same conversation's next request proceeds");
+    assert.deepEqual(await harness.records(), held, "and it ran with the recovery capture still outstanding");
+
+    // The late capture is released, never published as a basis — and the release
+    // settles BEFORE disposal could hide an ownership error.
+    release();
+    await waitFor(async () => (await harness.records()).length === 0, 10_000);
+    assert.deepEqual(await harness.records(), [], "the late record is released before disposal");
+  } finally {
+    release?.();
+    await harness.dispose();
+  }
+});
+
+test("#803: a refused release of a late recovery checkpoint reaches a later reply, not the void", async (t) => {
+  const harness = await createHarness({ git: false });
+  let release: (() => void) | undefined;
+  try {
+    await armRecoveryQueue(harness);
+    const stalled = stallOneSuccessfulCapture(t);
+    release = stalled.release;
+
+    const cancelling = newAbortSignal();
+    const stopping = harness.coordinator.onReviewRequest(
+      stop("session-recovery-stall", "I changed index.ts."),
+      cancelling.signal,
+    );
+    await within("recovery captured", 5_000, stalled.entered);
+    cancelling.abort("deadline");
+    const settled = await within("cancelled Stop", 5_000, stopping);
+    assert.deepEqual(settled, { action: "allow" }, "the cancelled reply is unchanged by a cleanup it cannot know about");
+
+    const held = await harness.records();
+    assert.equal(held.length, 1, "a real unpublished recovery record exists");
+    // Damage the held record so its release is refused.
+    await writeFile(held[0]!, "synthetic damaged checkpoint record\n", "utf8");
+    release();
+
+    // The refusal is a CLEANUP fact the cancelled settlement could never say. It
+    // reaches the next answer that can be told, as its own cleanup warning — and
+    // it never claims the damaged record is gone.
+    let cleanup: string | undefined;
+    for (let attempt = 0; attempt < 40 && cleanup === undefined; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const reply = await harness.coordinator.onReviewRequest(
+        ups("session-recovery-stall", `follow-up ${attempt}`),
+        newAbortSignal().signal,
+      );
+      if (/Review checkpoint cleanup:/.test(reply.userMessage ?? "")) cleanup = reply.userMessage;
+    }
+    assert.ok(cleanup !== undefined, "the refused release reaches a deliverable reply");
+    assert.match(cleanup, /releasing the recovered review checkpoint/, "naming the operation it could not complete");
+    assert.match(cleanup, /could not be confirmed/, "and stating that the outcome is unconfirmed");
+    assert.ok(Buffer.byteLength(cleanup, "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
+    assert.ok(await exists(held[0]!), "the damaged record is not claimed to have been removed");
+  } finally {
+    release?.();
+    await harness.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// #803: the same two settings through the REAL provider hook path
+//
+// Everything above drives the coordinator's entry point directly. These drive
+// provider-shaped `UserPromptSubmit` and `Stop` stdin through the production
+// status broker and the exported relay runner, so what is asserted is what the
+// PROVIDER is told: the fallback-Off warning as its `systemMessage` with no
+// decision at all, and the fallback-On turn as a real blocked transmission
+// naming the basis it actually ran on.
+// ---------------------------------------------------------------------------
+
+const RELAY_INSTANCE = "55555555-5555-5555-8555-555555555555";
+const relayBrokers: NativeReviewStatusBroker[] = [];
+const relayRoots: string[] = [];
+
+afterEach(async () => {
+  // Only brokers and socket roots this file created are torn down.
+  for (const broker of relayBrokers.splice(0)) {
+    try {
+      await broker.dispose();
+    } catch {
+      // Cleanup never masks an assertion; the broker is idempotent.
+    }
+  }
+  for (const root of relayRoots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+async function makeReviewSource(
+  backend: "claude" | "codex",
+  coordinator: NativeReviewCoordinator,
+): Promise<NativeReviewRegistration> {
+  // A SHORT invocation-owned socket root. The broker binds
+  // `<root>/prg-st-XXXXXX/s.sock`, so every byte of this directory name counts
+  // against the real 103-byte Unix-socket limit — and this fixture HONORS that
+  // limit: no `__test.setSocketPathLimitForTests` override, which would silence
+  // the broker's check while leaving the OS limit exactly as unforgiving.
+  const root = await mkdtemp(join(tmpdir(), "r-"));
+  relayRoots.push(root);
+  const broker = await createStatusBroker({ socketRoot: root });
+  relayBrokers.push(broker);
+  return broker.registerNativeReviewSource(RELAY_INSTANCE, backend, {
+    onReviewRequest: (request, signal) => coordinator.onReviewRequest(request, signal),
+  });
+}
+
+class ProviderStdout {
+  text = "";
+  write(chunk: string | Uint8Array): boolean {
+    this.text += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }
+}
+
+/** Runs one real provider hook: stdin -> the exported relay -> the real broker. */
+async function providerHook(
+  bootstrap: NativeReviewBootstrap,
+  event: "UserPromptSubmit" | "Stop",
+  input: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const stdout = new ProviderStdout();
+  await runNativeReviewHookRelay({
+    env: { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: JSON.stringify(bootstrap) },
+    stdin: Readable.from([Buffer.from(JSON.stringify(input), "utf8")]),
+    stdout: stdout as unknown as NodeJS.WritableStream,
+    event,
+  });
+  const line = stdout.text.trim();
+  return line === "" ? {} : JSON.parse(line) as Record<string, unknown>;
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  for (const fallback of [true, false]) {
+    for (const failurePoint of ["prompt", "settlement"] as const) {
+      test(`#803: the ${backend} provider hook path delivers the snapshot-failure fallback (${fallback ? "On" : "Off"}) at the ${failurePoint}`, async () => {
+        const harness = await createHarness({ backend, git: false });
+        const sessionId = `session-hook-${backend}-${fallback ? "on" : "off"}-${failurePoint}`;
+        let undo: (() => Promise<void>) | undefined;
+        try {
+          harness.config = {
+            ...harness.config,
+            review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
+          };
+          const registration = await makeReviewSource(backend, harness.coordinator);
+          if (failurePoint === "prompt") undo = await breakCapture(harness);
+
+          const prompt = await providerHook(registration.bootstrap, "UserPromptSubmit", {
+            hook_event_name: "UserPromptSubmit",
+            session_id: sessionId,
+            prompt: "add a retry to upload()",
+            transcript_path: "/secret/transcript.jsonl",
+          });
+          assert.equal(prompt.decision, undefined, "the prompt is never blocked by the review lane");
+          if (failurePoint === "prompt") {
+            const promptWarning = String(prompt.systemMessage ?? "");
+            if (fallback) {
+              assert.match(promptWarning,
+                /If this turn qualifies for review at Stop, it will use Tools only \(snapshot-failure fallback\)/,
+                "the provider is told what this turn WILL be reviewed with");
+              assert.match(promptWarning, /baseline capture failed \(raw_checkpoint_failed\)/, "with the bounded cause");
+            } else {
+              assert.match(promptWarning, /Review disabled for this turn/, "the provider is told the turn is not reviewed");
+              assert.match(promptWarning, /baseline capture failed \(raw_checkpoint_failed\)/,
+                "with the bounded cause, through the real hook path");
+            }
+          } else {
+            assert.equal(prompt.systemMessage, undefined, "a healthy arm says nothing");
+            assert.equal((await harness.records()).length, 1, "and armed a real checkpoint baseline");
+            undo = await breakCapture(harness);
+          }
+
+          await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+          harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+
+          const stopOut = await providerHook(registration.bootstrap, "Stop", {
+            hook_event_name: "Stop",
+            session_id: sessionId,
+            turn_id: "turn-1",
+            stop_hook_active: false,
+            last_assistant_message: "I changed index.ts.",
+            background_tasks: [],
+          });
+          if (fallback) {
+            assert.equal(stopOut.decision, "block", "the real fallback review's verdict reaches the provider");
+            assert.match(String(stopOut.reason ?? ""), /Complete immutable pass evidence:/, "with its full transmission");
+            assert.match(String(stopOut.systemMessage ?? ""), /^review gate: passed/, "and the labelled pass");
+            assert.match(String(stopOut.systemMessage ?? ""), /Tools only \(snapshot-failure fallback\)/,
+              "named as the basis it actually had");
+            assert.equal(await harness.calls(), 1, "a real reviewer ran");
+          } else {
+            // The declined substitute never becomes a decision, and nothing is
+            // ever reported as reviewed. At the prompt the window is disabled, so
+            // its `Stop` closes quietly (the prompt already warned); at the
+            // settlement this window stays open, so its own notice says the work
+            // is still pending.
+            assert.equal(stopOut.decision, undefined, "a declined substitute never becomes a verdict");
+            assert.doesNotMatch(String(stopOut.systemMessage ?? ""), /passed/, "nothing is reported as reviewed");
+            assert.equal(await harness.calls(), 0, "and no reviewer runs");
+            if (failurePoint === "settlement") {
+              assert.match(String(stopOut.systemMessage ?? ""), /its changes stay pending for a later Stop/,
+                "the provider is told the turn was not reviewed and stays pending");
+            }
+          }
+          registration.release();
+        } finally {
+          await undo?.();
+          await harness.dispose();
+        }
+      });
+    }
+  }
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  for (const fallback of [true, false]) {
+    test(`#803: a damaged baseline at settlement (${backend}, fallback ${fallback ? "On" : "Off"}) is never trusted or certified, and never loses the record`, async () => {
+      const sessionId = `session-${backend}-bad-baseline-${fallback ? "on" : "off"}`;
+      const harness = await createHarness({ backend, git: false });
+      const wire = (event: NativeReviewRequest): NativeReviewRequest => ({ ...event, backend });
+      try {
+        harness.config = {
+          ...harness.config,
+          review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
+        };
+        await harness.coordinator.onReviewRequest(wire(ups(sessionId)), newAbortSignal().signal);
+        const record = await damageBaselineRecord(harness);
+        await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+        harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+
+        const verdict = await harness.coordinator.onReviewRequest(wire(stop(sessionId)), newAbortSignal().signal);
+        // A damaged basis is never TRUSTED: the shared core re-verifies it, finds
+        // it damaged, and never hands it back as the review's evidence. What the
+        // setting then decides is the ordinary fallback disposition.
+        assert.ok(Buffer.byteLength(verdict.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
+        assert.doesNotMatch(verdict.userMessage ?? "", /^review gate: passed \((?!.*snapshot-failure fallback)/,
+          "a pass is never presented without the basis that produced it");
+        if (!fallback) {
+          // Off: the declined substitute means no reviewer at all, nothing is
+          // reported as reviewed, and the window keeps its basis for a later Stop.
+          assert.equal(await harness.calls(), 0, "an unverifiable basis never reaches a reviewer");
+          assert.equal(verdict.action, "allow", "and never becomes a verdict the model acts on");
+          assert.doesNotMatch(verdict.userMessage ?? "", /passed/, "nothing is reported as reviewed");
+          assert.match(verdict.userMessage ?? "", /Review disabled/, "the user is told the turn was not reviewed");
+          assert.ok(await exists(record), "the damaged record is not deleted without ownership proof");
+          assert.ok((await harness.records()).length >= 1, "the window is not silently reset onto a substitute basis");
+        } else {
+          // On: the damaged basis is replaced by a fresh disclosed Tools only basis,
+          // so the review that runs says which basis it had and what it could not
+          // see — it is never presented as the damaged snapshot's certification.
+          assert.equal(await harness.calls(), 1, "the fallback the user configured reviews the turn");
+          assert.match(verdict.userMessage ?? "", /^review gate: passed \(/,
+            "the pass is labelled by the fallback basis it ran on");
+          assert.match(verdict.userMessage ?? "", /Tools only \(snapshot-failure fallback\)/,
+            "the verdict names the basis it actually had");
+          assert.match(verdict.userMessage ?? "", /No structured tool observations were collected/,
+            "and the coverage that basis lacked");
+          assert.match(verdict.userMessage ?? "", /This is NOT certification of an exact workspace snapshot/,
+            "and never claims the damaged snapshot as its certification");
+          assert.match(verdict.userMessage ?? "", /verifying baseline failed \(raw_checkpoint_failed\)/,
+            "the bounded operation/reason cause is disclosed");
+        }
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+}
+
+/**
+ * #803: what the reviewer is actually told on a fallback basis. The pass-response
+ * leg below is a fallback review that really runs on this base, so the bundle it
+ * writes is the evidence for the contract: the request, the provider's claims,
+ * the actual Tools only basis and its missing coverage — and no claim of a
+ * captured workspace change, which the fallback has none of.
+ */
+test("#803: the fallback reviewer input carries the request, the claims, and the missing coverage, never a captured change", async () => {
+  const harness = await createHarness({ git: false });
+  let undo: (() => Promise<void>) | undefined;
+  try {
+    await harness.coordinator.onReviewRequest(ups("session-fallback-input", "add a retry to upload()"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write", readOnly: false });
+    const first = await harness.coordinator.onReviewRequest(stop("session-fallback-input", "I made the change."), newAbortSignal().signal);
+    assert.equal(first.action, "block", "the first pass is an ordinary snapshot review");
+
+    // The after-checkpoint fails from here on, and this turn is a pass-response
+    // turn with qualifying activity, so the fallback review really runs.
+    undo = await breakCapture(harness);
+    await writeFile(join(harness.workspace, "later.ts"), "later\n", "utf8");
+    harness.coordinator.noteToolActivity("session-fallback-input", { toolName: "Write", readOnly: false });
+    const fallback = await harness.coordinator.onReviewRequest(stop("session-fallback-input", "I also added a test."), newAbortSignal().signal);
+    assert.equal(fallback.action, "block", "the fallback review ran and was delivered");
+    assert.equal(await harness.calls(), 2, "a real reviewer invocation on the fallback basis");
+
+    const request = await readText(join(bundleDirOf(fallback.reason!), "reviews", "0002", "request.md"));
+    assert.match(request, /Review evidence method: Tools only \(snapshot-failure fallback\)/, "the actual basis, in the reviewer's own input");
+    assert.match(request, /No structured tool observations were collected/, "the missing structured evidence");
+    assert.match(request, /add a retry to upload\(\)/, "the request the reviewer is checking");
+    assert.match(request, /not recorded as structured tool events/, "and why the tool record is empty");
+    assert.doesNotMatch(request, /captured workspace change is the reviewed evidence/gi,
+      "a fallback review is never told it has a captured workspace change");
+
+    // The provider's claims are in the pass too, labelled as claims by the note.
+    const bundleFiles = await walkFiles(join(bundleDirOf(fallback.reason!)));
+    const bundleText = (await Promise.all(bundleFiles.map((file) => readText(file).catch(() => "")))).join("\n");
+    assert.match(bundleText, /I also added a test\./, "the final assistant claim reaches the reviewer");
+    assert.match(bundleText, /unverified claims/, "and is labelled as a claim");
+  } finally {
+    await undo?.();
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803: the shared ephemeral-checkpoint release warning is a CLEANUP fact, and
+ * the settlement that owes it can be detached — cancelled after it acquired the
+ * after-checkpoint, warning as that cancelled run releases. Its `notify` notices
+ * are discarded with the cancelled settlement, so the lane routes the shared
+ * warning onto the coordinator's pending cleanup channel and a later deliverable
+ * answer says it, without that answer's own verdict changing.
+ */
+test("#803: an ephemeral checkpoint release that fails beside a cancelled settlement still reaches a later reply", async () => {
+  const harness = await createHarness({ git: false, reviewerDelayMs: 900 });
+  try {
+    await harness.coordinator.onReviewRequest(ups("session-detached-release"), newAbortSignal().signal);
+    const baselineRecord = (await harness.records())[0]!;
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-detached-release", { toolName: "Write", readOnly: false });
+
+    const cancelling = newAbortSignal();
+    const running = harness.coordinator.onReviewRequest(stop("session-detached-release"), cancelling.signal);
+    // The reviewer is launched only after the after-checkpoint was captured and
+    // compared, so the settlement now owns a descriptor it will have to release.
+    await waitFor(async () => (await harness.calls()) === 1, 15_000);
+    const records = await harness.records();
+    const after = records.find((record) => record !== baselineRecord);
+    assert.ok(after !== undefined, `the settlement owns an after-checkpoint to release: ${records.join(", ")}`);
+    assert.ok(await exists(baselineRecord), "and the window still holds the baseline it was compared against");
+    await writeFile(after, "synthetic damaged checkpoint record\n", "utf8");
+    cancelling.abort();
+    assert.deepEqual(await running, { action: "allow" }, "a cancelled settlement delivers nothing");
+
+    // The release of that damaged after-checkpoint could not complete, and the
+    // cancelled reply could not have said so. The next answer that can be told
+    // says it — as its own cleanup warning, not dressed up as evidence talk.
+    const next = await harness.coordinator.onReviewRequest(ups("session-detached-release", "next"), newAbortSignal().signal);
+    assert.match(next.userMessage ?? "", /Review checkpoint cleanup:/, "the shared cleanup warning travels to a deliverable reply");
+    assert.doesNotMatch(next.userMessage ?? "", /snapshot-failure fallback|was not reviewed/,
+      "and stays distinct from any fallback or evidence notice");
+    assert.ok(Buffer.byteLength(next.userMessage ?? "", "utf8") <= MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#803: a context-only fallback review is only ever asked for with this request's verified idle writer census", async () => {
+  const asked: { readonly writerCensusIdle: boolean; readonly allowInitialContextOnlyFallback: boolean }[] = [];
+  const harness = await createHarness({ observeReviewEvidenceBasis: (facts) => { asked.push(facts); } });
+  try {
+    // Idle census, a reported qualifying call, first assessment: the only
+    // combination this lane ever asks with.
+    await harness.coordinator.onReviewRequest(ups("session-census-idle"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-census-idle", { toolName: "Write", readOnly: false });
+    await harness.coordinator.onReviewRequest(stop("session-census-idle"), newAbortSignal().signal);
+    assert.deepEqual(asked.at(-1), { writerCensusIdle: true, allowInitialContextOnlyFallback: true });
+
+    // Running: the turn is deferred before any run, so nothing is asked for.
+    harness.background = { state: "running", count: 2 };
+    await harness.coordinator.onReviewRequest(ups("session-census-running"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "running.ts"), "r\n", "utf8");
+    harness.coordinator.noteToolActivity("session-census-running", { toolName: "Write", readOnly: false });
+    const deferred = await harness.coordinator.onReviewRequest(stop("session-census-running"), newAbortSignal().signal);
+    assert.match(deferred.userMessage ?? "", /background task\(s\) remain active/);
+    assert.deepEqual(asked.slice(1), [], "a deferred turn never asks for a context-only review");
+
+    // Unverifiable: blocked, and again nothing asked for.
+    harness.background = { state: "unknown", detail: "synthetic census failure" };
+    await harness.coordinator.onReviewRequest(ups("session-census-unknown"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "unknown.ts"), "u\n", "utf8");
+    harness.coordinator.noteToolActivity("session-census-unknown", { toolName: "Write", readOnly: false });
+    const blocked = await harness.coordinator.onReviewRequest(stop("session-census-unknown"), newAbortSignal().signal);
+    assert.match(blocked.userMessage ?? "", /background state could not be verified/);
+    assert.deepEqual(asked.slice(1), []);
+
+    // No qualifying activity: the census never runs at all, so the answer is no
+    // — an ordinary zero-activity turn keeps its ordinary no-review scope.
+    harness.background = { state: "running", count: 1 };
+    await harness.coordinator.onReviewRequest(ups("session-census-quiet"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "quiet.ts"), "q\n", "utf8");
+    await harness.coordinator.onReviewRequest(stop("session-census-quiet"), newAbortSignal().signal);
+    assert.deepEqual(asked.at(-1), { writerCensusIdle: false, allowInitialContextOnlyFallback: false },
+      "a zero-activity turn runs no census and asks for nothing, whatever the real background state is");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#803: a newly permitted initial fallback without a reported call never reaches a reviewer or certifies a workspace", async () => {
+  const harness = await createHarness({ git: false });
+  let undo: (() => Promise<void>) | undefined;
+  try {
+    // Background work is RUNNING here, so even a mistaken review would be one of
+    // an unfinished workspace: the qualifying-call gate is what stops it, and a
+    // fallback basis must not become a way around it.
+    harness.background = { state: "running", count: 1 };
+    undo = await breakCapture(harness);
+    await harness.coordinator.onReviewRequest(ups("session-fallback-nocall"), newAbortSignal().signal);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    const verdict = await harness.coordinator.onReviewRequest(stop("session-fallback-nocall"), newAbortSignal().signal);
+    assert.equal(await harness.calls(), 0, "no reviewer runs, so nothing is certified while a writer is active");
+    assert.doesNotMatch(verdict.userMessage ?? "", /passed/);
+    assert.deepEqual(await harness.records(), [], "and no checkpoint is captured to pretend otherwise");
+  } finally {
+    await undo?.();
+    await harness.dispose();
+  }
+});
+
+test("#803: a cancelled fallback settlement keeps its window, its basis, and the unspent activity", async () => {
+  let reached = false;
+  let releaseHold!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
+  const harness = await createHarness({
+    git: false,
+    observeBaselineVerification: async () => {
+      reached = true;
+      await hold;
+    },
+  });
+  let undo: (() => Promise<void>) | undefined;
+  try {
+    await harness.coordinator.onReviewRequest(ups("session-fallback-cancel"), newAbortSignal().signal);
+    const baseline = (await harness.records())[0]!;
+    undo = await breakCapture(harness);
+    await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+    harness.coordinator.noteToolActivity("session-fallback-cancel", { toolName: "Write", readOnly: false });
+
+    const cancelling = newAbortSignal();
+    const running = harness.coordinator.onReviewRequest(stop("session-fallback-cancel"), cancelling.signal);
+    await waitFor(async () => reached, 10_000);
+    cancelling.abort();
+    releaseHold();
+    assert.deepEqual(await running, { action: "allow" }, "a cancelled settlement delivers nothing");
+    assert.equal(await harness.calls(), 0);
+    assert.ok(await exists(baseline), "the window keeps the basis it was reviewing against");
+
+    // The capture fault is removed, so the next `Stop` gets the review the
+    // cancelled one never delivered — and it is a REAL snapshot review: one
+    // reviewer invocation, a delivered pass. That is what proves the cancellation
+    // spent neither the activity nor the window, on either core.
+    await undo();
+    undo = undefined;
+    const again = await harness.coordinator.onReviewRequest(stop("session-fallback-cancel", "I changed index.ts."), newAbortSignal().signal);
+    assert.equal(again.action, "block", "the unspent change earns its review at the next Stop");
+    assert.match(again.userMessage ?? "", /^review gate: passed \(/, "a genuine review of the real workspace change");
+    assert.equal(await harness.calls(), 1, "exactly one reviewer, and it is the retry's");
+    assert.ok(await exists(baseline), "and the same window is still open with that basis");
+  } finally {
+    releaseHold();
+    await undo?.();
+    await harness.dispose();
+  }
+});
+
+/**
+ * #803 (shared landing pending): `noReviewReason: "snapshot_evidence_unavailable"`
+ * and `evidenceFailure` are the members the sibling core change adds to
+ * `ReviewRunOutput`. Until they are in this base, the sanctioned
+ * `reviewOutputForTests` seam is the only way to reach this mapping from a real
+ * settlement, and the mapping is what this proves: the window, its baseline, and
+ * its unspent activity all survive, the disclosure names the cause the shared run
+ * gave, and no `changed`/`result` reading turns the stop into a review. The
+ * integrated suite drives the same mapping from the real run instead.
+ */
+for (const fallback of [true, false]) {
+  test(`#803: a shared snapshot_evidence_unavailable stop (fallback ${fallback ? "On" : "Off"}) keeps the window and never reports a review`, async () => {
+    const sessionId = `session-evidence-stop-${fallback ? "on" : "off"}`;
+    const harness = await createHarness({
+      git: false,
+      reviewOutputForTests: (output) => {
+        const stopped = { ...output, changed: false, changes: [], result: undefined } as Record<string, unknown>;
+        stopped.noReviewReason = "snapshot_evidence_unavailable";
+        stopped.evidenceFailure = { status: "failed", reason: "raw_checkpoint_failed", detail: "synthetic owned fixture" };
+        return stopped as unknown as ReviewRunOutput;
+      },
+    });
+    try {
+      harness.config = {
+        ...harness.config,
+        review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } },
+      };
+      await harness.coordinator.onReviewRequest(ups(sessionId), newAbortSignal().signal);
+      await writeFile(join(harness.workspace, "index.ts"), "after\n", "utf8");
+      harness.coordinator.noteToolActivity(sessionId, { toolName: "Write", readOnly: false });
+
+      const verdict = await harness.coordinator.onReviewRequest(stop(sessionId), newAbortSignal().signal);
+      assert.equal(verdict.action, "allow", "a handled evidence stop is never delivered as a verdict");
+      assert.doesNotMatch(verdict.userMessage ?? "", /passed/, "and never reported as reviewed");
+      assert.match(verdict.userMessage ?? "", /snapshot could not be captured|Review disabled/, "it is disclosed");
+      if (fallback) assert.match(verdict.userMessage ?? "", /raw_checkpoint_failed/, "with the cause the shared run named");
+      assert.ok((await harness.records()).length >= 1, "the window and its baseline stay open for a later Stop");
+
+      // The activity stayed unspent, so the next `Stop` still owes the change.
+      const again = await harness.coordinator.onReviewRequest(stop(sessionId), newAbortSignal().signal);
+      assert.equal(again.action, "allow");
+      // #803: and it says so again. The once-per-conversation behavior belongs to
+      // the prompt arm, where only the future can be described; a `Stop` that
+      // already knows no review ran discloses that outcome every time, whatever
+      // this conversation was warned at its prompt.
+      assert.match(again.userMessage ?? "", /was not reviewed.*pending for a later Stop/, "the outcome and its retry boundary are restated");
+      assert.match(again.userMessage ?? "", /raw_checkpoint_failed/, "with the cause the shared run gave");
+      assert.ok((await harness.records()).length >= 1, "and the same window is still open with its basis");
+    } finally {
+      await harness.dispose();
+    }
+  });
+}

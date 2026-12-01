@@ -187,6 +187,7 @@ import {
   SESSION_SPAWN_FRAGMENT_BYTES,
   type RosterBridgeSessionSpawnResultFrame,
   ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
   ROSTER_BRIDGE_NATIVE_CAPABILITY,
   ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
   ROSTER_BRIDGE_RENAME_CAPABILITY,
@@ -438,6 +439,11 @@ export interface RosterBridgeViewer {
    * fake viewers stay representable; absence means unknown.
    */
   readonly supportsNativeAvailability?: boolean;
+  /**
+   * #822: the owner acknowledged the per-row callback-delivery state. Optional so
+   * older or fake viewers stay representable; absence means not negotiated.
+   */
+  readonly supportsCallbackHealth?: boolean;
   /**
    * True while ANY owner request this viewer submitted (a create of either lane or
    * a prompted spawn, a close, a rename of either lane, or a Saved operation) is
@@ -1025,6 +1031,11 @@ class ViewerBinding implements RosterBridgeViewer {
 
   get supportsNative(): boolean {
     return this.#capabilities.includes(ROSTER_BRIDGE_NATIVE_CAPABILITY);
+  }
+
+  /** #822: the owner acknowledged the per-row callback-delivery state. */
+  get supportsCallbackHealth(): boolean {
+    return this.#capabilities.includes(ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY);
   }
 
   get supportsNativeAvailability(): boolean {
@@ -2971,6 +2982,18 @@ class ViewerBinding implements RosterBridgeViewer {
           // the floor: the whole subscription fails closed before ANY of this page
           // is staged, so an unnegotiated owner cannot widen the row schema. A
           // legacy page without the key is unaffected.
+          this.#protocolFailure();
+          return;
+        }
+      }
+    }
+    if (!this.supportsCallbackHealth) {
+      for (const row of frame.rows) {
+        if (row.callbackDelivery !== undefined) {
+          // #822: the same rule as the typed backend above. A callback-delivery
+          // state on a channel that never acknowledged the callback-health lane is
+          // an extension this side did not agree to: the subscription fails closed
+          // before ANY of this page is staged.
           this.#protocolFailure();
           return;
         }

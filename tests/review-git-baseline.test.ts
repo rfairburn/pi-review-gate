@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import { createWorkspaceSnapshot } from "../src/capture";
 import { registerCommands } from "../src/commands";
-import { captureReviewCheckpoint, loadReviewCheckpoint, releaseReviewCheckpoint } from "../src/review-checkpoint";
+import { captureReviewCheckpoint, loadReviewCheckpoint, rawReviewCheckpointRecordPath, releaseReviewCheckpoint } from "../src/review-checkpoint";
+import * as checkpointModule from "../src/review-checkpoint";
+import { reviewCheckpointFailureFor } from "../src/review-checkpoint-failure";
 import { createEvidenceState, recordToolCallEvidence, recordToolResultEvidence } from "../src/evidence";
 import { armGitCheckpoint, type GitCheckpointDescriptor } from "../src/git-checkpoint";
 import { collectPausedReviewExchange, runAskReviewer, runReview } from "../src/review";
@@ -71,6 +73,13 @@ async function checkpointRefs(repo: string): Promise<string[]> {
 }
 
 const config = fakeNeedsChangesConfig();
+
+/** Raw checkpoint record directories for one workspace in a disposable scope. */
+async function rawRecordNames(scope: Parameters<typeof rawReviewCheckpointRecordPath>[0], cwd: string): Promise<string[]> {
+  const workspace = dirname(dirname(rawReviewCheckpointRecordPath(scope, await realpath(cwd), { windowId: "w", owner: "o" })));
+  try { return (await readdir(workspace)).sort(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+}
 test("raw parent checkpoint reviews changed binary and mode without a workspace snapshot", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-gate-raw-parent-"));
   try {
@@ -213,7 +222,12 @@ test("/review-continue captures a repository-root checkpoint while preserving ne
   } finally { await rm(repo, { recursive: true, force: true }); }
 });
 
-test("/review-continue capture failure preserves capped authorization for retry", async () => {
+// #803: an optional response checkpoint failure never throws out of the
+// continuation or fabricates a pass. Fallback Off warns (mandatorily) and
+// continues the explicitly requested correction on the retained bases, with no
+// Tools only substitute and no session latch; the originating failure is queued
+// on the window for the shared later settlement.
+test("/review-continue with fallback Off warns on a real capture failure and continues the correction unreviewed", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-continue-capture-"));
   const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
   try {
@@ -252,6 +266,7 @@ test("/review-continue capture failure preserves capped authorization for retry"
     const evidenceBefore = structuredClone(evidence);
     const historyBefore = structuredClone(window.reviewHistory);
     const followUps: string[] = [];
+    const warnings: string[] = [];
     let saves = 0;
     const commands = new Map<string, (args: string, ctx: unknown) => Promise<unknown>>();
     registerCommands({
@@ -270,42 +285,279 @@ test("/review-continue capture failure preserves capped authorization for retry"
     const oversized = await open(oversizedPath, "w");
     try { await oversized.truncate(512 * 1024 * 1024 + 1); }
     finally { await oversized.close(); }
-    await assert.rejects(() => commands.get("review-continue")!("", {}), /response checkpoint failed.*raw review-evidence acquisition failed/);
+    const recordsBefore = await rawRecordNames(scope, cwd);
+    // The Off warning is mandatory: without a local transport nothing is
+    // admitted, recorded or latched, and the capped authorization stays retryable.
+    await assert.rejects(() => commands.get("review-continue")!("", {}), /mandatory local warning transport unavailable/);
     assert.equal(window.lastCappedFollowUp, "original capped feedback");
     assert.equal(window.correctionCycles, 2);
+    assert.equal(window.activeExchange, retainedExchange);
+    assert.equal(window.activeExchange!.baseline, retainedResponse);
+    assert.deepEqual(window.reviewHistory, historyBefore);
+    assert.deepEqual(followUps, []);
+    assert.equal(reviewCheckpointFailureFor(window), undefined, "a blocked continuation queues no failure");
+    assert.equal(saves, 1, "the command wrapper persists the unchanged capped state even on failure");
+
+    const ctx = { ui: { notify(message: string, type?: string) { if (type === "warning") warnings.push(message); } } };
+    await commands.get("review-continue")!("", ctx);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /^WARNING: Primary \/review-continue: the response checkpoint could not be captured and the snapshot-failure fallback is Off\./);
+    assert.match(warnings[0]!, /Cause: response checkpoint capture failed \(raw_checkpoint_failed\): /);
+    assert.match(warnings[0]!, /without a Tools only substitute/);
+    assert.match(warnings[0]!, /nothing is reviewed or reported as reviewed or passed without usable snapshot evidence/);
+    assert.match(warnings[0]!, /outstanding reviewer findings remain unresolved/);
+    assert.doesNotMatch(warnings[0]!, /\n|Tools only \(snapshot-failure fallback\)/);
+    // The explicit correction request is honored on the retained bases: no
+    // fresh snapshot replaces the earlier before-state and no evidence resets.
     assert.equal(window.baseline, retainedBefore);
     assert.equal(window.activeExchange, retainedExchange);
     assert.equal(window.activeExchange!.baseline, retainedResponse);
+    assert.equal(window.activeExchange!.reviewResponseMode, "correction");
     assert.equal(window.evidence, evidence);
     assert.deepEqual(window.evidence, evidenceBefore);
-    assert.deepEqual(window.reviewHistory, historyBefore);
-    assert.deepEqual(state.pendingModelDeliveries, []);
-    assert.deepEqual(followUps, []);
-    assert.equal(saves, 1, "the command wrapper persists the unchanged capped state even on failure");
-    for (const descriptor of [before.value, reviewed.value]) {
-      assert.equal((await loadReviewCheckpoint(cwd, descriptor, { scope })).status, "ok");
-    }
-
-    await rm(oversizedPath);
-    await commands.get("review-continue")!("", {});
-    assert.equal(window.baseline, retainedBefore);
-    assert.notEqual(window.activeExchange!.baseline, retainedResponse);
-    const response = window.activeExchange!.baseline;
-    if (response?.kind !== "checkpoint") throw new Error("missing retry response checkpoint");
-    assert.equal((await loadReviewCheckpoint(cwd, response.descriptor, { scope })).status, "ok");
     assert.equal(window.lastCappedFollowUp, undefined);
     assert.equal(window.correctionCycles, 0);
     assert.equal(window.reviewHistory.at(-1)?.disposition, "held_then_sent");
-    assert.equal(window.evidence, evidence);
-    assert.deepEqual(window.evidence, evidenceBefore);
+    assert.equal(window.reviewHistory.at(-1)?.verdict, "needs_changes", "the outstanding verdict is not converted");
     assert.deepEqual(followUps, ["original capped feedback"]);
-    assert.ok(saves > 1, "successful retry persists its newly authorized response");
+    assert.equal(state.primarySnapshotFallback, undefined, "fallback Off never latches Tools only");
+    assert.match(reviewCheckpointFailureFor(window) ?? "", /^response checkpoint capture failed \(raw_checkpoint_failed\): /);
+    assert.deepEqual(await rawRecordNames(scope, cwd), recordsBefore, "no partial or substitute response record remains");
+    for (const descriptor of [before.value, reviewed.value]) {
+      assert.equal((await loadReviewCheckpoint(cwd, descriptor, { scope })).status, "ok");
+    }
+    assert.ok(saves > 1, "the authorized correction is persisted");
   } finally {
     if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
     else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// #803: fallback On with a rejected capture AND a damaged saved basis. Neither
+// is evidence: the warning names both operations/reasons, Tools only latches
+// for the session, the damaged record is retained (never released without
+// ownership proof) and the bases are not rebased over prior work.
+test("/review-continue with fallback On discloses a capture rejection and a damaged saved basis without using either", async (t) => {
+  const repo = await initRepo();
+  try {
+    const first = await captureReviewCheckpoint(repo, "on-window", { scope: checkpointScope });
+    const reviewed = await captureReviewCheckpoint(repo, "on-reviewed", { scope: checkpointScope });
+    assert.equal(first.status, "ok", JSON.stringify(first));
+    assert.equal(reviewed.status, "ok", JSON.stringify(reviewed));
+    if (first.status !== "ok" || reviewed.status !== "ok") return;
+    const state = Object.assign(createState(), { checkpointScope });
+    beginAgentRun(state);
+    const window = state.reviewWindow!;
+    const windowBaseline: ReviewBaseline = { kind: "checkpoint", descriptor: first.value, cwd: repo, capturedAt: new Date().toISOString() };
+    window.baseline = windowBaseline;
+    recordReviewerFeedbackAndArmExchange(state, {
+      source: "automatic", disposition: "sent_at_cap",
+      reviewedBaseline: { kind: "checkpoint", descriptor: reviewed.value, cwd: repo, capturedAt: new Date().toISOString() },
+      result: { reviewerId: "fake", verdict: "needs_changes", summary: "Correction needed", findings: [] },
+    });
+    const retainedResponse = window.activeExchange!.baseline;
+    window.lastCappedFollowUp = "capped feedback";
+    window.correctionCycles = 2;
+    const refs = await checkpointRefs(repo);
+    const capture = t.mock.method(checkpointModule, "captureReviewCheckpoint", async () => { throw new Error("injected capture rejection\nauthorization: Bearer SECRET_TOKEN_VALUE"); });
+    const load = t.mock.method(checkpointModule, "loadReviewCheckpoint", async () => ({ status: "failed" as const, reason: "checkpoint_digest_mismatch" as const, detail: "injected damaged basis" }));
+    const release = t.mock.method(checkpointModule, "releaseReviewCheckpoint");
+    const warnings: string[] = [];
+    const followUps: string[] = [];
+    const commands = new Map<string, (args: string, ctx: unknown) => Promise<unknown>>();
+    registerCommands({
+      pi: {
+        registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<unknown> }) { commands.set(name, options.handler); },
+        sendUserMessage: async (message: string) => { followUps.push(message); },
+      },
+      cwd: () => repo, config, state,
+      onStateChanged: async () => undefined,
+    });
+    await commands.get("review-continue")!("", { ui: { notify(message: string, type?: string) { if (type === "warning") warnings.push(message); } } });
+    assert.equal(capture.mock.callCount(), 1);
+    assert.ok(load.mock.callCount() >= 1);
+    assert.equal(release.mock.callCount(), 0, "a damaged or historical record is never released here");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /^Primary \/review-continue: WARNING: Review evidence method: Tools only \(snapshot-failure fallback\)\./);
+    assert.match(warnings[0]!, /Cause: response checkpoint capture failed \(rejected\): injected capture rejection/);
+    assert.match(warnings[0]!, /continuation basis verification failed \(checkpoint_digest_mismatch\): injected damaged basis/);
+    assert.match(warnings[0]!, /not used as review evidence and is retained unchanged/);
+    assert.match(warnings[0]!, /rest of this session/, "the actual latch transition is disclosed");
+    assert.doesNotMatch(warnings[0]!, /SECRET_TOKEN_VALUE|\n/);
+    assert.equal(state.primarySnapshotFallback, true);
+    assert.match(reviewCheckpointFailureFor(window) ?? "", /^response checkpoint capture failed \(rejected\)/);
+    assert.equal(window.baseline, windowBaseline);
+    assert.equal(window.activeExchange!.baseline, retainedResponse);
+    assert.equal(window.activeExchange!.reviewResponseMode, "correction");
+    assert.equal(window.lastCappedFollowUp, undefined);
+    assert.equal(window.correctionCycles, 0);
+    assert.equal(window.reviewHistory.at(-1)?.verdict, "needs_changes");
+    assert.deepEqual(followUps, ["capped feedback"]);
+    assert.deepEqual(await checkpointRefs(repo), refs, "no fresh snapshot is taken over prior work");
+  } finally { await rm(repo, { recursive: true, force: true }); }
+});
+
+// #803: the fallback-On warning is mandatory too. Without a local transport
+// nothing is queued, delivered or latched, and the feedback stays capped.
+test("/review-continue with fallback On and no warning transport stays capped without latching", async (t) => {
+  const repo = await initRepo();
+  try {
+    const first = await captureReviewCheckpoint(repo, "on-no-transport", { scope: checkpointScope });
+    assert.equal(first.status, "ok", JSON.stringify(first));
+    if (first.status !== "ok") return;
+    const state = Object.assign(createState(), { checkpointScope });
+    beginAgentRun(state);
+    const window = state.reviewWindow!;
+    const baseline: ReviewBaseline = { kind: "checkpoint", descriptor: first.value, cwd: repo, capturedAt: new Date().toISOString() };
+    window.baseline = baseline;
+    window.activeExchange!.baseline = baseline;
+    window.lastCappedFollowUp = "capped feedback";
+    window.correctionCycles = 2;
+    const historyBefore = structuredClone(window.reviewHistory);
+    t.mock.method(checkpointModule, "captureReviewCheckpoint", async () => ({ status: "failed" as const, reason: "patch_too_large" as const, evidenceCaptureFailure: true as const }));
+    const followUps: string[] = [];
+    const commands = new Map<string, (args: string, ctx: unknown) => Promise<unknown>>();
+    registerCommands({
+      pi: {
+        registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<unknown> }) { commands.set(name, options.handler); },
+        sendUserMessage: async (message: string) => { followUps.push(message); },
+      },
+      cwd: () => repo, config, state,
+      onStateChanged: async () => undefined,
+    });
+    await assert.rejects(() => commands.get("review-continue")!("", {}), /mandatory local warning transport unavailable/);
+    assert.equal(window.lastCappedFollowUp, "capped feedback");
+    assert.equal(window.correctionCycles, 2);
+    assert.equal(window.baseline, baseline);
+    assert.equal(window.activeExchange!.baseline, baseline);
+    assert.deepEqual(window.reviewHistory, historyBefore);
+    assert.deepEqual(followUps, []);
+    assert.deepEqual(state.pendingModelDeliveries, []);
+    assert.equal(state.primarySnapshotFallback, undefined, "an undisclosed fallback never latches");
+    assert.equal(reviewCheckpointFailureFor(window), undefined, "nothing is queued");
+  } finally { await rm(repo, { recursive: true, force: true }); }
+});
+
+// #803: once armed, a recovered response descriptor belongs to window state and
+// the persistence writer. An exchange change during the save (or a failed save)
+// is not proof that it is unused: the window basis still references it.
+for (const save of ["saved", "save-failed"] as const) {
+  test(`/review-continue retains an armed recovered response checkpoint when the exchange changes during persistence (${save})`, async (t) => {
+    const repo = await initRepo();
+    try {
+      const state = Object.assign(createState(), { checkpointScope });
+      beginAgentRun(state);
+      const window = state.reviewWindow!;
+      const toolBasis: ReviewBaseline = { kind: "tool", cwd: repo, capturedAt: new Date().toISOString() };
+      window.baseline = toolBasis;
+      window.activeExchange!.baseline = toolBasis;
+      window.lastCappedFollowUp = "capped feedback";
+      const release = t.mock.method(checkpointModule, "releaseReviewCheckpoint");
+      let changed = false;
+      const commands = new Map<string, (args: string, ctx: unknown) => Promise<unknown>>();
+      registerCommands({
+        pi: {
+          registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<unknown> }) { commands.set(name, options.handler); },
+          sendUserMessage: async () => undefined,
+        },
+        cwd: () => repo, config, state,
+        onStateChanged: async () => {
+          if (changed) return;
+          changed = true;
+          const armed = window.activeExchange!.baseline!;
+          assert.equal(armed.kind, "checkpoint");
+          window.activeExchange!.baseline = { ...armed };
+          if (save === "save-failed") throw new Error("save failed");
+        },
+      });
+      const run = commands.get("review-continue")!("", {});
+      if (save === "save-failed") await assert.rejects(run, /save failed/);
+      else await run;
+      assert.equal(changed, true);
+      assert.equal(release.mock.callCount(), 0, "no direct release after the descriptor was armed");
+      // Re-read through the wider type: the command replaced the tool basis.
+      const recovered = window.baseline as ReviewBaseline | undefined;
+      assert.equal(recovered?.kind, "checkpoint");
+      if (recovered?.kind !== "checkpoint") return;
+      assert.equal((await loadReviewCheckpoint(repo, recovered.descriptor, { scope: checkpointScope })).status, "ok", "live state never points at a released checkpoint");
+      release.mock.restore();
+      assert.equal((await releaseReviewCheckpoint(repo, recovered.descriptor, { scope: checkpointScope })).status, "ok");
+    } finally { await rm(repo, { recursive: true, force: true }); }
+  });
+}
+
+// #803: proven cancellation keeps its identity. During a failed capture it
+// records, latches and warns nothing; after a successful capture, a failed
+// release of the unused response record only warns and retains that record,
+// never masking the cancellation.
+for (const stage of ["failed-capture", "after-capture-release-failure"] as const) {
+  test(`/review-continue cancellation (${stage}) preserves the capped authorization and never masks the cancellation`, async (t) => {
+    const repo = await initRepo();
+    try {
+      const first = await captureReviewCheckpoint(repo, `cancel-${stage}`, { scope: checkpointScope });
+      assert.equal(first.status, "ok", JSON.stringify(first));
+      if (first.status !== "ok") return;
+      const state = Object.assign(createState(), { checkpointScope });
+      beginAgentRun(state);
+      const window = state.reviewWindow!;
+      const baseline: ReviewBaseline = { kind: "checkpoint", descriptor: first.value, cwd: repo, capturedAt: new Date().toISOString() };
+      window.baseline = baseline;
+      window.activeExchange!.baseline = baseline;
+      window.lastCappedFollowUp = "capped feedback";
+      window.correctionCycles = 2;
+      const historyBefore = structuredClone(window.reviewHistory);
+      const controller = new AbortController();
+      const realCapture = checkpointModule.captureReviewCheckpoint;
+      let responseDescriptor: Parameters<typeof releaseReviewCheckpoint>[1] | undefined;
+      t.mock.method(checkpointModule, "captureReviewCheckpoint", async (...args: Parameters<typeof realCapture>) => {
+        if (stage === "failed-capture") {
+          controller.abort(new Error("cancelled during continuation capture"));
+          return { status: "failed" as const, reason: "raw_checkpoint_failed" as const, detail: "injected" };
+        }
+        const captured = await realCapture(...args);
+        if (captured.status === "ok") responseDescriptor = captured.value;
+        controller.abort(new Error("cancelled after continuation capture"));
+        return captured;
+      });
+      const release = t.mock.method(checkpointModule, "releaseReviewCheckpoint", async () => { throw new Error("injected release rejection"); });
+      const warnings: string[] = [];
+      const followUps: string[] = [];
+      const commands = new Map<string, (args: string, ctx: unknown) => Promise<unknown>>();
+      registerCommands({
+        pi: {
+          registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<unknown> }) { commands.set(name, options.handler); },
+          sendUserMessage: async (message: string) => { followUps.push(message); },
+        },
+        cwd: () => repo, config, state,
+        onStateChanged: async () => undefined,
+      });
+      const ctx = { signal: controller.signal, ui: { notify(message: string, type?: string) { if (type === "warning") warnings.push(message); } } };
+      await assert.rejects(() => commands.get("review-continue")!("", ctx),
+        stage === "failed-capture" ? /response checkpoint capture failed \(raw_checkpoint_failed\)/ : /cancelled after continuation capture/);
+      assert.equal(window.lastCappedFollowUp, "capped feedback");
+      assert.equal(window.correctionCycles, 2);
+      assert.equal(window.baseline, baseline);
+      assert.equal(window.activeExchange!.baseline, baseline);
+      assert.deepEqual(window.reviewHistory, historyBefore);
+      assert.deepEqual(followUps, []);
+      assert.equal(state.primarySnapshotFallback, undefined);
+      assert.equal(reviewCheckpointFailureFor(window), undefined);
+      if (stage === "failed-capture") {
+        assert.deepEqual(warnings, []);
+        assert.equal(release.mock.callCount(), 0);
+        return;
+      }
+      assert.equal(release.mock.callCount(), 1);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0]!, /^WARNING: review gate: unused response checkpoint release failed \(rejected\): injected release rejection; the unused response checkpoint record is retained/);
+      assert.ok(responseDescriptor);
+      assert.equal((await loadReviewCheckpoint(repo, responseDescriptor, { scope: checkpointScope })).status, "ok", "the unreleased record is retained");
+      release.mock.restore();
+      assert.equal((await releaseReviewCheckpoint(repo, responseDescriptor, { scope: checkpointScope })).status, "ok");
+    } finally { await rm(repo, { recursive: true, force: true }); }
+  });
+}
 
 for (const snapshotFailureFallback of [false, true]) {
   test(`/review-continue without a preserved basis stays capped (fallback=${snapshotFailureFallback})`, async () => {
@@ -628,62 +880,61 @@ test("no-change Git review releases the orphan after pin", async () => {
   }
 });
 
-test("missing before pin fails closed without snapshot fallback or new state", async () => {
-  const repo = await initRepo();
-  try {
-    const before = await armAt(repo, "w-missing");
-    // Simulate a lost pin (e.g., manual ref deletion): the baseline can no
-    // longer be verified.
-    await git(repo, "update-ref", "-d", "refs/pi-review-gate/checkpoints/w-missing/base", before.base);
-
-    await writeFile(join(repo, "index.ts"), "after\n");
-
-    await assert.rejects(
-      runReview({
-        cwd: repo,
-        request: "change index",
-        before: baselineOf(before, repo),
-        config,
-      }),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, /refusing to fall back to a workspace snapshot/);
-        return true;
-      },
-    );
-    // Verification precedes arming: no new checkpoint state was created.
-    assert.deepEqual(await checkpointRefs(repo), []);
-  } finally {
-    await rm(repo, { recursive: true, force: true });
-  }
-});
-test("corrupted before record fails closed on digest mismatch", async () => {
-  const repo = await initRepo();
-  try {
-    const before = await armAt(repo, "w-corrupt");
-    const recordPath = join(repo, ".git", "pi-review-gate", "checkpoints", "w-corrupt", `arm-${before.armId}`, "record.json");
-    const original = await readFile(recordPath);
-    await writeFile(recordPath, Buffer.concat([original, Buffer.from("x")]));
-
-    await assert.rejects(
-      runReview({
-        cwd: repo,
-        request: "change index",
-        before: baselineOf(before, repo),
-        config,
-      }),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, /refusing to fall back to a workspace snapshot/);
-        return true;
-      },
-    );
-    // The record is restored for recovery visibility; no new pin was armed.
-    assert.deepEqual(await checkpointRefs(repo), ["refs/pi-review-gate/checkpoints/w-corrupt/base"]);
-  } finally {
-    await rm(repo, { recursive: true, force: true });
-  }
-});
+// #803: a damaged legacy Git baseline is a typed evidence outcome, never a
+// stack trace, never a trusted response basis, and never new checkpoint state.
+for (const fallback of [true, false]) {
+  const policy = { toolOnly: false, snapshotFailureFallback: fallback, scope: "worktree" as const };
+  test(`missing before pin settles as a typed evidence failure without new state (fallback ${fallback ? "On" : "Off"})`, async () => {
+    const repo = await initRepo();
+    try {
+      const before = await armAt(repo, "w-missing");
+      // Simulate a lost pin (e.g., manual ref deletion): the baseline can no
+      // longer be verified.
+      await git(repo, "update-ref", "-d", "refs/pi-review-gate/checkpoints/w-missing/base", before.base);
+      await writeFile(join(repo, "index.ts"), "after\n");
+      const notices: string[] = [];
+      const output = await runReview({
+        cwd: repo, request: "change index", before: baselineOf(before, repo), config,
+        evidencePolicy: policy, notify: (message) => { notices.push(message); },
+      });
+      assert.deepEqual(output.evidenceFailure, { operation: "baseline_verification", reason: "pin_ref_missing" });
+      assert.doesNotMatch(output.evidenceCoverageNotice ?? "", /refs\/|\.git|record\.json/, "only operation/reason is disclosed");
+      if (fallback) {
+        assert.equal(output.evidenceMethod, "tool-only-fallback");
+        assert.equal(output.result?.verdict, "needs_changes", "the configured reviewer still runs");
+        assert.equal(output.reviewedBaseline?.kind, "tool", "the damaged descriptor is never the response basis");
+        assert.match(output.evidenceCoverageNotice ?? "", /no snapshot coverage/);
+      } else {
+        assert.equal(output.noReviewReason, "snapshot_evidence_unavailable");
+        assert.equal(output.changed, true, "no change state is claimed");
+        assert.equal(output.result, undefined);
+        assert.equal(output.reviewedBaseline, undefined);
+        assert.match(notices.join("\n"), /^WARNING: Review disabled: review snapshot evidence was unavailable \(baseline_verification: pin_ref_missing\)/m);
+      }
+      // Verification precedes arming: no new checkpoint state was created.
+      assert.deepEqual(await checkpointRefs(repo), []);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+  test(`corrupted before record settles as a typed digest failure without arming (fallback ${fallback ? "On" : "Off"})`, async () => {
+    const repo = await initRepo();
+    try {
+      const before = await armAt(repo, "w-corrupt");
+      const recordPath = join(repo, ".git", "pi-review-gate", "checkpoints", "w-corrupt", `arm-${before.armId}`, "record.json");
+      const original = await readFile(recordPath);
+      await writeFile(recordPath, Buffer.concat([original, Buffer.from("x")]));
+      const output = await runReview({ cwd: repo, request: "change index", before: baselineOf(before, repo), config, evidencePolicy: policy });
+      assert.equal(output.evidenceFailure?.operation, "baseline_verification");
+      assert.match(output.evidenceFailure?.reason ?? "", /^[a-z_]+$/);
+      assert.equal(fallback ? output.reviewedBaseline?.kind : output.noReviewReason, fallback ? "tool" : "snapshot_evidence_unavailable");
+      // The record is kept for recovery visibility; no new pin was armed.
+      assert.deepEqual(await checkpointRefs(repo), ["refs/pi-review-gate/checkpoints/w-corrupt/base"]);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+}
 test("collectPausedReviewExchange settles a Git exchange baseline and releases its pin", async () => {
   const repo = await initRepo();
   try {

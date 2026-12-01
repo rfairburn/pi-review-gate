@@ -140,10 +140,11 @@ told.
   always be inspected manually afterward
   ([Delegated execution](docs/delegated-execution.md#conflicts-and-gates)).
 - **Keep the foreground responsive.** Completions, failures, and conflicts are delivered
-  proactively, and `SubtasksWatch` arms one explicit checkpoint rather than a recurring
-  heartbeat. Prefer a background shell/task with its completion signal or a one-shot watch
-  over a foreground `sleep 300` or long polling loop; purposeful status checks and
-  background monitoring remain allowed.
+  proactively, and `SubtasksWatch` arms an explicit checkpoint that fires at most once —
+  rearm it whenever another look would be useful. Prefer a background shell/task with its
+  completion signal or a watch checkpoint over a foreground `sleep 300` or another long
+  blocking loop that stops interaction and other useful work; periodic status checks and
+  background monitoring are ordinary supervision, never a reason to correct a worker.
 - **No token budget imposition.** Telemetry measures behavior without capping
   reviewer output; reasoning effort stays owned by Pi and the selected provider
   ([Configuration](docs/configuration.md#reviewers)).

@@ -347,6 +347,14 @@ export const ROSTER_BRIDGE_CREATE_WORKSPACE_LANES: readonly string[] = Object.fr
   ROSTER_BRIDGE_SESSION_SPAWN_CAPABILITY,
 ]);
 /**
+ * #822: the optional per-row callback-health field. A viewer offers it when it
+ * decodes and renders the row's `callbackDelivery` state; an owner that
+ * acknowledges it carries that state on a row only while the row's managed
+ * subtask callback channel is degraded. Display metadata only: it grants
+ * nothing, and a viewer that never negotiated it keeps the exact legacy rows.
+ */
+export const ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY = "roster-callback-health-v1";
+/**
  * Optional capabilities this implementation knows. An identifier offered by a
  * peer is recorded only when it appears here and is otherwise ignored; an
  * acknowledgement additionally narrows to what the owner can really honour.
@@ -364,6 +372,7 @@ export const ROSTER_BRIDGE_KNOWN_OPTIONAL_CAPABILITIES: readonly string[] = Obje
   ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
   ROSTER_BRIDGE_CREATE_WORKSPACE_CAPABILITY,
   ROSTER_BRIDGE_REVIEW_SETTINGS_CAPABILITY,
+  ROSTER_BRIDGE_CALLBACK_HEALTH_CAPABILITY,
 ]);
 
 /** One metadata subscription per channel; not configurable. */

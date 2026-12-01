@@ -130,6 +130,24 @@ internal object RosterFixtures {
         )
     }
 
+    /**
+     * A row carrying the owner's degraded callback-delivery state (#822), in
+     * canonical text: the field sits after the counts and before `exitCode`,
+     * exactly where the owner's row object places it.
+     */
+    fun degradedRowJson(id: String = "row-4", undelivered: Long = 3L): String =
+        """{"id":"$id","label":"Row $id","workspace":"/srv/owner/work-$id","lifecycle":"alive",""" +
+            """"hasLiveProcess":true,"busy":null,"pendingInput":null,"inputSurface":false,""" +
+            """"activity":["Running tests"],""" +
+            """"nativeSession":{"sessionId":"conversation-$id","epoch":2,"name":"Conversation $id"},""" +
+            """"backgroundTasks":null,"backgroundShells":null,"activeTasks":null,"activeShells":null,""" +
+            """"callbackDelivery":{"state":"degraded","undelivered":$undelivered}}"""
+
+    /** The same degraded row as this side models it. */
+    fun degradedRow(id: String = "row-4", undelivered: Long = 3L): RemoteSessionMetadata = row(id).copy(
+        callbackDelivery = RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, undelivered),
+    )
+
     /** One snapshot page frame in canonical text, carrying the given row texts. */
     fun snapshotPageJson(rows: String = "${rowJson("row-1")},${rowJson("row-2")},${observedRowJson("row-3")}"): String =
         """{"type":"snapshot_page","subscriptionId":"$SUBSCRIPTION_ID","transferId":"$TRANSFER_ID",""" +

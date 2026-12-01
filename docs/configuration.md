@@ -482,7 +482,7 @@ automatic-review switches, or reviewer selections.
 | `review.evidence.primaryToolOnly` | `false` | `true` selects Tools only for Primary / top-level review, shared by Execute and Orchestrate. |
 | `review.evidence.worktreeToolOnly` | `false` | `true` selects Tools only for isolated worktree review; construction capture, checkpoints, and landing still require their normal verified inputs. |
 | `review.evidence.inplaceToolOnly` | `false` | `true` selects Tools only for InPlace review; direct writes and external effects remain post-hoc and are never rolled back. |
-| `review.evidence.snapshotFailureFallback` | `true` | Use warning-bearing Tools only (snapshot-failure fallback) review when a qualifying review-evidence snapshot capture fails; not a durability or review-error bypass. With `false`, a qualifying Primary baseline failure warns that review is disabled and the turn continues unreviewed ([details](review-workflow.md#snapshot-failure-fallback)). |
+| `review.evidence.snapshotFailureFallback` | `true` | When a review-evidence checkpoint cannot be captured, verified, compared, or advanced, warn and use Tools only (snapshot-failure fallback) where supported. With `false`, warn and continue unreviewed without a substitute. Cleanup failures warn without invalidating a valid review. Independent recovery, writer-settlement, and landing requirements are unchanged ([details](review-workflow.md#snapshot-failure-fallback)). |
 
 Present invalid fields recover independently to their defaults with startup
 warnings; explicit configuration writes validate strictly. Evidence settings
@@ -502,17 +502,19 @@ already queued tasks through corrections, retries, and continuations. Each new
 Start/Add task captures independently; scheduled tasks capture at actual firing,
 not schedule creation. Later Add tasks use the then-current live choice, without
 changing in-flight tasks or freezing all routing/reviewer selections. An
-eligible Primary fallback shows one local user-only warning and makes Primary
-act as Tools only for the rest of the session, without capture retries or any
-change to this configuration; `/review-clear` or a new session lets the next
-prompt try snapshots again. Automatic Primary tool-only review runs only for
-reviewable change evidence, not for no-change or read-only turns.
+actual Primary fallback in Pi shows a local user-only warning and normally makes
+Primary act as Tools only for the rest of the session, without capture retries
+or any change to this configuration. `/review-clear` or a new session lets the
+next prompt try snapshots again. An initial failed review can use fallback even
+without structured observations. A failure alone does not start another review
+in a response loop; later session-latched Tools only turns keep their ordinary
+review triggers.
 Snapshot-preferring captured worker policy retries capture on later
 cycles/continuations and warns on every worker fallback. Missing structured
 observations do not block degraded worker review with disclosed limits and
 retained evidence. See [Settings](settings.md#evidence-methods) for the
 transaction and [Review workflow](review-workflow.md#review-evidence-methods)
-for evidence limits, first-baseline fallback, warnings, and blocking failures.
+for evidence limits, warnings, and the requirements fallback does not change.
 
 ### The `externalAgents` catalog
 

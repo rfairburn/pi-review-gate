@@ -14,9 +14,24 @@
       "triage": "c",
       "reason": "Symlink cases skip on win32 (\"symlink permissions vary on Windows\"); the rest is portable (USERPROFILE is fixture plumbing)."
     },
+    "tests/background-controller-fresh-dispatch-checkpoint-transition.test.ts": {
+      "triage": "a",
+      "reason": "The real same-root clone exercises Git for Windows top-level path spelling against Node realpath before normal controller review and landing.",
+      "nativeCases": ["#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"]
+        }
+      ]
+    },
     "tests/background-controller-interruption-merge.test.ts": {
       "triage": "c",
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."
+    },
+    "tests/background-controller-landed-review.test.ts": {
+      "triage": "b",
+      "reason": "Parent checkpoint and landed review cases are platform-neutral except for a raw directory permission fixture that skips on win32."
     },
     "tests/background-controller-persistence.test.ts": {
       "triage": "b",
@@ -560,6 +575,17 @@
       "triage": "c",
       "reason": "posixOnly cases skip on win32 (L60)."
     },
+    "tests/review-checkpoint-after-capture.test.ts": {
+      "triage": "a",
+      "reason": "Native Windows Git must not receive a lowercase trace redirect during raw after-capture.",
+      "nativeCases": ["raw-after ignore matching never writes under the live Git directory"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": ["raw-after ignore matching never writes under the live Git directory"]
+        }
+      ]
+    },
     "tests/review-checkpoint-session-storage.test.ts": {
       "triage": "a",
       "reason": "Windows-only expected result on the real filesystem (L363-364: window-9-x and window-1-y record visibility equals platform !== win32).",
@@ -576,6 +602,10 @@
       "nativeCases": [
         "agent-data and .pi-parent workspaces capture, compare and release without record recursion; Git is unchanged"
       ]
+    },
+    "tests/review-checkpoint-transition.test.ts": {
+      "triage": "c",
+      "reason": "POSIX-only Git fixtures (skip === win32 at the suite wrapper): they rename a live workspace and compare directory device/inode identity."
     },
     "tests/review-checkpoint-windows.test.ts": {
       "triage": "a",
@@ -599,6 +629,10 @@
       "triage": "b",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases are pure Git checkpoint and fixture logic.",
       "via": "tests/helpers/scratch-fixture-base.ts"
+    },
+    "tests/review-evidence-settlement-failure.test.ts": {
+      "triage": "b",
+      "reason": "Shared settlement outcomes use synthetic checkpoint failures; POSIX permissions, raw-byte filenames and symlink targets, and FIFO fixtures skip on Windows."
     },
     "tests/review-git-baseline.test.ts": {
       "triage": "b",
@@ -721,6 +755,25 @@
       "triage": "b",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test candidate copy into owned fixture roots.",
       "via": "tests/helpers/scratch-fixture-base.ts"
+    },
+    "tests/session-host-native-claude-acquisition.test.ts": {
+      "triage": "a",
+      "reason": "The three transcript replacement regressions exercise real file identity changes on Windows, including moving a file held open by the parked hydration reader before installing its replacement. Other acquisition cases still run in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": [
+            "^a transcript gap withdraws only the claim it supported, keeping the hook census$",
+            "^lost transcript settlement coverage withdraws an exact census a later census restores$",
+            "^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$"
+          ]
+        }
+      ],
+      "nativeCases": [
+        "a transcript gap withdraws only the claim it supported, keeping the hook census",
+        "lost transcript settlement coverage withdraws an exact census a later census restores",
+        "title: a file replaced or truncated behind an in-flight hydration read publishes nothing"
+      ]
     },
     "tests/session-host-native-claude-darwin-inbox-endpoint.test.ts": {
       "triage": "c",

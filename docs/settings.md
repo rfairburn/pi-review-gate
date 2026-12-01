@@ -351,7 +351,7 @@ reviewer read access.
 Mandatory construction, checkpoint, and landing verification is unchanged. These
 rows select evidence for that context, not the operating mode, whether review
 runs, or who reviews. **Snapshot-failure fallback** remains a separate **Off** /
-**On** choice (default **On**) for qualifying review-evidence capture failures,
+**On** choice (default **On**) for unavailable review checkpoint evidence,
 not a fourth execution context. The stored fields are documented in
 [Configuration](configuration.md#review-evidence-methods).
 
@@ -385,15 +385,16 @@ retries, and continuations; later Add tasks capture the then-current live choice
 Applying settings does not intercept or reconfigure in-flight tasks. This guarantee
 is specific to evidence policy; it does not freeze all routing or reviewer settings.
 
-With fallback Off, an eligible Primary baseline failure warns that review is
-disabled and the turn continues unreviewed; other capture failures still block
+With fallback Off, a review checkpoint failure warns that the affected work
+continues unreviewed without a substitute review. This does not authorize
+landing unreviewed work or waive the independent recovery requirements
 ([details](review-workflow.md#snapshot-failure-fallback)). When On actually
-substitutes current retained tool evidence for an eligible failed snapshot, a
+substitutes current retained tool evidence for unavailable snapshot evidence, a
 prominent warning identifies the originating review context, and the reviewer
 receives the truthful **Tools only (snapshot-failure fallback)** basis. For
 Primary the warning is a local user-only notice, never a model message or turn,
-and the fallback makes Primary act as **Tools only** for the rest of the session
-without capture retries. That session state is not a menu value and is never
+and in Pi the fallback normally makes Primary act as **Tools only** for the rest
+of the session without capture retries. That session state is not a menu value and is never
 saved; `/review-clear` or a new session lets the next prompt try the configured
 snapshot preference again. Worker fallback is not sticky: captured
 snapshot-preferring worker policy retries capture on later cycles/continuations,
@@ -402,7 +403,8 @@ coverage or discarding retained current-work tool evidence. The menu description
 or an optional notice alone is not that warning. Missing structured observations
 do not block degraded review; retained evidence and capture limits remain
 disclosed. See [Review workflow](review-workflow.md#snapshot-failure-fallback)
-for first-baseline eligibility and failures that must remain blocking.
+for the workflow and independent gates. Cleanup failures warn and keep the
+record without changing an otherwise valid review result.
 
 ## Tools subsection
 

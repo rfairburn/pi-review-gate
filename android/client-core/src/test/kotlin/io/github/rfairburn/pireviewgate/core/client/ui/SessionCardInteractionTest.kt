@@ -4,6 +4,8 @@ import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationIdentity
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationMovePosition
 import io.github.rfairburn.pireviewgate.core.presentation.RemotePresentationOwnerKind
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDelivery
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -83,6 +85,51 @@ class SessionCardInteractionTest {
             "a", backgroundTasks = 9L, backgroundShells = 9L, activeTasks = 1L, activeShells = 2L,
         )
         assertEquals(SessionCardBackground(1L, 2L), sessionCardBackground(both.metadata))
+    }
+
+    // -- callback-delivery line ------------------------------------------------------
+
+    private fun degraded(undelivered: Long) = ClientUiFixtures.row("a").let { row ->
+        row.metadata.copy(
+            callbackDelivery = RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, undelivered),
+        )
+    }
+
+    @Test
+    fun `an absent callback-delivery fact draws no line`() {
+        val row = ClientUiFixtures.row("a")
+        assertNull(sessionCardCallbacks(row.metadata))
+        assertNull(sessionCardCallbacks(row.metadata.copy(callbackDelivery = null)))
+    }
+
+    @Test
+    fun `a degraded row with nothing missed is only down`() {
+        assertEquals(SessionCardCallbacks(missed = null), sessionCardCallbacks(degraded(0L)))
+    }
+
+    @Test
+    fun `missed counts are exact through the cap and capped above it`() {
+        assertEquals(SessionCardCallbacks("1"), sessionCardCallbacks(degraded(1L)))
+        assertEquals(SessionCardCallbacks("42"), sessionCardCallbacks(degraded(42L)))
+        assertEquals(SessionCardCallbacks("9998"), sessionCardCallbacks(degraded(9998L)))
+        assertEquals(SessionCardCallbacks("9999"), sessionCardCallbacks(degraded(9999L)))
+        assertEquals(SessionCardCallbacks("9999+"), sessionCardCallbacks(degraded(10_000L)))
+        assertEquals(SessionCardCallbacks("9999+"), sessionCardCallbacks(degraded(Long.MAX_VALUE)))
+    }
+
+    @Test
+    fun `clearing the fact removes the line and leaves the other card facts unchanged`() {
+        val base = ClientUiFixtures.row("a", activeTasks = 7L, activeShells = 0L, activity = listOf("tool: read"))
+        val down = base.metadata.copy(
+            callbackDelivery = RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, 3L),
+        )
+        val cleared = down.copy(callbackDelivery = null)
+        assertEquals(SessionCardCallbacks("3"), sessionCardCallbacks(down))
+        assertNull(sessionCardCallbacks(cleared))
+        for (metadata in listOf(down, cleared)) {
+            assertEquals(sessionCardBackground(base.metadata), sessionCardBackground(metadata))
+            assertEquals(sessionCardActivityLine(base.metadata), sessionCardActivityLine(metadata))
+        }
     }
 
     // -- compact activity line -------------------------------------------------------

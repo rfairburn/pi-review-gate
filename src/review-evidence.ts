@@ -50,6 +50,33 @@ export function primaryFallbackUserWarning(sessionTransition = true): string {
  * there is no Tools only substitute, no snapshot coverage and no review verdict. */
 export const PRIMARY_REVIEW_DISABLED_USER_WARNING = "WARNING: Review disabled for this turn: the workspace snapshot could not be captured and the snapshot-failure fallback is Off. No snapshot coverage is available and this turn's work will not be reviewed or reported as reviewed. The next prompt tries a snapshot again; turn the snapshot-failure fallback On to review with Tools only instead.";
 export const PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE = "Snapshot capture recovered; a new snapshot baseline covers later work only, and earlier Tools only work is not snapshot-certified.";
+/** #803: prominent local user warning for a failed ephemeral review-checkpoint
+ * release. Cleanup never decides a review outcome, so the warning names the
+ * failing operation and a bounded, redacted reason. It is never reviewer
+ * instructions or model input. */
+export const EPHEMERAL_CHECKPOINT_RELEASE_WARNING_PREFIX = "WARNING: Review checkpoint cleanup:";
+/** The reason is display text only: it is collapsed, redacted, and bounded. */
+const EPHEMERAL_CHECKPOINT_RELEASE_REASON_LIMIT = 300;
+/**
+ * One warning line for a release whose outcome is unknown.
+ *
+ * It deliberately says only that the release could not be confirmed. A failed
+ * release outcome cannot establish that the record survived: the raw release
+ * removes `record.json` before it attempts the owned-directory removal, so a
+ * later directory error reports failure with the record already gone, and an
+ * already-missing record fails the same way. Saying "retained" there would
+ * misdescribe what the user can still recover, so the warning states the
+ * uncertainty and tells them to verify instead.
+ *
+ * The reason is redacted BEFORE whitespace is collapsed: the shared PEM
+ * private-key matcher needs the header's newline, so collapsing first would let
+ * a multiline key survive redaction and leak key bytes into a display line.
+ */
+export function ephemeralCheckpointReleaseWarning(operation: string, reason: unknown): string {
+  const raw = reason instanceof Error ? reason.message : String(reason);
+  const detail = redactSensitiveText(raw).replace(/\s+/g, " ").trim().slice(0, EPHEMERAL_CHECKPOINT_RELEASE_REASON_LIMIT).trim() || "unknown";
+  return `${EPHEMERAL_CHECKPOINT_RELEASE_WARNING_PREFIX} ${operation} failed (${detail}). The release could not be confirmed, so the record may still be present: verify it before assuming it was removed. This review's outcome is unchanged.`;
+}
 /** Session-effective Primary policy. Configured preference stays the saved value;
  * an eligible fallback earlier in this session makes it act as Tools only. */
 export function primaryEvidencePolicy(config: ReviewGateConfig, session?: PrimaryEvidenceSession): ReviewEvidencePolicy {
@@ -67,7 +94,7 @@ export function latchPrimarySnapshotFallback(session: PrimaryEvidenceSession | u
 }
 export function evidenceMethodNotice(method: ReviewEvidenceMethod): string {
   return method === "snapshot" ? `Review evidence method: ${WORKSPACE_CHANGES_LABEL}.`
-    : `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL}${method === "tool-only-fallback" ? " (snapshot-failure fallback)" : ""}. ${method === "tool-only-fallback" ? "Automatic snapshot capture failed; CURRENT tool evidence was preserved, not reset. " : ""}Available observed tool evidence and supplied claims/context are assessed with their disclosed limits; missing observations are not proof of no effects. This is NOT certification of an exact workspace snapshot. Unobserved external edits are outside this review.`;
+    : `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL}${method === "tool-only-fallback" ? " (snapshot-failure fallback)" : ""}. ${method === "tool-only-fallback" ? "Snapshot evidence was unavailable for this assessment; CURRENT tool evidence was preserved, not reset. " : ""}Available observed tool evidence and supplied claims/context are assessed with their disclosed limits; missing observations are not proof of no effects. This is NOT certification of an exact workspace snapshot. Unobserved external edits are outside this review.`;
 }
 
 const KNOWN_READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "gitread", "websearch", "webfetch", "browserscreenshot"]);
@@ -214,7 +241,12 @@ export async function acquireReviewWorkspaceSnapshot(
       maxFileBytes: config.maxFileBytes, maxSnapshotBytes: config.maxSnapshotBytes, signal, reuseUnchangedFrom,
     });
   } catch (error) {
-    signal?.throwIfAborted();
+    if (signal?.aborted) {
+      // Only the capture helper's abort-classified error becomes the owned
+      // signal's reason; a genuine error that raced the abort stays visible.
+      if (error instanceof Error && error.name === "AbortError") signal.throwIfAborted();
+      throw error;
+    }
     throw new ReviewEvidenceCaptureFailure("Review-evidence workspace snapshot acquisition failed.", { cause: error });
   }
 }

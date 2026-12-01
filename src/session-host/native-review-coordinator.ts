@@ -30,13 +30,18 @@
  *     these turns are not reviewed, because a native row records no tool
  *     evidence a Tools only review could read. Otherwise one
  *     `captureReviewCheckpoint`, the window's configuration frozen for the whole
- *     window, and a capture failure that is not fallback-eligible failing
- *     CLOSED. This lane never latches Tools only after a snapshot failure: Tools
- *     only cannot review a native row, so a latch would silently end review for
- *     the conversation. A window whose arm did fail to attach a
+ *     window, and — #803 — a fallback-eligible capture failure handled the way
+ *     the user's `snapshotFailureFallback` setting says: On arms the window on a
+ *     Tools only basis so the turn's claims and retained context still reach the
+ *     configured reviewer with its missing snapshot coverage disclosed, Off arms
+ *     nothing and warns. A capture failure that is NOT fallback-eligible still
+ *     fails CLOSED. This lane never latches Tools only for the session: each new
+ *     window retries the snapshot, and only the window that fell back keeps the
+ *     Tools only basis it armed with. A window whose arm did fail to attach a
  *     baseline is never armed by a later prompt either — not by a prompt the host
  *     answered before its slot ever ran — as Pi's `reviewDisabledWindow`
- *     guarantees.
+ *     guarantees; a window armed on a Tools only basis is never re-baselined
+ *     either, because the basis it armed with IS its baseline.
  *   - Settlement: `Stop` is the row's `agent_settled`. It runs one
  *     `runReview` over the window baseline and maps the run output to a verdict
  *     with the same branches, the same transmission dispositions and actions,
@@ -85,15 +90,27 @@
  *     provider must not be held behind one, while the cancelled settlement keeps
  *     its place in the conversation's chain so it can never overlap a later
  *     request's window.
- *   - The evidence method is the workspace checkpoint, full stop. A native row
- *     reports a tool call only as a name plus a read-only flag (the transport
- *     refuses tool arguments and results by contract), so a configured Tools
- *     only selection arms no window at all: `armConversation` captures no
- *     baseline and warns once per conversation with a native-specific notice,
- *     and the unarmed window closes quietly at its `Stop` with the turn allowed
- *     — never a review that found nothing, and never a pass. Arming still
- *     honors that policy and still discloses it, exactly as specified; what a
- *     native row cannot do is turn a tool name into evidence.
+ *   - The evidence method is the workspace checkpoint, unless the user's
+ *     snapshot-failure fallback says otherwise. A native row reports a tool call
+ *     only as a name plus a read-only flag (the transport refuses tool arguments
+ *     and results by contract), so a CONFIGURED Tools only selection arms no
+ *     window at all: `armConversation` captures no baseline and warns once per
+ *     conversation with a native-specific notice, and the unarmed window closes
+ *     quietly at its `Stop` with the turn allowed — never a review that found
+ *     nothing, and never a pass. A FALLBACK Tools only basis is different, and is
+ *     what #803 delivers: the user asked for a review even though the snapshot
+ *     could not be captured, so the window arms on that basis and the reviewer
+ *     reads the row's request, its final claims, and whatever retained context
+ *     the lane holds, under the shared coverage disclosure that no structured
+ *     tool observations were collected and that no exact-snapshot certification
+ *     exists. Arming never turns a tool name into evidence and never synthesizes
+ *     an event to make that review look fuller; and a checkpoint failure by
+ *     itself never starts a second review in a response loop.
+ *   - #803: a fallback review is only ever ASKED FOR with this request's own
+ *     writer census positively observed `idle` (see `writerCensusIdle`), so a
+ *     context-only review is never begun while a background task this row owns
+ *     may still be landing. A turn whose census never ran — no qualifying
+ *     activity, a census that deferred, blocked, or never answered — never asks.
  *
  * Two invariants this lane holds itself, because nothing above it would:
  *
@@ -104,7 +121,12 @@
  *     this module takes is remembered per conversation and retired as soon as
  *     settlement makes it unreachable — on every exit, including cancellation
  *     and a thrown failure. Descriptors a retry still needs stay reachable, so
- *     they are never touched.
+ *     they are never touched. #803: a retirement that did not COMPLETE is never
+ *     treated as one. The descriptor stays owned rather than being dropped from
+ *     the ledger, and the cleanup that failed is disclosed as one bounded line on
+ *     the verdict's user channel (see {@linkcode recordCleanupFailure}) — a
+ *     settlement's own release failure can never reclassify or discard a review
+ *     that really ran.
  *   - DELIVERABILITY. A verdict's `reason` and `userMessage` are bounded
  *     transport fields, and a verdict the broker cannot encode answers the
  *     closed `failed` code — which would unreview a turn this host did review.
@@ -127,7 +149,19 @@ import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
 import { effectiveReviewSettings, resolveReviewers, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isRepeatedNoProgressFeedback } from "../correction-feedback";
 import { rememberFinalAssistantSummaryText } from "../evidence";
-import { raceNativeDetachedWork, runReview, type ReviewRunOutput } from "../review";
+import {
+  raceNativeDetachedWork,
+  runReview,
+  type ReviewEvidenceFailure,
+  type ReviewRunInput,
+  type ReviewRunOutput,
+} from "../review";
+import {
+  clearReviewCheckpointFailure,
+  describeReviewCheckpointFailure,
+  rememberReviewCheckpointFailure,
+  reviewCheckpointFailureFor,
+} from "../review-checkpoint-failure";
 import {
   captureReviewCheckpoint,
   isSafeCheckpointSessionId,
@@ -137,6 +171,7 @@ import {
 } from "../review-checkpoint";
 import {
   evidenceMethodNotice,
+  EPHEMERAL_CHECKPOINT_RELEASE_WARNING_PREFIX,
   isEligibleReviewCaptureFailure,
   isReviewableToolObservation,
   ReviewEvidenceCaptureFailure,
@@ -264,6 +299,30 @@ export interface NativeReviewCoordinatorDependencies {
    */
   readonly observeUnpublishedCheckpointRelease?: (released: boolean) => void | Promise<void>;
   /**
+   * Focused-test seam for the release of an owned checkpoint descriptor — both
+   * the retirement a settlement performs when state stops reaching a descriptor
+   * and the release a conversation or window closing performs: awaited with
+   * whether that REAL release completed, so one test can prove a non-`ok` release
+   * is disclosed rather than swallowed, and know when a DETACHED cleanup
+   * finished — a cleanup nobody is awaiting has no other observable completion.
+   * Production omits it; it observes only and changes no release, review, or
+   * answer.
+   */
+  readonly observeOwnedCheckpointRelease?: (released: boolean) => void | Promise<void>;
+  /**
+   * Focused-test seam for the evidence basis the settlement hands to the shared
+   * run, and for what that settlement asked the shared core to allow with it:
+   * called immediately before `runReview` with whether this request's own
+   * background census was positively observed `idle` (so a writer this row owns
+   * had provably stopped) and whether the run is therefore asked to honor an
+   * initial context-only fallback. Production omits it; it observes only and
+   * changes no census, no run, and no answer.
+   */
+  readonly observeReviewEvidenceBasis?: (facts: {
+    readonly writerCensusIdle: boolean;
+    readonly allowInitialContextOnlyFallback: boolean;
+  }) => void;
+  /**
    * Focused-test seam for the settlement's outcome mapping only: called with the
    * completed {@linkcode ReviewRunOutput} immediately before that outcome is
    * mapped, and what it returns is what the settlement maps. Production omits it
@@ -294,6 +353,36 @@ export interface NativeReviewCoordinator {
 interface OwnedDescriptor {
   readonly cwd: string;
   readonly descriptor: ReviewCheckpointDescriptor;
+  /**
+   * #803 (review): this lane attempted a release of it and was REFUSED. The
+   * descriptor stays owned — the artifact is still there and nothing else can
+   * reach it — but the settlement path never retries it automatically, so a
+   * refused record can never add post-verdict I/O that outlives the request's
+   * own deadline and turns a recorded pass or needs_changes into the unreviewed
+   * allow a cancellation answers with. Only a conversation or window closing
+   * attempts a refused descriptor again.
+   */
+  refused?: boolean;
+  /**
+   * #803 (review pass 2): a WINDOW-CLOSE release of it failed too. The entry
+   * stays owned, but an unrelated later window close must not walk it again —
+   * otherwise every fresh window in the conversation waits on the accumulated
+   * backlog of old refusals, which can eat the request's whole deadline. Only
+   * conversation shutdown (`endConversation`) attempts a refused record again.
+   */
+  refusedOnWindowClose?: boolean;
+  /**
+   * #803 (review pass 4): this lane DELIBERATELY replaced this checkpoint basis
+   * with a Tools-only fallback basis in a transmission it recorded and delivered.
+   * The record stays owned and ledgered — nothing else can reach it — but the
+   * sweep in the SAME settlement must not await its release: that would put
+   * another uninterruptible post-verdict filesystem call between a delivered
+   * verdict and the provider, which is the one place a request deadline can turn
+   * a recorded pass into the unreviewed allow a cancellation answers with. The
+   * deferral is consumed by that sweep, so the next settlement — and a window
+   * close, conversation shutdown, or disposal — retires it normally.
+   */
+  supersededByCommittedFallback?: boolean;
 }
 
 /**
@@ -382,14 +471,60 @@ const CAPTURE_FAILED_NOTICE = "review gate: automatic review could not capture t
  * #736 R-fix: a baseline capture this request never published could not be
  * released either, so a raw checkpoint record is left with no owner to remove
  * it. Pi's lane raises `orphan release failed` there; a native row has no such
- * channel, so this is the one bounded line the user is told. It never blocks and
- * never fails the turn: cleanup that could not run is disclosed, not made into
- * the provider's problem. The request that hit the failure may be unable to
- * carry it — already answered by its own deadline, disconnected, or superseded
- * altogether — so it is retained at coordinator scope until an answer can deliver
- * it. See {@linkcode pendingOrphanReleaseNotice}.
+ * channel, so the user is told through this lane's cleanup notice instead —
+ * named by this operation, with the closed reason the REAL release gave
+ * (see {@linkcode cleanupNotice}). It never blocks and never fails the turn:
+ * cleanup that could not run is disclosed, not made into the provider's problem.
+ * The request that hit the failure may be unable to carry it — already answered
+ * by its own deadline, disconnected, or superseded altogether — so it is
+ * retained at coordinator scope until an answer can deliver it. See
+ * {@linkcode pendingCleanupNotices}.
  */
-const ORPHAN_RELEASE_NOTICE = "review gate: a temporary review checkpoint could not be removed";
+const ORPHAN_RELEASE_OPERATION = "remove a temporary review checkpoint it never published";
+/**
+ * #803: how many distinct cleanup lines the ONE bounded pending channel may
+ * hold. Any cleanup this lane owes the user — a retired checkpoint that could not
+ * be released, a conversation or window release, a bundle that could not be
+ * removed, a capture that was never published — is retained until an answer can
+ * actually deliver it, because the request that hit the failure is often unable
+ * to say so (cancelled, disconnected, or a cleanup that ran detached after its
+ * own conversation was dropped). A reply also carries the verdict's own notice
+ * and a reconcile notice inside the transport's byte bound, so the channel is
+ * small; what does NOT fit is coalesced into one further bounded line
+ * (see {@linkcode cleanupOverflowNotice}) rather than dropped.
+ */
+const MAX_PENDING_CLEANUP_NOTICES = 2;
+/**
+ * #803: the ONE line a cleanup step owes when it did not complete — the
+ * operation that failed and the closed reason, composed as a single line so the
+ * transport's byte bound and the pending channel's line budget both hold. A
+ * failed cleanup never blocks a turn, never replaces a verdict, and is never
+ * reported as a success: the review that really ran stays reviewed, and the
+ * artifact this lane is still the only owner of is disclosed instead of kept
+ * quietly.
+ */
+function cleanupNotice(operation: string, reason: string): string {
+  return noticeText(`review gate: automatic review could not ${operation} (${reason});`
+    + " the artifact may remain until the review store is cleaned up");
+}
+
+/**
+ * #803 (review): the ONE coalesced line saying MORE cleanups failed than the
+ * pending channel can hold. Overflow is disclosed, never silently evicted: the
+ * lines already owed keep their slots and every failure that did not fit is
+ * counted here, so no warning is erased before an answer could carry it.
+ */
+function cleanupOverflowNotice(withheld: number): string {
+  return noticeText(`review gate: automatic review could not finish ${withheld} further review cleanup step(s);`
+    + " their individual notices were withheld because this lane's cleanup notice channel is full");
+}
+
+/** Why a real checkpoint release did not complete, as the closed reason it gave. */
+function releaseReason(result: { readonly reason: string; readonly detail?: string }): string {
+  return result.detail === undefined || result.detail.length === 0
+    ? result.reason
+    : `${result.reason}: ${closedReason(result.detail)}`;
+}
 /**
  * #736 U15: the two review-START progress lines `runReview` announces through
  * its `notify` callback — see `runReview` in `src/review.ts`, which sends
@@ -427,14 +562,17 @@ const MAX_CONFIG_UNREADABLE_WARNED_SESSIONS = 64;
 const DEADLINE_NOTICE
   = "review gate: automatic review hit its time limit and was cancelled; this turn was not reviewed"
     + " and its changes stay pending for a later turn";
-/** Eligible capture failure with the fallback Off: Pi's warning, minus its Tools only advice. */
+/** Eligible capture failure with the fallback Off, at the prompt: Pi's warning,
+ * minus its Tools only advice, and with the retry boundary this row actually
+ * has — a window whose capture failed stays disabled, so the retry belongs to
+ * the NEXT window, not to the next prompt of this one. */
 const NATIVE_REVIEW_DISABLED_NOTICE
   = "WARNING: Review disabled for this turn: the workspace snapshot could not be captured and the snapshot-failure"
-    + " fallback is Off. This turn's work will not be reviewed or reported as reviewed. The next prompt tries a snapshot again.";
-/** Eligible capture failure with the fallback On: said once per conversation until a snapshot succeeds. */
+    + " fallback is Off. This turn's work will not be reviewed or reported as reviewed. Snapshot capture is retried when a new review window opens.";
+/** A prompt reuses a window already disabled by a failed baseline capture. */
 const NATIVE_SNAPSHOT_FALLBACK_NOTICE
-  = "WARNING: the workspace snapshot could not be captured, so this session's turns are not reviewed until one succeeds;"
-    + " each prompt retries the snapshot quietly";
+  = "WARNING: the workspace snapshot could not be captured; review remains disabled for this window."
+    + " Snapshot capture is retried when a new review window opens.";
 /** Configured Tools only, said once per conversation (see `armConversation`). */
 const NATIVE_TOOLS_ONLY_NOTICE
   = "review gate: Primary review evidence is set to Tools only, which cannot see a hosted native session's tool calls,"
@@ -443,12 +581,20 @@ const NATIVE_TOOLS_ONLY_NOTICE
  * Prepended to every native review request. A native row's tool calls are
  * counted for the review trigger but never recorded as structured tool events,
  * so the bundle's empty tool-event record must not read as "nothing ran".
+ *
+ * #803: the note is deliberately evidence-method NEUTRAL. Whether this pass has
+ * a captured workspace change at all is decided by the settlement, and the
+ * evidence-method and coverage notices that precede this request in the bundle
+ * say which basis was actually used — so this lane never tells a reviewer it is
+ * looking at a captured workspace change when the run fell back to a
+ * snapshot-failure basis with no snapshot at all.
  */
 const NATIVE_TOOL_EVIDENCE_NOTE
   = "Evidence note: this work was done in a hosted native coding-agent session. Its tool calls (edits, commands,"
     + " checks) are not recorded as structured tool events, so an empty tool-event record means those calls were not"
-    + " observed, not that none were made. The captured workspace change is the reviewed evidence; the assistant's"
-    + " statements about what it ran are unverified claims, neither confirmed nor contradicted by that empty record.";
+    + " observed, not that none were made. The evidence-method and coverage notices above state which evidence this"
+    + " review actually has; the assistant's statements about what it ran are unverified claims, neither confirmed"
+    + " nor contradicted by that empty record.";
 /** The prompt-side counterpart: setup, not review, ran out of time. */
 const PROMPT_DEADLINE_NOTICE
   = "review gate: automatic review could not prepare this turn in time; this turn will not be reviewed";
@@ -475,6 +621,49 @@ const NATIVE_CAP_CONTINUATION_GUIDANCE
  */
 export const NATIVE_UNRESOLVED_FEEDBACK_NOTICE
   = "review gate: automatic review skipped because no new qualifying tool call was recorded since the last review; the earlier requested changes remain unresolved.";
+
+/**
+ * #803: an eligible snapshot failure with the fallback On, at the prompt arm.
+ * It keeps Pi's fallback commitment — the turn IS reviewed, with Tools only —
+ * and drops the two clauses a native row cannot honor: "current tool evidence
+ * is kept" (this lane records none) and `/review-clear` (this row has no slash
+ * commands). The bounded cause from `describeReviewCheckpointFailure` is
+ * appended by the arm itself.
+ */
+const NATIVE_SNAPSHOT_FALLBACK_REVIEW_NOTICE
+  = "WARNING: the workspace snapshot could not be captured. If this turn qualifies for review at Stop,"
+    + " it will use Tools only (snapshot-failure fallback): the request and assistant's claims, without workspace-snapshot"
+    + " coverage. Snapshot capture is retried when a new review window opens.";
+/**
+ * #803: the OUTCOME of a `Stop` whose shared run stopped because no snapshot
+ * evidence was available. Unlike the arm-time notice, which can only say what a
+ * turn WILL be reviewed with if it qualifies, this states what happened: no
+ * review ran. It is therefore said on EVERY such `Stop`, whatever this
+ * conversation was warned at its prompt — the once-per-conversation behavior
+ * belongs to arming, never to a completed unreviewed turn.
+ */
+const NATIVE_EVIDENCE_STOP_NOTICE
+  = "WARNING: the workspace snapshot could not be captured; this turn was not reviewed and stays pending for a later Stop.";
+/**
+ * The same `Stop` outcome with the fallback Off. It is NOT the prompt notice:
+ * a failed settlement keeps its baseline and its unspent activity, so the retry
+ * is a later `Stop` of this window, never a promise that the next prompt recaptures.
+ */
+const NATIVE_EVIDENCE_STOP_OFF_NOTICE
+  = "WARNING: Review disabled for this turn: the workspace snapshot could not be captured and the snapshot-failure"
+    + " fallback is Off. This turn was not reviewed; its changes stay pending for a later Stop.";
+
+/**
+ * #803: the bounded operation/reason diagnostic the shared settlement recorded
+ * for a handled evidence stop. `ReviewEvidenceFailure` carries exactly those two
+ * bounded tokens — never a raw detail, path, or stack — so this lane names the
+ * cause in the same `<operation> failed (<reason>)` shape as its arm-time
+ * diagnostics. With no failure recorded the notice names only the outcome; a
+ * cause is never invented.
+ */
+function evidenceFailureDetail(failure: ReviewEvidenceFailure | undefined): string | undefined {
+  return failure === undefined ? undefined : `${failure.operation} failed (${failure.reason})`;
+}
 
 /** #736 U5: Pi's unattributed-changes warning, naming the review that passed. */
 function unattributedChangesNotice(reviewSequence: number): string {
@@ -608,16 +797,21 @@ export function createNativeReviewCoordinator(
    */
   let pendingDisclosure: string | undefined;
   /**
-   * #736 R-fix (review pass 2): the same argument, for the disclosure that a
-   * baseline capture this lane never published ALSO failed to release. It lives
-   * here rather than on a conversation because the cleanup that failed can run
-   * DETACHED, after the conversation whose capture it was has been superseded and
-   * dropped — a warning stored on a dropped object is a warning no later request
-   * can ever reach. A leaked record is a fact about this lane's checkpoint store,
-   * so any conversation's next answer that can be told says it, and only that
-   * delivery clears it.
+   * #736 R-fix (review pass 2) / #803: the ONE bounded channel this lane uses to
+   * owe the user a cleanup that did not complete — first the disclosure that a
+   * baseline capture this lane never published ALSO failed to release, and now
+   * every other failed cleanup too (a retired owned checkpoint, a conversation or
+   * window release, a bundle that could not be removed). These live here rather
+   * than on a conversation because the cleanup that failed can run DETACHED,
+   * after the conversation whose artifact it was has been superseded and dropped
+   * — a warning stored on a dropped object is a warning no later request can ever
+   * reach. A leaked artifact is a fact about this lane's store, so any
+   * conversation's next answer that can be told says it, and only a delivery that
+   * really travelled clears it. There is deliberately no second queue.
    */
-  let pendingOrphanReleaseNotice: string | undefined;
+  let pendingCleanupNotices: string[] = [];
+  /** #803 (review): owed failures that did not fit, coalesced into one line. */
+  let pendingCleanupOverflow = 0;
   let currentSessionId: string | undefined;
   let activityTracked = false;
   let disposed = false;
@@ -654,6 +848,38 @@ export function createNativeReviewCoordinator(
     configUnreadableWarned.add(sessionId);
   }
 
+  /**
+   * #736 R-fix / #803: retain one cleanup disclosure on the ONE bounded pending
+   * channel this lane already uses, for the first answer that can deliver it.
+   * Identical lines are never queued twice, so a cleanup a later settlement
+   * retries cannot pile the same line up. Never throws, never blocks, and never
+   * changes an action: cleanup that could not run is disclosed, not made into the
+   * provider's problem or into a review failure.
+   */
+  function recordCleanupNotice(notice: string): void {
+    if (pendingCleanupNotices.includes(notice)) return;
+    if (pendingCleanupNotices.length >= MAX_PENDING_CLEANUP_NOTICES) {
+      // The channel is full: the lines already owed keep their slots, and this
+      // failure joins the ONE coalesced overflow line instead of evicting a
+      // warning nobody has been told yet.
+      pendingCleanupOverflow += 1;
+      return;
+    }
+    pendingCleanupNotices.push(notice);
+  }
+
+  /** #803 (review): the lines the channel currently owes, overflow line last. */
+  function pendingCleanupLines(): string[] {
+    return pendingCleanupOverflow > 0
+      ? [...pendingCleanupNotices, cleanupOverflowNotice(pendingCleanupOverflow)]
+      : [...pendingCleanupNotices];
+  }
+
+  /** #803: retain the one operation/reason line a cleanup step owes its failure. */
+  function recordCleanupFailure(operation: string, reason: string): void {
+    recordCleanupNotice(cleanupNotice(operation, reason));
+  }
+
   const activityCount = (sessionId: string): number => nonReadOnlyActivity.get(sessionId) ?? 0;
 
   const allActivityCount = (sessionId: string): number => allActivity.get(sessionId) ?? 0;
@@ -688,20 +914,72 @@ export function createNativeReviewCoordinator(
   /**
    * Release every ledger entry state no longer reaches. Descriptors a retry
    * still needs are still reachable, so they are never touched; this retires
-   * only what settlement made orphaned.
+   * only what settlement made orphaned. #803 (review): one refusal is enough —
+   * a descriptor already refused stays owned but is skipped here, so a settlement
+   * never repeats that I/O after it has already recorded its verdict.
    */
   async function retireUnreachableOwners(conversation: Conversation): Promise<void> {
     const reachable = new Set(ownedReviewCheckpointDescriptors(conversation.state)
       .map((owner) => reviewCheckpointDescriptorIdentity(owner.cwd, owner.descriptor)));
     for (const [identity, owner] of [...conversation.owners]) {
-      if (reachable.has(identity)) continue;
-      conversation.owners.delete(identity);
-      try {
-        await releaseReviewCheckpoint(owner.cwd, owner.descriptor, { scope: conversation.scope });
-      } catch {
-        // A failed verification deletes nothing and is never retried here.
+      // #803 (review): a descriptor whose release was already REFUSED is still
+      // owned, but it is never retried from the settlement path — that retry is
+      // extra post-verdict I/O which can outlive the request's own deadline and
+      // answer a recorded verdict with the unreviewed allow a cancellation gives.
+      if (reachable.has(identity) || owner.refused === true) continue;
+      // #803 (review pass 4): a fallback that replaced the window's checkpoint
+      // basis is committed WITH its transmission, and releasing the record it
+      // superseded is not part of delivering that verdict. Skip it here, and
+      // consume the deferral so this is exactly one sweep: the next settlement, a
+      // window close, conversation shutdown, or disposal still releases it.
+      if (owner.supersededByCommittedFallback === true) {
+        owner.supersededByCommittedFallback = false;
+        continue;
+      }
+      // #803: the ledger entry goes only with a release that PROVED it completed.
+      // A record this lane could not release — a rejected call or a non-`ok`
+      // result, which both delete nothing — still has this lane as its only
+      // owner, so it stays listed rather than being forgotten here, and the
+      // failure is disclosed rather than swallowed.
+      if (await releaseOwned(conversation, owner, "release a retired review checkpoint")) {
+        conversation.owners.delete(identity);
       }
     }
+  }
+
+  /**
+   * #803: release one descriptor this lane owns, and disclose a release that did
+   * not complete. A rejected call and a non-`ok` result both leave a record this
+   * lane is still the only owner of, so neither is reported as a success and
+   * neither is forgotten: the caller keeps the ledger entry, and the failure
+   * travels on the pending cleanup channel to the first answer that can carry it.
+   * Never throws — a cleanup that could not run must never become a settlement
+   * failure, an unreviewed turn, or an uncaught rejection in the host.
+   */
+  async function releaseOwned(
+    conversation: Conversation,
+    owner: OwnedDescriptor,
+    operation: string,
+  ): Promise<boolean> {
+    let released: boolean;
+    try {
+      const result = await releaseReviewCheckpoint(owner.cwd, owner.descriptor, { scope: conversation.scope });
+      if (result.status === "ok") {
+        released = true;
+      } else {
+        // A non-`ok` release deletes nothing: the record is still owned here.
+        released = false;
+        recordCleanupFailure(operation, releaseReason(result));
+      }
+    } catch (error) {
+      released = false;
+      recordCleanupFailure(operation, closedReason(error));
+    }
+    // #803 (review): refused once, never retried by a settlement again; only a
+    // conversation or window closing attempts it a second time.
+    if (!released) owner.refused = true;
+    await deps.observeOwnedCheckpointRelease?.(released);
+    return released;
   }
 
   /**
@@ -719,15 +997,19 @@ export function createNativeReviewCoordinator(
   ): Promise<boolean> {
     let released: boolean;
     try {
-      released = (await releaseReviewCheckpoint(deps.workspace, descriptor, { scope: conversation.scope })).status === "ok";
-    } catch {
+      const result = await releaseReviewCheckpoint(deps.workspace, descriptor, { scope: conversation.scope });
+      if (result.status === "ok") {
+        released = true;
+      } else {
+        // #803 (review): the operation AND the reason the real release gave are
+        // owed here, exactly as for an owned release — a boolean alone would hide
+        // whether the store refused the removal or the record itself was damaged.
+        released = false;
+        recordCleanupFailure(ORPHAN_RELEASE_OPERATION, releaseReason(result));
+      }
+    } catch (error) {
       released = false;
-    }
-    if (!released) {
-      // #736 R-fix (review pass 1): the record is still there with no owner left
-      // to remove it, and whoever was releasing it may be unable to say so — the
-      // notice is retained for the next answer that can carry it.
-      pendingOrphanReleaseNotice = ORPHAN_RELEASE_NOTICE;
+      recordCleanupFailure(ORPHAN_RELEASE_OPERATION, closedReason(error));
     }
     await deps.observeUnpublishedCheckpointRelease?.(released);
     return released;
@@ -746,36 +1028,52 @@ export function createNativeReviewCoordinator(
       // Everything this conversation ever owned, whether or not the closed
       // window still lists it.
       trackOwners(conversation);
-      const owned = [...conversation.owners.values()];
-      conversation.owners.clear();
+      // #803 (review pass 2): the ledger is walked rather than emptied, so a
+      // release that failed stays owned instead of vanishing from it.
+      const owned = [...conversation.owners.entries()];
       // The transient bundle goes first, while the window still says whether
       // the run asked to retain it; then the window closes and remembers any
       // remaining dir, and those are removed as owned shutdown artifacts.
       try {
         await removeTransientWindowBundle(state.reviewWindow);
-      } catch {
-        // A bundle that cannot be removed is a leaked directory, never a
-        // reason to stop releasing the descriptors that pin a workspace.
+      } catch (error) {
+        // #803: a bundle that cannot be removed is a leaked directory, never a
+        // reason to stop releasing the descriptors that pin a workspace — and
+        // never a success either, so the leak is disclosed on the pending channel.
+        recordCleanupFailure("remove a temporary review bundle", closedReason(error));
       }
       closeReviewWindow(state);
       // A retained bundle outlives its window, as in Pi, whose retained
       // bundles are removed only at session end: here, when the conversation
       // itself ends (superseded or disposed), never when one window closes.
       if (endConversation) {
-        for (const dir of state.ownedBundleDirs) {
+        // Sampled first, then cleared, so a bundle whose removal failed can be
+        // put back as still owned rather than being forgotten.
+        const retainedBundles = [...state.ownedBundleDirs];
+        state.ownedBundleDirs.clear();
+        for (const dir of retainedBundles) {
           try {
             await removeReviewBundle(dir);
-          } catch {
-            // Same: cleanup is best-effort and never throws out of dispose.
+          } catch (error) {
+            // Same: cleanup is best-effort and never throws out of dispose, but a
+            // bundle left behind is a leak this lane still owns (#803), so it
+            // stays listed and the failure is disclosed rather than swallowed.
+            state.ownedBundleDirs.add(dir);
+            recordCleanupFailure("remove a retained review bundle", closedReason(error));
           }
         }
-        state.ownedBundleDirs.clear();
       }
-      for (const owner of owned) {
-        try {
-          await releaseReviewCheckpoint(owner.cwd, owner.descriptor, { scope: conversation.scope });
-        } catch {
-          // A failed verification deletes nothing; it is never retried here.
+      for (const [identity, owner] of owned) {
+        // #803: a descriptor whose release did not complete stays owned rather
+        // than being dropped, and the failure is disclosed. #803 (review pass 2):
+        // a window close gets ONE attempt at a record; once that failed, the
+        // next window's close skips it, so a fresh window never pays for an old
+        // refusal. Conversation shutdown is the final attempt and skips nothing.
+        if (!endConversation && owner.refusedOnWindowClose === true) continue;
+        if (await releaseOwned(conversation, owner, "release a review checkpoint")) {
+          conversation.owners.delete(identity);
+        } else if (!endConversation) {
+          owner.refusedOnWindowClose = true;
         }
       }
     })();
@@ -880,23 +1178,26 @@ export function createNativeReviewCoordinator(
    * snapshot failed, chosen by the CURRENT setting and this conversation's
    * notice flags: with the fallback Off every such turn warns, as Pi does, and
    * with it On the conversation is warned once until a snapshot succeeds again.
-   * `detail` is the closed capture reason, which only an arm that actually ran a
-   * capture has; a prompt that skipped the capture says the same thing without it.
+   * Every such warning names the capture that failed with the shared bounded
+   * `<operation> failed (<reason>)` diagnostic: `detail` when this prompt ran the
+   * capture itself, otherwise the per-window record the failing arm left behind
+   * (see `rememberReviewCheckpointFailure`), which is what lets a follow-up prompt
+   * of the same disabled window say the same thing. A window whose arm recorded
+   * nothing — a cancellation, which is a lifecycle outcome and never a fallback —
+   * is the only case that warns without a cause, and no cause is invented for it.
    */
   function captureFailureAnswer(
     conversation: Conversation,
     policy: ReviewEvidencePolicy,
     detail?: string,
   ): NativeReviewVerdict {
+    const cause = detail ?? reviewCheckpointFailureFor(conversation.state.reviewWindow);
     if (!policy.snapshotFailureFallback) {
-      return { action: "allow", userMessage: boundedUserMessage([NATIVE_REVIEW_DISABLED_NOTICE]) };
+      return { action: "allow", userMessage: boundedUserMessage([NATIVE_REVIEW_DISABLED_NOTICE, cause]) };
     }
     if (conversation.captureFailureNoticed) return { action: "allow" };
     conversation.captureFailureNoticed = true;
-    const notice = detail === undefined
-      ? NATIVE_SNAPSHOT_FALLBACK_NOTICE
-      : `${NATIVE_SNAPSHOT_FALLBACK_NOTICE} (${detail})`;
-    return { action: "allow", userMessage: boundedUserMessage([notice]) };
+    return { action: "allow", userMessage: boundedUserMessage([NATIVE_SNAPSHOT_FALLBACK_NOTICE, cause]) };
   }
 
   /** The master setting AND this backend's own per-row switch, as one rule. */
@@ -949,9 +1250,61 @@ export function createNativeReviewCoordinator(
   }
 
   /**
+   * #803: the snapshot-failure fallback, on a native row.
+   *
+   * With the fallback On, an eligible capture failure no longer ends the turn
+   * unreviewed: the window is armed on a Tools only basis so its request, its
+   * retained context, and the assistant's own final claims still reach the
+   * configured reviewer, under the shared disclosure that no structured tool
+   * observations were collected and that no exact-snapshot certification exists.
+   *
+   * What this deliberately does NOT do:
+   *  - it never lets a later prompt capture over this turn: the basis IS the
+   *    window's baseline, so every later prompt of this window takes the
+   *    idempotent "already armed" path instead of certifying work that began
+   *    before the baseline — the same guarantee `reviewDisabledWindow` gives an
+   *    unarmed window, reached by arming the basis the review will really use;
+   *  - it never invents evidence: no tool event is synthesized from a reported
+   *    call name, no snapshot is claimed, and the session is never latched to
+   *    Tools only, so the NEXT window tries a real snapshot again;
+   *  - it never re-reviews because of the failure: one settlement, one run, with
+   *    the same trigger, background, and correction guards as every other turn.
+   */
+  function armSnapshotFallbackWindow(
+    conversation: Conversation,
+    config: ReviewGateConfig,
+    detail: string,
+  ): NativeReviewVerdict {
+    const state = conversation.state;
+    setReviewWindowCheckpointBaseline(state, {
+      kind: "tool",
+      cwd: deps.workspace,
+      capturedAt: now().toISOString(),
+      fallback: true,
+    });
+    // The shared per-window record of WHY this window has no snapshot: the
+    // settlement discloses from it, and a later setting change cannot erase it.
+    const window = state.reviewWindow;
+    if (window !== undefined) rememberReviewCheckpointFailure(window, detail);
+    freezeReviewWindowConfig(state, config, reviewerScope());
+    // U6: the watermark is sampled for the window's FIRST basis exactly as a
+    // captured baseline samples it — the activity this turn reports is still
+    // unspent and has to earn the review.
+    conversation.mark = activityCount(conversation.sessionId);
+    // One notice per conversation until a snapshot succeeds again, as the
+    // conversation's other snapshot-failure disclosures are: the review itself
+    // repeats the evidence-method warning on every turn that actually runs.
+    if (conversation.captureFailureNoticed) return { action: "allow" };
+    conversation.captureFailureNoticed = true;
+    return { action: "allow", userMessage: boundedUserMessage([`${NATIVE_SNAPSHOT_FALLBACK_REVIEW_NOTICE} (${detail})`]) };
+  }
+
+  /**
    * The row's `armAgentRun`: remember what the user asked for and make sure the
-   * window owns a baseline before the provider's model starts working. Returns
-   * a verdict only when arming itself must block the prompt.
+   * window owns a baseline before the provider's model starts working. Arming is
+   * optional work the provider never asked for, so it never blocks the prompt:
+   * it returns a verdict only to warn, and a turn it cannot review is disclosed
+   * as unreviewed with its window disabled (#803).
    */
   async function armConversation(
     conversation: Conversation,
@@ -1046,7 +1399,21 @@ export function createNativeReviewCoordinator(
           disableWindow(conversation, "aborted");
           return { action: "allow" };
         }
-        throw error;
+        // #803: the baseline capture is OPTIONAL work the provider never asked
+        // for, so a capture that REJECTED — rather than answering with a bounded
+        // non-ok result — must not travel out through the outer error handler and
+        // turn into a blocked prompt. The window is marked disabled (the turn runs
+        // with no baseline, and no later prompt may capture one over the work this
+        // turn is already doing), the user is warned with the same bounded
+        // diagnostic, and no reviewer is started. The same diagnostic is recorded on
+        // the window so this window's later prompts disclose the cause they did not
+        // themselves observe.
+        disableWindow(conversation, "capture");
+        if (window !== undefined) rememberReviewCheckpointFailure(window, describeReviewCheckpointFailure("baseline capture", error));
+        return {
+          action: "allow",
+          userMessage: boundedUserMessage([CAPTURE_FAILED_NOTICE, describeReviewCheckpointFailure("baseline capture", error)]),
+        };
       }
       if (signal.aborted) {
         // Finished, but after this request was cancelled: the provider already
@@ -1061,37 +1428,43 @@ export function createNativeReviewCoordinator(
     }
     if (captured && captured.status !== "ok") {
       if (!signal.aborted && isEligibleReviewCaptureFailure(captured)) {
-        // Pi's behavior for an eligible capture failure: the turn continues
-        // unreviewed rather than being blocked, nothing is armed, and this
-        // window is never armed afterwards — the snapshot is retried by the next
-        // window, once this one closes at its `Stop`. The notice follows Pi's
-        // noise rules for the current setting (see `captureFailureAnswer`).
+        // #803: an eligible capture failure is now the fallback the user
+        // configured, not automatically an unreviewed turn. With the fallback On
+        // the window arms on a Tools only basis (see
+        // `armSnapshotFallbackWindow`); with it Off the user declined that
+        // substitute, so nothing is armed, no later prompt arms this window
+        // either, and the turn continues unreviewed exactly as Pi's does. The
+        // snapshot itself is retried by the NEXT window in both cases.
+        const detail = describeReviewCheckpointFailure("baseline capture", captured);
+        if (window !== undefined) rememberReviewCheckpointFailure(window, detail);
+        if (policy.snapshotFailureFallback) return armSnapshotFallbackWindow(conversation, config, detail);
         disableWindow(conversation, "capture");
-        return captureFailureAnswer(conversation, policy, `${captured.reason}: ${closedReason(captured.detail)}`);
+        return captureFailureAnswer(conversation, policy, detail);
       }
-      // FAIL CLOSED. There is no baseline, so nothing this turn produces could
-      // be reviewed, and a native row has no manual review to fall back to.
-      // The prompt is blocked with the closed short detail and the one way out.
+      // #803: a failure outside the fallback's scope (an unusable checkpoint
+      // store, for example) still cannot block a turn the provider was never asked
+      // to gate: capturing the baseline is optional. The window is marked disabled
+      // so no later prompt of this window certifies this turn's work with a
+      // baseline of its own, the user is warned with the bounded cause, and
+      // nothing is trusted as evidence. This is NOT a fallback: no Tools only
+      // basis is armed, no reviewer starts, and nothing is reported as reviewed.
+      // The cause is recorded on the window for this window's later prompts.
+      disableWindow(conversation, "capture");
+      if (window !== undefined) rememberReviewCheckpointFailure(window, describeReviewCheckpointFailure("baseline capture", captured));
       return {
-        action: "block",
-        reason: [
-          "review gate: automatic review could not capture the workspace baseline,",
-          `so this turn cannot be reviewed (${captured.reason}: ${closedReason(captured.detail)}).`,
-          "Turn the provider's automatic review Off in Review settings to continue unreviewed.",
-        ].join(" "),
-        userMessage: boundedUserMessage([CAPTURE_FAILED_NOTICE]),
+        action: "allow",
+        userMessage: boundedUserMessage([CAPTURE_FAILED_NOTICE, describeReviewCheckpointFailure("baseline capture", captured)]),
       };
     }
     const baseline = existing ?? (captured?.status === "ok"
       ? { kind: "checkpoint" as const, descriptor: captured.value, cwd: deps.workspace, capturedAt }
       : undefined);
     if (!baseline) {
-      return {
-        action: "block",
-        reason: "review gate: automatic review could not capture the workspace baseline, so this turn cannot be reviewed."
-          + " Turn the provider's automatic review Off in Review settings to continue unreviewed.",
-        userMessage: boundedUserMessage([CAPTURE_FAILED_NOTICE]),
-      };
+      // Defensive: every arm above either published a basis or answered. The same
+      // rule as the capture failures just handled — having no baseline is a reason
+      // to disable this window and say so, never a reason to block the provider.
+      disableWindow(conversation, "capture");
+      return { action: "allow", userMessage: boundedUserMessage([CAPTURE_FAILED_NOTICE]) };
     }
     try {
       // Focused-test seam for this publish step only (see
@@ -1272,6 +1645,15 @@ export function createNativeReviewCoordinator(
     // fact, so the no-review outcome completes the exchange and decides the
     // window's fate instead of an early return leaving both open.
     const qualifying = activityCount(conversation.sessionId) > conversation.mark;
+    /**
+     * #803: whether THIS request's own writer census positively reported `idle`.
+     * Only a census that ran and answered idle proves nothing this row started is
+     * still landing, and that proof is what a context-only fallback review is
+     * allowed to rest on: a census that never ran (no qualifying activity), that
+     * deferred, that could not be verified, that never answered, or that lost to
+     * a cancellation establishes nothing and therefore permits nothing.
+     */
+    let writerCensusIdle = false;
     if (qualifying) {
       // Background gate: reviewing a workspace this row is still changing would
       // certify a state that is not finished. The census is INJECTED and need
@@ -1312,6 +1694,10 @@ export function createNativeReviewCoordinator(
           userMessage: boundedUserMessage([`review gate: automatic review deferred while ${background.count} background task(s) remain active`]),
         };
       }
+      // Only this line proves it: `idle` is a positive observation that nothing
+      // this row owns is in flight, and every earlier return above left the flag
+      // false on purpose.
+      writerCensusIdle = true;
     }
 
     // The window's frozen selection, now reconciled above, and frozen here on
@@ -1334,19 +1720,18 @@ export function createNativeReviewCoordinator(
     // runReview forwards evidence-method warnings through `notify`; for a
     // native row the verdict's userMessage is the only user channel.
     const notices: string[] = [];
-    // #736 U14: a native row records NO tool evidence (tool-event parity is
-    // #772), so runReview's snapshot-failure fallback would review an empty
-    // Tools-only record, end as `no_initial_changes`, and retire this window
-    // with its baseline released — while Pi's warning claimed "current tool
-    // evidence is kept". The turn's change would go unreviewed behind a false
-    // line. So the fallback is turned OFF for THIS call only, derived from the
-    // shared Primary policy (which stays as Pi defines it): an eligible capture
-    // failure surfaces as runReview's own capture-failure error and is handled
-    // in the catch below exactly as an arm-time failure is — warn per the
-    // setting, keep the window pending, and retry the comparison at the next
-    // `Stop`.
+    // #803: the settlement honors the user's snapshot-failure fallback exactly
+    // as the arm does — the shared policy is passed through unchanged, so an
+    // eligible capture failure at settlement becomes the Tools only
+    // (snapshot-failure fallback) review the user asked for instead of an
+    // unreviewed turn. #736 U14's forced-off override is gone: what it was
+    // protecting against — a fallback outcome read as a completed review of a
+    // turn that did nothing — is now handled where it is actually observed, in
+     // the outcome mapping below, which keeps the window open and says plainly
+      // that the turn was not reviewed. A capture failure the shared run raises
+      // instead of dispositioning is handled by the catch below, with the window
+      // kept.
     const evidencePolicy = primaryEvidencePolicy(config);
-    const settlementEvidencePolicy: ReviewEvidencePolicy = { ...evidencePolicy, snapshotFailureFallback: false };
     // Snapshot the ledger before settlement: `runReview` retires the active
     // exchange as it completes, and the reviewed after-baseline that exchange
     // carried is exactly the owned descriptor that would otherwise vanish from
@@ -1374,54 +1759,97 @@ export function createNativeReviewCoordinator(
       // not reach back and change conversation state. Nothing else moves — no
       // verdict, no activity mark, no published baseline.
       let capturedCheckpoint = false;
+      // #803: the only thing this lane asks the shared core to allow beyond the
+      // ordinary run — review a typed actual fallback on this window's FIRST
+      // assessment from the row's claims and retained context, with no
+      // structured tool observations. It is asked for ONLY with this request's
+      // writer census positively observed `idle`, so it can never be the way a
+      // context-only review slips past background readiness, and only before
+      // this window has ever recorded a review, which is what "initial" means
+      // here. The shared core decides whether the run it is honoring is an
+      // actual typed fallback; this lane only ever withholds the ask.
+      const allowInitialContextOnlyFallback = writerCensusIdle && window.reviewHistory.length === 0;
+      deps.observeReviewEvidenceBasis?.({ writerCensusIdle, allowInitialContextOnlyFallback });
+      const reviewInput: ReviewRunInput = {
+        // No session latch here either (see `armConversation`): the fallback
+        // basis belongs to this window, and the next window retries the
+        // snapshot (see `evidencePolicy` above for why the policy is passed
+        // through as the user configured it).
+        evidencePolicy,
+        cwd: deps.workspace,
+        checkpointScope: conversation.scope,
+        request: `${NATIVE_TOOL_EVIDENCE_NOTE}\n\n${buildRequestContext(state, window, { priorFeedback: "latest" })}`,
+        before: window.baseline,
+        config: reviewConfig,
+        evidence: window.evidence,
+        correctionAttemptCount: getCorrectionAttemptCount(window),
+        window,
+        signal,
+        ...(deps.admittedPiCommand === undefined ? {} : { admittedPiCommand: deps.admittedPiCommand }),
+        ...(deps.observeBaselineVerification === undefined
+          ? {}
+          : { onBaselineVerification: deps.observeBaselineVerification }),
+        // `runReview` reaches this only once the after-checkpoint is captured,
+        // before comparing it; a capture that landed after the abort proves
+        // nothing (see above), and the injected observer still runs unchanged.
+        onCheckpointComparison: () => {
+          if (!signal.aborted) capturedCheckpoint = true;
+          return deps.observeCheckpointComparison?.();
+        },
+        // This lane is the caller that can afford an interrupted checkpoint
+        // settlement: the race releases the conversation's queue, and the late
+        // settlement's after-checkpoint is released rather than published. The
+        // cleanup is tracked here so dispose still waits for it — nothing this
+        // row captured can outlive the coordinator.
+        onDetachedCheckpointSettlement(cleanup: Promise<void>): void {
+          pendingReleases.add(cleanup);
+          const forget = (): void => { pendingReleases.delete(cleanup); };
+          void cleanup.then(forget, forget);
+        },
+        // #736: the Pi activity gate is ON here too, but a native row records
+        // no tool evidence, so the qualifying-call fact it decides from is the
+        // one sampled above rather than the window's evidence events.
+        requireNewToolActivity: true,
+        qualifyingToolActivity: qualifying,
+        // #803: the arm-time capture failure this window recorded. The shared
+        // settlement settles it before its ordinary Tools only branch — fallback On
+        // makes this window's assessment the typed fallback it is, fallback Off runs
+        // no reviewer and captures no substitute — so a turn whose snapshot failed at
+        // its prompt is still recognized as a snapshot-failure assessment at its
+        // `Stop`, and the ask below can only be honored for that real assessment.
+        // Absent whenever this window's capture succeeded or was never attempted.
+        ...(reviewCheckpointFailureFor(window) === undefined
+          ? {}
+          : { queuedCheckpointFailure: reviewCheckpointFailureFor(window) }),
+        // #803: the shared core consults this ONLY when this run's own typed
+        // evidence failure selected the Tools only fallback on this window's first
+        // assessment, and then admits that one assessment on the row's request, its
+        // retained context, and the provider's claims. It is never a substitute for
+        // evidence and never widens an ordinary snapshot run.
+        ...(allowInitialContextOnlyFallback ? { allowInitialContextOnlyFallback: true } : {}),
+        // #736 U15: `runReview`'s review-START progress line is dropped here
+        // (see `REVIEW_START_PROGRESS_PREFIXES`); everything else it notifies —
+        // the evidence-method warnings — still travels with the verdict, which
+        // is this row's only user channel.
+        // #803: a failed ephemeral checkpoint release is the exception. It is a
+        // CLEANUP fact, not this turn's review disclosure, and the run that emits
+        // it can be DETACHED — cancelled after it acquired the after-checkpoint,
+        // warning after this settlement already answered, or finishing just before
+        // the cancellation return that discards `notices`. So that line goes to the
+        // coordinator's pending cleanup channel, which any later deliverable answer
+        // carries, instead of the local notices a cancellation drops. It stays a
+        // distinct cleanup warning, never folded into a fallback or evidence notice.
+        notify: (message) => {
+          if (isReviewStartProgress(message)) return;
+          if (message.startsWith(EPHEMERAL_CHECKPOINT_RELEASE_WARNING_PREFIX)) {
+            recordCleanupNotice(noticeText(message));
+            return;
+          }
+          if (notices.length < 4) notices.push(message);
+        },
+      };
       try {
-        output = await runReview({
-          // No session latch here either (see `armConversation`).
-          evidencePolicy: settlementEvidencePolicy,
-          cwd: deps.workspace,
-          checkpointScope: conversation.scope,
-          request: `${NATIVE_TOOL_EVIDENCE_NOTE}\n\n${buildRequestContext(state, window, { priorFeedback: "latest" })}`,
-          before: window.baseline,
-          config: reviewConfig,
-          evidence: window.evidence,
-          correctionAttemptCount: getCorrectionAttemptCount(window),
-          window,
-          signal,
-          ...(deps.admittedPiCommand === undefined ? {} : { admittedPiCommand: deps.admittedPiCommand }),
-          ...(deps.observeBaselineVerification === undefined
-            ? {}
-            : { onBaselineVerification: deps.observeBaselineVerification }),
-          // `runReview` reaches this only once the after-checkpoint is captured,
-          // before comparing it; a capture that landed after the abort proves
-          // nothing (see above), and the injected observer still runs unchanged.
-          onCheckpointComparison: () => {
-            if (!signal.aborted) capturedCheckpoint = true;
-            return deps.observeCheckpointComparison?.();
-          },
-          // This lane is the caller that can afford an interrupted checkpoint
-          // settlement: the race releases the conversation's queue, and the late
-          // settlement's after-checkpoint is released rather than published. The
-          // cleanup is tracked here so dispose still waits for it — nothing this
-          // row captured can outlive the coordinator.
-          onDetachedCheckpointSettlement(cleanup: Promise<void>): void {
-            pendingReleases.add(cleanup);
-            const forget = (): void => { pendingReleases.delete(cleanup); };
-            void cleanup.then(forget, forget);
-          },
-          // #736: the Pi activity gate is ON here too, but a native row records
-          // no tool evidence, so the qualifying-call fact it decides from is the
-          // one sampled above rather than the window's evidence events.
-          requireNewToolActivity: true,
-          qualifyingToolActivity: qualifying,
-          // #736 U15: `runReview`'s review-START progress line is dropped here
-          // (see `REVIEW_START_PROGRESS_PREFIXES`); everything else it notifies —
-          // the evidence-method warnings — still travels with the verdict, which
-          // is this row's only user channel.
-          notify: (message) => {
-            if (isReviewStartProgress(message)) return;
-            if (notices.length < 4) notices.push(message);
-          },
-        });
+        output = await runReview(reviewInput);
       } catch (error) {
         if (signal.aborted) {
           // The row hung up (or dispose ran): nothing can be delivered, so the
@@ -1429,14 +1857,25 @@ export function createNativeReviewCoordinator(
           return { action: "allow" };
         }
         if (error instanceof ReviewEvidenceCaptureFailure) {
-          // #736 U14: the settlement could not compare the workspace, and the
-          // Tools-only fallback is off for this lane (see above). Like the
-          // arm-time failure it mirrors, the turn continues unreviewed: the
-          // window, its baseline and its exchange stay open, the activity
-          // watermark stays put (so the next `Stop` retries the comparison even
-          // with no new tool call, per U6/A4), and the disclosure follows the
-          // CURRENT fallback setting through the same notice rules.
-          return captureFailureAnswer(conversation, evidencePolicy, closedReason(error));
+          // The shared settlement routes its own typed evidence failures into the
+          // fallback (fallback On) or the handled `snapshot_evidence_unavailable`
+          // stop above (fallback Off), so a capture failure that still REACHES this
+          // lane is one the shared run did not settle. It is disclosed the same way
+          // either way, because the run raised it rather than dispositioning it.
+          // Like the arm-time failure it mirrors, the turn continues unreviewed: the
+          // window, its baseline and its exchange stay open, and the activity
+          // watermark stays put (so the next `Stop` retries the comparison even with
+          // no new tool call, per U6/A4). A settlement's OUTCOME is always stated —
+          // never silenced by a prompt warning this conversation already spent — and
+          // its retry boundary is a later `Stop` of this still-open window, not a
+          // recapture by the next prompt.
+          return {
+            action: "allow",
+            userMessage: boundedUserMessage([
+              evidencePolicy.snapshotFailureFallback ? NATIVE_EVIDENCE_STOP_NOTICE : NATIVE_EVIDENCE_STOP_OFF_NOTICE,
+              describeReviewCheckpointFailure("snapshot evidence capture", error),
+            ]),
+          };
         }
         return {
           action: "allow",
@@ -1467,7 +1906,67 @@ export function createNativeReviewCoordinator(
       // Also recognize successful snapshot evidence from a non-checkpoint basis,
       // which reports no checkpoint comparison to observe.
       if (output.evidenceMethod === "snapshot") conversation.captureFailureNoticed = false;
+      // #803: `snapshot_evidence_unavailable` is the shared settlement's handled
+      // "snapshot evidence is unavailable and no fallback review ran" stop, and a
+      // native row must never read it as a completed review of nothing. The shared
+      // core reports it with `changed: true` precisely because no change state was
+      // established, so it is recognized by its own reason before any change-state
+      // branch can read it. Nothing was reviewed, so the window, its baseline, and
+      // its unspent activity stay exactly where they are.
+      //
+      // A fallback basis reporting `no_initial_changes` needs no separate branch
+      // here: the shared core admits this row's FIRST fallback assessment (see
+      // `allowInitialContextOnlyFallback` above), and every later fallback turn in
+      // a still-open window carries a correction or pass-response basis, so "no
+      // changes" from a fallback basis no longer describes an unreviewed
+      // qualifying turn on this lane.
+      const evidenceUnavailable = output.noReviewReason === "snapshot_evidence_unavailable";
+      // A proved Git-loss settlement says the same thing in its typed cause and
+      // in its coverage notice. This lane's one user channel states it ONCE.
+      const gitLoss = output.evidenceFailure?.operation === "baseline_verification"
+        && output.evidenceFailure.reason === "git_metadata_lost";
+      // A review that ran, or an outcome that turned one away, says what it could
+      // not see: `runReview` puts the truthful "no structured tool observations
+      // were collected…" line in `evidenceCoverageNotice`, which for a Pi session
+      // reaches the reviewer and the bundle; a native row's only user channel is
+      // this verdict. A quiet no-review outcome gains nothing, so an untouched
+      // quiet turn stays quiet.
+      if (output.evidenceCoverageNotice !== undefined && output.changed) {
+        if (gitLoss && !evidenceUnavailable) {
+          const warning = `WARNING: Tools only (snapshot-failure fallback). ${output.evidenceCoverageNotice}`;
+          const duplicate = notices.findIndex((notice) => notice.startsWith("WARNING: Review evidence method:")
+            && notice.includes("(baseline_verification: git_metadata_lost)"));
+          if (duplicate === -1) notices.push(warning);
+          else notices[duplicate] = warning;
+        } else {
+          notices.push(output.evidenceCoverageNotice);
+        }
+      }
 
+      // #803: the handled evidence stop, mapped before any change-state branch can
+      // read it. No reviewer ran and no change state exists, so nothing is
+      // transmitted, no window is retired, and this turn's activity stays unspent:
+      // a later `Stop` of this same window still owes the change a review. The
+      // shared run already notified its own warning (kept above), so the native
+      // line adds only what only this lane knows — that this row's retry boundary
+      // is a later `Stop`, not a prompt recapture — together with the bounded
+      // operation/reason cause the shared settlement recorded. It is said on EVERY
+      // such `Stop`: the once-per-conversation behavior belongs to arming, where
+      // only the future can be described, and never to a completed turn this row
+      // failed to review.
+      if (evidenceUnavailable) {
+        const warned = gitLoss && output.evidenceCoverageNotice !== undefined
+          // The settlement already named the bounded cause; repeating it as a
+          // separate diagnostic line would only say it twice. What only this
+          // lane knows is the retry boundary.
+          ? boundedUserMessage([output.evidenceCoverageNotice, "This turn stays pending for a later Stop.", ...notices])
+          : boundedUserMessage([
+          evidencePolicy.snapshotFailureFallback ? NATIVE_EVIDENCE_STOP_NOTICE : NATIVE_EVIDENCE_STOP_OFF_NOTICE,
+          evidenceFailureDetail(output.evidenceFailure),
+          ...notices,
+        ]);
+        return warned === undefined ? { action: "allow" } : { action: "allow", userMessage: warned };
+      }
       /**
        * Render, make deliverable, and only then record one transmission. The
        * inline limit and the control-character rule are enforced on the
@@ -1498,7 +1997,44 @@ export function createNativeReviewCoordinator(
           return undefined;
         }
         const reason = nativeBlockReason(rendered, output, action);
+        // #803: the shared core STAGES a replacement Tools-only basis for a
+        // fallback that had to discard an unverifiable checkpoint basis, precisely
+        // so this boundary is the moment it becomes visible. Committing it earlier
+        // let a delivery cancelled after rendering hand the retry an ordinary
+        // Tools-only baseline, which then captures a post-edit checkpoint and
+        // closes the interval as `no_initial_changes` over work nobody was ever
+        // told about. It is committed with the recorded transmission — and, because
+        // the same-kind baseline invariant is asserted while that pass is recorded,
+        // immediately BEFORE it, with no await between the last cancellation check
+        // and the commit. The superseded descriptor stays in the ownership ledger
+        // and is retired there, not forgotten here.
+        if (output.evidenceMethod === "tool-only-fallback" && output.reviewedBaseline?.kind === "tool"
+          && window.baseline?.kind === "checkpoint") {
+          const superseded = window.baseline;
+          window.baseline = output.reviewedBaseline;
+          // The record the delivered verdict just replaced is still this lane's to
+          // release, so it stays on the ledger — but not as work this settlement
+          // awaits after its verdict (see `OwnedDescriptor.supersededByCommittedFallback`).
+          const identity = reviewCheckpointDescriptorIdentity(superseded.cwd, superseded.descriptor);
+          const owner = conversation.owners.get(identity)
+            ?? { cwd: superseded.cwd, descriptor: superseded.descriptor };
+          owner.supersededByCommittedFallback = true;
+          conversation.owners.set(identity, owner);
+        }
         recordReviewTransmissionPass({ state, output, source: "automatic", disposition });
+        // #803: this is the lane's commit boundary, and the only place its
+        // watermark advances — so it is also where the window's queued
+        // capture-failure record is consumed. A reviewer returning is NOT the
+        // commit boundary: rendering or checkpoint retirement can still fail, and
+        // the last cancellation check can still land here, and either way no
+        // verdict was recorded and no activity was spent. Clearing earlier would
+        // let the retry of that undelivered review forget that its interval had no
+        // pre-work snapshot, so once capture recovered it could establish a
+        // post-edit basis, answer `no_initial_changes`, and retire the window over
+        // work nobody was ever told about. A window that closes without a review
+        // needs no explicit clear: the record is keyed by the window object in a
+        // WeakMap, so a closed window's record goes with it.
+        if (output.queuedCheckpointFailureHandled) clearReviewCheckpointFailure(window);
         // A newer delivered review supersedes the old cap. Only the cap
         // branch below installs a new continuation marker.
         window.lastCappedFollowUp = undefined;
@@ -1519,8 +2055,9 @@ export function createNativeReviewCoordinator(
       // window that still carried the old baseline, request history, frozen
       // configuration, and correction count could re-review an already-passed
       // delta or answer a request nobody made. Deferred or otherwise unresolved
-      // windows are the exception, and stay open, as do the two #736 outcomes
-      // below that disclose work nobody has reviewed.
+      // windows are the exception, and stay open, as do the #736 outcomes below
+      // that disclose work nobody has reviewed. (#803's handled evidence stop
+      // returned above, so it never reaches this change-state mapping at all.)
       if (!output.changed) {
         // The no-review outcomes map as Pi maps them: `no_new_tool_activity`
         // and a deferred response keep the window, its baseline and its
@@ -1590,7 +2127,7 @@ export function createNativeReviewCoordinator(
         return {
           action: "block",
           reason: transmission,
-          userMessage: notice(`review gate: ${output.result.error === "partial_reviewer_error" ? "passed with reviewer warnings" : "passed"} (${formatTokenUsage(output.result.usage)})${output.evidenceMethod && output.evidenceMethod !== "snapshot" ? ` — ${evidenceMethodNotice(output.evidenceMethod)}` : ""}`),
+          userMessage: notice(`review gate: ${output.result.error === "partial_reviewer_error" ? "passed with reviewer warnings" : "passed"} (${formatTokenUsage(output.result.usage)})${!gitLoss && output.evidenceMethod && output.evidenceMethod !== "snapshot" ? ` — ${evidenceMethodNotice(output.evidenceMethod)}` : ""}`),
         };
       }
 
@@ -1734,13 +2271,17 @@ export function createNativeReviewCoordinator(
    * Nothing is consumed by a delivery that could not happen: a cancelled request
    * returns above, and a quiet allow returns below.
    *
-   * #736 R-fix (review pass 1): a cleanup that failed is owed the same way, and
-   * any request of any conversation may be the one that finally says it — the
-   * request that hit the failure may have been answered by its own deadline, or
-   * disconnected, or the release may have run in a detached cleanup after its own
-   * conversation was superseded. Unlike the reconcile notice, this one is said even
-   * on an otherwise quiet allow: a checkpoint record with no owner left is a fact
-   * the user has to hear once.
+   * #736 R-fix (review pass 1) / #803: a cleanup that failed is owed the same
+   * way, and any request of any conversation may be the one that finally says it
+   * — the request that hit the failure may have been answered by its own deadline,
+   * or disconnected, or the release may have run in a detached cleanup after its
+   * own conversation was superseded. Unlike the reconcile notice, these lines are
+   * said even on an otherwise quiet allow: an artifact no owner can remove is a
+   * fact the user has to hear once. They are also the only lines that travel on a
+   * `block` verdict whose review itself succeeded: a settlement's own release
+   * failure never changes the action, the transmission, or what was recorded.
+   * `dispose()` is the one exit with no answer left to carry a line; a cleanup
+   * that failed there is neither claimed as a success nor reported.
    *
    * #736 R-fix (review pass 2): both owed lines are composed BEFORE the ordinary
    * message is shortened, and their bytes are reserved out of the transport's
@@ -1760,14 +2301,15 @@ export function createNativeReviewCoordinator(
     if (disposed || signal.aborted) return verdict;
     const notice = reconcileNotice ?? (owner?.settles ? pendingReconcileNotice(owner.conversation) : undefined);
     const disclosure = pendingDisclosure;
-    const orphan = pendingOrphanReleaseNotice;
-    if (disclosure === undefined && orphan === undefined && (verdict.userMessage === undefined || notice === undefined)) return verdict;
+    const cleanups = pendingCleanupLines();
+    const overflow = pendingCleanupOverflow > 0 ? cleanupOverflowNotice(pendingCleanupOverflow) : undefined;
+    if (disclosure === undefined && cleanups.length === 0 && (verdict.userMessage === undefined || notice === undefined)) return verdict;
     pendingDisclosure = undefined;
     const message = boundedUserMessage([disclosure, verdict.userMessage]);
     // A verdict with no message of its own never carries the reconcile notice
     // alone; a cleanup line makes the answer non-quiet, so both may travel.
-    const carried = message === undefined && orphan === undefined ? undefined : notice;
-    const suffix = boundedUserMessage([orphan, carried]);
+    const carried = message === undefined && cleanups.length === 0 ? undefined : notice;
+    const suffix = boundedUserMessage([...cleanups, carried]);
     const room = MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES
       - (suffix === undefined ? 0 : Buffer.byteLength(suffix, "utf8") + 1);
     const head = message === undefined || suffix === undefined ? undefined : boundedText(message, Math.max(0, room));
@@ -1776,8 +2318,13 @@ export function createNativeReviewCoordinator(
       : head.length === 0
         ? suffix
         : `${head}\n${suffix}`;
-    // Spent only when it really travelled.
-    if (orphan !== undefined && userMessage?.includes(orphan) === true) pendingOrphanReleaseNotice = undefined;
+    // Spent only when it really travelled: a cleanup line the byte bound trimmed
+    // out stays pending for the next answer that can carry it, and the coalesced
+    // overflow line clears only once that line itself travelled.
+    if (cleanups.length > 0 && userMessage !== undefined) {
+      pendingCleanupNotices = pendingCleanupNotices.filter((line) => !userMessage.includes(line));
+      if (overflow !== undefined && userMessage.includes(overflow)) pendingCleanupOverflow = 0;
+    }
     if (carried !== undefined
       && userMessage?.includes(carried) === true
       && owner?.conversation.pendingReconcileNotice?.notice === carried) {

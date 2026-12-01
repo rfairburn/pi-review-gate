@@ -24,6 +24,30 @@ export interface CandidateReviewPatch {
   totalBytes: number;
 }
 
+/** The only review-patch acquisition stage proven optional (#803). */
+export type CandidateReviewPatchFailureOperation = "candidate_changed_paths";
+/** Bounded, non-sensitive reason for a proven optional acquisition refusal. */
+export type CandidateReviewPatchFailureReason = "output_limit_exceeded" | "buffer_unavailable";
+
+/**
+ * Typed optional review-only patch acquisition failure (#803). It remains a
+ * ReviewEvidenceCaptureFailure for the shared fallback boundary and adds only
+ * the failed operation and a bounded reason. Parent/candidate validation,
+ * object integrity, signals, and unknown Git exits are never this type. The
+ * child error is deliberately not attached as a cause: it can carry the
+ * oversized raw Git output that triggered the refusal.
+ */
+export class CandidateReviewPatchAcquisitionFailure extends ReviewEvidenceCaptureFailure {
+  readonly operation: CandidateReviewPatchFailureOperation;
+  readonly reason: CandidateReviewPatchFailureReason;
+  constructor(operation: CandidateReviewPatchFailureOperation, reason: CandidateReviewPatchFailureReason) {
+    super(`Isolated worktree review-evidence path acquisition failed (${operation}: ${reason}).`);
+    this.name = "CandidateReviewPatchAcquisitionFailure";
+    this.operation = operation;
+    this.reason = reason;
+  }
+}
+
 const execFileAsync = promisify(execFile);
 
 // ── types ────────────────────────────────────────────────────────────────────
@@ -952,7 +976,8 @@ export async function buildCandidateReviewPatch(
     if (error instanceof Error && "code" in error
       && ["ERR_CHILD_PROCESS_STDIO_MAXBUFFER", "ENOBUFS"].includes(String(error.code))
       && !("signal" in error && error.signal)) {
-      throw new ReviewEvidenceCaptureFailure("Isolated worktree review-evidence path acquisition failed.");
+      throw new CandidateReviewPatchAcquisitionFailure("candidate_changed_paths",
+        String(error.code) === "ENOBUFS" ? "buffer_unavailable" : "output_limit_exceeded");
     }
     throw error;
   });

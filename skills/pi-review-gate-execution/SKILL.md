@@ -69,17 +69,21 @@ Decide per piece of work; both use existing semantics, no new tools.
   Keep the returned handle; read output with `ShellLog`, send input with
   `ShellSend`, and stop explicitly with `ShellStop`. Completion and output
   arrive as event notifications and wakes, so there is no need to poll, sleep,
-  or spin on handles; a purposeful `ShellLog` or status read is fine when it
-  informs a decision. Keep the foreground responsive: for minute-scale work, a
-  background shell with its completion wake is preferable to a foreground
-  `sleep 300` or a long polling loop. Only genuinely quick commands — seconds,
+  or spin on handles — effort saved, not a ban: a purposeful `ShellLog` or
+  status read is fine when it informs a decision, and so is checking on a
+  cadence while a long job runs. Keep the foreground responsive: for
+  minute-scale work, a background shell with its completion wake is preferable
+  to a foreground `sleep 300` or another long blocking loop that stops
+  interaction and other useful work. Only genuinely quick commands — seconds,
   not minutes — belong in the foreground inside an ordinary tool call.
 - **Delegation** (`SubtasksStart` with kind `execute`, primary mode only): separate,
   isolated Git worktree at a captured base, its own review/correction loop, and an
   independently landed result. Use it when the work is a bounded phase that benefits
   from isolation, duration, or parallelism — not to escape a tool you lack: a worker's
   authority is fixed from the parent's authorization, so delegation cannot unlock
-  capabilities the primary does not have.
+  capabilities the primary does not have. Periodic inspection and explicitly rearming
+  a one-shot watch are ordinary supervision. Steer or correct a worker based on what
+  you observe, not merely because you checked in.
 
 ## The delegated execution workspace contract
 

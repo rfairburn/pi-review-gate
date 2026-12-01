@@ -9,7 +9,7 @@ import { constants, type Stats } from "node:fs";
 import { lstat, mkdtemp, open, rm } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 
-import { GitCheckpointError, fsCodeOf, messageOf } from "./errors";
+import { GitCheckpointError, SettledGitRefusal, fsCodeOf, messageOf } from "./errors";
 import { sameStatIdentity, statIdentityOf } from "./record";
 import { runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import type { ResolvedRepo } from "./audit";
@@ -123,7 +123,7 @@ export async function readWorktreeFile(
 /** Read one blob from the object store, capped. */
 export async function catFileBlob(gitPath: string, root: string, oid: string, spec: GitRunSpec): Promise<Buffer> {
   const out = await runGit(gitPath, root, ["cat-file", "blob", oid], { ...spec, maxBytes: MAX_BLOB_BYTES, overflowReason: "git_failed" });
-  if (out.code !== 0) throw new GitCheckpointError(`cat-file blob ${oid} failed: ${out.stderr}`, "git_failed");
+  if (out.code !== 0) throw new SettledGitRefusal(`cat-file blob ${oid} failed: ${out.stderr}`, "git_failed");
   return out.stdout;
 }
 

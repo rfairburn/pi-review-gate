@@ -113,13 +113,17 @@ const TEST_DEADLINES: NativeWindowsClaudeCustodyAdapterDeadlines = Object.freeze
 /* --------------------------------------------------------- fake supervisor */
 
 type BindReply = "OK" | "STALE";
-type SentReply = "SENT" | "UNKNOWN" | "STALE" | "CUSTODY" | "LIMIT";
+type SentReply = "SENT" | "UNKNOWN" | "STALE" | "CUSTODY" | "LIMIT" | "PEER";
+/** #839: how the fake answers `REOFFER`. `HOLD` withholds the reply until `releaseReoffers`. */
+type ReofferReply = "OK" | "STALE" | "HOLD";
 
 /**
  * An in-memory supervisor that answers the landed control grammar after the
- * boot and key frames: `BIND`, `DROP`, and `SEND` replies are automatic (the
- * reply words are configurable), and `SETTLE` completes a clean witnessed
- * settlement (after the harness's `onSettle`, which ends the wrapper).
+ * boot and key frames: `BIND`, `DROP`, `REOFFER`, and `SEND` replies are
+ * automatic (the reply words are configurable), and `SETTLE` completes a clean
+ * witnessed settlement (after the harness's `onSettle`, which ends the wrapper).
+ * `REOFFER` answers `STALE` unless a test opts in: an `OK` re-announces the
+ * named sequence's session as `SUP_CAND <latest+1>` immediately before it.
  */
 class ControlSupervisor extends EventEmitter {
   pid: number | undefined = SUP_PID;
@@ -131,11 +135,19 @@ class ControlSupervisor extends EventEmitter {
   kills = 0;
   bindReply: BindReply = "OK";
   sentReply: SentReply = "SENT";
+  reofferReply: ReofferReply = "STALE";
+  private readonly heldReoffers: string[] = [];
+  /** Highest announced candidate sequence, and each announced sequence's session. */
+  private lastCandidate = 0;
+  private readonly candidateSessions = new Map<number, string>();
   /** Decoded SEND bodies, in order. */
   readonly sends: string[] = [];
   /** While true, DROP replies are withheld (the command stays unanswered). */
   holdDrops = false;
   private readonly heldDrops: string[] = [];
+  /** While true, BIND replies are withheld (the bind stays unanswered). */
+  holdBinds = false;
+  private readonly heldBinds: string[] = [];
   /** While true, SEND replies are withheld (the attempt stays outstanding). */
   holdSends = false;
   private readonly heldSends: string[] = [];
@@ -180,7 +192,11 @@ class ControlSupervisor extends EventEmitter {
       let consumed = end + 1;
       let match: RegExpExecArray | null;
       if ((match = /^BIND (\d+)$/u.exec(line)) !== null) {
-        this.reply(`SUP_BIND ${match[1]} ${this.bindReply}`);
+        if (this.holdBinds) this.heldBinds.push(`SUP_BIND ${match[1]} ${this.bindReply}`);
+        else this.reply(`SUP_BIND ${match[1]} ${this.bindReply}`);
+      } else if ((match = /^REOFFER (\d+)$/u.exec(line)) !== null) {
+        if (this.reofferReply === "HOLD") this.heldReoffers.push(match[1]!);
+        else this.answerReoffer(match[1]!, this.reofferReply);
       } else if ((match = /^DROP (\d+)$/u.exec(line)) !== null) {
         if (this.holdDrops) this.heldDrops.push(`SUP_DROP ${match[1]}`);
         else this.reply(`SUP_DROP ${match[1]}`);
@@ -202,9 +218,48 @@ class ControlSupervisor extends EventEmitter {
     }
   }
 
+  releaseBinds(): void {
+    this.holdBinds = false;
+    for (const line of this.heldBinds.splice(0)) this.reply(line);
+  }
+
   releaseSends(): void {
     this.holdSends = false;
     for (const line of this.heldSends.splice(0)) this.reply(line);
+  }
+
+  /**
+   * `trailing`, when given, is one more `SUP_CAND` line (a hook's own candidate)
+   * written in the SAME write right after the reply.
+   */
+  private answerReoffer(sequence: string, reply: "OK" | "STALE", trailing?: string): void {
+    const session = this.candidateSessions.get(Number(sequence));
+    // Noted only after any fresh candidate, so sequences stay ordered.
+    const after = (): string => (trailing === undefined ? "" : `\n${this.noteLine(trailing)}`);
+    if (reply !== "OK" || session === undefined) {
+      this.reply(`SUP_REOFFER ${sequence} STALE${after()}`);
+      return;
+    }
+    const fresh = this.lastCandidate + 1;
+    this.noteCandidate(fresh, session);
+    // One write: the fresh candidate immediately precedes its OK.
+    this.reply(`SUP_CAND ${fresh} ${session}\nSUP_REOFFER ${sequence} OK${after()}`);
+  }
+
+  releaseReoffers(reply: "OK" | "STALE", trailing?: string): void {
+    this.reofferReply = reply;
+    for (const sequence of this.heldReoffers.splice(0)) this.answerReoffer(sequence, reply, trailing);
+  }
+
+  private noteLine(text: string): string {
+    const candidate = /^SUP_CAND (\d+) (\S+)$/u.exec(text);
+    if (candidate !== null) this.noteCandidate(Number(candidate[1]), candidate[2]!);
+    return text;
+  }
+
+  private noteCandidate(sequence: number, session: string): void {
+    this.lastCandidate = Math.max(this.lastCandidate, sequence);
+    this.candidateSessions.set(sequence, session);
   }
 
   releaseDrops(): void {
@@ -219,7 +274,7 @@ class ControlSupervisor extends EventEmitter {
   }
 
   async line(text: string): Promise<void> {
-    this.stdout.write(`${text}\n`);
+    this.stdout.write(`${this.noteLine(text)}\n`);
     await settleIo();
   }
 
@@ -1141,6 +1196,474 @@ test("a CUSTODY reply ends exactly the binding that sent it; a later send writes
   await h.supervisor.line(`SUP_CAND 2 ${SESSION_B}`);
   const successor = await boundSender(h, id, SESSION_B);
   assert.equal((await sendClaudeInboxMessage(successor.capability, "wake B")).disposition, "sent_unconfirmed");
+});
+
+/* ----------------------------------------- #839 repair: a drop is not the end of the conversation */
+
+type RepairSender = NonNullable<ReturnType<InstanceManager["nativeClaudeInboxSender"]>>;
+
+/**
+ * #839 repair: ONE repairable drop ends exactly one sender — never the row, its
+ * custody, or the live conversation. Each case drives a real drop of the current
+ * sender for conversation C, proves no current sender (and no Watch) is left, and
+ * then requires that C's NEXT proved root `SessionStart` plus its own fresh
+ * supervisor candidate mints exactly one new `BIND` and a fresh current sender.
+ * The fake supervisor answers `REOFFER STALE` here, so a repairable send outcome
+ * exercises the fallback when the supervisor cannot re-prove the binding.
+ */
+interface RepairCase {
+  readonly name: string;
+  /** A failed initial `BIND` has no established sender to drop. */
+  readonly established: boolean;
+  /** Drive the drop; `sender` is the established one, absent when none was ever minted. */
+  readonly drop: (h: Harness, id: string, sender: RepairSender | undefined) => Promise<void>;
+  /** The sequence of the SAME conversation's fresh candidate. */
+  readonly next: number;
+  /** The `source` of the SAME conversation's next proved root start. */
+  readonly source: string;
+}
+
+const REPAIRABLE_DROPS: readonly RepairCase[] = [
+  {
+    name: "a send the supervisor answers UNKNOWN",
+    established: true,
+    async drop(h, _id, sender) {
+      h.supervisor.sentReply = "UNKNOWN";
+      assert.equal((await sendClaudeInboxMessage(sender!.capability, "wake")).disposition, "unknown");
+      assert.equal(sender!.isCurrent(), false, "an uncertain write ends exactly the sender that sent it");
+      await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the supervisor-side authority is dropped");
+      h.supervisor.sentReply = "SENT";
+    },
+    next: 2,
+    source: "compact",
+  },
+  {
+    name: "a send the supervisor answers CUSTODY",
+    established: true,
+    async drop(h, _id, sender) {
+      h.supervisor.sentReply = "CUSTODY";
+      assert.deepEqual(await sendClaudeInboxMessage(sender!.capability, "wake"), { disposition: "refused", reason: "not_current" });
+      assert.equal(sender!.isCurrent(), false, "custody proof failure ends exactly the sender that sent it");
+      await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the supervisor-side authority is dropped");
+      h.supervisor.sentReply = "SENT";
+    },
+    next: 2,
+    source: "compact",
+  },
+  {
+    name: "a BIND the supervisor answers STALE",
+    established: false,
+    async drop(h, id) {
+      h.supervisor.bindReply = "STALE";
+      rootStart(h, id, SESSION_A);
+      await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+      await waitFor(() => h.supervisor.commands().includes("BIND 1\n"), "the one exact BIND");
+      await waitFor(() => h.binds.filter((event) => event === "dropped").length === 1, "the stale bind is dropped");
+      assert.equal(count(h.supervisor.commands(), "BIND 1\n"), 1, "a spent sequence is never bound again");
+      h.supervisor.bindReply = "OK";
+    },
+    next: 2,
+    source: "resume",
+  },
+  {
+    name: "a newer candidate for another conversation",
+    established: true,
+    async drop(h, _id, sender) {
+      // No hook at all: the supervisor's own newer candidate ends the bound sender.
+      await h.supervisor.line(`SUP_CAND 2 ${SESSION_B}`);
+      assert.equal(sender!.isCurrent(), false, "a newer candidate ends exactly the superseded binding");
+      assert.ok(!h.supervisor.commands().includes("BIND 2"), "a candidate alone is never bound");
+    },
+    next: 3,
+    source: "compact",
+  },
+];
+
+/**
+ * Each repair runs through BOTH observers: the synthetic spy and the PRODUCTION Claude
+ * acquisition controller. Only that controller's #839 reconfirmation of a proved root
+ * start of the SAME conversation lets a dropped conversation rebind at all, so a matrix
+ * on the spy alone would be blind to a regression that stopped re-confirming it.
+ */
+const REPAIR_OBSERVERS: readonly { readonly name: string; readonly options: HarnessOptions }[] = [
+  { name: "spy observer", options: { catalog: true } },
+  { name: "real observer", options: { catalog: true, realObserver: true } },
+];
+
+const REPAIR_CASES = REPAIRABLE_DROPS.flatMap((repair) => REPAIR_OBSERVERS.map((observer) => ({ repair, observer })));
+
+for (const { repair, observer } of REPAIR_CASES) {
+  test(`#839 repair: (${observer.name}) ${repair.name}; the same conversation's next proved root start binds a fresh sender`, async (t) => {
+    const h = makeHarness(observer.options);
+    t.after(() => h.dispose());
+    const id = await launchClaude(h);
+    const watch = "SubtasksWatch";
+
+    // Conversation C is live and served by one current sender (or its first bind fails).
+    let first: RepairSender | undefined;
+    if (repair.established) {
+      rootStart(h, id, SESSION_A);
+      await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+      first = await boundSender(h, id, SESSION_A);
+      assert.equal((await listedNames(h, id)).includes(watch), true, "Watch serves the established sender");
+    }
+    await repair.drop(h, id, first);
+
+    // The drop ends authority for exactly that sender: the row hosts no current sender,
+    // the old one never becomes current again, and the lane offers no Watch.
+    assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the dropped sender is no longer the row's sender");
+    if (first !== undefined) {
+      assert.equal(first.isCurrent(), false, "the dropped sender is not current");
+      assert.deepEqual(await sendClaudeInboxMessage(first.capability, "late"), { disposition: "refused", reason: "not_current" });
+    }
+    assert.equal((await listedNames(h, id)).includes(watch), false, "Watch is unavailable while no sender is current");
+
+    // The row, its custody, and conversation C are all still live: C's next proved root
+    // start plus its own fresh candidate mint exactly one new BIND and a fresh sender.
+    rootStart(h, id, SESSION_A, { source: repair.source });
+    await h.supervisor.line(`SUP_CAND ${repair.next} ${SESSION_A}`);
+    const rebound = await boundSender(h, id, SESSION_A);
+    assert.equal(count(h.supervisor.commands(), `BIND ${repair.next}\n`), 1, `exactly one BIND ${repair.next}`);
+    assert.equal(rebound.conversationId, SESSION_A, "the fresh sender serves the same live conversation");
+    assert.equal(rebound.isCurrent(), true);
+    if (first !== undefined) {
+      assert.notEqual(rebound, first, "a repair mints a fresh sender, never revives the dropped one");
+      assert.notEqual(rebound.capability, first.capability);
+      assert.equal(first.isCurrent(), false, "and the dropped sender stays ended");
+    }
+    assert.equal((await listedNames(h, id)).includes(watch), true, "Watch serves the rebound sender");
+    assert.equal((await sendClaudeInboxMessage(rebound.capability, "wake after repair")).disposition, "sent_unconfirmed");
+    assert.deepEqual(h.supervisor.sends.filter((body) => body === "wake after repair"), ["wake after repair"], "one attempt");
+  });
+}
+
+test("#839 repair: after a drop, a candidate alone never binds and another conversation's candidate never binds the live one", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  rootStart(h, id, SESSION_A);
+  await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+  const sender = await boundSender(h, id, SESSION_A);
+  h.supervisor.sentReply = "UNKNOWN";
+  assert.equal((await sendClaudeInboxMessage(sender.capability, "wake")).disposition, "unknown");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the drop ended the row's authority");
+  h.supervisor.sentReply = "SENT";
+
+  // A fresh candidate naming ANOTHER conversation, with no proved root start behind it.
+  await h.supervisor.line(`SUP_CAND 2 ${SESSION_B}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "a foreign candidate alone mints nothing");
+  assert.ok(!h.supervisor.commands().includes("BIND 2"), "no BIND for an unpaired foreign candidate");
+
+  // C's own proved root start, still paired only with a credit naming ANOTHER
+  // conversation: the pairing is exact, so the live conversation mints nothing and
+  // the lane still offers no Watch.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "another conversation's candidate never binds the live one");
+  assert.ok(!h.supervisor.commands().includes("BIND 2"), "the mismatched candidate is never bound");
+  assert.equal((await listedNames(h, id)).includes("SubtasksWatch"), false, "still no Watch");
+
+  // A second foreign candidate while C's proved start is pending changes nothing.
+  await h.supervisor.line(`SUP_CAND 3 ${SESSION_B}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "a foreign candidate is never the live conversation's");
+  assert.ok(!h.supervisor.commands().includes("BIND 3"), "no BIND for the second mismatched candidate");
+
+  // C's own fresh candidate then binds it, exactly once.
+  await h.supervisor.line(`SUP_CAND 4 ${SESSION_A}`);
+  const rebound = await boundSender(h, id, SESSION_A);
+  assert.equal(count(h.supervisor.commands(), "BIND 4\n"), 1, "exactly one BIND for the matching fresh candidate");
+  assert.ok(!h.supervisor.commands().includes("BIND 2") && !h.supervisor.commands().includes("BIND 3"),
+    "neither foreign candidate was ever bound");
+  assert.equal(rebound.conversationId, SESSION_A);
+  assert.equal(rebound.isCurrent(), true);
+  assert.equal((await listedNames(h, id)).includes("SubtasksWatch"), true, "Watch serves the rebound sender");
+  assert.equal((await sendClaudeInboxMessage(rebound.capability, "wake after repair")).disposition, "sent_unconfirmed");
+
+  // The repaired authority is still exact: a fresh candidate for C with NO new proved
+  // root start ends this binding (the supervisor invalidates its own bound candidate)
+  // and never rebinds it.
+  await h.supervisor.line(`SUP_CAND 5 ${SESSION_A}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 120));
+  assert.equal(rebound.isCurrent(), false, "a newer candidate ends the current binding");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "a candidate alone mints nothing");
+  assert.ok(!h.supervisor.commands().includes("BIND 5"), "a candidate alone is never bound");
+  assert.deepEqual(await sendClaudeInboxMessage(rebound.capability, "late"), { disposition: "refused", reason: "not_current" });
+  assert.deepEqual(h.supervisor.sends.filter((body) => body === "wake after repair"), ["wake after repair"], "never resent");
+});
+
+/* ------------------------------------------------- #839 tier 2: REOFFER repair */
+
+/** Wait for the row's current sender to be a different one than `previous`. */
+async function senderOtherThan(h: Harness, id: string, previous: RepairSender): Promise<RepairSender> {
+  await waitFor(() => {
+    const now = h.manager.nativeClaudeInboxSender(id);
+    return now !== undefined && now !== previous && now.isCurrent();
+  }, "a fresh sender binds");
+  return h.manager.nativeClaudeInboxSender(id)!;
+}
+
+/** One established hook-paired sender for SESSION_A at sequence 1. */
+async function establishedSender(h: Harness, id: string): Promise<RepairSender> {
+  rootStart(h, id, SESSION_A);
+  await h.supervisor.line(`SUP_CAND 1 ${SESSION_A}`);
+  return boundSender(h, id, SESSION_A);
+}
+
+const REOFFER_REPAIRABLE: readonly SentReply[] = ["UNKNOWN", "PEER"];
+
+for (const observer of REPAIR_OBSERVERS) {
+  for (const word of REOFFER_REPAIRABLE) {
+    test(`#839 tier 2: (${observer.name}) a send answered ${word} is repaired by REOFFER without a new root start`, async (t) => {
+      const h = makeHarness(observer.options);
+      t.after(() => h.dispose());
+      const id = await launchClaude(h);
+      h.supervisor.reofferReply = "OK";
+      const first = await establishedSender(h, id);
+
+      h.supervisor.sentReply = word;
+      assert.notEqual((await sendClaudeInboxMessage(first.capability, "wake")).disposition, "sent_unconfirmed");
+      h.supervisor.sentReply = "SENT";
+      assert.equal(first.isCurrent(), false, "the failed sender ends");
+
+      // No root start: the supervisor re-proves the binding and re-announces the
+      // same conversation, and the host binds that fresh candidate normally.
+      const rebound = await senderOtherThan(h, id, first);
+      const commands = h.supervisor.commands();
+      assert.equal(count(commands, "REOFFER 1\n"), 1, "exactly one REOFFER of the failed binding");
+      assert.equal(count(commands, "BIND 2\n"), 1, "the re-announced candidate binds through the normal BIND");
+      assert.ok(commands.indexOf("REOFFER 1\n") < commands.indexOf("BIND 2\n"));
+      assert.ok(!commands.includes("DROP 1\n"), "a repaired binding is re-offered, not dropped");
+      assert.equal(rebound.conversationId, SESSION_A, "the same live conversation");
+      assert.notEqual(rebound.capability, first.capability, "a fresh sender, never the dropped one revived");
+      assert.equal(first.isCurrent(), false, "the dropped sender stays ended");
+      assert.equal((await listedNames(h, id)).includes("SubtasksWatch"), true, "Watch serves the rebound sender");
+      assert.equal((await sendClaudeInboxMessage(rebound.capability, "wake after rebind")).disposition, "sent_unconfirmed");
+      assert.deepEqual(h.supervisor.sends, ["wake", "wake after rebind"], "the failed message is never resent");
+    });
+  }
+}
+
+for (const word of ["CUSTODY", "STALE"] as const) {
+  test(`#839 tier 2: a send answered ${word} is terminal: DROP, never REOFFER`, async (t) => {
+    const h = makeHarness({ catalog: true });
+    t.after(() => h.dispose());
+    const id = await launchClaude(h);
+    h.supervisor.reofferReply = "OK";
+    const first = await establishedSender(h, id);
+    h.supervisor.sentReply = word;
+    await sendClaudeInboxMessage(first.capability, "wake");
+    h.supervisor.sentReply = "SENT";
+    await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the binding is dropped");
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    assert.ok(!h.supervisor.commands().includes("REOFFER"), `${word} never asks for a re-offer`);
+    assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "no sender until the next root start");
+  });
+}
+
+test("#839 tier 2: a REOFFER answered STALE falls back to DROP and leaves the row waiting for a root start", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the unproved binding is dropped after all");
+  const commands = h.supervisor.commands();
+  assert.ok(commands.indexOf("REOFFER 1\n") >= 0 && commands.indexOf("REOFFER 1\n") < commands.indexOf("DROP 1\n"));
+  assert.ok(!commands.includes("BIND 2"), "nothing was re-announced, so nothing binds");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+});
+
+test("#839 tier 2: a second repairable failure inside the spacing window is dropped, not re-offered", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  h.supervisor.reofferReply = "OK";
+  const first = await establishedSender(h, id);
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  const rebound = await senderOtherThan(h, id, first);
+  // Still UNKNOWN, immediately: the rebound sender fails inside the spacing window.
+  await sendClaudeInboxMessage(rebound.capability, "wake again");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("DROP 2\n"), "the second failure drops");
+  assert.ok(!h.supervisor.commands().includes("REOFFER 2"), "no second re-offer inside the spacing window");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+});
+
+test("#839 tier 2: at most two re-offers per conversation, then the row waits for a root start", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  h.supervisor.reofferReply = "OK";
+  h.supervisor.sentReply = "UNKNOWN";
+  let sender = await establishedSender(h, id);
+  // Two repairs, each past the spacing window (one correlation window).
+  for (const [failed, fresh] of [[1, 2], [2, 3]] as const) {
+    await sendClaudeInboxMessage(sender.capability, `wake ${failed}`);
+    sender = await senderOtherThan(h, id, sender);
+    assert.equal(count(h.supervisor.commands(), `REOFFER ${failed}\n`), 1);
+    assert.equal(count(h.supervisor.commands(), `BIND ${fresh}\n`), 1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5_100));
+  }
+  await sendClaudeInboxMessage(sender.capability, "wake 3");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("DROP 3\n"), "the third failure drops");
+  assert.ok(!h.supervisor.commands().includes("REOFFER 3"), "the per-conversation budget is spent");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+
+  // The next proved root start still repairs it the ordinary way.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  await h.supervisor.line(`SUP_CAND 4 ${SESSION_A}`);
+  const hooked = await boundSender(h, id, SESSION_A);
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+});
+
+test("#839 tier 2: a root start during a pending REOFFER wins; the re-offer never binds", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "HOLD";
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("REOFFER 1\n"), "the re-offer is pending");
+
+  // A fresh root start and its own candidate supersede the pending re-offer (the
+  // real supervisor clears its retained copy on any new candidate, so it answers STALE).
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  await h.supervisor.line(`SUP_CAND 2 ${SESSION_A}`);
+  h.supervisor.releaseReoffers("STALE");
+  const hooked = await senderOtherThan(h, id, first);
+  assert.equal(count(h.supervisor.commands(), "BIND 2\n"), 1, "the hook-paired candidate binds once");
+  assert.ok(!h.supervisor.commands().includes("BIND 3"), "nothing re-announced binds");
+  assert.equal(hooked.conversationId, SESSION_A);
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+});
+
+/** One established sender whose send answered UNKNOWN, with its REOFFER written and held. */
+async function pendingReoffer(h: Harness, id: string): Promise<RepairSender> {
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "HOLD";
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("REOFFER 1\n"), "the re-offer is pending");
+  return first;
+}
+
+test("#839 tier 2: a re-offered candidate that drains after a newer root start never binds as that start's hook candidate", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await pendingReoffer(h, id);
+
+  // The newer root start arrives BEFORE its own candidate and supersedes the
+  // repair; the cancelled REOFFER's OK still drains and announces SUP_CAND 2.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  h.supervisor.releaseReoffers("OK");
+  // Once the drained reply frees the lane, the abandoned re-announcement is revoked.
+  await waitFor(() => h.supervisor.commands().includes("DROP 2\n"), "the unbound re-announcement is dropped");
+  assert.ok(!h.supervisor.commands().includes("BIND 2\n"), "a root start never binds the repair's candidate");
+
+  // The root start's own hook candidate still binds, and stays bound.
+  await h.supervisor.line(`SUP_CAND 3 ${SESSION_A}`);
+  const hooked = await senderOtherThan(h, id, first);
+  assert.equal(count(h.supervisor.commands(), "BIND 3\n"), 1, "the hook-paired candidate binds once");
+  assert.ok(!h.supervisor.commands().includes("BIND 2\n"));
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+  assert.equal(hooked.isCurrent(), true);
+});
+
+test("#839 tier 2: a hook candidate right after REOFFER OK is never consumed by the repair; its root start binds it", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await pendingReoffer(h, id);
+
+  // OK (announcing SUP_CAND 2) and, in the same write, a hook's own SUP_CAND 3,
+  // whose root start has not arrived yet.
+  h.supervisor.releaseReoffers("OK", `SUP_CAND 3 ${SESSION_A}`);
+  await new Promise<void>((resolve) => setTimeout(resolve, 200));
+  const commands = h.supervisor.commands();
+  assert.ok(!commands.includes("BIND 3\n"), "the repair binds only the candidate its REOFFER announced");
+  assert.ok(!commands.includes("BIND 2\n"), "a superseded re-announcement never binds");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  const hooked = await senderOtherThan(h, id, first);
+  assert.equal(count(h.supervisor.commands(), "BIND 3\n"), 1, "the root start binds its own hook candidate");
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
+});
+
+test("#839 tier 2: a root start without a candidate during a held REOFFER still revokes the old binding once STALE drains", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "HOLD";
+  h.supervisor.sentReply = "PEER";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("REOFFER 1\n"), "the re-offer is pending");
+
+  // No new candidate clears the supervisor's bound record here: only the DROP,
+  // written once the REOFFER's own reply has freed the lane, revokes it.
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  h.supervisor.releaseReoffers("STALE");
+  await waitFor(() => h.supervisor.commands().includes("DROP 1\n"), "the old binding is dropped after the reply");
+  const commands = h.supervisor.commands();
+  assert.ok(commands.indexOf("REOFFER 1\n") < commands.indexOf("DROP 1\n"));
+  assert.equal(count(commands, "DROP 1\n"), 1);
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+});
+
+test("#839 tier 2: a SessionEnd during the repair's BIND revokes the late-bound sequence and publishes no sender", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "OK";
+  h.supervisor.holdBinds = true;
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("BIND 2\n"), "the repair's BIND is written");
+
+  deliver(h, id, { hook_event_name: "SessionEnd", session_id: SESSION_A, cwd: h.workspace, reason: "other" } as Partial<NativeHookEvent> & Pick<NativeHookEvent, "hook_event_name">);
+  h.supervisor.releaseBinds();
+  await waitFor(() => h.supervisor.commands().includes("DROP 2\n"), "the late-bound sequence is dropped after its reply");
+  const commands = h.supervisor.commands();
+  assert.ok(commands.indexOf("BIND 2\n") < commands.indexOf("DROP 2\n"));
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the late BIND OK publishes no sender");
+});
+
+test("#839 tier 2: a newer root start during the repair's BIND wins; the late BIND OK never publishes a sender", async (t) => {
+  const h = makeHarness({ catalog: true });
+  t.after(() => h.dispose());
+  const id = await launchClaude(h);
+  const first = await establishedSender(h, id);
+  h.supervisor.reofferReply = "OK";
+  h.supervisor.holdBinds = true;
+  h.supervisor.sentReply = "UNKNOWN";
+  await sendClaudeInboxMessage(first.capability, "wake");
+  h.supervisor.sentReply = "SENT";
+  await waitFor(() => h.supervisor.commands().includes("BIND 2\n"), "the repair's BIND is written");
+
+  rootStart(h, id, SESSION_A, { source: "compact" });
+  h.supervisor.releaseBinds();
+  await waitFor(() => h.supervisor.commands().includes("DROP 2\n"), "the superseded repair's bind is revoked");
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the late BIND OK publishes no sender");
+
+  // The newer root start's own candidate still binds.
+  await h.supervisor.line(`SUP_CAND 3 ${SESSION_A}`);
+  const hooked = await senderOtherThan(h, id, first);
+  assert.equal(count(h.supervisor.commands(), "BIND 3\n"), 1);
+  assert.equal((await sendClaudeInboxMessage(hooked.capability, "wake after hook")).disposition, "sent_unconfirmed");
 });
 
 test("the shared send deadline holds on both sides of the commit boundary", async (t) => {

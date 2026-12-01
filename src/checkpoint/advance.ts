@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { GitCheckpointError, messageOf, resultFromError, throwIfAborted, type GitCheckpointResult } from "./errors";
+import { GitCheckpointError, messageOf, preserveAdvanceFailure, resultFromError, throwIfAborted, type CheckpointAdvanceResult, type GitCheckpointResult } from "./errors";
 import { GIT_CHECKPOINT_DESCRIPTOR_FORMAT, GIT_CHECKPOINT_RECORD_FORMAT, SCRATCH_SUBDIR, assertValidDescriptor, checkpointRefForWindow, decodeGitCheckpointRecord, encodeGitCheckpointRecord, isPathSelected, isSafeRelativePath, isSafeWindowId, sameStatIdentity, statIdentityOf, type GitCheckpointDescriptor, type GitCheckpointRecord, type GitCheckpointUntrackedEntry } from "./record";
 import { DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, DEFAULT_TIMEOUT_MS, ZERO_OID_SHA1, ZERO_OID_SHA256, runGit, runGitWithInput, type GitRunSpec } from "./run-git";
 import { assertAuditProofStable, auditRepository, resolveRepo, runAfterInitialAuditHook, type ResolvedRepo } from "./audit";
@@ -66,7 +66,7 @@ export async function advanceGitCheckpoint(
   landedPaths: readonly string[],
   checkpointId: string,
   options: GitCheckpointOptions = {},
-): Promise<GitCheckpointResult<GitCheckpointAdvanceOutcome>> {
+): Promise<CheckpointAdvanceResult<GitCheckpointResult<GitCheckpointAdvanceOutcome>>> {
   const gitPath = options.gitPath ?? "git";
   const spec: GitRunSpec = {
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -74,7 +74,50 @@ export async function advanceGitCheckpoint(
     signal: options.signal,
   };
   let owned: { repo: ResolvedRepo; armId: string; base: string; scratchDir: string } | undefined;
-  let succeeded = false;
+  let publicationUnverified = false;
+  // Set once the composed generation has verified for the first time. From
+  // then on the cleanup boundary re-verifies THIS descriptor, because the
+  // bytes at the generated arm path can be replaced while a later check runs.
+  let publishedComposite: GitCheckpointDescriptor | undefined;
+  // Every failure AFTER the arm is owned runs the existing ownership-gated
+  // cleanup here, so its outcome can never replace (or silently swallow) the
+  // advance result the caller classifies. `verification` says which generation
+  // the failing check was checking: only the composite verification is marked,
+  // so an unmarked ownership refusal is about a parent owner's descriptor/pin.
+  const failed = async (
+    result: CheckpointAdvanceResult<GitCheckpointResult<GitCheckpointAdvanceOutcome>>,
+  ): Promise<CheckpointAdvanceResult<GitCheckpointResult<GitCheckpointAdvanceOutcome>>> => {
+    const generation = owned;
+    if (!generation) return result;
+    // From the start of publication until the composite itself verifies, the
+    // generated arm path is not enough authorization for recursive cleanup: a
+    // digest mismatch there means the bytes at that path are NOT the record
+    // this advance published. Retain pin and record, and carry the uncertainty
+    // alongside the original failure instead of destroying it.
+    if (publicationUnverified) {
+      return { ...result, cleanupUnconfirmed: "cleanup was not confirmed: publication was attempted but the composite owner was not verified; pin and scratch were left untouched" };
+    }
+    return preserveAdvanceFailure(result, async () => {
+      const composite = publishedComposite;
+      let refused: string | undefined;
+      const confirmed = await cleanupAfterFailedArm(
+        gitPath, generation.repo, checkpointId, generation.base, generation.armId, generation.scratchDir, spec,
+        // Past the first composite verification, record proof is required
+        // INSIDE the pin-lock critical section: the bytes at the generated arm
+        // path can be replaced while the lock is being acquired, and the pin
+        // proof alone cannot tell them apart. The check runs uncancelled, so an
+        // abort during the final original-owner reload cannot itself prevent
+        // verifying an otherwise intact composite.
+        composite === undefined ? undefined : async () => {
+          const stillOurs = await loadGitCheckpoint(root, composite, { ...options, signal: undefined });
+          if (stillOurs.status === "ok") return true;
+          refused = `cleanup was not confirmed: the published composite no longer verifies (${stillOurs.reason}); pin and scratch were left untouched`;
+          return false;
+        },
+      );
+      return confirmed ? undefined : refused ?? "owned checkpoint pin or scratch cleanup was not confirmed";
+    });
+  };
 
   try {
     throwIfAborted(spec.signal);
@@ -317,12 +360,13 @@ export async function advanceGitCheckpoint(
     // through publication. A concurrent release/re-arm fails this gate and
     // causes only the new generation to be cleaned up by finally.
     const oldStillValid = await loadGitCheckpoint(root, validDescriptor, options);
-    if (oldStillValid.status !== "ok") return oldStillValid;
+    if (oldStillValid.status !== "ok") return failed(oldStillValid);
 
     // Recheck audited config/flags immediately before publication;
     // worktree/index consistency was sampled immediately above.
     const finalAudit = await auditRepository(gitPath, repo.root, spec);
     assertAuditProofStable(initialAuditProof, finalAudit);
+    publicationUnverified = true;
     await publishRecordDurable(scratchDir, encoded);
     const newDescriptor: GitCheckpointDescriptor = {
       format: GIT_CHECKPOINT_DESCRIPTOR_FORMAT,
@@ -335,25 +379,14 @@ export async function advanceGitCheckpoint(
       digest: createHash("sha256").update(encoded, "utf8").digest("hex"),
     };
     const newLoaded = await loadGitCheckpoint(root, newDescriptor, options);
-    if (newLoaded.status !== "ok") return newLoaded;
+    if (newLoaded.status !== "ok") return failed({ ...newLoaded, verification: "composite" });
+    publicationUnverified = false;
+    publishedComposite = newDescriptor;
     const oldAfterPublish = await loadGitCheckpoint(root, validDescriptor, options);
-    if (oldAfterPublish.status !== "ok") return oldAfterPublish;
+    if (oldAfterPublish.status !== "ok") return failed(oldAfterPublish);
 
-    succeeded = true;
     return { status: "ok", value: { descriptor: newDescriptor } };
   } catch (error) {
-    return resultFromError(error);
-  } finally {
-    if (owned !== undefined && !succeeded) {
-      await cleanupAfterFailedArm(
-        gitPath,
-        owned.repo,
-        checkpointId,
-        owned.base,
-        owned.armId,
-        owned.scratchDir,
-        spec,
-      );
-    }
+    return failed(resultFromError(error));
   }
 }

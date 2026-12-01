@@ -8,11 +8,11 @@
 
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 import { GitCheckpointError, messageOf, resultFromError, truncateDetail, type GitCheckpointResult } from "./errors";
 import { isSafeRelativePath } from "./record";
-import { runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
+import { isSettledGitIndexCorruption, runGit, runGitWithInput, type GitRunOutput, type GitRunSpec } from "./run-git";
 import type { GitCheckpointOptions } from "./types";
 
 // ── Repository resolution and safety audit ───────────────────────────────────
@@ -21,6 +21,12 @@ export interface ResolvedRepo {
   root: string;
   gitDir: string;
   liveIndexPath: string;
+}
+
+/** A Git syntax refusal naming this root's own repository config. */
+export function isMalformedRootGitConfigDiagnostic(root: string, stderr: string): boolean {
+  const match = /^fatal: bad config line \d+ in file ([^\r\n]+)$/u.exec(stderr.replace(/\r?\n$/u, ""));
+  return match !== null && resolve(root, match[1]!) === join(root, ".git", "config");
 }
 
 export async function resolveRepo(
@@ -40,6 +46,9 @@ export async function resolveRepo(
       status: "unsupported",
       reason: "not_a_git_repository",
       detail: truncateDetail(out.stderr || `git rev-parse exit ${out.code}`),
+      ...(out.code === 128 && out.stdout.length === 0 && isMalformedRootGitConfigDiagnostic(rootAbs, out.stderr)
+        ? { repositoryDiscoveryFailure: "git_config_invalid" as const }
+        : {}),
     };
   }
   // Canonicalize both sides: tmp directories may sit behind symlinks
@@ -208,7 +217,12 @@ export async function auditRepository(
     return resultFromError(error);
   }
   if (listOut.code !== 0 || listOut.stderr.trim().length > 0) {
-    return { status: "failed", reason: "git_warning", detail: truncateDetail(listOut.stderr || `git ls-files exit ${listOut.code}`) };
+    const corruptIndex = isSettledGitIndexCorruption(listOut);
+    return {
+      status: "failed", reason: "git_warning",
+      detail: truncateDetail(listOut.stderr || `git ls-files exit ${listOut.code}`),
+      ...(corruptIndex ? { evidenceUnavailableStage: "capture_integrity" as const } : {}),
+    };
   }
   const trackedPaths: Array<{ path: string; mode: string }> = [];
   for (const record of listOut.stdout.toString("utf8").split("\0")) {
@@ -218,7 +232,10 @@ export async function auditRepository(
     const meta = record.slice(0, firstTab);
     const path = record.slice(firstTab + 1);
     if (!isSafeRelativePath(path)) {
-      return { status: "failed", reason: "git_warning", detail: `unsafe tracked path from ls-files: ${JSON.stringify(path)}` };
+      return {
+        status: "failed", reason: "git_warning", detail: `unsafe tracked path from ls-files: ${JSON.stringify(path)}`,
+        ...(isSafeRelativePath(path.replaceAll("\uFFFD", "_")) ? { evidenceUnavailableStage: "capture_integrity" as const } : {}),
+      };
     }
     const fields = meta.split(" ");
     const flag = fields[0] ?? "";

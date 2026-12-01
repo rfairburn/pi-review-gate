@@ -218,6 +218,7 @@ class RosterNegotiationTest {
                 RosterWire.NATIVE_NAME_CAPABILITY,
                 RosterWire.NATIVE_AVAILABILITY_CAPABILITY,
                 RosterWire.CREATE_WORKSPACE_CAPABILITY,
+                RosterWire.CALLBACK_HEALTH_CAPABILITY,
             ),
             RosterWire.KNOWN_OPTIONAL_CAPABILITIES,
         )
@@ -225,5 +226,48 @@ class RosterNegotiationTest {
         for (capability in RosterWire.KNOWN_OPTIONAL_CAPABILITIES) {
             assertTrue(capability != RosterWire.REQUIRED_CAPABILITY, "an optional capability must not be the baseline")
         }
+    }
+
+    @Test
+    fun `callback health is a known optional capability with no dependency`() {
+        assertEquals("roster-callback-health-v1", RosterWire.CALLBACK_HEALTH_CAPABILITY)
+        assertTrue(RosterWire.KNOWN_OPTIONAL_CAPABILITIES.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY))
+        // Alone, it is negotiated and its acknowledgement holds every dependency.
+        assertTrue(RosterWire.dependenciesHold(listOf(RosterWire.CALLBACK_HEALTH_CAPABILITY)))
+        assertEquals(
+            RosterNegotiation.Accepted(RosterWire.MAJOR, RosterWire.MINOR, listOf(RosterWire.CALLBACK_HEALTH_CAPABILITY)),
+            RosterProtocol.negotiateHello(
+                RosterFrame.Hello(
+                    RosterWire.SERVICE,
+                    RosterWire.MAJOR,
+                    RosterWire.MINOR,
+                    listOf(RosterWire.REQUIRED_CAPABILITY, RosterWire.CALLBACK_HEALTH_CAPABILITY),
+                ),
+            ),
+        )
+        val offered = listOf(RosterWire.REQUIRED_CAPABILITY, RosterWire.CALLBACK_HEALTH_CAPABILITY)
+        assertEquals(
+            RosterAckVerdict.Accepted(RosterWire.MINOR, offered),
+            RosterProtocol.reviewHelloAck(
+                RosterFrame.HelloAck(RosterWire.SERVICE, RosterWire.MAJOR, RosterWire.MINOR, offered),
+                offered,
+            ),
+        )
+        // A legacy owner that never acknowledges it is still accepted.
+        assertEquals(
+            RosterAckVerdict.Accepted(RosterWire.MINOR, listOf(RosterWire.REQUIRED_CAPABILITY)),
+            RosterProtocol.reviewHelloAck(
+                RosterFrame.HelloAck(RosterWire.SERVICE, RosterWire.MAJOR, RosterWire.MINOR, listOf(RosterWire.REQUIRED_CAPABILITY)),
+                offered,
+            ),
+        )
+        // An acknowledgement of it that this side never offered is a protocol violation.
+        assertEquals(
+            RosterAckVerdict.Refused(RosterWireErrorCode.PROTOCOL_VIOLATION),
+            RosterProtocol.reviewHelloAck(
+                RosterFrame.HelloAck(RosterWire.SERVICE, RosterWire.MAJOR, RosterWire.MINOR, offered),
+                listOf(RosterWire.REQUIRED_CAPABILITY),
+            ),
+        )
     }
 }

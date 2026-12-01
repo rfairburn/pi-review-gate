@@ -40,6 +40,10 @@ export async function dispatchModelDelivery(input: {
   delivery: PendingModelDelivery;
   persist: () => void | Promise<void>;
   deliver: () => Promise<boolean>;
+  /** Ownership re-checked after the `dispatching` record is persisted. A caller
+   * whose originating context (a review window, say) no longer exists cancels
+   * the record instead of sending stale content the model was never asked for. */
+  canDeliver?: () => boolean;
 }): Promise<boolean> {
   if (input.delivery.status === "delivered") return true;
   if (input.delivery.status === "cancelled") return false;
@@ -50,6 +54,16 @@ export async function dispatchModelDelivery(input: {
   input.delivery.dispatchStartedAt = new Date().toISOString();
   input.delivery.diagnostic = undefined;
   await input.persist();
+  // Persisting `dispatching` yields. Nothing has been handed to the transport
+  // yet, so a caller that lost its context in that window cancels the record —
+  // never an `uncertain` dispatch, and never a send.
+  if (input.canDeliver && !input.canDeliver()) {
+    input.delivery.status = "cancelled";
+    input.delivery.dispatchStartedAt = undefined;
+    input.delivery.diagnostic = "The originating review window changed before dispatch.";
+    await input.persist();
+    return false;
+  }
   try {
     const delivered = await input.deliver();
     if (delivered) {

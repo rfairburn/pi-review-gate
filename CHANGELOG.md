@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.351]
+## [0.1.0-dev.360]
 
 ### Tests
 
@@ -25,6 +25,191 @@ dates.
   row's redraw reports `bg tasks 1` while the task is active and `bg tasks 0`
   after it settles and its completion reaches the fixture inbox, without
   another provider turn. No product behavior changed.
+
+## [0.1.0-dev.359]
+
+### Changed
+
+- **The Android session card shows callback-delivery health (Refs #822):** a
+  row whose owner reports a degraded callback-delivery episode now shows the
+  same line on the Android card that the desktop card shows: `callbacks down`,
+  then `callbacks down · N missed` (capped at `9999+`), directly under the
+  background counts and above the activity line. The `callbacks` label stays
+  neutral and the value is painted in the same red as a busy background count.
+  The line disappears when the owner's metadata clears the episode, and a row
+  without the fact, including every row from an older owner that does not
+  offer it, shows the card exactly as before. While the episode lasts, Show
+  details also lists a `Callback delivery` fact with the exact number of
+  missed events, uncapped and including zero (`down · 0 missed`), beneath the
+  still-visible capped line; it clears together with the line. The card's
+  other content, other details, actions, and input are unchanged.
+
+## [0.1.0-dev.358]
+
+### Fixed
+
+- **Execute subtasks after Git/raw transitions (#875):** a fresh task can capture
+  and review the live workspace after a proven same-root transition, such as a
+  clone into `.` or the loss of local Git metadata. Parent evidence stays
+  untouched; unverified transitions still fail closed. Continuation, force-merge,
+  and ordinary review and landing checks are unchanged. Fresh dispatch compares
+  canonical Windows paths and retains verified workspace identity across selective
+  parent checkpoint advances. Native Windows CI runs the real clone regression.
+
+## [0.1.0-dev.357]
+
+### Fixed
+
+- **The static shell-lint stage on native Windows (#845):** the `check:static`
+  stage was the package-script fragment `shellcheck scripts/*.sh`, and npm runs
+  package scripts through `cmd.exe` on Windows, which never expands a glob:
+  ShellCheck received the literal `scripts/*.sh` and exited 2, so every native
+  Windows run failed the static gate while linting no shell script at all, and
+  the docs validation behind it never ran. The stage is now
+  `node scripts/check-shell.cjs`, which enumerates the same flat, non-hidden
+  `scripts/*.sh` set from its own location (so the stage is independent of the
+  invocation cwd), launches `shellcheck` with an explicit argv and no shell,
+  forwards its diagnostics, and forwards its numeric exit status. POSIX output
+  is unchanged. Windows uses ShellCheck's UTF-8 `json1` format to preserve
+  findings and suggested fixes when the TTY formatter would fail to encode
+  them. A missing `shellcheck`, a signal-killed run, or a script set with no
+  match fails closed with a clear message. `.gitattributes` now pins
+  `*.sh` to `eol=lf`, so a Windows checkout with `core.autocrlf=true` keeps the
+  LF bytes these shipped scripts carry instead of handing ShellCheck CRLF copies
+  it reports as `SC1017` (literal carriage return) on every line. Linux CI lints
+  the same scripts with the same arguments and gate; no workflow, CI job, or
+  shell-script content changed.
+
+## [0.1.0-dev.356]
+
+### Tests
+
+- **Claude transcript replacement fixtures run in native Windows CI (#844):**
+  the Ready and exact-census withdrawal tests and the stale title hydration
+  no-publish test install a distinct transcript without renaming over an open
+  file on Windows. Their withdrawal, recovery, and no-publish assertions and
+  production behavior are unchanged.
+
+## [0.1.0-dev.355]
+
+### Fixed
+
+- **A Claude conversation title persisted below the run's own `Stop` barrier is no
+  longer skipped (Refs #872):** the owned-run Claude observer reads its bound
+  transcript from a byte barrier taken when this run's root `Stop` is admitted, so a
+  row that begins below that barrier can never be shown to belong to the turn being
+  closed. That rule is what keeps an older turn's summary from closing a newer one,
+  and it was also serving as a floor for the conversation's TITLE: the provider
+  starts its own title request when a turn begins, so a generated-title row can be
+  appended after this host's last scanned byte and still land before the `Stop` it
+  is admitted under — and when the one watcher notification for that append is
+  delivered only after the whole Stop pass, the row sits strictly below the barrier,
+  no status window ever starts that early, and the title is lost with no source gap
+  and a normal `Ready`. That same boundary now hands exactly those already-written
+  bytes to the title lane alone, through the one bounded, scope-fenced metadata read
+  that already hydrates an existing conversation's recorded title. No status reader
+  changes: the barrier, the scan cursor, the armed pass, and every published axis
+  stay as they were, and a summary below the barrier stays exactly as inadmissible.
+  Because those skipped bytes may hold a custom title, the claim that this file's
+  last custom row is known is dropped until verified coverage runs THROUGH them:
+  spans that touch, from the file's first record up to the highest barrier still
+  owed, accepted in any completion order. So a generated title above the barrier
+  never transiently outranks a custom title sitting in the skipped bytes, not even
+  when an older whole-file title read finishes after the gap. Only complete records
+  are claimed, so a row the provider was still appending is never part of a proof —
+  and never a reason to discard the bytes a read did parse below the barrier. And a
+  `Stop` whose sizing is contradicted by the file this run scanned arms no title read
+  at all: a replacement behind the same path is followed by the title lane's own
+  fenced read on a later real boundary, never adopted from that one fresh stat, and a
+  replacement's bounded tail never counts as coverage on the proof the replaced file
+  earned. Confirmed on an owned Linux fixture that appends
+  the provider's own generated-title row to the exact bound transcript with a late
+  watcher notification; the last working build, the exact Claude Code version, and
+  whether every affected run persisted a title are still unestablished in #872, so
+  this closes one evidenced missed-title path rather than the whole report.
+
+## [0.1.0-dev.354]
+
+### Changed
+
+- **A lost subtask callback sender is disclosed instead of failing silently
+  (#822):** when a native Claude or Codex row's callback sender stopped working
+  mid-session, task outcomes and Watch checkpoints stopped triggering turns and
+  nothing said so. The model and the human found out only by inspecting tasks.
+  The host now treats it as a degraded episode:
+  - It starts when a managed tool call finds the sender missing after it had
+    worked, or when an event is positively not delivered.
+  - The row's session card shows `callbacks down` under its background
+    counts, then `callbacks down · N missed`, in the same red as a busy
+    activity count. It reaches remote viewers through a new negotiated
+    `roster-callback-health-v1` roster capability; a viewer that doesn't
+    offer it receives exactly the rows it received before. Every managed
+    or session tool result in that conversation ends with a short notice: when
+    delivery stopped, its reason code, how many events were missed, and to use
+    `SubtasksInspect`.
+  - A later send that reaches the conversation ends the episode, as does a
+    missing sender coming back. A sender that is merely still current never
+    clears an episode in which one of its sends failed. The card line then
+    clears, and the next tool result says once how many events were missed.
+  - Each undelivered or uncertain event, and each episode's start and end, is
+    recorded in the private diagnostics log under a new `callback-delivery`
+    category. Records carry fixed reason codes, such as why the Claude inbox
+    binding ended or which Codex sender check failed, plus counts and times
+    only.
+
+  Nothing is queued, resent, or summarized, and no fallback channel was added.
+  An uncertain send is never counted as missed. A launch that never had a
+  working sender only logs its failures.
+
+## [0.1.0-dev.353]
+
+### Fixed
+
+- **A dropped Windows Claude callback sender repairs itself without a new
+  session start (#839):** on native Windows, a callback send that the custody
+  supervisor answered `PEER` (the inbox server was not proved to be the child at
+  write time) or an uncertain `UNKNOWN` write ended the row's sender, and the row
+  stayed without `SubtasksWatch` callbacks until Claude Code happened to fire
+  another root `SessionStart`. The host now asks the supervisor to re-prove the
+  binding with a new control-only `REOFFER` command. The supervisor keeps a
+  separate copy of the bound record from the last `BIND`, re-proves the live
+  child and that the retained inbox endpoint's server is the same child (it opens
+  the pipe and closes it without writing), and re-announces the same session as a
+  fresh candidate, which the host binds through the normal `BIND`. The repair
+  binds only the exact candidate its `REOFFER` announced, credited after the
+  `REOFFER` and for the same live conversation. A root start never binds that
+  re-announcement, and a root start accepted while the repair is still in
+  progress (even with its `BIND` already written) ends the repair before it
+  publishes a sender. Only a sender minted from a hook-paired bind can be
+  repaired this way; repairs are limited to 2 per conversation and 4 per run,
+  at least one correlation window apart. `CUSTODY`,
+  `STALE`, unsettled writes, timeouts, and transport failures still end the
+  sender, and a `REOFFER` that is refused or answered `STALE` falls back to the
+  previous `DROP`.
+
+## [0.1.0-dev.352]
+
+### Fixed
+
+- **Review checkpoint failures (#803):** when review snapshot evidence is
+  unavailable, the gate warns and honors the Tools-only fallback setting
+  instead of throwing. Checkpoint cleanup failures no longer discard a valid
+  review. Recovery and landing still require their own verification.
+- **Git/raw review transitions (#758):** a raw review window can still compare
+  against its original snapshot if Git appears. If the Git before-state is lost,
+  the gate records and warns about the gap. A later file snapshot covers only
+  subsequent work.
+
+## [0.1.0-dev.351]
+
+### Changed
+
+- **Orchestration check-ins are optional, not discouraged (#864):** shipped
+  guidance now says notifications make polling optional, and that explicitly
+  rearming one-shot watches and inspecting at intervals are normal. Steer when
+  findings warrant it, not because someone checked in. The foreground advice
+  is about blocking sleeps and loops; watch mechanics and notification delivery
+  are unchanged.
 
 ## [0.1.0-dev.350]
 

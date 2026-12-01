@@ -45,9 +45,9 @@ and does not by itself block an otherwise admissible new start. The accepted
 duplicate risk is disclosed, not hidden: because that legacy group's original
 submitted identity is unavailable, an identical new start can duplicate its
 still-active work; the new start is not proven distinct or safe. A blocked
-`SubtasksInspect` takes no new snapshot; there is no need to poll when event-driven
-completion notifications provide the signal, and a decision-relevant, one-shot
-`SubtasksWatch` callback remains available. A purposeful status check is fine.
+`SubtasksInspect` takes no new snapshot; event-driven completion notifications mean
+polling is unnecessary rather than forbidden, and a `SubtasksWatch` checkpoint remains
+available whenever a future look would be useful. A purposeful status check is fine.
 
 This is a native Pi extension-hook guard in the primary and Pi executor
 runtimes. It does not intercept calls made by an external API harness or wrapper
@@ -145,13 +145,14 @@ per operation: `SubtasksStart`, `SubtasksAdd`, `SubtasksInspect`, `SubtasksWatch
   concise task-scoped diagnostic with a bounded navigation hint and never other
   executions' state — and `/subtasks` and `/subtasks-view` show all groups and
   active tasks.
-- `SubtasksWatch` optionally arms one future checkpoint for an active execution.
+- `SubtasksWatch` optionally arms a future checkpoint for an active execution.
   It returns immediately, replaces any prior watch for that execution, and wakes
   once with active-task state, timing, recent activity, executor identity, and
   available controls if work is still active at the deadline. An earlier
-  completion, failure, conflict, or recovery notification cancels the watch;
-  another checkpoint must be explicitly rearmed, so this never becomes a polling
-  loop or recurring heartbeat.
+  completion, failure, conflict, or recovery notification cancels the watch, and
+  it fires at most once, so rearm it whenever another check would be useful.
+  Arming watch after watch on a cadence is ordinary supervision of long-running
+  work, not something the guidance discourages.
 
 User analogs are available as `/subtasks` and the `/subtask-*` commands for inspect,
 add, steer, interrupt, force-merge, and mark-clean. The commands that accept explicit
@@ -652,13 +653,15 @@ rescoping preserves completed work and accepted invariants.
 
 **Foreground responsiveness and monitoring.** Keep the foreground available for
 interaction and useful work. Prefer a background shell/task with its completion
-signal, a one-shot `SubtasksWatch` checkpoint, callbacks, or proactive
-completion/failure/conflict notifications over a foreground `sleep 300` or a
-long polling loop. There is no need to poll when those notifications provide the
-signal; a purposeful status check or background monitor is appropriate when it
-supplies information that waiting blindly would not, and harmless monitoring
-alone is not a reason to correct or steer a worker. Responsibility for
-completion, failures, validation, review, and CI remains unchanged.
+signal, a `SubtasksWatch` checkpoint, callbacks, or proactive
+completion/failure/conflict notifications over a foreground `sleep 300` or
+another long blocking loop that stops interaction and other useful work. There
+is no need to poll when those notifications provide the signal — that is effort
+saved, not a limit on supervision: periodic `SubtasksInspect` checks, background
+monitors, and rearmed watch checkpoints are ordinary supervision, and a
+check-in alone is never a reason to correct or steer a worker. Steering follows
+what you observe, not the fact that you looked. Responsibility for completion,
+failures, validation, review, and CI remains unchanged.
 
 **Representative scenarios.** The deterministic checks in this repository
 validate that the policy is present on the shipped surfaces and that the
@@ -683,17 +686,19 @@ evaluations of the intended behavior:
 7. *Positive:* justified controlled overlap with an integration order, resolved
    so both accepted intents survive and the combined result is validated.
 8. *Positive:* reassessment based on observed lack of progress or review churn,
-   without a foreground polling loop occupying the interactive turn or automatic
+   without a foreground blocking loop occupying the interactive turn or automatic
    time-limit cancellation.
 9. *Positive:* legitimate waiting when nothing useful is ready or user authority
    or answers are required.
 10. *Positive:* a background shell/task with its completion signal, callback, or
-    one-shot `SubtasksWatch` checkpoint instead of a foreground `sleep 300` or a
-    long polling loop.
-11. *Positive:* a purposeful status check or harmless watch/monitor that informs
-    a decision, with no correction solely for checking status.
-12. *Negative:* a foreground sleep or long polling loop that blocks interaction
-    when background work plus a completion signal would meet the need.
+    `SubtasksWatch` checkpoint instead of a foreground `sleep 300` or another
+    long blocking loop.
+11. *Positive:* a status check, background monitor, or rearmed watch checkpoint
+    on a cadence that informs a decision, with no correction or steering solely
+    for checking in.
+12. *Negative:* a foreground sleep or long blocking loop that stops interaction
+    and other useful work when background work plus a completion signal would
+    meet the need.
 
 ### Harness worker contract
 
@@ -760,6 +765,29 @@ session runs below a Git repository's top level, its parent checkpoint still
 covers the whole repository. Starting a same-workspace execute subtask verifies
 that top-level checkpoint before private capture; this does not change the
 session or worker cwd, or the delegated capture and landing target.
+
+A same-workspace execute subtask can also start after the checkpoint *format*
+changes under an already-open review window: a raw (non-Git) window armed in an
+empty workspace that was then cloned into, or a Git window whose own `.git` left
+the workspace root. The task still captures the live workspace at dispatch and
+receives the files as they exist then — never bytes or Git mode from the older
+parent checkpoint — and its own review and landing behavior is unchanged. That
+checkpoint stays parent provenance and is left untouched, and it is never
+counted as reviewed: with Git lost, its before-state is unavailable at that root;
+with Git gained, the raw checkpoint remains usable for ordinary primary
+comparison. What changes is only that such a before-state cannot authorize
+selective parent advancement, so the fresh task is not eligible for it and its
+landed diff stays in the parent's review window. Only a positively proven
+same-root transition does this; corrupt, foreign, damaged, or unverified owners
+still fail admission before capture, each distinct owner is checked on its own
+terms, and continuation, force-merge, landing-boundary, and primary-settlement
+behavior is unchanged.
+
+Admission checks that the owners' proofs agree on the workspace directory and
+rechecks the Git metadata bound by a raw-to-Git proof after final discovery.
+The Git-loss proof establishes absence, not the integrity of the absent
+checkpoint. These checks bound admission; they do not lock the workspace for
+the later capture.
 
 When capture rejects one source entry before any worker starts — a non-ignored
 untracked file that pushes the total over `maxSnapshotBytes`, an unsupported
@@ -1224,9 +1252,10 @@ identifies the landed paths and every sibling that has not landed; only the
 final event invites aggregate verification. Completion, failure, meaningful
 state changes, and workspace conflicts are delivered proactively, so there is no
 need to poll when those notifications provide the signal. A purposeful
-`SubtasksInspect` or background monitor is supported and can be appropriate; keep
-waiting or repeated monitoring in the background instead of a foreground sleep or
-long polling loop.
+`SubtasksInspect` check or background monitor is supported and can be
+appropriate, including on a cadence; keep the waiting itself out of the
+foreground rather than tying up the interactive turn with a sleep or another
+long blocking loop.
 
 **Compact expandable presentation:** the extension's automatic notification
 messages render through one shared, presentation-only expansion core (the same

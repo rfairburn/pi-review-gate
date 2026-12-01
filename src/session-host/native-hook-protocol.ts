@@ -212,6 +212,7 @@ export const NATIVE_HOOK_EVENT_NAMES = Object.freeze([
   "PreToolUse",
   "PostToolUse",
   "PostToolUseFailure",
+  "PreCompact",
   "Stop",
   "StopFailure",
   "SubagentStart",
@@ -354,6 +355,8 @@ export interface NativeHookEventMetadata {
   prompt_id?: string;
   turn_id?: string;
   source?: string;
+  /** Claude PreCompact only: no compaction instructions or transcript content. */
+  trigger?: "auto" | "manual";
   reason?: string;
   tool_name?: string;
   tool_use_id?: string;
@@ -548,6 +551,7 @@ const METADATA_TEXT_LIMITS: Readonly<
     Exclude<
       keyof NativeHookEventMetadata,
       "hook_event_name"
+      | "trigger"
       | "background_counts"
       | "background_members"
       | "background_unidentified_kinds"
@@ -572,6 +576,7 @@ const METADATA_TEXT_LIMITS: Readonly<
 
 const METADATA_KEYS: ReadonlySet<string> = new Set([
   ...Object.keys(METADATA_TEXT_LIMITS),
+  "trigger",
   "background_counts",
   "background_members",
   "background_unidentified_kinds",
@@ -903,14 +908,25 @@ function projectRejectedSnapshotBoundary(
  * `background_started` is derived only from a `PostToolUse` result that actually
  * launched background work.
  */
-export function sanitizeNativeHookProviderInput(value: unknown): NativeHookProviderInputResult {
+export function sanitizeNativeHookProviderInput(
+  value: unknown,
+  backend: NativeCliBackend = "claude",
+): NativeHookProviderInputResult {
   if (!isRecord(value)) return { ok: false, reason: "input-invalid" };
   const name = value.hook_event_name;
   if (typeof name !== "string") return { ok: false, reason: "input-invalid" };
-  if (!isNativeHookEventName(name)) return { ok: false, reason: "unsupported-hook" };
+  if (!isNativeHookEventName(name) || (name === "PreCompact" && backend !== "claude")) {
+    return { ok: false, reason: "unsupported-hook" };
+  }
   const metadata: { -readonly [Key in keyof NativeHookEventMetadata]: NativeHookEventMetadata[Key] } = {
     hook_event_name: name,
   };
+  // An unusable trigger supplies no compaction proof, not a loss of the hook
+  // lane. Forward the still-valid envelope so it can displace a pending match.
+  if (name === "PreCompact" && Object.prototype.hasOwnProperty.call(value, "trigger")
+    && (value.trigger === "auto" || value.trigger === "manual")) {
+    metadata.trigger = value.trigger;
+  }
   for (const [key, limit] of Object.entries(METADATA_TEXT_LIMITS) as [keyof typeof METADATA_TEXT_LIMITS, number][]) {
     if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
     const field = value[key];
@@ -1101,7 +1117,9 @@ function parseEventFrame(value: Record<string, unknown>): NativeHookEventFrame |
   // The optional inbox attachment never decides whether the ordinary event is
   // admitted: every base field above and below keeps its strict validation, and
   // a malformed attachment is simply not stored by the decoder (no candidate).
-  const selected = sanitizeNativeHookProviderInput(value);
+  if (Object.prototype.hasOwnProperty.call(value, "trigger")
+    && (value.hook_event_name !== "PreCompact" || (value.trigger !== "auto" && value.trigger !== "manual"))) return undefined;
+  const selected = sanitizeNativeHookProviderInput(value, backend);
   if (!selected.ok) return undefined;
   // The Claude restoration identity proof is the only consumer of `cwd`. The
   // relay frames whatever the shared selection produced, so a Codex frame may
@@ -1267,6 +1285,7 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       prompt_id,
       turn_id,
       source,
+      trigger,
       reason,
       tool_name,
       tool_use_id,
@@ -1288,6 +1307,7 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       ...(prompt_id === undefined ? {} : { prompt_id }),
       ...(turn_id === undefined ? {} : { turn_id }),
       ...(source === undefined ? {} : { source }),
+      ...(trigger === undefined ? {} : { trigger }),
       ...(reason === undefined ? {} : { reason }),
       ...(tool_name === undefined ? {} : { tool_name }),
       ...(tool_use_id === undefined ? {} : { tool_use_id }),

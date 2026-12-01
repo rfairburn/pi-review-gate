@@ -15,6 +15,16 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.367]
+
+### Fixed
+
+- **Claude foreground during automatic compaction (part of #770):** keep a known
+  idle or running status and its activity label across a matched automatic compact
+  boundary on the same owned transcript. Manual compaction does not carry
+  foreground status. If a newer prompt was missed, an unrelated `Stop` cannot
+  report `Ready`; the next accepted prompt restores normal tracking.
+
 ## [0.1.0-dev.366]
 
 ### Fixed

@@ -6924,16 +6924,25 @@ export class InstanceManager {
 		run: OwnedNativeStatusRun,
 		event: NativeHookEvent,
 	): void {
-		// Every delivery ends any earlier root-start fact of the Claude inbox slot
-		// (#682), whatever path it takes below: it never backs a later announcement.
+		// PreCompact is status evidence only, never an inbox, MCP scope, or
+		// review edge. All other deliveries keep the existing inbox ordering.
+		const preCompact = event?.hook_event_name === "PreCompact";
 		const inbox = run.claudeInbox;
-		if (inbox !== undefined) {
+		if (inbox !== undefined && !preCompact) {
 			inbox.pendingRootStart = undefined;
 		}
 		if (run.retired || record.nativeStatusRun !== run || this.#records.get(record.id) !== record) {
 			return;
 		}
 		if (event === null || typeof event !== "object" || event.backend !== run.backend) {
+			return;
+		}
+		if (preCompact) {
+			try {
+				run.observer?.acceptHook(event);
+			} catch {
+				this.#retireNativeStatusObserver(record, run);
+			}
 			return;
 		}
 		// Before the initial proof, an authenticated root PreToolUse for this server

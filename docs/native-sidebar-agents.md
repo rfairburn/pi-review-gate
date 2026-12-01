@@ -649,7 +649,8 @@ Genuine holes in the ledger withdraw exactly as described below.
 
 **Claude Code: what the observer states.** The armed event set is `SessionStart`,
 `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
-`PostToolUseFailure`, `Stop`, `StopFailure`, `SubagentStart`, and `SubagentStop`.
+`PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`, `SubagentStart`, and
+`SubagentStop`.
 
 - A question is a **request lifecycle**: a `PreToolUse` for the question tool
   opens a request and a matching `Post*` closes it. `Pre` means a question was
@@ -682,6 +683,19 @@ Genuine holes in the ledger withdraw exactly as described below.
   root. Trailing assistant and tool-result rows before a terminal summary belong
   to the finishing turn; newer work after that terminal boundary can withdraw
   its Ready claim.
+- **Automatic compaction** can carry an already-known idle or running foreground
+  (and its activity label) through the same root session's `SessionStart(source:
+  compact)`. This needs a matching `PreCompact(trigger: auto)` on the same bound
+  transcript with unchanged file identity and no observed truncation. The observer
+  recognizes the transcript-only summary only after that pair and the matching
+  automatic compact boundary; it still reads intervening records, including any
+  genuine newer prompt. Manual, missing, or unmatched proof does not preserve the
+  claim, and a source gap cannot restore it. This is observation only: `PreCompact`
+  carries only the existing bounded metadata and the `auto`/`manual` trigger.
+  Compaction neither proves a turn ended nor carries a stopped-on-input claim.
+  If the transcript shows a newer prompt that the hook observer missed, an
+  ordered `Stop` summary alone cannot identify the turn that ended. The next
+  accepted prompt re-establishes the binding for terminal confirmation.
 - Task and shell counts are a **live membership census of that run**, not only a
   turn-boundary reading. One per-run ledger holds the active set, and it starts only
   on evidence that can vouch for it — this host's own launch of that provider child

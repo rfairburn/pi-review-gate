@@ -766,6 +766,29 @@ covers the whole repository. Starting a same-workspace execute subtask verifies
 that top-level checkpoint before private capture; this does not change the
 session or worker cwd, or the delegated capture and landing target.
 
+A same-workspace execute subtask can also start after the checkpoint *format*
+changes under an already-open review window: a raw (non-Git) window armed in an
+empty workspace that was then cloned into, or a Git window whose own `.git` left
+the workspace root. The task still captures the live workspace at dispatch and
+receives the files as they exist then — never bytes or Git mode from the older
+parent checkpoint — and its own review and landing behavior is unchanged. That
+checkpoint stays parent provenance and is left untouched, and it is never
+counted as reviewed: with Git lost, its before-state is unavailable at that root;
+with Git gained, the raw checkpoint remains usable for ordinary primary
+comparison. What changes is only that such a before-state cannot authorize
+selective parent advancement, so the fresh task is not eligible for it and its
+landed diff stays in the parent's review window. Only a positively proven
+same-root transition does this; corrupt, foreign, damaged, or unverified owners
+still fail admission before capture, each distinct owner is checked on its own
+terms, and continuation, force-merge, landing-boundary, and primary-settlement
+behavior is unchanged.
+
+Admission checks that the owners' proofs agree on the workspace directory and
+rechecks the Git metadata bound by a raw-to-Git proof after final discovery.
+The Git-loss proof establishes absence, not the integrity of the absent
+checkpoint. These checks bound admission; they do not lock the workspace for
+the later capture.
+
 When capture rejects one source entry before any worker starts — a non-ignored
 untracked file that pushes the total over `maxSnapshotBytes`, an unsupported
 entry type, or a symlink with an absolute or escaping target — the task fails

@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.358]
+## [0.1.0-dev.359]
 
 ### Changed
 
@@ -29,6 +29,18 @@ dates.
   without the fact, including every row from an older owner that does not
   offer it, shows the card exactly as before. The card's other content,
   details, actions, and input are unchanged.
+
+## [0.1.0-dev.358]
+
+### Fixed
+
+- **Execute subtasks after Git/raw transitions (#875):** a fresh task can capture
+  and review the live workspace after a proven same-root transition, such as a
+  clone into `.` or the loss of local Git metadata. Parent evidence stays
+  untouched; unverified transitions still fail closed. Continuation, force-merge,
+  and ordinary review and landing checks are unchanged. Fresh dispatch compares
+  canonical Windows paths and retains verified workspace identity across selective
+  parent checkpoint advances. Native Windows CI runs the real clone regression.
 
 ## [0.1.0-dev.357]
 

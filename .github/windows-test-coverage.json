@@ -14,6 +14,17 @@
       "triage": "c",
       "reason": "Symlink cases skip on win32 (\"symlink permissions vary on Windows\"); the rest is portable (USERPROFILE is fixture plumbing)."
     },
+    "tests/background-controller-fresh-dispatch-checkpoint-transition.test.ts": {
+      "triage": "a",
+      "reason": "The real same-root clone exercises Git for Windows top-level path spelling against Node realpath before normal controller review and landing.",
+      "nativeCases": ["#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"]
+        }
+      ]
+    },
     "tests/background-controller-interruption-merge.test.ts": {
       "triage": "c",
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."

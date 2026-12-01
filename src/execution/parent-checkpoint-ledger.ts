@@ -23,7 +23,7 @@
  * remains the only caller of its delegation methods for force-merge/mark-clean
  * transactions; wave lifecycle runners consume the same ledger instance.
  */
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import {
@@ -41,12 +41,27 @@ import {
   type ReviewWindow,
   type UnifiedReviewBaseline,
 } from "../state";
-import { advanceGitCheckpoint, compareToGitCheckpoint, loadGitCheckpoint } from "../git-checkpoint";
-import { advanceRawReviewCheckpoint, changedRawCheckpointPaths, releaseReviewCheckpoint, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor } from "../review-checkpoint";
+import { compareToGitCheckpoint, loadGitCheckpoint } from "../git-checkpoint";
+import { advanceParentGitReviewCheckpoint, advanceRawReviewCheckpoint, changedRawCheckpointPaths, freshGitCheckpointWorkspace, freshRawCheckpointGuard, loadReviewCheckpoint, releaseReviewCheckpoint, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type SameRootGitHead } from "../review-checkpoint";
+import { isProvenLostLiveArmedGitCheckpoint } from "../review-checkpoint-transition";
+import { reviewCheckpointGitAbsence } from "../review-checkpoint";
 import { reviewCheckpointDescriptorIdentity, type ExecutionAssociationsSnapshot } from "../session-state";
 import type { BackgroundFaultContext, BackgroundFaultHooks } from "./background-controller";
 import type { LandedReviewStatus } from "./force-merge-salvage";
 import { recordReviewEvidenceNote } from "../evidence";
+import { discoverWaveSource } from "./wave-repository";
+
+/** No-follow identity of an already-canonical workspace directory, or
+ * `undefined` when it cannot be observed at all. */
+async function observeWorkspaceIdentity(dir: string): Promise<{ dev: bigint; ino: bigint } | undefined> {
+  try {
+    const now = await lstat(dir, { bigint: true });
+    if (!now.isDirectory() || now.ino === 0n) return undefined;
+    return { dev: now.dev, ino: now.ino };
+  } catch {
+    return undefined;
+  }
+}
 
 /** A durable session-sidecar save by the serialized writer that owns retirement
  * of every unreferenced checkpoint owner (`ownersRetired`: retirement is that
@@ -118,33 +133,239 @@ export class ParentCheckpointLedger {
    * which paths already differed from EACH verified parent checkpoint. Only
    * path identities are retained; no captured bytes replace checkpoint data. */
   async preTaskParentChanges(sourceRoot: string): Promise<Map<ReviewCheckpointDescriptor, Set<string>>> {
+    return (await this.parentChangeProvenance(sourceRoot, false)).changes;
+  }
+
+  /**
+   * #875: the fresh-execute-dispatch form of the admission guard. Every strict
+   * caller (continuation, force-merge, and the landing-boundary refresh) keeps
+   * `preTaskParentChanges` and its exact refusal behavior; only a fresh task
+   * asks this question, and only so that a legitimate same-root checkpoint
+   * format transition does not fail the task before its own wave base is
+   * captured.
+   *
+   * `undefined` means "a distinct owner's before-state was POSITIVELY proven
+   * unavailable by a genuine same-root format transition": the caller must not
+   * use any guard provenance for selective parent advancement, so the whole
+   * fresh task stays ineligible for it and its landed diff remains ordinary
+   * review-window evidence. That is the only thing a transition can change.
+   *
+   * EVERY distinct owner is still validated on its own terms: a transition for
+   * one owner never masks a corrupt, foreign, unverified, or otherwise refusing
+   * owner, which still throws here and still fails admission before capture.
+   * Nothing is re-armed, re-baselined, released, or reinterpreted, and no owner
+   * or its evidence is discarded to make dispatch succeed.
+   */
+  async admitFreshTaskParentProvenance(
+    sourceRoot: string, signal?: AbortSignal,
+  ): Promise<Map<ReviewCheckpointDescriptor, Set<string>> | undefined> {
+    const admission = await this.parentChangeProvenance(sourceRoot, true, signal);
+    return admission.transition ? undefined : admission.changes;
+  }
+
+  /** Shared guard implementation. `tolerateTransitions` only widens the two
+   * positively-proven same-root transitions; every other outcome, including a
+   * transition that could not be positively proven, keeps the strict refusal. */
+  private async parentChangeProvenance(
+    sourceRoot: string, tolerateTransitions: boolean, signal?: AbortSignal,
+  ): Promise<{ changes: Map<ReviewCheckpointDescriptor, Set<string>>; transition: boolean }> {
     const changes = new Map<ReviewCheckpointDescriptor, Set<string>>();
-    if (await realpath(sourceRoot) !== await realpath(this.env.cwd())) return changes;
+    const canonicalSource = await realpath(sourceRoot);
+    if (canonicalSource !== await realpath(this.env.cwd())) return { changes, transition: false };
+    let observedMode: "git" | "raw" | undefined;
+    let sawDifferentMode = false;
+    let usedTransition = false;
+    let provenHead: SameRootGitHead | undefined;
+    let sawDifferentWorkspace = false;
+    let provenWorkspace: { dev: bigint; ino: bigint } | undefined;
+    const recheckRawMetadata: Array<() => Promise<boolean>> = [];
+    /** Owners whose Git evidence was POSITIVELY PROVEN ABSENT at this root. Their
+     * proof establishes absence, so the closing reload never demands bytes this
+     * admission already accepted as unavailable. */
+    const provenAbsent = new Set<ReviewCheckpointDescriptor>();
+    /** What one successful owner check OBSERVED about the workspace the wave will
+     * read: a successfully compared Git owner saw Git, a successfully compared raw
+     * owner saw non-Git, a proven Git LOSS leaves the root non-Git, and a proven
+     * Git GAIN leaves it Git. Once ANY owner's transition is used, every check
+     * must agree on one mode: proofs earned against incompatible workspace states
+     * are not one admission, because the first owner's unavailable before-state
+     * would name a repository the wave does not capture. A compared owner is
+     * allowed alongside a transition whenever both observed the same mode, and an
+     * admission that uses no transition keeps its ordinary behavior exactly. */
+    const recordMode = (mode: "git" | "raw", transition: boolean): void => {
+      if (observedMode === undefined) observedMode = mode;
+      else if (observedMode !== mode) sawDifferentMode = true;
+      if (transition) usedTransition = true;
+    };
+    /** The directory each check was actually made against, carried across the
+     * whole admission. This records the identity a PROOF established — the
+     * live-arm identity behind a Git-loss proof, the bracketed identity a raw-gain
+     * proof observed — not a later sample of the path, which a replacement
+     * directory could simply inherit. Path equality proves nothing, and an
+     * unobservable path is never treated as agreement. Enforced only when a
+     * transition is used, so ordinary admission is unchanged. */
+    const recordWorkspace = (now: { dev: bigint; ino: bigint } | undefined): void => {
+      if (!now) sawDifferentWorkspace = true;
+      else if (!provenWorkspace) provenWorkspace = now;
+      else if (now.dev !== provenWorkspace.dev || now.ino !== provenWorkspace.ino) sawDifferentWorkspace = true;
+    };
     const window = this.env.state().reviewWindow;
+    const seen = new Set<ReviewCheckpointDescriptor>();
     for (const baseline of [window?.baseline, window?.activeExchange?.baseline]) {
-      if (!baseline || baseline.kind !== "checkpoint" || changes.has(baseline.descriptor)) continue;
+      if (!baseline || baseline.kind !== "checkpoint" || seen.has(baseline.descriptor)) continue;
+      seen.add(baseline.descriptor);
       if (await realpath(baseline.cwd) !== await realpath(sourceRoot)) throw new Error("Parent checkpoint belongs to a different workspace.");
+      // Fresh admission brackets even a merely-compared owner, so a later
+      // transition cannot be justified by a check of a workspace that has since
+      // been replaced. Strict callers keep their existing behavior untouched.
+      if (tolerateTransitions) recordWorkspace(await observeWorkspaceIdentity(canonicalSource));
       if (baseline.descriptor.kind === "git") {
         // A nested session still owns the same workspace, but its Git review
         // checkpoint is rooted at the enclosing repository. Keep the session
         // cwd and repo-relative change paths unchanged; the Git loader checks
         // the descriptor's repository identity before comparison.
         const checkpointRoot = await reviewCheckpointWorkspaceRoot(sourceRoot, baseline.descriptor);
-        const loaded = await loadGitCheckpoint(checkpointRoot, baseline.descriptor.checkpoint);
-        if (loaded.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${loaded.reason} ${loaded.detail ?? ""}`);
+        const descriptor = baseline.descriptor.checkpoint;
+        const loaded = await loadGitCheckpoint(checkpointRoot, descriptor);
+        if (loaded.status !== "ok") {
+          // #875: the loader's own outcome, plus the exact live-arm/local
+          // metadata and workspace-continuity proof, is the only thing that can
+          // turn this into "unavailable parent evidence" instead of a refusal.
+          // The proof never revalidates the absent bytes, so this owner gets no
+          // provenance entry at all: it cannot be advanced, and its evidence is
+          // retained rather than compared or replaced.
+          if (tolerateTransitions
+            && await isProvenLostLiveArmedGitCheckpoint(sourceRoot, descriptor, loaded, signal)) {
+            recordMode("raw", true);
+            provenAbsent.add(baseline.descriptor);
+            // The identity the loss proof itself required: this exact descriptor
+            // object's live arm at this canonical root.
+            const armed = freshGitCheckpointWorkspace(descriptor);
+            recordWorkspace(armed?.root === canonicalSource ? armed : undefined);
+            continue;
+          }
+          throw new Error(`Parent checkpoint guard refused: ${loaded.reason} ${loaded.detail ?? ""}`);
+        }
         const compared = await compareToGitCheckpoint(checkpointRoot, loaded.value.encoded);
         if (compared.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${compared.reason} ${compared.detail ?? ""}`);
         changes.set(baseline.descriptor, new Set([
           ...compared.value.trackedChanges.map((change) => change.path),
           ...compared.value.untrackedChanges.map((change) => change.path),
         ]));
+        if (tolerateTransitions) {
+          recordMode("git", false);
+          recordWorkspace(await observeWorkspaceIdentity(canonicalSource));
+        }
       } else {
-        const compared = await changedRawCheckpointPaths(sourceRoot, baseline.descriptor, { scope: this.env.state().checkpointScope });
-        if (compared.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${compared.reason} ${compared.detail ?? ""}`);
-        changes.set(baseline.descriptor, compared.value);
+        // #875: the fresh path verifies its raw owner once. A positively proven
+        // same-root Git gain makes that owner's before-state unusable for
+        // selective advancement here — it never makes it reviewed, and it never
+        // advances, replaces, or releases the owner. Primary settlement's own
+        // #870 raw-after handling is untouched. Any other outcome keeps the
+        // exact strict guard: one comparison, and its typed refusal.
+        const guard = tolerateTransitions
+          ? await freshRawCheckpointGuard(sourceRoot, baseline.descriptor, { scope: this.env.state().checkpointScope, signal })
+          : null;
+        if (guard) {
+          if (guard.kind === "same-root-git") {
+            recordMode("git", true);
+            if (provenHead !== undefined && (provenHead.kind !== guard.head.kind
+              || (provenHead.kind === "commit"
+                ? guard.head.kind !== "commit" || provenHead.commit !== guard.head.commit
+                : guard.head.kind !== "unborn" || provenHead.ref !== guard.head.ref))) {
+              throw new Error("Parent checkpoint guard refused: Git HEAD changed between owner checks.");
+            }
+            provenHead = guard.head;
+            recordWorkspace(guard.workspace);
+            recheckRawMetadata.push(guard.recheckMetadata);
+            continue;
+          }
+          if (guard.kind === "refused") throw new Error(`Parent checkpoint guard refused: ${guard.reason} ${guard.detail}`);
+          changes.set(baseline.descriptor, guard.changed);
+          recordMode("raw", false);
+          recordWorkspace(await observeWorkspaceIdentity(canonicalSource));
+        } else {
+          const compared = await changedRawCheckpointPaths(sourceRoot, baseline.descriptor, { scope: this.env.state().checkpointScope });
+          if (compared.status !== "ok") throw new Error(`Parent checkpoint guard refused: ${compared.reason} ${compared.detail ?? ""}`);
+          changes.set(baseline.descriptor, compared.value);
+        }
       }
     }
-    return changes;
+    if (usedTransition) {
+      if (sawDifferentMode) throw new Error("Parent checkpoint guard refused: workspace Git mode changed between owner checks.");
+      if (!provenWorkspace || sawDifferentWorkspace) {
+        throw new Error("Parent checkpoint guard refused: a different directory now sits at the verified workspace path.");
+      }
+      // Every owner this admission checked must still load from the state the
+      // transition proof certified, not just the owners that produced a
+      // provenance entry: an owner whose own transition was proven contributed
+      // only its mode and this workspace's identity, exactly like a compared one.
+      // Replacing `.git`, or deleting a raw record between one owner's check and
+      // the next, need not move the workspace inode, so a positive proof would
+      // otherwise mask an independently invalid owner. Reload each against the
+      // same root and the trusted live checkpoint scope it was checked against,
+      // and preserve the loaders' typed refusals. Owners whose Git evidence was
+      // positively proven absent are skipped. This bounds admission; it is no
+      // atomicity guarantee against a writer that acts afterwards.
+      for (const descriptor of seen) {
+        const loaded = descriptor.kind === "git"
+          ? provenAbsent.has(descriptor) ? undefined
+            : await loadGitCheckpoint(canonicalSource, descriptor.checkpoint, { signal })
+          : await loadReviewCheckpoint(sourceRoot, descriptor, { scope: this.env.state().checkpointScope, signal });
+        if (loaded && loaded.status !== "ok") {
+          throw new Error(`Parent checkpoint guard refused: ${loaded.reason} ${loaded.detail ?? ""}`);
+        }
+      }
+      // Closing consistency check, made with the same wave discovery the capture
+      // itself performs: the proven mode must still be the mode this workspace
+      // presents, the capture boundary must still be this exact directory, and
+      // HEAD must still resolve to the state the Git integrity probe verified.
+      // It supplements the per-owner checkpoint proofs, never replaces them, and
+      // it makes no atomicity claim — wave capture stays an independent live read
+      // that can still see a later change.
+      const source = await discoverWaveSource(sourceRoot, signal).catch((error: unknown) => {
+        throw new Error(`Parent checkpoint guard refused: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      const headMatches = provenHead === undefined
+        || (provenHead.kind === "commit"
+          ? source.headCommit === provenHead.commit && !source.headUnborn
+          : source.headUnborn);
+      // Git for Windows can spell the same top level with forward slashes.
+      const captureRoot = await realpath(source.captureRoot).catch(() => undefined);
+      if (source.requestedCwd !== canonicalSource || captureRoot !== canonicalSource
+        || source.isGit !== (observedMode === "git") || !headMatches) {
+        throw new Error("Parent checkpoint guard refused: wave source no longer matches the verified workspace transition.");
+      }
+      // Discovery's own result is a snapshot taken before its awaited steps
+      // finished. An admission that proved Git ABSENT re-runs the strict absence
+      // probe now: the workspace path and inode say nothing about whether `.git`
+      // reappeared underneath the proof.
+      if (provenAbsent.size > 0) {
+        const absence = await reviewCheckpointGitAbsence(sourceRoot).catch(() => undefined);
+        if (signal?.aborted || absence?.kind !== "absent" || absence.root !== canonicalSource) {
+          throw new Error("Parent checkpoint guard refused: Git absence no longer holds at the verified workspace.");
+        }
+      }
+      // Recheck the effective HEAD, object view, and index after discovery.
+      for (const recheck of recheckRawMetadata) {
+        if (!await recheck()) {
+          throw new Error("Parent checkpoint guard refused: verified Git metadata changed before admission completed.");
+        }
+      }
+      // Discovery is itself an awaited read of the live workspace: the directory
+      // proven across the owner checks must still be the one sitting here.
+      const settled = await observeWorkspaceIdentity(canonicalSource);
+      // The canonical path alone is not what capture resolves. A default execution
+      // target keeps the caller's own spelling, so an ancestor retargeted after
+      // discovery started would send that independent read elsewhere while the
+      // proven directory sits untouched.
+      if (await realpath(sourceRoot).catch(() => undefined) !== canonicalSource
+        || !provenWorkspace || !settled
+        || settled.dev !== provenWorkspace.dev || settled.ino !== provenWorkspace.ino) {
+        throw new Error("Parent checkpoint guard refused: a different directory now sits at the verified workspace path.");
+      }
+    }
+    return { changes, transition: usedTransition };
   }
 
   /** Refresh at the last controller-owned pre-landing boundary. A failed read
@@ -435,9 +656,9 @@ export class ParentCheckpointLedger {
       // advance boundary. The selector paths are already repository-relative,
       // as are the comparison results; only the checkpoint root is resolved.
       const checkpointRoot = await reviewCheckpointWorkspaceRoot(sourceRoot, old.descriptor);
-      let advanced: Awaited<ReturnType<typeof advanceGitCheckpoint>>;
+      let advanced: Awaited<ReturnType<typeof advanceParentGitReviewCheckpoint>>;
       try {
-        advanced = await advanceGitCheckpoint(checkpointRoot, old.descriptor.checkpoint, eligiblePaths, checkpointId);
+        advanced = await advanceParentGitReviewCheckpoint(checkpointRoot, old.descriptor.checkpoint, eligiblePaths, checkpointId);
       } catch (error) {
         const detail = messageOf(error);
         this.reportParentCheckpointCleanupUnconfirmed(context, "advanceGitCheckpoint", "cleanup status not reported after throw", checkpointId);

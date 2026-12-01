@@ -250,6 +250,27 @@ class ApplicationCompositionContractTest {
         assertEquals(CapabilityStatus.UNKNOWN, hostState.capabilities.close)
     }
 
+    @Test fun connectedCurrentEmptyRosterProjectsNoPlaceholderAtAll() {
+        val projection = ClientProjection()
+        // The production projection of a complete zero-row snapshot on the attached,
+        // connected channel: CURRENT, connected, and nothing for the list to label.
+        val state = ClientUiState(hostStates = projection.hosts(registry(), runtime(roster(1, complete(emptyList())))))
+        val live = state.hostStates.single()
+        assertEquals(HostConnectionState.CONNECTED, live.connection)
+        assertEquals(RosterFreshness.CURRENT, live.roster?.freshness)
+        assertTrue(live.rows.isEmpty())
+        assertEquals(0, live.roster?.rowCount)
+        assertTrue(state.emptyHosts.isEmpty())
+
+        // The same host after its channel was replaced keeps the honest stale label;
+        // only a live current zero-row roster is left unlabelled.
+        val replaced = ClientUiState(
+            hostStates = projection.hosts(registry(2), runtime(roster(2, RosterProjection.EMPTY))),
+        )
+        assertEquals(RosterFreshness.STALE, replaced.hostStates.single().roster?.freshness)
+        assertIs<EmptyHostRow.Stale>(replaced.emptyHosts.single())
+    }
+
     private data class Admitted(val pending: RosterPendingOperation?)
 
     @Test fun savedSettlementBeforeAdmissionRetainsExactSameStepSequence() {

@@ -15,6 +15,23 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.361]
+
+### Fixed
+
+- **No Connect card for a connected Android host with zero sessions (#883):** the
+  phone client's Sessions list no longer gives a placeholder card to a connected
+  host whose current roster snapshot positively reported zero rows — no host
+  label, no `This host reported no sessions.` message, and no **Connect** button,
+  so a normal empty roster no longer reads like a connection problem. A host that
+  never reported a roster, one whose zero-row snapshot is no longer live (even
+  while it stays connected), and one whose connection is not live keep their
+  existing card, honest reason, and Connect action, and live session cards are
+  unchanged. When nothing is left to draw, the list reuses its existing
+  whole-screen empty message and its unchanged header. Display-only: no host,
+  connection, pairing, roster, or Saved behavior changed, and nothing reconnects
+  or retries on the phone's behalf.
+
 ## [0.1.0-dev.360]
 
 ### Tests

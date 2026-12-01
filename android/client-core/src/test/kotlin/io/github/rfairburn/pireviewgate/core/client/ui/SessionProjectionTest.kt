@@ -10,6 +10,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -136,8 +138,11 @@ class SessionProjectionTest {
         val state = ClientUiState(hostStates = listOf(never, empty, stale))
 
         assertEquals(listOf("c1"), state.sessions.map { it.rowId })
+        // Only the unknown host is labelled. The connected host's CURRENT zero-row
+        // snapshot is an answer rather than a missing roster, so it contributes no
+        // placeholder, and the stale host still contributes its own retained row.
         assertEquals(
-            listOf(EmptyHostRow.NeverReported::class, EmptyHostRow.ReportedEmpty::class),
+            listOf(EmptyHostRow.NeverReported::class),
             state.emptyHosts.map { it::class },
         )
         assertTrue(stale.isStale)
@@ -155,6 +160,100 @@ class SessionProjectionTest {
         assertTrue(host.isStale)
         assertFalse(host.rows.single().metadata.id.isEmpty())
     }
+
+    // -- a live zero-row roster is an answer, not a placeholder ---------------------
+
+    @Test
+    fun `a connected host with a current zero-row roster contributes no placeholder`() {
+        val live = ClientUiFixtures.hostState("a", rows = emptyList())
+        val state = ClientUiState(hostStates = listOf(live))
+
+        // The two facts the omission rests on, stated rather than assumed.
+        assertEquals(HostConnectionState.CONNECTED, live.connection)
+        assertEquals(RosterFreshness.CURRENT, live.roster?.freshness)
+        assertTrue(live.hasRosterObservation)
+        assertEquals(0, live.roster?.rowCount)
+
+        // This host is the only one, so the projection hands the list nothing at all:
+        // no label, no message, no Connect action. Only the screen's own whole-list
+        // empty state can then be drawn, and it draws no host card.
+        assertTrue(state.sessions.isEmpty())
+        assertTrue(state.emptyHosts.isEmpty())
+    }
+
+    @Test
+    fun `a zero-row roster still labels a host whose connection is not live`() {
+        listOf(
+            HostConnectionState.DISCONNECTED,
+            HostConnectionState.CONNECTING,
+            HostConnectionState.PAIRING,
+            HostConnectionState.RETRYING,
+            HostConnectionState.ERROR,
+        ).forEach { connection ->
+            val host = ClientUiFixtures.hostState("a", connection = connection, rows = emptyList())
+            assertEquals(RosterFreshness.CURRENT, host.roster?.freshness)
+            val row = ClientUiState(hostStates = listOf(host)).emptyHosts.single()
+            assertIs<EmptyHostRow.ReportedEmpty>(row, "$connection must keep its placeholder and its Connect action")
+            assertSame(host, row.host)
+        }
+    }
+
+    @Test
+    fun `a zero-row roster that went stale is labelled stale even while still connected`() {
+        listOf(HostConnectionState.CONNECTED, HostConnectionState.DISCONNECTED).forEach { connection ->
+            val host = rosterHost("a", connection, RosterFreshness.STALE, emptyList())
+            val row = ClientUiState(hostStates = listOf(host)).emptyHosts.single()
+            assertIs<EmptyHostRow.Stale>(row, "$connection must still label a stale zero-row snapshot")
+            assertSame(host, row.host)
+        }
+    }
+
+    @Test
+    fun `a host that never reported a roster is labelled never-reported on any connection`() {
+        listOf(HostConnectionState.CONNECTED, HostConnectionState.DISCONNECTED).forEach { connection ->
+            val host = ClientUiFixtures.hostState("a", connection = connection, rows = null)
+            val row = ClientUiState(hostStates = listOf(host)).emptyHosts.single()
+            assertIs<EmptyHostRow.NeverReported>(row, "absence is never a reported zero ($connection)")
+            assertNull(host.roster)
+            assertSame(host, row.host)
+        }
+    }
+
+    @Test
+    fun `the live-empty rule changes no live row and no other host's label`() {
+        val state = ClientUiState(
+            hostStates = listOf(
+                ClientUiFixtures.hostState("a", rows = listOf(ClientUiFixtures.row("a", rowId = "a1"))),
+                ClientUiFixtures.hostState("b", rows = emptyList()),
+                rosterHost("c", HostConnectionState.DISCONNECTED, RosterFreshness.CURRENT, emptyList()),
+                rosterHost("d", HostConnectionState.CONNECTED, RosterFreshness.STALE, emptyList()),
+                ClientUiFixtures.hostState("e", rows = null),
+            ),
+        )
+
+        assertEquals(listOf("a1"), state.sessions.map { it.rowId })
+        assertEquals(
+            listOf(
+                EmptyHostRow.ReportedEmpty::class,
+                EmptyHostRow.Stale::class,
+                EmptyHostRow.NeverReported::class,
+            ),
+            state.emptyHosts.map { it::class },
+        )
+        assertEquals(listOf("c", "d", "e"), state.emptyHosts.map { it.host.host.id.value })
+    }
+
+    /** One host with an explicitly stated snapshot freshness, which the row fixture infers. */
+    private fun rosterHost(
+        id: String,
+        connection: HostConnectionState,
+        freshness: RosterFreshness,
+        rows: List<SessionUiState>,
+    ): HostUiState = HostUiState(
+        host = ClientUiFixtures.host(id),
+        connection = connection,
+        roster = RosterSnapshot(freshness, ClientUiFixtures.RUN_A, 7L, rows),
+    )
 
     // -- one global order, not one list per host --------------------------------
 

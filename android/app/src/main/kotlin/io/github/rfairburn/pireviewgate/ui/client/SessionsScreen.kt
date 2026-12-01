@@ -118,9 +118,12 @@ import kotlinx.coroutines.flow.collectLatest
  * host it came from because two owners may report the same row id and only the
  * qualifying triple tells them apart.
  *
- * Hosts that contribute no rows stay visible with the honest reason: never reported,
- * positively empty, or retained but stale. Nothing here is sample data, and an
- * unknown count is never rendered as zero.
+ * Hosts that leave something to explain stay visible with the honest reason: never
+ * reported, positively empty on a host that is not connected, or retained but stale.
+ * A connected host whose current snapshot reported zero rows is the one host with
+ * nothing to explain, so it contributes no card, no message, and no Connect action
+ * ([EmptyHostRow]). Nothing here is sample data, and an unknown count is never
+ * rendered as zero.
  *
  * Session cards reorder by long-press drag, like the desktop sidebar. The drag is a
  * local preview only; a valid release sends exactly one existing

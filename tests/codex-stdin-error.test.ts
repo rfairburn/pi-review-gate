@@ -75,6 +75,24 @@ import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl } from "..
 // evidence (no reply to a post-latch server request, no steering write)
 // rather than an incidental dead-stream refusal, and the not-yet-registered
 // turn wait can only settle through the latched transport state.
+//
+// Failure-only teardown of THIS oracle's own synthetic program (#876): if the
+// #268 latch regresses, the adapter never terminates its child, so the scenario
+// fails its 20s guard while the live child keeps the test runner's stdio pipes
+// open, and the shared fail-closed cleanup must still refuse to signal a live
+// child whose current identity it cannot verify (on Windows there is no portable
+// cwd query). Left alone that stranded child holds the Windows runner until the
+// suite slot expires. So the program this oracle writes polls one private
+// in-root request file, and the fixture writes that file ONLY when the scenario
+// failed AND the shared cleanup refused on identity grounds — never on a healthy
+// run, never before settlement, and never for any other unsettled receipt (a
+// POSIX settlement-unconfirmed group decision stays fail-closed). The child then
+// ends itself: the fixture still sends no OS signal, the shared
+// unverified-identity refusal stays exactly as designed, the original failure
+// remains the thrown error's cause, and the private request file plus the
+// fixture root are removed only after this fixture's own exit AND close
+// observations on the captured handle prove the child actually ended. An
+// unsettled outcome is reported as unsettled.
 
 /** The exit status Node reports for a settled child, as asserted by these fixtures. */
 interface ChildExitExpectation {
@@ -497,6 +515,125 @@ function failPendingOwnedChildCleanup(primaryError: unknown, cleanup: OwnedChild
   throw new Error(message);
 }
 
+/**
+ * Outcome of the simulated latch oracle's failure-only, out-of-band
+ * self-shutdown (#876). `settled` is true only when THIS fixture's own exit AND
+ * close observations on the captured handle prove that its synthetic program
+ * ended itself; anything else stays reported as unsettled.
+ */
+type OutOfBandShutdownOutcome =
+  | { settled: true; code: number | null; signal: NodeJS.Signals | null; detail: string }
+  | { settled: false; detail: string };
+
+/**
+ * Failure-only teardown of the simulated latch oracle's OWN synthetic program
+ * (#876). When the #268 latch regresses the adapter never terminates its child,
+ * so the scenario fails its bounded guard with the child still live, and the
+ * shared fail-closed cleanup must still refuse to signal a live child whose
+ * current identity it cannot verify (on Windows there is no portable cwd query).
+ * That live child holds the test runner's stdio pipes open until the suite slot
+ * expires, which turns a detectable oracle failure into a stranded run.
+ *
+ * This is the fixture's private, out-of-band answer to that deadlock: it asks
+ * only the program this fixture wrote — which polls exactly this request file
+ * and exits itself — to end. The fixture still sends no OS signal of its own and
+ * the shared unverified-identity refusal is unchanged. It runs only after the
+ * scenario failed and the shared cleanup refused on identity grounds, and it
+ * treats this fixture's own exit AND close observations on the captured handle
+ * as the sole settlement authority on EVERY path: a close observed while the
+ * request write is still in flight is accepted instead of being waited for
+ * again, and a half-observed settlement (exit without close, or close without
+ * exit) is never promoted to settled. The private request file is never
+ * unlinked separately — the gated recursive root removal deletes it and its
+ * real outcome is what gets reported. A request that never settles the child is
+ * reported honestly, with the fixture root and its private data retained.
+ */
+async function requestOutOfBandSelfShutdown(
+  captured: CapturedOwnedChild | undefined,
+  requestFile: string,
+  guardMs: number,
+): Promise<OutOfBandShutdownOutcome> {
+  if (captured === undefined || captured.proc === undefined || captured.pid === undefined) {
+    return { settled: false, detail: "no fixture-owned child handle was captured at spawn, so no out-of-band request could be answered" };
+  }
+  const { proc, pid } = captured;
+  // Settlement authority on every path: this fixture's OWN exit AND close
+  // observations on the captured handle. A child already fully settled at entry
+  // needs no request at all; a half-observed settlement stays unsettled.
+  if (captured.exitObserved && captured.closeObserved) {
+    return {
+      settled: true,
+      code: captured.code,
+      signal: captured.signal,
+      detail: `child ${pid} had already exited and closed before any out-of-band request was written (exit and close observed on the captured handle: code ${captured.code}, signal ${String(captured.signal)}); no request was written`,
+    };
+  }
+  try {
+    await writeFile(requestFile, "out-of-band self-shutdown request (fixture-only, #876)\n", "utf8");
+  } catch (error) {
+    return { settled: false, detail: `could not write the out-of-band shutdown request: ${errorMessage(error)}` };
+  }
+  // The child can answer the published request and settle while this write is
+  // still resuming, so a close observed in that window is never missed by
+  // registering a late listener: the wait happens only if close is still
+  // unobserved, and the recorded observations below remain the authority.
+  if (!captured.closeObserved) {
+    const closed = await waitForChildClose(proc, guardMs);
+    if (!closed && !captured.closeObserved) {
+      return {
+        settled: false,
+        detail: `child ${pid} did not close after the out-of-band shutdown request within the bounded guard (close awaited=${closed}, exitObserved=${captured.exitObserved}, closeObserved=${captured.closeObserved}); the fixture root and its private request file are retained`,
+      };
+    }
+  }
+  if (!captured.exitObserved || !captured.closeObserved) {
+    return {
+      settled: false,
+      detail: `child ${pid} did not prove both exit AND close after the out-of-band shutdown request (exitObserved=${captured.exitObserved}, closeObserved=${captured.closeObserved}); the fixture root and its private request file are retained`,
+    };
+  }
+  // No separate unlink: the gated recursive root removal in the caller deletes
+  // this fixture's private request file, and that removal's real outcome is
+  // reported there instead of a swallowed per-file error.
+  return {
+    settled: true,
+    code: captured.code,
+    signal: captured.signal,
+    detail: `child ${pid} ended itself after the out-of-band shutdown request; exit and close were observed on the captured handle (code ${captured.code}, signal ${String(captured.signal)})`,
+  };
+}
+
+/**
+ * Honest terminal failure for the simulated latch oracle when the adapter never
+ * settled its own child: the original scenario failure stays the thrown error's
+ * `cause`, while the message states the unchanged fail-closed cleanup refusal,
+ * the out-of-band shutdown outcome, and what happened to the fixture root.
+ */
+function failLatchOracleCleanup(
+  primaryError: unknown,
+  cleanup: OwnedChildCleanupReceipt | undefined,
+  shutdown: OutOfBandShutdownOutcome,
+  root: string,
+  rootRemoved: boolean,
+  rootRemovalError: string | undefined,
+): never {
+  const receipt = cleanup
+    ? `${cleanup.action} (settled=${cleanup.settled}): ${cleanup.detail}`
+    : "cleanup was not attempted";
+  const rootOutcome = rootRemoved
+    ? "fixture root removed only after this fixture observed the captured child's exit and close"
+    : rootRemovalError === undefined
+      ? `fixture root retained at ${root}`
+      : `fixture root removal failed at ${root}: ${rootRemovalError}`;
+  const message = [
+    `simulated-latch oracle: the adapter did not settle its own child, so the fail-closed fixture cleanup refused to signal it (${receipt});`,
+    `failure-only out-of-band self-shutdown ${shutdown.settled ? "settled the child" : "did NOT settle the child"}: ${shutdown.detail};`,
+    rootOutcome,
+  ].join(" ");
+  if (primaryError !== undefined) throw new Error(message, { cause: primaryError });
+  throw new Error(message);
+}
+
 test("Codex app-server stdin EPIPE settles as a failed executor outcome without crashing the host (#268)", POSIX_ONLY_FD0, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-codex-stdin-epipe-"));
   let cleanup: OwnedChildCleanupReceipt | undefined;
@@ -800,6 +937,12 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
   let cleanup: OwnedChildCleanupReceipt | undefined;
   let latchChild: StdinCountingChildBarrier | undefined;
   let primaryError: unknown;
+  // Private, fixture-only out-of-band shutdown channel (#876): one request file
+  // inside this fixture's own root that ONLY its synthetic program consults.
+  // Nothing writes it unless the scenario failed AND the shared fail-closed
+  // cleanup could not prove settlement, so a healthy run never sees it and the
+  // adapter's own teardown stays the only way the child ends.
+  const selfShutdownRequest = join(root, "self-shutdown.request");
   try {
     try {
       const artifactDir = join(root, "artifacts");
@@ -815,12 +958,21 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
       // rejection); without the latch, the outstanding steering RPC and the
       // turn wait must hang into the bounded guard instead of ever succeeding.
       await writeFile(childScript, [
+        "const fs=require('node:fs');",
+        "const shutdownRequest=process.argv[2];",
         "let input='';process.stdin.setEncoding('utf8');",
         "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const n=input.indexOf('\\n');if(n<0)break;const raw=input.slice(0,n);input=input.slice(n+1);if(!raw)continue;const c=JSON.parse(raw);if(!c||!c.id||!c.method)continue;",
         "if(c.method==='initialize')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{userAgent:'codex-latch-oracle/1.0'}}));",
         "else if(c.method==='thread/start')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{thread:{id:'thread-latch-oracle'}}}));",
         "else if(c.method==='turn/start')console.log(JSON.stringify({jsonrpc:'2.0',id:c.id,result:{turn:{id:'turn-latch-oracle'}}}));",
         "}});",
+        // Out-of-band self-shutdown (#876): end ourselves ONLY when our own
+        // fixture writes its private request file, which it does only after a
+        // failed scenario whose cleanup could not prove settlement. This is a
+        // request to the child, not a signal from the fixture; a healthy run
+        // never creates the file, so nothing here changes how the adapter's own
+        // teardown settles this child.
+        "if(shutdownRequest)setInterval(()=>{let requested=false;try{requested=fs.existsSync(shutdownRequest);}catch{}if(requested)process.exit(0);},50);",
         "setInterval(() => {}, 1000); // stay alive until the adapter settles us",
       ].join("\n"), "utf8");
 
@@ -851,7 +1003,7 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
       let resolveControl!: (control: ExecutorLiveControl) => void;
       const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
       const exits: Array<{ pid: number; code: number | null; signal: string | null }> = [];
-      const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [childScript], model: "gpt-test" });
+      const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [childScript, selfShutdownRequest], model: "gpt-test" });
       const runPromise = adapter.run({
         cwd: root,
         prompt: "work that never completes",
@@ -974,7 +1126,37 @@ test("Codex app-server simulated stdin failure latches before turn-wait registra
     // stdio pipes open.
     if (cleanup?.settled) {
       await rm(root, { recursive: true, force: true });
+    } else if (cleanup?.action === "unverified-identity-no-signal") {
+      // Only the identity-refusal receipt — the exact shape a #268 latch
+      // regression produces on Windows, where no portable live-cwd query exists
+      // so the shared path sends no signal and retains the root — gets this
+      // fixture's own out-of-band answer. Never on a healthy run, never before
+      // settlement, and the shared refusal itself is unchanged: the fixture
+      // still sends no OS signal of its own.
+      const shutdown = await requestOutOfBandSelfShutdown(latchChild?.captured, selfShutdownRequest, 10_000);
+      let rootRemoved = false;
+      let rootRemovalError: string | undefined;
+      if (shutdown.settled) {
+        // Removal is allowed only because this fixture observed the captured
+        // handle's actual exit AND close; it also deletes this fixture's private
+        // request file, and a still-unsettled child keeps both in place as
+        // evidence.
+        try {
+          await rm(root, { recursive: true, force: true });
+          rootRemoved = true;
+        } catch (error) {
+          rootRemovalError = errorMessage(error);
+        }
+      }
+      // The original scenario failure stays detectable as the thrown cause.
+      failLatchOracleCleanup(primaryError, cleanup, shutdown, root, rootRemoved, rootRemovalError);
     } else {
+      // Every other unsettled receipt keeps the shared fail-closed terminal
+      // failure unchanged. Notably POSIX `settlement-unconfirmed`: the direct
+      // child's close can be observed while its owned process group still
+      // reports live members or could not be probed, and this fixture's own
+      // close observation must never override that group decision into a
+      // deletion — the root stays retained and the receipt is reported.
       failPendingOwnedChildCleanup(primaryError, cleanup, root);
     }
   }

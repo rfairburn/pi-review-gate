@@ -23,8 +23,10 @@ dates.
   Chromium lifecycle fixtures now verify that their owned processes and
   handles settle on Windows. The Codex stdin-error suite keeps the real-child
   simulated latch and fail-closed refusal checks on Windows; only the three
-  POSIX fd-0/EPIPE cases skip there. Windows CI runs the four files together.
-  No product behavior changed.
+  POSIX fd-0/EPIPE cases skip there. If the latch oracle fails and cannot verify
+  a live child's identity, its synthetic child can exit on a private request
+  without a signal. Windows CI runs the four files together. No product behavior
+  changed.
 
 ## [0.1.0-dev.361]
 

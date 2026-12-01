@@ -15,6 +15,17 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.360]
+
+### Tests
+
+- **Managed task counts on hosted Claude rows (#828):** added a Linux
+  integration test in `tests/session-host-native-managed-claude-delivery.test.ts`
+  for execute, research, and in-place subtasks. It verifies that the same
+  row's redraw reports `bg tasks 1` while the task is active and `bg tasks 0`
+  after it settles and its completion reaches the fixture inbox, without
+  another provider turn. No product behavior changed.
+
 ## [0.1.0-dev.359]
 
 ### Changed

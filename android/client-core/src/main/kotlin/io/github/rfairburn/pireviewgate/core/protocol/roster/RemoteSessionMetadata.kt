@@ -53,6 +53,33 @@ data class RemoteNativeSession(
     val persistence: RemoteNativePersistence? = null,
 )
 
+/** The one callback-delivery state an owner may report on a row (#822). */
+enum class RemoteCallbackDeliveryState(val wireName: String) {
+    DEGRADED("degraded"),
+    ;
+
+    companion object {
+        fun fromWireName(value: String): RemoteCallbackDeliveryState? = entries.firstOrNull { it.wireName == value }
+    }
+}
+
+/**
+ * The owner's per-row callback-delivery state (#822), carried only while the row's
+ * managed-subtask callback channel is in a degraded episode and only on a channel
+ * that negotiated [RosterWire.CALLBACK_HEALTH_CAPABILITY].
+ *
+ * Absence means "not degraded, or not reported": it is never a claim that
+ * callbacks work. Display metadata only; it carries a fixed word and a bounded
+ * count, never a reason, event content, endpoint, or credential.
+ *
+ * @property undelivered Task or Watch events not delivered during this episode;
+ *   a nonnegative safe integer.
+ */
+data class RemoteCallbackDelivery(
+    val state: RemoteCallbackDeliveryState,
+    val undelivered: Long,
+)
+
 /**
  * Display-only roster row for one remote session.
  *
@@ -78,6 +105,9 @@ data class RemoteNativeSession(
  * @property error Bounded, terminal-safe, redacted diagnostic text; absent when none.
  * @property backend The owner's typed backend identity, or `null` when the row
  *   reports none (the legacy Pi row). It is never inferred and never a guess.
+ * @property callbackDelivery The owner's degraded callback-delivery state, or
+ *   `null` when the row carries none. Unlike the honest-absence fields above, an
+ *   explicit wire `null` is a malformed row, never absence.
  */
 data class RemoteSessionMetadata(
     val id: String,
@@ -104,4 +134,10 @@ data class RemoteSessionMetadata(
      * the closed host backend set (`pi`, `claude`, `codex`), never a foreign string.
      */
     val backend: SessionBackend? = null,
+    /**
+     * The owner's degraded callback-delivery state (#822), present only while the
+     * owner reports a degraded episode on a channel that negotiated
+     * [RosterWire.CALLBACK_HEALTH_CAPABILITY]. Absence is never "callbacks work".
+     */
+    val callbackDelivery: RemoteCallbackDelivery? = null,
 )

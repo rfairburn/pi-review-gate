@@ -299,6 +299,114 @@ class RosterMetadataRowTest {
         }
     }
 
+    @Test
+    fun `decodes and round-trips the degraded callback-delivery state exactly`() {
+        val row = assertNotNull(parse(RosterFixtures.degradedRowJson()))
+        assertEquals(RosterFixtures.degradedRow(), row)
+        assertEquals(RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, 3L), row.callbackDelivery)
+        // The canonical text this side writes is byte-identical to the owner's.
+        assertEquals(RosterFixtures.degradedRowJson(), RosterMetadataRow.encode(row))
+
+        for (undelivered in listOf(0L, 1L, 9_999L, 10_000L, MAX_SAFE_INTEGER)) {
+            val degraded = RosterFixtures.degradedRow(undelivered = undelivered)
+            val text = RosterMetadataRow.encode(degraded)
+            assertEquals(RosterFixtures.degradedRowJson(undelivered = undelivered), text)
+            assertEquals(degraded, parse(text))
+        }
+    }
+
+    @Test
+    fun `an absent callback-delivery key is the normal row and is never written`() {
+        val row = assertNotNull(parse(RosterFixtures.rowJson()))
+        assertNull(row.callbackDelivery)
+        assertTrue(!RosterMetadataRow.encode(row).contains("callbackDelivery"))
+        assertEquals(RosterFixtures.rowJson(), RosterMetadataRow.encode(row))
+    }
+
+    @Test
+    fun `callback-delivery spellings of an exact safe integer mirror the owner reader`() {
+        for ((literal, expected) in listOf("0" to 0L, "-0" to 0L, "0.0" to 0L, "1.0" to 1L, "1e2" to 100L, "1E+2" to 100L,
+            "0e2147483648" to 0L, "-0.000E-99999999999" to 0L,
+            "2.5e1" to 25L, "9007199254740991" to MAX_SAFE_INTEGER, "9.007199254740991e15" to MAX_SAFE_INTEGER)) {
+            val row = assertNotNull(
+                parse(rowWith(""""callbackDelivery":{"state":"degraded","undelivered":$literal}""")),
+                "undelivered $literal must decode",
+            )
+            assertEquals(RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, expected), row.callbackDelivery)
+        }
+    }
+
+    @Test
+    fun `refuses an explicit null or any malformed callback-delivery value`() {
+        val values = listOf(
+            "null",
+            "true",
+            "\"degraded\"",
+            "3",
+            "[]",
+            "{}",
+            """{"state":"degraded"}""",
+            """{"undelivered":1}""",
+            """{"state":"degraded","undelivered":1,"reason":"timeout"}""",
+            """{"state":"degraded","undelivered":1,"endpoint":"http://127.0.0.1"}""",
+            """{"state":"ok","undelivered":0}""",
+            """{"state":"DEGRADED","undelivered":0}""",
+            """{"state":"degraded ","undelivered":0}""",
+            """{"state":null,"undelivered":0}""",
+            """{"state":1,"undelivered":0}""",
+            """{"state":"degraded","undelivered":null}""",
+            """{"state":"degraded","undelivered":"3"}""",
+            """{"state":"degraded","undelivered":true}""",
+            """{"state":"degraded","undelivered":false}""",
+            """{"state":"degraded","undelivered":[1]}""",
+            """{"state":"degraded","undelivered":{}}""",
+            """{"state":"degraded","undelivered":-1}""",
+            """{"state":"degraded","undelivered":-1e0}""",
+            """{"state":"degraded","undelivered":0.5}""",
+            """{"state":"degraded","undelivered":1.5}""",
+            """{"state":"degraded","undelivered":1e-1}""",
+            // Values a double would round into a safe integer are still refused.
+            """{"state":"degraded","undelivered":1.0000000000000001}""",
+            """{"state":"degraded","undelivered":9007199254740990.5}""",
+            """{"state":"degraded","undelivered":9007199254740991.5}""",
+            """{"state":"degraded","undelivered":9007199254740992}""",
+            """{"state":"degraded","undelivered":9007199254740993}""",
+            """{"state":"degraded","undelivered":1e16}""",
+            """{"state":"degraded","undelivered":1e400}""",
+            """{"state":"degraded","undelivered":1e99999999999}""",
+            """{"state":"degraded","undelivered":1e2147483648}""",
+            """{"state":"degraded","undelivered":1e-2147483649}""",
+            """{"state":"degraded","undelivered":-1e2147483648}""",
+            // Literals outside the JSON number grammar are refused.
+            """{"state":"degraded","undelivered":01}""",
+            """{"state":"degraded","undelivered":+1}""",
+            """{"state":"degraded","undelivered":1.}""",
+            """{"state":"degraded","undelivered":.5}""",
+            """{"state":"degraded","undelivered":1d}""",
+            """{"state":"degraded","undelivered":1f}""",
+            """{"state":"degraded","undelivered":0x10p0}""",
+            """{"state":"degraded","undelivered":Infinity}""",
+            """{"state":"degraded","undelivered":NaN}""",
+        )
+        for (value in values) {
+            assertNull(parse(rowWith(""""callbackDelivery":$value""")), "callbackDelivery $value must be refused")
+            assertRowRefused(rowWith(""""callbackDelivery":$value"""))
+        }
+    }
+
+    @Test
+    fun `a callback-delivery count outside the safe-integer range is refused on the write side`() {
+        for (undelivered in listOf(-1L, MAX_SAFE_INTEGER + 1L, Long.MAX_VALUE, Long.MIN_VALUE)) {
+            val failure = runCatching {
+                RosterMetadataRow.encode(RosterFixtures.degradedRow(undelivered = undelivered))
+            }.exceptionOrNull()
+            assertTrue(
+                failure is RosterProtocolException && failure.code == RosterFailureCode.INVALID_FRAME,
+                "undelivered $undelivered must be refused on encode, got $failure",
+            )
+        }
+    }
+
     private fun assertRowRefused(json: String) {
         val frame = """{"type":"snapshot_page","subscriptionId":"sub-1","transferId":"t-1","pageIndex":0,"rows":[$json]}"""
         assertDecodeRefused(frame.encodeToByteArray(), RosterFailureCode.BAD_FRAME)

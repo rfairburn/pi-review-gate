@@ -1,6 +1,8 @@
 package io.github.rfairburn.pireviewgate.acceptance
 
 import io.github.rfairburn.pireviewgate.core.presentation.*
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDelivery
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -129,6 +131,12 @@ class AcceptanceContractTest {
             try {
                 MetadataMatrix.assertReceived(i, host, listOf(live.copy(backgroundShells = 0)) + rows.drop(1))
                 fail("independent count mismatch accepted")
+            } catch (_: IllegalStateException) { }
+            assertNull(live.callbackDelivery); assertNull(rows.last().callbackDelivery)
+            try {
+                val degraded = RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, 0L)
+                MetadataMatrix.assertReceived(i, host, listOf(live.copy(callbackDelivery = degraded)) + rows.drop(1))
+                fail("unexpected callback-delivery state accepted")
             } catch (_: IllegalStateException) { }
             rows.map { RemotePresentationObservedRow(host.hostId, host.hostRunId, it.id, it.rosterSlotId) }
         }

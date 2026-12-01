@@ -97,6 +97,7 @@
     <string name="fact_background_shells">Background shells</string>
     <string name="fact_active_tasks">Active tasks</string>
     <string name="fact_active_shells">Active shells</string>
+    <string name="fact_callback_delivery">Callback delivery</string>
     <string name="fact_exit_code">Exit code</string>
     <string name="fact_error">Error</string>
     <string name="fact_roster_slot">Roster slot</string>

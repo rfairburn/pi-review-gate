@@ -15,6 +15,24 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.359]
+
+### Changed
+
+- **The Android session card shows callback-delivery health (Refs #822):** a
+  row whose owner reports a degraded callback-delivery episode now shows the
+  same line on the Android card that the desktop card shows: `callbacks down`,
+  then `callbacks down · N missed` (capped at `9999+`), directly under the
+  background counts and above the activity line. The `callbacks` label stays
+  neutral and the value is painted in the same red as a busy background count.
+  The line disappears when the owner's metadata clears the episode, and a row
+  without the fact, including every row from an older owner that does not
+  offer it, shows the card exactly as before. While the episode lasts, Show
+  details also lists a `Callback delivery` fact with the exact number of
+  missed events, uncapped and including zero (`down · 0 missed`), beneath the
+  still-visible capped line; it clears together with the line. The card's
+  other content, other details, actions, and input are unchanged.
+
 ## [0.1.0-dev.358]
 
 ### Fixed

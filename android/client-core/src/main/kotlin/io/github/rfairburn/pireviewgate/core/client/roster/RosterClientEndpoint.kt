@@ -1246,6 +1246,15 @@ public class RosterClientEndpoint(
             protocolFailure()
             return
         }
+        if (!capabilities.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY) &&
+            frame.rows.any { it.callbackDelivery != null }
+        ) {
+            // Callback health on a channel that never negotiated it is the same
+            // unagreed extension: the whole page fails closed before ANY row is
+            // staged, so an unnegotiated owner cannot widen the legacy row shape.
+            protocolFailure()
+            return
+        }
         val staged = transfer
         if (staged == null ||
             frame.transferId != staged.transferId ||

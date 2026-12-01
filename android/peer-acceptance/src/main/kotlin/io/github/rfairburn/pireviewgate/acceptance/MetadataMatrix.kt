@@ -2,7 +2,13 @@ package io.github.rfairburn.pireviewgate.acceptance
 
 import io.github.rfairburn.pireviewgate.core.protocol.roster.*
 
-/** Expected values only. Actual assertions compare every received DTO field. */
+/**
+ * Expected values only. Actual assertions compare every received DTO field.
+ *
+ * The synthetic owner reports no callback-delivery episode, so every row expects
+ * the optional `callbackDelivery` field to be absent even when the channel
+ * negotiated `roster-callback-health-v1`; a degraded state would be a mismatch.
+ */
 object MetadataMatrix {
     fun expected(index: Int, host: AcceptanceHost): List<RemoteSessionMetadata> {
         require(index in 0..63)
@@ -23,11 +29,13 @@ object MetadataMatrix {
                 backgroundShells = if (even) 3L else null,
                 activeTasks = if (even) 2L else null,
                 activeShells = if (even) 0L else null,
+                callbackDelivery = null,
             ),
             RemoteSessionMetadata(
                 id = "shared-exited", label = "fixture-exited-$k", workspace = "/synthetic/host-$k",
                 lifecycle = RosterLifecycle.EXITED, hasLiveProcess = false, inputSurface = false,
                 exitCode = 0.0, error = "Synthetic exit",
+                callbackDelivery = null,
             ),
         )
     }

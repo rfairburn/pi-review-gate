@@ -40,6 +40,8 @@ import io.github.rfairburn.pireviewgate.core.hosts.ConfiguredHost
 import io.github.rfairburn.pireviewgate.core.hosts.Endpoint
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
 import io.github.rfairburn.pireviewgate.core.hosts.HostLabel
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDelivery
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterLifecycle
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterMetadataRow
@@ -62,8 +64,10 @@ import org.junit.runner.RunWith
  * status. Each count value carries the desktop card's band of its own number — 0
  * muted, 1-2 success, 3-6 warning, 7 or more the red highest-intensity band, which is
  * never an error status — while the count chips' surface, label, wording, and
- * non-interactivity stay neutral. Invented component inputs only; fixtures are local
- * to this file.
+ * non-interactivity stay neutral. A degraded callback-delivery row (#822) adds one
+ * neutral-labeled "callbacks down" line painted like the red count band, and only
+ * while the owner reports it; its expanded details add the exact, uncapped count.
+ * Invented component inputs only; fixtures are local to this file.
  */
 @RunWith(AndroidJUnit4::class)
 class SessionCardStatusComponentTest {
@@ -83,6 +87,7 @@ class SessionCardStatusComponentTest {
         backgroundShells: Long? = null,
         exitCode: Double? = null,
         activity: List<String> = emptyList(),
+        callbackDelivery: RemoteCallbackDelivery? = null,
     ) = SessionUiState(
         hostId = host, hostLabel = "Status owner", hostRunId = run, stale = false, rosterRevision = 1,
         metadata = RemoteSessionMetadata(
@@ -91,7 +96,7 @@ class SessionCardStatusComponentTest {
             rosterSlotId = "slot-$id", busy = busy, pendingInput = pendingInput,
             activeTasks = activeTasks, activeShells = activeShells,
             backgroundTasks = backgroundTasks, backgroundShells = backgroundShells,
-            exitCode = exitCode, activity = activity,
+            exitCode = exitCode, activity = activity, callbackDelivery = callbackDelivery,
         ),
     )
 
@@ -145,14 +150,18 @@ class SessionCardStatusComponentTest {
 
     private var dark by mutableStateOf(true)
 
+    /** The rows the one composition draws; a test may replace them after [show]. */
+    private var shown by mutableStateOf<List<SessionUiState>>(emptyList())
+
     private fun show(cards: List<SessionUiState> = rows) {
-        val state = ClientUiState(hostStates = listOf(HostUiState(
-            host = ConfiguredHost(host, HostLabel.parse("Status owner"), Endpoint("status-a.invalid", 8443)),
-            connection = HostConnectionState.CONNECTED,
-            roster = RosterSnapshot(RosterFreshness.CURRENT, run, 1, cards),
-            capabilities = HostCapabilities.UNKNOWN,
-        )))
+        shown = cards
         compose.setContent {
+            val state = ClientUiState(hostStates = listOf(HostUiState(
+                host = ConfiguredHost(host, HostLabel.parse("Status owner"), Endpoint("status-a.invalid", 8443)),
+                connection = HostConnectionState.CONNECTED,
+                roster = RosterSnapshot(RosterFreshness.CURRENT, run, 1, shown),
+                capabilities = HostCapabilities.UNKNOWN,
+            )))
             MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
                 UiCommitScope {
                     SessionsScreen(state = state, onIntent = {}, listState = rememberLazyListState())
@@ -460,5 +469,190 @@ class SessionCardStatusComponentTest {
         listOf("bg tasks 9", "bg shells 8", "bg tasks 7").forEach { text ->
             assertEquals(0, compose.onAllNodesWithText(text).fetchSemanticsNodes().size)
         }
+    }
+
+    private fun degraded(undelivered: Long) =
+        RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, undelivered)
+
+    /**
+     * Every drawn text of one card as a sorted multiset. Viewport clipping can move
+     * on-screen bounds, so order is not compared here; placement has its own checks.
+     */
+    private fun cardTexts(title: String): List<String> =
+        compose.onAllNodes(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and hasAnyAncestor(card(title)),
+        ).fetchSemanticsNodes()
+            .flatMap { node -> node.config[SemanticsProperties.Text].map { it.text } }
+            .sorted()
+
+    /**
+     * A degraded row draws one extra chip — the neutral "callbacks" label and a red
+     * "down"/"down · N missed" value — between its background counts and its activity
+     * line, painted exactly like the red 7+ background count in both native variants.
+     */
+    @Test fun degradedCallbackDeliveryShowsOneRedLineBetweenCountsAndActivity() {
+        val callbackRows = listOf(
+            row(
+                "callbacks-zero", activeTasks = 7, activeShells = 0, activity = listOf("tool: read"),
+                callbackDelivery = degraded(0),
+            ),
+            row("callbacks-one", activeTasks = 1, activeShells = 1, callbackDelivery = degraded(1)),
+            row("callbacks-cap", activeTasks = 1, activeShells = 1, callbackDelivery = degraded(9999)),
+            row("callbacks-over", activeTasks = 1, activeShells = 1, callbackDelivery = degraded(10_000)),
+            row("callbacks-none", activeTasks = 7, activeShells = 0, activity = listOf("tool: read")),
+        )
+        dark = true
+        show(callbackRows)
+
+        fun line(title: String, text: String) =
+            compose.onNode(hasText(text) and hasAnyAncestor(card(title)))
+
+        for (variant in listOf(true, false)) {
+            compose.runOnIdle { dark = variant }
+            compose.waitForIdle()
+            val intense = countBands(variant).intense
+            for ((id, text, value) in listOf(
+                Triple("callbacks-zero", "callbacks down", "down"),
+                Triple("callbacks-one", "callbacks down · 1 missed", "down · 1 missed"),
+                Triple("callbacks-cap", "callbacks down · 9999 missed", "down · 9999 missed"),
+                Triple("callbacks-over", "callbacks down · 9999+ missed", "down · 9999+ missed"),
+            )) {
+                reveal("Status $id")
+                val node = line("Status $id", text)
+                node.performScrollTo().assertIsDisplayed().assertHasNoClickAction()
+                val content = node.fetchSemanticsNode().config[SemanticsProperties.Text].single { it.text == text }
+                // Only the value is painted; the "callbacks " label stays neutral.
+                val span = content.spanStyles.single()
+                assertEquals(text.length - value.length, span.start)
+                assertEquals(text.length, span.end)
+                assertEquals(value, content.text.substring(span.start, span.end))
+                assertEquals(rgb(intense), span.item.color)
+                assertEquals(FontWeight.Bold, span.item.fontWeight)
+            }
+            // The same shared error style as the red 7+ count on the same card.
+            reveal("Status callbacks-zero")
+            val count = line("Status callbacks-zero", "bg tasks 7").fetchSemanticsNode()
+                .config[SemanticsProperties.Text].single { it.text == "bg tasks 7" }.spanStyles.single().item
+            val callbacks = line("Status callbacks-zero", "callbacks down").fetchSemanticsNode()
+                .config[SemanticsProperties.Text].single { it.text == "callbacks down" }.spanStyles.single().item
+            assertEquals(count.color, callbacks.color)
+            assertEquals(count.fontWeight, callbacks.fontWeight)
+        }
+
+        // Placement: under the background counts, above the compact activity line.
+        reveal("Status callbacks-zero")
+        val counts = line("Status callbacks-zero", "bg tasks 7").fetchSemanticsNode().boundsInRoot
+        val callbacks = line("Status callbacks-zero", "callbacks down").fetchSemanticsNode().boundsInRoot
+        val activity = line("Status callbacks-zero", "tool: read").fetchSemanticsNode().boundsInRoot
+        assertTrue("callbacks line must follow the counts", callbacks.top >= counts.bottom)
+        assertTrue("callbacks line must precede the activity", activity.top >= callbacks.bottom)
+
+        // Otherwise the card is unchanged: the same texts as an ordinary row with the
+        // same facts, plus the one callbacks line and nothing else.
+        reveal("Status callbacks-none")
+        assertEquals(0, compose.onAllNodes(
+            hasText("callbacks down", substring = true) and hasAnyAncestor(card("Status callbacks-none")),
+        ).fetchSemanticsNodes().size)
+        val ordinary = cardTexts("Status callbacks-none").map { it.replace("callbacks-none", "callbacks-zero") }.sorted()
+        reveal("Status callbacks-zero")
+        val degradedTexts = cardTexts("Status callbacks-zero")
+        assertEquals(ordinary, degradedTexts - "callbacks down")
+        assertEquals(1, degradedTexts.count { it == "callbacks down" })
+    }
+
+    /**
+     * Valid metadata that clears the fact removes the line on that card alone; the
+     * sibling's line, and every other text of the cleared card, stay as they were.
+     */
+    @Test fun clearedCallbackDeliveryRemovesOnlyThatLine() {
+        val cleared = row(
+            "callbacks-cleared", activeTasks = 2, activeShells = 7, activity = listOf("Ready"),
+            callbackDelivery = degraded(3),
+        )
+        val sibling = row("callbacks-sibling", activeTasks = 0, activeShells = 0, callbackDelivery = degraded(5))
+        show(listOf(cleared, sibling))
+        reveal("Status callbacks-cleared")
+        val before = cardTexts("Status callbacks-cleared")
+        assertEquals(1, before.count { it == "callbacks down · 3 missed" })
+        compose.onNode(hasText("callbacks down · 5 missed") and hasAnyAncestor(card("Status callbacks-sibling")))
+            .performScrollTo().assertIsDisplayed()
+
+        compose.runOnIdle {
+            shown = listOf(cleared.copy(metadata = cleared.metadata.copy(callbackDelivery = null)), sibling)
+        }
+        compose.waitForIdle()
+
+        reveal("Status callbacks-cleared")
+        val after = cardTexts("Status callbacks-cleared")
+        assertEquals(before - "callbacks down · 3 missed", after)
+        assertTrue(after.none { it.contains("callbacks down") })
+        // The sibling keeps its own line unchanged.
+        compose.onNode(hasText("callbacks down · 5 missed") and hasAnyAncestor(card("Status callbacks-sibling")))
+            .performScrollTo().assertIsDisplayed()
+    }
+
+    /**
+     * Show details adds one `Callback delivery` fact with the exact, uncapped count —
+     * zero included — while the capped summary chip stays visible above it; both
+     * derive from the same delivered metadata. Clearing that metadata removes the chip
+     * and the fact together and leaves every other text of the expanded card
+     * unchanged. One card carries every state, so no assertion depends on a lazy list
+     * keeping a second expanded card composed.
+     */
+    @Test fun expandedDetailsShowExactCallbackCountBesideCappedSummary() {
+        val id = "callbacks-exact"
+        val base = row(id, activeTasks = 2, activeShells = 1, activity = listOf("Ready"))
+        fun withDelivery(delivery: RemoteCallbackDelivery?) =
+            base.copy(metadata = base.metadata.copy(callbackDelivery = delivery))
+        fun deliver(delivery: RemoteCallbackDelivery?) {
+            compose.runOnIdle { shown = listOf(withDelivery(delivery)) }
+            compose.waitForIdle()
+        }
+        fun inCard(text: String) = compose.onNode(hasText(text) and hasAnyAncestor(card("Status $id")))
+        fun countInCard(text: String) = compose.onAllNodes(
+            hasText(text) and hasAnyAncestor(card("Status $id")),
+        ).fetchSemanticsNodes().size
+
+        show(listOf(withDelivery(degraded(10_000))))
+        reveal("Status $id")
+
+        // Collapsed: the summary chips only, with no details fact.
+        inCard("callbacks down · 9999+ missed").assertIsDisplayed()
+        assertEquals(0, countInCard("Callback delivery"))
+        assertEquals(0, countInCard("down · 10000 missed"))
+
+        inCard("Actions").performClick()
+        compose.onNodeWithText("Show details").performClick()
+        compose.waitForIdle()
+
+        // Expanded: capped summary and exact details value at the same time.
+        inCard("callbacks down · 9999+ missed").performScrollTo().assertIsDisplayed()
+        inCard("Callback delivery").performScrollTo().assertIsDisplayed()
+        inCard("down · 10000 missed").performScrollTo().assertIsDisplayed()
+        val over = cardTexts("Status $id")
+        assertEquals(1, over.count { it == "callbacks down · 9999+ missed" })
+        assertEquals(1, over.count { it == "Callback delivery" })
+        assertEquals(1, over.count { it == "down · 10000 missed" })
+        assertTrue(over.none { it.contains("9999 missed") || it.contains("callbacks down · 10000") })
+
+        // Zero: the summary still says only "down"; details spell out the exact zero.
+        deliver(degraded(0))
+        inCard("callbacks down").performScrollTo().assertIsDisplayed()
+        inCard("Callback delivery").performScrollTo().assertIsDisplayed()
+        inCard("down · 0 missed").performScrollTo().assertIsDisplayed()
+        val zero = cardTexts("Status $id")
+        assertEquals(
+            (over - "callbacks down · 9999+ missed" - "down · 10000 missed" + "callbacks down" + "down · 0 missed")
+                .sorted(),
+            zero,
+        )
+        assertTrue(zero.none { it == "callbacks down · 0 missed" })
+
+        // Cleared: both views go, every neighbouring fact of the still-expanded card stays.
+        deliver(null)
+        val after = cardTexts("Status $id")
+        assertEquals(over - "callbacks down · 9999+ missed" - "Callback delivery" - "down · 10000 missed", after)
+        assertTrue(after.none { it.contains("callbacks down") || it == "Callback delivery" || it.contains("missed") })
+        inCard("Workspace").performScrollTo().assertIsDisplayed()
     }
 }

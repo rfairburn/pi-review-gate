@@ -1,5 +1,9 @@
 package io.github.rfairburn.pireviewgate.core.client.roster
 
+import io.github.rfairburn.pireviewgate.core.client.runtime.ClientRuntimeConfig
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDelivery
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteCallbackDeliveryState
+import io.github.rfairburn.pireviewgate.core.protocol.roster.RemoteSessionMetadata
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterBounds
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterFrame
 import io.github.rfairburn.pireviewgate.core.protocol.roster.RosterMetadataRow
@@ -169,6 +173,115 @@ internal class RosterClientEndpointTest {
     }
 
     // ------------------------------------------------------- atomic snapshot
+
+    @Test
+    fun `negotiated callback health publishes a degraded row and a later snapshot without it clears it`() {
+        val harness = RosterClientHarness()
+        harness.start()
+        harness.acknowledgeHandshake(CALLBACK_HEALTH_ACK)
+        assertTrue(harness.endpoint.state().supportsCallbackHealth)
+        harness.push(harness.endpoint.subscribe())
+
+        harness.publishSnapshot(revision = 1L, rows = listOf(RosterClientHarness.row("row-1"), degraded("row-2", 4L)))
+        val degradedProjection = harness.endpoint.state().projection
+        assertEquals(RosterProjectionState.CURRENT, degradedProjection.state)
+        assertNull(degradedProjection.rows[0].callbackDelivery)
+        assertEquals(
+            RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, 4L),
+            degradedProjection.rows[1].callbackDelivery,
+        )
+
+        // The owner's next trusted snapshot omits the field: the episode is over.
+        harness.publishSnapshot(revision = 2L)
+        val cleared = harness.endpoint.state().projection
+        assertEquals(RosterProjectionState.CURRENT, cleared.state)
+        assertEquals(2L, cleared.revision)
+        assertEquals(listOf("row-1", "row-2"), cleared.rows.map { it.id })
+        assertTrue(cleared.rows.all { it.callbackDelivery == null })
+        assertEquals(0, harness.closeChannelCount)
+    }
+
+    @Test
+    fun `a legacy owner that never acknowledges callback health keeps working with normal rows`() {
+        val harness = RosterClientHarness()
+        val hello = run {
+            harness.start()
+            harness.sends.single().frame as RosterFrame.Hello
+        }
+        assertTrue(hello.capabilities.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY))
+        // The default runtime offer carries it too, and it needs no other lane.
+        assertTrue(ClientRuntimeConfig.DEFAULT_ROSTER_CAPABILITIES.contains(RosterWire.CALLBACK_HEALTH_CAPABILITY))
+        assertTrue(RosterWire.dependenciesHold(ClientRuntimeConfig.DEFAULT_ROSTER_CAPABILITIES))
+        ClientRuntimeConfig(rosterCapabilities = listOf(RosterWire.CALLBACK_HEALTH_CAPABILITY))
+        harness.acknowledgeHandshake(RosterClientHarness.ALL_CAPABILITIES)
+        assertEquals(RosterClientPhase.READY, harness.endpoint.state().phase)
+        assertFalse(harness.endpoint.state().supportsCallbackHealth)
+        harness.push(harness.endpoint.subscribe())
+
+        harness.publishSnapshot(revision = 1L)
+
+        val projection = harness.endpoint.state().projection
+        assertEquals(RosterProjectionState.CURRENT, projection.state)
+        assertEquals(listOf("row-1", "row-2"), projection.rows.map { it.id })
+        assertEquals(0, harness.closeChannelCount)
+    }
+
+    @Test
+    fun `callback health on a channel that never negotiated it fails the page before staging any row`() {
+        val harness = RosterClientHarness()
+        harness.subscribed()
+        assertFalse(harness.endpoint.state().supportsCallbackHealth)
+        harness.publishSnapshot(revision = 1L)
+
+        val subscription = harness.subscriptionId()
+        harness.deliver(RosterFrame.SnapshotBegin(subscription, "t-2", RosterClientHarness.RUN_ID, 2L, 2L, 1L))
+        // A normal row first: the guard must refuse the page as a whole, not row by row.
+        harness.deliver(
+            RosterFrame.SnapshotPage(subscription, "t-2", 0L, listOf(RosterClientHarness.row("row-9"), degraded("row-4", 1L))),
+        )
+
+        assertEquals(1, harness.closeChannelCount)
+        assertTrue(
+            harness.events.contains(RosterClientEvent.Diagnostic(RosterClientDiagnosticCode.PROTOCOL_VIOLATION, null)),
+        )
+        val state = harness.endpoint.state()
+        assertNull(state.inFlightTransfer)
+        val projection = state.projection
+        assertEquals(RosterProjectionState.STALE, projection.state)
+        assertEquals(RosterStalenessReason.PROTOCOL_VIOLATION, projection.reason)
+        // Only the last authoritative rows remain; nothing from the refused page landed.
+        assertEquals(listOf("row-1", "row-2"), projection.rows.map { it.id })
+        assertEquals(1L, projection.revision)
+        assertTrue(projection.rows.all { it.callbackDelivery == null })
+    }
+
+    @Test
+    fun `a malformed callback-delivery row fails a negotiated page before staging any row`() {
+        for (value in listOf("null", "{\"state\":\"degraded\",\"undelivered\":\"1\"}", "{\"state\":\"degraded\",\"undelivered\":0.5}")) {
+            val harness = RosterClientHarness()
+            harness.start()
+            harness.acknowledgeHandshake(CALLBACK_HEALTH_ACK)
+            harness.push(harness.endpoint.subscribe())
+            val subscription = harness.subscriptionId()
+            harness.deliver(RosterFrame.SnapshotBegin(subscription, "t-1", RosterClientHarness.RUN_ID, 1L, 2L, 1L))
+
+            val good = RosterMetadataRow.encode(RosterClientHarness.row("row-1"))
+            val bad = RosterMetadataRow.encode(RosterClientHarness.row("row-2")).removeSuffix("}") +
+                ",\"callbackDelivery\":$value}"
+            harness.deliverRaw(
+                (
+                    """{"type":"snapshot_page","subscriptionId":"$subscription","transferId":"t-1",""" +
+                        """"pageIndex":0,"rows":[$good,$bad]}"""
+                    ).toByteArray(Charsets.UTF_8),
+            )
+
+            assertEquals(1, harness.closeChannelCount, "callbackDelivery $value must fail the channel")
+            val state = harness.endpoint.state()
+            assertNull(state.inFlightTransfer)
+            assertEquals(RosterProjectionState.EMPTY, state.projection.state)
+            assertEquals(emptyList(), state.projection.rows)
+        }
+    }
 
     @Test
     fun `rows become current only from a complete begin-page-end sequence`() {
@@ -630,6 +743,13 @@ internal class RosterClientEndpointTest {
         assertEquals(1, harness.closeChannelCount)
     }
 }
+
+private val CALLBACK_HEALTH_ACK: List<String> =
+    RosterClientHarness.ALL_CAPABILITIES + RosterWire.CALLBACK_HEALTH_CAPABILITY
+
+private fun degraded(id: String, undelivered: Long): RemoteSessionMetadata = RosterClientHarness.row(id).copy(
+    callbackDelivery = RemoteCallbackDelivery(RemoteCallbackDeliveryState.DEGRADED, undelivered),
+)
 
 private fun RosterClientHarness.subscriptionIdAt(index: Int): String =
     sends.mapNotNull { (it.frame as? RosterFrame.Subscribe)?.subscriptionId }[index]

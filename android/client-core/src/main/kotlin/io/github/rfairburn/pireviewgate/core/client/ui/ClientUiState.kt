@@ -117,7 +117,11 @@ public data class ClientUiState(
     /** Unified, globally ordered session rows across every host, as rendered. */
     public val sessions: List<SessionUiState> get() = orderedSessionRows(hostStates, rowOrder)
 
-    /** Hosts contributing no rows right now, with the honest reason for each. */
+    /**
+     * The hosts that need a placeholder right now, with the honest reason for each;
+     * a connected host whose CURRENT snapshot reported zero rows needs none, so it
+     * never appears here — see [emptyHostRows].
+     */
     public val emptyHosts: List<EmptyHostRow> get() = emptyHostRows(hostStates)
 
     /** True when at least one host currently holds a live (non-stale) roster view. */

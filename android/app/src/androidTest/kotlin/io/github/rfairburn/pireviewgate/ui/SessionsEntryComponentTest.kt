@@ -146,10 +146,26 @@ class SessionsEntryComponentTest {
         assertPairedControls()
         captureSyntheticScreen("entry-with-rows")
 
+        // A connected owner whose current snapshot reported zero rows contributes no
+        // card, so only the screen's own empty state is drawn — and no Connect action
+        // is offered to a working connection.
         setState(fixture, ClientUiState(hostStates = listOf(
             NativeUiFixtures.host(hostA, "Owner A", NativeUiFixtures.RUN_A, emptyList()),
         )))
+        compose.onAllNodesWithText("This host reported no sessions.").assertCountEquals(0)
+        compose.onAllNodesWithText("Connect").assertCountEquals(0)
+        compose.onNodeWithText("No sessions to show. Add a host to get started.").assertIsDisplayed()
+        assertPairedControls()
+
+        // The same zero-row roster on a host that is not connected keeps its card, its
+        // message, and its Connect action, with the paired controls where they always
+        // are.
+        setState(fixture, ClientUiState(hostStates = listOf(
+            NativeUiFixtures.host(hostA, "Owner A", NativeUiFixtures.RUN_A, emptyList())
+                .copy(connection = HostConnectionState.DISCONNECTED),
+        )))
         compose.onNodeWithText("This host reported no sessions.").assertIsDisplayed()
+        compose.onNodeWithText("Connect").assertIsDisplayed().assertIsEnabled()
         assertPairedControls()
 
         setState(fixture, ClientUiState())

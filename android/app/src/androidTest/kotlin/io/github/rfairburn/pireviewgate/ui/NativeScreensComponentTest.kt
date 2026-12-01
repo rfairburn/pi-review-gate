@@ -75,11 +75,21 @@ class NativeScreensComponentTest {
         compose.onNodeWithText("Conversation B").assertIsDisplayed()
         compose.onNodeWithText("On Owner B").assertIsDisplayed()
         compose.onNodeWithText("Stale").assertExists()
-        scrollTo("This host reported no sessions.")
-        compose.onNodeWithText("This host reported no sessions.").assertIsDisplayed()
         scrollTo("This host has not reported any sessions yet. Nothing is known about its sessions.")
         compose.onNodeWithText("This host has not reported any sessions yet. Nothing is known about its sessions.")
             .assertIsDisplayed()
+        // The never-reported card is a real item of the list, and the connected owner
+        // whose current snapshot reported zero rows contributes no item to it at all:
+        // the list's own IndexForKey semantics answers -1 for its key. That is a fact
+        // about the list's items, not about which items a viewport composed.
+        val sessionsList = compose.onNode(hasScrollToIndexAction())
+        sessionsList.performScrollToKey("empty-fixture-unknown")
+        val indexForKey = sessionsList.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
+        assertEquals(
+            "a connected owner with a current zero-row roster must contribute no card",
+            -1,
+            compose.runOnIdle { indexForKey("empty-fixture-empty") },
+        )
     }
 
     @Test fun hostsAndSettingsRenderFullIdentityAndUnknownStorageWithoutReadingIt() {

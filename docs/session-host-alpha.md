@@ -2247,6 +2247,19 @@ command text. Native noninteractive activity-intent counts appear as
 count stays unknown, and the ownership counts are never substituted. There are
 no job lists or count popups.
 
+**Empty hosts on the Sessions list.** A host with no session rows gets a
+placeholder only while its lack of rows needs explaining. A host that has never
+reported a roster, one whose zero-row roster is no longer live, and one with a
+zero-row roster whose connection is not currently live each keep their existing
+card with the honest reason and the existing **Connect** action. A connected host
+whose current snapshot positively reported zero rows now contributes no card at
+all — no label, no message, and no **Connect** button — because that empty roster
+is the host's answer rather than a connection problem. When nothing is left to
+draw, the list reuses its existing whole-screen empty message and its unchanged
+**New session** and **Saved conversations** header. Live session cards are
+unchanged, and this is display-only: no host, connection, pairing, roster, or
+Saved behavior changes, and nothing reconnects or retries on the phone's behalf.
+
 **Overlay placement.** The controls strip, status area, and a floating Keys
 panel keep three independent positions, remembered separately for portrait and
 landscape across app restarts. Each moves by long-press drag on its own surface,

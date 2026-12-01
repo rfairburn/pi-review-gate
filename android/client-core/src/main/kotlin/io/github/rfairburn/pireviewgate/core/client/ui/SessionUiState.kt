@@ -391,7 +391,8 @@ public fun sessionRowNeighbours(
  *
  * A host that never produced a snapshot is unknown, not empty; a host with a
  * zero-row snapshot is empty. The native list labels these differently instead of
- * silently dropping either.
+ * silently dropping either. The one host it leaves out entirely is a live host whose
+ * current snapshot positively reported zero rows — see [emptyHostRows].
  */
 public sealed interface EmptyHostRow {
     /** The host this row explains. */
@@ -400,19 +401,44 @@ public sealed interface EmptyHostRow {
     /** Saved, but no roster has ever been observed on this connection. */
     public data class NeverReported(override val host: HostUiState) : EmptyHostRow
 
-    /** The owner positively reported zero sessions. */
+    /**
+     * The owner positively reported zero sessions on a host whose connection is not
+     * live right now, so the placeholder's Connect action is still the honest next
+     * step. A zero-row snapshot on a live connection is not labelled at all.
+     */
     public data class ReportedEmpty(override val host: HostUiState) : EmptyHostRow
 
     /** A snapshot is on screen but is no longer live. */
     public data class Stale(override val host: HostUiState) : EmptyHostRow
 }
 
-/** The hosts that currently contribute no rows, in saved order. */
+/**
+ * The hosts that currently contribute no rows, in saved order.
+ *
+ * A live host whose CURRENT snapshot positively reported zero rows contributes no
+ * placeholder: the empty roster is the owner's answer, and a card offering Connect
+ * would present a working connection as a connection problem. Every other host with
+ * no rows keeps its honest placeholder and its Connect action — one that never
+ * reported a roster, one whose zero-row snapshot aged out (even while it is still
+ * connected), and one whose connection is not live. This labels what is displayed;
+ * it changes no host, connection, or roster state.
+ */
 public fun emptyHostRows(hostStates: List<HostUiState>): List<EmptyHostRow> = hostStates.mapNotNull { host ->
     when {
         host.roster == null -> EmptyHostRow.NeverReported(host)
         host.isStale && host.rows.isEmpty() -> EmptyHostRow.Stale(host)
-        host.rows.isEmpty() -> EmptyHostRow.ReportedEmpty(host)
+        host.rows.isEmpty() && !host.hasLiveEmptyRoster -> EmptyHostRow.ReportedEmpty(host)
         else -> null
     }
 }
+
+/**
+ * True only when the owner positively reported a zero-row roster this client is
+ * still being fed over a live connection: a CURRENT snapshot and a connected host.
+ * Both facts are required, so a connection that is not live never loses its Connect
+ * action, and an absent or stale snapshot is never read as a reported zero.
+ */
+private val HostUiState.hasLiveEmptyRoster: Boolean
+    get() = connection == HostConnectionState.CONNECTED &&
+        roster?.freshness == RosterFreshness.CURRENT &&
+        rows.isEmpty()

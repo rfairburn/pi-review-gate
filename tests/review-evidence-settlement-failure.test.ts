@@ -17,8 +17,9 @@ import {
   type ReviewCheckpointDescriptor, type ReviewCheckpointScope,
 } from "../src/review-checkpoint";
 import { collectPausedReviewExchange, runAskReviewer, runReview } from "../src/review";
-import { compareGitCheckpoints } from "../src/git-checkpoint";
+import { compareGitCheckpoints, GitCheckpointError } from "../src/git-checkpoint";
 import { SCRATCH_SUBDIR } from "../src/checkpoint/record";
+import * as gitRunner from "../src/checkpoint/run-git";
 import { ReviewEvidenceCaptureFailure, type ReviewEvidencePolicy } from "../src/review-evidence";
 import { beginAgentRun, createState, recordReviewerFeedback, type ReviewBaseline, type ReviewWindow } from "../src/state";
 import { fakeNeedsChangesConfig } from "./helpers";
@@ -1572,27 +1573,103 @@ for (const fallback of [true, false]) {
       const baseline = await gitBaseline(f, "git-blob-order");
       const window = windowWith(f, baseline);
       const refs = await pinRefs(f);
+      const blobIds = async (...args: string[]) => (await exec("git", args, { cwd: f.root })).stdout.trim().split("\n");
+      const [stableBlob, beforeBlob] = await blobIds("rev-parse", "HEAD:index.ts", "HEAD:other.ts");
       await writeFile(join(f.root, "other.ts"), "after\n");
-      // The first `cat-file --batch-check` returns an empty list at once (a
-      // settled refusal); the second never finishes and is killed at the
-      // runner deadline (a rejection that never observes close).
+      const [afterBlob] = await blobIds("hash-object", "--no-filters", "other.ts");
+      const requestFor = (blob: string) => `${[stableBlob, blob].sort().join("\n")}\n`;
+      const beforeInput = requestFor(beforeBlob), afterInput = requestFor(afterBlob);
+      assert.notEqual(beforeInput, afterInput);
+
+      // Match complete stdin, never arrival order. The sentinel preserves the
+      // trailing newline through shell command substitution. The before check
+      // closes with an incomplete object list; the after check is killed by
+      // the real runner deadline. exec leaves no sleeping grandchild.
       const wrapper = join(f.base, "blob-check-git.sh");
-      const first = join(f.base, "blob-check-first");
-      await writeFile(wrapper, `#!/bin/sh\nfor a in "$@"; do if [ "$a" = --batch-check ]; then if mkdir ${JSON.stringify(first)} 2>/dev/null; then cat >/dev/null; exit 0; fi; exec sleep 30; fi; done\nexec git "$@"\n`);
+      await writeFile(wrapper, `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = --batch-check ]; then
+    request=$(cat && printf '.') || exit 128
+    case "$request" in
+      '${beforeInput}.') exit 0 ;;
+      '${afterInput}.') exec sleep 30 ;;
+      *) echo 'unexpected frozen blob request' >&2; exit 128 ;;
+    esac
+  fi
+done
+exec git "$@"
+`);
       await chmod(wrapper, 0o700);
-      let compared: Awaited<ReturnType<typeof compareGitCheckpoints>> | undefined;
-      t.mock.method(checkpoints, "compareReviewCheckpoints", async (root: string, before: ReviewCheckpointDescriptor, after: ReviewCheckpointDescriptor) => {
+      const isBlobCheck = (command: string, args?: readonly string[]) =>
+        command === wrapper && args?.at(-2) === "cat-file" && args.at(-1) === "--batch-check";
+      type Check = { input: string; outcome?: PromiseSettledResult<gitRunner.GitRunOutput> };
+      const checks: Check[] = [];
+      const runGitWithInput = gitRunner.runGitWithInput;
+      t.mock.method(gitRunner, "runGitWithInput", (...args: Parameters<typeof runGitWithInput>) => {
+        const running = runGitWithInput(...args);
+        if (isBlobCheck(args[0], args[2])) {
+          const check: Check = { input: args[3].toString("utf8") };
+          checks.push(check);
+          // Observe the same promise the comparison uses; do not alter how it settles.
+          void running.then(
+            (value) => { check.outcome = { status: "fulfilled", value }; },
+            (reason: unknown) => { check.outcome = { status: "rejected", reason }; },
+          );
+        }
+        return running;
+      });
+      const childProcess = require("node:child_process") as typeof import("node:child_process");
+      const spawn = childProcess.spawn;
+      type Close = { code: number | null; signal: NodeJS.Signals | null };
+      const closes: Promise<Close>[] = [];
+      t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+        const child = spawn(...args);
+        if (isBlobCheck(args[0], args[1])) {
+          closes.push(new Promise((resolve) => child.once("close", (code, signal) => resolve({ code, signal }))));
+        }
+        return child;
+      });
+
+      let compared: Awaited<ReturnType<typeof checkpoints.compareReviewCheckpoints>> | undefined;
+      let checksAtComparison: Check[] = [];
+      const compare = checkpoints.compareReviewCheckpoints;
+      t.mock.method(checkpoints, "compareReviewCheckpoints", async (...args: Parameters<typeof compare>) => {
+        const [root, before, after, options] = args;
         if (before.kind !== "git" || after.kind !== "git") throw new Error("expected Git descriptors");
-        compared = await compareGitCheckpoints(root, before.checkpoint, after.checkpoint, { gitPath: wrapper, timeoutMs: 2000 }, true);
-        return compared as never;
+        const newPins = (await pinRefs(f)).trim().split("\n").filter((ref) => !refs.split("\n").includes(ref));
+        assert.deepEqual(newPins, [after.checkpoint.ref], "the comparison sees the newly published after pin");
+        compared = await compare(root, before, after, { ...options, gitPath: wrapper, timeoutMs: 2000 });
+        checksAtComparison = checks.map((check) => ({ ...check }));
+        return compared;
       });
       const notices: string[] = [];
-      await assert.rejects(runReview({ cwd: f.root, request: "blob order", before: baseline, config: f.config, window,
-        checkpointScope: f.scope, evidencePolicy: policy(fallback), notify: (message) => { notices.push(message); } }),
-      /comparing window failed \(git_failed\): git cat-file timed out/);
-      assert.equal((compared as { evidenceUnavailableStage?: unknown }).evidenceUnavailableStage, undefined);
+      let closed: Close[];
+      try {
+        await assert.rejects(runReview({ cwd: f.root, request: "blob order", before: baseline, config: f.config, window,
+          checkpointScope: f.scope, evidencePolicy: policy(fallback), notify: (message) => { notices.push(message); } }),
+        /comparing window failed \(git_failed\): git cat-file timed out after 2000ms/);
+      } finally {
+        // The timeout rejects before close. Observe both real closes even if
+        // the review result assertion fails, before removing the fixture.
+        closed = await Promise.all(closes);
+      }
+      assert.deepEqual(closed.sort((a, b) => (a.signal ?? "").localeCompare(b.signal ?? "")), [
+        { code: 0, signal: null }, { code: null, signal: "SIGKILL" },
+      ], "one real close was clean and the other followed the runner's kill");
+      assert.deepEqual(checksAtComparison.map(({ input }) => input).sort(), [beforeInput, afterInput].sort(),
+        "exactly one check per frozen tree ran before comparison returned");
+      assert.deepEqual(checksAtComparison.find(({ input }) => input === beforeInput)?.outcome,
+        { status: "fulfilled", value: { code: 0, stdout: Buffer.alloc(0), stderr: "" } },
+        "the before check's closed, empty output caused the settled refusal");
+      const afterOutcome = checksAtComparison.find(({ input }) => input === afterInput)?.outcome;
+      assert.ok(afterOutcome?.status === "rejected" && afterOutcome.reason instanceof GitCheckpointError,
+        "the after check's runner had rejected before comparison returned");
+      const timeout = "git cat-file timed out after 2000ms";
+      assert.equal(afterOutcome.reason.message, timeout);
+      assert.equal(afterOutcome.reason.reason, "git_failed");
+      assert.deepEqual(compared, { status: "failed", reason: "git_failed", detail: timeout }, "the unmarked runner failure wins");
       assert.equal(await reviewerRuns(f), 0, "no fallback reviewer starts");
-      assert.doesNotMatch(notices.join("\n"), /frozen_comparison|Review disabled/);
+      assert.deepEqual(notices, [], "no fallback notice is sent");
       assert.equal(window.baseline, baseline);
       assert.equal(await pinRefs(f), refs, "the after-checkpoint pin is still released");
     });

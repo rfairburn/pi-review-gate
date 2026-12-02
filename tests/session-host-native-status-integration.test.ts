@@ -29,7 +29,9 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -776,6 +778,291 @@ test("Claude Ready comes only from the persisted root summary appended after the
     assert.ok(!JSON.stringify(ready).includes(SECRET_AGENT_MESSAGE));
   } finally {
     await harness.dispose();
+  }
+});
+
+// Controlled Claude 2.1.333 hook/journal replay. The mid-turn sequence was
+// observed in headless automatic compaction after Read. The idle case is a
+// controlled replay on transcript-confirmed Ready, not a live idle reproduction.
+const COMPACT_SESSION = "0a31efe0-0011-4b70-a457-a51a00be7ce1";
+const OTHER_COMPACT_SESSION = "82322d10-0011-4b70-a457-a51a00be7ce1";
+const compactRow = (fields: Record<string, unknown>) => `${JSON.stringify({
+  sessionId: COMPACT_SESSION, isSidechain: false, ...fields,
+})}\n`;
+const compactPromptRow = compactRow({ type: "user", message: { role: "user", content: SECRET_PROMPT } });
+const compactSummary = {
+  type: "user", isCompactSummary: true, isVisibleInTranscriptOnly: true,
+  message: { role: "user", content: SECRET_AGENT_MESSAGE },
+};
+const compactBoundary = compactRow({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "auto" } });
+
+async function claudeCompactionTurn(harness: Harness, idle: boolean, keyFirstPrompt = true) {
+  const id = await harness.create("claude");
+  const transcript = transcriptFile(harness, "compaction.jsonl");
+  const bootstrap = bootstrapOf(harness);
+  const hook = async (name: string, extra: Record<string, unknown> = {}) => {
+    const outcome = await harness.relay(bootstrap, claudeHook(transcript, COMPACT_SESSION, name, extra));
+    assert.equal(outcome.status, "accepted", `${name} reached the broker`);
+    return outcome;
+  };
+  const start = (extra: Record<string, unknown> = {}) =>
+    hook("SessionStart", { source: "compact", cwd: harness.workspace, ...extra });
+  const pre = (extra: Record<string, unknown> = {}) => hook("PreCompact", { trigger: "auto", ...extra });
+  const stop = (prompt_id?: string) => hook("Stop", { prompt_id, background_tasks: [] });
+  const finish = (prompt_id?: string) => appendFileSync(transcript, claudeSummaryRow({
+    sessionId: COMPACT_SESSION, promptId: prompt_id,
+  }));
+  const prompt = async (prompt_id?: string) => {
+    assert.equal((await hook("UserPromptSubmit", { prompt_id })).delivered, "event");
+    appendFileSync(transcript, compactPromptRow);
+  };
+  await hook("SessionStart", { source: "startup", cwd: harness.workspace });
+  const firstPromptId = keyFirstPrompt ? "first" : undefined;
+  await prompt(firstPromptId);
+  const read = { tool_name: "Read", tool_use_id: "read-1", prompt_id: firstPromptId };
+  await hook("PreToolUse", read);
+  await hook("PostToolUse", read);
+  assert.equal(harness.view(id).busy, true);
+  assert.deepEqual(harness.view(id).activity, ["read"]);
+  if (idle) {
+    await stop(firstPromptId);
+    assert.equal(harness.view(id).busy, true, "the fixture is not idle on Stop alone");
+    finish(firstPromptId);
+    const ready = await harness.waitView(id, (view) => view.busy === false, "transcript-confirmed Ready");
+    assert.deepEqual(ready.activity, ["Ready"]);
+    assert.equal(ready.pendingInput, false, "the sidebar has both facts required to render idle");
+  }
+  return { id, transcript, bootstrap, hook, start, pre, stop, finish, prompt };
+}
+
+for (const idle of [false, true]) {
+  test(`#770 auto-compaction preserves the observed ${idle ? "transcript-confirmed idle" : "running Read"} foreground`, async () => {
+    const harness = await makeHarness();
+    try {
+      const turn = await claudeCompactionTurn(harness, idle);
+      const before = harness.viewsOf(turn.id).length;
+      const assertForeground = (view: NativeInstanceView) => {
+        assert.equal(view.busy, !idle);
+        assert.equal(view.pendingInput, false);
+        assert.deepEqual(view.activity, idle ? ["Ready"] : ["read"]);
+      };
+      assert.equal((await turn.pre({ custom_instructions: SECRET_PROMPT })).delivered, "event");
+      assert.equal((await turn.start()).delivered, "event");
+      assertForeground(harness.view(turn.id)); // includes the synchronous start callback
+
+      // The provider's PostCompact is not registered. Its own journal flushes
+      // the ordinary tool result, then the compact boundary, attachments, and
+      // finally the transcript-only user summary (not marked isMeta).
+      const result = idle ? "" : compactRow({ type: "user", message: {
+        role: "user", content: [{ type: "tool_result", tool_use_id: "read-1", content: SECRET_TOOL_INPUT }],
+      } });
+      appendFileSync(turn.transcript, `${result}${compactBoundary}${compactRow({
+        type: "attachment", attachment: { type: "compact_file_reference" },
+      })}`);
+      if (idle) {
+        // A separate append also exercises matching across read windows. The
+        // ordinary watched title update confirms that the status scan reached
+        // each append; no Stop/title hydration is armed for these writes.
+        const appendThrough = async (data: string, customTitle: string) => {
+          appendFileSync(turn.transcript, data + compactRow({ type: "custom-title", customTitle }));
+          await harness.waitView(turn.id, (view) => view.label === customTitle, "the watched append to be read");
+        };
+        await appendThrough("", "Compaction boundary read");
+        await appendThrough(compactRow(compactSummary), "Compaction summary read");
+        assertForeground(harness.view(turn.id));
+      } else {
+        appendFileSync(turn.transcript, compactRow(compactSummary));
+        await turn.stop("first");
+        assertForeground(harness.view(turn.id)); // Stop is not a terminal witness
+        turn.finish("first");
+        await harness.waitView(turn.id, (view) => view.busy === false, "the same turn's persisted Stop witness");
+      }
+      assert.ok(harness.viewsOf(turn.id).slice(before).every((view) => view.busy !== null),
+        "no intermediate published row withdrew the foreground");
+      await turn.prompt("next");
+      assert.equal(harness.view(turn.id).busy, true);
+      assert.deepEqual(harness.view(turn.id).activity, ["Working"]);
+      await turn.stop("next");
+      assert.equal(harness.view(turn.id).busy, true);
+      turn.finish("next");
+      const ready = await harness.waitView(turn.id, (view) => view.busy === false, "the next turn's terminal witness");
+      assert.equal(ready.pendingInput, false);
+      assert.deepEqual(ready.activity, ["Ready"]);
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
+test("#770 a persisted Stop summary cannot finish an uncorroborated compact carry", async (t) => {
+  for (const journal of ["", compactBoundary]) {
+    await t.test(journal ? "missing compact summary" : "missing both compact records", async () => {
+      const harness = await makeHarness();
+      try {
+        const turn = await claudeCompactionTurn(harness, false);
+        await turn.pre();
+        await turn.start();
+        if (journal) appendFileSync(turn.transcript, journal);
+        const before = harness.viewsOf(turn.id).length;
+        await turn.stop("first");
+        assert.equal(harness.view(turn.id).busy, true, "neither Stop alone nor quietness disproves the carry");
+        turn.finish("first");
+        await harness.waitView(turn.id, (view) => view.busy === null, "the incomplete compact journal");
+        assert.ok(harness.viewsOf(turn.id).slice(before).every((view) => view.busy !== false));
+
+        await turn.prompt("next");
+        assert.equal(harness.view(turn.id).busy, true);
+        await turn.stop("next");
+        turn.finish("next");
+        await harness.waitView(turn.id, (view) => view.busy === false, "the next turn's own witness");
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+});
+
+test("#770 an unread genuine prompt below the Stop barrier still defeats compaction continuity", async () => {
+  const harness = await makeHarness();
+  try {
+    const turn = await claudeCompactionTurn(harness, false);
+    await turn.pre();
+    await turn.start();
+    // A real root prompt missed by the hook lane is interleaved with valid
+    // compaction rows. Even if Stop sizes the file before the watcher reads,
+    // none of these unread bytes can disappear below the new witness barrier.
+    appendFileSync(turn.transcript, compactBoundary + compactRow(compactSummary) + compactPromptRow);
+    await turn.stop("first");
+    turn.finish("first");
+    const unknown = await harness.waitView(turn.id, (view) => view.busy === null, "the missed root prompt");
+    assert.deepEqual(unknown.activity, []);
+    await turn.pre();
+    await turn.start();
+    assert.equal(harness.view(turn.id).busy, null, "replayed proof cannot restore unknown");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#770 hook and transcript gaps withdraw compaction continuity", async (t) => {
+  for (const gap of ["hook", "transcript", "idle transcript"] as const) {
+    await t.test(gap, async () => {
+      const harness = await makeHarness();
+      try {
+        const turn = await claudeCompactionTurn(harness, gap !== "transcript");
+        await turn.pre();
+        if (gap === "hook") {
+          const failure = await harness.relayRaw(turn.bootstrap, "{bad hook input");
+          assert.equal(failure.delivered, "failure");
+        } else {
+          await turn.start();
+          assert.equal(harness.view(turn.id).busy, gap === "transcript");
+          appendFileSync(turn.transcript, compactBoundary + compactRow(compactSummary));
+          if (gap === "idle transcript") {
+            const customTitle = "Compaction read before removal";
+            appendFileSync(turn.transcript, compactRow({ type: "custom-title", customTitle }));
+            const ready = await harness.waitView(turn.id, (view) => view.label === customTitle, "the watched summary");
+            assert.equal(ready.busy, false);
+            rmSync(turn.transcript);
+          } else {
+            appendFileSync(turn.transcript, "{bad journal row\n");
+          }
+        }
+        await harness.waitView(turn.id, (view) => view.busy === null, "withdrawal on real observation gap");
+        await turn.start();
+        assert.equal(harness.view(turn.id).busy, null, "a compact start cannot replay the claim after loss");
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+});
+
+test("#770 only a once-matched auto hook on the same owned root and file can preserve foreground", async (t) => {
+  const cases = ["no PreCompact", "no trigger", "manual", "malformed", "child", "foreign session", "other file",
+    "other owner", "unaccepted child start", "other start file", "other start session", "newer prompt", "old prompt id",
+    "conflicting pair prompt ids", "session end", "paused on input", "replaced", "truncated", "second start", "manual journal boundary", "unmarked summary"] as const;
+  for (const variant of cases) {
+    await t.test(variant, async () => {
+      const harness = await makeHarness();
+      try {
+        const turn = await claudeCompactionTurn(harness, false, variant !== "conflicting pair prompt ids");
+        const other = join(harness.root, "other.jsonl");
+        let startExtra: Record<string, unknown> = {};
+        switch (variant) {
+          case "no PreCompact": break;
+          case "no trigger": await turn.pre({ trigger: undefined }); break;
+          case "manual": await turn.pre({ trigger: "manual" }); break;
+          case "malformed":
+            await turn.pre();
+            assert.equal((await turn.pre({ trigger: "AUTO" })).delivered, "event");
+            break;
+          case "child": await turn.pre({ agent_id: "child" }); break;
+          case "foreign session": await turn.pre({ session_id: OTHER_COMPACT_SESSION }); break;
+          case "other file": await turn.pre({ transcript_path: other }); break;
+          case "other owner":
+            await harness.create("claude");
+            assert.equal((await harness.relay(bootstrapOf(harness, 1), claudeHook(turn.transcript, COMPACT_SESSION, "PreCompact", {
+              trigger: "auto",
+            }))).status, "accepted");
+            break;
+          case "unaccepted child start":
+            await turn.pre({ agent_id: "child" });
+            await turn.start({ agent_id: "child" });
+            assert.equal(harness.view(turn.id).busy, true);
+            break;
+          case "other start file": await turn.pre(); startExtra = { transcript_path: other }; break;
+          case "other start session": await turn.pre(); startExtra = { session_id: OTHER_COMPACT_SESSION }; break;
+          case "newer prompt": await turn.pre(); await turn.prompt("newer"); break;
+          case "old prompt id": await turn.prompt("newer"); await turn.pre({ prompt_id: "first" }); break;
+          case "conflicting pair prompt ids":
+            assert.equal((await turn.pre({ prompt_id: "pre-attempt" })).delivered, "event");
+            assert.equal(harness.view(turn.id).busy, true, "the first hook by itself does not change foreground");
+            startExtra = { prompt_id: "different-attempt" };
+            break;
+          case "session end": await turn.pre(); await turn.hook("SessionEnd"); break;
+          case "paused on input":
+            await turn.hook("PreToolUse", { tool_name: "AskUserQuestion", tool_use_id: "question-1" });
+            assert.equal(harness.view(turn.id).busy, false, "a paused question is not proof of rest");
+            assert.equal(harness.view(turn.id).pendingInput, true);
+            await turn.pre();
+            assert.equal(harness.view(turn.id).pendingInput, true, "PreCompact itself does not settle a question");
+            break;
+          case "replaced":
+            await turn.pre();
+            renameSync(turn.transcript, other);
+            writeFileSync(turn.transcript, compactPromptRow); // same path and size, different file
+            break;
+          case "truncated": await turn.pre(); truncateSync(turn.transcript, 0); break;
+          case "second start":
+            await turn.pre();
+            await turn.start();
+            assert.equal(harness.view(turn.id).busy, true);
+            break;
+          case "manual journal boundary": case "unmarked summary": await turn.pre(); break;
+        }
+        // An observation without proof must not itself rebind or degrade the running row.
+        if (variant === "malformed" || variant === "child"
+          || variant === "foreign session" || variant === "other file") {
+          assert.equal(harness.view(turn.id).busy, true);
+          assert.deepEqual(harness.view(turn.id).activity, ["read"]);
+        }
+        await turn.start(startExtra);
+        if (variant === "manual journal boundary" || variant === "unmarked summary") {
+          assert.equal(harness.view(turn.id).busy, true);
+          const records = variant === "manual journal boundary"
+            ? compactRow({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "manual" } })
+              + compactRow(compactSummary)
+            : compactBoundary + compactRow({ ...compactSummary, isVisibleInTranscriptOnly: undefined });
+          appendFileSync(turn.transcript, records);
+          await harness.waitView(turn.id, (view) => view.busy === null, "unproved compact journal shape");
+        }
+        assert.equal(harness.view(turn.id).busy, null);
+        assert.deepEqual(harness.view(turn.id).activity, []);
+      } finally {
+        await harness.dispose();
+      }
+    });
   }
 });
 

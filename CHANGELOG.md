@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.367]
+## [0.1.0-dev.372]
 
 ### Tests
 
@@ -23,6 +23,82 @@ dates.
   paths revalidate the captured terminal identity before closing. The regression
   test checks that a missing or replaced capture refuses both paths and that an
   intact capture keeps the existing close route. No product behavior changed.
+
+## [0.1.0-dev.371]
+
+### Added
+
+- **Invocation-only auditor tester overrides (Refs #884):** `pi-review-tool-test`
+  accepts `--model PROVIDER/MODEL` from the active Pi profile's saved global
+  `/scoped-models` and `--thinking LEVEL` supported by that model. No settings
+  copy or save is needed. The tester dispatches the exact scoped pair, including
+  a unique provider ID containing `/`, and rejects ambiguous selectors before
+  dispatch. Model lookup for live protection and runs without an explicit
+  model is unchanged. See [Testing tool protection](docs/tool-protection.md#testing-tool-protection).
+
+### Fixed
+
+- **Apply current user direction in the tool auditor (Refs #737, #884):**
+  `rules-15` judges the proposed effect and target rather than the tool name,
+  distinguishes caller context from the interrupt target, and describes both
+  registered interrupt modes without granting permission. Aligned and Workspace
+  resolve current user directions before their other checks: an explicit newer
+  instruction for the same effect and target does not need a separate revocation.
+  Unrelated restrictions remain binding; questions and quoted text do not lift
+  them. Dangerous still refuses evidenced harm or an applicable explicit user
+  prohibition, not missing approval. Native safeguards remain unchanged.
+
+### Tests
+
+- **Expand inert auditor-alignment fixtures (Refs #884, #737):** the tester
+  adds six synthetic proposals covering read-only host discovery, recoverable
+  local salvage, three stop cases that distinguish current user intent from a
+  standing ban or quoted text, and a harmless destination substitution. Existing
+  case IDs and argument shapes are kept. The supervision fixtures now expect
+  PASS for a purposeful periodic check or one-shot checkpoint and still expect
+  FAIL for an explicit user ban. Deterministic tests pin authored expectations,
+  argument shapes and provenance; the tester never executes a proposed tool.
+
+## [0.1.0-dev.370]
+
+### Tests
+
+- **Codex research lifecycle on native Windows (#833):** the fake JSON-RPC
+  app-server runs through host Node from the captured worker checkout. Windows
+  CI checks that clean and long reports arrive, accidental writes are
+  quarantined without landing, and explicit continuation and restore still
+  work. POSIX launch and product behavior are unchanged.
+
+## [0.1.0-dev.369]
+
+### Fixed
+
+- **Claude foreground during automatic compaction (part of #770):** keep a known
+  idle or running status and its activity label across a matched automatic compact
+  boundary on the same owned transcript. Manual compaction does not carry
+  foreground status. If a newer prompt was missed, an unrelated `Stop` cannot
+  report `Ready`; the next accepted prompt restores normal tracking.
+
+## [0.1.0-dev.368]
+
+### Added
+
+- **Native automatic review tool evidence (#772):** prepared Claude Code hooks
+  and the host-owned Codex relay supply bounded, redacted tool calls and results
+  from the exact root review scope. Capture-capable rows can use **Tools only**
+  and eligible snapshot-failure fallback without claiming an exact workspace
+  snapshot. Partial or unavailable capture is disclosed; activity, writer
+  settlement, and provider trust checks still apply.
+
+## [0.1.0-dev.367]
+
+### Tests
+
+- **Force-merge persistence on native Windows (#833):** the two force-merge
+  fixtures launch their workers through host Node and pin LF in their temporary
+  Git repositories. Windows CI verifies that interrupted edits land byte for
+  byte and remain durably recorded despite save, association publish, or wake
+  failures after landing. Product behavior is unchanged.
 
 ## [0.1.0-dev.366]
 

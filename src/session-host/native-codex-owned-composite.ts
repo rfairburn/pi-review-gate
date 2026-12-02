@@ -7,10 +7,10 @@
  * {@linkcode OwnedCodexBackendFactory} and answers the exact existing
  * {@linkcode OwnedCodexBackendLease} contract:
  *
- * - `factory(request)` calls the wrapped backend factory SYNCHRONOUSLY and
- *   returns the wrapping lease immediately. The actual backend lease is
- *   therefore retained before anything is awaited, so every stop, retirement,
- *   and settlement path reaches the child the backend factory created.
+ * - `factory(request)` initializes any private capture, calls the wrapped
+ *   backend factory SYNCHRONOUSLY, and returns the wrapping lease immediately.
+ *   It retains the actual backend lease before any await, so every stop,
+ *   retirement, and settlement path reaches the child the factory created.
  * - `status()` is the backend lease's own status verbatim. No relay or probe
  *   fact is allowed to rewrite the backend's process truth.
  * - readiness resolves only after the backend's own readiness, the owner's
@@ -90,6 +90,27 @@
  * The relay's own metadata tap and forwarding are never detached or stopped by
  * a consumer unsubscribing from the exposed root-facts source: the source owns
  * only its watcher registration.
+ *
+ * ## Private root tool evidence (#772 phase 1)
+ *
+ * A launch request that carries the owner-private `rootToolEvidence` sink gets
+ * one additional, entirely private path: the relay's existing bounded
+ * backend-to-client decode edge also feeds a root-item evidence capture, which
+ * keeps only what the SAME retained root-facts binder has already proved (exact
+ * connection, selection, bound root thread, actual turn) and notes one redacted
+ * bounded observation per confirmed root tool stage to that sink.
+ *
+ * - A request without the sink — every existing launch — builds nothing and
+ *   behaves exactly as before.
+ * - The sink is read from the launch request only. It never enters the ready
+ *   value, the status source, the callback-facts reader, a snapshot, a roster, a
+ *   log, or the wire, and nothing about it changes readiness, status, stop, or
+ *   settlement.
+ * - The capture reads the binder and never writes it: the shared binder and the
+ *   status surface are unchanged, and no eligibility or policy decision is made
+ *   here.
+ * - A throwing sink is contained by the capture, exactly like a throwing
+ *   observer.
  */
 
 import type {
@@ -111,6 +132,7 @@ import {
   type NativeCodexTuiRelayInput,
   type NativeCodexTuiRelayLease,
   type NativeCodexTuiRelayReadiness,
+  type NativeCodexTuiRelayRootEdgeNotice,
 } from "./native-codex-tui-relay";
 import {
   createNativeCodexTuiRootFactsBinder,
@@ -119,6 +141,10 @@ import {
   type NativeCodexTuiRootFactsSnapshot,
   type NativeCodexTuiRootFactsSource,
 } from "./native-codex-tui-root-facts";
+import {
+  createNativeCodexRootItemEvidenceCapture,
+  type NativeCodexRootItemEvidenceCapture,
+} from "./native-codex-root-item-evidence";
 
 /**
  * The composite decorator's inputs. `backend` is an existing owned backend
@@ -204,13 +230,7 @@ export function createRelayedOwnedCodexBackendFactory(
   options: RelayedOwnedCodexBackendOptions,
 ): OwnedCodexBackendFactory {
   assertCompositeOptions(options);
-  return (request) => {
-    // The wrapped factory runs synchronously and its exact lease is retained on
-    // the wrapper before any await. A throw here happens before this composite
-    // owns anything, and propagates unchanged.
-    const backend = options.backend(request);
-    return new RelayedOwnedCodexBackendLease(backend, request, options);
-  };
+  return (request) => new RelayedOwnedCodexBackendLease(request, options);
 }
 
 class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
@@ -220,6 +240,12 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
   readonly #facts: NativeCodexTuiRootFactsBinder;
   readonly #factsSource: NativeCodexTuiRootFactsSource;
   readonly #callbackFactsReader: NativeCodexTuiRootCallbackFactsReader;
+  /**
+   * The launch's private root-evidence capture, present only when the request
+   * carried a review sink. It is never exposed on the ready value or anywhere
+   * else: the sink it was given is the only way out.
+   */
+  readonly #rootEvidence: NativeCodexRootItemEvidenceCapture | undefined;
   readonly #readiness: Promise<OwnedCodexBackendReady>;
   readonly #settlement: Promise<OwnedCodexBackendSettlement>;
   readonly #abortSignal: AbortSignal | undefined;
@@ -253,13 +279,9 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
   #onAbort: (() => void) | undefined;
 
   constructor(
-    backend: OwnedCodexBackendLease,
     request: OwnedCodexBackendLaunchRequest,
     options: RelayedOwnedCodexBackendOptions,
   ) {
-    // The backend lease is already retained on this object's caller frame; the
-    // first assignment below keeps it before anything else can throw.
-    this.#backend = backend;
     const identity = request.identity;
     const signal: AbortSignal | undefined = request.signal;
     this.#identity = Object.freeze({
@@ -269,26 +291,40 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     this.#options = options;
     // Only an admissible restore configures the binder with B. A fresh launch
     // keeps the exact fresh-only binder; a refused restore never reaches a TUI.
-    // Nothing here may throw past the retained backend: a binder refusal turns
-    // the restore into a refused one instead.
     let restore = readRestoreRequest(request);
+    const rootToolEvidence = request.rootToolEvidence;
+    const reviewTurnProof = rootToolEvidence !== undefined;
     let facts: NativeCodexTuiRootFactsBinder;
     try {
-      facts = restore?.status === "admissible"
-        ? createNativeCodexTuiRootFactsBinder({ resumeConversationId: restore.expectation.conversationId })
-        : createNativeCodexTuiRootFactsBinder();
+      facts = createNativeCodexTuiRootFactsBinder({ reviewTurnProof,
+        ...(restore?.status === "admissible" ? { resumeConversationId: restore.expectation.conversationId } : {}),
+      });
     } catch {
       restore = Object.freeze({ status: "refused" as const });
-      facts = createNativeCodexTuiRootFactsBinder();
+      facts = createNativeCodexTuiRootFactsBinder({ reviewTurnProof });
     }
     this.#restore = restore;
     this.#facts = facts;
+    // #772: one review lane's private root-evidence capture, and ONLY for a
+    // launch that carried the sink. Absence is every existing launch: nothing is
+    // created here and no second path exists. The capture reads this retained
+    // binder and never writes it, so the shared binder and status surface are
+    // untouched and no eligibility or policy decision happens on this path.
+    this.#rootEvidence = rootToolEvidence === undefined
+      ? undefined
+      : createNativeCodexRootItemEvidenceCapture({
+        facts: () => this.#facts.current(),
+        sink: rootToolEvidence,
+      });
     this.#factsSource = Object.freeze({
       current: (): NativeCodexTuiRootFactsSnapshot => this.#facts.current(),
       watch: (listener: (snapshot: NativeCodexTuiRootFactsSnapshot) => void): (() => void) => this.#facts.watch(listener),
     });
     this.#callbackFactsReader = Object.freeze({
       callbackFacts: () => this.#facts.callbackFacts(),
+      ...(rootToolEvidence === undefined ? {} : {
+        reviewTurnSignal: (threadId: string, turnId: string) => this.#facts.reviewTurnSignal(threadId, turnId),
+      }),
       // #682: the same retained binder's handshake version read, from the
       // genuine TUI's own initialize response on THIS lease's relay.
       callbackBackendVersion: () => this.#facts.callbackBackendVersion(),
@@ -308,6 +344,11 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     this.#settlement = new Promise<OwnedCodexBackendSettlement>((resolve) => {
       this.#settlementResolve = resolve;
     });
+
+    // All private capture setup (including sink validation) has succeeded. Only
+    // now invoke the backend factory, and retain its exact lease synchronously.
+    // A factory throw still propagates unchanged.
+    this.#backend = options.backend(request);
 
     // Attach to the backend's own settlement BEFORE anything is awaited, so a
     // proven exit that lands while readiness is still racing is never missed.
@@ -450,8 +491,26 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       relay = startRelay({
         backend: backendReady,
         onMetadata: (event) => {
+          // The binder is fed first, so a capture reading the binder in the same
+          // notification sees exactly the state this event just produced — and
+          // the snapshot from BEFORE this event is read first, because scanner
+          // loss withdraws the facts on that very event. Without the prior
+          // scope, a stream gap could only ever be reported as "no authority",
+          // which names neither the root thread nor the turn it cost the review.
+          const previous = this.#rootEvidence === undefined
+            ? undefined
+            : this.#facts.current();
           this.#facts.observe(event);
+          this.#rootEvidence?.observeLifecycle(event, previous);
         },
+        ...(this.#rootEvidence === undefined
+          ? {}
+          : {
+            onRootItemEdge: (notice: NativeCodexTuiRelayRootEdgeNotice): void => {
+              this.#facts.observeReviewTurnEdge(notice);
+              this.#rootEvidence?.observeEdge(notice);
+            },
+          }),
       });
     } catch {
       // A synchronous relay refusal (invalid owned capability) means no TUI

@@ -256,7 +256,10 @@ test("research tasks report without review or landing and quarantine accidental 
   const controllers: BackgroundExecutionController[] = [];
   try {
     await initGitRepo(root, { "base.txt": "base\n", ".gitignore": "ignored-research.txt\n" });
-    const executor = join(root, "research-codex.cjs");
+    const windows = process.platform === "win32";
+    // On Windows, capture the extensionless entry so Node resolves the adapter's
+    // existing `app-server --listen stdio://` argv in each worker checkout.
+    const executor = join(root, windows ? "app-server" : "research-codex.cjs");
     await writeFile(executor, [
       "#!/usr/bin/env node",
       "const fs=require('node:fs'),readline=require('node:readline');let threadId='thread-'+process.pid,turn=0;",
@@ -270,14 +273,14 @@ test("research tasks report without review or landing and quarantine accidental 
       "setImmediate(()=>{send({jsonrpc:'2.0',method:'item/completed',params:{item:{type:'agentMessage',text}}});send({jsonrpc:'2.0',method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed',items:[{type:'agentMessage',text}]}}});});return;}",
       "});",
     ].join("\n"), "utf8");
-    await chmod(executor, 0o755);
+    if (!windows) await chmod(executor, 0o755);
     const config = normalizeConfig({
       enabled: true,
       review: { activeReviewers: [] },
       externalAgents: {
         "researcher": {
           adapter: "codex-cli",
-          command: executor,
+          command: windows ? process.execPath : executor,
           execution: {}
         }
       },

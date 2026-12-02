@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "node:path";
 import { resolveReviewers, reviewerConfigFingerprint, reviewerDisplayLabel, reviewerDisplayLabels, unresolvedReviewerSelectionsFor, type DeciderConfig, type ReviewGateConfig } from "./config";
-import { createReviewerQuestionBundle, createReviewBundle, removeReviewBundle, syncReviewWindowArtifacts, type ReviewBundle } from "./bundle";
+import { createReviewerQuestionBundle, createReviewBundle, removeReviewBundle, stageNativeReviewBundle, syncNativeReviewWindowArtifacts, syncReviewWindowArtifacts, type ReviewBundle, type ReviewBundleInput } from "./bundle";
 import { BINARY_SAMPLE_BYTES, looksBinary, compareFileSnapshots, compareSnapshots, createPathSnapshot, type ChangedFile, type FileSnapshot, type SnapshotOmission, type WorkspaceSnapshot } from "./capture";
 import { RAW_CHECKPOINT_DAMAGE_PREFIX, captureRawReviewCheckpointAfterGitLoss, captureReviewAfterCheckpoint, captureReviewCheckpoint, compareReviewCheckpoints, loadReviewCheckpoint, locallyArmedGitWorkspace, matchesLocallyArmedGitWorkspace, releaseReviewCheckpoint, reviewCheckpointGitAbsenceSync, reviewCheckpointWorkspaceRoot, type ReviewCheckpointDescriptor, type ReviewCheckpointChange, type ReviewCheckpointScope, type ReviewCheckpointState } from "./review-checkpoint";
 import { buildUnifiedPatch, type PatchBuildResult } from "./diff";
@@ -31,7 +31,7 @@ import { completeActiveExchange, hasUnresolvedReview, isReviewBaseline, keepsFor
 import { aggregateReviewDisposition } from "./review-report";
 import { describeReviewCheckpointFailure } from "./review-checkpoint-failure";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
-import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, hasCapturedPrimaryActivity, ReviewEvidenceCaptureFailure, PRIMARY_SESSION_FALLBACK_NOTICE, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
+import { acquireReviewWorkspaceSnapshot, primaryEvidencePolicy, evidenceMethodNotice, ephemeralCheckpointReleaseWarning, retainedToolChanges, isEligibleReviewCaptureFailure, isReviewableToolObservation, latchPrimarySnapshotFallback, primaryFallbackUserWarning, primarySessionFallbackNotice, toolReviewBaseline, hasCapturedPrimaryActivity, ReviewEvidenceCaptureFailure, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_NOTE, PRIMARY_TOOLS_ONLY_USER_WARNING, TOOLS_ONLY_LABEL, TOOL_ONLY_HISTORY_NOTICE, type ReviewEvidencePolicy, type ReviewEvidenceMethod } from "./review-evidence";
 
 export interface ReviewRunInput {
   evidencePolicy?: ReviewEvidencePolicy;
@@ -77,7 +77,8 @@ export interface ReviewRunInput {
    * checks the flag the automatic and native runs set), so it can detach this
    * window while a Git-loss settlement awaits. A detached window keeps whatever
    * its own settlement already committed, but it never adopts a replacement
-   * basis. Absent, the run owns the window it was handed.
+   * basis. A capture-capable native Stop also uses this to guard publication
+   * and reviewer entry without opting into Git baseline replacement.
    */
   ownsReviewWindow?: () => boolean;
   /**
@@ -109,6 +110,10 @@ export interface ReviewRunInput {
    * both stay evidence-derived and behavior is unchanged.
    */
   qualifyingToolActivity?: boolean;
+  /** Capture-capable native callers only. Tools methods additionally require a
+   * complete reviewable observation in the held scope. A fallback hands this
+   * caller a private tool response basis to commit with its delivered verdict. */
+  nativeToolEvidence?: { readonly qualifyingObservation: boolean };
   /**
    * #803: trusted automatic-caller opt-in, set only after the outer Primary or
    * native coordinator has independently confirmed writer settlement. It is
@@ -401,7 +406,7 @@ async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
   // after them, so a newer exchange armed in that interval would otherwise be
   // the one this older review completes — and its completion would then look
   // legitimate to a caller that can only inspect the reported outcome.
-  const ownedWindow = input.allowGitBaselineReplacement === true ? input.window : undefined;
+  const ownedWindow = input.allowGitBaselineReplacement === true || ownsNativeReviewSettlement(input) ? input.window : undefined;
   const boundWindowBasis = ownedWindow?.baseline;
   const boundExchange = ownedWindow?.activeExchange;
   const boundExchangeBasis = boundExchange?.baseline;
@@ -511,9 +516,14 @@ async function runReviewCore(input: ReviewRunInput): Promise<ReviewRunOutput> {
   }
 }
 
+function ownsNativeReviewSettlement(input: ReviewRunInput): boolean {
+  return input.nativeToolEvidence !== undefined && input.ownsReviewWindow !== undefined;
+}
+
 async function runReviewSettled(
   input: ReviewRunInput, settled: SettledBaseline, requireSettlementOwner: (checkBasis: boolean) => void,
 ): Promise<ReviewRunOutput> {
+  const stageNative = ownsNativeReviewSettlement(input);
   const correctionAttemptCount = input.correctionAttemptCount ?? 0;
   const guidanceEscalation = buildGuidanceEscalation(input.config, correctionAttemptCount);
   const workspaceChanges = settled.workspaceChanges;
@@ -551,11 +561,16 @@ async function runReviewSettled(
   requireSettlementOwner(settled.evidenceMethod === "snapshot");
   settled.checkGapExchangeBeforeCompletion?.();
   const stagedGap = settled.checkGapExchangeBeforeCompletion !== undefined;
+  const unassessedWorkspacePatch = settled.evidenceMethod === "tool-only-fallback"
+    ? WORKSPACE_CHANGES_NOT_ASSESSED
+    : settled.evidenceMethod === "tool-only" && input.nativeToolEvidence !== undefined
+      ? "(workspace changes not assessed; configured Tools only)"
+      : undefined;
   const exchangeInput = {
       workspaceChanges: exchangeWorkspaceChanges,
       sideEffectChanges: exchangeSplit.sideEffectChanges,
-      // An unmeasured fallback delta is never recorded as an empty patch (#803).
-      workspacePatch: settled.evidenceMethod === "tool-only-fallback" ? WORKSPACE_CHANGES_NOT_ASSESSED : exchangeWorkspacePatch,
+      // An unmeasured delta is not an empty workspace patch.
+      workspacePatch: unassessedWorkspacePatch ?? exchangeWorkspacePatch,
       sideEffectPatch: exchangeSideEffectPatch,
       actingUsage: input.actingUsage,
   };
@@ -564,12 +579,28 @@ async function runReviewSettled(
   // is therefore prepared, never appended, until the ownership recheck below:
   // a provisional completion must never reach the session sidecar.
   const pendingGap = stagedGap && input.window ? prepareActiveExchangeCompletion(input.window, exchangeInput) : undefined;
-  const completedExchange = stagedGap ? pendingGap?.exchange
+  const pendingNative = stageNative && input.window && !stagedGap ? prepareActiveExchangeCompletion(input.window, exchangeInput) : undefined;
+  const completedExchange = stagedGap ? pendingGap?.exchange : stageNative ? pendingNative?.exchange
     : input.window ? completeActiveExchange(input.window, exchangeInput) : undefined;
-  const completeStagedGap = (): void => {
-    settled.checkGapExchangeBeforeCompletion?.();
+  const prospectiveExchanges = () => stageNative && completedExchange
+    ? [...input.window!.exchanges, completedExchange] : input.window?.exchanges;
+  const commitStagedGap = (): void => {
     const completion = pendingGap?.commit();
     if (completion !== undefined) settled.recordGapExchangeCompletion?.(completion);
+  };
+  const completeStagedGap = (): void => {
+    settled.checkGapExchangeBeforeCompletion?.();
+    commitStagedGap();
+  };
+  const commitNative = (publish?: () => void): void => {
+    input.signal?.throwIfAborted();
+    requireSettlementOwner(settled.evidenceMethod === "snapshot");
+    settled.checkGapExchangeBeforeCompletion?.();
+    input.signal?.throwIfAborted();
+    publish?.();
+    pendingNative?.commit();
+    commitStagedGap();
+    settled.promoteBaseline?.();
   };
   /** #758: the exchange this settlement completed — or, for a staged gap, the
    * exchange it commits at its own boundary — travels with the outcome, so a
@@ -609,7 +640,10 @@ async function runReviewSettled(
   // #736: a caller that cannot record tool evidence passes its own
   // qualifying-activity fact, and it replaces the evidence-derived one here and
   // at the #461 gate below. Absent, both stay evidence-derived.
-  const callerQualifyingToolActivity = input.qualifyingToolActivity !== undefined;
+  const nativeTools = settled.evidenceMethod !== "snapshot" ? input.nativeToolEvidence : undefined;
+  const callerQualifyingToolActivity = input.qualifyingToolActivity !== undefined || nativeTools !== undefined;
+  const qualifyingToolActivity = input.qualifyingToolActivity === true
+    && (nativeTools?.qualifyingObservation ?? true);
   // #758: what makes tool activity qualifying is the last real review, never the
   // kind of checkpoint the window happens to carry. Installing, replacing, or
   // combining Git and raw before-states moves evidence boundaries only; it must
@@ -632,7 +666,7 @@ async function runReviewSettled(
   };
   const capturedPassActivity = input.capturedPassActivity === true || (input.requireNewToolActivity === true && passResponse
     && (callerQualifyingToolActivity
-      ? input.qualifyingToolActivity === true
+      ? qualifyingToolActivity
       : (!(settled.evidenceMethod === "snapshot" && responseExchange.activityCutoff === true)
           && capturedIn(responseExchange)) || earlierCapturedPassActivity()));
   const throwIfPreInvocationRecoveryCancelled = (): void => {
@@ -651,6 +685,16 @@ async function runReviewSettled(
   // outcomes are unchanged: after their artifact synchronization they check
   // the owned signal, then establish the recovered basis before return.
   const completeWithoutInvocation = async (output: ReviewRunOutput, syncArtifacts = false): Promise<ReviewRunOutput> => {
+    if (stageNative) {
+      if (syncArtifacts && input.window?.bundleDir) {
+        await syncNativeReviewWindowArtifacts({
+          dir: input.window.bundleDir, cwd: input.cwd, workspaceRoot: settled.evidenceRoot,
+          currentReviewSequence: Math.max(1, input.window.nextReviewSequence - 1),
+          exchanges: prospectiveExchanges() ?? [],
+        }, commitNative);
+      } else commitNative();
+      return settledExchangeOf(output);
+    }
     if (syncArtifacts) await syncUnreviewedExchangeArtifacts();
     throwIfPreInvocationRecoveryCancelled();
     completeStagedGap();
@@ -708,9 +752,9 @@ async function runReviewSettled(
   // post-writer-gate opt-in. The response-loop guards above stay unchanged.
   const initialFallbackAssessment = settled.evidenceFailure !== undefined && !isCorrectionValidation
     && (input.window?.reviewHistory.length ?? 0) === 0;
-  const optInInitialFallback = initialFallbackAssessment && input.allowInitialContextOnlyFallback === true;
+  const optInInitialFallback = initialFallbackAssessment && nativeTools === undefined && input.allowInitialContextOnlyFallback === true;
   const initialFallbackAdmitted = initialFallbackAssessment
-    && (input.requireNewToolActivity !== true || input.qualifyingToolActivity === true || optInInitialFallback);
+    && (input.requireNewToolActivity !== true || qualifyingToolActivity || optInInitialFallback);
   if (settled.primaryToolChangeGate && changes.length === 0 && sideEffectChanges.length === 0 && !isCorrectionValidation && !capturedPassActivity
     && input.evidence?.requiresReview !== true && !initialFallbackAdmitted && !(input.evidence?.events ?? []).some(isReviewableToolObservation)) {
     return completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_initial_changes" });
@@ -722,7 +766,7 @@ async function runReviewSettled(
   // window, its evidence and any unresolved feedback stay open, unreviewed.
   if (input.requireNewToolActivity === true && !capturedPassActivity && !optInInitialFallback
     && !(callerQualifyingToolActivity
-      ? input.qualifyingToolActivity === true
+      ? qualifyingToolActivity
       : hasNewQualifyingToolCall(input.window))) {
     return await completeWithoutInvocation({ changed: false, changes, noReviewReason: "no_new_tool_activity" }, true);
   }
@@ -748,9 +792,11 @@ async function runReviewSettled(
   // still private to this run here, so rollback can restore and release it
   // without touching durable ownership. Past this point it is committed and a
   // cancellation reports the actual invocation outcome instead.
-  throwIfPreInvocationRecoveryCancelled();
-  completeStagedGap();
-  settled.promoteBaseline?.();
+  if (!stageNative) {
+    throwIfPreInvocationRecoveryCancelled();
+    completeStagedGap();
+    settled.promoteBaseline?.();
+  }
 
   // When exactChange is present, use the exact Git commit patch as authoritative.
   const patchResult = settled.evidenceMethod === "snapshot" && input.exactChange !== undefined
@@ -762,11 +808,9 @@ async function runReviewSettled(
     : workspaceChanges.length > 0
         ? (settled.windowPatch ?? buildUnifiedPatch(workspaceChanges, input.config.maxPatchBytes))
       : {
-          // No-change text is reserved for a successful snapshot comparison.
-          patch: settled.evidenceMethod === "tool-only-fallback" ? WORKSPACE_CHANGES_NOT_ASSESSED
-            : isCorrectionValidation
+          patch: unassessedWorkspacePatch ?? (isCorrectionValidation
             ? "(no net submitted workspace changes; validate the current workspace against the prior review feedback)"
-            : "(no submitted workspace changes detected; review captured side effects below)",
+            : "(no submitted workspace changes detected; review captured side effects below)"),
           truncated: false,
           omitted: [],
         };
@@ -775,6 +819,7 @@ async function runReviewSettled(
     : { patch: "", truncated: false, omitted: [] };
   const { reviewers, unavailableResults } = resolveExecutableReviewers(input.config);
   if (reviewers.length === 0 && unavailableResults.length === 0) {
+    if (stageNative) commitNative();
     return {
       changed: true,
       changes,
@@ -784,11 +829,12 @@ async function runReviewSettled(
   const displayLabels = reviewerDisplayLabels(reviewers);
 
   const reviewSequence = input.window?.nextReviewSequence ?? 1;
-  const bundle = await createReviewBundle({
+  const exchanges = prospectiveExchanges();
+  const bundleInput: ReviewBundleInput = {
     evidenceMethod: settled.evidenceMethod,
     dir: input.window?.bundleDir,
     reviewSequence,
-    exchanges: input.window?.exchanges,
+    exchanges,
     cwd: input.cwd,
     workspaceRoot: settled.evidenceRoot,
     request: `${evidenceMethodNotice(settled.evidenceMethod)}${settled.evidenceCoverageNotice ? `\n${settled.evidenceCoverageNotice}` : ""}\n\n${input.request}`,
@@ -819,14 +865,14 @@ async function runReviewSettled(
                 ? input.evidence.events
                 // Preserve the task-origin evidence plus the latest correction
                 // exchange. Intermediate cycles remain available on disk, but do
-                // not grow every correction prompt without bound. Primary and
-                // InPlace keep this focus.
+                // not grow every correction prompt without bound. Use the
+                // prospective exchanges, including the projected native record.
                 : focusedCorrectionEvidence(
-                  input.window?.exchanges[0]?.evidenceEvents,
+                  exchanges?.[0]?.evidenceEvents,
                   completedExchange.evidenceEvents,
                 ),
               finalAssistantSummaries: focusedCorrectionEvidence(
-                input.window?.exchanges[0]?.assistantSummaries,
+                exchanges?.[0]?.assistantSummaries,
                 completedExchange.assistantSummaries,
               ),
             }
@@ -838,7 +884,7 @@ async function runReviewSettled(
     guidanceEscalation,
     changeIdentity: input.changeIdentity,
     metadata: {
-      exchangeSequence: input.window?.exchanges.at(-1)?.sequence,
+      exchangeSequence: exchanges?.at(-1)?.sequence,
       correctionAttemptCount,
       requireConcreteGuidance: guidanceEscalation !== undefined,
       implementationGuidanceThreshold: input.config.implementationGuidanceAfterCorrectionAttempts,
@@ -859,25 +905,53 @@ async function runReviewSettled(
         exactOmittedDiffs: input.exactChange.omitted,
       } : {}),
     },
-  });
-  registerBundleWithWindow(input.window, bundle.dir);
-  await input.onInvocationPrepared?.();
-  const invocation = await executeReviewerInvocation({
-    reviewers,
-    unavailableResults,
-    bundle,
-    cwd: input.cwd,
-    config: input.config,
-    window: input.window,
-    signal: input.signal,
-    reviewSequence,
-    kind: "review",
-    notify: input.notify,
-    onUpdate: input.onUpdate,
-    admittedPiCommand: input.admittedPiCommand,
-  });
+  };
+  const stage = stageNative ? await stageNativeReviewBundle(bundleInput) : undefined;
+  const bundle = stage?.bundle ?? await createReviewBundle(bundleInput);
+  let published = stage === undefined;
+  let preparing = true;
+  let publicationFailure: { error: unknown } | undefined;
+  const authorizeNativeInvocation = (): boolean => {
+    if (!preparing || publicationFailure || input.signal?.aborted || input.ownsReviewWindow?.() === false) return false;
+    if (!published) {
+      try {
+        commitNative(stage!.publish);
+        registerBundleWithWindow(input.window, bundle.dir);
+        published = true;
+      } catch (error) {
+        publicationFailure = { error };
+        return false;
+      }
+    }
+    return true;
+  };
+  let invocation: Awaited<ReturnType<typeof executeReviewerInvocation>>;
+  try {
+    if (!stage) registerBundleWithWindow(input.window, bundle.dir);
+    await input.onInvocationPrepared?.();
+    if (stage && (input.signal?.aborted || input.ownsReviewWindow?.() === false)) return cancelledReviewOutput();
+    invocation = await executeReviewerInvocation({
+      reviewers,
+      unavailableResults,
+      bundle,
+      cwd: input.cwd,
+      config: input.config,
+      window: input.window,
+      signal: input.signal,
+      reviewSequence,
+      kind: "review",
+      notify: input.notify,
+      onUpdate: input.onUpdate,
+      admittedPiCommand: input.admittedPiCommand,
+      ...(stage ? { nativeAuthorization: { authorize: authorizeNativeInvocation, published: () => published } } : {}),
+    });
+    if (publicationFailure) throw publicationFailure.error;
+  } finally {
+    preparing = false;
+    stage?.discard();
+  }
   if (invocation.aborted) {
-    return abortedReviewOutput(changes, bundle.dir, invocation.result);
+    return published ? abortedReviewOutput(changes, bundle.dir, invocation.result) : cancelledReviewOutput();
   }
 
     // A completed pass owns the frozen after-baseline. Handoff invariant:
@@ -1238,6 +1312,8 @@ async function executeReviewerInvocation(input: {
   signal?: AbortSignal;
   reviewSequence: number;
   kind: "review" | "reviewer question";
+  /** Native only: publish on first authorized entry, then check every launch. */
+  nativeAuthorization?: { authorize(): boolean; published(): boolean };
   notify?: (message: string) => void | Promise<void>;
   onUpdate?: (message: string) => void;
   /** Launch-only admitted Pi executable; see {@link ReviewRunInput.admittedPiCommand}. */
@@ -1255,7 +1331,14 @@ async function executeReviewerInvocation(input: {
   // Reviewer passes are intentionally stateless. Complete prior evidence remains
   // available in the immutable bundle, without carrying model/tool history into
   // the next pass and forcing compaction.
-  input.window?.reviewerSessions.clear();
+  const authorize = input.nativeAuthorization === undefined ? undefined : () => {
+    const first = !input.nativeAuthorization!.published();
+    if (!input.nativeAuthorization!.authorize()) return false;
+    if (first) input.window?.reviewerSessions.clear();
+    return true;
+  };
+  if (authorize === undefined) input.window?.reviewerSessions.clear();
+  else if (input.reviewers.length === 0) authorize();
   const stagedReviewers = await Promise.all(input.reviewers.map(async (reviewer) => {
     const label = reviewerDisplayLabel(reviewer);
     input.onUpdate?.(`${label} started`);
@@ -1268,10 +1351,12 @@ async function executeReviewerInvocation(input: {
       invocationDir: input.bundle.invocationDir,
       window: input.window,
       signal: input.signal,
+      authorize,
       deleteNativeSession: input.config.deleteSpawnedPiSessionsOnCleanup === true,
       admittedPiCommand: input.admittedPiCommand,
       onUpdate: (message) => input.onUpdate?.(`${label} · ${message}`),
     });
+    if (!result) return undefined;
     // Snapshot the identity of the configuration that actually ran this
     // reviewer so the result stays attributable even after the window's
     // configuration is reconciled to newer settings.
@@ -1282,10 +1367,14 @@ async function executeReviewerInvocation(input: {
     input.onUpdate?.(`${label} finished · ${result.result.verdict}`);
     return result;
   }));
-  const stagedResults = stagedReviewers.map((reviewer) => reviewer.result);
-  if (reviewWasAborted(input.signal, stagedResults)) {
+  const prepared = stagedReviewers.filter((reviewer) => reviewer !== undefined);
+  const stagedResults = prepared.map((reviewer) => reviewer.result);
+  if (input.nativeAuthorization?.published() === false) {
+    return { aborted: true, result: abortedResult(stagedResults), bundleRetained: false };
+  }
+  if (prepared.length !== stagedReviewers.length || reviewWasAborted(input.signal, stagedResults)) {
     const result = abortedResult(stagedResults);
-    await cleanupStagedReviewers(stagedReviewers);
+    await cleanupStagedReviewers(prepared);
     await recordCanceledInvocation(
       input.bundle.invocationDir,
       input.window,
@@ -1306,12 +1395,12 @@ async function executeReviewerInvocation(input: {
   // reviewers cannot inspect sibling results or runtime session streams.
   try {
     await publishStagedReviewerSet(
-      stagedReviewers,
+      prepared,
       input.bundle.invocationDir,
       reviewerDisplayLabels(input.reviewers),
     );
   } catch (error) {
-    await cleanupStagedReviewers(stagedReviewers);
+    await cleanupStagedReviewers(prepared);
     const message = error instanceof Error ? error.message : "Reviewer artifact publication failed.";
     // #756: publication refuses an incomplete set before touching the
     // filesystem, so when every incomplete reviewer is a CLI that never
@@ -1319,7 +1408,7 @@ async function executeReviewerInvocation(input: {
     // control flow, verdict, withheld publication, retained bundle, and
     // settlement are identical to a publication failure; a genuine artifact
     // write or atomic rename failure keeps its own classification.
-    const incomplete = stagedReviewers.filter((reviewer) => reviewer.artifactError);
+    const incomplete = prepared.filter((reviewer) => reviewer.artifactError);
     const launchFailureOnly = incomplete.length > 0 && incomplete.every((reviewer) => reviewer.launchError !== undefined);
     const publicationFailure: ReviewResult = {
       reviewerId: "gate",
@@ -1385,14 +1474,19 @@ async function runSingleReviewer(input: {
   invocationDir: string;
   window?: ReviewWindow;
   signal?: AbortSignal;
+  authorize?: () => boolean;
   /** Opt-in: delete this pass's own native Pi session once it is finished with it. */
   deleteNativeSession?: boolean;
   /** Launch-only admitted Pi executable; never written into the reviewer config. */
   admittedPiCommand?: string;
   onUpdate?: (message: string) => void;
-}): Promise<StagedReviewerResult> {
+}): Promise<StagedReviewerResult | undefined> {
   const finalReviewerDir = join(input.invocationDir, "reviewers", safePathSegment(input.reviewer.id));
   const reviewerDir = await mkdtemp(join(tmpdir(), "pi-review-gate-reviewer-"));
+  if (input.authorize && !input.authorize()) {
+    await rm(reviewerDir, { recursive: true, force: true });
+    return undefined;
+  }
   const startedAt = Date.now();
   const startedAtIso = new Date(startedAt).toISOString();
   let session: ReviewerSession | undefined;
@@ -1895,7 +1989,6 @@ async function settleReviewEvidence(
     // every later turn.
     const sessionTransition = fallback && primarySessionLatchDue() && local.noSessionLatch !== true;
     if (!input.evidence?.events.length) coverageNotice = [coverageNotice, "No structured tool observations were collected for this assessment; supplied summaries and context are claims, not verified actions or evidence of no effects."].filter(Boolean).join(" ");
-    const baseline: ReviewBaseline = basis ?? { kind: "tool", cwd: input.cwd, capturedAt: new Date().toISOString(), ...(fallback || policy.sessionFallback ? { fallback: true } : {}) };
     // A native fallback that had to REPLACE an unverifiable basis must not change
     // what a retry sees until the verdict is deliverable. The old checkpoint is
     // never reviewed, so the fresh tool basis is still returned as this run's
@@ -1904,9 +1997,13 @@ async function settleReviewEvidence(
     // baseline, which captures a post-edit checkpoint and can close the interval
     // as `no_initial_changes`. The native lane commits it at its own boundary.
     // There is no prompt-time marker on this path to preserve instead.
-    const stageNativeFallback = fallback && basis === undefined
+    // Capture-capable native responses stay in the same tools method even if a
+    // historical checkpoint verified. Never use it as the response's tool basis.
+    const stageNativeFallback = fallback && (basis === undefined || input.nativeToolEvidence !== undefined)
       && options.deferRecoveredBaselinePromotion === true
       && input.onDetachedCheckpointSettlement !== undefined;
+    const baseline = (stageNativeFallback && basis?.kind !== "tool" ? undefined : basis)
+      ?? toolReviewBaseline(input.cwd, fallback || policy.sessionFallback === true);
     // Preserve a valid historical basis; never reset current work or write config here.
     // A staged recovery defers this mutation until its cancellation boundary succeeds.
     const promoteBaseline = (): void => {
@@ -1925,7 +2022,9 @@ async function settleReviewEvidence(
     // A queued failure was warned at its origin; only a still-pending session
     // transition (never latched there) needs its mandatory warning here.
     else if (fallback && !(local.alreadyWarned && !sessionTransition)) {
-      await input.notify?.(failure ? primaryEvidenceFallbackWarning(failure, sessionTransition, local.cause) : primaryFallbackUserWarning(sessionTransition));
+      const reviewClearAvailable = input.nativeToolEvidence === undefined;
+      await input.notify?.(failure ? primaryEvidenceFallbackWarning(failure, sessionTransition, local.cause, reviewClearAvailable)
+        : primaryFallbackUserWarning(sessionTransition, reviewClearAvailable));
     }
     if (fallback) {
       // #803: the warning is an await boundary. A cancellation there commits
@@ -2725,6 +2824,12 @@ async function settleReviewEvidence(
     return { ...await tools(true, toolBaseline, undefined, undefined, false, failure,
       { alreadyWarned: failure.operation !== "parent_checkpoint_advance" }), queuedFailureHandled: true };
   }
+  // A delivered native fallback can have a tool response basis without a
+  // session latch (e.g. proved Git loss). Honor that basis for this window;
+  // do not retry capture, rerun the originating warning, or latch the session.
+  if (input.nativeToolEvidence !== undefined && toolBaseline?.fallback === true && queued === undefined) {
+    return tools(true, toolBaseline, undefined, undefined, false, undefined, { alreadyWarned: true, noSessionLatch: true });
+  }
   if (policy.toolOnly) return tools(false);
   if (toolBaseline) {
     // No pre-work snapshot exists. A recovered capture becomes a new basis
@@ -2932,8 +3037,8 @@ function evidenceFallbackNotice(failure: ReviewEvidenceFailure): string {
 
 /** Primary fallback warning naming the failed operation; the generic
  * "could not be captured" text is never used for a typed failure. */
-function primaryEvidenceFallbackWarning(failure: ReviewEvidenceFailure, sessionTransition: boolean, cause?: string): string {
-  return `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL} (snapshot-failure fallback). Review snapshot evidence was unavailable (${failure.operation}: ${failure.reason}); current tool evidence is kept.${cause ? ` Cause: ${cause}.` : ""} No snapshot coverage is available for this work. ${sessionTransition ? `${PRIMARY_SESSION_FALLBACK_NOTICE} ` : ""}${PRIMARY_TOOLS_ONLY_USER_NOTE}`;
+function primaryEvidenceFallbackWarning(failure: ReviewEvidenceFailure, sessionTransition: boolean, cause?: string, reviewClearAvailable = true): string {
+  return `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL} (snapshot-failure fallback). Review snapshot evidence was unavailable (${failure.operation}: ${failure.reason}); current tool evidence is kept.${cause ? ` Cause: ${cause}.` : ""} No snapshot coverage is available for this work. ${sessionTransition ? `${primarySessionFallbackNotice(reviewClearAvailable)} ` : ""}${PRIMARY_TOOLS_ONLY_USER_NOTE}`;
 }
 
 function evidenceUnavailableWarning(failure: ReviewEvidenceFailure, cause?: string): string {

@@ -492,6 +492,45 @@ test("native protocol admits only closed metadata, rejects extra fields and cont
   assert.equal(decodeNativeHookFrame(encodeNativeHookFrame({ ...nativeFailureFrame(bootstrap, "input-malformed"), reason: "made-up" as never })), undefined);
 });
 
+test("Claude PreCompact selects only the closed trigger and existing status metadata", () => {
+  const bootstrap: NativeHookBootstrap = {
+    version: 1,
+    socketPath: "/tmp/broker.sock",
+    generation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    instanceId: INSTANCE_NATIVE,
+    backend: "claude",
+    token: "a".repeat(64),
+  };
+  for (const trigger of ["auto", "manual"] as const) {
+    const metadata = {
+      hook_event_name: "PreCompact" as const,
+      session_id: "session-1",
+      transcript_path: path.resolve("transcript.jsonl"),
+      trigger,
+    };
+    const input = { ...metadata, custom_instructions: "secret", prompt: "secret", compactMetadata: {} };
+    assert.deepEqual(sanitizeNativeHookProviderInput(input, "claude"), { ok: true, metadata });
+    assert.deepEqual(sanitizeNativeHookProviderInput(input, "codex"), { ok: false, reason: "unsupported-hook" });
+    const frame = nativeEventFrame(bootstrap, metadata);
+    const decoded = decodeNativeHookFrame(encodeNativeHookFrame(frame));
+    assert.deepEqual(decoded?.kind === "event" && decoded.event, { backend: "claude", ...metadata });
+    for (const invalid of [
+      { backend: "codex" }, { hook_event_name: "Stop" }, { hook_event_name: "PostCompact" },
+      { trigger: "AUTO" }, { trigger: 1 }, { custom_instructions: "secret" }, { relayStartedAtMs: 42 },
+    ]) {
+      assert.equal(decodeNativeHookFrame(`${JSON.stringify({ ...frame, ...invalid })}\n`), undefined);
+    }
+  }
+  for (const trigger of ["other", null, 1, { arbitrary: "secret" }]) {
+    assert.deepEqual(sanitizeNativeHookProviderInput({ hook_event_name: "PreCompact", trigger }),
+      { ok: true, metadata: { hook_event_name: "PreCompact" } });
+  }
+  assert.deepEqual(sanitizeNativeHookProviderInput({ hook_event_name: "PostCompact", trigger: "auto" }),
+    { ok: false, reason: "unsupported-hook" });
+  assert.deepEqual(sanitizeNativeHookProviderInput({ hook_event_name: "SessionStart", trigger: "auto" }),
+    { ok: true, metadata: { hook_event_name: "SessionStart" } });
+});
+
 test("a rejected-snapshot failure frame carries closed boundary metadata and nothing else", () => {
   const bootstrap: NativeHookBootstrap = {
     version: 1,

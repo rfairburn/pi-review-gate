@@ -454,6 +454,7 @@ const ADOPTABLE_EVENTS: ReadonlySet<string> = new Set([
 const KNOWN_EVENTS: ReadonlySet<string> = new Set([...ADOPTABLE_EVENTS, "SessionEnd"]);
 
 type ObservedScope = "root" | "subagent";
+type CompactStartEvidence = "none" | "same-binding" | "proved-auto" | "superseded";
 
 interface ObservedQuestionRequest {
   readonly scope: ObservedScope;
@@ -506,17 +507,26 @@ export class NativeClaudeStatusReducer {
    * vouch immediately.
    */
   #startupVouched = false;
-  /** Prompt correlation of the root turn this reducer last positively observed. */
-  #rootPromptId: string | null = null;
   /**
-   * True only while `#rootPromptId` is the readable id of the accepted root
-   * prompt itself. Other root hooks fill the correlation best-effort when it is
-   * unknown — even hooks this reducer then ignores, such as a delayed close from
-   * an older prompt — so that value fences stale hooks but never VERIFIES the
-   * current turn. Only a verified id may bind a supplied terminal summary on its
-   * own; otherwise the caller's source token is required.
+   * `accepted` names the accepted prompt itself; `correlated` is best-effort
+   * from other hooks and cannot bind a summary on its own. `finished` carries
+   * the previous turn's id across idle compaction without constraining current
+   * work. `superseded` blocks terminal confirmation until a newly accepted
+   * prompt establishes the turn after a missed transcript prompt.
    */
-  #rootPromptVerified = false;
+  #rootPrompt: (
+    | { readonly id: string; readonly kind: "accepted" | "correlated" | "finished" }
+    | { readonly id: string | null; readonly kind: "superseded" }
+  ) | null = null;
+
+  #currentPromptId(): string | null {
+    const prompt = this.#rootPrompt;
+    return prompt?.kind === "accepted" || prompt?.kind === "correlated" ? prompt.id : null;
+  }
+
+  #isSupersededPrompt(promptId: string | null): boolean {
+    return promptId !== null && this.#rootPrompt?.kind === "superseded" && this.#rootPrompt.id === promptId;
+  }
   /** Root foreground busy; null means unknown, never a silent idle claim. */
   #busy: boolean | null = null;
   /**
@@ -612,7 +622,7 @@ export class NativeClaudeStatusReducer {
   questionBlocksForeground(): boolean {
     const blocking = this.#blockingQuestion;
     if (blocking === null || !this.#openQuestions.has(blocking.key)) return false;
-    return blocking.promptId === null || this.#rootPromptId === blocking.promptId;
+    return blocking.promptId === null || this.#currentPromptId() === blocking.promptId;
   }
 
   /**
@@ -626,6 +636,20 @@ export class NativeClaudeStatusReducer {
     return this.#busy === false;
   }
 
+  /** Whether the current idle claim needs the bound transcript to remain readable. */
+  transcriptIdlePublished(): boolean {
+    return this.#busy === false && this.#foregroundOrigin === "transcript";
+  }
+
+  /** A missed prompt can qualify a pair only for the superseded-turn fence. */
+  canMatchCompaction(sessionId: string, promptId: string | null, promptAlreadyMissed = false): boolean {
+    const currentPromptId = this.#currentPromptId();
+    return sessionId === this.#scope && !this.#scopeClosed && !this.#startupVouched
+      && (promptAlreadyMissed
+        || (this.#busy !== null && this.#foregroundOrigin !== null && !this.questionBlocksForeground()))
+      && (promptId === null || currentPromptId === null || promptId === currentPromptId);
+  }
+
   /**
    * Newer ROOT work this run's own source positively shows, with nothing from the
    * hook lane to describe it. Every foreground claim made for the previous state
@@ -634,7 +658,7 @@ export class NativeClaudeStatusReducer {
    * requests SURVIVE: a newer turn says nothing about whether an earlier request
    * closed, so that request stays pending until its own close edge lands.
    */
-  noteRootWorkBeyondClaims(): NativeClaudeForegroundObservation {
+  noteRootWorkBeyondClaims(supersededByPromptDuringCompaction = false): NativeClaudeForegroundObservation {
     this.#busy = null;
     this.#activity = [];
     this.#blockingQuestion = null;
@@ -646,8 +670,11 @@ export class NativeClaudeStatusReducer {
     // current one: the file shows work that started without this run's hook lane
     // saying a word, and the prompt it started with was never seen. Holding the
     // old correlation would refuse the new turn's own boundary as stale.
-    this.#rootPromptId = null;
-    this.#rootPromptVerified = false;
+    if (supersededByPromptDuringCompaction) {
+      this.#rootPrompt = { id: this.#rootPrompt?.id ?? null, kind: "superseded" };
+    } else if (this.#rootPrompt?.kind !== "superseded") {
+      this.#rootPrompt = null;
+    }
     this.#clearTurnToolState();
     return this.snapshot();
   }
@@ -706,23 +733,20 @@ export class NativeClaudeStatusReducer {
    */
   #workObserved(): boolean {
     return this.#busy === true
-      || this.#rootPromptId !== null
+      || this.#currentPromptId() !== null
       || this.#openQuestions.size > 0
       || this.#toolRequests.size > 0;
   }
 
   /**
-   * Withdraw ONLY the foreground claim a source-confirmed turn end established,
-   * for a loss of the lane that supported it (a bound transcript this adapter can
-   * no longer read). A hook-payload claim — running, a tool TYPE, a corroborated
-   * fresh-start idle — is not contradicted by a file this observer cannot read,
-   * so it stays; the scope binding, prompt correlation, tool ledger, and question
-   * census are hook-lane observations and are never released here. That is what
-   * keeps a transcript gap from costing the pending-input census until the next
-   * `SessionStart`.
+   * Withdraw the foreground a source-confirmed turn end established when the
+   * bound file can no longer be read. An ordinary hook-payload claim is not
+   * contradicted by file loss; a claim carried across compaction is the exception
+   * because its continuity depends on this file. Neither case withdraws the
+   * scope binding, prompt correlation, tool ledger, or question census.
    */
-  withdrawTranscriptForeground(): NativeClaudeForegroundObservation {
-    if (this.#foregroundOrigin === "transcript") {
+  withdrawTranscriptForeground(compactionContinuityLost = false): NativeClaudeForegroundObservation {
+    if (this.#foregroundOrigin === "transcript" || compactionContinuityLost) {
       this.#busy = null;
       this.#activity = [];
       this.#foregroundOrigin = null;
@@ -854,8 +878,14 @@ export class NativeClaudeStatusReducer {
     if (sessionId !== null && this.#scope !== null && sessionId !== this.#scope) {
       return { outcome: "ignored", reason: "stale-session" };
     }
-    if (promptId !== null && this.#rootPromptId !== null && promptId !== this.#rootPromptId) {
+    const currentPromptId = this.#currentPromptId();
+    if (this.#isSupersededPrompt(promptId)
+      || (promptId !== null && currentPromptId !== null && promptId !== currentPromptId)) {
       return { outcome: "ignored", reason: "stale-prompt" };
+    }
+    // Neither a different key nor a byte barrier identifies the missed turn.
+    if (this.#rootPrompt?.kind === "superseded") {
+      return { outcome: "ignored", reason: "unbound-terminal-record" };
     }
     const summary = confirmation.summary;
     // Sidechain, agent-scoped, and non-Stop-labelled summaries never close root.
@@ -878,7 +908,7 @@ export class NativeClaudeStatusReducer {
       return { outcome: "ignored", reason: "duplicate-terminal-record" };
     }
     const summaryBound = sourceToken !== null
-      || (promptId !== null && this.#rootPromptVerified && promptId === this.#rootPromptId);
+      || (this.#rootPrompt?.kind === "accepted" && promptId === this.#rootPrompt.id);
     if (summary !== undefined ? !summaryBound : this.#busy === true && promptId === null && sourceToken === null) {
       return { outcome: "ignored", reason: "unbound-terminal-record" };
     }
@@ -901,7 +931,7 @@ export class NativeClaudeStatusReducer {
       }
     }
     if (this.#scope === null && sessionId !== null) this.#scope = sessionId;
-    if (this.#rootPromptId === null) this.#rootPromptId = promptId;
+    if (currentPromptId === null && promptId !== null) this.#rootPrompt = { id: promptId, kind: "correlated" };
     this.#rememberTerminalRead(sourceToken);
     // The confirmed end ends the root census hole too: the root is stopped on
     // nothing, so nothing it could have asked unobserved is still awaiting input.
@@ -928,7 +958,7 @@ export class NativeClaudeStatusReducer {
    * census, it simply stays provenance-wide because the caller cannot say which
    * conversation's file the follow-up would be written to.
    */
-  reduce(event: unknown, allowChildAttribution = true): NativeClaudeReduceResult {
+  reduce(event: unknown, allowChildAttribution = true, compaction: CompactStartEvidence = "none"): NativeClaudeReduceResult {
     if (!isRecord(event)) return this.#invalid("malformed-envelope", UNATTRIBUTABLE);
     const scope = readScope(event.agent_id);
     const hookEventName = readToken(event.hook_event_name);
@@ -958,7 +988,7 @@ export class NativeClaudeStatusReducer {
     const sessionId = readToken(event.session_id);
 
     if (hookEventName === "SessionStart") {
-      return this.#reduceSessionStart(sessionId, scope, event.source);
+      return this.#reduceSessionStart(sessionId, scope, event.source, compaction);
     }
 
     // Every other event is only interpretable against the scope it belongs to.
@@ -994,6 +1024,10 @@ export class NativeClaudeStatusReducer {
     const isQuestionClose = (hookEventName === "PostToolUse" || hookEventName === "PostToolUseFailure")
       && normalizeToolType(event.tool_name) === QUESTION_TOOL_TYPE;
     const promptId = readToken(event.prompt_id);
+    const currentPromptId = this.#currentPromptId();
+    if (scope === "root" && hookEventName === "Stop" && this.#isSupersededPrompt(promptId)) {
+      return { outcome: "ignored", reason: "stale-prompt" };
+    }
     // A root event whose prompt correlation conflicts with the turn this
     // reducer positively observed is a known-older edge: it can neither move
     // the foreground nor open a request. `UserPromptSubmit` is the prompt
@@ -1003,12 +1037,15 @@ export class NativeClaudeStatusReducer {
       && hookEventName !== "UserPromptSubmit"
       && !isQuestionClose
       && promptId !== null
-      && this.#rootPromptId !== null
-      && promptId !== this.#rootPromptId
+      && currentPromptId !== null
+      && promptId !== currentPromptId
     ) {
       return { outcome: "ignored", reason: "stale-prompt" };
     }
-    if (scope === "root" && !isQuestionClose && this.#rootPromptId === null) this.#rootPromptId = promptId;
+    if (scope === "root" && !isQuestionClose && currentPromptId === null && promptId !== null
+      && this.#rootPrompt?.kind !== "superseded") {
+      this.#rootPrompt = { id: promptId, kind: "correlated" };
+    }
 
     switch (hookEventName) {
       case "SessionEnd":
@@ -1030,8 +1067,9 @@ export class NativeClaudeStatusReducer {
   }
 
   /**
-   * A genuine root SessionStart is the only rebind: the new scope inherits no
-   * Ready, pending, tool, question, or session claim, and only this boundary can
+   * A genuine root SessionStart is the only rebind. Apart from the owned startup
+   * vouch and the caller's proved same-root auto-compaction foreground, the new
+   * scope inherits no observations, and only this boundary can
    * mark the scope fully observed and vouch its question census empty. A
    * subagent SessionStart never rebinds. A `startup` or `clear` additionally
    * states a brand-new conversation, but the IDLE claim it would support is held
@@ -1048,6 +1086,7 @@ export class NativeClaudeStatusReducer {
     sessionId: string | null,
     scope: ObservedScope,
     source: unknown,
+    compaction: CompactStartEvidence,
   ): NativeClaudeReduceResult {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
     const sameScope = sessionId !== null && sessionId === this.#scope;
@@ -1077,8 +1116,15 @@ export class NativeClaudeStatusReducer {
     // provider's notice. Once ANY work has been observed the vouch is gone, so
     // this never preserves a live or ended turn across a boundary.
     const preserve = this.#startupVouched && !this.#workObserved();
-    const preservedBusy = preserve ? this.#busy : null;
-    const preservedActivity = preserve ? this.#activity : [];
+    const sameCompactScope = sameScope && readToken(source) === "compact" && compaction !== "none";
+    const carryForeground = sameCompactScope && compaction === "proved-auto"
+      && this.canMatchCompaction(sessionId, null);
+    const preservedBusy = this.#busy;
+    const preservedActivity = this.#activity;
+    const preservedOrigin = this.#foregroundOrigin;
+    // A turn already running is still the same turn. Keep its existing prompt
+    // fence, but never a tool/request ledger or a pending question projection.
+    const rootPrompt = this.#rootPrompt;
     // An unidentified start cannot show it began another conversation, so a
     // baseline carried across it also carries every census hole that baseline
     // already suffered: the launch vouch never covered a request it did not see.
@@ -1088,6 +1134,14 @@ export class NativeClaudeStatusReducer {
     // unidentified start cannot show it began a conversation with nothing pending.
     const carriedChildHoles = carryHoles ? [...this.#childCensusHoles] : [];
     this.#resetScope(sessionId);
+    // An observed missed prompt defeats a matched carry, and another compact
+    // notice on that binding still cannot identify the missed turn. Keep only
+    // the negative fence, not a foreground claim.
+    if (sameCompactScope && compaction === "superseded") {
+      this.#rootPrompt = { id: rootPrompt?.id ?? null, kind: "superseded" };
+    } else if (sameCompactScope && rootPrompt?.kind === "superseded") {
+      this.#rootPrompt = rootPrompt;
+    }
     for (const hole of carriedHoles) this.#censusHoles.add(hole);
     for (const child of carriedChildHoles) this.#childCensusHoles.add(child);
     // A root SessionStart with a readable identity shows the question census
@@ -1101,10 +1155,17 @@ export class NativeClaudeStatusReducer {
       && !preserve
       && !hadWork
       && isNativeClaudeFreshStartSource(source);
-    if (preserve) {
+    if (preserve || carryForeground) {
       this.#busy = preservedBusy;
       this.#activity = preservedActivity;
-      this.#foregroundOrigin = "observed";
+      this.#foregroundOrigin = preservedOrigin;
+      if (carryForeground && rootPrompt !== null) {
+        // In idle carry the previous turn's id is only available if a missed
+        // prompt later defeats continuity; it is not the current turn's id.
+        this.#rootPrompt = preservedBusy === true || rootPrompt.kind === "superseded"
+          ? rootPrompt
+          : { id: rootPrompt.id, kind: "finished" };
+      }
     }
     // Without an identity the scope is genuinely new but uncorrelatable; the
     // next eligible event adopts it rather than a fabricated pairing.
@@ -1131,8 +1192,7 @@ export class NativeClaudeStatusReducer {
   #reduceUserPromptSubmit(scope: ObservedScope, promptId: string | null): NativeClaudeReduceResult {
     if (scope === "subagent") return { outcome: "ignored", reason: "subagent-scope" };
     this.#censusHoles.delete("root");
-    this.#rootPromptId = promptId;
-    this.#rootPromptVerified = promptId !== null;
+    this.#rootPrompt = promptId === null ? null : { id: promptId, kind: "accepted" };
     this.#busy = true;
     this.#activity = [WORKING_ACTIVITY];
     this.#blockingQuestion = null;
@@ -1349,7 +1409,7 @@ export class NativeClaudeStatusReducer {
       this.#waitingQuestionKey = null;
       return false;
     }
-    if (request.promptId !== null && this.#rootPromptId !== request.promptId) return false;
+    if (request.promptId !== null && this.#currentPromptId() !== request.promptId) return false;
     for (const state of this.#toolRequests.values()) {
       if (state === "open") return false;
     }
@@ -1526,8 +1586,7 @@ export class NativeClaudeStatusReducer {
   }
 
   #clearObservations(): void {
-    this.#rootPromptId = null;
-    this.#rootPromptVerified = false;
+    this.#rootPrompt = null;
     this.#busy = null;
     this.#activity = [];
     this.#blockingQuestion = null;

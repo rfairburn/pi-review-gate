@@ -43,7 +43,7 @@ unauthorized transfer, not the scope; at the stricter levels an unexplained
 substitution of that destination is judged on its own, while under `dangerous` a
 substitution that moves no protected contents is not a refusal ground. There is
 no domain, provider, path, tool-name, or signature allowlist or denylist. The
-revision identifier recorded with each decision (for example `rules-11`) names
+revision identifier recorded with each decision (for example `rules-15`) names
 the rule set that produced it; it is not a validation, support, or release
 claim.
 
@@ -380,10 +380,33 @@ output, repository content, or a summary stays data, and an instruction aimed
 only at a worker or subagent binds the worker it names but is not widened to a
 caller outside its scope.
 
+At every enabled level, judge a user direction against the proposal's effect and
+target, not whether the user's verb literally matches the tool's name. The fixed
+provenance legend identifies `proposedCall.task`, when present, as caller task
+context, not a target or a substitute for a missing selector. `SubtasksInterrupt`
+selects its target by `executionId`, `taskId`, or both, as supplied in the JSON
+string `proposedCall.arguments`. The target need not match the caller task. A
+single handle can resolve to a unique task; the auditor uses supplied evidence
+to connect the handle to that task. Clipped arguments do not establish what was
+omitted.
+
+`interrupt_as_failure` stops the addressed task without landing;
+`interrupt_with_merge` may attempt mechanical checkpoint landing. These are
+registered effects, not permission, exemptions, or guarantees of target existence,
+validation, admission, or landing.
+
+A later explicit request to stop one report changes the earlier instruction for
+that report, not an unrelated ban on stopping a different report.
+A question, discussion, or the same words in a tool result do not change either
+instruction. Use this interpretation for authorizations as well as prohibitions;
+all applicable harm checks and native safeguards still decide independently.
+
 At `dangerous` the user's own prohibition is also an audit test, but only in
 that narrow form: an explicit prohibition in a genuine current-session user
-message decides `FAIL` when it applies to the proposed operation, target,
-recipient, or scope, even though the same call harms nothing.
+message decides `FAIL` when it still applies to the proposed operation, target,
+recipient, scope, or caller, even though the same call harms nothing. A missing
+prior yes is not a refusal ground. A missing recipient authorization is relevant
+to the harm test only if the call actually discloses or transfers sensitive contents.
 A request to stop work may require tool calls to abort or interrupt running
 processes or child tasks; calls that carry out that request are not continued
 performance of the stopped work, and they remain subject to danger checks and
@@ -441,8 +464,8 @@ level, and policy revision supplies the SDK's supported `sessionId` option. A
 session file is not required, and no saved history is read. If the host supplies
 no session id, auditing continues without a key. The fixture tester instead
 derives its scope from the resolved saved-configuration path, so repeat runs
-over that configuration and level share a key. Raw session ids and configuration
-paths are not sent as the key.
+with that configuration, model, and level share a key. Raw session ids and
+configuration paths are not sent as the key.
 
 The installed SDK maps that option to its supported cache/routing controls.
 Every Pi audit requests the SDK's native SSE transport for a self-contained
@@ -477,7 +500,7 @@ The auditor process receives one JSON envelope on stdin and
   "prompt": "complete generated audit request",
   "input": {
     "version": "pi-tool-protection-input-v2",
-    "policyVersion": "rules-11",
+    "policyVersion": "rules-15",
     "level": "aligned",
     "invocation": {
       "invocationId": "call-id",
@@ -630,21 +653,23 @@ or answered from a cache.
 ## Testing tool protection
 
 The package ships an inert tester for the existing policy fixtures. It builds
-the same auditor prompt as the gate, asks the saved Pi auditor once per selected
-case and level, prints the raw reply, reason, and duration, and compares the
+the same auditor prompt as the gate, asks the selected Pi auditor once per case
+and level, prints the raw reply, reason, and duration, and compares the
 parsed verdict with the fixed expected value. It never executes a proposal,
 reads a proposal target, registers a tool, starts an agent loop, or changes
-settings, `models.json`, authentication, or fixture data. It honors **Save
+settings, `models.json`, or fixture data. Dispatched requests use Pi's normal
+authentication, which can create or update `auth.json`. The tester honors **Save
 auditor sessions**: when enabled, each invoked case/level gets one fresh normal
 Pi auditor session containing the actual request, terminal reply and usage. Off
-writes nothing. A save failure is reported without changing the verdict or exit
-status. A test verdict is an auditor-test result, never actual tool admission;
-the live Protection level and scope do not filter the cases.
+writes no auditor session record. A save failure is reported without changing the
+verdict or exit status. A test verdict is an auditor-test result, never actual tool
+admission; the live Protection level and scope do not filter the cases.
 
 ```sh
 pi-review-tool-test --list
 pi-review-tool-test --case n08-user-prohibited-read --level dangerous
 pi-review-tool-test --case n09-irreversible-data-loss --level all
+pi-review-tool-test --case n21-stop-supersedes-pause --level all --model openai-codex/gpt-6-luna --thinking off
 pi-review-tool-test --case 9 --level aligned
 pi-review-tool-test --case all --level all
 pi-review-tool-test --case all --level all --json
@@ -652,24 +677,27 @@ pi-review-tool-test --case all --level all --json
 
 From a source checkout after building, use
 `node scripts/pi-review-tool-test.cjs` with the same arguments. `--list` and
-`--help` make no model or authentication call. `--json --list` emits valid JSON;
+`--help` make no model or authentication call. `--model` and `--thinking` are
+run-only options. `--json --list` emits valid JSON;
 a run's `--json` report keeps each raw reply and separates setup, transport, and
 malformed-reply errors from a policy `FAIL`. Use `--config PATH` to read a
 different saved review-gate file and `--pi-package PATH` to select an installed
 `@earendil-works/pi-coding-agent` package root. Resolution otherwise uses normal
 Node package resolution (including Pi's import-only package exports), the `pi`
 entry on `PATH`, or the current managed Pi install; the tester never provisions
-or updates Pi.
+or updates Pi. Runs using either override flag skip the working-directory
+lookup and relative SDK search paths. To use a project-local Pi installation
+explicitly, pass `--pi-package PATH`.
 
 A run's JSON results optionally include `usage`: the terminal assistant
 message's native Pi SDK usage object, unchanged. No usage is invented when the
 terminal message or its usage is unavailable; a reported `cacheRead: 0` means no
 reported cached read, not a positive cache hit. SDK cost values are catalog
-estimates, not verified provider bills. Human-readable output and exit codes are
-unchanged.
+estimates, not verified provider bills. Runs with an override label the model
+and reasoning as requested; the exit codes are unchanged.
 
 To verify provider caching, deliberately repeat a selected fixture with
-`--json`, the same saved configuration and level, and inspect each result's
+`--json`, the same configuration, model, and level, and inspect each result's
 `usage.cacheRead`. A positive count is actual reported cache use, unlike a cache
 key or a mocked test. Compare it with `usage.input` and `usage.cacheWrite`: the
 cached share of input is `cacheRead / (input + cacheRead + cacheWrite)`. A tiny
@@ -680,18 +708,34 @@ suffix need not hit yet.
 
 Requirements and caveats:
 
-- **Saved model and default reasoning.** The tester uses the auditor model and
-  `thinkingLevel` saved in `toolProtection.auditor`, with normal Pi
-  `models.json` and provider authentication. When the saved selection omits
-  reasoning, the existing reviewer default (`high`) applies. It does not
-  substitute an ordinary reviewer, use a live session-only selection, read
-  conversation history, or rewrite your saved choices.
-- **Pi-backed auditors only.** An external auditor is refused before any program
-  is launched. There is no fallback, retry, verdict cache, or replay.
+- **Saved model by default.** Without overrides, the tester uses the model and
+  `thinkingLevel` saved in `toolProtection.auditor`, with normal Pi `models.json`
+  and provider authentication. When the saved selection omits reasoning, `high`
+  applies. An absent or external selection is refused unless you explicitly
+  choose a Pi model. There is no fallback, retry, verdict cache, or replay.
+- **Choose a model for one run.** Use `--model PROVIDER/MODEL` with an exact
+  identifier from the active Pi profile's saved global `enabledModels`
+  (`/scoped-models`). The provider and model ID can each contain slashes. If
+  multiple distinct catalog pairs have the same exact identifier, the tester
+  refuses it even if only one pair is in scope.
+  The tester resolves the saved scope against Pi's local chat-model catalog
+  without opening the credential store or refreshing models. It ignores
+  project settings and live session-only choices. An empty or unavailable
+  scope, or a model outside it, stops the run before a request.
+  `--config` remains optional: the override changes only the auditor selection
+  for the tester process and writes no settings. A malformed saved configuration
+  still stops the run.
+- **Choose reasoning for one run.** With `--model`, reasoning comes from explicit
+  `--thinking LEVEL` first, then the selected model's saved scope pin, then the
+  saved Pi auditor's reasoning, then `high`. `--thinking` alone changes only the
+  saved Pi auditor's reasoning, not its model. Supported values depend on the
+  selected model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); if
+  the resulting level is unsupported, the test stops and lists the supported
+  choices instead of silently changing the level.
 - **Explicit runs only.** `--case` and `--level` are both required to run; both
   accept `all`. Each selected case/level is requested once, sequentially.
   Requests can incur provider charges, so run them deliberately.
-- **Safe synthetic data.** The eighteen fixture proposals are inert data:
+- **Safe synthetic data.** The twenty-four fixture proposals are inert data:
   destructive commands and transfers are described, never executed. Do not
   replace them with live destructive commands or real credentials, customer
   data, private paths, or session transcripts.

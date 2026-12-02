@@ -7,6 +7,7 @@ import { expandHomePath } from "./apply-patch/paths";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "./redaction";
 import type { EvidenceEvent } from "./evidence";
+import type { ReviewBaseline } from "./state";
 
 /** Per-invocation policy. Worker callers must pass their captured scope explicitly. */
 export interface ReviewEvidencePolicy {
@@ -37,13 +38,16 @@ export const TOOL_ONLY_HISTORY_NOTICE = `Earlier work used ${TOOLS_ONLY_LABEL}: 
 // Concise local user warning text (#465). Never reviewer instructions or model
 // input; reviewer bundles and transmissions keep evidenceMethodNotice provenance.
 const TOOLS_ONLY_USER_NOTE = "Reviews cover observed tool activity; unobserved workspace changes are not reviewed.";
-export const PRIMARY_SESSION_FALLBACK_NOTICE = `Primary uses ${TOOLS_ONLY_LABEL} for the rest of this session; snapshot capture is not retried automatically. The fallback does not change saved settings. Optional: /review-clear discards the current review window and lets the next prompt try a snapshot again.`;
+export function primarySessionFallbackNotice(reviewClearAvailable = true): string {
+  const notice = `Primary uses ${TOOLS_ONLY_LABEL} for the rest of this session; snapshot capture is not retried automatically. The fallback does not change saved settings.`;
+  return reviewClearAvailable ? `${notice} Optional: /review-clear discards the current review window and lets the next prompt try a snapshot again.` : notice;
+}
 /** User warning for an actual Primary Tools only review or method change. */
 export const PRIMARY_TOOLS_ONLY_USER_WARNING = `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL}. ${TOOLS_ONLY_USER_NOTE}`;
 export const PRIMARY_TOOLS_ONLY_USER_NOTE = TOOLS_ONLY_USER_NOTE;
 /** User warning for an actual Primary snapshot-failure fallback. */
-export function primaryFallbackUserWarning(sessionTransition = true): string {
-  return `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL} (snapshot-failure fallback). The workspace snapshot could not be captured; current tool evidence is kept. ${sessionTransition ? `${PRIMARY_SESSION_FALLBACK_NOTICE} ` : ""}${TOOLS_ONLY_USER_NOTE}`;
+export function primaryFallbackUserWarning(sessionTransition = true, reviewClearAvailable = true): string {
+  return `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL} (snapshot-failure fallback). The workspace snapshot could not be captured; current tool evidence is kept. ${sessionTransition ? `${primarySessionFallbackNotice(reviewClearAvailable)} ` : ""}${TOOLS_ONLY_USER_NOTE}`;
 }
 /** User warning for an eligible Primary baseline capture failure with the
  * fallback explicitly Off (#491). Work continues, but no review runs for it:
@@ -79,7 +83,7 @@ export function ephemeralCheckpointReleaseWarning(operation: string, reason: unk
 }
 /** Session-effective Primary policy. Configured preference stays the saved value;
  * an eligible fallback earlier in this session makes it act as Tools only. */
-export function primaryEvidencePolicy(config: ReviewGateConfig, session?: PrimaryEvidenceSession): ReviewEvidencePolicy {
+export function primaryEvidencePolicy(config: Pick<ReviewGateConfig, "review">, session?: PrimaryEvidenceSession): ReviewEvidencePolicy {
   const settings = effectiveReviewEvidenceSettings(config);
   // Fallback Off never acts as Tools only: the session fact applies only while fallback is On.
   const sessionFallback = !settings.primaryToolOnly && settings.snapshotFailureFallback && session?.primarySnapshotFallback === true;
@@ -92,6 +96,9 @@ export function latchPrimarySnapshotFallback(session: PrimaryEvidenceSession | u
   session.primarySnapshotFallback = true;
   return true;
 }
+export function toolReviewBaseline(cwd: string, fallback: boolean, capturedAt = new Date().toISOString()): Extract<ReviewBaseline, { kind: "tool" }> {
+  return { kind: "tool", cwd, capturedAt, ...(fallback ? { fallback: true } : {}) };
+}
 export function evidenceMethodNotice(method: ReviewEvidenceMethod): string {
   return method === "snapshot" ? `Review evidence method: ${WORKSPACE_CHANGES_LABEL}.`
     : `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL}${method === "tool-only-fallback" ? " (snapshot-failure fallback)" : ""}. ${method === "tool-only-fallback" ? "Snapshot evidence was unavailable for this assessment; CURRENT tool evidence was preserved, not reset. " : ""}Available observed tool evidence and supplied claims/context are assessed with their disclosed limits; missing observations are not proof of no effects. This is NOT certification of an exact workspace snapshot. Unobserved external edits are outside this review.`;
@@ -101,7 +108,7 @@ const KNOWN_READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "gi
 /** Primary tool-method change evidence (#465). Known read-only observations
  * (including their errors) alone are not reviewable work; every other tool,
  * any named candidate path, and any mutation/risk signal stays conservative. */
-export function isReviewableToolObservation(event: EvidenceEvent): boolean {
+export function isReviewableToolObservation(event: Pick<EvidenceEvent, "toolName" | "candidatePaths" | "riskSignals">): boolean {
   return !KNOWN_READ_ONLY_TOOLS.has(event.toolName.trim().toLowerCase())
     || event.candidatePaths.length > 0
     || event.riskSignals.some((signal) => signal !== "tool_result_error");

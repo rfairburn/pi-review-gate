@@ -16,6 +16,7 @@ import {
   awaitBounded,
   boundedScalingConfig,
   controllerInternals,
+  initExecutorFixtureRepo,
   initGitRepo,
   settleOldestUnsettled,
   setupFaultScenario,
@@ -30,9 +31,8 @@ test("background tasks return immediately, land independently, and additions cap
   let controller: BackgroundExecutionController | undefined;
   let restored: BackgroundExecutionController | undefined;
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     await writeFile(executor, [
-      "#!/usr/bin/env node",
       "const fs=require('node:fs');let prompt='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>prompt+=c);",
       "process.stdin.on('end',()=>{",
       "const finish=()=>{",
@@ -46,16 +46,15 @@ test("background tasks return immediately, land independently, and additions cap
       "const poll=setInterval(()=>{if(gate&&fs.existsSync(gate)){clearInterval(poll);finish();}},10);",
       "});",
     ].join("\n"), "utf8");
-    await chmod(executor, 0o755);
     const config = normalizeConfig({
       enabled: true,
       review: { activeReviewers: [] },
       externalAgents: {
         "fake": {
           adapter: "run-as-binary",
-          command: executor,
+          command: process.execPath,
           env: { PI_REVIEW_EXECUTOR_TEST_GATE: releaseGate },
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {

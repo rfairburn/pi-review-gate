@@ -15,6 +15,17 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.365]
+
+### Tests
+
+- **Gated controller top-off lifecycle on native Windows (#833):** launch the
+  fake executors through host Node and keep exact LF landing assertions by
+  pinning line endings in the fixture repository. Windows CI verifies that
+  controller start returns before the release gates open, tasks land
+  independently, and a top-off task sees the prior landing. Product behavior
+  is unchanged.
+
 ## [0.1.0-dev.364]
 
 ### Tests

@@ -19,7 +19,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -101,4 +101,49 @@ test("the owned child repaints its own TTY when the real PTY resizes", async (t)
   assert.equal(records.filter((record) => record.event === "osc52-emitted").length, 0, "no copy was emitted");
   assert.ok(existsSync(run.controlPath), "the fixture's control file was left alone");
   run.assertionsPassed = true;
+});
+
+test("Windows resize fixture revalidates owned ConPTY before either close route", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  for (const ready of [false, true]) {
+    for (const identity of ["intact", "replaced", "missing"] as const) {
+      const run = new OwnedPtyRun("prg-resize-close-");
+      // This handle is a stub: no process or reader was spawned.
+      t.after(() => rmSync(run.root, { recursive: true }));
+      let publicCalls = 0;
+      let capturedCalls = 0;
+      let replacementCalls = 0;
+      function kill(this: unknown) {
+        if (this === original) capturedCalls++;
+        else if (this === replacement) replacementCalls++;
+        else assert.fail("unexpected ConPTY close receiver");
+      }
+      const original = { _useConptyDll: true, _pty: 1, kill };
+      // Change only the receiver: token, backend, and close function all match.
+      const replacement = { ...original };
+      const child = {
+        _agent: identity === "missing" ? undefined : original,
+        onData(listener: (chunk: string) => void) {
+          if (ready) listener("output arrived");
+        },
+        onExit() {},
+        kill(...args: unknown[]) {
+          assert.deepEqual(args, [], "the public Windows close sends no signal");
+          publicCalls++;
+          this._agent?.kill();
+        },
+      };
+      run.attach(child as unknown as pty.IPty, () => {});
+      if (identity !== "intact") child._agent = replacement;
+      const diagnostics: string[] = [];
+      run.closeOwnedSession({ diagnostic: (message) => { diagnostics.push(message); } });
+      const label = `${ready ? "ready" : "pre-output"}, ${identity} capture`;
+      assert.equal(replacementCalls, 0, label);
+      assert.equal(publicCalls, ready && identity === "intact" ? 1 : 0, label);
+      assert.equal(capturedCalls, identity === "intact" ? 1 : 0, label);
+      if (identity === "intact") assert.deepEqual(diagnostics, [], label);
+      else assert.match(diagnostics.join("\n"), /could not be revalidated.*nothing was called/, label);
+    }
+  }
 });

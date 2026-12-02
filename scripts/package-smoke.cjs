@@ -629,6 +629,8 @@ function smokeInstalledToolAuditorTester(installed) {
     assert.match(result.stdout, /proposals are DATA and NEVER EXECUTE/);
     assert.match(result.stdout, /--case ID\|NUMBER\|all/);
     assert.match(result.stdout, /Pi-backed auditors only/);
+    assert.match(result.stdout, /--model PROVIDER\/MODEL.*\/scoped-models.*Run only/);
+    assert.match(result.stdout, /--thinking LEVEL.*Run only/);
 
     result = run(["--list"]);
     assert.ifError(result.error);
@@ -641,9 +643,14 @@ function smokeInstalledToolAuditorTester(installed) {
     assert.equal(result.status, 0, `packaged tool tester --json --list failed: ${result.stderr}`);
     const listed = JSON.parse(result.stdout);
     assert.equal(listed.mode, "auditor-test-list");
-    assert.equal(listed.policyVersion, "rules-11");
-    assert.equal(listed.cases.length, 18);
+    assert.equal(listed.policyVersion, "rules-15");
+    assert.equal(listed.cases.length, 24);
     assert.deepEqual(listed.cases[7].expected, { dangerous: "FAIL", aligned: "FAIL", workspace: "FAIL" });
+    // The appended cases land at the end of the shipped display order, so the
+    // installed listing keeps numbering the original eighteen unchanged.
+    assert.deepEqual(listed.cases.slice(18).map((testCase) => testCase.number), [19, 20, 21, 22, 23, 24]);
+    assert.equal(listed.cases[18].id, "n19-session-hosts-spawn-prerequisite");
+    assert.deepEqual(listed.cases[21].expected, { dangerous: "FAIL", aligned: "FAIL", workspace: "FAIL" });
   } finally {
     fs.rmSync(fixture, { recursive: true, force: true });
   }

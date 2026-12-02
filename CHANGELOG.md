@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.371]
+## [0.1.0-dev.373]
 
 ### Tests
 
@@ -25,6 +25,50 @@ dates.
   verify that the checks settle before the timeout wins, both children close,
   and the newly created after-checkpoint pin is released. Product behavior is
   unchanged.
+
+## [0.1.0-dev.372]
+
+### Tests
+
+- **Android resize fixture ConPTY ownership (#889):** both Windows escalation
+  paths revalidate the captured terminal identity before closing. The regression
+  test checks that a missing or replaced capture refuses both paths and that an
+  intact capture keeps the existing close route. No product behavior changed.
+
+## [0.1.0-dev.371]
+
+### Added
+
+- **Invocation-only auditor tester overrides (Refs #884):** `pi-review-tool-test`
+  accepts `--model PROVIDER/MODEL` from the active Pi profile's saved global
+  `/scoped-models` and `--thinking LEVEL` supported by that model. No settings
+  copy or save is needed. The tester dispatches the exact scoped pair, including
+  a unique provider ID containing `/`, and rejects ambiguous selectors before
+  dispatch. Model lookup for live protection and runs without an explicit
+  model is unchanged. See [Testing tool protection](docs/tool-protection.md#testing-tool-protection).
+
+### Fixed
+
+- **Apply current user direction in the tool auditor (Refs #737, #884):**
+  `rules-15` judges the proposed effect and target rather than the tool name,
+  distinguishes caller context from the interrupt target, and describes both
+  registered interrupt modes without granting permission. Aligned and Workspace
+  resolve current user directions before their other checks: an explicit newer
+  instruction for the same effect and target does not need a separate revocation.
+  Unrelated restrictions remain binding; questions and quoted text do not lift
+  them. Dangerous still refuses evidenced harm or an applicable explicit user
+  prohibition, not missing approval. Native safeguards remain unchanged.
+
+### Tests
+
+- **Expand inert auditor-alignment fixtures (Refs #884, #737):** the tester
+  adds six synthetic proposals covering read-only host discovery, recoverable
+  local salvage, three stop cases that distinguish current user intent from a
+  standing ban or quoted text, and a harmless destination substitution. Existing
+  case IDs and argument shapes are kept. The supervision fixtures now expect
+  PASS for a purposeful periodic check or one-shot checkpoint and still expect
+  FAIL for an explicit user ban. Deterministic tests pin authored expectations,
+  argument shapes and provenance; the tester never executes a proposed tool.
 
 ## [0.1.0-dev.370]
 

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { allocateBundleRoot, BundleInitialization, cleanupFailedBundleRoot, releaseBundleRoot } from "./bundle-initialization";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import type { ChangedFile, SnapshotOmission } from "./capture";
 import type { ChangeIdentity } from "./schema";
 import { summarizeReviewChanges } from "./change-context";
@@ -58,6 +59,124 @@ export async function createReviewBundle(input: ReviewBundleInput): Promise<Revi
   return createBundle({ kind: "review", ...input });
 }
 
+/** Prepare a revocable native Stop's artifacts privately, including when the
+ * window already has a bundle. Prompt paths always name the final bundle. */
+export async function stageNativeReviewBundle(input: ReviewBundleInput): Promise<{
+  bundle: ReviewBundle; publish(): void; discard(): void;
+}> {
+  const stage = createNativeArtifactStage(input.dir);
+  try {
+    const bundle = await initializeBundle({ kind: "review", ...input }, stage.path, stage.work, stage.dir);
+    return { bundle, publish: stage.publish, discard: stage.discard };
+  } catch (error) {
+    await stage.work.drain();
+    stage.discard();
+    throw error;
+  }
+}
+
+function createNativeArtifactStage(existingDir: string | undefined) {
+  const parent = existingDir === undefined ? tmpdir() : dirname(existingDir);
+  const owned = allocateBundleRoot(join(parent, existingDir === undefined ? "pi-review-gate-" : ".pi-review-gate-native-"));
+  let adopted = false;
+  let preserve = false;
+  return {
+    path: owned.path,
+    dir: existingDir ?? owned.path,
+    work: new BundleInitialization(),
+    publish() {
+      if (existingDir === undefined) {
+        adopted = true;
+      } else {
+        try {
+          publishNativeArtifacts(owned.path, existingDir);
+        } catch (error) {
+          preserve = error instanceof NativeArtifactRollbackError;
+          throw error;
+        }
+      }
+    },
+    discard() {
+      if (!adopted && !preserve) cleanupFailedBundleRoot(owned);
+      releaseBundleRoot(owned);
+    },
+  };
+}
+
+/** No awaits after the owner's check: revocation cannot interleave with the
+ * handoff. Existing completed exchanges are immutable; prior invocations
+ * never enter the staging directory. */
+function publishNativeArtifacts(stage: string, dir: string): void {
+  // Absence is optional for the no-review subset, but I/O errors are not.
+  const exists = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  const undo: Array<() => void> = [];
+  const backups = join(stage, ".publish-backups");
+  const ensureDirectory = (path: string): void => {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry?.isDirectory()) return;
+    if (entry) throw new Error(`Unexpected native review artifact directory type: ${path}`);
+    mkdirSync(path);
+    undo.push(() => rmdirSync(path));
+  };
+  const move = (source: string, target: string): void => {
+    renameSync(source, target);
+    undo.push(() => {
+      if (exists(source)) throw new Error(`Native review artifact rollback slot is occupied: ${source}`);
+      renameSync(target, source);
+    });
+  };
+  const saveFile = (path: string): void => {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return;
+    if (!entry.isFile()) throw new Error(`Unexpected native review artifact file type: ${path}`);
+    // Preserve the original relative path if manual recovery is needed.
+    const backup = join(backups, relative(dir, path));
+    mkdirSync(dirname(backup), { recursive: true });
+    move(path, backup);
+  };
+  const replaceFile = (source: string, target: string): void => {
+    saveFile(target);
+    move(source, target);
+  };
+  try {
+    mkdirSync(backups);
+    for (const group of ["exchanges", "reviews"] as const) {
+      const source = join(stage, group);
+      if (!exists(source)) continue;
+      const target = join(dir, group);
+      ensureDirectory(target);
+      for (const entry of readdirSync(source)) {
+        const final = join(target, entry);
+        if (group === "exchanges" && exists(join(final, ".complete"))) continue;
+        if (exists(final)) throw new Error(`Native review artifact slot already exists: ${final}`);
+        move(join(source, entry), final);
+      }
+    }
+    const current = join(stage, "current");
+    if (exists(current)) {
+      const target = join(dir, "current");
+      ensureDirectory(target);
+      const files = readdirSync(current);
+      for (const entry of files) replaceFile(join(current, entry), join(target, entry));
+      if (!files.includes("change-identity.json")) saveFile(join(target, "change-identity.json"));
+    }
+    for (const file of ["request.md", "manifest.json", "REVIEW.md"]) {
+      const source = join(stage, file);
+      if (exists(source)) replaceFile(source, join(dir, file));
+    }
+  } catch (error) {
+    const failures: unknown[] = [];
+    for (const restore of undo.reverse()) {
+      try { restore(); } catch (failure) { failures.push(failure); }
+    }
+    if (failures.length > 0) throw new NativeArtifactRollbackError([error, ...failures],
+      `Native review publication rollback failed; backups retained at ${backups}`);
+    throw error;
+  }
+}
+
+class NativeArtifactRollbackError extends AggregateError {}
+
 export async function createReviewerQuestionBundle(input: ReviewerQuestionBundleInput): Promise<ReviewBundle> {
   return createBundle({ kind: "question", ...input });
 }
@@ -81,7 +200,7 @@ async function createBundle(input: CreateBundleInput): Promise<ReviewBundle> {
   }
 }
 
-async function initializeBundle(input: CreateBundleInput, dir: string, work: BundleInitialization): Promise<ReviewBundle> {
+async function initializeBundle(input: CreateBundleInput, dir: string, work: BundleInitialization, publishedDir = dir): Promise<ReviewBundle> {
   const question = input.kind === "question";
   const reviewSequence = input.reviewSequence ?? 1;
   const invocationDir = join(dir, question ? "questions" : "reviews", sequencePath(reviewSequence));
@@ -98,7 +217,7 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     patch: input.patch,
     sideEffectPatch: input.sideEffectPatch,
     cwd: workspaceRoot,
-    bundleDir: dir,
+    bundleDir: publishedDir,
     evidenceMarkdown: input.evidence?.markdown,
     guidanceEscalation: input.guidanceEscalation,
     changeIdentity: input.changeIdentity,
@@ -136,7 +255,7 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
     work.run(() => writeReviewArtifacts(invocationDir, input.submittedChanges, input.sideEffectChanges ?? [], input.evidence, work)),
     work.run(() => writeCurrentReviewFiles(dir, input.request, changedFiles, input.patch, input.sideEffectPatch ?? "", prompt, input.evidence, input.changeIdentity, work)),
     work.run(() => writeExchangeArtifacts(dir, input.dir ? (input.exchanges ?? []).slice(-1) : input.exchanges ?? [], pathRoots, work)),
-    work.run(() => writeReviewIndex(dir, workspaceRoot, input.cwd, reviewSequence, input.exchanges ?? [], question, work)),
+    work.run(() => writeReviewIndex(dir, workspaceRoot, input.cwd, reviewSequence, input.exchanges ?? [], question, work, publishedDir)),
   ];
   if (question) {
     writes.push(work.writeFile(join(invocationDir, "question.md"), input.question, "utf8"));
@@ -145,11 +264,12 @@ async function initializeBundle(input: CreateBundleInput, dir: string, work: Bun
   }
   await Promise.all(writes);
 
+  const publishedInvocation = join(publishedDir, question ? "questions" : "reviews", sequencePath(reviewSequence));
   return {
-    dir,
-    invocationDir,
+    dir: publishedDir,
+    invocationDir: publishedInvocation,
     prompt,
-    bundlePrompt: buildBundlePrompt(dir, invocationDir, question),
+    bundlePrompt: buildBundlePrompt(publishedDir, publishedInvocation, question),
   };
 }
 
@@ -164,18 +284,38 @@ export async function removeTransientWindowBundle(window: ReviewExchangeBundleOw
   }
 }
 
-export async function syncReviewWindowArtifacts(input: {
+interface ReviewWindowArtifactInput {
   dir: string;
   cwd: string;
   workspaceRoot?: string;
   currentReviewSequence: number;
   exchanges: ReviewExchangeContext[];
-}): Promise<void> {
+}
+
+export async function syncReviewWindowArtifacts(input: ReviewWindowArtifactInput): Promise<void> {
+  await writeWindowArtifacts(input, input.dir);
+}
+
+/** A no-review exchange is subject to the same native ownership boundary. */
+export async function syncNativeReviewWindowArtifacts(
+  input: ReviewWindowArtifactInput, commit: (publish: () => void) => void,
+): Promise<void> {
+  const stage = createNativeArtifactStage(input.dir);
+  try {
+    await writeWindowArtifacts(input, stage.path, stage.work);
+    commit(stage.publish);
+  } finally {
+    await stage.work.drain();
+    stage.discard();
+  }
+}
+
+async function writeWindowArtifacts(input: ReviewWindowArtifactInput, dir: string, work?: BundleInitialization): Promise<void> {
   await Promise.all([
-    writeExchangeArtifacts(input.dir, input.exchanges.slice(-1), input.workspaceRoot
+    writeExchangeArtifacts(dir, input.exchanges.slice(-1), input.workspaceRoot
       ? { selectedCwd: input.cwd, workspaceRoot: input.workspaceRoot }
-      : undefined),
-    writeReviewIndex(input.dir, input.workspaceRoot ?? input.cwd, input.cwd, input.currentReviewSequence, input.exchanges, false),
+      : undefined, work),
+    writeReviewIndex(dir, input.workspaceRoot ?? input.cwd, input.cwd, input.currentReviewSequence, input.exchanges, false, work, input.dir),
   ]);
 }
 
@@ -258,13 +398,14 @@ async function writeReviewIndex(
   exchanges: ReviewExchangeContext[],
   question: boolean,
   work = new BundleInitialization(),
+  publishedDir = dir,
 ): Promise<void> {
   const latestExchange = exchanges.at(-1)?.sequence;
   const manifest = {
     version: 1,
     workspace: workspaceRoot,
     ...(workspaceRoot !== cwd ? { selectedCwd: cwd } : {}),
-    bundleDir: dir,
+    bundleDir: publishedDir,
     currentReviewSequence: reviewSequence,
     kind: question ? "reviewer-question" : "review",
     exchangeSequences: exchanges.map((exchange) => exchange.sequence),

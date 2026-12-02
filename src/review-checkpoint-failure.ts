@@ -12,7 +12,7 @@
  * never trigger a fresh fallback by itself.
  */
 import { redactSensitiveText } from "./redaction";
-import { PRIMARY_SESSION_FALLBACK_NOTICE, PRIMARY_TOOLS_ONLY_USER_NOTE, TOOLS_ONLY_LABEL } from "./review-evidence";
+import { primarySessionFallbackNotice, PRIMARY_TOOLS_ONLY_USER_NOTE, TOOLS_ONLY_LABEL } from "./review-evidence";
 import type { ReviewWindow } from "./state";
 
 const MAX_OPERATION_CHARS = 80;
@@ -76,8 +76,22 @@ export function snapshotReviewDisabledWarning(detail: string): string {
 
 /** Prominent local warning: snapshot capture failed and Tools only is used instead.
  * The session-latch notice appears only on the actual latch transition. */
-export function snapshotFallbackWarning(detail: string, primarySessionTransition = false): string {
-  return `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL} (snapshot-failure fallback). The workspace snapshot could not be captured; current tool evidence is kept. Cause: ${oneLine(detail, MAX_DETAIL_CHARS + MAX_OPERATION_CHARS + MAX_REASON_CHARS)}. No snapshot coverage is available for this work. ${primarySessionTransition ? `${PRIMARY_SESSION_FALLBACK_NOTICE} ` : ""}${PRIMARY_TOOLS_ONLY_USER_NOTE}`;
+export function snapshotFallbackWarning(detail: string, primarySessionTransition = false, reviewClearAvailable = true): string {
+  return `WARNING: Review evidence method: ${TOOLS_ONLY_LABEL} (snapshot-failure fallback). The workspace snapshot could not be captured; current tool evidence is kept. Cause: ${oneLine(detail, MAX_DETAIL_CHARS + MAX_OPERATION_CHARS + MAX_REASON_CHARS)}. No snapshot coverage is available for this work. ${primarySessionTransition ? `${primarySessionFallbackNotice(reviewClearAvailable)} ` : ""}${PRIMARY_TOOLS_ONLY_USER_NOTE}`;
+}
+
+/** An initial capture yielded no usable baseline. All non-cancelled failures
+ * enter this policy, unlike settlement failures which must verify their basis. */
+export function initialReviewCheckpointFailure(
+  failure: unknown,
+  fallback: boolean,
+  primarySessionTransition: boolean,
+  reviewClearAvailable = true,
+): { detail: string; warning: string } {
+  const detail = describeReviewCheckpointFailure("baseline capture", failure);
+  return { detail, warning: fallback
+    ? snapshotFallbackWarning(detail, primarySessionTransition, reviewClearAvailable)
+    : snapshotReviewDisabledWarning(detail) };
 }
 
 /** Prominent shared-review warnings (evidence method, review disabled,

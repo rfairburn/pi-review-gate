@@ -15,6 +15,17 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.368]
+
+### Added
+
+- **Native automatic review tool evidence (#772):** prepared Claude Code hooks
+  and the host-owned Codex relay supply bounded, redacted tool calls and results
+  from the exact root review scope. Capture-capable rows can use **Tools only**
+  and eligible snapshot-failure fallback without claiming an exact workspace
+  snapshot. Partial or unavailable capture is disclosed; activity, writer
+  settlement, and provider trust checks still apply.
+
 ## [0.1.0-dev.367]
 
 ### Tests

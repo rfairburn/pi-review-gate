@@ -128,6 +128,47 @@
  *   bytes exist transiently inside the tap while it extracts bounded projection
  *   keys and are dropped immediately.
  *
+ * ## Private root-item capture edge (#772)
+ *
+ * A relay started with the optional `onRootItemEdge` input gets a SECOND,
+ * strictly separate projection at the SAME already-bounded backend-to-client
+ * JSON decode edge, for one owner-private review lane. It is read-only and
+ * passive exactly like the metadata tap: the same genuine-`initialize` gate, the
+ * same frame scanner, the same well-formed-text proof, the same byte budget, and
+ * zero new subscription, request, reply, hook argument, trust decision, or
+ * permission.
+ *
+ * - It projects only the five provider TOOL item types' safe fields, as a
+ *   closed, strictly typed, bounded structured notice — never a raw payload, a
+ *   diff, or an unbounded value. Every clipped or unreadable field sets the
+ *   payload's `truncated` flag instead of vanishing silently, and a field the
+ *   pinned schema REQUIRES for that type that is missing or malformed voids the
+ *   read (`null`) rather than yielding an observation that looks complete.
+ * - Identity is handed over BEFORE payload. The notice carries the envelope —
+ *   thread, turn, exact item id, closed item type, phase, origin tag — and a
+ *   `readPayload()` thunk. Nothing extracts a command, an output, or a nested
+ *   tool payload until the caller's own scope check has passed, so an
+ *   out-of-scope item's payload is never read at all, let alone delivered.
+ * - A `commandExecution` item's own `source` gates whether its payload is read
+ *   at all: only explicitly agent sources are captured, operator or unproven
+ *   interaction sources are withheld with a closed reason, and an unreadable source is
+ *   never assumed to be the agent's. An ABSENT or null `source` is `unspecified`:
+ *   an UNPROVEN origin, not an agent origin, which the caller may only read
+ *   where the pinned schema permits and the same exact item id was already
+ *   positively attested as the agent's. Collaboration and sub-agent item types
+ *   are not in the vocabulary at all, so child data is never read.
+ * - A frame that is not a well-formed text message (binary opcode, invalid
+ *   UTF-8, non-shortest length) cannot produce evidence on this path: it is a
+ *   closed `frame-unproven` gap, and its bytes still forward untouched.
+ * - It also forwards the ordered `hook/started` projection of a `stop` hook run
+ *   (thread and turn ids only), which is what lets the owner cut a turn's
+ *   capture at the provider's own before-terminal Stop point. This relay never
+ *   emits a hook, answers one, or reads a hook's output.
+ * - Nothing from this edge enters a metadata event, a status value, an error, a
+ *   log, or the wire: its only destination is the caller's own sink, and a throw
+ *   from that sink is contained. Like the metadata tap, it stops when the stream
+ *   can no longer be followed, so a lost stream can never yield a half-read item.
+ *
  * ## Failure containment
  *
  * A metadata failure is never a transport failure. An unreadable, oversized, or
@@ -176,6 +217,23 @@ export const NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS = 32;
 
 /** Provider ids are short; a longer one is not projected. */
 export const NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS = 256;
+
+/* Bounds for the private root-item capture edge. Like the metadata budget, they
+ * cap only what the tap READS: none is a transport cap and none limits what is
+ * forwarded. */
+
+/** Command text and aggregated output. */
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS = 16 * 1024;
+/** Names, paths, and queries: server, tool, status, file path, search query. */
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS = 256;
+/** Page references inside a web-search action. */
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_URL_CHARS = 2_048;
+/** File-change entries retained from one item. */
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS = 64;
+/** Nested depth, entries, and string length of one retained JSON value. */
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_DEPTH = 3;
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES = 16;
+export const NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS = 1_024;
 
 /** The native interactive client's own `initialize` name. */
 export const NATIVE_CODEX_TUI_RELAY_GENUINE_CLIENT_NAME = "codex-tui";
@@ -678,6 +736,14 @@ export interface NativeCodexTuiRelayInput {
   readonly backend: OwnedCodexBackendReady;
   /** Closed metadata sink. A throw is contained and never affects forwarding. */
   readonly onMetadata: (event: NativeCodexTuiRelayMetadataEvent) => void;
+  /**
+   * Optional owner-private root-item capture edge: a second, strictly separate
+   * closed projection at the SAME bounded backend-to-client decode edge, for one
+   * review lane's own use. It is passive and read-only like the metadata tap,
+   * carries only the bounded structured notices, and a throw from it is equally
+   * contained. Absent is every existing launch: no second path is built at all.
+   */
+  readonly onRootItemEdge?: (notice: NativeCodexTuiRelayRootEdgeNotice) => void;
   /** Narrow seams; both are clamped and neither weakens an invariant. */
   readonly handshakeTimeoutMs?: number;
   readonly metadataMaxMessageBytes?: number;
@@ -693,7 +759,9 @@ export interface NativeCodexTuiRelayLease {
   requestStop(): void;
   /**
    * Removes the metadata tap ONLY. The native TUI connection, the backend
-   * connection, and all forwarding keep running.
+   * connection, and all forwarding keep running. The optional private capture
+   * edge rides the same tap, so it is removed with it: a stream this relay can
+   * no longer follow cannot yield a half-read item either.
    */
   detachMetadataTap(): void;
 }
@@ -1100,6 +1168,809 @@ function refuseHttp(socket: net.Socket, statusCode: number): void {
   }
 }
 
+/* ------------------------------------------------- private root-item capture */
+
+/**
+ * The five provider item types whose safe fields may reach the private capture
+ * edge. Every other item type — `agentMessage`, `reasoning`, `plan`, `todoList`,
+ * `userMessage`, `approvalRequest`, `error`, and in particular the collaboration
+ * items `collabAgentToolCall` and `subAgentActivity` — is not in this vocabulary,
+ * so a child's or the operator's own conversation data is never read here.
+ */
+const CAPTURED_ITEM_TYPES: ReadonlySet<NativeCodexTuiRelayRootItemType> = new Set([
+  "commandExecution",
+  "fileChange",
+  "mcpToolCall",
+  "dynamicToolCall",
+  "webSearch",
+]);
+
+/** Codex rust-v0.171.0 preserves `unifiedExecStartup` for model `exec_command`. */
+const AGENT_ITEM_SOURCES: ReadonlySet<string> = new Set(["agent", "unifiedExecStartup"]);
+/** The operator's shell and interactions without proved agent origin stay excluded. */
+const FOREIGN_ITEM_SOURCES: ReadonlySet<string> = new Set(["userShell", "unifiedExecInteraction"]);
+
+/** The one hook event that bounds a turn's capture. Any other event is ignored. */
+const STOP_HOOK_EVENT_NAME = "stop";
+
+/** The closed `source` verdict for one captured item. */
+export type NativeCodexTuiRelayItemSourceScope =
+  /** The provider named this item as the agent's own tool work. */
+  | "agent"
+  /**
+   * The item carried no `source` at all. The pinned provider schema always
+   * carries one, so this is an unrecognized shape rather than a proved agent
+   * origin; the exact root-thread and root-turn fence, not this field, is what
+   * limits the scope, and the consumer is told the origin is unproven.
+   */
+  | "unspecified";
+
+/** A JSON value retained by the capture, after bounding. */
+export type NativeCodexTuiRelayJsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly NativeCodexTuiRelayJsonValue[]
+  | { readonly [key: string]: NativeCodexTuiRelayJsonValue };
+
+/**
+ * A retained JSON value, where `undefined` means this tap could not read the
+ * entry within its bounds. The item's `truncated` flag always says when that
+ * happened, so an omitted entry is a disclosure and never a silent loss.
+ */
+export type NativeCodexTuiRelayBoundedValue = NativeCodexTuiRelayJsonValue | undefined;
+
+export type NativeCodexTuiRelayRootItemType =
+  | "commandExecution"
+  | "fileChange"
+  | "mcpToolCall"
+  | "dynamicToolCall"
+  | "webSearch";
+
+/**
+ * The identity half of one provider tool item, read BEFORE any payload field.
+ *
+ * The private edge is deliberately split in two: the envelope names what this
+ * item IS (thread, turn, exact item id, closed item type, phase, and the
+ * provider's own origin tag), and nothing else. Nothing here required reading a
+ * command, an output, a diff, or a nested tool payload, so a child-thread or
+ * otherwise out-of-scope item can be rejected on identity alone.
+ */
+export interface NativeCodexTuiRelayRootItemEnvelope {
+  readonly phase: "started" | "completed";
+  readonly itemType: NativeCodexTuiRelayRootItemType;
+  /** The provider's exact item id: the only pairing key between the phases. */
+  readonly itemId: string;
+  /** The envelope's exact thread id. Required by the pinned schema. */
+  readonly threadId: string;
+  /** The envelope's exact turn id. Required by the pinned schema. */
+  readonly turnId: string;
+  readonly sourceScope: NativeCodexTuiRelayItemSourceScope;
+  /**
+   * Set only while exactly ONE eligible native `turn/start` for this thread is
+   * still unanswered. Naming the candidate or root thread is NOT enough to hold
+   * an item: without this token the item belongs to no outstanding turn-start
+   * window, so there is nothing it could be provisional FOR.
+   *
+   * A private correlation token, never a provider field: it exists only on this
+   * edge, is never sent anywhere, and is settled by a matching
+   * `turn-start-resolution` notice carrying the same token.
+   */
+  readonly pendingTurnStartToken?: number;
+}
+
+/**
+ * One bounded structured read of a provider tool item's payload at one phase.
+ * Each variant carries only that type's safe fields; no variant carries a diff,
+ * a raw frame, a cwd, a process id, a plugin path, or any field outside this
+ * closed shape. `truncated` is true when any field was clipped, omitted, or
+ * unreadable, so a partial read is a disclosure and never a silent loss.
+ */
+export type NativeCodexTuiRelayRootItemPayload =
+  | {
+      readonly itemType: "commandExecution";
+      readonly truncated: boolean;
+      readonly command: string | null;
+      readonly status: string | null;
+      readonly exitCode: number | null;
+      readonly output: string | null;
+    }
+  | {
+      readonly itemType: "fileChange";
+      readonly truncated: boolean;
+      readonly status: string | null;
+      readonly changes: readonly { readonly path: string; readonly kind: string | null }[];
+    }
+  | {
+      readonly itemType: "mcpToolCall";
+      readonly truncated: boolean;
+      readonly server: string | null;
+      readonly tool: string | null;
+      readonly status: string | null;
+      readonly arguments: NativeCodexTuiRelayBoundedValue;
+      /**
+       * CLOSED projection, not a JSON copy: only the text members this host
+       * models survive, and `omitted` counts everything that did not. The
+       * provider's `structuredContent` and `_meta` are arbitrary JSON and are
+       * never read.
+       */
+      readonly result: NativeCodexTuiRelayOpaqueContent | null;
+      readonly error: { readonly message: string | null } | null;
+    }
+  | {
+      readonly itemType: "dynamicToolCall";
+      readonly truncated: boolean;
+      readonly namespace: string | null;
+      readonly tool: string | null;
+      readonly status: string | null;
+      readonly success: boolean | null;
+      readonly arguments: NativeCodexTuiRelayBoundedValue;
+      /** CLOSED projection of `contentItems`, same rule as an MCP result. */
+      readonly contentItems: NativeCodexTuiRelayOpaqueContent | null;
+    }
+  | {
+      readonly itemType: "webSearch";
+      readonly truncated: boolean;
+      readonly query: string | null;
+      /** CLOSED projection of the provider's closed `WebSearchAction` union. */
+      readonly action: NativeCodexTuiRelayWebSearchAction | null;
+    };
+
+/**
+ * One item at one phase, as it crosses the private edge.
+ *
+ * `readPayload()` is a thunk, not a field bag, and that is the whole point: the
+ * edge hands over IDENTITY first, and the payload is extracted only if and when
+ * the caller's own scope check has passed. A foreign-thread, wrong-turn, or
+ * unproven-origin item therefore never has its command, output, or nested tool
+ * payload read at all — the private edge carries nothing of it. Reading is
+ * pure and idempotent over the already-decoded message; it never touches the
+ * wire, and it returns `null` (rather than a plausible-looking partial) when a
+ * field the pinned schema requires is missing or malformed for this type.
+ */
+export interface NativeCodexTuiRelayRootItemNotice {
+  readonly envelope: NativeCodexTuiRelayRootItemEnvelope;
+  readPayload(): NativeCodexTuiRelayRootItemPayload | null;
+}
+
+/**
+ * The complete private capture-edge surface. There is no raw-payload callback:
+ * every notice is one of these closed, payload-bounded shapes.
+ */
+export type NativeCodexTuiRelayRootEdgeNotice =
+  | { readonly kind: "item"; readonly item: NativeCodexTuiRelayRootItemNotice }
+  | {
+      readonly kind: "excluded";
+      /** Bounded identity from a well-formed item notification only; never payload. */
+      readonly threadId?: string;
+      readonly turnId?: string;
+      readonly pendingTurnStartToken?: number;
+      readonly reason:
+        | "foreign-source"
+        | "source-unreadable"
+        | "item-shape"
+        /**
+         * The frame is not a well-formed JSON-RPC NOTIFICATION envelope this edge
+         * can trust: a `jsonrpc` other than "2.0", an `id` (a request or a
+         * response, never a notification), a co-present `result`/`error`, or a
+         * missing/non-object `params`. Nothing is extracted from it.
+         */
+        | "envelope-unproven"
+        /**
+         * The frame was not a well-formed text message (a binary opcode, invalid
+         * UTF-8, or a non-shortest length coding), so its decoded content cannot
+         * be evidence. The bytes still forwarded untouched to the TUI.
+         */
+        | "frame-unproven"
+    }
+  | { readonly kind: "stop-hook"; readonly threadId: string; readonly turnId: string | null }
+  /**
+   * The outcome of the ONE pending native `turn/start` a token was issued for.
+   * `turnId` is the turn the backend actually returned, or `null` when the
+   * request errored, returned nothing usable, was retried, or was otherwise
+   * settled without admitting anything. A token is settled exactly once.
+   */
+  | { readonly kind: "turn-start-resolution"; readonly token: number; readonly turnId: string | null }
+  /**
+   * Announced the instant an eligible native `turn/start` is OBSERVED, before any
+   * reply exists. A provisional window belongs to the selection and connection
+   * that SAW the request: without this, a request sent before a selection could
+   * acquire capture authority after that selection moved on.
+   */
+  | { readonly kind: "turn-start-open"; readonly token: number; readonly threadId: string }
+  /**
+   * A `turn/completed` that this edge could not attribute to an exact thread AND
+   * turn. It is reported rather than dropped because an unseeable terminal is the
+   * one provider fact that can only make capture LESS trusting: the lane cannot
+   * prove the root turn is still live, so it stops rather than publishing
+   * post-terminal material as if it were.
+   *
+   * `threadId` is the thread the frame DID name, or `null` when it named none
+   * readably. A positively foreign thread is never reported here, because that
+   * terminal provably fences nothing of ours.
+   */
+  | { readonly kind: "terminal-unproven"; readonly threadId: string | null };
+
+/** Accumulates one item read and records that something had to be left out. */
+class CaptureReader {
+  truncated = false;
+  /**
+   * How many fields were PRESENT BUT MALFORMED — a wrong type where the pinned
+   * schema names a type. This is kept apart from `truncated`, which also covers
+   * a permitted absence or a clip: a caller that must tell "the provider
+   * legitimately named nothing" from "the provider's data is not readable"
+   * reads this, never `truncated`.
+   */
+  malformed = 0;
+
+  /**
+   * A bounded text field. `null` means the provider named none (a permitted
+   * absence); a present value of the wrong type is a MALFORMED field, counted
+   * so a required field cannot silently read as an ordinary absence.
+   */
+  text(value: unknown, maxChars: number): string | null {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "string") {
+      this.malformed += 1;
+      this.truncated = true;
+      return null;
+    }
+    // Binary or control-laden provider text is not evidence; drop it as a
+    // disclosed gap instead of forwarding an unrenderable blob.
+    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(value)) {
+      this.truncated = true;
+      return null;
+    }
+    if (value.length <= maxChars) return value;
+    // An over-limit raw string is DROPPED, never sliced. A fragment handed to the
+    // shared projector is the worst of both: too short to be a usable identity or
+    // a candidate path, too long to be recognizable, and a clipped PEM body loses
+    // the closing delimiter the redactor needs — so the secret would survive while
+    // looking innocuous. `truncated` still says the field existed.
+    this.truncated = true;
+    return null;
+  }
+
+  /**
+   * A bounded integer. `null` is a permitted absence; a present non-integral or
+   * unsafe number is a malformed field, counted as such.
+   */
+  integer(value: unknown): number | null {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+      this.malformed += 1;
+      this.truncated = true;
+      return null;
+    }
+    return value;
+  }
+
+  /**
+   * A closed boolean attestation. `null` means the provider gave none; a
+   * present non-boolean is malformed, and is never guessed into `false`.
+   */
+  boolean(value: unknown): boolean | null {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "boolean") {
+      this.malformed += 1;
+      this.truncated = true;
+      return null;
+    }
+    return value;
+  }
+
+  /** Pi projects object arguments only. An absent member is not an omission. */
+  toolArguments(value: unknown): NativeCodexTuiRelayBoundedValue {
+    if (value === undefined) return null;
+    if (!isRecord(value)) {
+      this.truncated = true;
+      return undefined;
+    }
+    return this.#value(value, 0);
+  }
+
+  /** A bounded JSON subtree. Anything outside the bounds becomes `undefined`. */
+  #value(value: unknown, depth: number): NativeCodexTuiRelayBoundedValue {
+    if (value === null) return null;
+    const kind = typeof value;
+    if (kind === "string") {
+      const text = value as string;
+      if (text.length <= NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS) return text;
+      // Same rule as a top-level field: an over-limit string is omitted, not
+      // clipped into a fragment that may be neither usable nor recognizable.
+      this.truncated = true;
+      return undefined;
+    }
+    if (kind === "number") {
+      const numeric = value as number;
+      if (Number.isFinite(numeric)) return numeric;
+      this.truncated = true;
+      return null;
+    }
+    if (kind === "boolean") return value as boolean;
+    if (depth >= NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_DEPTH) {
+      this.truncated = true;
+      return undefined;
+    }
+    if (Array.isArray(value)) {
+      const entries = value as readonly unknown[];
+      if (entries.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES) this.truncated = true;
+      return entries
+        .slice(0, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES)
+        // A dropped entry is recorded as an explicit null in the array, so the
+        // consumer can see the hole rather than a silently shortened list.
+        .map((entry) => this.#value(entry, depth + 1) ?? null);
+    }
+    if (kind === "object") {
+      const entries = Object.entries(value as Record<string, unknown>);
+      if (entries.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES) this.truncated = true;
+      const kept: Record<string, NativeCodexTuiRelayJsonValue> = Object.create(null) as Record<string, NativeCodexTuiRelayJsonValue>;
+      for (const [key, child] of entries.slice(0, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES)) {
+        // A nested NAME is a raw string too. Retaining a frame-sized key would
+        // defeat the per-field bound even when its value is tiny, so the whole
+        // entry is omitted and the read is marked incomplete — never clipped.
+        if (key.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_STRING_CHARS) {
+          this.truncated = true;
+          continue;
+        }
+        const read = this.#value(child, depth + 1);
+        if (read !== undefined) kept[key] = read;
+        else this.truncated = true;
+      }
+      return kept;
+    }
+    // A decoded JSON message cannot produce anything else; if one ever does,
+    // it is a gap, never a guess.
+    this.truncated = true;
+    return undefined;
+  }
+}
+
+/** The closed file-change kind, or `null` when the provider's shape is unknown. */
+function readChangeKind(value: unknown, reader: CaptureReader): string | null {
+  if (!isRecord(value)) {
+    reader.truncated = true;
+    return null;
+  }
+  const kind = value.type;
+  if (kind === "add" || kind === "delete" || kind === "update") return kind;
+  reader.truncated = true;
+  return null;
+}
+
+/**
+ * Read the IDENTITY half of one `item/started` or `item/completed` notification.
+ *
+ * Nothing in this function reads a command, an output, a diff, or a nested tool
+ * payload: the envelope is built from the closed identity fields alone. An
+ * out-of-scope item is therefore rejected on identity, and its payload is never
+ * extracted at all — which is what keeps a child thread's command from crossing
+ * the private edge intact.
+ *
+ * Returns `ignore` for anything outside the tool vocabulary, and a closed
+ * `excluded` notice for a tool item this tap must not read. It never throws.
+ */
+function readRootItemEnvelope(
+  method: "item/started" | "item/completed",
+  params: Record<string, unknown>,
+): { readonly kind: "ignore" } | { readonly kind: "notice"; readonly notice: NativeCodexTuiRelayRootEdgeNotice } {
+  // Carry independently readable scope even when the item itself is malformed.
+  // Do not recover identity from a frame that failed the notification/text gates.
+  const threadId = providerNotificationId(params.threadId);
+  const turnId = providerNotificationId(params.turnId);
+  const excluded = (reason: "foreign-source" | "source-unreadable" | "item-shape") => ({
+    kind: "notice" as const,
+    notice: {
+      kind: "excluded" as const, reason,
+      ...(threadId === null ? {} : { threadId }),
+      ...(turnId === null ? {} : { turnId }),
+    },
+  });
+  const rawItem = isRecord(params.item) ? params.item : null;
+  if (rawItem === null || typeof rawItem.type !== "string") return excluded("item-shape");
+  const itemType = rawItem.type as NativeCodexTuiRelayRootItemType;
+  if (!CAPTURED_ITEM_TYPES.has(itemType)) return { kind: "ignore" };
+  /**
+   * The provider's own origin tag, read as identity because it decides whether a
+   * payload may be read at all. An ABSENT or null `source` is recorded as
+   * `unspecified`, which is an UNPROVEN origin, not an agent origin: the caller
+   * may only read such an item's payload where the pinned schema permits it and
+   * the same exact item id was positively attested as the agent's at an earlier
+   * phase. A present value that is not a readable known source is never assumed
+   * to be the agent's.
+   */
+  // Only `commandExecution` carries an origin at all in the pinned schema — it
+  // is the one captured item type that may be the OPERATOR's shell rather than
+  // the agent's tool. The other captured types are inherently agent tool work,
+  // so demanding a source field they never send would reject real evidence; they
+  // stay `unspecified`, and the caller's fence for them is the exact root/turn.
+  let sourceScope: NativeCodexTuiRelayItemSourceScope = "unspecified";
+  if (itemType === "commandExecution"
+    && rawItem.source !== undefined
+    && rawItem.source !== null) {
+    if (typeof rawItem.source !== "string") return excluded("source-unreadable");
+    if (AGENT_ITEM_SOURCES.has(rawItem.source)) sourceScope = "agent";
+    else if (FOREIGN_ITEM_SOURCES.has(rawItem.source)) return excluded("foreign-source");
+    else return excluded("source-unreadable");
+  }
+
+  const itemId = providerNotificationId(rawItem.id);
+  if (itemId === null || threadId === null || turnId === null) return excluded("item-shape");
+  const phase = method === "item/started" ? ("started" as const) : ("completed" as const);
+  const envelope: NativeCodexTuiRelayRootItemEnvelope = Object.freeze({
+    phase,
+    itemType,
+    itemId,
+    threadId,
+    turnId,
+    sourceScope,
+  });
+  return {
+    kind: "notice",
+    notice: {
+      kind: "item",
+      item: {
+        envelope,
+        // A thunk: identity crosses the edge now, payload only on the caller's
+        // say-so, and never at all for an item the caller rejects on identity.
+        readPayload: () => readRootItemPayload(itemType, phase, rawItem),
+      },
+    },
+  };
+}
+
+/**
+ * Extract one item type's bounded safe payload fields, by type AND phase.
+ *
+ * Returns `null` — never a plausible-looking partial — when a field the pinned
+ * schema REQUIRES for this type is missing or malformed, so malformed provider
+ * data cannot masquerade as a complete observation. A permitted absence reads as
+ * `null` in that field with the shape still valid, and any clip, omission, or
+ * unreadable optional field sets `truncated` so the consumer is told.
+ *
+ * The `diff` of a file change is deliberately never read: it is unbounded, and
+ * the review lane already sees the real change in the workspace diff it captures.
+ */
+function readRootItemPayload(
+  itemType: NativeCodexTuiRelayRootItemType,
+  phase: "started" | "completed",
+  rawItem: Record<string, unknown>,
+): NativeCodexTuiRelayRootItemPayload | null {
+  const reader = new CaptureReader();
+  /** How many REQUIRED fields for this type were present-but-malformed. */
+  let requiredMalformed = 0;
+  const reqText = (value: unknown, maxChars: number): string | null => {
+    // A required field is checked as a RAW value BEFORE any nullable conversion:
+    // absent, null, and wrong-type all fail the shape instead of reading as an
+    // ordinary "the provider named none".
+    if (typeof value !== "string") {
+      requiredMalformed += 1;
+      return null;
+    }
+    return reader.text(value, maxChars);
+  };
+  const reqName = (value: unknown): string | null =>
+    reqText(value, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS);
+  /**
+   * A status is validated against the closed vocabulary the pinned schema names,
+   * and against the PHASE: `inProgress` is only meaningful while the call is
+   * open. An unknown status string is a shape gap, never passed through as if
+   * the provider had said something it did not.
+   */
+  const reqStatus = (value: unknown): string | null => {
+    if (value === "completed" || value === "failed" || value === "declined"
+      || (phase === "started" && value === "inProgress")) return value;
+    requiredMalformed += 1;
+    return null;
+  };
+  /**
+   * A RESULT-side field: while the call is still open its absence is normal, so
+   * a wrong type there is only a disclosed omission. At the COMPLETED phase the
+   * provider is reporting the outcome, so a present-but-malformed result field
+   * voids the read instead of yielding a result that looks complete.
+   */
+  const resultSide = <T>(read: () => T | null): T | null => {
+    const before = reader.malformed;
+    const value = read();
+    if (phase === "completed" && reader.malformed > before) requiredMalformed += 1;
+    return value;
+  };
+  const done = <T extends { readonly itemType: NativeCodexTuiRelayRootItemType }>(
+    fields: T,
+  ): NativeCodexTuiRelayRootItemPayload | null =>
+    requiredMalformed > 0
+      ? null
+      : (Object.freeze({ ...fields, truncated: reader.truncated }) as unknown as NativeCodexTuiRelayRootItemPayload);
+
+  if (itemType === "commandExecution") {
+    // The pinned provider uses explicit null output for a silent exit. A missing
+    // output field or exit code still leaves a non-declined result incomplete.
+    if (phase === "completed" && rawItem.status !== "declined"
+      && (rawItem.aggregatedOutput === undefined || rawItem.exitCode == null)) {
+      reader.truncated = true;
+    }
+    return done({
+      itemType,
+      command: reqText(rawItem.command, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS),
+      status: reqStatus(rawItem.status),
+      exitCode: resultSide(() => reader.integer(rawItem.exitCode)),
+      output: resultSide(() =>
+        reader.text(rawItem.aggregatedOutput, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS)),
+    });
+  }
+
+  if (itemType === "fileChange") {
+    const changes: { path: string; kind: string | null }[] = [];
+    if (Array.isArray(rawItem.changes)) {
+      const entries = rawItem.changes as readonly unknown[];
+      if (entries.length > NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS) reader.truncated = true;
+      for (const entry of entries.slice(0, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_PATHS)) {
+        if (!isRecord(entry)) {
+          reader.malformed += 1;
+          reader.truncated = true;
+          continue;
+        }
+        const path = reader.text(entry.path, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS);
+        if (path === null) {
+          reader.truncated = true;
+          continue;
+        }
+        changes.push({ path, kind: readChangeKind(entry.kind, reader) });
+      }
+    } else {
+      // `changes` is required by the pinned schema: absent or not-an-array
+      // fails the shape rather than reading as "this item changed nothing".
+      requiredMalformed += 1;
+    }
+    return done({ itemType, status: reqStatus(rawItem.status), changes });
+  }
+
+  if (itemType === "mcpToolCall") {
+    const rawError = rawItem.error;
+    const error = rawError == null ? null : {
+      message: isRecord(rawError) ? reader.text(rawError.message, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS) : null,
+    };
+    // The schema permits nullable outcomes. In an executed completion, neither
+    // outcome being reported is missing evidence, not an explicit empty result.
+    // Preserve partial projections, including an error with an unreadable message.
+    if (phase === "completed" && (error?.message === null
+      || (rawItem.status !== "declined" && rawItem.result == null && error === null))) {
+      reader.truncated = true;
+    }
+    return done({
+      itemType,
+      server: reqName(rawItem.server),
+      tool: reqName(rawItem.tool),
+      status: reqStatus(rawItem.status),
+      arguments: reader.toolArguments(rawItem.arguments),
+      // CLOSED projections. The provider's MCP result is `{ content: JsonValue[],
+      // structuredContent: JsonValue | null, _meta: JsonValue | null }` and its
+      // error is `{ message }`: the arbitrary JSON members are never read, and a
+      // block this host does not model is counted rather than copied.
+      result: rawItem.result === undefined || rawItem.result === null
+        ? null
+        : (() => {
+            const projected = projectOpaqueContent(
+              isRecord(rawItem.result) ? rawItem.result.content : rawItem.result,
+              reader,
+              "text",
+            );
+            if (isRecord(rawItem.result)) {
+              if (rawItem.result.structuredContent !== undefined && rawItem.result.structuredContent !== null) {
+                projected.omitted += 1;
+              }
+              if (rawItem.result._meta !== undefined && rawItem.result._meta !== null) {
+                projected.omitted += 1;
+              }
+            } else {
+              projected.omitted += 1;
+            }
+            // Every counted omission — an opaque block, structuredContent, _meta,
+            // an extra member inside a text block, or an over-cap entry — makes
+            // this result a KNOWN partial view, not a clean one.
+            if (projected.omitted > 0) reader.truncated = true;
+            return projected;
+          })(),
+      error,
+    });
+  }
+
+  if (itemType === "dynamicToolCall") {
+    // A non-declined completion needs both outcome fields. Keep whatever was
+    // reported, but distinguish a missing field from explicit empty content.
+    if (phase === "completed" && rawItem.status !== "declined"
+      && (rawItem.success == null || rawItem.contentItems == null)) {
+      reader.truncated = true;
+    }
+    return done({
+      itemType,
+      namespace: reader.text(rawItem.namespace, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS),
+      tool: reqName(rawItem.tool),
+      status: reqStatus(rawItem.status),
+      success: resultSide(() => reader.boolean(rawItem.success)),
+      arguments: reader.toolArguments(rawItem.arguments),
+      // CLOSED projection of `contentItems`: the pinned element union is
+      // `inputText | inputImage | inputAudio`, and only text is copied. Image and
+      // audio references are opaque pointers, so they are counted, not carried.
+      contentItems: rawItem.contentItems === undefined || rawItem.contentItems === null
+        ? null
+        : projectOpaqueContent(rawItem.contentItems, reader, "inputText"),
+    });
+  }
+
+  // webSearch: the provider names both fields, so either being unreadable makes
+  // the whole read a shape gap rather than a search with nothing in it.
+  const actionBefore = reader.malformed;
+  const action = rawItem.action === undefined || rawItem.action === null
+    ? null
+    : projectWebSearchAction(rawItem.action, reader);
+  if (rawItem.action !== undefined && rawItem.action !== null && action === null) {
+    reader.malformed += 1;
+  }
+  if (reader.malformed > actionBefore) requiredMalformed += 1;
+  return done({
+    itemType,
+    query: reqText(rawItem.query, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS),
+    action,
+  });
+}
+
+/**
+ * One CLOSED projection of a provider-defined opaque content array (an MCP
+ * `result.content`, a dynamic tool's `contentItems`).
+ *
+ * Only the text members this host models are copied, and only their text: an
+ * unrecognized block, an opaque image or audio reference, and any EXTRA key
+ * riding inside an otherwise-recognized block are all counted and dropped, never
+ * passed through. A size limit alone cannot do this job — an unsupported member
+ * of any length would otherwise survive into review evidence. `omitted` is what
+ * tells the review lane its view of this result is partial.
+ */
+export interface NativeCodexTuiRelayOpaqueContent {
+  readonly texts: readonly string[];
+  readonly omitted: number;
+}
+
+/**
+ * One CLOSED projection of the provider's `WebSearchAction` union —
+ * `search | open_page | find_in_page | other`, and nothing else. Members beyond
+ * the pinned schema are never copied, and an action this host does not recognize
+ * is reported as `unrecognized` rather than reshaped into something plausible.
+ */
+export type NativeCodexTuiRelayWebSearchAction =
+  | { readonly kind: "search"; readonly query: string | null; readonly queries: readonly string[] }
+  | { readonly kind: "open_page"; readonly url: string | null }
+  | { readonly kind: "find_in_page"; readonly url: string | null; readonly pattern: string | null }
+  | { readonly kind: "other" }
+  | { readonly kind: "unrecognized" };
+
+/** Mutable working form of {@link NativeCodexTuiRelayOpaqueContent}. */
+interface MutableOpaqueContent {
+  texts: string[];
+  omitted: number;
+}
+
+/**
+ * Project one opaque provider content array through a closed text-only lens.
+ * `textDiscriminator` is the shape's own tag for a text block (`"text"` for MCP
+ * content, `"inputImage"`-sibling `"inputText"` for dynamic tool output).
+ */
+function projectOpaqueContent(
+  value: unknown,
+  reader: CaptureReader,
+  textDiscriminator: string,
+): MutableOpaqueContent {
+  const texts: string[] = [];
+  let omitted = 0;
+  if (!Array.isArray(value)) {
+    // Present but not an array is a coverage gap, never silence: the caller
+    // cannot tell "nothing" from "unreadable" unless this says so.
+    reader.truncated = true;
+    return { texts, omitted: 1 };
+  }
+  // Entries are BOUNDED BEFORE they are retained. Without this cap a provider
+  // could hand over a content array as large as the frame limit and the lane
+  // would store all of it on the way to a provisional batch.
+  const cap = NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES;
+  omitted = Math.max(0, value.length - cap);
+  for (const entry of value.slice(0, cap)) {
+    // A recognized tag is required, and only its text is read: every other
+    // member of that entry is dropped, and COUNTED, along with it. Otherwise a
+    // block carrying nothing but an unsupported extra key would report a clean,
+    // complete projection.
+    if (isRecord(entry) && entry.type === textDiscriminator && typeof entry.text === "string") {
+      const text = reader.text(entry.text, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS);
+      if (text === null) omitted += 1;
+      else texts.push(text);
+      omitted += Object.keys(entry).filter((key) => key !== "type" && key !== "text").length;
+      continue;
+    }
+    omitted += 1;
+  }
+  // A known omission always marks the view partial, whatever else happened.
+  if (omitted > 0) reader.truncated = true;
+  return { texts, omitted };
+}
+
+/**
+ * Project one provider `WebSearchAction` through its closed union. The pinned
+ * schema is exactly `search | open_page | find_in_page | other`; anything else
+ * is reported, never copied.
+ */
+function projectWebSearchAction(
+  value: unknown,
+  reader: CaptureReader,
+): NativeCodexTuiRelayWebSearchAction | null {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) {
+    reader.truncated = true;
+    return { kind: "unrecognized" };
+  }
+  switch (value.type) {
+    case "search": {
+      // Same bound as any other retained array: a search action may carry an
+      // arbitrarily long query list, and it is stored before any scope check.
+      const cap = NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_VALUE_ENTRIES;
+      if (Array.isArray(value.queries) && value.queries.length > cap) reader.truncated = true;
+      const queries = Array.isArray(value.queries)
+        ? value.queries
+          .slice(0, cap)
+          .map((query) => reader.text(query, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS))
+          .filter((query): query is string => query !== null)
+        : [];
+      return {
+        kind: "search",
+        query: reader.text(value.query, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS),
+        queries,
+      };
+    }
+    case "open_page":
+      return { kind: "open_page", url: reader.text(value.url, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_URL_CHARS) };
+    case "find_in_page":
+      return {
+        kind: "find_in_page",
+        url: reader.text(value.url, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_URL_CHARS),
+        pattern: reader.text(value.pattern, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS),
+      };
+    case "other":
+      return { kind: "other" };
+    default:
+      // An action tag outside the closed set is disclosed, not invented.
+      reader.truncated = true;
+      return { kind: "unrecognized" };
+  }
+}
+
+/**
+ * A notification identity this edge may trust: a string the provider actually
+ * sent, bounded. A number or object is NOT coerced — an unreadable identity is
+ * reported as unreadable, never guessed into something plausible.
+ */
+function providerNotificationId(value: unknown): string | null {
+  return typeof value === "string" ? readBoundedId(value) : null;
+}
+
+/**
+ * Project one `hook/started` notification's cutoff facts: the run's closed
+ * event name, and the thread and turn ids it names. Only a `stop` run produces a
+ * notice; every other event, an unreadable run, or an unreadable thread proves
+ * nothing and yields nothing. The hook's command, output, and trust fields are
+ * never read.
+ */
+function readStopHookNotice(params: Record<string, unknown>): NativeCodexTuiRelayRootEdgeNotice | null {
+  const threadId = readBoundedId(params.threadId);
+  if (threadId === null) return null;
+  const run = isRecord(params.run) ? params.run : null;
+  if (run === null || run.eventName !== STOP_HOOK_EVENT_NAME) return null;
+  const rawTurn = params.turnId;
+  if (rawTurn === null || rawTurn === undefined) return { kind: "stop-hook", threadId, turnId: null };
+  const turnId = readBoundedId(rawTurn);
+  // A present-but-unreadable turn id cannot be matched to the root turn, so it
+  // must not cut anything: an unattributable cutoff is no cutoff.
+  return turnId === null ? null : { kind: "stop-hook", threadId, turnId };
+}
+
 /* ------------------------------------------------------------ frame scanner */
 
 interface ScannedFrame {
@@ -1359,6 +2230,11 @@ interface PendingTuiRequest {
   readonly threadId: string | null;
   /** The generation's last emitted sequence when the request frame was observed. */
   readonly afterSequence: number;
+  /**
+   * Non-null only for the one eligible pending native `turn/start` whose window
+   * the private capture edge may hold items for. Never a provider field.
+   */
+  readonly evidenceToken: number | null;
 }
 
 /**
@@ -1371,7 +2247,11 @@ class MetadataTap {
   readonly #onOverflow: () => void;
   /** The generation's last emitted event sequence; read only, never advanced here. */
   readonly #currentSequence: () => number;
+  /** The private capture edge, or null when this relay was started without one. */
+  readonly #rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
   readonly #pendingTuiRequests = new Map<string, PendingTuiRequest>();
+  /** Monotonic private token for provisional capture windows. Never a wire value. */
+  #nextEvidenceToken = 0;
   readonly #pendingInputRequests = new Map<string, NativeCodexTuiRelayInputRequestMethod>();
   #genuineInitializeObserved = false;
   /** #682: correlation key of the genuine `initialize` request until its response is seen. */
@@ -1383,10 +2263,16 @@ class MetadataTap {
    */
   #clientRequestBeforeGenuine = false;
 
-  constructor(emit: (event: Record<string, unknown>) => void, onOverflow: () => void, currentSequence: () => number) {
+  constructor(
+    emit: (event: Record<string, unknown>) => void,
+    onOverflow: () => void,
+    currentSequence: () => number,
+    rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null = null,
+  ) {
     this.#emit = emit;
     this.#onOverflow = onOverflow;
     this.#currentSequence = currentSequence;
+    this.#rootEdge = rootEdge;
   }
 
   observeClientToBackend(text: string, isWellFormedText: () => boolean = () => false): void {
@@ -1416,7 +2302,7 @@ class MetadataTap {
       // the eventual reply unattributable.
       const reused = idKeyOf(message.id);
       if (reused !== null && reused.key === this.#pendingInitializeKey) this.#withholdInitializeProof();
-      this.#handleTuiRequest(method, message);
+      this.#handleTuiRequest(method, message, isWellFormedText);
       return;
     }
     if (!this.#genuineInitializeObserved) return;
@@ -1434,6 +2320,14 @@ class MetadataTap {
     }
     const method = message.method;
     if (typeof method === "string") {
+      // The private capture edge classifies BEFORE the legacy request/notification
+      // split. Behind that split, a backend frame that carries an `id` is routed
+      // down the request path and never reaches a private envelope check at all —
+      // so an unreadable `turn/completed` of that shape could leave a held batch
+      // to flush and later items to publish for a turn that may have ended.
+      // Neither legacy branch is changed: both still see exactly what they saw
+      // before, and the forwarded bytes are untouched.
+      if (this.#rootEdge !== null) this.#observeRootEdge(method, message, isWellFormedText);
       if (message.id === undefined) this.#handleServerNotification(method, message);
       else this.#handleServerRequest(method, message);
       return;
@@ -1463,14 +2357,26 @@ class MetadataTap {
     const pending = this.#pendingTuiRequests.get(key.key);
     if (pending === undefined) return;
     this.#pendingTuiRequests.delete(key.key);
-    if (message.error !== undefined) return;
+    if (message.error !== undefined) {
+      // An errored turn/start admits nothing: whatever was held for its window
+      // is dropped rather than flushed into a turn that never started.
+      this.#resolveEvidenceRequest(pending, null);
+      return;
+    }
 
     if (pending.origin === "turn-start") {
       // The work target is the request's OWN threadId paired with the turn the
       // backend returned. It is not a root selection.
-      if (pending.threadId === null) return;
-      const turnId = readBoundedId(nestedValue(message.result, ["turn", "id"]));
-      if (turnId === null) return;
+      if (pending.threadId === null) {
+        this.#resolveEvidenceRequest(pending, null);
+        return;
+      }
+      const rawTurnId = nestedValue(message.result, ["turn", "id"]);
+      const turnId = readBoundedId(rawTurnId);
+      if (turnId === null) {
+        this.#resolveEvidenceRequest(pending, null);
+        return;
+      }
       this.#emit({
         kind: "turn-work-target",
         requestIdKind: isHelperRequestId(pending.idText) ? "native-helper" : "native",
@@ -1478,6 +2384,18 @@ class MetadataTap {
         turnId,
         requestAfterSequence: pending.afterSequence,
       });
+      // The binder's own metadata semantics are UNCHANGED above. The private
+      // evidence window is held to a stricter proof than the binder is: a
+      // success envelope must be a genuine response (no `method`), carry a real
+      // string turn id, and arrive on well-formed text. Anything less binds the
+      // binder as before but admits no evidence.
+      this.#resolveEvidenceRequest(pending, pending.evidenceToken !== null
+        && typeof rawTurnId === "string"
+        && message.method === undefined
+        && (message.jsonrpc === undefined || message.jsonrpc === "2.0")
+        && isWellFormedText()
+        ? turnId
+        : null);
       return;
     }
 
@@ -1546,17 +2464,29 @@ class MetadataTap {
     this.#emit({ kind: "backend-initialize" });
   }
 
-  #handleTuiRequest(method: string, message: Record<string, unknown>): void {
-    if (method === "initialize") return;
+  #handleTuiRequest(
+    method: string,
+    message: Record<string, unknown>,
+    isWellFormedText: () => boolean,
+  ): void {
     // Captured before this frame projects anything, so every event it emits,
     // and every later one, has a greater sequence.
     const afterSequence = this.#currentSequence();
     if (MODEL_INPUT_TUI_REQUEST_METHODS.has(method)) this.#handleModelInputRequest(message);
     if (method === "turn/interrupt") this.#handleInterruptRequest(message);
     const origin = PROJECTED_TUI_REQUEST_METHODS.get(method);
-    if (origin === undefined) return;
     const key = idKeyOf(message.id);
     if (key === null) return;
+    // An id REUSED by a later frame settles whatever the earlier owner of that
+    // id was, so a token can never outlive the request that earned it — even if
+    // the reusing frame is one this tap otherwise ignores.
+    const previous = this.#pendingTuiRequests.get(key.key);
+    if (previous !== undefined && previous.evidenceToken !== null) {
+      this.#resolveEvidenceRequest(previous, null);
+      this.#pendingTuiRequests.set(key.key, { ...previous, evidenceToken: null });
+    }
+    if (method === "initialize") return;
+    if (origin === undefined) return;
     const params = isRecord(message.params) ? message.params : null;
     const threadId = params === null ? null : readBoundedId(params.threadId);
     if (this.#pendingTuiRequests.size >= NATIVE_CODEX_TUI_RELAY_MAX_PENDING_TUI_REQUESTS) {
@@ -1565,7 +2495,59 @@ class MetadataTap {
       if (!oldest.done) this.#pendingTuiRequests.delete(oldest.value);
       this.#onOverflow();
     }
-    this.#pendingTuiRequests.set(key.key, { origin, idText: key.text, threadId, afterSequence });
+    /**
+     * A provisional capture window is earned, not assumed: exactly one eligible
+     * NATIVE (never helper) `turn/start` on a thread this frame itself names,
+     * on a well-formed text frame, with nothing already pending under that id,
+     * and only when a private edge actually exists to be told. Anything else
+     * gets no token, so an item on that thread simply cannot be held for it.
+     */
+    const evidenceToken = this.#rootEdge !== null
+      && origin === "turn-start"
+      && previous === undefined
+      && threadId !== null
+      // The thread must be a string the provider actually named: a coerced
+      // number is not proof of the thread this window belongs to.
+      && typeof params?.threadId === "string"
+      && !isHelperRequestId(key.text)
+      && (message.jsonrpc === undefined || message.jsonrpc === "2.0")
+      && message.result === undefined
+      && message.error === undefined
+      && isWellFormedText()
+      ? ++this.#nextEvidenceToken
+      : null;
+    this.#pendingTuiRequests.set(key.key, { origin, idText: key.text, threadId, afterSequence, evidenceToken });
+    // The window opens the moment the request is SEEN, so the capture can bind
+    // it to the selection and connection that witnessed it. A request that
+    // predates the current selection therefore never gains authority over it.
+    if (evidenceToken !== null && threadId !== null) {
+      this.#rootEdge?.({ kind: "turn-start-open", token: evidenceToken, threadId });
+    }
+  }
+
+  /**
+   * Settle one request's provisional window on the private edge, exactly once.
+   * `turnId` is the turn the backend returned; `null` means this window admits
+   * nothing, and anything held for it is dropped by the capture.
+   */
+  #resolveEvidenceRequest(pending: PendingTuiRequest, turnId: string | null): void {
+    if (pending.evidenceToken === null) return;
+    this.#rootEdge?.({ kind: "turn-start-resolution", token: pending.evidenceToken, turnId });
+  }
+
+  /**
+   * The one token whose window an item on this thread could belong to. Ambiguity
+   * is refusal: two eligible turn-starts on one thread prove nothing about which
+   * one an item belongs to, so neither gets a window.
+   */
+  #pendingEvidenceToken(threadId: string): number | undefined {
+    let token: number | undefined;
+    for (const request of this.#pendingTuiRequests.values()) {
+      if (request.origin !== "turn-start" || request.threadId !== threadId) continue;
+      if (token !== undefined || request.evidenceToken === null) return undefined;
+      token = request.evidenceToken;
+    }
+    return token;
   }
 
   /**
@@ -1647,6 +2629,9 @@ class MetadataTap {
   }
 
   #handleServerNotification(method: string, message: Record<string, unknown>): void {
+    // Shared metadata handling is unchanged. The private capture edge is no
+    // longer projected here: it now classifies ahead of the legacy
+    // request/notification split, so an id-bearing frame cannot bypass it.
     if (method === "turn/completed") {
       this.#handleTurnCompleted(message);
       return;
@@ -1780,6 +2765,125 @@ class MetadataTap {
     if (category !== undefined) event.toolCategory = category;
     this.#emit(event);
   }
+
+  /**
+   * The private capture edge for this notification. It reads nothing outside
+   * the two item methods and `hook/started`, and it never touches the metadata
+   * projections above: the two paths share a decode edge and nothing else.
+   *
+   * The frame must be a well-formed TEXT message on this path too. A binary
+   * opcode, invalid UTF-8, or a non-shortest length coding decodes to text that
+   * may contain replacement characters, and such text is never evidence — it is
+   * a disclosed `frame-unproven` gap, while the bytes themselves still forward
+   * untouched.
+   */
+  #observeRootEdge(
+    method: string,
+    message: Record<string, unknown>,
+    isWellFormedText: () => boolean,
+  ): void {
+    if (method !== "item/started" && method !== "item/completed"
+      && method !== "hook/started" && method !== "turn/completed") return;
+    const edge = this.#rootEdge;
+    if (edge === null) return;
+    // PRIVATE ENVELOPE PROOF, done here and not inherited from the shared
+    // router. Legacy metadata routing and the forwarded bytes are untouched;
+    // this lane simply refuses to extract ANY recognized payload from a frame it
+    // cannot prove is a genuine JSON-RPC notification.
+    if (message.id !== undefined
+      || message.result !== undefined
+      || message.error !== undefined
+      || (message.jsonrpc !== undefined && message.jsonrpc !== "2.0")) {
+      if (method === "turn/completed") {
+        // Identity can EXCLUDE a foreign terminal, never admit its payload or
+        // retire a turn. A frame that fails the envelope test may still name its
+        // thread readably, and throwing that away would let a provably foreign
+        // terminal disable root capture for this selection.
+        const threadId = isWellFormedText() && isRecord(message.params)
+          ? providerNotificationId(message.params.threadId)
+          : null;
+        edge({ kind: "terminal-unproven", threadId });
+      } else edge({ kind: "excluded", reason: "envelope-unproven" });
+      return;
+    }
+    const params = isRecord(message.params) ? message.params : null;
+    if (params === null) {
+      if (method === "turn/completed") {
+        // A terminal whose params are unreadable may still be OUR turn's end.
+        edge({ kind: "terminal-unproven", threadId: null });
+        return;
+      }
+      // A recognized item method whose params are not an object is a known
+      // malformed notification, not an ordinary quiet moment: tell the lane.
+      if (method !== "hook/started") edge({ kind: "excluded", reason: "item-shape" });
+      return;
+    }
+    if (method === "turn/completed") {
+      // TERMINAL CLASSIFICATION, on this edge and not inherited. Parsing the two
+      // ids is not enough to retire a turn: the legacy router additionally
+      // requires a status inside its closed terminal set, and reports
+      // `turn-lifecycle-unreadable` when the status is absent or unknown. If
+      // this branch returned the moment both ids parsed, a root terminal the
+      // legacy path refused to treat as terminal would silently leave capture
+      // live — and a held batch could then flush, or a later item publish, for a
+      // turn that may already have ended.
+      //
+      // The same well-formed-text gate that guards item notifications applies:
+      // a frame with invalid UTF-8 proves nothing here either.
+      if (!isWellFormedText()) {
+        edge({ kind: "terminal-unproven", threadId: null });
+        return;
+      }
+      const threadId = providerNotificationId(params.threadId);
+      const turn = isRecord(params.turn) ? params.turn : null;
+      const turnId = turn === null ? null : providerNotificationId(turn.id);
+      if (threadId === null || turnId === null) {
+        edge({ kind: "terminal-unproven", threadId });
+        return;
+      }
+      const status = (turn as { readonly status?: unknown }).status;
+      if (status === "completed" || status === "interrupted" || status === "failed") {
+        // A provable terminal: the shared binder retires it, exactly as before.
+        return;
+      }
+      if (status === "inProgress") return; // proven NOT terminal
+      // Absent, non-string, or outside the closed set: it may well be our turn's
+      // end, and the legacy path already called this unreadable. Fence.
+      edge({ kind: "terminal-unproven", threadId });
+      return;
+    }
+    if (method === "hook/started") {
+      // A cutoff is a fact about ordering, not a payload: an unproven frame
+      // cannot cut anything, so it yields nothing rather than a guess.
+      if (!isWellFormedText()) return;
+      const notice = readStopHookNotice(params);
+      if (notice !== null) edge(notice);
+      return;
+    }
+    if (!isWellFormedText()) {
+      edge({ kind: "excluded", reason: "frame-unproven" });
+      return;
+    }
+    const read = readRootItemEnvelope(method, params);
+    if (read.kind !== "notice") return;
+    const notice = read.notice;
+    if (notice.kind !== "item") {
+      const token = notice.kind === "excluded" && notice.threadId !== undefined && notice.turnId !== undefined
+        ? this.#pendingEvidenceToken(notice.threadId) : undefined;
+      edge(notice.kind === "excluded" && token !== undefined ? { ...notice, pendingTurnStartToken: token } : notice);
+      return;
+    }
+    // The window token is attached here, at the edge, and nowhere else: an item
+    // whose thread has no single eligible unanswered turn/start arrives without
+    // one, and the capture cannot hold it.
+    const token = this.#pendingEvidenceToken(notice.item.envelope.threadId);
+    edge(token === undefined
+      ? notice
+      : {
+        kind: "item",
+        item: { ...notice.item, envelope: { ...notice.item.envelope, pendingTurnStartToken: token } },
+      });
+  }
 }
 
 /* ------------------------------------------------------------------ relay */
@@ -1854,6 +2958,8 @@ interface RelayConnectionHooks {
 class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
   readonly #backend: OwnedCodexBackendReady;
   readonly #onMetadata: (event: NativeCodexTuiRelayMetadataEvent) => void;
+  /** The owner's private capture edge, or null when this relay has none. */
+  readonly #rootItemEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
   readonly #handshakeTimeoutMs: number;
   readonly #metadataMaxMessageBytes: number;
   readonly #readiness: Promise<NativeCodexTuiRelayReadiness>;
@@ -1891,6 +2997,7 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
 
     this.#backend = input.backend;
     this.#onMetadata = input.onMetadata;
+    this.#rootItemEdge = typeof input.onRootItemEdge === "function" ? input.onRootItemEdge : null;
     const requestedTimeout = input.handshakeTimeoutMs ?? NATIVE_CODEX_TUI_RELAY_DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.#handshakeTimeoutMs = Number.isSafeInteger(requestedTimeout)
         && requestedTimeout >= NATIVE_CODEX_TUI_RELAY_MIN_HANDSHAKE_TIMEOUT_MS
@@ -2192,6 +3299,7 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
       handshakeTimeoutMs: this.#handshakeTimeoutMs,
       metadataMaxMessageBytes: this.#metadataMaxMessageBytes,
       connectionId: randomBytes(12).toString("base64url"),
+      rootEdge: this.#rootItemEdge === null ? null : (notice) => this.#deliverRootEdge(notice),
     });
     this.#active = connection;
     return connection;
@@ -2206,6 +3314,22 @@ class NativeCodexTuiRelayLeaseImpl implements NativeCodexTuiRelayLease {
       this.#metadataCallbackErrors += 1;
     }
   }
+
+  /**
+   * Deliver one bounded capture notice to the owner's private edge. A throw is
+   * contained exactly like a metadata consumer throw: this relay's counters
+   * deliberately do not grow, because the capture edge is not part of the
+   * transport's observable status and adding a field there would change it.
+   */
+  #deliverRootEdge(notice: NativeCodexTuiRelayRootEdgeNotice): void {
+    const edge = this.#rootItemEdge;
+    if (edge === null || !this.#metadataTapEnabled) return;
+    try {
+      edge(notice);
+    } catch {
+      // Contained. Forwarding and metadata are unaffected.
+    }
+  }
 }
 
 /** One accepted TUI connection and the owned backend connection it fronts. */
@@ -2216,6 +3340,8 @@ class RelayConnection {
   readonly #connectionId: string;
   readonly #metadataMaxMessageBytes: number;
   readonly #handshakeTimeoutMs: number;
+  /** The owner's private capture edge for this generation, or null. */
+  readonly #rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
 
   #head: Buffer;
   #preface: Buffer;
@@ -2251,6 +3377,7 @@ class RelayConnection {
     readonly handshakeTimeoutMs: number;
     readonly metadataMaxMessageBytes: number;
     readonly connectionId: string;
+    readonly rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
   }) {
     this.#hooks = options.hooks;
     this.#client = options.client;
@@ -2260,6 +3387,7 @@ class RelayConnection {
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs;
     this.#metadataMaxMessageBytes = options.metadataMaxMessageBytes;
     this.#connectionId = options.connectionId;
+    this.#rootEdge = options.rootEdge;
     this.#tapEnabled = options.hooks.tapEnabled();
   }
 
@@ -2482,6 +3610,7 @@ class RelayConnection {
         (event) => this.#emit(event),
         () => this.#emit({ kind: "metadata-unavailable", scope: "connection", reason: "correlation-overflow" }),
         () => this.#sequence,
+        this.#rootEdge,
       );
       this.#clientScanner = new WebSocketFrameScanner(
         true,

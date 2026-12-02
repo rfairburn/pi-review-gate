@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
-import { createReviewBundle, syncReviewWindowArtifacts } from "../src/bundle";
+import { createReviewBundle, stageNativeReviewBundle, syncReviewWindowArtifacts } from "../src/bundle";
 import type { EvidenceBundle } from "../src/evidence";
 import type { ReviewExchangeContext } from "../src/state";
 
@@ -74,6 +75,45 @@ test("artifact publication keeps colliding sanitized paths distinct", async () =
     assert.deepEqual(contents.sort(), ["equals", "plus"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("unsafe native bundle rollback preserves the prior artifact for recovery", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-gate-publication-"));
+  const dir = join(root, "bundle");
+  const manifest = join(dir, "manifest.json");
+  const input = { dir, cwd: root, request: "first request", submittedChanges: [], patch: "" };
+  try {
+    await createReviewBundle(input);
+    const prior = await readFile(manifest, "utf8");
+    const stage = await stageNativeReviewBundle({ ...input, request: "second request", reviewSequence: 2 });
+    const renameSync = fs.renameSync;
+    let backup: string | undefined;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(from) === manifest) backup = String(to);
+      if (String(to) === manifest) {
+        throw new Error(String(from) === backup ? "fixture rollback refusal" : "fixture publication refusal");
+      }
+      renameSync(from, to);
+    });
+    try {
+      assert.throws(stage.publish, (error: unknown) => {
+        assert.ok(error instanceof AggregateError);
+        assert.match(error.message, /publication rollback failed; backups retained at/);
+        assert.deepEqual(error.errors.map((cause) => cause.message), ["fixture publication refusal", "fixture rollback refusal"]);
+        return true;
+      });
+    } finally {
+      mock.mock.restore();
+      stage.discard();
+    }
+    assert.ok(backup);
+    assert.equal(await readFile(backup, "utf8"), prior, "discard must not delete the only prior copy");
+    assert.match(dirname(backup), /\.publish-backups$/);
+    assert.equal(await readFile(join(dir, "request.md"), "utf8"), "first request", "other undos still ran");
+    await assert.rejects(access(join(dir, "reviews", "0002")), { code: "ENOENT" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

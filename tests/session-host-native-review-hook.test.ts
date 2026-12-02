@@ -22,13 +22,24 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import test, { afterEach } from "node:test";
 
+import { DEFAULT_MAX_UNTRACKED_BYTES } from "../src/checkpoint/run-git";
+import { normalizeConfig } from "../src/config";
+import {
+  EVIDENCE_TEXT_TRUNCATION_MARKER,
+  MAX_OBSERVED_CONTENT_CHARS,
+  createEvidenceState,
+  projectObservedToolEvidence,
+  recordToolCallEvidence,
+  recordToolResultEvidence,
+  type EvidenceBundle,
+} from "../src/evidence";
 import {
   __test as brokerTest,
   MAX_PRE_AUTH_FRAME_BYTES,
@@ -42,6 +53,8 @@ import {
   type StatusBrokerStatusHandlers,
 } from "../src/session-host/broker";
 import {
+  CLAUDE_REVIEW_EVIDENCE_ADAPTER,
+  MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES,
   MAX_NATIVE_REVIEW_CWD_BYTES,
   MAX_NATIVE_REVIEW_ID_BYTES,
   MAX_NATIVE_REVIEW_MESSAGE_BYTES,
@@ -53,11 +66,14 @@ import {
   MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES,
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
   NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
+  NATIVE_REVIEW_TOOL_OBSERVATION_ACK,
+  decodeNativeReviewClientFrame,
   decodeNativeReviewRequestFrame,
   decodeNativeReviewServerFrame,
   encodeNativeReviewBootstrapEnv,
   encodeNativeReviewRequestFrame,
   encodeNativeReviewServerFrame,
+  encodeNativeReviewToolObservation,
   isValidNativeReviewInstanceId,
   isNativeReviewLocalPipeAddress,
   parseNativeReviewBootstrap,
@@ -67,8 +83,10 @@ import {
   type NativeReviewBootstrap,
   type NativeReviewRequest,
   type NativeReviewRequestFrame,
+  type NativeReviewToolObservation,
   type NativeReviewVerdict,
 } from "../src/session-host/native-review-hook-protocol";
+import { prepareNativeReviewHookLaunch } from "../src/session-host/native-review-hook-launch-prep";
 import {
   NATIVE_REVIEW_HOOK_PARENT_POLL_MS,
   NATIVE_REVIEW_HOOK_RELAY_DEADLINE_MS,
@@ -77,8 +95,13 @@ import {
   type NativeReviewHookRelayOptions,
 } from "../src/session-host/native-review-hook-relay";
 import { NATIVE_REVIEW_DEADLINE_MS } from "../src/session-host/native-review-coordinator";
+import { InstanceManager, type InstanceSpawnDescriptor } from "../src/session-host/instances";
+import { createNativeCliLauncher } from "../src/session-host/native-cli-launch";
+import { createNativeReviewLaneOwner } from "../src/session-host/native-review-lane-owner";
 import {
+  NATIVE_HOOK_BOOTSTRAP_ENV,
   encodeNativeHookFrame,
+  parseNativeHookBootstrapEnv,
   type NativeHookEvent,
   type NativeHookFailure,
 } from "../src/session-host/native-hook-protocol";
@@ -2360,10 +2383,14 @@ net.Socket.prototype.connect = function (...args) {
   return file;
 }
 
-function runCompiledEntrypoint(args: string[], env: NodeJS.ProcessEnv, stdin: Buffer): Promise<ChildOutcome> {
-  const helper = path.join(__dirname, "..", "src", "session-host", "native-review-hook-relay.js");
+const compiledRelay = path.join(__dirname, "..", "src", "session-host", "native-review-hook-relay.js");
+
+function runCompiledEntrypoint(
+  args: string[], env: NodeJS.ProcessEnv, stdin: Buffer,
+  entry: { readonly command: string; readonly args: readonly string[] } = { command: process.execPath, args: [compiledRelay] },
+): Promise<ChildOutcome> {
   return new Promise<ChildOutcome>((resolve, reject) => {
-    const child = spawn(process.execPath, [helper, ...args], {
+    const child = spawn(entry.command, [...entry.args, ...args], {
       cwd: process.cwd(),
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -2382,9 +2409,740 @@ function runCompiledEntrypoint(args: string[], env: NodeJS.ProcessEnv, stdin: Bu
       children.delete(child);
       resolve({ code, stdout, stderr });
     });
+    // Some deliberately invalid observation launches exit before reading stdin.
+    child.stdin.on("error", () => undefined);
     child.stdin.end(stdin);
   });
 }
+
+const CLAUDE_BASH_POST = {
+  hook_event_name: "PostToolUse",
+  session_id: "root-session",
+  prompt_id: "prompt_One-2",
+  tool_use_id: "toolu_exact",
+  tool_name: "Bash",
+  transcript_path: "/private/provider-transcript.jsonl",
+  tool_input: { command: "TOKEN=local-command-secret npm run check:static", hidden: "provider-only-secret" },
+  tool_response: {
+    stdout: "types ok\npassword=local-stdout-secret\n" + "checked file\n".repeat(50) + "all checks passed",
+    stderr: "fixture warning: token=local-stderr-secret",
+    ignored: "raw-provider-note",
+  },
+};
+
+test("staged Claude post-tool exec hooks deliver only canonical root evidence to the live private broker", async (t) => {
+  const broker = await makeBroker(); // real Unix socket, or a real named pipe on Windows
+  const recorded = recordingReview();
+  const observations: NativeReviewToolObservation[] = [];
+  const observer = recordingHook();
+  broker.registerNativeHookSource(INSTANCE_SHARED, "claude", observer.handlers);
+  const registration = broker.registerNativeReviewSource(INSTANCE_SHARED, "claude", {
+    ...recorded.handlers,
+    onToolObservation: (observation) => { observations.push(observation); },
+  });
+  const prepared = await prepareNativeReviewHookLaunch({
+    backend: "claude", bootstrap: registration.bootstrap, platform: process.platform, env: {},
+  });
+  assert.equal(prepared.review, "prepared");
+  if (prepared.review !== "prepared") return;
+  t.after(() => prepared.lease.cleanup().then(() => undefined));
+  assert.equal(prepared.args[0], "--plugin-dir");
+  assert.equal(prepared.args.length, 2);
+  const config = JSON.parse(fs.readFileSync(path.join(prepared.args[1]!, "hooks", "hooks.json"), "utf8"));
+  const environment: NodeJS.ProcessEnv = {
+    ...prepared.environment, NODE_OPTIONS: `--require=${JSON.stringify(writeSocketPathPreload())}`,
+  };
+  async function post(event: string, input: unknown, env = environment): Promise<void> {
+    const bytes = Buffer.isBuffer(input) ? input : Buffer.from(JSON.stringify(input));
+    assert.deepEqual(await runCompiledEntrypoint([], env, bytes, config.hooks[event][0].hooks[0]), {
+      code: 0, stdout: "", stderr: "",
+    });
+  }
+
+  await post("PostToolUse", { ...CLAUDE_BASH_POST, agent_type: "reviewer" }); // root --agent session
+  assert.equal(observations.length, 1);
+  const [bash] = observations;
+  assert.deepEqual([bash!.sessionId, bash!.turnId, bash!.toolId, bash!.readOnly], ["root-session", "prompt_One-2", "toolu_exact", false]);
+  assert.equal(bash!.call?.phase, "tool_call");
+  assert.equal(bash!.call?.adapter, CLAUDE_REVIEW_EVIDENCE_ADAPTER);
+  assert.equal(bash!.call?.observationId, "toolu_exact");
+  assert.equal(bash!.result?.phase, "tool_result");
+  assert.equal(bash!.result?.observationId, "toolu_exact");
+  assert.match(bash!.call?.detail ?? "", /TOKEN=\[REDACTED\] npm run check:static/);
+  assert.match(bash!.result?.detail ?? "", /stdout:\ntypes ok\npassword=\[REDACTED\][\s\S]*all checks passed\nstderr:\nfixture warning: token=\[REDACTED\]/);
+  assert.notEqual(bash!.incomplete, true);
+
+  const failureText = "failed to collect tests\npassword=local-error-secret\n"
+    + "permissions:\n  id-token: write";
+  await post("PostToolUseFailure", {
+    ...CLAUDE_BASH_POST, hook_event_name: "PostToolUseFailure", tool_use_id: "toolu_failed",
+    agent_type: "reviewer", error: failureText,
+  });
+  const failed = observations[1]!;
+  assert.deepEqual([failed.sessionId, failed.turnId, failed.toolId, failed.call?.observationId, failed.result?.observationId],
+    ["root-session", "prompt_One-2", "toolu_failed", "toolu_failed", "toolu_failed"]);
+  assert.equal(failed.result?.isError, true);
+  assert.match(failed.result?.detail ?? "", /fixture warning: token=\[REDACTED\]\nerror:\nfailed to collect tests\npassword=\[REDACTED\]/);
+  assert.match(failed.result?.summary ?? "", /password=\[REDACTED\] permissions: id-token: write/);
+
+  // Compare the reviewer-visible redaction with Pi's real top-level evidence
+  // recording functions, not a fixture implementation of the projector.
+  const pi = createEvidenceState();
+  await recordToolCallEvidence({
+    state: pi, cwd: process.cwd(), toolName: "Bash", toolInput: { command: CLAUDE_BASH_POST.tool_input.command },
+    snapshotOptions: { maxFileBytes: 1024, maxSnapshotBytes: 1024 },
+  });
+  const { stdout, stderr } = CLAUDE_BASH_POST.tool_response;
+  const output = `stdout:\n${stdout}\nstderr:\n${stderr}`;
+  recordToolResultEvidence({ state: pi, toolName: "Bash", result: output, isError: false });
+  recordToolResultEvidence({ state: pi, toolName: "Bash", result: `${output}\nerror:\n${failureText}`, isError: true });
+  for (const [index, edge] of [bash!.call, bash!.result, failed.result].entries()) {
+    assert.equal(edge?.summary, pi.events[index]?.summary);
+    assert.equal(edge?.detail, pi.events[index]?.detail);
+  }
+
+  const read = {
+    ...CLAUDE_BASH_POST, tool_name: "Read", tool_use_id: "toolu_read",
+    tool_input: { file_path: "/workspace/README.md", offset: 3 },
+    tool_response: { type: "text", file: { filePath: "/workspace/README.md", content: "known text", numLines: 1, startLine: 3, transcript_path: "provider-only-secret" } },
+  };
+  await post("PostToolUse", read);
+  assert.equal(observations[2]!.readOnly, true);
+  assert.match(observations[2]!.call?.detail ?? "", /"offset": 3/);
+  assert.match(observations[2]!.result?.detail ?? "", /"content": "known text"/);
+
+  await post("PostToolUse", { ...read, tool_response: { type: "image", file: { base64: "private-image-bytes", content: "private-image-bytes" } } });
+  assert.equal(observations[3]!.incomplete, true);
+  assert.equal(observations[3]!.result, undefined);
+  await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_response: { stdout: "private-image-bytes", isImage: true } });
+  assert.equal(observations[4]!.incomplete, true);
+  assert.equal(observations[4]!.result, undefined);
+  for (const tool_name of ["Agent", "Task", "mcp__unknown__tool"]) {
+    await post("PostToolUse", {
+      ...CLAUDE_BASH_POST, tool_name,
+      tool_input: { prompt: "private-child-prompt" }, tool_response: { report: "private-child-result" },
+    });
+  }
+  for (const hint of observations.slice(5, 8)) {
+    assert.deepEqual(hint, { sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_exact", readOnly: false, incomplete: true });
+  }
+
+  await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_input: { command: "oversize-command".repeat(2000) } });
+  assert.equal(observations[8]!.incomplete, true);
+  assert.equal(observations[8]!.call, undefined);
+  assert.match(observations[8]!.result?.detail ?? "", /all checks passed/);
+  await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_response: { stdout: registration.bootstrap.token } });
+  assert.equal(observations[9]!.incomplete, true);
+  assert.equal(observations[9]!.result, undefined);
+
+  const plainBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+  const write = {
+    ...CLAUDE_BASH_POST, tool_name: "Write", tool_use_id: "toolu_write",
+    tool_input: { file_path: "/workspace/notes.txt", content: "new notes" },
+  };
+  await post("PostToolUse", {
+    ...write, tool_response: { type: "image", filePath: "/workspace/notes.txt", content: plainBase64 },
+  });
+  assert.equal(observations[10]!.call?.toolName, "Write");
+  assert.equal(observations[10]!.incomplete, true);
+  assert.equal(observations[10]!.result, undefined);
+  const writeContent = "password=local-write-secret\nversion=2.3.4";
+  const writeInput = { file_path: "notes.txt", content: writeContent };
+  const writeResult = { type: "update", filePath: "notes.txt", content: writeContent };
+  await post("PostToolUse", { ...write, tool_input: writeInput, tool_response: writeResult });
+  const written = observations[11]!;
+  assert.notEqual(written.incomplete, true);
+  await recordToolCallEvidence({
+    state: pi, cwd: process.cwd(), toolName: "Write", toolInput: writeInput,
+    snapshotOptions: { maxFileBytes: 1024, maxSnapshotBytes: 1024 },
+  });
+  recordToolResultEvidence({ state: pi, toolName: "Write", result: writeResult, isError: false });
+  for (const [edge, expected] of [[written.call, pi.events.at(-2)], [written.result, pi.events.at(-1)]]) {
+    assert.equal(edge?.observationId, "toolu_write");
+    assert.equal(edge?.summary, expected?.summary);
+    assert.equal(edge?.detail, expected?.detail);
+    assert.match(edge?.summary ?? "", /password=\[REDACTED\]\\nversion=2\.3\.4/);
+    assert.match(edge?.detail ?? "", /password=\[REDACTED\]\\nversion=2\.3\.4/);
+  }
+
+  await post("PostToolUseFailure", {
+    ...write, hook_event_name: "PostToolUseFailure", tool_use_id: "toolu_write_failed", error: failureText,
+  });
+  const failedWrite = observations[12]?.result;
+  recordToolResultEvidence({ state: pi, toolName: "Write", result: failureText, isError: true });
+  assert.equal(failedWrite?.isError, true);
+  assert.equal(failedWrite?.summary, pi.events.at(-1)?.summary);
+  assert.equal(failedWrite?.detail, pi.events.at(-1)?.detail);
+
+  await post("PostToolUse", {
+    ...write, tool_use_id: "toolu_write_clipped", tool_response: writeResult,
+    tool_input: { ...writeInput, content: "x".repeat(MAX_OBSERVED_CONTENT_CHARS) },
+  });
+  const clippedWrite = observations[13];
+  assert.equal(clippedWrite?.incomplete, true);
+  assert.equal(clippedWrite?.call, undefined);
+  assert.deepEqual(clippedWrite?.result, { ...written.result, observationId: "toolu_write_clipped" });
+
+  // The compiled child is silent on both success and failure; check that the
+  // production relay runner itself consumed the private ACK for this Write.
+  const ackToolId = "toolu_write_ack";
+  const ack = await runRelay(registration.bootstrap, "PostToolUse", relayStdin({
+    ...write, tool_use_id: ackToolId, tool_input: writeInput, tool_response: writeResult,
+  }));
+  assert.deepEqual(ack.outcome, { status: "observation-acknowledged" });
+  assert.equal(ack.stdout.text, "");
+  const acknowledgedWrite = observations[14];
+  assert.equal(acknowledgedWrite?.toolId, ackToolId);
+  assert.equal(acknowledgedWrite?.call?.observationId, ackToolId);
+  assert.equal(acknowledgedWrite?.result?.observationId, ackToolId);
+
+  for (const input of [
+    { ...CLAUDE_BASH_POST, agent_id: "child" },
+    { ...CLAUDE_BASH_POST, agent_id: "child", agent_type: "worker" },
+    { ...CLAUDE_BASH_POST, agent_transcript_path: null },
+    { ...CLAUDE_BASH_POST, prompt_id: undefined, turn_id: "not-a-claude-prompt" },
+    { ...CLAUDE_BASH_POST, prompt_id: null },
+    { ...CLAUDE_BASH_POST, prompt_id: "\ninvalid-identity" },
+    { ...CLAUDE_BASH_POST, session_id: "" },
+    { ...CLAUDE_BASH_POST, tool_use_id: "t".repeat(201) },
+    { ...CLAUDE_BASH_POST, hook_event_name: "PostToolUseFailure" },
+    Buffer.from("{malformed"),
+    Buffer.from(JSON.stringify(CLAUDE_BASH_POST).replace("raw-provider-note", "\xff"), "latin1"),
+    // Both would deliver a valid observation if the relay accepted replacement
+    // UTF-8 or counted characters instead of actual stdin bytes.
+    { ...CLAUDE_BASH_POST, ignored: "é".repeat(MAX_NATIVE_REVIEW_STDIN_BYTES / 2) },
+  ]) await post("PostToolUse", input);
+  await post("PostToolUse", CLAUDE_BASH_POST, {
+    ...environment, [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodeNativeReviewBootstrapEnv({ ...registration.bootstrap, token: "0".repeat(64) }),
+  });
+  assert.equal(observations.length, 15);
+  assert.equal(children.size, 0, "every relay process and its stdio settled");
+  assert.equal(recorded.requests.length, 0);
+  assert.equal(observer.events.length, 0);
+  assert.deepEqual(reviewLaneCounts(broker), { inFlight: 0, heldConnections: 0, sources: 1 });
+  const text = JSON.stringify(observations);
+  for (const secret of ["provider-transcript", "provider-only-secret", "raw-provider-note", "local-command-secret",
+    "local-stdout-secret", "local-stderr-secret", "local-error-secret", "local-write-secret", "private-image-bytes", plainBase64,
+    "private-child-prompt", "private-child-result", registration.bootstrap.token]) {
+    assert.equal(text.includes(secret), false, "only canonical redacted evidence reaches the callback");
+  }
+  assert.deepEqual((await prepared.lease.cleanup()).preserved, []);
+  assert.ok(prepared.lease.root && !fs.existsSync(prepared.lease.root));
+  registration.release();
+  await broker.dispose();
+  if (process.platform !== "win32") assert.equal(fs.existsSync(broker.socketPath), false);
+  await assert.rejects(connect(broker.socketPath));
+});
+
+test("#772: staged Claude hooks reach the manager's own review bundle with exact root prompt evidence", async () => {
+  const broker = await makeBroker();
+  const root = makeSocketRoot();
+  const workspace = path.join(root, "work");
+  const agentDir = path.join(root, "agent");
+  const home = path.join(root, "home");
+  const packageRoot = path.join(root, "package");
+  const dist = path.join(packageRoot, "dist", "src");
+  for (const dir of [workspace, agentDir, home, path.join(dist, "session-host")]) fs.mkdirSync(dir, { recursive: true });
+  for (const file of ["index.js", "session-host/reporter.js", "session-host/bootstrap-preload.js"]) {
+    fs.writeFileSync(path.join(dist, file), "// Synthetic host entry, never executed.\n");
+  }
+  // Bound checkpoint Git discovery to the disposable workspace, never the checkout.
+  execFileSync("git", ["init", "-q", "--template="], {
+    cwd: workspace,
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: "1" },
+  });
+  const sourceFile = path.join(workspace, "notes.txt");
+  fs.writeFileSync(sourceFile, "before\n");
+  const settingsPath = path.join(agentDir, "fixture.json");
+  const reviewerPids = path.join(root, "reviewer-pids.txt");
+  const settings = {
+    enabled: true,
+    externalAgents: {
+      claude: { adapter: "claude-cli", command: process.execPath, review: {} },
+      fixture: {
+        adapter: "generic-cli", command: process.execPath,
+        review: { timeoutMs: 20_000, args: ["-e", `
+          require('node:fs').appendFileSync(${JSON.stringify(reviewerPids)}, process.pid + '\\n');
+          process.stdin.resume(); process.stdin.on('end', () => {
+            process.stdout.write(JSON.stringify({ verdict: 'pass', summary: 'fixture pass', findings: [] }));
+          });`] },
+      },
+    },
+    review: { primaryClaudeCodeEnabled: true, primaryReviewers: [{ source: "external", id: "fixture" }] },
+  };
+  fs.writeFileSync(settingsPath, JSON.stringify(settings));
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: agentDir,
+    SystemRoot: process.env.SystemRoot,
+  };
+  let launched: InstanceSpawnDescriptor | undefined;
+  const statusEvents: NativeHookEvent[] = [];
+  const manager = new InstanceManager({
+    packageRoot, piExecutable: process.execPath, statusRegistrar: broker,
+    env, args: [], nativeHookRegistrar: broker,
+    nativeCliLaunch: createNativeCliLauncher(normalizeConfig(settings)),
+    nativeStatusObserverFactory: () => ({
+      acceptHook: (event) => statusEvents.push(event), acceptFailure: () => undefined, dispose: () => undefined,
+    }),
+    nativeReviewLane: createNativeReviewLaneOwner({
+      settings: { env: { ...env, PI_REVIEW_GATE_CONFIG: settingsPath }, agentDir, resolvedHomeDir: home },
+      admittedPiCommand: process.execPath,
+    }),
+    // The provider UI is not started. Its real staged hook commands are run below.
+    ptyFactory: (descriptor) => {
+      launched = descriptor;
+      let onExit: ((event: { exitCode: number }) => void) | undefined;
+      return {
+        pid: 820_113, cols: descriptor.cols, rows: descriptor.rows,
+        onExit: (listener) => { onExit = listener; return { dispose() { onExit = undefined; } }; },
+        onData: () => ({ dispose() {} }),
+        on() {}, removeListener() {},
+        write() {}, resize() {}, pause() {}, resume() {}, kill() { onExit?.({ exitCode: 0 }); },
+      };
+    },
+  });
+  let plugin: string | undefined;
+  try {
+    const row = await manager.create({ workspace, backend: "claude", nativeCliTarget: "external:claude" });
+    assert.ok(launched, "the native row started with the synthetic PTY");
+    const review = parseNativeReviewBootstrapEnv(launched.env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]);
+    const status = parseNativeHookBootstrapEnv(launched.env[NATIVE_HOOK_BOOTSTRAP_ENV]);
+    assert.ok(review && status, "the launch carried two distinct real families");
+    assert.notEqual(review.token, status.token);
+    assert.equal(review.instanceId, row);
+    const pluginFlag = launched.args.lastIndexOf("--plugin-dir");
+    assert.notEqual(pluginFlag, -1);
+    plugin = launched.args[pluginFlag + 1]!;
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8"));
+    const hookEnv = { ...launched.env, NODE_OPTIONS: `--require=${JSON.stringify(writeSocketPathPreload())}` };
+    async function hook(input: Record<string, unknown> & { hook_event_name: string }): Promise<string> {
+      const handler = hooks[input.hook_event_name][0].hooks[0];
+      assert.deepEqual(handler.args, [compiledRelay, input.hook_event_name]);
+      const child = await runCompiledEntrypoint([], hookEnv, Buffer.from(JSON.stringify(input)), handler);
+      assert.equal(child.code, 0);
+      assert.equal(child.stderr, "");
+      return child.stdout;
+    }
+    const scope = { session_id: "root-session", prompt_id: "prompt_One-2", turn_id: "not-the-claude-cut", agent_type: "reviewer" };
+    const foreign = { ...scope, session_id: "foreign-session" };
+    const failure = {
+      ...CLAUDE_BASH_POST, ...scope, hook_event_name: "PostToolUseFailure", tool_use_id: "toolu_failed_root",
+      error: "fixture failed\npassword=local-failure-secret",
+    };
+    const foreignMarker = {
+      ...failure, ...foreign, tool_use_id: "toolu_foreign", tool_input: { command: "echo foreign-window-marker" },
+    };
+    async function prompt(cut: typeof scope, text: string): Promise<void> {
+      assert.equal(await hook({ ...cut, hook_event_name: "UserPromptSubmit", prompt: text }), "");
+    }
+    async function stopOutput(cut: typeof scope, text: string, response = false) {
+      const stdout = await hook({
+        ...cut, hook_event_name: "Stop", last_assistant_message: text, stop_hook_active: response, background_tasks: [],
+      });
+      return stdout === "" ? {} : JSON.parse(stdout);
+    }
+    function bundle(output: { decision?: string; systemMessage?: string; reason?: string }) {
+      assert.equal(output.decision, "block", output.systemMessage);
+      const pass = /Complete immutable pass evidence: (.+[/\\]reviews[/\\]\d+)/.exec(output.reason ?? "")?.[1];
+      assert.ok(pass, "the delivered verdict names a real review invocation");
+      return {
+        evidence: JSON.parse(fs.readFileSync(path.join(pass, "evidence.json"), "utf8")) as EvidenceBundle,
+        context: fs.readFileSync(path.join(pass, "reviewer-context.md"), "utf8"),
+        metadata: JSON.parse(fs.readFileSync(path.join(pass, "metadata.json"), "utf8")),
+        changes: JSON.parse(fs.readFileSync(path.join(pass, "changed-files.json"), "utf8")),
+      };
+    }
+    async function stop(cut: typeof scope, text: string) {
+      return bundle(await stopOutput(cut, text));
+    }
+    async function activity(cut: typeof scope, tool_use_id: string): Promise<void> {
+      // Independently report the existing metadata-only activity fact on the status family.
+      const { version, instanceId, generation, backend, token } = status!;
+      const ack = await sendRaw(broker.socketPath, encodeNativeHookFrame({
+        version, instanceId, generation, backend, token, type: "native_hook_event", hook_event_name: "PostToolUseFailure",
+        session_id: cut.session_id, tool_name: "Bash", tool_use_id,
+      }));
+      assert.deepEqual(ack.frame, { version: 1, type: "native_hook_ack", accepted: true });
+    }
+
+    await prompt(foreign, "Foreign fixture request.");
+    assert.equal(await hook(foreignMarker), "");
+    await activity(foreign, foreignMarker.tool_use_id);
+    fs.writeFileSync(sourceFile, "foreign turn\n");
+    const foreignBundle = await stop(foreign, "Finished the foreign fixture.");
+    assert.match(JSON.stringify(foreignBundle.evidence.events), /foreign-window-marker/,
+      "positive witness: the same marker is retained in its own real window");
+    assert.equal(await hook({
+      ...foreign, hook_event_name: "Stop", last_assistant_message: "Confirmed; nothing else changed.",
+      stop_hook_active: true, background_tasks: [],
+    }), "", "the foreign window's unchanged confirmation closes quietly");
+
+    const rootPrompt = "Check the root fixture and report its failure.";
+    await prompt(scope, rootPrompt);
+    for (const input of [foreignMarker, { ...foreignMarker, ...scope, prompt_id: scope.prompt_id.toLowerCase() }]) {
+      // The staged CLI is silent even when delivery fails, so use the real
+      // relay's private receipt to prove these out-of-scope events reached the broker.
+      const receipt = await runRelay(review, input.hook_event_name, relayStdin(input));
+      assert.deepEqual(receipt.outcome, { status: "observation-acknowledged" });
+      assert.equal(receipt.stdout.text, "");
+    }
+    assert.equal(await hook({ ...failure, agent_id: "child", tool_use_id: "toolu_child" }), "");
+    const stale = await runRelay({ ...review, generation: "00000000-0000-4000-8000-000000000000" },
+      failure.hook_event_name, relayStdin({ ...failure, tool_use_id: "toolu_stale" }));
+    assert.deepEqual(stale.outcome, { status: "unavailable" }, "a stale broker generation receives no receipt");
+    assert.equal(stale.stdout.text, "");
+    assert.equal(await hook(failure), "");
+    assert.equal(await hook({
+      ...scope, hook_event_name: "PostToolUse", tool_use_id: "toolu_clipped", tool_name: "Write",
+      tool_input: { file_path: "notes.txt", content: "x".repeat(MAX_OBSERVED_CONTENT_CHARS) },
+      tool_response: { type: "update", filePath: "notes.txt", content: "bounded result witness" },
+    }), "");
+    assert.equal(statusEvents.length, 1, "only the foreign window's independent activity reached the observer");
+    await activity(scope, failure.tool_use_id);
+    fs.writeFileSync(sourceFile, "root turn\n");
+    const { evidence, context } = await stop(scope, "Finished the root fixture.");
+    assert.equal(statusEvents.length, 2, "no private tool projection entered the observer");
+    assert.deepEqual(evidence.events.map((event) => [event.sequence, event.exchangeSequence, event.observationId, event.phase]), [
+      [1, 1, failure.tool_use_id, "tool_call"],
+      [2, 1, failure.tool_use_id, "tool_result"],
+      [3, 1, "toolu_clipped", "tool_result"],
+    ]);
+    const [call, result, partial] = evidence.events;
+    assert.equal(call?.adapter, CLAUDE_REVIEW_EVIDENCE_ADAPTER);
+    assert.equal(result?.isError, true);
+    assert.match(partial?.detail ?? "", /bounded result witness/);
+    assert.match(evidence.toolObservabilityNotes.join("\n"), /observations were incomplete/);
+    assert.match(context, /bounded and best-effort/);
+    assert.ok(context.includes(rootPrompt));
+    assert.doesNotMatch(`${JSON.stringify(evidence)}\n${context}`,
+      /foreign-window-marker|toolu_child|local-(command|failure|stderr|stdout)-secret|provider-only-secret|provider-transcript/);
+    assert.doesNotMatch(JSON.stringify([statusEvents, manager.list()]),
+      /fixture failed|bounded result witness|toolu_clipped|foreign-window-marker|provider-only-secret|provider-transcript/);
+
+    const pi = createEvidenceState();
+    await recordToolCallEvidence({
+      state: pi, cwd: workspace, toolName: "Bash", toolInput: { command: failure.tool_input.command },
+      snapshotOptions: { maxFileBytes: 1024, maxSnapshotBytes: 1024 },
+    });
+    const { stdout, stderr } = failure.tool_response;
+    recordToolResultEvidence({
+      state: pi, toolName: "Bash", isError: true, result: `stdout:\n${stdout}\nstderr:\n${stderr}\nerror:\n${failure.error}`,
+    });
+    for (const [index, event] of [call, result].entries()) {
+      assert.equal(event?.summary, pi.events[index]?.summary);
+      assert.equal(event?.detail, pi.events[index]?.detail);
+      assert.match(event?.detail ?? "", /\[REDACTED\]/);
+    }
+    assert.deepEqual(await stopOutput(scope, "Confirmed.", true), {});
+
+    const reviewerCount = () => fs.readFileSync(reviewerPids, "utf8").trim().split("\n").length;
+    for (const [point, fallback] of [["configured", true], ["arm", true], ["arm", false], ["settlement", true], ["settlement", false]] as const) {
+      const label = `${point}-${fallback}`;
+      const cut = { ...scope, session_id: `claude-${label}`, prompt_id: `prompt-${label}` };
+      fs.writeFileSync(settingsPath, JSON.stringify({ ...settings, review: { ...settings.review, evidence: {
+        primaryToolOnly: point === "configured", snapshotFailureFallback: fallback,
+      } } }));
+      const oversized = path.join(workspace, "capture-fault.bin");
+      const breakCapture = () => {
+        fs.writeFileSync(oversized, "", { flag: "wx" });
+        fs.truncateSync(oversized, DEFAULT_MAX_UNTRACKED_BYTES + 1);
+      };
+      const callsBefore = reviewerCount();
+      try {
+        if (point === "arm") breakCapture();
+        const stdout = await hook({ ...cut, hook_event_name: "UserPromptSubmit", prompt: `Review ${label}.` });
+        const armed = stdout === "" ? {} : JSON.parse(stdout);
+        assert.equal(armed.decision, undefined);
+        if (point === "arm") {
+          assert.match(armed.systemMessage ?? "", /baseline capture failed \((raw_checkpoint_failed|untracked_too_large)\)/);
+          assert.match(armed.systemMessage ?? "", fallback ? /rest of this session/ : /fallback is Off/);
+        } else assert.deepEqual(armed, {});
+        if (point === "settlement") breakCapture();
+
+        const toolId = `toolu_${label}`;
+        await hook({ ...failure, ...cut, tool_use_id: toolId, tool_input: { command: `echo CLAUDE-${label}` } });
+        await activity(cut, toolId);
+        const output = await stopOutput(cut, `Finished ${label}.`);
+        if (!fallback) {
+          assert.equal(output.decision, undefined);
+          assert.doesNotMatch(output.systemMessage ?? "", /passed|reviewer failed/);
+          if (point === "settlement") assert.match(output.systemMessage ?? "", /settlement_capture: (raw_checkpoint_failed|untracked_too_large).*fallback is Off/);
+          else assert.deepEqual(output, {});
+          assert.equal(reviewerCount(), callsBefore, "fallback Off invoked no reviewer");
+          continue;
+        }
+        const { evidence, metadata, changes } = bundle(output);
+        assert.equal(metadata.evidenceMethod, point === "configured" ? "tool-only" : "tool-only-fallback");
+        assert.equal(metadata.exactSnapshotReviewed, false);
+        assert.deepEqual(changes, []);
+        assert.deepEqual(evidence.events.map(({ observationId, phase }) => [observationId, phase]), [[toolId, "tool_call"], [toolId, "tool_result"]]);
+        assert.match(JSON.stringify(evidence.events), new RegExp(`CLAUDE-${label}`));
+        assert.doesNotMatch(JSON.stringify(evidence.events), /local-failure-secret/);
+        assert.match(output.systemMessage ?? "", /Tools only/);
+        if (point === "configured") assert.match(output.systemMessage ?? "", /Reviews cover observed tool activity/);
+        if (point === "settlement") assert.match(output.systemMessage ?? "", /settlement_capture: (raw_checkpoint_failed|untracked_too_large).*rest of this session/);
+        assert.doesNotMatch(`${output.reason} ${output.systemMessage}`, /\/review-clear/);
+        assert.equal(reviewerCount(), callsBefore + 1);
+        assert.deepEqual(await stopOutput(cut, "Confirmed.", true), {});
+      } finally {
+        fs.rmSync(oversized, { force: true });
+      }
+    }
+    assert.equal(children.size, 0, "owned relay children and their stdio closed");
+    const pids = fs.readFileSync(reviewerPids, "utf8").trim().split("\n").map(Number);
+    assert.equal(pids.length, 5, "one local reviewer ran for each reviewed window");
+    for (const pid of pids) {
+      assert.ok(Number.isSafeInteger(pid) && pid > 0);
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the detached local reviewer exited");
+    }
+  } finally {
+    await manager.dispose();
+    if (plugin !== undefined) assert.equal(fs.existsSync(plugin), false, "manager retirement released the staged plugin");
+    assert.deepEqual(reviewLaneCounts(broker), { inFlight: 0, heldConnections: 0, sources: 0 });
+    await broker.dispose();
+  }
+});
+
+test("Claude held boundaries select the same exact prompt ID without changing Codex turn IDs", async () => {
+  const broker = await makeBroker();
+  for (const backend of ["claude", "codex"] as const) {
+    const recorded = recordingReview();
+    const registration = broker.registerNativeReviewSource(INSTANCE_REVIEW, backend, recorded.handlers);
+    for (const [event, agentType] of [["UserPromptSubmit", "reviewer"], ["Stop", "reviewer"], ["Stop", undefined]] as const) {
+      const answer = await runRelay(registration.bootstrap, event, relayStdin({
+        hook_event_name: event, session_id: CLAUDE_BASH_POST.session_id, prompt_id: CLAUDE_BASH_POST.prompt_id,
+        ...(backend === "codex" ? { turn_id: "codex-turn" } : { agent_type: agentType }),
+      }));
+      assert.equal(answer.outcome.status, "allow");
+    }
+    assert.equal(recorded.requests.length, 3);
+    for (const request of recorded.requests) {
+      assert.equal(request.promptId, backend === "claude" ? CLAUDE_BASH_POST.prompt_id : undefined);
+      assert.equal(request.turnId, backend === "codex" ? "codex-turn" : undefined);
+    }
+    if (backend === "claude") {
+      for (const event of ["UserPromptSubmit", "Stop"] as const) {
+        for (const hint of [
+          { prompt_id: null },
+          { prompt_id: "p".repeat(MAX_NATIVE_REVIEW_ID_BYTES + 1) },
+          { prompt_id: CLAUDE_BASH_POST.prompt_id, agent_id: "child" },
+          { prompt_id: CLAUDE_BASH_POST.prompt_id, agent_id: "child", agent_type: "worker" },
+          { prompt_id: CLAUDE_BASH_POST.prompt_id, agent_transcript_path: "" },
+        ]) {
+          const answer = await runRelay(registration.bootstrap, event, relayStdin({
+            hook_event_name: event, session_id: CLAUDE_BASH_POST.session_id, ...hint,
+          }));
+          assert.equal(answer.outcome.status, "allow");
+          assert.equal(answer.stdout.text, "");
+          assert.deepEqual(recorded.requests.at(-1), { backend, event, sessionId: CLAUDE_BASH_POST.session_id });
+        }
+        assert.equal(decodeNativeReviewRequestFrame(JSON.stringify({
+          ...reviewRequestFrame(registration.bootstrap, { event }), promptId: null,
+        })), undefined, "a malformed field on the wire is still invalid");
+      }
+      assert.equal(recorded.requests.length, 13);
+    }
+    registration.release();
+  }
+});
+
+test("observation ingress is one-shot and strictly bounded, even when the held review slot is occupied", async () => {
+  const broker = await makeBroker();
+  brokerTest.setNativeReviewInFlightLimitForTests(1);
+  const recorded = recordingReview();
+  recorded.respond = (_request, index) => new Promise((resolve) => {
+    recorded.signals[index]!.addEventListener("abort", () => resolve({ action: "allow" }), { once: true });
+  });
+  const observations: NativeReviewToolObservation[] = [];
+  const hook = broker.registerNativeHookSource(INSTANCE_SHARED, "claude", recordingHook().handlers);
+  const mcp = broker.registerNativeMcpSource(INSTANCE_SHARED, "claude", MCP_ENDPOINT);
+  const registration = broker.registerNativeReviewSource(INSTANCE_SHARED, "claude", {
+    ...recorded.handlers,
+    // The ACK does not wait even for an async handler and contends for no held slots.
+    onToolObservation: async (observation) => {
+      observations.push(observation);
+      throw new Error("private callback diagnostic");
+    },
+  });
+  const codex = broker.registerNativeReviewSource(INSTANCE_REVIEW_OTHER, "codex", {
+    ...recorded.handlers,
+    onToolObservation: (observation) => { observations.push(observation); },
+  });
+  const holders = await holdReviews(broker, registration.bootstrap, 1);
+  const event = {
+    phase: "tool_call" as const, toolName: "Bash", adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: "toolu_1",
+    summary: "token=forged-summary-secret", detail: "password=forged-detail-secret", candidatePaths: [], riskSignals: [],
+  };
+  const line = encodeNativeReviewToolObservation(registration.bootstrap, {
+    sessionId: "session", turnId: "prompt", toolId: "toolu_1", readOnly: false, call: event, incomplete: true,
+  });
+  assert.ok(line);
+  assert.equal((await sendRaw(broker.socketPath, line)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
+  assert.equal(observations[0]!.call?.summary, "token=[REDACTED]");
+  assert.equal(observations[0]!.call?.detail, "password=[REDACTED]");
+  assert.equal(recorded.requests.length, 1);
+  assert.equal(reviewLaneCounts(broker).inFlight, 1);
+  assert.equal(reviewLaneCounts(broker).heldConnections, 1);
+
+  const frame = JSON.parse(line);
+  const raw = (patch: Record<string, unknown>): string => `${JSON.stringify({ ...frame, ...patch })}\n`;
+  const structured = { file_path: "notes.txt", content: "password=[REDACTED]\nversion=2.3.4" };
+  const writeCall = (input: Record<string, string>) => ({
+    ...event, toolName: "Write", summary: JSON.stringify(input), detail: JSON.stringify(input, null, 2),
+  });
+  const write = writeCall(structured);
+  const writeResult = { ...writeCall({ type: "update", filePath: "notes.txt", content: structured.content }), phase: "tool_result" };
+  const shortClipped = `{\nmalformed${EVIDENCE_TEXT_TRUNCATION_MARKER}`;
+  const paddedClipped = `{\n${"!".repeat(MAX_OBSERVED_CONTENT_CHARS - 2)}${EVIDENCE_TEXT_TRUNCATION_MARKER}`;
+  const omission = EVIDENCE_TEXT_TRUNCATION_MARKER.trimStart();
+  const omittedCall = { ...write, summary: omission, detail: omission };
+  const clippedSummary = projectObservedToolEvidence({
+    stage: "start", toolName: "Write", adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER,
+    observationId: "toolu_1", toolInput: { ...structured, content: "x".repeat(501) },
+  });
+  assert.equal(clippedSummary.incomplete, false, "shortening only the summary does not lose evidence");
+  assert.deepEqual(JSON.parse(clippedSummary.event.summary), {
+    ...structured, content: "x".repeat(500) + EVIDENCE_TEXT_TRUNCATION_MARKER,
+  });
+  assert.deepEqual(JSON.parse(clippedSummary.event.detail!), { ...structured, content: "x".repeat(501) });
+  const unmarkedOmission = raw({ call: omittedCall, result: writeResult, incomplete: undefined });
+  assert.equal(decodeNativeReviewClientFrame(unmarkedOmission), undefined, "an actual omission requires the flag on the wire");
+  for (const rejected of [
+    raw({ token: hook.bootstrap.token }),
+    raw({ token: mcp.bootstrap.token }),
+    raw({ token: "0".repeat(64) }),
+    raw({ generation: "ffffffff-ffff-4fff-8fff-ffffffffffff" }),
+    raw({ instanceId: INSTANCE_REVIEW }),
+    raw({ instanceId: codex.bootstrap.instanceId, token: codex.bootstrap.token, backend: "codex" }),
+    raw({ instanceId: codex.bootstrap.instanceId, token: codex.bootstrap.token }),
+    raw({ sessionId: "" }), raw({ turnId: null }), raw({ call: { ...event, observationId: "toolu_2" } }),
+    raw({ readOnly: true }), raw({ agent_id: "child" }), raw({ call: { ...event, tool_input: {} } }),
+    raw({ call: { ...event, toolName: "Agent", detail: "a child prompt is not canonical evidence" } }),
+    raw({ call: { ...event, detail: "x".repeat(MAX_OBSERVED_CONTENT_CHARS + 1) } }),
+    raw({ call: { ...event, detail: "x".repeat(MAX_OBSERVED_CONTENT_CHARS + 1) + EVIDENCE_TEXT_TRUNCATION_MARKER } }),
+    raw({ call: { ...event, summary: "s".repeat(1008) } }),
+    raw({ call: { ...event, riskSignals: Array(101).fill("r") } }),
+    raw({ call: undefined, incomplete: false }),
+    raw({ call: { ...event, detail: registration.bootstrap.token } }),
+    raw({ call: { ...write, summary: event.summary } }),
+    raw({ call: { ...write, detail: "{\nmalformed" } }),
+    raw({ call: { ...write, detail: undefined }, result: { ...writeResult, detail: undefined }, incomplete: undefined }),
+    raw({ call: { ...write, detail: shortClipped }, result: { ...writeResult, detail: shortClipped }, incomplete: undefined }),
+    raw({ call: write, result: { ...writeResult, detail: shortClipped }, incomplete: true }),
+    raw({ call: { ...write, detail: paddedClipped }, result: writeResult, incomplete: true }),
+    unmarkedOmission,
+    raw({ call: writeCall({ ...structured, content: "password=fixture-secret\nversion=2.3.4" }) }),
+    raw({ call: writeCall({ ...structured, "password=fixture-secret": "synthetic key" }) }),
+    raw({ call: writeCall({ ...structured, myToken: "fixture-secret" }) }),
+    // This is valid JSON under lossy UTF-8 decoding, but not on the wire.
+    Buffer.from(line.replace("forged-summary-secret", "\xff"), "latin1"),
+    line + line,
+  ]) assert.equal((await sendRaw(broker.socketPath, rejected)).raw, "");
+  assert.equal(observations.length, 1);
+
+  const summary = "s".repeat(1000) + EVIDENCE_TEXT_TRUNCATION_MARKER;
+  const detail = "d".repeat(MAX_OBSERVED_CONTENT_CHARS) + EVIDENCE_TEXT_TRUNCATION_MARKER;
+  const bounded = encodeNativeReviewToolObservation(registration.bootstrap, {
+    sessionId: "session", turnId: "prompt", toolId: "toolu_1", readOnly: false,
+    call: { ...event, summary, detail }, incomplete: true,
+  });
+  assert.ok(bounded);
+  assert.equal((await sendRaw(broker.socketPath, bounded)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
+  assert.deepEqual(observations[1]?.call, { ...event, summary, detail });
+  assert.equal(observations[1]?.incomplete, true);
+
+  const mismatched = raw({ call: { ...event, detail: "npm run check:static" } });
+  assert.equal((await sendRaw(broker.socketPath, mismatched)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
+  assert.equal(observations[2]?.call?.summary, "token=[REDACTED]", "safe detail cannot vouch for an unrelated summary");
+  assert.equal(observations[2]?.call?.detail, "npm run check:static");
+
+  const markedOmission = raw({ call: omittedCall, result: writeResult, incomplete: true });
+  assert.deepEqual(decodeNativeReviewClientFrame(markedOmission), { kind: "observation", frame: JSON.parse(markedOmission) });
+  assert.equal((await sendRaw(broker.socketPath, markedOmission)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
+  assert.equal(observations[3]?.incomplete, true);
+  assert.deepEqual(observations[3]?.call, omittedCall);
+  assert.deepEqual(observations[3]?.result, writeResult);
+
+  const summaryOnly = raw({ call: clippedSummary.event, result: writeResult, incomplete: undefined });
+  assert.deepEqual(decodeNativeReviewClientFrame(summaryOnly), { kind: "observation", frame: JSON.parse(summaryOnly) });
+  assert.equal((await sendRaw(broker.socketPath, summaryOnly)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
+  assert.equal(observations[4]?.incomplete, undefined);
+  assert.deepEqual(observations[4]?.call, clippedSummary.event);
+  assert.deepEqual(observations[4]?.result, writeResult);
+
+  registration.release();
+  assert.equal((await sendRaw(broker.socketPath, line)).raw, "");
+  await Promise.all(holders.map((holder) => waitForClose(holder, "released held socket")));
+  await waitFor(() => reviewLaneCounts(broker).inFlight === 0, "released held slot settled");
+});
+
+test("the broker applies the shared review wire ceiling before parsing an observation", async () => {
+  const broker = await makeBroker();
+  let delivered = 0;
+  const registration = broker.registerNativeReviewSource(INSTANCE_REVIEW, "claude", {
+    ...recordingReview().handlers,
+    onToolObservation: () => { delivered++; },
+  });
+  const line = encodeNativeReviewToolObservation(registration.bootstrap, {
+    sessionId: "preparse-boundary-fixture", turnId: "prompt", toolId: "tool", readOnly: false, incomplete: true,
+  });
+  assert.ok(line);
+  assert.ok(MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES > MAX_PRE_AUTH_FRAME_BYTES);
+  const atLimit = " ".repeat(MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES - Buffer.byteLength(line)) + line;
+  let parses = 0;
+  const parse = JSON.parse;
+  JSON.parse = (text, reviver) => {
+    if (text.includes('"sessionId":"preparse-boundary-fixture"')) parses++;
+    return parse(text, reviver);
+  };
+  try {
+    assert.equal((await sendRaw(broker.socketPath, ` ${atLimit}`)).raw, "");
+    assert.equal(parses, 0, "the oversize line never reached any decoder's JSON.parse");
+    assert.equal(delivered, 0);
+    assert.equal((await sendRaw(broker.socketPath, atLimit)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
+    assert.equal(parses, 1, "the in-bound line was parsed once");
+    assert.equal(delivered, 1);
+  } finally {
+    JSON.parse = parse;
+  }
+});
+
+test("a post-tool relay closes a silent receipt socket without a notice or retry", { timeout: 5000 }, async (t) => {
+  const server = net.createServer();
+  const address = process.platform === "win32"
+    ? `\\\\.\\pipe\\prg-st-${crypto.randomUUID().replaceAll("-", "")}`
+    : path.join(makeSocketRoot(), "silent.sock");
+  let accepted = 0;
+  let closed = 0;
+  let received = "";
+  server.on("connection", (socket) => {
+    trackSocket(socket);
+    accepted++;
+    socket.on("data", (chunk: Buffer) => { received += chunk.toString("utf8"); });
+    socket.on("close", () => { closed++; });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(address, resolve);
+  });
+  t.after(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+  const stdout = new CapturingStdout();
+  const outcome = await runNativeReviewHookRelay({
+    event: "PostToolUse",
+    env: { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodeNativeReviewBootstrapEnv({ ...WINDOWS_PIPE_BOOTSTRAP, socketPath: address }) },
+    stdout: stdout as unknown as NodeJS.WritableStream,
+    stdin: relayStdin({ ...CLAUDE_BASH_POST, tool_name: "Agent" }),
+  });
+  assert.deepEqual(outcome, { status: "unavailable" });
+  assert.equal(stdout.text, "");
+  await waitFor(() => closed === 1, "one-shot relay closed the silent receipt socket");
+  assert.equal(accepted, 1);
+  const frame = JSON.parse(received);
+  assert.equal(frame.type, "native_review_tool_observation");
+  assert.equal(frame.incomplete, true);
+  assert.equal(frame.call, undefined);
+  assert.equal(frame.result, undefined);
+});
 
 test("the genuine compiled entrypoint exits zero and prints the exact decision line", async () => {
   const broker = await makeBroker();

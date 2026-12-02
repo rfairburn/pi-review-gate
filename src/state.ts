@@ -4,6 +4,8 @@ import type { GitCheckpointDescriptor } from "./git-checkpoint";
 import type { ReviewCheckpointDescriptor, ReviewCheckpointScope } from "./review-checkpoint";
 import {
   createEvidenceState,
+  armEvidenceExchangeWindow,
+  evidenceEventsSince,
   recordAcceptedReviewerQuestion as recordAcceptedQuestionEvidence,
   type AcceptedReviewerQuestion,
   type EvidenceEvent,
@@ -260,7 +262,7 @@ export function beginAgentRun(state: ReviewGateState): "new" | "continuation" {
     window.activeExchange = {
       sequence: window.nextExchangeSequence++,
       startedAt: new Date().toISOString(),
-      evidenceEventStart: window.evidence.events.length,
+      evidenceEventStart: armEvidenceExchangeWindow(window.evidence),
       assistantSummaryStart: window.evidence.finalAssistantSummaries.length,
       requestHistoryStart: window.nextExchangeRequestIndex,
       causedByReviewSequence: feedback?.sequence,
@@ -467,7 +469,7 @@ export function checkpointReviewWindow(state: ReviewGateState, snapshot: Workspa
   window.baseline = snapshotReviewBaseline(snapshot);
   if (window.activeExchange) {
     window.activeExchange.baseline = snapshotReviewBaseline(snapshot);
-    window.activeExchange.evidenceEventStart = window.evidence.events.length;
+    window.activeExchange.evidenceEventStart = armEvidenceExchangeWindow(window.evidence);
     window.activeExchange.assistantSummaryStart = window.evidence.finalAssistantSummaries.length;
     window.activeExchange.requestHistoryStart = window.requestHistory.length;
   }
@@ -511,7 +513,7 @@ export function prepareActiveExchangeCompletion(
     sideEffectChanges: input.sideEffectChanges,
     workspacePatch: input.workspacePatch,
     sideEffectPatch: input.sideEffectPatch,
-    evidenceEvents: window.evidence.events.slice(active.evidenceEventStart),
+    evidenceEvents: evidenceEventsSince(window.evidence, active.evidenceEventStart),
     assistantSummaries: window.evidence.finalAssistantSummaries.slice(active.assistantSummaryStart),
     userRequests: window.requestHistory.slice(active.requestHistoryStart, requestEnd).map((request) => ({ ...request })),
     causedByReviewSequence: active.causedByReviewSequence,

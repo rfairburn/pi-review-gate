@@ -852,13 +852,25 @@ async function runReviewSettled(
         evidenceChanges.map((change) => change.path),
         isCorrectionValidation && completedExchange
           ? {
-              // Preserve the task-origin evidence plus the latest correction
-              // exchange. Intermediate cycles remain available on disk, but do
-              // not grow every correction prompt without bound.
-              events: focusedCorrectionEvidence(
-                exchanges?.[0]?.evidenceEvents,
-                completedExchange.evidenceEvents,
-              ),
+              events: input.evidence.observedEventRolling === true
+                // #831: that worker's retained observed-event ledger IS the
+                // bounded recency window — it already holds the newest admitted
+                // observations (a correction's own command and result) together
+                // with the earlier attribution that survived in the same slots,
+                // in chronological order with their provenance, and never
+                // exceeds the shared admission limit. Concatenating a first
+                // exchange with the latest one would exceed that limit, and on
+                // a first correction there is no earlier exchange record to
+                // concatenate at all.
+                ? input.evidence.events
+                // Preserve the task-origin evidence plus the latest correction
+                // exchange. Intermediate cycles remain available on disk, but do
+                // not grow every correction prompt without bound. Use the
+                // prospective exchanges, including the projected native record.
+                : focusedCorrectionEvidence(
+                  exchanges?.[0]?.evidenceEvents,
+                  completedExchange.evidenceEvents,
+                ),
               finalAssistantSummaries: focusedCorrectionEvidence(
                 exchanges?.[0]?.assistantSummaries,
                 completedExchange.assistantSummaries,

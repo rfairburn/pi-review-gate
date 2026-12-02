@@ -30,6 +30,21 @@ export interface EvidenceState {
   reviewEvidenceNotesTruncated?: boolean;
   /** Observed external tool writes must reach a reviewer even without an in-root delta. */
   requiresReview?: boolean;
+  /**
+   * #831, runtime-only: an isolated execute worker rolls its observed-event
+   * ledger forward at the same admission limit instead of discarding newer
+   * observations, so a correction's own newest command and result stay
+   * inspectable. Never persisted or restored: every other caller (Primary,
+   * InPlace, native) keeps the existing discard-on-overflow behavior.
+   */
+  observedEventRolling?: boolean;
+  /**
+   * #831, runtime-only and rolling mode only: the sequence boundary of the
+   * currently armed exchange, set by {@link armEvidenceExchangeWindow}. A
+   * rolling eviction reads it so an earlier exchange's observation is always
+   * dropped before the current exchange's own evidence.
+   */
+  observedEventExchangeWatermark?: number;
 }
 
 export interface AcceptedReviewerQuestion {
@@ -332,6 +347,49 @@ export function restoreEvidenceState(state: EvidenceState, value: unknown, selec
 }
 
 export const MAX_OBSERVED_TOOL_EVENTS = 200;
+
+/**
+ * Make room for one newly admitted observed event inside the same bounded
+ * window (#831). An observation belonging to an earlier exchange is always
+ * dropped before any of the current exchange's own evidence — otherwise a
+ * correction's command would be the first path-free candidate out as soon as
+ * its result arrived — and among earlier observations the attribution-free
+ * ones go first so the paths a reviewer needs to attribute earlier work
+ * survive in the same slots. Only events this recorder admitted
+ * (adapter-bearing) are eligible, and the retained order stays chronological.
+ */
+function evictRollingObservedEvent(state: EvidenceState): void {
+  const boundary = state.observedEventExchangeWatermark ?? 0;
+  const admitted = (event: EvidenceEvent) => event.adapter !== undefined;
+  const earlier = (event: EvidenceEvent) => admitted(event) && event.sequence <= boundary;
+  let at = state.events.findIndex((event) => earlier(event) && event.candidatePaths.length === 0);
+  if (at < 0) at = state.events.findIndex(earlier);
+  if (at < 0) at = state.events.findIndex(admitted);
+  if (at >= 0) state.events.splice(at, 1);
+}
+
+/**
+ * Arm the next exchange's evidence boundary and return its watermark (#831).
+ * Non-rolling callers index the ledger by array position exactly as before; a
+ * rolling execute ledger uses a stable event-sequence watermark because its
+ * array length stops growing once the window is full, and it remembers that
+ * boundary so a rolling eviction can tell the current exchange's evidence from
+ * an earlier exchange's.
+ */
+export function armEvidenceExchangeWindow(state: EvidenceState): number {
+  if (state.observedEventRolling !== true) return state.events.length;
+  const watermark = state.nextSequence - 1;
+  state.observedEventExchangeWatermark = watermark;
+  return watermark;
+}
+
+/** The retained events admitted after an {@link armEvidenceExchangeWindow} watermark. */
+export function evidenceEventsSince(state: EvidenceState, watermark: number): EvidenceEvent[] {
+  return state.observedEventRolling === true
+    ? state.events.filter((event) => event.sequence > watermark)
+    : state.events.slice(watermark);
+}
+
 export const MAX_OBSERVED_PATHS_PER_EVENT = 25;
 export const MAX_CANDIDATE_SOURCES = 20;
 export const MAX_OBSERVABILITY_NOTES = 20;
@@ -426,10 +484,18 @@ export function recordObservedToolEventEvidence(input: {
     const absolutePath = isAbsolute(expanded) ? resolve(expanded) : resolve(input.cwd, expanded);
     return isOutsidePath(absolutePath, root);
   });
-  const eventWindowFull = input.state.events.filter((event) => event.adapter !== undefined).length >= MAX_OBSERVED_TOOL_EVENTS;
+  // #831: a rolling execute ledger keeps the newest admitted observations
+  // inside the same limit instead of discarding the newest one. `overflow`
+  // stays the shared fact for both modes: every overflow still increments the
+  // external-observation revision and sets the sticky truncation/review flags,
+  // so a prior pass or no-progress comparison is still invalidated. Only the
+  // non-rolling mode discards the observation and its raw/detail payload.
+  const rolling = input.state.observedEventRolling === true;
+  const overflow = input.state.events.filter((event) => event.adapter !== undefined).length >= MAX_OBSERVED_TOOL_EVENTS;
+  const eventWindowFull = overflow && !rolling;
   // Omitted identities or events may hide external scope. Every such observation
   // must invalidate a prior pass/no-progress comparison, even without a named path.
-  if (observedExternal || boundedInput.identitiesUnavailable || boundedInput.incomplete || eventWindowFull) {
+  if (observedExternal || boundedInput.identitiesUnavailable || boundedInput.incomplete || overflow) {
     const revision = input.state.externalObservationRevision ?? 0;
     if (revision < MAX_EXTERNAL_OBSERVATION_REVISION) input.state.externalObservationRevision = revision + 1;
     else input.state.toolObservationsTruncated = true;
@@ -465,11 +531,21 @@ export function recordObservedToolEventEvidence(input: {
     riskSignals: unique([...extracted.riskSignals, ...(input.isError && input.stage === "end" ? ["tool_result_error"] : [])]),
     ...(input.stage === "end" ? { isError: input.isError } : {}),
   };
-  if (eventWindowFull) {
+  if (overflow) {
     input.state.toolObservationsTruncated = true;
     input.state.requiresReview = true;
-    // Return this bounded observation for immediate eligibility classification,
-    // without retaining a second event ledger or losing overflow activity.
+    if (rolling) {
+      // Make room for this newest observation inside the same bounded window.
+      // The evicted event leaves the ledger with its own summary and detail; no
+      // second event ledger or raw copy is introduced, and the sticky
+      // disclosure flags above are the same ones a discard reports.
+      evictRollingObservedEvent(input.state);
+      input.state.events.push(event);
+    }
+    // Both modes return here: the bounded observation is still handed back for
+    // immediate eligibility classification without retaining a second event
+    // ledger, and an observation that arrived over the admitted window never
+    // admits a new candidate or widens after-state collection.
     return { event, observedPaths: unique(usableObservedPaths.map(({ path }) => path)) };
   }
   input.state.events.push(event);

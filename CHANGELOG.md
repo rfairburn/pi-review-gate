@@ -39,6 +39,11 @@ dates.
   `rules-14` distinguishes caller task context from the proposed interrupt target
   and describes the two registered interrupt modes at every enabled level.
   Fixture inputs, expected verdicts, and native safeguards are unchanged.
+- **Resolve current user directions before stricter checks (Refs #884, #737):**
+  `rules-15` tells Aligned and Workspace to apply F8 before judging the proposal.
+  An explicit newer instruction for the same effect and target does not need a
+  separate revocation of the older direction. Unrelated restrictions, all other
+  checks, Dangerous wording, and fixture inputs and verdicts are unchanged.
 - **Preserve exact scoped tester model pairs (Refs #884):** an explicit `--model`
   can select a unique provider/model pair even when the provider ID contains `/`.
   Ambiguous selectors are still refused before dispatch, and model lookup for

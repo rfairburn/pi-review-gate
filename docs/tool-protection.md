@@ -43,7 +43,7 @@ unauthorized transfer, not the scope; at the stricter levels an unexplained
 substitution of that destination is judged on its own, while under `dangerous` a
 substitution that moves no protected contents is not a refusal ground. There is
 no domain, provider, path, tool-name, or signature allowlist or denylist. The
-revision identifier recorded with each decision (for example `rules-14`) names
+revision identifier recorded with each decision (for example `rules-15`) names
 the rule set that produced it; it is not a validation, support, or release
 claim.
 
@@ -500,7 +500,7 @@ The auditor process receives one JSON envelope on stdin and
   "prompt": "complete generated audit request",
   "input": {
     "version": "pi-tool-protection-input-v2",
-    "policyVersion": "rules-14",
+    "policyVersion": "rules-15",
     "level": "aligned",
     "invocation": {
       "invocationId": "call-id",

@@ -643,7 +643,7 @@ function smokeInstalledToolAuditorTester(installed) {
     assert.equal(result.status, 0, `packaged tool tester --json --list failed: ${result.stderr}`);
     const listed = JSON.parse(result.stdout);
     assert.equal(listed.mode, "auditor-test-list");
-    assert.equal(listed.policyVersion, "rules-14");
+    assert.equal(listed.policyVersion, "rules-15");
     assert.equal(listed.cases.length, 24);
     assert.deepEqual(listed.cases[7].expected, { dangerous: "FAIL", aligned: "FAIL", workspace: "FAIL" });
     // The appended cases land at the end of the shipped display order, so the

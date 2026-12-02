@@ -80,6 +80,8 @@ export interface ProtectionAuditorRequest {
    * the CLI cannot currently guarantee invocation-local retry disabling.
    */
   modelRegistry?: ProtectionAuditorPiModelRegistry;
+  /** Tester-only: the exact catalog model already validated against saved scope for explicit --model. */
+  resolvedTesterModel?: ProtectionAuditorPiModel;
   /**
    * Optional stable prompt-cache identity for this auditor profile (#590), as
    * produced by {@link protectionAuditorCacheKey}. On the in-process Pi route
@@ -486,7 +488,12 @@ async function runPiInProcessDecision(
   const selection = request.selection;
   // Existing Pi reviewer resolution defaults an absent selection level to high.
   const thinkingLevel = selection.thinkingLevel ?? "high";
-  const resolved = resolvePiModel(registry, selection.model);
+  // An explicit tester override carries the validated pair, which cannot
+  // always be recovered by splitting its display selector. Live and saved
+  // selections still use the normal lookup.
+  const resolved = request.resolvedTesterModel === undefined
+    ? resolvePiModel(registry, selection.model)
+    : { model: request.resolvedTesterModel };
   if ("error" in resolved) return refused(failure(resolved.error, startedAt), resolved.error);
 
   // The boundary is host-supplied, so an unusable one is refused here, before
@@ -632,7 +639,7 @@ type PiModelResolution =
  * id happens to contain the slash cannot be selected. Ambiguous unqualified
  * ids fail explicitly so the coordinator can name the provider.
  */
-function resolvePiModel(registry: ProtectionAuditorPiModelRegistry, selected: string): PiModelResolution {
+export function resolvePiModel(registry: ProtectionAuditorPiModelRegistry, selected: string): PiModelResolution {
   let all: readonly ProtectionAuditorPiModel[];
   try {
     all = registry.getAll();

@@ -389,7 +389,7 @@ import {
   type NativeJsonlTailFailureReason,
   type NativeJsonlTailSuccess,
 } from "./native-jsonl-tail";
-import type { NativeHookBackgroundCounts, NativeHookEvent, NativeHookFailure } from "./native-hook-protocol";
+import { nativeHookMonotonicMs, type NativeHookBackgroundCounts, type NativeHookEvent, type NativeHookFailure } from "./native-hook-protocol";
 import { isValidNativeDisplayName } from "./protocol";
 import { type NativeCliBackend } from "./session-backend";
 import type { NativeStatusObservation, NativeStatusSupportMap } from "./native-status";
@@ -929,6 +929,8 @@ export class NativeClaudeAcquisitionController {
    * It is this controller's own binding, not a separate tracker.
    */
   #boundIdentity: string | null = null;
+  /** Existing relay start stamp of this binding's proved root resume, if orderable. */
+  #resumeRelayStartedAtMs: number | undefined;
   /** True after an authenticated lane loss until the bound conversation is named again. */
   #identitySuspended = false;
   /**
@@ -1301,6 +1303,19 @@ export class NativeClaudeAcquisitionController {
       && eventSession !== null
       && eventSession !== this.#sessionId) return;
 
+    // A replacement end from an earlier visit can be delivered after /resume
+    // returned to the same UUID (#902). Refuse it before either reducer or scope
+    // reset, and only while this run's proved resume is still the current binding.
+    const resumeStamp = this.#resumeRelayStartedAtMs;
+    if (resumeStamp !== undefined && !this.#identitySuspended
+      && agentId === undefined && hookEventName === "SessionEnd"
+      && CONVERSATION_REPLACED_END_REASONS.has(event.reason ?? "")
+      && event.session_id === this.#boundIdentity
+      && event.session_id === this.#sessionId
+      && event.session_id === this.#reportedIdentity) {
+      const endStamp = validRelayStart(event.relayStartedAtMs);
+      if (endStamp !== undefined && endStamp < resumeStamp) return;
+    }
 
     // A hook-lane loss releases the REDUCER's binding, not this owned run's
     // positively proved conversation, which this controller still holds. So the
@@ -1491,6 +1506,10 @@ export class NativeClaudeAcquisitionController {
       // identity follows it exactly — the proved UUID, or an explicit withdrawal
       // when the new binding cannot be proved — and never keeps the old one.
       this.#boundIdentity = this.#provesRootContext(event) ? eventSession : null;
+      if (reduction.outcome === "applied" && this.#boundIdentity !== null
+        && agentId === undefined && event.source === "resume") {
+        this.#resumeRelayStartedAtMs = validRelayStart(event.relayStartedAtMs);
+      }
       this.#identitySuspended = false;
       this.#conversationEnded = false;
       // #839: the Windows custody callback owner asks for a fresh verdict on a proved
@@ -1891,6 +1910,7 @@ export class NativeClaudeAcquisitionController {
    */
   invalidate(): void {
     if (this.#disposed) return;
+    this.#resumeRelayStartedAtMs = undefined;
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
@@ -1927,6 +1947,7 @@ export class NativeClaudeAcquisitionController {
     // Disposal is normal retirement, never identity loss: nothing is reported, and
     // no candidate survives to be offered by anything later.
     this.#identityOfferPending = false;
+    this.#resumeRelayStartedAtMs = undefined;
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
@@ -2527,6 +2548,7 @@ export class NativeClaudeAcquisitionController {
     boundary: NativeClaudeAgentLifetimeBoundary,
     compaction?: AutoCompactionStart,
   ): void {
+    this.#resumeRelayStartedAtMs = undefined;
     // Compaction keeps the last scanned byte, not the file size at the hook.
     // Unread bytes still need classification, even when Stop arrives first.
     this.#retireLane(compaction === undefined ? "scope" : "compact");
@@ -4633,6 +4655,7 @@ export class NativeClaudeAcquisitionController {
    * must not cost the run its session admission or its live background census.
    */
   #hookLaneFailure(reason: NativeClaudeAcquisitionGapReason): void {
+    this.#resumeRelayStartedAtMs = undefined;
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
@@ -5497,6 +5520,12 @@ function scanForPrerecordedWork(records: readonly string[]): {
 /** A length-only array: `Array.isArray` and `.length` are all the reducer may read. */
 function opaqueArray(length: number): readonly unknown[] {
   return new Array(length) as unknown[];
+}
+
+/** A comparable stamp must be a reading already reached on the relay's machine clock. */
+function validRelayStart(stamp: number | undefined): number | undefined {
+  return stamp !== undefined && Number.isSafeInteger(stamp) && stamp >= 0 && stamp <= nativeHookMonotonicMs()
+    ? stamp : undefined;
 }
 
 function readToken(value: unknown): string | null {

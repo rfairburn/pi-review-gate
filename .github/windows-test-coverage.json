@@ -1377,6 +1377,10 @@
       "triage": "b",
       "reason": "The Windows branch only skips a POSIX mode-bit assertion or a symlink case; the rest is portable."
     },
+    "tests/session-host-roster-main.test.ts": {
+      "triage": "c",
+      "reason": "The Claude roster restart regression exercises a POSIX launch descriptor and real Unix socket; it skips on Windows."
+    },
     "tests/session-host-shortcuts.test.ts": {
       "triage": "b",
       "reason": "The Windows branch only skips a POSIX mode-bit assertion or a symlink case; the rest is portable."

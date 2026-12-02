@@ -15,6 +15,16 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.373]
+
+### Fixed
+
+- **Claude conversation restoration (Refs #902):** a delayed replacement end
+  no longer erases the current conversation from its remembered row when the
+  authenticated relay stamps prove the end predates that row's confirmed resume
+  of the same conversation. Newer or ambiguous replacement ends still withdraw
+  the identity.
+
 ## [0.1.0-dev.372]
 
 ### Tests

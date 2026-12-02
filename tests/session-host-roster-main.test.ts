@@ -3,23 +3,31 @@ import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type { Writable } from "node:stream";
+import { PassThrough, Readable, type Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
+import { normalizeConfig } from "../src/config";
 import type { ComposedHostFrame } from "../src/session-host/compositor";
-import type {
-  InstanceManagerOptions,
-  NativeInstanceView,
-  SessionGeometry,
-  SessionViewerState,
-  SessionViewerUpdate,
-  SessionViewerUpdateResult,
-  ShutdownResult,
-  StopInstanceResult,
+import {
+  InstanceManager,
+  type InstanceManagerOptions,
+  type InstancePty,
+  type InstanceSpawnDescriptor,
+  type NativeInstanceView,
+  type SessionGeometry,
+  type SessionViewerState,
+  type SessionViewerUpdate,
+  type SessionViewerUpdateResult,
+  type ShutdownResult,
+  type StopInstanceResult,
 } from "../src/session-host/instances";
+import { createNativeCliLauncher } from "../src/session-host/native-cli-launch";
+import { NATIVE_HOOK_BOOTSTRAP_ENV, nativeHookMonotonicMs, parseNativeHookBootstrapEnv } from "../src/session-host/native-hook-protocol";
+import { runNativeHookRelay } from "../src/session-host/native-hook-relay";
 import { FakeViewerSeam } from "./session-host-viewer-fakes";
 import type { SessionHostFrameWriterOptions } from "../src/session-host/frame-writer";
-import type { StatusBroker } from "../src/session-host/broker";
+import { createStatusBroker, type StatusBroker } from "../src/session-host/broker";
 import type { ProfilePreparer } from "../src/session-host/profiles";
 import { SidebarController } from "../src/session-host/sidebar";
 import { listSavedSessions, type SavedSessionCatalog } from "../src/session-host/saved-sessions";
@@ -51,8 +59,8 @@ import type { PeerCoordinatorOptions } from "../src/session-host/network/peer-co
  * Focused hermetic Main-level tests for the global sidebar roster (#331 and the
  * mixed local/remote order of #477).
  *
- * Main is driven through the internal `__test.runWithDependencies` seam with a
- * fake manager, but the roster store, exclusive ownership record, and saved
+ * Main is driven through the internal `__test.runWithDependencies` seam (usually
+ * with a fake manager), but the roster store, exclusive ownership record, and saved
  * conversation catalog are the REAL implementations against a fresh temporary
  * Pi agent directory under an owned temporary root outside the checkout. No real
  * user agent data, lock, or saved conversation is ever read, written, or removed.
@@ -2200,9 +2208,9 @@ test("two visible rows naming the same durable slot refuse an ambiguous placemen
 // ---------------------------------------------------------------------------
 
 /** Submit the New form with the first native provider choice selected, once its fresh probe settled. */
-async function submitNativeNew(harness: Harness, workspace: string, cycles = 1): Promise<void> {
+async function submitNativeNew(harness: Harness, workspace: string, cycles = 1, waitForProbe = nextTurn): Promise<void> {
   harness.terminal.emitInput(ENTER); // New session
-  await nextTurn(); // native choices exist only after this form's fresh launch probe
+  await waitForProbe(); // native choices exist only after this form's fresh launch probe
   harness.terminal.emitInput("\x15"); // clear any retained draft
   // The New form draws Host, then Provider, then Workspace: one Shift+Tab from
   // the workspace field lands on the Provider line drawn directly above it.
@@ -2633,6 +2641,192 @@ function loadedRoster(agentDir: string): StoredRoster {
   assert.equal(stored.status, "loaded");
   return stored.status === "loaded" ? stored.roster! : { version: ROSTER_STORE_VERSION, entries: [] };
 }
+
+test("#902 an older Claude replacement end cannot erase the resumed UUID across Main Quit and restore", {
+  skip: process.platform === "win32",
+}, async () => {
+  const root = makeRoot("claude-restore-order");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  const claude = join(root, "claude");
+  const caption = "Synthetic caption";
+  mkdirSync(agentDir);
+  mkdirSync(workspace);
+  writeFileSync(claude, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  // The executable is never run: only the TTY/PTY surfaces and provider input
+  // are synthetic. The real launcher stages hooks and composes exact argv.
+  const launch = createNativeCliLauncher(normalizeConfig({}), { platform: "linux" });
+  const hosts: { harness: Harness; signals: EventEmitter; brokerPath: () => string | undefined }[] = [];
+  async function until(condition: () => boolean, what: string): Promise<void> {
+    const deadline = nativeHookMonotonicMs() + 5000;
+    while (!condition()) {
+      assert.ok(nativeHookMonotonicMs() < deadline, `timed out waiting for ${what}`);
+      await delay(1);
+    }
+  }
+  async function open() {
+    const signals = new EventEmitter();
+    const spawned: InstanceSpawnDescriptor[] = [];
+    const exited = new Set<InstanceSpawnDescriptor>();
+    let manager: InstanceManager | undefined;
+    let probed = false;
+    let brokerPath: string | undefined;
+    const harness = createHarness(agentDir, () => emptyCatalog(agentDir), {
+      stateRoot: tmpdir(), // Broker creates its own short private socket directory.
+      env: { PATH: root, HOME: root, PI_CODING_AGENT_DIR: agentDir },
+    }, {
+      signals,
+      createBroker: async (options) => {
+        const broker = await createStatusBroker(options);
+        brokerPath = broker.socketPath;
+        return broker;
+      },
+      nativeCliHosting: () => ({
+        targets: [{ id: "claude", backend: "claude", label: "Claude Code (default)" }],
+        launch: async (backend, request) => {
+          const descriptor = await launch(backend, request);
+          if (request.nativeHook === undefined) probed = true;
+          return descriptor;
+        },
+      }),
+      createManager: (options) => {
+        assert.equal(options.nativeMcpLane, undefined, "this is the ordinary hook lane, without #839's MCP guard");
+        return manager = new InstanceManager({ ...options, ptyFactory: (descriptor) => {
+          spawned.push(descriptor);
+          let onExit: Parameters<InstancePty["onExit"]>[0] | undefined;
+          return {
+            pid: 780_000 + spawned.length,
+            cols: descriptor.cols, rows: descriptor.rows,
+            onData: () => ({ dispose() {} }),
+            onExit: (listener) => { onExit = listener; return { dispose() { onExit = undefined; } }; },
+            kill: () => { exited.add(descriptor); onExit?.({ exitCode: 0 }); },
+            on() {}, removeListener() {}, write() {}, resize() {}, pause() {}, resume() {},
+          };
+        } });
+      },
+    });
+    hosts.push({ harness, signals, brokerPath: () => brokerPath });
+    await until(() => harness.observer.waitCalls === 1, "Main startup and keyboard negotiation");
+    assert.ok(manager);
+    assert.equal(existsSync(hostOwnershipPath(agentDir)), true, "Main really owns this canonical agent directory");
+    harness.observer.settle(0);
+    return { harness, manager, spawned, exited, waitForProbe: () => until(() => probed, "real Claude launch probe") };
+  }
+  function relay(spawn: InstanceSpawnDescriptor, stdin: Readable) {
+    const bootstrap = spawn.env[NATIVE_HOOK_BOOTSTRAP_ENV];
+    assert.ok(parseNativeHookBootstrapEnv(bootstrap));
+    return runNativeHookRelay({ env: { [NATIVE_HOOK_BOOTSTRAP_ENV]: bootstrap }, stdin, timeouts: { stdinMs: 5000 } });
+  }
+  const hook = (id: string, name: string, fields: Record<string, unknown>) => JSON.stringify({
+    session_id: id, hook_event_name: name, transcript_path: join(root, `${id}.jsonl`), cwd: workspace, ...fields,
+  });
+  async function send(spawn: InstanceSpawnDescriptor, input: string): Promise<void> {
+    assert.deepEqual(await relay(spawn, Readable.from([Buffer.from(input)])), { status: "accepted", delivered: "event" });
+  }
+  function slot(): RosterEntry {
+    const slots = rememberedSlots(loadedRoster(agentDir));
+    assert.equal(slots.length, 1);
+    return slots[0]!;
+  }
+  async function quitOwned(host: Awaited<ReturnType<typeof open>>): Promise<void> {
+    assert.equal(await quit(host.harness), 0, host.harness.reports.join("\n"));
+    assert.equal(existsSync(hostOwnershipPath(agentDir)), false, "settled Quit releases real ownership");
+    for (const spawn of host.spawned) {
+      assert.ok(host.exited.has(spawn), "the owned PTY settled");
+      const bootstrap = parseNativeHookBootstrapEnv(spawn.env[NATIVE_HOOK_BOOTSTRAP_ENV]);
+      assert.ok(bootstrap);
+      assert.equal(existsSync(bootstrap.socketPath), false, "the owned broker endpoint closed");
+      const settings = spawn.args[spawn.args.indexOf("--settings") + 1];
+      assert.ok(spawn.args.includes("--settings") && settings);
+      assert.equal(existsSync(settings), false, "the owned hook artifact was removed");
+    }
+  }
+  const heldEnd = new PassThrough();
+  let pendingEnd: ReturnType<typeof relay> | undefined;
+  try {
+    for (const id of [CLAUDE_UUID, LATER_UUID]) writeFileSync(join(root, `${id}.jsonl`), "");
+    const first = await open();
+    await submitNativeNew(first.harness, workspace, 1, first.waitForProbe);
+    await until(() => first.manager.list().some((view) => view.lifecycle === "alive"
+      && first.harness.sidebar?.activeMainOwnerID === view.id), "owned Claude New row");
+    assert.equal(first.spawned.length, 1);
+    const spawn = first.spawned[0]!;
+    const rowId = first.manager.list()[0]!.id;
+    first.harness.terminal.emitInput(ALT_LEFT);
+    await nextTurn();
+    highlightCard(first.harness, first.harness.sidebar!, "Claude");
+    await nameHighlightedRow(first.harness, caption);
+    const original = slot();
+    assert.equal(original.workspace, realpathSync(workspace));
+    assert.equal(original.displayName, caption);
+    assert.equal(original.nativeConversationId, undefined);
+    await send(spawn, hook(CLAUDE_UUID, "SessionStart", { source: "startup" }));
+    assert.deepEqual(slot(), { ...original, nativeConversationId: CLAUDE_UUID }, "A is proved and saved");
+
+    // Start the real relay now, but hold its stdin until A's newer resume is
+    // proved and saved. Wait for a distinct clock tick, not a receipt-time gap.
+    pendingEnd = relay(spawn, heldEnd);
+    const earlier = nativeHookMonotonicMs();
+    await send(spawn, hook(LATER_UUID, "SessionStart", { source: "resume" }));
+    assert.deepEqual(slot(), { ...original, nativeConversationId: LATER_UUID }, "B is proved in the same slot");
+    await until(() => nativeHookMonotonicMs() > earlier, "strict ordering of the two relay starts");
+    await send(spawn, hook(CLAUDE_UUID, "SessionStart", { source: "resume" }));
+    assert.deepEqual(slot(), { ...original, nativeConversationId: CLAUDE_UUID }, "A is re-proved in the same slot");
+    assert.equal(first.manager.list()[0]!.id, rowId);
+    heldEnd.end(hook(CLAUDE_UUID, "SessionEnd", { reason: "resume" }));
+    assert.deepEqual(await pendingEnd, { status: "accepted", delivered: "event" });
+    const afterEnd = slot();
+    await quitOwned(first);
+    const afterQuit = slot();
+
+    const second = await open();
+    await until(() => second.harness.sidebar?.items.some((item) => item.label === caption
+      && (item.unavailable === true || second.manager.list().some((view) => view.id === item.id && view.lifecycle === "alive"))) === true,
+    "Main restore decision for the same captioned slot");
+    assert.deepEqual({ afterEnd, afterQuit, resumed: second.spawned.map(({ cwd, args }) => ({
+      cwd, resume: args.slice(args.indexOf("--resume"), args.indexOf("--resume") + 2),
+    })) }, {
+      afterEnd: { ...original, nativeConversationId: CLAUDE_UUID },
+      afterQuit: { ...original, nativeConversationId: CLAUDE_UUID },
+      resumed: [{ cwd: original.workspace, resume: ["--resume", CLAUDE_UUID] }],
+    }, "the stale end must not erase A or turn its remembered slot into an unavailable row on restart");
+
+    const restored = second.manager.list()[0]!;
+    const resumeSpawn = second.spawned[0]!;
+    assert.notEqual(restored.id, rowId, "restore belongs to a fresh owned run");
+    assert.equal(restored.label, caption);
+    assert.equal(second.manager.hasProvedNativeConversation(restored.id), false);
+    await send(resumeSpawn, hook(CLAUDE_UUID, "SessionStart", { source: "resume", agent_id: "synthetic-child" }));
+    assert.equal(second.manager.hasProvedNativeConversation(restored.id), false,
+      "an exact UUID and workspace from a non-root resume is not proof");
+    await send(resumeSpawn, hook(CLAUDE_UUID, "SessionStart", { source: "resume" }));
+    assert.equal(second.manager.hasProvedNativeConversation(restored.id), true, "only fresh exact root resume confirms it");
+    assert.deepEqual(slot(), { ...original, nativeConversationId: CLAUDE_UUID });
+
+    const current = nativeHookMonotonicMs();
+    await until(() => nativeHookMonotonicMs() > current, "a genuinely newer end relay start");
+    await send(resumeSpawn, hook(CLAUDE_UUID, "SessionEnd", { reason: "clear" }));
+    assert.deepEqual(slot(), original, "a genuine newer matching replacement end still withdraws A");
+    await quitOwned(second);
+    assert.deepEqual(slot(), original, "Quit does not resurrect the genuinely withdrawn proof");
+  } finally {
+    heldEnd.destroy();
+    await pendingEnd;
+    try {
+      for (const { signals, harness } of hosts) {
+        signals.emit("SIGTERM");
+        await harness.result;
+      }
+      assert.equal(existsSync(hostOwnershipPath(agentDir)), false, "all Main runs released ownership");
+      for (const host of hosts) {
+        const socketPath = host.brokerPath();
+        if (socketPath !== undefined) assert.equal(existsSync(dirname(socketPath)), false, "the broker namespace was removed");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
 
 test("a restart resumes every remembered native conversation exactly, beside Pi, remote placement, captions, and the active entry", async () => {
   const root = makeRoot("native-restore");

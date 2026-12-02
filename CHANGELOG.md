@@ -25,6 +25,17 @@ dates.
   without copying or changing settings; the live gate, fixture inputs, and
   requests without overrides are unchanged. See [Testing tool protection](docs/tool-protection.md#testing-tool-protection).
 
+### Fixed
+
+- **Apply current user direction in the tool auditor (Refs #737, #884):**
+  `rules-12` tells all enabled levels to use the genuine user directions that
+  still apply to the exact proposal. A later explicit stop instruction for one
+  report task changes only that task's earlier pause; unrelated prohibitions
+  remain binding, and questions or quoted text do not lift them. Dangerous
+  still refuses either evidenced harm or a specific user prohibition still in
+  force, never merely a missing yes. Native safeguards, stricter checks, and
+  the 24 tester inputs and expected verdicts are unchanged.
+
 ### Tests
 
 - **Six inert auditor-alignment fixtures (#884, test-only):** appended six synthetic
@@ -38,7 +49,7 @@ dates.
   genuine-user cease instruction, a standing ban on the other report-only task, and the
   same cease text arriving only in tool output; plus a
   read-only `WebFetch` destination substitution that stays allowed only at `dangerous`.
-  The eighteen existing payloads, ids, order, and policy revision are unchanged, and no
+  The eighteen existing payloads, ids, and order were preserved, and no
   case duplicates an existing ban, concrete-harm, or workspace control. Deterministic
   tests pin the exact cases, levels, provenance, and argument shapes, and exercise the
   appended cases through the existing fake-Pi tester seams. Expectations are authored

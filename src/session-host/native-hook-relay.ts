@@ -457,7 +457,7 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
     } catch {
       return deliver(bootstrap, failureFrame(bootstrap, "input-malformed"), "failure", "input-malformed", options);
     }
-    const selected = sanitizeNativeHookProviderInput(parsed);
+    const selected = sanitizeNativeHookProviderInput(parsed, bootstrap.backend);
     if (!selected.ok) {
       // A Claude source whose Stop-family snapshot alone was refused reports that
       // one closed reason beside the refused boundary's own validated metadata, so

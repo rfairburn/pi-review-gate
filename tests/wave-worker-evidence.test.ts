@@ -36,6 +36,20 @@ process.stdin.setEncoding('utf8'); process.stdin.on('data',s=>prompt+=s); proces
  const evidence=JSON.parse(text('evidence.json')); const md=text('evidence.md');
  fs.appendFileSync(process.env.PROOF,JSON.stringify({prompt,evidence,md,request:text('request.md'),patch:text('patch.diff')})+'\n');
  if(process.env.REVIEW_ERROR==='1') { process.exitCode=1; return; }
+ // #831 regression gate: this reviewer only passes a correction once the SAME
+ // verification command and its observed result appear both in the invocation's
+ // evidence.json and in the latest exchange's tool-events.json.
+ if(process.env.REQUIRE_VERIFICATION==='1') {
+   const rd=p=>JSON.parse(fs.readFileSync(p,'utf8'));
+   const ex=path.join(root,'exchanges');
+   const latest=fs.existsSync(ex)?fs.readdirSync(ex).filter(s=>/^\d+$/.test(s)).sort().at(-1):undefined;
+   const exchange=latest?rd(path.join(ex,latest,'tool-events.json')):[];
+   const has=(l,phase,m)=>l.some(e=>e.phase===phase&&String(e.summary).includes(m));
+   const pair=l=>has(l,'tool_call','VERIFY-831-CMD')&&has(l,'tool_result','VERIFY-831-OUT');
+   const asked=Number(review)<=1, ok=!asked&&pair(evidence.events||[])&&pair(exchange);
+   process.stdout.write(JSON.stringify({verdict:ok?'pass':'needs_changes',summary:asked?'VERIFY-831-REQUEST: run the verification command and report the VERIFY-831-OUT marker in your report.':ok?'observed the requested verification command and result':'the retained evidence still lacks the requested verification command and result',findings:[]}));
+   return;
+ }
  const verdict=process.env.REVIEW_NEEDS_CHANGES==='1' && Number(review)<=2 ? 'needs_changes' : 'pass';
  process.stdout.write(JSON.stringify({verdict,summary:'assessed retained evidence',findings:[]}));
 });`;
@@ -81,7 +95,7 @@ async function observedWrite(request: ExecutorRequest, content: string) {
   await writeFile(join(request.cwd, "SCRIPT"), content);
   request.onToolObservation?.({ stage: "end", toolName: "write", toolInput: { path: "SCRIPT", content }, result: "written" });
 }
-async function proof(root: string): Promise<Array<{ prompt: string; md: string; evidence: { events: unknown[]; toolObservationsTruncated?: boolean; externalObservationRevision?: number; candidates: Array<{ path: string; afterSnapshot?: { content?: string } }> }; request: string; patch: string }>> {
+async function proof(root: string): Promise<Array<{ prompt: string; md: string; evidence: { events: unknown[]; toolObservationsTruncated?: boolean; requiresReview?: boolean; externalObservationRevision?: number; candidates: Array<{ path: string; baseline?: string; afterSnapshot?: { content?: string } }> }; request: string; patch: string }>> {
   return (await readFile(join(root, "proof.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
 }
 
@@ -197,12 +211,122 @@ test("full event ledger still invokes a second actual reviewer for a new unknown
     const invocations = await proof(f.root);
     assert.equal(invocations.length, 2, "the real reviewer child must run again, not an empty shared-gate result");
     assert.equal(invocations[0]!.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
-    assert.deepEqual(invocations[1]!.evidence.events, invocations[0]!.evidence.events, "no synthetic events or replayed observations");
+    // #831: the execute ledger now rolls inside the same admitted window
+    // instead of freezing at the first 200 events. The second review still
+    // carries exactly the admitted count — no enlarged cap and no synthetic or
+    // replayed event — with the oldest attribution-free observation replaced by
+    // the genuinely new observation rather than discarded.
+    const rolling = invocations[1]!.evidence.events as Array<{ sequence: number; phase: string; summary: string; candidatePaths: string[] }>;
+    assert.equal(rolling.length, MAX_OBSERVED_TOOL_EVENTS, "the admitted event count never grows across cycles");
+    assert.equal(rolling[0]!.sequence, 1, "the oldest attribution-bearing observation is retained");
+    assert.equal(rolling.some(event => event.sequence === 3), false, "the oldest attribution-free observation is evicted first");
+    assert.equal(rolling.at(-1)!.sequence, MAX_OBSERVED_TOOL_EVENTS + 1, "the new observation is retained, not discarded");
+    assert.ok(rolling.every((event, index) => index === 0 || event.sequence > rolling[index - 1]!.sequence), "retained events stay ordered across the gap");
     assert.equal(invocations[1]!.evidence.toolObservationsTruncated, true);
     assert.match(invocations[1]!.md, /additional observations were omitted/);
     assert.equal(invocations[1]!.evidence.candidates.find(candidate => candidate.path === "SCRIPT")?.afterSnapshot?.content, "SCRIPT-FULL-LEDGER\n");
   } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
 });
+
+// #831: production-path regression. A real isolated wave-worker lifecycle, a
+// real structured adapter callback feeding the real recorder, and the real
+// generic reviewer child consuming the generated bundle. Exchange 1 fills the
+// admitted 200-event window exactly; the correction then runs a real local
+// deterministic verification child and reports it as an observed command and
+// result. The reviewer only passes once it sees that current pair.
+// `attribution` saturates the earlier window with path-bearing observations, so
+// the correction's own command is the only attribution-free event in the ledger:
+// eviction must still come from the earlier exchange, never from the current one.
+for (const prior of ["filler", "attribution"] as const) {
+test(`isolated execute correction gets its own recent evidence after the first exchange fills the event window: ${prior} prior events`, async () => {
+  const f = await fixture();
+  try {
+    const cfg = config(f.root);
+    cfg.externalAgents!.reviewer!.review!.env = { PROOF: join(f.root, "proof.jsonl"), REQUIRE_VERIFICATION: "1" };
+    const adapter = installAdapter(async (request, turn) => {
+      assert.ok(turn <= 3, "the corrected worker must settle without a review loop");
+      if (turn === 1) {
+        await observedWrite(request, "SCRIPT-831\n");
+        // Exactly fill the admitted window.
+        for (let index = 2; index < MAX_OBSERVED_TOOL_EVENTS; index++) {
+          request.onToolObservation?.(prior === "filler"
+            ? { stage: "start", toolName: "opaque", toolInput: {} }
+            : { stage: "start", toolName: "write", toolInput: { path: "SCRIPT" } });
+        }
+      }
+      if (turn === 2) {
+        // Real local deterministic verification child: it reads SCRIPT, asserts
+        // its actual bytes, and only then prints the expected marker.
+        const verifyScript = "const t=require('node:fs').readFileSync('SCRIPT','utf8');"
+          + "if(t!=='SCRIPT-831\\n'){process.stderr.write('SCRIPT-831-MISMATCH');process.exit(1);}"
+          + "process.stdout.write(process.env.VERIFY_OUT)";
+        const command = `node -e ${JSON.stringify(verifyScript)} # VERIFY-831-CMD`;
+        request.onToolObservation?.({ stage: "start", toolName: "bash", toolInput: { command }, observationId: "verify-831" });
+        const verification = await exec(process.execPath, ["-e", verifyScript], {
+          cwd: request.cwd, env: { ...process.env, VERIFY_OUT: "VERIFY-831-OUT" },
+        });
+        request.onToolObservation?.({
+          stage: "end", toolName: "bash", toolInput: { command }, observationId: "verify-831",
+          result: `${verification.stdout} verified; token: VERIFY-831-SECRET`, isError: false,
+        });
+      }
+    });
+    const result = await runWaveWorkerLifecycle({ ...f, sourceRoot: f.source, taskId: "observed", task: { ...task, reviewEvidencePolicy: { scope: "worktree", toolOnly: true, snapshotFailureFallback: false } }, config: cfg, maxCorrectionCycles: 1 });
+    assert.equal(result.status, "accepted", `${result.status}: ${result.error ?? result.summary}`);
+    assert.equal(adapter.turns(), 3);
+    assert.deepEqual(result.reviewCycles.map(cycle => cycle.verdict), ["needs_changes", "pass"]);
+    assert.match(result.reviewCycles[0]!.reviewOutput.result!.summary, /VERIFY-831-REQUEST/);
+    const invocations = await proof(f.root);
+    assert.equal(invocations.length, 2, "the actual reviewer child assessed the correction bundle");
+    // Neither bundle exceeds the shared admitted count.
+    assert.equal(invocations[0]!.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
+    assert.equal(invocations[1]!.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS, "the correction bundle never exceeds the admitted event limit");
+    const events = invocations[1]!.evidence.events as Array<{ sequence: number; phase: string; summary: string; adapter?: string; observationId?: string; candidatePaths: string[] }>;
+    // The correction's own command AND result reached the reviewer, in order,
+    // with their provenance, and earlier attribution survived in the same slots.
+    const call = events.find(event => event.phase === "tool_call" && event.summary.includes("VERIFY-831-CMD"));
+    const out = events.find(event => event.phase === "tool_result" && event.summary.includes("VERIFY-831-OUT"));
+    assert.ok(call && out, "the reviewer bundle carries the current verification command and result");
+    assert.ok(call!.sequence < out!.sequence);
+    assert.equal(call!.observationId, "verify-831");
+    assert.equal(out!.observationId, call!.observationId, "the retained pair keeps one observed call identity");
+    assert.ok(events.every(event => event.adapter !== undefined), "retained events keep their adapter provenance");
+    assert.ok(events.every((event, index) => index === 0 || event.sequence > events[index - 1]!.sequence), "chronological order is retained");
+    assert.ok(events.some(event => event.candidatePaths.includes("SCRIPT")), "earlier attribution stays available");
+    // Eviction always came from the earlier exchange: the correction's own
+    // command and result are the newest retained pair in both shapes.
+    const sequences = events.map(event => event.sequence);
+    assert.deepEqual(sequences.slice(-2), [MAX_OBSERVED_TOOL_EVENTS + 1, MAX_OBSERVED_TOOL_EVENTS + 2], "the current exchange's command and result both survive");
+    if (prior === "filler") {
+      assert.equal(sequences[0], 1, "the oldest attribution-bearing observation survives");
+      assert.equal(sequences.includes(3), false, "the oldest attribution-free observation is evicted first");
+    } else {
+      assert.equal(sequences[0], 3, "earlier observations are evicted oldest-first even when every one of them carries attribution");
+      assert.equal(sequences.includes(1) || sequences.includes(2), false);
+    }
+    // Candidate prestate/after-state policy is unchanged for that attribution.
+    const script = invocations[1]!.evidence.candidates.find(candidate => candidate.path === "SCRIPT");
+    assert.equal(script?.baseline, "unverified");
+    assert.equal(script?.afterSnapshot?.content, "SCRIPT-831\n");
+    // Redaction is unchanged on the newly retained evidence.
+    const bundle = `${JSON.stringify(invocations[1]!.evidence)}\n${invocations[1]!.md}`;
+    assert.doesNotMatch(bundle, /VERIFY-831-SECRET/);
+    assert.match(bundle, /\[REDACTED\]/);
+    // Sticky truncation, its current wording, and the per-overflow revision.
+    assert.equal(invocations[1]!.evidence.toolObservationsTruncated, true);
+    assert.equal(invocations[1]!.evidence.requiresReview, true, "the correction bundle still requires review");
+    assert.match(invocations[1]!.md, /additional observations were omitted/);
+    assert.ok(result.reviewCycles[1]!.externalObservationRevision! > result.reviewCycles[0]!.externalObservationRevision!);
+    // The durable ledger stays bounded and strictly ordered with gaps.
+    const durable = JSON.parse(await readFile(join(f.artifactDir, "observed-tool-evidence.json"), "utf8")) as { events: Array<{ sequence: number }>; nextSequence: number; requiresReview: boolean; toolObservationsTruncated: boolean };
+    assert.equal(durable.events.length, MAX_OBSERVED_TOOL_EVENTS);
+    assert.equal(durable.requiresReview, true);
+    assert.equal(durable.toolObservationsTruncated, true);
+    assert.ok(durable.events.every((event, index) => index === 0 || event.sequence > durable.events[index - 1]!.sequence));
+    assert.ok(durable.events.at(-1)!.sequence < durable.nextSequence);
+  } finally { mock.restoreAll(); await rm(f.root, { recursive: true, force: true }); }
+});
+}
 
 test("tool-only re-reviews an observed SCRIPT restoration even when the normalized candidate returns to base", async () => {
   const f = await fixture();

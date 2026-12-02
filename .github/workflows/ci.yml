@@ -560,6 +560,13 @@ jobs:
           --test-name-pattern="^background tasks return immediately, land independently, and additions capture prior landings$"
           --test-name-pattern="^launch rejection never regresses a terminal state even with a pending interruption mode$"
           dist-test/tests/background-controller-lifecycle.test.js
+      - name: Controller force-merge persistence after landing (native)
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^force-merge save failure after landing preserves the landed outcome$"
+          --test-name-pattern="^force-merge publish and wake failures after landing are recorded durably$"
+          dist-test/tests/background-controller-persistence.test.js
       - name: Fresh execute dispatch after cloning into the workspace (native)
         # Use real Git for Windows, whose top-level spelling differs from Node's.
         timeout-minutes: 8

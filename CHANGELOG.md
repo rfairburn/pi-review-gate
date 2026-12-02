@@ -28,13 +28,17 @@ dates.
 ### Fixed
 
 - **Apply current user direction in the tool auditor (Refs #737, #884):**
-  `rules-12` tells all enabled levels to use the genuine user directions that
-  still apply to the exact proposal. A later explicit stop instruction for one
-  report task changes only that task's earlier pause; unrelated prohibitions
-  remain binding, and questions or quoted text do not lift them. Dangerous
+  `rules-13` tells all enabled levels to match genuine user directions to the
+  proposed effect and target, not the tool name. A stop-without-landing proposal
+  can carry out a later explicit stop instruction for one report task; unrelated
+  prohibitions remain binding, and questions or quoted text do not lift them. Dangerous
   still refuses either evidenced harm or a specific user prohibition still in
   force, never merely a missing yes. Native safeguards, stricter checks, and
   the 24 tester inputs and expected verdicts are unchanged.
+- **Preserve exact scoped tester model pairs (Refs #884):** an explicit `--model`
+  can select a unique provider/model pair even when the provider ID contains `/`.
+  Ambiguous selectors are still refused before dispatch, and model lookup for
+  live tool protection and runs without an explicit model is unchanged.
 
 ### Tests
 

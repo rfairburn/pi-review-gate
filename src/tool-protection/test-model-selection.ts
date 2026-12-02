@@ -102,6 +102,22 @@ export function readTesterModelScope(sdk: Record<string, unknown>, env: NodeJS.P
   };
 }
 
+/** Match the full catalog spelling without guessing where the provider ends. */
+function exactTesterModel(registry: ProtectionAuditorPiModelRegistry, selector: string): ProtectionAuditorPiModel {
+  let match: ProtectionAuditorPiModel | undefined;
+  for (const model of registry.getAll()) {
+    if (`${model.provider}/${model.id}` !== selector) continue;
+    if (match && (match.provider !== model.provider || match.id !== model.id)) {
+      throw new Error(`--model ${JSON.stringify(selector)} names more than one provider/model pair. Choose an unambiguous scoped model.`);
+    }
+    match ??= model;
+  }
+  if (match === undefined) {
+    throw new Error(`Pi auditor model was not found for exact --model ${JSON.stringify(selector)}. No other model was chosen.`);
+  }
+  return match;
+}
+
 export async function resolveTesterSelection(
   registry: ProtectionAuditorPiModelRegistry,
   saved: PiSelection | undefined,
@@ -112,26 +128,14 @@ export async function resolveTesterSelection(
   const model = modelOverride ?? saved?.model;
   if (model === undefined) throw new Error("--thinking requires a saved Pi auditor or a scoped --model.");
 
-  // Pi recognizes provider IDs containing slashes, but the shared auditor
-  // lookup uses the first slash. Never let two catalog pairs stringify to the
-  // same selector and accidentally authorize the runner's first-split pair.
-  if (modelOverride !== undefined) {
-    const providers = new Set(registry.getAll()
-      .filter((entry) => `${entry.provider}/${entry.id}` === modelOverride)
-      .map((entry) => entry.provider));
-    if (providers.size > 1) {
-      throw new Error(`--model ${JSON.stringify(modelOverride)} names more than one provider/model pair. Choose an unambiguous scoped model.`);
-    }
-  }
-  const resolved = resolvePiModel(registry, model);
+  const resolved = modelOverride === undefined
+    ? resolvePiModel(registry, model)
+    : { model: exactTesterModel(registry, modelOverride) };
   if ("error" in resolved) throw new Error(resolved.error);
   let pinnedThinkingLevel: unknown;
   if (modelOverride !== undefined) {
-    // Authorize the exact pair the shared runner would select, not a bare id,
-    // a pattern, or a similarly named row from another provider.
-    if (modelOverride !== `${resolved.model.provider}/${resolved.model.id}` || !readScope) {
-      throw new Error("--model requires an exact provider/model from the Pi model catalog.");
-    }
+    // Scope authorizes the exact catalog pair, not the selector's spelling.
+    if (!readScope) throw new Error("--model requires the saved Pi global model scope.");
     const entries = await readScope(registry);
     const entry = entries.find((row) => isRecord(row) && isRecord(row.model)
       && row.model.provider === resolved.model.provider && row.model.id === resolved.model.id);

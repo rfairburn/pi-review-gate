@@ -621,6 +621,7 @@ export async function runToolProtectionTestCli(
             timeoutMs: settings.timeoutMs,
             cacheKey: protectionAuditorCacheKey(testerCacheScope, selection.model, level),
             modelRegistry: dispatchRegistry,
+            ...(options.model === undefined || override === undefined ? {} : { resolvedTesterModel: override.model }),
             signal: controller.signal,
             observe: (value) => { observation = value; terminalUsage = terminalUsageOf(value); },
           });

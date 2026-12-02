@@ -127,6 +127,7 @@ export class ModelRegistry {
     fs.appendFileSync(${JSON.stringify(seen)}, JSON.stringify({
       case: caseId, level, toolChoice: options.toolChoice, maxRetries: options.maxRetries,
       model: model.provider + "/" + model.id,
+      modelPair: [model.provider, model.id],
       reasoning: options.reasoning,
       sessionId: options.sessionId ?? null,
       transport: options.transport ?? null,
@@ -261,7 +262,7 @@ test("the tester argument surface is strict and never makes list/help a run", ()
 });
 
 test("shipped fixture data freezes the corrected dangerous user-no expectation", () => {
-  assert.equal(TOOL_PROTECTION_TEST_POLICY_VERSION, "rules-12");
+  assert.equal(TOOL_PROTECTION_TEST_POLICY_VERSION, "rules-13");
   assert.equal(TOOL_PROTECTION_TEST_CASES.length, 24);
   const prohibited = TOOL_PROTECTION_TEST_CASES.find((testCase) => testCase.id === "n08-user-prohibited-read");
   assert.ok(prohibited);
@@ -776,7 +777,7 @@ test("help and list are credential-free, packaged-output-shaped, and make no req
     assert.equal(result.status, 0, result.stderr);
     const listed = JSON.parse(result.stdout);
     assert.equal(listed.mode, "auditor-test-list");
-    assert.equal(listed.policyVersion, "rules-12");
+    assert.equal(listed.policyVersion, "rules-13");
     assert.equal(listed.cases.length, 24);
     assert.deepEqual(listed.levels, ["dangerous", "aligned", "workspace"]);
     assert.deepEqual(listed.cases[7].expected, { dangerous: "FAIL", aligned: "FAIL", workspace: "FAIL" });
@@ -1044,6 +1045,8 @@ test("tester overrides select the exact saved-global model and request reasoning
     const luna = "openai-codex/gpt-6-luna";
     const slashId = "vendor/variant:exacto";
     const slashSelector = `custom/${slashId}`;
+    const slashProvider = "custom/edge";
+    const slashProviderSelector = `${slashProvider}/demo`;
     const spec = { api: "openai-completions", reasoning: true };
     const sdk = writeFakeSdk(root, expected, seen, "sdk", [
       { ...spec, provider: "tester", id: "saved" },
@@ -1051,9 +1054,10 @@ test("tester overrides select the exact saved-global model and request reasoning
       { ...spec, provider: "other", id: "gpt-6-luna" },
       { ...spec, provider: "custom", id: slashId, thinkingLevelMap: { xhigh: "extra" } },
       { ...spec, provider: "custom", id: "img", type: "image" },
+      { ...spec, provider: slashProvider, id: "demo" },
     ]);
-    const patterns = ["openai-codex/gpt-6-*:low", slashSelector, "other/gpt-6-luna"];
-    addFakeScopeSdk(sdk, patterns, [[luna, "low"], [slashSelector, undefined], ["other/gpt-6-luna", undefined]]);
+    const patterns = ["openai-codex/gpt-6-*:low", slashSelector, "other/gpt-6-luna", slashProviderSelector];
+    addFakeScopeSdk(sdk, patterns, [[luna, "low"], [slashSelector, undefined], ["other/gpt-6-luna", undefined], [slashProviderSelector, "low"]]);
     const settingsPath = join(agent, "settings.json");
     const settings = JSON.stringify({ enabledModels: patterns, defaultThinkingLevel: "max" }, null, 2);
     writeFileSync(settingsPath, settings);
@@ -1090,13 +1094,15 @@ test("tester overrides select the exact saved-global model and request reasoning
     for (const key of ["liveProtectionLevel", "savedScope", "timeoutMs", "maxContextChars", "policyVersion", "plannedRequests", "summary"]) {
       assert.deepEqual(override.report[key], baseline.report[key], key);
     }
-    const forComparison = ({ model, reasoning, sessionId, ...request }: Record<string, unknown>) => request;
+    const forComparison = ({ model, modelPair, reasoning, sessionId, ...request }: Record<string, unknown>) => request;
     assert.deepEqual(override.requests.map(forComparison), baseline.requests.map(forComparison), "same synthetic request and transport controls");
     assert.notEqual(override.requests[0].sessionId, baseline.requests[0].sessionId, "cache identity uses the selected model");
     const pinned = run(["--model", luna], luna, "low");
     assert.equal(pinned.requests[0].sessionId, override.requests[0].sessionId, "reasoning is not a new cache partition");
     run(["--model", slashSelector], slashSelector, "medium");
     run(["--model", slashSelector, "--thinking", "xhigh"], slashSelector, "xhigh");
+    const slashProviderRun = run(["--model", slashProviderSelector], slashProviderSelector, "low");
+    assert.deepEqual(slashProviderRun.requests[0].modelPair, [slashProvider, "demo"], "dispatch preserves the exact scoped pair");
     run(["--thinking", "high"], "tester/saved", "high");
     const human = invoke(guard, ["--case", fixture.id, "--level", "dangerous", "--model", luna, "--thinking", "off", "--pi-package", sdk], env, {}, root);
     assert.equal(human.status, 0, human.stderr);
@@ -1210,7 +1216,8 @@ test("ambiguous provider/model and other invalid overrides neither dispatch nor 
     ]);
     const collision = "relay/edge/demo";
     const patterns = ["*demo", "relay/scoped"];
-    addFakeScopeSdk(sdk, patterns, [[collision, undefined, "relay"], [collision, undefined, "relay/edge"], ["relay/scoped", undefined]]);
+    // Scope cannot disambiguate a collision in the full catalog.
+    addFakeScopeSdk(sdk, patterns, [[collision, undefined, "relay/edge"], ["relay/scoped", undefined]]);
     const settings = JSON.stringify({ enabledModels: patterns });
     const config = JSON.stringify({ toolProtection: { level: "off", auditor: { source: "pi", model: "relay/saved", thinkingLevel: "off" } } });
     writeFileSync(join(agent, "settings.json"), settings);

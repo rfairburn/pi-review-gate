@@ -79,8 +79,21 @@
       ]
     },
     "tests/background-controller-persistence.test.ts": {
-      "triage": "b",
-      "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
+      "triage": "a",
+      "reason": "The force-merge persistence cases launch and interrupt real Node executors on native Windows, then verify exact landed bytes and durable outcomes despite post-landing faults.",
+      "nativeCases": [
+        "force-merge save failure after landing preserves the landed outcome",
+        "force-merge publish and wake failures after landing are recorded durably"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^force-merge save failure after landing preserves the landed outcome$",
+            "^force-merge publish and wake failures after landing are recorded durably$"
+          ]
+        }
+      ]
     },
     "tests/background-controller-recovery-effect-guard.test.ts": {
       "triage": "b",

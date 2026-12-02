@@ -242,16 +242,10 @@ export class OwnedPtyRun {
    * teardown time: the containment probe calls this directly to exercise the
    * pre-output route instead of waiting for a window that closes in milliseconds.
    */
-  closeOwnedSession(t: TestContext): void {
+  closeOwnedSession(t: Pick<TestContext, "diagnostic">): void {
     const child = this.child;
     if (!child) return;
-    if (this.sawOutput) {
-      // The terminal is ready, so this public no-signal close runs immediately.
-      child.kill();
-      return;
-    }
-    // Before the first byte the public close waits for a data event that never comes,
-    // so the session captured at spawn is closed through that same captured identity.
+    // Readiness changes how the close runs, not which session this run owns.
     const captured = this.bundledClose;
     if (captured === undefined || !bundledCloseIntact(child, captured)) {
       // The handle no longer is what this run captured, so nothing is called on it.
@@ -259,6 +253,12 @@ export class OwnedPtyRun {
       t.diagnostic("the owned bundled-ConPTY close could not be revalidated against the live handle, so nothing was called");
       return;
     }
+    if (this.sawOutput) {
+      // The terminal is ready, so this public no-signal close runs immediately.
+      child.kill();
+      return;
+    }
+    // Before the first byte the public close queues, so close the captured session directly.
     captured.kill.call(captured.agent);
   }
 

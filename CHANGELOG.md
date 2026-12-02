@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.370]
+## [0.1.0-dev.371]
 
 ### Tests
 
@@ -25,6 +25,16 @@ dates.
   verify that the checks settle before the timeout wins, both children close,
   and the newly created after-checkpoint pin is released. Product behavior is
   unchanged.
+
+## [0.1.0-dev.370]
+
+### Tests
+
+- **Codex research lifecycle on native Windows (#833):** the fake JSON-RPC
+  app-server runs through host Node from the captured worker checkout. Windows
+  CI checks that clean and long reports arrive, accidental writes are
+  quarantined without landing, and explicit continuation and restore still
+  work. POSIX launch and product behavior are unchanged.
 
 ## [0.1.0-dev.369]
 

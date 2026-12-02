@@ -20,7 +20,10 @@
     "tests/android-native-acceptance-child-resize.test.ts": {
       "triage": "a",
       "reason": "The real PTY resize and owned-child teardown exercise the pinned Windows ConPTY implementation and its native exit notification.",
-      "nativeCases": ["the owned child repaints its own TTY when the real PTY resizes"],
+      "nativeCases": [
+        "the owned child repaints its own TTY when the real PTY resizes",
+        "Windows resize fixture revalidates owned ConPTY before either close route"
+      ],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/application-command.test.ts": {

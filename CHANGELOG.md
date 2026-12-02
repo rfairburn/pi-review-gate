@@ -15,6 +15,15 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.366]
+
+### Tests
+
+- **Android resize fixture ConPTY ownership (#889):** both Windows escalation
+  paths revalidate the captured terminal identity before closing. The regression
+  test checks that a missing or replaced capture refuses both paths and that an
+  intact capture keeps the existing close route. No product behavior changed.
+
 ## [0.1.0-dev.365]
 
 ### Tests

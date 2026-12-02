@@ -75,6 +75,12 @@ export interface NativeJsonlTailOptions {
   readonly maxLineBytes?: number;
   /** When supplied, a mismatch on the opened file's identity fails the read. */
   readonly expectIdentity?: NativeJsonlFileIdentity;
+  /** Report the verified handle size before reading or closing it. */
+  readonly onFileSize?: (identity: NativeJsonlFileIdentity, size: number) => void;
+  /** Report a source failure without waiting for descriptor cleanup. */
+  readonly onReadFailure?: (reason: NativeJsonlTailFailureReason) => void;
+  /** Observe a completed window before descriptor cleanup, without committing it. */
+  readonly onWindow?: (window: NativeJsonlTailSuccess) => void;
 }
 
 export interface NativeJsonlTailSuccess {
@@ -145,8 +151,24 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
   if (!Number.isSafeInteger(options.from) || options.from < 0) {
     throw new RangeError("native JSONL tail from must be a non-negative safe integer");
   }
+  const fail = (reason: NativeJsonlTailFailureReason): NativeJsonlTailRead => {
+    try {
+      options.onReadFailure?.(reason);
+    } catch {
+      // Observation cannot alter the failure or interrupt cleanup.
+    }
+    return { ok: false, reason };
+  };
+  const complete = (window: NativeJsonlTailSuccess): NativeJsonlTailSuccess => {
+    try {
+      options.onWindow?.(window);
+    } catch {
+      // Observation cannot alter the result or interrupt cleanup.
+    }
+    return window;
+  };
   if (typeof options.path !== "string" || options.path.length === 0 || !isAbsolute(options.path)) {
-    return { ok: false, reason: "path-not-absolute" };
+    return fail("path-not-absolute");
   }
 
   let handle: FileHandle | undefined;
@@ -154,14 +176,15 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
     // No-follow: a swapped symlink is refused at open (ELOOP), not read through.
     handle = await fsPromises.open(options.path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     const stats = await handle.stat();
-    if (!stats.isFile()) return { ok: false, reason: "not-a-regular-file" };
+    if (!stats.isFile()) return fail("not-a-regular-file");
     const identity: NativeJsonlFileIdentity = { dev: stats.dev, ino: stats.ino };
     if (options.expectIdentity !== undefined
       && (options.expectIdentity.dev !== identity.dev || options.expectIdentity.ino !== identity.ino)) {
-      return { ok: false, reason: "identity-changed" };
+      return fail("identity-changed");
     }
     const fileSize = stats.size;
-    if (fileSize < options.from) return { ok: false, reason: "truncated" };
+    options.onFileSize?.(identity, fileSize);
+    if (fileSize < options.from) return fail("truncated");
 
     const windowStart = Math.max(options.from, fileSize - maxBytes);
     const length = fileSize - windowStart;
@@ -172,7 +195,7 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
       if (chunk.bytesRead === 0) break;
       read += chunk.bytesRead;
     }
-    if (read < length) return { ok: false, reason: "truncated" };
+    if (read < length) return fail("truncated");
 
     // Boundary verification: read the single byte just before the window through
     // this same handle. Only a line separator there proves the window starts on a
@@ -191,7 +214,7 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
     if (!boundaryAtWindowStart) {
       const firstSeparator = buffer.indexOf(0x0a);
       if (firstSeparator < 0) {
-        return {
+        return complete({
           ok: true,
           identity,
           fileSize,
@@ -204,7 +227,7 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
           trailingPartial: buffer.length > 0,
           records: [],
           oversizedLines: 0,
-        };
+        });
       }
       droppedLeadingPartial = firstSeparator > 0;
       cursor = firstSeparator + 1;
@@ -231,7 +254,7 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
     }
     const trailingPartial = consumed < buffer.length;
     // `consumed` is exactly the offset the caller may resume from.
-    return {
+    return complete({
       ok: true,
       identity,
       fileSize,
@@ -244,9 +267,9 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
       trailingPartial,
       records,
       oversizedLines,
-    };
+    });
   } catch (error) {
-    return { ok: false, reason: mapOpenError(error) };
+    return fail(mapOpenError(error));
   } finally {
     if (handle !== undefined) {
       try {

@@ -387,6 +387,7 @@ import {
   readNativeJsonlTail,
   type NativeJsonlFileIdentity,
   type NativeJsonlTailFailureReason,
+  type NativeJsonlTailSuccess,
 } from "./native-jsonl-tail";
 import type { NativeHookBackgroundCounts, NativeHookEvent, NativeHookFailure } from "./native-hook-protocol";
 import { isValidNativeDisplayName } from "./protocol";
@@ -574,9 +575,33 @@ interface NativeChildTranscriptLane {
   readAgain: boolean;
 }
 
+/** One-shot evidence tied to the current root binding, cursor and file identity. */
+type AutoCompactionMatch = {
+  readonly stage: "pre-start" | "boundary" | "summary" | "monitor";
+  /** Optional correlation for the one pending PreCompact, never a turn binding. */
+  readonly prePromptId?: string;
+  /** Earlier compact rows belong to history, not to this attempt. */
+  readonly preOffset: number;
+  /** Largest file size observed while this evidence was live. */
+  readonly size: number;
+};
+
+/** A proved start on the existing transcript binding. */
+type AutoCompactionStart = {
+  readonly preOffset: number;
+  readonly startOffset: number;
+};
+
+/** One same-binding record: an active match, a retired size floor, or known lost coverage. */
+type AutoCompaction = AutoCompactionMatch
+  | { readonly stage: "floor"; readonly size: number; readonly retiredMatch?: true }
+  | { readonly stage: "gap"; readonly unreported?: NativeClaudeAcquisitionGapReason };
+
 /** One whole-window classification pass. Nothing is applied until it completes. */
 interface WindowScan {
   readonly malformed: number;
+  readonly compaction: AutoCompactionMatch["stage"] | null;
+  readonly contradictsCompaction: boolean;
   /** True when the window carried a structured native task/launch transition. */
   readonly transition: boolean;
   /**
@@ -1120,8 +1145,12 @@ export class NativeClaudeAcquisitionController {
    * root-work hooks), a `StopFailure`/`SessionEnd`, or a persisted root prompt.
    */
   #terminalVerdict: "ended" | "continues" | null = null;
-  /** True while a Ready READ FROM THIS FILE is published and still defensible. */
-  #readyPublished = false;
+  /** Never stores status: the reducer owns the foreground and its origin. */
+  #autoCompaction: AutoCompaction | null = null;
+  /** Compact-start size on the bound file, independent of the foreground match. */
+  #compactStartOffset: number | null = null;
+  /** A prompt scanned without its hook prevents a later carry of the old foreground. */
+  #compactionPromptSeen = false;
   /** One pending fresh-start corroboration read, or null. */
   #freshProbe: FreshStartProbe | null = null;
   /**
@@ -1227,6 +1256,8 @@ export class NativeClaudeAcquisitionController {
   #acceptHook(event: NativeHookEvent, rejectedBackgroundSnapshot: boolean, reconfirmRootStartIdentity = false): void {
     if (this.#disposed) return;
     if (!isRecord(event) || event.backend !== this.#backend) return;
+    // This observation-only event is not conversation or launch-baseline proof.
+    if (this.#restoreAwaitingProof && event.hook_event_name === "PreCompact") return;
 
     // A restored run admits nothing until its own authenticated root resume of the
     // expected conversation, in the selected workspace, has arrived. Everything
@@ -1318,6 +1349,78 @@ export class NativeClaudeAcquisitionController {
       if (settledRequestId !== null && this.#settledChildRequests.has(settledRequestId)) return;
     }
 
+    // PreCompact observes the existing scope only: it cannot adopt or rebind it,
+    // reconfirm identity, or enter the foreground/input/membership reducers.
+    if (hookEventName === "PreCompact") {
+      if (agentId !== undefined || eventSession === null || eventSession !== this.#sessionId) return;
+      const prePromptId = readToken(event.prompt_id);
+      const pending = this.#autoCompaction;
+      const unreported = pending?.stage === "gap" ? pending.unreported : undefined;
+      // A replay cannot move the match's offsets, but can disprove continuity.
+      if (pending?.stage === "pre-start" && event.trigger === "auto" && nextPath !== null && nextPath === this.#transcriptPath
+        && (pending.prePromptId ?? null) === prePromptId) {
+        const bound = this.#compactionFile(pending.size);
+        if ("gap" in bound) this.#transcriptFailure(bound.gap, true);
+        else {
+          this.#noteCompactionSize(bound.stats, bound.stats.size);
+          void this.#readTail();
+        }
+        return;
+      }
+      // Do not re-arm a replay while the matched boundary is still monitored.
+      if ((pending === null || pending.stage === "pre-start" || pending.stage === "floor" || unreported !== undefined)
+        && event.trigger === "auto" && nextPath !== null && nextPath === this.#transcriptPath && this.#armed === null
+        && Number.isFinite(this.#foregroundFloor)
+        && this.#reducer.canMatchCompaction(eventSession, prePromptId, this.#compactionPromptSeen)) {
+        if (pending?.stage === "gap") {
+          if (unreported !== undefined) this.#transcriptFailure(unreported, true);
+          return;
+        }
+        // The size floor belongs to the bound file, not to the optional prompt ID.
+        // Keep both the root-work and pending compaction observations on re-arm.
+        const bound = this.#compactionFile(Math.max(this.#foregroundFloor, pending?.size ?? 0));
+        if ("stats" in bound) {
+          this.#autoCompaction = {
+            stage: "pre-start",
+            ...(prePromptId === null ? {} : { prePromptId }),
+            preOffset: bound.stats.size,
+            size: bound.stats.size,
+          };
+        } else if (pending?.stage === "pre-start" || (pending?.stage === "floor" && pending.retiredMatch)) {
+          this.#transcriptFailure(bound.gap, true);
+          return;
+        } else if (this.#identity !== null) {
+          // Regrowth cannot make a failed check of the established file fresh.
+          this.#autoCompaction = { stage: "gap" };
+        }
+      } else if (pending?.stage === "pre-start") {
+        this.#retireCompactionMatch();
+      }
+      this.#syncWatcher();
+      if (this.#shouldRead()) void this.#readTail();
+      return;
+    }
+
+    let compaction: AutoCompactionStart | undefined;
+    const compactSession = agentId === undefined && hookEventName === "SessionStart" && event.source === "compact"
+      && eventSession === this.#sessionId && nextPath !== null && nextPath === this.#transcriptPath
+      ? eventSession : null;
+    // An observed newer prompt defeats continuity independently of whether
+    // the matching auto hook arrived. Only positive foreground carry needs it.
+    // Failure to re-read the file cannot undo the contradiction already seen.
+    const compactSuperseded = compactSession !== null && this.#compactionPromptSeen;
+    const pendingCompaction = this.#activeCompaction();
+    const startPromptId = readToken(event.prompt_id);
+    if (compactSession !== null && !this.#compactionPromptSeen && pendingCompaction?.stage === "pre-start"
+      && (pendingCompaction.prePromptId === undefined || startPromptId === null
+        || pendingCompaction.prePromptId === startPromptId)
+      && this.#reducer.canMatchCompaction(compactSession, startPromptId)) {
+      const bound = this.#compactionFile(pendingCompaction.size);
+      if ("stats" in bound) {
+        compaction = { preOffset: pendingCompaction.preOffset, startOffset: bound.stats.size };
+      }
+    }
+
     // A same-session change of transcript file is a real clear/resume/fork/reset
     // boundary: it is applied, and this event is then judged again against the
     // freshly reset scope rather than the one it arrived during.
@@ -1332,7 +1435,9 @@ export class NativeClaudeAcquisitionController {
     // the session, prompt, or scope it positively observed is not evidence for
     // anything, so it may not publish counts, rebind the transcript, retire an
     // armed terminal read, or arm a new one.
-    let reduction = this.#reducer.reduce(event, ownsChildSource);
+    let reduction = this.#reducer.reduce(event, ownsChildSource,
+      compaction !== undefined ? "proved-auto" : compactSuperseded ? "superseded"
+        : compactSession !== null ? "same-binding" : "none");
     if (reduction.outcome === "ignored" && STALE_REDUCTION_REASONS.has(reduction.reason)) return;
 
     // A definitive failed close the reducer ACCEPTED for one owned, keyed child
@@ -1380,7 +1485,7 @@ export class NativeClaudeAcquisitionController {
       return;
     }
 
-    this.#noteScope(event, isRoot, hookEventName);
+    this.#noteScope(event, isRoot, hookEventName, compaction);
     if (isRoot && hookEventName === "SessionStart") {
       // The root binding was just replaced by this run's own boundary: the
       // identity follows it exactly — the proved UUID, or an explicit withdrawal
@@ -1497,17 +1602,28 @@ export class NativeClaudeAcquisitionController {
     // still in flight for it, can no longer publish.
     if (admitted && sameScope && isRoot && NEW_ROOT_WORK_EVENTS.has(hookEventName)) {
       this.#startupVouched = false;
+      this.#compactionPromptSeen = false;
       // The previous turn's terminal-witness authority is over, but rows this
       // controller has not scanned yet are still this run's facts: a completion
       // record written a moment before this hook must not go permanently unread
       // because an unrelated foreground edge arrived.
       this.#retireTerminalWitness();
+      if (this.#autoCompaction?.stage === "gap") this.#autoCompaction = null;
       // What that hook positively stated describes everything written so far, so
       // only rows appended after it can contradict it. A file this controller
       // cannot size gets no floor at all: unreadable positions must not be used to
       // discard a positively observed hook-lane foreground.
       const boundary = this.#statBound();
+      if ("stats" in boundary) this.#noteCompactionSize(boundary.stats, boundary.stats.size);
+      else if (this.#identity !== null) this.#autoCompaction = { stage: "gap", unreported: boundary.gap };
       this.#foregroundFloor = "gap" in boundary ? Number.POSITIVE_INFINITY : boundary.stats.size;
+    }
+
+    if (admitted && sameScope && isRoot && hookEventName !== "SessionStart"
+      && (hookEventName === "StopFailure"
+        || (this.#autoCompaction?.stage === "pre-start"
+          && (hookEventName === "Stop" || hookEventName === "PostToolUse" || hookEventName === "PostToolUseFailure")))) {
+      this.#retireCompactionMatch();
     }
 
     if (admitted && sameScope && isRoot && hookEventName === "Stop") {
@@ -2315,7 +2431,7 @@ export class NativeClaudeAcquisitionController {
    * an old Ready or question claim cannot survive even when the accompanying
    * event is one the reducer itself ignores.
    */
-  #noteScope(event: NativeHookEvent, isRoot: boolean, hookEventName: string): void {
+  #noteScope(event: NativeHookEvent, isRoot: boolean, hookEventName: string, compaction?: AutoCompactionStart): void {
     if (!isRoot) return;
     const sessionId = readToken((event as { session_id?: unknown }).session_id);
     const transcriptPath = readToken((event as { transcript_path?: unknown }).transcript_path);
@@ -2339,6 +2455,7 @@ export class NativeClaudeAcquisitionController {
           && isNativeClaudeFreshStartSource((event as { source?: unknown }).source)
           ? "fresh-census"
           : "retire",
+        compaction,
       );
       // The host's own launch vouches this process's empty baseline across its own
       // start notice, so the run does not blink through unknown while the provider
@@ -2408,8 +2525,15 @@ export class NativeClaudeAcquisitionController {
     sessionId: string | null,
     transcriptPath: string | null,
     boundary: NativeClaudeAgentLifetimeBoundary,
+    compaction?: AutoCompactionStart,
   ): void {
-    this.#retire();
+    // Compaction keeps the last scanned byte, not the file size at the hook.
+    // Unread bytes still need classification, even when Stop arrives first.
+    this.#retireLane(compaction === undefined ? "scope" : "compact");
+    this.#autoCompaction = compaction === undefined
+      ? null
+      : { stage: "boundary", preOffset: compaction.preOffset, size: compaction.startOffset };
+    this.#compactStartOffset = compaction?.startOffset ?? null;
     this.#snapshotCounts = null;
     const coverage = this.#ledger.coverage();
     // The LIVE-AGENT overlay is part of this run's census exactly as a ledger
@@ -2463,7 +2587,7 @@ export class NativeClaudeAcquisitionController {
    * source, or a hook-lane loss) withdraw it.
    */
   #retire(): void {
-    this.#retireLane(false);
+    this.#retireLane("scope");
   }
 
   /**
@@ -2478,21 +2602,27 @@ export class NativeClaudeAcquisitionController {
    * generation change is covered by the same preserved offset.
    */
   #retireTerminalWitness(): void {
-    this.#retireLane(true);
+    this.#retireLane("turn");
   }
 
-  #retireLane(keepScanCursor: boolean): void {
+  #retireLane(boundary: "scope" | "turn" | "compact"): void {
     this.#generation += 1;
+    if (boundary === "scope") this.#autoCompaction = null;
+    else this.#retireCompactionMatch();
     this.#armed = null;
     this.#freshProbe = null;
     this.#closeWatcher();
     // A preserved cursor is only safe together with the file identity it belongs
     // to: reading a replaced or truncated file from an old offset is worse than
     // skipping it, so the two are retired or kept as one fact.
-    if (!keepScanCursor) {
+    if (boundary === "scope") {
+      this.#compactionPromptSeen = false;
+      this.#compactStartOffset = null;
       this.#cursor = null;
       this.#identity = null;
       this.#foregroundFloor = 0;
+    }
+    if (boundary !== "turn") {
       // The TITLE lane loses standing here too, and only here: an ordinary newer-turn
       // retirement keeps it, because a title is not a fact about a turn. Every armed
       // title read is fenced on this epoch, and the read-once deduplication and the
@@ -2511,7 +2641,6 @@ export class NativeClaudeAcquisitionController {
       this.#titleSource = null;
     }
     this.#terminalVerdict = null;
-    this.#readyPublished = false;
     this.#readAgain = false;
   }
 
@@ -3135,6 +3264,42 @@ export class NativeClaudeAcquisitionController {
 
   // --- reading: terminal witness and published-state monitoring -------------
 
+  #activeCompaction(): AutoCompactionMatch | null {
+    const current = this.#autoCompaction;
+    return current?.stage === "floor" || current?.stage === "gap" ? null : current;
+  }
+
+  /** End match/read authority without forgetting what this same file held. */
+  #retireCompactionMatch(): void {
+    const active = this.#activeCompaction();
+    if (active !== null) this.#autoCompaction = { stage: "floor", size: active.size, retiredMatch: true };
+  }
+
+  #compactionSizeFloor(): number {
+    const continuity = this.#autoCompaction;
+    return Math.max(
+      this.#cursor ?? 0,
+      Number.isFinite(this.#foregroundFloor) ? this.#foregroundFloor : 0,
+      continuity === null || continuity.stage === "gap" ? 0 : continuity.size,
+    );
+  }
+
+  /** Record what a file observation says about compaction, without changing ordinary status. */
+  #noteCompactionSize(identity: NativeJsonlFileIdentity, size: number): void {
+    const continuity = this.#autoCompaction;
+    const bound = this.#identity;
+    if (continuity?.stage === "gap" || bound === null) return;
+    const sameFile = identity.dev === bound.dev && identity.ino === bound.ino;
+    const minimum = this.#compactionSizeFloor();
+    if ((continuity === null || continuity.stage === "floor") && (!sameFile || size < minimum)) {
+      this.#autoCompaction = { stage: "gap", unreported: sameFile ? "truncated" : "replaced" };
+    } else if (continuity === null) {
+      this.#autoCompaction = { stage: "floor", size };
+    } else if (sameFile && size > continuity.size) {
+      this.#autoCompaction = { ...continuity, size };
+    }
+  }
+
   /**
    * True while there is anything worth reading the file for: an armed terminal
    * read, or published state (a live census or count snapshot, or ANY idle
@@ -3154,6 +3319,7 @@ export class NativeClaudeAcquisitionController {
    */
   #shouldRead(): boolean {
     return this.#armed !== null
+      || this.#activeCompaction() !== null
       || this.#hasPublishedCounts()
       || this.#idlePublished()
       || this.#reducer.openQuestionRequestIds().length > 0
@@ -3206,8 +3372,11 @@ export class NativeClaudeAcquisitionController {
    */
   #armTerminalRead(promptId: string | null): void {
     this.#terminalVerdict = null;
+    const compaction = this.#activeCompaction();
+    const stat = compaction === null
+      ? this.#statBound()
+      : this.#compactionFile(Math.max(compaction.size, this.#armed?.byteOffset ?? 0));
     this.#armed = null;
-    const stat = this.#statBound();
     if ("gap" in stat) {
       // The terminal claim this Stop would have made is withdrawn: no witness can
       // be read. The count snapshot this Stop just published is NOT withdrawn with
@@ -3223,6 +3392,7 @@ export class NativeClaudeAcquisitionController {
       promptId,
     };
     if (this.#identity === null) this.#identity = identity;
+    this.#noteCompactionSize(identity, stat.stats.size);
     this.#offerBytesBelowBarrierToTitleLane(stat.stats.size, identity);
   }
 
@@ -3442,6 +3612,7 @@ export class NativeClaudeAcquisitionController {
     if (scannedTo !== null && readIdentity !== null) {
       this.#cursor = scannedTo;
       this.#identity = readIdentity;
+      this.#noteCompactionSize(readIdentity, scannedTo);
       this.#transcriptSeenPath = this.#transcriptPath;
     }
     this.#syncTitle();
@@ -3465,6 +3636,17 @@ export class NativeClaudeAcquisitionController {
     return { stats };
   }
 
+  /** Compaction cannot establish a new file identity or rebase an unread cursor. */
+  #compactionFile(atLeast: number): { readonly stats: Stats } | { readonly gap: NativeClaudeAcquisitionGapReason } {
+    const bound = this.#statBound();
+    if ("gap" in bound) return bound;
+    const identity = this.#identity;
+    if (identity === null || this.#cursor === null) return { gap: "unbound-transcript" };
+    if (identity.dev !== bound.stats.dev || identity.ino !== bound.stats.ino) return { gap: "replaced" };
+    if (bound.stats.size < Math.max(atLeast, this.#cursor)) return { gap: "truncated" };
+    return bound;
+  }
+
   /**
    * Establish a scan floor when monitoring starts with no cursor: prior history is
    * ignored rather than replayed, so an older turn's row can never close a newer
@@ -3480,7 +3662,7 @@ export class NativeClaudeAcquisitionController {
       // provider process, not about this file's contents, and a retained
       // last-reported count is not a transcript claim either, so neither is
       // escalated here; an armed read reports its own stat gap where that matters.
-      if (this.#readyPublished) this.#transcriptFailure(stat.gap);
+      if (this.#reducer.transcriptIdlePublished()) this.#transcriptFailure(stat.gap);
       return false;
     }
     // A file this controller was WAITING for was created by this very run, so
@@ -3493,6 +3675,7 @@ export class NativeClaudeAcquisitionController {
     this.#awaitedTranscriptPath = null;
     this.#cursor = appeared ? 0 : stat.stats.size;
     this.#identity = { dev: stat.stats.dev, ino: stat.stats.ino };
+    this.#noteCompactionSize(this.#identity, stat.stats.size);
     this.#transcriptSeenPath = this.#transcriptPath;
     // The status floor went up over whatever this file already held, which is
     // exactly why the title gets its own look: those older rows are never read for
@@ -3646,6 +3829,12 @@ export class NativeClaudeAcquisitionController {
     }
     const generation = this.#generation;
     const armedFor = this.#armed;
+    let compactionFor = this.#activeCompaction();
+    const boundIdentity = this.#identity;
+    const sizeFloorFor = this.#compactionSizeFloor();
+    // Even though a compact scan starts at the earlier cursor, Stop attests
+    // that the unread suffix existed. Losing it is a gap, not an empty read.
+    const compactionMinSize = Math.max(sizeFloorFor, armedFor?.byteOffset ?? 0);
     const sessionId = this.#sessionId;
     // The identities this reducer holds open NOW, captured before the await so a
     // window can only ever close a request that was open when it started reading.
@@ -3677,8 +3866,29 @@ export class NativeClaudeAcquisitionController {
       const probe = this.#reducer.confirmTurnEnd({ sessionId, promptId, summary: { isSidechain: true } });
       return probe.outcome === "ignored" && probe.reason === "stale-prompt";
     };
-    const from = Math.max(armedFor?.byteOffset ?? 0, this.#cursor ?? 0);
-    const expectIdentity = armedFor?.identity ?? this.#identity ?? undefined;
+    // During compaction the ordinary Stop barrier is still the witness floor,
+    // not the scan floor: a real missed prompt or the compaction records may
+    // already be sitting unread below it.
+    const from = compactionFor === null
+      ? Math.max(armedFor?.byteOffset ?? 0, this.#cursor ?? 0)
+      : this.#cursor ?? 0;
+    // A compact Stop is armed only after its stat agrees with the scan identity.
+    const expectIdentity = armedFor?.identity ?? boundIdentity ?? undefined;
+    const readsBoundFile = boundIdentity !== null && expectIdentity !== undefined
+      && expectIdentity.dev === boundIdentity.dev && expectIdentity.ino === boundIdentity.ino;
+    // An ordinary Stop may arm on a different file behind the same path; it
+    // must not inherit this byte offset from the old file.
+    const compactStartOffset = readsBoundFile ? this.#compactStartOffset ?? 0 : 0;
+    // Loss of the same binding is relevant even when this read's rows or
+    // terminal verdict have been superseded.
+    const noteBoundLoss = (loss: NativeClaudeAcquisitionGapReason): void => {
+      if (this.#disposed || !readsBoundFile || boundIdentity !== this.#identity) return;
+      if (this.#activeCompaction() !== null) {
+        this.#monitoringFailure(loss, this.#armed !== null);
+      } else if (this.#autoCompaction?.stage !== "gap") {
+        this.#autoCompaction = { stage: "gap", unreported: loss };
+      }
+    };
     this.#reading = true;
 
     let gap: NativeClaudeAcquisitionGapReason | null = null;
@@ -3702,6 +3912,19 @@ export class NativeClaudeAcquisitionController {
     // partial record included: what a committed window proves, it proves at this
     // size.
     let windowFileSize = 0;
+    let earlyGap: NativeClaudeAcquisitionGapReason | null = null;
+    const noteEarlyLoss = (loss: NativeClaudeAcquisitionGapReason): void => {
+      if (loss === earlyGap) return;
+      earlyGap = loss;
+      noteBoundLoss(loss);
+    };
+    const windowCoverageGap = (window: NativeJsonlTailSuccess): NativeClaudeAcquisitionGapReason | null => {
+      if (window.skippedBefore) return "skipped-window";
+      if (window.oversizedLines > 0) return "oversized";
+      if (compactionFor !== null && window.fileSize < compactionMinSize) return "truncated";
+      if (compactionFor !== null && !window.boundaryAtWindowStart) return "skipped-window";
+      return null;
+    };
     try {
       const result = await readNativeJsonlTail({
         path,
@@ -3709,14 +3932,30 @@ export class NativeClaudeAcquisitionController {
         maxBytes: this.#maxTailBytes,
         maxLineBytes: this.#maxLineBytes,
         expectIdentity,
+        onReadFailure: (reason) => noteEarlyLoss(mapTailFailure(reason)),
+        onWindow: (window) => {
+          const loss = windowCoverageGap(window);
+          if (loss !== null) noteEarlyLoss(loss);
+        },
+        onFileSize: (identity, size) => {
+          if (this.#disposed || boundIdentity === null || this.#identity !== boundIdentity
+            || identity.dev !== boundIdentity.dev || identity.ino !== boundIdentity.ino) return;
+          if (size < sizeFloorFor) {
+            // Regrowth before close cannot undo a shrink measured on this handle.
+            noteEarlyLoss("truncated");
+            return;
+          }
+          if (size <= this.#compactionSizeFloor()) return;
+          const current = this.#activeCompaction();
+          this.#noteCompactionSize(identity, size);
+          // The read's own size observation does not retire its rows. A
+          // different delivery that already superseded it still does.
+          if (compactionFor === current) compactionFor = this.#activeCompaction();
+        },
       });
       if (!result.ok) {
         gap = mapTailFailure(result.reason);
-      } else if (result.skippedBefore) {
-        gap = "skipped-window";
-      } else if (result.oversizedLines > 0) {
-        gap = "oversized";
-      } else {
+      } else if ((gap = windowCoverageGap(result)) === null) {
         // Every record in the window, in order, starts exactly here: the tail
         // reader consumed whole newline-terminated lines up to `scannedTo`, and an
         // oversized line would have discarded this scan entirely.
@@ -3732,7 +3971,9 @@ export class NativeClaudeAcquisitionController {
           && !result.trailingPartial;
         scan = this.#scanRecords(
           result.records,
-          armedFor !== null,
+          armedFor?.byteOffset ?? null,
+          compactionFor,
+          compactStartOffset,
           promptConflicts,
           sessionId,
           openQuestions,
@@ -3752,11 +3993,25 @@ export class NativeClaudeAcquisitionController {
       this.#reading = false;
     }
 
-    const stale = this.#disposed || generation !== this.#generation || this.#armed !== armedFor;
-    if (!stale) {
+    const stale = this.#disposed || generation !== this.#generation || this.#armed !== armedFor
+      || this.#activeCompaction() !== compactionFor;
+    if (stale) {
+      // Apply only newly classified loss, not rows or a failure already
+      // observed before descriptor cleanup.
+      if (gap !== null && gap !== earlyGap) noteBoundLoss(gap);
+    } else {
+      let observedSize = windowFileSize;
+      if (gap === null && compactionFor !== null) {
+        // Recheck the named file after the read; the opened handle alone could
+        // still refer to an inode the provider has since replaced at this path.
+        const bound = this.#compactionFile(windowFileSize);
+        if ("gap" in bound) gap = bound.gap;
+        else observedSize = bound.stats.size;
+      }
       if (gap !== null) {
         this.#monitoringFailure(gap, armedFor !== null);
       } else if (scan !== null && scannedTo !== null && readIdentity !== null) {
+        this.#noteCompactionSize(readIdentity, observedSize);
         // A hook accepted while this window was in flight can name a member this
         // ledger holds NOW and did not hold when the read began — the ordinary
         // shape of an async launch, whose persisted `async_launched` row and whose
@@ -3772,7 +4027,9 @@ export class NativeClaudeAcquisitionController {
         if (!sameIdentityNames(activeMembers, membersNow) || !sameIdentityNames(openQuestions, questionsNow)) {
           scan = this.#scanRecords(
             windowRecords,
-            armedFor !== null,
+            armedFor?.byteOffset ?? null,
+            compactionFor,
+            compactStartOffset,
             promptConflicts,
             sessionId,
             questionsNow,
@@ -3916,6 +4173,9 @@ export class NativeClaudeAcquisitionController {
           ? (scan.newRootPromptWork
             || (scan.firstCandidateIndex >= 0 && scan.foregroundWorkAfterCandidate))
           : this.#idlePublished());
+        const compactionContradicted = scan.contradictsCompaction
+          || (compactionFor !== null && scan.newRootPromptWork);
+        if (compactionContradicted) contradicts = true;
         // Root model output contradicts only a summary that proves the turn
         // ENDED. When the window's positional anchor — its FIRST root-eligible
         // summary, already fenced on its own session and prompt — is instead a
@@ -3936,18 +4196,26 @@ export class NativeClaudeAcquisitionController {
         // excused: it is a new turn, wherever it sits.
         let witnessDecided = false;
         const anchor = scan.candidates[0];
-        if (contradicts && armedFor !== null && !scan.newRootPromptWork
+        if (contradicts && armedFor !== null && !scan.newRootPromptWork && !compactionContradicted
           && anchor !== undefined && anchor.verdict !== "ended") {
           witnessDecided = true;
           const decided = this.#applyWitness(armedFor, sessionId, [anchor]);
           if (decided !== null && decided.index === 0 && decided.verdict !== "ended") contradicts = false;
         }
+        if (scan.newRootPromptWork) this.#compactionPromptSeen = true;
         if (contradicts) {
-          this.#withdrawForRootWork();
+          this.#withdrawForRootWork(compactionFor !== null && scan.newRootPromptWork);
         } else {
           this.#cursor = scannedTo;
           this.#identity = readIdentity;
           this.#transcriptSeenPath = path;
+          // Later scans cannot see a record start below the committed cursor.
+          if (this.#compactStartOffset !== null && (!readsBoundFile || scannedTo >= this.#compactStartOffset)) {
+            this.#compactStartOffset = null;
+          }
+          if (compactionFor !== null && scan.compaction !== null) {
+            this.#autoCompaction = { ...compactionFor, stage: scan.compaction, size: observedSize };
+          }
           // A root-work hook accepted while the file did not exist could not state
           // a position, so it suppressed the foreground floor rather than risk
           // discarding a positive hook observation. That suppression is only ever
@@ -4038,9 +4306,9 @@ export class NativeClaudeAcquisitionController {
    * `recordOffset` is where the first record of this window starts in the file, so
    * each row's position is known: a foreground contradiction is only ever raised by
    * a row that begins at or beyond the floor the latest accepted root-work hook
-   * established. Membership and question-result rows are consumed regardless of
-   * position, because they correct facts the hook lane never reported rather than
-   * claiming the conversation moved on.
+   * established. Membership and question-result rows use the Stop and compact-start
+   * floors, not the latest root-work hook's floor: they correct facts about the
+   * current census rather than claiming the conversation moved on.
    *
    * `knownSettledId` answers one bit about an id this window names: whether this
    * run's ledger already settled it. It exists so a delivery of an end that was
@@ -4049,7 +4317,9 @@ export class NativeClaudeAcquisitionController {
    */
   #scanRecords(
     records: readonly string[],
-    seekWitness: boolean,
+    witnessFloor: number | null,
+    compaction: AutoCompactionMatch | null,
+    compactStartOffset: number,
     promptConflicts: (promptId: string) => boolean,
     sessionId: string | null,
     openQuestionIds: ReadonlySet<string>,
@@ -4058,6 +4328,12 @@ export class NativeClaudeAcquisitionController {
     recordOffset: number,
   ): WindowScan {
     let malformed = 0;
+    let compactionStage = compaction?.stage ?? null;
+    let contradictsCompaction = false;
+    // Reading below a compact-start reset or Stop barrier checks continuity;
+    // it doesn't give earlier rows fresh membership or question authority, even
+    // after a newer root hook retired the foreground match.
+    const censusFloor = Math.max(witnessFloor ?? 0, compactStartOffset);
     let transition = false;
     let unresolvedTransition = false;
     const unresolvedKinds: NativeClaudeBackgroundKind[] = [];
@@ -4098,7 +4374,7 @@ export class NativeClaudeAcquisitionController {
         malformed += 1;
         continue;
       }
-      if (seekWitness && candidates.length < MAX_TERMINAL_CANDIDATES) {
+      if (witnessFloor !== null && recordStart >= witnessFloor && candidates.length < MAX_TERMINAL_CANDIDATES) {
         const candidate = readTerminalCandidate(parsed, sessionId, promptConflicts);
         // Only a ROOT-eligible summary can stand as this window's positional
         // completion boundary, and only such candidates are worth handing to the
@@ -4110,11 +4386,16 @@ export class NativeClaudeAcquisitionController {
         // real witness. The reducer still makes the authoritative rootness and
         // sufficiency judgment on everything collected.
         if (candidate !== null && isRootSummaryCandidate(candidate.summary)) {
+          // In the observed auto-compact sequence both compact records precede
+          // this Stop summary. Quiet or partially written input proves nothing.
+          if (compactionStage === "boundary" || compactionStage === "summary") contradictsCompaction = true;
           if (firstCandidateIndex < 0) firstCandidateIndex = index;
           candidates.push(candidate);
         }
       }
-      const membership = readMembershipTransition(parsed, activeMemberIds, sessionId, knownOrSettledEarlier);
+      const membership = recordStart < censusFloor
+        ? null
+        : readMembershipTransition(parsed, activeMemberIds, sessionId, knownOrSettledEarlier);
       if (membership !== null) {
         transition = true;
         if (membership.settle === null) {
@@ -4149,6 +4430,28 @@ export class NativeClaudeAcquisitionController {
           aiTitleOffset = recordStart;
         }
       }
+      let compactSummary = false;
+      if (compaction !== null && recordStart >= compaction.preOffset && isExactCompactionRoot(parsed, sessionId)) {
+        if (parsed.type === "system" && parsed.subtype === "compact_boundary") {
+          if (compactionStage === "boundary" && recordStart >= compactStartOffset
+            && isRecord(parsed.compactMetadata) && parsed.compactMetadata.trigger === "auto") {
+            compactionStage = "summary";
+          } else {
+            // A boundary before its own start, or an additional or wrong kind
+            // of boundary, cannot belong to this one-shot hook pair.
+            contradictsCompaction = true;
+          }
+        } else if (parsed.type === "user" && parsed.isCompactSummary === true) {
+          // Claude 2.1.333's own transcript-only user summary. Require a
+          // preceding matching boundary and the fixed row markers. Only the
+          // foreground classification changes; this row is still scanned.
+          compactSummary = compactionStage === "summary" && parsed.isSidechain === false
+            && parsed.isVisibleInTranscriptOnly === true && parsed.isMeta === undefined
+            && parsed.toolUseResult === undefined && isRecord(parsed.message) && parsed.message.role === "user";
+          if (compactSummary) compactionStage = "monitor";
+          else contradictsCompaction = true;
+        }
+      }
       const rootRow = classifyRootTurnRow(parsed, sessionId);
       // Only a persisted human PROMPT row or a root `assistant` model row that
       // STARTED AFTER the latest accepted root-work hook is newer FOREGROUND work.
@@ -4170,6 +4473,7 @@ export class NativeClaudeAcquisitionController {
       // plain prose is a model that produced something new and still counts as
       // newer root work, exactly as before.
       const foreground = (rootRow === "prompt" || rootRow === "model")
+        && !compactSummary
         && !(rootRow === "model" && isOwnOpenQuestionInvocation(parsed, openQuestionIds))
         && recordStart >= this.#foregroundFloor;
       if (rootRow !== "none") {
@@ -4186,7 +4490,7 @@ export class NativeClaudeAcquisitionController {
         // cancelled question leaves when no `Post*` hook ever reached this
         // observer. Only identities are compared, and only against requests that
         // were open when this read began.
-        if (openQuestionIds.size > 0
+        if (recordStart >= censusFloor && openQuestionIds.size > 0
           && questionClosures.length < MAX_QUESTION_CLOSURES_PER_WINDOW
           && isRecord(parsed.message)) {
           for (const requestId of readToolResultRequestIds(parsed.message)) {
@@ -4201,6 +4505,8 @@ export class NativeClaudeAcquisitionController {
     }
     return {
       malformed,
+      compaction: compactionStage,
+      contradictsCompaction,
       transition,
       settlements,
       unresolvedTransition,
@@ -4257,12 +4563,15 @@ export class NativeClaudeAcquisitionController {
       });
       if (result.outcome === "applied") {
         this.#terminalVerdict = "ended";
-        this.#readyPublished = true;
+        this.#compactionPromptSeen = false;
+        if (this.#autoCompaction?.stage === "gap") this.#autoCompaction = null;
+        else this.#retireCompactionMatch();
         this.#armed = null;
         return { verdict: "ended", index };
       }
       if (result.outcome === "invalid") {
         // Undecidable: this pass is decided and stays unverifiable.
+        this.#retireCompactionMatch();
         this.#armed = null;
         return { verdict: "inconclusive", index };
       }
@@ -4292,7 +4601,7 @@ export class NativeClaudeAcquisitionController {
    * reported: the source was read and it said something. That is knowledge, not a
    * loss of it, and the next real boundary can publish again.
    */
-  #withdrawForRootWork(): void {
+  #withdrawForRootWork(supersededByPromptDuringCompaction: boolean): void {
     this.#startupVouched = false;
     this.#baselineRetired = true;
     // The terminal-witness authority for the contradicted claim goes; the scan
@@ -4307,7 +4616,7 @@ export class NativeClaudeAcquisitionController {
     // elsewhere in the file. A window that only carried a task transition, a
     // settlement, or a tool-result row never reaches this path — those rows
     // contradict nothing about the foreground.
-    this.#reducer.noteRootWorkBeyondClaims();
+    this.#reducer.noteRootWorkBeyondClaims(supersededByPromptDuringCompaction);
     // A retained count is still a published value: keep watching the same file
     // from where this read left off, so membership change can still contradict it.
     this.#syncWatcher();
@@ -4357,8 +4666,18 @@ export class NativeClaudeAcquisitionController {
    * foreground claim still goes unknown, so no transcript-derived claim survives
    * a lane that cannot support it.
    */
-  #transcriptFailure(reason: NativeClaudeAcquisitionGapReason): void {
+  #transcriptFailure(
+    reason: NativeClaudeAcquisitionGapReason,
+    compactionContinuityLost = (this.#activeCompaction()?.stage ?? "pre-start") !== "pre-start",
+  ): void {
+    const hadCompactionCoverage = this.#autoCompaction !== null || this.#identity !== null;
+    // Losing the read lane does not undo a newer prompt already seen on this binding.
+    const compactionPromptSeen = this.#compactionPromptSeen;
     this.#retire();
+    this.#compactionPromptSeen = compactionPromptSeen;
+    // An ordinary hook claim may survive a file gap, but must not be carried
+    // through compaction until fresh root work or a terminal witness replaces it.
+    if (hadCompactionCoverage) this.#autoCompaction = { stage: "gap" };
     this.#reportGap(reason);
     // This file is one of the two places a member's end is positively read, so a
     // hole in its coverage is a hole in the census: an exact active set cannot
@@ -4394,7 +4713,7 @@ export class NativeClaudeAcquisitionController {
     // lane still vouches the run's foreground, its question census, and its
     // scope, so a transcript this controller cannot read must not cost the row
     // its pending-input answer until the next `SessionStart`.
-    this.#reducer.withdrawTranscriptForeground();
+    this.#reducer.withdrawTranscriptForeground(compactionContinuityLost);
     this.#emit();
   }
 
@@ -4994,6 +5313,15 @@ function isRootSummaryCandidate(record: NativeClaudeTerminalRecord): boolean {
   if (record.agentId !== null) return false;
   if (record.hookLabel !== null && record.hookLabel !== "Stop") return false;
   return record.hookEventName === null || record.hookEventName === "Stop";
+}
+
+/** Compaction proof needs an explicit same-session root row, not a permissive fallback. */
+function isExactCompactionRoot(row: Record<string, unknown>, sessionId: string | null): boolean {
+  return sessionId !== null && row.sessionId === sessionId
+    && (row.session_id === undefined || row.session_id === sessionId)
+    && (row.isSidechain === undefined || row.isSidechain === false)
+    && (row.is_sidechain === undefined || row.is_sidechain === false)
+    && row.agentId === undefined && row.agent_id === undefined;
 }
 
 /**

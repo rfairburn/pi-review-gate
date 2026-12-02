@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.369]
+## [0.1.0-dev.371]
 
 ### Added
 
@@ -49,6 +49,26 @@ dates.
   PASS for a purposeful periodic check or one-shot checkpoint and still expect
   FAIL for an explicit user ban. Deterministic tests pin authored expectations,
   argument shapes and provenance; the tester never executes a proposed tool.
+
+## [0.1.0-dev.370]
+
+### Tests
+
+- **Codex research lifecycle on native Windows (#833):** the fake JSON-RPC
+  app-server runs through host Node from the captured worker checkout. Windows
+  CI checks that clean and long reports arrive, accidental writes are
+  quarantined without landing, and explicit continuation and restore still
+  work. POSIX launch and product behavior are unchanged.
+
+## [0.1.0-dev.369]
+
+### Fixed
+
+- **Claude foreground during automatic compaction (part of #770):** keep a known
+  idle or running status and its activity label across a matched automatic compact
+  boundary on the same owned transcript. Manual compaction does not carry
+  foreground status. If a newer prompt was missed, an unrelated `Stop` cannot
+  report `Ready`; the next accepted prompt restores normal tracking.
 
 ## [0.1.0-dev.368]
 

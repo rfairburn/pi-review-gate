@@ -553,11 +553,12 @@ jobs:
           node --test
           --test-name-pattern="^a force-merge that crossed into the workspace drains under its owner before a restore installs the next owner\x27s same-root gate \(#682\)$"
           dist-test/tests/background-controller-owner-transition.test.js
-      - name: Controller top-off lifecycle and landed outcome after launch rejection (native)
+      - name: Controller top-off, research, and landed outcome after launch rejection (native)
         timeout-minutes: 5
         run: >-
           node --test
           --test-name-pattern="^background tasks return immediately, land independently, and additions capture prior landings$"
+          --test-name-pattern="^research tasks report without review or landing and quarantine accidental writes$"
           --test-name-pattern="^launch rejection never regresses a terminal state even with a pending interruption mode$"
           dist-test/tests/background-controller-lifecycle.test.js
       - name: Controller force-merge persistence after landing (native)

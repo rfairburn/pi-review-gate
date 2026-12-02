@@ -96,9 +96,9 @@ export const NATIVE_HOOK_TIMEOUT_SECONDS = 5;
 
 /**
  * The Claude events this host observes: exactly the events the closed relay
- * protocol admits, all of which are real Claude Code hook events. Tool
- * payloads are never relayed; the events carry status edges and the validated
- * Stop-family background snapshot only.
+ * protocol admits for Claude. Tool payloads are never relayed; the events carry
+ * status edges, the closed PreCompact trigger, and the validated Stop-family
+ * background snapshot only.
  */
 export const CLAUDE_NATIVE_HOOK_EVENTS: readonly NativeHookEventName[] = Object.freeze([
   "SessionStart",
@@ -107,6 +107,7 @@ export const CLAUDE_NATIVE_HOOK_EVENTS: readonly NativeHookEventName[] = Object.
   "PreToolUse",
   "PostToolUse",
   "PostToolUseFailure",
+  "PreCompact",
   "Stop",
   "StopFailure",
   "SubagentStart",

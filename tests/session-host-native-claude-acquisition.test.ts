@@ -47,7 +47,7 @@
  */
 
 import assert from "node:assert/strict";
-import { appendFileSync, promises as fsPromises, renameSync, watch } from "node:fs";
+import { appendFileSync, promises as fsPromises, renameSync, statSync, truncateSync, watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -317,8 +317,8 @@ interface ObservedOpen {
  * calls, with no delay and no timer. Each open is recorded the moment the reader
  * asks for it; `released` says when that read did its last I/O, after which its
  * commit is synchronous. The FIRST open of each path in `holdFirstOf` keeps its
- * close pending until the test releases it, parking that read after it has sized
- * and read its window and before it commits. Nothing is read or changed here.
+ * close (or its open error) pending until the test releases it, parking that
+ * read after its I/O and before it commits.
  */
 function observeOpens(holdFirstOf: readonly string[] = []): {
   of(target: string): ObservedOpen[];
@@ -343,6 +343,7 @@ function observeOpens(holdFirstOf: readonly string[] = []): {
       handle = await original(...args);
     } catch (error) {
       markClosing();
+      await gate;
       markReleased();
       throw error;
     }
@@ -7460,6 +7461,30 @@ test("restoration: activation, then the run's own root resume of the expected id
   h.controller.dispose();
 });
 
+test("#770 PreCompact before restored-root proof cannot spend the launch baseline", async (t) => {
+  for (const [name, event] of [
+    ["child auto", { agent_id: "child", trigger: "auto" }],
+    ["root manual", { trigger: "manual" }],
+  ] as const) {
+    await t.test(name, async () => {
+      const workspace = await makeWorkspace();
+      const identity = identityRecorder();
+      const h = await restoredHarness(workspace, identity, { watchFile: manualWatch([]) });
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("PreCompact", event);
+        assert.deepEqual(h.snapshots, [], "no status before the valid owned resume");
+        assert.deepEqual(identity.calls, []);
+        h.hook("SessionStart", { source: "resume", cwd: workspace });
+        assert.deepEqual(identity.calls, [SESSION]);
+        assert.ok(isOwnedBaseline(h.latest()), "the exact resume still vouches for idle, no input, and 0/0");
+      } finally {
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
 test("#839: a requested re-confirmation makes auto-compaction's root SessionStart re-offer the same conversation; without it the id stays deduplicated", async () => {
   const workspace = await makeWorkspace();
   const elsewhere = await makeWorkspace();
@@ -9696,6 +9721,771 @@ test("title: a verified window that lands before the gap's own read is still cov
       "and this turn's own summary still confirms Ready");
     assert.deepEqual(h.gaps, [], "and none of this is reported as a source gap");
   } finally {
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 a scanned missed prompt fences delayed Stops even without PreCompact", () =>
+  assertMissedPromptFenceWithoutPreCompact("none"),
+);
+
+test("#770 truncation at compact start cannot erase a scanned missed-prompt fence", () =>
+  assertMissedPromptFenceWithoutPreCompact("unobserved"),
+);
+
+test("#770 a reported truncation before compact start cannot erase a scanned missed-prompt fence", () =>
+  assertMissedPromptFenceWithoutPreCompact("observed"),
+);
+
+async function assertMissedPromptFenceWithoutPreCompact(truncation: "none" | "unobserved" | "observed"): Promise<void> {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "old" });
+    h.hook("PreToolUse", { prompt_id: "old", tool_name: "Read", tool_use_id: "read-1" });
+    await drainObservedReads(() => opens.of(h.transcript));
+
+    await h.append(rootUserRow());
+    const before = opens.of(h.transcript).length;
+    readNow(watches);
+    assert.ok((await drainObservedReads(() => opens.of(h.transcript))) > before, "the watcher scanned the missed prompt");
+    assert.deepEqual(h.latest().activity, ["read"], "ordinary running status has not changed");
+    if (truncation !== "none") truncateSync(h.transcript, 0);
+    if (truncation === "observed") {
+      readNow(watches);
+      await waitFor(() => h.gaps.includes("truncated"), "the watcher reported truncation before compact start");
+      await drainObservedReads(() => opens.of(h.transcript));
+    }
+    // The compact start arrived, but this observer never received PreCompact.
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, null, "the earlier scan disqualifies the old foreground from carry");
+
+    const readyBefore = h.readySnapshots().length;
+    for (const promptId of ["old", undefined]) {
+      h.hook("Stop", { prompt_id: promptId, background_counts: { tasks: 1, shells: 0 } });
+      await drainObservedReads(() => opens.of(h.transcript));
+      const beforeSummary = opens.of(h.transcript).length;
+      await h.append(summaryRow({ promptId }));
+      readNow(watches);
+      const afterSummary = await drainObservedReads(() => opens.of(h.transcript));
+      // After the gap the old keyed Stop can be rejected before it arms a
+      // read; the unkeyed Stop must still exercise the terminal-witness fence.
+      if (promptId === undefined || truncation !== "observed") {
+        assert.ok(afterSummary > beforeSummary, "the Stop summary was scanned");
+      }
+      assert.equal(h.latest().busy, null);
+      assert.equal(h.readySnapshots().length, readyBefore, "a delayed Stop cannot reconstruct Ready");
+    }
+    h.hook("UserPromptSubmit", { prompt_id: "fresh" });
+    assert.equal(h.latest().busy, true);
+    h.hook("Stop", { prompt_id: "fresh" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    await h.append(summaryRow({ promptId: "fresh" }));
+    readNow(watches);
+    await waitFor(() => h.readySnapshots().length === readyBefore + 1, "the fresh prompt's own terminal witness confirms Ready");
+  } finally {
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+}
+
+test("#770 an idle missed prompt scanned before PreCompact cannot be followed by a stale Ready", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const opens = observeOpens();
+  try {
+    await beginTurn(h, "old");
+    h.hook("Stop", { prompt_id: "old" });
+    await h.append(summaryRow({ promptId: "old" }));
+    readNow(watches);
+    await waitFor(() => h.latest().activity[0] === "Ready", "the old turn is transcript-confirmed idle");
+    const readyBefore = h.readySnapshots().length;
+
+    await h.append(rootUserRow());
+    readNow(watches);
+    await waitFor(() => h.latest().busy === null, "the missed prompt withdrew idle before PreCompact");
+    h.hook("PreCompact", { trigger: "auto" });
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, null, "the exact pair carries no withdrawn foreground");
+
+    for (const promptId of ["old", undefined]) {
+      h.hook("Stop", { prompt_id: promptId, background_counts: { tasks: 1, shells: 0 } });
+      const before = await drainObservedReads(() => opens.of(h.transcript));
+      await h.append(summaryRow({ promptId }));
+      readNow(watches);
+      assert.ok((await drainObservedReads(() => opens.of(h.transcript))) > before, "the Stop summary was scanned");
+      assert.equal(h.latest().busy, null);
+      assert.equal(h.readySnapshots().length, readyBefore, "the old id is no longer known and neither summary can recover");
+    }
+    h.hook("UserPromptSubmit", { prompt_id: "fresh" });
+    assert.equal(h.latest().busy, true);
+  } finally {
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 a missed prompt scanned during compaction fences Stops until a fresh accepted prompt", async (t) => {
+  for (const oldPromptId of ["old", undefined]) {
+    await t.test(oldPromptId === undefined ? "displaced turn had no id" : "displaced turn had an id", async () => {
+      const watches: NativeClaudeWatchHandlers[] = [];
+      const h = await createHarness({ watchFile: manualWatch(watches) });
+      const opens = observeOpens();
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "startup" });
+        h.hook("UserPromptSubmit", { prompt_id: oldPromptId });
+        h.hook("PreToolUse", { prompt_id: oldPromptId, tool_name: "Read", tool_use_id: "read-1" });
+        h.hook("PreCompact", { trigger: "auto" });
+        h.hook("SessionStart", { source: "compact" });
+        assert.deepEqual(h.latest().activity, ["read"]);
+        await drainObservedReads(() => opens.of(h.transcript));
+        await h.append(rootUserRow());
+        readNow(watches);
+        await waitFor(() => h.latest().busy === null, "the watcher withdrew the carry before Stop");
+
+        const readyBefore = h.readySnapshots().length;
+        const stopAndRead = async (promptId?: string) => {
+          h.hook("Stop", { prompt_id: promptId, background_counts: { tasks: 1, shells: 0 } });
+          await drainObservedReads(() => opens.of(h.transcript));
+          await h.append(summaryRow({ promptId }));
+          readNow(watches);
+          await drainObservedReads(() => opens.of(h.transcript));
+        };
+        await stopAndRead("old");
+        assert.equal(h.latest().busy, null, "an id that could name the displaced turn cannot recover it");
+        await stopAndRead();
+        assert.equal(h.latest().busy, null, "ordering alone cannot identify the turn");
+        assert.equal(h.readySnapshots().length, readyBefore, "hook metadata alone did not replace the fence");
+
+        h.hook("SessionStart", { source: "compact" });
+        assert.equal(h.latest().busy, null, "a repeated compact start carries no foreground");
+        await stopAndRead("old");
+        await stopAndRead();
+        assert.equal(h.latest().busy, null);
+        assert.equal(h.readySnapshots().length, readyBefore, "the same-binding start did not erase the fence");
+
+        await stopAndRead("unrelated");
+        assert.equal(h.latest().busy, null, "a different key does not identify the missed prompt");
+        assert.equal(h.readySnapshots().length, readyBefore);
+        h.hook("UserPromptSubmit", { prompt_id: "fresh" });
+        assert.equal(h.latest().busy, true);
+        await stopAndRead("fresh");
+        assert.equal(h.readySnapshots().length, readyBefore + 1);
+        assert.deepEqual(h.latest().activity, ["Ready"]);
+      } finally {
+        await drainObservedReads(() => opens.of(h.transcript));
+        opens.restore();
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
+test("#770 PreCompact refuses truncation back to the cursor below the root-work size", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  const opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    const scannedSize = (await fs.stat(h.transcript)).size;
+
+    appendFileSync(h.transcript, rootUserRow());
+    h.hook("UserPromptSubmit", { prompt_id: "first" });
+    h.hook("PreToolUse", { prompt_id: "first", tool_name: "Read", tool_use_id: "read-1" });
+    assert.equal(h.latest().busy, true);
+    assert.deepEqual(h.latest().activity, ["read"]);
+    // Truncate the same inode without yielding to the queued status read.
+    // The scan cursor is still valid, but the work hook sized the lost bytes.
+    truncateSync(h.transcript, scannedSize);
+    h.hook("PreCompact", { trigger: "auto" });
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, null, "the root-work hook had sized the missing bytes");
+    assert.deepEqual(h.latest().activity, []);
+  } finally {
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 a second PreCompact cannot rebase the observed file size after truncation", async (t) => {
+  for (const [name, replayPromptId, interrupt] of [
+    ["identical replay", undefined, undefined],
+    ["newly keyed delivery and retry", "first", undefined],
+    ["manual invalidation and retry", undefined, "manual"],
+    ["missing trigger and retry", undefined, "missing"],
+  ] as const) {
+    await t.test(name, async () => {
+      const h = await createHarness({ watchFile: manualWatch([]) });
+      const opens = observeOpens();
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "startup" });
+        h.hook("UserPromptSubmit", { prompt_id: "first" });
+        h.hook("PreToolUse", { prompt_id: "first", tool_name: "Read", tool_use_id: "read-1" });
+        await drainObservedReads(() => opens.of(h.transcript));
+        const scannedSize = (await fs.stat(h.transcript)).size;
+        assert.deepEqual(h.latest().activity, ["read"]);
+
+        appendFileSync(h.transcript, rootUserRow());
+        h.hook("PreCompact", { trigger: "auto" });
+        if (interrupt !== undefined) {
+          h.hook("PreCompact", interrupt === "manual" ? { trigger: "manual" } : {});
+          assert.equal(h.latest().busy, true, "invalidation alone does not degrade foreground");
+        }
+        // Only the first PreCompact sized this unread suffix. Truncate the
+        // same inode before the status scan can run.
+        truncateSync(h.transcript, scannedSize);
+        const redelivery = { trigger: "auto", prompt_id: replayPromptId };
+        h.hook("PreCompact", redelivery);
+        if (replayPromptId !== undefined || interrupt !== undefined) {
+          assert.ok(h.gaps.includes("truncated"), "a replacement exposes the known loss immediately");
+          assert.equal(h.latest().busy, null);
+          h.hook("PreCompact", redelivery);
+        }
+        h.hook("SessionStart", { source: "compact" });
+        assert.equal(h.latest().busy, null, "the first PreCompact had sized the missing bytes");
+      } finally {
+        await drainObservedReads(() => opens.of(h.transcript));
+        opens.restore();
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
+test("#770 retiring match authority on the same binding does not retire the file-size floor", async (t) => {
+  for (const retire of ["tool close", "new root work", "Stop then new root work"] as const) {
+    await t.test(retire, async () => {
+      const h = await createHarness({ watchFile: manualWatch([]) });
+      const opens = observeOpens();
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "startup" });
+        h.hook("UserPromptSubmit", { prompt_id: "first" });
+        const read = { prompt_id: "first", tool_name: "Read", tool_use_id: "read-1" };
+        h.hook("PreToolUse", read);
+        await drainObservedReads(() => opens.of(h.transcript));
+        const scannedSize = (await fs.stat(h.transcript)).size;
+
+        // In the Stop case only the Stop stat sees the unread suffix; in the
+        // other cases PreCompact saw it before the match was retired.
+        if (retire !== "Stop then new root work") appendFileSync(h.transcript, rootUserRow());
+        h.hook("PreCompact", { trigger: "auto" });
+        if (retire === "Stop then new root work") {
+          appendFileSync(h.transcript, rootUserRow());
+          h.hook("Stop", { prompt_id: "first" });
+        }
+        if (retire === "tool close") h.hook("PostToolUse", read);
+        truncateSync(h.transcript, scannedSize);
+        if (retire !== "tool close") {
+          h.hook("PreToolUse", { ...read, tool_use_id: "read-2" });
+        }
+        assert.equal(h.latest().busy, true, "ordinary hook state still reports the running turn");
+        h.hook("PreCompact", { trigger: "auto" });
+        assert.ok(h.gaps.includes("truncated"), "the retired match cannot hide the observed suffix");
+        h.hook("SessionStart", { source: "compact" });
+        assert.equal(h.latest().busy, null);
+      } finally {
+        await drainObservedReads(() => opens.of(h.transcript));
+        opens.restore();
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
+test("#770 the compact-start census cutoff survives either scan order", async (t) => {
+  for (const [name, hookFirst, completionPosition] of [
+    ["compact scan before the root hook", false, "before"],
+    ["root hook before the compact scan", true, "before"],
+    ["root hook first, with a completion at the compact start", true, "at-start"],
+    ["root hook first, with a completion on a replacement file", true, "replacement"],
+  ] as const) {
+    await t.test(name, async () => {
+      const watches: NativeClaudeWatchHandlers[] = [];
+      const h = await createHarness({ watchFile: manualWatch(watches) });
+      let opens = observeOpens();
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "startup" });
+        h.hook("UserPromptSubmit", { prompt_id: "first" });
+        h.hook("PreToolUse", { prompt_id: "first", tool_name: "Read", tool_use_id: "read-1" });
+        await drainObservedReads(() => opens.of(h.transcript));
+        assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+        opens.restore();
+        opens = observeOpens([h.transcript]);
+
+        const completion = queueOperationRow("enqueue", {
+          content: taskNotificationEnvelope(TASK_1, "completed", "task-1"),
+        });
+        // Leave these rows unread at the compact start. Reusing the result's
+        // request id below makes any replay into the new question census visible.
+        await h.append(rootUserToolResultRow() + (completionPosition === "before" ? completion : ""));
+        h.hook("PreCompact", { trigger: "auto" });
+        const parked = opens.of(h.transcript)[0];
+        assert.ok(parked, "PreCompact started a scan of the unread suffix");
+        await parked.closing;
+        h.hook("SessionStart", { source: "compact" });
+        assert.deepEqual(h.latest().activity, ["read"], "the matched start preserved foreground");
+        assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+        if (completionPosition === "at-start") await h.append(completion);
+
+        const ask = () => h.hook("PreToolUse", {
+          prompt_id: "first", tool_name: "AskUserQuestion", tool_use_id: "toolu-root-close",
+        });
+        if (hookFirst) ask();
+        if (completionPosition === "replacement") {
+          // The ordinary Stop sizes a different file. A row after its barrier
+          // can begin below the compact-start size measured on the old file.
+          await replaceTranscript(h, priorHistory());
+          h.hook("Stop", { prompt_id: "first" });
+          await h.append(completion);
+        }
+        parked.release();
+        assert.ok((await drainObservedReads(() => opens.of(h.transcript))) > 1,
+          "a new-generation scan ran after the parked one");
+        if (!hookFirst) {
+          ask();
+          await drainObservedReads(() => opens.of(h.transcript));
+        }
+        assert.deepEqual(countsOf(h.latest()), completionPosition === "before"
+          ? { tasks: 0, shells: 0 }
+          : { tasks: null, shells: null }, "only completions below the cutoff on its own file are ignored");
+        assert.equal(h.latest().pendingInput, true, "a pre-start result cannot close the post-start question");
+
+        await h.append(rootUserToolResultRow());
+        readNow(watches);
+        await drainObservedReads(() => opens.of(h.transcript));
+        assert.equal(h.latest().pendingInput, false, "the post-start result closes its own question");
+        assert.deepEqual(h.gaps, []);
+      } finally {
+        opens.of(h.transcript).forEach((read) => read.release());
+        try {
+          await drainObservedReads(() => opens.of(h.transcript));
+        } finally {
+          opens.restore();
+          h.controller.dispose();
+        }
+      }
+    });
+  }
+});
+
+test("#770 regrowth cannot erase an observed compaction coverage gap", async (t) => {
+  for (const observer of ["ordinary read", "root-work stat", "first PreCompact", "read before first PreCompact",
+    "identical PreCompact replay", "partial append before first PreCompact", "root-work stats before first PreCompact"] as const) {
+    await t.test(observer, async () => {
+      const watches: NativeClaudeWatchHandlers[] = [];
+      const h = await createHarness({ watchFile: manualWatch(watches) });
+      const opens = observeOpens();
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "startup" });
+        h.hook("UserPromptSubmit", { prompt_id: "first" });
+        const read = { prompt_id: "first", tool_name: "Read", tool_use_id: "read-1" };
+        h.hook("PreToolUse", read);
+        await drainObservedReads(() => opens.of(h.transcript));
+        const scanned = await fs.stat(h.transcript);
+        const suffix = observer === "partial append before first PreCompact" ? rootUserRow().slice(0, -1) : rootUserRow();
+        appendFileSync(h.transcript, suffix);
+        if (observer === "partial append before first PreCompact") {
+          readNow(watches);
+          await drainObservedReads(() => opens.of(h.transcript));
+        } else if (observer === "first PreCompact" || observer === "read before first PreCompact"
+          || observer === "root-work stats before first PreCompact") {
+          h.hook("PreToolUse", { ...read, tool_use_id: "read-2" });
+        } else {
+          h.hook("PreCompact", { trigger: "auto" });
+          if (observer !== "identical PreCompact replay") h.hook("PreCompact", { trigger: "manual" });
+        }
+        truncateSync(h.transcript, scanned.size);
+        if (observer === "first PreCompact") h.hook("PreCompact", { trigger: "auto" });
+        if (observer === "identical PreCompact replay") {
+          h.hook("PreCompact", { trigger: "auto" });
+          assert.ok(h.gaps.includes("truncated"), "the replay detected the loss before queued reads");
+          assert.equal(h.latest().busy, null);
+        } else if (observer === "root-work stat" || observer === "root-work stats before first PreCompact") {
+          h.hook("PreToolUse", { ...read, tool_use_id: "read-3" });
+          // Regrow synchronously below so a queued read cannot be the observer.
+        } else {
+          if (observer === "partial append before first PreCompact") readNow(watches);
+          await drainObservedReads(() => opens.of(h.transcript));
+        }
+        if (observer !== "identical PreCompact replay") {
+          assert.equal(h.latest().busy, true, "observing the short file does not change ordinary foreground");
+          assert.deepEqual(h.gaps, [], "passive compaction coverage loss is not an ordinary source failure");
+        }
+
+        appendFileSync(h.transcript, keepAliveRowOfBytes("regrown", Buffer.byteLength(suffix)));
+        const regrown = statSync(h.transcript);
+        assert.equal(regrown.ino, scanned.ino);
+        assert.equal(regrown.size, scanned.size + Buffer.byteLength(suffix));
+        h.hook("PreCompact", { trigger: "auto" });
+        h.hook("SessionStart", { source: "compact" });
+        assert.equal(h.latest().busy, null, "same-inode regrowth does not restore coverage");
+      } finally {
+        await drainObservedReads(() => opens.of(h.transcript));
+        opens.restore();
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
+test("#770 a short read still disproves continuity when later hooks arrive before close", async (t) => {
+  for (const supersededBy of ["identical replay", "compact start", "first auto pair"] as const) {
+    await t.test(supersededBy, async () => {
+      const h = await createHarness({ watchFile: manualWatch([]) });
+      let opens = observeOpens();
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "startup" });
+        h.hook("UserPromptSubmit", { prompt_id: "first" });
+        h.hook("PreToolUse", { prompt_id: "first", tool_name: "Read", tool_use_id: "read-1" });
+        await drainObservedReads(() => opens.of(h.transcript));
+        opens.restore();
+        opens = observeOpens([h.transcript]);
+
+        const scanned = statSync(h.transcript);
+        const suffix = rootUserRow();
+        appendFileSync(h.transcript, suffix);
+        if (supersededBy === "first auto pair") {
+          h.hook("PreToolUse", { prompt_id: "first", tool_name: "Read", tool_use_id: "read-2" });
+        } else {
+          h.hook("PreCompact", { trigger: "auto" });
+        }
+        truncateSync(h.transcript, scanned.size);
+        const parked = opens.of(h.transcript)[0];
+        assert.ok(parked, "the scan opened before the later hook delivery");
+        await parked.closing;
+        appendFileSync(h.transcript, keepAliveRowOfBytes("regrown", Buffer.byteLength(suffix) + 10));
+        assert.equal(statSync(h.transcript).ino, scanned.ino);
+        if (supersededBy !== "compact start") h.hook("PreCompact", { trigger: "auto" });
+        h.hook("SessionStart", { source: "compact" });
+        assert.ok(h.gaps.includes("truncated"), "the same-file loss is known before close");
+        assert.equal(h.latest().busy, null, "the regrown file cannot support the carry");
+        parked.release();
+        await drainObservedReads(() => opens.of(h.transcript));
+        assert.equal(h.latest().busy, null, "the retired read cannot restore foreground");
+      } finally {
+        opens.of(h.transcript).forEach((read) => read.release());
+        await drainObservedReads(() => opens.of(h.transcript));
+        opens.restore();
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
+test("#770 a parked missing-file read still disproves a later same-file compact start", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  let opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "first" });
+    h.hook("PreCompact", { trigger: "auto" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    opens = observeOpens([h.transcript]);
+
+    const moved = path.join(h.dir, "moved.jsonl");
+    const original = statSync(h.transcript);
+    renameSync(h.transcript, moved);
+    readNow(watches);
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked);
+    await parked.closing; // the open failed while the path was absent
+    renameSync(moved, h.transcript);
+    assert.equal(statSync(h.transcript).ino, original.ino);
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, true, "the parked failure has not surfaced yet");
+    parked.release();
+    await waitFor(() => h.gaps.includes("unavailable"), "the superseded read still reported the source loss");
+    assert.equal(h.latest().busy, null, "restoring the same inode did not erase the observed gap");
+  } finally {
+    opens.of(h.transcript).forEach((read) => read.release());
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 a measured replacement prevents compact carry before the read closes", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  let opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "first" });
+    h.hook("PreCompact", { trigger: "auto" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    opens = observeOpens([h.transcript]);
+
+    const saved = path.join(h.dir, "saved.jsonl");
+    const replacement = path.join(h.dir, "replacement.jsonl");
+    const original = statSync(h.transcript);
+    renameSync(h.transcript, saved);
+    appendFileSync(h.transcript, rootUserRow());
+    assert.notEqual(statSync(h.transcript).ino, original.ino);
+    readNow(watches);
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked);
+    await parked.closing; // The reader already rejected the opened inode.
+    renameSync(h.transcript, replacement);
+    renameSync(saved, h.transcript);
+    assert.equal(statSync(h.transcript).ino, original.ino);
+    h.hook("SessionStart", { source: "compact" });
+    assert.deepEqual(h.gaps, ["replaced"], "the rejection reached acquisition before close");
+    assert.equal(h.latest().busy, null, "restoring the original inode cannot support carry");
+    parked.release();
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.deepEqual(h.gaps, ["replaced"], "late close does not report the same loss twice");
+    assert.equal(h.latest().busy, null);
+  } finally {
+    opens.of(h.transcript).forEach((read) => read.release());
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 known window coverage gaps prevent compact carry before close", async (t) => {
+  for (const gap of ["oversized", "skipped-window"] as const) {
+    await t.test(gap, async () => {
+      const watches: NativeClaudeWatchHandlers[] = [];
+      const h = await createHarness({ watchFile: manualWatch(watches), maxTailBytes: 512, maxLineBytes: 256 });
+      let opens = observeOpens();
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "startup" });
+        h.hook("UserPromptSubmit", { prompt_id: "first" });
+        h.hook("PreCompact", { trigger: "auto" });
+        await drainObservedReads(() => opens.of(h.transcript));
+        assert.equal(h.latest().busy, true);
+        assert.deepEqual(h.gaps, []);
+        opens.restore();
+        opens = observeOpens([h.transcript]);
+
+        appendFileSync(h.transcript, gap === "oversized"
+          ? keepAliveRowOfBytes("oversized", 384)
+          : keepAliveRowOfBytes("small", 160).repeat(4));
+        readNow(watches);
+        const parked = opens.of(h.transcript)[0];
+        assert.ok(parked);
+        await parked.closing;
+        h.hook("SessionStart", { source: "compact" });
+        assert.deepEqual(h.gaps, [gap], "the coverage loss is known before close");
+        assert.equal(h.latest().busy, null, "known incomplete coverage cannot support the carry");
+        parked.release();
+        await drainObservedReads(() => opens.of(h.transcript));
+        assert.deepEqual(h.gaps, [gap], "late close does not report the same loss twice");
+        assert.equal(h.latest().busy, null);
+      } finally {
+        opens.of(h.transcript).forEach((read) => read.release());
+        await drainObservedReads(() => opens.of(h.transcript));
+        opens.restore();
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
+test("#770 compact start checks the larger size of a still-open transcript read", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  let opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "first" });
+    h.hook("PreCompact", { trigger: "auto" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    opens = observeOpens([h.transcript]);
+
+    const scanned = statSync(h.transcript);
+    const partial = rootUserRow().slice(0, -1);
+    appendFileSync(h.transcript, partial);
+    readNow(watches);
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked);
+    await parked.closing;
+    truncateSync(h.transcript, scanned.size);
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, null, "the handle measured the missing bytes before close");
+    appendFileSync(h.transcript, keepAliveRowOfBytes("regrown", Buffer.byteLength(partial)));
+    assert.equal(statSync(h.transcript).ino, scanned.ino);
+    parked.release();
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.equal(h.latest().busy, null, "late close and regrowth cannot restore foreground");
+  } finally {
+    opens.of(h.transcript).forEach((read) => read.release());
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 a measured shrink prevents compact carry before the read closes", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  let opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "first" });
+    h.hook("PreCompact", { trigger: "auto" });
+    await drainObservedReads(() => opens.of(h.transcript));
+
+    const scanned = statSync(h.transcript);
+    const partial = rootUserRow().slice(0, -1);
+    appendFileSync(h.transcript, partial);
+    const beforeAppendRead = opens.of(h.transcript).length;
+    readNow(watches);
+    assert.ok((await drainObservedReads(() => opens.of(h.transcript))) > beforeAppendRead);
+    assert.equal(h.latest().busy, true, "a partial append does not change foreground");
+    opens.restore();
+    opens = observeOpens([h.transcript]);
+
+    truncateSync(h.transcript, scanned.size);
+    readNow(watches);
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked);
+    await parked.closing;
+    assert.deepEqual(h.gaps, ["truncated"], "the handle's short size proves loss before close");
+    appendFileSync(h.transcript, keepAliveRowOfBytes("regrown", Buffer.byteLength(partial)));
+    assert.equal(statSync(h.transcript).ino, scanned.ino);
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, null, "no carry is published while close is parked");
+    parked.release();
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.equal(h.latest().busy, null);
+    assert.deepEqual(h.gaps, ["truncated"], "late close does not report the loss twice");
+  } finally {
+    opens.of(h.transcript).forEach((read) => read.release());
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 a retired read still vouches for the larger size of an incomplete append", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  let opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "first" });
+    h.hook("PreCompact", { trigger: "auto" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    opens = observeOpens([h.transcript]);
+
+    const scanned = statSync(h.transcript);
+    const partial = rootUserRow().slice(0, -1);
+    appendFileSync(h.transcript, partial);
+    readNow(watches);
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked);
+    await parked.closing;
+    h.hook("PreCompact", { trigger: "manual" });
+    truncateSync(h.transcript, scanned.size);
+    parked.release();
+    const drained = await drainObservedReads(() => opens.of(h.transcript));
+    assert.ok(drained >= 2, "the queued ordinary read saw the short file");
+    assert.equal(h.latest().busy, true);
+    assert.deepEqual(h.gaps, [], "only compaction coverage was lost");
+
+    appendFileSync(h.transcript, keepAliveRowOfBytes("regrown", Buffer.byteLength(partial)));
+    h.hook("PreCompact", { trigger: "auto" });
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, null, "regrowth does not restore the read's retired size evidence");
+  } finally {
+    opens.of(h.transcript).forEach((read) => read.release());
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 a probe-confirmed fresh start seeds the size floor before the first prompt", async () => {
+  const seed = keepAliveRowOfBytes("seed", 150);
+  const h = await createHarness({ seed, watchFile: manualWatch([]) });
+  const opens = observeOpens();
+  try {
+    h.hook("SessionStart", { source: "startup" });
+    await waitFor(() => h.snapshots.at(-1)?.busy === false, "Ready from a fresh-start probe, without a launch vouch");
+    await drainObservedReads(() => opens.of(h.transcript));
+    const scanned = statSync(h.transcript);
+    truncateSync(h.transcript, 0);
+    h.hook("UserPromptSubmit", { prompt_id: "first" });
+    assert.equal(h.latest().busy, true);
+    appendFileSync(h.transcript, seed); // regrow before the queued read can open
+    assert.equal(statSync(h.transcript).ino, scanned.ino);
+    h.hook("PreCompact", { trigger: "auto" });
+    h.hook("SessionStart", { source: "compact" });
+    assert.equal(h.latest().busy, null, "first prompt stat contradicted the probe's known extent");
+  } finally {
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    h.controller.dispose();
+  }
+});
+
+test("#770 the compact Stop barrier detects truncation before the queued scan opens", async () => {
+  const watches: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(watches) });
+  let opens = observeOpens();
+  try {
+    h.controller.observeOwnedStartup();
+    h.hook("SessionStart", { source: "startup" });
+    h.hook("UserPromptSubmit", { prompt_id: "old" });
+    h.hook("PreToolUse", { prompt_id: "old", tool_name: "Read", tool_use_id: "read-1" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    opens.restore();
+    opens = observeOpens([h.transcript]);
+
+    const scanned = await fs.stat(h.transcript);
+    h.hook("PreCompact", { trigger: "auto" });
+    const parked = opens.of(h.transcript)[0];
+    assert.ok(parked, "PreCompact starts a read, held at its final I/O");
+    await parked.closing;
+    h.hook("SessionStart", { source: "compact" });
+    await h.append(rootUserRow());
+    h.hook("Stop", { prompt_id: "old", background_counts: { tasks: 1, shells: 0 } });
+    assert.equal(h.latest().busy, true, "the Stop hook itself is not terminal");
+    await fs.truncate(h.transcript, scanned.size);
+    const truncated = await fs.stat(h.transcript);
+    assert.equal(truncated.ino, scanned.ino, "this is truncation, not replacement");
+    // Only now may the queued Stop read open the file at the earlier cursor.
+    parked.release();
+    await waitFor(() => h.gaps.includes("truncated"), "Stop's unread suffix is reported lost");
+    assert.equal(h.latest().busy, null);
+
+    const readyBefore = h.readySnapshots().length;
+    await h.append(summaryRow({ promptId: "old" }));
+    h.hook("PreCompact", { trigger: "auto" });
+    await drainObservedReads(() => opens.of(h.transcript));
+    assert.equal(h.latest().busy, null);
+    assert.equal(h.readySnapshots().length, readyBefore, "no old arm remains to accept the appended summary");
+  } finally {
+    opens.of(h.transcript).forEach((read) => read.release());
+    await drainObservedReads(() => opens.of(h.transcript));
     opens.restore();
     h.controller.dispose();
   }

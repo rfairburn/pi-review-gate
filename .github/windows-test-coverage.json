@@ -52,9 +52,10 @@
     },
     "tests/background-controller-lifecycle.test.ts": {
       "triage": "a",
-      "reason": "Real Node executors on native Windows prove that controller start returns while parallel tasks are still gated, that a top-off task captures prior landings, and that a later launch rejection preserves a terminal landing.",
+      "reason": "Real Node executors on native Windows prove that controller start returns while parallel tasks are still gated, that a top-off task captures prior landings, and that a later launch rejection preserves a terminal landing. The shell-free Codex adapter runs the captured extensionless app-server through Node to exercise reporting, quarantine, continuation, and restore over JSON-RPC on Windows.",
       "nativeCases": [
         "background tasks return immediately, land independently, and additions capture prior landings",
+        "research tasks report without review or landing and quarantine accidental writes",
         "launch rejection never regresses a terminal state even with a pending interruption mode"
       ],
       "invocations": [
@@ -62,6 +63,7 @@
           "job": "ci.yml#windows-shell",
           "filter": [
             "^background tasks return immediately, land independently, and additions capture prior landings$",
+            "^research tasks report without review or landing and quarantine accidental writes$",
             "^launch rejection never regresses a terminal state even with a pending interruption mode$"
           ]
         }

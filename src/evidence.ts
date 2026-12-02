@@ -1,4 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { types } from "node:util";
 import {
   compareFileSnapshots,
   createPathSnapshot,
@@ -29,6 +30,21 @@ export interface EvidenceState {
   reviewEvidenceNotesTruncated?: boolean;
   /** Observed external tool writes must reach a reviewer even without an in-root delta. */
   requiresReview?: boolean;
+  /**
+   * #831, runtime-only: an isolated execute worker rolls its observed-event
+   * ledger forward at the same admission limit instead of discarding newer
+   * observations, so a correction's own newest command and result stay
+   * inspectable. Never persisted or restored: every other caller (Primary,
+   * InPlace, native) keeps the existing discard-on-overflow behavior.
+   */
+  observedEventRolling?: boolean;
+  /**
+   * #831, runtime-only and rolling mode only: the sequence boundary of the
+   * currently armed exchange, set by {@link armEvidenceExchangeWindow}. A
+   * rolling eviction reads it so an earlier exchange's observation is always
+   * dropped before the current exchange's own evidence.
+   */
+  observedEventExchangeWatermark?: number;
 }
 
 export interface AcceptedReviewerQuestion {
@@ -331,6 +347,49 @@ export function restoreEvidenceState(state: EvidenceState, value: unknown, selec
 }
 
 export const MAX_OBSERVED_TOOL_EVENTS = 200;
+
+/**
+ * Make room for one newly admitted observed event inside the same bounded
+ * window (#831). An observation belonging to an earlier exchange is always
+ * dropped before any of the current exchange's own evidence — otherwise a
+ * correction's command would be the first path-free candidate out as soon as
+ * its result arrived — and among earlier observations the attribution-free
+ * ones go first so the paths a reviewer needs to attribute earlier work
+ * survive in the same slots. Only events this recorder admitted
+ * (adapter-bearing) are eligible, and the retained order stays chronological.
+ */
+function evictRollingObservedEvent(state: EvidenceState): void {
+  const boundary = state.observedEventExchangeWatermark ?? 0;
+  const admitted = (event: EvidenceEvent) => event.adapter !== undefined;
+  const earlier = (event: EvidenceEvent) => admitted(event) && event.sequence <= boundary;
+  let at = state.events.findIndex((event) => earlier(event) && event.candidatePaths.length === 0);
+  if (at < 0) at = state.events.findIndex(earlier);
+  if (at < 0) at = state.events.findIndex(admitted);
+  if (at >= 0) state.events.splice(at, 1);
+}
+
+/**
+ * Arm the next exchange's evidence boundary and return its watermark (#831).
+ * Non-rolling callers index the ledger by array position exactly as before; a
+ * rolling execute ledger uses a stable event-sequence watermark because its
+ * array length stops growing once the window is full, and it remembers that
+ * boundary so a rolling eviction can tell the current exchange's evidence from
+ * an earlier exchange's.
+ */
+export function armEvidenceExchangeWindow(state: EvidenceState): number {
+  if (state.observedEventRolling !== true) return state.events.length;
+  const watermark = state.nextSequence - 1;
+  state.observedEventExchangeWatermark = watermark;
+  return watermark;
+}
+
+/** The retained events admitted after an {@link armEvidenceExchangeWindow} watermark. */
+export function evidenceEventsSince(state: EvidenceState, watermark: number): EvidenceEvent[] {
+  return state.observedEventRolling === true
+    ? state.events.filter((event) => event.sequence > watermark)
+    : state.events.slice(watermark);
+}
+
 export const MAX_OBSERVED_PATHS_PER_EVENT = 25;
 export const MAX_CANDIDATE_SOURCES = 20;
 export const MAX_OBSERVABILITY_NOTES = 20;
@@ -425,10 +484,18 @@ export function recordObservedToolEventEvidence(input: {
     const absolutePath = isAbsolute(expanded) ? resolve(expanded) : resolve(input.cwd, expanded);
     return isOutsidePath(absolutePath, root);
   });
-  const eventWindowFull = input.state.events.filter((event) => event.adapter !== undefined).length >= MAX_OBSERVED_TOOL_EVENTS;
+  // #831: a rolling execute ledger keeps the newest admitted observations
+  // inside the same limit instead of discarding the newest one. `overflow`
+  // stays the shared fact for both modes: every overflow still increments the
+  // external-observation revision and sets the sticky truncation/review flags,
+  // so a prior pass or no-progress comparison is still invalidated. Only the
+  // non-rolling mode discards the observation and its raw/detail payload.
+  const rolling = input.state.observedEventRolling === true;
+  const overflow = input.state.events.filter((event) => event.adapter !== undefined).length >= MAX_OBSERVED_TOOL_EVENTS;
+  const eventWindowFull = overflow && !rolling;
   // Omitted identities or events may hide external scope. Every such observation
   // must invalidate a prior pass/no-progress comparison, even without a named path.
-  if (observedExternal || boundedInput.identitiesUnavailable || boundedInput.incomplete || eventWindowFull) {
+  if (observedExternal || boundedInput.identitiesUnavailable || boundedInput.incomplete || overflow) {
     const revision = input.state.externalObservationRevision ?? 0;
     if (revision < MAX_EXTERNAL_OBSERVATION_REVISION) input.state.externalObservationRevision = revision + 1;
     else input.state.toolObservationsTruncated = true;
@@ -464,11 +531,21 @@ export function recordObservedToolEventEvidence(input: {
     riskSignals: unique([...extracted.riskSignals, ...(input.isError && input.stage === "end" ? ["tool_result_error"] : [])]),
     ...(input.stage === "end" ? { isError: input.isError } : {}),
   };
-  if (eventWindowFull) {
+  if (overflow) {
     input.state.toolObservationsTruncated = true;
     input.state.requiresReview = true;
-    // Return this bounded observation for immediate eligibility classification,
-    // without retaining a second event ledger or losing overflow activity.
+    if (rolling) {
+      // Make room for this newest observation inside the same bounded window.
+      // The evicted event leaves the ledger with its own summary and detail; no
+      // second event ledger or raw copy is introduced, and the sticky
+      // disclosure flags above are the same ones a discard reports.
+      evictRollingObservedEvent(input.state);
+      input.state.events.push(event);
+    }
+    // Both modes return here: the bounded observation is still handed back for
+    // immediate eligibility classification without retaining a second event
+    // ledger, and an observation that arrived over the admitted window never
+    // admits a new candidate or widens after-state collection.
     return { event, observedPaths: unique(usableObservedPaths.map(({ path }) => path)) };
   }
   input.state.events.push(event);
@@ -635,6 +712,84 @@ export function recordToolResultEvidence(input: {
     riskSignals: input.isError ? ["tool_result_error"] : [],
     isError: input.isError,
   });
+}
+
+/** Format one native observation without recording it or identifying any file.
+ * Pass plain JSON decoded from a transport with a hard pre-decode size cap
+ * (for example BoundedJsonlDecoder), not an unchecked provider envelope or
+ * encoded transport. Collectors must reject oversized frames before parsing
+ * or materializing structured payloads. The display cap cannot bound JS own-key
+ * enumeration of an already-materialized object. Only the selected stage and
+ * the branch Pi would display are inspected. Metadata (including the
+ * observation ID) is display text, not an exact correlation key. `incomplete`
+ * reports ingress omissions and clipping of metadata or detail, not ordinary
+ * summary shortening, redaction, or field selection by the Pi formatters.
+ * Collectors track missing phases separately. Native evidence has the same
+ * pattern-based redaction limits as Pi; it is not a secret scanner.
+ */
+export function projectObservedToolEvidence(input: {
+  stage: "start" | "end";
+  toolName: string;
+  adapter: string;
+  observationId?: string;
+  toolInput?: Record<string, unknown>;
+  result?: unknown;
+  isError?: boolean;
+}): { event: Omit<EvidenceEvent, "sequence" | "exchangeSequence">; incomplete: boolean } {
+  const isStart = input.stage === "start";
+  const budget: NativeEvidenceBudget = {
+    nodes: 1000,
+    chars: isStart ? MAX_NATIVE_INPUT_CHARS : MAX_NATIVE_RESULT_CHARS,
+    incomplete: false,
+  };
+  // Classify start arguments from a bounded source name, never the label
+  // that will later be redacted or clipped for display.
+  const rawToolName = input.toolName;
+  const sourceToolName = isStart && typeof rawToolName === "string" && rawToolName.length <= 500
+    ? rawToolName.trim().toLocaleLowerCase("en-US") : undefined;
+  const inputToolName = sourceToolName && isNativeEvidenceText(sourceToolName) && !/[\t\r\n]/.test(sourceToolName)
+    ? sourceToolName : undefined;
+  if (isStart && inputToolName === undefined) budget.incomplete = true;
+  const metadata = (value: unknown, limit: number): string | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || value.length > 500 || /[\t\r\n]/.test(value) || !isNativeEvidenceText(value)) {
+      budget.incomplete = true;
+      return undefined;
+    }
+    return limitNativeEvidenceText(redactSensitiveText(value), limit, budget);
+  };
+  const payload = isStart ? input.toolInput : input.result;
+  const [value, includeAllFields] = payload === undefined ? [undefined, false] as const
+    : isStart ? inputToolName === undefined ? [omitNativeEvidence(budget), false] as const : selectNativeToolInput(payload, budget)
+    : [selectNativeToolResult(payload, budget), false] as const;
+  const isError = !isStart && input.isError === true;
+  const args = isRecord(value) && !Array.isArray(value) ? value : undefined;
+  const omittedInput = isStart && value === EVIDENCE_VALUE_OMISSION_MARKER;
+  // The summary is a preview of the detail, so only detail clipping can
+  // lose content here. Any ingress omissions are already marked above.
+  const summary = omittedInput ? EVIDENCE_VALUE_OMISSION_MARKER
+    : isStart ? summarizeToolInput(inputToolName ?? "", args, includeAllFields)
+    // Missing native results have no JSON representation for Pi to summarize.
+    : value === undefined ? toolResultPrefix(isError) : summarizeToolResult(value, isError);
+  const markDetailClipped = () => { budget.incomplete = true; };
+  const detail = omittedInput ? EVIDENCE_VALUE_OMISSION_MARKER
+    : isStart ? detailedToolInput(inputToolName ?? "", args, includeAllFields, markDetailClipped)
+    : detailedToolResult(value, markDetailClipped);
+  const toolName = metadata(rawToolName, 200) || "unknown";
+  const adapter = metadata(input.adapter, 100);
+  const observationId = metadata(input.observationId, 200);
+  const event: Omit<EvidenceEvent, "sequence" | "exchangeSequence"> = {
+    phase: isStart ? "tool_call" : "tool_result",
+    toolName,
+    ...(adapter !== undefined ? { adapter } : {}),
+    ...(observationId !== undefined ? { observationId } : {}),
+    summary,
+    ...(detail !== undefined ? { detail } : {}),
+    candidatePaths: [],
+    riskSignals: !isStart && input.isError === true ? ["tool_result_error"] : [],
+    ...(!isStart && typeof input.isError === "boolean" ? { isError: input.isError } : {}),
+  };
+  return { event, incomplete: budget.incomplete };
 }
 
 export async function collectEvidenceChanges(
@@ -1096,8 +1251,10 @@ function isNullSinkCandidatePath(path: string): boolean {
   return resolve(expandHomePath(path)) === "/dev/null";
 }
 
+const TOOL_COMMAND_ALIASES = ["command", "cmd", "script", "chars"] as const;
+
 function commandText(input: Record<string, unknown>): string {
-  for (const key of ["command", "cmd", "script", "chars"]) {
+  for (const key of TOOL_COMMAND_ALIASES) {
     const value = input[key];
     if (typeof value === "string") {
       return value;
@@ -1106,69 +1263,200 @@ function commandText(input: Record<string, unknown>): string {
   return "";
 }
 
-function summarizeToolInput(toolName: string, input?: Record<string, unknown>, includeAllFields = false): string {
+const MAX_TOOL_EVIDENCE_SUMMARY_CHARS = 1000;
+const MAX_TOOL_EVIDENCE_RESULT_CHARS = 50_000;
+
+function compactEvidenceText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function toolResultPrefix(isError: boolean | undefined): string {
+  return isError ? "error: " : "";
+}
+
+function summarizeToolInput(toolName: string, input?: Record<string, unknown>, includeAllFields = false, onClip?: () => void): string {
   if (!input) {
     return "(no input captured)";
   }
   const command = includeAllFields ? "" : commandText(input);
   if (command) {
-    return truncate(redactSensitiveText(command).replace(/\s+/g, " ").trim(), 1000);
+    return truncate(compactEvidenceText(redactSensitiveText(command)), MAX_TOOL_EVIDENCE_SUMMARY_CHARS, onClip);
   }
-  const compact = JSON.stringify(redactLargeValues(redactBrowserToolInput(toolName, input)));
-  return truncate(compact, 1000);
+  const compact = JSON.stringify(redactLargeValues(redactBrowserToolInput(toolName, input), onClip));
+  return truncate(compact, MAX_TOOL_EVIDENCE_SUMMARY_CHARS, onClip);
 }
 
-function summarizeToolResult(result: unknown, isError: boolean | undefined): string {
-  const prefix = isError ? "error: " : "";
+function summarizeToolResult(result: unknown, isError: boolean | undefined, onClip?: () => void): string {
+  const prefix = toolResultPrefix(isError);
   if (typeof result === "string") {
-    return prefix + truncate(redactSensitiveText(result).replace(/\s+/g, " ").trim(), 1000);
+    return prefix + truncate(compactEvidenceText(redactSensitiveText(result)), MAX_TOOL_EVIDENCE_SUMMARY_CHARS, onClip);
   }
   if (isRecord(result)) {
     const content = result.content;
-    if (Array.isArray(content)) {
-      const text = content
-        .map((item) => isRecord(item) && typeof item.text === "string" ? item.text : "")
-        .filter(Boolean)
-        .join("\n");
-      if (text) {
-        return prefix + truncate(redactSensitiveText(text).replace(/\s+/g, " ").trim(), 1000);
-      }
+    const text = Array.isArray(content) ? textFromContent(content) : "";
+    if (text) {
+      return prefix + truncate(compactEvidenceText(redactSensitiveText(text)), MAX_TOOL_EVIDENCE_SUMMARY_CHARS, onClip);
     }
   }
-  return prefix + truncate(JSON.stringify(redactLargeValues(redactSensitiveValue(result))), 1000);
+  return prefix + truncate(JSON.stringify(redactLargeValues(redactSensitiveValue(result), onClip)), MAX_TOOL_EVIDENCE_SUMMARY_CHARS, onClip);
 }
 
-function detailedToolInput(toolName: string, input?: Record<string, unknown>, includeAllFields = false): string | undefined {
+function detailedToolInput(toolName: string, input?: Record<string, unknown>, includeAllFields = false, onClip?: () => void): string | undefined {
   if (!input) {
     return undefined;
   }
   const command = includeAllFields ? "" : commandText(input);
   if (command) {
-    return truncate(redactSensitiveText(command), 20_000);
+    return truncate(redactSensitiveText(command), MAX_OBSERVED_CONTENT_CHARS, onClip);
   }
-  return truncate(JSON.stringify(redactBrowserToolInput(toolName, input), null, 2), 20_000);
+  return truncate(JSON.stringify(redactBrowserToolInput(toolName, input), null, 2), MAX_OBSERVED_CONTENT_CHARS, onClip);
 }
 
-function detailedToolResult(result: unknown): string | undefined {
+function detailedToolResult(result: unknown, onClip?: () => void): string | undefined {
   if (typeof result === "string") {
-    return truncate(redactSensitiveText(result), 50_000);
+    return truncate(redactSensitiveText(result), MAX_TOOL_EVIDENCE_RESULT_CHARS, onClip);
   }
   if (isRecord(result)) {
     const content = result.content;
-    if (Array.isArray(content)) {
-      const text = content
-        .map((item) => isRecord(item) && typeof item.text === "string" ? item.text : "")
-        .filter(Boolean)
-        .join("\n");
-      if (text) {
-        return truncate(redactSensitiveText(text), 50_000);
-      }
+    const text = Array.isArray(content) ? textFromContent(content) : "";
+    if (text) {
+      return truncate(redactSensitiveText(text), MAX_TOOL_EVIDENCE_RESULT_CHARS, onClip);
     }
   }
   const encoded = JSON.stringify(redactSensitiveValue(result), null, 2);
-  return encoded ? truncate(encoded, 50_000) : undefined;
+  return encoded ? truncate(encoded, MAX_TOOL_EVIDENCE_RESULT_CHARS, onClip) : undefined;
 }
 
+// Bound ingress before handing it to the same formatters as Pi. Omit a
+// whole over-limit string, never pass a raw prefix to redaction.
+const MAX_NATIVE_INPUT_CHARS = 40_000;
+const MAX_NATIVE_RESULT_CHARS = 64_000;
+const EVIDENCE_VALUE_OMISSION_MARKER = EVIDENCE_TEXT_TRUNCATION_MARKER.trimStart();
+
+interface NativeEvidenceBudget {
+  nodes: number;
+  chars: number;
+  incomplete: boolean;
+}
+
+function omitNativeEvidence(budget: NativeEvidenceBudget): string {
+  budget.incomplete = true;
+  return EVIDENCE_VALUE_OMISSION_MARKER;
+}
+
+function limitNativeEvidenceText(text: string, limit: number, budget: NativeEvidenceBudget): string {
+  if (text.length <= limit) return text;
+  budget.incomplete = true;
+  return truncate(text, limit - EVIDENCE_TEXT_TRUNCATION_MARKER.length);
+}
+
+function isNativeEvidenceText(text: string): boolean {
+  // Exclude control-bearing non-plain data, not ordinary multiline output.
+  return !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text);
+}
+
+function isNativeJsonRecord(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value) || types.isProxy(value) || Array.isArray(value)
+    || ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function selectNativeToolInput(value: unknown, budget: NativeEvidenceBudget): [unknown, boolean] {
+  if (!isNativeJsonRecord(value)) return [omitNativeEvidence(budget), false];
+  for (const key of TOOL_COMMAND_ALIASES) {
+    const field = observedOwnData(value, key);
+    if (field.unavailable) return [omitNativeEvidence(budget), false];
+    if (typeof field.value !== "string") continue;
+    // Pi stops at the first string, including an empty string. Do not let
+    // ingress clipping select a different alias or reveal other arguments.
+    if (!field.value) break;
+    const command = boundNativeEvidenceValue(field.value, budget, 0);
+    return [budget.incomplete ? command : { [key]: command }, false];
+  }
+  return [boundNativeEvidenceValue(value, budget, 0), true];
+}
+
+function selectNativeToolResult(value: unknown, budget: NativeEvidenceBudget): unknown {
+  if (!isRecord(value)) return boundNativeEvidenceValue(value, budget, 0);
+  if (types.isProxy(value)) return omitNativeEvidence(budget);
+  if (Array.isArray(value)) {
+    // A decoded JSON array cannot supply Pi's named content field.
+    return Object.hasOwn(value, "content") ? omitNativeEvidence(budget) : boundNativeEvidenceValue(value, budget, 0);
+  }
+  if (!isNativeJsonRecord(value)) return omitNativeEvidence(budget);
+  const content = observedOwnData(value, "content");
+  if (content.unavailable || types.isProxy(content.value)) return omitNativeEvidence(budget);
+  if (!Array.isArray(content.value)) return boundNativeEvidenceValue(value, budget, 0);
+  if (Object.getPrototypeOf(content.value) !== Array.prototype || Object.hasOwn(content.value, "map")
+    || content.value.length > 20) return omitNativeEvidence(budget);
+  const blocks: Array<{ text: string }> = [];
+  for (let index = 0; index < content.value.length; index++) {
+    const item = observedOwnData(content.value, String(index));
+    if (item.unavailable) return omitNativeEvidence(budget);
+    if (!isRecord(item.value)) continue;
+    if (types.isProxy(item.value)) return omitNativeEvidence(budget);
+    if (Array.isArray(item.value) && Object.getPrototypeOf(item.value) === Array.prototype
+      && !Object.hasOwn(item.value, "text")) continue;
+    if (!isNativeJsonRecord(item.value)) return omitNativeEvidence(budget);
+    const field = observedOwnData(item.value, "text");
+    if (field.unavailable) return omitNativeEvidence(budget);
+    if (typeof field.value !== "string" || !field.value) continue;
+    const text = boundNativeEvidenceValue(field.value, budget, 0);
+    if (budget.incomplete) return text;
+    blocks.push({ text: field.value });
+  }
+  // The shared formatters join these exact, whole strings. They would never
+  // read result siblings or non-text block fields on this branch.
+  if (blocks.length) return { content: blocks };
+  const projected = boundNativeEvidenceValue(value, budget, 0);
+  // Do not turn an omitted non-text field into a new text block either.
+  return isRecord(projected) && Array.isArray(projected.content) && textFromContent(projected.content)
+    ? omitNativeEvidence(budget) : projected;
+}
+
+/** Copy bounded plain JSON without invoking getters, proxies or toJSON.
+ * Object key enumeration itself is not streamable in JavaScript.
+ */
+function boundNativeEvidenceValue(value: unknown, budget: NativeEvidenceBudget, depth: number): unknown {
+  if (budget.nodes-- <= 0) return omitNativeEvidence(budget);
+  if (typeof value === "string") {
+    if (value.length > budget.chars || !isNativeEvidenceText(value)) return omitNativeEvidence(budget);
+    budget.chars -= value.length;
+    return value;
+  }
+  if (value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return value;
+  if (!isRecord(value) || types.isProxy(value) || depth >= 5
+    || ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return omitNativeEvidence(budget);
+  const prototype = Object.getPrototypeOf(value);
+  if (Array.isArray(value)) {
+    if (prototype !== Array.prototype) return omitNativeEvidence(budget);
+    if (value.length > 20) budget.incomplete = true;
+    const retained: unknown[] = [];
+    for (let index = 0; index < Math.min(value.length, 20); index++) {
+      if (budget.nodes <= 0) { retained.push(omitNativeEvidence(budget)); break; }
+      retained.push(boundNativeEvidenceValue(observedOwnData(value, String(index)).value, budget, depth + 1));
+    }
+    return retained;
+  }
+  if (prototype !== Object.prototype && prototype !== null) return omitNativeEvidence(budget);
+  const keys = Reflect.ownKeys(value);
+  if (keys.length > 30) budget.incomplete = true;
+  const retained: Record<string, unknown> = Object.create(null);
+  for (const key of keys.slice(0, 30)) {
+    if (budget.nodes <= 0) { budget.incomplete = true; break; }
+    if (typeof key !== "string" || key.length > 500 || key.length > budget.chars || !isNativeEvidenceText(key)) {
+      budget.incomplete = true;
+      continue;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor?.enumerable) continue;
+    budget.chars -= key.length;
+    retained[key] = "value" in descriptor
+      ? boundNativeEvidenceValue(descriptor.value, budget, depth + 1) : omitNativeEvidence(budget);
+  }
+  return retained;
+}
 function renderEvidenceMarkdown(bundle: Omit<EvidenceBundle, "markdown">): string {
   const lines: string[] = ["## Session Evidence", ""];
   const reviewEvidenceNotes = bundle.reviewEvidenceNotes ?? [];
@@ -1324,17 +1612,20 @@ function textFromContent(content: unknown): string {
   return "";
 }
 
-function redactLargeValues(value: unknown): unknown {
+function redactLargeValues(value: unknown, onClip?: () => void): unknown {
   if (typeof value === "string") {
-    return truncate(value, 500);
+    return truncate(value, 500, onClip);
   }
   if (Array.isArray(value)) {
-    return value.slice(0, 20).map(redactLargeValues);
+    if (value.length > 20) onClip?.();
+    return value.slice(0, 20).map((item) => redactLargeValues(item, onClip));
   }
   if (isRecord(value)) {
     const result: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value).slice(0, 30)) {
-      result[key] = redactLargeValues(item);
+    const entries = Object.entries(value);
+    if (entries.length > 30) onClip?.();
+    for (const [key, item] of entries.slice(0, 30)) {
+      result[key] = redactLargeValues(item, onClip);
     }
     return result;
   }
@@ -1539,8 +1830,10 @@ function unique(values: string[]): string[] {
   return [...new Set(values)];
 }
 
-function truncate(value: string, max: number): string {
-  return value.length <= max ? value : `${value.slice(0, max)}${EVIDENCE_TEXT_TRUNCATION_MARKER}`;
+function truncate(value: string, max: number, onClip?: () => void): string {
+  if (value.length <= max) return value;
+  onClip?.();
+  return `${value.slice(0, max)}${EVIDENCE_TEXT_TRUNCATION_MARKER}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

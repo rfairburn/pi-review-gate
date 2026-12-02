@@ -11,6 +11,8 @@
  * same address and the same `net` connect path on every platform, with no shell
  * feature, POSIX signal, or path-joining assumption), and waits for the host's
  * single answer frame.
+ * Claude post-tool hooks take a separate path: project only bounded root tool
+ * evidence, wait briefly for a receipt, and exit silently on every outcome.
  * That ONE line is the whole request, reviewed assistant text included: nothing
  * is half-sent, the complete line is size-checked against this family's own
  * request bound before it reaches the socket, and the broker validates the
@@ -55,27 +57,44 @@
  */
 
 import { createConnection, type Socket } from "node:net";
+import { MAX_OBSERVED_CONTENT_CHARS, projectObservedToolEvidence } from "../evidence";
+import { isRecord } from "../record-guard";
 import type {
+  ClaudeReviewEvidenceTool,
+  ClaudeReviewToolEventName,
+  NativeReviewBootstrap,
   NativeReviewServerFrame,
+  NativeReviewToolObservation,
   NativeReviewUnavailableReason,
 } from "./native-review-hook-protocol";
 import {
+  CLAUDE_REVIEW_EVIDENCE_ADAPTER,
   MAX_NATIVE_REVIEW_REQUEST_FRAME_BYTES,
   MAX_NATIVE_REVIEW_RESPONSE_FRAME_BYTES,
   MAX_NATIVE_REVIEW_STDIN_BYTES,
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
   NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
+  NATIVE_REVIEW_TOOL_OBSERVATION_ACK,
   decodeNativeReviewServerFrame,
   encodeNativeReviewRequestFrame,
+  encodeNativeReviewToolObservation,
+  hasClaudeReviewToolEvidence,
+  isClaudeReviewRootPayload,
+  isClaudeReviewToolEventName,
+  isClaudeReviewToolIdentity,
+  isClaudeReviewToolName,
   isNativeReviewHookEventName,
   parseNativeReviewBootstrapEnv,
   sanitizeNativeReviewProviderInput,
 } from "./native-review-hook-protocol";
+import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
 
 /** Upper bound for the provider's stdin document read, in milliseconds. */
 export const NATIVE_REVIEW_HOOK_STDIN_TIMEOUT_MS = 1500;
 /** Upper bound for establishing the local broker connection, in milliseconds. */
 export const NATIVE_REVIEW_HOOK_CONNECT_TIMEOUT_MS = 1500;
+/** Total time for the one-shot connect, write and receipt, never a review wait. */
+export const CLAUDE_REVIEW_TOOL_RECEIPT_TIMEOUT_MS = 750;
 
 /**
  * How often the held wait asks whether the provider process that ran this hook
@@ -111,7 +130,7 @@ export function nativeReviewUnavailableMessage(reason: NativeReviewUnavailableRe
  * is no notice this value could account for.
  */
 export interface NativeReviewHookRelayOutcome {
-  readonly status: "allow" | "block" | "unavailable";
+  readonly status: "allow" | "block" | "unavailable" | "observation-acknowledged";
   /** The closed reason, when no verdict was obtained. */
   readonly reason?: NativeReviewUnavailableReason;
 }
@@ -127,6 +146,7 @@ export interface NativeReviewHookRelayOptions {
   readonly timeouts?: {
     readonly stdinMs?: number;
     readonly connectMs?: number;
+    readonly toolReceiptMs?: number;
   };
   /**
    * Injectable seams for the two guards on the held wait. Production supplies
@@ -260,6 +280,249 @@ function readBoundedStdin(
       finish({ kind: "unavailable" });
     }
   });
+}
+
+type FieldSelector = (value: unknown, lost: () => void) => unknown;
+type ToolFields = Readonly<Record<string, FieldSelector>>;
+
+function selectText(max: number): FieldSelector {
+  return (value, lost) => {
+    // Never clip unredacted text mid-secret. Tagged media is excluded by the
+    // tool selectors; also omit binary controls and encoded media URLs in
+    // otherwise text-only fields.
+    if (typeof value === "string" && value.length <= max
+      && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]/u.test(value)
+      && !/\bdata:[^\s,]*;base64,/iu.test(value)) return value;
+    lost();
+    return undefined;
+  };
+}
+
+const fieldText = selectText(MAX_OBSERVED_CONTENT_CHARS);
+const fieldNumber: FieldSelector = (value, lost) => {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  lost();
+  return undefined;
+};
+const fieldBoolean: FieldSelector = (value, lost) => {
+  if (typeof value === "boolean") return value;
+  lost();
+  return undefined;
+};
+
+function selectFields(fields: ToolFields, value: unknown, lost: () => void): Record<string, unknown> | undefined {
+  if (!isRecord(value) || Array.isArray(value)) { lost(); return undefined; }
+  const selected: Record<string, unknown> = {};
+  for (const [key, select] of Object.entries(fields)) {
+    if (!Object.hasOwn(value, key)) continue;
+    const retained = select(value[key], lost);
+    if (retained !== undefined) selected[key] = retained;
+  }
+  if (Object.keys(selected).length > 0) return selected;
+  lost();
+  return undefined;
+}
+
+const fieldObject = (fields: ToolFields): FieldSelector => (value, lost) => selectFields(fields, value, lost);
+const fieldList = (item: FieldSelector): FieldSelector => (value, lost) => {
+  if (!Array.isArray(value)) { lost(); return undefined; }
+  if (value.length > 20) lost();
+  return value.slice(0, 20).flatMap((entry) => {
+    const retained = item(entry, lost);
+    return retained === undefined ? [] : [retained];
+  });
+};
+
+const editFields = { old_string: fieldText, new_string: fieldText, replace_all: fieldBoolean };
+const patchList = fieldList(fieldObject({
+  oldStart: fieldNumber, oldLines: fieldNumber, newStart: fieldNumber, newLines: fieldNumber, lines: fieldList(fieldText),
+}));
+const searchFields = { pattern: fieldText, path: fieldText };
+const matches = { filenames: fieldList(fieldText), numFiles: fieldNumber, truncated: fieldBoolean };
+
+/** Explicit SDK tool fields, not recursive copying (including for unfamiliar tools or fields). */
+const toolFields: Record<ClaudeReviewEvidenceTool, { input: ToolFields; output?: ToolFields }> = {
+  Bash: { input: { command: fieldText, timeout: fieldNumber, run_in_background: fieldBoolean } },
+  Read: { input: { file_path: fieldText, offset: fieldNumber, limit: fieldNumber, pages: fieldText } },
+  Write: {
+    input: { file_path: fieldText, content: fieldText },
+    output: { type: fieldText, filePath: fieldText, content: fieldText, structuredPatch: patchList, userModified: fieldBoolean },
+  },
+  Edit: {
+    input: { file_path: fieldText, ...editFields },
+    output: { filePath: fieldText, oldString: fieldText, newString: fieldText, structuredPatch: patchList, replaceAll: fieldBoolean, userModified: fieldBoolean },
+  },
+  MultiEdit: {
+    input: { file_path: fieldText, edits: fieldList(fieldObject(editFields)) },
+    output: { filePath: fieldText, structuredPatch: patchList, userModified: fieldBoolean },
+  },
+  NotebookEdit: {
+    input: { notebook_path: fieldText, cell_id: fieldText, new_source: fieldText, cell_type: fieldText, edit_mode: fieldText },
+    output: { cell_id: fieldText, old_source: fieldText, new_source: fieldText, cell_type: fieldText, language: fieldText, edit_mode: fieldText, error: fieldText },
+  },
+  Glob: { input: searchFields, output: { ...matches, totalMatches: fieldNumber, countIsComplete: fieldBoolean } },
+  Grep: {
+    input: { ...searchFields, glob: fieldText, type: fieldText, output_mode: fieldText, head_limit: fieldNumber, offset: fieldNumber },
+    output: { ...matches, mode: fieldText, content: fieldText, numLines: fieldNumber, numMatches: fieldNumber },
+  },
+  WebFetch: {
+    input: { url: fieldText, prompt: fieldText },
+    output: { url: fieldText, code: fieldNumber, codeText: fieldText, result: fieldText },
+  },
+  WebSearch: {
+    input: { query: fieldText, allowed_domains: fieldList(fieldText), blocked_domains: fieldList(fieldText) },
+    output: { query: fieldText, results: fieldList((value, lost) => typeof value === "string"
+      ? fieldText(value, lost)
+      : selectFields({ content: fieldList(fieldObject({ title: fieldText, url: fieldText })) }, value, lost)) },
+  },
+};
+
+function selectBashResult(value: unknown, error: unknown, isError: boolean, lost: () => void): string | undefined {
+  const output: string[] = [];
+  if (isRecord(value) && !Array.isArray(value)) {
+    if ((Object.hasOwn(value, "isImage") && value.isImage !== false) || Object.hasOwn(value, "structuredContent")) {
+      // A typed media/structured result is not a textual Bash result.
+      lost();
+    } else {
+      for (const key of ["stdout", "stderr"]) {
+        if (!Object.hasOwn(value, key)) continue;
+        const selected = fieldText(value[key], lost);
+        if (typeof selected === "string") output.push(`${key}:\n${selected}`);
+      }
+    }
+    if (value.interrupted === true || Object.hasOwn(value, "backgroundTaskId")
+      || Object.hasOwn(value, "persistedOutputPath") || Object.hasOwn(value, "rawOutputPath")) lost();
+    if (!output.length) lost();
+  } else if (!isError || value !== undefined) lost();
+  if (isError) {
+    const selected = fieldText(error, lost);
+    if (typeof selected === "string") output.push(`error:\n${selected}`);
+  }
+  // Preserve both streams with explicit boundaries as canonical textual tool
+  // output. The shared projector performs the actual evidence redaction/caps.
+  return output.length ? output.join("\n") : undefined;
+}
+
+function projectClaudeToolObservation(
+  value: unknown,
+  event: ClaudeReviewToolEventName,
+): NativeReviewToolObservation | undefined {
+  if (!isRecord(value) || value.hook_event_name !== event || !isClaudeReviewRootPayload(value)) return undefined;
+  const { session_id: sessionId, prompt_id: turnId, tool_use_id: toolId, tool_name: toolName } = value;
+  if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
+    || !isClaudeReviewToolIdentity(toolId, 200) || !isClaudeReviewToolName(toolName)) return undefined;
+  const readOnly = isClaudeReadOnlyTool(toolName);
+  // Agent/Task and all unsupported tools carry no input or output, including
+  // failure text. Their exact root identity still shows capture was incomplete.
+  if (!hasClaudeReviewToolEvidence(toolName)) return { sessionId, turnId, toolId, readOnly, incomplete: true };
+  const fields = toolFields[toolName];
+
+  let incomplete = false;
+  const lost = (): void => { incomplete = true; };
+  const isError = event === "PostToolUseFailure";
+  const toolInput = selectFields(fields.input, value.tool_input, lost);
+  if (toolName === "Bash" && typeof toolInput?.command !== "string") lost();
+  const response = value.tool_response;
+  let result: unknown;
+  if (toolName === "Bash") result = selectBashResult(response, value.error, isError, lost);
+  else if (isError) result = fieldText(value.error, lost);
+  else if (toolName === "Read") {
+    if (isRecord(response) && response.type === "text") {
+      const file = selectFields({
+        filePath: fieldText, content: fieldText, numLines: fieldNumber, startLine: fieldNumber, totalLines: fieldNumber,
+      }, response.file, lost);
+      if (file) result = { type: "text", file };
+      if (typeof file?.content !== "string" || (isRecord(response.file) && response.file.truncatedByTokenCap === true)) lost();
+    } else lost(); // image, PDF, notebook cells, etc. are never copied
+  } else if (toolName === "Write" && (!isRecord(response) || (response.type !== "create" && response.type !== "update"))) {
+    // The SDK defines exactly two textual Write results. A media or unknown
+    // discriminator must not turn an opaque string into reviewable content.
+    lost();
+  } else if (fields.output) {
+    result = selectFields(fields.output, response, lost);
+    if (isRecord(response) && (response.truncated === true || response.countIsComplete === false)) lost();
+  }
+
+  const common = { toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId };
+  const call = toolInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput });
+  const end = result === undefined && !isError ? undefined : projectObservedToolEvidence({ ...common, stage: "end", result, isError });
+  return {
+    sessionId, turnId, toolId, readOnly,
+    ...(call ? { call: call.event } : {}),
+    ...(end ? { result: end.event } : {}),
+    ...(!call || !end || incomplete || call.incomplete || end.incomplete ? { incomplete: true } : {}),
+  };
+}
+
+/** No held exchange: even a silent or hostile peer can only cost a short receipt wait. */
+function exchangeObservation(
+  line: string,
+  socketPath: string,
+  options: NativeReviewHookRelayOptions,
+  isParentAlive: () => boolean,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const socket = options.connect?.(socketPath) ?? createConnection({ path: socketPath });
+    const ack = Buffer.from(NATIVE_REVIEW_TOOL_OBSERVATION_ACK, "utf8");
+    let matched = 0;
+    let settled = false;
+    const finish = (acknowledged: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(acknowledged);
+    };
+    const timer = setTimeout(() => finish(false), options.timeouts?.toolReceiptMs ?? CLAUDE_REVIEW_TOOL_RECEIPT_TIMEOUT_MS);
+    socket.on("error", () => finish(false));
+    socket.once("close", () => finish(false));
+    socket.once("connect", () => {
+      try {
+        if (!isParentAlive()) { finish(false); return; }
+        socket.write(line);
+      } catch { finish(false); }
+    });
+    socket.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      if (chunk.length > ack.length - matched || !chunk.equals(ack.subarray(matched, matched + chunk.length))) {
+        finish(false);
+        return;
+      }
+      matched += chunk.length;
+      if (matched === ack.length) finish(true);
+    });
+  });
+}
+
+async function runClaudeToolObservation(
+  event: ClaudeReviewToolEventName,
+  bootstrap: NativeReviewBootstrap | undefined,
+  options: NativeReviewHookRelayOptions,
+  isParentAlive: () => boolean,
+): Promise<NativeReviewHookRelayOutcome> {
+  const dropped = { status: "unavailable" } as const;
+  try {
+    if (bootstrap?.backend !== "claude") return dropped;
+    const read = await readBoundedStdin(
+      options.stdin ?? process.stdin, MAX_NATIVE_REVIEW_STDIN_BYTES,
+      options.timeouts?.stdinMs ?? NATIVE_REVIEW_HOOK_STDIN_TIMEOUT_MS,
+    );
+    if (read.kind !== "bytes") return dropped;
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes));
+    const observation = projectClaudeToolObservation(parsed, event);
+    if (!observation) return dropped;
+    const { call, result, ...identity } = observation;
+    const line = encodeNativeReviewToolObservation(bootstrap, observation)
+      // If combined evidence is over the wire bound or contains an unsafe
+      // field, keep a usable edge if possible, but never imply completeness.
+      ?? (call && encodeNativeReviewToolObservation(bootstrap, { ...identity, call, incomplete: true }))
+      ?? (result && encodeNativeReviewToolObservation(bootstrap, { ...identity, result, incomplete: true }))
+      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, incomplete: true });
+    if (!line || !await exchangeObservation(line, bootstrap.socketPath, options, isParentAlive)) return dropped;
+    return { status: "observation-acknowledged" };
+  } catch {
+    return dropped;
+  }
 }
 
 /**
@@ -472,9 +735,10 @@ export async function runNativeReviewHookRelay(
   };
   try {
     const env = options.env ?? process.env;
-    const bootstrap = parseNativeReviewBootstrapEnv(env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]);
-    if (!bootstrap) return fail("unconfigured");
     const argvEvent = options.event ?? process.argv[2];
+    const bootstrap = parseNativeReviewBootstrapEnv(env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]);
+    if (isClaudeReviewToolEventName(argvEvent)) return runClaudeToolObservation(argvEvent, bootstrap, options, isParentAlive);
+    if (!bootstrap) return fail("unconfigured");
     if (!isNativeReviewHookEventName(argvEvent)) return fail("event-mismatch");
 
     const read = await readBoundedStdin(
@@ -500,7 +764,7 @@ export async function runNativeReviewHookRelay(
     } catch {
       return fail("input-malformed");
     }
-    const selected = sanitizeNativeReviewProviderInput(parsed);
+    const selected = sanitizeNativeReviewProviderInput(parsed, bootstrap.backend);
     if (!selected.ok) return fail(selected.reason);
     // The cross-check: the event the provider invoked this hook for must be the
     // event its own document names. Never one or the other alone.

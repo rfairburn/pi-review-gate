@@ -144,9 +144,11 @@ import type {
 import type {
 	NativeReviewBootstrap,
 	NativeReviewRequest,
+	NativeReviewToolObservation,
 	NativeReviewVerdict,
 } from "./native-review-hook-protocol";
 import { parseNativeReviewBootstrap } from "./native-review-hook-protocol";
+import type { NativeReviewCaptureScope } from "./native-review-coordinator";
 import type {
 	NativeReviewHookArtifactLease,
 	NativeReviewHookLaunchOutcome,
@@ -202,6 +204,7 @@ import type {
 	OwnedCodexBackendStatus,
 } from "./native-codex-backend";
 import type { NativeCodexTuiRootCallbackFactsReader, NativeCodexTuiRootFactsSource } from "./native-codex-tui-root-facts";
+import type { NativeCodexRootToolEvidenceSink } from "./native-codex-root-item-evidence";
 import { deliverNativeCodexManagedCallback, type NativeCodexManagedDeliveryResult } from "./native-codex-managed-delivery";
 import {
 	isCodexCallbackPlatformDeclined,
@@ -1289,6 +1292,19 @@ export interface OwnedCodexBackendLaunchRequest {
 	 * the plan renders.
 	 */
 	readonly resumeConversationId?: string;
+	/**
+	 * Owner-private review-only capability, present ONLY for a live prepared review
+	 * lane (#772 phase 1): the sink this row's own factory notes its exact bound
+	 * root thread's confirmed tool observations to.
+	 *
+	 * It is a capability, not data: it carries no payload, opens nothing, and
+	 * subscribes to nothing. A factory without a private root-evidence path ignores
+	 * it, and a factory with one must confine it to that path — it never enters a
+	 * ready value, an observation source, a status or watch snapshot, a callback
+	 * product, a roster, a peer or diagnostic surface, a log, or the wire. Absence
+	 * is every existing launch and changes nothing.
+	 */
+	readonly rootToolEvidence?: NativeCodexRootToolEvidenceSink;
 }
 
 /**
@@ -1391,12 +1407,20 @@ export interface NativeMcpSourceRegistrar {
  * - {@linkcode NativeReviewCoordinatorHandle.noteToolActivity} is a fire-and-forget
  *   fact about this run's own ROOT tool activity, observed by the existing
  *   observe-only hook lane. It grants nothing and authorizes nothing.
+ * - {@linkcode NativeReviewCoordinatorHandle.noteToolObservation} optionally receives
+ *   bounded evidence from Claude's authenticated private review lane or the owned Codex
+ *   root capture. It is reviewer context, not a second tool activity report or an authority to act.
+ * - {@linkcode NativeReviewCoordinatorHandle.noteToolObservationGap} optionally discloses
+ *   scoped capture loss without an observation or provider payload.
  * - {@linkcode NativeReviewCoordinatorHandle.dispose} is called exactly once, when
  *   the run retires. Its promise is tracked so manager disposal waits for it.
  */
 export interface NativeReviewCoordinatorHandle {
-	onReviewRequest(request: NativeReviewRequest, signal: AbortSignal): Promise<NativeReviewVerdict>;
+	onReviewRequest(request: NativeReviewRequest, signal: AbortSignal, captureScope?: NativeReviewCaptureScope,
+		conflictsWithLiveTurn?: (protectedTurn?: string, pending?: boolean) => boolean): Promise<NativeReviewVerdict>;
 	noteToolActivity(sessionId: string, activity: { toolName: string; readOnly: boolean }): void;
+	noteToolObservation?(observation: NativeReviewToolObservation): void;
+	noteToolObservationGap?(sessionId: string, turnId?: string): void;
 	dispose(): Promise<unknown>;
 }
 
@@ -2700,6 +2724,12 @@ interface OwnedNativeReviewLane {
 	 * so a lane never removes it.
 	 */
 	codexHookDirectory?: string;
+	/** This opted-in lane's launch prepared its owned Codex review hook. */
+	codexEvidencePrepared?: true;
+	/** Revoked synchronously when this lane loses its exact status capture. */
+	captureLifetime?: AbortController;
+	/** This lane's launch staged the private Claude observation hooks. */
+	claudeEvidencePrepared?: true;
 	/** True once retirement began: no later request, activity note, or second dispose. */
 	retired: boolean;
 }
@@ -3094,6 +3124,9 @@ interface OwnedNativeCodexBackendResource {
 	 * value and handed to this run's observer as-is. Never published anywhere else.
 	 */
 	observationSource?: NativeOwnedCodexBackendObservationSource;
+	/** Owner-private; never forwarded to the status observer. */
+	reviewTurnSignal?: (threadId: string, turnId: string) => AbortSignal | undefined;
+	reviewCallbackFacts?: NativeCodexTuiRootCallbackFactsReader["callbackFacts"];
 	/** True only after THIS lease's readiness fulfilled. */
 	ready: boolean;
 	/** True only after THIS lease's own positive settlement. */
@@ -3772,7 +3805,7 @@ function nativeMcpCodexRootWithdrawn(resource: OwnedNativeCodexBackendResource):
  * in-session selection epoch, or `undefined` when it names none (empty, connected,
  * withdrawn, an unfenced candidate) or is unreadable.
  */
-function nativeMcpCodexRootSelection(
+function nativeCodexRootSelection(
 	resource: OwnedNativeCodexBackendResource,
 ): { readonly threadId: string; readonly selection: number } | undefined {
 	try {
@@ -6718,6 +6751,7 @@ export class InstanceManager {
 		// Retiring the generation is part of the accepted invalidation, not a later step:
 		// no callback of this generation — submit or invalidate — can land after it.
 		record.nativeStatusObserverGeneration += 1;
+		record.nativeStatusRun?.reviewLane?.captureLifetime?.abort();
 		// That generation was the MCP lane's only proof source (#682), and the Claude
 		// inbox slot's too.
 		this.#revokeNativeMcpLane(record.nativeStatusRun?.mcpLane);
@@ -7662,6 +7696,7 @@ export class InstanceManager {
 		run.capturePty = record.pty;
 		run.captureIncarnation = record.nativeCliIncarnation;
 		run.captureGeneration = record.nativeStatusObserverGeneration;
+		if (run.reviewLane?.codexEvidencePrepared) run.reviewLane.captureLifetime ??= new AbortController();
 		run.activated = true;
 		this.#publishNativeStatusSupport(run);
 		// The capture is bound to this exact live handle and incarnation, so this is the
@@ -7942,6 +7977,7 @@ export class InstanceManager {
 			return;
 		}
 		run.reviewLane = lane;
+		let codexSelectionObserved = false;
 		let registration: NativeReviewRegistration;
 		try {
 			registration = register.call(registrar, record.id, backend, {
@@ -7954,8 +7990,103 @@ export class InstanceManager {
 						|| run.reviewLane !== lane || this.#records.get(record.id) !== record) {
 						return Promise.reject(new Error("session-host: this run's native review lane is retired"));
 					}
-					return handle.onReviewRequest(request, signal);
+					let captureScope: NativeReviewCaptureScope | undefined;
+					let conflictsWithLiveTurn: ((protectedTurn?: string, pending?: boolean) => boolean) | undefined;
+					const ownsCapture = () => run.activated === true && run.captureGeneration === record.nativeStatusObserverGeneration
+						&& run.captureIncarnation === record.nativeCliIncarnation && run.capturePty === record.pty;
+					if (lane.claudeEvidencePrepared) captureScope = ownsCapture() ? true : "unproved";
+					if (lane.codexEvidencePrepared) {
+						captureScope = "unproved";
+						const resource = record.nativeCodexBackend;
+						const readSelection = () => {
+							const selection = resource !== undefined && record.nativeCodexBackend === resource
+								? nativeCodexRootSelection(resource) : undefined;
+							if (selection !== undefined) codexSelectionObserved = true;
+							return selection;
+						};
+						const receivedSelection = readSelection();
+						const conflictsWithSelection = (current: ReturnType<typeof readSelection>): boolean => current === undefined
+							? codexSelectionObserved
+							: current.threadId !== request.sessionId
+								|| (receivedSelection !== undefined && current.selection !== receivedSelection.selection);
+						// Authentication owns the row, not its current conversation. Even a
+						// candidate selects the route; it does not grant exact turn scope.
+						if (conflictsWithSelection(receivedSelection)) return Promise.resolve({ action: "allow" });
+						if (resource !== undefined) try {
+							const ownsResource = () => !lane.retired && !run.retired && run.reviewLane === lane
+								&& record.nativeStatusRun === run && this.#records.get(record.id) === record
+								&& !this.#stopping && !this.#disposed && record.backend === "codex" && run.backend === "codex"
+								&& !record.stopAdmissionClosed && record.nativeCodexBackend === resource && ownsCapture()
+								&& run.capturePty !== undefined && this.#nativeCliInputAdmissible(record, run.capturePty)
+								&& nativeMcpOwnedBackendLive(resource);
+							if (ownsResource()) {
+								conflictsWithLiveTurn = (protectedTurn, pending) => {
+									try {
+										if (!ownsResource()) return protectedTurn !== undefined;
+										const root = resource.observationSource?.tuiRootFacts?.current();
+										const other = root?.rootTurnId;
+										if (root?.phase === "bound" && root.rootThreadId === request.sessionId
+											&& other !== undefined && other !== request.turnId
+											&& resource.reviewTurnSignal?.(request.sessionId, other)?.aborted === false) return true;
+										const facts = resource.reviewCallbackFacts?.();
+										const activity = facts?.threadId === request.sessionId ? facts.activity : undefined;
+										// A root turn/started can precede correlation. Busy activity
+										// vetoes another turn, or lets the matching prompt arm
+										// provisionally; only the strict signal grants exact scope.
+										if (activity?.state === "busy") return activity.turnId !== request.turnId;
+										if (protectedTurn !== undefined) return pending === true || activity?.state !== "idle"
+											|| activity.lastTurnId !== protectedTurn;
+										// A delayed first prompt can have no local replay record at all.
+										return request.event === "UserPromptSubmit" && activity?.state === "idle"
+											&& activity.lastTurnId === request.turnId;
+									} catch {
+										return protectedTurn !== undefined;
+									}
+								};
+								const turn = request.turnId === undefined ? undefined : resource.reviewTurnSignal?.(request.sessionId, request.turnId);
+								const captureLifetime = lane.captureLifetime?.signal;
+								if (turn && !turn.aborted && captureLifetime && !captureLifetime.aborted) {
+									const fence = AbortSignal.any([turn, captureLifetime, resource.controller.signal]);
+									captureScope = { signal: fence, isLive: () => !fence.aborted && ownsResource() };
+								} else if (request.event === "UserPromptSubmit") {
+									// The prompt can be held before turn/start's reply. The
+									// thread permits arming, but grants no turn proof or latch.
+									const root = resource.observationSource?.tuiRootFacts?.current();
+									if ((root?.phase === "candidate" && root.candidateThreadId === request.sessionId)
+										|| (root?.phase === "bound" && root.rootThreadId === request.sessionId
+											&& root.rootTurnId !== request.turnId)) captureScope = "provisional";
+								}
+							}
+						} catch {
+							// Can't prove capture scope; never fall through to context-only.
+						}
+						// Recheck selection at the coordinator's existing queue/settlement
+						// fences. Losing proof after observing it is not a legacy route;
+						// a source that never names a selection keeps its unproved path.
+						const conflictsWithTurn = conflictsWithLiveTurn;
+						if (receivedSelection !== undefined || conflictsWithTurn !== undefined) {
+							conflictsWithLiveTurn = (turn, pending) => conflictsWithSelection(readSelection())
+								|| conflictsWithTurn?.(turn, pending) === true;
+						}
+					}
+					return handle.onReviewRequest(request, signal, captureScope, conflictsWithLiveTurn);
 				},
+				...(backend === "claude" ? {
+					onToolObservation: (observation: NativeReviewToolObservation): void => {
+						if (lane.retired || run.retired || record.nativeStatusRun !== run
+							|| run.reviewLane !== lane || this.#records.get(record.id) !== record
+							|| record.backend !== backend || run.backend !== backend) {
+							return;
+						}
+						try {
+							// Record synchronously before the broker acknowledges receipt. A legacy
+							// handle without this optional sink still answers review requests.
+							return handle.noteToolObservation?.(observation);
+						} catch {
+							// Best-effort evidence cannot affect activity, the row, or a verdict.
+						}
+					},
+				} : {}),
 			});
 		} catch {
 			// `run.reviewLane` was already set above, so this path clears it: a launch
@@ -8250,6 +8381,7 @@ export class InstanceManager {
 			return;
 		}
 		lane.retired = true;
+		lane.captureLifetime?.abort();
 		const registration = lane.registration;
 		lane.registration = undefined;
 		if (registration !== undefined) {
@@ -8317,6 +8449,19 @@ export class InstanceManager {
 		}
 		const outcome = readNativeReviewLaunchOutcome(descriptor);
 		if (outcome !== undefined && outcome.review === "prepared") {
+			const lane = run.reviewLane;
+			try {
+				if (run.reviewRequested && record.backend === "codex" && run.backend === "codex"
+					&& outcome.backend === "codex" && outcome.route === "codex-owned-backend-config") {
+					lane.codexEvidencePrepared = true;
+				}
+				if (run.reviewRequested && record.backend === "claude" && run.backend === "claude"
+					&& outcome.backend === "claude" && outcome.route === "claude-plugin-dir") {
+					lane.claudeEvidencePrepared = true;
+				}
+			} catch {
+				// An unreadable private evidence receipt changes no existing launch outcome.
+			}
 			return;
 		}
 		// The staged files this fulfillment carried (if any) were adopted by the same
@@ -8590,7 +8735,7 @@ export class InstanceManager {
 			// an unproved transition.
 			lane.codexSuccessor = undefined;
 			const resource = lane.ownedBackend;
-			const current = resource === undefined ? undefined : nativeMcpCodexRootSelection(resource);
+			const current = resource === undefined ? undefined : nativeCodexRootSelection(resource);
 			const served = lane.retiredConversations.has(conversationId);
 			if (lane.scope?.ended === true && current !== undefined && current.threadId === conversationId
 				&& current.selection > codexSuccessor.afterSelection
@@ -8629,7 +8774,7 @@ export class InstanceManager {
 			// #839: a Codex scope remembers the relay selection it serves, so an
 			// in-session successor can later be told apart from a loss.
 			const selected = lane.requiresOwnedBackend && lane.ownedBackend !== undefined
-				? nativeMcpCodexRootSelection(lane.ownedBackend)
+				? nativeCodexRootSelection(lane.ownedBackend)
 				: undefined;
 			lane.scope = {
 				conversationId,
@@ -8690,7 +8835,7 @@ export class InstanceManager {
 			|| !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
 			return false;
 		}
-		const current = nativeMcpCodexRootSelection(resource);
+		const current = nativeCodexRootSelection(resource);
 		if (current === undefined || current.selection <= scope.codexSelection) {
 			return false;
 		}
@@ -8730,7 +8875,7 @@ export class InstanceManager {
 			|| !nativeMcpOwnedBackendLive(resource) || nativeMcpCodexRootWithdrawn(resource)) {
 			return false;
 		}
-		const current = nativeMcpCodexRootSelection(resource);
+		const current = nativeCodexRootSelection(resource);
 		return current !== undefined && current.selection > 0 && current.threadId === conversationId;
 	}
 
@@ -10448,6 +10593,7 @@ export class InstanceManager {
 	#createOwnedCodexBackend(
 		record: ManagedInstance,
 		plan: NativeCodexOwnedLaunchPlan,
+		run: OwnedNativeStatusRun | undefined,
 	): OwnedNativeCodexBackendResource {
 		const factory = this.#ownedCodexBackendFactory;
 		if (factory === undefined) {
@@ -10468,11 +10614,93 @@ export class InstanceManager {
 		const cancel = new Promise<void>((fulfill) => {
 			resolveCancel = fulfill;
 		});
+		let resource: OwnedNativeCodexBackendResource | undefined;
+		const lane = run?.reviewLane;
+		const ownsLane = (): boolean => run !== undefined && lane !== undefined && !lane.retired
+			&& lane.codexEvidencePrepared === true && run.reviewLane === lane
+			&& !run.retired && record.nativeStatusRun === run
+			&& record.backend === "codex" && run.backend === "codex"
+			&& this.#records.get(record.id) === record && !record.stopAdmissionClosed
+			&& !this.#stopping && !this.#disposed;
+		const ownsLiveResource = (): boolean => ownsLane()
+			&& resource !== undefined && record.nativeCodexBackend === resource
+			&& resource.identity === identity && record.nativeCodexBackendGeneration === generation + 1
+			&& resource.ready && !resource.retired && !resource.settled
+			&& run?.activated === true && run.captureGeneration === record.nativeStatusObserverGeneration
+			&& run.captureIncarnation === record.nativeCliIncarnation && run.capturePty === record.pty
+			&& run.capturePty !== undefined && this.#nativeCliInputAdmissible(record, run.capturePty);
+		const forwardGap = (sessionId: string, turnId?: string): void => {
+			try {
+				if (!ownsLiveResource() || lane === undefined || resource === undefined || ownedCodexBackendKnownEnded(resource)) return;
+				const note = lane.handle.noteToolObservationGap;
+				if (ownsLiveResource()) note?.call(lane.handle, sessionId, turnId);
+			} catch {
+				// Private review context is advisory; it cannot affect the backend or row.
+			}
+		};
+		const rootToolEvidence: NativeCodexRootToolEvidenceSink | undefined = lane !== undefined && ownsLane() ? {
+			noteToolObservation: (observation) => {
+				try {
+					if (!ownsLiveResource() || resource === undefined || ownedCodexBackendKnownEnded(resource)) return;
+					const { sessionId, turnId } = observation;
+					try {
+						const note = lane.handle.noteToolObservation;
+						if (ownsLiveResource()) note?.call(lane.handle, observation);
+					} catch {
+						// The phase may never have reached the coordinator. Forward only its
+						// scope, and re-check ownership in case the sink retired during delivery.
+						forwardGap(sessionId, turnId);
+					}
+				} catch {
+					// Private review context is advisory; it cannot affect the backend or row.
+				}
+			},
+			noteEvidenceGap: (gap) => {
+				try {
+					const { sessionId, turnId, reason } = gap;
+					if (sessionId === undefined) return; // Never guess a conversation.
+					switch (reason) {
+						case "provisional-overflow":
+						case "provisional-terminal":
+						case "provisional-superseded":
+							// Never charge a provisional loss to whichever turn is open.
+							if (turnId === undefined) return;
+							break;
+						case "turn-advanced":
+						case "history-full":
+						case "stream-unavailable":
+						case "stream-closed":
+						case "source-unproven":
+						case "source-unreadable":
+						case "frame-unproven":
+						case "envelope-unproven":
+						case "terminal-unproven":
+						case "item-shape":
+						case "pairing-mismatch":
+						case "unmatched-completion":
+						case "open-at-cutoff":
+						case "terminal-without-cutoff":
+						case "open-items-overflow":
+						case "projector-error":
+						case "sink-error":
+							break;
+						default:
+							// Do not charge foreign material, retired turns, exact replay, or
+							// work whose discard cannot be attributed to this binding.
+							return;
+					}
+					forwardGap(sessionId, turnId);
+				} catch {
+					// As with observations, even a throwing optional method is contained.
+				}
+			},
+		} : undefined;
 		let created: unknown;
 		try {
 			created = factory({
 				identity,
 				plan,
+				...(rootToolEvidence === undefined ? {} : { rootToolEvidence }),
 				signal: controller.signal,
 				workspace: record.workspace,
 				...(record.nativeResumeConversationId === undefined
@@ -10488,7 +10716,7 @@ export class InstanceManager {
 			throw new Error("session-host: the owned Codex backend factory produced an unusable lease");
 		}
 		const lease = created;
-		const resource: OwnedNativeCodexBackendResource = {
+		const retained: OwnedNativeCodexBackendResource = {
 			rowId: record.id,
 			identity,
 			lease,
@@ -10500,19 +10728,20 @@ export class InstanceManager {
 			observationDelivered: false,
 			retired: false,
 		};
+		resource = retained;
 		// THE synchronous retention. From this statement until its settlement, this
 		// backend is this row's resource, and every stop, removal, disposal, and failure
 		// path below reaches it — including one whose readiness never arrives.
-		record.nativeCodexBackend = resource;
+		record.nativeCodexBackend = retained;
 		// Settlement is observed, never awaited: it is the only thing that may retire the
 		// row's ownership claim, release this run's staged private files, and let the row
 		// stop reporting a live process. A stop acknowledgement, a stream destroy, a
 		// close, or a timeout can never take its place.
 		void Promise.resolve(lease.settlement).then(
-			() => this.#onOwnedCodexBackendSettled(record, resource),
+			() => this.#onOwnedCodexBackendSettled(record, retained),
 			() => undefined,
 		);
-		return resource;
+		return retained;
 	}
 
 	/**
@@ -10588,6 +10817,17 @@ export class InstanceManager {
 				? {}
 				: { tuiRootFacts: outcome.ready.tuiRootFacts }),
 		});
+		if (record.nativeStatusRun?.reviewLane?.codexEvidencePrepared) {
+			try {
+				const reader = outcome.ready.tuiRootCallbackFacts;
+				const read = reader?.reviewTurnSignal;
+				if (typeof read === "function") resource.reviewTurnSignal = read.bind(reader);
+				const readFacts = reader?.callbackFacts;
+				if (typeof readFacts === "function") resource.reviewCallbackFacts = readFacts.bind(reader);
+			} catch {
+				// Without the owned proof, only the historical workspace path is available.
+			}
+		}
 		this.#captureCodexCallbackFacts(resource, outcome.ready);
 		return outcome.ready;
 	}
@@ -13065,7 +13305,7 @@ export class InstanceManager {
 				if (record.stopAdmissionClosed) {
 					throw new Error("session-host: the row was stopped before its native CLI child existed");
 				}
-				ownedBackend = this.#createOwnedCodexBackend(record, ownedPlan);
+				ownedBackend = this.#createOwnedCodexBackend(record, ownedPlan, statusRun);
 				const ready = await this.#awaitOwnedCodexBackendReady(record, ownedBackend);
 				// THE final fence, re-proved on THIS caller's continuation and not on the
 				// helper's: returning from an await is itself a gap in which a confirmed row

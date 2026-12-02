@@ -3466,42 +3466,54 @@ test("launch revalidates the sessions path structure: a project directory swappe
 });
 
 test("the startup options helper resolves only the own compiled package scripts (no ancestor fallback)", async (t) => {
-  const compiledLaunch = join(process.cwd(), "dist-test", "src", "session-host", "launch.js");
-  const compiledConfigPath = join(process.cwd(), "dist-test", "src", "config-path.js");
-  const compiledRecordGuard = join(process.cwd(), "dist-test", "src", "record-guard.js");
-  const compiledSavedSessions = join(process.cwd(), "dist-test", "src", "session-host", "saved-sessions.js");
-  const compiledSavedSearch = join(process.cwd(), "dist-test", "src", "session-host", "saved-search.js");
-  const compiledNativeSessionSdk = join(process.cwd(), "dist-test", "src", "session-host", "native-session-sdk.js");
-  const compiledStartupRequest = join(process.cwd(), "dist-test", "src", "session-host", "startup-request.js");
-  const compiledPayload = join(process.cwd(), "dist-test", "src", "session-host", "payload.js");
-  const compiledProtocol = join(process.cwd(), "dist-test", "src", "session-host", "protocol.js");
-  const compiledNativeHookProtocol = join(process.cwd(), "dist-test", "src", "session-host", "native-hook-protocol.js");
-  const compiledNativeReviewHookProtocol = join(process.cwd(), "dist-test", "src", "session-host", "native-review-hook-protocol.js");
-  // The review protocol module's OWN compiled dependencies, so the fixture tree is
-  // complete rather than accidentally reaching outside itself.
-  const compiledNativeMcpProtocol = join(process.cwd(), "dist-test", "src", "session-host", "native-mcp-protocol.js");
-  const compiledNativeMcpStdio = join(process.cwd(), "dist-test", "src", "session-host", "native-mcp-stdio.js");
-  const compiledJsonl = join(process.cwd(), "dist-test", "src", "jsonl.js");
-  const compiledSessionBackend = join(process.cwd(), "dist-test", "src", "session-host", "session-backend.js");
-  const compiledPeerDestinationId = join(process.cwd(), "dist-test", "src", "session-host", "peer-destination-id.js");
-  const compiledPeerLabelContract = join(process.cwd(), "dist-test", "src", "session-host", "network", "protocol.js");
-  assert.ok(existsSync(compiledLaunch), "the compiled launch module under test must exist");
-  assert.ok(existsSync(compiledConfigPath), "the compiled native config-path helper must exist");
-  assert.ok(existsSync(compiledRecordGuard), "the compiled record guard must exist");
-  assert.ok(existsSync(compiledSavedSessions), "the compiled saved-session catalog module must exist");
-  assert.ok(existsSync(compiledSavedSearch), "the compiled shared saved-session search module must exist");
-  assert.ok(existsSync(compiledNativeSessionSdk), "the compiled public SDK loader module must exist");
-  assert.ok(existsSync(compiledStartupRequest), "the compiled startup-request module must exist");
-  assert.ok(existsSync(compiledPayload), "the compiled startup payload transport must exist");
-  assert.ok(existsSync(compiledProtocol), "the compiled session-host protocol module must exist");
-  assert.ok(existsSync(compiledNativeHookProtocol), "the compiled native hook protocol module must exist");
-  assert.ok(existsSync(compiledNativeReviewHookProtocol), "the compiled native review hook protocol module must exist");
-  assert.ok(existsSync(compiledNativeMcpProtocol), "the compiled native MCP protocol module must exist");
-  assert.ok(existsSync(compiledNativeMcpStdio), "the compiled native MCP stdio module must exist");
-  assert.ok(existsSync(compiledJsonl), "the compiled JSONL module must exist");
-  assert.ok(existsSync(compiledSessionBackend), "the compiled session backend identity module must exist");
-  assert.ok(existsSync(compiledPeerDestinationId), "the compiled saved destination id contract module must exist");
-  assert.ok(existsSync(compiledPeerLabelContract), "the compiled saved destination label contract module must exist");
+  const compiledRoot = join(process.cwd(), "dist-test", "src");
+  const stageCompiledLaunch = async (root: string, pkg: string): Promise<CompiledLaunchModule> => {
+    const dist = join(pkg, "dist", "src");
+    // Both trees load the same real compiled modules from their own package,
+    // including the review protocol's evidence formatter and its dependencies.
+    for (const file of [
+      "session-host/launch.js",
+      "session-host/saved-sessions.js",
+      "session-host/saved-search.js",
+      "session-host/native-session-sdk.js",
+      "session-host/startup-request.js",
+      "session-host/payload.js",
+      "session-host/protocol.js",
+      "session-host/native-hook-protocol.js",
+      "session-host/native-review-hook-protocol.js",
+      "session-host/native-review-tool-classifier.js",
+      "session-host/native-mcp-protocol.js",
+      "session-host/native-mcp-stdio.js",
+      "session-host/session-backend.js",
+      "session-host/peer-destination-id.js",
+      "session-host/network/protocol.js",
+      "config-path.js",
+      "record-guard.js",
+      "jsonl.js",
+      "evidence.js",
+      "capture.js",
+      "redaction.js",
+      "apply-patch/envelope.js",
+      "apply-patch/paths.js",
+      "apply-patch/tool.js",
+      "apply-patch/request.js",
+      "apply-patch/engine.js",
+      "apply-patch/result-renderer.js",
+      "diff.js",
+      "tool-result-expansion.js",
+      "tool-result-wrap.js",
+      "presentation-expansion.js",
+      "presentation-hints.js",
+      "host-peer-loader.js",
+    ]) {
+      const destination = join(dist, file);
+      await mkdir(dirname(destination), { recursive: true });
+      await cp(join(compiledRoot, file), destination);
+    }
+    // Resolve the real third-party dependency from the disposable fixture.
+    await symlink(join(process.cwd(), "node_modules", "pi-session-host-tui"), join(root, "node_modules", "pi-session-host-tui"));
+    return require(join(dist, "session-host", "launch.js")) as CompiledLaunchModule;
+  };
 
   // Tree A: the own package scripts/ is missing, but a MALICIOUS ancestor
   // scripts/ helper exists. The loader must reject fail-closed without ever
@@ -3509,36 +3521,13 @@ test("the startup options helper resolves only the own compiled package scripts 
   const rootA = await makeFixtureRoot("pi-native-host-anchor-a", "native-host anchor-a");
   const markerA = join(rootA, "parent-helper-loaded");
   const pkgA = join(rootA, "node_modules", "pi-review-gate");
-  const distA = join(pkgA, "dist", "src", "session-host");
-  await mkdir(distA, { recursive: true });
-  // Disposable resolution shim: the copied compiled modules resolve their real
-  // runtime dependency from the fixture itself instead of an ancestor checkout.
-  await symlink(join(process.cwd(), "node_modules", "pi-session-host-tui"), join(rootA, "node_modules", "pi-session-host-tui"));
-  await cp(compiledLaunch, join(distA, "launch.js"));
-  await cp(compiledSavedSessions, join(distA, "saved-sessions.js"));
-  await cp(compiledSavedSearch, join(distA, "saved-search.js"));
-  await cp(compiledNativeSessionSdk, join(distA, "native-session-sdk.js"));
-  await cp(compiledStartupRequest, join(distA, "startup-request.js"));
-  await cp(compiledPayload, join(distA, "payload.js"));
-  await cp(compiledProtocol, join(distA, "protocol.js"));
-  await cp(compiledNativeHookProtocol, join(distA, "native-hook-protocol.js"));
-  await cp(compiledNativeReviewHookProtocol, join(distA, "native-review-hook-protocol.js"));
-  await cp(compiledNativeMcpProtocol, join(distA, "native-mcp-protocol.js"));
-  await cp(compiledNativeMcpStdio, join(distA, "native-mcp-stdio.js"));
-  await cp(compiledJsonl, join(pkgA, "dist", "src", "jsonl.js"));
-  await cp(compiledSessionBackend, join(distA, "session-backend.js"));
-  await cp(compiledPeerDestinationId, join(distA, "peer-destination-id.js"));
-  await mkdir(join(distA, "network"), { recursive: true });
-  await cp(compiledPeerLabelContract, join(distA, "network", "protocol.js"));
-  await cp(compiledConfigPath, join(pkgA, "dist", "src", "config-path.js"));
-  await cp(compiledRecordGuard, join(pkgA, "dist", "src", "record-guard.js"));
   await mkdir(join(rootA, "scripts"), { recursive: true });
   await writeFile(
     join(rootA, "scripts", "session-host-startup-options.cjs"),
     `require("node:fs").writeFileSync(${JSON.stringify(markerA)}, "loaded");\nmodule.exports = { assertSessionHostStartupOptions: () => undefined };\n`,
     "utf8",
   );
-  const launchA = require(join(distA, "launch.js")) as CompiledLaunchModule;
+  const launchA = await stageCompiledLaunch(rootA, pkgA);
   assert.throws(
     () => launchA.prepareNativeLaunch({ packageRoot: pkgA, agentDir: join(pkgA, "missing-agent-dir"), workspace: join(pkgA, "missing-workspace"), piExecutable: join(pkgA, "missing-bin", "pi"), args: [] }),
     (error: unknown) => {
@@ -3552,31 +3541,9 @@ test("the startup options helper resolves only the own compiled package scripts 
   // Tree B: the own scripts/ is present -> the helper loads and admission runs.
   const rootB = await makeFixtureRoot("pi-native-host-anchor-b", "native-host anchor-b");
   const pkgB = join(rootB, "node_modules", "pi-review-gate");
-  const distB = join(pkgB, "dist", "src", "session-host");
-  await mkdir(distB, { recursive: true });
-  // Same disposable resolution shim as tree A.
-  await symlink(join(process.cwd(), "node_modules", "pi-session-host-tui"), join(rootB, "node_modules", "pi-session-host-tui"));
-  await cp(compiledLaunch, join(distB, "launch.js"));
-  await cp(compiledSavedSessions, join(distB, "saved-sessions.js"));
-  await cp(compiledSavedSearch, join(distB, "saved-search.js"));
-  await cp(compiledNativeSessionSdk, join(distB, "native-session-sdk.js"));
-  await cp(compiledStartupRequest, join(distB, "startup-request.js"));
-  await cp(compiledPayload, join(distB, "payload.js"));
-  await cp(compiledProtocol, join(distB, "protocol.js"));
-  await cp(compiledNativeHookProtocol, join(distB, "native-hook-protocol.js"));
-  await cp(compiledNativeReviewHookProtocol, join(distB, "native-review-hook-protocol.js"));
-  await cp(compiledNativeMcpProtocol, join(distB, "native-mcp-protocol.js"));
-  await cp(compiledNativeMcpStdio, join(distB, "native-mcp-stdio.js"));
-  await cp(compiledJsonl, join(pkgB, "dist", "src", "jsonl.js"));
-  await cp(compiledSessionBackend, join(distB, "session-backend.js"));
-  await cp(compiledPeerDestinationId, join(distB, "peer-destination-id.js"));
-  await mkdir(join(distB, "network"), { recursive: true });
-  await cp(compiledPeerLabelContract, join(distB, "network", "protocol.js"));
-  await cp(compiledConfigPath, join(pkgB, "dist", "src", "config-path.js"));
-  await cp(compiledRecordGuard, join(pkgB, "dist", "src", "record-guard.js"));
   await mkdir(join(pkgB, "scripts"), { recursive: true });
   await cp(join(process.cwd(), "scripts", "session-host-startup-options.cjs"), join(pkgB, "scripts", "session-host-startup-options.cjs"));
-  const launchB = require(join(distB, "launch.js")) as CompiledLaunchModule;
+  const launchB = await stageCompiledLaunch(rootB, pkgB);
   assert.throws(
     () => launchB.prepareNativeLaunch({ packageRoot: pkgB, agentDir: join(pkgB, "missing-agent-dir"), workspace: join(pkgB, "missing-workspace"), piExecutable: join(pkgB, "missing-bin", "pi"), args: ["--session", "/tmp/old.jsonl"] }),
     /startup override is not accepted: --session/,

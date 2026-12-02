@@ -13,7 +13,9 @@
  * any observed start response is a root outside this fresh sequence.
  */
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import test from "node:test";
+import WebSocket from "ws";
 import type {
   OwnedCodexBackendLaunchIdentity,
   OwnedCodexBackendLease,
@@ -31,12 +33,17 @@ import {
   type RelayedOwnedCodexRestoreExpectation,
 } from "../src/session-host/native-codex-owned-composite";
 import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
+import type {
+  NativeCodexRootEvidenceGap,
+  NativeCodexRootToolEvidenceObservation,
+} from "../src/session-host/native-codex-root-item-evidence";
 import {
   NativeCodexTuiRelayError,
   type NativeCodexTuiRelayInput,
   type NativeCodexTuiRelayLease,
   type NativeCodexTuiRelayMetadataEvent,
   type NativeCodexTuiRelayReadiness,
+  type NativeCodexTuiRelayRootEdgeNotice,
   type NativeCodexTuiRelaySettlement,
   type NativeCodexTuiRelayStatus,
 } from "../src/session-host/native-codex-tui-relay";
@@ -301,8 +308,11 @@ interface HarnessOptions {
   /** Use the module's real read-only RPC census instead of the focused seam. */
   readonly realProbe?: boolean;
   readonly startRelay?: (input: NativeCodexTuiRelayInput) => NativeCodexTuiRelayLease;
-  /** Owner-private request metadata (workspace, restore conversation). */
-  readonly request?: Pick<OwnedCodexBackendLaunchRequest, "workspace" | "resumeConversationId">;
+  /** Owner-private request metadata (workspace, restore conversation, review sink). */
+  readonly request?: Pick<
+    OwnedCodexBackendLaunchRequest,
+    "workspace" | "resumeConversationId" | "rootToolEvidence"
+  >;
   /**
    * The focused seam's restore admission answer. Absent: the seam supplies NO
    * restore proof at all, which a restore must never assume.
@@ -312,7 +322,10 @@ interface HarnessOptions {
 
 function launchRequest(
   signal: AbortSignal,
-  extra: Pick<OwnedCodexBackendLaunchRequest, "workspace" | "resumeConversationId"> = {},
+  extra: Pick<
+    OwnedCodexBackendLaunchRequest,
+    "workspace" | "resumeConversationId" | "rootToolEvidence"
+  > = {},
 ): OwnedCodexBackendLaunchRequest {
   return {
     identity: IDENTITY,
@@ -1194,5 +1207,563 @@ test("the production probe refuses a missing, foreign-workspace, child, or unrea
     } finally {
       await server.stop();
     }
+  }
+});
+
+/* ===================================== private root tool evidence (#772 phase 1) */
+
+function rootEdgeItem(
+  threadId: string,
+  turnId: string,
+  itemId: string,
+  phase: "started" | "completed" = "started",
+): NativeCodexTuiRelayRootEdgeNotice {
+  const envelope = Object.freeze({
+    phase,
+    itemType: "commandExecution" as const,
+    itemId,
+    threadId,
+    turnId,
+    sourceScope: "agent" as const,
+  });
+  return {
+    kind: "item",
+    item: {
+      envelope,
+      readPayload: () => Object.freeze({
+        itemType: "commandExecution" as const,
+        truncated: false,
+        // The pinned schema names `command` on BOTH phases, so a completion
+        // supplies it too; a null there is now a shape gap, not "no command".
+        command: "echo hi",
+        status: phase === "started" ? "inProgress" : "completed",
+        exitCode: phase === "started" ? null : 0,
+        output: phase === "started" ? null : "hi",
+      }),
+    },
+  };
+}
+
+test("an invalid private evidence sink is rejected before the wrapped backend factory is called", () => {
+  const backend = new FakeBackend();
+  let backendCalls = 0;
+  const factory = createRelayedOwnedCodexBackendFactory({
+    backend: () => {
+      backendCalls += 1;
+      return backend.lease();
+    },
+  });
+  const request = launchRequest(new AbortController().signal, {
+    rootToolEvidence: {} as NonNullable<OwnedCodexBackendLaunchRequest["rootToolEvidence"]>,
+  });
+
+  assert.throws(() => factory(request), {
+    name: "TypeError",
+    message: "native Codex root evidence sink must note observations",
+  });
+  assert.equal(backendCalls, 0, "an invalid sink cannot start an unowned backend");
+});
+
+test("a launch that carries the owner-private review sink receives only its own root turn's observations", async () => {
+  const observations: NativeCodexRootToolEvidenceObservation[] = [];
+  const gaps: NativeCodexRootEvidenceGap[] = [];
+  const harness = createHarness({
+    request: {
+      rootToolEvidence: {
+        noteToolObservation: (observation: NativeCodexRootToolEvidenceObservation): void => {
+          observations.push(observation);
+        },
+        noteEvidenceGap: (gap: NativeCodexRootEvidenceGap): void => {
+          gaps.push(gap);
+        },
+      },
+    },
+  });
+  harness.backend.resolveReady();
+  await until(() => harness.relays.length === 1, "relay start");
+  const relay = harness.relays[0]!;
+  assert.equal(typeof relay.input.onRootItemEdge, "function", "the composite attaches the private edge");
+
+  relay.emit(initializeEvent());
+  relay.emit(startEvent("thread-a"));
+  relay.emit(workEvent("thread-a", "turn-1"));
+
+  // A helper or child thread's item is never this row's root, even with the
+  // private edge attached and even though the relay already bounded it.
+  relay.input.onRootItemEdge!(rootEdgeItem("thread-helper", "turn-1", "cmd-helper"));
+  assert.equal(observations.length, 0, "a foreign thread is never this row's root evidence");
+
+  // The capture must personally witness the request that bound this turn, just
+  // as it does over a real relay. Without this proof nothing is admitted at all.
+  relay.input.onRootItemEdge!({ kind: "turn-start-open", token: 1, threadId: "thread-a" });
+  relay.input.onRootItemEdge!({ kind: "turn-start-resolution", token: 1, turnId: "turn-1" });
+
+  relay.input.onRootItemEdge!(rootEdgeItem("thread-a", "turn-1", "cmd-1"));
+  // SUCCESS IS REQUIRED, not inferred from an empty lane. With no `project` seam
+  // injected this path runs the REAL shared `projectObservedToolEvidence`, so a
+  // green assertion here is only satisfiable when the projector actually exists
+  // and actually produced an event for the proven scope.
+  assert.equal(observations.length, 1, "the proven root turn delivers its observation");
+  const published = observations[0]!;
+  assert.notEqual(published.call, undefined, "the call side is a real projected event, not a placeholder");
+  assert.equal(
+    typeof published.call?.summary === "string" && published.call.summary.length > 0,
+    true,
+    "the shared projector produced usable summary text",
+  );
+  // And the success path is clean. Gaps are attributed to the SCOPE the loss
+  // happened in (the production contract), so the only gap so far is the
+  // deliberate foreign-thread refusal above — nothing about the admitted work.
+  assert.deepEqual(
+    gaps.map((gap) => gap.reason),
+    ["not-root-thread"],
+    "the only reported loss is the foreign thread refused above, nothing about the admitted item",
+  );
+  assert.equal(
+    gaps.some((gap) => gap.reason === "authority-unproven" || gap.reason === "projector-error"),
+    false,
+    "the item was admitted on proved scope and projected cleanly",
+  );
+  assert.deepEqual(
+    {
+      sessionId: published.sessionId,
+      turnId: published.turnId,
+      toolId: published.toolId,
+      readOnly: published.readOnly,
+    },
+    { sessionId: "thread-a", turnId: "turn-1", toolId: "cmd-1", readOnly: false },
+    "the observation carries exactly the binder's proven scope and the provider's item id",
+  );
+
+  relay.resolveReady();
+  const ready = await bounded(harness.lease.readiness, "composite readiness");
+
+  // The sink stays private: nothing about it, and nothing it received, appears
+  // on the ready value, the root-facts snapshot, or the relay status the row
+  // can see. The sink it was handed is the only way out.
+  const snapshot = ready.tuiRootFacts!.current();
+  const visibleSurfaces = JSON.stringify({ ready, snapshot, status: relay.status(), backend: harness.lease.status() });
+  for (const marker of ["noteToolObservation", "rootToolEvidence", "cmd-1", "cmd-helper", "echo hi"]) {
+    assert.ok(!visibleSurfaces.includes(marker), `${marker} never reaches a visible surface`);
+  }
+  assert.equal(snapshot.rootThreadId, "thread-a", "the shared binder's own surface is unchanged in shape");
+  assert.deepEqual(
+    Object.keys(snapshot).sort(),
+    ["asyncInput", "connectionId", "phase", "rootThreadId", "rootTurnId"],
+    "the capture added no field to the shared root-facts surface",
+  );
+});
+
+test("a wrong-turn item is refused and told as its own gap, separately from the success path", async () => {
+  // Deliberately its own lane: a success test must not be propped up by the same
+  // assertion that is supposed to catch a wrong turn. Here NOTHING succeeds.
+  const observations: NativeCodexRootToolEvidenceObservation[] = [];
+  const gaps: NativeCodexRootEvidenceGap[] = [];
+  const harness = createHarness({
+    request: {
+      rootToolEvidence: {
+        noteToolObservation: (observation: NativeCodexRootToolEvidenceObservation): void => {
+          observations.push(observation);
+        },
+        noteEvidenceGap: (gap: NativeCodexRootEvidenceGap): void => {
+          gaps.push(gap);
+        },
+      },
+    },
+  });
+  harness.backend.resolveReady();
+  await until(() => harness.relays.length === 1, "relay start");
+  const relay = harness.relays[0]!;
+  relay.emit(initializeEvent());
+  relay.emit(startEvent("thread-a"));
+  // Production order: the capture personally witnesses the request opening, the
+  // binder names the work target, then the capture sees the reply resolve. Only
+  // then is `turn-1` an AUTHENTICATED turn — so the refusal below is a real
+  // comparison against a proven turn, not the absence of any proof at all.
+  relay.input.onRootItemEdge!({ kind: "turn-start-open", token: 1, threadId: "thread-a" });
+  relay.emit(workEvent("thread-a", "turn-1"));
+  relay.input.onRootItemEdge!({ kind: "turn-start-resolution", token: 1, turnId: "turn-1" });
+
+  // A turn the binder never confirmed, with no outstanding request behind it.
+  relay.input.onRootItemEdge!(rootEdgeItem("thread-a", "turn-2", "cmd-future"));
+  assert.equal(observations.length, 0, "the wrong turn publishes nothing");
+  const wrongTurnGap = gaps.find((gap) => gap.reason === "authority-unproven");
+  assert.notEqual(wrongTurnGap, undefined, "the refusal is told as its own gap");
+  assert.deepEqual(wrongTurnGap, { reason: "authority-unproven", count: 1 },
+    "neither the unbound turn nor the binder's different current turn can own this loss");
+
+  // A positively foreign thread is refused too, and stays attributed to nothing
+  // this row owns.
+  relay.input.onRootItemEdge!(rootEdgeItem("thread-helper", "turn-1", "cmd-helper"));
+  assert.equal(observations.length, 0, "a foreign thread publishes nothing");
+  assert.ok(
+    gaps.some((gap) => gap.reason === "not-root-thread"),
+    "the foreign thread is told as its own distinct reason",
+  );
+
+  relay.resolveReady();
+  harness.lease.requestStop();
+  harness.backend.settle();
+  relay.resolveSettled();
+  await bounded(harness.lease.settlement, "settlement");
+});
+
+test("an ordinary launch attaches no private edge at all, and the metadata tap still projects", async () => {
+  const harness = createHarness();
+  harness.backend.resolveReady();
+  await until(() => harness.relays.length === 1, "relay start");
+  const relay = harness.relays[0]!;
+
+  assert.equal(relay.input.onRootItemEdge, undefined, "no second path is built for a launch that asked for none");
+
+  relay.emit(initializeEvent());
+  relay.emit(startEvent("thread-a"));
+  relay.emit(workEvent("thread-a", "turn-1"));
+  relay.emit(itemEvent("item-1", "turn-1"));
+  relay.resolveReady();
+  const ready = await bounded(harness.lease.readiness, "composite readiness");
+  assert.deepEqual(
+    { phase: ready.tuiRootFacts!.current().phase, tool: ready.tuiRootFacts!.current().tool },
+    {
+      phase: "bound",
+      tool: { itemId: "item-1", category: "command", phase: "started", turnId: "turn-1" },
+    },
+    "the existing metadata projection is exactly as it was",
+  );
+});
+
+test("a review sink that throws cannot disturb the owned backend it was told about", async () => {
+  // Recorded BEFORE the throw, so the assertion below proves the callback was
+  // genuinely made for the authenticated scope — a contained throw around a call
+  // that never happened would prove nothing.
+  const attempted: string[][] = [];
+  const harness = createHarness({
+    request: {
+      rootToolEvidence: {
+        noteToolObservation: (observation: NativeCodexRootToolEvidenceObservation): void => {
+          attempted.push([observation.sessionId, observation.turnId, observation.toolId]);
+          throw new Error("consumer exploded");
+        },
+      },
+    },
+  });
+  harness.backend.resolveReady();
+  await until(() => harness.relays.length === 1, "relay start");
+  const relay = harness.relays[0]!;
+
+  relay.emit(initializeEvent());
+  relay.emit(startEvent("thread-a"));
+  // Production order, so the item is admitted on PROVED scope and the sink is
+  // actually reached — and the throw is contained around a real delivery.
+  relay.input.onRootItemEdge!({ kind: "turn-start-open", token: 1, threadId: "thread-a" });
+  relay.emit(workEvent("thread-a", "turn-1"));
+  relay.input.onRootItemEdge!({ kind: "turn-start-resolution", token: 1, turnId: "turn-1" });
+  relay.input.onRootItemEdge!(rootEdgeItem("thread-a", "turn-1", "cmd-1"));
+
+  assert.deepEqual(
+    attempted,
+    [["thread-a", "turn-1", "cmd-1"]],
+    "the sink really WAS called back, once, for the authenticated session, turn, and item",
+  );
+
+  // The throw is contained: the relay's tap call returned normally, and the
+  // owned backend and relay are still live and unstopped.
+  relay.resolveReady();
+  const ready = await bounded(harness.lease.readiness, "composite readiness");
+  assert.equal(ready.tuiRootFacts!.current().rootTurnId, "turn-1");
+  assert.equal(harness.backend.stopCalls, 0);
+  assert.equal(relay.stopCalls, 0);
+  assert.equal(relay.detachCalls, 0);
+});
+
+test("the production lane is told, payload-free, when capture loss makes an empty turn indistinguishable", async () => {
+  const gaps: NativeCodexRootEvidenceGap[] = [];
+  const observations: NativeCodexRootToolEvidenceObservation[] = [];
+  const harness = createHarness({
+    request: {
+      rootToolEvidence: {
+        noteToolObservation: (observation: NativeCodexRootToolEvidenceObservation): void => {
+          observations.push(observation);
+        },
+        noteEvidenceGap: (gap: NativeCodexRootEvidenceGap): void => {
+          gaps.push(gap);
+        },
+      },
+    },
+  });
+  harness.backend.resolveReady();
+  await until(() => harness.relays.length === 1, "relay start");
+  const relay = harness.relays[0]!;
+
+  relay.emit(initializeEvent());
+  relay.emit(startEvent("thread-a"));
+  relay.input.onRootItemEdge!({ kind: "turn-start-open", token: 1, threadId: "thread-a" });
+  relay.emit(workEvent("thread-a", "turn-1"));
+  relay.input.onRootItemEdge!({ kind: "turn-start-resolution", token: 1, turnId: "turn-1" });
+
+  // No observation is possible. Both discards are counted, but only the item
+  // notice with independently readable, matching IDs can charge the root turn.
+  relay.input.onRootItemEdge!({ kind: "excluded", reason: "frame-unproven" });
+  relay.input.onRootItemEdge!({ kind: "excluded", reason: "item-shape", threadId: "thread-a", turnId: "turn-1" });
+  assert.equal(observations.length, 0, "no observation is possible");
+  assert.deepEqual(gaps, [
+    { reason: "frame-unproven", count: 1 },
+    { reason: "item-shape", count: 1, sessionId: "thread-a", turnId: "turn-1" },
+  ]);
+
+  // Payload-free, and it changes nothing the row can already see.
+  assert.equal(JSON.stringify(gaps).includes("echo"), false);
+  relay.resolveReady();
+  const ready = await bounded(harness.lease.readiness, "composite readiness");
+  const visible = JSON.stringify({ ready, status: relay.status(), backend: harness.lease.status() });
+  for (const marker of ["noteEvidenceGap", "frame-unproven", "rootToolEvidence"]) {
+    assert.ok(!visible.includes(marker), `${marker} never reaches a visible surface`);
+  }
+});
+
+test("real composite projects and redacts root command output", async () => {
+  // The production path, with NOTHING injected but the review sink: the real
+  // relay, the real root-facts binder, the real capture, and the REAL shared
+  // evidence projector. This is the test that proves the lane retains useful
+  // command output and final status while a secret in that output never escapes.
+  const threadId = "thread-evidence";
+  const turnId = "turn-evidence";
+  const server = new FakeCodexAppServer({
+    threads: [],
+    loadedIds: [],
+    requireAuthorization: BACKEND_BEARER,
+    rawResults: {
+      "thread/start": { thread: { id: threadId } },
+      "turn/start": { turn: { id: turnId } },
+    },
+  });
+  const port = await server.listenLoopback();
+  const backend = new FakeBackend();
+  const observations: NativeCodexRootToolEvidenceObservation[] = [];
+  const factory = createRelayedOwnedCodexBackendFactory({ backend: () => backend.lease() });
+  const lease = factory(launchRequest(new AbortController().signal, {
+    rootToolEvidence: {
+      noteToolObservation: (observation): void => {
+        observations.push(observation);
+      },
+    },
+  }));
+  let tui: WebSocket | undefined;
+  try {
+    backend.resolveReady({ ...backend.ready, endpoint: `ws://127.0.0.1:${port}` });
+    const ready = await bounded(lease.readiness, "real composite readiness");
+    const connection = ready.createTuiConnection();
+    tui = new WebSocket(connection.endpoint, {
+      headers: { Authorization: `Bearer ${connection.env[AUTH_ENV_NAME]}` },
+    });
+    await bounded(once(tui, "open"), "TUI connected");
+    tui.send(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { clientInfo: { name: "codex-tui" }, capabilities: { requiredHumanApproval: true } },
+    }));
+    tui.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "thread/start", params: {} }));
+    await until(() => ready.tuiRootFacts?.current().phase === "candidate", "candidate selected");
+    tui.send(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "turn/start", params: { threadId, input: [] } }));
+    await until(() => ready.tuiRootFacts?.current().rootTurnId === turnId, "root turn bound");
+
+    const item = { type: "commandExecution", id: "verify", source: "agent", command: "echo verification" };
+    server.broadcast("item/started", { threadId, turnId, item: { ...item, status: "inProgress" } });
+    server.broadcast("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        ...item,
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "verification passed\npassword=codex-synthetic-secret",
+      },
+    });
+
+    // A second, FAILING command: the review lane must keep the provider's FINAL
+    // status and real exit code, and must not flatten a failure into a success.
+    const failing = { type: "commandExecution", id: "verify-fail", source: "agent", command: "npm test" };
+    server.broadcast("item/started", { threadId, turnId, item: { ...failing, status: "inProgress" } });
+    server.broadcast("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        ...failing,
+        status: "failed",
+        exitCode: 3,
+        aggregatedOutput: "1 test failed\ntoken=codex-synthetic-secret",
+      },
+    });
+    await until(
+      () => observations.filter((observation) => observation.result !== undefined).length >= 2,
+      "both projected results",
+    );
+
+    // Identity is the provider's own item id, scoped to this exact session/turn.
+    assert.deepEqual(
+      observations.map(({ sessionId, turnId: observedTurn, toolId }) => [sessionId, observedTurn, toolId]),
+      [
+        [threadId, turnId, "verify"],
+        [threadId, turnId, "verify"],
+        [threadId, turnId, "verify-fail"],
+        [threadId, turnId, "verify-fail"],
+      ],
+    );
+
+    // The review lane keeps what it needs from the SUCCESS: output, the
+    // provider's final status, and the exit code.
+    const ok = observations.find((observation) => observation.toolId === "verify" && observation.result !== undefined)!;
+    const okRendered = `${ok.result!.summary}\n${ok.result!.detail ?? ""}`;
+    assert.match(okRendered, /verification passed/, "useful output survives");
+    assert.match(okRendered, /completed/, "the provider's final status survives");
+    assert.match(okRendered, /exitCode["\s:]+0/, "and the exit code");
+    assert.equal(ok.incomplete, undefined, "a whole, unclipped observation is not marked partial");
+
+    // And from the FAILURE: the real final status and non-zero exit code, so a
+    // failed command can never read as a successful one.
+    const bad = observations.find((observation) => observation.toolId === "verify-fail" && observation.result !== undefined)!;
+    const badRendered = `${bad.result!.summary}\n${bad.result!.detail ?? ""}`;
+    assert.match(badRendered, /failed/, "the final status is the provider's own failure");
+    assert.match(badRendered, /exitCode["\s:]+3/, "with the real non-zero exit code");
+    assert.match(badRendered, /1 test failed/, "and the useful failure output");
+
+    // The credential is not merely absent: the SHARED Pi policy replaced it with
+    // its own marker, in both observations, while keeping the surrounding text.
+    for (const rendered of [okRendered, badRendered]) {
+      assert.match(rendered, /\[REDACTED\]/, "the shared policy actually redacted in place");
+    }
+    assert.doesNotMatch(JSON.stringify(observations), /codex-synthetic-secret/);
+    // Nothing about the sink leaked onto a visible surface.
+    const visible = JSON.stringify(observations);
+    for (const marker of ["noteToolObservation", "rootToolEvidence"]) {
+      assert.equal(visible.includes(marker), false, `${marker} never appears in delivered evidence`);
+    }
+  } finally {
+    tui?.terminate();
+    lease.requestStop();
+    backend.settle();
+    await server.stop();
+    await bounded(lease.settlement, "real composite settlement");
+  }
+});
+
+test("real composite keeps supported tool text and drops unsupported provider members", async () => {
+  // Same production path as the redaction test — real relay, real binder, real
+  // capture, REAL shared projector — focused on what a provider-defined opaque
+  // block may contribute to review evidence. Size limits alone cannot answer
+  // this: an unsupported member of ANY length would otherwise survive.
+  const threadId = "thread-closed";
+  const turnId = "turn-closed";
+  const server = new FakeCodexAppServer({
+    threads: [],
+    loadedIds: [],
+    requireAuthorization: BACKEND_BEARER,
+    rawResults: {
+      "thread/start": { thread: { id: threadId } },
+      "turn/start": { turn: { id: turnId } },
+    },
+  });
+  const port = await server.listenLoopback();
+  const backend = new FakeBackend();
+  const observations: NativeCodexRootToolEvidenceObservation[] = [];
+  const factory = createRelayedOwnedCodexBackendFactory({ backend: () => backend.lease() });
+  const lease = factory(launchRequest(new AbortController().signal, {
+    rootToolEvidence: {
+      noteToolObservation: (observation): void => {
+        observations.push(observation);
+      },
+    },
+  }));
+  let tui: WebSocket | undefined;
+  try {
+    backend.resolveReady({ ...backend.ready, endpoint: `ws://127.0.0.1:${port}` });
+    const ready = await bounded(lease.readiness, "closed-projection readiness");
+    const connection = ready.createTuiConnection();
+    tui = new WebSocket(connection.endpoint, {
+      headers: { Authorization: `Bearer ${connection.env[AUTH_ENV_NAME]}` },
+    });
+    await bounded(once(tui, "open"), "TUI connected");
+    tui.send(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { clientInfo: { name: "codex-tui" }, capabilities: { requiredHumanApproval: true } },
+    }));
+    tui.send(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "thread/start", params: {} }));
+    await until(() => ready.tuiRootFacts?.current().phase === "candidate", "candidate selected");
+    tui.send(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "turn/start", params: { threadId, input: [] } }));
+    await until(() => ready.tuiRootFacts?.current().rootTurnId === turnId, "root turn bound");
+
+    const item = { type: "mcpToolCall", id: "mcp-1", server: "db", tool: "query" };
+    server.broadcast("item/started", { threadId, turnId, item: { ...item, status: "inProgress" } });
+    // ISOLATED on purpose: one supported text block carrying exactly ONE extra
+    // member, and nothing else omitted (`structuredContent` and `_meta` absent).
+    // So `incomplete: true` below can only mean one thing — the lane noticed the
+    // member it dropped and said so, instead of reporting a clean, complete view.
+    server.broadcast("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        ...item,
+        status: "completed",
+        result: {
+          content: [
+            { type: "text", text: "rows returned: 3", unsupportedInside: "NESTED-UNSUPPORTED-SENTINEL" },
+          ],
+          structuredContent: null,
+          _meta: null,
+        },
+      },
+    });
+    await until(() => observations.some((observation) => observation.result !== undefined), "projected MCP result");
+
+    const result = observations.find((observation) => observation.result !== undefined)!.result!;
+    const rendered = `${result.summary}\n${result.detail ?? ""}`;
+    assert.match(rendered, /rows returned: 3/, "the supported text survives into review evidence");
+    assert.doesNotMatch(
+      JSON.stringify(observations),
+      /NESTED-UNSUPPORTED-SENTINEL/,
+      "the unsupported member inside a recognized block never reaches evidence",
+    );
+    // The omission is DISCLOSED, not silent: a consumer can tell this view of the
+    // result is partial rather than assuming it saw everything.
+    const incompleteFlag = observations.some((observation) => observation.incomplete === true);
+    assert.equal(
+      incompleteFlag,
+      true,
+      "a known omission marks the delivered observation incomplete",
+    );
+
+    // A second item with NOTHING unsupported must stay complete, so the flag
+    // above is a real signal and not an always-on marking.
+    const clean = { type: "mcpToolCall", id: "mcp-2", server: "db", tool: "query" };
+    server.broadcast("item/started", { threadId, turnId, item: { ...clean, status: "inProgress" } });
+    server.broadcast("item/completed", {
+      threadId,
+      turnId,
+      item: {
+        ...clean,
+        status: "completed",
+        result: { content: [{ type: "text", text: "rows returned: 7" }], structuredContent: null, _meta: null },
+      },
+    });
+    await until(
+      () => observations.some((observation) => observation.toolId === "mcp-2" && observation.result !== undefined),
+      "the clean MCP result projects",
+    );
+    const cleanResult = observations.find((observation) => observation.toolId === "mcp-2" && observation.result !== undefined)!;
+    assert.match(`${cleanResult.result!.summary}\n${cleanResult.result!.detail ?? ""}`, /rows returned: 7/);
+    assert.equal(
+      cleanResult.incomplete,
+      undefined,
+      "a wholly-supported result is NOT marked partial",
+    );
+  } finally {
+    tui?.terminate();
+    lease.requestStop();
+    backend.settle();
+    await server.stop();
+    await bounded(lease.settlement, "closed-projection settlement");
   }
 });

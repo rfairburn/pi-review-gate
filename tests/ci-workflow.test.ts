@@ -2018,9 +2018,13 @@ const NATIVE_REVIEW_LANE_SUITES = [
   "session-host-native-review-lane",
   "session-host-native-review-lane-owner",
   "session-host-native-review-tool-classifier",
+  "native-tool-evidence",
+  "session-host-native-codex-tui-relay",
+  "session-host-native-codex-owned-composite",
+  "session-host-native-codex-root-item-evidence",
 ];
 
-test("the native macOS job runs the #736 automatic review lane suites as whole, serialized, unconditional files", () => {
+test("the native macOS job runs the automatic review lane and tool-evidence suites as whole, serialized, unconditional files", () => {
   const step = stepOf(macosJobBlock(), "Native automatic review lane (socket relay, Codex shim, coordinator)");
   assert.deepEqual(foldedRunOf(step).split(" "),
     ["node", "--test", "--test-concurrency=1", ...NATIVE_REVIEW_LANE_SUITES.map((suite) => `dist-test/tests/${suite}.test.js`)],

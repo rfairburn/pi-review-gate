@@ -43,6 +43,11 @@ export async function initGitRepo(
   }
 }
 
+export async function initExecutorFixtureRepo(root: string): Promise<void> {
+  await initGitRepo(root);
+  // These fixtures assert the landed LF bytes, not Git's EOL conversion.
+  await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
+}
 
 export async function setupInterruptedMergeTask(
   unique: string,
@@ -56,7 +61,7 @@ export async function setupInterruptedMergeTask(
   cleanup: () => Promise<void>;
 }> {
   const root = await mkdtemp(join(tmpdir(), `pi-review-background-merge-${unique}-`));
-  await initGitRepo(root);
+  await initExecutorFixtureRepo(root);
   const executor = join(root, "merge-executor.cjs");
   await writeFile(executor, [
     "#!/usr/bin/env node",
@@ -72,8 +77,8 @@ export async function setupInterruptedMergeTask(
     externalAgents: {
       "slow-merge": {
         adapter: "run-as-binary",
-        command: executor,
-        execution: { protocol: "pi-review-executor-jsonl-v1" }
+        command: process.execPath,
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
       }
     },
     execution: {
@@ -130,7 +135,7 @@ export async function setupFaultScenario(faults: BackgroundFaultHooks): Promise<
   cleanup: () => Promise<void>;
 }> {
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-fault-"));
-  await initGitRepo(root);
+  await initExecutorFixtureRepo(root);
   const executor = join(root, "fault-executor.cjs");
   await writeFile(executor, [
     "#!/usr/bin/env node",
@@ -148,8 +153,8 @@ export async function setupFaultScenario(faults: BackgroundFaultHooks): Promise<
     externalAgents: {
       "fault-fake": {
         adapter: "run-as-binary",
-        command: executor,
-        execution: { protocol: "pi-review-executor-jsonl-v1" }
+        command: process.execPath,
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
       }
     },
     execution: {

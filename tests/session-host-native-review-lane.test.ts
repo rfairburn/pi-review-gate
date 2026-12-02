@@ -45,6 +45,7 @@ import {
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
   type NativeReviewBootstrap,
   type NativeReviewRequest,
+  type NativeReviewToolObservation,
   type NativeReviewVerdict,
 } from "../src/session-host/native-review-hook-protocol";
 import { isClaudeReadOnlyTool } from "../src/session-host/native-review-tool-classifier";
@@ -524,6 +525,7 @@ test("a Codex row arms its lane and gains the option with the host's stable hook
     assert.equal(harness.registrar.reviewSources.length, 1);
     const option = harness.providerCalls[0]!.nativeReview as { bootstrap: { backend: string }; codexHookDirectory?: string } | undefined;
     assert.equal(option?.bootstrap.backend, "codex");
+    assert.equal(reviewSourceFor(harness, id).handlers.onToolObservation, undefined, "this ingress is Claude only");
     const expected = join(harness.agentDir, "session-host", "native-review", "codex-hook");
     assert.equal(option?.codexHookDirectory, realpathSync(expected), "the one stable directory every Codex row shares");
     assert.equal(statSync(expected).mode & 0o777, 0o700, "and it was created private (best effort)");
@@ -609,6 +611,47 @@ test("a retired lane answers its broker callback with a rejection the broker con
       /native review lane is retired/,
     );
     assert.equal(harness.handles[0]!.requests.length, 0, "a dead lane never reaches its coordinator");
+  });
+});
+
+test("a private Claude observation is contained and never reaches a retired or different run", async () => {
+  await withHarness("observation-callback", async (harness) => {
+    const id = await createClaude(harness);
+    const callback = reviewSourceFor(harness, id).handlers.onToolObservation;
+    assert.ok(callback);
+    const handle = harness.handles[0]!;
+    const observation: NativeReviewToolObservation = {
+      sessionId: "session-1", turnId: "prompt-1", toolId: "tool-1", readOnly: false, incomplete: true,
+    };
+    assert.doesNotThrow(() => callback(observation), "a legacy handle has no observation method");
+    Object.defineProperty(handle, "noteToolObservation", {
+      configurable: true,
+      get() { throw new Error("synthetic getter failure"); },
+    });
+    assert.doesNotThrow(() => callback(observation));
+    Object.defineProperty(handle, "noteToolObservation", {
+      configurable: true,
+      value: () => { throw new Error("synthetic sink failure"); },
+    });
+    assert.doesNotThrow(() => callback(observation));
+    const seen: NativeReviewToolObservation[] = [];
+    Object.defineProperty(handle, "noteToolObservation", { value: (item: NativeReviewToolObservation) => seen.push(item) });
+    callback(observation);
+    assert.deepEqual(seen, [observation]);
+    assert.deepEqual(handle.activity, [], "private evidence does not increment eligibility");
+    assert.deepEqual(harness.observers.get(id)?.hooks, [], "private evidence never enters the observer");
+
+    harness.spawned[0]!.emitExit(0);
+    await until(() => handle.disposeCount === 1, "the old lane retired");
+    const next = await createClaude(harness);
+    const nextSeen: NativeReviewToolObservation[] = [];
+    Object.defineProperty(harness.handles[1], "noteToolObservation", { value: (item: NativeReviewToolObservation) => nextSeen.push(item) });
+    const newer = { ...observation, toolId: "tool-new" };
+    callback(newer);
+    assert.deepEqual(seen, [observation]);
+    assert.deepEqual(nextSeen, [], "an older launch callback cannot redirect to a live lane");
+    reviewSourceFor(harness, next).handlers.onToolObservation!(newer);
+    assert.deepEqual(nextSeen, [newer], "the current callback still reaches its own handle");
   });
 });
 

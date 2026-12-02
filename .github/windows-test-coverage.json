@@ -6,6 +6,23 @@
       "triage": "b",
       "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
     },
+    "tests/agentic-reviewer-adapters.test.ts": {
+      "triage": "a",
+      "reason": "Four real reviewer adapter cases launch native .cmd fixtures; the sandbox preflight resolves an absolute extensionless codex spelling through PATHEXT and stops before a reviewer turn.",
+      "nativeCases": [
+        "CodexCliAdapter runs with read-only sandbox and review bundle access",
+        "CodexCliAdapter reports a read-only sandbox startup failure explicitly",
+        "CodexCliAdapter preflights the platform sandbox before spending a reviewer turn",
+        "ClaudeCliAdapter limits reviewers to read-only tools, exposes the bundle, and retains its session"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
+    "tests/android-native-acceptance-child-resize.test.ts": {
+      "triage": "a",
+      "reason": "The real PTY resize and owned-child teardown exercise the pinned Windows ConPTY implementation and its native exit notification.",
+      "nativeCases": ["the owned child repaints its own TTY when the real PTY resizes"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/application-command.test.ts": {
       "triage": "b",
       "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
@@ -33,9 +50,50 @@
       "triage": "b",
       "reason": "Parent checkpoint and landed review cases are platform-neutral except for a raw directory permission fixture that skips on win32."
     },
+    "tests/background-controller-lifecycle.test.ts": {
+      "triage": "a",
+      "reason": "Real Node executors on native Windows prove that controller start returns while parallel tasks are still gated, that a top-off task captures prior landings, and that a later launch rejection preserves a terminal landing.",
+      "nativeCases": [
+        "background tasks return immediately, land independently, and additions capture prior landings",
+        "launch rejection never regresses a terminal state even with a pending interruption mode"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^background tasks return immediately, land independently, and additions capture prior landings$",
+            "^launch rejection never regresses a terminal state even with a pending interruption mode$"
+          ]
+        }
+      ]
+    },
+    "tests/background-controller-owner-transition.test.ts": {
+      "triage": "a",
+      "reason": "The crossed force-merge case launches and interrupts the shared Node executor on native Windows before checking that the merge drains under its original owner.",
+      "nativeCases": ["a force-merge that crossed into the workspace drains under its owner before a restore installs the next owner's same-root gate (#682)"],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": ["^a force-merge that crossed into the workspace drains under its owner before a restore installs the next owner\\x27s same-root gate \\(#682\\)$"]
+        }
+      ]
+    },
     "tests/background-controller-persistence.test.ts": {
-      "triage": "b",
-      "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
+      "triage": "a",
+      "reason": "The force-merge persistence cases launch and interrupt real Node executors on native Windows, then verify exact landed bytes and durable outcomes despite post-landing faults.",
+      "nativeCases": [
+        "force-merge save failure after landing preserves the landed outcome",
+        "force-merge publish and wake failures after landing are recorded durably"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^force-merge save failure after landing preserves the landed outcome$",
+            "^force-merge publish and wake failures after landing are recorded durably$"
+          ]
+        }
+      ]
     },
     "tests/background-controller-recovery-effect-guard.test.ts": {
       "triage": "b",
@@ -121,6 +179,26 @@
         }
       ]
     },
+    "tests/browser-owned-process.test.ts": {
+      "triage": "a",
+      "reason": "A real Chromium tree must disappear after the owned force-close path while the test owner remains alive.",
+      "nativeCases": [
+        "real local Chromium hung graceful close forces owned process tree after five seconds with owner alive",
+        "a recorded descendant whose intermediate parent exited first is still verified, and a failed probe proves nothing"
+      ],
+      "invocations": [{
+        "job": "ci.yml#windows-shell", "filter": "full",
+        "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+      }]
+    },
+    "tests/browser-owner-death.test.ts": {
+      "triage": "a",
+      "reason": "The real owner, Chromium, and broker are observed through native process identity and socket settlement, not browser disconnect alone.",
+      "invocations": [{
+        "job": "ci.yml#windows-shell", "filter": "full",
+        "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+      }]
+    },
     "tests/capture-rejection-recovery.test.ts": {
       "triage": "c",
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
@@ -149,8 +227,10 @@
       ]
     },
     "tests/codex-stdin-error.test.ts": {
-      "triage": "b",
-      "reason": "The Windows branch only picks the fixture cleanup policy (L225, \"never claimed as a native-Windows cleanup assurance\")."
+      "triage": "a",
+      "reason": "The simulated stdin failure checks real adapter-owned child exit and pipe closure with Windows termination status. The three live-child POSIX fd 0 EPIPE cases skip on Windows; the unverified-live-child refusal control still runs.",
+      "nativeCases": ["Codex app-server simulated stdin failure latches before turn-wait registration and stops every post-latch input write (#268)"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/codex-terminal-cancellation.test.ts": {
       "triage": "c",
@@ -359,6 +439,11 @@
       "nativeCases": [
         "native Windows PowerShell host support keeps both-shell parity with the default probe"
       ]
+    },
+    "tests/native-tool-evidence.test.ts": {
+      "triage": "b",
+      "reason": "Portable bounded tool-evidence projection and Pi display parity fixtures.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
     "tests/native-windows-claude-custody-adapter.test.ts": {
       "triage": "b",
@@ -849,6 +934,21 @@
     "tests/session-host-native-clipboard.test.ts": {
       "triage": "c",
       "reason": "Native Windows clipboard, sidebar and editor handoff are marked experimental; those cases skip on win32."
+    },
+    "tests/session-host-native-codex-owned-composite.test.ts": {
+      "triage": "b",
+      "reason": "Portable synthetic owned backend and loopback fixtures; exercises the review-only relay route without a provider account.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-native-codex-root-item-evidence.test.ts": {
+      "triage": "b",
+      "reason": "Portable owned Codex tool-evidence fixtures over IPv4 loopback; no live provider account.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-native-codex-tui-relay.test.ts": {
+      "triage": "b",
+      "reason": "Portable synthetic WebSocket client and backend over real IPv4 loopback; not a live provider or Windows-specific mechanism.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
     "tests/session-host-native-codex-version-probe.test.ts": {
       "triage": "b",

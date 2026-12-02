@@ -307,6 +307,7 @@ import {
   NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS,
   type NativeCodexTuiRelayGenerationCloseReason,
   type NativeCodexTuiRelayMetadataEvent,
+  type NativeCodexTuiRelayRootEdgeNotice,
   type NativeCodexTuiRelayToolCategory,
 } from "./native-codex-tui-relay";
 
@@ -411,6 +412,9 @@ export interface NativeCodexTuiRootFactsSource {
 export interface NativeCodexTuiRootCallbackFactsReader {
   /** `null` unless bound and not withdrawn. Never blocks and never throws. */
   callbackFacts(): NativeCodexCallbackRootFacts | null;
+  /** Owner-private, payload-free proof of this exact live root turn. The same
+   * signal is revoked on terminal, replacement or loss of lifecycle proof. */
+  reviewTurnSignal?(threadId: string, turnId: string): AbortSignal | undefined;
   /**
    * #682: the owned backend's own handshake version for the CURRENT bound
    * generation (see "Backend version proof"); `null` otherwise. Optional: a
@@ -459,6 +463,8 @@ const STABLE_VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/u;
  * cannot attest, withdraw, or inject facts.
  */
 export interface NativeCodexTuiRootFactsBinder extends NativeCodexTuiRootFactsSource, NativeCodexTuiRootCallbackFactsReader {
+  reviewTurnSignal(threadId: string, turnId: string): AbortSignal | undefined;
+  observeReviewTurnEdge(notice: NativeCodexTuiRelayRootEdgeNotice): void;
   /** #682: always present on the binder itself (see "Backend version proof"). */
   callbackBackendVersion(): NativeCodexBackendVersionProof | null;
   /** #682: always present on the binder itself (see "Backend version proof"). */
@@ -612,6 +618,7 @@ const RETIRED_TURN_FENCE = 8;
 
 /** #839: successor re-arms one connection generation may make before it withdraws. */
 const MAX_SUCCESSOR_REARMS = 64;
+const MAX_REVIEW_TURN_FENCES = 4096;
 
 const EMPTY_SNAPSHOT: NativeCodexTuiRootFactsSnapshot = Object.freeze({ phase: "empty" as const });
 
@@ -623,6 +630,7 @@ export interface NativeCodexTuiRootFactsBinderOptions {
    * never a fresh root. A bounded opaque id; by itself it selects nothing.
    */
   readonly resumeConversationId?: string;
+  readonly reviewTurnProof?: boolean;
 }
 
 /** The binder's own bounded closed id rule, matching the relay's id bound. */
@@ -644,7 +652,7 @@ export function createNativeCodexTuiRootFactsBinder(
   if (resumeConversationId !== undefined && !isBoundedId(resumeConversationId)) {
     throw new TypeError("native Codex TUI root facts resumeConversationId must be a bounded id");
   }
-  return new NativeCodexTuiRootFactsBinderImpl(resumeConversationId);
+  return new NativeCodexTuiRootFactsBinderImpl(resumeConversationId, options?.reviewTurnProof === true);
 }
 
 class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder {
@@ -732,6 +740,13 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #activityEvidenceAt = Number.NEGATIVE_INFINITY;
   /** Callback facts only: recently ended (thread, turn) keys and their terminal status (bounded). */
   readonly #endedTurns = new Map<string, TurnTerminalStatus>();
+  // Review proof never relies on eviction from the callback history. A turn
+  // proved once or observed terminal can never acquire a second fence.
+  readonly #reviewTurnFences: Set<string> | undefined;
+  #reviewTurn: { key: string; controller: AbortController } | undefined;
+  #reviewTurnPending: { token: number; threadId: string } | undefined;
+  #reviewTurnConfirmed: string | undefined;
+  #reviewTurnUnproved = false;
   /** Callback facts only: stop evidence for the root (and for unattributable traffic). */
   #rootStop: CallbackStopEvidence = noStopEvidence();
   /** Callback facts only: per-thread stop evidence before any root thread is known (bounded). */
@@ -745,8 +760,9 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    */
   #backendVersion: string | null | undefined;
 
-  constructor(expectedThreadId: string | undefined) {
+  constructor(expectedThreadId: string | undefined, reviewTurnProof: boolean) {
     this.#expectedThreadId = expectedThreadId;
+    this.#reviewTurnFences = reviewTurnProof ? new Set() : undefined;
   }
 
   current(): NativeCodexTuiRootFactsSnapshot {
@@ -762,6 +778,61 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const stop = this.#rootStop;
     const userStop = stop.stopped > after ? "stopped" as const : stop.unknown > after ? "unknown" as const : "none" as const;
     return Object.freeze({ threadId, runId, activity: this.#activity, userStop });
+  }
+
+  reviewTurnSignal(threadId: string, turnId: string): AbortSignal | undefined {
+    if (!this.#isLiveReviewTurn(threadId, turnId)) return undefined;
+    const turn = this.#reviewTurn;
+    return turn?.key === terminalKey(threadId, turnId) ? turn.controller.signal : undefined;
+  }
+
+  observeReviewTurnEdge(notice: NativeCodexTuiRelayRootEdgeNotice): void {
+    if (this.#reviewTurnFences === undefined || this.#withdrawn !== undefined) return;
+    // The status binder's work target is deliberately more permissive. Use
+    // the relay's private strict start correlation, never an item payload.
+    if (notice.kind === "turn-start-open" && notice.threadId === this.#queueThread()) {
+      this.#reviewTurnPending = { token: notice.token, threadId: notice.threadId };
+    } else if (notice.kind === "turn-start-resolution" && notice.token === this.#reviewTurnPending?.token) {
+      const { threadId } = this.#reviewTurnPending;
+      this.#reviewTurnPending = undefined;
+      if (notice.turnId !== null && this.#isLiveReviewTurn(threadId, notice.turnId)) {
+        this.#reviewTurnConfirmed = terminalKey(threadId, notice.turnId);
+        this.#syncReviewTurn();
+      }
+    } else if (notice.kind === "terminal-unproven"
+      && (notice.threadId === null || notice.threadId === this.#queueThread())) {
+      this.#reviewTurnUnproved = true;
+      this.#revokeReviewTurn();
+    }
+  }
+
+  #isLiveReviewTurn(threadId: string, turnId: string): boolean {
+    return !this.#reviewTurnUnproved && this.#withdrawn === undefined
+      && this.#rootThreadId === threadId && this.#rootTurnId === turnId
+      && this.#activity.state === "busy" && this.#activity.turnId === turnId
+      && !this.#endedTurns.has(terminalKey(threadId, turnId));
+  }
+
+  #revokeReviewTurn(): void {
+    const previous = this.#reviewTurn;
+    this.#reviewTurn = undefined;
+    previous?.controller.abort();
+  }
+
+  #syncReviewTurn(): void {
+    const threadId = this.#rootThreadId;
+    const turnId = this.#rootTurnId;
+    if (threadId === undefined || turnId === undefined || !this.#isLiveReviewTurn(threadId, turnId)) {
+      this.#revokeReviewTurn();
+      return;
+    }
+    const key = terminalKey(threadId, turnId);
+    if (this.#reviewTurn?.key === key) return;
+    this.#revokeReviewTurn();
+    const fences = this.#reviewTurnFences;
+    if (this.#reviewTurnConfirmed !== key || !fences || fences.has(key) || fences.size >= MAX_REVIEW_TURN_FENCES) return;
+    fences.add(key);
+    this.#reviewTurn = { key, controller: new AbortController() };
   }
 
   callbackBackendVersion(): NativeCodexBackendVersionProof | null {
@@ -843,6 +914,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 
   /** Clears every retained root and callback fact; identity-free state stays. */
   #discardRootFacts(): void {
+    this.#revokeReviewTurn();
+    this.#reviewTurnPending = undefined;
+    this.#reviewTurnConfirmed = undefined;
+    this.#reviewTurnUnproved = false;
     this.#candidateThreadId = undefined;
     this.#rootThreadId = undefined;
     this.#rootTurnId = undefined;
@@ -908,6 +983,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         return;
       case "turn-work-target":
         this.#observeTurnWorkTarget(event);
+        this.#syncReviewTurn();
         return;
       case "item-phase":
         this.#observeItemPhase(event);
@@ -926,16 +1002,23 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         return;
       case "turn-terminal":
         this.#trackTurnTerminal(event);
+        if (event.threadId === this.#queueThread() && this.#reviewTurnFences
+          && this.#reviewTurnFences.size < MAX_REVIEW_TURN_FENCES) {
+          this.#reviewTurnFences.add(terminalKey(event.threadId, event.turnId));
+        }
+        this.#syncReviewTurn();
         this.#observeTurnTerminal(event);
         return;
       case "turn-started":
         this.#trackTurnStarted(event);
+        this.#syncReviewTurn();
         return;
       case "turn-interrupt-request":
         this.#trackInterruptRequest(event);
         return;
       case "turn-lifecycle-unreadable":
         this.#trackLifecycleUnreadable(event);
+        this.#syncReviewTurn();
         return;
       case "input-request":
       case "input-response":

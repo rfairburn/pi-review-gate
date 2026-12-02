@@ -617,9 +617,17 @@ test("alpha compiles tests directly and runs only explicit focused test files", 
     "the real Windows relay acceptance is selected exactly once");
 
   const reviewLaneStep = stepOf(job, "Native automatic review lane (named-pipe relay, Codex shim, coordinator)");
-  for (const suite of ["hook", "hook-launch-prep", "coordinator", "lane", "lane-owner", "tool-classifier"]) {
-    const file = `dist-test/tests/session-host-native-review-${suite}.test.js`;
-    assert.ok(reviewLaneStep.includes(file), `the #736 review lane step runs ${file} on real Windows`);
+  const reviewSuites = [
+    ...["hook", "hook-launch-prep", "coordinator", "lane", "lane-owner", "tool-classifier"].map((suite) => `session-host-native-review-${suite}`),
+    "native-tool-evidence",
+    "session-host-native-codex-tui-relay",
+    "session-host-native-codex-owned-composite",
+    "session-host-native-codex-root-item-evidence",
+  ];
+  const reviewCommand = reviewLaneStep.match(/^        run: >-\n((?:          .+\n?)+)/m)?.[1]?.trim().split(/\s+/);
+  const reviewFiles = reviewSuites.map((suite) => `dist-test/tests/${suite}.test.js`);
+  assert.deepEqual(reviewCommand, ["node", "--test", "--test-concurrency=1", ...reviewFiles]);
+  for (const file of reviewFiles) {
     assert.equal(job.split(file).length - 1, 1, `${file} is selected exactly once`);
   }
   assert.match(reviewLaneStep, /^        timeout-minutes: \d+\s*$/m, "the review lane step keeps its own finite cap");

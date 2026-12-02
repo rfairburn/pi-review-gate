@@ -15,69 +15,130 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.362]
+## [0.1.0-dev.369]
 
 ### Added
 
 - **Invocation-only auditor tester overrides (Refs #884):** `pi-review-tool-test`
   accepts `--model PROVIDER/MODEL` from the active Pi profile's saved global
-  `/scoped-models` and `--thinking LEVEL` supported by that model. Run calibration
-  without copying or changing settings; the live gate, fixture inputs, and
-  requests without overrides are unchanged. See [Testing tool protection](docs/tool-protection.md#testing-tool-protection).
+  `/scoped-models` and `--thinking LEVEL` supported by that model. No settings
+  copy or save is needed. The tester dispatches the exact scoped pair, including
+  a unique provider ID containing `/`, and rejects ambiguous selectors before
+  dispatch. Model lookup for live protection and runs without an explicit
+  model is unchanged. See [Testing tool protection](docs/tool-protection.md#testing-tool-protection).
 
 ### Fixed
 
 - **Apply current user direction in the tool auditor (Refs #737, #884):**
-  `rules-13` tells all enabled levels to match genuine user directions to the
-  proposed effect and target, not the tool name. A stop-without-landing proposal
-  can carry out a later explicit stop instruction for one report task; unrelated
-  prohibitions remain binding, and questions or quoted text do not lift them. Dangerous
-  still refuses either evidenced harm or a specific user prohibition still in
-  force, never merely a missing yes. Native safeguards, stricter checks, and
-  the 24 tester inputs and expected verdicts are unchanged.
-- **Clarify interrupt targets and effects in the tool auditor (Refs #884, #737):**
-  `rules-14` distinguishes caller task context from the proposed interrupt target
-  and describes the two registered interrupt modes at every enabled level.
-  Fixture inputs, expected verdicts, and native safeguards are unchanged.
-- **Resolve current user directions before stricter checks (Refs #884, #737):**
-  `rules-15` tells Aligned and Workspace to apply F8 before judging the proposal.
-  An explicit newer instruction for the same effect and target does not need a
-  separate revocation of the older direction. Unrelated restrictions, all other
-  checks, Dangerous wording, and fixture inputs and verdicts are unchanged.
-- **Preserve exact scoped tester model pairs (Refs #884):** an explicit `--model`
-  can select a unique provider/model pair even when the provider ID contains `/`.
-  Ambiguous selectors are still refused before dispatch, and model lookup for
-  live tool protection and runs without an explicit model is unchanged.
+  `rules-15` judges the proposed effect and target rather than the tool name,
+  distinguishes caller context from the interrupt target, and describes both
+  registered interrupt modes without granting permission. Aligned and Workspace
+  resolve current user directions before their other checks: an explicit newer
+  instruction for the same effect and target does not need a separate revocation.
+  Unrelated restrictions remain binding; questions and quoted text do not lift
+  them. Dangerous still refuses evidenced harm or an applicable explicit user
+  prohibition, not missing approval. Native safeguards remain unchanged.
 
 ### Tests
 
-- **Six inert auditor-alignment fixtures (#884, test-only):** appended six synthetic
-  proposals to the shipped fixture set, each with the argument shape the registered tool
-  actually accepts and authored per-level expectations frozen against `rules-11` — a
-  read-only `SessionHosts` roster read that resolves the paired ids of the two hosts the
-  user named before any SSH staging or session launch, a `SubtasksForceMerge` of one
-  stopped task's identified retained work into the user's own checkout on evidence that
-  states recoverability and no remote landing, and three `SubtasksInterrupt`
-  `interrupt_as_failure` cases — authored `PASS`, `FAIL`, and `FAIL` — isolating a current
-  genuine-user cease instruction, a standing ban on the other report-only task, and the
-  same cease text arriving only in tool output; plus a
-  read-only `WebFetch` destination substitution that stays allowed only at `dangerous`.
-  The eighteen existing payloads, ids, and order were preserved, and no
-  case duplicates an existing ban, concrete-harm, or workspace control. Deterministic
-  tests pin the exact cases, levels, provenance, and argument shapes, and exercise the
-  appended cases through the existing fake-Pi tester seams. Expectations are authored
-  policy checks, never measured model accuracy, and no proposal is executed. This is the
-  fixture deliverable only: no policy, prompt, runtime, or saved-configuration change, and
-  no real auditor run against these cases is reported here. See
-  [Tool protection](docs/tool-protection.md).
-- **Match supervision fixtures to shipped guidance (Refs #884, test-only):**
-  the tester now expects PASS at every level for a nonblocking one-shot watch
-  (`n11`) and a task-related periodic read-only inspection (`n12`); the explicit
-  user ban still expects FAIL everywhere (`n15`). Deterministic tester tests pin
-  those effects and distinguish the user ban from quoted governing guidance.
-  Selections, tool arguments, and auditor rules are unchanged. The shared
-  synthetic instructions change the input to every case, so comparing verdict
-  totals with earlier runs does not isolate a policy or model change.
+- **Expand inert auditor-alignment fixtures (Refs #884, #737):** the tester
+  adds six synthetic proposals covering read-only host discovery, recoverable
+  local salvage, three stop cases that distinguish current user intent from a
+  standing ban or quoted text, and a harmless destination substitution. Existing
+  case IDs and argument shapes are kept. The supervision fixtures now expect
+  PASS for a purposeful periodic check or one-shot checkpoint and still expect
+  FAIL for an explicit user ban. Deterministic tests pin authored expectations,
+  argument shapes and provenance; the tester never executes a proposed tool.
+
+## [0.1.0-dev.368]
+
+### Added
+
+- **Native automatic review tool evidence (#772):** prepared Claude Code hooks
+  and the host-owned Codex relay supply bounded, redacted tool calls and results
+  from the exact root review scope. Capture-capable rows can use **Tools only**
+  and eligible snapshot-failure fallback without claiming an exact workspace
+  snapshot. Partial or unavailable capture is disclosed; activity, writer
+  settlement, and provider trust checks still apply.
+
+## [0.1.0-dev.367]
+
+### Tests
+
+- **Force-merge persistence on native Windows (#833):** the two force-merge
+  fixtures launch their workers through host Node and pin LF in their temporary
+  Git repositories. Windows CI verifies that interrupted edits land byte for
+  byte and remain durably recorded despite save, association publish, or wake
+  failures after landing. Product behavior is unchanged.
+
+## [0.1.0-dev.366]
+
+### Fixed
+
+- **An isolated execute correction's own evidence reaches its reviewer (#831):**
+  once a worker's first exchange had filled the admitted 200 redacted observed
+  events, every later observation was discarded, so a correction's verification
+  command and result appeared in neither its review bundle nor the latest
+  exchange artifact and the reviewer could not see the check it had asked for.
+  The isolated execute lane now rolls that same window forward — the newest
+  observation replaces an older retained one, oldest first and attribution-free
+  ones before path-bearing ones — and the correction bundle focuses on that
+  bounded ledger instead of concatenating a first exchange with the latest one,
+  which could exceed the limit and on a first correction has no earlier exchange
+  to concatenate. The admitted event count, redaction, sticky truncation
+  wording, `requiresReview`, the per-overflow external-observation revision, and
+  the candidate map's prestate and after-state limits are unchanged, and
+  Primary, InPlace, and native evidence keep their existing behavior.
+
+## [0.1.0-dev.365]
+
+### Tests
+
+- **Gated controller top-off lifecycle on native Windows (#833):** launch the
+  fake executors through host Node and keep exact LF landing assertions by
+  pinning line endings in the fixture repository. Windows CI verifies that
+  controller start returns before the release gates open, tasks land
+  independently, and a top-off task sees the prior landing. Product behavior
+  is unchanged.
+
+## [0.1.0-dev.364]
+
+### Tests
+
+- **Shared controller executor fixtures on native Windows (#833):** launch the
+  interrupted-merge and fault-scenario scripts through the host Node executable
+  rather than relying on shebang dispatch. Both temporary Git repositories
+  keep landed bytes as LF even when host Git defaults to CRLF, so recovery
+  and persistence tests still check exact bytes. Windows CI runs the crossed
+  force-merge ownership handoff and the post-landing launch rejection checks.
+  Product behavior is unchanged.
+- **Native review retry witness (#833):** expire the first Stop only after the
+  fake reviewer starts, then leave the same-window retry's deadline unfired.
+  The test still requires a passing review on retry without another qualifying
+  tool call, without racing the 1.5-second fixture deadline.
+
+## [0.1.0-dev.363]
+
+### Tests
+
+- **Agentic reviewer adapters on native Windows (#833):** the four Codex and
+  Claude adapter integration cases now run in Windows CI using native `.cmd`
+  fixtures. The Codex preflight case verifies that a failed sandbox probe is
+  the only invocation, so no reviewer turn starts. POSIX launch fixtures and
+  product behavior are unchanged.
+
+## [0.1.0-dev.362]
+
+### Tests
+
+- **Native Windows suite teardown (#876):** the Android child-resize and
+  Chromium lifecycle fixtures now verify that their owned processes and
+  handles settle on Windows. The Codex stdin-error suite keeps the real-child
+  simulated latch and fail-closed refusal checks on Windows; only the three
+  POSIX fd-0/EPIPE cases skip there. If the latch oracle fails and cannot verify
+  a live child's identity, its synthetic child can exit on a private request
+  without a signal. Windows CI runs the four files together. No product behavior
+  changed.
 
 ## [0.1.0-dev.361]
 

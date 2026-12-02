@@ -35,6 +35,20 @@ omits only filesystem/Git review snapshots subject to outside-writer
 contamination, never bounded tool/path/content observations or read-only
 reviewer inspection.
 
+For an isolated worktree worker the admitted observed-event window is
+recency-bounded: once the limit is reached, a newer observation replaces an
+older retained one instead of the newer observation being discarded. The oldest
+observations go first, and among them the ones naming no path go before
+path-bearing ones, so earlier attribution is prioritized within the same slots.
+When one exchange itself produces more than the admitted count, its own oldest
+observations are omitted too. The correction bundle uses this bounded ledger, so
+its event count never exceeds the same admitted limit, and existing review
+bundles and exchange artifacts remain historical evidence under their existing
+retention. The truncation disclosure and required-review flag stay set, and the
+external-observation revision still advances on every overflow, so a repeated
+pass or no-progress comparison stays invalidated. Primary and InPlace retention
+are unchanged.
+
 Every actual snapshot-failure fallback must disclose the originating context and
 retained **Tools only (snapshot-failure fallback)** basis to the reviewer, user,
 and implementing model, with a prominent warning rather than a fabricated

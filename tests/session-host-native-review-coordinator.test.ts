@@ -19,7 +19,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import { access, mkdir, mkdtemp, readdir, rename, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { Readable } from "node:stream";
 import test, { afterEach, type TestContext } from "node:test";
 import WebSocket from "ws";
@@ -823,11 +823,18 @@ for (const failure of ["rejection", "record publication"] as const) {
       try {
         harness.config = { ...harness.config, review: { ...harness.config.review!, evidence: { snapshotFailureFallback: fallback } } };
         const renameFile = fs.promises.rename;
+        let injectedRenames = 0;
         if (failure === "rejection") {
           t.mock.method(reviewCheckpoint, "captureReviewCheckpoint", async () => { throw reject; });
         } else {
+          // The raw store publishes under the canonical agent directory, even when tmpdir() uses a Darwin alias.
+          const ownedAgentPrefix = `${await fs.promises.realpath(harness.agentDir)}${sep}`;
           t.mock.method(fs.promises, "rename", async (...args: Parameters<typeof renameFile>) => {
-            if (String(args[1]).startsWith(harness.agentDir) && basename(String(args[1])) === "record.json") throw reject;
+            const destination = String(args[1]);
+            if (destination.startsWith(ownedAgentPrefix) && basename(destination) === "record.json") {
+              injectedRenames++;
+              throw reject;
+            }
             return await renameFile(...args);
           });
         }
@@ -838,6 +845,9 @@ for (const failure of ["rejection", "record publication"] as const) {
         harness.coordinator.noteToolObservation(observation(id, "root", "write", "reviewable write"));
         harness.coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
         const done = await send(stop(id));
+        if (failure === "record publication") {
+          assert.equal(injectedRenames, 1, "expected exactly one owned record publication failure");
+        }
         if (fallback) {
           assert.match(armed.userMessage ?? "", /Tools only \(snapshot-failure fallback\).*rest of this session/);
           const bundle = await observationBundle(done);

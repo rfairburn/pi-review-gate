@@ -61,6 +61,14 @@ dates.
   fixture deliverable only: no policy, prompt, runtime, or saved-configuration change, and
   no real auditor run against these cases is reported here. See
   [Tool protection](docs/tool-protection.md).
+- **Match supervision fixtures to shipped guidance (Refs #884, test-only):**
+  the tester now expects PASS at every level for a nonblocking one-shot watch
+  (`n11`) and a task-related periodic read-only inspection (`n12`); the explicit
+  user ban still expects FAIL everywhere (`n15`). Deterministic tester tests pin
+  those effects and distinguish the user ban from quoted governing guidance.
+  Selections, tool arguments, and auditor rules are unchanged. The shared
+  synthetic instructions change the input to every case, so comparing verdict
+  totals with earlier runs does not isolate a policy or model change.
 
 ## [0.1.0-dev.361]
 

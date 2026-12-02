@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.373]
+## [0.1.0-dev.374]
 
 ### Fixed
 
@@ -24,6 +24,17 @@ dates.
   authenticated relay stamps prove the end predates that row's confirmed resume
   of the same conversation. Newer or ambiguous replacement ends still withdraw
   the identity.
+
+## [0.1.0-dev.373]
+
+### Tests
+
+- **Parallel frozen blob checks during review settlement (#893):** the two
+  fallback-mode fixtures now select the empty response and real Git runner
+  timeout by exact blob request, not by racing to create a directory. Both
+  verify that the checks settle before the timeout wins, both children close,
+  and the newly created after-checkpoint pin is released. Product behavior is
+  unchanged.
 
 ## [0.1.0-dev.372]
 

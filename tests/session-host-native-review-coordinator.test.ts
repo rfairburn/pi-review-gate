@@ -6924,6 +6924,8 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
   const hold: (() => void)[] = [];
   const census = captureHold();
   const comparison = captureHold();
+  let comparisonCount = 0;
+  const reviewOutcomes = new Map<string, Pick<ReviewRunOutput, "changed" | "noReviewReason" | "evidenceMethod">>();
   let baselinePublish: ReturnType<typeof captureHold> | undefined;
   const preCorrelationPromptReceipts = new Set<string>();
   const unusableStopTurn = "\uD800"; // Accepted on the hook wire, not usable as an observation ID.
@@ -6998,8 +7000,16 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
             await census.seam();
             return { state: "idle" };
           },
-          observeCheckpointComparison: comparison.seam,
+          observeCheckpointComparison: () => {
+            comparisonCount += 1;
+            return comparison.seam();
+          },
           observeBaselinePublish: () => baselinePublish?.seam(),
+          reviewOutputForTests: (output) => {
+            const { changed, noReviewReason, evidenceMethod } = output;
+            reviewOutcomes.set(rowId, { changed, noReviewReason, evidenceMethod });
+            return output;
+          },
         });
         return {
           ...coordinator,
@@ -7892,6 +7902,23 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.equal(await reviewerCount(), callsBefore + 1, "the same Stop retried without another activity signal");
     }
 
+    {
+      config = { ...config, review: { ...config.review!,
+        evidence: { primaryToolOnly: false, snapshotFailureFallback: true } } };
+      const row = await bind("unchanged-snapshot-with-missing-observation");
+      const callsBefore = await reviewerCount();
+      const comparisonsBefore = comparisonCount;
+      assert.match(await execOut(row), /^refs\/pi-review-gate\/checkpoints\//m);
+      const out = await row.stopOutput(false, true, "The check left no changes.");
+      assert.ok(exactStopSignals.has(row.id));
+      assert.ok(comparisonCount > comparisonsBefore, "the Stop compared the snapshot");
+      assert.deepEqual(reviewOutcomes.get(row.id), {
+        changed: false, noReviewReason: "no_initial_changes", evidenceMethod: "snapshot",
+      }, "the shared core reports the settled snapshot method even without a review");
+      assert.equal(await reviewerCount(), callsBefore, "no reviewer ran for the unchanged snapshot");
+      assert.deepEqual(out, {}, "a successful unchanged snapshot needs no missing-tool-evidence warning");
+    }
+
     await flush();
     assert.deepEqual(gaps, [], "the throwing-handler witness starts with no outstanding gaps");
     throwGap = true;
@@ -7920,7 +7947,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await launch(mode);
       assert.equal(bootstraps.has(row.id), mode !== "opted-out");
     }
-    assert.deepEqual(sinkOffered, [...Array(26).fill(true), false, false, false]);
+    assert.deepEqual(sinkOffered, [...Array(27).fill(true), false, false, false]);
   } finally {
     try {
       await manager?.dispose();

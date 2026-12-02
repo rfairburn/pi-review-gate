@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.367]
+## [0.1.0-dev.368]
 
 ### Added
 
@@ -25,6 +25,16 @@ dates.
   and eligible snapshot-failure fallback without claiming an exact workspace
   snapshot. Partial or unavailable capture is disclosed; activity, writer
   settlement, and provider trust checks still apply.
+
+## [0.1.0-dev.367]
+
+### Tests
+
+- **Force-merge persistence on native Windows (#833):** the two force-merge
+  fixtures launch their workers through host Node and pin LF in their temporary
+  Git repositories. Windows CI verifies that interrupted edits land byte for
+  byte and remain durably recorded despite save, association publish, or wake
+  failures after landing. Product behavior is unchanged.
 
 ## [0.1.0-dev.366]
 

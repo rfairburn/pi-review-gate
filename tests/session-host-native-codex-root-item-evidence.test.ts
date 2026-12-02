@@ -3000,7 +3000,9 @@ test("real relay: supplied non-object tool arguments mark the phase incomplete, 
         for (const entry of cases) {
           const id = `${type}-${entry.id}`;
           const tool = { id, type, tool: "lookup", ...(type === "mcpToolCall" ? { server: "demo" } : {}) };
-          const outcome = type === "mcpToolCall" ? { result: { content: [], structuredContent: null, _meta: null }, error: null } : {};
+          const outcome = type === "mcpToolCall"
+            ? { result: { content: [], structuredContent: null, _meta: null }, error: null }
+            : { success: true, contentItems: [] };
           for (const [phase, item] of [
             ["started", { ...tool, ...entry.start, status: "inProgress" }],
             ["completed", { ...tool, ...entry.end, ...outcome, status: "completed" }],
@@ -3104,6 +3106,51 @@ test("real relay: MCP completion needs a usable outcome, but start and decline d
       assert.equal(end?.incomplete, incomplete, `${id}: disclose unusable outcomes`);
       assert.equal(end?.result?.isError, isError, id);
       assert.deepEqual(JSON.parse(end?.result?.detail ?? "null"), { status, result, error }, id);
+    }
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: dynamic tool completion needs explicit success and content, but start and decline do not", async () => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  try {
+    await bindRoot(tui, h);
+    const content = [{ type: "inputText", text: "fixture output" }];
+    const projectedContent = { texts: ["fixture output"], omitted: 0 };
+    const cases = [
+      { id: "status-only", outcome: {}, incomplete: true },
+      { id: "missing-success", outcome: { contentItems: content }, incomplete: true, contentItems: projectedContent },
+      { id: "null-success", outcome: { success: null, contentItems: content }, incomplete: true, contentItems: projectedContent },
+      { id: "missing-content", outcome: { success: true }, incomplete: true, success: true },
+      { id: "null-content", outcome: { success: true, contentItems: null }, incomplete: true, success: true },
+      { id: "bad-content", outcome: { success: true, contentItems: {} }, incomplete: true, success: true,
+        contentItems: { texts: [], omitted: 1 } },
+      { id: "empty-result", outcome: { success: true, contentItems: [] }, success: true,
+        contentItems: { texts: [], omitted: 0 } },
+      { id: "reported-failure", outcome: { success: false, contentItems: content }, success: false,
+        contentItems: projectedContent, isError: true },
+      { id: "failed-status-only", status: "failed", outcome: {}, incomplete: true, isError: true },
+      { id: "declined", status: "declined", outcome: { success: null, contentItems: null } },
+    ];
+    for (const { id, status = "completed", outcome } of cases) {
+      const item = { id, type: "dynamicToolCall", tool: "lookup" };
+      h.backend.send({ jsonrpc: "2.0", method: "item/started", params: { threadId: ROOT, turnId: TURN,
+        item: { ...item, status: "inProgress" } } });
+      h.backend.send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: ROOT, turnId: TURN,
+        item: { ...item, status, ...outcome } } });
+    }
+    await until(() => h.observations.length === cases.length * 2, "every dynamic tool outcome retains both scoped phases");
+    for (const { id, incomplete, status = "completed", success = null, contentItems = null, isError = false } of cases) {
+      const [start, end] = h.observations.filter(({ toolId }) => toolId === id);
+      assert.equal(start?.call?.phase, "tool_call", id);
+      assert.equal(start?.incomplete, undefined, `${id}: no outcome is required on start`);
+      assert.equal(end?.result?.phase, "tool_result", id);
+      assert.equal(end?.incomplete, incomplete, `${id}: disclose unusable outcomes`);
+      assert.equal(end?.result?.isError, isError, id);
+      assert.deepEqual(JSON.parse(end?.result?.detail ?? "null"), { status, success, contentItems }, id);
     }
   } finally {
     tui.close();

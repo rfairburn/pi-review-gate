@@ -1777,6 +1777,12 @@ function readRootItemPayload(
   }
 
   if (itemType === "dynamicToolCall") {
+    // A non-declined completion needs both outcome fields. Keep whatever was
+    // reported, but distinguish a missing field from explicit empty content.
+    if (phase === "completed" && rawItem.status !== "declined"
+      && (rawItem.success == null || rawItem.contentItems == null)) {
+      reader.truncated = true;
+    }
     return done({
       itemType,
       namespace: reader.text(rawItem.namespace, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_NAME_CHARS),

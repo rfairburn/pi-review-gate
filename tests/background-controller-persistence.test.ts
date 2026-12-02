@@ -17,6 +17,7 @@ import {
   boundedScalingConfig,
   collidingTaskRecord,
   controllerInternals,
+  initExecutorFixtureRepo,
   initGitRepo,
   settleOldestUnsettled,
   setupFaultScenario,
@@ -409,24 +410,22 @@ test("post-landing wake failure preserves the landed outcome", async () => {
 test("force-merge save failure after landing preserves the landed outcome", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-force-merge-fault-"));
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "slow-executor.cjs");
     await writeFile(executor, [
-      "#!/usr/bin/env node",
       "const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{",
       "fs.writeFileSync('draft.txt','recover me\\n');",
       "setTimeout(()=>console.log(JSON.stringify({type:'assistant',text:'late completion'})),30000);",
       "});",
     ].join("\n"), "utf8");
-    await chmod(executor, 0o755);
     const config = normalizeConfig({
       enabled: true,
       review: { activeReviewers: [] },
       externalAgents: {
         "slow": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {
@@ -496,24 +495,22 @@ workerResources: { "default": { selection: { source: "external", id: "slow" }, m
 test("force-merge publish and wake failures after landing are recorded durably", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-force-merge-publish-"));
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "slow-executor.cjs");
     await writeFile(executor, [
-      "#!/usr/bin/env node",
       "const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>{",
       "fs.writeFileSync('draft.txt','recover me\\n');",
       "setTimeout(()=>console.log(JSON.stringify({type:'assistant',text:'late completion'})),30000);",
       "});",
     ].join("\n"), "utf8");
-    await chmod(executor, 0o755);
     const config = normalizeConfig({
       enabled: true,
       review: { activeReviewers: [] },
       externalAgents: {
         "slow": {
           adapter: "run-as-binary",
-          command: executor,
-          execution: { protocol: "pi-review-executor-jsonl-v1" }
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
         }
       },
       execution: {

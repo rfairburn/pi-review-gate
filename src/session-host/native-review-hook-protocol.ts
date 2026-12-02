@@ -25,7 +25,7 @@
  * - relay -> broker, the ONE and only client line, authenticated by this
  *   family's own strict decoder (never inside Pi hello/status semantics):
  *   `native_review_request` {instanceId, generation, backend, token, event,
- *   sessionId, turnId?, stopHookActive?, backgroundTasks?,
+ *   sessionId, turnId?, promptId?, stopHookActive?, backgroundTasks?,
  *   lastAssistantMessage?, prompt?, cwd?}. One line IS the whole request: the broker
  *   validates the complete decoded line before it clears the shared pre-auth
  *   deadline or reserves a review slot, so no partial request can hold either.
@@ -49,10 +49,15 @@
  * spawned it. There is still no queue, retry, replay, or second request on a
  * connection.
  *
- * Privacy contract (closed field set): only the provider field names named
- * below may cross the wire. The transcript path, tool names, arguments,
- * results, and every other provider field are never selected, stored, or
- * relayed: the relay selects the allowlist BEFORE it builds a
+ * Claude's PostToolUse and PostToolUseFailure use a separate one-shot
+ * `native_review_tool_observation` line and fixed ACK. They authenticate with
+ * the same launch bootstrap but never reserve a held request or get a verdict.
+ * Only canonical evidence projections may cross on this path; the provider's
+ * tool envelope is never sent.
+ *
+ * Privacy contract for held requests (closed field set): tool names, arguments,
+ * results, transcript paths and other unselected provider fields are never
+ * relayed. The relay selects the allowlist BEFORE it builds a
  * frame, and the broker's strict decoder rebuilds the request from the same
  * closed key set, so an extra field cannot reach the host callback. Prompt
  * text is the ONE exception and it is event-scoped: a `UserPromptSubmit`
@@ -86,7 +91,17 @@
  */
 
 import { isAbsolute } from "node:path";
+import {
+  EVIDENCE_TEXT_TRUNCATION_MARKER,
+  MAX_OBSERVED_CONTENT_CHARS,
+  MAX_OBSERVED_PATH_LENGTH,
+  MAX_OBSERVED_PATHS_PER_EVENT,
+  isBoundedEvidenceText,
+  projectObservedToolEvidence,
+  type EvidenceEvent,
+} from "../evidence";
 import { isRecord } from "../record-guard";
+import { redactSensitiveText } from "../redaction";
 import {
   MAX_NATIVE_HOOK_MEMBERS_ID_BYTES,
   MAX_NATIVE_HOOK_BACKGROUND_TASKS,
@@ -96,6 +111,7 @@ import {
   type NativeHookBackgroundMember,
 } from "./native-hook-protocol";
 import { isNativeMcpLocalPipeAddress, isValidNativeBrokerSocketPath } from "./native-mcp-protocol";
+import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
 /**
@@ -167,7 +183,9 @@ export const MAX_NATIVE_REVIEW_REASON_BYTES = 256 * 1024;
 export const MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES = 4 * 1024;
 
 /**
- * Maximum request line, newline included — the whole request, in one line.
+ * Shared maximum client line, newline included, for held requests and one-shot
+ * observations. The held request needs the larger intake bound: the broker
+ * need not parse a line to determine which cap applies.
  * Nothing admitted escapes to more than twice its UTF-8 length (`"`, `\`, the
  * tab/CR/LF a real assistant message contains, and a lone surrogate), so twice
  * the provider-text, path, and identifier bounds plus the closed
@@ -182,12 +200,13 @@ export const MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES = 4 * 1024;
  * families' limits or the pre-auth deadline, and this decoder still refuses an
  * over-bound line rather than truncating it.
  */
-export const MAX_NATIVE_REVIEW_REQUEST_FRAME_BYTES
+export const MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES
   = 2 * (MAX_NATIVE_REVIEW_MESSAGE_BYTES + MAX_NATIVE_REVIEW_PROMPT_BYTES
-    + MAX_NATIVE_REVIEW_CWD_BYTES + 2 * MAX_NATIVE_REVIEW_ID_BYTES)
+    + MAX_NATIVE_REVIEW_CWD_BYTES + 3 * MAX_NATIVE_REVIEW_ID_BYTES)
     + 2 * MAX_NATIVE_HOOK_MEMBERS_ID_BYTES
     + MAX_NATIVE_HOOK_BACKGROUND_TASKS * 32
     + 1_024;
+export const MAX_NATIVE_REVIEW_REQUEST_FRAME_BYTES = MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES;
 
 /** Maximum verdict or error frame, newline included; same escape arithmetic. */
 export const MAX_NATIVE_REVIEW_RESPONSE_FRAME_BYTES
@@ -202,6 +221,24 @@ export const MAX_NATIVE_REVIEW_RESPONSE_FRAME_BYTES
 export const NATIVE_REVIEW_HOOK_EVENTS = Object.freeze(["Stop", "UserPromptSubmit"] as const);
 
 export type NativeReviewHookEventName = (typeof NATIVE_REVIEW_HOOK_EVENTS)[number];
+
+export const CLAUDE_REVIEW_TOOL_EVENTS = Object.freeze(["PostToolUse", "PostToolUseFailure"] as const);
+export type ClaudeReviewToolEventName = (typeof CLAUDE_REVIEW_TOOL_EVENTS)[number];
+export const CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS = 4;
+export const NATIVE_REVIEW_TOOL_OBSERVATION_ACK = '{"version":1,"type":"native_review_tool_observation_ack"}\n';
+export const CLAUDE_REVIEW_EVIDENCE_ADAPTER = "claude-cli";
+export const CLAUDE_REVIEW_EVIDENCE_TOOLS = Object.freeze([
+  "Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch",
+] as const);
+export type ClaudeReviewEvidenceTool = (typeof CLAUDE_REVIEW_EVIDENCE_TOOLS)[number];
+
+export function hasClaudeReviewToolEvidence(toolName: string): toolName is ClaudeReviewEvidenceTool {
+  return (CLAUDE_REVIEW_EVIDENCE_TOOLS as readonly string[]).includes(toolName);
+}
+
+export function isClaudeReviewToolEventName(value: unknown): value is ClaudeReviewToolEventName {
+  return typeof value === "string" && (CLAUDE_REVIEW_TOOL_EVENTS as readonly string[]).includes(value);
+}
 
 /** Closed error codes the broker may answer; see the module comment. */
 export const NATIVE_REVIEW_ERROR_CODES = Object.freeze(["busy", "unavailable", "failed"] as const);
@@ -262,6 +299,7 @@ export interface NativeReviewRequestFrame {
   readonly event: NativeReviewHookEventName;
   readonly sessionId: string;
   readonly turnId?: string;
+  readonly promptId?: string;
   readonly stopHookActive?: boolean;
   /**
    * The provider's background snapshot in the observer lane's own membership
@@ -303,6 +341,8 @@ export interface NativeReviewRequest {
   readonly event: NativeReviewHookEventName;
   readonly sessionId: string;
   readonly turnId?: string;
+  /** Claude's exact prompt_id, shared by the prompt, root tool events and Stop continuations. */
+  readonly promptId?: string;
   readonly stopHookActive?: boolean;
   readonly backgroundTasks?: readonly NativeHookBackgroundMember[];
   readonly lastAssistantMessage?: string;
@@ -317,6 +357,28 @@ export interface NativeReviewRequest {
 
 /** The same request before a backend is attached by the authenticated frame. */
 export type NativeReviewProviderSelection = Omit<NativeReviewRequest, "backend">;
+
+export type NativeReviewToolEvidenceEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
+
+/** Private ingress only. The registration binds the launch; turnId here is Claude prompt_id. */
+export interface NativeReviewToolObservation {
+  sessionId: string;
+  turnId: string;
+  toolId: string;
+  readOnly: boolean;
+  call?: NativeReviewToolEvidenceEvent;
+  result?: NativeReviewToolEvidenceEvent;
+  incomplete?: boolean;
+}
+
+interface NativeReviewToolObservationFrame extends NativeReviewToolObservation {
+  readonly version: 1;
+  readonly type: "native_review_tool_observation";
+  readonly instanceId: string;
+  readonly generation: string;
+  readonly backend: "claude";
+  readonly token: string;
+}
 
 /**
  * The host's answer. `block` requires a non-empty reason (the provider shows
@@ -377,6 +439,7 @@ const REQUEST_FRAME_KEYS: ReadonlySet<string> = new Set([
   "event",
   "sessionId",
   "turnId",
+  "promptId",
   "stopHookActive",
   "backgroundTasks",
   "lastAssistantMessage",
@@ -394,6 +457,28 @@ const BOOTSTRAP_KEYS: ReadonlySet<string> = new Set([
   "backend",
   "token",
 ]);
+const TOOL_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
+  "version", "type", "instanceId", "generation", "backend", "token",
+  "sessionId", "turnId", "toolId", "readOnly", "call", "result", "incomplete",
+]);
+const TOOL_EVIDENCE_KEYS: ReadonlySet<string> = new Set([
+  "phase", "toolName", "adapter", "observationId", "summary", "detail", "candidatePaths", "riskSignals", "isError",
+]);
+
+/** Opaque Claude identity, never trimmed, normalized, or constructed from a fallback. */
+export function isClaudeReviewToolIdentity(value: unknown, maxLength = MAX_NATIVE_REVIEW_ID_BYTES): value is string {
+  return typeof value === "string" && value.length <= maxLength && /^[A-Za-z0-9_-]+$/u.test(value)
+    && redactSensitiveText(value) === value;
+}
+
+/** An own child marker excludes root capture; `agent_type` alone also labels root `--agent` sessions. */
+export function isClaudeReviewRootPayload(value: Record<string, unknown>): boolean {
+  return !Object.hasOwn(value, "agent_id") && !Object.hasOwn(value, "agent_transcript_path");
+}
+
+export function isClaudeReviewToolName(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 200 && /^[A-Za-z0-9_.:-]+$/u.test(value);
+}
 
 /** True only for a value from the closed event set this lane answers. */
 export function isNativeReviewHookEventName(value: unknown): value is NativeReviewHookEventName {
@@ -596,8 +681,13 @@ export function encodeNativeReviewBootstrapEnv(bootstrap: NativeReviewBootstrap)
  * validated as a whole array by the observer lane's own derivation, so both
  * families describe one provider array identically: membership when every
  * active entry was identifiable, absence otherwise (never a shortened set).
+ * A valid root `prompt_id` is separately selected for Claude, never reinterpreted
+ * as Codex's `turn_id`. An absent, unusable or child hint cannot suppress a held review.
  */
-export function sanitizeNativeReviewProviderInput(value: unknown): NativeReviewProviderInputResult {
+export function sanitizeNativeReviewProviderInput(
+  value: unknown,
+  backend: NativeCliBackend = "claude",
+): NativeReviewProviderInputResult {
   if (!isRecord(value)) return { ok: false, reason: "input-invalid" };
   const name = value.hook_event_name;
   if (!isNativeReviewHookEventName(name)) return { ok: false, reason: "event-mismatch" };
@@ -612,6 +702,10 @@ export function sanitizeNativeReviewProviderInput(value: unknown): NativeReviewP
   if (turnId !== undefined) {
     if (!isBoundedText(turnId, MAX_NATIVE_REVIEW_ID_BYTES)) return { ok: false, reason: "input-invalid" };
     selection.turnId = turnId;
+  }
+
+  if (backend === "claude" && isClaudeReviewRootPayload(value) && isClaudeReviewToolIdentity(value.prompt_id)) {
+    selection.promptId = value.prompt_id;
   }
 
   const stopHookActive = value.stop_hook_active;
@@ -657,26 +751,26 @@ export function sanitizeNativeReviewProviderInput(value: unknown): NativeReviewP
   return { ok: true, selection };
 }
 
-/**
- * Strictly rebuilds one authenticated header line from wire bytes. Malformed,
- * oversized, extra-field, and unknown-type input returns undefined; the broker
- * then closes the connection without invoking any callback. A valid frame still
- * has to authenticate against the matching native review registration before a
- * host callback sees it. The complete request — reviewed answer text included —
- * arrives in this one line, so nothing is authenticated, counted, or held before
- * the whole line has decoded.
- */
-export function decodeNativeReviewRequestFrame(line: string): DecodedNativeReviewRequest | undefined {
+function parseNativeReviewClientLine(line: string): Record<string, unknown> | undefined {
   if (typeof line !== "string") return undefined;
   const body = line.endsWith("\n") ? line.slice(0, -1) : line;
-  if (Buffer.byteLength(body + "\n", "utf8") > MAX_NATIVE_REVIEW_REQUEST_FRAME_BYTES) return undefined;
-  let parsed: unknown;
+  if (Buffer.byteLength(body, "utf8") + 1 > MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES) return undefined;
   try {
-    parsed = JSON.parse(body);
+    const parsed: unknown = JSON.parse(body);
+    return isRecord(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
-  if (!isRecord(parsed) || !hasOnlyKeys(parsed, REQUEST_FRAME_KEYS)) return undefined;
+}
+
+/** Strictly decode a held request; broker authentication is still required. */
+export function decodeNativeReviewRequestFrame(line: string): DecodedNativeReviewRequest | undefined {
+  const parsed = parseNativeReviewClientLine(line);
+  return parsed && parseNativeReviewRequest(parsed);
+}
+
+function parseNativeReviewRequest(parsed: Record<string, unknown>): DecodedNativeReviewRequest | undefined {
+  if (!hasOnlyKeys(parsed, REQUEST_FRAME_KEYS)) return undefined;
   if (parsed.version !== NATIVE_REVIEW_HOOK_PROTOCOL_VERSION || parsed.type !== "native_review_request") {
     return undefined;
   }
@@ -689,6 +783,8 @@ export function decodeNativeReviewRequestFrame(line: string): DecodedNativeRevie
   if (!isBoundedText(parsed.sessionId, MAX_NATIVE_REVIEW_ID_BYTES)) return undefined;
   if (Object.prototype.hasOwnProperty.call(parsed, "turnId")
     && !isBoundedText(parsed.turnId, MAX_NATIVE_REVIEW_ID_BYTES)) return undefined;
+  if (Object.hasOwn(parsed, "promptId")
+    && (backend !== "claude" || !isClaudeReviewToolIdentity(parsed.promptId))) return undefined;
   if (Object.prototype.hasOwnProperty.call(parsed, "stopHookActive")
     && typeof parsed.stopHookActive !== "boolean") return undefined;
   if (Object.prototype.hasOwnProperty.call(parsed, "cwd")
@@ -715,6 +811,7 @@ export function decodeNativeReviewRequestFrame(line: string): DecodedNativeRevie
 
   const optional = {
     ...(parsed.turnId === undefined ? {} : { turnId: parsed.turnId as string }),
+    ...(parsed.promptId === undefined ? {} : { promptId: parsed.promptId as string }),
     ...(parsed.stopHookActive === undefined ? {} : { stopHookActive: parsed.stopHookActive as boolean }),
     ...(backgroundTasks === undefined ? {} : { backgroundTasks }),
     ...(parsed.lastAssistantMessage === undefined
@@ -743,6 +840,187 @@ export function decodeNativeReviewRequestFrame(line: string): DecodedNativeRevie
     ...optional,
   };
   return { frame, request };
+}
+
+/** Preserve the wire redactor's key checks without flattening or re-redacting structured values. */
+function hasSafeRenderedKeys(value: unknown): boolean {
+  if (Array.isArray(value)) return value.every(hasSafeRenderedKeys);
+  return !isRecord(value) || Object.entries(value).every(([key, child]) => {
+    // Pi does not redact keys themselves. The wire redactor can also match
+    // suffixes that Pi's exact structured-key check does not (e.g. myToken).
+    const assignment = `${JSON.stringify(key)}: null`;
+    return redactSensitiveText(key) === key
+      && (child === "[REDACTED]" || redactSensitiveText(assignment) === assignment)
+      && hasSafeRenderedKeys(child);
+  });
+}
+
+/** Validate canonical event shape, not provider envelopes. */
+function parseToolEvidence(
+  value: unknown,
+  phase: NativeReviewToolEvidenceEvent["phase"],
+  toolId: string,
+  token: string,
+  redact: boolean,
+  incomplete: boolean,
+): NativeReviewToolEvidenceEvent | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, TOOL_EVIDENCE_KEYS) || value.phase !== phase
+    || value.adapter !== CLAUDE_REVIEW_EVIDENCE_ADAPTER || value.observationId !== toolId
+    || typeof value.toolName !== "string" || !hasClaudeReviewToolEvidence(value.toolName)) return undefined;
+  const text = (input: unknown, maxChars: number, applyRedaction = redact): string | undefined => {
+    const maxBytes = maxChars * 3 + Buffer.byteLength(EVIDENCE_TEXT_TRUNCATION_MARKER);
+    if (!isBoundedEvidenceText(input, maxChars) || !isBoundedMessage(input, maxBytes)
+      || input.toLowerCase().includes(token)) return undefined;
+    const retained = applyRedaction ? redactSensitiveText(input) : input;
+    return isBoundedEvidenceText(retained, maxChars) ? retained : undefined;
+  };
+  const texts = (input: unknown, maxCount: number, maxChars: number): string[] | undefined => {
+    if (!Array.isArray(input) || input.length > maxCount) return undefined;
+    const retained: string[] = [];
+    for (const item of input) {
+      const checked = text(item, maxChars);
+      if (checked === undefined) return undefined;
+      retained.push(checked);
+    }
+    return retained;
+  };
+  const detailLimit = phase === "tool_call" ? MAX_OBSERVED_CONTENT_CHARS : 50_000;
+  const summaryLimit = 1007; // 1000 plus "error: " prefix
+  let detail = value.detail === undefined ? undefined : text(value.detail, detailLimit, false);
+  let summary = text(value.summary, summaryLimit, false);
+  if (summary === undefined || (value.detail !== undefined && detail === undefined)) return undefined;
+
+  const omissionMarker = EVIDENCE_TEXT_TRUNCATION_MARKER.trimStart();
+  const completeDetail = detail !== undefined && !detail.endsWith(EVIDENCE_TEXT_TRUNCATION_MARKER)
+    && detail !== omissionMarker ? detail : undefined;
+  const plainText = value.toolName === "Bash" || (phase === "tool_result" && value.isError === true);
+  const omitted = phase === "tool_call" && detail === omissionMarker && summary === omissionMarker;
+  // A clipped JSON display cannot be reprojected. The encoder can fall back
+  // to the other edge or an identity-only observation marked incomplete.
+  if (!plainText && completeDetail === undefined && !(incomplete && omitted)) return undefined;
+
+  if (redact) { // Only the authenticated broker path can verify a rendering.
+    const identity = { toolName: value.toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId };
+    let verified = false;
+    if (completeDetail !== undefined && (!plainText || (phase === "tool_call" && completeDetail.startsWith("{\n")))) {
+      // Verify the rendering that already passed wire checks, never raw tool JSON.
+      // Redacting the serialized string can consume safe sibling lines after an
+      // escaped newline. Reproject the decoded object and require both displays.
+      try {
+        const decoded: unknown = JSON.parse(completeDetail);
+        if (isRecord(decoded) && !Array.isArray(decoded)) {
+          const { event, incomplete: projectionIncomplete } = phase === "tool_call"
+            ? projectObservedToolEvidence({ ...identity, stage: "start", toolInput: decoded })
+            : projectObservedToolEvidence({ ...identity, stage: "end", result: decoded, isError: false });
+          verified = event.detail === detail && event.summary === summary && hasSafeRenderedKeys(decoded);
+          if (verified && projectionIncomplete && !incomplete) return undefined;
+        }
+      } catch {
+        // Incomplete or malformed renders cannot bypass defensive redaction.
+      }
+      // Structured edges must be verifiable before delivery. Bash calls may
+      // instead be plain shell text, which keeps its ordinary fallback below.
+      if (!verified && !plainText) return undefined;
+    }
+    if (!verified) {
+      detail = detail === undefined ? undefined : text(detail, detailLimit);
+      let projectedSummary: string | undefined;
+      if (plainText && completeDetail !== undefined && completeDetail === detail) {
+        // Pi redacts before compacting whitespace in commands and text results.
+        projectedSummary = (phase === "tool_call"
+          ? projectObservedToolEvidence({ ...identity, stage: "start", toolInput: { command: detail } })
+          : projectObservedToolEvidence({ ...identity, stage: "end", result: detail, isError: value.isError === true })).event.summary;
+      }
+      if (projectedSummary !== summary) summary = text(summary, summaryLimit);
+    }
+  }
+  const candidatePaths = texts(value.candidatePaths, MAX_OBSERVED_PATHS_PER_EVENT, MAX_OBSERVED_PATH_LENGTH);
+  const riskSignals = texts(value.riskSignals, 100, 200);
+  if (summary === undefined || (value.detail !== undefined && detail === undefined)
+    || !candidatePaths || !riskSignals || (value.isError !== undefined && typeof value.isError !== "boolean")
+    || (phase === "tool_call" && value.isError === true)) return undefined;
+  return {
+    phase, toolName: value.toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId, summary,
+    ...(detail === undefined ? {} : { detail }),
+    candidatePaths, riskSignals,
+    ...(value.isError === undefined ? {} : { isError: value.isError }),
+  };
+}
+
+function parseToolObservation(value: Record<string, unknown>, token: string, redact: boolean): NativeReviewToolObservation | undefined {
+  const { sessionId, turnId, toolId, readOnly, incomplete } = value;
+  if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
+    || !isClaudeReviewToolIdentity(toolId, 200) || typeof readOnly !== "boolean"
+    || [sessionId, turnId, toolId].some((id) => id.toLowerCase().includes(token))
+    || (incomplete !== undefined && typeof incomplete !== "boolean")) return undefined;
+  const call = value.call === undefined ? undefined : parseToolEvidence(value.call, "tool_call", toolId, token, redact, incomplete === true);
+  const result = value.result === undefined ? undefined : parseToolEvidence(value.result, "tool_result", toolId, token, redact, incomplete === true);
+  if ((value.call !== undefined && !call) || (value.result !== undefined && !result)
+    || (call && result && call.toolName !== result.toolName) || ((!call || !result) && incomplete !== true)) return undefined;
+  const toolName = (call ?? result)?.toolName;
+  if (toolName !== undefined && readOnly !== isClaudeReadOnlyTool(toolName)) return undefined;
+  return {
+    sessionId, turnId, toolId, readOnly,
+    ...(call === undefined ? {} : { call }),
+    ...(result === undefined ? {} : { result }),
+    ...(incomplete === undefined ? {} : { incomplete }),
+  };
+}
+
+/** Encodes a closed, canonical one-shot line; any oversized or unsafe value is a silent drop. */
+export function encodeNativeReviewToolObservation(
+  bootstrap: NativeReviewBootstrap,
+  observation: NativeReviewToolObservation,
+): string | undefined {
+  if (bootstrap.backend !== "claude") return undefined;
+  const parsed = parseToolObservation({ ...observation }, bootstrap.token.toLowerCase(), false);
+  if (parsed === undefined) return undefined;
+  try {
+    return encodeBoundedNativeReviewFrame({
+      version: 1, type: "native_review_tool_observation", backend: "claude",
+      instanceId: bootstrap.instanceId, generation: bootstrap.generation, token: bootstrap.token,
+      ...parsed,
+    } satisfies NativeReviewToolObservationFrame, MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseNativeReviewToolObservation(parsed: Record<string, unknown>): NativeReviewToolObservationFrame | undefined {
+  if (!hasOnlyKeys(parsed, TOOL_OBSERVATION_KEYS) || parsed.version !== 1
+    || parsed.type !== "native_review_tool_observation" || parsed.backend !== "claude"
+    || !isValidNativeReviewInstanceId(parsed.instanceId) || !isValidGeneration(parsed.generation)
+    || !isValidToken(parsed.token)) return undefined;
+  const observation = parseToolObservation(parsed, parsed.token.toLowerCase(), false);
+  if (!observation) return undefined;
+  return {
+    version: 1, type: "native_review_tool_observation", backend: "claude",
+    instanceId: parsed.instanceId, generation: parsed.generation, token: parsed.token,
+    ...observation,
+  };
+}
+
+export type DecodedNativeReviewClientFrame =
+  | { readonly kind: "request"; readonly decoded: DecodedNativeReviewRequest }
+  | { readonly kind: "observation"; readonly frame: NativeReviewToolObservationFrame };
+
+/** Decode a bounded line once, then apply the closed schema for its claimed type. */
+export function decodeNativeReviewClientFrame(line: string): DecodedNativeReviewClientFrame | undefined {
+  const parsed = parseNativeReviewClientLine(line);
+  if (parsed?.type === "native_review_request") {
+    const decoded = parseNativeReviewRequest(parsed);
+    return decoded && { kind: "request", decoded };
+  }
+  if (parsed?.type === "native_review_tool_observation") {
+    const frame = parseNativeReviewToolObservation(parsed);
+    return frame && { kind: "observation", frame };
+  }
+  return undefined;
+}
+
+/** Defense in depth, only after launch authentication. Never hand auth fields to the consumer. */
+export function redactNativeReviewToolObservation(frame: NativeReviewToolObservationFrame): NativeReviewToolObservation | undefined {
+  return parseToolObservation({ ...frame }, frame.token.toLowerCase(), true);
 }
 
 /**

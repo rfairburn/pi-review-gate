@@ -261,14 +261,19 @@ import {
   type NativeMcpResponseFrame,
 } from "./native-mcp-protocol";
 import {
-  decodeNativeReviewRequestFrame,
-  MAX_NATIVE_REVIEW_REQUEST_FRAME_BYTES,
+  decodeNativeReviewClientFrame,
+  MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES,
+  NATIVE_REVIEW_TOOL_OBSERVATION_ACK,
   encodeNativeReviewServerFrame,
   isValidNativeReviewInstanceId,
   parseNativeReviewVerdict,
+  redactNativeReviewToolObservation,
+  type DecodedNativeReviewClientFrame,
+  type DecodedNativeReviewRequest,
   type NativeReviewBootstrap,
   type NativeReviewRequest,
   type NativeReviewServerFrame,
+  type NativeReviewToolObservation,
   type NativeReviewVerdict,
 } from "./native-review-hook-protocol";
 import type { NativeMcpToolEndpoint } from "./native-mcp-stdio";
@@ -580,9 +585,8 @@ export interface NativeMcpStatusBroker extends NativeHookStatusBroker {
 }
 
 /**
- * The one callback bound to a native review source. The broker calls it only
- * after this exact registration authenticated the request line, exactly once
- * per admitted request, and never for a refused or over-cap request.
+ * The callbacks bound to a native review source. Only authenticated deliveries
+ * for this exact registration can invoke them.
  */
 export interface NativeReviewSourceHandlers {
   /**
@@ -596,6 +600,8 @@ export interface NativeReviewSourceHandlers {
    * crashes the broker and never becomes a block.
    */
   onReviewRequest: (request: NativeReviewRequest, signal: AbortSignal) => Promise<NativeReviewVerdict>;
+  /** Private Claude root evidence. A receipt is not a verdict or a completeness claim. */
+  onToolObservation?: (observation: NativeReviewToolObservation) => void;
 }
 
 /**
@@ -621,7 +627,7 @@ export interface NativeReviewStatusBroker extends NativeMcpStatusBroker {
   /**
    * Registers one native review source BEFORE its provider child spawns. This
    * is a separate closed family: its token authenticates only
-   * `native_review_request`, it never becomes a Pi reporter, an observer hook
+   * review requests and Claude tool observations, never a Pi reporter, an observer hook
    * delivery, or an MCP lane, and a duplicate active id in ANY family is
    * refused — so one row's observer token can never be mistaken for verdict
    * authority, and vice versa.
@@ -861,6 +867,7 @@ interface NativeReviewSourceRecord {
   readonly token: string;
   /** Read once at registration: dispatch goes only to this stored function. */
   readonly onReviewRequest: (request: NativeReviewRequest, signal: AbortSignal) => Promise<NativeReviewVerdict>;
+  readonly onToolObservation?: NativeReviewSourceHandlers["onToolObservation"];
   released: boolean;
   /** Held requests counted against this source's own bound. */
   activeRequests: number;
@@ -1724,6 +1731,10 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     if (typeof onReviewRequest !== "function") {
       throw new Error("pi-review-gate: the native review source requires an onReviewRequest callback");
     }
+    const onToolObservation = handlers.onToolObservation;
+    if (onToolObservation !== undefined && typeof onToolObservation !== "function") {
+      throw new Error("pi-review-gate: the native review source onToolObservation callback is malformed");
+    }
     if (!isNativeCliBackend(backend)) {
       throw new Error("pi-review-gate: the native review source backend must be claude or codex");
     }
@@ -1743,6 +1754,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       backend,
       token: randomBytes(32).toString("hex"),
       onReviewRequest: onReviewRequest as (request: NativeReviewRequest, signal: AbortSignal) => Promise<NativeReviewVerdict>,
+      ...(onToolObservation === undefined ? {} : { onToolObservation }),
       released: false,
       activeRequests: 0,
     };
@@ -2503,7 +2515,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   #requestLineBoundBytes(conn: ConnectionState): number {
     return conn.pending
       && this.#nativeReviewSources.size > 0
-      ? Math.max(MAX_PRE_AUTH_FRAME_BYTES, MAX_NATIVE_REVIEW_REQUEST_FRAME_BYTES)
+      ? Math.max(MAX_PRE_AUTH_FRAME_BYTES, MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES)
       : MAX_PRE_AUTH_FRAME_BYTES;
   }
 
@@ -2648,30 +2660,27 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         this.#onNativeMcpHello(conn, mcpHello);
         return conn.mcp !== undefined && !conn.destroyed && !conn.superseded;
       }
-      // Finally, the separate blocking native review family: its one request
-      // line IS its authentication, decoded by this family's own strict decoder
-      // and never inside Pi hello/status semantics.
-      let review: ReturnType<typeof decodeNativeReviewRequestFrame>;
+      // Finally, the separate native review family: its one line IS its
+      // authentication, never inside Pi hello/status semantics.
+      let review: DecodedNativeReviewClientFrame | undefined;
+      const hasBom = lineBytes[0] === 0xef && lineBytes[1] === 0xbb && lineBytes[2] === 0xbf;
       try {
-        review = lineBytes[0] === 0xef && lineBytes[1] === 0xbb && lineBytes[2] === 0xbf
-          ? undefined
-          : decodeNativeReviewRequestFrame(line);
+        if (!hasBom && lineBytes.length + 1 <= MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES) {
+          review = decodeNativeReviewClientFrame(line);
+        }
       } catch {
         review = undefined;
       }
       if (review !== undefined) {
         if (hasTrailingBytes) {
           // Bytes already received after this line's delimiter make the stream
-          // invalid. Rejecting before authentication and before any host callback
-          // keeps the outcome identical however the provider's output happened to
-          // be split across socket chunks.
+          // invalid before any host callback can observe it.
           this.#destroyConnection(conn);
           return false;
         }
-        this.#onNativeReviewRequest(conn, review);
-        // One request line is the whole request: this socket never re-enters
-        // shared line framing, and any further byte is handled by the review
-        // branch above as a violation.
+        if (review.kind === "request") this.#onNativeReviewRequest(conn, review.decoded);
+        else this.#onNativeReviewToolObservation(conn, review.frame);
+        // Neither review path re-enters shared line framing on this socket.
         return false;
       }
 
@@ -3164,20 +3173,22 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
    * aborts the host's signal, so the review stops rather than running on for a
    * listener that is gone.
    */
-  #onNativeReviewRequest(conn: ConnectionState, decoded: NonNullable<ReturnType<typeof decodeNativeReviewRequestFrame>>): void {
+  #authenticateNativeReviewFrame(
+    conn: ConnectionState,
+    frame: Pick<NativeReviewBootstrap, "instanceId" | "generation" | "token" | "backend">,
+  ): NativeReviewSourceRecord | undefined {
     if (conn.authed || conn.registration !== undefined || conn.nativeHandled || conn.native !== undefined
       || conn.mcp !== undefined) {
       // A Pi-authenticated socket can never switch families, and one connection
       // carries at most one review request.
       this.#destroyConnection(conn);
-      return;
+      return undefined;
     }
     conn.nativeHandled = true;
-    const frame = decoded.frame;
     const record = this.#nativeReviewSources.get(frame.instanceId);
     if (!record || record.released) {
       this.#destroyConnection(conn);
-      return;
+      return undefined;
     }
     if (!timingSafeTextEqual(frame.instanceId, record.instanceId)
       || !timingSafeTextEqual(frame.generation, this.generation)
@@ -3186,8 +3197,47 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // Wrong token, stale host generation, cross-family token, or mismatched
       // backend: close without any callback and without an answer frame.
       this.#destroyConnection(conn);
+      return undefined;
+    }
+    return record;
+  }
+
+  #onNativeReviewToolObservation(conn: ConnectionState, frame: Extract<DecodedNativeReviewClientFrame, { kind: "observation" }>["frame"]): void {
+    const record = this.#authenticateNativeReviewFrame(conn, frame);
+    const handler = record?.onToolObservation;
+    if (!record || !handler) {
+      this.#destroyConnection(conn);
       return;
     }
+    const observation = redactNativeReviewToolObservation(frame);
+    if (observation === undefined) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    try {
+      // Record synchronously before releasing the provider (which may now run
+      // Stop). Never wait on the handler's return or expose its diagnostics.
+      const returned: unknown = handler(observation);
+      void Promise.resolve(returned).catch(() => undefined);
+    } catch {
+      // The ACK acknowledges only authenticated receipt, not capture.
+    }
+    if (conn.destroyed || record.released) {
+      this.#destroyConnection(conn);
+      return;
+    }
+    try {
+      // Keep the intake limit and its deadline until the fixed ACK has flushed.
+      // No review connection, slot, verdict, or externally visible status.
+      conn.socket.write(NATIVE_REVIEW_TOOL_OBSERVATION_ACK, () => this.#destroyConnection(conn));
+    } catch {
+      this.#destroyConnection(conn);
+    }
+  }
+
+  #onNativeReviewRequest(conn: ConnectionState, decoded: DecodedNativeReviewRequest): void {
+    const record = this.#authenticateNativeReviewFrame(conn, decoded.frame);
+    if (!record) return;
 
     // Native review authentication is committed only on this separate marker.
     // It does not set `conn.authed`, bind a Pi registration, or become any

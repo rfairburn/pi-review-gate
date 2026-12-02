@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.367]
+## [0.1.0-dev.369]
 
 ### Fixed
 
@@ -24,6 +24,27 @@ dates.
   boundary on the same owned transcript. Manual compaction does not carry
   foreground status. If a newer prompt was missed, an unrelated `Stop` cannot
   report `Ready`; the next accepted prompt restores normal tracking.
+
+## [0.1.0-dev.368]
+
+### Added
+
+- **Native automatic review tool evidence (#772):** prepared Claude Code hooks
+  and the host-owned Codex relay supply bounded, redacted tool calls and results
+  from the exact root review scope. Capture-capable rows can use **Tools only**
+  and eligible snapshot-failure fallback without claiming an exact workspace
+  snapshot. Partial or unavailable capture is disclosed; activity, writer
+  settlement, and provider trust checks still apply.
+
+## [0.1.0-dev.367]
+
+### Tests
+
+- **Force-merge persistence on native Windows (#833):** the two force-merge
+  fixtures launch their workers through host Node and pin LF in their temporary
+  Git repositories. Windows CI verifies that interrupted edits land byte for
+  byte and remain durably recorded despite save, association publish, or wake
+  failures after landing. Product behavior is unchanged.
 
 ## [0.1.0-dev.366]
 

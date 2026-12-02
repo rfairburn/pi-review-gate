@@ -5,10 +5,10 @@
  * instruction on its own launch: a second, review-only hooks plugin directory,
  * carried by one additional `--plugin-dir` (a repeatable, session-scoped Claude
  * flag), whose `hooks/hooks.json` registers one command handler on `Stop` and one
- * on `UserPromptSubmit`. Both handlers invoke the review relay in
+ * on `UserPromptSubmit`, plus two short post-tool evidence hooks. All handlers invoke the review relay in
  * ./native-review-hook-relay (`node <relay> <Event>`), which authenticates with
  * the fresh per-owned-launch bootstrap this host issued before the child existed
- * and waits for the host's verdict on that turn.
+ * and waits for either the verdict (held hooks) or a short receipt (post-tool hooks).
  *
  * This module prepares exactly that instruction. It never spawns anything, never
  * registers a broker source, never reads provider configuration, trust records,
@@ -64,6 +64,8 @@ import {
   type NativeHookArtifactLease,
 } from "./native-hook-launch-prep";
 import {
+  CLAUDE_REVIEW_TOOL_EVENTS,
+  CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS,
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
   NATIVE_REVIEW_HOOK_EVENTS,
   NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
@@ -359,7 +361,7 @@ export function resolveNativeReviewHookEntrypoints(
  * event map inside a top-level `hooks` key (a bare event map would fail to load),
  * one matcher group per event, one handler per group.
  *
- * No `matcher` (this lane answers every root turn of these two events), and no
+ * No `matcher` (scope is selected by the relay), and no
  * `onFailure`: the provider's own default is the correct reading of a hook child
  * that never answered, and this module adds no policy the provider does not
  * already have.
@@ -368,15 +370,17 @@ export function nativeReviewHookEventMap(
   entrypoints: NativeReviewHookEntrypoints,
 ): Readonly<Record<string, readonly unknown[]>> {
   const map: Record<string, readonly unknown[]> = {};
-  for (const event of NATIVE_REVIEW_HOOK_EVENTS) {
+  for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
     const handler = {
       type: "command",
       command: entrypoints.nodeExecutable,
       // The relay takes the provider event name as argv and cross-checks it
       // against the provider's own stdin document; a disagreement is a closed
       // failure there, never a guess.
-      args: [entrypoints.relayEntry, event as NativeReviewHookEventName],
-      timeout: NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
+      args: [entrypoints.relayEntry, event],
+      timeout: event === "PostToolUse" || event === "PostToolUseFailure"
+        ? CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS
+        : NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
     };
     map[event] = [{ hooks: [handler] }];
   }

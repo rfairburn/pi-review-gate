@@ -17,6 +17,14 @@ dates.
 
 ## [0.1.0-dev.362]
 
+### Added
+
+- **Invocation-only auditor tester overrides (Refs #884):** `pi-review-tool-test`
+  accepts `--model PROVIDER/MODEL` from the active Pi profile's saved global
+  `/scoped-models` and `--thinking LEVEL` supported by that model. Run calibration
+  without copying or changing settings; the live gate, fixture inputs, and
+  requests without overrides are unchanged. See [Testing tool protection](docs/tool-protection.md#testing-tool-protection).
+
 ### Tests
 
 - **Six inert auditor-alignment fixtures (#884, test-only):** appended six synthetic

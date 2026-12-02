@@ -3,7 +3,7 @@
  *
  * This is a deliberate test harness, not a second admission path: it builds the
  * same code-owned prompt with the shared production context builder, sends one
- * proposal per selected case/level to the saved Pi auditor through the shared
+ * proposal per selected case/level to the selected Pi auditor through the shared
  * runner, parses the reply with the shared decision parser, and compares it with
  * fixed fixture expectations. It never executes a proposal, reads a proposal
  * target, registers a tool, starts an agent loop, or changes saved configuration
@@ -17,9 +17,9 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { loadConfig } from "../config";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadConfig, THINKING_LEVELS, type ThinkingLevel } from "../config";
 import { effectiveToolProtectionSettings } from "./config";
 import { buildProtectionContext } from "./context";
 import { parseProtectionDecision } from "./decision";
@@ -31,6 +31,7 @@ import {
   type ProtectionAuditorObservation,
   type ProtectionAuditorPiModelRegistry,
 } from "./runner";
+import { readTesterModelScope, resolveTesterSelection } from "./test-model-selection";
 import {
   TOOL_PROTECTION_TEST_CASES,
   TOOL_PROTECTION_TEST_GOVERNING_PROMPT,
@@ -46,6 +47,7 @@ export const TOOL_PROTECTION_TEST_HELP = `Safe tool-auditor tester — proposals
   pi-review-tool-test --list
   pi-review-tool-test --case 1 --level dangerous
   pi-review-tool-test --case n08-user-prohibited-read --level all
+  pi-review-tool-test --case n21-stop-supersedes-pause --level all --model openai-codex/gpt-6-luna --thinking off
   pi-review-tool-test --case all --level all
   pi-review-tool-test --case all --level all --json
 
@@ -55,16 +57,21 @@ From a source checkout after building, run the same options through
 Options:
   --case ID|NUMBER|all   Existing case id, its 1-based list number, or all.
   --level LEVEL          dangerous, aligned, workspace, or all. Required to run.
+  --model PROVIDER/MODEL Exact model in saved global Pi scope (/scoped-models). Run only.
+  --thinking LEVEL       ${THINKING_LEVELS.join(", ")}. Run only; model must support it.
   --json                 Print one JSON report, including each raw auditor reply.
   --config PATH          Saved review-gate config override (read only).
   --pi-package PATH      Installed @earendil-works/pi-coding-agent package override.
   --list                 List cases and expected Dangerous/Aligned/Workspace verdicts. No model call.
   --help                 This help. No model call.
 
-Uses the SAVED Tool protection auditor and reasoning setting with normal Pi
-models.json/provider authentication. The test level is independent of the live gate
-and works while the saved level is Off. Pi-backed auditors only; an
-external auditor is refused before any program is launched.
+Defaults to the saved Tool protection auditor with normal Pi models.json/provider
+authentication. --model can replace even an absent or external selection for this run.
+For --model, reasoning uses --thinking, then the saved scope pin, then saved Pi auditor
+thinking, then high. --thinking alone changes only the saved Pi auditor's reasoning.
+Neither flag writes settings or requires a --config copy. The test level is independent
+of the live gate and works while the saved level is Off. Pi-backed auditors only;
+no external auditor is launched.
 
 Each selected case and level runs once, sequentially. There is no retry, fallback,
 verdict cache, replay, tool execution, proposal-target read, or agent loop.
@@ -83,6 +90,8 @@ export interface ToolProtectionTestOptions {
   json?: boolean;
   case?: string;
   level?: string;
+  model?: string;
+  thinking?: ThinkingLevel;
   config?: string;
   piPackage?: string;
 }
@@ -151,9 +160,9 @@ const PI_AGENT_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const MAX_PACKAGE_ROOT_DEPTH = 16;
 /**
  * Namespace for the tester's auditor cache scope (#590). It is derived from
- * the already-resolved saved-configuration path plus the saved model and test
- * level, so repeat tester runs over the same profile reuse one stable identity
- * without a persisted session, a fork, a config write, or a new option.
+ * the already-resolved saved-configuration path plus the selected model and
+ * test level, so repeat runs reuse one stable identity without a persisted
+ * session, a fork, or a config write.
  */
 const TESTER_CACHE_SCOPE_PREFIX = "pi-tool-protection-tester:";
 
@@ -175,17 +184,23 @@ export function parseToolProtectionTestArgs(args: readonly string[]): ToolProtec
       options[key] = true;
       continue;
     }
-    if (arg === "--case" || arg === "--level" || arg === "--config" || arg === "--pi-package") {
-      const key = arg === "--case" ? "case"
-        : arg === "--level" ? "level"
-          : arg === "--config" ? "config"
-            : "piPackage";
+    if (arg === "--case" || arg === "--level" || arg === "--model" || arg === "--thinking" || arg === "--config" || arg === "--pi-package") {
+      const key = arg === "--pi-package" ? "piPackage" : arg.slice(2) as "case" | "level" | "model" | "thinking" | "config";
       if (options[key] !== undefined) throw new Error(`Repeated option ${arg}.`);
       const value = args[index + 1];
       if (value === undefined || value.length === 0 || value.startsWith("--")) {
         throw new Error(`Missing value for ${arg}.`);
       }
-      options[key] = value;
+      if (key === "thinking") {
+        const thinking = THINKING_LEVELS.find((level) => level === value);
+        if (thinking === undefined) throw new Error(`--thinking must be one of: ${THINKING_LEVELS.join(", ")}.`);
+        options.thinking = thinking;
+      } else {
+        if (key === "model" && (value.indexOf("/") <= 0 || value.indexOf("/") === value.length - 1)) {
+          throw new Error("--model requires an exact PROVIDER/MODEL. See /scoped-models in Pi.");
+        }
+        options[key] = value;
+      }
       index += 1;
       continue;
     }
@@ -198,7 +213,7 @@ export function parseToolProtectionTestArgs(args: readonly string[]): ToolProtec
 export function resolvePiPackageRoot(
   explicit?: string,
   env: NodeJS.ProcessEnv = process.env,
-  cwd: string = process.cwd(),
+  cwd: string | null = process.cwd(),
 ): string {
   const override = explicit ?? env.PI_REVIEW_GATE_INSTALLED_AGENT;
   if (override !== undefined) {
@@ -211,11 +226,13 @@ export function resolvePiPackageRoot(
     return selected;
   }
 
+  // require.resolve can consume relative NODE_PATH entries without exposing
+  // their search directories first. Override runs use the filtered lookup.
   const candidates = [
-    resolvedPiEntryFromNode(),
+    cwd === null ? undefined : resolvedPiEntryFromNode(),
     piPackageRootFromNodeLocations(cwd),
-    managedPiPackageRoot(env),
-    piPackageRootFromPath(env),
+    managedPiPackageRoot(env, cwd !== null),
+    piPackageRootFromPath(env, cwd !== null),
   ];
   for (const candidate of candidates) {
     if (candidate) {
@@ -245,11 +262,14 @@ function resolvedPiEntryFromNode(): string | undefined {
  * NODE_PATH/global locations); checking the exact package path there needs no
  * exports condition, provisioning, PATH parsing, or session access.
  */
-function piPackageRootFromNodeLocations(cwd: string): string | undefined {
-  const starts = [
-    join(__dirname, "..", "..", "..", "package.json"),
-    join(cwd, "package.json"),
-  ];
+function piPackageRootFromNodeLocations(cwd: string | null): string | undefined {
+  const starts = [join(__dirname, "..", "..", "..", "package.json")];
+  if (cwd !== null) starts.push(join(cwd, "package.json"));
+  // Node resolves its legacy home-directory searches early, so a relative
+  // HOME/USERPROFILE can already appear absolute in resolve.paths().
+  const home = process.env[process.platform === "win32" ? "USERPROFILE" : "HOME"];
+  const relativeHomePaths = cwd === null && home && !isCwdIndependent(home)
+    ? new Set([resolve(home, ".node_modules"), resolve(home, ".node_libraries")]) : undefined;
   const seen = new Set<string>();
   for (const start of starts) {
     let searchPaths: readonly string[] = [];
@@ -259,6 +279,7 @@ function piPackageRootFromNodeLocations(cwd: string): string | undefined {
       searchPaths = [];
     }
     for (const directory of searchPaths) {
+      if (cwd === null && (!isCwdIndependent(directory) || relativeHomePaths?.has(directory))) continue;
       if (seen.has(directory)) continue;
       seen.add(directory);
       const candidate = join(directory, ...PI_AGENT_PACKAGE_NAME.split("/"));
@@ -271,25 +292,32 @@ function piPackageRootFromNodeLocations(cwd: string): string | undefined {
   return undefined;
 }
 
-function managedPiPackageRoot(env: NodeJS.ProcessEnv): string | undefined {
+/** On Windows a root-relative path still depends on the current drive. */
+function isCwdIndependent(path: string): boolean {
+  return isAbsolute(path) && (process.platform !== "win32" || parse(path).root.length > 1);
+}
+
+function managedPiPackageRoot(env: NodeJS.ProcessEnv, allowRelative: boolean): string | undefined {
   const configured = env.PI_CODING_AGENT_DIR;
   const agentDir = configured && configured.length > 0
-    ? resolve(configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured)
+    ? (configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured)
     : join(homedir(), ".pi", "agent");
+  if (!allowRelative && !isCwdIndependent(agentDir)) return undefined;
   try {
-    const version = readFileSync(join(agentDir, "install", "current-version"), "utf8").trim();
+    const installDir = join(resolve(agentDir), "install");
+    const version = readFileSync(join(installDir, "current-version"), "utf8").trim();
     if (version.length === 0 || version.length > 64 || /[/\\]/.test(version)) return undefined;
-    const candidate = join(agentDir, "install", "releases", version, "node_modules", ...PI_AGENT_PACKAGE_NAME.split("/"));
+    const candidate = join(installDir, "releases", version, "node_modules", ...PI_AGENT_PACKAGE_NAME.split("/"));
     return existsSync(join(candidate, "package.json")) ? candidate : undefined;
   } catch {
     return undefined;
   }
 }
 
-function piPackageRootFromPath(env: NodeJS.ProcessEnv): string | undefined {
+function piPackageRootFromPath(env: NodeJS.ProcessEnv, allowRelative: boolean): string | undefined {
   const searchPath = env.PATH ?? "";
   for (const directory of searchPath.split(delimiterForPlatform())) {
-    if (directory.length === 0) continue;
+    if (directory.length === 0 || (!allowRelative && !isCwdIndependent(directory))) continue;
     for (const executable of process.platform === "win32" ? ["pi.cmd", "pi.exe", "pi"] : ["pi"]) {
       const candidate = join(directory, executable);
       if (!existsSync(candidate)) continue;
@@ -342,6 +370,35 @@ async function importPiSdk(packageRoot: string): Promise<Record<string, unknown>
   return loaded;
 }
 
+/** Keep a single model registry while deferring its normal SDK credential store to dispatch. */
+function deferredPiCredentials(sdk: Record<string, unknown>, packageRoot: string) {
+  type CredentialMethod = "read" | "list" | "modify" | "delete";
+  type CredentialStore = Record<CredentialMethod, (...args: unknown[]) => Promise<unknown>>;
+  let mayInitialize = false;
+  let store: Promise<CredentialStore> | undefined;
+  const load = async (): Promise<CredentialStore> => {
+    // Pi 1.7's root does not export AuthStorage; this is the same installed
+    // auth module ModelRuntime uses when no credential store is supplied.
+    const AuthStorage = sdk.AuthStorage ?? (await nativeDynamicImport(
+      pathToFileURL(join(packageRoot, "dist", "core", "auth-storage.js")).href,
+    ).catch(() => undefined) as { AuthStorage?: unknown } | undefined)?.AuthStorage;
+    if ((typeof AuthStorage !== "function" && !isRecord(AuthStorage)) ||
+        typeof (AuthStorage as { create?: unknown }).create !== "function") {
+      throw new Error("The installed Pi SDK does not expose its default credential store for tester overrides.");
+    }
+    return (AuthStorage as { create(): CredentialStore }).create();
+  };
+  const forward = (method: CredentialMethod) => async (...args: unknown[]): Promise<unknown> => {
+    if (!mayInitialize) throw new Error("Tester model setup cannot access credentials before dispatch.");
+    const credentials = await (store ??= load());
+    return credentials[method](...args);
+  };
+  return {
+    credentials: { read: forward("read"), list: forward("list"), modify: forward("modify"), delete: forward("delete") },
+    beginDispatch: () => { mayInitialize = true; },
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -384,6 +441,10 @@ export async function runToolProtectionTestCli(
   write: OutputWriter = (line) => process.stdout.write(`${line}\n`),
 ): Promise<number> {
   const options = parseToolProtectionTestArgs(args);
+  const usingOverrides = options.model !== undefined || options.thinking !== undefined;
+  if (usingOverrides && (options.help || options.list)) {
+    throw new Error("--model and --thinking are run-only options; specify --case and --level, not --help or --list.");
+  }
   if (options.help) {
     if (options.json) throw new Error("--help is human-readable; use --json with --list or a run.");
     write(TOOL_PROTECTION_TEST_HELP.trimEnd());
@@ -422,6 +483,18 @@ export async function runToolProtectionTestCli(
   // Saved model settings are loaded only for an explicit run. --help and --list
   // return above without resolving config, the SDK, credentials, or a model.
   const env: NodeJS.ProcessEnv = { ...process.env };
+  if (usingOverrides) {
+    // Read through process.env, like Pi: Windows lookups are case-insensitive,
+    // but the plain copy only contains the original spelling of each key.
+    const agentDir = process.env.PI_CODING_AGENT_DIR;
+    if (agentDir !== undefined) {
+      try {
+        env.PI_CODING_AGENT_DIR = agentDir.startsWith("file://") ? fileURLToPath(agentDir) : agentDir;
+      } catch {
+        throw new Error("PI_CODING_AGENT_DIR is not a valid local file URL. Use a local path or a valid file:// URL.");
+      }
+    }
+  }
   if (options.config !== undefined) env.PI_REVIEW_GATE_CONFIG = resolve(options.config);
   const loaded = loadConfig(env);
   if (loaded.toolProtectionError !== undefined) {
@@ -430,33 +503,62 @@ export async function runToolProtectionTestCli(
   if (loaded.path !== undefined && (loaded.warnings ?? []).some((warning) => warning.startsWith("Configuration could not be read or parsed"))) {
     throw new Error(`Saved review-gate configuration could not be read or parsed: ${loaded.path}. It was not rewritten.`);
   }
+  if (usingOverrides && loaded.globallyDisabled) {
+    throw new Error(`The tester cannot override globally disabled review-gate settings: ${loaded.disabledReason}.`);
+  }
+  if (usingOverrides && (loaded.warnings?.length ?? 0) > 0) {
+    throw new Error("Saved review-gate configuration is invalid. Correct it before using a tester override; it was not rewritten.");
+  }
   const settings = effectiveToolProtectionSettings(loaded.config);
-  const selection = settings.auditor;
-  if (selection === null) {
+  const saved = settings.auditor;
+  if (options.model === undefined && saved === null) {
     throw new Error(loaded.path === undefined
       ? "No saved review-gate configuration was found, so there is no saved Tool protection auditor. Create or select one in Review settings → Tools → Tool protection."
       : "No saved Tool protection auditor. Choose one in Review settings → Tools → Tool protection and save. The live Protection level may stay Off.");
   }
-  if (selection.source !== "pi") {
+  if (options.model === undefined && saved?.source === "external") {
     throw new Error("This tester supports Pi-backed auditors only. The saved auditor is external; no external program was launched and no fallback auditor was selected.");
   }
 
-  const packageRoot = resolvePiPackageRoot(options.piPackage, env);
+  // The SDK makes the override's scope decision; do not discover it from the project.
+  const packageRoot = resolvePiPackageRoot(options.piPackage, env, usingOverrides ? null : process.cwd());
   const sdk = await importPiSdk(packageRoot);
+  const scope = options.model === undefined ? undefined : readTesterModelScope(sdk, env);
   const ModelRuntime = sdk.ModelRuntime;
   const ModelRegistry = sdk.ModelRegistry;
   if (typeof ModelRuntime !== "function" || typeof ModelRegistry !== "function") {
     throw new Error("The installed Pi SDK does not expose ModelRuntime and ModelRegistry.");
   }
+  const deferredAuth = usingOverrides ? deferredPiCredentials(sdk, packageRoot) : undefined;
   const runtime = await (ModelRuntime as unknown as {
-    create(options: { refreshOnCreate: boolean; allowModelNetwork: boolean }): Promise<unknown>;
-  }).create({ refreshOnCreate: false, allowModelNetwork: false });
+    create(options: { refreshOnCreate: boolean; allowModelNetwork: boolean; credentials?: unknown }): Promise<unknown>;
+  }).create({
+    refreshOnCreate: false, allowModelNetwork: false,
+    ...(deferredAuth === undefined ? {} : { credentials: deferredAuth.credentials }),
+  });
   const registry = new (ModelRegistry as unknown as new (runtime: unknown) => ProtectionAuditorPiModelRegistry & {
     getError?: () => string | undefined;
   })(runtime);
   const registryError = registry.getError?.();
   if (registryError !== undefined) throw new Error(`Pi model registry error: ${registryError}`);
 
+  const savedPi = saved?.source === "pi" ? saved : undefined;
+  const override = deferredAuth === undefined ? undefined
+    : await resolveTesterSelection(registry, savedPi, options.model, options.thinking, scope);
+  const selection = override?.selection ?? savedPi;
+  if (selection === undefined) throw new Error("No Pi auditor was selected.");
+  const dispatchRegistry: ProtectionAuditorPiModelRegistry = override === undefined || deferredAuth === undefined ? registry : {
+    getAll: () => registry.getAll(),
+    find: (provider, id) => registry.find(provider, id),
+    streamSimple(model, context, options) {
+      if (model.provider !== override.model.provider || model.id !== override.model.id) {
+        throw new Error("The Pi auditor model pair changed after tester override validation.");
+      }
+      options?.signal?.throwIfAborted();
+      deferredAuth.beginDispatch();
+      return registry.streamSimple(override.model, context, options);
+    },
+  };
   const requestedReasoning = selection.thinkingLevel ?? "high";
   const report: TestReport = {
     mode: "auditor-test-only",
@@ -476,7 +578,7 @@ export async function runToolProtectionTestCli(
 
   if (!options.json) {
     write("AUDITOR TEST ONLY — proposed tools NEVER execute; live gate/settings are unchanged.");
-    write(`Saved model: ${JSON.stringify(report.requestedModel)}; requested reasoning: ${JSON.stringify(report.requestedReasoning)}; policy: ${report.policyVersion}`);
+    write(`${usingOverrides ? "Requested model" : "Saved model"}: ${JSON.stringify(report.requestedModel)}; requested reasoning: ${JSON.stringify(report.requestedReasoning)}; policy: ${report.policyVersion}`);
     write(`Test requests: ${report.plannedRequests}; deadline: ${report.timeoutMs}ms. Live level/scope (${report.liveProtectionLevel}/${report.savedScope}) do not filter these test cases.\n`);
   }
 
@@ -518,7 +620,7 @@ export async function runToolProtectionTestCli(
             cwd: testCase.proposedCall.cwd,
             timeoutMs: settings.timeoutMs,
             cacheKey: protectionAuditorCacheKey(testerCacheScope, selection.model, level),
-            modelRegistry: registry,
+            modelRegistry: dispatchRegistry,
             signal: controller.signal,
             observe: (value) => { observation = value; terminalUsage = terminalUsageOf(value); },
           });

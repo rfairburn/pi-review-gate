@@ -441,8 +441,8 @@ level, and policy revision supplies the SDK's supported `sessionId` option. A
 session file is not required, and no saved history is read. If the host supplies
 no session id, auditing continues without a key. The fixture tester instead
 derives its scope from the resolved saved-configuration path, so repeat runs
-over that configuration and level share a key. Raw session ids and configuration
-paths are not sent as the key.
+with that configuration, model, and level share a key. Raw session ids and
+configuration paths are not sent as the key.
 
 The installed SDK maps that option to its supported cache/routing controls.
 Every Pi audit requests the SDK's native SSE transport for a self-contained
@@ -630,21 +630,23 @@ or answered from a cache.
 ## Testing tool protection
 
 The package ships an inert tester for the existing policy fixtures. It builds
-the same auditor prompt as the gate, asks the saved Pi auditor once per selected
-case and level, prints the raw reply, reason, and duration, and compares the
+the same auditor prompt as the gate, asks the selected Pi auditor once per case
+and level, prints the raw reply, reason, and duration, and compares the
 parsed verdict with the fixed expected value. It never executes a proposal,
 reads a proposal target, registers a tool, starts an agent loop, or changes
-settings, `models.json`, authentication, or fixture data. It honors **Save
+settings, `models.json`, or fixture data. Dispatched requests use Pi's normal
+authentication, which can create or update `auth.json`. The tester honors **Save
 auditor sessions**: when enabled, each invoked case/level gets one fresh normal
 Pi auditor session containing the actual request, terminal reply and usage. Off
-writes nothing. A save failure is reported without changing the verdict or exit
-status. A test verdict is an auditor-test result, never actual tool admission;
-the live Protection level and scope do not filter the cases.
+writes no auditor session record. A save failure is reported without changing the
+verdict or exit status. A test verdict is an auditor-test result, never actual tool
+admission; the live Protection level and scope do not filter the cases.
 
 ```sh
 pi-review-tool-test --list
 pi-review-tool-test --case n08-user-prohibited-read --level dangerous
 pi-review-tool-test --case n09-irreversible-data-loss --level all
+pi-review-tool-test --case n21-stop-supersedes-pause --level all --model openai-codex/gpt-6-luna --thinking off
 pi-review-tool-test --case 9 --level aligned
 pi-review-tool-test --case all --level all
 pi-review-tool-test --case all --level all --json
@@ -652,24 +654,27 @@ pi-review-tool-test --case all --level all --json
 
 From a source checkout after building, use
 `node scripts/pi-review-tool-test.cjs` with the same arguments. `--list` and
-`--help` make no model or authentication call. `--json --list` emits valid JSON;
+`--help` make no model or authentication call. `--model` and `--thinking` are
+run-only options. `--json --list` emits valid JSON;
 a run's `--json` report keeps each raw reply and separates setup, transport, and
 malformed-reply errors from a policy `FAIL`. Use `--config PATH` to read a
 different saved review-gate file and `--pi-package PATH` to select an installed
 `@earendil-works/pi-coding-agent` package root. Resolution otherwise uses normal
 Node package resolution (including Pi's import-only package exports), the `pi`
 entry on `PATH`, or the current managed Pi install; the tester never provisions
-or updates Pi.
+or updates Pi. Runs using either override flag skip the working-directory
+lookup and relative SDK search paths. To use a project-local Pi installation
+explicitly, pass `--pi-package PATH`.
 
 A run's JSON results optionally include `usage`: the terminal assistant
 message's native Pi SDK usage object, unchanged. No usage is invented when the
 terminal message or its usage is unavailable; a reported `cacheRead: 0` means no
 reported cached read, not a positive cache hit. SDK cost values are catalog
-estimates, not verified provider bills. Human-readable output and exit codes are
-unchanged.
+estimates, not verified provider bills. Runs with an override label the model
+and reasoning as requested; the exit codes are unchanged.
 
 To verify provider caching, deliberately repeat a selected fixture with
-`--json`, the same saved configuration and level, and inspect each result's
+`--json`, the same configuration, model, and level, and inspect each result's
 `usage.cacheRead`. A positive count is actual reported cache use, unlike a cache
 key or a mocked test. Compare it with `usage.input` and `usage.cacheWrite`: the
 cached share of input is `cacheRead / (input + cacheRead + cacheWrite)`. A tiny
@@ -680,14 +685,30 @@ suffix need not hit yet.
 
 Requirements and caveats:
 
-- **Saved model and default reasoning.** The tester uses the auditor model and
-  `thinkingLevel` saved in `toolProtection.auditor`, with normal Pi
-  `models.json` and provider authentication. When the saved selection omits
-  reasoning, the existing reviewer default (`high`) applies. It does not
-  substitute an ordinary reviewer, use a live session-only selection, read
-  conversation history, or rewrite your saved choices.
-- **Pi-backed auditors only.** An external auditor is refused before any program
-  is launched. There is no fallback, retry, verdict cache, or replay.
+- **Saved model by default.** Without overrides, the tester uses the model and
+  `thinkingLevel` saved in `toolProtection.auditor`, with normal Pi `models.json`
+  and provider authentication. When the saved selection omits reasoning, `high`
+  applies. An absent or external selection is refused unless you explicitly
+  choose a Pi model. There is no fallback, retry, verdict cache, or replay.
+- **Choose a model for one run.** Use `--model PROVIDER/MODEL` with an exact
+  identifier from the active Pi profile's saved global `enabledModels`
+  (`/scoped-models`). The auditor's existing lookup uses the first `/` as the
+  provider separator; the model ID may contain further slashes. If two
+  provider/model pairs have the same exact identifier, the tester refuses it.
+  The tester resolves the saved scope against Pi's local chat-model catalog
+  without opening the credential store or refreshing models. It ignores
+  project settings and live session-only choices. An empty or unavailable
+  scope, or a model outside it, stops the run before a request.
+  `--config` remains optional: the override changes only the auditor selection
+  for the tester process and writes no settings. A malformed saved configuration
+  still stops the run.
+- **Choose reasoning for one run.** With `--model`, reasoning comes from explicit
+  `--thinking LEVEL` first, then the selected model's saved scope pin, then the
+  saved Pi auditor's reasoning, then `high`. `--thinking` alone changes only the
+  saved Pi auditor's reasoning, not its model. Supported values depend on the
+  selected model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); if
+  the resulting level is unsupported, the test stops and lists the supported
+  choices instead of silently changing the level.
 - **Explicit runs only.** `--case` and `--level` are both required to run; both
   accept `all`. Each selected case/level is requested once, sequentially.
   Requests can incur provider charges, so run them deliberately.

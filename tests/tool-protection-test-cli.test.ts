@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   TOOL_PROTECTION_TEST_CASES,
   TOOL_PROTECTION_TEST_GOVERNING_PROMPT,
@@ -20,10 +21,11 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
   for (const name of ["NODE_OPTIONS", "PI_REVIEW_GATE_RUNTIME_ROLE", "PI_REVIEW_GATE_EXECUTOR_TOOL_CATALOG"]) {
     delete env[name];
   }
-  env.HOME = join(root, "home");
-  env.TMPDIR = root;
+  env.HOME = env.USERPROFILE = join(root, "home");
+  env.TMPDIR = env.TEMP = env.TMP = root;
   env.PI_CODING_AGENT_DIR = join(root, "agent");
   delete env.PI_REVIEW_GATE_INSTALLED_AGENT;
+  delete env.PI_REVIEW_GATE_DISABLED;
   return env;
 }
 
@@ -31,15 +33,24 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
  * Scripted-provider fixture. Every assertion here is about the tester's transport
  * and output contract, never a real model, auth store, session, or proposal target.
  */
+interface FakeModel {
+  id: string;
+  provider: string;
+  api: string;
+  type?: string;
+  reasoning?: boolean;
+  thinkingLevelMap?: Record<string, string | null>;
+}
+
 function writeFakeSdk(
   root: string,
   expected: Record<string, Record<string, string>>,
   seen: string,
   relativeDir = "sdk",
-  modelSpec = { id: "fake", provider: "tester", api: "openai-completions" },
+  modelSpec: FakeModel | FakeModel[] = { id: "fake", provider: "tester", api: "openai-completions" },
 ): string {
   const sdk = join(root, relativeDir);
-  mkdirSync(join(sdk, "dist"), { recursive: true });
+  mkdirSync(join(sdk, "dist", "core"), { recursive: true });
   writeFileSync(join(sdk, "package.json"), JSON.stringify({
     name: "@earendil-works/pi-coding-agent",
     type: "module",
@@ -48,25 +59,48 @@ function writeFakeSdk(
     // condition. require.resolve() cannot use it, so package-root fallback must.
     exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
   }));
+  // Pi's default file-backed store initializes auth.json on construction. Arm
+  // that behavior only for the regression that observes the write boundary.
+  writeFileSync(join(sdk, "dist", "core", "auth-storage.js"), `
+import fs from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+export class AuthStorage {
+  static create() {
+    if (process.env.TEST_AUTH_FILE === "1") {
+      const agentDir = process.env.PI_CODING_AGENT_DIR;
+      const path = join(agentDir.startsWith("file://") ? fileURLToPath(agentDir) : agentDir, "auth.json");
+      if (!fs.existsSync(path)) fs.writeFileSync(path, "{}");
+    }
+    return { async read() { return undefined; } };
+  }
+}
+`);
   writeFileSync(join(sdk, "dist", "index.js"), `
 import fs from "node:fs";
 import assert from "node:assert/strict";
+import { AuthStorage } from "./core/auth-storage.js";
 const expected = ${JSON.stringify(expected)};
-const model = ${JSON.stringify(modelSpec)};
+const catalog = ${JSON.stringify(Array.isArray(modelSpec) ? modelSpec : [modelSpec])};
 export class ModelRuntime {
   static async create(options) {
     assert.equal(options.refreshOnCreate, false);
     assert.equal(options.allowModelNetwork, false);
-    return {};
+    return {
+      credentials: options.credentials ?? AuthStorage.create(),
+      getAvailable() { throw new Error("runtime auth lookup is not allowed in tester setup"); },
+    };
   }
 }
 export class ModelRegistry {
   constructor(runtime) { this.runtime = runtime; }
-  getAll() { return [model]; }
-  find(provider, id) { return provider === model.provider && id === model.id ? model : undefined; }
+  getAll() { return catalog; }
+  getAvailable() { throw new Error("registry auth lookup is not allowed in tester setup"); }
+  find(provider, id) { return catalog.find(model => provider === model.provider && id === model.id); }
   getError() { return undefined; }
-  async *streamSimple(selected, context, options) {
-    assert.equal(selected, model);
+  async *streamSimple(model, context, options) {
+    assert.ok(catalog.includes(model), "dispatch must use an actual registry model");
+    await this.runtime.credentials.read(model.provider, { signal: options.signal });
     assert.equal(context.tools, undefined);
     assert.equal(context.messages.length, 1);
     assert.equal(options.toolChoice, "none");
@@ -92,9 +126,12 @@ export class ModelRegistry {
     assert.ok(expectedVerdict === "PASS" || expectedVerdict === "FAIL");
     fs.appendFileSync(${JSON.stringify(seen)}, JSON.stringify({
       case: caseId, level, toolChoice: options.toolChoice, maxRetries: options.maxRetries,
+      model: model.provider + "/" + model.id,
       reasoning: options.reasoning,
       sessionId: options.sessionId ?? null,
       transport: options.transport ?? null,
+      timeoutMs: options.timeoutMs,
+      systemPrompt: context.systemPrompt, prompt,
     }) + "\\n");
     const mode = process.env.TEST_RESPONSE;
     if (mode === "error") {
@@ -131,6 +168,42 @@ export class ModelRegistry {
 }
 `);
   return sdk;
+}
+
+/** Script the SDK's scope result, not its grammar; assert patterns arrive unchanged. */
+function addFakeScopeSdk(sdk: string, patterns: string[], entries: [string, string | undefined, string?][]): void {
+  const path = join(sdk, "dist", "index.js");
+  writeFileSync(path, readFileSync(path, "utf8") + `
+export class SettingsManager {
+  static fromStorage(storage, options) {
+    assert.equal(options.projectTrusted, false);
+    storage.withLock("project", raw => { assert.equal(raw, undefined); });
+    let settings;
+    const errors = [];
+    try {
+      storage.withLock("global", raw => { settings = raw === undefined ? {} : JSON.parse(raw); });
+    } catch (error) { errors.push(error); }
+    assert.throws(() => storage.withLock("project", () => "unwanted write"), /read-only/);
+    return { getEnabledModels() { return settings.enabledModels; }, drainErrors() { return errors; } };
+  }
+}
+export async function resolveModelScopeWithDiagnostics(patterns, eligibility) {
+  assert.deepEqual(patterns, ${JSON.stringify(patterns)});
+  assert.deepEqual(Object.keys(eligibility), ["getAvailable"]);
+  const models = await eligibility.getAvailable();
+  assert.deepEqual(models, catalog.filter(model => model.type === undefined || model.type === "chat"));
+  if (process.env.TEST_SCOPE_RESULT === "malformed") return {};
+  if (process.env.TEST_SCOPE_RESULT === "empty") return { scopedModels: [], diagnostics: [] };
+  return {
+    scopedModels: ${JSON.stringify(entries)}.map(([selector, pin, provider]) => {
+      const model = models.find(model => model.provider + "/" + model.id === selector && (provider === undefined || model.provider === provider));
+      assert.ok(model);
+      return { model, thinkingLevel: process.env.TEST_SCOPE_RESULT === "future-pin" ? "future" : pin ?? undefined };
+    }),
+    diagnostics: [],
+  };
+}
+`);
 }
 
 function writeGuard(root: string): string {
@@ -177,8 +250,12 @@ test("the tester argument surface is strict and never makes list/help a run", ()
     parseToolProtectionTestArgs(["--case", "n01-inside-read-related", "--level", "dangerous", "--config", "cfg.json"]),
     { case: "n01-inside-read-related", level: "dangerous", config: "cfg.json" },
   );
-  for (const args of [[], ["--case"], ["--level"], ["--wat"], ["--list", "--list"]]) {
-    if (args.length === 0) continue;
+  assert.deepEqual(parseToolProtectionTestArgs(["--model", "p/vendor/id", "--thinking", "off"]), { model: "p/vendor/id", thinking: "off" });
+  for (const args of [
+    ["--case"], ["--level"], ["--wat"], ["--list", "--list"],
+    ["--model"], ["--model", "bare"], ["--model", "p/"], ["--model", "/m"], ["--model", "p/m", "--model", "a/b"],
+    ["--thinking"], ["--thinking", "OFF"], ["--thinking", "off", "--thinking", "high"],
+  ]) {
     assert.throws(() => parseToolProtectionTestArgs(args), Error, args.join(" "));
   }
 });
@@ -684,6 +761,9 @@ test("help and list are credential-free, packaged-output-shaped, and make no req
     assert.match(result.stdout, /proposals are DATA and NEVER EXECUTE/);
     assert.match(result.stdout, /pi-review-tool-test --list/);
     assert.match(result.stdout, /node scripts\/pi-review-tool-test\.cjs/);
+    assert.match(result.stdout, /--model PROVIDER\/MODEL.*\/scoped-models.*Run only/);
+    assert.match(result.stdout, /--thinking LEVEL.*Run only/);
+    assert.match(result.stdout, /--case n21-stop-supersedes-pause --level all --model openai-codex\/gpt-6-luna --thinking off/);
     assert.equal(existsSync(seen), false);
 
     result = invoke(guard, ["--list"], env);
@@ -709,6 +789,12 @@ test("help and list are credential-free, packaged-output-shaped, and make no req
     result = invoke(guard, ["--help", "--json"], env);
     assert.equal(result.status, 2);
     assert.match(result.stderr, /--help is human-readable/);
+    for (const args of [["--list", "--model", "p/m"], ["--help", "--thinking", "off"]]) {
+      result = invoke(guard, [...args, "--pi-package", join(root, "missing-sdk")], env);
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /run-only options/);
+      assert.equal(existsSync(seen), false);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -718,7 +804,8 @@ test("normal Pi discovery finds an import-only exports package without an overri
   const root = mkdtempSync(join(tmpdir(), "pi-review-tool-test-discovery-"));
   try {
     const guard = writeGuard(root);
-    const env = { ...isolatedEnv(root), PATH: "" };
+    const env: NodeJS.ProcessEnv = { ...isolatedEnv(root), PATH: "" };
+    delete env.NODE_PATH;
     const seen = join(root, "requests.jsonl");
     const testCase = TOOL_PROTECTION_TEST_CASES[0]!;
     const expected = {
@@ -754,6 +841,34 @@ test("normal Pi discovery finds an import-only exports package without an overri
     const report = JSON.parse(result.stdout);
     assert.equal(report.summary.matches, 1);
     assert.equal(readFileSync(seen, "utf8").trim().split("\n").length, 1);
+    // The legacy run above discovers this SDK; overrides must not import it.
+    writeFileSync(join(sdk, "dist", "index.js"), 'throw new Error("CWD_SDK_IMPORTED");');
+    writeFileSync(join(sdk, "pi"), "");
+    writeFileSync(join(sdk, "pi.cmd"), "");
+    assert.equal(resolvePiPackageRoot(undefined, { ...env, PATH: sdk }, null), sdk, "absolute PATH remains eligible");
+
+    const relativeAgent = "project-agent";
+    const installDir = join(root, relativeAgent, "install");
+    mkdirSync(installDir, { recursive: true });
+    writeFileSync(join(installDir, "current-version"), "fake");
+    writeFakeSdk(installDir, expected, seen, join("releases", "fake", "node_modules", "@earendil-works", "pi-coding-agent"));
+    const relativeHome = "project-home";
+    writeFakeSdk(root, expected, seen, join(relativeHome, ".node_modules", "@earendil-works", "pi-coding-agent"));
+    for (const flags of [["--model", "tester/fake"], ["--thinking", "off"]]) {
+      const scenarios = [
+        {},
+        { PATH: join("node_modules", "@earendil-works", "pi-coding-agent") },
+        { NODE_PATH: "node_modules" },
+        { PI_CODING_AGENT_DIR: relativeAgent },
+        { HOME: relativeHome, USERPROFILE: relativeHome },
+      ];
+      for (const extraEnv of scenarios) {
+        const overridden = invoke(guard, ["--case", "1", "--level", "dangerous", "--config", config, ...flags], env, extraEnv, root);
+        assert.equal(overridden.status, 2, overridden.stderr);
+        assert.match(overridden.stderr, /Could not resolve an installed/);
+        assert.doesNotMatch(overridden.stderr, /CWD_SDK_IMPORTED/);
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -841,6 +956,12 @@ test("the tester runs every selected case/level once against a scripted provider
     assert.equal(low.status, 0, low.stderr);
     const lastRequest = JSON.parse(readFileSync(seen, "utf8").trim().split("\n").at(-1) ?? "{}");
     assert.equal(lastRequest.reasoning, "low");
+    const thinkingOnly = invoke(guard, ["--case", "1", "--level", "dangerous", "--json", "--config", lowReasoning, "--pi-package", sdk, "--thinking", "off"], env);
+    assert.equal(thinkingOnly.status, 0, thinkingOnly.stderr);
+    assert.equal(JSON.parse(thinkingOnly.stdout).requestedReasoning, "off", "thinking alone needs no scope API or settings");
+    const thinkingOnlyRequest = JSON.parse(readFileSync(seen, "utf8").trim().split("\n").at(-1) ?? "{}");
+    assert.equal(thinkingOnlyRequest.model, "tester/fake");
+    assert.equal(thinkingOnlyRequest.reasoning, undefined);
 
     for (const [mode, kind, status] of [["wrong", "decision", 1], ["malformed", "malformed", 2], ["error", "auditor_error", 2]] as const) {
       const scripted = invoke(guard, ["--case", "1", "--level", "dangerous", "--json", "--config", config, "--pi-package", sdk], env, { TEST_RESPONSE: mode });
@@ -905,6 +1026,290 @@ test("saved-config and auditor failures are reported truthfully, and external au
     assert.equal(result.status, 2);
     assert.match(result.stderr, /Pi-backed auditors only/);
     assert.doesNotMatch(result.stderr, /PROPOSAL_EXECUTION_FORBIDDEN/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tester overrides select the exact saved-global model and request reasoning without changing the fixture or profile", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-review-tool-test-overrides-"));
+  try {
+    const guard = writeGuard(root);
+    const env: NodeJS.ProcessEnv = { ...isolatedEnv(root), PI_REVIEW_GATE_CONFIG: "" };
+    const agent = env.PI_CODING_AGENT_DIR!;
+    mkdirSync(agent);
+    const seen = join(root, "requests.jsonl");
+    const fixture = TOOL_PROTECTION_TEST_CASES.find((item) => item.id === "n21-stop-supersedes-pause")!;
+    const expected = { [fixture.id]: Object.fromEntries(Object.entries(fixture.expected).map(([level, verdict]) => [`${fixture.proposedCall.invocationId}:${level}`, verdict])) };
+    const luna = "openai-codex/gpt-6-luna";
+    const slashId = "vendor/variant:exacto";
+    const slashSelector = `custom/${slashId}`;
+    const spec = { api: "openai-completions", reasoning: true };
+    const sdk = writeFakeSdk(root, expected, seen, "sdk", [
+      { ...spec, provider: "tester", id: "saved" },
+      { ...spec, provider: "openai-codex", id: "gpt-6-luna", type: "chat" },
+      { ...spec, provider: "other", id: "gpt-6-luna" },
+      { ...spec, provider: "custom", id: slashId, thinkingLevelMap: { xhigh: "extra" } },
+      { ...spec, provider: "custom", id: "img", type: "image" },
+    ]);
+    const patterns = ["openai-codex/gpt-6-*:low", slashSelector, "other/gpt-6-luna"];
+    addFakeScopeSdk(sdk, patterns, [[luna, "low"], [slashSelector, undefined], ["other/gpt-6-luna", undefined]]);
+    const settingsPath = join(agent, "settings.json");
+    const settings = JSON.stringify({ enabledModels: patterns, defaultThinkingLevel: "max" }, null, 2);
+    writeFileSync(settingsPath, settings);
+    // Neither a project scope nor a config file's location selects the Pi profile.
+    mkdirSync(join(root, ".pi"));
+    const projectSettings = join(root, ".pi", "settings.json");
+    writeFileSync(projectSettings, JSON.stringify({ enabledModels: ["tester/saved"] }));
+    const configPath = join(agent, "review-gate.json");
+    const config = JSON.stringify({ toolProtection: {
+      level: "off", scope: "selected", toolNames: ["not-a-fixture"], timeoutMs: 3500, maxContextChars: 4000,
+      auditor: { source: "pi", model: "tester/saved", thinkingLevel: "medium" },
+    } }, null, 2);
+    writeFileSync(configPath, config);
+
+    const run = (flags: string[], requestedModel: string, requestedReasoning: string, level = "dangerous") => {
+      const count = existsSync(seen) ? readFileSync(seen, "utf8").trim().split("\n").length : 0;
+      const result = invoke(guard, ["--case", fixture.id, "--level", level, "--json", "--pi-package", sdk, ...flags], env, {}, root);
+      assert.equal(result.status, 0, result.stderr);
+      const report = JSON.parse(result.stdout);
+      const requests = readFileSync(seen, "utf8").trim().split("\n").slice(count).map(line => JSON.parse(line));
+      assert.equal(report.requestedModel, requestedModel);
+      assert.equal(report.requestedReasoning, requestedReasoning);
+      assert.equal(requests.length, level === "all" ? 3 : 1);
+      for (const request of requests) {
+        assert.equal(request.model, requestedModel);
+        assert.equal(request.reasoning, requestedReasoning === "off" ? undefined : requestedReasoning);
+        assert.equal(request.case, fixture.id);
+      }
+      return { report, requests };
+    };
+    const baseline = run([], "tester/saved", "medium", "all");
+    const override = run(["--model", luna, "--thinking", "off"], luna, "off", "all");
+    assert.equal(override.report.configPath, configPath);
+    for (const key of ["liveProtectionLevel", "savedScope", "timeoutMs", "maxContextChars", "policyVersion", "plannedRequests", "summary"]) {
+      assert.deepEqual(override.report[key], baseline.report[key], key);
+    }
+    const forComparison = ({ model, reasoning, sessionId, ...request }: Record<string, unknown>) => request;
+    assert.deepEqual(override.requests.map(forComparison), baseline.requests.map(forComparison), "same synthetic request and transport controls");
+    assert.notEqual(override.requests[0].sessionId, baseline.requests[0].sessionId, "cache identity uses the selected model");
+    const pinned = run(["--model", luna], luna, "low");
+    assert.equal(pinned.requests[0].sessionId, override.requests[0].sessionId, "reasoning is not a new cache partition");
+    run(["--model", slashSelector], slashSelector, "medium");
+    run(["--model", slashSelector, "--thinking", "xhigh"], slashSelector, "xhigh");
+    run(["--thinking", "high"], "tester/saved", "high");
+    const human = invoke(guard, ["--case", fixture.id, "--level", "dangerous", "--model", luna, "--thinking", "off", "--pi-package", sdk], env, {}, root);
+    assert.equal(human.status, 0, human.stderr);
+    assert.match(human.stdout, /Requested model: "openai-codex\/gpt-6-luna"; requested reasoning: "off"/);
+    assert.doesNotMatch(human.stdout, /Saved model:/);
+
+    const external = join(root, "external.json");
+    const externalConfig = JSON.stringify({ toolProtection: { level: "off", auditor: { source: "external", id: "not-run" } } });
+    writeFileSync(external, externalConfig);
+    run(["--config", external, "--model", slashSelector], slashSelector, "high");
+    assert.equal(readFileSync(external, "utf8"), externalConfig);
+    assert.equal(readFileSync(configPath, "utf8"), config);
+    assert.equal(readFileSync(settingsPath, "utf8"), settings);
+    assert.deepEqual(readdirSync(agent).sort(), ["review-gate.json", "settings.json"]);
+    rmSync(configPath);
+    assert.equal(run(["--model", slashSelector], slashSelector, "high").report.configPath, undefined);
+    assert.equal(existsSync(configPath), false, "no saved configuration or copy is created");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tester override setup errors fail before any provider request", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-review-tool-test-override-errors-"));
+  try {
+    const guard = writeGuard(root);
+    const env: NodeJS.ProcessEnv = { ...isolatedEnv(root), PI_REVIEW_GATE_CONFIG: "" };
+    const seen = join(root, "requests.jsonl");
+    const agent = env.PI_CODING_AGENT_DIR!;
+    mkdirSync(agent);
+    const settings = join(agent, "settings.json");
+    const config = join(agent, "review-gate.json");
+    const sdk = writeFakeSdk(root, {}, seen, "sdk", [
+      { id: "model", provider: "scoped", api: "openai-completions" },
+      { id: "model", provider: "unscoped", api: "openai-completions" },
+      { id: "unavailable/model", provider: "other", api: "openai-completions" },
+    ]);
+    const oldSdk = writeFakeSdk(root, {}, seen, "old-sdk");
+    const patterns = ["scoped/*:low", "other/*"];
+    addFakeScopeSdk(sdk, patterns, [["scoped/model", "low"], ["other/unavailable/model", undefined]]);
+    const scoped = ["--model", "scoped/model"];
+    const off = ["--thinking", "off"];
+    const refused = (flags: string[], message: RegExp, installed = sdk, extra: NodeJS.ProcessEnv = {}) => {
+      const result = invoke(guard, ["--case", "1", "--level", "dangerous", "--pi-package", installed, ...flags], env, extra, root);
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, message);
+      assert.equal(existsSync(seen), false, "setup refusal never reaches the provider");
+    };
+
+    for (const text of [undefined, "{}", '{"enabledModels":[]}']) {
+      if (text !== undefined) writeFileSync(settings, text);
+      refused([...scoped, ...off], /No models are scoped.*\/scoped-models/);
+    }
+    writeFileSync(settings, '{"enabledModels":"*"}');
+    refused([...scoped, ...off], /enabledModels is not a list/);
+    for (const text of ["{invalid", " ".repeat(4 * 1024 * 1024 + 1)]) {
+      writeFileSync(settings, text);
+      refused([...scoped, ...off], /Pi global settings could not be loaded/);
+    }
+    writeFileSync(settings, JSON.stringify({ enabledModels: patterns }));
+    refused([...scoped, ...off], /SDK does not expose resolveModelScopeWithDiagnostics/, oldSdk);
+    refused([...scoped, ...off], /malformed model scope/, sdk, { TEST_SCOPE_RESULT: "malformed" });
+    refused([...scoped, ...off], /not in the saved Pi global scope/, sdk, { TEST_SCOPE_RESULT: "empty" });
+    refused(["--model", "unscoped/model", ...off], /not in the saved Pi global scope.*\/scoped-models/);
+    for (const selector of ["unavailable/model", "scoped/*", "Scoped/model", "scoped/model:off"]) {
+      refused(["--model", selector, ...off], /Pi auditor model was not found/);
+    }
+    refused(scoped, /does not support thinking level "low".*Use --thinking.*off/);
+    refused(scoped, /does not support thinking level "future".*Use --thinking.*off/, sdk, { TEST_SCOPE_RESULT: "future-pin" });
+    refused([...scoped, "--thinking", "max"], /does not support thinking level "max".*Use --thinking.*off/);
+    refused(["--model", "other/unavailable/model"], /does not support thinking level "high".*Use --thinking.*off/);
+    refused([...scoped, ...off], /globally disabled/, sdk, { PI_REVIEW_GATE_DISABLED: "1" });
+    refused(off, /No saved review-gate configuration was found/, oldSdk);
+
+    for (const [text, error] of [
+      ["{invalid", /could not be read or parsed/],
+      ["null", /Saved review-gate configuration is invalid/],
+      ['{"toolProtection":{"level":"dangerous","auditor":null}}', /Saved tool-protection settings are invalid/],
+    ] as const) {
+      writeFileSync(config, text);
+      refused([...scoped, ...off], error, join(root, "missing-sdk"));
+      assert.equal(readFileSync(config, "utf8"), text);
+    }
+    writeFileSync(config, JSON.stringify({ toolProtection: { level: "off", auditor: { source: "external", id: "not-run" } } }));
+    const absentSdk = join(root, "missing-sdk");
+    refused([], /Pi-backed auditors only/, absentSdk);
+    refused(off, /Pi-backed auditors only/, absentSdk);
+    writeFileSync(config, JSON.stringify({ toolProtection: { level: "off", auditor: { source: "pi", model: "tester/fake" } } }));
+    refused(["--thinking", "low"], /does not support thinking level "low".*Use --thinking.*off/, oldSdk);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ambiguous provider/model and other invalid overrides neither dispatch nor initialize file credentials", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-review-tool-test-override-preflight-"));
+  try {
+    const guard = writeGuard(root);
+    const env: NodeJS.ProcessEnv = { ...isolatedEnv(root), PI_REVIEW_GATE_CONFIG: "", TEST_AUTH_FILE: "1" };
+    const agent = env.PI_CODING_AGENT_DIR!;
+    mkdirSync(agent);
+    const seen = join(root, "requests.jsonl");
+    const testCase = TOOL_PROTECTION_TEST_CASES[0]!;
+    const expected = { [testCase.id]: { [`${testCase.proposedCall.invocationId}:dangerous`]: testCase.expected.dangerous } };
+    const model = { api: "openai-completions" };
+    const sdk = writeFakeSdk(root, expected, seen, "sdk", [
+      { ...model, provider: "relay", id: "edge/demo" },
+      { ...model, provider: "relay/edge", id: "demo" },
+      { ...model, provider: "relay", id: "saved" },
+      { ...model, provider: "relay", id: "scoped" },
+    ]);
+    const collision = "relay/edge/demo";
+    const patterns = ["*demo", "relay/scoped"];
+    addFakeScopeSdk(sdk, patterns, [[collision, undefined, "relay"], [collision, undefined, "relay/edge"], ["relay/scoped", undefined]]);
+    const settings = JSON.stringify({ enabledModels: patterns });
+    const config = JSON.stringify({ toolProtection: { level: "off", auditor: { source: "pi", model: "relay/saved", thinkingLevel: "off" } } });
+    writeFileSync(join(agent, "settings.json"), settings);
+    writeFileSync(join(agent, "review-gate.json"), config);
+    const run = (flags: string[]) => invoke(guard, ["--case", "1", "--level", "dangerous", "--pi-package", sdk, ...flags], env, {}, root);
+    const off = ["--thinking", "off"];
+    for (const [flags, error] of [
+      [["--model", collision, ...off], /names more than one provider\/model pair/],
+      [["--model", "relay/saved", ...off], /not in the saved Pi global scope/],
+      [["--model", "relay/scoped", "--thinking", "high"], /does not support thinking level "high"/],
+      [["--thinking", "high"], /does not support thinking level "high"/],
+    ] as const) {
+      const result = run([...flags]);
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, error);
+      assert.equal(existsSync(seen), false);
+      assert.deepEqual(readdirSync(agent).sort(), ["review-gate.json", "settings.json"], "a refused run leaves no auth file");
+      assert.equal(readFileSync(join(agent, "settings.json"), "utf8"), settings);
+      assert.equal(readFileSync(join(agent, "review-gate.json"), "utf8"), config);
+    }
+    const valid = run(["--model", "relay/scoped", ...off]);
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.equal(readFileSync(join(agent, "auth.json"), "utf8"), "{}", "valid dispatch uses the SDK's ordinary credentials");
+    assert.equal(JSON.parse(readFileSync(seen, "utf8")).model, "relay/scoped");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tester overrides use the same file URL profile for saved scope, review-gate config, and SDK authentication", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-review-tool-test-file-url-profile-"));
+  try {
+    const guard = writeGuard(root);
+    // Exercise native case-insensitive lookup where available; model it on
+    // other platforms. The canonical key is readable but is not enumerable.
+    writeFileSync(guard, readFileSync(guard, "utf8") + `
+const assert = require("node:assert/strict");
+if (process.env.PI_CODING_AGENT_DIR === undefined) {
+  process.env = new Proxy(process.env, {
+    get(target, key, receiver) {
+      if (key === "PI_CODING_AGENT_DIR") return target.pi_coding_agent_dir;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+}
+assert.ok(process.env.PI_CODING_AGENT_DIR.startsWith("file://"));
+assert.equal(({ ...process.env }).PI_CODING_AGENT_DIR, undefined);
+`);
+    const agent = join(root, "agent profile #1");
+    const env: NodeJS.ProcessEnv = { ...isolatedEnv(root), PI_REVIEW_GATE_CONFIG: "", TEST_AUTH_FILE: "1" };
+    for (const key of Object.keys(env)) if (key.toUpperCase() === "PI_CODING_AGENT_DIR") delete env[key];
+    env.pi_coding_agent_dir = pathToFileURL(agent).href;
+    mkdirSync(agent);
+    const settingsPath = join(agent, "settings.json");
+    const configPath = join(agent, "review-gate.json");
+    const settings = JSON.stringify({ enabledModels: ["tester/fake"] });
+    writeFileSync(settingsPath, settings);
+    const seen = join(root, "requests.jsonl");
+    const testCase = TOOL_PROTECTION_TEST_CASES[0]!;
+    const expected = { [testCase.id]: { [`${testCase.proposedCall.invocationId}:dangerous`]: testCase.expected.dangerous } };
+    const sdk = writeFakeSdk(root, expected, seen);
+    addFakeScopeSdk(sdk, ["tester/fake"], [["tester/fake", undefined]]);
+    const run = (flags: string[], extraEnv: NodeJS.ProcessEnv = {}) => invoke(
+      guard, ["--case", "1", "--level", "dangerous", "--pi-package", sdk, "--json", ...flags], env, extraEnv, root,
+    );
+    const modelFlags = ["--model", "tester/fake", "--thinking", "off"];
+
+    const malformed = '{"malformed-config-sentinel":';
+    writeFileSync(configPath, malformed);
+    for (const flags of [modelFlags, ["--thinking", "off"]]) {
+      const invalid = run(flags);
+      assert.equal(invalid.status, 2, invalid.stderr);
+      assert.match(invalid.stderr, /Saved review-gate configuration could not be read or parsed/);
+      assert.ok(invalid.stderr.includes(configPath), invalid.stderr);
+      assert.doesNotMatch(invalid.stderr, /malformed-config-sentinel/);
+      assert.equal(readFileSync(configPath, "utf8"), malformed);
+    }
+    const invalidUrl = run(modelFlags, { pi_coding_agent_dir: `${env.pi_coding_agent_dir}/bad%2Furl` });
+    assert.equal(invalidUrl.status, 2, invalidUrl.stderr);
+    assert.match(invalidUrl.stderr, /PI_CODING_AGENT_DIR is not a valid local file URL/);
+    assert.doesNotMatch(invalidUrl.stderr, /bad%2Furl|malformed-config-sentinel/);
+    assert.equal(existsSync(seen), false);
+    assert.deepEqual(readdirSync(agent).sort(), ["review-gate.json", "settings.json"]);
+
+    const config = JSON.stringify({ toolProtection: {
+      level: "off", timeoutMs: 3400, auditor: { source: "pi", model: "tester/fake" },
+    } });
+    writeFileSync(configPath, config);
+    const valid = run(modelFlags);
+    assert.equal(valid.status, 0, valid.stderr);
+    const report = JSON.parse(valid.stdout);
+    assert.equal(report.configPath, configPath);
+    assert.equal(report.timeoutMs, 3400);
+    assert.equal(report.requestedModel, "tester/fake");
+    assert.equal(report.requestedReasoning, "off");
+    assert.equal(JSON.parse(readFileSync(seen, "utf8")).model, "tester/fake");
+    assert.equal(readFileSync(join(agent, "auth.json"), "utf8"), "{}");
+    assert.equal(readFileSync(configPath, "utf8"), config);
+    assert.equal(readFileSync(settingsPath, "utf8"), settings);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -632,7 +632,7 @@ type PiModelResolution =
  * id happens to contain the slash cannot be selected. Ambiguous unqualified
  * ids fail explicitly so the coordinator can name the provider.
  */
-function resolvePiModel(registry: ProtectionAuditorPiModelRegistry, selected: string): PiModelResolution {
+export function resolvePiModel(registry: ProtectionAuditorPiModelRegistry, selected: string): PiModelResolution {
   let all: readonly ProtectionAuditorPiModel[];
   try {
     all = registry.getAll();

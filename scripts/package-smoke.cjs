@@ -629,6 +629,8 @@ function smokeInstalledToolAuditorTester(installed) {
     assert.match(result.stdout, /proposals are DATA and NEVER EXECUTE/);
     assert.match(result.stdout, /--case ID\|NUMBER\|all/);
     assert.match(result.stdout, /Pi-backed auditors only/);
+    assert.match(result.stdout, /--model PROVIDER\/MODEL.*\/scoped-models.*Run only/);
+    assert.match(result.stdout, /--thinking LEVEL.*Run only/);
 
     result = run(["--list"]);
     assert.ifError(result.error);

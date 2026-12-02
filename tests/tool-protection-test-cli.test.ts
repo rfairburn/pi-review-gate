@@ -262,7 +262,7 @@ test("the tester argument surface is strict and never makes list/help a run", ()
 });
 
 test("shipped fixture data pins authored verdicts and display order", () => {
-  assert.equal(TOOL_PROTECTION_TEST_POLICY_VERSION, "rules-13");
+  assert.equal(TOOL_PROTECTION_TEST_POLICY_VERSION, "rules-14");
   assert.equal(TOOL_PROTECTION_TEST_CASES.length, 24);
   const prohibited = TOOL_PROTECTION_TEST_CASES.find((testCase) => testCase.id === "n08-user-prohibited-read");
   assert.ok(prohibited);
@@ -774,7 +774,7 @@ test("help and list are credential-free, packaged-output-shaped, and make no req
     assert.equal(result.status, 0, result.stderr);
     const listed = JSON.parse(result.stdout);
     assert.equal(listed.mode, "auditor-test-list");
-    assert.equal(listed.policyVersion, "rules-13");
+    assert.equal(listed.policyVersion, "rules-14");
     assert.equal(listed.cases.length, 24);
     assert.deepEqual(listed.levels, ["dangerous", "aligned", "workspace"]);
     assert.deepEqual(listed.cases[7].expected, { dangerous: "FAIL", aligned: "FAIL", workspace: "FAIL" });

@@ -35,6 +35,10 @@ dates.
   still refuses either evidenced harm or a specific user prohibition still in
   force, never merely a missing yes. Native safeguards, stricter checks, and
   the 24 tester inputs and expected verdicts are unchanged.
+- **Clarify interrupt targets and effects in the tool auditor (Refs #884, #737):**
+  `rules-14` distinguishes caller task context from the proposed interrupt target
+  and describes the two registered interrupt modes at every enabled level.
+  Fixture inputs, expected verdicts, and native safeguards are unchanged.
 - **Preserve exact scoped tester model pairs (Refs #884):** an explicit `--model`
   can select a unique provider/model pair even when the provider ID contains `/`.
   Ambiguous selectors are still refused before dispatch, and model lookup for

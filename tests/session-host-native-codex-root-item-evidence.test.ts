@@ -49,6 +49,7 @@ import {
 } from "../src/session-host/native-codex-tui-relay";
 import type { NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
 import type { EvidenceEvent } from "../src/evidence";
+import { isReviewableToolObservation } from "../src/review-evidence";
 
 type ProjectedEvent = Omit<EvidenceEvent, "sequence" | "exchangeSequence">;
 
@@ -2999,9 +3000,10 @@ test("real relay: supplied non-object tool arguments mark the phase incomplete, 
         for (const entry of cases) {
           const id = `${type}-${entry.id}`;
           const tool = { id, type, tool: "lookup", ...(type === "mcpToolCall" ? { server: "demo" } : {}) };
+          const outcome = type === "mcpToolCall" ? { result: { content: [], structuredContent: null, _meta: null }, error: null } : {};
           for (const [phase, item] of [
             ["started", { ...tool, ...entry.start, status: "inProgress" }],
-            ["completed", { ...tool, ...entry.end, status: "completed" }],
+            ["completed", { ...tool, ...entry.end, ...outcome, status: "completed" }],
           ] as const) {
             frames.push(serverFrame({ jsonrpc: "2.0", method: `item/${phase}`, params: { threadId: ROOT, turnId: TURN, item } }));
           }
@@ -3026,6 +3028,85 @@ test("real relay: supplied non-object tool arguments mark the phase incomplete, 
       tui.close();
     }
   } finally {
+    await h.close();
+  }
+});
+
+test("real relay: Codex extension tool names do not inherit Pi's read-only exemption", async () => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  try {
+    await bindRoot(tui, h);
+    const cases = [
+      { item: { id: "mcp-read", type: "mcpToolCall", server: "fixture", tool: "read" },
+        outcome: { result: { content: [], structuredContent: null, _meta: null }, error: null } },
+      { item: { id: "dynamic-grep", type: "dynamicToolCall", namespace: "fixture", tool: "grep" },
+        outcome: { success: true, contentItems: [{ type: "inputText", text: "dynamic fixture output" }] } },
+    ];
+    for (const { item, outcome } of cases) {
+      h.backend.send({ jsonrpc: "2.0", method: "item/started", params: { threadId: ROOT, turnId: TURN,
+        item: { ...item, status: "inProgress" } } });
+      h.backend.send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: ROOT, turnId: TURN,
+        item: { ...item, ...outcome, status: "completed" } } });
+    }
+    await until(() => h.observations.length === cases.length * 2, "both scoped extension pairs are captured");
+    for (const { item } of cases) {
+      const pair = h.observations.filter(({ toolId }) => toolId === item.id);
+      assert.deepEqual(pair.map(({ incomplete, readOnly }) => [incomplete, readOnly]), [[undefined, false], [undefined, false]]);
+      assert.deepEqual(pair.map(({ call, result }) => (call ?? result)?.phase), ["tool_call", "tool_result"]);
+      for (const { call, result } of pair) {
+        const event = call ?? result;
+        assert.ok(event);
+        assert.equal(event.toolName, item.tool, "keep the provider's display name");
+        assert.equal(isReviewableToolObservation(event), true, `${item.type} effects are unclassified, not read-only`);
+        assert.deepEqual(event.riskSignals, ["codex_extension_tool_effects_unclassified"]);
+      }
+    }
+    assert.match(h.observations[3]?.result?.detail ?? "", /dynamic fixture output/);
+  } finally {
+    tui.close();
+    await h.close();
+  }
+});
+
+test("real relay: MCP completion needs a usable outcome, but start and decline do not", async () => {
+  const h = await startRelayHarness({ withSharedProjector: true });
+  const tui = await connectFakeTui(h.readiness.endpoint);
+  try {
+    await bindRoot(tui, h);
+    const reportedError = { message: "fixture failure" };
+    const cases = [
+      { id: "null-outcome", outcome: { result: null, error: null }, incomplete: true },
+      { id: "omitted-outcome", outcome: {}, incomplete: true },
+      { id: "bad-content", outcome: { result: { content: null } }, incomplete: true,
+        result: { texts: [], omitted: 1 } },
+      { id: "bad-error", outcome: { result: { content: [] }, error: {} }, incomplete: true,
+        result: { texts: [], omitted: 0 }, error: { message: null } },
+      { id: "empty-result", outcome: { result: { content: [], structuredContent: null, _meta: null }, error: null },
+        result: { texts: [], omitted: 0 } },
+      { id: "failed", status: "failed", outcome: { result: null, error: reportedError }, error: reportedError, isError: true },
+      { id: "failed-no-outcome", status: "failed", outcome: {}, incomplete: true, isError: true },
+      { id: "reported-error", outcome: { result: null, error: reportedError }, error: reportedError, isError: true },
+      { id: "declined", status: "declined", outcome: { result: null, error: null } },
+    ];
+    for (const { id, status = "completed", outcome } of cases) {
+      const item = { id, type: "mcpToolCall", server: "fixture", tool: "lookup" };
+      h.backend.send({ jsonrpc: "2.0", method: "item/started", params: { threadId: ROOT, turnId: TURN,
+        item: { ...item, status: "inProgress" } } });
+      h.backend.send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: ROOT, turnId: TURN,
+        item: { ...item, status, ...outcome } } });
+    }
+    await until(() => h.observations.length === cases.length * 2, "every MCP outcome retains both scoped phases");
+    for (const { id, incomplete, status = "completed", result = null, error = null, isError = false } of cases) {
+      const [start, end] = h.observations.filter(({ toolId }) => toolId === id);
+      assert.equal(start?.call?.phase, "tool_call", id);
+      assert.equal(start?.incomplete, undefined, `${id}: no outcome is required on start`);
+      assert.equal(end?.incomplete, incomplete, `${id}: disclose unusable outcomes`);
+      assert.equal(end?.result?.isError, isError, id);
+      assert.deepEqual(JSON.parse(end?.result?.detail ?? "null"), { status, result, error }, id);
+    }
+  } finally {
+    tui.close();
     await h.close();
   }
 });

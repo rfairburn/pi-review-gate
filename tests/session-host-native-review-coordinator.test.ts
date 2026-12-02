@@ -6934,6 +6934,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
   let throwObservation = false;
   let throwGap = false;
   const received: [string, string, string][] = [];
+  const mcpPhases: [string, string, boolean | undefined][] = [];
   const gaps: [string, string, string?][] = [];
   const activity: [string, string][] = [];
   const contexts = new Map<string, NativeStatusObserverContext>();
@@ -7030,6 +7031,9 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
           },
           noteToolObservation(observation) {
             received.push([rowId, observation.sessionId, observation.toolId]);
+            if (observation.toolId === "mcp-outcome") {
+              mcpPhases.push([rowId, (observation.call ?? observation.result)!.phase, observation.incomplete]);
+            }
             if (throwObservation) throw new Error("synthetic observation consumer failure");
             coordinator.noteToolObservation(observation);
           },
@@ -7919,6 +7923,47 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       assert.deepEqual(out, {}, "a successful unchanged snapshot needs no missing-tool-evidence warning");
     }
 
+    config = { ...config, review: { ...config.review!, evidence: { primaryToolOnly: true } } };
+    await writeFile(modeFile, "needs_changes");
+    for (const emptyResult of [false, true]) {
+      const callsBefore = await reviewerCount();
+      const activityBefore: number = activity.length;
+      const row = await bind(emptyResult ? "mcp-empty-result" : "mcp-missing-outcome");
+      const scope = { threadId: row.threadId, turnId: row.turnId };
+      // The missing-outcome case uses a name never exempted by Pi, so its refusal
+      // exercises completeness independently of the reserved-name correction.
+      const item = { id: "mcp-outcome", type: "mcpToolCall", server: "fixture", tool: emptyResult ? "read" : "lookup" };
+      server.broadcast("item/started", { ...scope, item: { ...item, status: "inProgress", arguments: { query: "fixture query" } } });
+      server.broadcast("item/completed", { ...scope, item: { ...item, status: "completed", error: null,
+        result: emptyResult ? { content: [], structuredContent: null, _meta: null } : null } });
+      await flush();
+      assert.equal(activity.length, activityBefore, "the private relay publishes evidence, not activity");
+      contexts.get(row.id)!.emitRootToolActivity!(row.threadId, "mcp-tool");
+      assert.deepEqual(activity.slice(activityBefore), [[row.id, row.threadId]], "the independent activity reached the owning lane");
+      const output = await row.stopOutput(false, false, "I ran one extension tool.");
+      assert.ok(exactStopSignals.has(row.id), "the real hook route proved this Stop's exact capture scope");
+      assert.deepEqual(mcpPhases.filter(([rowId]) => rowId === row.id), [
+        [row.id, "tool_call", undefined], [row.id, "tool_result", emptyResult ? undefined : true],
+      ], "both scoped phases reached the coordinator, with only the missing outcome marked partial");
+      if (!emptyResult) {
+        assert.equal(output.decision, undefined);
+        assert.match(String(output.systemMessage ?? ""), /no complete reviewable tool observation.*this turn was not reviewed/);
+        assert.equal(await reviewerCount(), callsBefore, "partial evidence cannot authorize Tools only despite qualifying activity");
+        continue;
+      }
+      assert.equal(output.decision, "block", JSON.stringify(output));
+      assert.equal(await reviewerCount(), callsBefore + 1, "one complete MCP read earned one Tools-only review");
+      const bundle = await observationBundle({ action: "block", reason: String(output.reason) });
+      await assertToolMethodBundle(bundle.invocation, "tool-only");
+      assert.deepEqual(bundle.evidence.events.map(({ observationId, phase, toolName }) => [observationId, phase, toolName]), [
+        [item.id, "tool_call", "read"], [item.id, "tool_result", "read"],
+      ]);
+      assert.deepEqual(JSON.parse(bundle.evidence.events[0]?.detail ?? "null"), { query: "fixture query" });
+      assert.deepEqual(JSON.parse(bundle.evidence.events[1]?.detail ?? "null"), {
+        status: "completed", result: { texts: [], omitted: 0 }, error: null,
+      });
+    }
+
     await flush();
     assert.deepEqual(gaps, [], "the throwing-handler witness starts with no outstanding gaps");
     throwGap = true;
@@ -7947,7 +7992,7 @@ test("#772: owned Codex relay evidence reaches only its prepared manager review 
       const row = await launch(mode);
       assert.equal(bootstraps.has(row.id), mode !== "opted-out");
     }
-    assert.deepEqual(sinkOffered, [...Array(27).fill(true), false, false, false]);
+    assert.deepEqual(sinkOffered, [...Array(29).fill(true), false, false, false]);
   } finally {
     try {
       await manager?.dispose();

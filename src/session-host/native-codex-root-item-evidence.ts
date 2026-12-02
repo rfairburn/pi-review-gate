@@ -446,7 +446,7 @@ function isErrorOf(payload: NativeCodexTuiRelayRootItemPayload): boolean {
     case "fileChange":
       return payload.status === "failed";
     case "mcpToolCall":
-      return payload.status === "failed" || (payload.error !== undefined && payload.error !== null);
+      return payload.status !== "declined" && (payload.status === "failed" || payload.error?.message != null);
     case "dynamicToolCall":
       return payload.status === "failed" || payload.success === false;
     case "webSearch":
@@ -1332,7 +1332,17 @@ class NativeCodexRootItemEvidenceCaptureImpl implements NativeCodexRootItemEvide
       this.#discard("projector-error");
       return undefined;
     }
-    return { event: projection.event, incomplete: projection.incomplete === true };
+    const event = projection.event;
+    // Codex does not classify extension tool effects as read-only. Preserve the
+    // projected name and content, but do not grant Pi's name-based exemption to
+    // an unrelated tool also named e.g. `read`. This does not assert a mutation.
+    const extensionTool = payload.itemType === "mcpToolCall" || payload.itemType === "dynamicToolCall";
+    return {
+      event: extensionTool
+        ? { ...event, riskSignals: [...event.riskSignals, "codex_extension_tool_effects_unclassified"] }
+        : event,
+      incomplete: projection.incomplete === true,
+    };
   }
 
   #deliver(observation: NativeCodexRootToolEvidenceObservation): void {

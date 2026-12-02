@@ -1727,6 +1727,17 @@ function readRootItemPayload(
   }
 
   if (itemType === "mcpToolCall") {
+    const rawError = rawItem.error;
+    const error = rawError == null ? null : {
+      message: isRecord(rawError) ? reader.text(rawError.message, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS) : null,
+    };
+    // The schema permits nullable outcomes. In an executed completion, neither
+    // outcome being reported is missing evidence, not an explicit empty result.
+    // Preserve partial projections, including an error with an unreadable message.
+    if (phase === "completed" && (error?.message === null
+      || (rawItem.status !== "declined" && rawItem.result == null && error === null))) {
+      reader.truncated = true;
+    }
     return done({
       itemType,
       server: reqName(rawItem.server),
@@ -1761,11 +1772,7 @@ function readRootItemPayload(
             if (projected.omitted > 0) reader.truncated = true;
             return projected;
           })(),
-      error: rawItem.error === undefined || rawItem.error === null
-        ? null
-        : { message: isRecord(rawItem.error)
-          ? reader.text(rawItem.error.message, NATIVE_CODEX_TUI_RELAY_MAX_CAPTURED_TEXT_CHARS)
-          : null },
+      error,
     });
   }
 

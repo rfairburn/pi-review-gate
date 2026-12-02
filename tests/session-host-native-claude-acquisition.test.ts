@@ -8049,6 +8049,46 @@ test("switches: a proved root boundary after the restored id follows it; an unpr
   h.controller.dispose();
 });
 
+test("#902 only a valid strictly older end of the current proved resume is stale", async (t) => {
+  // Deliberately avoid receipt times: these are synthetic readings on the
+  // relay's monotonic clock, already in the past at dispatch.
+  const cases = [
+    { label: "equal end", start: 2, end: 2 },
+    { label: "unstamped end", start: 2, end: undefined },
+    { label: "unstamped start", start: undefined, end: 1 },
+    { label: "future start", start: Number.MAX_SAFE_INTEGER, end: 1 },
+    { label: "future end", start: 2, end: Number.MAX_SAFE_INTEGER },
+    { label: "negative end", start: 2, end: -1 },
+    { label: "fractional end", start: 2, end: 1.5 },
+    { label: "another root boundary", start: 2, end: 1,
+      rebind: (h: Harness, workspace: string) => h.hook("SessionStart", { source: "compact", cwd: workspace }) },
+    { label: "a transcript rebound", start: 2, end: 1,
+      rebind: (h: Harness) => h.hook("UserPromptSubmit", { transcript_path: path.join(h.dir, "replacement.jsonl") }) },
+    { label: "a hook gap followed by ordinary work", start: 2, end: 1,
+      rebind: (h: Harness) => {
+        h.controller.acceptFailure({ backend: "claude", reason: "delivery-refused" });
+        h.hook("UserPromptSubmit");
+      } },
+  ];
+  for (const { label, start, end, rebind } of cases) {
+    await t.test(label, async () => {
+      const workspace = await makeWorkspace();
+      const identity = identityRecorder();
+      const h = await restoredHarness(workspace, identity);
+      try {
+        h.controller.observeOwnedStartup();
+        h.hook("SessionStart", { source: "resume", cwd: workspace, relayStartedAtMs: start });
+        rebind?.(h, workspace);
+        assert.equal(identity.calls.at(-1), SESSION, "there is a proved identity to withdraw");
+        h.hook("SessionEnd", { reason: "clear", relayStartedAtMs: end });
+        assert.equal(identity.calls.at(-1), null, "ambiguous or superseded ordering cannot prevent withdrawal");
+      } finally {
+        h.controller.dispose();
+      }
+    });
+  }
+});
+
 test("loss: a lane loss withdraws the identity, unreadable status does not, and the bound conversation's own hook restores it", async () => {
   const workspace = await makeWorkspace();
   const identity = identityRecorder();

@@ -43,7 +43,7 @@ export async function initGitRepo(
   }
 }
 
-async function initExecutorFixtureRepo(root: string): Promise<void> {
+export async function initExecutorFixtureRepo(root: string): Promise<void> {
   await initGitRepo(root);
   // These fixtures assert the landed LF bytes, not Git's EOL conversion.
   await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });

@@ -446,12 +446,15 @@ host owns, asked to resume exactly one conversation:
   provider's own turn, never the complete-idle proof the stop gate reads; that
   gate keeps requiring this host's own ownership counts to be positively observed
   zeros, which a hosted provider child never reports.
-- Within a running host, resume is **in-pane only**, through whatever the provider
-  itself offers (for example `/resume` in a running Claude Code session). Pi's
-  rename, Saved conversation open, and exited-row resume are unavailable for a native
-  row, because they are Pi APIs. The host uses exact native resume only for
+- In-pane `/resume` remains the provider's own command. Pi's Saved conversation
+  and Pi-specific rename and resume actions are separate from native recovery.
+  In the sidebar, eligible stopped Claude cards offer **Resume** and eligible
+  unavailable Claude cards offer **Retry**. Both reopen the exact saved
+  conversation in the same slot. Attaching to a verified live Claude job is
+  supported only on Linux and macOS. Hosted Codex has no equivalent sidebar
+  Resume or Retry action; the host uses exact Codex resume for
   [restart restoration](#restart-restoration-of-native-rows) and to attach the
-  Codex TUI to its own newly named `SessionSpawn` thread.
+  TUI to its own newly named `SessionSpawn` thread.
 
 ## Claude Code capabilities
 

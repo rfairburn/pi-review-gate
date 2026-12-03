@@ -143,7 +143,7 @@
     },
     "tests/background-shell-integration.test.ts": {
       "triage": "a",
-      "reason": "The pinned cases use real PowerShell through production ShellStart to check liveness through stop and settlement, urgent crash wakes, immediate routine-match wakes while the agent is busy, log tail slicing, and stdin delivery.",
+      "reason": "The pinned cases use real PowerShell through production ShellStart to check liveness through stop and settlement, urgent crash wakes, immediate routine-match wakes while the agent is busy, log tail slicing, and stdin delivery. The mid-write case waits for a nonreading child's standalone ready line, issues the real 4 MiB write, then releases the child through a test-owned file so its exit fails that write with a controlled error, one stdin note, and a refused retry.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -152,7 +152,8 @@
             "^gives a crash the urgent lane$",
             "^delivers the first routine match immediately while the agent is busy \\(no settlement hold\\)$",
             "^reads back a slice of the log on demand$",
-            "^writes to a running job\\x27s stdin$"
+            "^writes to a running job\\x27s stdin$",
+            "^ShellSend returns a controlled error when the child exits mid-write$"
           ]
         }
       ],
@@ -161,7 +162,8 @@
         "gives a crash the urgent lane",
         "delivers the first routine match immediately while the agent is busy (no settlement hold)",
         "reads back a slice of the log on demand",
-        "writes to a running job's stdin"
+        "writes to a running job's stdin",
+        "ShellSend returns a controlled error when the child exits mid-write"
       ]
     },
     "tests/background-shell-jobs.test.ts": {

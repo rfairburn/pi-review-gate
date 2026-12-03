@@ -14,15 +14,22 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -31,6 +38,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -39,6 +47,7 @@ import io.github.rfairburn.pireviewgate.ClientActivity
 import io.github.rfairburn.pireviewgate.PiReviewGateApplication
 import io.github.rfairburn.pireviewgate.R
 import io.github.rfairburn.pireviewgate.core.client.ui.ClientUiState
+import io.github.rfairburn.pireviewgate.core.protocol.native.NativeCliBackend
 import io.github.rfairburn.pireviewgate.ui.terminal.FrameCommitReceipt
 import io.github.rfairburn.pireviewgate.ui.terminal.TerminalSurfaceView
 import org.junit.Assert.assertEquals
@@ -97,6 +106,7 @@ class NativeDeviceAcceptanceTest {
     private val runToken: String by lazy { FixtureEnvironment.requireArgument("fixtureRun") }
     private val ownerPort: Int by lazy { FixtureEnvironment.requireIntArgument("fixturePort") }
     private val ownerFingerprint: String by lazy { FixtureEnvironment.requireArgument("fixtureHostFingerprint") }
+    private val ownerRunId: String by lazy { FixtureEnvironment.requireArgument("fixtureHostRunId") }
     private val marker: String by lazy { FixtureEnvironment.requireArgument("fixtureMarker") }
     private val hostLabel: String by lazy { FixtureEnvironment.argumentOrDefault("fixtureHostLabel", "prg-owner") }
     private val claudeRow: String by lazy { FixtureEnvironment.requireArgument("fixtureClaudeRow") }
@@ -129,9 +139,10 @@ class NativeDeviceAcceptanceTest {
         var phaseCompleted = false
         try {
             pairWithTheOwner()
-            for (backend in listOf("claude", "codex")) {
+            for (provider in NativeCliBackend.entries) {
+                val backend = provider.wireName
                 val rowId = FixtureEnvironment.requireArgument("fixture${backend.replaceFirstChar { it.uppercase() }}Row")
-                openTerminalForRow("prg-$backend-$runToken")
+                openTerminalForRow(provider, rowId)
                 val surface = awaitInputAuthority(rowId)
                 val recorder = ClipRecorder(context())
                 recorder.attach()
@@ -253,7 +264,7 @@ class NativeDeviceAcceptanceTest {
 
             // A journal-confirmed real input BEFORE any policy change, so the whole
             // Off interval is measured against a live, accepted phone input.
-            openTerminalForRow("prg-claude-$runToken")
+            openTerminalForRow(NativeCliBackend.CLAUDE, claudeRow)
             val surface = awaitInputAuthority(claudeRow)
             val commitBeforeBaseline = requireNotNull(displayCommit(surface))
             typeThroughNativeIme(marker)
@@ -283,7 +294,7 @@ class NativeDeviceAcceptanceTest {
             phase.markReported()
 
             setViewerRemoteInput(enabled = false)
-            openTerminalForRow("prg-claude-$runToken")
+            openTerminalForRow(NativeCliBackend.CLAUDE, claudeRow)
             val offSurface = awaitAttachedSurface()
             compose.runOnIdle {
                 assertNull(
@@ -340,7 +351,7 @@ class NativeDeviceAcceptanceTest {
                 }
 
                 setViewerRemoteInput(enabled = true)
-                openTerminalForRow("prg-claude-$runToken")
+                openTerminalForRow(NativeCliBackend.CLAUDE, claudeRow)
                 awaitInputAuthority(claudeRow)
                 compose.runOnIdle {
                     assertEquals("re-enabling replayed nothing into the clipboard", sentinel, clipText())
@@ -852,20 +863,36 @@ class NativeDeviceAcceptanceTest {
     }
 
     /**
-     * Open the terminal for the card whose caption is [caption].
-     *
-     * Every call opens a NEW pane, so it advances [paneGeneration]: the keyboard binding
-     * of any earlier pane no longer counts, even when the OS keyboard stayed on screen.
+     * Verify the exact fixture row in the owned roster, then use its unique provider card.
+     * Every call opens a NEW pane, so an earlier pane's keyboard binding no longer counts.
      */
-    private fun openTerminalForRow(caption: String) {
+    private fun openTerminalForRow(backend: NativeCliBackend, rowId: String) {
         paneGeneration += 1
         openDestination(NAV_SESSIONS)
-        awaitUi("the roster row '$caption'") { nodeExists(caption) }
-        val captionTop = compose.onAllNodesWithText(caption)[0].fetchSemanticsNode().boundsInWindow.top
-        val buttons = compose.onAllNodesWithText(ACTION_OPEN_TERMINAL).fetchSemanticsNodes()
-        assertTrue("the roster offers an Open terminal action", buttons.isNotEmpty())
-        val index = buttons.indices.minByOrNull { kotlin.math.abs(buttons[it].boundsInWindow.top - captionTop) } ?: 0
-        clickTextInList(ACTION_OPEN_TERMINAL, index)
+        val providerLabel = backend.displayLabel
+        awaitUi("the current owner roster to carry the $providerLabel fixture row") {
+            publishedUiState()?.sessions?.any { !it.stale && it.hostRunId == ownerRunId && it.rowId == rowId } == true
+        }
+        // The owner stages its rows locally and does not offer the remote native
+        // create lane, so the roster need not carry typed backend metadata. The
+        // private runner supplies the exact id the owner staged for this backend.
+        val rows = requirePublishedUiState().sessions
+        val matchingRows = rows.filter { it.displayTitle == providerLabel }
+        assertEquals("the $providerLabel card title is unique in the roster", 1, matchingRows.size)
+        val row = matchingRows.single()
+        assertEquals(ownerRunId, row.hostRunId)
+        assertEquals(rowId, row.rowId)
+        assertFalse("the fixture row must not be stale", row.stale)
+        row.nativeBackend?.let { assertEquals(backend, it) }
+
+        val card = SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions) and hasAnyDescendant(hasText(providerLabel))
+        val action = hasText(ACTION_OPEN_TERMINAL) and hasAnyAncestor(card)
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(action)
+        awaitUi("the $providerLabel card's Open terminal action to be enabled") {
+            compose.onAllNodes(action and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(action).assertIsDisplayed().performClick()
+        compose.waitForIdle()
     }
 
     /* ------------------------------------------------------------------ *

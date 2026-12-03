@@ -37,6 +37,9 @@ the fixture and claims no completed run of it:
   injected UI taps (never `pm grant`, never a pre-grant, never `-g`);
 - the first-use server-key consent is asserted against the fingerprint the owner
   process actually reported, then approved with the real button;
+- the fixture does not set captions or emit provider titles. The driver checks the
+  exact owner run and per-backend row ID against the current roster, then uses the
+  unique `Claude` or `Codex` card's own Open terminal action;
 - the terminal only submits from an actual written-frame receipt: the test reads
   `TerminalSurfaceView.currentInputProof()` and re-verifies it, so the drawn
   geometry, source token, and policy generation are the ones the owner accepted;
@@ -219,9 +222,10 @@ the owned root.
 
 ## No-device self-check
 
-To exercise the owner process, the real PTY children, real pairing, real viewer
-input, real OSC 52 copy, the policy-off refusal, and the out-of-band emission
-without a phone:
+To exercise the owner process, real pairing, and the current roster (exactly
+one `Claude` and one `Codex` row from the fixture's own run), and to verify viewer
+input, resize, OSC 52 copy, policy-off refusal, and out-of-band emission against
+Claude's synthetic PTY without a phone:
 
 ```sh
 node dist-test/tests/android-native-acceptance/node-viewer-selfcheck.js

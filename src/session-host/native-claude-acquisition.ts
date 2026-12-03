@@ -389,7 +389,8 @@ import {
   type NativeJsonlTailFailureReason,
   type NativeJsonlTailSuccess,
 } from "./native-jsonl-tail";
-import { nativeHookMonotonicMs, type NativeHookBackgroundCounts, type NativeHookEvent, type NativeHookFailure } from "./native-hook-protocol";
+import { nativeHookMonotonicMs, type ClaudeStatusLineObservation, type NativeHookBackgroundCounts,
+  type NativeHookEvent, type NativeHookFailure } from "./native-hook-protocol";
 import { isValidNativeDisplayName } from "./protocol";
 import { type NativeCliBackend } from "./session-backend";
 import type { NativeStatusObservation, NativeStatusSupportMap } from "./native-status";
@@ -506,6 +507,8 @@ export interface NativeClaudeAcquisitionOptions {
    * no value means accepted. It is never a status value and never carries a path.
    */
   readonly onConversationTitle?: (conversationId: string, title: string) => boolean | void;
+  /** Managed Claude: use only authenticated statusLine metadata, not transcript titles. */
+  readonly onStatusLineTitle?: (conversationId: string, title: string | null) => boolean | void;
   /**
    * #682 owner-private, per-dispatch verdict channel: called SYNCHRONOUSLY, during
    * `acceptHook`, only for a root `PreToolUse` of the exact conversation this run
@@ -908,6 +911,11 @@ export class NativeClaudeAcquisitionController {
   readonly #workspace: string | null;
   readonly #onConversationIdentity: ((conversationId: string | null) => boolean | void) | undefined;
   readonly #onConversationTitle: ((conversationId: string, title: string) => boolean | void) | undefined;
+  readonly #onStatusLineTitle: NativeClaudeAcquisitionOptions["onStatusLineTitle"];
+  #statusLineBoundaryAt = -1;
+  #lastStatusLineAt = -1;
+  #statusLineSawRootStart = false;
+  #pendingStatusLine: ClaudeStatusLineObservation | undefined;
   readonly #onRootToolRequest: ((conversationId: string, toolUseId: string, toolName: string) => void) | undefined;
   readonly #onRootTranscriptRebound: ((conversationId: string) => void) | undefined;
   /** True for a run launched to resume one exact conversation. Never changes. */
@@ -1219,7 +1227,8 @@ export class NativeClaudeAcquisitionController {
     this.#onConversationIdentity = typeof options.onConversationIdentity === "function"
       ? options.onConversationIdentity
       : undefined;
-    this.#onConversationTitle = typeof options.onConversationTitle === "function"
+    this.#onStatusLineTitle = options.onStatusLineTitle;
+    this.#onConversationTitle = this.#onStatusLineTitle === undefined && typeof options.onConversationTitle === "function"
       ? options.onConversationTitle
       : undefined;
     this.#onRootToolRequest = typeof options.onRootToolRequest === "function"
@@ -1500,6 +1509,8 @@ export class NativeClaudeAcquisitionController {
       return;
     }
 
+    const previousLiveIdentity = !this.#identitySuspended && !this.#conversationEnded
+      && this.#boundIdentity === this.#sessionId ? this.#boundIdentity : null;
     this.#noteScope(event, isRoot, hookEventName, compaction);
     if (isRoot && hookEventName === "SessionStart") {
       // The root binding was just replaced by this run's own boundary: the
@@ -1512,11 +1523,30 @@ export class NativeClaudeAcquisitionController {
       }
       this.#identitySuspended = false;
       this.#conversationEnded = false;
+      if (this.#onStatusLineTitle !== undefined) {
+        const firstLaunchProof = this.#boundIdentity !== null && (restoreProof
+          || (!this.#restoring && !this.#statusLineSawRootStart && event.source === "startup"));
+        const sameVisitCompaction = event.source === "compact" && previousLiveIdentity !== null
+          && previousLiveIdentity === this.#boundIdentity;
+        this.#statusLineSawRootStart = true;
+        // First proof establishes identity, not when a callback could start.
+        // Keep any earlier gap cutoff. Compaction of the live UUID is not a visit.
+        if (!firstLaunchProof && !sameVisitCompaction) {
+          const stamp = event.relayStartedAtMs ?? nativeHookMonotonicMs();
+          const advances = stamp > this.#statusLineBoundaryAt;
+          if (advances) this.#statusLineBoundaryAt = stamp;
+          if (advances && stamp > this.#lastStatusLineAt && this.#boundIdentity !== null
+            && this.#boundIdentity === this.#reportedIdentity) {
+            this.#reportStatusLineTitle(this.#boundIdentity, null);
+          }
+        }
+      }
       // #839: the Windows custody callback owner asks for a fresh verdict on a proved
       // root start of the SAME conversation (auto-compaction's `source: "compact"`),
       // so it can bind the new supervisor candidate this very hook produced. Every
       // other owner keeps deduplicating an identity it already accepted.
       this.#syncIdentity(reconfirmRootStartIdentity);
+      this.#flushStatusLineTitle();
     } else if (isRoot
       && this.#boundIdentity !== null
       && this.#sessionId !== null
@@ -1653,6 +1683,10 @@ export class NativeClaudeAcquisitionController {
       this.#terminalVerdict = null;
     }
 
+    if (admitted && sameScope && isRoot && hookEventName === "SessionEnd") {
+      this.#fenceStatusLineTitle(event.relayStartedAtMs, eventSession);
+    }
+
     if (admitted && sameScope && isRoot && hookEventName === "SessionEnd"
       && eventSession !== null
       && eventSession === this.#boundIdentity
@@ -1682,6 +1716,7 @@ export class NativeClaudeAcquisitionController {
       // conversation still being the current one — new evidence, not a replay.
       this.#identitySuspended = false;
       this.#syncIdentity();
+      this.#flushStatusLineTitle();
     }
 
     // A root `SessionStart` whose own payload names a new owned startup or a
@@ -1765,6 +1800,7 @@ export class NativeClaudeAcquisitionController {
       return;
     }
     this.#hookLaneFailure("hook-failure");
+    this.#fenceStatusLineTitle();
     // The lost event may have been a root boundary that replaced the conversation,
     // so the proved identity can no longer be stated as current while live. Once
     // the bound conversation's own ordinary `SessionEnd` was admitted, a failure is
@@ -1797,6 +1833,7 @@ export class NativeClaudeAcquisitionController {
     // current candidate it refused earlier is offered again here — not a history,
     // and never a candidate this controller has since withdrawn or replaced.
     if (this.#identityOfferPending) this.#syncIdentity();
+    this.#flushStatusLineTitle();
     // A restored run states this baseline only once its own exact resume proof is
     // also in hand. Activation first merely records the owner's half and leaves the
     // baseline to the proof; activation after a proof that nothing else followed
@@ -1911,6 +1948,7 @@ export class NativeClaudeAcquisitionController {
   invalidate(): void {
     if (this.#disposed) return;
     this.#resumeRelayStartedAtMs = undefined;
+    this.#fenceStatusLineTitle();
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
@@ -1948,6 +1986,7 @@ export class NativeClaudeAcquisitionController {
     // no candidate survives to be offered by anything later.
     this.#identityOfferPending = false;
     this.#resumeRelayStartedAtMs = undefined;
+    this.#pendingStatusLine = undefined;
     this.#startupVouched = false;
     this.#baselineRetired = true;
     this.#retire();
@@ -1976,6 +2015,60 @@ export class NativeClaudeAcquisitionController {
   }
 
   // --- conversation identity -----------------------------------------------
+
+  /** A statusLine frame is only a title sample, never a lifecycle observation. */
+  acceptClaudeStatusLine(observation: ClaudeStatusLineObservation): void {
+    if (this.#disposed || this.#onStatusLineTitle === undefined) return;
+    const stamp = observation.relayStartedAtMs;
+    if (stamp > nativeHookMonotonicMs() || stamp <= Math.max(this.#statusLineBoundaryAt, this.#lastStatusLineAt)) return;
+    const id = observation.session_id;
+    if (this.#restoreAwaitingProof && id !== this.#restoreExpected) return;
+    if (!this.#publishStatusLineTitle(observation) && stamp > (this.#pendingStatusLine?.relayStartedAtMs ?? -1)) {
+      // A callback can arrive before its start hook or owner activation. Keep
+      // just one fact in this run; neither it nor its id can move the binding.
+      this.#pendingStatusLine = observation;
+    }
+  }
+
+  #flushStatusLineTitle(): void {
+    const sample = this.#pendingStatusLine;
+    if (sample === undefined) return;
+    if (sample.session_id !== this.#boundIdentity
+      || sample.relayStartedAtMs <= Math.max(this.#statusLineBoundaryAt, this.#lastStatusLineAt)
+      || this.#publishStatusLineTitle(sample)) this.#pendingStatusLine = undefined;
+  }
+
+  #publishStatusLineTitle(observation: ClaudeStatusLineObservation): boolean {
+    const id = observation.session_id;
+    if (this.#identitySuspended || this.#conversationEnded || id !== this.#sessionId
+      || id !== this.#boundIdentity || id !== this.#reportedIdentity) return false;
+    // Set before calling out: an older callback can never undo a newer name,
+    // including when the newest sample omitted the name or a caption masks it.
+    this.#lastStatusLineAt = observation.relayStartedAtMs;
+    this.#reportStatusLineTitle(id, observation.session_name ?? null);
+    return true;
+  }
+
+  #reportStatusLineTitle(id: string, title: string | null): void {
+    try {
+      this.#onStatusLineTitle?.(id, title);
+    } catch {
+      // A display-only consumer cannot turn a metadata sample into a status gap.
+    }
+  }
+
+  #fenceStatusLineTitle(endStamp?: number, endedSessionId?: string | null): void {
+    if (this.#onStatusLineTitle === undefined) return;
+    const stamp = endedSessionId == null ? undefined : endStamp;
+    this.#statusLineBoundaryAt = Math.max(this.#statusLineBoundaryAt, stamp ?? nativeHookMonotonicMs());
+    const pending = this.#pendingStatusLine;
+    // An older end may be delivered after a successor's callback. Keep that
+    // sample only if it started after the stamped end; the successor still has
+    // to prove its own visit. An unstamped end or unknown loss holds nothing.
+    this.#pendingStatusLine = stamp !== undefined && pending !== undefined
+      && pending.session_id !== endedSessionId && pending.relayStartedAtMs > this.#statusLineBoundaryAt
+      ? pending : undefined;
+  }
 
   /**
    * The initial proof a restored run waits for: this run's own authenticated ROOT
@@ -2135,7 +2228,7 @@ export class NativeClaudeAcquisitionController {
    * here instead of being adopted through this boundary's own fresh look at it.
    */
   #syncTitleHydration(scopedIdentity?: NativeJsonlFileIdentity): void {
-    if (this.#disposed) return;
+    if (this.#disposed || this.#onStatusLineTitle !== undefined) return;
     const path = this.#transcriptPath;
     const sessionId = this.#sessionId;
     const conversationId = this.#boundIdentity;
@@ -2200,6 +2293,7 @@ export class NativeClaudeAcquisitionController {
    * re-reads, arms, retires, or publishes a status fact.
    */
   #applyTitleFacts(facts: TitleFacts): void {
+    if (this.#onStatusLineTitle !== undefined) return;
     const held = this.#titleSource;
     const source = held !== null && held.dev === facts.identity.dev && held.ino === facts.identity.ino
       ? held
@@ -3448,6 +3542,7 @@ export class NativeClaudeAcquisitionController {
    * boundary instead.
    */
   #offerBytesBelowBarrierToTitleLane(barrierSize: number, barrierIdentity: NativeJsonlFileIdentity): void {
+    if (this.#onStatusLineTitle !== undefined) return;
     const cursor = this.#cursor;
     // No established floor means nothing is known to have been skipped, and the
     // boundary that establishes one already arms this same read.
@@ -3567,7 +3662,7 @@ export class NativeClaudeAcquisitionController {
           // it is also where a title the provider wrote at the start of a brand-new
           // conversation is picked up. Only the provider's own two title fields are
           // read, under the same root fence as every later window.
-          if (corroborated) {
+          if (corroborated && this.#onStatusLineTitle === undefined) {
             let recordOffset = 0;
             for (const record of result.records) {
               const recordStart = recordOffset;
@@ -4442,7 +4537,7 @@ export class NativeClaudeAcquisitionController {
       // transcript source passes: a child's, a sidechain's, or another
       // conversation's title row is that conversation's fact and can never name
       // this run. Last row of each kind wins, as in the provider's own fold.
-      const title = readRootConversationTitle(parsed, sessionId);
+      const title = this.#onStatusLineTitle === undefined ? readRootConversationTitle(parsed, sessionId) : null;
       if (title !== null) {
         if (title.kind === "custom") {
           customTitle = title.value;

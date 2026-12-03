@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync as appendFileSyncImpl, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { piAgentDir } from "../src/config-path";
@@ -883,42 +883,18 @@ test("the remembered roster keeps the optional closed provider backend and refus
 });
 
 // ---------------------------------------------------------------------------
-// The remembered native row's host-side display name (issue #277 host-UI slice)
-//
-// One native slot may carry ONE operator caption so it can come back under the
-// same name after a restart, when the row itself is a remembered placeholder.
-// Absence publishes no field at all, so every document this host wrote before
-// native naming stays byte-identical, and an unusable caption is a malformed
-// document — never a value truncated, coerced to the provider label, or dropped
-// while the rest of the entry survives.
+// Legacy host-side captions are only recognized for read compatibility (#903).
 // ---------------------------------------------------------------------------
 
-test("the remembered roster keeps one native display name and refuses anything unusable", () => {
-  // Absence publishes nothing: an existing document keeps its exact payload.
-  const plain = parseStoredRoster({
-    version: ROSTER_STORE_VERSION,
-    entries: [{ slotId: "s1", workspace: "/srv/app", backend: "claude" }],
-  });
-  assert.equal("displayName" in (localSlot(plain) ?? {}), false,
-    "a row nobody named publishes no caption field at all");
-
-  const named = parseStoredRoster({
-    version: ROSTER_STORE_VERSION,
-    entries: [{ slotId: "s1", workspace: "/srv/app", backend: "claude", displayName: "Fleet work" }],
-  });
-  assert.equal(localSlot(named)?.displayName, "Fleet work");
-  assert.equal(localSlot(named)?.backend, "claude", "a caption never replaces the provider identity");
-  assert.equal(localSlot(named)?.name, undefined, "a caption is not the remembered conversation name");
-
-  // A stored caption follows the shared native caption rule (#493): a manual
-  // caption or an exact Codex SessionSpawn startup title, which may keep its
-  // surrounding spaces and exceed the 80-unit manual INPUT bound up to the
-  // 1024-byte SessionSpawn title bound. Both are remembered exactly.
-  for (const displayName of [" Fleet ", "x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS + 1), "y".repeat(1024)]) {
-    assert.equal(localSlot(parseStoredRoster({
+test("the remembered roster accepts and drops legacy captions without narrowing their old bound", () => {
+  const slot = { slotId: "s1", workspace: "/srv/app", backend: "codex" };
+  // Legacy Codex startup titles could be untrimmed and exceed the manual bound,
+  // up to 1024 UTF-8 bytes.
+  for (const displayName of [" Fleet ", "x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS + 1), "é".repeat(512)]) {
+    assert.deepEqual(localSlot(parseStoredRoster({
       version: ROSTER_STORE_VERSION,
-      entries: [{ slotId: "s1", workspace: "/srv/app", backend: "claude", displayName }],
-    }))?.displayName, displayName, "an admitted caption is remembered whole, never trimmed or clipped");
+      entries: [{ ...slot, displayName }],
+    })), slot, "the caption never enters the normalized slot or becomes its name");
   }
   // Anything outside that rule is malformed, never a truncated guess.
   for (const displayName of [
@@ -947,39 +923,34 @@ test("the remembered roster keeps one native display name and refuses anything u
       { slotId: "s2", workspace: "/ws", displayName: "no\u0000control" },
     ],
   }), undefined);
-  // The bound itself is admissible.
-  assert.equal(localSlot(parseStoredRoster({
-    version: ROSTER_STORE_VERSION,
-    entries: [{ slotId: "s1", workspace: "/srv/app", backend: "codex", displayName: "x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS) }],
-  }))?.displayName, "x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS));
-
-  // Publication validates too, and a damaged caption on disk is reported, not repaired.
+  // Reads never rewrite the source document; a later publication drops the caption.
   const root = makeRoot("display-name");
   const agentDir = join(root, "agent");
   mkdirSync(agentDir);
   try {
-    assert.throws(() => writeRosterStore(agentDir, {
+    const raw = {
       version: ROSTER_STORE_VERSION,
-      entries: [{ slotId: "s1", workspace: "/srv/app", backend: "claude", displayName: "bad\nname" as never }],
-    }));
+      entries: [{ ...slot, backend: "claude", displayName: "Fleet work" }],
+    } as const;
+    const invalid = { ...raw, entries: [{ ...raw.entries[0]!, displayName: "bad\nname" }] };
+    assert.throws(() => writeRosterStore(agentDir, invalid));
     assert.equal(readRosterStore(agentDir).status, "absent", "the refused publication wrote nothing");
 
-    writeRosterStore(agentDir, {
-      version: ROSTER_STORE_VERSION,
-      entries: [{ slotId: "s1", workspace: "/srv/app", backend: "claude", displayName: "Fleet work" }],
-    });
-    const loaded = readRosterStore(agentDir);
-    assert.equal(loaded.status, "loaded");
-    assert.equal(localSlot(loaded.status === "loaded" ? loaded.roster : undefined)?.displayName, "Fleet work");
+    const path = rosterStorePath(agentDir);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(raw), "utf8");
+    const expected = { version: ROSTER_STORE_VERSION, entries: [{ ...slot, backend: "claude" }] };
+    assert.deepEqual(readRosterStore(agentDir), { status: "loaded", roster: expected });
+    assert.equal(readFileSync(path, "utf8"), JSON.stringify(raw), "reading leaves the legacy file untouched");
 
-    writeFileSync(rosterStorePath(agentDir), JSON.stringify({
-      version: ROSTER_STORE_VERSION,
-      entries: [{ slotId: "s1", workspace: "/srv/app", backend: "claude", displayName: "line\nbreak" }],
-    }), "utf8");
+    writeRosterStore(agentDir, raw);
+    assert.equal(readFileSync(path, "utf8"), `${JSON.stringify(expected)}\n`, "publication never writes a caption");
+
+    writeFileSync(path, JSON.stringify(invalid), "utf8");
     const damaged = readRosterStore(agentDir);
     assert.equal(damaged.status, "unavailable");
     assert.match(damaged.status === "unavailable" ? damaged.reason : "", /malformed/);
-    assert.deepEqual(JSON.parse(readFileSync(rosterStorePath(agentDir), "utf8")).entries[0].displayName, "line\nbreak",
+    assert.equal(readFileSync(path, "utf8"), JSON.stringify(invalid),
       "a damaged roster is never rewritten or silently repaired");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1004,7 +975,7 @@ test("the remembered roster keeps the exact native target and conversation ident
       version: ROSTER_STORE_VERSION,
       entries: [{ slotId: "s1", workspace: "/srv/app", displayName: "Build", backend, nativeTargetId: "work-profile", nativeConversationId: NATIVE_UUID }],
     });
-    assert.deepEqual(localSlot(both), { slotId: "s1", workspace: "/srv/app", displayName: "Build", backend, nativeTargetId: "work-profile", nativeConversationId: NATIVE_UUID });
+    assert.deepEqual(localSlot(both), { slotId: "s1", workspace: "/srv/app", backend, nativeTargetId: "work-profile", nativeConversationId: NATIVE_UUID });
     assert.equal(localSlot(both)?.sessionId, undefined, "the opaque native id never becomes the Pi sessionId");
     const targetOnly = parseStoredRoster({
       version: ROSTER_STORE_VERSION,
@@ -1068,7 +1039,7 @@ test("the remembered roster keeps the exact native target and conversation ident
   })?.entries.length, 2, "no new duplicate conversation policy is imposed");
 });
 
-test("old documents publish byte-identically and native identity round-trips beside Pi and remote order", () => {
+test("documents without captions publish byte-identically and native identity round-trips beside Pi and remote order", () => {
   const root = makeRoot("native-identity");
   const agentDir = join(root, "agent");
   mkdirSync(agentDir);
@@ -1078,7 +1049,7 @@ test("old documents publish byte-identically and native identity round-trips bes
       entries: [
         { slotId: "pi", sessionId: "conv-1", workspace: "/ws", name: "Pi", persistence: "saved" },
         { kind: "remote", hostId: "dest-1", owner: { kind: "slot", id: "remote-slot" } },
-        { slotId: "cl", workspace: "/srv/app", displayName: "Caption", backend: "claude" },
+        { slotId: "cl", workspace: "/srv/app", backend: "claude" },
       ],
       activeSlotId: "cl",
     };
@@ -1091,7 +1062,7 @@ test("old documents publish byte-identically and native identity round-trips bes
       entries: [
         old.entries[0],
         old.entries[1],
-        { slotId: "cl", workspace: "/srv/app", displayName: "Caption", backend: "claude", nativeTargetId: "claude", nativeConversationId: NATIVE_UUID },
+        { slotId: "cl", workspace: "/srv/app", backend: "claude", nativeTargetId: "claude", nativeConversationId: NATIVE_UUID },
         { slotId: "cx", workspace: "/srv/other", backend: "codex", nativeTargetId: "codex-alt" },
       ],
       activeSlotId: "cx",

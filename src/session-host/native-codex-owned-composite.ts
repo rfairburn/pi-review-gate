@@ -15,7 +15,8 @@
  *   fact is allowed to rewrite the backend's process truth.
  * - readiness resolves only after the backend's own readiness, the owner's
  *   read-only pre-attach loaded-thread census (plus, for a restore launch, the
- *   exact saved conversation's admission read), and the relay's own readiness.
+ *   exact saved conversation's admission read), any requested native named
+ *   preparation and its actual socket close, and the relay's own readiness.
  *   A confirmed backend `exitObserved` is never admitted, even while both
  *   captured readers are still draining and settlement is still pending.
  * - the ready value's `endpoint` and `readObserverBearer()` are the ACTUAL
@@ -24,9 +25,10 @@
  *   still dials the backend.
  * - settlement resolves only after the backend's own proof (genuine exit plus
  *   both captured readers' natural ends), the relay's own real listener/socket
- *   close proof when a relay ever started, and the probe's own actual socket
- *   close proof (not merely an initiated close). It never rejects and never
- *   treats a stop acknowledgement, timer, or stream destroy as proof.
+ *   close proof when a relay ever started, and the actual socket close proofs
+ *   for the census and any named preparation (not merely initiated closes).
+ *   It never rejects or treats a stop acknowledgement, timer, or stream
+ *   destroy as proof.
  *
  * ## Ordering that is deliberately strict
  *
@@ -38,13 +40,14 @@
  *    or "only loaded thread" is adopted from it. A restore launch then reads
  *    exactly its saved conversation on the same connection (admission only;
  *    see "Exact restored conversation admission" below);
- * 3. relay start, synchronously in the same continuation, with the retained
- *    relay lease;
- * 4. relay readiness.
+ * 3. for a fresh named startup only, require the empty census and prepare one
+ *    exact named thread on the raw backend, before starting the relay;
+ * 4. relay start, with the retained relay lease;
+ * 5. relay readiness.
  *
- * A census failure, a non-empty census, or a timeout withdraws only the
- * retained root-facts source; it NEVER prevents the genuine native TUI from
- * starting and it never rejects the composite readiness. The census result and
+ * For unnamed launches, a census failure, non-empty census or timeout only
+ * withdraws the retained root-facts source; the census itself is not an
+ * admission gate (restore admission is separate). The census result and
  * its socket-close proof are separate: readiness uses only the result, while
  * settlement waits for the socket's own close, so a draining probe cannot
  * block native work and a still-open probe can never be claimed settled. A
@@ -56,8 +59,8 @@
  * ## Exact restored conversation admission (restore mode)
  *
  * A launch request carrying `resumeConversationId` B is a RESTORE launch. Fresh
- * launches (no B) are exactly unchanged: `workspace` is ignored for them and a
- * census failure still never blocks their TUI.
+ * unnamed launches (no B or title) ignore `workspace`, and a census failure
+ * never blocks their TUI.
  *
  * For a restore launch the retained binder is created with B, and the SAME
  * read-only pre-attach probe, after its loaded-thread census, additionally
@@ -78,10 +81,18 @@
  * waits for the backend's own proof and the probe's own socket-close proof.
  * There is no fresh or picker fallback.
  *
+ * ## Fresh named startup
+ *
+ * A launch with a title and workspace, but no saved conversation, requires an
+ * empty census before its one bounded native preparation. After exact name
+ * readback and socket close, the created UUID becomes the binder's exact
+ * initial resume expectation, not a binding. The genuine TUI must still prove
+ * its own resume and first turn. Refusal never falls back to an unnamed launch.
+ *
  * ## Stop and settlement algebra
  *
- * `requestStop()` is an idempotent intent latch. It closes this module's own
- * read-only probe connection, requests the backend stop, and requests the relay
+ * `requestStop()` is an idempotent intent latch. It aborts this module's own
+ * pre-attach operations, requests the backend stop, and requests the relay
  * stop exactly once per resource. It synthesizes no settlement. A backend
  * settlement requests the relay stop; that is what makes a fully owned relay
  * settlement reachable. A late readiness answer, a late relay answer, or a late
@@ -113,6 +124,7 @@
  *   observer.
  */
 
+import type { prepareNamedNativeCodexThread } from "./native-codex-named-start";
 import type {
   OwnedCodexBackendLaunchIdentity,
   OwnedCodexBackendLease,
@@ -123,7 +135,9 @@ import type {
 import type { OwnedCodexBackendFactory, OwnedCodexBackendLaunchRequest } from "./instances";
 import { isNativeConversationId } from "./native-conversation";
 import {
+  NATIVE_CODEX_RPC_DEFAULT_REQUEST_TIMEOUT_MS,
   NativeCodexRpcTransport,
+  nativeCodexWorkspaceMatches,
   readNativeCodexRpcEndpoint,
   type NativeCodexRpcEndpoint,
 } from "./native-codex-rpc";
@@ -145,13 +159,22 @@ import {
   createNativeCodexRootItemEvidenceCapture,
   type NativeCodexRootItemEvidenceCapture,
 } from "./native-codex-root-item-evidence";
+import { isValidRenameName, MAX_SESSION_SPAWN_TITLE_BYTES } from "./protocol";
 
-/**
- * The composite decorator's inputs. `backend` is an existing owned backend
- * factory (for example the production owned launcher). The two remaining
- * members are narrow focused-test seams; production omits them and gets the
- * real read-only RPC transport and the real relay.
- */
+/** The manager-private addition to the existing launch request. */
+export type RelayedOwnedCodexBackendLaunchRequest = OwnedCodexBackendLaunchRequest & {
+  /** Exact SessionSpawn title; never combined with a saved resume intent. */
+  readonly namedStartupTitle?: string;
+  /** Owner-private uncertainty, set before preparation and cleared only on proof that no start was sent. */
+  readonly noteNamedStartupMayHaveCreatedThread?: (possible: boolean) => void;
+};
+
+type NamedStartupRequest = {
+  readonly title: string;
+  readonly workspace: string;
+  readonly noteMayHaveCreatedThread?: (possible: boolean) => void;
+};
+
 export interface RelayedOwnedCodexPreAttachCensus {
   /** The loaded-thread census result. Readiness uses only this. */
   readonly threadIds: Promise<readonly string[]>;
@@ -182,9 +205,8 @@ export interface RelayedOwnedCodexRestoreExpectation {
 
 /**
  * The composite decorator's inputs. `backend` is an existing owned backend
- * factory (for example the production owned launcher). The remaining member is
- * a narrow focused-test seam; production omits it and gets the real read-only
- * RPC transport and the real relay.
+ * factory (for example the production owned launcher). The remaining members
+ * are narrow focused-test seams; production uses the real transports and relay.
  */
 export interface RelayedOwnedCodexBackendOptions {
   readonly backend: OwnedCodexBackendFactory;
@@ -198,6 +220,12 @@ export interface RelayedOwnedCodexBackendOptions {
     signal: AbortSignal,
     restore?: RelayedOwnedCodexRestoreExpectation,
   ) => RelayedOwnedCodexPreAttachCensus;
+  /**
+   * Test seam: the one named preparation. Like the real operation, a seam must
+   * return its close proof if it acquires any socket; a synchronous throw is
+   * allowed only before acquisition.
+   */
+  readonly prepareNamedStartup?: typeof prepareNamedNativeCodexThread;
   /** Test seam: the one relay start. Production omits it. */
   readonly startRelay?: (input: NativeCodexTuiRelayInput) => NativeCodexTuiRelayLease;
 }
@@ -208,6 +236,8 @@ export type NativeCodexOwnedCompositeFailureCode =
   | "relay-failed"
   /** Restore mode: the exact saved conversation/workspace was not admitted. */
   | "restore-unavailable"
+  /** Fresh named mode: the requested native startup was not proved ready. */
+  | "named-startup-unavailable"
   | "stopped";
 
 /** A composite failure whose message is its closed code and carries no provider text. */
@@ -223,12 +253,12 @@ export class NativeCodexOwnedCompositeError extends Error {
 
 /**
  * Build the composite factory from one existing owned backend factory. The
- * returned value is the exact existing factory type, so an instance manager
- * can substitute it with no manager, plan, argv, environment, or roster change.
+ * returned factory accepts the existing request plus optional private named
+ * startup metadata. This does not change any launch plan or public shape.
  */
 export function createRelayedOwnedCodexBackendFactory(
   options: RelayedOwnedCodexBackendOptions,
-): OwnedCodexBackendFactory {
+): (request: RelayedOwnedCodexBackendLaunchRequest) => OwnedCodexBackendLease {
   assertCompositeOptions(options);
   return (request) => new RelayedOwnedCodexBackendLease(request, options);
 }
@@ -237,7 +267,9 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
   readonly #identity: OwnedCodexBackendLaunchIdentity;
   readonly #backend: OwnedCodexBackendLease;
   readonly #options: RelayedOwnedCodexBackendOptions;
-  readonly #facts: NativeCodexTuiRootFactsBinder;
+  // Named startup installs its exact-initial-resume binder before anything can
+  // observe these facts. Ordinary and saved launches keep their original binder.
+  #facts: NativeCodexTuiRootFactsBinder;
   readonly #factsSource: NativeCodexTuiRootFactsSource;
   readonly #callbackFactsReader: NativeCodexTuiRootCallbackFactsReader;
   /**
@@ -258,6 +290,8 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     | { readonly status: "admissible"; readonly expectation: RelayedOwnedCodexRestoreExpectation }
     | { readonly status: "refused" }
     | undefined;
+  /** Undefined is unnamed; null is a named request that must be refused. */
+  readonly #namedStartup: NamedStartupRequest | null | undefined;
 
   #readinessResolve!: (ready: OwnedCodexBackendReady) => void;
   #readinessReject!: (error: unknown) => void;
@@ -276,10 +310,11 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
   #probe: AbortController | undefined;
   #probeFinished = true;
   #probeClosed = true;
+  #namedStartupClosed = true;
   #onAbort: (() => void) | undefined;
 
   constructor(
-    request: OwnedCodexBackendLaunchRequest,
+    request: RelayedOwnedCodexBackendLaunchRequest,
     options: RelayedOwnedCodexBackendOptions,
   ) {
     const identity = request.identity;
@@ -291,7 +326,8 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     this.#options = options;
     // Only an admissible restore configures the binder with B. A fresh launch
     // keeps the exact fresh-only binder; a refused restore never reaches a TUI.
-    let restore = readRestoreRequest(request);
+    this.#namedStartup = readNamedStartupRequest(request);
+    let restore = this.#namedStartup === undefined ? readRestoreRequest(request) : undefined;
     const rootToolEvidence = request.rootToolEvidence;
     const reviewTurnProof = rootToolEvidence !== undefined;
     let facts: NativeCodexTuiRootFactsBinder;
@@ -375,11 +411,11 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     }
 
     void this.#runReadiness().catch(() => {
-      // No expected path reaches here; a programming fault must still stop the
-      // owned resources and fail the readiness closed.
-      this.#relayDeclined = this.#relay === undefined ? true : this.#relayDeclined;
+      // A programming fault must still stop the owned resources and fail
+      // readiness closed without dropping any retained close obligation.
+      this.#rejectComposite(this.#namedStartup !== undefined && this.#relay === undefined
+        ? "named-startup-unavailable" : "relay-failed");
       this.#stopOwnedResources();
-      this.#rejectComposite("relay-failed");
     });
     Object.freeze(this);
   }
@@ -418,8 +454,10 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
 
   async #runReadiness(): Promise<void> {
     let backendReady: OwnedCodexBackendReady;
+    let rawReadiness: Promise<OwnedCodexBackendReady>;
     try {
-      backendReady = await this.#backend.readiness;
+      rawReadiness = this.#backend.readiness;
+      backendReady = await rawReadiness;
     } catch (error) {
       // The backend's own closed failure is propagated unchanged; the composite
       // adds no backend failure code.
@@ -436,10 +474,16 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       return;
     }
 
-    // Pre-attach census: read-only, owned endpoint, no relay and no TUI yet.
-    // Its outcome is a fresh-backend witness only; failure withdraws facts and
-    // never blocks the native TUI. A restore launch additionally reads exactly
-    // its saved conversation in the same probe (admission only, never binding).
+    const named = this.#namedStartup;
+    if (named !== undefined && (named === null || backendReady.tuiRootFacts !== undefined
+      || backendReady.tuiRootCallbackFacts !== undefined || backendReady.namedStartupConversationId !== undefined
+      || !this.#namedBackendIsCurrent(rawReadiness))) {
+      this.#refuseNamedStartup();
+      return;
+    }
+
+    // Read-only census against the exact owned endpoint with no relay or TUI.
+    // Restore additionally reads exactly its saved conversation in this probe.
     const restore = this.#restore;
     const probe = this.#startProbe(
       backendReady,
@@ -461,8 +505,10 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
         restoreAdmitted = false;
       }
     }
-    if (census === "empty") this.#facts.attestEmptyBackend();
-    else this.#facts.withdraw(census === "not-empty" ? "backend-not-empty" : "backend-attestation-unavailable");
+    if (named === undefined) {
+      if (census === "empty") this.#facts.attestEmptyBackend();
+      else this.#facts.withdraw(census === "not-empty" ? "backend-not-empty" : "backend-attestation-unavailable");
+    }
 
     if (this.#readinessState !== "pending") return;
     if (this.#stopRequested) {
@@ -483,8 +529,37 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       return;
     }
 
-    // Synchronous retained relay creation in this continuation. Nothing between
-    // the fence above and this assignment is awaited.
+    let namedStartupConversationId: string | undefined;
+    if (named !== undefined) {
+      if (census !== "empty") {
+        this.#refuseNamedStartup();
+        return;
+      }
+      try {
+        namedStartupConversationId = await this.#prepareNamedStartup(named, rawReadiness);
+      } catch {
+        // Neither provider nor seam errors are exposed. An acquired socket
+        // remains a settlement obligation even when its result is unreadable.
+      }
+      if (this.#readinessState !== "pending") return;
+      if (this.#backendEnded()) {
+        this.#rejectComposite("backend-ended");
+        return;
+      }
+      if (namedStartupConversationId === undefined || !this.#namedBackendIsCurrent(rawReadiness)) {
+        this.#refuseNamedStartup();
+        return;
+      }
+      // Reuse the exact resume proof, not the saved restore path: only the
+      // genuine TUI's own correlated resume can propose this candidate.
+      this.#facts = createNativeCodexTuiRootFactsBinder({
+        reviewTurnProof: this.#rootEvidence !== undefined,
+        resumeConversationId: namedStartupConversationId,
+      });
+      this.#facts.attestEmptyBackend();
+    }
+
+    // Synchronous retained relay creation after the last admission fence.
     const startRelay = this.#options.startRelay ?? startNativeCodexTuiRelay;
     let relay: NativeCodexTuiRelayLease;
     try {
@@ -521,9 +596,16 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       return;
     }
     this.#relay = relay;
+    // If a named start retires reentrantly during relay creation, the stop
+    // path could not see this handle yet. Retain it and complete that stop.
+    if (named !== undefined && this.#readinessState !== "pending") this.#stopRelay();
     void relay.settlementPromise.then(
       () => this.#onRelaySettled(),
-      () => this.#onRelaySettled(),
+      () => {
+        // For named startup a seam violating the never-reject contract has
+        // not proved its close. Keep the existing unnamed behavior unchanged.
+        if (named === undefined) this.#onRelaySettled();
+      },
     );
 
     let relayReady: NativeCodexTuiRelayReadiness;
@@ -552,7 +634,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     // Dual-lane capability: the observer dials the actual backend; the genuine
     // TUI dials the actual relay. The root-facts source is the composite's own
     // private retained state, not a wire or roster shape.
-    const ready: OwnedCodexBackendReady = Object.freeze({
+    const ready: OwnedCodexBackendReady = {
       endpoint: backendReady.endpoint,
       readObserverBearer: (): string => backendReady.readObserverBearer(),
       createTuiConnection: () => relayReady.createTuiConnection(),
@@ -560,9 +642,120 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       // #682: the same retained binder's owner-private callback read, apart from
       // the status source (which stays current/watch only).
       tuiRootCallbackFacts: this.#callbackFactsReader,
-    });
+    };
+    if (namedStartupConversationId !== undefined) {
+      // Direct owner access only: do not copy into a spread or serialized shape.
+      Object.defineProperty(ready, "namedStartupConversationId", { value: namedStartupConversationId });
+    }
+    if (named !== undefined && !this.#namedBackendIsCurrent(rawReadiness)) {
+      this.#refuseNamedStartup();
+      return;
+    }
     this.#readinessState = "fulfilled";
-    this.#readinessResolve(ready);
+    this.#readinessResolve(Object.freeze(ready));
+  }
+
+  /* ------------------------------------------------------------ named startup */
+
+  #namedBackendIsCurrent(rawReadiness: Promise<OwnedCodexBackendReady>): boolean {
+    const stillStarting = (): boolean => this.#readinessState === "pending"
+      && !this.#stopRequested && !this.#backendSettled && this.#abortSignal?.aborted !== true
+      && this.#probe?.signal.aborted !== true;
+    if (!stillStarting()) return false;
+    try {
+      const { leaseId, generation } = this.#identity;
+      const { identity, readiness } = this.#backend;
+      const status = this.#backend.status();
+      return readiness === rawReadiness
+        && identity.leaseId === leaseId && identity.generation === generation
+        && status.identity.leaseId === leaseId && status.identity.generation === generation
+        && status.phase === "ready" && status.ready === true && status.stopRequested === false
+        && status.childWitnessed === true && status.spawnObserved === true && status.exitObserved === false
+        && status.childErrorObserved === false && status.readerErrorObserved === false && status.settled === false
+        && stillStarting();
+    } catch {
+      return false;
+    }
+  }
+
+  async #prepareNamedStartup(
+    { workspace, title, noteMayHaveCreatedThread }: NamedStartupRequest,
+    rawReadiness: Promise<OwnedCodexBackendReady>,
+  ): Promise<string | undefined> {
+    // The transport uses this module's own observer endpoint decoder. Load it
+    // only here, with a retained raw lease, avoiding a top-level runtime cycle.
+    const prepare = this.#options.prepareNamedStartup
+      ?? (await import("./native-codex-named-start")).prepareNamedNativeCodexThread;
+    const signal = this.#probe?.signal;
+    const timeoutMs = NATIVE_CODEX_RPC_DEFAULT_REQUEST_TIMEOUT_MS;
+    const deadline = performance.now() + timeoutMs;
+    let preparing = true;
+    const isCurrent = (): boolean => preparing && performance.now() < deadline && this.#namedBackendIsCurrent(rawReadiness);
+    if (signal === undefined || !isCurrent()) return undefined;
+
+    // Once handed off, thread/start may have taken effect even if naming fails
+    // and every owned resource settles. This is not a receipt or proof of creation.
+    noteMayHaveCreatedThread?.(true);
+    if (!isCurrent()) {
+      noteMayHaveCreatedThread?.(false);
+      return undefined;
+    }
+
+    // Own the close obligation BEFORE invoking the seam, which may reenter
+    // stop. Only actual close, or a synchronous pre-acquisition throw, clears it.
+    this.#namedStartupClosed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      let attempt: ReturnType<typeof prepare>;
+      try {
+        attempt = prepare({ lease: this.#backend, workspace, title, isCurrent, signal, timeoutMs });
+      } catch {
+        noteMayHaveCreatedThread?.(false); // The seam may only throw before acquiring a socket.
+        this.#namedStartupClosed = true;
+        this.#maybeSettle();
+        return undefined;
+      }
+      // Observe both promises even if a seam's other property is unreadable.
+      const outcome = (async () => attempt.outcome)().then((value) => {
+        if (value.kind === "failed" && value.startMayHaveRun === false) noteMayHaveCreatedThread?.(false);
+        return value;
+      });
+      void outcome.catch(() => undefined);
+      const socketClosed = attempt.socketClosed;
+      if (!(socketClosed instanceof Promise)) return undefined;
+      const closed = socketClosed.then(() => {
+        this.#namedStartupClosed = true;
+        this.#maybeSettle();
+      });
+      void closed.catch(() => undefined);
+      const confirmed = outcome.then(async (value) => {
+        if (value.kind !== "ready" || value.workspace !== workspace) return undefined;
+        const id = value.conversationId;
+        if (!isNativeConversationId(id)) return undefined;
+        await closed;
+        return id;
+      });
+      // The transport has its own deadline; defensively bound the composite
+      // wait too. A deadline never substitutes for proof of socket close.
+      const interrupted = new Promise<undefined>((resolve) => {
+        onAbort = () => resolve(undefined);
+        signal.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(onAbort, Math.max(0, deadline - performance.now()));
+        if (signal.aborted) onAbort();
+      });
+      const id = await Promise.race([confirmed, interrupted]);
+      return isCurrent() ? id : undefined;
+    } finally {
+      preparing = false;
+      clearTimeout(timer);
+      if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  #refuseNamedStartup(): void {
+    this.#rejectComposite("named-startup-unavailable");
+    this.#stopOwnedResources();
   }
 
   /* ------------------------------------------------------------ probe */
@@ -663,6 +856,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     // the ONLY place the backend settlement crosses into relay authority.
     this.#abortProbe();
     if (this.#relay === undefined) this.#relayDeclined = true;
+    if (this.#namedStartup !== undefined) this.#rejectComposite("backend-ended");
     this.#stopRelay();
     this.#maybeSettle();
   }
@@ -677,7 +871,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     if (this.#settlementState !== "pending") return;
     if (!this.#backendSettled) return;
     if (!this.#probeFinished) return;
-    if (!this.#probeClosed) return;
+    if (!this.#probeClosed || !this.#namedStartupClosed) return;
     if (this.#relay === undefined) {
       // Settlement may resolve only once no relay can ever be created.
       if (!this.#relayDeclined) return;
@@ -833,6 +1027,22 @@ function createOwnedBackendPreAttachCensus(
   return { threadIds, closed, ...(restoredThread === undefined ? {} : { restoredThread }) };
 }
 
+function readNamedStartupRequest(
+  request: RelayedOwnedCodexBackendLaunchRequest,
+): NamedStartupRequest | null | undefined {
+  const title: unknown = request.namedStartupTitle;
+  if (title === undefined) return undefined;
+  const workspace: unknown = request.workspace;
+  if (request.resumeConversationId !== undefined
+    || !isValidRenameName(title) || Buffer.byteLength(title, "utf8") > MAX_SESSION_SPAWN_TITLE_BYTES
+    || Buffer.from(title, "utf8").toString("utf8") !== title
+    || typeof workspace !== "string" || !nativeCodexWorkspaceMatches(workspace, workspace)
+    || Buffer.from(workspace, "utf8").toString("utf8") !== workspace) return null;
+  const noteMayHaveCreatedThread = request.noteNamedStartupMayHaveCreatedThread;
+  if (noteMayHaveCreatedThread !== undefined && typeof noteMayHaveCreatedThread !== "function") return null;
+  return { title, workspace, noteMayHaveCreatedThread };
+}
+
 /**
  * Read the restore expectation off one launch request. Fresh requests (no
  * `resumeConversationId`) answer undefined and keep the exact fresh behavior;
@@ -909,6 +1119,9 @@ function assertCompositeOptions(options: RelayedOwnedCodexBackendOptions): void 
   }
   if (options.preAttachCensus !== undefined && typeof options.preAttachCensus !== "function") {
     throw new TypeError("relayed owned Codex options.preAttachCensus must be a function");
+  }
+  if (options.prepareNamedStartup !== undefined && typeof options.prepareNamedStartup !== "function") {
+    throw new TypeError("relayed owned Codex options.prepareNamedStartup must be a function");
   }
   if (options.startRelay !== undefined && typeof options.startRelay !== "function") {
     throw new TypeError("relayed owned Codex options.startRelay must be a function");

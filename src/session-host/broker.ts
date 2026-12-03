@@ -234,6 +234,7 @@ import {
   encodeNativeHookFrame,
   isValidNativeHookInstanceId,
   readNativeHookClaudeInboxAttachment,
+  type ClaudeStatusLineObservation,
   type DecodedNativeHookFrame,
   type NativeHookAckFrame,
   type NativeHookBootstrap,
@@ -426,6 +427,8 @@ export interface NativeHookSourceHandlers {
    * event or a fabricated busy/idle value.
    */
   onFailure: (failure: NativeHookFailure) => void;
+  /** Authenticated Claude display metadata only; never a status or identity edge. */
+  onClaudeStatusLine?: (observation: ClaudeStatusLineObservation) => void;
   /**
    * #682, optional trusted owner callback: the opaque native Claude inbox
    * announcement candidate for one authenticated Claude root `SessionStart`
@@ -684,6 +687,11 @@ const MAX_NATIVE_HOOK_DELIVERIES_PER_SOURCE = 8;
  */
 const MAX_NATIVE_HOOK_DELIVERIES = 32;
 
+// Display-only statusLine callbacks have their own post-auth budget: even
+// clients that hold these sockets open cannot consume a lifecycle slot.
+const MAX_CLAUDE_STATUS_LINE_DELIVERIES = 8;
+const MAX_CLAUDE_STATUS_LINE_DELIVERIES_PER_SOURCE = 2;
+
 /** Bound on an authenticated native one-shot socket lingering after its ACK. */
 const NATIVE_HOOK_CLOSE_TIMEOUT_MS = 2000;
 
@@ -823,6 +831,7 @@ interface NativeHookSourceRecord {
   readonly token: string;
   released: boolean;
   handlers: NativeHookSourceHandlers;
+  readonly claudeStatusLineOwner?: NativeHookSourceHandlers["onClaudeStatusLine"];
   /**
    * #682: the optional inbox announcement owner, read and validated exactly once
    * at registration. Delivery dispatches only to this stored function, so a
@@ -831,6 +840,7 @@ interface NativeHookSourceRecord {
   readonly claudeInboxAnnouncementOwner: ((candidate: ClaudeInboxAnnouncementCandidate) => void) | undefined;
   /** Active one-shot deliveries counted until their acknowledgement closes. */
   activeDeliveries: number;
+  activeStatusLineDeliveries: number;
 }
 
 /** A single native MCP source's broker-side state; separate from every Pi and hook record. */
@@ -983,7 +993,7 @@ interface ConnectionState {
   /** Set only after a native frame authenticates; never a Pi registration/active connection. */
   native: NativeHookSourceRecord | undefined;
   /** True while this connection occupies an authenticated native delivery slot. */
-  nativeSlotted: boolean;
+  nativeSlotted: "hook" | "claude-status-line" | undefined;
   /** True while this authenticated native connection is a counted admission refusal. */
   nativeRefused: boolean;
   nativeCloseTimer: NodeJS.Timeout | undefined;
@@ -1310,6 +1320,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   #registrations = new Map<string, RegistrationRecord>();
   #nativeSources = new Map<string, NativeHookSourceRecord>();
   #nativeDeliveries = 0;
+  #claudeStatusLineDeliveries = 0;
   #nativeRefusedConnections = 0;
   #nativeMcpSources = new Map<string, NativeMcpSourceRecord>();
   #nativeMcpInFlight = 0;
@@ -1583,6 +1594,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     // Read once: the validated function is what the record keeps and dispatches to.
     const claudeInboxAnnouncementOwner: unknown = handlers.onClaudeInboxAnnouncement;
+    const claudeStatusLineOwner = handlers.onClaudeStatusLine;
     if (claudeInboxAnnouncementOwner !== undefined && typeof claudeInboxAnnouncementOwner !== "function") {
       throw new Error("pi-review-gate: the native hook source inbox announcement callback must be a function when provided");
     }
@@ -1613,10 +1625,12 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       token: randomBytes(32).toString("hex"),
       released: false,
       handlers,
+      ...(backend === "claude" && typeof claudeStatusLineOwner === "function" ? { claudeStatusLineOwner } : {}),
       claudeInboxAnnouncementOwner: claudeInboxAnnouncementOwner as
         | ((candidate: ClaudeInboxAnnouncementCandidate) => void)
         | undefined,
       activeDeliveries: 0,
+      activeStatusLineDeliveries: 0,
     };
     this.#nativeSources.set(instanceId, record);
     return {
@@ -2246,6 +2260,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     this.#connections.clear();
     this.#nativeDeliveries = 0;
+    this.#claudeStatusLineDeliveries = 0;
     this.#nativeRefusedConnections = 0;
     // #nativeMcpInFlight is left to settle with each aborted endpoint promise.
     // #nativeReviewInFlight is left the same way: an aborted host review keeps
@@ -2452,7 +2467,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       pending: false,
       nativeHandled: false,
       native: undefined,
-      nativeSlotted: false,
+      nativeSlotted: undefined,
       nativeRefused: false,
       nativeCloseTimer: undefined,
       mcp: undefined,
@@ -2763,6 +2778,27 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       this.#unauthCount -= 1;
     }
 
+    if (decoded.kind === "claude-status-line") {
+      const deliverTitle = record.claudeStatusLineOwner;
+      if (deliverTitle === undefined || this.#claudeStatusLineDeliveries >= MAX_CLAUDE_STATUS_LINE_DELIVERIES
+        || record.activeStatusLineDeliveries >= MAX_CLAUDE_STATUS_LINE_DELIVERIES_PER_SOURCE) {
+        // No owner or no display capacity: close without taking a lifecycle
+        // delivery or refusal slot and without an onFailure notification.
+        this.#destroyConnection(conn);
+        return;
+      }
+      conn.nativeSlotted = "claude-status-line";
+      this.#claudeStatusLineDeliveries += 1;
+      record.activeStatusLineDeliveries += 1;
+      try {
+        void Promise.resolve(deliverTitle(decoded.observation)).catch(() => undefined);
+      } catch {
+        // A throwing display consumer cannot change lifecycle or Pi state.
+      }
+      this.#sendNativeHookAck(conn, true);
+      return;
+    }
+
     if (!this.#reserveNativeHookSlot(record)) {
       // Authenticated but over the separate post-auth native bound. The
       // delivery is discarded, so this exact current source has a known
@@ -2778,7 +2814,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       this.#refuseNativeHookDelivery(conn);
       return;
     }
-    conn.nativeSlotted = true;
+    conn.nativeSlotted = "hook";
     try {
       if (decoded.kind === "event") record.handlers.onEvent(decoded.event);
       else record.handlers.onFailure(decoded.failure);
@@ -2869,9 +2905,15 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
 
   /** Idempotently frees a native delivery slot; never touches Pi state. */
   #releaseNativeHookSlot(conn: ConnectionState): void {
-    if (!conn.nativeSlotted) return;
-    conn.nativeSlotted = false;
+    const slot = conn.nativeSlotted;
+    if (slot === undefined) return;
+    conn.nativeSlotted = undefined;
     const record = conn.native;
+    if (slot === "claude-status-line") {
+      if (record && record.activeStatusLineDeliveries > 0) record.activeStatusLineDeliveries -= 1;
+      if (this.#claudeStatusLineDeliveries > 0) this.#claudeStatusLineDeliveries -= 1;
+      return;
+    }
     if (record && record.activeDeliveries > 0) record.activeDeliveries -= 1;
     if (this.#nativeDeliveries > 0) this.#nativeDeliveries -= 1;
   }

@@ -49,9 +49,9 @@ import type {
   RemoteNativeCliTarget,
 } from "../src/session-host/network/peer-create";
 import type {
-  OwnerNativeRenameFacts,
-  OwnerNativeRenameHandler,
-  OwnerNativeRenameRequest,
+  OwnerCodexRenameFacts,
+  OwnerCodexRenameHandler,
+  OwnerCodexRenameRequest,
 } from "../src/session-host/network/peer-rename";
 import {
   isRemoteNativeCliTarget,
@@ -303,6 +303,7 @@ function harness(options: {
   readonly viewerCapabilities?: readonly string[];
   readonly owner?: Partial<RosterBridgeHostOptions>;
   readonly bounds?: Partial<RosterBridgeBounds>;
+  readonly viewerBounds?: Partial<RosterBridgeBounds>;
 }): Harness {
   const host = createRosterBridgeHost({
     inventory: options.inventory,
@@ -317,6 +318,7 @@ function harness(options: {
   host.attach(ownerSide);
   const viewer = attachRosterBridgeViewer({
     channel: viewerSide,
+    ...(options.viewerBounds === undefined ? {} : { bounds: options.viewerBounds }),
     ...(options.viewerCapabilities === undefined || options.viewerCapabilities.length === 0
       ? {}
       : { capabilities: options.viewerCapabilities }),
@@ -1595,40 +1597,40 @@ test("the native catalog is bounded by the frame, and the encoded frame stays th
   }), "frame_too_large");
 });
 
-// ================================================================ native NAME
-
-/**
- * The SEPARATE native HOST ROW NAME lane. It is negotiated apart from the native
- * create lane, carries no Pi conversation tuple, and answers only with the owner's
- * own per-operation persistence truth.
- */
+// ========================================================== exact Codex rename
 
 const NAME_OFFER = [ROSTER_BRIDGE_NATIVE_CAPABILITY, ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY];
+const LEGACY_NAME = "roster-native-name-v1";
+const SELECTION = "3afd7626-5ca2-48b6-80cd-7dccc0fb6f34";
+const NEXT_SELECTION = "8e210010-559e-46bb-88ee-e09380ad8a20";
 
-/** One valid host-name request for `rowId` on the current owner run. */
-function nameRequest(rowId = "row-1", over: Partial<OwnerNativeRenameRequest> = {}): OwnerNativeRenameRequest {
-  return { hostRunId: OWNER_RUN, rowId, backend: "claude", name: "Renamed row", ...over };
+function codexNameRow(nativeNameSelection = SELECTION) {
+  return { ...ownerRow("row-1", "codex"), nativeSession: null, nativeNameSelection };
 }
 
-/** The owner's native pair plus a scripted host-name provider, with calls recorded. */
+function nameRequest(rowId = "row-1", over: Partial<OwnerCodexRenameRequest> = {}): OwnerCodexRenameRequest {
+  return { hostRunId: OWNER_RUN, rowId, backend: "codex", nativeNameSelection: SELECTION, name: "Renamed  \u00e9", ...over };
+}
+
+/** The owner's native pair plus a scripted exact-thread provider. */
 function namingOwner(
-  handler: OwnerNativeRenameHandler,
+  handler: OwnerCodexRenameHandler,
 ): Partial<RosterBridgeHostOptions> {
   return {
     ...nativeOwner().owner,
-    renameNativeOwnedSession: handler,
+    renameCodexOwnedSession: handler,
   };
 }
 
-test("roster-native-name-v1 is its own optional lane, never implied by the create lane", () => {
-  assert.equal(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY, "roster-native-name-v1");
+test("the Codex lane is its own optional capability, never implied by native create or legacy naming", () => {
+  assert.equal(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY, "roster-codex-rename-v1");
   assert.notEqual(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY, ROSTER_BRIDGE_NATIVE_CAPABILITY);
   const offered = negotiateRosterBridgeHello({
     type: "hello",
     service: ROSTER_BRIDGE_SERVICE,
     major: ROSTER_BRIDGE_MAJOR,
     minor: ROSTER_BRIDGE_MINOR,
-    capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY],
+    capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY, LEGACY_NAME],
   });
   assert.equal(offered.ok, true);
   assert.deepEqual(offered.ok ? offered.capabilities : null, [ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY]);
@@ -1642,22 +1644,23 @@ test("roster-native-name-v1 is its own optional lane, never implied by the creat
   });
   assert.equal(createOnly.ok, true);
   assert.deepEqual(createOnly.ok ? createOnly.capabilities : null, [ROSTER_BRIDGE_NATIVE_CAPABILITY]);
+  assert.deepEqual(reviewRosterBridgeHelloAck({
+    type: "hello_ack", service: ROSTER_BRIDGE_SERVICE, major: ROSTER_BRIDGE_MAJOR, minor: ROSTER_BRIDGE_MINOR,
+    capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY],
+  }, { capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ...NAME_OFFER] }),
+  { ok: false, code: "protocol_violation" }, "the selection requires the negotiated backend field");
 });
 
 test("the native name frames round-trip through the closed schema", () => {
   const request: RosterBridgeFrame = {
     type: "rename_native_request",
     requestId: "req-1",
-    hostRunId: OWNER_RUN,
-    rowId: "row-1",
-    backend: "codex",
-    name: "Kept  verbatim \u00e9",
+    ...nameRequest(),
     sequence: 7,
   };
   assert.deepEqual(decodeRosterBridgeFrame(encodeRosterBridgeFrame(request)), request);
   for (const outcome of [
-    { kind: "renamed-durable" },
-    { kind: "renamed-in-memory" },
+    { kind: "renamed" },
     { kind: "refused" },
     { kind: "unknown" },
   ] as const) {
@@ -1669,6 +1672,7 @@ test("the native name frames round-trip through the closed schema", () => {
   // key on the wire. Neither side ever ignores an unknown field.
   const smuggled: readonly Record<string, unknown>[] = [
     { nativeSession: { sessionId: "s", epoch: 1, name: "n" } },
+    { threadId: NEXT_SELECTION },
     { workspace: "/srv/owner/child" },
     { previousName: "Row row-1" },
     { command: "echo" },
@@ -1685,13 +1689,17 @@ test("the native name frames round-trip through the closed schema", () => {
       "bad_frame",
     );
   }
-  // An unknown backend, an unusable caption, and a non-positive attempt are refused
-  // on both sides, never defaulted or rewritten.
+  // No token coercion, guessing, Claude or old caption requests.
   for (const bad of [
     { backend: "pi" },
+    { backend: "claude" },
     { name: "" },
     { sequence: 0 },
-    { backend: "claude;rm -rf" },
+    { nativeNameSelection: undefined },
+    { nativeNameSelection: SELECTION.toUpperCase() },
+    { nativeNameSelection: `${SELECTION}\n` },
+    { nativeNameSelection: "00000000-0000-0000-0000-000000000000" },
+    { nativeNameSelection: "x".repeat(128) },
   ]) {
     const shaped = { ...request, ...bad } as unknown as RosterBridgeFrame;
     expectFailureCode(() => encodeRosterBridgeFrame(shaped), "invalid_frame");
@@ -1699,10 +1707,11 @@ test("the native name frames round-trip through the closed schema", () => {
   }
   // A result fact set is closed: no name, row id, backend, or invented kind.
   for (const outcome of [
-    { kind: "renamed-durable", name: "Renamed row" },
-    { kind: "renamed-durable", rowId: "row-1" },
-    { kind: "renamed-durable", backend: "claude" },
-    { kind: "renamed" },
+    { kind: "renamed", name: "Renamed row" },
+    { kind: "renamed", rowId: "row-1" },
+    { kind: "renamed", backend: "codex" },
+    { kind: "renamed-durable" },
+    { kind: "renamed-in-memory" },
   ]) {
     const frame = {
       type: "rename_native_result",
@@ -1714,27 +1723,31 @@ test("the native name frames round-trip through the closed schema", () => {
   }
 });
 
-test("a host name reaches the owner provider once with the exact fields and re-proof", async () => {
-  const calls: OwnerNativeRenameRequest[] = [];
+test("a Codex rename reaches the owner provider once with the exact fields and re-proof", async () => {
+  const calls: OwnerCodexRenameRequest[] = [];
   const guards: boolean[] = [];
+  let guardAfterReply: (() => boolean) | undefined;
   const h = harness({
-    inventory: fixedSource([ownerRow("row-1", "claude")]),
+    inventory: fixedSource([codexNameRow()]),
     viewerCapabilities: NAME_OFFER,
     owner: namingOwner(async (request, stillAuthorized) => {
       calls.push(request);
       guards.push(stillAuthorized());
-      return { kind: "renamed-durable" };
+      guardAfterReply = stillAuthorized;
+      return { kind: "renamed" };
     }),
   });
   try {
     await h.viewer.hello;
     await h.viewer.subscribe();
     assert.equal(h.viewer.supportsNativeName, true);
-    const result = await h.viewer.renameNativeSession(nameRequest());
-    assert.deepEqual(result, { kind: "owner-result", facts: { kind: "renamed-durable" } });
+    assert.equal(h.viewer.projection.rows[0]?.nativeNameSelection, SELECTION);
+    const result = await h.viewer.renameCodexSession(nameRequest());
+    assert.deepEqual(result, { kind: "owner-result", facts: { kind: "renamed" } });
     assert.deepEqual(calls, [nameRequest()],
-      "the exact owner run, row, recorded native backend, and verbatim caption reach the provider");
+      "the exact owner run, row, selection, backend and verbatim name reach the provider");
     assert.deepEqual(guards, [true], "the provider is handed the owner's live re-proof");
+    assert.equal(guardAfterReply?.(), false, "the guard is not a lease after the operation settles");
     const onViewer = h.viewerSide.frames().map((frame) => frame.type);
     const onOwner = h.ownerSide.frames().map((frame) => frame.type);
     assert.deepEqual(onViewer.filter((type) => type === "rename_native_request"), ["rename_native_request"]);
@@ -1749,17 +1762,17 @@ test("a host name reaches the owner provider once with the exact fields and re-p
   }
 });
 
-test("the owner's four persistence truths are answered distinctly, never collapsed", async () => {
-  for (const kind of ["renamed-durable", "renamed-in-memory", "refused", "unknown"] as const) {
+test("the three Codex outcomes are answered distinctly", async () => {
+  for (const kind of ["renamed", "refused", "unknown"] as const) {
     const h = harness({
-      inventory: fixedSource([ownerRow("row-1", "claude")]),
+      inventory: fixedSource([codexNameRow()]),
       viewerCapabilities: NAME_OFFER,
       owner: namingOwner(async () => ({ kind })),
     });
     try {
       await h.viewer.hello;
       await h.viewer.subscribe();
-      const result = await h.viewer.renameNativeSession(nameRequest());
+      const result = await h.viewer.renameCodexSession(nameRequest());
       assert.deepEqual(result, { kind: "owner-result", facts: { kind } }, `${kind} stays itself`);
     } finally {
       await h.stop();
@@ -1767,12 +1780,14 @@ test("the owner's four persistence truths are answered distinctly, never collaps
   }
 });
 
-test("an owner without a host-name provider never acknowledges it and fails a raw request closed", async () => {
-  // The native CREATE pair is present; only the name provider is missing.
+test("an owner with only a legacy caption handler never acknowledges Codex rename and fails a raw request closed", async () => {
+  let legacyCalls = 0;
+  const legacyWiring = { renameNativeOwnedSession: () => { legacyCalls += 1; } };
   const host = createRosterBridgeHost({
-    inventory: fixedSource([ownerRow("row-1", "claude")]),
+    inventory: fixedSource([codexNameRow()]),
     authorizePeer: () => true,
     ...nativeOwner().owner,
+    ...legacyWiring,
   });
   const ownerSide = new Loopback("owner", "owner-key");
   const viewerSide = new Loopback("viewer", "viewer-key");
@@ -1794,13 +1809,11 @@ test("an owner without a host-name provider never acknowledges it and fails a ra
     ownerSide.deliver(Buffer.from(JSON.stringify({
       type: "rename_native_request",
       requestId: "req-x",
-      hostRunId: OWNER_RUN,
-      rowId: "row-1",
-      backend: "claude",
-      name: "Whatever",
+      ...nameRequest(),
       sequence: 1,
     })));
     await failed;
+    assert.equal(legacyCalls, 0);
   } finally {
     await viewer.stop().catch(() => undefined);
     await host.stopAll().catch(() => undefined);
@@ -1808,32 +1821,30 @@ test("an owner without a host-name provider never acknowledges it and fails a ra
   }
 });
 
-test("a replayed, out-of-order, or second in-flight host name is refused without a second call", async () => {
+test("a second in-flight Codex rename is refused without a second call", async () => {
   let calls = 0;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const h = harness({
-    inventory: fixedSource([ownerRow("row-1", "claude")]),
+    inventory: fixedSource([codexNameRow()]),
     viewerCapabilities: NAME_OFFER,
     owner: namingOwner(async () => {
       calls += 1;
       await gate;
-      return { kind: "renamed-durable" };
+      return { kind: "renamed" };
     }),
   });
   try {
     await h.viewer.hello;
     await h.viewer.subscribe();
-    const first = h.viewer.renameNativeSession(nameRequest());
+    const first = h.viewer.renameCodexSession(nameRequest());
     await settle(2);
     // A second request while the first is in flight never reaches the provider.
-    const second = await h.viewer.renameNativeSession(nameRequest("row-2"));
+    const second = await h.viewer.renameCodexSession(nameRequest("row-2"));
     assert.deepEqual(second, { kind: "not-sent", reason: "busy" });
     assert.equal(calls, 1);
     release();
-    assert.deepEqual(await first, { kind: "owner-result", facts: { kind: "renamed-durable" } });
-    // A replay of the SAME correlation is answered once; the accepted work is never
-    // settled twice with a fabricated refusal.
+    assert.deepEqual(await first, { kind: "owner-result", facts: { kind: "renamed" } });
     const before = h.ownerSide.frames().filter((f) => f.type === "rename_native_result").length;
     assert.equal(before, 1);
     assert.deepEqual(calls, 1);
@@ -1843,14 +1854,14 @@ test("a replayed, out-of-order, or second in-flight host name is refused without
   }
 });
 
-test("a raw out-of-order host name is refused and never reaches the provider", async () => {
-  const calls: OwnerNativeRenameRequest[] = [];
+test("a raw out-of-order Codex rename is refused and never reaches the provider", async () => {
+  const calls: OwnerCodexRenameRequest[] = [];
   const host = createRosterBridgeHost({
-    inventory: fixedSource([ownerRow("row-1", "claude")]),
+    inventory: fixedSource([codexNameRow()]),
     authorizePeer: () => true,
     ...namingOwner(async (request) => {
       calls.push(request);
-      return { kind: "renamed-durable" };
+      return { kind: "renamed" };
     }),
   });
   const ownerSide = new Loopback("owner", "owner-key");
@@ -1863,16 +1874,13 @@ test("a raw out-of-order host name is refused and never reaches the provider", a
     await viewer.hello;
     await viewer.subscribe();
     // Concede one real attempt so the owner's high-water is 1.
-    await viewer.renameNativeSession(nameRequest());
+    await viewer.renameCodexSession(nameRequest());
     await settle(3);
     const resultsBefore = nameResultsOnOwner(ownerSide).length;
     ownerSide.deliver(Buffer.from(JSON.stringify({
       type: "rename_native_request",
       requestId: "req-old",
-      hostRunId: OWNER_RUN,
-      rowId: "row-1",
-      backend: "claude",
-      name: "Stale",
+      ...nameRequest(),
       sequence: 1,
     })));
     await settle(3);
@@ -1887,78 +1895,266 @@ test("a raw out-of-order host name is refused and never reaches the provider", a
   }
 });
 
-test("a host name whose row, backend, or run is no longer observed is never sent", async () => {
-  const push = pushableSource([ownerRow("row-1", "claude")]);
+test("a rename whose row, run, or selection is no longer observed is never sent", async () => {
+  const push = pushableSource([codexNameRow()]);
   const h = harness({
     inventory: push.source,
     viewerCapabilities: NAME_OFFER,
-    owner: namingOwner(async () => ({ kind: "renamed-durable" })),
+    owner: namingOwner(async () => ({ kind: "renamed" })),
   });
   try {
     await h.viewer.hello;
     await h.viewer.subscribe();
     // A row this side never observed.
-    assert.deepEqual(await h.viewer.renameNativeSession(nameRequest("row-9")),
+    assert.deepEqual(await h.viewer.renameCodexSession(nameRequest("row-9")),
       { kind: "not-sent", reason: "target-unavailable" });
-    // A backend the observed row does not report: never inferred from a caption.
-    assert.deepEqual(await h.viewer.renameNativeSession(nameRequest("row-1", { backend: "codex" })),
+    push.push([codexNameRow(NEXT_SELECTION)]);
+    await waitFor(() => h.viewer.projection.rows[0]?.nativeNameSelection === NEXT_SELECTION, "rotation published");
+    assert.deepEqual(await h.viewer.renameCodexSession(nameRequest()),
       { kind: "not-sent", reason: "target-unavailable" });
-    // The owner replaced its run: the old run's row is not a current target.
-    push.push([ownerRow("row-1", "claude")], "owner-run-2");
+    push.push([codexNameRow(NEXT_SELECTION)], "owner-run-2");
     await settle(3);
-    assert.deepEqual(await h.viewer.renameNativeSession(nameRequest("row-1")),
+    assert.deepEqual(await h.viewer.renameCodexSession(nameRequest("row-1", { nativeNameSelection: NEXT_SELECTION })),
       { kind: "not-sent", reason: "target-unavailable" });
-    // And the row's own backend moved out from under the request.
-    push.push([ownerRow("row-1", "codex")], OWNER_RUN);
-    await settle(3);
-    assert.deepEqual(await h.viewer.renameNativeSession(nameRequest("row-1", { backend: "claude" })),
-      { kind: "not-sent", reason: "target-unavailable" });
-    assert.deepEqual(h.ownerSide.frames().filter((f) => f.type === "rename_native_request"), [],
+    assert.deepEqual(h.viewerSide.frames().filter((f) => f.type === "rename_native_request"), [],
       "none of these ever reached the transport");
   } finally {
     await h.stop();
   }
 });
 
-test("a channel that never acknowledged the name lane reports capability-unsupported", async () => {
+test("a caption-era offer keeps native labels but cannot negotiate or send caption writes", async () => {
+  let calls = 0;
   const h = harness({
-    inventory: fixedSource([ownerRow("row-1", "claude")]),
-    viewerCapabilities: NATIVE_OFFER,
-    owner: namingOwner(async () => ({ kind: "renamed-durable" })),
+    inventory: fixedSource([codexNameRow()]),
+    viewerCapabilities: [...NATIVE_OFFER, LEGACY_NAME],
+    owner: namingOwner(async () => { calls += 1; return { kind: "renamed" }; }),
   });
   try {
     await h.viewer.hello;
-    await h.viewer.subscribe();
+    const shown = await h.viewer.subscribe();
+    assert.equal(h.viewer.supportsNative, true);
+    assert.equal(shown.rows[0]?.label, "Row row-1");
+    assert.equal(shown.rows[0]?.nativeNameSelection, undefined);
+    const ack = h.ownerSide.frames().find((f) => f.type === "hello_ack");
+    assert.ok(ack?.type === "hello_ack" && !ack.capabilities.includes(LEGACY_NAME));
     assert.equal(h.viewer.supportsNativeName, false);
-    assert.deepEqual(await h.viewer.renameNativeSession(nameRequest()),
+    assert.deepEqual(await h.viewer.renameCodexSession(nameRequest()),
       { kind: "not-sent", reason: "capability-unsupported" });
     assert.deepEqual(h.viewerSide.frames().filter((f) => f.type === "rename_native_request"), [],
       "no frame exists to send, and the Pi rename is never substituted");
     assert.deepEqual(h.viewerSide.frames().filter((f) => f.type === "rename_request"), []);
+    // A caption-era sender cannot bypass negotiation by sending its old frame.
+    h.ownerSide.deliver(Buffer.from(JSON.stringify({
+      type: "rename_native_request", requestId: "old-caption", hostRunId: OWNER_RUN,
+      rowId: "row-1", backend: "codex", name: "Legacy caption", sequence: 1,
+    })));
+    await h.viewerSide.closed;
+    assert.equal(calls, 0);
   } finally {
     await h.stop();
   }
 });
 
-test("a host name whose reply never arrives is unknown, never \"not sent\"", async () => {
+test("a new viewer down-negotiates with a caption-era owner and sends neither rename shape", async () => {
+  const channel = new Loopback("new-viewer", "viewer-key");
+  const viewer = attachRosterBridgeViewer({ channel, capabilities: NAME_OFFER });
+  try {
+    await waitFor(() => channel.frames().some((f) => f.type === "hello"), "the new viewer offer");
+    const hello = channel.frames().find((f) => f.type === "hello");
+    assert.ok(hello?.type === "hello" && hello.capabilities.includes(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY));
+    assert.ok(!hello.capabilities.includes(LEGACY_NAME));
+    // This older owner knows native rows and the old caption capability, not
+    // the new one. It acknowledges only the intersection of capabilities.
+    channel.deliver(encodeRosterBridgeFrame({
+      ...hello, type: "hello_ack", capabilities: [ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_NATIVE_CAPABILITY],
+    }));
+    await viewer.hello;
+    const current = viewer.subscribe();
+    for (const frame of snapshotFrames({
+      subscriptionId: await liveSubscriptionId(channel), transferId: "legacy-owner", revision: 1,
+      rows: [codexNameRow()], backendOnRows: true, nativeCliTargets: [CODEX_TARGET],
+    })) channel.deliver(frame);
+    assert.equal((await current).rows[0]?.label, "Row row-1");
+    assert.deepEqual(await viewer.renameCodexSession(nameRequest()), { kind: "not-sent", reason: "capability-unsupported" });
+    assert.ok(!channel.frames().some(({ type }) => type === "rename_request" || type === "rename_native_request"));
+  } finally {
+    await channel.close();
+    await viewer.stop().catch(() => undefined);
+  }
+});
+
+test("a rename queued behind another write re-proves the rotated selection before sending", async () => {
+  const push = pushableSource([codexNameRow()]);
   const h = harness({
-    inventory: fixedSource([ownerRow("row-1", "claude")]),
+    inventory: push.source,
     viewerCapabilities: NAME_OFFER,
-    bounds: { renameResultTimeoutMs: 20 },
+    owner: namingOwner(async () => ({ kind: "renamed" })),
+  });
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  const send = h.viewerSide.send.bind(h.viewerSide);
+  let writeHeld = false;
+  h.viewerSide.send = async (bytes) => {
+    await send(bytes);
+    if (decodeRosterBridgeFrame(bytes).type === "create_native_request") {
+      writeHeld = true;
+      await delayed;
+    }
+  };
+  try {
+    await h.viewer.hello;
+    await h.viewer.subscribe();
+    const previous = h.viewer.createNativeSession({
+      hostRunId: OWNER_RUN, workspace: "/srv/synthetic", backend: "codex", targetId: CODEX_TARGET.id,
+    });
+    await waitFor(() => writeHeld, "the viewer send slot is held");
+    const pending = h.viewer.renameCodexSession(nameRequest());
+    push.push([codexNameRow(NEXT_SELECTION)]);
+    await waitFor(() => h.viewer.projection.rows[0]?.nativeNameSelection === NEXT_SELECTION, "rotation published");
+    release();
+    await previous;
+    assert.deepEqual(await pending, { kind: "not-sent", reason: "target-unavailable" });
+    assert.ok(!h.viewerSide.attemptedFrames().some((f) => f.type === "rename_native_request"));
+  } finally {
+    release();
+    await h.stop();
+  }
+});
+
+test("a Codex rename whose reply never arrives is unknown, never \"not sent\"", async () => {
+  let release!: (facts: OwnerCodexRenameFacts) => void;
+  const delayed = new Promise<OwnerCodexRenameFacts>((resolve) => { release = resolve; });
+  const h = harness({
+    inventory: fixedSource([codexNameRow()]),
+    viewerCapabilities: NAME_OFFER,
+    viewerBounds: { renameResultTimeoutMs: 20 },
     owner: {
       ...nativeOwner().owner,
-      // The owner accepts and never answers: the caption may still be applied.
-      renameNativeOwnedSession: () => new Promise<OwnerNativeRenameFacts>(() => undefined),
+      renameCodexOwnedSession: () => delayed,
     },
   });
   try {
     await h.viewer.hello;
     await h.viewer.subscribe();
-    assert.deepEqual(await h.viewer.renameNativeSession(nameRequest()), { kind: "unknown" });
+    let done = false;
+    const pending = h.viewer.renameCodexSession(nameRequest()).finally(() => { done = true; });
+    await waitFor(() => done, "the rename result deadline");
+    assert.deepEqual(await pending, { kind: "unknown" });
     // Nothing is replayed after the uncertainty.
     assert.deepEqual(h.viewerSide.frames().filter((f) => f.type === "rename_native_request").length, 1);
   } finally {
+    release({ kind: "unknown" });
     await h.stop();
+  }
+});
+
+test("Codex selection is optional, strict, and absent from other projected rows", () => {
+  const options = { backend: true, nativeNameSelection: true };
+  const codex = toRemoteSessionMetadata(codexNameRow(), options);
+  assert.deepEqual(parseRemoteSessionMetadata(codex), codex);
+  assert.equal(toRemoteSessionMetadata(ownerRow("row-1", "codex"), options).nativeNameSelection, undefined);
+  for (const backend of ["claude", "pi", undefined] as const) {
+    const row = { ...ownerRow("row-1", backend), nativeNameSelection: SELECTION };
+    assert.equal(toRemoteSessionMetadata(row, options).nativeNameSelection, undefined);
+    assert.equal(parseRemoteSessionMetadata({ ...codex, backend }), null);
+  }
+  assert.equal(parseRemoteSessionMetadata({ ...codex, nativeNameSelection: null }), null);
+  assert.equal(parseRemoteSessionMetadata({ ...codex, nativeNameSelection: SELECTION.toUpperCase() }), null);
+  assert.equal(parseRemoteSessionMetadata({ ...codex, threadId: NEXT_SELECTION }), null);
+});
+
+test("a viewer rejects selections that were not negotiated without staging the page", async () => {
+  const r = rawViewer([ROSTER_BRIDGE_REQUIRED_CAPABILITY, ROSTER_BRIDGE_NATIVE_CAPABILITY]);
+  try {
+    await r.viewer.hello;
+    const attempt = r.viewer.subscribe();
+    const { frames } = buildRosterBridgeTransfer({
+      subscriptionId: await liveSubscriptionId(r.channel), transferId: "transfer-unasked", hostRunId: OWNER_RUN,
+      revision: 1, rows: [toRemoteSessionMetadata(codexNameRow(), { backend: true, nativeNameSelection: true })],
+      nativeCliTargets: [CODEX_TARGET],
+    });
+    for (const frame of frames) r.channel.deliver(frame);
+    await assert.rejects(attempt);
+    assert.notEqual(r.viewer.projection.state, "current");
+    assert.deepEqual(r.viewer.projection.rows, []);
+    await r.channel.closed;
+  } finally {
+    await r.viewer.stop().catch(() => undefined);
+  }
+});
+
+test("owner refuses a stale selection even before a rotated snapshot is published", async () => {
+  const push = pushableSource([codexNameRow()]);
+  let release!: (catalog: readonly RemoteNativeCliTarget[]) => void;
+  const delayed = new Promise<readonly RemoteNativeCliTarget[]>((resolve) => { release = resolve; });
+  let probes = 0;
+  let calls = 0;
+  const h = harness({
+    inventory: push.source,
+    viewerCapabilities: NAME_OFFER,
+    owner: {
+      ...namingOwner(async () => { calls += 1; return { kind: "renamed" }; }),
+      nativeCliTargets: () => ++probes === 1 ? [CODEX_TARGET] : delayed,
+    },
+  });
+  try {
+    await h.viewer.hello;
+    await h.viewer.subscribe();
+    push.push([codexNameRow(NEXT_SELECTION)]);
+    assert.equal(h.viewer.projection.rows[0]?.nativeNameSelection, SELECTION);
+    assert.deepEqual(await h.viewer.renameCodexSession(nameRequest()),
+      { kind: "owner-result", facts: { kind: "refused" } });
+    assert.equal(calls, 0, "the owner compared its newest observation before invoking the provider");
+  } finally {
+    release([CODEX_TARGET]);
+    await h.stop();
+  }
+});
+
+test("owner guard fails at the write edge after selection rotation or grant revocation", async () => {
+  for (const lose of ["selection", "grant"] as const) {
+    const push = pushableSource([codexNameRow()]);
+    let grant = true;
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    let entered = false;
+    let guardResult: boolean | undefined;
+    let writes = 0;
+    const h = harness({
+      inventory: push.source,
+      viewerCapabilities: NAME_OFFER,
+      owner: {
+        ...namingOwner(async (_request, stillAuthorized) => {
+          entered = true;
+          await delayed;
+          guardResult = stillAuthorized();
+          if (!guardResult) return { kind: "refused" };
+          writes += 1;
+          return { kind: "renamed" };
+        }),
+        authorizePeer: () => grant,
+      },
+    });
+    try {
+      await h.viewer.hello;
+      await h.viewer.subscribe();
+      const pending = h.viewer.renameCodexSession(nameRequest());
+      await waitFor(() => entered, "handler awaiting its provider write");
+      if (lose === "selection") {
+        push.push([codexNameRow(NEXT_SELECTION)]);
+        await waitFor(() => h.viewer.projection.rows[0]?.nativeNameSelection === NEXT_SELECTION, "rotation published");
+      } else grant = false;
+      release();
+      await waitFor(() => guardResult !== undefined, "the handler checked its write-edge guard");
+      assert.equal(guardResult, false);
+      if (lose === "grant") await h.viewer.stop();
+      assert.deepEqual(await pending, { kind: "unknown" });
+      assert.equal(writes, 0);
+    } finally {
+      release();
+      await h.stop();
+    }
   }
 });
 

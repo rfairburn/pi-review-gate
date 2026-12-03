@@ -153,8 +153,9 @@ export class FakeCodexAppServer {
    * between a listing and a per-thread request), return `"fail"` to answer this
    * one request with a JSON-RPC error, `"ignore"` to never answer it, or
    * `{ raw }` to answer it with exactly that (possibly undecodable) result.
+   * A test returning `"ignore"` can retain `reply` to manually release that response.
    */
-  onRequest: ((method: string, params: Record<string, unknown>) => FakeRequestOverride | void) | null = null;
+  onRequest: ((method: string, params: Record<string, unknown>, reply: (result: unknown) => void) => FakeRequestOverride | void) | null = null;
 
   constructor(options: FakeCodexServerOptions = {}) {
     this.#options = options;
@@ -452,7 +453,7 @@ export class FakeCodexAppServer {
       return;
     }
 
-    const hooked = this.onRequest?.(method, params);
+    const hooked = this.onRequest?.(method, params, (result) => this.#send(client, id, result));
     const fail = this.#failures.get(method) ?? 0;
     if (hooked === "fail") {
       this.#send(client, id, null, { code: -32603, message: `${FAKE_MARKER} refused at ${FAKE_MARKER}/path` });

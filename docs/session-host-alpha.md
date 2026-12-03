@@ -633,7 +633,7 @@ choices belong to the destination currently selected on the **Host** line and ar
 filtered by its current availability: a Local choice offers only the kinds this
 host's own launch probe finds startable, and a remote choice offers only what that
 owner's freshly probed catalog reports (see
-[Remote native create and host row name](#remote-native-create-and-host-row-name)).
+[Remote native create and provider names](#remote-native-create-and-provider-names)).
 An offered choice is an observation, not a grant: the destination still
 revalidates it at submission, and a kind that became unavailable in between is
 refused. An explicit native choice is never reinterpreted for another destination
@@ -829,8 +829,8 @@ Longer context grants no additional tool or role authority. See
 [Security model](security-model.md#session-host-status-ipc) for
 temporary-payload privacy and ownership boundaries.
 
-**A Claude Code or Codex CLI child** is the provider's genuine interactive TUI,
-started exactly like a New-form native row, without substituting the project's
+**A Claude Code or Codex CLI child** uses the same genuine interactive TUI and
+native configuration as a New-form row, without substituting the project's
 headless print, `exec`, SDK, or worker RPC routes. Its initial request uses the
 file-backed startup path: the host stages the exact original prompt losslessly in a private
 temporary file it owns — one JSON array of string fragments, one fragment per line
@@ -853,27 +853,30 @@ identity, size, digest, and ancestry; an unknown, modified, replaced, or foreign
 entry is preserved. Once the row has settled the file is gone, so a later provider
 resume whose history still names that path does not mean the file was kept.
 
-Titles follow each provider's normal handling. Claude Code receives the exact title
-as its documented `--name=<title>` option and persists it as its own session name.
-Codex CLI has no native title option, so the full supplied title becomes the row's
-host-side caption — the same caption `E` sets, stored with the row's remembered
-slot and restored after a restart — and is never sent to Codex as a conversation
-rename. A startup caption accepts the full `SessionSpawn` title bound of 1024 UTF-8
-bytes without trimming or clipping; the manual `E` rule (one trimmed line of at
-most 80 characters) is unchanged. Where a sidebar card or a paired viewer's row
-label cannot show a long caption, it shows a bounded display projection that is
-visibly ellipsized; that projection is not a second stored caption, and the full
-caption is what is kept and restored.
+Native startup titles use the existing 1024 UTF-8 byte request bound and go
+unchanged to the provider. Claude Code receives the title as the attached
+`--name=<title>` option; Claude may normalize or truncate it. Codex CLI has no
+native title flag. Before its TUI starts, a separate connector to this launch's
+private App Server creates one new durable thread with paginated history, names
+it, and verifies the name and exact thread and workspace with a read-back. The
+connector closes before the TUI resumes that exact thread with the single staged
+prompt instruction. No turn is sent by the preparation connector. If preparation
+cannot be confirmed, no unnamed or different thread is started as a fallback, and
+nothing is retried. A failed preparation can still have created a provider thread;
+it is not adopted or deleted by the host. A sidebar name appears only from the
+proved conversation's own provider metadata, never from the requested title as a
+host caption. See the [provider compatibility observations](native-sidebar-agents.md#sources).
 
 The tool's title-width suggestion is a host-computed snapshot of the sidebar
 title area in the visible layout when that reporter child was launched; it is
 advisory and may become stale after a resize. Ordinary launch, New-session, and
 saved-conversation behavior is unchanged.
 
-The sidebar name comes from the observed native conversation metadata (the
-stored native name or Pi's native first-user-message fallback). Until that
-metadata is observed, the row reports that the session name is unavailable
-rather than inventing a user label. A Local New's Workspace field uses Pi's
+A Pi sidebar name comes from Pi's observed conversation metadata (its stored name
+or native first-user-message fallback). Until that metadata is observed, the row
+reports that its session name is unavailable. A Claude or Codex row shows the
+proved provider name or the provider label instead; it keeps no host name history.
+A Local New's Workspace field uses Pi's
 native path completion, with relative suggestions rooted at the host startup
 working directory; this does not select that directory as the workspace. A New
 form whose Host line names a destination keeps plain owner-interpreted text
@@ -1127,7 +1130,7 @@ A native row is deliberately a plain provider child rather than a Pi child:
   destination, the same line offers only what that owner advertises — never this
   host's own choices, and never a blend — and submitting sends one native
   owner-create request instead of a Pi one (see
-  [Remote native create and host row name](#remote-native-create-and-host-row-name)).
+  [Remote native create and provider names](#remote-native-create-and-provider-names)).
   An owner that offers no native kind draws no Provider line at all and keeps its
   ordinary Pi-only behavior. The Saved picker and the standalone launchers keep
   creating Pi sessions unchanged, and a native row contributes nothing to the
@@ -1146,18 +1149,16 @@ A native row is deliberately a plain provider child rather than a Pi child:
 - Each new session selects its native kind again: the chosen kind's executable,
   arguments, and environment are not persisted, so a later form cannot silently
   reuse them.
-- A remembered native row keeps its own backend, workspace, and caption and is
-  restored at host startup when its exact provider conversation can be verified;
-  a row remembered with a legacy configured worker target restores as that
-  backend's normal native setup (see
+- A remembered native row keeps its backend and workspace and is restored at host
+  startup when its exact provider conversation can be verified. A restored row
+  starts with its provider label, not a remembered name; a valid legacy roster
+  slot's `displayName` is ignored. A legacy configured worker target restores as
+  that backend's normal native setup (see
   [Restart restoration of native rows](native-sidebar-agents.md#restart-restoration-of-native-rows)).
-  A row that cannot be restored returns as a truthful **unavailable placeholder**
-  titled `<caption or Provider> (unavailable)`, where the title carries the row's
-  caption when one was set and the provider label otherwise — it is never
-  restarted as a Pi row and never bound to an arbitrary recent provider
-  conversation. Rename, saved-conversation open, and exited-row resume are unavailable
-  for a native row, because they are Pi APIs; resume happens in-pane through the
-  provider's own control.
+  A row that cannot be restored returns as `<Provider> (unavailable)`, never as a
+  Pi row or bound to an arbitrary provider conversation. Pi rename, Saved-picker
+  open, and exited-row resume do not apply to native rows. In a live native row,
+  resume happens through the provider's in-pane control.
 
 Provider-by-provider capability evidence and a safe owned staging tryout are on
 [Native Claude Code and Codex sessions](native-sidebar-agents.md).
@@ -1939,15 +1940,13 @@ prompted `roster-session-spawn-v1` exchange that `SessionSpawn` uses for a paire
 `host` (see [Starting and owning sessions](#starting-and-owning-sessions)); that
 exchange never implies blank or native New support.
 
-### Remote native create and host row name
+### Remote native create and provider names
 
-Two **independent** optional capabilities extend that same paired roster channel:
-`roster-native-v1` starts a native row on the owner, and `roster-native-name-v1`
-renames one of the owner's native rows. Each is acknowledged only when the owner
-really holds the matching provider, and one never implies the other: an owner can
-start native rows and still refuse to name them. An unnegotiated peer sees the
-pre-native wire schema exactly as before, and neither lane adds a listener, queue,
-replay cache, registry, permission kind, or stored state.
+The paired roster channel uses `roster-native-v1` for native owner create and
+backend metadata. The additional `roster-codex-rename-v1` capability is only for
+verified provider-thread rename on the owner; native create does not imply it.
+The legacy `roster-native-name-v1` caption capability is neither offered nor
+acknowledged. These lanes add no listener, permission kind, or stored name.
 
 **Starting a native row on an owner.** The New form's **Provider** line is scoped to
 the destination selected on the **Host** line. A Local choice offers the native
@@ -1994,27 +1993,25 @@ choices until its refresh settles. If an Android refresh cannot start because th
 channel is busy, Android may still show the last complete probed catalog; that is
 an observation, not a promise of admission, and the owner revalidates any create.
 
-**Naming one of the owner's native rows.** A native row's host-side name is a
-different operation from renaming a Pi conversation, and the two never share a
-request. The sidebar offers it only for a row the owner itself reported as native:
-the backend travels as typed roster metadata from the owner, and nothing is ever
-inferred from a caption, a label, a missing status, or this host's local
-configuration. `e` on such a row opens the same shared Edit form, and the request
-carries only the exact owner run, the row id, the observed backend, and the bounded
-replacement caption — no Pi conversation id, session id, or title. The owner applies
-its own existing rename rule to its own row and answers with one of four distinct
-truths: renamed and saved, renamed for this run only, refused, or unknown. The
-requester states each of those separately and never claims a saved name for a
-temporary one, never edits its own caption in advance, and never falls back to the
-Pi rename, a local mutation, or a reconnect. An unknown answer stays
-`UNCERTAIN: the host may have renamed that row; verify its current name before
-retrying` and is never retried automatically. A row the owner never reported as
-native, an owner that did not acknowledge this lane, a row, backend, or run that
-moved while the form was open, and a lost reply are each refused or reported
-truthfully, and none of them reaches a Pi rename.
+**Naming one of the owner's native rows.** The sidebar uses the backend the
+owner reported, never a guess from the label or a missing status. For Claude,
+`E` shows the owner's current row name and read-only `/rename` guidance. Escape
+closes the guide; it sends no rename request and injects no input into the row.
 
-**What this scope does not claim.** These two lanes are transport and UI, not
-provider acceptance. Remote typing into a native row already exists on its own
+For Codex, `E` requires a current written row with an opaque name-selection
+value supplied by an owner that negotiated `roster-codex-rename-v1`. The request
+binds the exact paired destination, owner run, row, backend, and opaque selection
+with the requested name. No provider thread ID crosses the network. The owner
+rechecks authorization and selection, sends at most one exact-thread rename to
+that row's private backend, and confirms only a matching provider read-back.
+Confirmation is not a statement about disk durability. The row label follows
+ordinary authoritative provider observation, not the edit draft or its reply.
+A stale or replaced selection cannot retarget the write. An uncertain result
+means the name may already have changed: check it before retrying. There is no
+automatic resend, reconnect, local caption, or fallback to Pi rename.
+
+**What this scope does not claim.** The transport and UI fixtures do not establish
+live provider acceptance. Remote typing into a native row already exists on its own
 authenticated, consented, host-mediated lane — `native-input-cli-v1` delivers an
 authorized viewer's keys, canonical mouse packets, and whole pastes to that row's
 PTY raw, exactly as the owner's own Main types them, and a hosted provider TEXT
@@ -2185,7 +2182,7 @@ different host invalidates an earlier native choice; it is refused, never silent
 turned into Pi. A fresher catalog comes only from the existing roster resync on the
 current connection, never from an automatic connect, and the owner still
 revalidates every request. See
-[Remote native create and host row name](#remote-native-create-and-host-row-name).
+[Remote native create and provider names](#remote-native-create-and-provider-names).
 
 **Open terminal.** A roster revision alone does not retire the session card's
 committed Open terminal action. Its first tap can start the existing opening
@@ -2547,7 +2544,7 @@ and the held Escape's repeat/release neither hides the roster nor reaches the
 child as native input. A form can also be abandoned while a launch/rename result
 is pending; that changes UI ownership only and does not stop or roll back the
 backend operation, and its late result still cannot take over a later-opened or
-dismissed pane. The Edit form is available with `e` while a row with observed
+dismissed pane. The Pi Edit form is available with `e` while a Pi row with observed
 native metadata is highlighted. It shows the current native name for reference
 and starts with a separate empty **New name** field; the existing name is never
 prefilled or treated as an editable draft. Submitting sends a persisted rename
@@ -2559,7 +2556,7 @@ not bubble into the roster hide, but a fresh roster Escape still hides. Editing
 never activates the row, routes input to it, pauses or stops its child, or
 changes the active input owner.
 
-The same `e` interaction is available on an authorized remote session row when
+The same `e` interaction is available on an authorized remote Pi row when
 its owner supports remote renaming and its current native identity is observed.
 It shows the owner's current name for reference and uses the same separate **New
 name** field and submit/cancel keys. The request names that exact destination,
@@ -2574,6 +2571,9 @@ submission changes no name. Abandoning a submitted form does not roll back owner
 work, and its late reply cannot take over another form or change selection or
 focus. Renaming does not recreate, resume, restart, or move the session or
 change its workspace, conversation identity, or active work.
+
+On a Claude or Codex row, `E` instead follows the
+[provider-specific naming rules](native-sidebar-agents.md#what-shipped).
 
 Both forms show the effective native keybindings; the external-editor action
 temporarily hands the real terminal to the shared native Pi agent directory's
@@ -2719,8 +2719,8 @@ leaves that channel unknown, with prior positive tokens retained. Replacement
 controller emptiness is not evidence about a retired owner, and legacy registry
 entries without a retained census callback remain unknown. This intentionally
 conservative recovery repairs only cases the old owner can prove; it does not
-establish the historical onset or cause of any earlier unknown status. Native
-names may use Pi's first-user-message fallback when there is no stored title.
+establish the historical onset or cause of any earlier unknown status. Pi names
+may use Pi's first-user-message fallback when there is no stored title.
 The sidebar does not monitor or coordinate reviewers, workers, or their
 children, and does not display tool arguments, question text, transcripts, or
 secrets. Status stays unknown until it is observed; an unavailable reporter,

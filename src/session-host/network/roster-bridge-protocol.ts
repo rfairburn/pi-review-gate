@@ -124,14 +124,14 @@ import {
 import {
   isNativeCliBackend,
   isNativeCliTargetId,
-  isNativeDisplayName,
   type NativeCliBackend,
 } from "../session-backend";
 import {
-  isOwnerNativeRenameFacts,
+  isOwnerCodexRenameFacts,
+  isOwnerCodexRenameRequest,
   isOwnerRenameFacts,
-  type OwnerNativeRenameFacts,
-  type OwnerNativeRenameRequest,
+  type OwnerCodexRenameFacts,
+  type OwnerCodexRenameRequest,
   type OwnerRenameFacts,
   type OwnerRenameRequest,
 } from "./peer-rename";
@@ -238,24 +238,12 @@ export const ROSTER_BRIDGE_ROSTER_SLOT_CAPABILITY = "roster-slot-v1";
  */
 export const ROSTER_BRIDGE_NATIVE_CAPABILITY = "roster-native-v1";
 /**
- * Optional capability for the owner's separate HOST ROW NAME exchange
- * (`rename_native_request` / `rename_native_result`). It states only that this
- * owner really holds a native host-name provider ALONGSIDE the native create
- * provider and target catalog of {@link ROSTER_BRIDGE_NATIVE_CAPABILITY}; it is
- * protocol support only, never authority, never a grant, and never a claim that a
- * given row may be named by a given peer. Every request is still authorized,
- * run-checked, row- and backend-checked against the owner's OWN inventory, and
- * re-proved by that owner immediately before it mutates anything.
- *
- * It is negotiated SEPARATELY from the native create lane on purpose: an owner may
- * advertise and launch native targets while never accepting a remote caption, and
- * a channel that did not negotiate it represents no native name frame at all, so
- * an older or capability-narrower peer sees exactly the lane it negotiated. It
- * never changes what {@link ROSTER_BRIDGE_NATIVE_CAPABILITY} means, and the
- * separate Pi conversation rename exchange keeps its own capability and its
- * unchanged semantics.
+ * Optional exact Codex conversation rename, alongside the native row/backend
+ * lane. Only this capability carries `nativeNameSelection` on eligible rows or
+ * permits native rename frames. The retired `roster-native-name-v1` caption
+ * capability is neither offered nor acknowledged. Pi rename is independent.
  */
-export const ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY = "roster-native-name-v1";
+export const ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY = "roster-codex-rename-v1";
 /**
  * Optional capability for one extra OPTIONAL row field: the owner row's own
  * per-category NATIVE STATUS APPLICABILITY declaration (#277 native status slice).
@@ -760,20 +748,10 @@ export interface RosterBridgeRenameResultFrame {
 }
 
 /**
- * One owner-routed HOST ROW NAME of exactly one row of one run.
- *
- * It names this owner's exact run, one exact row of that run, the native backend
- * this side last OBSERVED on that row, the replacement caption, and this channel's
- * strictly increasing attempt number. It is NOT the Pi rename frame: no native
- * conversation id or epoch is expressible here, because a native CLI row has no
- * conversation identity to fence. The backend is checked by the host's own closed
- * native rule and the caption by its shared native display-name rule, so this lane
- * can never carry a caption the owner would refuse to store or address a row it
- * cannot name. Nothing else rides along: no workspace, path, saved-session file,
- * agent directory, alias, host, endpoint, selection, viewer, payload, error,
- * command, executable, argument, or environment value, and no previous name.
+ * One owner-routed Codex rename of the exact observed run/row/opaque selection.
+ * There is no provider thread id, path, previous name, or owner text on this lane.
  */
-export interface RosterBridgeNativeRenameRequestFrame extends OwnerNativeRenameRequest {
+export interface RosterBridgeNativeRenameRequestFrame extends OwnerCodexRenameRequest {
   readonly type: "rename_native_request";
   /** This requester's fresh, unpredictable correlation id. */
   readonly requestId: string;
@@ -782,16 +760,13 @@ export interface RosterBridgeNativeRenameRequestFrame extends OwnerNativeRenameR
 }
 
 /**
- * One fixed owner answer for exactly one host-name request id. The fact set is
- * closed and never carries a name, a row id, a backend, or any owner text: a named
- * row becomes visible through the next complete authoritative roster snapshot only.
- * The two success kinds are the owner's own per-operation persistence truth and are
- * never collapsed into one another.
+ * One fixed result for exactly one Codex rename request. No contents of the
+ * provider response are relayed; a changed label arrives only via roster.
  */
 export interface RosterBridgeNativeRenameResultFrame {
   readonly type: "rename_native_result";
   readonly requestId: string;
-  readonly outcome: OwnerNativeRenameFacts;
+  readonly outcome: OwnerCodexRenameFacts;
 }
 
 /**
@@ -1105,7 +1080,7 @@ const FRAME_KEYS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze(
   ]),
   rename_result: new Set(["type", "requestId", "outcome"]),
   rename_native_request: new Set([
-    "type", "requestId", "hostRunId", "rowId", "backend", "name", "sequence",
+    "type", "requestId", "hostRunId", "rowId", "backend", "nativeNameSelection", "name", "sequence",
   ]),
   rename_native_result: new Set(["type", "requestId", "outcome"]),
   saved_list_request: new Set(["type", "requestId", "hostRunId", "query", "offset", "count", "sequence"]),
@@ -1157,7 +1132,7 @@ const REQUIRED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = Object.free
     "requestId", "hostRunId", "rowId", "expectedSessionId", "expectedSessionEpoch", "name", "sequence",
   ]),
   rename_result: new Set(["requestId", "outcome"]),
-  rename_native_request: new Set(["requestId", "hostRunId", "rowId", "backend", "name", "sequence"]),
+  rename_native_request: new Set(["requestId", "hostRunId", "rowId", "backend", "nativeNameSelection", "name", "sequence"]),
   rename_native_result: new Set(["requestId", "outcome"]),
   saved_list_request: new Set(["requestId", "hostRunId", "query", "offset", "count", "sequence"]),
   saved_search_request: new Set(["requestId", "hostRunId", "catalogId", "query", "offset", "count", "sequence"]),
@@ -1891,11 +1866,7 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
       readIdentifier(frame.requestId, bounds.maxIdentifierBytes);
       readIdentifier(frame.hostRunId, bounds.maxIdentifierBytes);
       readIdentifier(frame.rowId, bounds.maxIdentifierBytes);
-      // The backend is the owner's own closed native identity and the caption is
-      // its shared native display-name rule: an unknown backend or an unusable
-      // caption is a bad frame, never a candidate for a default or a rewrite.
-      if (!isNativeCliBackend(frame.backend)) fail("invalid_frame");
-      if (!isNativeDisplayName(frame.name)) fail("invalid_frame");
+      if (!isOwnerCodexRenameRequest(frame)) fail("invalid_frame");
       // The anti-replay scalar must be a positive safe integer; the per-channel
       // high-water comparison itself belongs to the two endpoints.
       if (!Number.isSafeInteger(frame.sequence) || frame.sequence < 1) fail("invalid_frame");
@@ -1905,7 +1876,7 @@ function validateFrame(frame: RosterBridgeFrame, bounds: RosterBridgeBounds): Ro
       readIdentifier(frame.requestId, bounds.maxIdentifierBytes);
       // The fact boundary is closed: one fixed kind, and never a name, a row id, a
       // backend, or owner text.
-      if (!isOwnerNativeRenameFacts(frame.outcome)) fail("invalid_frame");
+      if (!isOwnerCodexRenameFacts(frame.outcome)) fail("invalid_frame");
       return frame;
     }
     case "saved_list_request":
@@ -2206,20 +2177,15 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
       });
     }
     case "rename_native_request": {
-      const backend = ownField(record, "backend");
-      const name = ownField(record, "name");
-      // Both are validated by the host's own closed native rules: an unknown
-      // backend or an unusable caption is refused here, so no endpoint can be
-      // handed a row or a name this protocol cannot state exactly.
-      if (!isNativeCliBackend(backend)) fail("bad_frame");
-      if (!isNativeDisplayName(name)) fail("bad_frame");
+      if (!isOwnerCodexRenameRequest(record)) fail("bad_frame");
       return Object.freeze({
         type,
         requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
         hostRunId: readIdentifier(ownField(record, "hostRunId"), bounds.maxIdentifierBytes),
         rowId: readIdentifier(ownField(record, "rowId"), bounds.maxIdentifierBytes),
-        backend,
-        name,
+        backend: record.backend,
+        nativeNameSelection: record.nativeNameSelection,
+        name: record.name,
         sequence: readInteger(ownField(record, "sequence"), 1, Number.MAX_SAFE_INTEGER),
       });
     }
@@ -2227,7 +2193,7 @@ function buildFrame(record: Record<string, unknown>, bounds: RosterBridgeBounds)
       const outcome = ownField(record, "outcome");
       // Closed like the Pi rename's: one fixed kind and nothing else. A reported
       // name, row id, backend, native tuple, or owner text cannot ride along.
-      if (!isOwnerNativeRenameFacts(outcome)) fail("bad_frame");
+      if (!isOwnerCodexRenameFacts(outcome)) fail("bad_frame");
       return Object.freeze({
         type,
         requestId: readIdentifier(ownField(record, "requestId"), bounds.maxIdentifierBytes),
@@ -2407,9 +2373,10 @@ export function reviewRosterBridgeHelloAck(
   for (const capability of ack.capabilities) {
     if (!offered.capabilities.includes(capability)) return { ok: false, code: "protocol_violation" };
   }
-  // Availability only describes the native lane's catalog, so it can never be
-  // acknowledged on its own: that would describe a catalog that cannot exist here.
-  if (ack.capabilities.includes(ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY)
+  // Availability depends on the native catalog; Codex rename depends on the
+  // native row/backend field. Neither can be acknowledged alone.
+  if ((ack.capabilities.includes(ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY)
+    || ack.capabilities.includes(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY))
     && !ack.capabilities.includes(ROSTER_BRIDGE_NATIVE_CAPABILITY)) {
     return { ok: false, code: "protocol_violation" };
   }

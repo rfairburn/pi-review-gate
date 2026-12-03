@@ -1,30 +1,13 @@
-/**
- * Production Main + sidebar coverage for the separate native HOST ROW NAME lane
- * reached through the EXISTING shared Edit form (issue #277 network slice).
- *
- * A coordinator fake stands in for the network; the manager, sidebar, writer
- * receipts, and action routing are the real ones. What is pinned down:
- * - a remote row the owner TYPES with a native CLI backend is named through the
- *   same shared Edit form, and its submission names the exact owner run, row,
- *   OBSERVED backend, and bounded caption — never a Pi conversation tuple;
- * - a Pi remote row keeps its exact existing tuple-shaped request;
- * - the two intents are never both eligible for the same drawn card, and no
- *   backend is ever inferred from a caption or a missing status;
- * - an owner that does not report the separate native-name capability is refused
- *   truthfully, and neither a Pi rename, a local caption write, nor a reconnect
- *   is substituted;
- * - the owner's four persistence truths stay distinct here, and this side never
- *   claims a saved caption or optimistically rewrites the row's label.
- */
+/** Main/sidebar #903 coverage: real writer receipts and routing, synthetic peer. */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { RemoteSessionMetadata } from "../src/session-host/network/roster-metadata";
 import type {
-  OwnerNativeRenameFacts,
-  OwnerNativeRenameRequest,
-  PeerNativeRenameResult,
+  OwnerCodexRenameFacts,
+  PeerCodexRenameTarget,
+  PeerCodexRenameResult,
   PeerRenameController,
   PeerRenameOptions,
   PeerRenameResult,
@@ -41,28 +24,50 @@ import { NATIVE_PANE_START } from "./helpers/session-host-native-roster-witness"
 
 const NATIVE_ROW_ID = "native-1";
 const PI_ROW_ID = "pi-1";
+const SELECTION_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const SELECTION_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const ESCAPE = "\x1b";
+
+function gate<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function codexRow(selection?: string): RemoteSessionMetadata {
+  return remoteRosterRow({
+    id: NATIVE_ROW_ID, label: "Native owner row", backend: "codex", nativeSession: null,
+    ...(selection === undefined ? {} : { nativeNameSelection: selection }),
+  });
+}
 
 class NamePeer extends FakePeerCoordinator {
   readonly piRequests: PeerRenameTarget[] = [];
-  readonly nativeRequests: OwnerNativeRenameRequest[] = [];
+  readonly nativeRequests: PeerCodexRenameTarget[] = [];
+  readonly attempts: PeerCodexRenameTarget[] = [];
+  legacyCalls = 0;
+  beforeSend?: () => Promise<void>;
   piHandler: (target: PeerRenameTarget) => Promise<PeerRenameResult> = async () => ({
     kind: "owner-result", facts: { kind: "renamed" },
   });
 
-  nativeHandler: (request: OwnerNativeRenameRequest) => Promise<PeerNativeRenameResult> = async () => ({
-    kind: "owner-result", facts: { kind: "renamed-durable" },
+  nativeHandler: (request: PeerCodexRenameTarget) => Promise<PeerCodexRenameResult> = async () => ({
+    kind: "owner-result", facts: { kind: "renamed" },
   });
 
-  readonly ownerRename: PeerRenameController = {
+  readonly ownerRename: PeerRenameController & { renameNativeSession(): Promise<never> } = {
     renameSession: async (target: PeerRenameTarget, options?: PeerRenameOptions) => {
       if (options?.stillCurrent?.() !== true) return { kind: "not-sent", reason: "target-unavailable" };
       this.piRequests.push(target);
       return this.piHandler(target);
     },
-    renameNativeSession: async (
-      request: OwnerNativeRenameRequest,
-      options?: PeerRenameOptions,
-    ) => {
+    renameNativeSession: async () => {
+      this.legacyCalls += 1;
+      throw new Error("legacy caption lane must never be called");
+    },
+    renameCodexSession: async (request, options) => {
+      this.attempts.push(request);
+      await this.beforeSend?.();
       if (options?.stillCurrent?.() !== true) return { kind: "not-sent", reason: "target-unavailable" };
       this.nativeRequests.push(request);
       return this.nativeHandler(request);
@@ -73,12 +78,7 @@ class NamePeer extends FakePeerCoordinator {
 /** One owner whose roster carries exactly one row, native-typed or Pi. */
 function host(
   id = "owner-a",
-  row: RemoteSessionMetadata = remoteRosterRow({
-    id: NATIVE_ROW_ID,
-    label: "Native owner row",
-    backend: "claude",
-    nativeSession: null,
-  }),
+  row: RemoteSessionMetadata = codexRow(SELECTION_A),
   overrides: Partial<PeerUiHost> = {},
 ): PeerUiHost {
   return {
@@ -190,7 +190,7 @@ test("an eligible native remote card advertises the edit-name affordance", async
     `an owner with neither naming lane shows no edit hint: ${JSON.stringify(drawnSidebar(harness))}`);
 });
 
-test("a native-typed remote row is named through the shared Edit form with no Pi tuple", async (t) => {
+test("Codex sends the exact written selection and title, then waits for ordinary roster observation", async (t) => {
   const peer = new NamePeer();
   const { harness } = await peerMainHarness(t, undefined, {}, peer);
   t.after(async () => { assert.equal(await closeWithSignal(harness), 0); });
@@ -199,7 +199,7 @@ test("a native-typed remote row is named through the shared Edit form with no Pi
 
   await pressEdit(harness, NATIVE_ROW_ID);
   assert.equal(harness.sidebar!.focus, "form", "the SAME shared Edit form opens");
-  harness.terminal.emitInput("Renamed on the host");
+  harness.terminal.emitInput("Renamed in Codex");
   await nextTurn();
   harness.terminal.emitInput(ENTER);
   await nextTurn();
@@ -208,14 +208,18 @@ test("a native-typed remote row is named through the shared Edit form with no Pi
     hostId: "owner-a",
     hostRunId: "run-owner-a",
     rowId: NATIVE_ROW_ID,
-    backend: "claude",
-    name: "Renamed on the host",
-  }], "the exact run, row, OBSERVED backend, and verbatim caption are requested");
-  assert.deepEqual(peer.piRequests, [], "a native row never becomes a Pi conversation rename");
-  // This side never rewrites the caption from its own cache: only a later owner
-  // observation can carry a renamed row.
-  assert.ok(plain(harness.writer.frames.at(-1)?.frame).includes("Native owner row"),
-    `the caption stays the owner's until a new observation: ${plain(harness.writer.frames.at(-1)?.frame)}`);
+    backend: "codex",
+    nativeNameSelection: SELECTION_A,
+    name: "Renamed in Codex",
+  }]);
+  assert.equal(harness.sidebar!.focus, "sidebar");
+  assert.deepEqual(peer.piRequests, []);
+  assert.equal(peer.legacyCalls, 0);
+  assert.match(plain(harness.writer.frames.at(-1)?.frame), /Native owner row/);
+  assert.doesNotMatch(plain(harness.writer.frames.at(-1)?.frame), /Renamed in Codex/);
+  peer.publish({ hosts: [host("owner-a", { ...codexRow(SELECTION_A), label: "Observed in Codex" })] });
+  await nextTurn();
+  assert.match(plain(harness.writer.frames.at(-1)?.frame), /Observed in Codex/);
 });
 
 test("a Pi remote row keeps its exact existing tuple-shaped request", async (t) => {
@@ -240,7 +244,7 @@ test("a Pi remote row keeps its exact existing tuple-shaped request", async (t) 
     expectedSessionEpoch: 3,
     name: "Renamed conversation",
   }], "the Pi rename shape is unchanged");
-  assert.deepEqual(peer.nativeRequests, [], "a Pi row is never a native host-name request");
+  assert.deepEqual(peer.attempts, [], "a Pi row is never a Codex rename request");
 });
 
 test("an owner without the native-name capability is refused, and no Pi rename is substituted", async (t) => {
@@ -259,7 +263,8 @@ test("an owner without the native-name capability is refused, and no Pi rename i
   assert.equal(harness.sidebar!.focus, "sidebar", "no editor opens for a refused intent");
   assert.deepEqual(peer.nativeRequests, []);
   assert.deepEqual(peer.piRequests, [], "the Pi conversation rename is never a fallback");
-  assert.ok(drawnNotices(harness).includes("does not offer naming a native session row"),
+  assert.equal(peer.legacyCalls, 0);
+  assert.ok(drawnNotices(harness).includes("does not offer remote Codex rename"),
     `the refusal is stated: ${drawnNotices(harness)}`);
 });
 
@@ -284,21 +289,10 @@ test("a row with no reported backend is never treated as native from its caption
   assert.deepEqual(peer.piRequests, []);
 });
 
-test("the owner's four persistence truths stay distinct and never claim a saved caption", async (t) => {
-  const cases: readonly {
-    readonly facts: OwnerNativeRenameFacts;
-    readonly expects: string;
-    readonly forbids?: string;
-    readonly closes: boolean;
-  }[] = [
-    { facts: { kind: "renamed-durable" }, expects: "", closes: true },
-    {
-      facts: { kind: "renamed-in-memory" },
-      expects: "Named on the host, but the host could not confirm it was saved",
-      closes: true,
-    },
-    { facts: { kind: "refused" }, expects: "refused this row name", closes: false },
-    { facts: { kind: "unknown" }, expects: "UNCERTAIN", closes: false },
+test("Codex refusal and uncertainty are distinct, preserve the draft, and never replay", async (t) => {
+  const cases: readonly { readonly facts: OwnerCodexRenameFacts; readonly expects: string }[] = [
+    { facts: { kind: "refused" }, expects: "Owner refused Codex rename" },
+    { facts: { kind: "unknown" }, expects: "UNCERTAIN: Codex rename unconfirmed" },
   ];
   for (const testCase of cases) {
     const peer = new NamePeer();
@@ -308,29 +302,23 @@ test("the owner's four persistence truths stay distinct and never claim a saved 
     peer.publish({ hosts: [host()] });
     await nextTurn();
     await pressEdit(harness, NATIVE_ROW_ID);
-    harness.terminal.emitInput("A caption");
+    harness.terminal.emitInput("New Codex title");
     await nextTurn();
     harness.terminal.emitInput(ENTER);
     await nextTurn();
     assert.equal(peer.nativeRequests.length, 1, `${testCase.facts.kind}: sent once`);
-    assert.equal(harness.sidebar!.focus, testCase.closes ? "sidebar" : "form",
-      `${testCase.facts.kind}: ${testCase.closes ? "closes" : "keeps the draft"}`);
-    const notices = drawnNotices(harness);
-    if (testCase.expects.length > 0) {
-      assert.ok(notices.includes(testCase.expects),
-        `${testCase.facts.kind}: ${testCase.expects} — ${notices}`);
-    } else {
-      assert.equal(notices, "", `${testCase.facts.kind}: a durable fact needs no extra notice`);
-    }
-    assert.ok(plain(harness.writer.frames.at(-1)?.frame).includes("Native owner row"),
-      `${testCase.facts.kind}: this side never optimistically rewrites the caption`);
+    assert.equal(harness.sidebar!.focus, "form");
+    assert.ok(drawnNotices(harness).includes(testCase.expects), drawnNotices(harness));
+    assert.match(plain(harness.writer.frames.at(-1)?.frame), /New Codex title/);
+    assert.match(drawnSidebar(harness), /Native owner row/);
+    assert.equal(peer.legacyCalls, 0);
     // Nothing is replayed by this side on its own.
     await nextTurn();
     assert.equal(peer.nativeRequests.length, 1, `${testCase.facts.kind}: never replayed`);
   }
 });
 
-test("a native host name that was never sent keeps the draft and sends nothing", async (t) => {
+test("a missing Codex capability at transport keeps the draft with the fixed not-sent notice", async (t) => {
   const peer = new NamePeer();
   peer.nativeHandler = async () => ({ kind: "not-sent", reason: "capability-unsupported" });
   const { harness } = await peerMainHarness(t, undefined, {}, peer);
@@ -373,8 +361,148 @@ test("a native Edit target that moved while the form was open submits nothing", 
   await nextTurn();
   harness.terminal.emitInput(ENTER);
   await nextTurn();
-  assert.deepEqual(peer.nativeRequests, [], "a replaced owner run never receives the caption");
+  assert.deepEqual(peer.attempts, [], "a replaced owner run never receives a rename attempt");
   assert.deepEqual(peer.piRequests, [], "and it is never answered by a Pi rename");
+});
+
+test("token-only roster changes need a new writer receipt before Codex Edit opens", async (t) => {
+  const peer = new NamePeer();
+  const { harness } = await peerMainHarness(t, undefined, {}, peer);
+  t.after(async () => { assert.equal(await closeWithSignal(harness), 0); });
+  peer.publish({ hosts: [host()] });
+  await nextTurn();
+  await highlightOnly(harness, NATIVE_ROW_ID);
+  harness.writer.holdWrites = true;
+  peer.publish({ hosts: [host("owner-a", codexRow(SELECTION_B))] });
+  await nextTurn();
+  harness.terminal.emitInput("e");
+  await nextTurn();
+  assert.equal(harness.sidebar!.focus, "sidebar", "the written A card cannot admit B");
+  assert.deepEqual(peer.attempts, []);
+  harness.writer.drainHeldWrites();
+  await nextTurn();
+  await pressEdit(harness, NATIVE_ROW_ID);
+  harness.terminal.emitInput("Fresh draft");
+  await nextTurn();
+  harness.terminal.emitInput(ENTER);
+  await nextTurn();
+  assert.equal(peer.nativeRequests[0]?.nativeNameSelection, SELECTION_B);
+});
+
+test("Codex E refuses a missing selection, even if the owner claims the capability", async (t) => {
+  const peer = new NamePeer();
+  const { harness } = await peerMainHarness(t, undefined, {}, peer);
+  t.after(async () => { assert.equal(await closeWithSignal(harness), 0); });
+  peer.publish({ hosts: [host()] });
+  await nextTurn();
+  await highlightOnly(harness, NATIVE_ROW_ID);
+  peer.publish({ hosts: [host("owner-a", codexRow())] });
+  await nextTurn();
+  harness.terminal.emitInput("e");
+  await nextTurn();
+  assert.equal(harness.sidebar!.focus, "sidebar");
+  assert.match(drawnNotices(harness), /Codex selection is unavailable/);
+  assert.deepEqual(peer.attempts, []);
+  assert.equal(peer.legacyCalls, 0);
+});
+
+test("a Codex Edit draft cannot survive a selection rebind or an observed A to B to A", async (t) => {
+  const peer = new NamePeer();
+  const { harness } = await peerMainHarness(t, undefined, {}, peer);
+  t.after(async () => { assert.equal(await closeWithSignal(harness), 0); });
+  peer.publish({ hosts: [host()] });
+  await nextTurn();
+  await pressEdit(harness, NATIVE_ROW_ID);
+  harness.terminal.emitInput("Draft for A");
+  await nextTurn();
+  peer.publish({ hosts: [host("owner-a", codexRow(SELECTION_B))] });
+  await nextTurn();
+  harness.terminal.emitInput(ENTER);
+  await nextTurn();
+  assert.deepEqual(peer.attempts, [], "the same row id now selects B");
+  peer.publish({ hosts: [host()] });
+  await nextTurn();
+  harness.terminal.emitInput(ENTER);
+  await nextTurn();
+  assert.deepEqual(peer.attempts, [], "a repeated value cannot revive the retired form");
+  assert.match(drawnNotices(harness), /remote session changed/);
+});
+
+test("a written Codex submit re-proves the selection at the actual send", async (t) => {
+  const peer = new NamePeer();
+  const sendGate = gate<void>();
+  peer.beforeSend = () => sendGate.promise;
+  const { harness } = await peerMainHarness(t, undefined, {}, peer);
+  t.after(async () => { sendGate.resolve(); assert.equal(await closeWithSignal(harness), 0); });
+  peer.publish({ hosts: [host()] });
+  await nextTurn();
+  await pressEdit(harness, NATIVE_ROW_ID);
+  harness.terminal.emitInput("Draft for A");
+  await nextTurn();
+  harness.terminal.emitInput(ENTER);
+  await nextTurn();
+  assert.equal(peer.attempts[0]?.nativeNameSelection, SELECTION_A);
+  peer.publish({ hosts: [host("owner-a", codexRow(SELECTION_B))] });
+  peer.publish({ hosts: [host()] });
+  sendGate.resolve();
+  await nextTurn();
+  assert.deepEqual(peer.nativeRequests, [], "even an ABA before the next draw cannot revive the send guard");
+  assert.match(drawnNotices(harness), /Codex rename not sent/);
+});
+
+test("late Codex confirmation neither closes a retired form nor changes the successor title", async (t) => {
+  const peer = new NamePeer();
+  const reply = gate<PeerCodexRenameResult>();
+  peer.nativeHandler = () => reply.promise;
+  const { harness } = await peerMainHarness(t, undefined, {}, peer);
+  t.after(async () => { reply.resolve({ kind: "unknown" }); assert.equal(await closeWithSignal(harness), 0); });
+  peer.publish({ hosts: [host()] });
+  await nextTurn();
+  await pressEdit(harness, NATIVE_ROW_ID);
+  harness.terminal.emitInput("Draft for A");
+  await nextTurn();
+  harness.terminal.emitInput(ENTER);
+  await nextTurn();
+  assert.equal(peer.nativeRequests[0]?.nativeNameSelection, SELECTION_A);
+  peer.publish({ hosts: [host("owner-a", { ...codexRow(SELECTION_B), label: "Successor title" })] });
+  reply.resolve({ kind: "owner-result", facts: { kind: "renamed" } });
+  await nextTurn();
+  assert.equal(harness.sidebar!.focus, "form");
+  assert.match(drawnNotices(harness), /Codex confirmed the rename/);
+  assert.match(drawnSidebar(harness), /Successor title/);
+  assert.doesNotMatch(drawnSidebar(harness), /Draft for A/);
+});
+
+test("remote Claude uses the read-only Edit window without rename negotiation or a rename route", async (t) => {
+  const peer = new NamePeer();
+  const { harness } = await peerMainHarness(t, undefined, {}, peer);
+  t.after(async () => { assert.equal(await closeWithSignal(harness), 0); });
+  const claude = host("owner-a", remoteRosterRow({
+    id: NATIVE_ROW_ID, label: "Current Claude title", backend: "claude", nativeSession: null,
+  }), { nativeNameSupported: false, renameSupported: false });
+  peer.publish({ hosts: [claude] });
+  await nextTurn();
+  await highlightOnly(harness, NATIVE_ROW_ID);
+  assert.match(drawnSidebar(harness), /e edit name/);
+  await pressEdit(harness, NATIVE_ROW_ID);
+  assert.equal(harness.sidebar!.focus, "form");
+  const formText = () => plain(harness.writer.frames.at(-1)?.frame).split("\n")
+    .map((line) => (line.split("\u2502")[1] ?? "").trim()).join(" ");
+  assert.match(formText(), /Current name \(display only\):\s*Current Claude title/);
+  assert.match(formText(), /Use \/rename from within the session instead\./);
+  assert.match(formText(), /esc close/);
+  assert.doesNotMatch(formText(), /enter save|external editor/);
+  assert.equal(harness.sidebar!.captureEditFormPresentation(), undefined);
+  for (const input of ["not a change", ENTER, "\x07"]) harness.terminal.emitInput(input);
+  await nextTurn();
+  assert.equal(harness.sidebar!.focus, "form");
+  assert.doesNotMatch(formText(), /not a change/);
+  harness.terminal.emitInput(ESCAPE);
+  await nextTurn();
+  assert.equal(harness.sidebar!.focus, "sidebar");
+  assert.deepEqual(peer.attempts, []);
+  assert.deepEqual(peer.piRequests, []);
+  assert.equal(peer.legacyCalls, 0);
 });
 
 test("cancelling a native Edit changes no name and requests nothing", async (t) => {

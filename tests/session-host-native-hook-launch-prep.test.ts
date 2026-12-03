@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import {
   chmod,
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -17,8 +19,12 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
+import { createStatusBroker } from "../src/session-host/broker";
 import {
   NATIVE_HOOK_BOOTSTRAP_ENV,
+  encodeNativeHookBootstrapEnv,
+  parseNativeHookBootstrapEnv,
+  type ClaudeStatusLineObservation,
   type NativeHookBootstrap,
 } from "../src/session-host/native-hook-protocol";
 import { RUNTIME_ROLE_ENV } from "../src/session-host/launch";
@@ -32,10 +38,12 @@ import {
   CODEX_NATIVE_HOOK_EVENTS,
   NATIVE_HOOK_TIMEOUT_SECONDS,
   prepareNativeHookLaunch,
+  renderWindowsClaudeStatusLineCommand,
   type NativeHookArtifactLease,
   type NativeHookLaunchOutcome,
   type NativeHookLaunchPreparationInput,
 } from "../src/session-host/native-hook-launch-prep";
+import { resolveWindowsClaudePowerShell } from "../src/session-host/native-windows-claude-host-composition";
 
 /**
  * Per-launch native status hook preparation (issue #277, launch-preparation
@@ -305,6 +313,159 @@ test("a Claude launch with no operator --settings stages one hooks-only settings
   });
 });
 
+test("Claude stages the unchanged POSIX statusLine command and title ordering", async () => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node.exe");
+    const relay = join(bin, "relay with 'quotes'.js");
+    await fakeExecutable(node);
+    await writeFile(relay, "// never invoked\n");
+    for (const platform of ["linux", "darwin"] as const) {
+      const result = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], {
+        platform, claudeStatusLine: true, entrypoints: { nodeExecutable: node, relayEntry: relay },
+      }))));
+      assert.deepEqual(result.args, ["--settings", join(result.lease.root!, "claude-hook-settings.json")]);
+      const settings = JSON.parse(readFileSync(result.args[1]!, "utf8"));
+      const marker = parseNativeHookBootstrapEnv(result.environment[NATIVE_HOOK_BOOTSTRAP_ENV]);
+      assert.ok(marker);
+      assert.equal(result.claudeStatusLinePrepared, true);
+      assert.equal(marker.claudeStatusLineOrdering, true);
+      assert.deepEqual(settings.statusLine, {
+        type: "command",
+        command: `'${node}' '${relay.replace(/'/gu, "'\\''")}' '--claude-status-line'`,
+      });
+      assert.deepEqual((await result.lease.cleanup()).preserved, []);
+    }
+  });
+});
+
+test("the Windows Claude renderer emits one literal drive-qualified command and argument", () => {
+  assert.equal(renderWindowsClaudeStatusLineCommand({
+    nodeExecutable: "C:\\Program Files\\Node (test) & tool.exe",
+    relayEntry: "d:/Claude's Cafe\u0301 日本語 ２/.host/native-hook-relay.js",
+  }), `C:/"Program Files/Node (test) & tool.exe" "d:/Claude's Cafe\u0301 日本語 ２/.host/native-hook-relay.js" --claude-status-line`);
+});
+
+test("the Windows Claude renderer refuses nonliteral paths in either command position", () => {
+  const nodeExecutable = "C:\\bin\\node.exe";
+  const relayEntry = "D:/relay.js";
+  for (const path of [
+    "", "node.exe", "C:node.exe", "C:/", "/bin/node.exe", "\\bin\\node.exe",
+    "\\\\server\\share\\node.exe", "\\\\?\\C:\\bin\\node.exe", "C://bin/node.exe", "C:/bin/../node.exe",
+    "C:/bin. /node.exe", "C:/bin./node.exe", "C:/node.exe:stream",
+    ...['"', '“', '”', '„', '‟', '$', '`', '%', '!', ';', '|', '<', '>', '*', '?',
+      '\t', '\x00', '\x7f', '\u0085', '\u00a0', '\u202e'].map((char) => `C:/bin/${char}node.exe`),
+    ...['\n', '\r', '\r\n', '\u2028', '\u2029'].map((suffix) => `C:/bin/node.exe${suffix}`),
+  ]) {
+    assert.equal(renderWindowsClaudeStatusLineCommand({ nodeExecutable: path, relayEntry }), undefined,
+      `refuses executable ${JSON.stringify(path)}`);
+    assert.equal(renderWindowsClaudeStatusLineCommand({ nodeExecutable, relayEntry: path }), undefined,
+      `refuses relay ${JSON.stringify(path)}`);
+  }
+});
+
+/** Run the staged candidate with UTF-8 statusLine JSON directly on the shell's stdin. */
+function executeStatusLine(shell: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, input: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(shell, args, { cwd, env, windowsHide: true, timeout: 8_000 }, (error, stdout, stderr) => {
+      if (error) reject(error);
+      else {
+        try {
+          assert.equal(stdout, "");
+          assert.equal(stderr, "");
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      }
+    });
+    child.stdin?.on("error", () => { /* execFile and the observed broker delivery decide success. */ });
+    child.stdin?.end(input, "utf8");
+  });
+}
+
+// Shell qualification only. Run on native Windows with
+// PI_REVIEW_GATE_PROBE_WINDOWS_CLAUDE_STATUS_LINE=1 and both documented shells.
+// This uses the launch artifact but never runs Claude or edits provider settings.
+test("native Windows: probe the staged Claude statusLine through both documented shells", {
+  skip: process.platform !== "win32" ? "requires native Windows shells and named pipe"
+    : process.env.PI_REVIEW_GATE_PROBE_WINDOWS_CLAUDE_STATUS_LINE !== "1" && "opt-in Windows statusLine qualification probe",
+  timeout: 45_000,
+}, async (t) => {
+  await fixture(async (root, bin, owned) => {
+    const node = join(bin, "node (test) & 日本語.exe");
+    await copyFile(process.execPath, node);
+    const relayDir = owned.own(join(root, "relay's Cafe\u0301 ２ & files"), "link");
+    await symlink(resolve(__dirname, "../src/session-host"), relayDir, "junction");
+    const cli = join(bin, "claude.exe");
+    await fakeExecutable(cli);
+    const launcher = createNativeCliLauncher(configWith({
+      fixture: { adapter: "claude-cli", command: cli, review: {} },
+    }), {
+      platform: "win32",
+      nativeHookPreparation: (input) => prepareNativeHookLaunch({
+        ...input, entrypoints: { nodeExecutable: node, relayEntry: join(relayDir, "native-hook-relay.js") },
+      }),
+    });
+    const broker = await createStatusBroker();
+    try {
+      const observations: ClaudeStatusLineObservation[] = [];
+      let ordinaryDeliveries = 0;
+      const registration = broker.registerNativeHookSource(INSTANCE_ID, "claude", {
+        onEvent: () => { ordinaryDeliveries += 1; },
+        onFailure: () => { ordinaryDeliveries += 1; },
+        onClaudeStatusLine: (data) => { observations.push(data); },
+      });
+      assert.match(registration.bootstrap.socketPath, /^\\\\\.\\pipe\\/u);
+      const descriptor = await launcher("claude", {
+        workspace: root, env: process.env, targetId: "external:fixture",
+        nativeHook: { bootstrap: registration.bootstrap, claudeStatusLine: true },
+      });
+      const result = prepared(owned.track(descriptor.nativeHook));
+      assert.equal(result.route, "claude-settings-file");
+      assert.deepEqual(descriptor.args, ["--settings", result.args[1]]);
+      assert.equal(result.claudeStatusLinePrepared, true);
+      const marker = parseNativeHookBootstrapEnv(descriptor.env[NATIVE_HOOK_BOOTSTRAP_ENV]);
+      assert.deepEqual(marker, { ...registration.bootstrap, claudeStatusLineOrdering: true });
+      assert.ok(marker);
+      const text = readFileSync(result.args[1]!, "utf8");
+      assert.ok(!text.includes(registration.bootstrap.token));
+      const settings = JSON.parse(text);
+      assert.deepEqual(Object.keys(settings), ["hooks", "statusLine"]);
+      assert.equal(settings.statusLine.type, "command");
+      const command: unknown = settings.statusLine.command;
+      assert.ok(typeof command === "string" && command.length > 0);
+      const testShell = async (shell: string, args: string[], title: string): Promise<void> => {
+        const count = observations.length;
+        const data = JSON.stringify({ session_id: INSTANCE_ID, session_name: title, transcript_path: "not read" });
+        await executeStatusLine(shell, args, descriptor.cwd, descriptor.env, data);
+        const observed = observations[count];
+        assert.equal(observations.length, count + 1);
+        assert.equal(observed?.session_id, INSTANCE_ID);
+        assert.equal(observed?.session_name, title);
+        const wrong = encodeNativeHookBootstrapEnv({ ...marker, token: "0".repeat(64) });
+        await executeStatusLine(shell, args, descriptor.cwd, { ...descriptor.env, [NATIVE_HOOK_BOOTSTRAP_ENV]: wrong }, data);
+        assert.equal(observations.length, count + 1, "the same command with a foreign bearer cannot publish a title");
+        assert.equal(ordinaryDeliveries, 0, "neither invocation delivers a hook event or failure");
+      };
+      await t.test("System32 Windows PowerShell", async () => {
+        const shell = resolveWindowsClaudePowerShell();
+        assert.ok(shell, "System32 Windows PowerShell 5.1 is required for qualification");
+        await testShell(shell, ["-NoProfile", "-NonInteractive", "-Command", command], "PowerShell — 日本語 Cafe\u0301");
+      });
+      const bash = [process.env.CLAUDE_CODE_GIT_BASH_PATH,
+        ...[process.env.ProgramFiles, process.env["ProgramFiles(x86)"]]
+          .filter((path): path is string => !!path).map((path) => join(path, "Git", "bin", "bash.exe")),
+      ].find((path): path is string => !!path && isAbsolute(path) && existsSync(path));
+      await t.test("Git for Windows Bash", async () => {
+        assert.ok(bash, "the qualification probe requires Git for Windows Bash");
+        await testShell(bash, ["--noprofile", "--norc", "-c", command], "Git Bash — 日本語");
+      });
+    } finally {
+      await broker.dispose();
+    }
+  });
+});
+
 test("staged artifacts are private", {
   // Only the mode bits are POSIX-specific; the ownership and replacement rules
   // below run on every platform.
@@ -396,10 +557,12 @@ test("an operator --settings in real option position switches to the approved ho
       workspace,
       env: { PATH: bin, HOME: "/operator/home" },
       targetId: "external:op",
-      nativeHook: { bootstrap: bootstrapFor("claude") },
+      nativeHook: { bootstrap: { ...bootstrapFor("claude"), claudeStatusLineOrdering: true }, claudeStatusLine: true },
     });
     const hook = prepared(owned.track(descriptor.nativeHook));
     assert.equal(hook.route, "claude-plugin-dir");
+    assert.equal(hook.claudeStatusLinePrepared, undefined);
+    assert.deepEqual(parseNativeHookBootstrapEnv(descriptor.env[NATIVE_HOOK_BOOTSTRAP_ENV]), bootstrapFor("claude"));
     assert.deepEqual(hook.args.length, 2);
     assert.equal(hook.args[0], "--plugin-dir", "a second --settings is never added: it would replace the operator's flag settings");
     const pluginRoot = hook.args[1]!;
@@ -621,7 +784,7 @@ test("the fresh marker is the only bootstrap the child can see, and a worker rol
     const armed = await launcher("claude", {
       workspace,
       env: { PATH: bin, HOME: "/operator/home", [NATIVE_HOOK_BOOTSTRAP_ENV]: stale },
-      nativeHook: { bootstrap: bootstrapFor("claude") },
+      nativeHook: { bootstrap: bootstrapFor("claude"), claudeStatusLine: true },
     });
     const hook = prepared(owned.track(armed.nativeHook));
     // Exactly one spelling, holding THIS launch's fresh bootstrap.
@@ -632,6 +795,8 @@ test("the fresh marker is the only bootstrap the child can see, and a worker rol
     assert.notEqual(carried.token, "b".repeat(64), "an inherited marker never survives");
     assert.equal(carried.backend, "claude");
     assert.equal(carried.instanceId, INSTANCE_ID);
+    assert.equal(carried.claudeStatusLineOrdering, hook.claudeStatusLinePrepared);
+    assert.equal(armed.env[NATIVE_HOOK_BOOTSTRAP_ENV], hook.environment[NATIVE_HOOK_BOOTSTRAP_ENV]);
     // Native inheritance survives.
     assert.equal(armed.env.HOME, "/operator/home");
     await hook.lease.cleanup();
@@ -827,14 +992,12 @@ test("a Windows Claude launch keeps literal % and ! paths as exec-form data and 
     await writeFile(node, "x");
     await writeFile(relay, "// never invoked\n");
     const entrypoints = { nodeExecutable: node, relayEntry: relay };
-    const settings = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], {
-      platform: "win32",
-      entrypoints,
-    }))));
-    const plugin = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", ["--settings", "/op/s.json"], {
-      platform: "win32",
-      entrypoints,
-    }))));
+    const statusLineRequested = {
+      platform: "win32" as const, claudeStatusLine: true, entrypoints,
+      bootstrap: { ...bootstrapFor("claude"), claudeStatusLineOrdering: true as const },
+    };
+    const settings = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], statusLineRequested))));
+    const plugin = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", ["--settings", "/op/s.json"], statusLineRequested))));
     assert.equal(settings.route, "claude-settings-file");
     assert.equal(plugin.route, "claude-plugin-dir");
     for (const [outcome, file] of [
@@ -844,6 +1007,9 @@ test("a Windows Claude launch keeps literal % and ! paths as exec-form data and 
       const staged = JSON.parse(readFileSync(file, "utf8")) as {
         hooks: Record<string, { hooks: { type: string; command: string; args: string[] }[] }[]>;
       };
+      assert.deepEqual(Object.keys(staged), ["hooks"]);
+      assert.equal(outcome.claudeStatusLinePrepared, undefined);
+      assert.deepEqual(parseNativeHookBootstrapEnv(outcome.environment[NATIVE_HOOK_BOOTSTRAP_ENV]), bootstrapFor("claude"));
       for (const event of CLAUDE_NATIVE_HOOK_EVENTS) {
         const entry = staged.hooks[event]![0]!.hooks[0]!;
         assert.equal(entry.type, "command");

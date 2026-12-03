@@ -56,6 +56,8 @@ import {
 } from "./native-claude-inbox-announcement";
 import type { NativeCliBackend } from "./session-backend";
 import {
+  CLAUDE_STATUS_LINE_RELAY_ARG,
+  MAX_CLAUDE_STATUS_LINE_STDIN_BYTES,
   MAX_NATIVE_HOOK_ACK_BYTES,
   MAX_NATIVE_HOOK_STDIN_BYTES,
   NATIVE_HOOK_BOOTSTRAP_ENV,
@@ -65,6 +67,8 @@ import {
   nativeHookRelayStampApplies,
   parseNativeHookBootstrapEnv,
   sanitizeNativeHookProviderInput,
+  selectClaudeStatusLineMetadata,
+  type ClaudeStatusLineFrame,
   type NativeHookAnnouncedEventFrame,
   type NativeHookBootstrap,
   type NativeHookEventFrame,
@@ -100,7 +104,7 @@ export type NativeHookRelayStatus =
 export interface NativeHookRelayOutcome {
   readonly status: NativeHookRelayStatus;
   /** Which closed frame family was sent, when a bootstrap authenticated the source. */
-  readonly delivered?: "event" | "failure";
+  readonly delivered?: "event" | "failure" | "claude-status-line";
   /** Closed failure reason that was reported, when applicable. */
   readonly failure?: NativeHookFailureReason;
 }
@@ -110,6 +114,8 @@ export interface NativeHookRelayOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly stdin?: NodeJS.ReadableStream;
   readonly connect?: (socketPath: string) => Socket;
+  /** Selected by the fixed statusLine command argument, never by provider stdin. */
+  readonly claudeStatusLine?: boolean;
   readonly timeouts?: {
     readonly stdinMs?: number;
     readonly connectMs?: number;
@@ -372,7 +378,7 @@ function exchange(
 async function deliver(
   bootstrap: NativeHookBootstrap,
   frame: NativeHookFrame,
-  delivered: "event" | "failure",
+  delivered: NonNullable<NativeHookRelayOutcome["delivered"]>,
   failure: NativeHookFailureReason | undefined,
   options: NativeHookRelayOptions,
   withoutAttachment?: NativeHookEventFrame,
@@ -381,9 +387,16 @@ async function deliver(
   try {
     line = encodeNativeHookFrame(frame);
   } catch {
-    // An optional inbox attachment that does not fit the unchanged frame bound
-    // is dropped, never the ordinary event it rode on: retry exactly once with
-    // the plain frame, which keeps the pre-existing overflow handling below.
+    if (frame.type === "native_hook_event" && frame.hook_event_name === "SessionStart"
+      && frame.source !== "resume" && frame.relayStartedAtMs !== undefined) {
+      // The display-only stamp must not cost a lifecycle edge or an inbox
+      // attachment that would have fit without it. Resume already carried a
+      // stamp for its lifecycle consumers; leave it alone.
+      const { relayStartedAtMs: _stamp, ...unstamped } = frame;
+      return deliver(bootstrap, unstamped, delivered, failure, options, withoutAttachment);
+    }
+    // An optional inbox attachment that still does not fit is dropped, never
+    // the ordinary event it rode on.
     if (withoutAttachment !== undefined) return deliver(bootstrap, withoutAttachment, delivered, failure, options);
     // An admitted metadata combination that cannot fit the closed frame bound
     // is still a bounded source failure, not a partial/truncated frame.
@@ -435,6 +448,22 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
     const bootstrap = parseNativeHookBootstrapEnv(env[NATIVE_HOOK_BOOTSTRAP_ENV]);
     if (!bootstrap) return { status: "unconfigured" };
 
+    if (options.claudeStatusLine === true) {
+      if (bootstrap.backend !== "claude") return { status: "unconfigured" };
+      const read = await readBoundedStdin(options.stdin ?? process.stdin, MAX_CLAUDE_STATUS_LINE_STDIN_BYTES,
+        options.timeouts?.stdinMs ?? NATIVE_HOOK_STDIN_TIMEOUT_MS);
+      if (read.kind !== "bytes") return { status: "error" };
+      // Parsing, input bounds and transport loss on this command never produce a
+      // hook-failure frame, including when the document looks like hook stdin.
+      const selected = selectClaudeStatusLineMetadata(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes)));
+      if (selected === undefined) return { status: "error" };
+      const frame: ClaudeStatusLineFrame = {
+        version: 1, type: "claude_status_line", backend: "claude", instanceId: bootstrap.instanceId,
+        generation: bootstrap.generation, token: bootstrap.token, relayStartedAtMs, ...selected,
+      };
+      return await deliver(bootstrap, frame, "claude-status-line", undefined, options);
+    }
+
     const stdin = options.stdin ?? process.stdin;
     const read = await readBoundedStdin(
       stdin,
@@ -480,7 +509,9 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
     // last so no selected value can overwrite them.
     const metadata = projectSelectedMetadata(selected.metadata, bootstrap.backend);
     const base = eventFrame(bootstrap, metadata);
-    const frame: NativeHookEventFrame = nativeHookRelayStampApplies(bootstrap.backend, metadata)
+    const needsTitleOrdering = metadata.hook_event_name === "SessionStart" && metadata.source !== "resume";
+    const frame: NativeHookEventFrame = (!needsTitleOrdering || bootstrap.claudeStatusLineOrdering === true)
+      && nativeHookRelayStampApplies(bootstrap.backend, metadata)
       ? { ...base, relayStartedAtMs }
       : base;
     const announced = announcedEventFrame(frame, metadata, env);
@@ -503,7 +534,7 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
  * deny, or block the native operation even when its own delivery failed.
  */
 if (require.main === module) {
-  void runNativeHookRelay().then(
+  void runNativeHookRelay({ claudeStatusLine: process.argv.length === 3 && process.argv[2] === CLAUDE_STATUS_LINE_RELAY_ARG }).then(
     () => process.exit(0),
     () => process.exit(0),
   );

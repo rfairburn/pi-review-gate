@@ -26,6 +26,7 @@ import type {
   ViewerOpenOptions,
 } from "./instances";
 import type { NativePersistenceReceipt } from "./native-persistence";
+import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 import type {
   TerminalCellRun,
   TerminalFrame,
@@ -108,10 +109,6 @@ export type OwningHostManager = Pick<InstanceManager,
   // The strict viewer input seam is an optional manager capability: a manager that
   // does not offer it is simply not an input path, never an inferred one.
   | "readViewerInputSource" | "writeViewerInput"
-  // Captioning one native row's display label is optional the same way: a host
-  // whose manager does not offer it names nothing, and the Edit form reports that
-  // truthfully instead of guessing a rename through another path.
-  | "setNativeDisplayName"
   // The guarded saved Resume/Delete primitives are optional the same way: a manager
   // without them is unavailable for guarded mutation, never served through the
   // older nonatomic admit/validate/start methods.
@@ -119,7 +116,14 @@ export type OwningHostManager = Pick<InstanceManager,
   // The owner-private native restart identity and its proof fact are optional the
   // same way: a manager without them simply remembers no provider conversation for
   // a native slot, so that slot can only ever come back as unavailable.
-  | "readNativeConversationIdentity" | "hasProvedNativeConversation">>;
+  | "readNativeConversationIdentity" | "hasProvedNativeConversation"
+  | "mayHaveCreatedNamedCodexThread">> & {
+  // Local and peer Codex Edit share the manager's one single-use admission.
+  openOwnedCodexNameEdit?(instanceId: string, expectedSelection?: string): NativeCodexNameEdit | undefined;
+  submitOwnedCodexNameEdit?(
+    admission: NativeCodexNameEdit, name: string, stillAuthorized?: () => boolean,
+  ): Promise<NativeCodexNameEditResult>;
+};
 
 export type {
   GuardedSavedDeletionRefusalReason,
@@ -375,7 +379,11 @@ export interface OwningHostInventorySnapshot {
  * an identity: the row's own `id` inside this run stays the only selection,
  * input, and action target.
  */
-export type OwningHostInventoryRow = NativeInstanceView & { readonly rosterSlotId?: string };
+export type OwningHostInventoryRow = NativeInstanceView & {
+  readonly rosterSlotId?: string;
+  /** The manager's opaque Codex selection, copied with the row when present. */
+  readonly nativeNameSelection?: string;
+};
 
 /**
  * One live inventory watch. `snapshot` is the state captured when the watch was
@@ -1429,11 +1437,19 @@ class LocalOwningHostService implements OwningHostService {
     // An errored launch is never a confirmed start. While it still owns a process —
     // a child whose wiring failed, or an unsettled owned Codex backend whose
     // readiness was refused before any TUI existed — or after a child of it already
-    // ran, the request may or may not have been delivered: that is `unknown`, never
-    // `started` and never a definite no-effect `failed`. Only an error row that never
-    // owned a process is `failed`.
+    // ran, the request may or may not have been delivered. A named Codex preparation
+    // may also have created a thread before the backend settled and without ever
+    // starting a TUI. None of these is a definite no-effect `failed`.
     if (child.lifecycle === "error") {
-      return child.hasLiveProcess === true || child.exitCode !== undefined ? "unknown" : "failed";
+      if (child.hasLiveProcess === true || child.exitCode !== undefined) return "unknown";
+      if (kind === "codex") {
+        try {
+          if (manager.mayHaveCreatedNamedCodexThread?.(childId) === true) return "unknown";
+        } catch {
+          return "unknown";
+        }
+      }
+      return "failed";
     }
     return child.hasLiveProcess === true || child.exitCode !== undefined ? "started" : "failed";
   }

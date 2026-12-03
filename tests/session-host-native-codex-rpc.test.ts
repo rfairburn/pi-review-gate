@@ -29,7 +29,6 @@ import {
   readNativeCodexRpcEndpoint,
   type NativeCodexRpcFailureCode,
 } from "../src/session-host/native-codex-rpc";
-import { MAX_NATIVE_SESSION_NAME_LENGTH } from "../src/session-host/protocol";
 import {
   FAKE_MARKER,
   FakeCodexAppServer,
@@ -894,25 +893,20 @@ test("the root read carries ONLY the provider's own title field, and refuses rat
   assert.equal(decode({ ...base, name: "Ship the release notes" })?.title, "Ship the release notes",
     "the provider's user-facing title is the one provider string this read carries");
   assert.equal(decode({ ...base, name: null })?.title, null, "an explicit null is the provider saying it has no title");
-  assert.equal("title" in (decode({ ...base }) ?? {}), true, "an absent name is still a positive no-title answer");
+  assert.equal(decode({ ...base })?.title, null, "an absent name is still a positive no-title answer");
 
   for (const unusable of [
     "", " ", "  padded  ", "line\nbreak", "tab\there", `x\u0000y`, "u2028\u2028",
-    "a".repeat(MAX_NATIVE_SESSION_NAME_LENGTH + 1), 42, true, {}, [], { toString: () => "object" },
+    "a".repeat(1025), "🦀".repeat(257), "x\ud800y", "x\udc00y", 42, true, {}, [], { toString: () => "object" },
   ]) {
     const read = decode({ ...base, name: unusable });
     assert.ok(read);
     assert.equal("title" in read, false, `${JSON.stringify(unusable)} is refused, never clipped or coerced`);
   }
 
-  // The operator's manual caption bound is NOT this bound: a Codex thread name longer
-  // than a caption is ordinary display text, and it decodes whole. Only what the
-  // published label cannot carry at all is refused.
-  const longerThanACaption = "Investigating the census read that raced the boundary " + "generation".repeat(6);
-  assert.ok(longerThanACaption.length > 80, "the fixture really is over the manual caption bound");
-  assert.equal(decode({ ...base, name: longerThanACaption })?.title, longerThanACaption);
-  assert.equal(decode({ ...base, name: "a".repeat(MAX_NATIVE_SESSION_NAME_LENGTH) })?.title,
-    "a".repeat(MAX_NATIVE_SESSION_NAME_LENGTH), "the published-label bound itself is inclusive");
+  for (const title of ["a".repeat(1024), `${"🦀".repeat(255)}abcd`]) {
+    assert.equal(decode({ ...base, name: title })?.title, title, "a title at the private byte cap decodes whole");
+  }
 
   // Every other human-readable field the provider row carries stays dropped.
   const read = decode({
@@ -935,11 +929,12 @@ test("the root read carries ONLY the provider's own title field, and refuses rat
   }, "a descendant census row still decodes to identity, parent, and status alone");
 });
 
-test("readThreadInWorkspace is the same read-only thread/read and returns only a closed verdict", async () => {
+test("readThreadInWorkspace keeps the exact title on the same read-only thread/read", async () => {
+  const title = `${"x".repeat(1020)}🦀`;
   await withWorkspaceDirs(async ({ real, alias, other }) => {
     await withUnixTransport({
       threads: [
-        { id: ROOT, parentThreadId: null, status: { type: "idle" }, sourceKind: "cli", cwd: alias, name: null },
+        { id: ROOT, parentThreadId: null, status: { type: "idle" }, sourceKind: "cli", cwd: alias, name: title },
         { id: "child-1", parentThreadId: ROOT, status: { type: "idle" }, sourceKind: "subAgentThreadSpawn", cwd: other, name: null },
       ],
       loadedIds: ["child-1"],
@@ -951,10 +946,11 @@ test("readThreadInWorkspace is the same read-only thread/read and returns only a
       assert.deepEqual(matched, {
         row: { threadId: ROOT, parentThreadId: null, status: { kind: "notLoaded", activeFlags: [] } },
         workspaceMatches: true,
-        title: null,
+        title,
       }, "a saved thread that is not loaded is an ordinary cold row");
       const elsewhere = await transport.readThreadInWorkspace("child-1", real);
       assert.equal(elsewhere?.workspaceMatches, false);
+      assert.equal(elsewhere?.title, null);
       await assert.rejects(transport.readThreadInWorkspace("missing-thread", real),
         (error: unknown) => (error as NativeCodexRpcError).code === "rejected");
       await assert.rejects(transport.readThreadInWorkspace(ROOT, "relative/workspace"),

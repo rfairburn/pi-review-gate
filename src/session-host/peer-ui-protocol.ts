@@ -157,8 +157,8 @@ export interface PeerUiHost {
 	 */
 	readonly nativeCli?: PeerUiHostNativeCli;
 	/**
-	 * Optional descriptive support for the SEPARATE native HOST ROW NAME lane: the
-	 * owner's own verified ability to caption one of its native rows on request.
+	 * Optional descriptive support for the separate exact Codex rename lane.
+	 * A particular row needs its own current `nativeNameSelection` as well.
 	 * Absent (an older coordinator or fake) means NOT supported and nothing is ever
 	 * asked of it; `false` is an honest unsupported choice that is asked nothing.
 	 * Like every other fact here this is descriptive only — it never authorizes a

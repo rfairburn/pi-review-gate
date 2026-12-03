@@ -27,7 +27,10 @@ import {
   type StatusBrokerStatusHandlers,
 } from "../src/session-host/broker";
 import {
+  CLAUDE_STATUS_LINE_RELAY_ARG,
+  MAX_CLAUDE_STATUS_LINE_STDIN_BYTES,
   MAX_NATIVE_HOOK_BACKGROUND_TASKS,
+  MAX_NATIVE_HOOK_FRAME_BYTES,
   MAX_NATIVE_HOOK_STDIN_BYTES,
   NATIVE_HOOK_BOOTSTRAP_ENV,
   MAX_NATIVE_HOOK_MEMBER_ID_BYTES,
@@ -41,6 +44,8 @@ import {
   parseNativeHookBootstrap,
   parseNativeHookBootstrapEnv,
   sanitizeNativeHookProviderInput,
+  type ClaudeStatusLineObservation,
+  type ClaudeStatusLineFrame,
   type NativeHookAckFrame,
   type NativeHookBackgroundMember,
   type NativeHookBootstrap,
@@ -1101,12 +1106,15 @@ test("#839 the wire decoder carries a relay start stamp only on a root Claude MC
   assert.equal(endDecoded?.kind === "event" ? endDecoded.event.relayStartedAtMs : undefined, 77);
   assert.equal(decodeNativeHookFrame(line({ ...sessionEnd, agent_id: "agent-1", relayStartedAtMs: 77 })), undefined, "not a root end");
   assert.equal(decodeNativeHookFrame(line({ ...sessionEnd, relayStartedAtMs: -1 })), undefined, "not a valid reading");
-  // A root resume SessionStart is stamped too; no other start is.
+  // A root resume SessionStart is stamped for #839. Other root starts only
+  // need a stamp for a UUID, which is the only kind that can bind a title.
   const resumeStart = nativeEventFrame(claude, { hook_event_name: "SessionStart", session_id: "s-1", source: "resume" });
   const startDecoded = decodeNativeHookFrame(line({ ...resumeStart, relayStartedAtMs: 88 }));
   assert.equal(startDecoded?.kind === "event" ? startDecoded.event.relayStartedAtMs : undefined, 88);
   for (const source of ["startup", "clear", "compact"]) {
     assert.equal(decodeNativeHookFrame(line({ ...resumeStart, source, relayStartedAtMs: 88 })), undefined, `not a ${source} start`);
+    const exact = decodeNativeHookFrame(line({ ...resumeStart, source, session_id: INSTANCE_NATIVE, relayStartedAtMs: 88 }));
+    assert.equal(exact?.kind === "event" ? exact.event.relayStartedAtMs : undefined, 88);
   }
   const codex = nativeEventFrame({ ...claude, backend: "codex" }, {
     hook_event_name: "PreToolUse", session_id: "s-1", tool_name: "mcp__server__Echo", tool_use_id: "toolu-1",
@@ -1189,6 +1197,38 @@ test("the relay's raw wire frame carries a SessionStart cwd for Claude only, bef
     assert.equal(recorded.events.length, 1, `${backend}: the event is still delivered`);
     registration.release();
   }
+});
+
+test("an optional title-order stamp cannot overflow an otherwise valid Claude SessionStart", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingNative();
+  const { bootstrap } = broker.registerNativeHookSource(INSTANCE_NATIVE, "claude", recorded.handlers);
+  for (const source of ["startup", "clear", "compact", "resume"]) {
+    const metadata = {
+      hook_event_name: "SessionStart" as const, source, session_id: INSTANCE_NATIVE,
+      transcript_path: `/${"p".repeat(2047)}`, cwd: "/",
+    };
+    const available = MAX_NATIVE_HOOK_FRAME_BYTES - Buffer.byteLength(encodeNativeHookFrame(nativeEventFrame(bootstrap, metadata)));
+    metadata.cwd += "d".repeat(available);
+    const fullFrame = nativeEventFrame(bootstrap, metadata);
+    assert.equal(Buffer.byteLength(encodeNativeHookFrame(fullFrame)), MAX_NATIVE_HOOK_FRAME_BYTES);
+    const outcome = await runRelay({ ...bootstrap, claudeStatusLineOrdering: true }, metadata);
+    assert.equal(outcome.status, "accepted");
+    if (source === "resume") {
+      assert.equal(outcome.delivered, "failure", "resume retains its required pre-existing stamp");
+      assert.deepEqual(recorded.failures, [{ backend: "claude", reason: "input-too-large" }]);
+    } else {
+      assert.equal(outcome.delivered, "event");
+      assert.deepEqual(recorded.events.at(-1), { backend: "claude", ...metadata });
+      assert.deepEqual(recorded.failures, []);
+    }
+  }
+  assert.equal(recorded.events.length, 3);
+  const shortStart = { hook_event_name: "SessionStart", source: "startup", session_id: INSTANCE_NATIVE };
+  assert.equal((await runRelay(bootstrap, shortStart)).status, "accepted");
+  assert.equal(recorded.events.at(-1)?.relayStartedAtMs, undefined, "legacy producer has no extra stamp");
+  assert.equal((await runRelay({ ...bootstrap, claudeStatusLineOrdering: true }, shortStart)).status, "accepted");
+  assert.equal(typeof recorded.events.at(-1)?.relayStartedAtMs, "number", "opted-in producer stamps when it fits");
 });
 
 test("relay projects validated Stop/SubagentStop background counts and keeps absent distinct from zero", async () => {
@@ -1945,10 +1985,10 @@ interface ChildOutcome {
   stderr: string;
 }
 
-function runCompiledEntrypoint(env: NodeJS.ProcessEnv, stdin: Buffer): Promise<ChildOutcome> {
+function runCompiledEntrypoint(env: NodeJS.ProcessEnv, stdin: Buffer, args: string[] = []): Promise<ChildOutcome> {
   const helper = path.join(__dirname, "..", "src", "session-host", "native-hook-relay.js");
   return new Promise<ChildOutcome>((resolve, reject) => {
-    const child = spawn(process.execPath, [helper], {
+    const child = spawn(process.execPath, [helper, ...args], {
       cwd: process.cwd(),
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -1995,6 +2035,110 @@ net.Socket.prototype.connect = function (...args) {
 `, { mode: 0o600 });
   return file;
 }
+
+test("Claude statusLine sends only bounded title metadata; refusal never reports a hook failure", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingNative();
+  const titles: ClaudeStatusLineObservation[] = [];
+  const registration = broker.registerNativeHookSource(INSTANCE_NATIVE, "claude", {
+    ...recorded.handlers,
+    onClaudeStatusLine: (title) => { titles.push(title); },
+  });
+  const { bootstrap } = registration;
+  const input = { session_id: INSTANCE_NATIVE, session_name: `${"x".repeat(1020)}🦀` };
+  const env = { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodeNativeHookBootstrapEnv(bootstrap) };
+  const relay = (stdin: Buffer, override = bootstrap) => runNativeHookRelay({ claudeStatusLine: true,
+    env: { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodeNativeHookBootstrapEnv(override) }, stdin: Readable.from([stdin]),
+  });
+  const relayJson = (data: unknown, override = bootstrap) => relay(Buffer.from(JSON.stringify(data)), override);
+  const before = nativeHookMonotonicMs();
+  const child = await runCompiledEntrypoint({ ...env, NODE_OPTIONS: `--require=${writeSocketPathPreload()}` },
+    Buffer.from(JSON.stringify({ ...input, transcript_path: "PRIVATE-PATH", cwd: "PRIVATE-CWD", prompt: "PRIVATE-PROMPT",
+      model: { display_name: "PRIVATE-MODEL" }, relayStartedAtMs: 0, token: "PRIVATE-DATA" })), [CLAUDE_STATUS_LINE_RELAY_ARG]);
+  assert.deepEqual(child, { code: 0, stdout: "", stderr: "" });
+  assert.equal(titles.length, 1);
+  const { relayStartedAtMs, ...metadata } = titles[0]!;
+  assert.deepEqual(metadata, input);
+  assert.ok(relayStartedAtMs >= before && relayStartedAtMs <= nativeHookMonotonicMs());
+
+  // No name is meaningful; malformed, oversized and child/hook payloads are not.
+  assert.equal((await relayJson({ session_id: INSTANCE_NATIVE })).status, "accepted");
+  assert.equal(Object.hasOwn(titles[1]!, "session_name"), false);
+  const badNames = ["", "   ", "x\u001b[31m", " padded ", "\ud800", null, false,
+    "x".repeat(1025), "🦀".repeat(257)];
+  for (const data of [
+    { ...input, agent_id: "child" }, { ...input, agent_transcript_path: "/private" },
+    { ...input, hook_event_name: "Stop" }, { ...input, session_id: "not-a-uuid" },
+    ...badNames.map((session_name) => ({ ...input, session_name })),
+  ]) assert.equal((await relayJson(data)).status, "error");
+  assert.equal((await relay(Buffer.from("{broken"))).status, "error");
+  assert.equal((await relay(Buffer.from([0xff]))).status, "error");
+  assert.equal((await relayJson({ ...input, arbitrary: "x".repeat(MAX_CLAUDE_STATUS_LINE_STDIN_BYTES) })).status, "error");
+
+  const frame = { ...input, version: 1, type: "claude_status_line", backend: "claude", token: bootstrap.token,
+    generation: bootstrap.generation, instanceId: bootstrap.instanceId, relayStartedAtMs };
+  const decoded = decodeNativeHookFrame(JSON.stringify(frame));
+  assert.equal(decoded?.kind, "claude-status-line");
+  assert.deepEqual(decoded.observation, { ...input, relayStartedAtMs });
+  for (const bad of [
+    { prompt: "private" }, { backend: "codex" }, { relayStartedAtMs: -1 },
+    ...badNames.map((session_name) => ({ session_name })),
+  ]) {
+    assert.equal(decodeNativeHookFrame(JSON.stringify({ ...frame, ...bad })), undefined);
+  }
+  assert.notEqual((await relayJson(input, { ...bootstrap, generation: "0123456789abcdef" })).status, "accepted");
+  assert.notEqual((await relayJson(input, { ...bootstrap, token: "a".repeat(64) })).status, "accepted");
+  registration.release();
+  assert.notEqual((await relayJson(input)).status, "accepted");
+  assert.equal(titles.length, 2);
+  assert.deepEqual(recorded.events, []);
+  assert.deepEqual(recorded.failures, []);
+});
+
+test("Claude statusLine has bounded admission separate from lifecycle and requires a title owner", async () => {
+  const broker = await makeBroker();
+  const recorded = recordingNative();
+  let titleCount = 0;
+  const registrations = Array.from({ length: 6 }, (_, index) => broker.registerNativeHookSource(
+    `face-${index}`, "claude", {
+      ...recorded.handlers,
+      ...(index < 5 ? { onClaudeStatusLine: () => { titleCount += 1; } } : {}),
+    },
+  ));
+  const titleFrame = (registration: NativeHookRegistration): ClaudeStatusLineFrame => {
+    const { instanceId, generation, token } = registration.bootstrap;
+    return { version: 1, type: "claude_status_line", backend: "claude", instanceId, generation, token,
+      session_id: INSTANCE_NATIVE, session_name: "Held title", relayStartedAtMs: nativeHookMonotonicMs() };
+  };
+  const holdTitle = async (registration: NativeHookRegistration) => {
+    const holder = await connect(broker.socketPath, { allowHalfOpen: true });
+    holder.resume();
+    holder.write(encodeNativeHookFrame(titleFrame(registration)));
+    return holder;
+  };
+  const probeTitle = (registration: NativeHookRegistration) => runNativeHookRelay({
+    env: { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodeNativeHookBootstrapEnv(registration.bootstrap) },
+    claudeStatusLine: true, stdin: relayInput({ session_id: INSTANCE_NATIVE, session_name: "Probe title" }),
+  });
+
+  const first = registrations[0]!;
+  const noOwner = registrations[5]!;
+  assert.notEqual((await probeTitle(noOwner)).status, "accepted", "a registration without a title owner gets no title delivery");
+  brokerTest.setNativeHookDeliveryLimitForTests(1);
+  const holders = [await holdTitle(first), await holdTitle(first)];
+  await waitFor(() => titleCount === 2, "per-source title budget held open");
+  assert.notEqual((await probeTitle(first)).status, "accepted");
+  for (const registration of registrations.slice(1, 4)) holders.push(await holdTitle(registration), await holdTitle(registration));
+  await waitFor(() => titleCount === 8, "broker-wide title budget held open");
+  assert.notEqual((await probeTitle(registrations[4]!)).status, "accepted");
+  assert.deepEqual(nativeLaneCounts(broker), { refused: 0, deliveries: 0, activeConnections: 8 });
+  assert.equal((await runRelay(first.bootstrap, { hook_event_name: "SessionStart", source: "startup" })).status, "accepted");
+  assert.equal(recorded.events.length, 1, "lifecycle still delivers for the same source with both title limits full");
+  assert.deepEqual(recorded.failures, []);
+  for (const socket of holders) socket.destroy();
+  await waitFor(() => nativeLaneCounts(broker).activeConnections === 0, "held title slots release on close");
+  assert.equal((await probeTitle(first)).status, "accepted");
+});
 
 test("the genuine compiled entrypoint stays silent, exits zero, and delivers one event or failure", async () => {
   const broker = await makeBroker();

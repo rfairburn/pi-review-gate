@@ -28,6 +28,7 @@ import {
 } from "../src/session-host/native-hook-protocol";
 import { type NativeHookLaunchOutcome } from "../src/session-host/native-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-review-hook-protocol";
+import { MAX_SESSION_SPAWN_TITLE_BYTES } from "../src/session-host/protocol";
 import {
   EXECUTOR_TOOL_CATALOG_ENV,
   NODE_OPTIONS_RESTORE_ENV,
@@ -1703,6 +1704,120 @@ test("an owned Codex startup request reaches the TUI render only, after the remo
   });
 });
 
+// --- Named Codex startup: the owner creates and names one new native thread on
+// this launch's owned backend, and the TUI render resumes exactly that id with
+// this request's one generated startup instruction.
+
+const NAMED_UUID = "0f8e2a4c-6b1d-4c3e-9a7f-5d2b8c1e4a60";
+const OTHER_UUID = "0190a5c8-2b4e-7f00-8a00-000000000001";
+const NAMED_TITLE = "Refactor the parser — \"quotes\", ünicode, and a long tail ".padEnd(900, "t");
+
+/** One owned TUI connection carrying the owner's private named-startup receipt. */
+function namedConnection(plan: NativeCodexOwnedLaunchPlan, conversationId: unknown): NativeCodexOwnedTuiConnection {
+  return {
+    ...ownedConnection(plan.backendEnv),
+    namedStartupConversationId: conversationId as unknown as string | undefined,
+  };
+}
+
+test("an owned Codex named startup renders the exact resume of the receipt id with one instruction and never a title argument", async () => {
+  await fixture(async (root, bin) => {
+    await fakeExecutable(join(bin, "codex"));
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const launcher = createNativeCliLauncher(configWith({}), { platform: "darwin", ownedCodexBackend: true });
+    const descriptor = await launcher("codex", {
+      workspace, env: { PATH: bin, CODEX_HOME: "/operator/.codex" }, targetId: "codex",
+      initialPrompt: { instruction: STARTUP_INSTRUCTION, title: NAMED_TITLE },
+    });
+    // The standalone descriptor can never answer this request: Codex has no title
+    // flag, and the instruction belongs to a conversation this descriptor cannot
+    // name, so it carries neither. The owner spawns only the plan's TUI render.
+    assert.deepEqual(descriptor.args, ["--no-daemon"]);
+    const plan = ownedPlanOf(descriptor);
+
+    const tui = plan.renderTui(namedConnection(plan, NAMED_UUID));
+    assert.deepEqual(tui.args, ["resume", ...ownedConnectionArgs(), NAMED_UUID, "--", STARTUP_INSTRUCTION],
+      "the exact resume subcommand, the proved id, then the one generated startup instruction");
+    assert.equal(tui.args.filter((token) => token === STARTUP_INSTRUCTION).length, 1, "the instruction appears exactly once");
+    assert.equal(tui.args.filter((token) => token === "--").length, 1, "one terminator separates the subcommand from its prompt");
+    assert.equal(tui.file, descriptor.file);
+    assert.equal(tui.cwd, workspace);
+    assert.equal(tui.commandLine, undefined);
+    assert.equal(tui.env.HERDR_ENV, "1");
+    assert.equal(tui.env[OWNED_TUI_AUTH_ENV], OWNED_TUI_BEARER);
+    assert.equal(tui.env.CODEX_HOME, "/operator/.codex");
+    assert.deepEqual(plan.renderTui(namedConnection(plan, NAMED_UUID)).args, tui.args, "rendering is repeatable");
+
+    // The title is naming intent only: never a CLI flag, never a caption token
+    // smuggled into the launch, and never in either child's argv or environment.
+    const surfaces: ReadonlyArray<readonly [string, readonly unknown[]]> = [
+      ["the TUI argv", tui.args],
+      ["the TUI environment", Object.values(tui.env)],
+      ["the backend argv", plan.renderBackend(ownedControlArgs(), { ...plan.backendEnv }).args],
+      ["the descriptor argv", descriptor.args],
+      ["the descriptor environment", Object.values(descriptor.env)],
+      ["the plan's base environment", Object.values(plan.backendEnv)],
+    ];
+    for (const [label, values] of surfaces) {
+      assert.ok(!values.some((entry) => typeof entry === "string" && entry.includes(NAMED_TITLE)),
+        `${label} never carries the startup title`);
+    }
+    assert.ok(!tui.args.some((token) => token.startsWith("--name") || token.startsWith("-n") || token.startsWith("name=")),
+      "Codex gains no invented title flag");
+
+    // The app-server backend sees only the closed control argv: no resume, no id,
+    // no connection, no terminator, and no prompt.
+    const backend = plan.renderBackend(ownedControlArgs(), { ...plan.backendEnv });
+    assert.deepEqual(backend.args, ownedControlArgs());
+    for (const absent of ["resume", NAMED_UUID, "--", STARTUP_INSTRUCTION, ...ownedConnectionArgs()]) {
+      assert.ok(!backend.args.includes(absent), `${absent} never reaches the app-server backend`);
+    }
+  });
+});
+
+test("a Windows named Codex startup render delivers the resume id and its one instruction through the one trusted batch path", async () => {
+  await fixture(async (root, bin) => {
+    const shim = join(bin, "codex.cmd");
+    await writeFile(shim, "@echo off\r\n");
+    await chmod(shim, 0o755);
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const trusted = "Z:\\Fixture Windows Root\\System32\\cmd.exe";
+    const shipped = helperModule.resolveTrustedWindowsCmd;
+    helperModule.resolveTrustedWindowsCmd = () => trusted;
+    try {
+      const launcher = createNativeCliLauncher(configWith({}), {
+        platform: "win32", parentEnvironment: { SystemRoot: "Z:\\Fixture Windows Root" }, ownedCodexBackend: true,
+      });
+      const descriptor = await launcher("codex", {
+        workspace, env: { PATH: bin }, targetId: "codex",
+        initialPrompt: { instruction: STARTUP_INSTRUCTION, title: NAMED_TITLE },
+      });
+      assert.deepEqual(descriptor.args, [], "a batch child is never delivered as argv");
+      assert.ok(descriptor.commandLine!.includes("--no-daemon"), "the standalone line stays the ordinary fresh delivery");
+      assert.ok(!descriptor.commandLine!.includes(STARTUP_INSTRUCTION) && !descriptor.commandLine!.includes(NAMED_TITLE),
+        "the standalone batch line carries neither the startup operand nor the title");
+      const plan = ownedPlanOf(descriptor);
+      const tui = plan.renderTui(namedConnection(plan, NAMED_UUID));
+      assert.equal(tui.file, trusted);
+      assert.deepEqual(tui.args, [], "a batch child is never delivered as argv");
+      const line = tui.commandLine!;
+      assert.ok(!line.includes("--no-daemon"), "the batch text is the named render, not the standalone descriptor");
+      assert.ok(!line.includes(NAMED_TITLE), "the title never reaches the batch command line");
+      let at = -1;
+      for (const token of ["resume", ...ownedConnectionArgs(), NAMED_UUID, "--", STARTUP_INSTRUCTION]) {
+        const quoted = helperModule.cmdQuote(token);
+        const next = line.indexOf(quoted, at + 1);
+        assert.ok(next > at, `${JSON.stringify(token)} is missing or out of order in ${line}`);
+        at = next;
+      }
+    } finally {
+      helperModule.resolveTrustedWindowsCmd = shipped;
+    }
+  });
+});
+
 test("a startup request is refused for a configured worker profile, a restore, or an unsafe instruction", async () => {
   await fixture(async (root, bin) => {
     await fakeExecutable(join(bin, "claude"));
@@ -1734,5 +1849,182 @@ test("a startup request is refused for a configured worker profile, a restore, o
     const titled = await launcher("claude", { workspace, env: { PATH: bin }, initialPrompt: { instruction: STARTUP_INSTRUCTION, title: "bad\ntitle" } })
       .then(() => undefined, (caught: unknown) => caught as Error);
     assert.ok(titled instanceof Error && !titled.message.includes("bad"), "a control-bearing title is refused without echo");
+  });
+});
+
+test("a named Codex startup render fails closed on a missing, malformed, or misplaced receipt", async () => {
+  await fixture(async (root, bin) => {
+    await fakeExecutable(join(bin, "codex"));
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const launcher = createNativeCliLauncher(configWith({}), { platform: "darwin", ownedCodexBackend: true });
+    const named = ownedPlanOf(await launcher("codex", {
+      workspace, env: { PATH: bin }, targetId: "codex",
+      initialPrompt: { instruction: STARTUP_INSTRUCTION, title: NAMED_TITLE },
+    }));
+
+    // No receipt, no launch: an unnamed fresh session, a row caption, or the
+    // provider's own "most recent" conversation never answer a named request.
+    assert.throws(() => named.renderTui(ownedConnection(named.backendEnv)),
+      /requires the receipt of the one conversation this launch created and named/u);
+    assert.throws(() => named.renderTui(namedConnection(named, undefined)),
+      /requires the receipt of the one conversation this launch created and named/u);
+    for (const invalid of [
+      null, "", "latest", "last", "continue", NAMED_TITLE,
+      ` ${NAMED_UUID}`, `${NAMED_UUID} `, `{${NAMED_UUID}}`, `urn:uuid:${NAMED_UUID}`,
+      NAMED_UUID.slice(0, -1), NAMED_UUID.replace(/-/gu, ""), `${NAMED_UUID}\n`, 7, true, {}, [NAMED_UUID],
+    ]) {
+      const error = throwFrom(() => named.renderTui(namedConnection(named, invalid)));
+      assert.match(error.message, /one exact provider conversation UUID/u, `${JSON.stringify(invalid)} is refused`);
+      assert.ok(!error.message.includes(NAMED_UUID), "a refusal never carries a conversation id");
+      assert.ok(!error.message.includes(NAMED_TITLE), "a refusal never carries the startup title");
+    }
+
+    // The receipt belongs to exactly one launch: every other owned render refuses
+    // one, and its own render stays exactly what it was.
+    const untitled = ownedPlanOf(await launcher("codex", {
+      workspace, env: { PATH: bin }, targetId: "codex", initialPrompt: { instruction: STARTUP_INSTRUCTION },
+    }));
+    const bare = ownedPlanOf(await launcher("codex", { workspace, env: { PATH: bin }, targetId: "codex" }));
+    const restored = ownedPlanOf(await launcher("codex", {
+      workspace, env: { PATH: bin }, targetId: "codex", resumeConversationId: OTHER_UUID,
+    }));
+    const others: ReadonlyArray<readonly [string, NativeCodexOwnedLaunchPlan, readonly string[]]> = [
+      ["a bare owned launch", bare, ownedConnectionArgs()],
+      ["a staged untitled startup", untitled, [...ownedConnectionArgs(), "--", STARTUP_INSTRUCTION]],
+      ["an exact saved restore", restored, ["resume", ...ownedConnectionArgs(), OTHER_UUID]],
+    ];
+    for (const [label, plan, expected] of others) {
+      assert.throws(() => plan.renderTui(namedConnection(plan, NAMED_UUID)),
+        /requested no named startup/u, `${label} refuses another launch's receipt`);
+      assert.deepEqual(plan.renderTui(ownedConnection(plan.backendEnv)).args, expected, `${label} renders exactly as before`);
+    }
+
+    // The subcommand's connection must be exactly its two remote options: nothing
+    // may consume or shift the conversation operand or its prompt.
+    for (const args of [
+      ["--remote", OWNED_CODEX_ENDPOINT],
+      ["--remote", OWNED_CODEX_ENDPOINT, "--remote-auth-token-env", OWNED_TUI_AUTH_ENV, "--model", "gpt"],
+      ["--model", "gpt"],
+      [NAMED_UUID],
+    ]) {
+      const error = throwFrom(() => named.renderTui({ ...namedConnection(named, NAMED_UUID), args }));
+      assert.match(error.message, /resume subcommand's --remote and --remote-auth-token-env/u,
+        `${JSON.stringify(args)} is refused`);
+    }
+  });
+});
+
+test("a named Codex startup title is refused whole when it is not well-formed UTF-8 or exceeds the host's title bound", async () => {
+  await fixture(async (root, bin) => {
+    await fakeExecutable(join(bin, "claude"));
+    await fakeExecutable(join(bin, "codex"));
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const owned = createNativeCliLauncher(configWith({}), { platform: "darwin", ownedCodexBackend: true });
+    const plain = createNativeCliLauncher(configWith({}), { platform: "darwin" });
+    // One multibyte title at the bound exactly, and one byte past it.
+    const atBound = "\u00e9".repeat(MAX_SESSION_SPAWN_TITLE_BYTES / 2);
+    const overBound = `${atBound}x`;
+    assert.equal(Buffer.byteLength(atBound, "utf8"), MAX_SESSION_SPAWN_TITLE_BYTES);
+    assert.equal(Buffer.byteLength(overBound, "utf8"), MAX_SESSION_SPAWN_TITLE_BYTES + 1);
+    const loneHigh = `tail\u{1f600}head\uD83D`;
+    assert.notEqual(Buffer.from(loneHigh, "utf8").toString("utf8"), loneHigh, "the fixture really is not well-formed UTF-8");
+
+    // The bound itself is admitted whole — never clipped — and the exact title
+    // still never reaches the render's argv.
+    const bounded = ownedPlanOf(await owned("codex", {
+      workspace, env: { PATH: bin }, targetId: "codex",
+      initialPrompt: { instruction: STARTUP_INSTRUCTION, title: atBound },
+    }));
+    assert.deepEqual(bounded.renderTui(namedConnection(bounded, NAMED_UUID)).args,
+      ["resume", ...ownedConnectionArgs(), NAMED_UUID, "--", STARTUP_INSTRUCTION],
+      "a title at the bound renders the same exact named resume");
+
+    for (const rejected of [overBound, loneHigh, "\uDFFF", "\uD800abc"]) {
+      const error = await owned("codex", {
+        workspace, env: { PATH: bin }, targetId: "codex",
+        initialPrompt: { instruction: STARTUP_INSTRUCTION, title: rejected },
+      }).then(() => undefined, (caught: unknown) => caught as Error);
+      assert.ok(error instanceof Error, `${JSON.stringify(rejected)} is refused at the launcher boundary`);
+      assert.match(error.message, /well-formed UTF-8 title within the host's existing title bound/u);
+      assert.ok(!error.message.includes(atBound) && !error.message.includes(rejected),
+        `a refusal never echoes the title: ${error.message}`);
+    }
+
+    // This boundary is the Codex named route only: Claude's native `--name` operand
+    // (and Pi's title, which never reaches this module) stay exactly as they were.
+    for (const title of [overBound, loneHigh]) {
+      const claude = await plain("claude", {
+        workspace, env: { PATH: bin }, targetId: "claude", initialPrompt: { instruction: STARTUP_INSTRUCTION, title },
+      });
+      assert.deepEqual(claude.args, [`--name=${title}`, "--", STARTUP_INSTRUCTION], "Claude's title operand is unchanged");
+    }
+  });
+});
+
+test("a titled Codex startup is refused on every route without a private owned backend, while Claude's --name is unchanged", async () => {
+  await fixture(async (root, bin) => {
+    await fakeExecutable(join(bin, "claude"));
+    await fakeExecutable(join(bin, "codex"));
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const config = configWith({
+      worker: { adapter: "codex-cli", command: join(bin, "codex"), args: ["--model", "gpt"], review: {} },
+    });
+    const plain = createNativeCliLauncher(config, { platform: "darwin" });
+    const owned = createNativeCliLauncher(config, { platform: "darwin", ownedCodexBackend: true });
+    const titled = { instruction: STARTUP_INSTRUCTION, title: NAMED_TITLE };
+
+    // The non-owned route has no private backend that could own a named thread, so
+    // a named request there is refused rather than answered with an unnamed launch.
+    await assert.rejects(
+      () => plain("codex", { workspace, env: { PATH: bin }, targetId: "codex", initialPrompt: titled }),
+      /no native title option/u,
+    );
+    // A configured external worker profile never takes a SessionSpawn startup.
+    await assert.rejects(
+      () => owned("codex", { workspace, env: { PATH: bin }, targetId: "external:worker", initialPrompt: titled }),
+      /not its backend's default target/u,
+    );
+    // A named startup is a fresh conversation: it is never a restore in disguise.
+    await assert.rejects(
+      () => owned("codex", {
+        workspace, env: { PATH: bin }, targetId: "codex", resumeConversationId: OTHER_UUID, initialPrompt: titled,
+      }),
+      /cannot be combined with a conversation restore/u,
+    );
+    // An unsafe title is refused by the same rule for both backends.
+    await assert.rejects(
+      () => owned("codex", {
+        workspace, env: { PATH: bin }, targetId: "codex",
+        initialPrompt: { instruction: STARTUP_INSTRUCTION, title: "bad\ntitle" },
+      }),
+      /printable nonblank line/u,
+    );
+    // Ordering: every one of those refusals costs nothing. With no locatable
+    // executable the title and target refusals still win, so no environment clone,
+    // artifact, or process of a refused request can exist behind them.
+    await assert.rejects(
+      () => plain("codex", {
+        workspace, env: { PATH: join(root, "nowhere") }, targetId: "codex", initialPrompt: titled,
+      }),
+      /no native title option/u,
+    );
+    await assert.rejects(
+      () => owned("codex", {
+        workspace, env: { PATH: join(root, "nowhere") }, targetId: "external:worker", initialPrompt: titled,
+      }),
+      /not its backend's default target/u,
+    );
+
+    // Claude's native title option is exactly what it was, on both launchers.
+    for (const launcher of [plain, createNativeCliLauncher(configWith({}), { platform: "darwin", ownedCodexBackend: true })]) {
+      const claude = await launcher("claude", {
+        workspace, env: { PATH: bin }, targetId: "claude", initialPrompt: titled,
+      });
+      assert.deepEqual(claude.args, [`--name=${NAMED_TITLE}`, "--", STARTUP_INSTRUCTION]);
+      assert.equal(claude.ownedCodex, undefined, "a Claude launch never carries an owned Codex plan");
+    }
   });
 });

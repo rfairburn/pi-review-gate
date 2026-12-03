@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PassThrough, Readable, type Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { normalizeConfig } from "../src/config";
 import type { ComposedHostFrame } from "../src/session-host/compositor";
@@ -14,6 +14,8 @@ import {
   type InstanceManagerOptions,
   type InstancePty,
   type InstanceSpawnDescriptor,
+  type NativeCodexNameEdit,
+  type NativeCodexNameEditResult,
   type NativeInstanceView,
   type SessionGeometry,
   type SessionViewerState,
@@ -31,7 +33,7 @@ import { createStatusBroker, type StatusBroker } from "../src/session-host/broke
 import type { ProfilePreparer } from "../src/session-host/profiles";
 import { SidebarController } from "../src/session-host/sidebar";
 import { listSavedSessions, type SavedSessionCatalog } from "../src/session-host/saved-sessions";
-import { sessionBackendDisplayLabel } from "../src/session-host/session-backend";
+import { MAX_NATIVE_DISPLAY_NAME_CHARS, sessionBackendDisplayLabel } from "../src/session-host/session-backend";
 import { isNativeDisplayName } from "../src/session-host/session-backend";
 import type { SessionHostNativeSession } from "../src/session-host/protocol";
 import type { TerminalFrame, TerminalInputModes } from "../src/session-host/terminal-surface";
@@ -39,6 +41,7 @@ import {
   ROSTER_STORE_VERSION,
   hostOwnershipPath,
   isLocalRosterEntry,
+  openHostState,
   readRosterStore,
   rosterStorePath,
   writeRosterStore,
@@ -169,7 +172,7 @@ interface FakeCreateOptions {
   nativeCliTarget?: string;
   /** The owner-private native restoration intent a restart carried (#277). */
   nativeResumeConversationId?: string;
-  /** The remembered native caption a restart carried as the row's label. */
+  /** Captures a supplied label so tests can detect an unexpected legacy caption. */
   label?: string;
 }
 
@@ -177,6 +180,7 @@ interface FakeCreateOptions {
 interface FakeNativeIdentity {
   readonly targetId: string;
   conversationId?: string;
+  caption?: string;
   proved: boolean;
 }
 
@@ -229,6 +233,8 @@ class FakeManager {
   closeExitedCalls = 0;
   /** Every native launch request the injected launcher received. */
   readonly nativeLaunchRequests: { backend: string; targetId?: string; resumeConversationId?: string; workspace: string }[] = [];
+  openOwnedCodexNameEdit?: (id: string) => NativeCodexNameEdit | undefined;
+  submitOwnedCodexNameEdit?: (admission: NativeCodexNameEdit, name: string) => Promise<NativeCodexNameEditResult>;
 
   constructor(options: InstanceManagerOptions) {
     this.options = options;
@@ -466,13 +472,14 @@ class FakeManager {
   async dispose(): Promise<void> { this.disposeCalls += 1; }
 
   /** The owner-private native restart identity accessor, shaped like the real one (#277). */
-  readNativeConversationIdentity(id: string): { readonly targetId: string; readonly conversationId?: string } | undefined {
+  readNativeConversationIdentity(id: string): Omit<FakeNativeIdentity, "proved"> | undefined {
     if (!this.views.some((view) => view.id === id)) return undefined;
     const identity = this.nativeIdentity.get(id);
     if (identity === undefined) return undefined;
     return Object.freeze({
       targetId: identity.targetId,
       ...(identity.conversationId === undefined ? {} : { conversationId: identity.conversationId }),
+      ...(identity.caption === undefined ? {} : { caption: identity.caption }),
     });
   }
 
@@ -2309,8 +2316,7 @@ test("a native New row is launched through the host's provider, remembered by ba
     assert.equal(placeholder?.lifecycle, "error");
     assert.equal(placeholder?.hasLiveProcess, false);
     assert.equal(placeholder?.backend, "claude", "the placeholder still names its provider");
-    // The remembered slot carries the bare caption — the provider label until the
-    // operator names the row — and the drawn card adds the unavailable marker.
+    // The sidebar adds the unavailable marker to the provider label.
     assert.equal(placeholder?.label, "Claude");
     assert.match(placeholder?.activity.join(" ") ?? "", /Claude session has no known conversation; it was not restarted/);
     assert.ok(drawnRoster(second.sidebar!).join("\n").includes("Claude (unavailable)"),
@@ -2391,13 +2397,7 @@ test("an ordinary Pi New submission still persists no backend field and restores
 
 
 // ---------------------------------------------------------------------------
-// Naming one native row (issue #277): the caption is a host-side fact about
-// this host's own row, and the operator is told whether it ACTUALLY became
-// durable. A name that cannot survive a restart is never presented as saved,
-// regardless of what the roster's one-time warning flags already said — opening
-// the Edit form clears a standing notice, `completeRename` clears it again, and
-// a flag set by an earlier failure stays set, so none of them describes THIS
-// operation.
+// Editing one owned Codex conversation name through its provider proof.
 // ---------------------------------------------------------------------------
 
 /** One already-live synthetic native CLI row, honestly without a conversation. */
@@ -2418,179 +2418,173 @@ function seededNativeView(id: string, workspace: string, backend: "claude" | "co
   };
 }
 
-function claudeHosting(): MainTestDependencies["nativeCliHosting"] {
-  return () => ({
-    targets: [{ id: "claude", backend: "claude", label: "Claude Code (default)" }],
-    launch: async (_backend, request) => ({
-      file: "/synthetic/claude",
-      args: [],
-      env: { ...request.env },
-      cwd: request.workspace,
-    }),
-  });
-}
-
 /** Every row this host's sidebar currently draws, notices included. */
 function drawnSidebar(sidebar: SidebarController): string {
   return sidebar.render(44, 34).lines.map((line) => line.replace(SGR_PATTERN, "")).join("\n");
 }
 
-const NAME_NOT_SAVED = "Named for this session only";
-
-/** `E` on the highlighted card, type the caption, submit. */
-async function nameHighlightedRow(harness: Harness, name: string): Promise<void> {
-  harness.terminal.emitInput("e");
-  await nextTurn();
-  assert.equal(harness.sidebar?.focus, "form", "E on a live native row opens the Edit form");
-  harness.terminal.emitInput(name);
-  harness.terminal.emitInput(ENTER);
-  await nextTurn();
+async function codexNameHarness(t: TestContext, labels = ["Provider A"]) {
+  const root = makeRoot("local-codex-name");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  mkdirSync(agentDir);
+  mkdirSync(workspace);
+  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, {}, {
+    seedViews: labels.map((label, i) => ({ ...seededNativeView(`codex-${i}`, workspace, "codex"), label })),
+  });
+  t.after(async () => {
+    try { assert.equal(await quit(harness), 0); }
+    finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  const manager = await ready(harness);
+  const sidebar = harness.sidebar!;
+  const caption = t.mock.method(manager, "setNativeDisplayName");
+  const edit = (label = labels[0]!) => {
+    highlightCard(harness, sidebar, label);
+    harness.terminal.emitInput("e");
+  };
+  const submit = (name: string) => {
+    harness.terminal.emitInput("\x15");
+    harness.terminal.emitInput(name);
+    harness.terminal.emitInput(ENTER);
+  };
+  const publish = (index: number, label: string) => {
+    const row = manager.views[index]!;
+    manager.views[index] = { ...row, label };
+    manager.onChange?.(row.id);
+  };
+  return { harness, manager, sidebar, caption, edit, submit, publish };
 }
 
-test("naming a native row captions its card, persists on its own slot, and returns with the placeholder", async () => {
-  const root = makeRoot("native-name-durable");
-  const agentDir = join(root, "agent");
-  mkdirSync(agentDir);
-  const workspace = join(root, "ws");
-  mkdirSync(workspace);
-  const hosting = claudeHosting();
-  try {
-    const first = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: hosting });
-    const manager = await ready(first);
-    await submitNativeNew(first, workspace);
-    await nextTurn();
-    const rowId = manager.views.at(-1)?.id;
-    assert.ok(rowId);
-    assert.equal(first.sidebar?.items.find((item) => item.id === rowId)?.label, "Claude");
+test("local Codex E pins the admission synchronously and uses provider read-back for its live label", async (t) => {
+  const { harness, manager, sidebar, caption, edit, submit, publish } = await codexNameHarness(t);
+  const admission = Object.freeze({}) as NativeCodexNameEdit;
+  const open = t.mock.fn((_id: string): NativeCodexNameEdit | undefined => undefined);
+  manager.openOwnedCodexNameEdit = open;
+  edit();
+  assert.equal(open.mock.callCount(), 0, "a host without the submit seam cannot open a form");
+  assert.equal(sidebar.focus, "sidebar");
+  assert.match(drawnSidebar(sidebar), /Codex name unavailable; nothing was sent/);
 
-    first.terminal.emitInput(ALT_LEFT);
-    await nextTurn();
-    highlightCard(first, first.sidebar!, "Claude");
-    await nameHighlightedRow(first, "Fleet work");
+  let confirm!: (result: NativeCodexNameEditResult) => void;
+  const outcome = new Promise<NativeCodexNameEditResult>((resolve) => { confirm = resolve; });
+  const send = t.mock.fn((_proof: NativeCodexNameEdit, _name: string) => outcome);
+  manager.submitOwnedCodexNameEdit = send;
+  edit();
+  assert.equal(sidebar.focus, "sidebar", "no proof does not open the caption editor");
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(send.mock.callCount(), 0);
 
-    assert.equal(first.sidebar?.items.find((item) => item.id === rowId)?.label, "Fleet work",
-      "the caption replaces the row's one transmitted label");
-    const whole = drawnSidebar(first.sidebar!);
-    assert.ok(whole.includes("Fleet work"), `the drawn card carries the caption: ${whole}`);
-    assert.equal(whole.includes(NAME_NOT_SAVED), false,
-      `a caption that published durably is never reported as temporary: ${whole}`);
-
-    const stored = readRosterStore(agentDir);
-    assert.equal(stored.status, "loaded");
-    assert.equal(rememberedSlots(stored.roster)[0]?.displayName, "Fleet work",
-      "the caption rides the row's own durable slot");
-    assert.equal(rememberedSlots(stored.roster)[0]?.name, undefined,
-      "a caption is never stored as a remembered conversation name");
-    assert.equal(await quit(first), 0);
-
-    // A restart restores the SAME caption onto the unavailable placeholder, and
-    // the drawn card still states that the row itself is unavailable.
-    const second = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: hosting });
-    const secondManager = await ready(second);
-    await nextTurn();
-    assert.equal(secondManager.createCallCount, 0, "a remembered caption never starts or resumes anything");
-    const placeholder = second.sidebar?.items.find((item) => item.id === `roster-error:${rowId}`);
-    assert.ok(placeholder, "the remembered native slot still comes back as a placeholder row");
-    assert.equal(placeholder?.label, "Fleet work", "the placeholder restores the operator's caption");
-    assert.equal(placeholder?.unavailable, true, "and it stays an unavailable placeholder");
-    assert.ok(drawnRoster(second.sidebar!).join("\n").includes("Fleet work (unavailable)"),
-      drawnRoster(second.sidebar!).join("\n"));
-    assert.equal(await quit(second), 0);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  open.mock.mockImplementation(() => admission);
+  edit();
+  assert.deepEqual(open.mock.calls.map(({ arguments: args }) => args), [["codex-0"], ["codex-0"]]);
+  assert.equal(sidebar.focus, "form", "the admission and editor both open on this E press");
+  submit("x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS + 1));
+  assert.equal(send.mock.callCount(), 0, "invalid input does not send or consume the proof");
+  submit("Provider renamed");
+  harness.terminal.emitInput(ENTER);
+  assert.equal(open.mock.callCount(), 2, "submit never reopens admission");
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(send.mock.calls[0]?.arguments[0], admission);
+  assert.equal(send.mock.calls[0]?.arguments[1], "Provider renamed");
+  assert.equal(sidebar.items[0]?.label, "Provider A", "the requested title never projects optimistically");
+  publish(0, "Provider renamed");
+  await nextTurn();
+  assert.equal(sidebar.items[0]?.label, "Provider renamed", "the ordinary owner update alone publishes read-back");
+  assert.equal(sidebar.focus, "form", "a label event alone does not settle the pending edit");
+  confirm("renamed");
+  await nextTurn();
+  assert.equal(sidebar.focus, "sidebar");
+  publish(0, "Later provider title");
+  await nextTurn();
+  assert.equal(sidebar.items[0]?.label, "Later provider title", "the provider remains the label source after settlement");
+  assert.equal(caption.mock.callCount(), 0);
+  assert.deepEqual(manager.writes, []);
+  assert.equal(manager.createCallCount, 0);
 });
 
-test("naming a native row while the roster store is unreadable states that the name is temporary", async () => {
-  const root = makeRoot("native-name-store-problem");
-  const agentDir = join(root, "agent");
-  mkdirSync(agentDir);
-  const workspace = join(root, "ws");
-  mkdirSync(workspace);
-  const hosting = claudeHosting();
-  try {
-    // The persisted document is damaged before this host opens it, so the store
-    // is read as a problem and publication stays disabled by design.
-    mkdirSync(dirname(rosterStorePath(agentDir)), { recursive: true });
-    writeFileSync(rosterStorePath(agentDir), '{"version":1,"entries":"not an array"}', "utf8");
-
-    const first = createHarness(
-      agentDir,
-      async () => emptyCatalog(agentDir),
-      {},
-      { nativeCliHosting: hosting },
-      { seedViews: [seededNativeView("row-1", realpathSync(workspace))] },
-    );
-    const manager = await ready(first);
-    // A seeded live row leaves the sidebar visible and highlighted on New
-    // session, exactly as the other seeded harnesses in this file observe.
-    assert.equal(first.sidebar?.focus, "sidebar");
-    highlightCard(first, first.sidebar!, "Claude");
-    await nameHighlightedRow(first, "Fleet work");
-
-    assert.equal(manager.views.at(-1)?.label, "Fleet work",
-      "the live row is still captioned: the name is real for this session");
-    const whole = drawnSidebar(first.sidebar!);
-    assert.ok(whole.includes(NAME_NOT_SAVED),
-      `this naming operation reports its own non-durability: ${whole}`);
-
-    const damaged = readRosterStore(agentDir);
-    assert.equal(damaged.status, "unavailable", "a damaged roster is never overwritten by a caption");
-    assert.equal(JSON.parse(readFileSync(rosterStorePath(agentDir), "utf8")).entries, "not an array");
-    assert.equal(await quit(first), 0);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("naming a native row after an earlier save failure reports the new caption as temporary too", async () => {
-  const root = makeRoot("native-name-save-failure");
-  const agentDir = join(root, "agent");
-  mkdirSync(agentDir);
-  const workspace = join(root, "ws");
-  mkdirSync(workspace);
-  const hosting = claudeHosting();
-  try {
-    const first = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: hosting });
-    const manager = await ready(first);
-    await submitNativeNew(first, workspace);
+for (const selections of [["B"], ["B", "A"]]) {
+  test(`local Codex Edit passes the stale admission, not a fresh one after A→${selections.join("→")}`, async (t) => {
+    const { harness, manager, sidebar, caption, edit, submit, publish } = await codexNameHarness(t);
+    // Model the manager boundary: the selection generation invalidates proof
+    // even when the row id and final conversation and label are all the same.
+    let selection = 0;
+    const admission = Object.freeze({}) as NativeCodexNameEdit;
+    const openedSelection = selection;
+    const open = t.mock.fn((_id: string) => selection === openedSelection ? admission : Object.freeze({}) as NativeCodexNameEdit);
+    const send = t.mock.fn(async (proof: NativeCodexNameEdit, _name: string) =>
+      proof === admission && selection !== openedSelection ? "refused" as const : "renamed" as const);
+    manager.openOwnedCodexNameEdit = open;
+    manager.submitOwnedCodexNameEdit = send;
+    edit();
+    for (const name of selections) {
+      selection++;
+      publish(0, `Provider ${name}`);
+      await nextTurn();
+    }
+    const draft = "Must not rename";
+    submit(draft);
     await nextTurn();
-    const rowId = manager.views.at(-1)?.id;
-    assert.ok(rowId);
+    assert.equal(open.mock.callCount(), 1);
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(send.mock.calls[0]?.arguments[0], admission);
+    assert.match(drawnSidebar(sidebar), /Codex rename not sent; reopen Edit/);
+    assert.match(drawnSidebar(sidebar), /Must not rename/, "refusal retains the draft");
+    assert.equal(sidebar.items[0]?.label, `Provider ${selections.at(-1)}`);
+    harness.terminal.emitInput(ENTER);
+    assert.equal(send.mock.callCount(), 1, "the refused form cannot retry its spent admission");
+    assert.equal(caption.mock.callCount(), 0);
+  });
+}
 
-    first.terminal.emitInput(ALT_LEFT);
-    await nextTurn();
-    highlightCard(first, first.sidebar!, "Claude");
-    await nameHighlightedRow(first, "First name");
-    const durable = readRosterStore(agentDir);
-    assert.equal(durable.status, "loaded");
-    assert.equal(rememberedSlots(durable.roster)[0]?.displayName, "First name");
-    assert.equal(drawnSidebar(first.sidebar!).includes(NAME_NOT_SAVED), false,
-      "the first naming published, so nothing temporary is claimed");
+test("local Codex Edit isolates canceled and concurrent forms and reports post-send uncertainty", async (t) => {
+  const { harness, manager, sidebar, caption, edit, submit } = await codexNameHarness(t, ["Provider A", "Provider B"]);
+  const opened: NativeCodexNameEdit[] = [];
+  manager.openOwnedCodexNameEdit = () => {
+    const proof = Object.freeze({}) as NativeCodexNameEdit;
+    opened.push(proof);
+    return proof;
+  };
+  let settleA!: (result: NativeCodexNameEditResult) => void;
+  let settleB!: (result: NativeCodexNameEditResult) => void;
+  const a = new Promise<NativeCodexNameEditResult>((resolve) => { settleA = resolve; });
+  const b = new Promise<NativeCodexNameEditResult>((resolve) => { settleB = resolve; });
+  const send = t.mock.fn(async (proof: NativeCodexNameEdit, _name: string): Promise<NativeCodexNameEditResult> => {
+    if (proof === opened[0]) return a;
+    if (proof === opened[1]) return "refused"; // same row already in flight
+    return b;
+  });
+  manager.submitOwnedCodexNameEdit = send;
+  edit();
+  submit("First draft");
+  harness.terminal.emitInput(ESC);
+  edit();
+  submit("Concurrent draft");
+  await nextTurn();
+  assert.match(drawnSidebar(sidebar), /Codex rename not sent; reopen Edit/);
+  harness.terminal.emitInput(ESC);
+  edit("Provider B");
+  submit("Other draft");
+  assert.deepEqual(send.mock.calls.map(({ arguments: args }) => args[0]), opened);
+  assert.equal(new Set(opened).size, 3, "each E gets a fresh admission, not the canceled form's proof");
 
-    // Publication now fails: the roster path is no longer a file this host can
-    // replace. The previously saved document is kept aside and stays untouched.
-    const rosterPath = rosterStorePath(agentDir);
-    const kept = join(root, "kept-roster.json");
-    renameSync(rosterPath, kept);
-    mkdirSync(rosterPath);
-
-    highlightCard(first, first.sidebar!, "First name");
-    await nameHighlightedRow(first, "Second name");
-
-    assert.equal(manager.views.at(-1)?.label, "Second name",
-      "the live row carries the new caption either way");
-    const whole = drawnSidebar(first.sidebar!);
-    assert.ok(whole.includes(NAME_NOT_SAVED),
-      `a second naming after a failed save does not imply success: ${whole}`);
-
-    const untouched = JSON.parse(readFileSync(kept, "utf8"));
-    assert.equal(untouched.entries[0].displayName, "First name",
-      "the document on disk still holds the last caption that really saved");
-    assert.equal(await quit(first), 0);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  settleA("renamed");
+  await nextTurn();
+  assert.equal(sidebar.focus, "form", "the old success cannot close the other pending form");
+  assert.match(drawnSidebar(sidebar), /Saving native name/);
+  assert.equal(sidebar.items[0]?.label, "Provider A", "Main does not treat the success result itself as label metadata");
+  settleB("unconfirmed");
+  await nextTurn();
+  assert.match(drawnSidebar(sidebar), /Name may have changed; Codex rename/);
+  assert.match(drawnSidebar(sidebar), /Other draft/);
+  assert.equal(sidebar.items[1]?.label, "Provider B");
+  harness.terminal.emitInput("x".repeat(1025)); // Rejected by the field's UTF-8 limit, not by Submit.
+  assert.match(drawnSidebar(sidebar), /Name may have changed; Codex rename/,
+    "field rejection cannot hide the post-send uncertainty");
+  harness.terminal.emitInput(ENTER);
+  assert.match(drawnSidebar(sidebar), /Name may have changed; Codex rename/);
+  assert.equal(send.mock.callCount(), 3, "uncertainty does not permit reuse or fallback");
+  assert.equal(caption.mock.callCount(), 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -2598,8 +2592,8 @@ test("naming a native row after an earlier save failure reports the new caption 
 //
 // A remembered native slot that knows its exact provider conversation UUID and
 // exact launch target is restarted automatically as a NEW owned row asked to
-// resume exactly that conversation, in its recorded workspace, with its caption,
-// while Pi slots, remote placement, order, and active selection behave as before.
+// resume exactly that conversation in its recorded workspace, without a legacy
+// host caption. Pi slots, remote placement, order, and active selection are unchanged.
 // The fake manager stands in for the real one's private identity record only.
 // ---------------------------------------------------------------------------
 
@@ -2649,7 +2643,6 @@ test("#902 an older Claude replacement end cannot erase the resumed UUID across 
   const agentDir = join(root, "agent");
   const workspace = join(root, "ws");
   const claude = join(root, "claude");
-  const caption = "Synthetic caption";
   mkdirSync(agentDir);
   mkdirSync(workspace);
   writeFileSync(claude, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
@@ -2752,13 +2745,8 @@ test("#902 an older Claude replacement end cannot erase the resumed UUID across 
     assert.equal(first.spawned.length, 1);
     const spawn = first.spawned[0]!;
     const rowId = first.manager.list()[0]!.id;
-    first.harness.terminal.emitInput(ALT_LEFT);
-    await nextTurn();
-    highlightCard(first.harness, first.harness.sidebar!, "Claude");
-    await nameHighlightedRow(first.harness, caption);
     const original = slot();
     assert.equal(original.workspace, realpathSync(workspace));
-    assert.equal(original.displayName, caption);
     assert.equal(original.nativeConversationId, undefined);
     await send(spawn, hook(CLAUDE_UUID, "SessionStart", { source: "startup" }));
     assert.deepEqual(slot(), { ...original, nativeConversationId: CLAUDE_UUID }, "A is proved and saved");
@@ -2780,9 +2768,9 @@ test("#902 an older Claude replacement end cannot erase the resumed UUID across 
     const afterQuit = slot();
 
     const second = await open();
-    await until(() => second.harness.sidebar?.items.some((item) => item.label === caption
+    await until(() => second.harness.sidebar?.items.some((item) => item.label === "Claude"
       && (item.unavailable === true || second.manager.list().some((view) => view.id === item.id && view.lifecycle === "alive"))) === true,
-    "Main restore decision for the same captioned slot");
+    "Main restore decision for the same Claude slot");
     assert.deepEqual({ afterEnd, afterQuit, resumed: second.spawned.map(({ cwd, args }) => ({
       cwd, resume: args.slice(args.indexOf("--resume"), args.indexOf("--resume") + 2),
     })) }, {
@@ -2794,7 +2782,7 @@ test("#902 an older Claude replacement end cannot erase the resumed UUID across 
     const restored = second.manager.list()[0]!;
     const resumeSpawn = second.spawned[0]!;
     assert.notEqual(restored.id, rowId, "restore belongs to a fresh owned run");
-    assert.equal(restored.label, caption);
+    assert.equal(restored.label, "Claude", "this fixture has not sent provider title data");
     assert.equal(second.manager.hasProvedNativeConversation(restored.id), false);
     await send(resumeSpawn, hook(CLAUDE_UUID, "SessionStart", { source: "resume", agent_id: "synthetic-child" }));
     assert.equal(second.manager.hasProvedNativeConversation(restored.id), false,
@@ -2828,7 +2816,15 @@ test("#902 an older Claude replacement end cannot erase the resumed UUID across 
   }
 });
 
-test("a restart resumes every remembered native conversation exactly, beside Pi, remote placement, captions, and the active entry", async () => {
+function writeLegacyRoster(agentDir: string, roster: Omit<StoredRoster, "entries"> & {
+  entries: readonly (StoredRoster["entries"][number] & { displayName?: string })[];
+}): void {
+  const path = rosterStorePath(agentDir);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(roster)}\n`, "utf8");
+}
+
+test("a restart resumes native conversations exactly without their legacy captions, beside Pi and remote placement", async () => {
   const root = makeRoot("native-restore");
   const agentDir = join(root, "agent");
   mkdirSync(agentDir);
@@ -2837,23 +2833,23 @@ test("a restart resumes every remembered native conversation exactly, beside Pi,
   const wsCodex = join(root, "ws-codex");
   for (const workspace of [wsPi, wsClaude, wsCodex]) mkdirSync(workspace);
   const claudeEntry: RosterEntry = {
-    slotId: "slot-claude", workspace: realpathSync(wsClaude), displayName: "Fleet work", backend: "claude",
+    slotId: "slot-claude", workspace: realpathSync(wsClaude), backend: "claude",
     nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID,
   };
   // A legacy remembered worker target that is no longer configured anywhere:
   // it deliberately restores with base Codex (#493).
   const codexEntry: RosterEntry = {
-    slotId: "slot-codex", workspace: realpathSync(wsCodex), displayName: "Review box", backend: "codex",
+    slotId: "slot-codex", workspace: realpathSync(wsCodex), backend: "codex",
     nativeTargetId: "external:review-box", nativeConversationId: CODEX_UUID,
   };
   try {
-    writeRosterStore(agentDir, {
+    writeLegacyRoster(agentDir, {
       version: ROSTER_STORE_VERSION,
       entries: [
         { slotId: "slot-pi", sessionId: "conv-ws-pi", workspace: realpathSync(wsPi), persistence: "saved" },
         { kind: "remote", hostId: "host-one", owner: { kind: "slot", id: "owner-slot-b" } },
-        claudeEntry,
-        codexEntry,
+        { ...claudeEntry, displayName: "Fleet work" },
+        { ...codexEntry, displayName: "é".repeat(512) }, // 1024 UTF-8 bytes, the old Codex startup title limit.
       ],
       activeSlotId: "slot-claude",
     });
@@ -2873,13 +2869,13 @@ test("a restart resumes every remembered native conversation exactly, beside Pi,
     assert.deepEqual(manager.createOptions.slice(1), [
       {
         workspace: realpathSync(wsClaude), backend: "claude", nativeCliTarget: "claude",
-        nativeResumeConversationId: CLAUDE_UUID, label: "Fleet work",
+        nativeResumeConversationId: CLAUDE_UUID,
       },
       {
         workspace: realpathSync(wsCodex), backend: "codex", nativeCliTarget: "codex",
-        nativeResumeConversationId: CODEX_UUID, label: "Review box",
+        nativeResumeConversationId: CODEX_UUID,
       },
-    ], "each native slot is resumed in remembered order with its exact id, workspace, and caption; a legacy worker target restores with its backend default");
+    ], "each native slot resumes in order with its exact id and workspace, without a label; legacy worker targets map to the backend default");
     assert.deepEqual(manager.nativeLaunchRequests.map((request) => [request.backend, request.targetId, request.resumeConversationId]), [
       ["claude", "claude", CLAUDE_UUID],
       ["codex", "codex", CODEX_UUID],
@@ -2887,7 +2883,8 @@ test("a restart resumes every remembered native conversation exactly, beside Pi,
 
     assert.equal(harness.sidebar?.activeMainOwnerID, "row-2", "the remembered active native entry is restored by its slot");
     const claudeItem = harness.sidebar?.items.find((item) => item.id === "row-2");
-    assert.equal(claudeItem?.label, "Fleet work", "the caption returns on the live restored row");
+    assert.equal(claudeItem?.label, "Claude");
+    assert.equal(harness.sidebar?.items.find((item) => item.id === "row-3")?.label, "Codex");
     assert.equal(claudeItem?.unavailable, undefined, "a run still awaiting proof or provider authentication is not unavailable");
     assert.equal(claudeItem?.busy, null, "and its status stays unknown rather than claimed idle");
     assert.equal(claudeItem?.pendingInput, null);
@@ -2899,12 +2896,13 @@ test("a restart resumes every remembered native conversation exactly, beside Pi,
       ["slot-pi", "remote:host-one", "slot-claude", "slot-codex"], "the mixed remembered order is unchanged");
     assert.equal(persisted.activeSlotId, "slot-claude");
     const slots = rememberedSlots(persisted);
-    assert.deepEqual(slots[1], claudeEntry, "the still-unproved admitted id, target, and caption are kept for a later retry");
+    assert.deepEqual(slots[1], claudeEntry, "the still-unproved admitted id and target are kept for a later retry");
     assert.deepEqual(slots[2], { ...codexEntry, nativeTargetId: "codex" },
-      "the restored row's normal observed identity records its backend default; id, workspace, and caption are exact");
+      "the restored row records its backend default and exact id and workspace");
     assert.equal(slots[0]?.nativeTargetId, undefined, "a Pi slot never carries native restart fields");
     assert.equal(slots[0]?.nativeConversationId, undefined);
     const raw = readFileSync(rosterStorePath(agentDir), "utf8");
+    assert.equal(raw.includes('"displayName"'), false, "the next save omits both legacy captions");
     assert.equal(raw.includes("roved"), false, "no proof marker is ever persisted");
 
     assert.equal(await quit(harness), 0);
@@ -2926,13 +2924,13 @@ test("a remembered legacy worker target restores with its backend default, exact
   for (const workspace of [wsA, wsB, wsC]) mkdirSync(workspace);
   const entries: RosterEntry[] = [
     // A Claude worker profile that no longer exists in any configuration.
-    { slotId: "slot-legacy-claude", workspace: realpathSync(wsA), displayName: "Old reviewer", backend: "claude",
+    { slotId: "slot-legacy-claude", workspace: realpathSync(wsA), backend: "claude",
       nativeTargetId: "external:retired-worker", nativeConversationId: CLAUDE_UUID },
     // A default row stays a default row.
     { slotId: "slot-default-claude", workspace: realpathSync(wsB), backend: "claude",
       nativeTargetId: "claude", nativeConversationId: LATER_UUID },
     // A Codex worker profile id, likewise never offered by this host.
-    { slotId: "slot-legacy-codex", workspace: realpathSync(wsC), displayName: "Old builder", backend: "codex",
+    { slotId: "slot-legacy-codex", workspace: realpathSync(wsC), backend: "codex",
       nativeTargetId: "external:builder", nativeConversationId: CODEX_UUID },
     // A bare prefix names no worker id at all: unmapped, refused, never defaulted.
     { slotId: "slot-bare-prefix", workspace: realpathSync(wsC), backend: "codex",
@@ -2946,7 +2944,7 @@ test("a remembered legacy worker target restores with its backend default, exact
     assert.deepEqual(manager.createOptions, [
       {
         workspace: realpathSync(wsA), backend: "claude", nativeCliTarget: "claude",
-        nativeResumeConversationId: CLAUDE_UUID, label: "Old reviewer",
+        nativeResumeConversationId: CLAUDE_UUID,
       },
       {
         workspace: realpathSync(wsB), backend: "claude", nativeCliTarget: "claude",
@@ -2954,9 +2952,9 @@ test("a remembered legacy worker target restores with its backend default, exact
       },
       {
         workspace: realpathSync(wsC), backend: "codex", nativeCliTarget: "codex",
-        nativeResumeConversationId: CODEX_UUID, label: "Old builder",
+        nativeResumeConversationId: CODEX_UUID,
       },
-    ], "legacy worker targets restore as base Claude/Codex in remembered order with the exact conversation, workspace, and caption");
+    ], "legacy worker targets restore as base Claude/Codex in remembered order with the exact conversation and workspace");
     assert.deepEqual(manager.nativeLaunchRequests.map((request) => [request.backend, request.targetId, request.resumeConversationId]), [
       ["claude", "claude", CLAUDE_UUID],
       ["claude", "claude", LATER_UUID],
@@ -2967,7 +2965,7 @@ test("a remembered legacy worker target restores with its backend default, exact
     assert.match(harness.sidebar?.items.find((item) => item.id === "roster-error:slot-bare-prefix")?.activity.join(" ") ?? "",
       /Codex launch target is no longer configured/, "an unmappable identity is refused, never started fresh");
     assert.equal(harness.sidebar?.activeMainOwnerID, "row-3", "the remembered active legacy slot is restored by its slot");
-    assert.deepEqual(harness.sidebar?.items.find((item) => item.id === "row-1")?.label, "Old reviewer");
+    assert.deepEqual(harness.sidebar?.items.find((item) => item.id === "row-1")?.label, "Claude");
 
     const slots = rememberedSlots(loadedRoster(agentDir));
     assert.deepEqual(slots.map((entry) => entry.slotId),
@@ -2989,12 +2987,26 @@ test("a restored row's identity updates and loss change only its conversation id
   const workspace = join(root, "ws");
   mkdirSync(workspace);
   const entry: RosterEntry = {
-    slotId: "slot-claude", workspace: realpathSync(workspace), displayName: "Fleet work", backend: "claude",
+    slotId: "slot-claude", workspace: realpathSync(workspace), backend: "claude",
     nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID,
   };
   try {
     writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [entry] });
-    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+    const projections: StoredRoster[] = [];
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, {
+      nativeCliHosting: restoreHosting(),
+      openHostState: (options) => {
+        const opened = openHostState(options);
+        if (opened.status !== "opened") return opened;
+        return { status: "opened", state: {
+          ...opened.state,
+          persist(roster) {
+            projections.push(roster);
+            return opened.state.persist(roster);
+          },
+        } };
+      },
+    });
     const manager = await readyWith(harness, () => undefined);
     assert.equal(manager.createCallCount, 1);
 
@@ -3003,10 +3015,14 @@ test("a restored row's identity updates and loss change only its conversation id
     assert.equal(manager.proveNativeConversation("row-1", CLAUDE_UUID), true);
     assert.deepEqual(rememberedSlots(loadedRoster(agentDir))[0], entry, "proving the same id rewrites nothing");
 
+    manager.nativeIdentity.get("row-1")!.caption = "Stale manager caption";
     assert.equal(manager.proveNativeConversation("row-1", LATER_UUID), true, "a later genuine conversation is followed");
     await nextTurn();
-    assert.deepEqual(rememberedSlots(loadedRoster(agentDir))[0], { ...entry, nativeConversationId: LATER_UUID },
-      "only the conversation id changed; the slot, workspace, target, and caption are untouched");
+    const switched = { ...entry, nativeConversationId: LATER_UUID };
+    assert.deepEqual(projections.at(-1)?.entries, [switched], "Main projects the exact identity, not the manager's caption");
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir))[0], switched,
+      "only the conversation id changed; the slot, workspace, and target are untouched");
+    assert.equal(harness.sidebar?.items.find((item) => item.id === "row-1")?.label, "Claude");
 
     manager.loseNativeConversation("row-1");
     await nextTurn();
@@ -3027,7 +3043,7 @@ test("a restored row's identity updates and loss change only its conversation id
     assert.equal(secondManager.createCallCount, 0, "no latest, fresh, or Pi substitute is started");
     const placeholder = second.sidebar?.items.find((item) => item.id === "roster-error:slot-claude");
     assert.equal(placeholder?.unavailable, true);
-    assert.equal(placeholder?.label, "Fleet work");
+    assert.equal(placeholder?.label, "Claude");
     assert.match(placeholder?.activity.join(" ") ?? "", /no known conversation/);
     assert.equal(await quit(second), 0);
   } finally {
@@ -3055,7 +3071,11 @@ test("a native slot without a verifiable id, target, workspace, or native hostin
     { slotId: "slot-gone", workspace: canonicalGone, backend: "codex", nativeTargetId: "external:review-box", nativeConversationId: CODEX_UUID },
   ];
   try {
-    writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries });
+    writeLegacyRoster(agentDir, {
+      version: ROSTER_STORE_VERSION,
+      entries: entries.map((entry) => ({ ...entry, displayName: `Old caption for ${entry.slotId}` })),
+    });
+    const before = readFileSync(rosterStorePath(agentDir), "utf8");
     let catalogCalls = 0;
     const harness = createHarness(agentDir, async () => { catalogCalls += 1; return emptyCatalog(agentDir); }, {},
       { nativeCliHosting: restoreHosting() });
@@ -3070,6 +3090,9 @@ test("a native slot without a verifiable id, target, workspace, or native hostin
     assert.match(reason("slot-other-backend"), /Codex launch target is no longer configured/,
       "a target configured only for another backend never authorizes this one");
     assert.match(reason("slot-gone"), /recorded workspace is unavailable/);
+    assert.deepEqual(harness.sidebar?.items.map((item) => [item.id, item.label, item.unavailable]),
+      entries.map((entry) => [`roster-error:${entry.slotId}`, sessionBackendDisplayLabel(entry.backend!), true]),
+      "unavailable legacy slots display their provider labels in the original order");
     assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), entries, "every remembered identity is kept for a later retry");
     assert.equal(await quit(harness), 0);
 
@@ -3081,6 +3104,7 @@ test("a native slot without a verifiable id, target, workspace, or native hostin
       /This host cannot start Claude sessions/, "a host without native hosting never launches a remembered conversation");
     assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), entries);
     assert.equal(await quit(noHosting), 0);
+    assert.equal(readFileSync(rosterStorePath(agentDir), "utf8"), before, "a read alone does not rewrite legacy bytes");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -3094,9 +3118,9 @@ test("a resume refused before spawn or exited before proof is an unavailable rea
   mkdirSync(workspace);
   const ws = realpathSync(workspace);
   const entries: RosterEntry[] = [
-    { slotId: "slot-a", workspace: ws, displayName: "Alpha", backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID },
-    { slotId: "slot-b", workspace: ws, displayName: "Beta", backend: "codex", nativeTargetId: "external:review-box", nativeConversationId: CODEX_UUID },
-    { slotId: "slot-c", workspace: ws, displayName: "Gamma", backend: "claude", nativeTargetId: "claude", nativeConversationId: LATER_UUID },
+    { slotId: "slot-a", workspace: ws, backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID },
+    { slotId: "slot-b", workspace: ws, backend: "codex", nativeTargetId: "external:review-box", nativeConversationId: CODEX_UUID },
+    { slotId: "slot-c", workspace: ws, backend: "claude", nativeTargetId: "claude", nativeConversationId: LATER_UUID },
   ];
   try {
     writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries });
@@ -3107,6 +3131,7 @@ test("a resume refused before spawn or exited before proof is an unavailable rea
     // Row 1: the launcher refused before any spawn. Row 2: the provider exited
     // before its own run proved the conversation. Row 3: an errored row whose
     // owned resources are still draining.
+    manager.views[1] = { ...manager.views[1]!, label: "Previous row label" };
     manager.exitRow("row-2");
     const index = manager.views.findIndex((view) => view.id === "row-3");
     manager.views[index] = { ...manager.views[index]!, lifecycle: "error", hasLiveProcess: true, error: "draining" };
@@ -3117,10 +3142,12 @@ test("a resume refused before spawn or exited before proof is an unavailable rea
     const refused = items.find((item) => item.id === "row-1");
     assert.equal(refused?.unavailable, true, "a settled refusal before proof is unavailable");
     assert.equal(refused?.lifecycle, "error");
+    assert.equal(refused?.label, "Claude");
     assert.deepEqual(refused?.activity, ["This Claude conversation could not be restored; it was not replaced"]);
     assert.equal(JSON.stringify(items).includes("raw provider detail"), false, "no raw launcher text is shown");
     const exitedEarly = items.find((item) => item.id === "row-2");
     assert.equal(exitedEarly?.unavailable, true, "an exit before proof is unavailable, not an ordinary exit");
+    assert.equal(exitedEarly?.label, "Codex", "an unavailable row uses its provider label, not the manager's previous label");
     assert.deepEqual(exitedEarly?.activity, ["This Codex conversation could not be restored; it was not replaced"]);
     const draining = items.find((item) => item.id === "row-3");
     assert.equal(draining?.unavailable, undefined, "an errored row still owning a process keeps its existing presentation");
@@ -3128,16 +3155,15 @@ test("a resume refused before spawn or exited before proof is an unavailable rea
     assert.equal(manager.closeExitedCalls, 0, "nothing is closed automatically");
     assert.equal(manager.views.length, 3, "no row is dropped");
     // The legacy slot-b target restored as base Codex (#493), so its normal
-    // observed identity now records that default; every conversation id and
-    // caption is kept for a retry.
+    // observed identity now records that default; every conversation id is kept for a retry.
     assert.deepEqual(rememberedSlots(loadedRoster(agentDir)),
       entries.map((entry) => (entry.slotId === "slot-b" ? { ...entry, nativeTargetId: "codex" } : entry)),
-      "every retry identity and caption is kept");
+      "every retry identity is kept");
 
     // A deliberate Delete acts on the real row through the existing removal path.
     harness.terminal.emitInput(UP); // New session -> Saved conversations
-    harness.terminal.emitInput(UP); // -> Gamma
-    harness.terminal.emitInput(UP); // -> Beta
+    harness.terminal.emitInput(UP); // -> row-3
+    harness.terminal.emitInput(UP); // -> row-2
     assert.equal(harness.sidebar?.selectedId, "row-2");
     harness.terminal.emitInput(DELETE);
     await nextTurn();
@@ -3168,8 +3194,8 @@ test("a deliberate activation during a slow native restore wins over the remembe
     writeRosterStore(agentDir, {
       version: ROSTER_STORE_VERSION,
       entries: [
-        { slotId: "slot-a", workspace: ws, displayName: "Alpha", backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID },
-        { slotId: "slot-b", workspace: ws, displayName: "Beta", backend: "codex", nativeTargetId: "external:review-box", nativeConversationId: CODEX_UUID },
+        { slotId: "slot-a", workspace: ws, backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID },
+        { slotId: "slot-b", workspace: ws, backend: "codex", nativeTargetId: "external:review-box", nativeConversationId: CODEX_UUID },
       ],
       activeSlotId: "slot-b",
     });
@@ -3187,10 +3213,10 @@ test("a deliberate activation during a slow native restore wins over the remembe
     await entered;
 
     harness.terminal.emitInput(UP); // New session -> Saved conversations
-    harness.terminal.emitInput(UP); // -> the still-starting Beta row
-    harness.terminal.emitInput(UP); // -> the restored Alpha row
+    harness.terminal.emitInput(UP); // -> the still-starting Codex row
+    harness.terminal.emitInput(UP); // -> the restored Claude row
     assert.equal(harness.sidebar?.selectedId, "row-1");
-    harness.terminal.emitInput(ENTER); // deliberate activation of Alpha
+    harness.terminal.emitInput(ENTER); // deliberate activation of Claude
     assert.equal(harness.sidebar?.activeMainOwnerID, "row-1");
 
     releaseCreate();

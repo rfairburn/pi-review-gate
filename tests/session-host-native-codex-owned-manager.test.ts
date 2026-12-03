@@ -6,9 +6,9 @@
  * the backend is an injected fake lease over a fake captured child handle, the
  * launch provider is a test provider that attaches a test rendering plan, and the
  * hook source and observer are the same synthetic shapes the owner-slice suite
- * uses. Nothing in this file runs a real Claude or Codex binary, opens a socket,
- * reads any provider configuration or credential, or proves a real provider TUI's
- * rendering or a real backend's readiness banner.
+ * uses. The #903 name-edit cases substitute the production observer and an inert
+ * loopback app-server fixture. None of these tests runs a real provider binary,
+ * reads provider configuration or credentials, or proves real TUI rendering.
  *
  * What it does prove is the manager contract: the lease is created and retained on
  * the exact row synchronously, before readiness is awaited; the genuine TUI is
@@ -26,7 +26,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { normalizeConfig } from "../src/config";
 
 import {
   InstanceManager,
@@ -43,15 +44,19 @@ import {
   type NativeOwnedCodexBackendObservationSource,
   type NativeStatusObserver,
   type NativeStatusObserverContext,
+  type NativeStatusObserverFactory,
+  type NativeCodexNameEdit,
+  type NativeCodexNameEditResult,
   type OwnedCodexBackendFactory,
-  type OwnedCodexBackendLaunchRequest,
   type StatusRegistrar,
 } from "../src/session-host/instances";
 import {
   NativeCodexOwnedProfileUnsupportedError,
+  createNativeCliLauncher,
   type NativeCodexOwnedLaunchPlan,
   type NativeCodexOwnedTuiConnection,
 } from "../src/session-host/native-cli-launch";
+import { createRelayedOwnedCodexBackendFactory, type RelayedOwnedCodexBackendLaunchRequest } from "../src/session-host/native-codex-owned-composite";
 import type {
   OwnedCodexBackendLaunchIdentity,
   OwnedCodexBackendLease,
@@ -75,9 +80,18 @@ import type {
   NativeHookFailure,
 } from "../src/session-host/native-hook-protocol";
 import type { NativeStatusObservation, NativeStatusSupportMap } from "../src/session-host/native-status";
-import type { NativeCodexTuiRootFactsSource } from "../src/session-host/native-codex-tui-root-facts";
+import type { NativeCodexTuiRootFactsSource, NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
+import type { NativeCodexLiveNameProof } from "../src/session-host/native-codex-rpc-status";
+import { createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
+import {
+  FakeCodexAppServer,
+  idleStatus,
+  type FakeThread,
+  type FakeThreadStatus,
+} from "./session-host-native-codex-rpc-fixture";
 import { decodeNativeInitialPromptFile } from "../src/session-host/native-initial-prompt";
 import { createLocalOwningHostService } from "../src/session-host/owning-host-service";
+import { MAX_NATIVE_SESSION_NAME_LENGTH, MAX_SESSION_SPAWN_TITLE_BYTES, isValidNativeDisplayName } from "../src/session-host/protocol";
 
 /** The synthetic bearer, endpoint, and auth name every case shares. */
 const SYNTHETIC_BEARER = "synthetic-observer-bearer-never-public";
@@ -106,6 +120,7 @@ class SpyPty implements InstancePty {
   rows: number;
   readonly spawnDescriptor: InstanceSpawnDescriptor;
   readonly killSignals: string[] = [];
+  readonly writes: (string | Buffer)[] = [];
   exitsOnSignal: "SIGTERM" | "SIGKILL" | "none" = "SIGTERM";
   exited = false;
   readonly #dataListeners: ((data: string) => void)[] = [];
@@ -130,7 +145,7 @@ class SpyPty implements InstancePty {
 
   on(_eventName: "error", _listener: (error: Error) => void): void { /* not exercised */ }
   removeListener(_eventName: "error", _listener: (error: Error) => void): void { /* not exercised */ }
-  write(_data: string | Buffer): void { /* not exercised */ }
+  write(data: string | Buffer): void { this.writes.push(data); }
   resize(_cols: number, _rows: number): void { /* not exercised */ }
   pause(): void { /* not exercised */ }
   resume(): void { /* not exercised */ }
@@ -245,6 +260,44 @@ class SpyBackendObserver extends SpyObserver {
   }
 }
 
+/**
+ * A synthetic Codex reader that can positively PROVE and then withdraw one live
+ * name scope on demand (#903). It never emits a status observation and never
+ * reports a title or a count, so anything the row publishes around its proof edges
+ * can only have come from the owner-private live-name-scope channel — which is what
+ * makes this the discriminating control for notice-driven publication.
+ */
+class ProvingObserver extends SpyBackendObserver {
+  #proof: NativeCodexLiveNameProof | undefined;
+
+  /** Accept this run's conversation identity through the owner's own channel. */
+  reportIdentity(conversationId: string): boolean {
+    return this.context.emitConversationIdentity?.(conversationId) === true;
+  }
+
+  /** The owner-private edge: this run's live name scope may have moved. */
+  notifyNameScope(): void { this.context.notifyNativeNameScope?.(); }
+
+  prove(): void {
+    this.#proof = Object.freeze({ refreshTitle: () => Promise.resolve(undefined) });
+  }
+
+  unprove(): void { this.#proof = undefined; }
+
+  readOwnedCodexNameProof(
+    source: NativeOwnedCodexBackendObservationSource,
+    threadId: string,
+    connectionId: string,
+    selection: number,
+  ): NativeCodexLiveNameProof | undefined {
+    if (this.backendSources[0] !== source || threadId !== NAME_A
+      || connectionId !== "owned-tui" || selection !== 0) {
+      return undefined;
+    }
+    return this.#proof;
+  }
+}
+
 /** A fake captured backend child handle. The manager never touches it directly. */
 class FakeBackendChild {
   readonly pid = 610_000;
@@ -270,6 +323,7 @@ class FakeBackendLease implements OwnedCodexBackendLease {
   #rejectReady!: (error: Error) => void;
   #resolveSettlement!: (settlement: OwnedCodexBackendSettlement) => void;
   #settled = false;
+  #ready = false;
   /** This child's own `exit` event: readers may still be open, so settlement stays pending. */
   exitWitnessed = false;
   /** Sticky owned force-escalation report, as the real launcher sets it before SIGKILL. */
@@ -305,8 +359,8 @@ class FakeBackendLease implements OwnedCodexBackendLease {
     if (this.statusThrows) throw new Error("synthetic status read failure");
     return {
       identity: this.identity,
-      phase: this.#settled ? "settled" : this.exitWitnessed ? "exited" : this.requestStopCount > 0 ? "stopping" : "starting",
-      ready: false,
+      phase: this.#settled ? "settled" : this.exitWitnessed ? "exited" : this.requestStopCount > 0 ? "stopping" : this.#ready ? "ready" : "starting",
+      ready: this.#ready,
       readinessFailure: undefined,
       stopRequested: snapshot.stopRequested,
       childWitnessed: true,
@@ -330,14 +384,15 @@ class FakeBackendLease implements OwnedCodexBackendLease {
   markExited(): void { this.exitWitnessed = true; }
 
   /** Fulfill readiness exactly as the real lease would: fresh connection material. */
-  fulfillReady(): void {
+  fulfillReady(endpoint = SYNTHETIC_ENDPOINT, receipt?: { value: unknown; enumerable?: boolean }): void {
+    this.#ready = true;
     const connection: OwnedCodexTuiConnection = {
-      endpoint: SYNTHETIC_ENDPOINT,
-      args: ["--remote", SYNTHETIC_ENDPOINT, "--remote-auth-token-env", SYNTHETIC_AUTH_ENV],
+      endpoint,
+      args: ["--remote", endpoint, "--remote-auth-token-env", SYNTHETIC_AUTH_ENV],
       env: { PATH: "/synthetic/bin", [SYNTHETIC_AUTH_ENV]: SYNTHETIC_BEARER },
     };
     const ready: OwnedCodexBackendReady = {
-      endpoint: SYNTHETIC_ENDPOINT,
+      endpoint,
       readObserverBearer: () => {
         this.readBearerCount += 1;
         return SYNTHETIC_BEARER;
@@ -350,7 +405,8 @@ class FakeBackendLease implements OwnedCodexBackendLease {
       // not, and the manager must not invent one.
       ...(this.tuiRootFacts === undefined ? {} : { tuiRootFacts: this.tuiRootFacts }),
     };
-    this.#resolveReady(ready);
+    if (receipt !== undefined) Object.defineProperty(ready, "namedStartupConversationId", receipt);
+    this.#resolveReady(Object.freeze(ready));
   }
 
   rejectReady(): void { this.#rejectReady(new Error("synthetic readiness failure")); }
@@ -432,7 +488,7 @@ interface Harness {
   spawned: SpyPty[];
   plans: SpyPlan[];
   leases: FakeBackendLease[];
-  factoryRequests: OwnedCodexBackendLaunchRequest[];
+  factoryRequests: RelayedOwnedCodexBackendLaunchRequest[];
   abortSignals: AbortSignal[];
   providerCalls: NativeCliLaunchRequest[];
   /** Settle every backend this harness produced, the way a real child eventually exits. */
@@ -459,6 +515,13 @@ interface HarnessOptions {
    * genuinely deferred arrival rather than a same-tick `Promise.resolve`.
    */
   observerGate?: Promise<void>;
+  statusObserverFactory?: NativeStatusObserverFactory;
+  /**
+   * Observe the manager's OWN ordinary row notice. It receives the manager and the
+   * notified row id, so a case can read what that row publishes INSIDE the notice
+   * instead of polling `list()` afterwards.
+   */
+  onRowNotice?: (manager: InstanceManager, instanceId: string) => void;
 }
 
 function makeHarness(label: string, options: HarnessOptions = {}): Harness {
@@ -485,7 +548,7 @@ function makeHarness(label: string, options: HarnessOptions = {}): Harness {
   const spawned: SpyPty[] = [];
   const plans: SpyPlan[] = [];
   const leases: FakeBackendLease[] = [];
-  const factoryRequests: OwnedCodexBackendLaunchRequest[] = [];
+  const factoryRequests: RelayedOwnedCodexBackendLaunchRequest[] = [];
   const abortSignals: AbortSignal[] = [];
   const providerCalls: NativeCliLaunchRequest[] = [];
 
@@ -497,7 +560,6 @@ function makeHarness(label: string, options: HarnessOptions = {}): Harness {
   };
 
   const defaultProvider: NativeCliLaunch = (backend, request) => {
-    providerCalls.push(request);
     const descriptor: NativeCliLaunchDescriptor = {
       file: "/synthetic/bin/codex",
       args: ["--interactive"],
@@ -509,6 +571,8 @@ function makeHarness(label: string, options: HarnessOptions = {}): Harness {
   };
 
   const provider: NativeCliLaunch = options.provider ?? defaultProvider;
+
+  let noticeManager: InstanceManager | undefined;
 
   const factory: OwnedCodexBackendFactory = options.factoryImpl ?? ((request) => {
     factoryRequests.push(request);
@@ -524,12 +588,15 @@ function makeHarness(label: string, options: HarnessOptions = {}): Harness {
     statusRegistrar: piRegistrar,
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, PI_CODING_AGENT_DIR: agentDir },
     args: [],
-    nativeCliLaunch: (backend, request) => provider(backend, request),
+    nativeCliLaunch: (backend, request) => {
+      providerCalls.push(request);
+      return provider(backend, request);
+    },
     ...(options.pair === "absent"
       ? {}
       : {
         nativeHookRegistrar: nativeRegistrar,
-        nativeStatusObserverFactory: (context) => {
+        nativeStatusObserverFactory: options.statusObserverFactory ?? ((context) => {
           // Recorded when the manager actually RECEIVES an answer, so a gated factory
           // really does model an observer that has not arrived yet.
           const build = (): SpyObserver => {
@@ -544,15 +611,24 @@ function makeHarness(label: string, options: HarnessOptions = {}): Harness {
           const observer = build();
           if (options.asyncObserver === true) return Promise.resolve(observer);
           return observer;
-        },
+        }),
       }),
     ...(options.factory === "absent" ? {} : { ownedCodexBackendFactory: factory }),
+    ...(options.onRowNotice === undefined
+      ? {}
+      : {
+        onChange: (instanceId: string) => {
+          const current = noticeManager;
+          if (current !== undefined) options.onRowNotice?.(current, instanceId);
+        },
+      }),
     ptyFactory: (descriptor) => {
       const pty = new SpyPty(descriptor);
       spawned.push(pty);
       return pty;
     },
   });
+  noticeManager = manager;
 
   return {
     root,
@@ -632,6 +708,896 @@ async function launchCodex2(harness: Harness): Promise<string> {
   lastLease(harness).fulfillReady();
   return created;
 }
+
+/* -------------------------------------------------------------------------- *
+ * Owner-local native Codex name edit (#903)                                    *
+ * -------------------------------------------------------------------------- */
+
+const NAME_A = "019a0000-0000-7000-8000-00000000c903";
+const NAME_B = "019a0000-0000-7000-8000-00000000c904";
+const NAME_BEFORE = "Provider A";
+const NAME_AFTER = "Native title — 日本語";
+
+async function nameEditHarness(t: TestContext, options?: {
+  readonly initialTitle?: string | null;
+  readonly rootStatus?: FakeThreadStatus;
+  readonly onRowNotice?: (manager: InstanceManager, instanceId: string) => void;
+  readonly namedStartup?: { title: string; prompt: string };
+}) {
+  const namedStartup = options?.namedStartup;
+  const h = makeHarness("name-edit", {
+    statusObserverFactory: createNativeStatusObserverFactory({ ownedCodexBackend: true }),
+    ...(options?.onRowNotice === undefined ? {} : { onRowNotice: options.onRowNotice }),
+    ...(namedStartup === undefined ? {} : {
+      provider: (backend, request) => createNativeCliLauncher(normalizeConfig({ enabled: true }), {
+        platform: "darwin", ownedCodexBackend: true,
+      })(backend, { ...request, env: { ...request.env, PATH: join(request.workspace, "..", "bin") } }),
+    }),
+  });
+  if (namedStartup !== undefined) {
+    const executable = join(h.root, "bin", "codex");
+    writeFileSync(executable, "#!/bin/sh\n# Synthetic inert executable; never invoked.\n");
+    chmodSync(executable, 0o755);
+  }
+  const rootStatus = options?.rootStatus ?? idleStatus;
+  const row = (id: string, name: string | null): FakeThread => ({ id, name, parentThreadId: null, status: rootStatus, cwd: h.workspace });
+  /** `null` is the provider positively reporting NO title for this root. */
+  const titleA = options?.initialTitle === undefined ? NAME_BEFORE : options.initialTitle;
+  const server = new FakeCodexAppServer({
+    requireAuthorization: SYNTHETIC_BEARER,
+    threads: [row(NAME_A, titleA), row(NAME_B, "Provider B")],
+  });
+  let snapshot: NativeCodexTuiRootFactsSnapshot = { phase: "empty" };
+  let watcher: ((snapshot: NativeCodexTuiRootFactsSnapshot) => void) | undefined;
+  const facts: NativeCodexTuiRootFactsSource = {
+    current: () => snapshot,
+    watch(listener) {
+      assert.equal(watcher, undefined, "rename does not add a facts subscription");
+      watcher = listener;
+      listener(snapshot);
+      return () => { watcher = undefined; };
+    },
+  };
+  t.after(async () => {
+    try {
+      h.settleAll();
+      await h.manager.dispose();
+      await until(() => server.connectionCount === 0, "both observer and write sockets close");
+      assert.equal(watcher, undefined);
+    } finally {
+      await server.stop();
+      rmSync(h.root, { recursive: true, force: true });
+      assert.equal(existsSync(h.root), false);
+    }
+  });
+  const port = await server.listenLoopback();
+  const created = namedStartup === undefined ? createCodex(h) : h.manager.create({
+    workspace: h.workspace, backend: "codex", initialRequest: namedStartup,
+  });
+  await until(() => h.leases.length === 1, "backend retained");
+  if (namedStartup !== undefined) {
+    const starting = h.manager.list()[0]!;
+    assert.equal(starting.label, "Codex", "no label from the named request");
+    assert.equal(h.spawned.length, 0, "no TUI while title preparation is pending");
+    assert.deepEqual(h.manager.readNativeConversationIdentity(starting.id), { targetId: "codex" });
+  }
+  const lease = lastLease(h);
+  lease.tuiRootFacts = facts;
+  lease.fulfillReady(`ws://127.0.0.1:${port}`, namedStartup === undefined ? undefined : { value: NAME_A });
+  const id = await created;
+  const publish = (next: NativeCodexTuiRootFactsSnapshot) => {
+    snapshot = next;
+    watcher?.(next);
+  };
+  const select = (threadId: string, selection: number) => publish({
+    phase: "candidate", candidateThreadId: threadId, connectionId: "owned-tui", selection, asyncInput: "none",
+  });
+  const label = () => viewOf(h.manager, id).label;
+  const open = () => h.manager.openOwnedCodexNameEdit(id);
+  const edit = () => { const admission = open(); assert.ok(admission); return admission; };
+  const submit = (admission: NativeCodexNameEdit, name = NAME_AFTER) => h.manager.submitOwnedCodexNameEdit(admission, name);
+  const writes = () => server.requests.filter(({ method }) => method === "thread/name/set").map(({ params }) => params);
+  const reads = () => server.requests.filter(({ method }) => method === "thread/read").length;
+  const title = (threadId: string, name: string) => {
+    server.setThread(row(threadId, name));
+    server.broadcast("thread/name/updated", { threadId, threadName: "notification text is not evidence" });
+  };
+  const proveA = async () => {
+    assert.equal(open(), undefined, "no edit with an owned lease alone");
+    select(NAME_A, 0);
+    assert.equal(open(), undefined, "the candidate alone has no workspace read yet");
+    if (titleA === null) {
+      // The workspace-proved root read is the proof; a provider title is not part of it.
+      await until(() => viewOf(h.manager, id).nativeNameSelection !== undefined, "A's workspace-proved read");
+      return;
+    }
+    await until(() => label() === titleA, "A's ordinary provider title");
+  };
+  return { h, id, port, server, lease, row, publish, select, label, open, edit, submit, writes, reads, title, proveA };
+}
+
+test("named Codex startup renders one instruction after readiness, but only the exact provider root read can name the row", async (t) => {
+  const requested = "  Requested title — 日本語  ";
+  const title = requested.padEnd(requested.length + MAX_SESSION_SPAWN_TITLE_BYTES - Buffer.byteLength(requested), "n");
+  assert.equal(Buffer.byteLength(title), 1024);
+  // Distinct from the request and longer than the sidebar's published bound.
+  const observed = `Native backend title ${"😀".repeat(180)}${"o".repeat(90)}`;
+  const projection = `${Array.from(observed).slice(0, MAX_NATIVE_SESSION_NAME_LENGTH - 1).join("")}…`;
+  assert.ok(isValidNativeDisplayName(projection) && projection !== observed);
+  const prompt = "unchanged prompt\r\n日本語 and a final line";
+  const f = await nameEditHarness(t, { initialTitle: observed, namedStartup: { title, prompt } });
+  const [request] = f.h.providerCalls;
+  const [backendRequest] = f.h.factoryRequests;
+  assert.equal(request?.initialPrompt?.title, title);
+  assert.equal(backendRequest?.namedStartupTitle, title, "all 1024 bytes reach the private naming channel unchanged");
+  assert.equal(backendRequest?.resumeConversationId, undefined, "named startup is not a saved restore");
+  assert.equal(request?.resumeConversationId, undefined);
+  const instruction = request?.initialPrompt?.instruction ?? "";
+  const path = stagedPromptPath(instruction);
+  assert.equal(decodeNativeInitialPromptFile(readFileSync(path, "utf8")), prompt);
+  assert.equal(f.h.spawned.length, 1);
+  const descriptor = lastPty(f.h).spawnDescriptor;
+  assert.deepEqual(descriptor.args, ["resume", "--remote", `ws://127.0.0.1:${f.port}`,
+    "--remote-auth-token-env", SYNTHETIC_AUTH_ENV, NAME_A, "--", instruction]);
+  assert.ok(!JSON.stringify(descriptor).includes(title) && !JSON.stringify(descriptor).includes(prompt));
+  assert.equal(f.label(), "Codex", "no label from mere readiness or TUI spawn");
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex" });
+  assert.equal(f.open(), undefined, "the receipt is not live peer selection proof");
+
+  f.select(NAME_A, 0);
+  assert.equal(f.label(), "Codex", "the exact candidate alone does not publish identity or title");
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex" });
+  await until(() => f.label() === projection, "A's positive workspace-proved provider read");
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex", conversationId: NAME_A });
+  assert.ok(!JSON.stringify(f.h.manager.list()).includes(observed), "only the display projection is public");
+  const selectionA = viewOf(f.h.manager, f.id).nativeNameSelection;
+  assert.ok(selectionA);
+
+  f.select(NAME_B, 1);
+  assert.equal(f.label(), "Codex", "switching withdraws A before B can be read");
+  await until(() => f.label() === "Provider B", "B's independently read title");
+  f.server.setThread(f.row(NAME_A, null));
+  f.select(NAME_A, 2);
+  assert.equal(f.label(), "Codex", "returning to A never resurrects its old title");
+  await until(() => f.open() !== undefined, "the returning A has a new read proof even without a title");
+  assert.equal(f.label(), "Codex");
+  assert.notEqual(viewOf(f.h.manager, f.id).nativeNameSelection, selectionA);
+  f.title(NAME_A, "A's newly observed title");
+  await until(() => f.label() === "A's newly observed title", "fresh title for returning A");
+  assert.equal(f.h.spawned.length, 1, "selection changes never replay the startup instruction");
+  assert.deepEqual(lastPty(f.h).writes, [], "the manager never separately injects the prompt into the TUI");
+
+  lastPty(f.h).emitExit(0);
+  assert.ok(existsSync(path), "TUI exit does not release the prompt while its backend is unsettled");
+  f.lease.settle();
+  await until(() => !existsSync(path), "actual backend settlement releases the prompt");
+});
+
+test("named Codex startup displays the proved title when Codex preserves edge U+FEFF", async (t) => {
+  const providerTitle = "\uFEFF exact \uFEFF";
+  const title = ` ${providerTitle}\u2003`;
+  const f = await nameEditHarness(t, { initialTitle: providerTitle, namedStartup: { title, prompt: "staged" } });
+  assert.equal(f.h.factoryRequests[0]?.namedStartupTitle, title);
+  assert.equal(f.label(), "Codex");
+  f.select(NAME_A, 0);
+  await until(() => f.label() === "exact", "the exact-root name projects to a canonical label");
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex", conversationId: NAME_A });
+});
+
+test("named Codex startup refuses to observe a different valid initial conversation", async (t) => {
+  const f = await nameEditHarness(t, { namedStartup: { title: "Requested", prompt: "staged" } });
+  f.select(NAME_B, 0);
+  f.select(NAME_A, 1);
+  assert.equal(f.lease.readBearerCount, 0, "a contradictory initial selection dials no observer");
+  assert.equal(f.label(), "Codex");
+  assert.equal(f.open(), undefined);
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex" });
+});
+
+test("a named Codex successor can be the first workspace-proved root when the initial read is outstanding", async (t) => {
+  const identities: (string | undefined)[] = [];
+  const f = await nameEditHarness(t, {
+    namedStartup: { title: "Requested", prompt: "staged" },
+    onRowNotice: (manager, id) => identities.push(manager.readNativeConversationIdentity(id)?.conversationId),
+  });
+  const lateA: ((result: unknown) => void)[] = [];
+  f.server.onRequest = (method, params, reply) => {
+    if (method === "thread/read" && params.threadId === NAME_A) {
+      lateA.push(reply);
+      return "ignore";
+    }
+    return undefined;
+  };
+  f.select(NAME_A, 0);
+  await until(() => lateA.length > 0, "A's own root read is still outstanding");
+  assert.equal(f.label(), "Codex");
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex" });
+  assert.equal(f.open(), undefined);
+
+  f.select(NAME_B, 1);
+  for (const reply of lateA) reply({ thread: f.row(NAME_A, "Late A") });
+  await until(() => f.label() === "Provider B" && f.open() !== undefined, "B's title and name proof without any accepted A read");
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex", conversationId: NAME_B });
+  assert.ok(!identities.includes(NAME_A), "the retired A read never reached the owner, even transiently");
+});
+
+test("owned name edit: a pre-ACK notification changes only the observed title; ACK needs a fresh read even for the same name", async (t) => {
+  const f = await nameEditHarness(t);
+  await f.proveA();
+  const admission = f.edit();
+  assert.deepEqual(Reflect.ownKeys(admission), []);
+  assert.equal(await f.submit({} as NativeCodexNameEdit), "refused");
+  assert.equal(await f.submit(f.edit(), "not\na name"), "refused");
+  let ack: ((result: unknown) => void) | undefined;
+  f.server.onRequest = (method, _, reply) => {
+    if (method === "thread/name/set") { ack = reply; return "ignore"; }
+    return undefined;
+  };
+  let finished = false;
+  const result = f.submit(admission).then((value) => { finished = true; return value; });
+  await until(() => ack !== undefined, "the write is on its own socket");
+  assert.equal(f.server.connectionCount, 2);
+  assert.equal(f.label(), NAME_BEFORE, "writing does not assign the requested name");
+  assert.equal(await f.submit(f.edit()), "refused", "no overlapping attempts on the same row");
+  const serverRequest = f.server.sendServerRequest("item/tool/requestUserInput", { threadId: NAME_A });
+  f.title(NAME_A, NAME_AFTER);
+  await until(() => f.label() === NAME_AFTER, "ordinary read after the pre-ACK notification");
+  assert.equal(finished, false, "ordinary title alone does not complete a submitted write");
+  const beforeAck = f.reads();
+  ack!({});
+  assert.equal(await result, "renamed");
+  assert.ok(f.reads() > beforeAck, "a new read started after the ACK");
+  await until(() => f.server.connectionCount === 1, "the writer closed without closing the observer");
+  assert.equal(await f.submit(admission), "refused", "admissions are single-use");
+
+  // No change notification and no deduped title publication are required to confirm a same-name edit.
+  f.server.onRequest = (method) => method === "thread/name/set" ? { raw: {} } : undefined;
+  assert.equal(await f.submit(f.edit()), "renamed");
+  assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }, { threadId: NAME_A, name: NAME_AFTER }]);
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), { targetId: "codex", conversationId: NAME_A });
+  assert.equal(JSON.stringify(f.h.manager.list()).includes(NAME_A), false, "the row view carries no provider id");
+  assert.equal(f.server.rawInboundFrames.some((frame) => JSON.parse(frame).id === serverRequest), false);
+  assert.ok(f.server.requests.every(({ method }) => [
+    "initialize", "thread/read", "thread/list", "thread/loaded/list", "thread/backgroundTerminals/list", "thread/name/set",
+  ].includes(method)), "there is no observer resume, subscription, reply or control path");
+});
+
+test("owned name edit: A→B→A and a renewed proof under the same selection never revive an old editor", async (t) => {
+  const f = await nameEditHarness(t);
+  await f.proveA();
+  const forFirstA = f.edit();
+  f.select(NAME_B, 1);
+  assert.equal(f.open(), undefined, "newly selected B is not proved");
+  await until(() => f.label() === "Provider B", "B is proved separately");
+  assert.equal(await f.submit(forFirstA), "refused", "A cannot rename B");
+  const forB = f.edit();
+  f.select(NAME_A, 2);
+  await until(() => f.label() === NAME_BEFORE, "A is proved under its new selection");
+  assert.equal(await f.submit(forB), "refused");
+
+  // Switch away and back while the dedicated socket waits for initialize. The old
+  // handshake was on A, but even a new positive A proof must not let it write.
+  let initialize: ((result: unknown) => void) | undefined;
+  f.server.onRequest = (method, _, reply) => {
+    if (method === "initialize" && initialize === undefined) { initialize = reply; return "ignore"; }
+    return undefined;
+  };
+  const beforeSwitch = f.edit();
+  const writer = f.submit(beforeSwitch);
+  await until(() => initialize !== undefined, "rename initialize held");
+  f.select(NAME_B, 3);
+  f.select(NAME_A, 4);
+  await until(() => f.label() === NAME_BEFORE, "A returns before send");
+  initialize!({});
+  assert.equal(await writer, "refused");
+
+  const beforeProofLoss = f.edit();
+  f.server.setThread({ ...f.row(NAME_A, NAME_BEFORE), cwd: `${f.h.workspace}-other` });
+  f.server.broadcast("thread/name/updated", { threadId: NAME_A });
+  await until(() => f.label() !== NAME_BEFORE, "workspace contradiction withdraws proof");
+  assert.equal(f.open(), undefined);
+  f.title(NAME_A, NAME_BEFORE);
+  await until(() => f.label() === NAME_BEFORE, "root read re-proves A");
+  assert.equal(await f.submit(beforeProofLoss), "refused", "not the same observer proof epoch");
+  assert.deepEqual(f.writes(), []);
+});
+
+test("owned name edit: an ACK plus a nonmatching read or a later unrelated update does not rename the row", async (t) => {
+  const f = await nameEditHarness(t);
+  await f.proveA();
+  f.server.onRequest = (method) => method === "thread/name/set" ? { raw: {} } : undefined;
+  const before = f.reads();
+  assert.equal(await f.submit(f.edit()), "unconfirmed");
+  assert.ok(f.reads() > before);
+  // Following the unrelated signal with a root refresh makes this assertion
+  // observe normal processing, rather than racing the server write above.
+  f.title(NAME_B, NAME_AFTER);
+  const beforeSignal = f.reads();
+  f.server.broadcast("thread/name/updated", { threadId: NAME_A, threadName: NAME_AFTER });
+  await until(() => f.reads() > beforeSignal, "observer processed hints and reread A");
+  assert.equal(f.label(), NAME_BEFORE);
+  assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }]);
+});
+
+test("owned name edit: an unusable exact-root title withdraws the label without changing selection or confirming the write", async (t) => {
+  const f = await nameEditHarness(t);
+  await f.proveA();
+  const view = () => viewOf(f.h.manager, f.id);
+  const selection = view().nativeNameSelection;
+  assert.ok(selection);
+  const identity = { targetId: "codex", conversationId: NAME_A };
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), identity);
+
+  const overLimit = "😀".repeat(257);
+  assert.equal(Buffer.byteLength(overLimit), MAX_SESSION_SPAWN_TITLE_BYTES + 4);
+  f.server.onRequest = (method) => {
+    if (method !== "thread/name/set") return undefined;
+    f.server.setThread(f.row(NAME_A, overLimit));
+    return { raw: {} };
+  };
+  const before = f.reads();
+  assert.equal(await f.submit(f.edit()), "unconfirmed");
+  assert.ok(f.reads() > before, "the ACK triggered an ordinary exact-root read");
+  assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }]);
+  assert.equal(f.label(), "Codex", "an unusable replacement leaves neither the old label nor a clipped title");
+  assert.equal(view().nativeNameSelection, selection);
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), identity);
+
+  f.title(NAME_A, "Fresh provider title");
+  await until(() => f.label() === "Fresh provider title", "the next valid title on the same selection");
+  assert.equal(view().nativeNameSelection, selection);
+  assert.deepEqual(f.h.manager.readNativeConversationIdentity(f.id), identity);
+});
+
+test("owned name edit: a matching successor title or stop while awaiting read-back cannot complete A's write", async (t) => {
+  for (const cause of ["successor", "stop", "withdrawal"] as const) {
+    await t.test(cause, async (subtest) => {
+      const f = await nameEditHarness(subtest);
+      await f.proveA();
+      let readHeld = false;
+      f.server.onRequest = (method, params) => {
+        if (method === "thread/name/set") return { raw: {} };
+        if (method === "thread/read" && params.threadId === NAME_A) { readHeld = true; return "ignore"; }
+        return undefined;
+      };
+      const spare = f.edit();
+      const result = f.submit(f.edit());
+      await until(() => readHeld, "post-ACK root read is outstanding");
+      assert.equal(f.label(), NAME_BEFORE);
+      if (cause === "stop") {
+        const stopping = f.h.manager.stop(f.id, { confirmed: true });
+        await until(() => f.lease.requestStopCount > 0, "the stopped run retires its own backend");
+        f.lease.settle();
+        await stopping;
+        assert.equal(f.open(), undefined);
+        assert.equal(f.label(), NAME_BEFORE);
+      } else if (cause === "withdrawal") {
+        f.publish({ phase: "withdrawn", connectionId: "owned-tui", withdrawal: "generation-closed", closeReason: "client-closed" });
+        assert.equal(f.open(), undefined, "even a held restart identity is not live proof");
+      } else {
+        f.title(NAME_B, NAME_AFTER);
+        f.select(NAME_B, 1);
+        await until(() => f.label() === NAME_AFTER, "B may independently read that same provider title");
+      }
+      assert.equal(await result, "unconfirmed");
+      assert.equal(await f.submit(spare), "refused");
+      assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }]);
+    });
+  }
+});
+
+test("owned name edit: an acknowledged write without a timely read-back times out without retry or a label change", { timeout: 9_000 }, async (t) => {
+  const f = await nameEditHarness(t);
+  await f.proveA();
+  let readHeld = false;
+  f.server.onRequest = (method) => {
+    if (method === "thread/name/set") return { raw: {} };
+    if (method === "thread/read") { readHeld = true; return "ignore"; }
+    return undefined;
+  };
+  const result = f.submit(f.edit());
+  await until(() => readHeld, "an acknowledged write started a read that never answers");
+  assert.equal(await result, "unconfirmed");
+  f.title(NAME_B, NAME_AFTER);
+  assert.equal(f.label(), NAME_BEFORE);
+  assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }]);
+  assert.equal(f.server.upgradeCount, 2);
+});
+
+/* -------------------------------------------------------------------------- *
+ * Owner-scoped selection proof for peer Codex edits (#903)                    *
+ *                                                                            *
+ * `nativeNameSelection` is the owner's own opaque mint for the exact live     *
+ * Codex selection its read proof established. These cases pin that it is      *
+ * stable for one live scope, retired by every scope move, never a provider    *
+ * identity, refused when stale, and absent wherever nothing is proved. They   *
+ * use the same synthetic app server, fake lease, and fake PTY as the #903     *
+ * name-edit cases above: no real provider, account, or TUI is involved.       *
+ * -------------------------------------------------------------------------- */
+
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Make this fake app server ACTUALLY apply an accepted `thread/name/set`, so a
+ * following ordinary read can corroborate the write the way a real provider's
+ * would. The fake's default answer does not change its own thread store.
+ */
+function applyProviderRenames(f: Awaited<ReturnType<typeof nameEditHarness>>, threadId = NAME_A): void {
+  f.server.onRequest = (method, params) => {
+    if (method !== "thread/name/set") return undefined;
+    f.server.setThread(f.row(threadId, String(params.name ?? "")));
+    return { raw: {} };
+  };
+}
+
+/** Everything one row publishes about itself EXCEPT its ephemeral selection token. */
+function publishedRow(manager: InstanceManager, id: string) {
+  const view = viewOf(manager, id);
+  return {
+    label: view.label,
+    lifecycle: view.lifecycle,
+    busy: view.busy,
+    pendingInput: view.pendingInput,
+    backgroundTasks: view.backgroundTasks,
+    backgroundShells: view.backgroundShells,
+    activeTasks: view.activeTasks,
+    activeShells: view.activeShells,
+    activity: [...view.activity],
+    nativeSession: view.nativeSession,
+  };
+}
+
+test("peer selection proof: a proof edge alone, with no status or title published, gives the row its ordinary notice", async (t) => {
+  const seen: Array<string | undefined> = [];
+  let observer: ProvingObserver | undefined;
+  const h = makeHarness("selection-notice", {
+    statusObserverFactory: (context) => {
+      const built = new ProvingObserver(context);
+      observer = built;
+      return built;
+    },
+    onRowNotice: (manager, instanceId) => { seen.push(viewOf(manager, instanceId).nativeNameSelection); },
+  });
+  t.after(async () => {
+    try {
+      h.settleAll();
+      await h.manager.dispose();
+    } finally {
+      rmSync(h.root, { recursive: true, force: true });
+      assert.equal(existsSync(h.root), false);
+    }
+  });
+  const created = createCodex(h);
+  await until(() => h.leases.length === 1, "the backend is retained");
+  const lease = lastLease(h);
+  lease.tuiRootFacts = Object.freeze({
+    current: () => Object.freeze({
+      phase: "candidate" as const, candidateThreadId: NAME_A, connectionId: "owned-tui", selection: 0, asyncInput: "none" as const,
+    }),
+    watch: () => () => undefined,
+  });
+  lease.fulfillReady();
+  const id = await created;
+  const reader = observer;
+  assert.ok(reader, "the row adopted this run's observer");
+  await until(() => viewOf(h.manager, id).lifecycle === "alive", "the row is live");
+  const unchanged = publishedRow(h.manager, id);
+  assert.equal(seen.every((token) => token === undefined), true, "nothing is published before the proof");
+
+  // GAIN: the source proves the exact scope and reports the edge. It never emitted
+  // a status observation, a title, or a count, so this notice can only be the
+  // proof's own — the case a deduplicated identical snapshot would otherwise hide.
+  assert.equal(reader.reportIdentity(NAME_A), true, "the identity is accepted first");
+  reader.prove();
+  const beforeGain = seen.length;
+  reader.notifyNameScope();
+  await until(() => seen.slice(beforeGain).some((token) => token !== undefined), "the gain arrives inside a row notice");
+  const gained = seen.slice(beforeGain).find((token) => token !== undefined);
+  assert.equal(typeof gained, "string", "the row's own notice carried the new token");
+  assert.deepEqual(publishedRow(h.manager, id), unchanged, "the gain published no status, count, activity, or title");
+  assert.ok(h.manager.openOwnedCodexNameEdit(id, gained), "the gained token admits this exact selection");
+
+  // WITHDRAWAL: the proof goes away with nothing else published.
+  reader.unprove();
+  const beforeWithdrawal = seen.length;
+  reader.notifyNameScope();
+  await until(
+    () => seen.slice(beforeWithdrawal).some((token) => token === undefined),
+    "the withdrawal arrives inside a row notice",
+  );
+  assert.equal(h.manager.openOwnedCodexNameEdit(id, gained), undefined, "the retired token admits nothing");
+
+  // RENEWAL: a new proof of the same scope is independently minted, and the old
+  // token is not revived.
+  reader.prove();
+  const beforeRenewal = seen.length;
+  reader.notifyNameScope();
+  await until(
+    () => seen.slice(beforeRenewal).some((token) => token !== undefined && token !== gained),
+    "the renewal arrives inside a row notice carrying a NEW token",
+  );
+  const renewed = seen.slice(beforeRenewal).filter((token) => token !== undefined).at(-1);
+  assert.ok(renewed !== undefined && renewed !== gained, "a renewed proof is independently minted");
+  assert.equal(h.manager.openOwnedCodexNameEdit(id, gained), undefined, "the superseded token is never revived");
+  assert.ok(h.manager.openOwnedCodexNameEdit(id, renewed), "the current one admits this exact selection");
+  assert.deepEqual(publishedRow(h.manager, id), unchanged, "no status, count, activity, or title was ever published here");
+});
+
+test("peer selection proof: one stable ephemeral token for the exact proved Codex selection", async (t) => {
+  const f = await nameEditHarness(t);
+  const view = () => viewOf(f.h.manager, f.id);
+  assert.equal(view().nativeNameSelection, undefined, "an owned lease alone publishes no proof");
+  await f.proveA();
+  const first = view().nativeNameSelection;
+  assert.equal(typeof first, "string", "a proved selection publishes the owner's own token");
+  assert.match(first!, UUID_SHAPE);
+  assert.notEqual(first, f.id, "the token is not the row id");
+  assert.notEqual(first, NAME_A, "the token is never the provider conversation id");
+  assert.equal(view().nativeNameSelection, first, "repeated lists of one live scope publish one token");
+
+  // A successful provider rename of THAT SAME selection is not a scope change.
+  applyProviderRenames(f);
+  assert.equal(await f.submit(f.edit()), "renamed");
+  assert.equal(view().nativeNameSelection, first, "the write and its ACK do not move the selection");
+
+  // Neither does an ordinary later title publication on the same scope.
+  f.title(NAME_A, "Later provider title — 日本語");
+  await until(() => f.label() === "Later provider title — 日本語", "the ordinary title lane updated the row");
+  assert.equal(view().nativeNameSelection, first);
+
+  // Nothing provider-side rides along with the published row.
+  const published = JSON.stringify(f.h.manager.list());
+  assert.equal(published.includes(NAME_A), false, "no provider conversation id is ever published");
+  assert.equal(published.includes(NAME_B), false);
+});
+
+test("peer selection proof: the first token is published by the read proof with no provider title at all", async (t) => {
+  const f = await nameEditHarness(t, { initialTitle: null });
+  const view = () => viewOf(f.h.manager, f.id);
+  await f.proveA();
+  const first = view().nativeNameSelection;
+  assert.ok(first !== undefined, "the read proof publishes without waiting for any title");
+  assert.ok(f.h.manager.openOwnedCodexNameEdit(f.id, first), "and that first token already admits the exact selection");
+  assert.notEqual(f.label(), "First provider title", "the token never invents a name for the row");
+  // The provider's first real title is an ordinary update of the SAME scope.
+  f.title(NAME_A, "First provider title");
+  await until(() => f.label() === "First provider title", "the ordinary title lane published the first title");
+  assert.equal(view().nativeNameSelection, first, "a first title is not a new selection");
+});
+
+test("peer selection proof: a move, a renewed proof, and a loss each mint a new token and retire the old one", async (t) => {
+  const f = await nameEditHarness(t);
+  const view = () => viewOf(f.h.manager, f.id);
+  const open = (token: string | undefined) => f.h.manager.openOwnedCodexNameEdit(f.id, token);
+  await f.proveA();
+  const onFirstA = view().nativeNameSelection;
+  assert.ok(onFirstA !== undefined);
+
+  // The remote-equivalent admission: the token names the exact proved selection.
+  assert.ok(open(onFirstA), "the current token admits this exact selection");
+  assert.equal(open(randomUUID()), undefined, "a foreign token never admits this row");
+  assert.equal(open(""), undefined, "an empty token is not a wildcard");
+  assert.ok(f.open(), "a local open with no token is unchanged");
+
+  // A→B: B is proved on its own, and A's token is refused rather than mapped onto B.
+  f.select(NAME_B, 1);
+  await until(() => f.label() === "Provider B", "B is proved separately");
+  const onB = view().nativeNameSelection;
+  assert.ok(onB !== undefined && onB !== onFirstA, "a different selection is a different token");
+  assert.equal(open(onFirstA), undefined, "A's token cannot rename B");
+
+  // B→A: the same conversation again is a NEW proof, never the retired token revived.
+  f.select(NAME_A, 2);
+  await until(() => f.label() === NAME_BEFORE, "A is proved under its new selection");
+  const backOnA = view().nativeNameSelection;
+  assert.ok(backOnA !== undefined && backOnA !== onFirstA && backOnA !== onB, "a repeat visit mints a new token");
+  assert.equal(open(onFirstA), undefined, "the away-and-back row does not accept its old token");
+
+  // The current token admits the current selection, and its write reaches A.
+  applyProviderRenames(f);
+  const admitted = open(backOnA);
+  assert.ok(admitted, "the current token admits the current selection");
+  assert.equal(await f.submit(admitted), "renamed");
+  assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }], "the write is the proved conversation's");
+
+  // A renewed proof of the same conversation and selection is a new token too.
+  f.server.setThread({ ...f.row(NAME_A, NAME_AFTER), cwd: `${f.h.workspace}-other` });
+  f.server.broadcast("thread/name/updated", { threadId: NAME_A });
+  await until(() => view().nativeNameSelection === undefined, "a workspace contradiction withdraws the proof");
+  assert.equal(open(backOnA), undefined, "a row with no current proof admits no token");
+  f.title(NAME_A, NAME_AFTER);
+  await until(() => view().nativeNameSelection !== undefined, "the re-read root re-proves the scope");
+  const renewed = view().nativeNameSelection;
+  assert.ok(renewed !== undefined && renewed !== backOnA, "a renewed proof is independently minted");
+  assert.equal(open(backOnA), undefined, "the superseded token is not kept in any history");
+  assert.ok(open(renewed));
+
+  // A closed connection publishes no proof at all.
+  f.publish({ phase: "withdrawn", connectionId: "owned-tui", withdrawal: "generation-closed", closeReason: "client-closed" });
+  assert.equal(view().nativeNameSelection, undefined, "a lost connection withdraws the token");
+  assert.equal(open(renewed), undefined, "and nothing is admitted with it");
+});
+
+test("peer selection proof: no token for a Pi row, a Claude row, an unproved Codex row, or an exited row", async (t) => {
+  const h = makeHarness("selection-unsupported", {
+    statusObserverFactory: createNativeStatusObserverFactory({ ownedCodexBackend: true }),
+  });
+  t.after(async () => {
+    try {
+      h.settleAll();
+      await h.manager.dispose();
+    } finally {
+      rmSync(h.root, { recursive: true, force: true });
+      assert.equal(existsSync(h.root), false);
+    }
+  });
+  const piId = await h.manager.create({ workspace: h.workspace } as CreateInstanceOptions);
+  assert.equal(viewOf(h.manager, piId).nativeNameSelection, undefined, "a Pi row is not a Codex selection");
+  const claudeId = await h.manager.create({ workspace: h.workspace, backend: "claude" } as CreateInstanceOptions);
+  assert.equal(viewOf(h.manager, claudeId).nativeNameSelection, undefined, "a Claude row names through its status line");
+  const created = createCodex(h);
+  await until(() => h.leases.length === 1, "the Codex backend is retained");
+  lastLease(h).fulfillReady();
+  const codexId = await created;
+  await until(() => viewOf(h.manager, codexId).lifecycle === "alive", "the Codex row is live");
+  assert.equal(viewOf(h.manager, codexId).nativeNameSelection, undefined, "a live row with no proved selection publishes nothing");
+  assert.equal(h.manager.openOwnedCodexNameEdit(codexId, "anything"), undefined);
+});
+
+test("peer selection proof: a settled owned backend withdraws the token with the row's own notice", async (t) => {
+  const seen: Array<string | undefined> = [];
+  const f = await nameEditHarness(t, {
+    onRowNotice: (manager, instanceId) => { seen.push(viewOf(manager, instanceId).nativeNameSelection); },
+  });
+  await f.proveA();
+  const token = viewOf(f.h.manager, f.id).nativeNameSelection;
+  assert.ok(token !== undefined);
+  const afterSettle = seen.length;
+  // The owned backend settles while the TUI handle is still live. That lease is no
+  // longer a capability a live name scope can be proved on, so the token goes with
+  // it — carried by the settlement notice this path already sends, with no stop, no
+  // status change, and no extra notice of its own.
+  f.lease.settle();
+  await until(
+    () => seen.slice(afterSettle).some((published) => published === undefined),
+    "the settlement notice carries the withdrawn token",
+  );
+  const view = viewOf(f.h.manager, f.id);
+  assert.equal(view.lifecycle, "alive", "settling one child never ends the row");
+  assert.equal(view.nativeNameSelection, undefined, "the settled backend's selection is gone");
+  assert.equal(f.h.manager.openOwnedCodexNameEdit(f.id, token), undefined, "and its token admits nothing");
+});
+
+test("peer selection proof: a stopped row withdraws its token while settlement is still outstanding", async (t) => {
+  const seen: Array<string | undefined> = [];
+  const f = await nameEditHarness(t, {
+    onRowNotice: (manager, instanceId) => { seen.push(viewOf(manager, instanceId).nativeNameSelection); },
+  });
+  await f.proveA();
+  const token = viewOf(f.h.manager, f.id).nativeNameSelection;
+  assert.ok(token !== undefined);
+  assert.ok(f.h.manager.openOwnedCodexNameEdit(f.id, token));
+  const pty = lastPty(f.h);
+  // Hold BOTH children unsettled: the TUI ignores the stop signal and the fake lease is
+  // never settled until the end. This is the window in which a notice-driven peer would
+  // otherwise keep showing a token the owner already refuses.
+  pty.exitsOnSignal = "none";
+  const afterStop = seen.length;
+  const stopping = f.h.manager.stop(f.id, { confirmed: true });
+  try {
+    // Nothing but the row's own notice is read while this waits: no `list()`, no open.
+    await until(
+      () => seen.slice(afterStop).some((published) => published === undefined),
+      "the stop gives the row its ordinary notice with the token already absent",
+    );
+    assert.equal(pty.exited, false, "the TUI is still unsettled");
+    assert.equal(f.lease.status().settled, false, "the owned backend is still unsettled");
+    assert.equal(viewOf(f.h.manager, f.id).hasLiveProcess, true, "the row still owns both children");
+    assert.equal(viewOf(f.h.manager, f.id).nativeNameSelection, undefined, "and it already publishes no selection");
+  } finally {
+    pty.emitExit(0);
+    f.lease.settle();
+    await stopping;
+  }
+  assert.equal(viewOf(f.h.manager, f.id).nativeNameSelection, undefined, "an exited row publishes no live selection");
+  assert.equal(f.h.manager.openOwnedCodexNameEdit(f.id, token), undefined, "a remembered token is not a restart");
+});
+
+test("peer selection proof: the submit guard fails closed at the socket-send edge and before the read-back", async (t) => {
+  for (const cause of [
+    "before-socket", "during-handshake", "at-write-frame", "before-readback", "guard-throws", "guard-allowed",
+  ] as const) {
+    await t.test(cause, async (subtest) => {
+      const f = await nameEditHarness(subtest);
+      await f.proveA();
+      const token = viewOf(f.h.manager, f.id).nativeNameSelection;
+      assert.ok(token !== undefined);
+      let authorized = cause !== "before-socket" && cause !== "guard-throws";
+      const guard = (): boolean => {
+        if (cause === "guard-throws") throw new Error("synthetic revocation carrying no secret");
+        return authorized;
+      };
+      const submit = () => {
+        const admission = f.h.manager.openOwnedCodexNameEdit(f.id, token);
+        assert.ok(admission, "the current token admits the current selection");
+        return f.h.manager.submitOwnedCodexNameEdit(admission, NAME_AFTER, guard);
+      };
+      if (cause === "before-socket" || cause === "guard-throws") {
+        assert.equal(await submit(), "refused");
+        assert.deepEqual(f.writes(), [], "a revoked or unreadable guard sends nothing");
+        assert.equal(f.server.upgradeCount, 1, "and it opens no write transport at all");
+        return;
+      }
+      if (cause === "during-handshake") {
+        // The transport is open and its handshake is held: the revocation lands
+        // between the handshake and the one write frame, so nothing may be sent.
+        let initialize: ((result: unknown) => void) | undefined;
+        f.server.onRequest = (method, _params, reply) => {
+          if (method === "initialize" && initialize === undefined) {
+            initialize = reply;
+            return "ignore";
+          }
+          if (method === "thread/name/set") return { raw: {} };
+          return undefined;
+        };
+        const result = submit();
+        await until(() => initialize !== undefined, "the write transport's initialize is held");
+        authorized = false;
+        initialize!({});
+        assert.equal(await result, "refused");
+        assert.deepEqual(f.writes(), [], "the revocation landed before the frame was handed to the socket");
+        assert.equal(f.server.upgradeCount, 2, "the dedicated transport did open, and sent no write");
+        return;
+      }
+      if (cause === "at-write-frame") {
+        // The frame already left this socket: revocation now can only be `unconfirmed`.
+        f.server.onRequest = (method) => {
+          if (method !== "thread/name/set") return undefined;
+          authorized = false;
+          return { raw: {} };
+        };
+        assert.equal(await submit(), "unconfirmed");
+        assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }], "at most the one exact write");
+        assert.equal(f.server.upgradeCount, 2, "the write used its own dedicated transport");
+        return;
+      }
+      if (cause === "before-readback") {
+        // The provider already has the requested name, so ONLY the guard can stop this.
+        f.title(NAME_A, NAME_AFTER);
+        await until(() => f.label() === NAME_AFTER, "the ordinary lane read the matching title");
+        f.server.onRequest = (method, params) => {
+          if (method === "thread/name/set") return { raw: {} };
+          if (method === "thread/read" && params.threadId === NAME_A) {
+            authorized = false;
+            return undefined;
+          }
+          return undefined;
+        };
+        assert.equal(await submit(), "unconfirmed", "a matching read-back is never reported under a revoked guard");
+        assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }]);
+        return;
+      }
+      // An authorized guard behaves exactly like the untouched local path.
+      applyProviderRenames(f);
+      assert.equal(await submit(), "renamed");
+      assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }]);
+    });
+  }
+  await t.test("an uncallable guard is refused before anything is sent", async (subtest) => {
+    const f = await nameEditHarness(subtest);
+    await f.proveA();
+    const admission = f.h.manager.openOwnedCodexNameEdit(f.id, viewOf(f.h.manager, f.id).nativeNameSelection);
+    assert.ok(admission);
+    const notAGuard = "yes" as unknown as () => boolean;
+    assert.equal(await f.h.manager.submitOwnedCodexNameEdit(admission, NAME_AFTER, notAGuard), "refused");
+    assert.deepEqual(f.writes(), []);
+    applyProviderRenames(f);
+    assert.equal(await f.submit(f.edit()), "renamed", "the local seam without a guard is unchanged");
+  });
+});
+
+test("peer selection proof: a guard cannot start a second write for the same row", async (t) => {
+  const f = await nameEditHarness(t);
+  await f.proveA();
+  const token = viewOf(f.h.manager, f.id).nativeNameSelection;
+  assert.ok(token !== undefined);
+  applyProviderRenames(f);
+  const outer = f.h.manager.openOwnedCodexNameEdit(f.id, token);
+  const nestedAdmission = f.h.manager.openOwnedCodexNameEdit(f.id, token);
+  assert.ok(outer && nestedAdmission);
+  let nested: Promise<NativeCodexNameEditResult> | undefined;
+  // `stillAuthorized` is host code. A guard that immediately tries to use another
+  // valid admission for the SAME row must find that row already reserved, or the
+  // two attempts would overlap and whichever settled first would clear the other's
+  // reservation.
+  const guard = (): boolean => {
+    nested ??= f.h.manager.submitOwnedCodexNameEdit(nestedAdmission, "Nested name");
+    return true;
+  };
+  assert.equal(
+    await f.h.manager.submitOwnedCodexNameEdit(outer, NAME_AFTER, guard),
+    "renamed",
+  );
+  assert.equal(await nested, "refused", "the nested attempt sent nothing");
+  assert.deepEqual(f.writes(), [{ threadId: NAME_A, name: NAME_AFTER }], "the provider saw exactly one write");
+});
+
+test("peer selection proof: gain, withdrawal, and renewal each arrive as an ordinary row notice in the production observer", async (t) => {
+  const seen: Array<string | undefined> = [];
+  const f = await nameEditHarness(t, {
+    // `systemError` is a real provider state that is neither Ready nor zero, so this
+    // row's foreground status is unknown before, during, and after the proof, and the
+    // provider positively reports NO title. Every token below is read INSIDE the
+    // manager's own row notice, never polled afterwards. (That the notice itself is
+    // owed to the proof edge and not to a status change is what the synthetic
+    // observer case above proves; here the row must simply converge in production.)
+    rootStatus: { type: "systemError" },
+    initialTitle: null,
+    onRowNotice: (manager, instanceId) => { seen.push(viewOf(manager, instanceId).nativeNameSelection); },
+  });
+  const published = () => {
+    const view = viewOf(f.h.manager, f.id);
+    return {
+      label: view.label,
+      lifecycle: view.lifecycle,
+      busy: view.busy,
+      pendingInput: view.pendingInput,
+      backgroundTasks: view.backgroundTasks,
+      backgroundShells: view.backgroundShells,
+      activeTasks: view.activeTasks,
+      activeShells: view.activeShells,
+      activity: [...view.activity],
+    };
+  };
+  assert.equal(seen.every((token) => token === undefined), true, "nothing is published before the proof");
+  assert.equal(published().label, "Codex", "this row has no provider title at all");
+
+  // GAIN: the workspace-proved root read lands, and the token arrives INSIDE the
+  // row's own notice — this test never reads `list()` outside that callback.
+  f.select(NAME_A, 0);
+  await until(() => seen.some((token) => token !== undefined), "the gain arrives inside a row notice");
+  const gained = seen.find((token) => token !== undefined);
+  assert.equal(typeof gained, "string", "the row's notice carried the new token");
+  const unchanged = published();
+  assert.equal(unchanged.label, "Codex", "the gain invented no name for the row");
+  assert.equal(unchanged.busy, null, "a systemError root is neither Ready nor zero");
+
+  // A census that changes nothing is NOT a proof edge: the proof is already held,
+  // so nothing is re-minted and the row is not noticed again.
+  const readsBeforeQuiet = f.reads();
+  const noticesBeforeQuiet = seen.length;
+  f.server.broadcast("thread/name/updated", { threadId: NAME_A });
+  await until(() => f.reads() > readsBeforeQuiet, "the redundant census re-read the same root");
+  assert.equal(seen.length, noticesBeforeQuiet, "an unchanged census publishes nothing new");
+  assert.equal(viewOf(f.h.manager, f.id).nativeNameSelection, gained, "and the token is not churned");
+
+  // WITHDRAWAL: the next census cannot read the root, so the proof goes away.
+  let failReads = false;
+  f.server.onRequest = (method) => failReads && method === "thread/read" ? "fail" : undefined;
+  const beforeWithdrawal = seen.length;
+  failReads = true;
+  f.server.broadcast("thread/name/updated", { threadId: NAME_A });
+  await until(
+    () => seen.slice(beforeWithdrawal).some((token) => token === undefined),
+    "the withdrawal arrives inside a row notice",
+  );
+  assert.equal(f.h.manager.openOwnedCodexNameEdit(f.id, gained), undefined, "the retired token admits nothing");
+
+  // RENEWAL: a later census reads the same root, with the same title and counts.
+  const beforeRenewal = seen.length;
+  failReads = false;
+  f.server.broadcast("thread/name/updated", { threadId: NAME_A });
+  await until(
+    () => seen.length > beforeRenewal && seen.at(-1) !== undefined && seen.at(-1) !== gained,
+    "the renewal arrives inside a row notice carrying a NEW token",
+  );
+  const renewed = seen.at(-1);
+  assert.ok(renewed !== undefined && renewed !== gained, "a renewed proof is independently minted");
+  assert.deepEqual(published(), unchanged, "the row ends exactly where its first publication left it");
+  assert.equal(f.h.manager.openOwnedCodexNameEdit(f.id, gained), undefined, "the superseded token is never revived");
+  assert.ok(f.h.manager.openOwnedCodexNameEdit(f.id, renewed), "the current one admits this exact selection");
+  assert.deepEqual(f.writes(), [], "none of this wrote to the provider");
+});
 
 /* -------------------------------------------------------------------------- *
  * The positive owned launch                                                   *
@@ -1796,6 +2762,12 @@ test("a Windows batch plan's rendered command line reaches the pinned spawn verb
   }
 });
 
+function stagedPromptPath(instruction: string): string {
+  const [quoted] = instruction.match(/"(?:[^"\\]|\\.)*"/u) ?? [];
+  assert.ok(quoted, "the provider received the generated instruction");
+  return JSON.parse(quoted) as string;
+}
+
 test("a SessionSpawn whose owned backend readiness is refused before any TUI is unknown, and its prompt file waits for backend settlement (#493)", async () => {
   const harness = makeHarness("spawn-ready-rejected");
   try {
@@ -1812,10 +2784,7 @@ test("a SessionSpawn whose owned backend readiness is refused before any TUI is 
       workspace: harness.workspace, title: "Spawned Codex", prompt, kind: "codex",
     });
     await until(() => harness.factoryRequests.length === 1, "the owned backend exists");
-    const instruction = harness.providerCalls.at(-1)?.initialPrompt?.instruction ?? "";
-    const quoted = /"(?:[^"\\]|\\.)*"/u.exec(instruction);
-    assert.ok(quoted, "the provider received the generated instruction only");
-    const path = JSON.parse(quoted[0]) as string;
+    const path = stagedPromptPath(harness.providerCalls.at(-1)?.initialPrompt?.instruction ?? "");
     assert.equal(decodeNativeInitialPromptFile(readFileSync(path, "utf8")), prompt);
     const lease = lastLease(harness);
     lease.rejectReady();
@@ -1825,15 +2794,203 @@ test("a SessionSpawn whose owned backend readiness is refused before any TUI is 
     const childId = harness.manager.list().find((row) => row.id !== parentId)?.id ?? "";
     assert.equal(viewOf(harness.manager, childId).lifecycle, "error");
     assert.equal(viewOf(harness.manager, childId).hasLiveProcess, true, "readiness rejection is not settlement");
+    assert.equal(viewOf(harness.manager, childId).label, "Codex");
+    assert.deepEqual(harness.manager.readNativeConversationIdentity(childId), { targetId: "codex" });
     assert.equal(harness.spawned.length, 1, "only the parent ever had a PTY: no TUI was spawned");
     assert.equal(harness.factoryRequests.length, 1, "nothing was retried");
     assert.ok(existsSync(path), "the unsettled backend keeps the owned prompt file");
 
     lease.settle();
     await until(() => !existsSync(path), "the backend's own settlement releases the prompt file");
-    await harness.manager.dispose();
   } finally {
+    harness.settleAll();
+    await harness.manager.dispose();
     rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("named SessionSpawn waits for the composite's preparation close, even across stop", async (t) => {
+  for (const success of [true, false]) {
+    await t.test(success ? "closed before launch" : "stopped before close", async () => {
+      let signalClosed!: () => void;
+      const closed = new Promise<void>((resolve) => { signalClosed = resolve; });
+      let raw: FakeBackendLease | undefined;
+      let preparedTitle: string | undefined;
+      const composite = createRelayedOwnedCodexBackendFactory({
+        backend: ({ identity }) => {
+          raw = new FakeBackendLease(identity);
+          raw.tuiRootFacts = undefined;
+          raw.fulfillReady();
+          return raw;
+        },
+        preAttachCensus: () => ({ threadIds: Promise.resolve([]), closed: Promise.resolve() }),
+        prepareNamedStartup: ({ title, workspace }) => {
+          preparedTitle = title;
+          return { outcome: Promise.resolve({ kind: "ready", workspace, conversationId: NAME_A }), socketClosed: closed };
+        },
+      });
+      const h = makeHarness("named-composite-close", { factoryImpl: composite });
+      try {
+        const create = h.manager.create({ workspace: h.workspace, backend: "codex", initialRequest: { title: "Exact name", prompt: "staged" } });
+        await until(() => preparedTitle !== undefined, "the exact composite prepared its title");
+        assert.equal(preparedTitle, "Exact name");
+        assert.equal(h.plans[0]?.tuiRenders.length, 0);
+        assert.equal(h.spawned.length, 0, "a positive preparation outcome without close cannot start the TUI");
+        const id = h.manager.list()[0]!.id;
+        const path = stagedPromptPath(h.providerCalls[0]?.initialPrompt?.instruction ?? "");
+        assert.equal(viewOf(h.manager, id).label, "Codex");
+        if (success) {
+          signalClosed();
+          assert.equal(await create, id);
+          assert.equal(h.plans[0]?.tuiRenders[0]?.namedStartupConversationId, NAME_A);
+          assert.equal(h.spawned.length, 1);
+          assert.deepEqual(h.manager.readNativeConversationIdentity(id), { targetId: "codex" });
+        } else {
+          const stop = h.manager.stop(id, { confirmed: true });
+          assert.equal(await create, id);
+          raw?.settle();
+          assert.equal(h.plans[0]?.tuiRenders.length, 0);
+          assert.equal(h.spawned.length, 0);
+          assert.ok(existsSync(path), "raw backend settlement cannot substitute for the composite's preparation close");
+          signalClosed();
+          assert.equal((await stop).status, "exited");
+          await until(() => !existsSync(path), "the actual composite settlement releases the prompt");
+        }
+      } finally {
+        signalClosed();
+        raw?.settle();
+        await h.manager.dispose();
+        rmSync(h.root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("own-host routed named SessionSpawn distinguishes settled possible creation from definite no effect", async (t) => {
+  for (const route of ["possibly created", "start not sent", "pre-acquisition throw", "not owned"] as const) {
+    await t.test(route, async (subtest) => {
+      const possible = route === "possibly created";
+      let raw: FakeBackendLease | undefined;
+      let preparations = 0;
+      let path: string | undefined;
+      const composite = createRelayedOwnedCodexBackendFactory({
+        backend: ({ identity }) => {
+          raw = new FakeBackendLease(identity);
+          raw.tuiRootFacts = undefined;
+          raw.fulfillReady();
+          return raw;
+        },
+        preAttachCensus: () => ({ threadIds: Promise.resolve([]), closed: Promise.resolve() }),
+        prepareNamedStartup: () => {
+          preparations += 1;
+          path = stagedPromptPath(h.providerCalls.at(-1)?.initialPrompt?.instruction ?? "");
+          assert.equal(decodeNativeInitialPromptFile(readFileSync(path, "utf8")), "staged");
+          // The transport may have created a durable thread before losing the
+          // reply. Independent backend/reader settlement can race the response.
+          queueMicrotask(() => raw?.settle());
+          if (route === "pre-acquisition throw") throw new Error("synthetic failure before acquiring a socket");
+          return {
+            outcome: Promise.resolve({
+              kind: "failed", reason: possible ? "start-unconfirmed" : "handshake", startMayHaveRun: possible,
+            }),
+            socketClosed: Promise.resolve(),
+          };
+        },
+      });
+      const h = makeHarness("named-response", {
+        factoryImpl: composite,
+        ...(route !== "not owned" ? {} : {
+          provider: (_backend, request) => ({ file: "/synthetic/bin/codex", args: [], env: {}, cwd: request.workspace }),
+        }),
+      });
+      try {
+        const service = createLocalOwningHostService({ createManager: () => h.manager, teardownRequested: () => false });
+        service.openManager({} as Parameters<typeof service.openManager>[0]);
+        const parent = await h.manager.create({ workspace: h.workspace });
+        const snapshots = subtest.mock.method(h.manager, "list");
+        const result = await service.spawnRequestedChild(parent, {
+          workspace: h.workspace, kind: "codex", title: "Private title", prompt: "staged",
+        }, () => true);
+        const child = snapshots.mock.calls.at(-1)?.result?.find(({ id }) => id !== parent);
+        assert.ok(child, "the service classified this exact child snapshot");
+        assert.equal(child.lifecycle, "error");
+        assert.equal(child.hasLiveProcess, false, "all resources settled before the response");
+        assert.equal(child.exitCode, undefined, "no TUI existed to produce an exit");
+        assert.equal(child.label, "Codex");
+        assert.deepEqual(h.manager.readNativeConversationIdentity(child.id), { targetId: "codex" });
+        assert.equal(h.spawned.length, 1, "only the Pi parent ever spawned; no startup prompt could be submitted");
+        assert.equal(h.plans[0]?.tuiRenders.length ?? 0, 0);
+        assert.equal(preparations, route === "not owned" ? 0 : 1);
+        path ??= stagedPromptPath(h.providerCalls.at(-1)?.initialPrompt?.instruction ?? "");
+        assert.equal(existsSync(path), false, "actual settlement releases the staged prompt");
+        assert.equal(result, possible ? "unknown" : "failed");
+      } finally {
+        raw?.settle();
+        await h.manager.dispose();
+        rmSync(h.root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("named Codex startup refuses missing, malformed, misplaced, and noncomposite receipts before any TUI render", async (t) => {
+  for (const [name, receipt, composite] of [
+    ["missing", undefined, true],
+    ["wrong UUID", { value: `${NAME_A} ` }, true],
+    ["public lookalike", { value: NAME_A, enumerable: true }, true],
+    ["bare backend", { value: NAME_A }, false],
+  ] as const) {
+    await t.test(name, async () => {
+      const h = makeHarness("named-receipt-refused");
+      try {
+        const created = h.manager.create({ workspace: h.workspace, backend: "codex", initialRequest: { title: "Private", prompt: "staged" } });
+        await until(() => h.leases.length === 1, "pending backend");
+        const lease = lastLease(h);
+        if (!composite) lease.tuiRootFacts = undefined;
+        lease.fulfillReady(SYNTHETIC_ENDPOINT, receipt);
+        const id = await created;
+        assert.equal(viewOf(h.manager, id).lifecycle, "error");
+        assert.match(viewOf(h.manager, id).error ?? "", /named Codex startup ended before the TUI/u);
+        assert.equal(viewOf(h.manager, id).label, "Codex");
+        assert.deepEqual(h.manager.readNativeConversationIdentity(id), { targetId: "codex" });
+        assert.equal(lease.createTuiConnectionCount, 0);
+        assert.equal(h.plans[0]?.tuiRenders.length, 0);
+        assert.equal(h.spawned.length, 0);
+        assert.equal(lease.requestStopCount, 1);
+      } finally {
+        h.settleAll();
+        await h.manager.dispose();
+        rmSync(h.root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("stopping named Codex startup fences late readiness and keeps the prompt until actual backend settlement", async () => {
+  const h = makeHarness("named-stop");
+  try {
+    const created = h.manager.create({ workspace: h.workspace, backend: "codex", initialRequest: { title: "Private", prompt: "staged" } });
+    await until(() => h.leases.length === 1, "pending backend");
+    const id = h.manager.list()[0]!.id;
+    const path = stagedPromptPath(h.providerCalls[0]?.initialPrompt?.instruction ?? "");
+    const stopped = h.manager.stop(id, { confirmed: true });
+    const lease = lastLease(h);
+    await until(() => lease.requestStopCount === 1, "its backend was asked to stop");
+    lease.fulfillReady(SYNTHETIC_ENDPOINT, { value: NAME_A });
+    assert.equal(await created, id);
+    assert.equal(lease.createTuiConnectionCount, 0);
+    assert.equal(h.plans[0]?.tuiRenders.length, 0);
+    assert.equal(h.spawned.length, 0);
+    assert.equal(viewOf(h.manager, id).label, "Codex");
+    assert.deepEqual(h.manager.readNativeConversationIdentity(id), { targetId: "codex" });
+    assert.ok(existsSync(path), "stop and late readiness are not settlement");
+    lease.settle();
+    assert.equal((await stopped).status, "exited");
+    await until(() => !existsSync(path), "actual backend settlement releases the prompt");
+  } finally {
+    h.settleAll();
+    await h.manager.dispose();
+    rmSync(h.root, { recursive: true, force: true });
   }
 });
 

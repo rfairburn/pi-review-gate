@@ -14,6 +14,7 @@
  */
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import path from "node:path";
 import test from "node:test";
 import WebSocket from "ws";
 import type {
@@ -29,6 +30,7 @@ import type { NativeCodexOwnedLaunchPlan } from "../src/session-host/native-cli-
 import {
   createRelayedOwnedCodexBackendFactory,
   NativeCodexOwnedCompositeError,
+  type RelayedOwnedCodexBackendLaunchRequest,
   type RelayedOwnedCodexBackendOptions,
   type RelayedOwnedCodexRestoreExpectation,
 } from "../src/session-host/native-codex-owned-composite";
@@ -296,6 +298,7 @@ interface ProbeCall {
 interface Harness {
   readonly lease: OwnedCodexBackendLease;
   readonly backend: FakeBackend;
+  readonly rawLease: OwnedCodexBackendLease;
   readonly relays: FakeRelay[];
   readonly abort: AbortController;
   readonly probeCalls: ProbeCall[];
@@ -308,11 +311,9 @@ interface HarnessOptions {
   /** Use the module's real read-only RPC census instead of the focused seam. */
   readonly realProbe?: boolean;
   readonly startRelay?: (input: NativeCodexTuiRelayInput) => NativeCodexTuiRelayLease;
-  /** Owner-private request metadata (workspace, restore conversation, review sink). */
-  readonly request?: Pick<
-    OwnedCodexBackendLaunchRequest,
-    "workspace" | "resumeConversationId" | "rootToolEvidence"
-  >;
+  readonly prepareNamedStartup?: RelayedOwnedCodexBackendOptions["prepareNamedStartup"];
+  /** Owner-private request metadata. */
+  readonly request?: RequestMetadata;
   /**
    * The focused seam's restore admission answer. Absent: the seam supplies NO
    * restore proof at all, which a restore must never assume.
@@ -320,13 +321,10 @@ interface HarnessOptions {
   readonly restoredThread?: (restore: RelayedOwnedCodexRestoreExpectation | undefined) => Promise<boolean>;
 }
 
-function launchRequest(
-  signal: AbortSignal,
-  extra: Pick<
-    OwnedCodexBackendLaunchRequest,
-    "workspace" | "resumeConversationId" | "rootToolEvidence"
-  > = {},
-): OwnedCodexBackendLaunchRequest {
+type RequestMetadata = Pick<RelayedOwnedCodexBackendLaunchRequest,
+  "workspace" | "resumeConversationId" | "rootToolEvidence" | "namedStartupTitle">;
+
+function launchRequest(signal: AbortSignal, extra: RequestMetadata = {}): RelayedOwnedCodexBackendLaunchRequest {
   return {
     identity: IDENTITY,
     plan: {} as NativeCodexOwnedLaunchPlan,
@@ -340,14 +338,16 @@ function createHarness(options: HarnessOptions = {}): Harness {
   const abort = new AbortController();
   const relays: FakeRelay[] = [];
   const probeCalls: ProbeCall[] = [];
+  const rawLease = backend.lease();
   let backendCalls = 0;
 
   const compositeOptions: RelayedOwnedCodexBackendOptions = {
     backend: ((request) => {
       backendCalls += 1;
       assert.deepEqual(request.identity, IDENTITY);
-      return backend.lease();
+      return rawLease;
     }) as OwnedCodexBackendFactory,
+    ...(options.prepareNamedStartup === undefined ? {} : { prepareNamedStartup: options.prepareNamedStartup }),
     ...(options.realProbe === true
       ? {}
       : {
@@ -380,7 +380,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
   // The factory seam above is synchronous, so a successful harness always has
   // exactly one backend lease by this point.
   assert.equal(backendCalls, 1);
-  return { lease, backend, relays, abort, probeCalls };
+  return { lease, backend, rawLease, relays, abort, probeCalls };
 }
 
 const CONNECTION = "connection-one";
@@ -933,7 +933,7 @@ const RESTORED = "5b2f7c1e-9d3a-4e6b-8a1f-2c4d6e8f0a1b";
 const WORKSPACE = "/owned/restore-workspace";
 const RESTORE_REQUEST = Object.freeze({ resumeConversationId: RESTORED, workspace: WORKSPACE });
 
-function resumeEvent(threadId: string): NativeCodexTuiRelayMetadataEvent {
+function resumeEvent(threadId: string): Extract<NativeCodexTuiRelayMetadataEvent, { kind: "thread-candidate" }> {
   return {
     kind: "thread-candidate",
     connectionId: CONNECTION,
@@ -961,6 +961,7 @@ async function expectRestoreRefused(harness: Harness, label: string): Promise<vo
 test("a fresh launch carrying only its workspace keeps the exact fresh probe and binder", async () => {
   const harness = createHarness({
     request: { workspace: WORKSPACE },
+    prepareNamedStartup: () => assert.fail("unnamed launch must not precreate a thread"),
     restoredThread: () => Promise.resolve(false),
   });
   harness.backend.resolveReady();
@@ -970,6 +971,7 @@ test("a fresh launch carrying only its workspace keeps the exact fresh probe and
   const relay = harness.relays[0]!;
   relay.resolveReady();
   const ready = await bounded(harness.lease.readiness, "readiness");
+  assert.equal(Object.hasOwn(ready, "namedStartupConversationId"), false);
   relay.emit(initializeEvent());
   relay.emit(startEvent("thread-a"));
   assert.equal(ready.tuiRootFacts?.current().candidateThreadId, "thread-a", "the fresh-only binder");
@@ -981,7 +983,11 @@ test("a fresh launch carrying only its workspace keeps the exact fresh probe and
 
 test("a restore admits only after the exact B/workspace read and configures the binder with B", async () => {
   const admission = deferred<boolean>();
-  const harness = createHarness({ request: RESTORE_REQUEST, restoredThread: () => admission.promise });
+  const harness = createHarness({
+    request: RESTORE_REQUEST,
+    prepareNamedStartup: () => assert.fail("saved restore must not precreate a thread"),
+    restoredThread: () => admission.promise,
+  });
   harness.backend.resolveReady();
   await until(() => harness.probeCalls.length === 1, "probe start");
   assert.deepEqual(harness.probeCalls[0]!.restore, { conversationId: RESTORED, workspace: WORKSPACE });
@@ -995,6 +1001,7 @@ test("a restore admits only after the exact B/workspace read and configures the 
   relay.resolveReady();
   const ready = await bounded(harness.lease.readiness, "readiness");
   assert.deepEqual(ready.createTuiConnection(), RELAY_TUI);
+  assert.equal(Object.hasOwn(ready, "namedStartupConversationId"), false);
   const facts = ready.tuiRootFacts;
   assert.ok(facts);
   // Admission bound nothing: only the genuine TUI's own resume of B names it.
@@ -1206,6 +1213,350 @@ test("the production probe refuses a missing, foreign-workspace, child, or unrea
       await bounded(harness.lease.settlement, `${label}: settlement`);
     } finally {
       await server.stop();
+    }
+  }
+});
+
+/* =================================================== fresh named startup */
+
+const NAMED = "019a0000-0000-7000-8000-000000000903";
+const NAMED_WORKSPACE = path.resolve("named-start-composite-fixture");
+const NAMED_TITLE = '  Private title "A" 🚀\u2003';
+const NAMED_REQUEST = { namedStartupTitle: NAMED_TITLE, workspace: NAMED_WORKSPACE };
+const NAMED_READY = { kind: "ready", conversationId: NAMED, workspace: NAMED_WORKSPACE } as const;
+
+async function expectNamedRefusal(harness: Harness): Promise<void> {
+  const error = await rejectionOf(harness.lease.readiness);
+  assert.ok(error instanceof NativeCodexOwnedCompositeError);
+  assert.equal(error.code, "named-startup-unavailable");
+  assert.equal(error.message, "native Codex owned composite readiness failed: named-startup-unavailable");
+  assert.equal(harness.backend.stopCalls, 1);
+  assert.equal(harness.relays.length, 0);
+}
+
+test("named startup waits for the empty census and exact raw preparation close before relay or readiness", async () => {
+  const census = deferred<readonly string[]>();
+  const censusClosed = deferred<void>();
+  const closed = deferred<void>();
+  const harness = createHarness({
+    request: NAMED_REQUEST,
+    probe: () => census.promise,
+    probeClosed: () => censusClosed.promise,
+    prepareNamedStartup: (options) => {
+      entered.resolve(options);
+      return { outcome: Promise.resolve(NAMED_READY), socketClosed: closed.promise };
+    },
+  });
+  const entered = deferred<Parameters<NonNullable<RelayedOwnedCodexBackendOptions["prepareNamedStartup"]>>[0]>();
+  harness.backend.resolveReady();
+  await until(() => harness.probeCalls.length === 1, "named census start");
+  assert.deepEqual(harness.probeCalls[0]!.restore, undefined);
+  assert.equal(harness.probeCalls[0]!.backend, harness.backend.ready);
+  await expectPending(entered.promise, "no preparation before the empty census result");
+  census.resolve([]);
+  const options = await bounded(entered.promise, "named preparation");
+  assert.equal(options.lease, harness.rawLease);
+  assert.equal(await options.lease.readiness, harness.backend.ready);
+  assert.equal(options.isCurrent(), true);
+  assert.equal(options.title, NAMED_TITLE);
+  assert.equal(options.workspace, NAMED_WORKSPACE);
+  await expectPending(harness.lease.readiness, "readback alone is not socket closure");
+  assert.equal(harness.relays.length, 0);
+
+  closed.resolve();
+  await until(() => harness.relays.length === 1, "relay start only after preparation socket closure");
+  const relay = harness.relays[0]!;
+  assert.equal(options.isCurrent(), false, "preparation cannot send once the relay has been acquired");
+  await expectPending(harness.lease.readiness, "named readiness also waits for relay bind");
+  relay.resolveReady();
+  const ready = await bounded(harness.lease.readiness, "named ready");
+  assert.equal(ready.namedStartupConversationId, NAMED);
+  assert.equal(Object.isFrozen(ready), true);
+  assert.equal(Object.hasOwn({ ...ready }, "namedStartupConversationId"), false);
+  assert.equal(JSON.stringify(ready).includes(NAMED), false);
+  assert.equal(ready.endpoint, BACKEND_ENDPOINT);
+  assert.deepEqual(ready.createTuiConnection(), RELAY_TUI);
+
+  const facts = ready.tuiRootFacts!;
+  assert.deepEqual(facts.current(), { phase: "empty" }, "precreation is not a binding");
+  relay.emit(initializeEvent());
+  relay.emit({ ...resumeEvent(NAMED), requestIdKind: "native-helper" });
+  assert.deepEqual(facts.current(), { phase: "connected", connectionId: CONNECTION });
+  relay.emit({ ...resumeEvent(NAMED), sequence: 3 });
+  assert.equal(facts.current().candidateThreadId, NAMED);
+  relay.emit({ ...workEvent(NAMED, "named-turn"), sequence: 4 });
+  assert.equal(facts.current().rootThreadId, NAMED);
+  assert.equal(facts.current().rootTurnId, "named-turn");
+
+  harness.lease.requestStop();
+  harness.backend.settle();
+  relay.resolveSettled();
+  await expectPending(harness.lease.settlement, "the read-only census socket still owns a close obligation");
+  censusClosed.resolve();
+  assert.deepEqual(await bounded(harness.lease.settlement, "named settlement"), NOT_CREATED);
+});
+
+test("named startup facts refuse fresh, foreign, uncorrelated, and child candidates", async () => {
+  for (const event of [
+    startEvent(NAMED), resumeEvent(RESTORED),
+    { ...resumeEvent(NAMED), requestedThreadId: RESTORED },
+    { ...resumeEvent(NAMED), requestedThreadId: undefined },
+    { ...resumeEvent(NAMED), parentThreadId: RESTORED },
+    { ...resumeEvent(NAMED), ephemeral: true },
+  ] as const) {
+    const harness = createHarness({
+      request: NAMED_REQUEST,
+      prepareNamedStartup: () => ({ outcome: Promise.resolve(NAMED_READY), socketClosed: Promise.resolve() }),
+    });
+    harness.backend.resolveReady();
+    await until(() => harness.relays.length === 1, "named relay");
+    const relay = harness.relays[0]!;
+    relay.resolveReady();
+    const facts = (await bounded(harness.lease.readiness, "named readiness")).tuiRootFacts!;
+    relay.emit(initializeEvent());
+    relay.emit(event);
+    relay.emit(workEvent(NAMED, "unproved-turn"));
+    assert.equal(facts.current().phase, "withdrawn");
+    assert.equal(facts.current().candidateThreadId, undefined);
+    assert.equal(facts.current().rootThreadId, undefined);
+    harness.lease.requestStop();
+    harness.backend.settle();
+    relay.resolveSettled();
+    await bounded(harness.lease.settlement, "named settlement");
+  }
+});
+
+test("invalid or combined named requests and unproved emptiness never attempt named preparation", async () => {
+  const invalid: readonly RequestMetadata[] = [
+    { namedStartupTitle: NAMED_TITLE },
+    { ...NAMED_REQUEST, namedStartupTitle: "" },
+    { ...NAMED_REQUEST, namedStartupTitle: "a\nb" },
+    { ...NAMED_REQUEST, namedStartupTitle: "🚀".repeat(257) },
+    { ...NAMED_REQUEST, namedStartupTitle: "\uD800" },
+    { ...NAMED_REQUEST, workspace: "relative" },
+    { ...NAMED_REQUEST, resumeConversationId: RESTORED },
+  ];
+  let preparationCalls = 0;
+  for (const options of [
+    ...invalid.map((request) => ({ request })),
+    { request: NAMED_REQUEST, probe: () => Promise.resolve([RESTORED]) },
+    { request: NAMED_REQUEST, probe: () => Promise.reject(new Error("failed census")) },
+  ]) {
+    const harness = createHarness({
+      ...options,
+      prepareNamedStartup: () => { preparationCalls += 1; throw new Error("unexpected preparation"); },
+    });
+    harness.backend.resolveReady();
+    await expectNamedRefusal(harness);
+    assert.equal(harness.probeCalls.some((call) => call.restore !== undefined), false);
+    harness.backend.settle();
+    await bounded(harness.lease.settlement, "named settlement");
+  }
+  assert.equal(preparationCalls, 0);
+});
+
+test("named preparation rejects wrong scope, thrown seams, and unproved close without fallback", async () => {
+  const cases: readonly NonNullable<RelayedOwnedCodexBackendOptions["prepareNamedStartup"]>[] = [
+    () => { throw new Error(NAMED_TITLE); },
+    () => ({ outcome: Promise.reject(new Error(NAMED_TITLE)), socketClosed: Promise.resolve() }),
+    () => ({ get outcome(): never { throw new Error(NAMED_TITLE); }, socketClosed: Promise.resolve() }),
+    () => ({ outcome: Promise.resolve({ ...NAMED_READY, workspace: NAMED_WORKSPACE + "-other" }), socketClosed: Promise.resolve() }),
+    () => ({ outcome: Promise.resolve({ ...NAMED_READY, conversationId: "not-a-uuid" }), socketClosed: Promise.resolve() }),
+    () => ({ outcome: Promise.resolve(NAMED_READY), socketClosed: Promise.reject(new Error("no close proof")) }),
+  ];
+  for (const [index, prepare] of cases.entries()) {
+    let calls = 0;
+    const harness = createHarness({ request: NAMED_REQUEST, prepareNamedStartup: (options) => { calls += 1; return prepare(options); } });
+    harness.backend.resolveReady();
+    await expectNamedRefusal(harness);
+    assert.equal(calls, 1);
+    harness.backend.settle();
+    if (index === cases.length - 1) {
+      await expectPending(harness.lease.settlement, "a rejected close proof is not closure");
+    } else {
+      await bounded(harness.lease.settlement, "named settlement");
+    }
+  }
+});
+
+test("named startup refuses raw readiness substitution between census and preparation", async () => {
+  const census = deferred<readonly string[]>();
+  let calls = 0;
+  const harness = createHarness({
+    request: NAMED_REQUEST,
+    probe: () => census.promise,
+    prepareNamedStartup: () => { calls += 1; throw new Error("unexpected preparation"); },
+  });
+  harness.backend.resolveReady();
+  await until(() => harness.probeCalls.length === 1, "named census");
+  Object.defineProperty(harness.rawLease, "readiness", { value: Promise.resolve(harness.backend.ready) });
+  census.resolve([]);
+  await expectNamedRefusal(harness);
+  assert.equal(calls, 0);
+  harness.backend.settle();
+  await bounded(harness.lease.settlement, "substituted named readiness settlement");
+});
+
+test("stop during the named census prevents preparation even with a late empty page", async () => {
+  const census = deferred<readonly string[]>();
+  let calls = 0;
+  const harness = createHarness({
+    request: NAMED_REQUEST,
+    probe: () => census.promise,
+    prepareNamedStartup: () => { calls += 1; throw new Error("unexpected preparation"); },
+  });
+  harness.backend.resolveReady();
+  await until(() => harness.probeCalls.length === 1, "census start");
+  harness.lease.requestStop();
+  assert.equal(harness.probeCalls[0]!.signal.aborted, true);
+  assert.equal((await rejectionOf(harness.lease.readiness) as NativeCodexOwnedCompositeError).code, "stopped");
+  harness.backend.settle();
+  census.resolve([]);
+  await bounded(harness.lease.settlement, "stopped named census settlement");
+  assert.equal(calls, 0);
+  assert.equal(harness.relays.length, 0);
+});
+
+test("named retirement fences late success and retains socket ownership on abort and backend end", async () => {
+  for (const end of ["abort-in-seam", "backend-settled", "backend-exited"] as const) {
+    const outcome = deferred<typeof NAMED_READY>();
+    const closed = deferred<void>();
+    const entered = deferred<{ readonly isCurrent: () => boolean; readonly signal: AbortSignal }>();
+    const harness = createHarness({
+      request: NAMED_REQUEST,
+      prepareNamedStartup: (options) => {
+        assert.equal(options.isCurrent(), true);
+        entered.resolve(options);
+        if (end === "abort-in-seam") harness.abort.abort();
+        return { outcome: outcome.promise, socketClosed: closed.promise };
+      },
+    });
+    harness.backend.resolveReady();
+    const scope = await bounded(entered.promise, "preparation entered");
+    if (end === "backend-settled") {
+      harness.backend.settle();
+      await tick();
+    }
+    if (end === "backend-exited") {
+      harness.backend.exit();
+      // A late positive result/close is not authority once the exact child
+      // has exited, even if the captured readers have yet to end.
+      outcome.resolve(NAMED_READY);
+      closed.resolve();
+    }
+    assert.equal(scope.isCurrent(), false);
+    const error = await rejectionOf(harness.lease.readiness);
+    assert.ok(error instanceof NativeCodexOwnedCompositeError);
+    assert.equal(error.code, end === "abort-in-seam" ? "stopped" : "backend-ended");
+    assert.equal(scope.signal.aborted, true);
+    if (end === "abort-in-seam") {
+      harness.lease.requestStop();
+      assert.equal(harness.backend.stopCalls, 1);
+      harness.backend.settle();
+    }
+    await expectPending(harness.lease.settlement, "needs both backend and preparation close proofs");
+    if (end === "backend-exited") harness.backend.settle();
+    outcome.resolve(NAMED_READY);
+    closed.resolve();
+    await bounded(harness.lease.settlement, "retired named settlement");
+    assert.equal(harness.relays.length, 0, "late success never starts a relay");
+  }
+});
+
+test("named startup retains a relay returned by a reentrant stop and waits for its actual settlement", async () => {
+  const relayStarted = deferred<FakeRelay>();
+  const harness = createHarness({
+    request: NAMED_REQUEST,
+    prepareNamedStartup: () => ({ outcome: Promise.resolve(NAMED_READY), socketClosed: Promise.resolve() }),
+    startRelay: (input) => {
+      harness.lease.requestStop();
+      const relay = new FakeRelay(input);
+      relayStarted.resolve(relay);
+      return relay;
+    },
+  });
+  harness.backend.resolveReady();
+  const relay = await bounded(relayStarted.promise, "reentrant stop relay");
+  assert.equal((await rejectionOf(harness.lease.readiness) as NativeCodexOwnedCompositeError).code, "stopped");
+  assert.equal(harness.backend.stopCalls, 1);
+  assert.equal(relay.stopCalls, 1);
+  harness.backend.settle();
+  await expectPending(harness.lease.settlement, "retired relay has not closed yet");
+  relay.resolveSettled();
+  await bounded(harness.lease.settlement, "retired relay settlement");
+});
+
+test("named startup times out a missing closure without substituting for settlement proof", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const closed = deferred<void>();
+  const deadline = deferred<number>();
+  const harness = createHarness({
+    request: NAMED_REQUEST,
+    prepareNamedStartup: ({ timeoutMs }) => {
+      deadline.resolve(timeoutMs!);
+      return { outcome: Promise.resolve(NAMED_READY), socketClosed: closed.promise };
+    },
+  });
+  harness.backend.resolveReady();
+  t.mock.timers.tick(await deadline.promise);
+  t.mock.timers.reset();
+  await expectNamedRefusal(harness);
+  harness.backend.settle();
+  await expectPending(harness.lease.settlement, "timeout cannot prove actual close");
+  closed.resolve();
+  await bounded(harness.lease.settlement, "timed out named settlement");
+  assert.equal(harness.relays.length, 0);
+});
+
+test("production composition uses a separate native preparation after census and never issues a turn", async () => {
+  for (const result of ["ready", "unsupported", "mismatched-readback"] as const) {
+    const server = new FakeCodexAppServer({ threads: [], loadedIds: [], requireAuthorization: BACKEND_BEARER });
+    const port = await server.listenLoopback();
+    const root = {
+      id: NAMED, sessionId: RESTORED, cwd: NAMED_WORKSPACE, source: "vscode", parentThreadId: null,
+      ephemeral: false, historyMode: "paginated", status: { type: "idle" }, preview: "", turns: [], name: null,
+    };
+    let nativeName: string | undefined;
+    server.onRequest = (method, params) => {
+      if (method === "thread/start" && result !== "unsupported") {
+        return { raw: { thread: root, cwd: NAMED_WORKSPACE } };
+      }
+      if (method === "thread/name/set") {
+        assert.deepEqual(params, { threadId: NAMED, name: NAMED_TITLE });
+        nativeName = NAMED_TITLE.trim();
+        return { raw: {} };
+      }
+      if (method === "thread/read") {
+        assert.deepEqual(params, { threadId: NAMED, includeTurns: false });
+        return { raw: { thread: { ...root, name: result === "ready" ? nativeName : "not the confirmed title" } } };
+      }
+      return undefined;
+    };
+    const harness = createHarness({ request: NAMED_REQUEST, realProbe: true });
+    try {
+      harness.backend.resolveReady({ ...harness.backend.ready, endpoint: `ws://127.0.0.1:${port}` });
+      if (result === "ready") {
+        await until(() => harness.relays.length === 1, "production named relay");
+        harness.relays[0]!.resolveReady();
+        const ready = await bounded(harness.lease.readiness, "production named readiness");
+        assert.equal(ready.namedStartupConversationId, NAMED);
+        assert.equal(ready.tuiRootFacts?.current().phase, "empty");
+      } else {
+        await expectNamedRefusal(harness);
+      }
+      assert.equal(server.upgradeCount, 2, "one census and one preparation, no retry");
+      assert.deepEqual(server.requests.map(({ method }) => method), [
+        "initialize", "thread/loaded/list", "initialize", "thread/start",
+        ...(result === "unsupported" ? [] : ["thread/name/set", "thread/read"]),
+      ]);
+      assert.deepEqual(server.requests[3]?.params, { cwd: NAMED_WORKSPACE, historyMode: "paginated", ephemeral: false });
+      await until(() => server.connectionCount === 0, "both production sockets closed");
+    } finally {
+      harness.lease.requestStop();
+      harness.backend.settle();
+      harness.relays[0]?.resolveSettled();
+      await server.stop();
+      await bounded(harness.lease.settlement, "production named settlement");
     }
   }
 });

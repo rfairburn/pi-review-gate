@@ -433,17 +433,28 @@ export interface NativeCodexRpcStatusObserverOptions {
    */
   readonly onRootContradicted?: () => void;
   /**
-   * Called with the ACTUAL user-facing title the SAME validated root read reported
-   * for the bound root (issue #690), under exactly the fences that make
+   * Owner-private display title from the SAME validated root read (issue #690),
+   * under exactly the fences that make
    * {@linkcode NativeCodexRpcStatusObserverOptions.onRootValidated} fire — a matched
    * workspace, the bound root's own row, the current connection and generation.
    *
-   * `null` means the provider positively reported no title. A title the observer
-   * could not read, and a read that never validated the root, call nothing: unknown
-   * is never presented as "no title". It carries no status, no path, and no other
-   * provider text, and it is never called without `expectedWorkspace`.
+   * A usable title is delivered unchanged. `null` withdraws the display title:
+   * the matched read reported either no title or an unusable one. This is not
+   * rename read-back evidence. A failed, foreign, or stale read calls nothing.
+   * It carries no status, no path, and no other provider text, and it is never
+   * called without `expectedWorkspace`.
    */
   readonly onRootTitle?: (title: string | null) => void;
+  /**
+   * Called whenever this binding's stricter LIVE NAME PROOF changes (#903): once
+   * when a census's own matched root read mints it, and once when a withdrawal,
+   * contradiction, read failure, rebind, or retirement clears it. It carries
+   * nothing, says nothing about any published status value, and is deliberately
+   * independent of snapshot publication: a proof-only change must reach the owner
+   * even when every status axis and title is byte-identical and the row would
+   * otherwise never be noticed. A throw is contained.
+   */
+  readonly onLiveNameScope?: () => void;
   /** One complete, de-duplicated snapshot. */
   readonly onObservation: (observation: NativeStatusObservation) => void;
   /** Closed diagnostic codes only. */
@@ -633,10 +644,15 @@ function createCensusWalk(rootThreadId: string): CensusWalk {
   };
 }
 
+export interface NativeCodexLiveNameProof {
+  /** One fresh ordinary root read. `undefined` is no corroboration; `null` is no provider title. */
+  refreshTitle(signal: AbortSignal): Promise<string | null | undefined>;
+}
+
 /**
  * Read-only observer of one owned native Codex endpoint.
  *
- * Public surface is exactly: `start`, `refresh`, `rebind`, `observeToolActivity`,
+ * Lifecycle and observation surface: `start`, `refresh`, `rebind`, `observeToolActivity`,
  * `observeAsyncInput`, `supersedeCensus`, `dispose`, and read-only getters. There is no method that sends a provider
  * request the census does not need, no control call, and no raw frame path.
  */
@@ -654,6 +670,7 @@ export class NativeCodexRpcStatusObserver {
   readonly #onRootValidated: (() => void) | undefined;
   readonly #onRootContradicted: (() => void) | undefined;
   readonly #onRootTitle: ((title: string | null) => void) | undefined;
+  readonly #onLiveNameScope: (() => void) | undefined;
   /**
    * True once the census's own root read positively matched the expected
    * workspace on the CURRENT connection and binding. Cleared by any
@@ -661,6 +678,10 @@ export class NativeCodexRpcStatusObserver {
    * never consulted) without an expected workspace.
    */
   #rootValidated = false;
+  /** Stricter, non-reusable live workspace proof for an owner rename; not a status fact. */
+  #liveNameProof: NativeCodexLiveNameProof | undefined;
+  /** At most one read-back receipt; owned by the next census to START, never one already in flight. */
+  #nameReadback: ((title: string | null | undefined) => void) | undefined;
 
   #transport: NativeCodexRpcTransport | null = null;
   #connectionSeq = 0;
@@ -788,6 +809,7 @@ export class NativeCodexRpcStatusObserver {
       ? options.onRootContradicted
       : undefined;
     this.#onRootTitle = typeof options.onRootTitle === "function" ? options.onRootTitle : undefined;
+    this.#onLiveNameScope = typeof options.onLiveNameScope === "function" ? options.onLiveNameScope : undefined;
     this.#limits = normalizeLimits(options.limits);
     this.#scheduler = options.scheduler ?? REAL_SCHEDULER;
     this.#onObservation = options.onObservation;
@@ -813,6 +835,11 @@ export class NativeCodexRpcStatusObserver {
   /** True while one census is running. */
   get censusInFlight(): boolean {
     return this.#inFlight;
+  }
+
+  /** Owner-private proof from a loaded, workspace-matched root read on this binding and connection. */
+  get liveNameProof(): NativeCodexLiveNameProof | undefined {
+    return this.#liveNameProof;
   }
 
   /** Tracked descendant ids; the scope the next refresh is keyed to. */
@@ -869,6 +896,53 @@ export class NativeCodexRpcStatusObserver {
    */
   refresh(): void {
     this.#requestRefresh();
+  }
+
+  #proveLiveNameScope(): void {
+    if (this.#liveNameProof !== undefined) return;
+    const proof: NativeCodexLiveNameProof = Object.freeze({
+      refreshTitle: (signal: AbortSignal) => this.#refreshTitle(proof, signal),
+    });
+    this.#liveNameProof = proof;
+    this.#notifyLiveNameScope();
+  }
+
+  #withdrawLiveNameScope(): void {
+    const changed = this.#liveNameProof !== undefined;
+    this.#liveNameProof = undefined;
+    this.#nameReadback?.(undefined);
+    if (changed) this.#notifyLiveNameScope();
+  }
+
+  /**
+   * The one live-name-proof edge report. It never carries provider data, and a
+   * host's bookkeeping cannot corrupt this observer.
+   */
+  #notifyLiveNameScope(): void {
+    if (this.#onLiveNameScope === undefined) return;
+    try {
+      this.#onLiveNameScope();
+    } catch {
+      // Contained: the owner's own reaction is never this observer's failure.
+    }
+  }
+
+  #refreshTitle(proof: NativeCodexLiveNameProof, signal: AbortSignal): Promise<string | null | undefined> {
+    if (this.#liveNameProof !== proof || signal.aborted || this.#nameReadback !== undefined) {
+      return Promise.resolve(undefined);
+    }
+    return new Promise((resolve) => {
+      const abort = () => finish(undefined);
+      const finish = (title: string | null | undefined): void => {
+        if (this.#nameReadback !== finish) return;
+        this.#nameReadback = undefined;
+        signal.removeEventListener("abort", abort);
+        resolve(this.#liveNameProof === proof && !signal.aborted ? title : undefined);
+      };
+      this.#nameReadback = finish;
+      signal.addEventListener("abort", abort, { once: true });
+      this.refresh();
+    });
   }
 
   /**
@@ -1007,6 +1081,7 @@ export class NativeCodexRpcStatusObserver {
     this.#queued = false;
     this.#forceQueued = false;
     this.#currentCensus = null;
+    this.#withdrawLiveNameScope();
     this.#rootValidated = false;
     this.#rootStatus = null;
     this.#censusRootHold = null;
@@ -1127,6 +1202,7 @@ export class NativeCodexRpcStatusObserver {
     // A real failure withdraws every axis: a stale number must never be
     // republished as fresh, and it must never be laundered into a zero. A
     // workspace proof belongs to the connection that made it.
+    this.#withdrawLiveNameScope();
     this.#rootValidated = false;
     this.#rootStatus = null;
     this.#censusRootHold = null;
@@ -1236,6 +1312,7 @@ export class NativeCodexRpcStatusObserver {
         if (id === this.#rootThreadId) {
           // The root is gone: the row's foreground is no longer positively known,
           // and a census read already in flight cannot bring a status back.
+          this.#withdrawLiveNameScope();
           this.#rootStatus = null;
           this.#rootEdgeSeq += 1;
           // A withdrawal, not post-start evidence: the first-turn fence stays.
@@ -1289,6 +1366,7 @@ export class NativeCodexRpcStatusObserver {
    * census's commit.
    */
   #noteRootStatus(status: NativeCodexThreadStatus, source: "edge" | "census"): void {
+    if (status.kind === "notLoaded") this.#withdrawLiveNameScope();
     if (source === "edge") {
       // The caller's first-turn witness arrives on a different connection, so an
       // idle edge received while that fence stands may predate the turn. It
@@ -1388,6 +1466,7 @@ export class NativeCodexRpcStatusObserver {
 
   /** Retire everything the current binding proved, without reconnecting. */
   #retireObservation(): void {
+    this.#withdrawLiveNameScope();
     this.#rootValidated = false;
     this.#rootStatus = null;
     this.#censusRootHold = null;
@@ -1541,7 +1620,10 @@ export class NativeCodexRpcStatusObserver {
       // True once THIS census's own root read applied a known status: the only
       // census evidence that may clear the first-turn fence at commit.
       let rootKnownByOwnRead = false;
+      const nameReadback = this.#nameReadback;
+      let verifiedLiveTitle: string | null | undefined;
       const withdrawUnreadRoot = (): void => {
+        this.#withdrawLiveNameScope();
         // The read failure stays its own fact (diagnostic, unproved shell
         // liveness); it only withdraws a foreground no fresher edge replaced.
         if (this.#rootEdgeSeq !== rootEdgeSeqAtRead) return;
@@ -1575,6 +1657,7 @@ export class NativeCodexRpcStatusObserver {
           // unreadable answer proves nothing either way: it neither validates
           // nor un-validates the root, and the read failure stays its own fact.
           if (workspaceVerdict === "contrary") {
+            this.#withdrawLiveNameScope();
             this.#rootStatus = null;
             this.#rootValidated = false;
             // Scope loss: no count proved under the retired validation may ever
@@ -1626,6 +1709,11 @@ export class NativeCodexRpcStatusObserver {
           // it explicitly reports `notLoaded`, and only such a thread can own a
           // running background terminal.
           walk.rootLive = rootRow.status.kind !== "notLoaded";
+          if (stale()) return;
+          if (workspaceVerdict === "match" && walk.rootLive && applyStatus) {
+            this.#proveLiveNameScope();
+            if (stale()) return;
+          }
           if (expectedWorkspace !== undefined && this.#onRootValidated !== undefined) {
             // Every fence above already passed for this exact read. The caller
             // may retire this observer from inside its callback, so staleness
@@ -1637,21 +1725,26 @@ export class NativeCodexRpcStatusObserver {
             }
             if (stale()) return;
           }
-          if (workspaceVerdict === "match" && rootTitle !== undefined && this.#onRootTitle !== undefined) {
-            // The title of a root this census positively matched, from this
-            // census's own read, under the same fences and the same re-check.
+          if (workspaceVerdict === "match" && this.#onRootTitle !== undefined) {
+            // An unusable replacement still withdraws the old display title.
+            // Keep undefined distinct for read-back: this read did not prove no title.
             try {
-              this.#onRootTitle(rootTitle);
+              this.#onRootTitle(rootTitle ?? null);
             } catch {
               // A caller's throw cannot corrupt this census.
             }
             if (stale()) return;
           }
+          if (workspaceVerdict === "match" && walk.rootLive) verifiedLiveTitle = rootTitle;
         }
       } catch {
         if (stale()) return;
         withdrawUnreadRoot();
         this.#diagnostic("root-read-failed");
+      } finally {
+        // This is a one-shot receipt for THIS ordinary read, after the normal
+        // title delivery. No later notification or census can complete it.
+        nameReadback?.(stale() ? undefined : verifiedLiveTitle);
       }
 
       // 2. Owned descendant census: persisted listing, loaded listing, then the

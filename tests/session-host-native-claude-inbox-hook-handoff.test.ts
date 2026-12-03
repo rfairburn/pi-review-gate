@@ -458,6 +458,25 @@ test("absent, invalid, child-scope, non-root, and Codex cases never attach and n
   }
 });
 
+test("a title-order stamp cannot displace a Claude inbox attachment that fit before it", { skip: ANNOUNCING_PLATFORM }, async () => {
+  const broker = await makeBroker();
+  const recorded = recording();
+  const { bootstrap } = broker.registerNativeHookSource(INSTANCE, "claude", recorded.handlers);
+  const { wire: legacy } = await relay(bootstrap, { ...ROOT_START, cwd: "/" }, ANNOUNCED_ENV);
+  const cwd = `/${"x".repeat(1800)}`;
+  // Share the remaining space between two individually bounded absolute paths.
+  const transcript_path = `/${"y".repeat(MAX_NATIVE_HOOK_FRAME_BYTES - Buffer.byteLength(legacy)
+    - Buffer.byteLength(JSON.stringify({ transcript_path: "/" })) + 1 - 1800)}`;
+  const input = { ...ROOT_START, cwd, transcript_path };
+  const { wire: unstamped } = await relay(bootstrap, input, ANNOUNCED_ENV);
+  assert.equal(Buffer.byteLength(unstamped), MAX_NATIVE_HOOK_FRAME_BYTES);
+  const { outcome, wire } = await relay({ ...bootstrap, claudeStatusLineOrdering: true }, input, ANNOUNCED_ENV);
+  assert.deepEqual(outcome, { status: "accepted", delivered: "event" });
+  assert.equal(wire, unstamped);
+  assert.equal(recorded.candidates.length, 3);
+  assert.deepEqual(recorded.failures, []);
+});
+
 test("an announcement that would overflow the unchanged frame bound is dropped, never the event", { skip: ANNOUNCING_PLATFORM }, async () => {
   const broker = await makeBroker();
   const recorded = recording();

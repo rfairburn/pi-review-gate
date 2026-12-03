@@ -620,6 +620,22 @@ export function isValidRenameName(value: unknown): value is string {
 }
 
 /**
+ * Private native title observation: keep the exact scalar line up to the
+ * SessionSpawn byte bound. Codex trims Unicode White_Space, which unlike JS
+ * trim does not strip U+FEFF. Keep it in the observation, but require display
+ * text to remain after trimming. The hook relay shares this dependency closure.
+ */
+export function isNativeProviderTitle(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length > 0
+    && value.length <= MAX_SESSION_SPAWN_TITLE_BYTES
+    && value.trim().length > 0
+    && !/^\p{White_Space}|\p{White_Space}$/u.test(value)
+    && !/[\x00-\x1f\x7f-\x9f\u2028\u2029\p{Surrogate}]/u.test(value)
+    && Buffer.byteLength(value, "utf8") <= MAX_SESSION_SPAWN_TITLE_BYTES;
+}
+
+/**
  * The canonical DISPLAY NAME rule for one hosted row's published label (issue #690).
  *
  * This is the bound a name that ARRIVES AT the host from elsewhere already satisfies:
@@ -630,10 +646,8 @@ export function isValidRenameName(value: unknown): value is string {
  * times that in UTF-8 bytes, and free of C0/C1 controls, DEL, and line or paragraph
  * separators.
  *
- * It is deliberately NOT the operator's manual caption rule, which is a narrower
- * input bound of its own: an observed provider conversation title is display text the
- * host neither invented nor can edit, so it is measured against the label it must
- * survive travelling in, not against what a rename prompt would accept.
+ * This is distinct from the Codex editor's input bound and the private provider
+ * title bound. The published label must fit even when the provider title is longer.
  */
 export function isValidNativeDisplayName(value: unknown): value is string {
   return typeof value === "string"

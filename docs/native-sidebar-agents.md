@@ -6,6 +6,8 @@ beside the Pi sessions, in the same owning sidebar, over the same owned PTY and
 terminal surfaces. It is the published deliverable of
 [#277](https://github.com/rfairburn/pi-review-gate/issues/277): how a native row
 starts, what the host can honestly display about it, and what stays unknown.
+[#903](https://github.com/rfairburn/pi-review-gate/issues/903) makes native sidebar
+names follow the provider's current conversation, not the host's row.
 
 Pi stays the default everywhere. Every New-session form still opens on Pi, a
 `SessionSpawn` call without `kind` still starts Pi, every existing Pi path is
@@ -85,7 +87,7 @@ boundaries; [Development](development.md) owns verification commands.
   a legacy owner whose configuration-only catalog has unknown availability — no native
   choice is offered for that destination, and the choice is never carried across
   destinations or quietly turned into Pi. The product description is
-  [Remote native create and host row name](session-host-alpha.md#remote-native-create-and-host-row-name).
+  [Remote native create and provider names](session-host-alpha.md#remote-native-create-and-provider-names).
 - The native **Workspace** field accepts exactly the spellings the Pi workspace field
   already accepts, because both go through the host's one existing resolver: a bare
   `~` or a `~/…` path is the host's own home directory, a relative spelling resolves
@@ -95,72 +97,39 @@ boundaries; [Development](development.md) owns verification commands.
   directory is refused before anything spawns. No shell is involved, so a `~otheruser`
   form and a `$VAR` form are not expanded here for either backend — that expansion
   stays the invoking shell's job.
-- An existing native row can be **named** with the same `E` the host already has. What
-  it edits is a host-side caption of this host's own row, stored with the row's
-  remembered slot so the row comes back under the same name; it is never sent to the
-  child or the provider, never becomes provider conversation identity, and never
-  touches the authenticated Pi rename path. A name must be one trimmed line of at most
-  80 characters with no control characters; anything else is refused with the row and
-  the draft left exactly as they were. A Codex row started by `SessionSpawn` gets its
-  full supplied title as this same stored caption at startup, under the `SessionSpawn`
-  title bound (1024 UTF-8 bytes) instead of the manual rule, with no trimming or
-  clipping; a card or peer row label too narrow for it shows a visibly ellipsized
-  display projection, never a second stored caption, and the full caption is what is
-  kept and restored. A remembered placeholder is not a live row to
-  caption: its footer advertises no naming affordance, and `E` there refuses truthfully.
-  Naming is honest about durability. When this host's roster publication for that
-  operation did not take — the store is unreadable, the remembered sequence overflowed,
-  or an earlier write failed — the live row is still captioned, and the host says so:
-  the name applies to this session only and will not return after a restart. It never
-  reuses an earlier one-time roster warning as if it described this naming.
-  Naming is also permanent in one direction: a caption you gave survives every later
-  provider title change **and** every conversation reset on that row, and no provider
-  title can move the row again. That includes a caption equal to the text the row was
-  already showing — the host records the intent, not just the difference.
-- A live native row can also be titled by **its own provider**, when this host's
-  observer positively read the provider's actual conversation title. Precedence is
-  fixed: **your caption, then the provider's own title, then the provider label**
-  (`Claude` or `Codex`). It is the provider's own name for the conversation and never
-  text this host generated, guessed, or lifted from a prompt, a summary, a first line,
-  or the screen:
+- **The provider owns the sidebar name.** A native row shows the observed name of
+  its exact current conversation, or `Claude` or `Codex` when no usable name has
+  been proved. There is no host caption, name history, or fallback to a prompt,
+  transcript title, summary, or screen text.
 
-  - **Claude Code**: the conversation's custom title (what `/rename` or `--name` sets),
-    or the title the provider generated for it. Both are read from the one transcript
-    file the provider itself named for that run, and a custom title outranks a
-    generated one, exactly as the provider's own session-summary fold ranks those two
-    fields. A title the provider recorded **before** this host started watching that
-    transcript is read too: once the run positively proves which conversation it is,
-    the observer takes one metadata-only look at the transcript that run itself named
-    and shows the title already recorded there, so an existing or resumed conversation
-    needs no new `/rename` and no new prompt. That look reads title fields and nothing
-    else — the older prompts, tool rows, turn endings, and counts in the same file stay
-    un-replayed — and no poller, watcher, history catalog, or extra connection is added
-    for a title. If that one look cannot be trusted (the file is unreadable or was
-    replaced, a row inside its read window is corrupt, or the only title it reached was
-    a generated one while the file's earlier records stayed unread, where an older
-    custom title could still be waiting), the row keeps your caption or the provider
-    label rather than guessing.
-  - **Codex**: the thread's user-facing name (what `/rename` sets), read from the same
-    private root-thread read that already corroborates the row's workspace. An unnamed
-    thread is answered honestly as having no title, so the row keeps its provider
-    label; Codex documents no automatic titling.
+  - **Claude Code:** the only name source for a managed row is
+    [`statusLine.session_name`](#native-status-observation) from that run, matched
+    to a separately proved root conversation. The host neither rereads transcript
+    titles at startup nor watches them for rename updates.
+  - **Codex:** the row's own private App Server supplies the thread's user-facing
+    name through the same exact-root read that corroborates its workspace. A rename
+    notification can trigger a read; it does not supply the label.
 
-  A provider title is **ephemeral**: it is never stored with the row's remembered slot,
-  never restored as a name after a restart, and never sent back to the provider — this
-  host renames nothing. When the row's conversation is replaced (a `/new`, `/clear`, or
-  a resume to another conversation) or the proof of which conversation the row runs is
-  lost, the title goes with it instead of naming the row after a conversation it no
-  longer runs. A provider title this host cannot display at all — one over 256
-  characters, or carrying control characters or a line break — is refused whole and
-  never clipped, and the row simply keeps what it showed. That 256-character limit is
-  the bound a row's name already travels under everywhere else in this host, including
-  what a peer's roster accepts; it is **not** the 80-character limit that applies to a
-  caption you type, which has no claim on text the host merely displays. So a long
-  provider title is shown rather than silently dropped, while your own typed caption
-  keeps its shorter input rule. A title change is noticed on the paths the observer
-  already has: the
-  one watched Claude transcript, and the owned Codex read refreshed by the provider's own
-  rename edge. There is no polling and no extra connection for a title.
+  The host accepts an exact, terminal-safe provider name up to 1024 UTF-8 bytes.
+  It does not trim or rewrite the provider's name. The published label is a
+  display-only projection of at most 256 Unicode code points. It may omit edge
+  whitespace that the provider preserves and adds an ellipsis where clipped.
+  The sidebar still clips to the space available, and the current
+  width recommendation is advisory. A conversation switch or loss of its proof
+  clears the previous name. Returning to a conversation reads only fresh provider
+  evidence, never a name remembered from the previous visit.
+- **`E` follows the provider**, for both local and paired rows. For Claude it opens
+  a read-only view of the current name and directs you to use `/rename` inside
+  Claude. Escape dismisses the guide like an ordinary sidebar form; there is no
+  submit action, SDK rename, or input injection. For an eligible Codex row, `E`
+  opens an editor pinned to the current thread on that row's private backend. The
+  owner sends one exact-thread rename and confirms it only after a matching
+  provider read-back. A changed selection cannot retarget the edit. A possibly
+  applied but unconfirmed rename is not automatically retried, and the displayed
+  name comes from ordinary provider observation, not the requested text. An
+  unavailable placeholder offers neither a rename nor a caption. Pi naming is
+  unchanged. See [paired naming](session-host-alpha.md#remote-native-create-and-provider-names)
+  for the peer checks.
 - A native session — from the New form, a paired owner, `SessionSpawn`, or restart
   restoration — always uses the built-in default target for its backend: the
   `claude` or `codex` command with no host-configured arguments or environment, so
@@ -246,14 +215,14 @@ boundaries; [Development](development.md) owns verification commands.
   host does not front with its own backend keeps `--no-daemon` as its one host-added
   argument, and an operator who configured that flag themselves keeps it either way.
   `--no-alt-screen` is never added, and no approval, sandbox, or headless flag is
-  ever added. On a New-form or restored row, Claude Code adds no arguments of its own.
-  The only other thing ever added is the separately documented per-launch
-  status-observer setup, which changes nothing the operator configured
-  ([Native status observation](#native-status-observation)), plus, for a fresh
-  `SessionSpawn` child only, that request's startup tokens: Claude Code's
-  `--name=<title>` in option position, and for both providers the generated
-  prompt-file instruction as the single operand after a trailing `--` (see
-  [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)).
+  ever added. A New-form Claude row needs no startup title or resume option; a
+  restored Claude row gets an exact `--resume` UUID.
+  The per-launch [status-observer setup](#native-status-observation) does not edit
+  saved configuration. A fresh `SessionSpawn` child also gets that request's
+  provider-owned startup title and one generated prompt-file instruction after
+  `--`. Claude receives an attached `--name=<title>` option; Codex instead resumes
+  the exact new thread that this launch's private backend has created, named, and
+  read back. See [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions).
 - **A configured Codex target whose arguments choose one of the operator's named
   provider profiles is refused clearly, before any process, socket, or file is
   created.** This host does not route profile-scoped provider configuration into the
@@ -321,27 +290,29 @@ boundaries; [Development](development.md) owns verification commands.
   **out** of such a row is a separate, closed mechanism of its own —
   [Copying text out of a hosted row](#copying-text-out-of-a-hosted-row) — not part of
   the input lane.
-- A remembered native row keeps its own backend, workspace, and caption across a
-  host restart, and is **restored automatically** when it can be verified — see
-  [Restart restoration of native rows](#restart-restoration-of-native-rows). A row
-  that cannot be restored comes back as a truthful **unavailable placeholder** titled
-  `<name> (unavailable)`, where `<name>` is the caption the operator gave the row or,
-  if it was never named, its provider label. It is never restarted as a Pi row, never
-  adopted into a live provider process, and never bound to an arbitrary recent
-  provider conversation.
+- A remembered native row keeps its backend and workspace across a host restart
+  and is **restored automatically** when its exact conversation can be verified —
+  see [Restart restoration of native rows](#restart-restoration-of-native-rows).
+  A row that cannot be restored comes back as `<Provider> (unavailable)`. It is never
+  restarted as a Pi row, adopted into a live provider process, or bound to an
+  arbitrary recent provider conversation.
 
 ### Restart restoration of native rows
 
 A host restart restores **every** remembered native row automatically, the same way
 it restores a remembered Pi conversation: in the remembered mixed order beside Pi rows
-and remote cards, with its caption, and with the remembered active row selected
-unless you already acted during startup. Each restored row is a **new** process this
+and remote cards, with the remembered active row selected unless you already
+acted during startup. Each restored row is a **new** process this
 host owns, asked to resume exactly one conversation:
 
 - **What is remembered.** For a native row the roster keeps the exact provider
   conversation UUID the row's own run last proved, and the id of the launch target it
   was started with. No executable, argument, environment, or credential is stored. The UUID is the host's private restart identity: it is never a
   Pi conversation id, never shown on a card, and never sent to a paired viewer.
+  Valid legacy roster slots still open; their `displayName` is ignored and is not
+  written back. There is no stored native sidebar name. A restored row starts with
+  the provider label and can show a name again only from the restored run's own
+  provider observation.
 - **Which target restores it.** A row restores with its backend's built-in default
   target — the same normal native setup a New session uses. A row remembered with
   that default restores with it unchanged. A row remembered with a legacy configured
@@ -351,16 +322,11 @@ host owns, asked to resume exactly one conversation:
   arguments, and environment are not looked up or reproduced, and the row is not
   unavailable merely because that worker entry was since removed. Everything that
   identifies the row is still exact — the same provider conversation UUID, recorded
-  workspace, caption, roster order, and restoration proof below — and the provider's
-  own native permissions apply. A row is never resumed as a fresh conversation or as
+  workspace, roster order, and restoration proof below — and the provider's own
+  native permissions apply. A row is never resumed as a fresh conversation or as
   a different kind. No bulk deletion or migration of settings is performed; normal
   row persistence records the selected base target. Worker configuration is not
   rewritten. Any other remembered id stays refused.
-- **Downgrade compatibility.** A roster containing a Codex startup caption longer
-  than the old 80-character manual limit, or with surrounding whitespace, may be
-  rejected as a whole by an older build that accepts only that narrower rule.
-  Those builds cannot restore such a roster; this change provides no automatic
-  conversion for downgrades.
 - **What is checked before anything starts.** The remembered UUID and target id are
   both present; the backend default it maps to is currently offered by this host;
   the recorded workspace still exists; and this host can start native rows at all.
@@ -412,9 +378,9 @@ host owns, asked to resume exactly one conversation:
   no native hosting, comes back as the unavailable
   placeholder with a bounded reason, and nothing is started for it. A resume refused
   before it started, or one whose provider exited before proving the conversation,
-  stays on its real row as `<name> (unavailable)`; that row still owns its resources
-  until they settle and is removed only by your deliberate Delete. In every case the
-  remembered UUID, target, and caption are kept, so the next restart tries again;
+  stays on its real row as `<Provider> (unavailable)`; that row still owns its resources
+  until they settle and is removed only by your deliberate Delete. The remembered
+  UUID and target, when present, are kept, so the next restart can try again;
   Delete is the only way to forget the row.
 - **What this does not add.** Restoration happens at host startup only. Resuming an
   exited native row from its card in the same run is still unsupported (see below),
@@ -464,9 +430,9 @@ host owns, asked to resume exactly one conversation:
 - Within a running host, resume is **in-pane only**, through whatever the provider
   itself offers (for example `/resume` in a running Claude Code session). Pi's
   rename, Saved conversation open, and exited-row resume are unavailable for a native
-  row, because they are Pi APIs. The one resume this host starts itself is the
-  automatic one at host startup
-  ([Restart restoration of native rows](#restart-restoration-of-native-rows)).
+  row, because they are Pi APIs. The host uses exact native resume only for
+  [restart restoration](#restart-restoration-of-native-rows) and to attach the
+  Codex TUI to its own newly named `SessionSpawn` thread.
 
 ## Claude Code capabilities
 
@@ -498,7 +464,7 @@ host owns, asked to resume exactly one conversation:
 | Native questions | **Unknown** in the TUI; Documented for app-server | No TUI multiple-choice question tool is documented. [app-server](https://learn.chatgpt.com/docs/app-server) exposes `item/tool/requestUserInput` (experimental: 1–3 short questions, optional free-form option) and MCP elicitation |
 | Cancel | Partially documented | `interrupt_turn` is a configurable [`tui.keymap` chat action](https://learn.chatgpt.com/docs/config-file/config-basic); its default binding was not confirmed in the reviewed pages |
 | Shutdown | Documented | `Ctrl+C` or `/exit` closes the session ([CLI reference](https://learn.chatgpt.com/docs/cli/reference)); an `Interrupt` hook event fires when a turn is interrupted ([hooks](https://learn.chatgpt.com/docs/hooks)) |
-| Resume | Documented | [`codex resume` (by id or name, `--last`, `--all`) and `codex fork`](https://learn.chatgpt.com/docs/cli/reference); `--worktree` cannot combine with resume. A hosted row starts `resume` with one exact thread id only when [restart restoration](#restart-restoration-of-native-rows) resumes its own remembered conversation on a row whose backend this host owns; it never uses a name, `--last`, `--all`, or `fork`, and otherwise resumes only in-pane |
+| Resume | Documented | [`codex resume` (by id or name, `--last`, `--all`) and `codex fork`](https://learn.chatgpt.com/docs/cli/reference); `--worktree` cannot combine with resume. A hosted row uses `resume` with an exact thread id for [restart restoration](#restart-restoration-of-native-rows) or to attach to the new thread named for `SessionSpawn`. The host never uses a name, `--last`, `--all`, or `fork` to select a thread |
 | Native tasks and subagents | Documented in-client; **Unknown** as an external read | [Subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents): `agents.enabled` defaults to `true`, built-ins are `default`, `worker`, and `explorer`, and custom agents are TOML files under `~/.codex/agents/` or project `.codex/agents/`; `SubagentStart` and `SubagentStop` [hook events](https://learn.chatgpt.com/docs/hooks) exist. No programmatic current-state census for an ordinary hosted TUI session was established by this source review; on the owned route the backend beside the row is this host's own, and that provider's documented descendant-thread listing is what the task figure reads |
 | Background shells | Documented in-client; **Unknown** as an external read | [`/ps` lists the session's background terminals with each one's command and up to three recent non-empty output lines, and `/stop` (alias `/clean`) stops them](https://learn.chatgpt.com/docs/cli/slash-commands); that list is populated when `unified_exec` is in use, otherwise it may be empty. A unified-exec `exec_command` matches as Bash and "a later `write_stdin` poll can deliver the original command's `PostToolUse` when that command finishes" ([hooks](https://learn.chatgpt.com/docs/hooks)), so settlement is observable only when something polls; no external per-session shell count is documented. Separately, app-server `thread/backgroundTerminals/list`, `/terminate`, and `/clean` are experimental and require the `experimentalApi` capability; `thread/shellCommand` runs outside the sandbox with full access and is never used, and the owned route reads only the list method against its own backend — a refusal there is `unknown`, never a zero |
 | External current-state read | Documented for an app-server client; **Unknown** for a session this host does not own the backend of | [`thread/read` and `thread/list` report runtime status, and `thread/status/changed` notifies with e.g. `status.type: "active"` and `activeFlags: ["waitingOnApproval"]`](https://learn.chatgpt.com/docs/app-server). On the owned route this host holds the backend and reads those methods read-only against its own endpoint; whether a second app-server client could observe a thread owned by some other, provider-started session is unverified and never relied on |
@@ -510,7 +476,8 @@ host owns, asked to resume exactly one conversation:
 A hosted row can say more than "I own this process". This section states exactly
 what this host observes, how it reaches the host, and what each answer means.
 Everything here is source-derived: the host reads the provider's own documented
-hook and persisted-record surfaces, and states nothing it did not observe.
+hook, status-line, persisted-record, and App Server surfaces and states nothing
+it did not observe.
 
 **One shared card.** The same shared sidebar components
 draw a native row locally and a native row the operator sees through a paired
@@ -566,6 +533,16 @@ There is no `HOME` or history scan, no session-directory search, no global
 clipboard watch, no raw recording, no extra service, and no replacement
 conversation; the hook lane itself adds no listener and no port.
 
+**Claude's name is a separate, display-only observation.** The per-launch
+[`statusLine` command](https://code.claude.com/docs/en/statusline) relays only the
+callback's `session_id` and optional `session_name` as provider data over the same
+local authenticated broker. The launch and root lifecycle proof bind a sample to
+that exact row, process, and conversation visit; the sample cannot prove a
+conversation, alter activity, or grant input authority. A matching callback
+without `session_name` clears the name to `Claude`; malformed, stale, or foreign
+samples do not supply a name. If the provider does not deliver a usable callback,
+there is no transcript or screen fallback.
+
 **How an owned Codex row's observations reach the host.** A hosted Codex row gets a
 private app-server backend of its own. This host starts one backend child for that
 row on numeric IPv4 loopback with an operating-system-chosen ephemeral port,
@@ -589,10 +566,15 @@ nothing is written into provider settings, trust stores, or credential files. Tw
 loopback sockets exist for such a row — the backend's listener and the relay's — and
 both are private, ephemeral, and owned by that row alone.
 
-That route states anything about a thread only on an ordinary fresh start or a
-verified [restart restoration](#restart-restoration-of-native-rows) — where the
-remembered thread itself is read before the TUI starts and the TUI's own resume of
-exactly that thread stands in for the thread start below. A fresh start is proved
+The status connection stays read-only, and the relay only forwards the TUI's
+traffic. `SessionSpawn` uses a separate bounded connector to create, name, and
+read back its new thread before the TUI attaches. The Codex `E` editor uses a
+separate exact-thread write transport, with verification on the ordinary read lane.
+Neither path sends a turn or answers a provider request.
+
+On [restart restoration](#restart-restoration-of-native-rows) and on named
+`SessionSpawn`, the TUI's exact resume of the thread verified before launch stands
+in for the thread start below. An ordinary fresh start from New is proved
 in order: the backend's loaded-thread census was empty before anything attached, one
 genuine provider-client `initialize` established the connection, and exactly one
 initial non-helper, parentless, non-ephemeral thread start named the candidate. Those
@@ -768,18 +750,26 @@ Genuine holes in the ledger withdraw exactly as described below.
   counts are **advisory display only**: they are never this host's
   `backgroundTasks` / `backgroundShells`, never ownership, and never stop or idle
   authority.
-- Arming is by that provider's own per-session channel, with the operator's own
-  configuration always first: a hooks-only `--settings` file is added **only**
-  when the configured arguments carry no `--settings` of their own (a second one
-  would replace the operator's settings layer). When the operator already supplies
-  one, the fallback is one extra session-scoped `--plugin-dir` holding a
-  hooks-only plugin — a minimal manifest plus classic `hooks/hooks.json`, with no
-  JavaScript mod, MCP server, tool, command, or skill in it — and every existing
-  entry stays exactly as configured. Nothing is installed into global or project
-  settings, no plugin is installed, no folder is auto-trusted, and no permission
-  posture is overridden. The operator's normal policy — workspace trust,
-  sideload-flag and marketplace policy, `disableAllHooks` — can withhold these
-  hooks entirely, and this host bypasses none of it: the row simply stays unknown.
+- Arming uses Claude's per-session settings. When the launch arguments carry no
+  `--settings` option, the host adds one private `--settings` file for observer
+  hooks. On macOS and Linux that file also contains the managed `statusLine`
+  command for name observation. The Windows candidate stages it only when the
+  resolved Node and relay paths can be represented literally for both of Claude's
+  documented shell modes (Git Bash and Windows PowerShell). It invokes the
+  absolute Node executable directly, with no PowerShell text pipeline; otherwise
+  the file contains hooks only. Native shell qualification (including exact UTF-8
+  stdin in System32 Windows PowerShell 5.1 and Git Bash) and real Windows Claude
+  validation of the startup title and manual `/rename` are still pending.
+  When staged, the command can replace the **effective status line for that
+  process**; it does not merge, run, or rewrite an existing status-line command.
+  When the operator already supplies a `--settings` option, the host adds no
+  second one. It uses a session-scoped `--plugin-dir` with hooks only — no status
+  line and no name observation from that route. A token after `--` is prompt
+  text, not a settings conflict. Nothing is installed or written into
+  global or project settings, no folder is auto-trusted, and no permission
+  posture is overridden. Provider policy and trust still apply, including
+  workspace trust, plugin restrictions, and `disableAllHooks` for the hooks.
+  A missing callback or missing root proof leaves the provider label in place.
 
 **Codex: what the observer states.** A hosted Codex row on the shipped route is
 observed through the read-only connection to its own private backend described
@@ -923,17 +913,16 @@ below names the gaps that survive any observer.
 | Sidebar field | Claude Code row | Codex CLI row |
 | --- | --- | --- |
 | Lifecycle and exit code | Real: the host owns the child process | Real: the host owns the child process |
-| Conversation name | Observed when this row's observer read its own bound transcript — including the one metadata-only read that picks up a title the provider recorded before this host started watching: the conversation's custom title, else the title the provider generated for it (custom outranks generated); `unknown` before any such read, after an observation gap, and for a conversation this host never proved | Observed when the row's own private backend read named it: that thread's user-facing name; a thread the provider reports with no name is honestly titled by its provider label, and the field stays `unknown` before that read or after a gap |
+| Conversation name | Exact `statusLine.session_name` for the row's proved current conversation; otherwise `Claude` when no usable name is observed | Exact user-facing name from the row's private backend read of the proved current thread; otherwise `Codex` when no usable name is observed |
 | Agent busy or idle | Observed when the observer reached its source: running from an accepted prompt or root tool work, rest only from the persisted root turn-end summary, and a positively observed running turn stands through an unproven `Stop` boundary; `unknown` before any observation and after any gap or ambiguous boundary | Observed when the observer reached its source: on the owned lane, that backend's own live status for the row's thread once its fresh candidate is proved; on the hook and rollout lane, running from durable turn start or persisted root tool activity, rest only from that thread's own durable terminal for the held turn; `unknown` before any observation and after any gap, replay ambiguity, or source failure |
 | Pending input | Observed question requests: `pending` while a request is open and `none` when both root and subagent coverage prove no request remains. A confirmed root turn end or the next accepted root prompt can recover missing root coverage; subagent uncertainty needs its own evidence. | `unknown` until this host observes it; on the owned lane, `pending` from the provider's own waiting-for-approval or waiting-for-user-input flag on the row's thread or from that thread's own unanswered asynchronous question, `none` only when both are positively clear, and `unknown` after an input-metadata gap or an own ordinary prompt that may have dropped a held question, until fresh evidence resolves it — this host never answers it, and it is never an inferred value |
 | Background task count | Live membership of this run — exact while its own coverage holds, and a keyed launch or completion edge **updates** that exact number rather than making it unknown; the distinct union of this run's non-shell members and its live agent identities, so an empty in-flight census beside one still-live agent displays `1`, not `0`; a last-reported root `Stop` total stands only while the ledger holds no exact set and no live agent needs reconciling, and any membership edge clears it; `unknown` only for a genuine coverage hole — per category when attributable — a scope change, or a hook-lane loss | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's census of this row's own active native sub-agents, while a positively observed empty census displays `0` |
 | Background shell count | Live membership from the same source and lifetime as the task figure — updated by the same keyed edges, cleared the same way when it is a last-reported total, and withdrawn only by a genuine hole (per category when attributable), a scope change, or a lane loss | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's complete background-terminal census for the bound root and its proven descendants, while a positively observed empty census displays `0` |
 | Activity lines | Observed: the current or last tool TYPE, or `Working` / `Ready`; empty when nothing was observed or after a withdrawal | Observed: the current or last tool TYPE for the held turn, attributed only to the bound root; empty when nothing was observed or after a withdrawal |
-| Row caption the operator can set with `E` | Yes: a host-side name of this host's row, never a provider conversation name | Yes: the same host-side caption |
-| Roster title of a live row | The operator's caption, else the observed provider conversation title, else `<Provider>` | The operator's caption, else the observed provider conversation title, else `<Provider>` |
-| Roster title of a remembered row after a host restart | Restored: the operator's caption, else `<Provider>`; not restorable: `<caption or Provider> (unavailable)`. An observed provider title is ephemeral and is never remembered, so a restored row starts from its caption or provider label, and on an uncaptioned Claude row the provider's title comes back from the transcript that run itself names once its conversation is proved — no new rename is needed, and a caption you typed keeps winning over it | Restored: the operator's caption, else `<Provider>`; not restorable: `<caption or Provider> (unavailable)`. An observed provider title is ephemeral and is never remembered, so a restored row starts from its caption or provider label and, on an uncaptioned row, shows the provider's title again once its own run reports one |
+| Sidebar `E` | Read-only current name and in-pane `/rename` guidance | Rename the exact current owned thread with provider read-back; peer edits need the negotiated Codex rename capability |
+| Roster title after a host restart | `Claude` until the restored run proves its current name; `Claude (unavailable)` if not restorable | `Codex` until the restored run proves its current name; `Codex (unavailable)` if not restorable |
 | Idle-only stop | Confirmation required, always | Confirmation required, always |
-| Provider conversation rename, saved-conversation open, exited-row resume | Unavailable: Pi APIs | Unavailable: Pi APIs |
+| Pi rename, Saved picker, exited-row resume | Unavailable for native rows | Unavailable for native rows |
 
 **Card structure.** A native card is drawn with the same rows as a Pi card, by the same
 shared card formatter, and a paired owner's native row is drawn by that same
@@ -1111,8 +1100,8 @@ never a guarantee that the owner's clipboard was untouched.
   row it goes to the interactive client only; that row's private backend child starts
   from the same sanitized operator environment without this host-imposed key.
 - **When status observation is armed for a launch, one more child-environment entry and
-  that provider's own per-launch hook flags are added — and nothing else beyond the
-  separate opt-in automatic review family described in this bullet.** For a
+  that provider's own per-launch observer flags are added, distinct from the
+  opt-in automatic review family described in this bullet.** For a
   hosted Codex row this host prepares no observer hook of its own at all, because that
   row's metadata channel is the read-only connection to the private backend beside it:
   no observer marker, generated flag, or staged artifact from us reaches either child,
@@ -1130,9 +1119,11 @@ never a guarantee that the owner's clipboard was untouched.
   marker above carries only that row's review bootstrap. Each is stripped from any
   inherited environment before the fresh one is set, and no token ever enters
   provider hook command text or an artifact. The added flags are
-  exactly the two documented routes — a hooks-only `--settings` file when the
-  configured arguments carry none, otherwise one extra session-scoped `--plugin-dir`
-  holding a hooks-only plugin, or one `-c hooks.SessionStart=[…]` entry for Codex —
+  the per-launch routes described above: a `--settings` file for Claude hooks
+  and, when eligible, the managed `statusLine` command as described under
+  [Native status observation](#native-status-observation); if `--settings` was
+  already supplied, one extra `--plugin-dir` holding a hooks-only plugin; or one
+  `-c hooks.SessionStart=[…]` entry on the non-owned Codex route —
   and where they would conflict with the operator's own configuration they are
   skipped and the row stays unknown. Any refusal here is a **declined observer**,
   never a failed launch: the child is then composed exactly as it would be with no
@@ -1163,15 +1154,15 @@ never a guarantee that the owner's clipboard was untouched.
   it attaches to the private app-server backend this host started for that row; a Codex
   launch this host does not front with its own backend keeps `--no-daemon` as its one
   host-added argument, and an operator who configured the flag themselves keeps it
-  either way. The per-launch
-  status-observer flags described above are the only other addition, and they
-  are skipped wherever they would conflict. An older Codex build that cannot start the
-  backend or rejects a flag fails rather than being quietly redirected; nothing is
-  silently dropped.
-  `--no-alt-screen` and any headless or approval flag are not added. Claude Code
-  adds no flags of its own on a New-form or restored row; a fresh `SessionSpawn`
-  child additionally gets Claude Code's `--name=<title>` and, for either provider,
-  the generated prompt-file instruction after a trailing `--`.
+  either way. Per-launch observer flags are skipped wherever they would conflict.
+  A Codex build that cannot start the backend, rejects a required flag, or cannot
+  verify a named startup fails rather than being quietly redirected.
+  `--no-alt-screen` and any headless or approval flag are not added. Apart from
+  observer and opt-in review setup, a New-form Claude row takes no host-added
+  flags and a restored one takes its exact `--resume` UUID. For `SessionSpawn`,
+  Claude receives the unchanged title in `--name=<title>`, while Codex resumes
+  its newly created and verified named thread. Both receive the generated
+  prompt-file instruction after a trailing `--`.
 - Configured arguments that override the provider's permission, tool, sandbox, or
   hook-trust posture, or that would start a headless/service mode or attach to an
   existing conversation, or that would change the workspace scope, are a **launch
@@ -1434,27 +1425,24 @@ What to expect, and what this does and does not prove:
   because that Codex row's fresh candidate is not yet proved, and — where the operator configured hooks
   of their own — the provider's own hook review-and-trust prompt, which this host never
   answers or bypasses for you.
-- To check a row's **title** by hand, in that same stage, use the provider's own naming
-  and this host's own `E`. Do the two checks below on **two different rows**: a caption
-  you typed permanently outranks the provider's title on the row it belongs to, so one
-  row cannot show you both outcomes.
-  - **The provider's own title, on an uncaptioned row.** Start a Claude row, name the
-    conversation **inside the provider** with its `/rename`, and confirm the sidebar row
-    takes that name. Then quit the host and start it again in the same stage: the restored
-    row reads `Claude` at first, and once that run proves which conversation it is, the
-    provider's own title returns **without** any new `/rename` — it is read from the
-    transcript that run itself names, and never remembered as a name.
-  - **Your caption, on a captioned row.** Press `E` on a row and type a caption of your
-    own: it outranks the provider's title at once, and it survives every later `/rename`
-    on that conversation **and** a conversation reset on that row, including a caption
-    equal to the text the row was already showing. Restart the host on that same row and
-    it comes back under your caption — a captioned row never visibly reverts to the
-    provider's title, on a restart or at any other time.
-
-  A row that stays on `Claude` is the honest outcome when the observer never proved the
-  conversation or never reached its transcript, not a fallback name; and this host never
-  renames anything inside the provider, so `/rename` in that walkthrough is always your
-  own action in the provider.
+- To check **provider names** in that stage:
+  - On a Claude row, press `E` and verify the read-only guide dismisses with
+    Escape without changing the name or sending input. Name the conversation
+    with `/rename` in Claude itself. With the managed `statusLine` armed and a
+    matching callback received, the sidebar should show the provider's name.
+  - On a Codex row with a proved current thread, use `E` to rename it. Check
+    that the confirmed name is visible in Codex and in the sidebar. On a paired
+    owner, repeat from an authorized viewer with the Codex rename capability;
+    an edit opened on one thread must not rename its replacement.
+  - Switch from a named conversation A to B in the provider, then back to A.
+    Neither visit should inherit the other conversation's name. A restored row
+    starts with the provider label and shows a name only after new provider
+    evidence; no callback or usable name means the provider label remains.
+  - For `SessionSpawn`, check the startup title in the provider itself, not just
+    on the sidebar. On Codex, the TUI should resume the new named thread and
+    receive one prompt-file instruction on that thread, not create a second
+    conversation. On Claude, compare the sidebar with the name Claude reports,
+    which need not be the exact input to `--name`.
 - **No automated approvals.** Never try a provider's permission-bypass or
   approval-disabling flag to make a tryout easier; the host adds none, and the
   provider's own approval prompts are part of what you observe.
@@ -1473,18 +1461,12 @@ What to expect, and what this does and does not prove:
   row accepted — so the clipboard change alone does not tell the two apart; a
   terminal, multiplexer, or permission that declines clipboard writes simply
   discards the request.
-- This stage proves startup, row ownership, input routing, resize, exit, and — if you
-  did the title walkthrough above — a real provider rename reaching your own row on your
-  own terminal. It does not certify the provider's own rendering, mouse, image, resume,
-  approval, or platform behavior, and it is not Windows runtime evidence. The automated
-  evidence behind this page is narrower still and different in kind: the Claude title
-  and status paths are tested against synthetic transcripts this suite writes, and the
-  Codex paths against this host's own private backend, so those tests cover no live
-  Claude or Codex session, no account, no TUI, no physical terminal, and no
-  provider-generated title.
-
-This page documents the procedure only: it claims no completed run of it, and the
-observations it lists are what to check, not reported results.
+- This is a procedure for checking startup, row ownership, input routing, resize,
+  exit, and naming in your setup, not a report of a completed run. The automated
+  naming fixtures exercise synthetic Claude callbacks and Codex backend, UI,
+  and transport controls. They do not certify live provider behavior, paired
+  operation over a real network, a physical terminal, or Windows naming. See the
+  [version-specific observations](#sources) for the separate provider probes.
 
 To clean up, quit the host, then remove the stage: `rm -rf "$STAGE"`. Because
 `PI_CODING_AGENT_DIR` names the stage, the host's own first-run files — its roster and
@@ -1538,13 +1520,13 @@ support.
   persisted tool items), and the `-c` / `hooks.SessionStart` configuration layer.
   Those are code readings against pinned versions, not observed provider behavior,
   and they carry the same moves-independently caveat as the clipboard findings above.
-- The two Claude conversation-title fields behind
-  [What a sidebar row shows](#what-a-sidebar-row-shows) — the custom title a conversation
-  carries and the title the provider generated for it, the rule that the custom title
-  outranks the generated one, and the fact that neither is a prompt, a summary, or a
-  first line — were read in the session-summary fold of the
-  [`@anthropic-ai/claude-agent-sdk`](https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk)
-  version this repository locks, together with the provider's own
-  [session management](https://code.claude.com/docs/en/sessions) page for what `/rename`
-  does. That is a pinned source reading, not observed provider behavior, and it carries
-  the same moves-independently caveat as the items above.
+- **Naming compatibility observations, separate from the source review above.**
+  An isolated Claude Code **2.1.333** probe on Linux observed the native startup
+  name before any input. Claude can normalize or truncate what `--name` receives;
+  the sidebar reflects the name Claude reports, not necessarily the supplied title.
+  For Codex **0.172.0**, isolated checks exercised the installed App Server's
+  create/name/read API and separately captured the real TUI's exact resume. The
+  startup read-back allows Codex's surrounding-whitespace normalization; the title
+  sent to Codex is unchanged. These checks are not a live end-to-end run of the
+  production `SessionSpawn` path. These probes
+  do not establish behavior for other versions or platforms.

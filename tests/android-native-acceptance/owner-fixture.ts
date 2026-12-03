@@ -81,7 +81,6 @@ interface OwnedChild {
 /** One accepted provider row and the files its own child journals into. */
 interface FixtureRow {
   readonly backend: NativeCliBackend;
-  readonly caption: string;
   readonly journalPath: string;
   readonly controlPath: string;
   rowId: string;
@@ -117,7 +116,6 @@ interface JournalRecord {
 interface JournalSummary {
   readonly backend: string;
   readonly rowId: string;
-  readonly caption: string;
   readonly pid: number | null;
   readonly journalRecords: number;
   readonly journalIncomplete: number;
@@ -398,7 +396,6 @@ function summarizeJournal(
   return {
     backend: row.backend,
     rowId: row.rowId,
-    caption: row.caption,
     pid: row.pid,
     journalRecords: records.length,
     journalIncomplete: incomplete,
@@ -527,7 +524,6 @@ async function buildOwnerFixture(
     writeFileSync(controlPath, "", { mode: 0o600, flag: "wx" });
     return {
       backend,
-      caption: `prg-${backend}-${options.run}`.slice(0, 80),
       journalPath,
       controlPath,
       rowId: "",
@@ -732,10 +728,6 @@ async function buildOwnerFixture(
       throw new Error(`the owner did not start the ${row.backend} row (${session.status})`);
     }
     row.rowId = session.id;
-    const named = manager.setNativeDisplayName(session.id, row.caption);
-    if (named !== "set" && named !== "unchanged") {
-      throw new Error(`the ${row.backend} row could not be captioned (${named})`);
-    }
     const child = children.find((candidate) => candidate.backend === row.backend);
     row.pid = child?.pid ?? null;
   }
@@ -885,7 +877,6 @@ async function main(): Promise<void> {
     rows: fixture.rows.map((row) => ({
       backend: row.backend,
       rowId: row.rowId,
-      caption: row.caption,
       pid: row.pid,
     })),
     copyTrigger: COPY_TRIGGER,

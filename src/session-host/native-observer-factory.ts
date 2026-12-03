@@ -33,6 +33,7 @@ export type NativeObserverFactoryContext = Pick<NativeClaudeAcquisitionOptions, 
   | "emitRootToolRequest"
   | "emitRootTranscriptRebound"
   | "emitRootToolActivity"
+  | "notifyNativeNameScope"
 >;
 
 /** The owner-private identity and title inputs one consuming source receives, absent fields omitted. */
@@ -42,6 +43,7 @@ function identityOptions(context: NativeObserverFactoryContext): {
   readonly onConversationIdentity?: (conversationId: string | null) => boolean;
   readonly onConversationTitle?: (conversationId: string, title: string | null) => boolean;
   readonly onRootToolStarted?: (threadId: string, category: string) => void;
+  readonly onNameScopeChanged?: () => void;
 } {
   return {
     ...(context.workspace === undefined ? {} : { workspace: context.workspace }),
@@ -55,11 +57,14 @@ function identityOptions(context: NativeObserverFactoryContext): {
     ...(context.emitRootToolActivity === undefined
       ? {}
       : { onRootToolStarted: context.emitRootToolActivity }),
+    ...(context.notifyNativeNameScope === undefined
+      ? {}
+      : { onNameScopeChanged: context.notifyNativeNameScope }),
   };
 }
 
 /** Construct one independent observation source for one already-owned native run. */
-export function createNativeStatusObserver(context: NativeObserverFactoryContext) {
+export function createNativeStatusObserver(context: NativeObserverFactoryContext, claudeStatusLine = false) {
   const options = { rowId: context.rowId, backend: context.backend, onSnapshot: context.emit };
   if (context.backend === "claude") {
     // Claude proves its own root conversation from its authenticated hooks, so it
@@ -67,6 +72,7 @@ export function createNativeStatusObserver(context: NativeObserverFactoryContext
     const controller = new NativeClaudeAcquisitionController({
       ...options,
       ...identityOptions(context),
+      ...(claudeStatusLine ? { onStatusLineTitle: (id: string, title: string | null) => context.emitConversationTitle?.(id, title) } : {}),
       // #682: the per-dispatch root tool-request verdict is Claude-only.
       ...(context.emitRootToolRequest === undefined ? {} : { onRootToolRequest: context.emitRootToolRequest }),
       ...(context.emitRootTranscriptRebound === undefined
@@ -79,6 +85,7 @@ export function createNativeStatusObserver(context: NativeObserverFactoryContext
       acceptHook: (event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void =>
         controller.acceptHook(event, reconfirmRootStartIdentity),
       acceptFailure: (failure: NativeHookFailure): void => controller.acceptFailure(failure),
+      ...(claudeStatusLine ? { acceptClaudeStatusLine: controller.acceptClaudeStatusLine.bind(controller) } : {}),
       invalidate: (): void => controller.invalidate(),
       // The one baseline the host may state from its own spawn. Only the Claude
       // route can vouch for a launch-time empty baseline today, so the hook is
@@ -117,6 +124,8 @@ export function createNativeStatusObserver(context: NativeObserverFactoryContext
 export interface NativeObserverFactoryHostOptions {
   /** Route a genuinely owned Codex run to its read-only RPC lane (default false). */
   readonly ownedCodexBackend?: boolean;
+  /** Production managed Claude uses statusLine instead of the legacy transcript-title lane. */
+  readonly claudeStatusLine?: boolean;
 }
 
 /**
@@ -137,7 +146,7 @@ export function createNativeStatusObserverFactory(
   return (context) => {
     // The legacy source is always built first: until a capability proves this run
     // is owned, it is the only source, with the only declaration it ever had.
-    const legacy = createNativeStatusObserver(context);
+    const legacy = createNativeStatusObserver(context, host.claudeStatusLine === true);
     if (!ownedCodexBackend || context.backend !== "codex") return legacy;
     // The owned consumer validates a restoring run and proves its identity on the
     // read-only RPC lane; the legacy source it wraps stays exactly as built above.

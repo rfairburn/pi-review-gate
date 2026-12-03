@@ -15,6 +15,17 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.379]
+
+### Tests
+
+- **ShellSend mid-write exit on native Windows (Refs #833):** Windows CI runs
+  the mid-write case through real PowerShell. The child does not read stdin,
+  prints a ready line, and exits only after the test has started the real
+  4 MiB write and created its own release file, so the write fails with a
+  controlled error, one stdin note, and a refused retry. Product behavior is
+  unchanged.
+
 ## [0.1.0-dev.378]
 
 ### Tests

@@ -617,6 +617,7 @@ jobs:
           --test-name-pattern="^delivers the first routine match immediately while the agent is busy \(no settlement hold\)$"
           --test-name-pattern="^reads back a slice of the log on demand$"
           --test-name-pattern="^writes to a running job\x27s stdin$"
+          --test-name-pattern="^ShellSend returns a controlled error when the child exits mid-write$"
           dist-test/tests/background-shell-integration.test.js
       - name: Test scratch wrapper junction cleanup and ancestor replacement (native)
         # Only these two cases build real NTFS directory junctions: owned-root

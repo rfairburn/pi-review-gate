@@ -6,6 +6,9 @@
 import { afterEach, describe, it } from "node:test";
 import { expect } from "./helpers/expect";
 import { execFileSync } from "node:child_process";
+import { mkdtemp, open, rmdir, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import registerBackgroundShell, { reapAll } from "../src/background-shell";
 import {
   MAX_ERROR_DISPLAY_CHARS,
@@ -84,6 +87,13 @@ async function until(fn: () => boolean | Promise<boolean>, ms = 8000): Promise<b
   } catch {
     return false;
   }
+}
+
+/** A PowerShell single-quoted literal: every character PowerShell accepts as a
+ *  single quote (the ASCII apostrophe and its typographic forms) is doubled, so
+ *  a path containing an apostrophe stays one literal. */
+function powerShellLiteral(value: string): string {
+  return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
 }
 
 function pidAlive(pid: number): boolean {
@@ -362,40 +372,107 @@ describe("bg-shell against real processes", () => {
   // host survived.
   it("ShellSend returns a controlled error when the child exits mid-write", async () => {
     const { sent, call } = wire();
-    const id = textOf(await call("ShellStart", {
-      // Still alive when the 4MB write is issued (which happens synchronously
-      // after spawn, before any event-loop turn observes the exit); exits well
-      // before WRITE_FLUSH_TIMEOUT_MS, so the EPIPE path is deterministic.
-      command: "sleep 0.2",
-      label: "exit-mid-write",
-    })).match(/as (job\d+)/)![1];
+    // POSIX: still alive when the 4MB write is issued (which happens
+    // synchronously after spawn, before any event-loop turn observes the
+    // exit); exits well before WRITE_FLUSH_TIMEOUT_MS, so the EPIPE path is
+    // deterministic.
+    //
+    // Windows: a PowerShell cold start can outlast the write budget, so the
+    // child never reads stdin, prints a standalone ready line, and exits only
+    // once this test creates its release file — after the real write has been
+    // initiated. The release file lives in a directory owned by this
+    // invocation. The child's own finite deadline is a distinct failure exit,
+    // never the success path.
+    const windows = process.platform === "win32";
+    const releaseDir = windows ? await mkdtemp(join(tmpdir(), "pi-review-gate-shellsend-mid-write-")) : undefined;
+    const releaseFile = releaseDir ? join(releaseDir, "release") : undefined;
+    let pendingSend: Promise<any> | undefined;
+    let releaseCreated = false;
+    let bodyCompleted = false;
+    try {
+      const id = textOf(await call("ShellStart", {
+        command: releaseFile
+          ? "[Console]::WriteLine('shell-send-mid-write-ready'); " +
+            "$deadline = [DateTime]::UtcNow.AddSeconds(30); " +
+            `while (-not (Test-Path -LiteralPath ${powerShellLiteral(releaseFile)})) { ` +
+            "if ([DateTime]::UtcNow -ge $deadline) { " +
+            "[Console]::WriteLine('shell-send-mid-write-release-timeout'); exit 97 }; " +
+            "Start-Sleep -Milliseconds 10 }; exit 0"
+          : "sleep 0.2",
+        label: "exit-mid-write",
+      })).match(/as (job\d+)/)![1];
 
-    // Sent immediately, while the child is still alive.
-    const result = await call("ShellSend", { id, text: "x".repeat(4 * 1024 * 1024) });
-    expect(result.isError).toBe(true);
-    const text = textOf(result);
-    expect(text).toContain("stdin");
-    expect(text).toContain("ShellLog"); // actionable: where to look next
+      if (windows) {
+        expect(await until(async () =>
+          /\nshell-send-mid-write-ready\r?\n/.test(textOf(await call("ShellLog", { id }))),
+        T)).toBe(true);
+      }
 
-    // The failure is recorded as exactly ONE bounded buffer note, even though
-    // both the write callback and the stream 'error' event fire.
-    expect(await until(() => sent.length > 0)).toBe(true); // exit wake = child gone
-    const log = textOf(await call("ShellLog", { id }));
-    expect(log).toContain("[stdin error]");
-    expect(log.split("[stdin error]").length - 1).toBe(1);
+      // Sent while the child is still alive. execute() reaches stdin.write()
+      // synchronously, before its first await, so the real write is already
+      // in flight when the Windows release file appears.
+      const send: Promise<any> = call("ShellSend", { id, text: "x".repeat(4 * 1024 * 1024) });
+      pendingSend = send;
+      // Observed at once, so a rejection during the release I/O below is never
+      // unhandled; the original promise is still awaited and fails the test.
+      void send.catch(() => undefined);
+      if (releaseFile) {
+        // Exclusive creation: the marker is this invocation's only once the
+        // open succeeds.
+        const release = await open(releaseFile, "wx");
+        releaseCreated = true;
+        await release.close();
+      }
+      const result = await send;
+      expect(result.isError).toBe(true);
+      const text = textOf(result);
+      expect(text).toContain("stdin");
+      expect(text).toContain("ShellLog"); // actionable: where to look next
+      // The actual asynchronous write failure — not the closed-stdin precheck
+      // and not an unconfirmed flush.
+      if (windows) expect(result.details.event).toBe("stdin-write-failed");
 
-    // A follow-up send hits the recorded stdin failure (EPIPE), which wins
-    // over the exit flag — the precheck's "no longer writable (EPIPE)" error is
-    // the precise answer, and recordStdinFailure is idempotent, so the log
-    // still shows exactly one note.
-    const retry = await call("ShellSend", { id, text: "again" });
-    expect(retry.isError).toBe(true);
-    expect(textOf(retry)).toContain("no longer writable");
-    const logAfterRetry = textOf(await call("ShellLog", { id }));
-    expect(logAfterRetry.split("[stdin error]").length - 1).toBe(1);
+      // The failure is recorded as exactly ONE bounded buffer note, even though
+      // both the write callback and the stream 'error' event fire.
+      expect(await until(() => sent.length > 0)).toBe(true); // exit wake = child gone
+      const log = textOf(await call("ShellLog", { id }));
+      expect(log).toContain("[stdin error]");
+      expect(log.split("[stdin error]").length - 1).toBe(1);
+      if (windows) {
+        // Released by this test, not by the child's fallback deadline.
+        expect(sent[0].content).toContain("exited 0");
+        expect(/\nshell-send-mid-write-release-timeout\r?\n/.test(log)).toBe(false);
+      }
 
-    // The host is demonstrably still alive and answering.
-    expect(pidAlive(process.pid)).toBe(true);
+      // A follow-up send hits the recorded stdin failure (EPIPE), which wins
+      // over the exit flag — the precheck's "no longer writable (EPIPE)" error is
+      // the precise answer, and recordStdinFailure is idempotent, so the log
+      // still shows exactly one note.
+      const retry = await call("ShellSend", { id, text: "again" });
+      expect(retry.isError).toBe(true);
+      expect(textOf(retry)).toContain("no longer writable");
+      const logAfterRetry = textOf(await call("ShellLog", { id }));
+      expect(logAfterRetry.split("[stdin error]").length - 1).toBe(1);
+
+      // The host is demonstrably still alive and answering.
+      expect(pidAlive(process.pid)).toBe(true);
+      bodyCompleted = true;
+    } finally {
+      // Never leave the send unobserved; it settles within the product's own
+      // flush window.
+      if (pendingSend) await pendingSend.catch(() => undefined);
+      if (releaseDir && releaseFile) {
+        // Only the marker and directory this invocation created; rmdir is
+        // nonrecursive, so it refuses unexpected contents. A cleanup failure
+        // never masks the original test failure.
+        try {
+          if (releaseCreated) await unlink(releaseFile);
+          await rmdir(releaseDir);
+        } catch (error) {
+          if (bodyCompleted) throw error;
+        }
+      }
+    }
   });
 
   // The other half of the timeout contract: when the write callback has not

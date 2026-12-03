@@ -15,7 +15,7 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
-## [0.1.0-dev.376]
+## [0.1.0-dev.377]
 
 ### Fixed
 
@@ -25,6 +25,16 @@ dates.
   to the exact thread and verify the result; Claude Edit points to `/rename`.
   `SessionSpawn` sets a native name before submitting the startup prompt.
   Legacy host captions are ignored, and Pi naming is unchanged.
+
+## [0.1.0-dev.376]
+
+### Tests
+
+- **Background shell log tail and stdin on native Windows (Refs #833):** run
+  the existing cases in Windows CI with PowerShell fixtures that wait for all
+  five log lines before requesting a tail, and for a reader-ready line before
+  sending input and checking its exact echo. Bash fixtures and product behavior
+  are unchanged.
 
 ## [0.1.0-dev.375]
 

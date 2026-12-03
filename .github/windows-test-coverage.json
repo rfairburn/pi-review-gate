@@ -85,17 +85,19 @@
     },
     "tests/background-controller-persistence.test.ts": {
       "triage": "a",
-      "reason": "The force-merge persistence cases launch and interrupt real Node executors on native Windows, then verify exact landed bytes and durable outcomes despite post-landing faults.",
+      "reason": "The force-merge persistence cases launch and interrupt real Node executors on native Windows, then verify exact landed bytes and durable outcomes despite post-landing faults. The archive case checks the exact native path for the settled task, reads the referenced archive, and restores the result through its stable task handle.",
       "nativeCases": [
         "force-merge save failure after landing preserves the landed outcome",
-        "force-merge publish and wake failures after landing are recorded durably"
+        "force-merge publish and wake failures after landing are recorded durably",
+        "settled tasks move to bounded archives and restore through stable task handles"
       ],
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
             "^force-merge save failure after landing preserves the landed outcome$",
-            "^force-merge publish and wake failures after landing are recorded durably$"
+            "^force-merge publish and wake failures after landing are recorded durably$",
+            "^settled tasks move to bounded archives and restore through stable task handles$"
           ]
         }
       ]

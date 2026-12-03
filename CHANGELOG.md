@@ -15,6 +15,15 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.378]
+
+### Tests
+
+- **Settled task archive restore on native Windows (Refs #833):** Windows CI
+  checks the exact native archive path for the settled task, reads the referenced
+  archive, and verifies that the result restores through its stable task handle.
+  Product behavior is unchanged.
+
 ## [0.1.0-dev.377]
 
 ### Fixed

@@ -88,7 +88,8 @@ workerResources: { "default": { selection: { source: "external", id: "archive" }
     assert.equal(reference.state, "landed");
     assert.equal("activity" in reference, false);
     assert.equal("definition" in reference, false);
-    assert.match(String(reference.archivePath), /^tasks\/task-[0-9a-f-]+\.json$/);
+    assert.match(archivedTaskId, /^task-[0-9a-f-]+$/);
+    assert.equal(reference.archivePath, join("tasks", `${archivedTaskId}.json`));
     const archive = JSON.parse(await readFile(join(started.root, String(reference.archivePath)), "utf8")) as {
       task: { taskId: string; activity: unknown[]; result?: unknown };
     };

@@ -1016,8 +1016,8 @@ test("routine saves write only the manifest and changed archives, reusing settle
       const written = writes.map((path) => path.slice(fixtureRoot.length + 1)).sort();
       assert.deepEqual(written, [
         "execution.json",
-        "tasks/index.json",
-        ...Array.from({ length: INLINE_SETTLED_TASK_LIMIT }, (_unused, index) => `tasks/task-legacy-${index + 8}.json`),
+        join("tasks", "index.json"),
+        ...Array.from({ length: INLINE_SETTLED_TASK_LIMIT }, (_unused, index) => join("tasks", `task-legacy-${index + 8}.json`)),
       ].sort());
       // The evicted stubs' own archives were reused verbatim, never rewritten.
       assert.equal(await readFile(join(fixtureRoot, "tasks", `${records[0]!.taskId}.json`), "utf8"), evictedArchiveBytesBefore);

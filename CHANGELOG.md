@@ -15,6 +15,19 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.380]
+
+### Tests
+
+- **Native archive write inventory on native Windows (Refs #833):** Windows CI
+  runs the routine-save write-inventory case. Its restore write set now expects
+  the native membership index and migrated archive paths, so the exact sorted
+  set matches native backslash paths without normalizing either side or
+  allowing extras. The case still verifies that evicted settled archives are
+  reused byte-for-byte, a top-off writes only the manifest, and a settlement
+  writes exactly one new archive plus the manifest. Product behavior is
+  unchanged.
+
 ## [0.1.0-dev.379]
 
 ### Tests

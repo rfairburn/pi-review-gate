@@ -606,13 +606,16 @@ jobs:
           dist-test/tests/codex-utf8-stream.test.js
           dist-test/tests/session-host-payload-transport.test.js
       - name: ShellStart liveness through real PowerShell (native)
-        # Keep the liveness pin and select only the two native wake cases.
+        # Keep the liveness and wake pins; add the native log and stdin cases.
+        # Match the stdin title's apostrophe with \x27 for the manifest parser.
         timeout-minutes: 5
         run: >-
           node --test
           --test-name-pattern="tracks exact ShellStart call liveness until the job settles"
           --test-name-pattern="^gives a crash the urgent lane$"
           --test-name-pattern="^delivers the first routine match immediately while the agent is busy \(no settlement hold\)$"
+          --test-name-pattern="^reads back a slice of the log on demand$"
+          --test-name-pattern="^writes to a running job\x27s stdin$"
           dist-test/tests/background-shell-integration.test.js
       - name: Test scratch wrapper junction cleanup and ancestor replacement (native)
         # Only these two cases build real NTFS directory junctions: owned-root

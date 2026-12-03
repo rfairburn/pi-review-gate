@@ -1634,18 +1634,6 @@ export class NativeClaudeAcquisitionController {
 
     const admitted = reduction.outcome === "applied";
 
-    // #682: the positive verdict for one root tool request of the proved, live
-    // conversation — reported only when the reducer applied it as current root
-    // tool work, synchronously inside this dispatch.
-    if (admitted && sameScope && isRoot && hookEventName === "PreToolUse"
-      && reduction.reason === "tool-type-observed"
-      && eventSession !== null
-      && eventSession === this.#boundIdentity
-      && eventSession === this.#reportedIdentity
-      && !this.#identitySuspended) {
-      this.#offerRootToolRequest(eventSession, event);
-    }
-
     // Accepted new root work ends the armed pass outright, independently of any
     // prompt correlation: an arm whose turn has been superseded, and any read
     // still in flight for it, can no longer publish.
@@ -1717,6 +1705,15 @@ export class NativeClaudeAcquisitionController {
       this.#identitySuspended = false;
       this.#syncIdentity();
       this.#flushStatusLineTitle();
+    }
+
+    // Report the current root tool after this same authenticated hook had a
+    // chance to restore its still-bound identity following an observation gap.
+    if (admitted && sameScope && isRoot && hookEventName === "PreToolUse"
+      && reduction.reason === "tool-type-observed" && eventSession !== null
+      && eventSession === this.#boundIdentity && eventSession === this.#reportedIdentity
+      && !this.#identitySuspended) {
+      this.#offerRootToolRequest(eventSession, event);
     }
 
     // A root `SessionStart` whose own payload names a new owned startup or a

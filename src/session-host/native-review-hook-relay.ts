@@ -54,9 +54,31 @@
  * and exits zero WITHOUT writing anything, because a notice for a turn nobody is
  * waiting for has no reader left. There is still no retry, queue, replay, or
  * second request.
+ *
+ * #912 durable attach route: a Claude conversation that outlives its host — a
+ * daemon background job still running when the host restarts — keeps the hook
+ * command the previous host installed, and the review bootstrap that host
+ * injected into the provider's environment names a broker endpoint and token
+ * that died with it. An opted-in hook environment therefore additionally
+ * carries the EXACT path of one private durable route file the CURRENT host
+ * maintains (`CLAUDE_ATTACH_ROUTE_ENV`, the same marker the observer lane
+ * reads), and this relay then authenticates only with that route's fresh review
+ * bootstrap (`review`). The route file is read and validated by the canonical
+ * storage reader, which this module reaches only through the injected
+ * `readClaudeAttachRoute` seam and never imports.
+ *
+ * Fail closed, in the provider's own vocabulary: a marked route that is
+ * missing, unreadable, expired, malformed, or carries no usable Claude review
+ * bootstrap is exactly `unconfigured` — the standard "this turn was not
+ * reviewed" notice, never an allow and never a block. The obsolete inline
+ * review bootstrap is never a fallback: the answer this relay accepts changes
+ * what the provider does with a turn, so a dead host's credential must not be
+ * able to speak for the current host's review gate. A non-Claude inline
+ * bootstrap is the Codex lane and never consults the route at all.
  */
 
 import { createConnection, type Socket } from "node:net";
+import { isAbsolute } from "node:path";
 import { MAX_OBSERVED_CONTENT_CHARS, projectObservedToolEvidence } from "../evidence";
 import { isRecord } from "../record-guard";
 import type {
@@ -84,6 +106,7 @@ import {
   isClaudeReviewToolIdentity,
   isClaudeReviewToolName,
   isNativeReviewHookEventName,
+  parseNativeReviewBootstrap,
   parseNativeReviewBootstrapEnv,
   sanitizeNativeReviewProviderInput,
 } from "./native-review-hook-protocol";
@@ -103,6 +126,158 @@ export const CLAUDE_REVIEW_TOOL_RECEIPT_TIMEOUT_MS = 750;
  * change is abandoning a wait that would otherwise never be answered.
  */
 export const NATIVE_REVIEW_HOOK_PARENT_POLL_MS = 400;
+
+/**
+ * #912: the child-environment marker whose value is the EXACT path of the
+ * current host's private durable attach-route file — the same marker the
+ * observer lane reads. Its presence is the hook's whole opt-in, and the
+ * previous host's inline review bootstrap stays in the same environment unused.
+ * It carries a path only — never a token, endpoint, or generation — and, like
+ * every other hook marker, the shared capability sanitizer must drop it from
+ * inherited child environments (./launch) so a stale value can never
+ * authenticate a later launch.
+ */
+export const CLAUDE_ATTACH_ROUTE_ENV = "PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE";
+
+/**
+ * Upper bound for one durable-route read, in milliseconds. This lane's provider
+ * ceiling is `NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS` (one hour, with the relay's own
+ * backstop a full minute inside it), so unlike the observer lane — whose whole
+ * stage sequence must finish inside a five-second command hook — this read costs
+ * nothing the held wait was not already allowed.
+ */
+export const CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS = 1000;
+
+/** Largest route-pointer value this hook will hand to the canonical reader. */
+const MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES = 4096;
+
+/**
+ * The closed projection of one durable attach route as the REVIEW lane
+ * consumes it: `review` is the current host's fresh review bootstrap and
+ * `generation` the current host generation it was issued under. The observer
+ * lane reads `hook` from the same record (./native-hook-relay). The canonical
+ * reader/validator lives in the storage lane; here a route is only ever a
+ * SOURCE of credentials, never an authority of its own, so the credential this
+ * lane takes from it is re-validated with this module's own strict parser.
+ */
+export interface NativeClaudeAttachRoute {
+  readonly generation?: string;
+  readonly review?: NativeReviewBootstrap;
+}
+
+/**
+ * The canonical route-reader seam: the marker's exact path in, a validated
+ * route or nothing out. The host wires the storage lane's
+ * `readNativeClaudeAttachRoute`; tests inject their own. A route the reader
+ * cannot validate must come back as nothing, never as a partial record.
+ */
+export type ReadClaudeAttachRoute = (
+  routePath: string,
+) => NativeClaudeAttachRoute | undefined | Promise<NativeClaudeAttachRoute | undefined>;
+
+/** Marker state. Only the branch that reads the route ever holds its path. */
+type ClaudeAttachRouteMarker =
+  | { readonly kind: "absent" }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "path"; readonly path: string };
+
+/** Outcome of one route read, closed and path-free. */
+type ClaudeAttachRouteRead =
+  | { readonly kind: "legacy" }
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "route"; readonly route: NativeClaudeAttachRoute };
+
+/**
+ * Classifies the route marker. Only the pointer's own shape is checked here —
+ * absolute, bounded, control-free — because that is all this side can honestly
+ * prove before handing the exact path to the canonical reader, which owns the
+ * ownership, permission, regular-file, and content validation.
+ */
+function selectClaudeAttachRouteMarker(env: NodeJS.ProcessEnv): ClaudeAttachRouteMarker {
+  const value = env[CLAUDE_ATTACH_ROUTE_ENV];
+  if (value === undefined) return { kind: "absent" };
+  if (typeof value !== "string" || value.length === 0
+    || Buffer.byteLength(value, "utf8") > MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES
+    || !isAbsolute(value) || /[\u0000-\u001f\u007f\u2028\u2029]/u.test(value)) return { kind: "invalid" };
+  return { kind: "path", path: value };
+}
+
+/**
+ * Reads the durable route behind the marker under its own bounded deadline.
+ * Never throws and never leaves an unhandled rejection: every failure — an
+ * unusable marker, no wired reader, a throw, a rejection, or an expired
+ * deadline — is the closed `unavailable`, which the caller reads as "marked but
+ * unusable" and answers with the standard not-reviewed notice.
+ *
+ * The deadline timer is deliberately NOT unref'd, unlike this relay's connect,
+ * poll, and backstop timers: this read happens before any stream or socket
+ * handle exists, so an async reader that never settles and holds no handle would
+ * otherwise let this short-lived child exit zero with NOTHING written — a turn
+ * the provider could not tell apart from a quiet allow. It is cleared the moment
+ * the read or the deadline wins, so it never keeps the process alive past this
+ * attempt.
+ */
+async function readClaudeAttachRoute(
+  env: NodeJS.ProcessEnv,
+  options: NativeReviewHookRelayOptions,
+): Promise<ClaudeAttachRouteRead> {
+  const marker = selectClaudeAttachRouteMarker(env);
+  if (marker.kind === "absent") return { kind: "legacy" };
+  const readRoute = options.readClaudeAttachRoute;
+  if (marker.kind !== "path" || readRoute === undefined) return { kind: "unavailable" };
+  let pending: Promise<NativeClaudeAttachRoute | undefined>;
+  try {
+    pending = Promise.resolve(readRoute(marker.path));
+  } catch {
+    return { kind: "unavailable" };
+  }
+  // A rejection that lands after the deadline already won is still handled.
+  pending = pending.catch(() => undefined);
+  const timeoutMs = options.timeouts?.routeMs ?? CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const route = timeoutMs > 0
+      ? await Promise.race([
+        pending,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs);
+        }),
+      ])
+      : await pending;
+    return route === undefined ? { kind: "unavailable" } : { kind: "route", route };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * The review bootstrap this relay authenticates with, or `undefined` for
+ * "no authenticated review source".
+ *
+ * - No route marker: exactly the pre-#912 lane, inline bootstrap only.
+ * - A non-Claude inline bootstrap: the Codex lane, for which the Claude route is
+ *   not a channel and whose behavior is unchanged, marker or no marker.
+ * - A marked route: the route's fresh Claude review bootstrap, re-validated
+ *   here, and nothing else. The inline value is never consulted again, so a
+ *   broken route can neither resurrect an obsolete credential nor invent a
+ *   review authority the current host never issued.
+ */
+async function resolveReviewBootstrap(
+  env: NodeJS.ProcessEnv,
+  options: NativeReviewHookRelayOptions,
+): Promise<NativeReviewBootstrap | undefined> {
+  const inline = parseNativeReviewBootstrapEnv(env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]);
+  if (inline !== undefined && inline.backend !== "claude") return inline;
+  const read = await readClaudeAttachRoute(env, options);
+  if (read.kind === "legacy") return inline;
+  if (read.kind !== "route") return undefined;
+  const review = parseNativeReviewBootstrap(read.route.review);
+  if (review === undefined || review.backend !== "claude") return undefined;
+  // A route that disagrees about which host generation issued its own
+  // credential is malformed, not merely old.
+  if (read.route.generation !== undefined && read.route.generation !== review.generation) return undefined;
+  return review;
+}
 
 /**
  * The relay's own backstop on the held wait: the provider's hook timeout minus a
@@ -147,7 +322,17 @@ export interface NativeReviewHookRelayOptions {
     readonly stdinMs?: number;
     readonly connectMs?: number;
     readonly toolReceiptMs?: number;
+    /** #912: bound on one durable attach-route read; `0` or less never expires. */
+    readonly routeMs?: number;
   };
+  /**
+   * #912 seam for the durable attach route: the canonical storage reader
+   * (`readNativeClaudeAttachRoute`) for the exact path the route marker names.
+   * Wiring it is the host's decision; with no reader injected a marked route is
+   * simply unusable, and this relay reports the standard not-reviewed notice
+   * rather than ever deciding a turn.
+   */
+  readonly readClaudeAttachRoute?: ReadClaudeAttachRoute;
   /**
    * Injectable seams for the two guards on the held wait. Production supplies
    * none of them and uses the real `process.ppid` probe and the constants above.
@@ -736,7 +921,11 @@ export async function runNativeReviewHookRelay(
   try {
     const env = options.env ?? process.env;
     const argvEvent = options.event ?? process.argv[2];
-    const bootstrap = parseNativeReviewBootstrapEnv(env[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]);
+    // #912: one resolution decides which credentials this attempt may use. When
+    // the durable route is marked it is the only source; when it is not, this is
+    // the pre-#912 inline lane. `undefined` means no authenticated review
+    // source, which is the standard not-reviewed notice and never a decision.
+    const bootstrap = await resolveReviewBootstrap(env, options);
     if (isClaudeReviewToolEventName(argvEvent)) return runClaudeToolObservation(argvEvent, bootstrap, options, isParentAlive);
     if (!bootstrap) return fail("unconfigured");
     if (!isNativeReviewHookEventName(argvEvent)) return fail("event-mismatch");
@@ -871,5 +1060,8 @@ if (require.main === module) {
   const finish = (): void => {
     process.exitCode = 0;
   };
-  void runNativeReviewHookRelay().then(finish, finish);
+  void runNativeReviewHookRelay({ readClaudeAttachRoute: async (seedPath) => {
+    const route = await (await import("./native-claude-attach-routing-store")).readNativeClaudeAttachRoute(seedPath);
+    return route === undefined ? undefined : { review: route.reviewBootstrap, generation: route.statusBootstrap.generation };
+  } }).then(finish, finish);
 }

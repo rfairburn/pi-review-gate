@@ -22,6 +22,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
+import { Duplex } from "node:stream";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -46,7 +47,11 @@ import {
   CLAUDE_INBOX_TOKEN_ENV,
   selectClaudeInboxAnnouncement,
 } from "../src/session-host/native-claude-inbox-announcement";
-import { CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES, createClaudeInboxSendCapability } from "../src/session-host/native-claude-inbox-delivery";
+import {
+  CLAUDE_INBOX_MAX_SOCKET_PATH_BYTES,
+  createClaudeInboxSendCapability,
+  setClaudeInboxConnectorForTests,
+} from "../src/session-host/native-claude-inbox-delivery";
 import {
   createNativeManagedConversationOwner,
   type NativeManagedConversationOwnerOptions,
@@ -1047,6 +1052,196 @@ test("the lane gives only Claude holds with the host accessor a sink, keyed by t
     assert.equal(created.length, count + 1);
     assert.equal(created.at(-1)!.nativeEventSink, undefined);
   }
+});
+
+const WATCH_EVENT: ManagedNativeEvent = Object.freeze({
+  customType: "pi-review-subtask-watch", content: "Watch checkpoint for exec-1.", executions: [],
+  delivery: { deliverAs: "steer" as const, triggerTurn: true },
+});
+
+test("Claude handoff wait: an event finding no sender is held before any write, re-proved once, and sent at most once to the same run, slot, and conversation; nothing attempted is retried", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  writeLandingSettings(scratch, true);
+  await initGitRepo(scratch.workspace);
+  const inbox = await listenInbox(scratch, "h");
+  const created: NativeManagedConversationOwnerOptions[] = [];
+  const lookups: Array<readonly [string, string]> = [];
+  interface Wait { readonly rowId: string; readonly conversationId: string; readonly signal: AbortSignal; release(): void; fail(): void }
+  const waits: Wait[] = [];
+  const senders = new Map<string, NativeClaudeInboxSender>();
+  let slotOfRowA: string | undefined = "slot-a";
+  const armed = createNativeManagedHostLane({
+    platform: "linux",
+    broker: laneBroker(),
+    ownedAgentDir: scratch.agentDir,
+    resolveSlotId: (rowId) => (rowId === "row-a" ? slotOfRowA : undefined),
+    settings: { env: {}, agentDir: scratch.agentDir },
+    pi: { executable: PI_FILE, version: "9.9.9", launchArgs: ["--offline"] },
+    claudeInbox: {
+      senderFor: (rowId, conversationId) => { lookups.push([rowId, conversationId]); return senders.get(rowId); },
+      waitForSender: (rowId, conversationId, signal) => new Promise<void>((resolve, reject) => {
+        waits.push({ rowId, conversationId, signal, release: resolve, fail: () => reject(new Error("handoff gap unresolved")) });
+      }),
+    },
+    testHooks: { ceiling: CEILING, createOwner: (options) => { created.push(options); return createNativeManagedConversationOwner(options); } },
+  });
+  assert.equal(armed.status, "armed");
+  if (armed.status !== "armed") return;
+  const drainArmed = armed.host.drain;
+  scratch.defer(() => drainArmed());
+  const claude = { rowId: "row-a", backend: "claude" as const, workspace: scratch.workspace, conversationId: SESSION_A };
+  const sinkOf = async (run: NativeMcpLaneRunScope) => {
+    await armed.host.lane.delegate.listTools(laneContext(claude, run));
+    const sink = created.at(-1)!.nativeEventSink;
+    assert.equal(typeof sink, "function");
+    return (event: ManagedNativeEvent) => Promise.resolve(sink!(event));
+  };
+  /** Start one event that finds no sender and resolve once its single wait is pending. */
+  const held = async (sink: (event: ManagedNativeEvent) => Promise<void>, event: ManagedNativeEvent = EVENT) => {
+    senders.delete("row-a");
+    const count = waits.length;
+    const attempt = sink(event);
+    attempt.catch(() => undefined);
+    await waitFor(() => waits.length === count + 1, 4000);
+    return { attempt, wait: waits.at(-1)! };
+  };
+
+  const first = makeRun();
+  const sink = await sinkOf(first.run);
+
+  // The trusted handoff: the wait is asked for the exact row and conversation with
+  // the run's own signal, nothing is written while it is pending, and the sender
+  // that becomes available for the same logical conversation gets exactly one send.
+  {
+    const { attempt, wait } = await held(sink);
+    assert.deepEqual([wait.rowId, wait.conversationId, wait.signal], ["row-a", SESSION_A, first.run.signal]);
+    await settle(50);
+    assert.equal(inbox.opened(), 0, "held before any write");
+    senders.set("row-a", senderFor(inbox, SESSION_A).sender);
+    wait.release();
+    await attempt;
+    await waitFor(() => inbox.connections.length === 1, 4000);
+    assert.equal(inbox.connections[0]![1]!.session_id, SESSION_A);
+    assert.ok(lookups.every(([rowId, conversationId]) => rowId === "row-a" && conversationId === SESSION_A),
+      "every lookup names the exact runtime row and bound conversation");
+  }
+  // A current sender needs no wait; a Watch checkpoint takes the same held path.
+  await sink(EVENT);
+  await waitFor(() => inbox.connections.length === 2, 4000);
+  assert.equal(waits.length, 1, "a present sender is never waited for");
+  {
+    const { attempt, wait } = await held(sink, WATCH_EVENT);
+    senders.set("row-a", senderFor(inbox, SESSION_A).sender);
+    wait.release();
+    await attempt;
+    await waitFor(() => inbox.connections.length === 3, 4000);
+  }
+  await settle(50);
+  assert.equal(inbox.opened(), 3, "each event was sent exactly once");
+
+  // Untrusted results of the wait stay unsent: another conversation, a retired
+  // sender, a rejected wait, or a lost slot binding.
+  {
+    const { attempt, wait } = await held(sink);
+    senders.set("row-a", senderFor(inbox, SESSION_B).sender);
+    wait.release();
+    await assert.rejects(attempt, /no current inbox sender/);
+  }
+  {
+    const { attempt, wait } = await held(sink);
+    const retired = senderFor(inbox, SESSION_A);
+    retired.revoke();
+    senders.set("row-a", retired.sender);
+    wait.release();
+    await assert.rejects(attempt, /no current inbox sender/);
+  }
+  {
+    const { attempt, wait } = await held(sink);
+    senders.set("row-a", senderFor(inbox, SESSION_A).sender);
+    wait.fail();
+    await assert.rejects(attempt, /no current inbox sender/, "a rejected wait sends nothing, even with a sender present");
+  }
+  {
+    const { attempt, wait } = await held(sink);
+    slotOfRowA = undefined;
+    senders.set("row-a", senderFor(inbox, SESSION_A).sender);
+    wait.release();
+    await assert.rejects(attempt, /no longer current/);
+    slotOfRowA = "slot-a";
+  }
+  await settle(50);
+  assert.equal(inbox.opened(), 3, "no untrusted outcome sent anything");
+
+  // A retired run: its revocation releases a wait that never settles, and the
+  // sender appearing on the same row is never targeted.
+  {
+    const { attempt, wait } = await held(sink);
+    senders.set("row-a", senderFor(inbox, SESSION_A).sender);
+    first.revoke();
+    // Bounded: if revocation stopped releasing the wait, fail instead of hanging
+    // (the handoff promise itself stays unresolved throughout).
+    let deadline: NodeJS.Timeout | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      deadline = setTimeout(() => reject(new Error("revocation did not release the pending handoff wait")), 4000);
+    });
+    try {
+      await assert.rejects(Promise.race([attempt, expired]), /no longer current/);
+    } finally {
+      clearTimeout(deadline);
+    }
+    assert.equal(wait.signal.aborted, true);
+  }
+  await settle(50);
+  assert.equal(inbox.opened(), 3, "the retired run sent nothing");
+
+  // An attempt that started is never waited for again, retried, or redirected:
+  // a refused send after the wait (its endpoint is gone) ...
+  const second = makeRun();
+  const sink2 = await sinkOf(second.run);
+  const dead = await listenInbox(scratch, "d");
+  const deadSender = senderFor(dead, SESSION_A).sender;
+  await dead.close();
+  {
+    const { attempt, wait } = await held(sink2);
+    const [waitsBefore, lookupsBefore] = [waits.length, lookups.length];
+    senders.set("row-a", deadSender);
+    wait.release();
+    await assert.rejects(attempt, /refused the send/);
+    assert.equal(waits.length, waitsBefore, "no second wait");
+    assert.equal(lookups.length, lookupsBefore + 1, "one post-wait read, then no retry");
+  }
+  // ... and an unknown outcome, with or without the wait.
+  let connects = 0;
+  setClaudeInboxConnectorForTests(() => {
+    connects += 1;
+    const socket = new Duplex({
+      read() {},
+      write(_chunk, _encoding, callback) { this.destroy(new Error("reset after write")); callback(); },
+    });
+    setImmediate(() => socket.emit("connect"));
+    return socket;
+  });
+  t.after(() => setClaudeInboxConnectorForTests(undefined));
+  senders.set("row-a", senderFor(inbox, SESSION_A).sender);
+  {
+    const waitsBefore = waits.length;
+    await assert.rejects(sink2(EVENT), /outcome is unknown/);
+    assert.equal(waits.length, waitsBefore, "a present sender's unknown outcome never waits");
+    assert.equal(connects, 1);
+  }
+  {
+    const { attempt, wait } = await held(sink2);
+    const waitsBefore = waits.length;
+    senders.set("row-a", senderFor(inbox, SESSION_A).sender);
+    wait.release();
+    await assert.rejects(attempt, /outcome is unknown/);
+    assert.equal(waits.length, waitsBefore);
+    assert.equal(connects, 2, "one attempt per event, never resent");
+  }
+  setClaudeInboxConnectorForTests(undefined);
+  await settle(50);
+  assert.equal(inbox.opened(), 3, "nothing reached the live inbox from the failed attempts");
+  assert.equal(dead.opened(), 0);
 });
 
 test("Claude Watch: only the exact current run with its current inbox sender lists and arms it; a revoked sender cannot re-arm or redirect", linuxOnly, async (t) => {

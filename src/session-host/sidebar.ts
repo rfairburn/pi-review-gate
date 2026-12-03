@@ -328,6 +328,17 @@ export interface SidebarItem {
    * native conversation, and its agent/input/activity telemetry stays unknown.
    */
   readonly backend?: SessionBackend;
+  /**
+   * #912: present (only ever `true`) exactly when Main itself marked this row as
+   * the EXACT native Claude restore whose previous attempt settled unavailable or
+   * stopped and for which a dedicated Retry can actually be admitted. Main is the
+   * sole authority for that fact; the sidebar never infers it from a label, an
+   * activity phrase, a lifecycle, or its own failure notice. A value other than
+   * `true` is dropped, so an unflagged row — every Pi row, every Codex row, and
+   * every Claude row Main did not mark — keeps its existing behavior byte for
+   * byte.
+   */
+  readonly retryNativeRestore?: true;
   /** true/false when observed; null means unknown (never rendered as false). */
   readonly busy: boolean | null;
   readonly pendingInput: boolean | null;
@@ -539,6 +550,24 @@ export type SidebarAction =
     }
   | { readonly type: "resume-row"; readonly requestId: number; readonly id: string }
   | { readonly type: "resume-row-cancel"; readonly requestId: number }
+  /**
+   * #912: one deliberate Retry of the EXACT native Claude restore Main itself
+   * flagged with `retryNativeRestore` after its attempt settled unavailable or
+   * stopped. It names only that row's id and this request id: it is never a
+   * `select`, never a Pi exited-row `resume-row`, never a create, stop, remove,
+   * or quit, and it asks for no focus or activation change. Main owns admission,
+   * the fresh exact-conversation proof, and whatever happens to the placeholder —
+   * the sidebar removes no row, changes no selection, and keeps the row
+   * highlighted while the request is outstanding.
+   */
+  | { readonly type: "retry-native-row"; readonly requestId: number; readonly id: string }
+  /**
+   * Retire one outstanding `retry-native-row` intent (navigation, hide, another
+   * activation, a vanished row, or shutdown). It is the retry family's OWN cancel
+   * so Main aborts exactly that request and can never mistake it for an exited-row
+   * `resume-row-cancel`: it cancels no launch, stops nothing, and removes no row.
+   */
+  | { readonly type: "retry-native-row-cancel"; readonly requestId: number }
   /**
    * Stop an owned live session and remove its row. confirmed:false is a
    * known-idle request the parent revalidates with fresh idle state;
@@ -1432,6 +1461,11 @@ function sameSidebarEntry(a: SidebarEntry, b: SidebarEntry): boolean {
   return a.item.id === b.item.id
     && a.item.lifecycle === b.item.lifecycle
     && (a.item.unavailable === true) === (b.item.unavailable === true)
+    // #912: the dedicated Retry offer changes the drawn card, so what matters is
+    // the EFFECTIVE eligibility (flag AND backend AND state), not the raw flag:
+    // an offer that appeared or was withdrawn since the drawn frame is a
+    // different activation target, never the same one retargeted.
+    && offersNativeRowRetry(a.item) === offersNativeRowRetry(b.item)
     && a.item.hasLiveProcess === b.item.hasLiveProcess
     && (a.item.lifecycle !== "exited"
       || (a.item.nativeSession?.sessionId === b.item.nativeSession?.sessionId
@@ -1446,6 +1480,7 @@ function sidebarActivationIdentity(entry: SidebarEntry): readonly unknown[] {
   return item === undefined
     ? [entry.key, entry.kind]
     : [entry.key, entry.kind, item.id, item.lifecycle, item.unavailable === true,
+      offersNativeRowRetry(item),
       item.hasLiveProcess, item.lifecycle === "exited"
         ? [item.nativeSession?.sessionId ?? null, item.nativeSession?.epoch ?? null]
         : null];
@@ -3007,6 +3042,18 @@ const NEW_FORM_CREATE_WORKSPACE_UNSUPPORTED_SUFFIX = " (unsupported here)";
 const CARD_COLLAPSED_ROWS = 3;
 const CARD_EXPANDED_ROWS = 5;
 const ACTIVITY_LINES_MAX = CARD_EXPANDED_ROWS - CARD_COLLAPSED_ROWS;
+/**
+ * #912: the dedicated Retry affordance row drawn on a flagged exact Claude
+ * restore. `Retry` leads so truncation in a narrow pane can never hide the offer.
+ */
+const NATIVE_ROW_RETRY_AFFORDANCE = "  Retry (enter to retry)";
+/**
+ * #912: the same dedicated action on a flagged proved EXACT Claude row that
+ * stopped with no owned live PTY. The operator is attaching to that remembered
+ * conversation again, so the row says `Resume`; the emitted action, its pending
+ * state, its cancellation, and its settlement are identical — only the words.
+ */
+const NATIVE_ROW_RESUME_AFFORDANCE = "  Resume (enter to resume)";
 /** Projected remote cards add exactly one indented owner-host line under the title. */
 const REMOTE_CARD_COLLAPSED_ROWS = CARD_COLLAPSED_ROWS + 1;
 const REMOTE_CARD_EXPANDED_ROWS = CARD_EXPANDED_ROWS + 1;
@@ -3784,6 +3831,67 @@ function requiresQuitConfirmation(item: SidebarItem): boolean {
 }
 
 /**
+ * #912: the ONE eligibility rule for the dedicated exact-Claude-restore Retry.
+ * Main is the authority that a row is a genuine exact restore whose attempt
+ * settled unavailable or stopped, and it marks exactly those rows. The sidebar's
+ * own guard keeps the offer honest about what it may draw and act on: a flagged
+ * Pi or Codex row, or a flagged row that is live or starting, keeps its existing
+ * behavior exactly, so a mis-set flag can never turn another provider's row into
+ * a retry target, make a live row look stopped, or replace a real process.
+ */
+function offersNativeRowRetry(item: SidebarItem): boolean {
+  return item.retryNativeRestore === true
+    && item.backend === "claude"
+    // Fail closed on an owned process: only a row this host positively reports
+    // as holding no live PTY is offered, so the dedicated action can never be
+    // aimed at a running session.
+    && item.hasLiveProcess !== true
+    && (item.unavailable === true || item.lifecycle === "exited");
+}
+
+/**
+ * #912: the state-specific WORDING of that one dedicated recovery action. An
+ * unavailable placeholder is retried; a proved stopped row is resumed/attached.
+ * Both draw exactly one row and emit the same `retry-native-row` action with the
+ * same pending, cancellation, and settlement semantics. The words come from item
+ * state alone, so a pending request never resizes a card.
+ */
+function nativeRowRecoveryWords(item: SidebarItem): { readonly affordance: string; readonly notice: string } {
+  return item.unavailable === true
+    ? { affordance: NATIVE_ROW_RETRY_AFFORDANCE, notice: "Retrying this conversation" }
+    : { affordance: NATIVE_ROW_RESUME_AFFORDANCE, notice: "Opening this conversation" };
+}
+
+/**
+ * The row's own bounded failure reason — its first non-empty activity line — or
+ * honest absence. It is pure item state, never a width, so the number of rows a
+ * flagged card draws cannot change with the pane.
+ */
+function rowFailureReason(item: SidebarItem): string | undefined {
+  return item.activity.map((line) => sanitizeCellText(line)).find((line) => line.length > 0);
+}
+
+/**
+ * #912: the first failure line of a flagged restore, in the width it actually
+ * has. The full text is used whenever it fits; otherwise the subject the card
+ * title already identifies is dropped so the row's whole budget carries what
+ * actually went wrong instead of clipping it, and the blank prefix shrinks only
+ * as far as it must (presentation, never a field) so the diagnostic words
+ * themselves survive the narrowest supported pane. It is always one row.
+ */
+function renderNativeRestoreFailure(reason: string, cols: number, indent: string): string {
+  const bounded = sanitizeBounded(reason, ACTIVITY_INPUT_MAX_CODEPOINTS);
+  const full = `${indent}${bounded}`;
+  if (visibleWidth(full) <= cols) return wrapRow(full, cols);
+  const diagnostic = bounded.replace(/^This (?:Claude )?conversation /, "");
+  const width = visibleWidth(diagnostic);
+  const prefix = width + visibleWidth(indent) <= cols
+    ? indent
+    : " ".repeat(Math.max(0, cols - width));
+  return wrapRow(`${prefix}${diagnostic}`, cols);
+}
+
+/**
  * Complete idleness, positively observed: every activity category and modal
  * input known-false or known-zero. Unknown (null) states or counts are never
  * idle. The caller already established hasLiveProcess === true. This reads the
@@ -3840,6 +3948,7 @@ function copyItem(item: SidebarItem): SidebarItem {
     ...(typeof item.hasLiveProcess === "boolean" ? { hasLiveProcess: item.hasLiveProcess } : {}),
     ...(item.unavailable === true ? { unavailable: true } : {}),
     ...(isSessionBackend(item.backend) ? { backend: item.backend } : {}),
+    ...(item.retryNativeRestore === true ? { retryNativeRestore: true } : {}),
     busy: item.busy,
     pendingInput: item.pendingInput,
     inputSurface: item.inputSurface,
@@ -4651,7 +4760,29 @@ export class SidebarController {
   private pendingSavedList: { readonly requestId: number } | undefined;
   /** Deliberate saved-open in flight; late results are fenced by requestId. */
   private pendingSavedOpen: { readonly requestId: number } | undefined;
-  private pendingRowResume: { readonly requestId: number; readonly id: string } | undefined;
+  /**
+   * The ONE outstanding row-recovery intent. `kind: "resume"` is the existing
+   * deliberate exited-row restart; `kind: "retry"` (#912) is the dedicated Retry
+   * of one exact flagged Claude restore. Both share this single slot on purpose:
+   * at most one recovery request can be outstanding across the whole roster, so a
+   * held key, a second Enter, or a second click can never stack a second request
+   * for the same row or race a retry against a resume.
+   */
+  private pendingRowResume:
+    | { readonly requestId: number; readonly id: string; readonly kind: "resume" | "retry" }
+    | undefined;
+  /**
+   * #912: Main's own in-slot replacement fence for the ONE outstanding Retry.
+   * `noteRowReplacement(oldId)` sets it for that request alone, because Main may
+   * legitimately let the old placeholder leave its old id for the duration of its
+   * manager create before the ready notification. It is carried on the pending
+   * record rather than in the roster-wide fence set so it survives every interim
+   * roster update of that one create, dies with the request it belongs to, and can
+   * never fence a Pi exited-row resume or any other row.
+   */
+  private pendingRetryFence:
+    | { readonly requestId: number; readonly id: string }
+    | undefined;
   private savedRows: SidebarSavedRow[] = [];
   private savedPickerId: number | undefined;
   private savedQueryRevision = 0;
@@ -4824,7 +4955,28 @@ export class SidebarController {
   /** Bounded local notice shown inside the remote-close dialog (never authority). */
   private remoteCloseNotice: string | undefined;
   private formError: string | undefined;
-  private noticeError: string | undefined;
+  /**
+   * The roster notice band's text. Every assignment goes through the setter
+   * below, so the #912 Retry-failure tag is retired by ANY other notice — a
+   * host error, another row's failure, or a clear — with no change to the many
+   * call sites that set a notice, and no change to what any notice renders.
+   */
+  private noticeErrorValue: string | undefined;
+  /**
+   * #912: set ONLY when `failRowResume` states the failure of one Retry
+   * request, and tagged with that request's row id. The render-time exception
+   * that keeps an unwrappable notice from displacing a flagged card applies
+   * only while this tag still describes the notice on screen AND the
+   * highlighted card is that very row. Any other notice assignment clears it.
+   */
+  private retryFailureNotice: { readonly rowId: string } | undefined;
+  private get noticeError(): string | undefined {
+    return this.noticeErrorValue;
+  }
+  private set noticeError(message: string | undefined) {
+    this.noticeErrorValue = message;
+    this.retryFailureNotice = undefined;
+  }
   private nextRequestId = 1;
   private listTop = 0;
   /**
@@ -4948,6 +5100,11 @@ export class SidebarController {
   /** Return from the roster to Main without changing its selection or visibility. */
   focusMainFromNativeClick(): boolean {
     if (!this._visible || this._focus !== "sidebar") return false;
+    // An explicit return to the current conversation is a NEWER choice than an
+    // outstanding Retry, so it retires that request (and only Retry: the Pi
+    // exited-row resume path is unchanged) before focus changes. A later
+    // settlement can then never redirect the input the operator just returned.
+    if (this.pendingRowResume?.kind === "retry") this.cancelRowResume();
     this.endSessionMoveMode();
     this._focus = "main";
     this.onInvalidate?.();
@@ -5738,8 +5895,23 @@ export class SidebarController {
       edit.outcome = "refused";
     }
     this.rebuildEntries();
-    if (this.pendingRowResume && !this.rowStore.some(item => item.id === this.pendingRowResume!.id
-      && item.lifecycle === "exited" && item.hasLiveProcess !== true)) this.cancelRowResume();
+    // The pending intent is bound to the row's own restartable state, so the
+    // fence is kind-aware: a retry stays valid while that exact row is still the
+    // flagged unavailable/stopped Claude restore, and a resume while it is still
+    // a confirmed exit with no owned process.
+    const pendingResume = this.pendingRowResume;
+    if (pendingResume !== undefined && !this.rowStore.some((item) => item.id === pendingResume.id
+      && (pendingResume.kind === "retry"
+        ? offersNativeRowRetry(item)
+        : item.lifecycle === "exited" && item.hasLiveProcess !== true))
+      // #912: Main fenced THIS Retry (noteRowReplacement before its in-slot
+      // create), so the placeholder's momentary absence — or its return in a new
+      // state — never auto-cancels the outstanding request. Main still settles it
+      // with completeRowResume or failRowResume, and every ordinary user route
+      // (navigation, hide, another activation, removal, shutdown) still cancels.
+      && !(pendingResume.kind === "retry"
+        && this.pendingRetryFence?.requestId === pendingResume.requestId
+        && this.pendingRetryFence.id === pendingResume.id)) this.cancelRowResume();
     // Keep expansion memory bounded to the current roster.
     const liveIds = new Set(this.rowStore.map((item) => item.id));
     for (const id of [...this.collapsedItemIds]) {
@@ -5761,7 +5933,24 @@ export class SidebarController {
       && this.selectedEntryKey.startsWith(ITEM_KEY_PREFIX)) {
       const vanishedId = this.selectedEntryKey.slice(ITEM_KEY_PREFIX.length);
       this.selectedEntryKey = undefined;
-      if (!this.replacedRowIds.delete(vanishedId)) {
+      // #912: Main's own replacement gap must not cost the operator their
+      // highlight or their focus. The REQUEST-scoped Retry fence is what
+      // protects every gap of that one create — the roster-wide fence is
+      // consumed by the first disappearance, so a row that reappears and
+      // vanishes again would otherwise read as an ordinary vanish. Remember the
+      // exact row as this roster's pending desire, so the SAME card is
+      // highlighted again the moment Main restores it — after a failed attempt
+      // as well as a successful one — with no navigation. Any later selection
+      // (navigation, a click, a backend select) replaces this desire, so a
+      // superseded choice is never restored.
+      const retryGap = this.pendingRowResume?.kind === "retry"
+        && this.pendingRowResume.id === vanishedId
+        && this.pendingRetryFence?.requestId === this.pendingRowResume.requestId
+        && this.pendingRetryFence.id === vanishedId;
+      if (retryGap) {
+        this.desiredSelectionId = vanishedId;
+      }
+      if (!this.replacedRowIds.delete(vanishedId) && !retryGap) {
         // The highlighted instance vanished on its own: show the picker and
         // pull focus back to the list.
         if (this._focus === "main") {
@@ -6072,8 +6261,40 @@ export class SidebarController {
     const pending = this.pendingRowResume;
     if (!pending || pending.requestId !== requestId || pending.id !== oldId) return false;
     this.pendingRowResume = undefined;
-    if (!this._visible || this._focus !== "sidebar" || this.selectedId !== oldId
-      || !this.rowStore.some(item => item.id === oldId && item.lifecycle === "exited" && item.hasLiveProcess !== true)
+    const fenced = this.pendingRetryFence;
+    if (fenced !== undefined && fenced.requestId === requestId) this.pendingRetryFence = undefined;
+    // One settlement serves both kinds, each validated against ITS OWN still
+    // current intent: a resume requires the old exited placeholder, a #912 retry
+    // requires the exact row still to be the flagged unavailable or stopped
+    // Claude restore it was emitted for. The success requirement — an actual live
+    // owned child — is identical, and so is the refusal: nothing is selected and
+    // no focus moves.
+    const oldStillRestartable = (item: SidebarItem): boolean => pending.kind === "retry"
+      ? offersNativeRowRetry(item)
+      : item.lifecycle === "exited" && item.hasLiveProcess !== true;
+    // #912: under Main's own fence for THIS request, the old placeholder may be
+    // momentarily absent (its id is in flight through the create) and the
+    // highlight was cleared by that fenced disappearance rather than by the user.
+    // That transient is Main's documented replacement window, not a stale intent;
+    // the fenced request can only be settled by this exact call.
+    const fencedTransient = pending.kind === "retry"
+      && fenced !== undefined && fenced.requestId === requestId && fenced.id === oldId
+      && !this.rowStore.some((item) => item.id === oldId)
+      // The exception is ONLY for the highlight this very roster gap took away:
+      // nothing is highlighted and the still-pending desire names this exact row.
+      // A click or navigation during the gap replaces that desire, so a stale
+      // request can never settle over the operator's newer choice.
+      && this.selectedId === undefined && this.desiredSelectionId === oldId;
+    // Settlement needs one of the two roster focus domains. A pointer-started
+    // Retry can legitimately be outstanding while Main owns input; an explicit
+    // return from the roster (Alt+Right or a native-pane click) retires Retry
+    // before focus changes, so a request the operator walked away from can
+    // never settle and redirect that input. Pi still requires sidebar focus.
+    const focusIsCurrent = this._visible
+      && (this._focus === "sidebar" || (pending.kind === "retry" && this._focus === "main"));
+    if (!focusIsCurrent
+      || (this.selectedId !== oldId && !fencedTransient)
+      || (!fencedTransient && !this.rowStore.some(item => item.id === oldId && oldStillRestartable(item)))
       || !this.rowStore.some(item => item.id === newId && item.lifecycle === "alive" && item.hasLiveProcess === true)) return false;
     this.noticeError = undefined;
     this.select(newId);
@@ -6089,28 +6310,87 @@ export class SidebarController {
    * the user's highlight vanishing (which would pull focus back from a hidden
    * main pane and show the picker). Ordinary vanished-row safety and explicit
    * removals are unchanged.
+   *
+   * #912: the same call also fences ONE outstanding Retry of that exact row, so
+   * Main can fence before its in-slot manager create and keep the dedicated
+   * request alive across the roster updates in which the placeholder briefly
+   * leaves its old id. It fences nothing else: no Pi exited-row resume, no other
+   * row, no other request, and it settles with the existing `completeRowResume`
+   * or `failRowResume` (or any ordinary cancel route). `clearRowReplacement`
+   * releases both halves: a fence Main withdraws means the removal did not
+   * happen, so the outstanding request goes back to the ordinary rule of being
+   * valid only while that exact flagged row is still listed.
    */
   noteRowReplacement(id: string): void {
+    const pending = this.pendingRowResume;
+    if (pending !== undefined && pending.kind === "retry" && pending.id === id) {
+      // #912: the request-scoped fence is the whole guarantee for a Retry: it
+      // covers EVERY gap of that one create, not just the first, and it can
+      // never outlive the request. The roster-wide fence stays exactly as it
+      // was for the Pi exited-row replacement path.
+      this.pendingRetryFence = { requestId: pending.requestId, id };
+      return;
+    }
     if (typeof id === "string" && id.length > 0 && this.rowStore.some((item) => item.id === id)) {
       this.replacedRowIds.add(id);
     }
   }
 
-  /** Releases a replacement fence when the backend removal did not actually occur. */
+  /**
+   * Releases a replacement fence when the backend removal did not actually occur.
+   * #912: for the one Retry this fence belongs to, withdrawing it returns that
+   * request to the ordinary rule (auto-cancel once its row is really gone), so a
+   * fence never outlives the replacement Main said it was cancelling.
+   */
   clearRowReplacement(id: string): void {
     this.replacedRowIds.delete(id);
+    const pending = this.pendingRowResume;
+    if (pending !== undefined && pending.kind === "retry" && pending.id === id
+      && this.pendingRetryFence?.requestId === pending.requestId) {
+      this.pendingRetryFence = undefined;
+    }
   }
 
+  /**
+   * Settle a failed recovery for its own request id only: the bounded notice
+   * states the failure, the row keeps its place in the roster, and its Retry
+   * affordance (#912) stays offered so the operator can deliberately try again.
+   * Nothing is removed and no focus or selection moves.
+   */
   failRowResume(requestId: number, message: string): void {
-    if (this.pendingRowResume?.requestId !== requestId) return;
+    const pending = this.pendingRowResume;
+    if (pending === undefined || pending.requestId !== requestId) return;
     this.pendingRowResume = undefined;
-    if (this._visible && this._focus === "sidebar") this.noticeError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+    // The fenced replacement window belongs to the retired request: releasing it
+    // here keeps a failed Retry from leaving a fence behind on a row Main may
+    // still be replacing.
+    if (this.pendingRetryFence?.requestId === requestId) this.pendingRetryFence = undefined;
+    // A pointer-started Retry never took focus, so its failure is stated
+    // whenever the roster is on screen; the Pi resume path keeps its existing
+    // requirement that this pane also owns focus.
+    if (this._visible && (pending.kind === "retry" || this._focus === "sidebar")) {
+      this.noticeError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+      // #912: only THIS row's Retry failure may later displace its own notice.
+      if (pending.kind === "retry") {
+        this.retryFailureNotice = { rowId: pending.id };
+      }
+    }
   }
 
   private cancelRowResume(): void {
     const pending = this.pendingRowResume;
     this.pendingRowResume = undefined;
-    if (pending) this.emit({ type: "resume-row-cancel", requestId: pending.requestId });
+    if (pending === undefined) return;
+    if (this.pendingRetryFence?.requestId === pending.requestId) this.pendingRetryFence = undefined;
+    // A retired request's gap highlight is not a standing desire: drop it only
+    // while it is still this gap's own pending desire for that very row.
+    if (pending.kind === "retry" && this.desiredSelectionId === pending.id
+      && !this.rowStore.some((item) => item.id === pending.id)) this.desiredSelectionId = undefined;
+    // Each family cancels through its own action, so Main aborts exactly the
+    // request this sidebar retired and never confuses the two intents.
+    this.emit(pending.kind === "retry"
+      ? { type: "retry-native-row-cancel", requestId: pending.requestId }
+      : { type: "resume-row-cancel", requestId: pending.requestId });
   }
 
   /**
@@ -7301,13 +7581,27 @@ export class SidebarController {
   private activateClickedRosterEntry(clicked: SidebarEntry): boolean {
     const target = this.entries.find((entry) => entry.key === clicked.key);
     if (target === undefined || !sameSidebarEntry(target, clicked)) return false;
+    const clickedItem = target.kind === "item" ? target.item : undefined;
+    // A click on a DIFFERENT card supersedes an outstanding Retry even when the
+    // clicked card activates nothing at all — an unavailable placeholder only
+    // draws a refusal — because that refusal leaves no other trace of the newer
+    // choice. The retired request can never settle over the operator's pointer.
+    // The Pi exited-row resume path is deliberately untouched.
+    if (this.pendingRowResume?.kind === "retry" && this.pendingRowResume.id !== clickedItem?.id) {
+      this.cancelRowResume();
+    }
     this.selectedEntryKey = target.key;
     this.desiredSelectionId = undefined;
     this.noticeError = undefined;
     // A mouse activation can originate while Main owns input. Exited-row
     // recovery is a sidebar-owned intent: move focus there before invoking the
     // existing resume guard so completeRowResume can validate the same request.
+    // #912 excludes every row that offers the dedicated Retry from that legacy
+    // elevation: a pointer-started Retry must not take input away from the
+    // active conversation before admission, and ownership transfers only on a
+    // still-current successful settlement.
     if (target.kind === "item" && target.item?.lifecycle === "exited"
+      && !offersNativeRowRetry(target.item)
       && target.item.unavailable !== true && this.pendingRowResume === undefined
       && this._focus === "main") {
       this._focus = "sidebar";
@@ -8794,6 +9088,13 @@ export class SidebarController {
     if (returnEvent !== undefined) {
       if (returnEvent === "release" || returnEvent === "repeat") return;
       this.claimReturnToMainChord();
+      // An explicit return to the current conversation is a newer choice than
+      // an outstanding Retry, so it retires that request immediately. Retiring
+      // it acts on no drawn card, so it happens BEFORE the complete-draw guard:
+      // a stale draw may legitimately stop the focus transition, but it must
+      // never leave a request outstanding that can later select over the
+      // operator's return command. The Pi exited-row resume path is unchanged.
+      if (this.pendingRowResume?.kind === "retry") this.cancelRowResume();
       // A roster-only return never activates a row and is fenced by the exact
       // complete draw just like the existing Alt+Right action.
       if (!this.selectionFitsLastRoster()) return;
@@ -9113,7 +9414,16 @@ export class SidebarController {
       return 1;
     }
     const callback = callbackDeliveryOf(entry.item.callbackDelivery) !== undefined ? 1 : 0;
-    return (this.collapsedItemIds.has(entry.item.id) ? CARD_COLLAPSED_ROWS : CARD_EXPANDED_ROWS) + callback;
+    // #912: a flagged row draws its dedicated affordance row, and a collapsed
+    // flagged row draws the failure reason as a second row of its own (an
+    // expanded card already draws that reason in its activity rows). This count
+    // is exactly what the renderer emits, so the hit map and height fence stay
+    // in step.
+    const retryRows = offersNativeRowRetry(entry.item)
+      ? (this.collapsedItemIds.has(entry.item.id) && rowFailureReason(entry.item) !== undefined ? 2 : 1)
+      : 0;
+    return (this.collapsedItemIds.has(entry.item.id) ? CARD_COLLAPSED_ROWS : CARD_EXPANDED_ROWS)
+      + callback + retryRows;
   }
 
   /**
@@ -9196,6 +9506,39 @@ export class SidebarController {
       return;
     }
     if (entry.kind === "item" && entry.item !== undefined) {
+      // #912: activation is bound to the offer the operator actually SAW. Equal
+      // height is not proof of an equal card — a degraded-callback line can be
+      // replaced by the Retry line at the same expanded height — so whenever
+      // either snapshot offers Retry, the drawn entry must still be the current
+      // one. A withdrawn offer never falls through to ordinary activation, and
+      // an offer that appeared after the draw never acts unseen.
+      const offersRetry = offersNativeRowRetry(entry.item);
+      const showedRetry = displayed?.item !== undefined && offersNativeRowRetry(displayed.item);
+      if ((offersRetry || showedRetry)
+        && (displayed === undefined || !sameSidebarEntry(entry, displayed))) return;
+      // #912: an outstanding Retry owns its row for the whole replacement
+      // window, including an interim snapshot (the id briefly returning as
+      // `starting`) that no longer offers Retry. Until Main settles the request
+      // that row activates nothing at all: no second request, and above all no
+      // ordinary select of an interim card. Any other row keeps its existing
+      // activation, and the Pi exited-row resume path keeps its own guard below.
+      const pendingRecovery = this.pendingRowResume;
+      if (pendingRecovery !== undefined && (offersRetry
+        || (pendingRecovery.kind === "retry" && pendingRecovery.id === entry.item.id))) {
+        this.noticeError = "This conversation is already starting";
+        return;
+      }
+      if (offersRetry) {
+        // #912: Main offered a dedicated Retry for this exact flagged Claude
+        // restore. The row keeps its place, this pane keeps input ownership, and
+        // exactly one dedicated action is emitted; the guard above is what keeps
+        // a second deliberate Enter from stacking a second request.
+        const requestId = this.nextRequestId++;
+        this.pendingRowResume = { requestId, id: entry.item.id, kind: "retry" };
+        this.noticeError = nativeRowRecoveryWords(entry.item).notice;
+        this.emit({ type: "retry-native-row", requestId, id: entry.item.id });
+        return;
+      }
       if (entry.item.unavailable === true) {
         // A remembered conversation that owns no process never becomes the Main
         // input owner: refusing here leaves focus and input ownership exactly
@@ -9216,7 +9559,7 @@ export class SidebarController {
         }
         if (this.pendingRowResume) { this.noticeError = "This conversation is already starting"; return; }
         const requestId = this.nextRequestId++;
-        this.pendingRowResume = { requestId, id: entry.item.id };
+        this.pendingRowResume = { requestId, id: entry.item.id, kind: "resume" };
         this.noticeError = "Opening this conversation";
         this.emit({ type: "resume-row", requestId, id: entry.item.id });
         return;
@@ -12022,6 +12365,30 @@ export class SidebarController {
     const state = callbackDeliveryOf(value);
     if (state === undefined) return undefined;
     return wrapRow(`  callbacks ${this.paint("statusError")}${nativeCallbackDeliveryCardValue(state)}\x1b[0m`, cols);
+  }
+
+  /**
+   * #912: the flagged row's dedicated Retry affordance row, or nothing for every
+   * row Main did not flag. The literal word `Retry` leads so a narrow pane's
+   * truncation can never hide the offer, and the row's own first activity line —
+   * the bounded failure reason Main already put on the row — is appended only
+   * when the card is collapsed and would otherwise draw no reason at all, so the
+   * reason is stated exactly once at every expansion. It is one row of pure item
+   * state: a pending request, a notice, or a focus change never changes it.
+   */
+  private cardRetryLines(item: SidebarItem, cols: number): string[] {
+    if (!offersNativeRowRetry(item)) return [];
+    const lines = [wrapRow(nativeRowRecoveryWords(item).affordance, cols)];
+    // A collapsed card draws no activity rows, so the failure reason this action
+    // acts on gets its OWN bounded row: a narrow pane may truncate either row,
+    // but the action label can never consume the reason.
+    const reason = this.collapsedItemIds.has(item.id) ? rowFailureReason(item) : undefined;
+    if (reason !== undefined) {
+      lines.push(item.unavailable === true
+        ? renderNativeRestoreFailure(reason, cols, "  ")
+        : wrapRow(`  ${sanitizeBounded(reason, ACTIVITY_INPUT_MAX_CODEPOINTS)}`, cols));
+    }
+    return lines;
   }
 
   /**
@@ -17219,9 +17586,25 @@ export class SidebarController {
     // actions it deliberately does not act on, so the operator always sees what
     // the keys in front of them do. Nothing else about the pane changes.
     const moveHints = this.sessionMoveMode;
-    const noticeLines = this.noticeError === undefined
+    let noticeLines = this.noticeError === undefined
       ? []
       : wrapHintLines([`! ${this.noticeError}`], cols);
+    // #912: a notice that cannot be word-wrapped at this width (a single word
+    // wider than the pane) must not hide the flagged Retry card that reported
+    // it. The exception is limited to the notice `failRowResume` set for THIS
+    // highlighted row's Retry: the tag carries that row id and is cleared by any
+    // other notice, so an unrelated notice — a host error, or another row's
+    // failure — keeps its existing fallback exactly. The notice stays in state,
+    // the complete-card requirement below still decides what is drawn, and a
+    // pane that fits nothing is still the truthful too-small message.
+    const retryFailureNotice = this.retryFailureNotice;
+    const highlightedRetryItem = this.currentEntry()?.item;
+    if (noticeLines === undefined && retryFailureNotice !== undefined
+      && highlightedRetryItem !== undefined
+      && offersNativeRowRetry(highlightedRetryItem)
+      && highlightedRetryItem.id === retryFailureNotice.rowId) {
+      noticeLines = [];
+    }
     // The pending-consent band is reserved ABOVE the scrolling list, so a later
     // selected row can never scroll it out of view. It is the same bounded,
     // notification-only presentation as renderPeerAlert: no confirmation
@@ -17287,7 +17670,7 @@ export class SidebarController {
     if (footerLines === undefined || noticeLines === undefined || visibleWidth(header) > cols) {
       return this.renderRosterTooSmall(cols, rows);
     }
-    const listRows = rows - 1 - alertLines.length - noticeLines.length - footerLines.length;
+    let listRows = rows - 1 - alertLines.length - noticeLines.length - footerLines.length;
     // The entries THIS render draws: the committed order with at most one
     // unfinished move applied as a pure projection. The committed list, Main's
     // order view, and every action identity stay untouched by it.
@@ -17310,6 +17693,19 @@ export class SidebarController {
       : undefined;
     const selectedIndex = rosterEntries.findIndex((entry) => entry.key === this.selectedEntryKey);
     const selectedHeight = selectedIndex >= 0 ? this.entryHeight(rosterEntries[selectedIndex]) : 1;
+    // #912: a flagged Retry card the pane already showed keeps its place when a
+    // bounded notice arrives after activation. When dropping ONLY that separate
+    // notice is what makes the COMPLETE card fit, the card — with its on-row
+    // affordance and reason — wins, and the notice is retained in state so it
+    // renders on the next frame that has room for both. Unflagged cards, the
+    // alert band, the footer, and the whole-card activation guard below are all
+    // unchanged: this never authorizes acting on a clipped card.
+    const selectedItem = rosterEntries[selectedIndex]?.item;
+    if (selectedItem !== undefined && offersNativeRowRetry(selectedItem)
+      && listRows < selectedHeight && listRows + noticeLines.length >= selectedHeight) {
+      listRows += noticeLines.length;
+      noticeLines = [];
+    }
     // At least one entry row is required, and the highlighted entry (a local
     // card is 3 or 5 rows, a remote card 4 or 6) must fit completely: a picker whose selected target is
     // invisible or clipped would let Enter act on something not shown.
@@ -17637,11 +18033,23 @@ export class SidebarController {
       if (callback !== undefined) lines.push(callback);
       if (!this.collapsedItemIds.has(item.id)) {
         const activity = renderActivityLines(item.activity, cols);
+        // #912: the flagged restore's first failure row gets the same width-aware
+        // formatting as the collapsed card, in place and without changing height.
+        const restoreReason = item.unavailable === true && offersNativeRowRetry(item)
+          ? rowFailureReason(item)
+          : undefined;
+        if (restoreReason !== undefined && activity.length > 0) {
+          activity[0] = renderNativeRestoreFailure(restoreReason, cols, "    ");
+        }
         while (activity.length < ACTIVITY_LINES_MAX) {
           activity.push(wrapRow("", cols));
         }
         lines.push(...activity);
       }
+      // The dedicated affordance is the card's last row (with the failure reason
+      // as its own row when the card is collapsed), and it never replaces
+      // another row.
+      lines.push(...this.cardRetryLines(item, cols));
       return lines;
     }
     if (entry.kind === "remote") {

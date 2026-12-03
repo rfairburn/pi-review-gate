@@ -234,6 +234,8 @@ export interface NativeMcpStdioSessionOptions {
   serverInfo: { name: string; version: string };
   /** Optional server instructions returned from `initialize`. */
   instructions?: string;
+  /** The endpoint can recover and notify an initialized client to refresh its catalog. */
+  toolsListChanged?: true;
   limits?: Partial<NativeMcpStdioLimits>;
 }
 
@@ -421,6 +423,7 @@ class FrameQueue {
  * owner observes {@link closed} and decides process teardown.
  */
 export class NativeMcpStdioSession {
+  private readonly toolsListChanged: boolean;
   /** Settles once with the first close reason. */
   readonly closed: Promise<NativeMcpStdioCloseReason>;
   private readonly input: Readable;
@@ -451,6 +454,7 @@ export class NativeMcpStdioSession {
     }
     if (!validServerInfo(options.serverInfo)) throw new Error("native MCP stdio session requires serverInfo name and version");
     if (options.instructions !== undefined && typeof options.instructions !== "string") throw new Error("instructions must be a string");
+    this.toolsListChanged = options.toolsListChanged === true;
     this.limits = resolveLimits(options.limits);
     this.input = options.input;
     this.output = options.output;
@@ -475,6 +479,13 @@ export class NativeMcpStdioSession {
   /** Delegated requests whose endpoint call has not settled (including client-cancelled ones). */
   get inFlightCount(): number {
     return this.inFlight.size;
+  }
+
+  /** Advisory catalog refresh for an initialized client. */
+  notifyToolsChanged(): void {
+    if (this.toolsListChanged && this.phaseValue === "ready") {
+      this.send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    }
   }
 
   /** Closes the session: aborts in-flight endpoint calls, stops reading, and writes nothing further. */
@@ -722,7 +733,7 @@ export class NativeMcpStdioSession {
   private initializeResult(protocolVersion: string): Record<string, unknown> {
     return {
       protocolVersion,
-      capabilities: { tools: { listChanged: false } },
+      capabilities: { tools: { listChanged: this.toolsListChanged } },
       serverInfo: { ...this.serverInfo },
       ...(this.instructions !== undefined ? { instructions: this.instructions } : {}),
     };

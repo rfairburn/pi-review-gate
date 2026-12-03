@@ -173,8 +173,9 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
 
   let handle: FileHandle | undefined;
   try {
-    // No-follow: a swapped symlink is refused at open (ELOOP), not read through.
-    handle = await fsPromises.open(options.path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    // Do not follow a swapped symlink or wait on a swapped FIFO before stat.
+    handle = await fsPromises.open(options.path,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     const stats = await handle.stat();
     if (!stats.isFile()) return fail("not-a-regular-file");
     const identity: NativeJsonlFileIdentity = { dev: stats.dev, ino: stats.ino };

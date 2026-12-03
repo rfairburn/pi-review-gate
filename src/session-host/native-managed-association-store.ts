@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   close, constants as fsConstants, fstatSync, fsync, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeFile,
 } from "node:fs";
-import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -10,7 +10,7 @@ import { canonicalStableJson } from "../canonical-json";
 import type { ExecutionAssociationsSnapshot, PersistedConflictGate } from "../session-state";
 import type { ReattachmentBundle } from "../execution/operation-record";
 import { isNativeConversationId } from "./native-conversation";
-import { isValidRosterWorkspace } from "./roster-store";
+import { MAX_ROSTER_ENTRIES, isValidRosterWorkspace } from "./roster-store";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
 /**
@@ -70,9 +70,16 @@ import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
  *   timestamp tick is invisible on coarse-timestamp filesystems.
  *   Cross-process exclusivity comes from host ownership of the state root.
  *
+ * Removed roster slots (#912): {@link pruneNativeManagedAssociations} unlinks
+ * only valid, digest-matching owner documents whose slot is absent from a
+ * caller-supplied, positively read roster snapshot, rechecking the caller's
+ * authority proof immediately before each unlink. Every conversation of a
+ * retained slot, and every malformed, foreign or non-document entry, is kept.
+ *
  * Out of scope here by design: saved Review Gate settings, controller/roster
- * schemas, permission policy, cleanup or garbage collection of retired owners'
- * files, callbacks, and production startup activation.
+ * schemas, permission policy, any other retention policy for retired owners'
+ * files (for example earlier conversations of a retained slot), callbacks, and
+ * production startup activation.
  */
 
 /** Subdirectory of the trusted host state root that holds one file per owner. */
@@ -254,9 +261,21 @@ export function writeNativeManagedAssociations(
   if (copied === "invalid") return Promise.resolve({ status: "refused", reason: "invalid-associations" });
   if (copied === "oversized") return Promise.resolve({ status: "refused", reason: "oversized" });
   const key = typeof stateRoot === "string" ? nativeManagedAssociationPath(stateRoot, exactOwner) : "";
+  return serializedOnPath(
+    key,
+    () => writeSerialized(stateRoot, exactOwner, copied, hooks),
+    (): NativeManagedAssociationWriteResult => ({ status: "failed", reason: "publication-failed" }),
+  );
+}
+
+/**
+ * In-process serialization of every mutation (save or prune) of one owner
+ * file, in invocation order. A throw resolves through `onError`, so one failed
+ * operation never stalls the queue.
+ */
+function serializedOnPath<T>(key: string, run: () => Promise<T>, onError: () => T): Promise<T> {
   const previous = writeTails.get(key) ?? Promise.resolve();
-  const operation = previous.then(() => writeSerialized(stateRoot, exactOwner, copied, hooks))
-    .catch((): NativeManagedAssociationWriteResult => ({ status: "failed", reason: "publication-failed" }));
+  const operation = previous.then(run).catch(onError);
   const tail = operation.then(() => undefined);
   writeTails.set(key, tail);
   return operation.finally(() => {
@@ -380,6 +399,262 @@ async function writeSerialized(
   return { status: "published", revision };
 }
 
+export type NativeManagedAssociationPruneRefusal =
+  /** `retainedSlotIds` was not an iterable of at most MAX_ROSTER_ENTRIES strings. */
+  | "invalid-retained-slots"
+  | "invalid-state-root"
+  /** The store directory is a symlink or not a directory. */
+  | "unsafe-path"
+  /** The store directory could not be inspected or listed. */
+  | "unreadable"
+  /** The state root or store directory was replaced while the prune ran. */
+  | "changed-while-reading";
+
+/**
+ * Outcome of {@link pruneNativeManagedAssociations}. Every variant reports how
+ * many orphan documents were actually unlinked before it returned.
+ */
+export type NativeManagedAssociationPruneResult =
+  /**
+   * Every association document was examined. `retained` counts valid documents
+   * of retained slots (any conversation); `preserved` counts association-named
+   * entries left in place because they were not a valid, digest-matching,
+   * still-identical owned document (malformed, foreign, unsafe, raced or
+   * unreadable). Entries without an association document name are ignored and
+   * never counted.
+   */
+  | { readonly status: "completed"; readonly removed: number; readonly retained: number; readonly preserved: number }
+  /** `stillCurrent` returned false (or threw); nothing further was unlinked. */
+  | { readonly status: "stale"; readonly removed: number }
+  /** The prune stopped without examining (further) documents. */
+  | { readonly status: "refused"; readonly reason: NativeManagedAssociationPruneRefusal; readonly removed: number };
+
+/** Test-only fault injection for prunes; production callers never pass hooks. */
+export interface NativeManagedAssociationPruneHooks {
+  /** Runs after the store directory is listed, before any document is examined. */
+  readonly afterListing?: () => void | Promise<void>;
+  /** Runs synchronously after an orphan is validated and pinned, before its reread. */
+  readonly afterOrphanRead?: (path: string) => void;
+  /**
+   * Runs for each orphan after its identity and bytes were re-verified, before
+   * the final synchronous checks (`stillCurrent`, then directories and entry
+   * stamp) and the unlink.
+   */
+  readonly beforeUnlink?: (path: string) => void | Promise<void>;
+  /** Reports whether the post-removal directory fsync ran on the verified directory. */
+  readonly afterDirectorySync?: (synced: boolean) => void;
+}
+
+/** Name of one owner document: the hex owner digest plus `.json`. */
+const OWNER_DOCUMENT_NAME = /^[0-9a-f]{64}\.json$/;
+
+/**
+ * Remove the association documents of roster slots that no longer exist (#912).
+ *
+ * The caller (the host) passes the slot IDs of a roster snapshot it has
+ * positively read or committed — never a missing or unreadable roster — and an
+ * optional `stillCurrent` proof that this snapshot is still the authoritative
+ * roster. Membership is the ONLY retention input: every conversation's
+ * document under a retained slot is kept, whatever its backend, conversation or
+ * workspace.
+ *
+ * A file is unlinked only when ALL of these hold:
+ * - its name is exactly `<64 hex>.json` (staging files and every other entry
+ *   are never examined or touched);
+ * - it is a regular, non-symlink file whose bytes form a fully valid document
+ *   (format, version, keys, owner, associations, integrity) — malformed,
+ *   unsupported, tampered or oversized files are preserved;
+ * - its name is the digest of the document's own owner key, so a copied or
+ *   foreign document is preserved;
+ * - the owner's slot is absent from `retainedSlotIds`;
+ * - the entry's whole examination (first read, validation, decision and
+ *   descriptor close) runs inside this process's per-owner-file serialization,
+ *   so an in-process save of that file either commits before it starts or
+ *   waits until it ends; the validated inode is kept pinned by an open
+ *   descriptor from the first read until the decision ends (so its inode
+ *   number cannot be recycled), and a fresh bounded read still finds that
+ *   inode with exactly the validated bytes; then, synchronously and without yielding,
+ *   `stillCurrent()` is true, and only after it both directories are still the
+ *   validated ones and the entry still has that identity, size and timestamps,
+ *   immediately before `unlinkSync` (no caller code runs in between).
+ *
+ * Nothing is ever renamed, replaced or created. A false (or throwing)
+ * `stillCurrent` stops the prune before the next unlink with `stale`. As with
+ * saves, this is not a portable compare-and-delete: an uncooperative process
+ * can still race the final syscalls; cross-process exclusivity comes from host
+ * ownership of the state root.
+ */
+export async function pruneNativeManagedAssociations(
+  stateRoot: string,
+  retainedSlotIds: Iterable<string>,
+  stillCurrent: () => boolean = () => true,
+  hooks: NativeManagedAssociationPruneHooks = {},
+): Promise<NativeManagedAssociationPruneResult> {
+  // Copied synchronously before the first await: later caller mutation of the
+  // membership can never widen what is removed.
+  const retained = copyRetainedSlotIds(retainedSlotIds);
+  let removed = 0;
+  const refused = (reason: NativeManagedAssociationPruneRefusal): NativeManagedAssociationPruneResult =>
+    ({ status: "refused", reason, removed });
+  if (retained === undefined) return refused("invalid-retained-slots");
+  const current = (): boolean => {
+    try {
+      return stillCurrent() === true;
+    } catch {
+      return false;
+    }
+  };
+  if (!current()) return { status: "stale", removed };
+  const rootIdentity = await stateRootIdentity(stateRoot);
+  if (rootIdentity === undefined) return refused("invalid-state-root");
+  const directory = join(stateRoot, NATIVE_MANAGED_ASSOCIATIONS_DIRNAME);
+  let directoryIdentity: FileIdentity;
+  try {
+    const stats = await lstat(directory, { bigint: true });
+    if (stats.isSymbolicLink() || !stats.isDirectory()) return refused("unsafe-path");
+    directoryIdentity = { dev: stats.dev, ino: stats.ino };
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") return refused("unreadable");
+    // No store directory: nothing to prune, and nothing is created.
+    return await sameDirectory(stateRoot, rootIdentity)
+      ? { status: "completed", removed, retained: 0, preserved: 0 }
+      : refused("changed-while-reading");
+  }
+  const inOriginalDirectoriesNow = (): boolean => sameDirectoryNow(stateRoot, rootIdentity)
+    && sameDirectoryNow(directory, directoryIdentity);
+  let names: string[];
+  try {
+    names = (await readdir(directory)).filter((name) => OWNER_DOCUMENT_NAME.test(name)).sort();
+  } catch {
+    return refused("unreadable");
+  }
+  if (!inOriginalDirectoriesNow()) return refused("changed-while-reading");
+  await hooks.afterListing?.();
+
+  let retainedCount = 0;
+  let preserved = 0;
+  for (const name of names) {
+    if (!current()) return { status: "stale", removed };
+    if (!inOriginalDirectoriesNow()) return refused("changed-while-reading");
+    const path = join(directory, name);
+    // The whole examination of this entry runs inside the same per-path queue
+    // that saves use (`path` is exactly the owner path a save of a matching
+    // owner uses as its key). A save already in flight therefore commits
+    // before this entry is opened, and the pinned descriptor never overlaps a
+    // save's rename of the same destination (Windows can refuse to replace an
+    // open file). While the queue is held, the validated inode stays pinned by
+    // the first read's open descriptor until the decision ends, so no
+    // replacement can reuse its inode number and pass the identity checks as
+    // "the same file".
+    const outcome = await serializedOnPath<OrphanRemoval | "retained">(
+      path,
+      async () => {
+        if (!current()) return "stale";
+        if (!inOriginalDirectoriesNow()) return "changed";
+        const read = await readRegularFileBounded(path, true);
+        if (read.status === "absent") return "gone";
+        if (read.status !== "read") return "preserved";
+        try {
+          const document = validateDocument(read.text);
+          if (typeof document === "string" || `${ownerDigest(document.owner)}.json` !== name) return "preserved";
+          if (retained.has(document.owner.slotId)) return "retained";
+          try {
+            hooks.afterOrphanRead?.(path);
+          } catch {
+            // Test hook only; never changes the outcome.
+          }
+          return await removeVerifiedOrphan(path, read.identity, read.bytes, inOriginalDirectoriesNow, current, hooks);
+        } finally {
+          await read.pinned.close().catch(() => undefined);
+        }
+      },
+      () => "preserved",
+    );
+    if (outcome === "retained") retainedCount += 1;
+    else if (outcome === "removed") removed += 1;
+    else if (outcome === "stale") return { status: "stale", removed };
+    else if (outcome === "changed") return refused("changed-while-reading");
+    else if (outcome === "preserved") preserved += 1;
+  }
+  if (removed > 0) {
+    const synced = inOriginalDirectoriesNow() && await syncVerifiedDirectory(directory, directoryIdentity);
+    try {
+      hooks.afterDirectorySync?.(synced);
+    } catch {
+      // The removals already committed.
+    }
+  }
+  if (!await sameDirectory(stateRoot, rootIdentity) || !await sameDirectory(directory, directoryIdentity)) {
+    return refused("changed-while-reading");
+  }
+  return { status: "completed", removed, retained: retainedCount, preserved };
+}
+
+type OrphanRemoval = "removed" | "gone" | "preserved" | "stale" | "changed";
+
+/**
+ * Unlink one validated orphan only if it is still exactly the validated file.
+ * Runs inside the owner file's serialization queue.
+ */
+async function removeVerifiedOrphan(
+  path: string,
+  validated: FileStamp,
+  validatedBytes: Buffer,
+  inOriginalDirectoriesNow: () => boolean,
+  current: () => boolean,
+  hooks: NativeManagedAssociationPruneHooks,
+): Promise<OrphanRemoval> {
+  const reread = await readRegularFileBounded(path);
+  if (reread.status === "absent") return "gone";
+  if (reread.status !== "read" || reread.identity.dev !== validated.dev || reread.identity.ino !== validated.ino
+    || !reread.bytes.equals(validatedBytes)) {
+    return "preserved";
+  }
+  await hooks.beforeUnlink?.(path);
+  // No await from here to the unlink. The caller's authority proof runs FIRST,
+  // so no caller code can run between the final path checks and the unlink:
+  // both directories and the entry are verified after it, immediately before
+  // `unlinkSync`.
+  if (!current()) return "stale";
+  if (!inOriginalDirectoriesNow()) return "changed";
+  if (!sameFileAtCommit(path, reread.identity)) return entryAbsentNow(path) ? "gone" : "preserved";
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    return errorCode(error) === "ENOENT" ? "gone" : "preserved";
+  }
+  return "removed";
+}
+
+function entryAbsentNow(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return errorCode(error) === "ENOENT";
+  }
+}
+
+/** Detached membership copy, or undefined when it is not a bounded iterable of strings. */
+function copyRetainedSlotIds(value: unknown): ReadonlySet<string> | undefined {
+  if (typeof value === "string" || value === null || typeof value !== "object"
+    || typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== "function") {
+    return undefined;
+  }
+  const copied = new Set<string>();
+  let count = 0;
+  try {
+    for (const slotId of value as Iterable<unknown>) {
+      count += 1;
+      if (count > MAX_ROSTER_ENTRIES || typeof slotId !== "string") return undefined;
+      copied.add(slotId);
+    }
+  } catch {
+    return undefined;
+  }
+  return copied;
+}
+
 /**
  * Best-effort fsync of the directory this save committed in. The pathname is
  * opened no-follow and non-blocking (a FIFO or symlink swapped in can neither
@@ -497,41 +772,45 @@ async function readExisting(
   // a replaced store directory is unavailable, never absent or another copy.
   if (!await sameDirectory(directory, directoryIdentity)) return { status: "unavailable", reason: "changed-while-reading" };
   if (read.status !== "read") return read;
+  const validated = validateDocument(read.text);
+  if (typeof validated === "string") return { status: "unavailable", reason: validated };
+  if (!sameOwner(validated.owner, owner)) return { status: "unavailable", reason: "owner-mismatch" };
+  return { status: "loaded", document: validated, identity: read.identity, bytes: read.bytes };
+}
+
+/**
+ * Parse and fully validate one document's text: format, version, exact keys,
+ * a valid owner key, strictly copied associations and the integrity digest.
+ * The owner is NOT compared with any expected owner here; callers do that.
+ */
+function validateDocument(documentText: string): PersistedOwnerDocument | NativeManagedAssociationUnavailableReason {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(read.text);
+    parsed = JSON.parse(documentText);
   } catch {
-    return { status: "unavailable", reason: "malformed" };
+    return "malformed";
   }
-  if (!isRecord(parsed) || parsed.format !== NATIVE_MANAGED_ASSOCIATIONS_FORMAT) {
-    return { status: "unavailable", reason: "malformed" };
-  }
-  if (parsed.version !== NATIVE_MANAGED_ASSOCIATIONS_VERSION) return { status: "unavailable", reason: "unsupported-version" };
+  if (!isRecord(parsed) || parsed.format !== NATIVE_MANAGED_ASSOCIATIONS_FORMAT) return "malformed";
+  if (parsed.version !== NATIVE_MANAGED_ASSOCIATIONS_VERSION) return "unsupported-version";
   if (!hasExactKeys(parsed, DOCUMENT_KEYS)
     || !Number.isSafeInteger(parsed.revision) || (parsed.revision as number) <= 0
     || !isValidNativeManagedAssociationOwner(parsed.owner)
     || typeof parsed.savedAt !== "string" || parsed.savedAt.length > 64
     || typeof parsed.integritySha256 !== "string" || !/^[0-9a-f]{64}$/.test(parsed.integritySha256)) {
-    return { status: "unavailable", reason: "malformed" };
+    return "malformed";
   }
   const associations = copyAssociations(parsed.associations, true);
-  if (typeof associations === "string") return { status: "unavailable", reason: "malformed" };
+  if (typeof associations === "string") return "malformed";
   const { integritySha256, ...unsigned } = parsed;
-  if (integritySha256 !== integrityOf(unsigned)) return { status: "unavailable", reason: "integrity-mismatch" };
-  if (!sameOwner(parsed.owner, owner)) return { status: "unavailable", reason: "owner-mismatch" };
+  if (integritySha256 !== integrityOf(unsigned)) return "integrity-mismatch";
   return {
-    status: "loaded",
-    document: {
-      format: NATIVE_MANAGED_ASSOCIATIONS_FORMAT,
-      version: NATIVE_MANAGED_ASSOCIATIONS_VERSION,
-      revision: parsed.revision as number,
-      owner: parsed.owner,
-      savedAt: parsed.savedAt,
-      associations,
-      integritySha256,
-    },
-    identity: read.identity,
-    bytes: read.bytes,
+    format: NATIVE_MANAGED_ASSOCIATIONS_FORMAT,
+    version: NATIVE_MANAGED_ASSOCIATIONS_VERSION,
+    revision: parsed.revision as number,
+    owner: parsed.owner,
+    savedAt: parsed.savedAt,
+    associations,
+    integritySha256,
   };
 }
 
@@ -541,11 +820,9 @@ async function readExisting(
  * and non-blocking where supported, the descriptor must be the inspected file,
  * and growth while reading is detected.
  */
-async function readRegularFileBounded(path: string): Promise<
-  | { readonly status: "read"; readonly text: string; readonly bytes: Buffer; readonly identity: FileStamp }
-  | { readonly status: "absent" }
-  | { readonly status: "unavailable"; readonly reason: NativeManagedAssociationUnavailableReason }
-> {
+async function readRegularFileBounded(path: string, pin?: false): Promise<BoundedRead>;
+async function readRegularFileBounded(path: string, pin: true): Promise<BoundedRead<FileHandle>>;
+async function readRegularFileBounded(path: string, pin = false): Promise<BoundedRead<FileHandle | undefined>> {
   let pre;
   try {
     pre = await lstat(path, { bigint: true });
@@ -560,6 +837,7 @@ async function readRegularFileBounded(path: string): Promise<
   } catch {
     return { status: "unavailable", reason: "unreadable" };
   }
+  let keepOpen = false;
   try {
     const stats = await handle.stat({ bigint: true });
     if (!stats.isFile() || stats.dev !== pre.dev || stats.ino !== pre.ino) return { status: "unavailable", reason: "unsafe-path" };
@@ -578,16 +856,35 @@ async function readRegularFileBounded(path: string): Promise<
     // the writer never emits), so a BOM-prefixed document parses as malformed
     // instead of silently decoding equal to the original.
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    keepOpen = pin;
     return {
       status: "read", text, bytes,
       identity: { dev: stats.dev, ino: stats.ino, size: stats.size, mtimeNs: stats.mtimeNs, ctimeNs: stats.ctimeNs },
+      pinned: pin ? handle : undefined,
     };
   } catch (error) {
     return error instanceof TypeError ? { status: "unavailable", reason: "malformed" } : { status: "unavailable", reason: "unreadable" };
   } finally {
-    await handle.close().catch(() => undefined);
+    if (!keepOpen) await handle.close().catch(() => undefined);
   }
 }
+
+/**
+ * Result of {@link readRegularFileBounded}. With `pin`, a successful read keeps
+ * its descriptor open in `pinned` (the caller must close it): while open, the
+ * inode cannot be freed, so its device/inode number cannot be recycled by a
+ * replacement file.
+ */
+type BoundedRead<Pinned = undefined> =
+  | {
+    readonly status: "read";
+    readonly text: string;
+    readonly bytes: Buffer;
+    readonly identity: FileStamp;
+    readonly pinned: Pinned;
+  }
+  | { readonly status: "absent" }
+  | { readonly status: "unavailable"; readonly reason: NativeManagedAssociationUnavailableReason };
 
 const INVALID = Symbol("invalid");
 const OVERSIZED = Symbol("oversized");

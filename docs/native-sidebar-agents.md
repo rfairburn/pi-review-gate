@@ -294,8 +294,7 @@ boundaries; [Development](development.md) owns verification commands.
   and is **restored automatically** when its exact conversation can be verified —
   see [Restart restoration of native rows](#restart-restoration-of-native-rows).
   A row that cannot be restored comes back as `<Provider> (unavailable)`. It is never
-  restarted as a Pi row, adopted into a live provider process, or bound to an
-  arbitrary recent provider conversation.
+  restarted as a Pi row or bound to an arbitrary recent provider conversation.
 
 ### Restart restoration of native rows
 
@@ -309,6 +308,8 @@ host owns, asked to resume exactly one conversation:
   conversation UUID the row's own run last proved, and the id of the launch target it
   was started with. No executable, argument, environment, or credential is stored. The UUID is the host's private restart identity: it is never a
   Pi conversation id, never shown on a card, and never sent to a paired viewer.
+  A prepared Claude row can also keep an opaque launch id; its private bridge
+  credentials are stored separately, never in the roster.
   Valid legacy roster slots still open; their `displayName` is ignored and is not
   written back. There is no stored native sidebar name. A restored row starts with
   the provider label and can show a name again only from the restored run's own
@@ -336,14 +337,15 @@ host owns, asked to resume exactly one conversation:
   fresh conversation.
 - **What proves it.** The resumed run's own provider must still prove the
   conversation: for Claude Code, that run's own root `SessionStart` resuming exactly
-  that UUID in the recorded workspace; for an owned Codex row, a read-only check of
+  that UUID in the recorded workspace, or the exact live job and managed route
+  described below; for an owned Codex row, a read-only check of
   exactly that thread before the interactive TUI starts and then that TUI's own
   resume of the same thread. Until then the row is an ordinary live row whose status
   stays `unknown`. A later conversation change that the same run's own provider
   positively proves replaces the remembered UUID; a positive loss of the proved
   identity, or a loss of the observer that could follow it, forgets it. An ordinary
   exit or stop keeps the last proved UUID.
-- **Status after a restore.** A restored Claude Code row gets the same launch
+- **Status after a restore.** A newly resumed Claude Code process gets the same launch
   baseline as a fresh row — agent idle, input `none`, `Ready`, and 0 background
   tasks and 0 shells — once, before any new prompt, as soon as **both** of two facts
   hold, in either order: this host activated the new process it launched for the row,
@@ -382,14 +384,31 @@ host owns, asked to resume exactly one conversation:
   until they settle and is removed only by your deliberate Delete. The remembered
   UUID and target, when present, are kept, so the next restart can try again;
   Delete is the only way to forget the row.
-- **What this does not add.** Restoration happens at host startup only. Resuming an
-  exited native row from its card in the same run is still unsupported (see below),
-  and in-pane `/resume` remains the provider's own feature. An owned Codex row does
-  follow its own in-pane `/new`, `/resume`, or `/fork` on the same connection (see
+- **Claude Resume and Retry.** **Resume** on a stopped Claude card and
+  **Retry** on an unavailable Claude card reopen only that card's saved
+  conversation in its original slot; another failure keeps the slot. A genuinely
+  stopped conversation uses the provider's exact `--resume <UUID>`.
+- **Claude Agents-view continuity and live attachment.** These paths are enabled
+  on Linux and macOS, not on Windows. Press **plain Left in Claude Code** to open
+  its Agents view; this is not the Pi sidebar shortcut. On return, Review Gate
+  follows only a provider-verified continuation in the same workspace, keeping
+  the managed owner without retrying work of uncertain outcome. After a host
+  restart, the host can reopen a live Agents-view job only when the provider
+  inventory verifies the exact UUID and workspace, the Claude executable is
+  trusted, and the original launch's Review Gate bridge is verifiable. Exiting
+  the new sidebar attachment does not stop the job. Status comes from the job's
+  foreground observations, not a fresh-launch baseline or inferred background
+  counts. An already-running job with no verifiable bridge is left alone.
+- **What this does not add.** In-pane `/resume` remains the provider's own
+  feature. An owned Codex row does follow its own in-pane `/new`, `/resume`, or
+  `/fork` on the same connection (see
   the owned route below), and a later restart restores the thread it switched to.
-- **Qualification is pending.** This restoration is covered by the repository's
-  component tests with synthetic providers. It has not yet been qualified against a
-  live Claude Code or Codex release, and it is not Windows runtime evidence.
+- **Runtime qualification.** Linux native-client probes exercised Claude
+  Agents-view continuation (2.1.334), live daemon attachment and bridge recovery
+  (2.1.335), and Codex startup recovery with a delayed broker or full connection
+  slots (0.171.0). Hosted Codex recovery includes Windows transport and startup
+  catalog protection, but these probes do not validate macOS or Windows runtime
+  behavior.
 
 ## What the host owns, and what it never infers
 
@@ -445,10 +464,10 @@ host owns, asked to resume exactly one conversation:
 | Native questions | Documented | [`AskUserQuestion`](https://code.claude.com/docs/en/tools-reference) multiple-choice questions **stay open until answered** unless `askUserQuestionTimeout` (`60s`, `5m`, `10m`) is set; permission prompts, including plan approval, never auto-resolve on idle |
 | Cancel | Documented | [`Esc` interrupts the running turn](https://code.claude.com/docs/en/interactive-mode) and keeps a queued draft; `Ctrl+C` interrupts a running operation or clears input |
 | Shutdown | Documented, non-interactive only | `/exit` closes an interactive session. The documented SIGTERM contract (Bash process tree terminated, exit 143) is described for non-interactive runs, so interactive stop and settlement semantics are unverified |
-| Resume | Documented | [`claude -c`, `claude -r` with a session id or name, `/resume`, `--fork-session`, `--session-id <UUID>`](https://code.claude.com/docs/en/sessions); not everything is restored — plan mode only under conditions, and a forked process starts without the earlier session's permission grants. A hosted row passes `--resume <UUID>` only when [restart restoration](#restart-restoration-of-native-rows) resumes its own remembered conversation; it never uses `-c`, a name, or `--fork-session` |
+| Resume | Documented | [`claude -c`, `claude -r` with a session id or name, `/resume`, `--fork-session`, `--session-id <UUID>`](https://code.claude.com/docs/en/sessions); not everything is restored — plan mode only under conditions, and a forked process starts without the earlier session's permission grants. A hosted row resumes its own remembered conversation with `--resume <UUID>` or attaches to that conversation's verified live job; it never uses `-c`, a name, or `--fork-session` to choose it |
 | Native tasks and subagents | Documented in-client and in-process; **Unknown** as an external read | [`--agents` definitions and the `SubagentStart`, `SubagentStop`, `TaskCreated`, `TaskCompleted` hook events](https://code.claude.com/docs/en/hooks) report transitions. Inside a running session a [mod](https://code.claude.com/docs/en/plugins/mods/reference) can take a live census: `$.agent.list()` "returns this session's subagents and teammates, each with a status of `pending`, `running`, `waiting`, `idle`, `completed`, `failed`, or `killed`", where `waiting` and `idle` need Claude Code v2.1.289 or later. [Agent view](https://code.claude.com/docs/en/agent-view) documents that those subagents and teammates are **not** listed as separate rows there, and no read from outside the running provider process is documented |
 | Background shells | Documented in-client; **Unknown** as an external read | [`Ctrl+B`](https://code.claude.com/docs/en/interactive-mode) moves a running Bash command to the background (tmux users press twice); `!` shell mode runs a command directly; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` turns backgrounding off. A tool hook can see a `Bash` call with `run_in_background: true`, but the running set is listed only in-client with `/tasks`, no completion event is documented, no per-change notification is documented, and no external per-session shell count is documented ([Tools reference](https://code.claude.com/docs/en/tools-reference#background-commands), [PreToolUse input](https://code.claude.com/docs/en/hooks#pretooluse-input)) |
-| External current-state read | Documented; **unverified** for a row this host starts | [`claude agents --json [--all]`](https://code.claude.com/docs/en/agent-view) is documented as the way to read session state from outside Claude Code — "every live session, plus background sessions that are still working or blocked even when their process has exited" — where entries carry `cwd`, `kind`, and `startedAt`, and a live entry carries `pid`, `status` (`busy`, `waiting`, `idle`) and, while waiting, `waitingFor` naming the cause (permission prompt, question or MCP input request, sandbox request, open dialog). The same page's agent-view list also says an interactive session open in another terminal does not appear until it is backgrounded, and the documented `state` values cover background sessions, so whether a session this host started in its own PTY is listed at all is **unverified** — not documented as impossible |
+| External current-state read | Used for an exact attached background job; **unverified** for a foreground PTY | [`claude agents --json [--all]`](https://code.claude.com/docs/en/agent-view) is documented as the way to read session state from outside Claude Code — "every live session, plus background sessions that are still working or blocked even when their process has exited" — where entries carry `cwd`, `kind`, and `startedAt`, and a live entry carries `pid`, `status` (`busy`, `waiting`, `idle`) and, while waiting, `waitingFor` naming the cause (permission prompt, question or MCP input request, sandbox request, open dialog). The same page's agent-view list also says an interactive session open in another terminal does not appear until it is backgrounded, and the documented `state` values cover background sessions, so whether a session this host started in its own PTY is listed at all is **unverified** — not documented as impossible |
 | Hooks | Documented; **session-scoped observer hooks are armed per launch** | A large [lifecycle event set](https://code.claude.com/docs/en/hooks) (session, prompt, tool, permission, subagent, task, model switch, compaction, session end) with command, HTTP, MCP-tool, prompt, and subagent handlers, restrictable by managed settings. This host arms a read-only subset of those hooks **for one launch of one row**, through that provider's own per-session configuration channel, and it installs nothing into the operator's settings, plugins, or trust store ([Native status observation](#native-status-observation)). With automatic review of Claude Code rows On, a launch also gets blocking `UserPromptSubmit` and `Stop` hooks in one more review-only `--plugin-dir` ([Automatic review of hosted native sessions](review-workflow.md#automatic-review-of-hosted-native-sessions)) |
 | Mods (in-process observers) | Documented; **not installed or integrated by this host** | [A mod runs inside Claude Code](https://code.claude.com/docs/en/plugins/mods/reference) and follows its own conversation through [events](https://code.claude.com/docs/en/plugins/mods/events) including `turn.start`, `turn.step`, and `turn.complete`, with API namespaces such as `$.agent.list()`, `$.session` (`id`, `cwd`, `model`, `version`, …), and `$.env.get` / `set`. Running in the provider's own process, it needs no second client, which makes it the closest documented native-UI-preserving bridge; `--plugin-dir` and `--settings` are documented as applying to one session only. This project installs no mod and claims nothing about what any operator's own mod reports; the only things it ever passes through `--plugin-dir` are throwaway hooks-only plugins for one launch — the status observer's and, with automatic review On, a review-only one — with no JavaScript mod, MCP server, tool, command, or skill in them |
 | Headless and SDK | Documented, refused for a hosted row | `claude -p` and the Agent SDK drive their own conversation, and a project folder that was never trusted is treated differently there ([permissions](https://code.claude.com/docs/en/permissions)); they are never a substitute for the hosted interactive session, and a configured target that names them is refused |
@@ -1210,6 +1229,16 @@ approvals; the host does not grant preapproval. For example, Claude's
 `--strict-mcp-config` can prevent the host from adding its server. A listed tool
 still requires proof of the current conversation before it can act.
 
+On Linux and macOS, pressing **Left** in Claude Code to enter its own Agents view does
+not spend the hosted launch's Review Gate MCP connection. Claude can start a
+new relay and move the conversation into the background under a new session ID.
+Review Gate follows Claude's recorded continuation of that conversation, not
+an unrelated Agent view session. It keeps the same managed work owner and sends
+new completion and Watch messages to that conversation's current inbox when
+available. Fresh tool calls can use a replacement relay; a call that may
+already have run is not automatically replayed. A missing status update alone
+does not close the MCP registration.
+
 `SubtasksStart` and `SubtasksAdd` use the same managed worker queue, review
 policy, and landing rules as Pi. An `execute` task uses a Git worktree; it can
 land unreviewed when subtask review is off. It does not switch to `inplace`.
@@ -1217,16 +1246,18 @@ land unreviewed when subtask review is off. It does not switch to `inplace`.
 arrived. Recovery tools operate on work owned by that conversation;
 reusing a sidebar row does not transfer old handles. On a supported, proved
 Claude `/clear` or `/resume`, the new conversation regains tool access without
-inheriting the old one's work. A `/resume` back to a conversation the row
-already ran works the same way, except within 15 seconds of leaving it: Claude's
-hooks cannot tell that conversation's new activity from delayed activity of its
-earlier visit, so its tool calls are refused until that window has passed.
-After it, each call still needs fresh hook evidence: a hook that started after
-the window and after the return, never a late-delivered one from the earlier
-visit.
+inheriting the old one's work. On Linux and macOS a fresh tool call needs its own matching
+hook from the current visit, including when you `/resume` back to a previous
+conversation. On other platforms the existing revisit window still applies:
+after 15 seconds, a tool call needs a hook that started after both the window
+and the return, never a late-delivered one from the earlier visit.
 On an owned Codex row, an in-session `/new`, `/resume`, or `/fork` keeps tool
 access too: the new thread's tools work once the host has read that thread and
 matched it to the row's workspace, the same check the row's first thread passed.
+A lost TUI connection does not by itself end the managed owner. A fresh TUI
+connection must prove that it resumed the same thread before tools and callbacks
+can use it again. Events not yet sent may wait briefly for that route; anything
+that might already have been sent is not replayed.
 Until then its tool list is available but its calls are refused. A restored row
 follows its own switches the same way. Codex names the thread on every tool
 call, so only the row's current thread is served. A previous thread, a subagent

@@ -737,6 +737,44 @@ test("the Windows reader consumes through one exclusive claim: concurrent reader
   assert.deepEqual(fs.readdirSync(parent), []);
 });
 
+test("#911: a Windows Claude continuity bootstrap is re-read without any claim or consumption, and the lease removes it", simulated, async () => {
+  const parent = makeScratch();
+  const continuity: NativeMcpBootstrap = { ...bootstrapFor("claude"), claudeContinuity: true };
+  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy(), { bootstrap: continuity })));
+  const { root, bootstrapFile } = outcome.lease;
+  assert.equal(fs.readFileSync(bootstrapFile, "utf8"), encodeNativeMcpBootstrap(continuity), "the canonical continuity record is staged");
+  let claimHookRuns = 0;
+  for (let read = 0; read < 3; read += 1) {
+    const reader = new RecordingWindowsPolicy();
+    const result = readNativeMcpBootstrapFile(bootstrapFile, {
+      platform: "win32",
+      permissions: reader,
+      beforeWindowsClaim: () => { claimHookRuns += 1; },
+    });
+    assert.deepEqual(result, { ok: true, bootstrap: continuity }, `read ${read + 1}`);
+    // The full proof chain still runs before every open.
+    assert.deepEqual(reader.steps(), [
+      ...ancestrySteps(parent),
+      ["assertPrivateDirectory", root],
+      ["assertPrivateFile", bootstrapFile],
+    ]);
+  }
+  assert.equal(claimHookRuns, 0, "a continuity record never enters the exclusive claim");
+  assert.equal(fs.existsSync(`${bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`), false);
+  assert.equal(fs.statSync(bootstrapFile).nlink, 1);
+  // A legacy Claude record staged beside it keeps its one-shot claim consumption.
+  const legacy = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
+  assert.deepEqual(readNativeMcpBootstrapFile(legacy.lease.bootstrapFile, { platform: "win32", permissions: new RecordingWindowsPolicy() }),
+    { ok: true, bootstrap: bootstrapFor("claude") });
+  assert.equal(fs.existsSync(legacy.lease.bootstrapFile), false);
+  await legacy.lease.cleanup();
+  const cleanup = await outcome.lease.cleanup();
+  assert.deepEqual(cleanup.preserved, []);
+  assert.deepEqual(cleanup.absent, []);
+  assert.ok(cleanup.removed.includes(bootstrapFile), "owner-scoped cleanup removes the still-present continuity bootstrap");
+  assert.deepEqual(fs.readdirSync(parent), []);
+});
+
 test("an alternate bootstrap filename contends for the same Windows claim slot", simulated, async () => {
   const parent = makeScratch();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));

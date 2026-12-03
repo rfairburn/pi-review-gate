@@ -78,7 +78,10 @@
  *   request and opens no connection of its own for it. Only a stable numeric
  *   version triple read from the result's `userAgent` is projected (the
  *   process-wide originator and every other field are dropped); an error or an
- *   unreadable version projects the event without a version.
+ *   unreadable version projects the event without a version. It carries
+ *   `correlated: true` only for a genuine, id-correlated success reply on
+ *   well-formed text when the connection carried no client frame at all before
+ *   the genuine initialize (and nothing reused its id).
  * - `thread-candidate` and `turn-work-target` name a WORK TARGET: a thread or
  *   turn that this connection's own successful response named. They are NOT a
  *   root selection, NOT proof of the row's primary session, and NOT a claim that
@@ -86,7 +89,34 @@
  *   can exclude them; nothing here infers a root from the last success. A
  *   resume/fork candidate also carries the request's own original
  *   `params.threadId` as `requestedThreadId`, so a consumer can compare what
- *   was asked for with what the success named; it is an id only.
+ *   was asked for with what the success named; it is an id only. A resume
+ *   candidate also carries the response's closed `thread.status.type` as
+ *   `threadStatus` (the backend's live-resume state at that response).
+ * - `resume-anchor-turn` names the newest turn the backend knew at this
+ *   connection's latest exact native resume: the first turn of the genuine
+ *   TUI's own `desc`, `itemsView: "notLoaded"` `thread/turns/list` page
+ *   requested from exactly that resume's `turnsBackwardsCursor` (compared by
+ *   digest, never parsed), with its closed status. Only the item-free shape
+ *   counts: the resume must carry an empty `thread.turns` list and every turn
+ *   on the page an empty `items` list. It is projected at most once per resume and is a read
+ *   the TUI itself made; the relay originates nothing for it.
+ * - `thread-status` projects a live `thread/status/changed` notification's
+ *   thread id and closed `status.type` (absent when unreadable) only.
+ * - `generation-closed` carries `clientMetadataComplete: true` only when the
+ *   relay can attest that it projected the whole generation: the tap stayed
+ *   enabled with no metadata-unavailable notice of any scope, the genuine
+ *   initialize came first with no earlier request, the TUI's close signal came
+ *   first (its WebSocket Close frame or EOF before any backend Close frame or
+ *   EOF), both readable sides reached orderly EOF and both sockets' writes
+ *   drained (no socket error, relay stop, handshake failure, or teardown
+ *   before the peer's own close, which is awaited only briefly), both
+ *   scanners stopped at a frame boundary, and every request in either
+ *   direction was answered (and nothing scanned was dropped unforwarded). It
+ *   is an attestation about this relay's own view, never a provider fact. A
+ *   close where scanned bytes may never have reached their peer (dropped
+ *   because the destination no longer accepted writes, a failed write, or a
+ *   write still undrained at teardown) carries `forwardingIncomplete: true`
+ *   instead.
  * - `input-request` / `input-response` cover only the allowlisted human-input
  *   and approval methods. Other backend requests (a clock read, a tool call,
  *   an auth refresh, any future method) are forwarded untouched and are never
@@ -213,6 +243,11 @@ export const NATIVE_CODEX_TUI_RELAY_MIN_METADATA_MESSAGE_BYTES = 1_024;
 
 /** Bounded pending correlation windows, per connection generation. */
 export const NATIVE_CODEX_TUI_RELAY_MAX_PENDING_TUI_REQUESTS = 64;
+/**
+ * Bound on waiting for the peer's own orderly close after one side closed, and
+ * only while that close could still attest complete client metadata.
+ */
+export const NATIVE_CODEX_TUI_RELAY_CLOSE_ATTESTATION_WAIT_MS = 500;
 export const NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS = 32;
 
 /** Provider ids are short; a longer one is not projected. */
@@ -332,6 +367,22 @@ export const NATIVE_CODEX_TUI_RELAY_HELPER_REQUEST_ID_PREFIXES: readonly string[
   "temporary-structured-",
 ]);
 
+/** Bounded length of a resume `turnsBackwardsCursor` the tap will digest. */
+const MAX_RESUME_ANCHOR_CURSOR_CHARS = 8 * 1024;
+
+const THREAD_STATUSES: ReadonlySet<string> = new Set<NativeCodexTuiRelayThreadStatus>([
+  "idle", "active", "notLoaded", "systemError",
+]);
+const TURN_STATUSES: ReadonlySet<string> = new Set<NativeCodexTuiRelayTurnStatus>([
+  "completed", "interrupted", "failed", "inProgress",
+]);
+
+/** Digest of an opaque cursor: compared for equality only, never parsed or retained raw. */
+function cursorDigest(cursor: unknown): string | null {
+  if (typeof cursor !== "string" || cursor.length === 0 || cursor.length > MAX_RESUME_ANCHOR_CURSOR_CHARS) return null;
+  return createHash("sha256").update(cursor, "utf8").digest("hex");
+}
+
 /** Methods whose successful responses are projected. Everything else passes. */
 const PROJECTED_TUI_REQUEST_METHODS: ReadonlyMap<string, PendingTuiRequestOrigin> = new Map([
   ["thread/start", "thread-start"],
@@ -421,7 +472,7 @@ export type NativeCodexTuiRelayInputRequestMethod =
   | "mcpServer/elicitation/request";
 
 /** The four projected request shapes; `turn-start` is not a thread origin. */
-type PendingTuiRequestOrigin = NativeCodexTuiRelayThreadOrigin | "turn-start";
+type PendingTuiRequestOrigin = NativeCodexTuiRelayThreadOrigin | "turn-start" | "resume-anchor-list";
 
 /**
  * `native-helper` marks a request id with a known native helper prefix. It is a
@@ -455,6 +506,14 @@ export interface NativeCodexTuiRelayGenuineInitializeEvent extends NativeCodexTu
 export interface NativeCodexTuiRelayBackendInitializeEvent extends NativeCodexTuiRelayEventBase {
   readonly kind: "backend-initialize";
   readonly backendVersion?: string;
+  /**
+   * Present (only ever `true`) when this answer is the backend's genuine success
+   * reply to the genuine initialize, correlated by its id, on well-formed text,
+   * and the connection carried NO client frame of any kind (request,
+   * notification, reply, or unreadable bytes) before that initialize, nor any
+   * later request reusing its id. Independent of whether a version was readable.
+   */
+  readonly correlated?: true;
 }
 
 /**
@@ -476,6 +535,53 @@ export interface NativeCodexTuiRelayThreadCandidateEvent extends NativeCodexTuiR
   readonly requestedThreadId?: string;
   readonly parentThreadId?: string;
   readonly ephemeral?: boolean;
+  /**
+   * For `thread-resume` only: the closed `thread.status.type` the backend
+   * reported in this exact successful resume response (its live-resume state
+   * at that moment), or absent when it was missing or unrecognized. A closed
+   * enum only; `activeFlags` and every other status field are not projected.
+   */
+  readonly threadStatus?: NativeCodexTuiRelayThreadStatus;
+}
+
+/** Closed provider thread status discriminator (`thread.status.type`). */
+export type NativeCodexTuiRelayThreadStatus = "idle" | "active" | "notLoaded" | "systemError";
+
+/** Closed provider turn status (`Turn.status`). */
+export type NativeCodexTuiRelayTurnStatus = "completed" | "interrupted" | "failed" | "inProgress";
+
+/**
+ * The resume anchor's latest turn: this connection's own successful native
+ * `thread/turns/list` whose request asked for `sortDirection: "desc"` from
+ * EXACTLY the `turnsBackwardsCursor` the backend returned in this connection's
+ * latest successful exact, non-helper `thread/resume` of the same thread. The
+ * provider documents that this first page includes the turn the cursor
+ * identifies, and the genuine 0.171 TUI's reconnect issues exactly this request
+ * right after its `excludeTurns` resume, so the page's FIRST turn is the
+ * newest turn the backend knew at that resume. Only that turn's id and closed
+ * status are projected (never items, text, or another turn), at most once per
+ * resume. The relay compares the cursor by digest only and never parses it.
+ * Only the item-free shape counts: a resume whose `thread.turns` is not an
+ * empty list, a list request without `itemsView: "notLoaded"`, or a page with
+ * any turn carrying an item projects nothing.
+ */
+export interface NativeCodexTuiRelayResumeAnchorTurnEvent extends NativeCodexTuiRelayEventBase {
+  readonly kind: "resume-anchor-turn";
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly status: NativeCodexTuiRelayTurnStatus;
+}
+
+/**
+ * A live `thread/status/changed` notification on this connection: the thread
+ * id and the closed `status.type` only, or no status when it was missing or
+ * unrecognized (a gap a consumer must not read as idle). `activeFlags` and
+ * every other field are not projected; the RPC lane keeps authority over them.
+ */
+export interface NativeCodexTuiRelayThreadStatusEvent extends NativeCodexTuiRelayEventBase {
+  readonly kind: "thread-status";
+  readonly threadId?: string;
+  readonly status?: NativeCodexTuiRelayThreadStatus;
 }
 
 /**
@@ -489,9 +595,9 @@ export interface NativeCodexTuiRelayTurnWorkTargetEvent extends NativeCodexTuiRe
   readonly turnId: string;
   /**
    * Request-order evidence (#682): the `sequence` of the last event this
-   * generation emitted BEFORE the correlated `turn/start` request frame was
-   * observed (0 when none). Any event with a greater sequence was observed
-   * after the request, whatever order the replies arrive in. The relay always
+   * generation emitted through the correlated `turn/start` request's own input
+   * projection (0 when none). Any event with a greater sequence is from a
+   * later frame, whatever order the replies arrive in. The relay always
    * supplies it; a consumer treats its absence as order not proven.
    */
   readonly requestAfterSequence?: number;
@@ -666,6 +772,26 @@ export interface NativeCodexTuiRelayMetadataUnavailableEvent extends NativeCodex
 export interface NativeCodexTuiRelayGenerationClosedEvent extends NativeCodexTuiRelayEventBase {
   readonly kind: "generation-closed";
   readonly reason: NativeCodexTuiRelayGenerationCloseReason;
+  /**
+   * Present (and only ever `true`) when this relay can attest that it projected
+   * the generation's COMPLETE client metadata through to its end: the tap
+   * stayed enabled with no metadata loss of any scope, the genuine initialize
+   * was observed first, the TUI's close signal came first (its WebSocket Close
+   * frame or EOF before any backend Close frame or EOF), BOTH readable sides
+   * reached orderly EOF and BOTH sockets' writes drained (no socket error,
+   * relay stop, handshake failure, or early teardown), both
+   * frame scanners stopped at a frame boundary, and no request in either
+   * direction was left unanswered. It names nothing and carries no payload.
+   */
+  readonly clientMetadataComplete?: true;
+  /**
+   * Present (only ever `true`) when some scanned bytes may never have reached
+   * their peer: they arrived after their destination stopped accepting writes,
+   * their write failed, or they were still buffered (undrained) when the
+   * generation was torn down. No idle or empty-queue evidence may be carried
+   * across this close; stop evidence they carried still counts.
+   */
+  readonly forwardingIncomplete?: true;
 }
 
 /** The complete closed metadata surface. There is no raw-frame callback. */
@@ -673,6 +799,8 @@ export type NativeCodexTuiRelayMetadataEvent =
   | NativeCodexTuiRelayGenuineInitializeEvent
   | NativeCodexTuiRelayBackendInitializeEvent
   | NativeCodexTuiRelayThreadCandidateEvent
+  | NativeCodexTuiRelayResumeAnchorTurnEvent
+  | NativeCodexTuiRelayThreadStatusEvent
   | NativeCodexTuiRelayTurnWorkTargetEvent
   | NativeCodexTuiRelayInputRequestEvent
   | NativeCodexTuiRelayInputResponseEvent
@@ -2023,6 +2151,8 @@ class WebSocketFrameScanner {
    */
   #messageNonMinimalLength = false;
   #disabled = false;
+  /** Close completeness only: a complete WebSocket Close control frame was scanned. */
+  #closeFrameSeen = false;
 
   constructor(
     expectMasked: boolean,
@@ -2037,6 +2167,16 @@ class WebSocketFrameScanner {
     this.#budgetBytes = budgetBytes;
     this.#onMessage = onMessage;
     this.#onUnavailable = onUnavailable;
+  }
+
+  /** Close completeness only: whether this direction already sent its WebSocket Close frame. */
+  closeFrameSeen(): boolean {
+    return this.#closeFrameSeen;
+  }
+
+  /** Close completeness only: still projecting, and no frame or message is part-read. */
+  atFrameBoundary(): boolean {
+    return !this.#disabled && this.#headerLength === 0 && this.#frame === null && this.#activeOpcode === 0;
   }
 
   /** Stop projecting; the caller keeps copying bytes unchanged. */
@@ -2186,6 +2326,7 @@ class WebSocketFrameScanner {
   }
 
   #completeFrame(frame: ScannedFrame): void {
+    if (frame.opcode === 0x08) this.#closeFrameSeen = true;
     if (frame.opcode > 0x02) return; // Control frames carry no projected metadata.
     if (!frame.fin) return;
 
@@ -2250,9 +2391,24 @@ class MetadataTap {
   /** The private capture edge, or null when this relay was started without one. */
   readonly #rootEdge: ((notice: NativeCodexTuiRelayRootEdgeNotice) => void) | null;
   readonly #pendingTuiRequests = new Map<string, PendingTuiRequest>();
+  /**
+   * The latest successful exact, non-helper `thread/resume` of this generation
+   * whose response carried a readable `turnsBackwardsCursor`: the thread and a
+   * digest of that cursor only. Consumed by the first matching anchored
+   * `thread/turns/list` request, and replaced by any later resume success.
+   */
+  #resumeAnchor: { readonly threadId: string; readonly cursorDigest: string } | null = null;
   /** Monotonic private token for provisional capture windows. Never a wire value. */
   #nextEvidenceToken = 0;
   readonly #pendingInputRequests = new Map<string, NativeCodexTuiRelayInputRequestMethod>();
+  /**
+   * Close completeness only: correlation keys of genuine-generation requests
+   * still awaiting their answer, client to backend and backend to client
+   * (bounded). Any request it cannot key or retain latches `#inFlightUnbounded`.
+   */
+  readonly #inFlightClientRequests = new Set<string>();
+  readonly #inFlightServerRequests = new Set<string>();
+  #inFlightUnbounded = false;
   #genuineInitializeObserved = false;
   /** #682: correlation key of the genuine `initialize` request until its response is seen. */
   #pendingInitializeKey: string | null = null;
@@ -2262,6 +2418,12 @@ class MetadataTap {
    * tap would otherwise credit to the genuine initialize, so no proof is made.
    */
   #clientRequestBeforeGenuine = false;
+  /**
+   * Any decoded or unreadable client frame (request, notification, or reply)
+   * arrived before the genuine initialize. Such a prelude reached the backend
+   * unprojected, so this connection's initialize is never `correlated`.
+   */
+  #clientFrameBeforeGenuine = false;
 
   constructor(
     emit: (event: Record<string, unknown>) => void,
@@ -2280,8 +2442,10 @@ class MetadataTap {
     if (message === null) {
       // #682: an unreadable client frame may be a request reusing any id, so it
       // makes the initialize reply unattributable (before or while pending).
-      if (!this.#genuineInitializeObserved) this.#clientRequestBeforeGenuine = true;
-      else this.#withholdInitializeProof();
+      if (!this.#genuineInitializeObserved) {
+        this.#clientRequestBeforeGenuine = true;
+        this.#clientFrameBeforeGenuine = true;
+      } else this.#withholdInitializeProof();
       // A decoded message this tap cannot read is a coverage loss. It is
       // reported with a fixed, payload-free reason; forwarding is unaffected.
       this.#emit({ kind: "metadata-unavailable", scope: "message", reason: "json-unreadable" });
@@ -2295,9 +2459,12 @@ class MetadataTap {
         if (method === "initialize") this.#handleInitialize(message, isWellFormedText);
         // #682: any other earlier request could own the genuine reply's id.
         if (!this.#genuineInitializeObserved && message.id !== undefined) this.#clientRequestBeforeGenuine = true;
+        if (this.#genuineInitializeObserved) this.#trackInFlight(this.#inFlightClientRequests, message.id);
+        else this.#clientFrameBeforeGenuine = true;
         return;
       }
       if (message.id === undefined) return; // A TUI notification carries no projection.
+      this.#trackInFlight(this.#inFlightClientRequests, message.id);
       // #682: a later client request reusing the pending initialize id makes
       // the eventual reply unattributable.
       const reused = idKeyOf(message.id);
@@ -2305,8 +2472,44 @@ class MetadataTap {
       this.#handleTuiRequest(method, message, isWellFormedText);
       return;
     }
-    if (!this.#genuineInitializeObserved) return;
-    if (message.id !== undefined) this.#handleTuiReply(message);
+    if (!this.#genuineInitializeObserved) {
+      this.#clientFrameBeforeGenuine = true;
+      return;
+    }
+    if (message.id !== undefined) {
+      this.#settleInFlight(this.#inFlightServerRequests, message.id);
+      this.#handleTuiReply(message);
+    }
+  }
+
+  /**
+   * Close completeness only: whether every request of this genuine generation
+   * was answered and nothing before the genuine initialize could have been a
+   * request. Projection loss is tracked by the connection, not here.
+   */
+  quiescent(): boolean {
+    return this.#genuineInitializeObserved && !this.#clientRequestBeforeGenuine && !this.#inFlightUnbounded
+      && this.#inFlightClientRequests.size === 0 && this.#inFlightServerRequests.size === 0;
+  }
+
+  #trackInFlight(requests: Set<string>, id: unknown): void {
+    if (id === undefined) return;
+    const key = idKeyOf(id);
+    if (key === null || this.#inFlightUnbounded) {
+      this.#inFlightUnbounded = true;
+      return;
+    }
+    if (requests.has(key.key) || requests.size >= NATIVE_CODEX_TUI_RELAY_MAX_PENDING_TUI_REQUESTS) {
+      // A reused id or an overflow leaves an answer this tap cannot pair.
+      this.#inFlightUnbounded = true;
+      return;
+    }
+    requests.add(key.key);
+  }
+
+  #settleInFlight(requests: Set<string>, id: unknown): void {
+    const key = idKeyOf(id);
+    if (key !== null) requests.delete(key.key);
   }
 
   observeBackendToClient(text: string, isWellFormedText: () => boolean = () => false): void {
@@ -2329,10 +2532,14 @@ class MetadataTap {
       // before, and the forwarded bytes are untouched.
       if (this.#rootEdge !== null) this.#observeRootEdge(method, message, isWellFormedText);
       if (message.id === undefined) this.#handleServerNotification(method, message);
-      else this.#handleServerRequest(method, message);
+      else {
+        this.#trackInFlight(this.#inFlightServerRequests, message.id);
+        this.#handleServerRequest(method, message);
+      }
       return;
     }
     if (message.id === undefined) return;
+    this.#settleInFlight(this.#inFlightClientRequests, message.id);
     const key = idKeyOf(message.id);
     if (key === null) return;
     if (this.#pendingInitializeKey !== null && key.key === this.#pendingInitializeKey) {
@@ -2343,15 +2550,19 @@ class MetadataTap {
       // Only a valid success envelope (the callback transport's own rules: no
       // `method`, `jsonrpc` absent or exactly "2.0", no `error`) can carry the
       // proof; anything else projects the event without a version.
-      const backendVersion = message.method === undefined
+      const success = message.method === undefined
         && (message.jsonrpc === undefined || message.jsonrpc === "2.0")
         && message.error === undefined
         // The reply's original bytes must be a well-formed text message: a
         // replaced invalid sequence must never survive into a proof.
-        && isWellFormedText()
-        ? readNativeCodexBackendUserAgentVersion(message.result)
-        : null;
-      this.#emit(backendVersion === null ? { kind: "backend-initialize" } : { kind: "backend-initialize", backendVersion });
+        && isWellFormedText();
+      const backendVersion = success ? readNativeCodexBackendUserAgentVersion(message.result) : null;
+      const correlated = success && message.result !== undefined && !this.#clientFrameBeforeGenuine;
+      this.#emit({
+        kind: "backend-initialize",
+        ...(backendVersion === null ? {} : { backendVersion }),
+        ...(correlated ? { correlated: true } : {}),
+      });
       return;
     }
     const pending = this.#pendingTuiRequests.get(key.key);
@@ -2361,6 +2572,27 @@ class MetadataTap {
       // An errored turn/start admits nothing: whatever was held for its window
       // is dropped rather than flushed into a turn that never started.
       this.#resolveEvidenceRequest(pending, null);
+      return;
+    }
+
+    if (pending.origin === "resume-anchor-list") {
+      // Only a genuine success envelope on well-formed text can name the anchor,
+      // and never once any request id was reused or overflowed this
+      // generation's correlation: the reply might answer another request.
+      if (this.#inFlightUnbounded || pending.threadId === null || message.method !== undefined
+        || (message.jsonrpc !== undefined && message.jsonrpc !== "2.0") || !isWellFormedText()) {
+        return;
+      }
+      const data = nestedValue(message.result, ["data"]);
+      // The proof relies on the page having loaded no item at all: a page that
+      // carries any item (a question among them) proves nothing here.
+      if (!Array.isArray(data) || data.length === 0 || !isRecord(data[0])
+        || data.some((turn) => !isRecord(turn) || !Array.isArray(turn.items) || turn.items.length !== 0)) return;
+      const first = data[0];
+      const turnId = typeof first.id === "string" ? readBoundedId(first.id) : null;
+      const status = first.status;
+      if (turnId === null || typeof status !== "string" || !TURN_STATUSES.has(status)) return;
+      this.#emit({ kind: "resume-anchor-turn", threadId: pending.threadId, turnId, status });
       return;
     }
 
@@ -2416,6 +2648,21 @@ class MetadataTap {
     if (parentThreadId !== null) event.parentThreadId = parentThreadId;
     const ephemeral = nestedValue(message.result, ["thread", "ephemeral"]);
     if (typeof ephemeral === "boolean") event.ephemeral = ephemeral;
+    if (pending.origin === "thread-resume") {
+      const status = nestedValue(message.result, ["thread", "status", "type"]);
+      if (typeof status === "string" && THREAD_STATUSES.has(status)) event.threadStatus = status;
+      // Any later resume success replaces the anchor. Only an exact, native
+      // resume on well-formed text with a genuine success envelope keeps one.
+      // Only the item-free (`excludeTurns`) resume shape keeps an anchor.
+      const resumeTurns = nestedValue(message.result, ["thread", "turns"]);
+      const digest = !isHelperRequestId(pending.idText) && pending.threadId === threadId
+        && Array.isArray(resumeTurns) && resumeTurns.length === 0
+        && message.method === undefined && (message.jsonrpc === undefined || message.jsonrpc === "2.0")
+        && isWellFormedText()
+        ? cursorDigest(nestedValue(message.result, ["turnsBackwardsCursor"]))
+        : null;
+      this.#resumeAnchor = digest === null ? null : { threadId, cursorDigest: digest };
+    }
     this.#emit(event);
   }
 
@@ -2469,10 +2716,12 @@ class MetadataTap {
     message: Record<string, unknown>,
     isWellFormedText: () => boolean,
   ): void {
-    // Captured before this frame projects anything, so every event it emits,
-    // and every later one, has a greater sequence.
-    const afterSequence = this.#currentSequence();
     if (MODEL_INPUT_TUI_REQUEST_METHODS.has(method)) this.#handleModelInputRequest(message);
+    // Captured after this request's own input projection only: an accepted
+    // start may clear the uncertainty its own submission projected, but any
+    // later frame's evidence (its own interrupt projection below included)
+    // has a greater sequence.
+    const afterSequence = this.#currentSequence();
     if (method === "turn/interrupt") this.#handleInterruptRequest(message);
     const origin = PROJECTED_TUI_REQUEST_METHODS.get(method);
     const key = idKeyOf(message.id);
@@ -2486,6 +2735,14 @@ class MetadataTap {
       this.#pendingTuiRequests.set(key.key, { ...previous, evidenceToken: null });
     }
     if (method === "initialize") return;
+    if (method === "thread/turns/list") {
+      // Only a well-formed request can be the anchored read.
+      if ((message.jsonrpc === undefined || message.jsonrpc === "2.0")
+        && message.result === undefined && message.error === undefined && isWellFormedText()) {
+        this.#handleTurnsListRequest(key, message, afterSequence);
+      }
+      return;
+    }
     if (origin === undefined) return;
     const params = isRecord(message.params) ? message.params : null;
     const threadId = params === null ? null : readBoundedId(params.threadId);
@@ -2523,6 +2780,38 @@ class MetadataTap {
     if (evidenceToken !== null && threadId !== null) {
       this.#rootEdge?.({ kind: "turn-start-open", token: evidenceToken, threadId });
     }
+  }
+
+  /**
+   * Correlate a client `thread/turns/list` only when it is anchored on this
+   * generation's latest exact resume: the same string thread id, a `desc`
+   * direction, and exactly that resume's cursor (by digest). The anchor is
+   * consumed by the request, so a later list (another page, a refresh, a retry)
+   * never re-reads it. Any other list is forwarded untouched and never tracked.
+   */
+  #handleTurnsListRequest(
+    key: { readonly key: string; readonly text: string },
+    message: Record<string, unknown>,
+    afterSequence: number,
+  ): void {
+    const anchor = this.#resumeAnchor;
+    if (anchor === null || isHelperRequestId(key.text)) return;
+    const params = isRecord(message.params) ? message.params : null;
+    if (params === null || typeof params.threadId !== "string" || params.threadId !== anchor.threadId
+      || params.itemsView !== "notLoaded"
+      || params.sortDirection !== "desc" || cursorDigest(params.cursor) !== anchor.cursorDigest) {
+      return;
+    }
+    this.#resumeAnchor = null;
+    if (this.#pendingTuiRequests.has(key.key)) return;
+    if (this.#pendingTuiRequests.size >= NATIVE_CODEX_TUI_RELAY_MAX_PENDING_TUI_REQUESTS) {
+      const oldest = this.#pendingTuiRequests.keys().next();
+      if (!oldest.done) this.#pendingTuiRequests.delete(oldest.value);
+      this.#onOverflow();
+    }
+    this.#pendingTuiRequests.set(key.key, {
+      origin: "resume-anchor-list", idText: key.text, threadId: anchor.threadId, afterSequence, evidenceToken: null,
+    });
   }
 
   /**
@@ -2638,6 +2927,16 @@ class MetadataTap {
     }
     if (method === "turn/started") {
       this.#handleTurnStarted(message);
+      return;
+    }
+    if (method === "thread/status/changed") {
+      const params = isRecord(message.params) ? message.params : null;
+      const threadId = params === null ? null : readBoundedId(params.threadId);
+      const status = params === null ? undefined : nestedValue(params.status, ["type"]);
+      const event: Record<string, unknown> = { kind: "thread-status" };
+      if (threadId !== null) event.threadId = threadId;
+      if (typeof status === "string" && THREAD_STATUSES.has(status)) event.status = status;
+      this.#emit(event);
       return;
     }
     if (method !== "item/started" && method !== "item/completed") return;
@@ -3367,6 +3666,29 @@ class RelayConnection {
   #clientScanner: WebSocketFrameScanner | null = null;
   #backendScanner: WebSocketFrameScanner | null = null;
   #metadataRetired = false;
+  /** Close completeness only: some metadata-unavailable notice (any scope) was emitted. */
+  #metadataLoss = false;
+  /**
+   * Some scanned bytes may never have reached their destination: dropped
+   * because it no longer accepted writes, failed in the write, or still
+   * buffered (undrained) when this generation was torn down.
+   */
+  #forwardingIncomplete = false;
+  /** Forwarded chunks whose socket write callback has not yet completed. */
+  #pendingForwardWrites = 0;
+  /**
+   * Close completeness only: the side whose close signal came FIRST, ordered
+   * across both directions and both kinds of signal (a scanned WebSocket Close
+   * frame or a readable orderly EOF).
+   */
+  #closeInitiator: "client" | "backend" | undefined;
+  /** Close completeness only: each socket's readable side reached orderly EOF. */
+  #clientEnded = false;
+  #backendEnded = false;
+  /** Close completeness only: either socket reported an error. */
+  #socketError = false;
+  /** Close completeness only: the bounded wait for the peer's own orderly close. */
+  #peerCloseTimer: NodeJS.Timeout | undefined;
 
   constructor(options: {
     readonly hooks: RelayConnectionHooks;
@@ -3395,10 +3717,15 @@ class RelayConnection {
     this.#client.setNoDelay(true);
     this.#client.on("data", (chunk: Buffer) => this.#onClientData(chunk));
     this.#client.on("end", () => {
+      this.#clientEnded = true;
+      this.#closeInitiator ??= "client";
       const backendSocket = this.#backendSocket;
       if (backendSocket !== null && backendSocket.writable) backendSocket.end();
     });
-    this.#client.on("error", () => this.#fail("client-closed"));
+    this.#client.on("error", () => {
+      this.#socketError = true;
+      this.#fail("client-closed");
+    });
     this.#client.on("close", () => this.#onSocketClose(
       this.#client,
       this.#backendSocket,
@@ -3419,9 +3746,14 @@ class RelayConnection {
     backendSocket.on("connect", () => this.#onBackendConnect());
     backendSocket.on("data", (chunk: Buffer) => this.#onBackendData(chunk));
     backendSocket.on("end", () => {
+      this.#backendEnded = true;
+      this.#closeInitiator ??= "backend";
       if (this.#client.writable) this.#client.end();
     });
-    backendSocket.on("error", () => this.#fail("backend-closed"));
+    backendSocket.on("error", () => {
+      this.#socketError = true;
+      this.#fail("backend-closed");
+    });
     backendSocket.on("close", () => {
       this.#hooks.releaseSocket(backendSocket);
       this.#onSocketClose(backendSocket, this.#client, "backend-closed");
@@ -3452,19 +3784,42 @@ class RelayConnection {
       || destination.destroyed
       || destination.writableFinished
     ) {
-      this.#fail(reason);
+      this.#closeAfterPeer(reason, destination);
       return;
     }
     const finish = (): void => {
       destination.removeListener("finish", finish);
       destination.removeListener("close", finish);
-      this.#fail(reason);
+      this.#closeAfterPeer(reason, destination);
     };
     destination.once("finish", finish);
     destination.once("close", finish);
     // The orderly-EOF handler already half-closed the destination when it could;
     // never call `end()` twice, just wait for the queue to drain.
     if (!destination.writableEnded) destination.end();
+  }
+
+  /**
+   * Close now, unless this close could still attest complete client metadata
+   * and only the peer's own orderly close is missing: then wait for the peer's
+   * `close` (its readable EOF and drained writes), bounded by
+   * {@link NATIVE_CODEX_TUI_RELAY_CLOSE_ATTESTATION_WAIT_MS}. Whatever arrives
+   * meanwhile is still scanned; a timeout or anything less closes without the
+   * attestation. A close that could never be attested is not delayed.
+   */
+  #closeAfterPeer(reason: NativeCodexTuiRelayGenerationCloseReason, peer: net.Socket | null): void {
+    if (this.#closed) return;
+    if (peer === null || peer.destroyed || this.#peerCloseTimer !== undefined || !this.#attestableSoFar()) {
+      this.#fail(reason);
+      return;
+    }
+    const done = (): void => {
+      peer.removeListener("close", done);
+      this.#fail(reason);
+    };
+    peer.once("close", done);
+    this.#peerCloseTimer = setTimeout(done, NATIVE_CODEX_TUI_RELAY_CLOSE_ATTESTATION_WAIT_MS);
+    this.#peerCloseTimer.unref?.();
   }
 
   /** Close this generation. Real `close` events still drive settlement. */
@@ -3531,6 +3886,9 @@ class RelayConnection {
       const backendSocket = this.#backendSocket;
       if (backendSocket === null) return;
       this.#clientScanner?.observe(chunk);
+      if (this.#closeInitiator === undefined && this.#clientScanner?.closeFrameSeen() === true) {
+        this.#closeInitiator = "client";
+      }
       this.#hooks.countForwardedBytes("to-backend", chunk.length);
       this.#write(backendSocket, chunk, this.#client);
       return;
@@ -3560,6 +3918,9 @@ class RelayConnection {
     if (this.#closed) return;
     if (this.#phase === "forwarding") {
       this.#backendScanner?.observe(chunk);
+      if (this.#closeInitiator === undefined && this.#backendScanner?.closeFrameSeen() === true) {
+        this.#closeInitiator = "backend";
+      }
       const backendSocket = this.#backendSocket;
       if (backendSocket === null) return;
       this.#hooks.countForwardedBytes("to-client", chunk.length);
@@ -3666,8 +4027,17 @@ class RelayConnection {
   }
 
   #write(destination: net.Socket, chunk: Buffer, source: net.Socket): void {
-    if (destination.destroyed || !destination.writable) return;
-    if (destination.write(chunk)) return;
+    if (destination.destroyed || !destination.writable) {
+      this.#forwardingIncomplete = true;
+      return;
+    }
+    // A successful `write()` is no drain receipt: only its callback is.
+    this.#pendingForwardWrites += 1;
+    const accepted = destination.write(chunk, (error) => {
+      this.#pendingForwardWrites -= 1;
+      if (error) this.#forwardingIncomplete = true;
+    });
+    if (accepted) return;
     source.pause();
     destination.once("drain", () => {
       if (!this.#closed && !source.destroyed) source.resume();
@@ -3676,6 +4046,7 @@ class RelayConnection {
 
   #emit(event: Record<string, unknown>): void {
     if (!this.#tapEnabled) return;
+    if (event.kind === "metadata-unavailable") this.#metadataLoss = true;
     this.#sequence += 1;
     // Frozen: a consumer cannot mutate a delivered projection.
     this.#hooks.deliver(Object.freeze({
@@ -3691,13 +4062,55 @@ class RelayConnection {
     this.#timer = undefined;
   }
 
+  /**
+   * Everything the attestation needs except both sockets' own orderly close:
+   * still forwarding, no socket error, the TUI's close signal first (its
+   * WebSocket Close frame or its EOF, before any backend Close frame or EOF),
+   * and a complete, quiescent projection at a frame boundary in both directions.
+   */
+  #attestableSoFar(): boolean {
+    return this.#phase === "forwarding" && !this.#socketError && this.#closeInitiator === "client"
+      && this.#tapEnabled && !this.#metadataRetired && !this.#metadataLoss
+      && this.#tap !== null && this.#tap.quiescent()
+      && this.#clientScanner !== null && this.#clientScanner.atFrameBoundary()
+      && this.#backendScanner !== null && this.#backendScanner.atFrameBoundary();
+  }
+
+  /**
+   * Whether this generation's close can attest complete client metadata (see
+   * `clientMetadataComplete`): both readable sides reached orderly EOF and both
+   * sockets' writes drained, on top of {@link #attestableSoFar}. Read before any
+   * close state is torn down.
+   */
+  #clientMetadataComplete(reason: NativeCodexTuiRelayGenerationCloseReason): boolean {
+    const backend = this.#backendSocket;
+    return (reason === "client-closed" || reason === "backend-closed") && !this.#forwardingIncomplete
+      && this.#attestableSoFar()
+      && this.#clientEnded && this.#backendEnded && this.#client.readableEnded && this.#client.writableFinished
+      && backend !== null && backend.readableEnded && backend.writableFinished;
+  }
+
   #fail(reason: NativeCodexTuiRelayGenerationCloseReason): void {
     if (this.#closed) return;
+    // A forwarded chunk still undrained at teardown may never arrive.
+    if (this.#pendingForwardWrites !== 0) this.#forwardingIncomplete = true;
+    const complete = this.#clientMetadataComplete(reason);
     this.#closed = true;
     this.#phase = "closed";
     this.#clearTimer();
+    if (this.#peerCloseTimer !== undefined) {
+      clearTimeout(this.#peerCloseTimer);
+      this.#peerCloseTimer = undefined;
+    }
     this.#hooks.clearActive(this);
-    if (this.#tapEnabled) this.#emit({ kind: "generation-closed", reason });
+    if (this.#tapEnabled) {
+      this.#emit({
+        kind: "generation-closed",
+        reason,
+        ...(complete ? { clientMetadataComplete: true } : {}),
+        ...(this.#forwardingIncomplete ? { forwardingIncomplete: true } : {}),
+      });
+    }
     this.#tap = null;
     this.#clientScanner = null;
     this.#backendScanner = null;

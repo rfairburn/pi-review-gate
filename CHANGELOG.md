@@ -15,6 +15,29 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.380]
+
+### Fixed
+
+- **Hosted Claude in Agents view on Linux and macOS (Refs #911):** Pressing Left can move
+  a live conversation to a new Claude process and start new MCP relays. Review
+  Gate keeps the managed owner and its callback route across the continuation,
+  accepts replacement relays for the live launch, and does not replay calls of
+  uncertain outcome. A different conversation does not inherit that work.
+- **Claude sidebar Resume and Retry (Refs #912):** Reopen the exact conversation
+  in its saved slot, including a live Claude job with a verifiable Review Gate
+  bridge on Linux and macOS. Detaching leaves the job running. The card uses
+  live provider status, and a failed restore keeps the slot available for Retry.
+- **Hosted Codex reconnect (Refs #911, #912):** Restore tools, status, and callback
+  access after the TUI proves it rejoined the same owned thread. Do not replay
+  anything of uncertain outcome.
+- **Hosted Codex slow startup (Refs #911, #912):** When the host cannot answer
+  Codex's first tool listing in time, including when all broker connection
+  slots are temporarily full, the relay can answer from the launch's private
+  fixed tool list so Codex keeps the tool server. Calls still wait for the
+  authenticated host and run at most once. Watch is listed only with this
+  launch's verified callback receipt. Claude is unchanged.
+
 ## [0.1.0-dev.379]
 
 ### Tests

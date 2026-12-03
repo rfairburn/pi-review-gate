@@ -1,6 +1,7 @@
-import { realpathSync, statSync } from "node:fs";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { constants as fsConstants, realpathSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { open, readlink, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   assertSingleExecutableName,
   containsControlCharacter,
@@ -19,7 +20,14 @@ import {
   snapshotNativeEnvironment,
   type NativeLaunchDescriptor,
 } from "./launch";
-import { CLAUDE_INBOX_DARWIN_PLATFORM, CLAUDE_INBOX_PROVABLE_PLATFORMS } from "./native-claude-inbox-delivery";
+import { CLAUDE_INBOX_DARWIN_PLATFORM, CLAUDE_INBOX_PROVABLE_PLATFORMS, isClaudeInboxSupportedCliVersion } from "./native-claude-inbox-delivery";
+import type { NativeClaudeHostedRoute } from "./instances";
+import { buildNativeClaudeAttachInvocation, resolveNativeClaudeDaemonAttach } from "./native-claude-daemon-attach";
+import {
+  createNativeClaudeAttachSeed, isNativeClaudeAttachRouteForTarget, nativeClaudeAttachSeedPath,
+  readNativeClaudeAttachRouteForLaunch, readNativeClaudeAttachSeed, writeNativeClaudeAttachRoute,
+  type NativeClaudeAttachSeed, type NativeClaudeAttachRouteInput,
+} from "./native-claude-attach-routing-store";
 import {
   declineClaudeInboxCompatibility,
   probeClaudeInboxCompatibility,
@@ -27,6 +35,7 @@ import {
   type NativeVersionCommandRunner,
 } from "./native-claude-version-probe";
 import {
+  classifyDarwinNativeExecutable,
   probeDarwinClaudeInboxCompatibility,
   type DarwinClaudeVersionProbe,
 } from "./native-darwin-claude-version-probe";
@@ -47,16 +56,18 @@ import {
   declineCodexCallbackCompatibility,
   declineCodexCallbackCompatibilityForPlatformOnly,
   probeCodexCallbackCompatibility,
+  readCodexCallbackCompatibilityVersion,
   type NativeCodexCallbackCompatibilityDeclineReason,
   type NativeCodexCallbackCompatibilityOutcome,
 } from "./native-codex-version-probe";
 import { isNativeConversationId } from "./native-conversation";
-import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "./native-hook-protocol";
+import { NATIVE_HOOK_BOOTSTRAP_ENV, parseNativeHookBootstrap, parseNativeHookBootstrapEnv, type NativeHookBootstrap } from "./native-hook-protocol";
 import {
   prepareNativeHookLaunch,
   type NativeHookLaunchOutcome,
 } from "./native-hook-launch-prep";
 import { parseNativeMcpBootstrap, type NativeMcpBootstrap } from "./native-mcp-protocol";
+import type { NativeMcpToolDescriptor } from "./native-mcp-stdio";
 import {
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
   parseNativeReviewBootstrap,
@@ -327,6 +338,7 @@ export interface NativeCliLaunchRequest {
    * never logged, echoed in a refusal, or exposed on the descriptor.
    */
   resumeConversationId?: string;
+  readonly claudeAttachRouting?: { readonly stateRoot: string; readonly slotId: string; readonly launchId?: string };
   /**
    * OPTIONAL fresh SessionSpawn startup request (issue #493): the owner's short
    * generated instruction pointing at its own staged prompt file, never the
@@ -520,6 +532,29 @@ export interface NativeCliNativeMcpOption {
    * layer is accepted residual risk (see ./native-mcp-launch-prep).
    */
   serverName: string;
+  /**
+   * #911: OPTIONAL Codex startup catalog, honored ONLY for an owned Codex launch
+   * whose bootstrap carries `codexContinuity: true` and whose relay was
+   * prepared on the owned backend; ignored (never staged) everywhere else, so
+   * Claude and legacy launches are unchanged. See
+   * {@link NativeCliNativeMcpStartupCatalog}.
+   */
+  startupCatalog?: NativeCliNativeMcpStartupCatalog;
+}
+
+/**
+ * #911: copies of the trusted owner's fixed metadata-only discovery catalogs
+ * for one Codex continuity launch. The adapter stages `baseline` — followed by
+ * `delivery` ONLY when this same launch's `codexCallbackCompatibility`
+ * outcome is `verified` — as the launch's private startup catalog, before the
+ * spawn (see ./native-mcp-launch-prep `stageStartupCatalog`). It never infers
+ * a delivery receipt: a declined (handshake-only included) or absent outcome
+ * stages `baseline` alone. Malformed, empty, oversized, or duplicate-named
+ * input stages nothing; the launch is unaffected either way.
+ */
+export interface NativeCliNativeMcpStartupCatalog {
+  baseline: readonly NativeMcpToolDescriptor[];
+  delivery?: readonly NativeMcpToolDescriptor[];
 }
 
 /**
@@ -549,6 +584,7 @@ export interface NativeCliNativeReviewOption {
  * supplied.
  */
 export interface NativeCliLaunchDescriptor extends NativeLaunchDescriptor {
+  readonly claudeAttachRouting?: NativeClaudeHostedRoute;
   /**
    * Present only when the request armed native status hooks. `prepared` means
    * the flags and the fresh marker are in this descriptor and the caller now
@@ -607,6 +643,25 @@ export interface NativeCliLaunchDescriptor extends NativeLaunchDescriptor {
   readonly codexCallbackCompatibility?: NativeCodexCallbackCompatibilityOutcome;
 }
 
+/**
+ * #911: a private copy of an owner-supplied startup catalog option, or
+ * undefined when its outer shape is unusable (it then stages nothing). Entry
+ * shapes are validated strictly by the staging encoder.
+ */
+function copyNativeMcpStartupCatalogOption(value: unknown): NativeCliNativeMcpStartupCatalog | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { baseline, delivery } = value as { baseline?: unknown; delivery?: unknown };
+  if (!Array.isArray(baseline) || baseline.length === 0 || (delivery !== undefined && !Array.isArray(delivery))) return undefined;
+  try {
+    return structuredClone({
+      baseline: baseline as NativeMcpToolDescriptor[],
+      ...(delivery === undefined ? {} : { delivery: delivery as NativeMcpToolDescriptor[] }),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 /** Prepared descriptor producer for one normalized configuration. */
 export type NativeCliLauncher = (
   backend: NativeCliBackend,
@@ -614,6 +669,11 @@ export type NativeCliLauncher = (
 ) => Promise<NativeCliLaunchDescriptor>;
 
 export interface NativeCliLauncherOptions {
+
+  /** The production sidebar checks for an already-live exact daemon job before exact restore. */
+  claudeDaemonRestore?: boolean;
+  /** Test seam past the real launcher resolution. */
+  claudeDaemonInventory?: typeof resolveNativeClaudeDaemonAttach;
   /**
    * Platform injection keeps discovery, `PATHEXT`, and the `.cmd`/`.bat`
    * adaptation hermetic in tests; production callers pass nothing.
@@ -784,6 +844,13 @@ export class NativeCodexOwnedProfileUnsupportedError extends Error {
   constructor() {
     super("pi-review-gate: refusing to prepare an owned Codex backend launch because the selected target's configured arguments choose a named provider profile");
     this.name = "NativeCodexOwnedProfileUnsupportedError";
+  }
+}
+
+/** Safe launch outcomes the owning row may disclose without raw provider output. */
+export class NativeClaudeDaemonRestoreError extends Error {
+  constructor(readonly reason: "managed-route-unavailable" | "inventory-unavailable" | "workspace-mismatch") {
+    super("session-host: exact Claude background restore could not be established");
   }
 }
 
@@ -1097,7 +1164,7 @@ const CLAUDE_ARGUMENT_POLICY: NativeArgumentPolicy = {
   // unconditionally, before the `--` check ever sees it.
   requiredOperandTakesTerminator: true,
   // Observed Claude Code subcommand surface; none of these is the interactive TUI.
-  subcommands: ["agents", "plugin", "mcp", "doctor", "auth", "install", "gateway", "ultrareview"],
+  subcommands: ["agents", "attach", "plugin", "mcp", "doctor", "auth", "install", "gateway", "ultrareview"],
 };
 
 const CODEX_ARGUMENT_POLICY: NativeArgumentPolicy = {
@@ -1691,6 +1758,81 @@ function nativeProgramArgvStart(
       : (scan.terminatorIndex !== -1 ? scan.terminatorIndex : argsLength));
 }
 
+/** Bound on symlink hops followed while recognizing a Claude alias (the kernel's own ELOOP bound). */
+const MAX_CLAUDE_ALIAS_LINK_HOPS = 40;
+
+/**
+ * #912: recognize the selected Claude image without requiring a matching PATH
+ * entry. True when the canonical `file` is itself named as Claude, or when the
+ * configured alias's own symlink chain (starting at the `located` path the
+ * spawn would use) passes through an entry named as Claude that resolves to
+ * exactly that same canonical `file`. Relative link targets stay literal, since
+ * lexically normalizing `..` can name a different file. Any read failure or an
+ * over-long chain is simply "not recognized"; nothing is executed.
+ */
+async function namesResolvedClaudeLink(located: string, file: string): Promise<boolean> {
+  if (DIRECT_PROVIDER_COMMAND.claude.test(file)) return true;
+  let current = located;
+  for (let hops = 0; hops < MAX_CLAUDE_ALIAS_LINK_HOPS; hops += 1) {
+    try {
+      const target = await readlink(current);
+      current = isAbsolute(target) ? target : `${dirname(current)}/${target}`;
+      if (DIRECT_PROVIDER_COMMAND.claude.test(current)) return await realpath(current) === file;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** The ELF magic: the only native image the Linux daemon inventory ever enters. */
+const LINUX_NATIVE_IMAGE_MAGIC: readonly number[] = [0x7f, 0x45, 0x4c, 0x46];
+
+/**
+ * #912: a non-spawning read of the canonical executable's head that answers one
+ * question only — is this image POSITIVELY known not to be a native executable
+ * the daemon inventory could ever enter? `non-native` is returned only for a
+ * readable regular file whose head is not the host's native image (a `#!`
+ * POSIX shell or JavaScript shim, any other text, a foreign format), which the
+ * inventory's own pre-spawn assessment refuses before it spawns. Everything
+ * else — an unreadable, non-regular, or vanished file, a read error — is
+ * `unproven`: the caller keeps every existing fail-closed route and inventory
+ * check rather than treating a failed observation as permission to skip them.
+ * Nothing is executed, and the file is opened without following a link.
+ */
+async function classifyClaudeInventoryImage(
+  file: string,
+  platform: NodeJS.Platform,
+): Promise<"native" | "non-native" | "unproven"> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const opened = handle;
+    const stats = await opened.stat({ bigint: true });
+    if (!stats.isFile()) return "unproven";
+    const read = async (position: number, length: number): Promise<Uint8Array> => {
+      const buffer = Buffer.alloc(length);
+      let offset = 0;
+      while (offset < length) {
+        const { bytesRead } = await opened.read(buffer, offset, length - offset, position + offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      return buffer.subarray(0, offset);
+    };
+    if (platform === CLAUDE_INBOX_DARWIN_PLATFORM) {
+      return (await classifyDarwinNativeExecutable(read, stats.size)) === null ? "non-native" : "native";
+    }
+    const head = await read(0, LINUX_NATIVE_IMAGE_MAGIC.length);
+    return head.byteLength === LINUX_NATIVE_IMAGE_MAGIC.length
+      && LINUX_NATIVE_IMAGE_MAGIC.every((byte, index) => head[index] === byte) ? "native" : "non-native";
+  } catch {
+    return "unproven";
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 /**
  * Configured options that can carry startup INPUT into the first turn, which a
  * restored conversation must never receive again. Restoration refuses them in
@@ -2226,6 +2368,7 @@ export function createNativeCliLauncher(
     throw refuse("the Codex version command runner launcher option must be a function or absent");
   }
   const codexVersionCommandRunner = options.codexVersionCommandRunner;
+  const readClaudeDaemon = options.claudeDaemonInventory ?? resolveNativeClaudeDaemonAttach;
   return async (backend, request) => {
     const platform = options.platform ?? process.platform;
     assertSupportedPlatform(platform);
@@ -2354,6 +2497,7 @@ export function createNativeCliLauncher(
     // cross-backend request stages nothing at all.
     let mcpBootstrap: NativeMcpBootstrap | undefined;
     let mcpServerName: string | undefined;
+    let mcpStartupCatalog: NativeCliNativeMcpStartupCatalog | undefined;
     if (request.nativeMcp !== undefined) {
       const option: unknown = request.nativeMcp;
       const record = option !== null && typeof option === "object" && !Array.isArray(option)
@@ -2372,12 +2516,20 @@ export function createNativeCliLauncher(
         throw refuse(`the native MCP launch option must carry the stable host MCP server name ("${NATIVE_MCP_SERVER_NAME_PREFIX}" followed by ${NATIVE_MCP_SERVER_NAME_SUFFIX_LENGTH} lowercase hexadecimal digits)`);
       }
       mcpServerName = serverName;
+      // #911: an optional metadata-only startup catalog, copied now and kept only
+      // for a Codex continuity bootstrap. Its strict validation is the staging
+      // encoder's; anything unusable simply stages nothing.
+      const catalog: unknown = (record as { startupCatalog?: unknown } | undefined)?.startupCatalog;
+      if (catalog !== undefined && backend === "codex" && mcpBootstrap.codexContinuity === true) {
+        mcpStartupCatalog = copyNativeMcpStartupCatalogOption(catalog);
+      }
     }
 
     // The child environment first, so a configured PATH override is the PATH
     // discovery actually searches (same rule the settings availability probe
     // applies) and the located file is the file the child would execute.
     const env = composeNativeEnvironment(request.env, sharedEnv, platform);
+    if (backend === "claude") delete env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
     // Whether this environment already carries the clipboard marker is observed
     // before the host mode wins the key: only an absent key means a later `1`
     // is host-imposed. Every other launch behavior is untouched.
@@ -2413,6 +2565,133 @@ export function createNativeCliLauncher(
       file = await realpath(located);
     } catch {
       throw refuse(`the located executable for target "${target.id}" could not be canonicalized`);
+    }
+
+    // #912: the daemon inventory and a durable attach route both speak for the
+    // exact executable this launch spawns, observed in this launch's own
+    // configuration. Only a target with no wrapper-owned program prefix whose
+    // resolved image is the direct native Claude executable is that executable
+    // (see `isClaudeInventoryTarget`). Any other target (`node wrapper.js …`, a
+    // `claude`-named shell or JavaScript shim, an unrelated program) is still a
+    // valid ordinary launch and exact `--resume`, but it is never the
+    // inventory's subject: it arms no route, runs no inventory, reads no stored
+    // route, and a persisted launch id it carries is ignored rather than allowed
+    // to bar the ordinary exact resume through the same target. Claude itself
+    // still refuses a live-job collision under that ordinary `--resume`. An
+    // eligible target keeps every fail-closed route and inventory check.
+    const claudeManagedRoutingRequested = backend === "claude" && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform)
+      && (request.claudeAttachRouting !== undefined || options.claudeDaemonRestore === true);
+    const claudeInventoryEligible = claudeManagedRoutingRequested && await isClaudeInventoryTarget();
+    async function isClaudeInventoryTarget(): Promise<boolean> {
+      // A wrapper-owned program prefix (`node wrapper.js …`) means the spawned
+      // program is the wrapper's, whatever it resolves to.
+      if (nativeProgramArgvStart("claude", command, scanNativeArgPositions("claude", args, target.id), args.length) !== 0) {
+        return false;
+      }
+      // The resolved image must be the direct Claude executable: spelled as
+      // Claude itself, or a no-prefix alias (a symlinked `work-claude`) whose
+      // own link chain names Claude and resolves to exactly the selected file,
+      // or — for an alias straight to a version-named image — whose canonical
+      // file is exactly what `claude` resolves to in this same environment and
+      // workspace. Any other program (an interpreter, a shell, an unrelated
+      // binary) is never inventoried with Claude's argv.
+      if (!DIRECT_PROVIDER_COMMAND.claude.test(command) && !await namesResolvedClaudeLink(located, file)) {
+        let direct: string;
+        try {
+          direct = await realpath(await locateCliExecutable({ command: "claude", env, platform, cwd, refuse, subject: `target "${target.id}"` }));
+        } catch {
+          return false;
+        }
+        if (direct !== file) return false;
+      }
+      // A `claude`-named POSIX shell or JavaScript shim is a valid ordinary
+      // launch, but the inventory refuses its image before spawning: positive
+      // proof of a non-native image routes it to ordinary exact resume, while an
+      // unproven observation keeps every fail-closed check below.
+      return await classifyClaudeInventoryImage(file, platform) !== "non-native";
+    }
+    const attachRouting = claudeInventoryEligible ? request.claudeAttachRouting : undefined;
+    const attachImage = claudeInventoryEligible
+      ? statSync(file, { bigint: true }) : undefined;
+    const reviewBootstrap = parseNativeReviewBootstrap(request.nativeReview?.bootstrap);
+    const savedRoute = attachRouting?.launchId !== undefined && resumeConversationId !== undefined
+      ? await readNativeClaudeAttachRouteForLaunch(attachRouting.stateRoot, attachRouting.launchId) : undefined;
+    const previousRoute = savedRoute?.status === "loaded" && resumeConversationId !== undefined && attachRouting !== undefined
+      && isNativeClaudeAttachRouteForTarget(savedRoute.route, {
+        workspace: cwd, slotId: attachRouting.slotId, providerConversationId: resumeConversationId,
+      }) ? savedRoute.route : undefined;
+    if (attachRouting?.launchId !== undefined && resumeConversationId !== undefined && previousRoute === undefined) {
+      throw new NativeClaudeDaemonRestoreError("managed-route-unavailable");
+    }
+    function makeClaudeRoute(
+      routing: NonNullable<NativeCliLaunchRequest["claudeAttachRouting"]>, seed: NativeClaudeAttachSeed,
+      initial: Pick<NativeClaudeAttachRouteInput, "providerConversationId" | "mcpBootstrap" | "statusBootstrap" | "reviewBootstrap">,
+      attached: boolean, facts?: Pick<NativeClaudeHostedRoute, "transcriptPath" | "inbox" | "ownerConversationId">,
+    ): NativeClaudeHostedRoute {
+      const cleanEnv = { ...env };
+      delete cleanEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
+      delete cleanEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
+      return Object.freeze({
+        launchId: seed.launchId,
+        conversationId: initial.providerConversationId,
+        attached,
+        ...(initial.reviewBootstrap === undefined ? {} : { reviewPrepared: true as const }),
+        ...(initial.statusBootstrap.claudeStatusLineOrdering === true ? { statusLinePrepared: true as const } : {}),
+        ...facts,
+        refresh: async (sessionId: string, signal: AbortSignal) => {
+          if (attachImage === undefined) return undefined;
+          const current = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
+            env: cleanEnv, workspace: cwd, sessionId, signal });
+          return current.outcome === "exact-live-job" ? current.providerStatus : undefined;
+        },
+        publish: async (providerConversationId: string, transcriptPath?: string,
+          inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string) => {
+          const result = await writeNativeClaudeAttachRoute(routing.stateRoot, seed, {
+            ...initial, workspace: cwd, slotId: routing.slotId, providerConversationId,
+            ...(transcriptPath === undefined ? {} : { transcriptPath }),
+            ...(inbox === undefined ? {} : { inbox: { ...inbox, sessionId: providerConversationId } }),
+            ...(ownerConversationId === undefined ? {} : { ownerConversationId }),
+          });
+          return result.status === "published";
+        },
+      });
+    }
+    if (options.claudeDaemonRestore === true && attachImage !== undefined && backend === "claude" && resumeConversationId !== undefined
+      && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform)) {
+      const job = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
+        env, workspace: cwd, sessionId: resumeConversationId });
+      if (job.outcome === "unavailable" && (previousRoute !== undefined || job.reason === "workspace-mismatch" || job.reason === "ambiguous-session"
+        || job.reason === "ambiguous-selector" || job.reason === "session-not-attachable")) {
+        throw new NativeClaudeDaemonRestoreError(job.reason === "workspace-mismatch" ? "workspace-mismatch" : "inventory-unavailable");
+      }
+      if (job.outcome === "exact-live-job") {
+        const refuseRoute = () => new NativeClaudeDaemonRestoreError("managed-route-unavailable");
+        const hook = parseNativeHookBootstrap(request.nativeHook?.bootstrap);
+        if (attachRouting?.launchId === undefined || hook === undefined || mcpBootstrap?.claudeContinuity !== true) throw refuseRoute();
+        if (previousRoute === undefined || (previousRoute.reviewBootstrap === undefined) !== (reviewBootstrap === undefined)) throw refuseRoute();
+        const seed = await readNativeClaudeAttachSeed(attachRouting.stateRoot, attachRouting.launchId);
+        if (seed.status !== "loaded") throw refuseRoute();
+        if (buildNativeClaudeAttachInvocation(job).status !== "ready") throw refuseRoute();
+        const route = makeClaudeRoute(attachRouting, seed.seed, {
+          providerConversationId: resumeConversationId, mcpBootstrap,
+          statusBootstrap: previousRoute.statusBootstrap.claudeStatusLineOrdering === true ? { ...hook, claudeStatusLineOrdering: true } : hook,
+          ...(reviewBootstrap === undefined ? {} : { reviewBootstrap }),
+        }, true, { transcriptPath: previousRoute.transcriptPath, inbox: previousRoute.inbox,
+          ownerConversationId: previousRoute.ownerConversationId });
+        if (!await route.publish(resumeConversationId, route.transcriptPath, route.inbox, route.ownerConversationId)) throw refuseRoute();
+        const invocation = buildNativeClaudeAttachInvocation(job);
+        if (invocation.status !== "ready") throw refuseRoute();
+        // The selector already carries the exact trusted image's verified version.
+        // Do not add another provider process or age the selection with a second probe.
+        const version = job.providerVersion;
+        const compatibility = !claudeInboxCompatibilityRequested || version === undefined || !isClaudeInboxSupportedCliVersion(version)
+          ? undefined : { compatibility: "verified" as const, version };
+        return { ...invocation.invocation, args: [...invocation.invocation.args], env: { ...invocation.invocation.env }, claudeAttachRouting: route,
+          ...(compatibility === undefined ? {} : { claudeInboxCompatibility: compatibility }) };
+      }
+      // For a verified non-live job use the exact ordinary resume. Legacy
+      // rows without a stored launch route can still use exact --resume when
+      // inventory is unsupported; Claude itself refuses an already-live job.
     }
 
     // Owner-supplied native status hooks. This runs only when the request
@@ -2459,6 +2738,7 @@ export function createNativeCliLauncher(
           args,
           scan,
           env,
+          ...(attachRouting === undefined ? {} : { claudeArtifactParent: attachRouting.stateRoot }),
           ...(backend === "claude" && request.nativeHook.claudeStatusLine === true ? { claudeStatusLine: true } : {}),
           ...(platform === "win32"
             ? { windowsCommandQuoter: (token: string): string => loadLauncherHelpers().cmdQuote(token) }
@@ -2511,6 +2791,7 @@ export function createNativeCliLauncher(
             bootstrap: parsed,
             platform,
             env,
+            ...(attachRouting === undefined ? {} : { claudeArtifactParent: attachRouting.stateRoot }),
             ...(backend === "codex"
               ? {
                 ownedCodexBackend: ownedFacts !== undefined,
@@ -2556,6 +2837,7 @@ export function createNativeCliLauncher(
           env,
           ownedCodexBackend: ownedFacts !== undefined,
           serverName: mcpServerName,
+          ...(attachRouting === undefined ? {} : { artifactParent: attachRouting.stateRoot }),
         });
       } catch (error) {
         if (nativeHook !== undefined && nativeHook.observation === "prepared") {
@@ -2570,6 +2852,7 @@ export function createNativeCliLauncher(
       }
     }
     const preparedMcp = nativeMcp !== undefined && nativeMcp.mcp === "prepared" ? nativeMcp : undefined;
+    let claudeHostedRoute: NativeClaudeHostedRoute | undefined;
 
     // Explicitly requested Claude inbox compatibility evidence (#682). Eligibility
     // is decided from facts this launch already established — never from an
@@ -2606,6 +2889,11 @@ export function createNativeCliLauncher(
         // there exist only for a managed run): no managed MCP relay for this
         // launch, so no probe.
         claudeInboxCompatibility = declineClaudeInboxCompatibility("native-mcp-not-prepared");
+      } else if (claudeManagedRoutingRequested && !claudeInventoryEligible) {
+        // #912: this managed launch already proved its target is not the native
+        // Claude image (a wrapper or a `claude`-named shim), so that image is
+        // never spawned for `--version` either; the decline runs nothing.
+        claudeInboxCompatibility = declineClaudeInboxCompatibility("version-unavailable");
       } else if (platform === WINDOWS_CLAUDE_CALLBACK_PLATFORM) {
         const probeEnv: NodeJS.ProcessEnv = { ...env };
         delete probeEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
@@ -2711,6 +2999,27 @@ export function createNativeCliLauncher(
         // so this attempt is refused through the ordinary failure path (the staged
         // artifacts roll back below) instead of starting a competing Claude beside it.
         throw refuse("the Windows Claude version probe could not settle its exact child, so this launch attempt is refused rather than started beside it");
+      }
+      if (attachRouting !== undefined && preparedMcp !== undefined && mcpBootstrap?.claudeContinuity === true
+        && nativeHook?.observation === "prepared"
+        && (reviewBootstrap === undefined || nativeReview?.review === "prepared")) {
+        const hook = parseNativeHookBootstrapEnv(nativeHook.environment[NATIVE_HOOK_BOOTSTRAP_ENV]);
+        if (hook !== undefined) {
+          const seed = await createNativeClaudeAttachSeed(attachRouting.stateRoot);
+          if (seed.status === "created") {
+            const markerPath = nativeClaudeAttachSeedPath(attachRouting.stateRoot, seed.seed.launchId);
+            const uuid = resumeConversationId ?? randomUUID();
+            const route = makeClaudeRoute(attachRouting, seed.seed, {
+              providerConversationId: uuid, statusBootstrap: hook, mcpBootstrap,
+              ...(reviewBootstrap === undefined ? {} : { reviewBootstrap }),
+            }, false, { ownerConversationId: previousRoute?.ownerConversationId });
+            if (markerPath !== undefined && await route.publish(uuid, undefined, undefined, route.ownerConversationId)) {
+              env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE = markerPath;
+              claudeHostedRoute = route;
+              if (resumeConversationId === undefined) restoreArgs = ["--session-id", uuid];
+            }
+          }
+        }
       }
       // #736: the review lane's one additional `--plugin-dir` rides the same real
       // option position as every other generated token, and it is the ONLY flag this
@@ -2819,6 +3128,25 @@ export function createNativeCliLauncher(
         await dropPreparedReview("artifact-staging-failed");
         invocation = render(composeArgv(false));
       }
+      // #911: the Codex startup catalog, staged last, after the callback receipt
+      // is known and before the caller can spawn anything: only into the lease of
+      // a relay prepared on the owned backend that offers the stager (a Codex
+      // continuity lease). Delivery metadata rides only on THIS launch's verified
+      // receipt; a staging refusal or failure leaves the launch unchanged.
+      if (mcpStartupCatalog !== undefined && preparedMcp !== undefined && preparedMcp.backend === "codex"
+        && preparedMcp.placement === "codex-owned-backend" && ownedCodex !== undefined
+        && typeof preparedMcp.lease.stageStartupCatalog === "function") {
+        // The same floor-checked reader the owner applies to this receipt.
+        const delivery = readCodexCallbackCompatibilityVersion({ codexCallbackCompatibility }) !== undefined
+          ? mcpStartupCatalog.delivery : undefined;
+        try {
+          preparedMcp.lease.stageStartupCatalog(delivery === undefined
+            ? mcpStartupCatalog.baseline
+            : [...mcpStartupCatalog.baseline, ...delivery]);
+        } catch {
+          // Optional metadata only: the launch proceeds without a startup catalog.
+        }
+      }
       return {
         ...invocation,
         cwd,
@@ -2827,6 +3155,7 @@ export function createNativeCliLauncher(
         ...(nativeReview === undefined ? {} : { nativeReview }),
         ...(ownedCodex === undefined ? {} : { ownedCodex }),
         ...(claudeInboxCompatibility === undefined ? {} : { claudeInboxCompatibility }),
+        ...(claudeHostedRoute === undefined ? {} : { claudeAttachRouting: claudeHostedRoute }),
         ...(codexCallbackCompatibility === undefined ? {} : { codexCallbackCompatibility }),
       };
     } catch (error) {

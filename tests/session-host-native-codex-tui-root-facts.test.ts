@@ -3236,3 +3236,1502 @@ test("an error, malformed, duplicate, foreign, withdrawn, or closed handshake pr
   closed.observe({ kind: "generation-closed", connectionId: C, sequence: 9, reason: "client-closed" });
   assert.equal(closed.discoveryBackendVersion(), null, "a closed generation proves nothing");
 });
+
+/* ------------------------------------------ same-root TUI reconnect recovery */
+
+type CloseReason = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "generation-closed" }>["reason"];
+
+/**
+ * The relay's own order: strictly increasing within one connection generation
+ * and restarted for every new connection, exactly as the relay numbers it.
+ * Reset per binder by `recovering()` (and by any test that builds its own).
+ */
+const rcSequences = new Map<string, number>();
+const rcNext = (connectionId: string): number => {
+  const next = (rcSequences.get(connectionId) ?? 0) + 1;
+  rcSequences.set(connectionId, next);
+  return next;
+};
+/** The position a request frame observed right now on `connectionId` would carry. */
+const rcNow = (connectionId: string): number => rcSequences.get(connectionId) ?? 0;
+
+const C3 = "connection-three";
+const OTHER = "thread-other";
+
+const rc = {
+  init: (connectionId: string, humanApprovalRequired = true): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "genuine-tui-initialize", connectionId, sequence: rcNext(connectionId), clientName: "codex-tui", humanApprovalRequired,
+  }),
+  closed: (connectionId: string, reason: CloseReason = "client-closed"): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "generation-closed", connectionId, sequence: rcNext(connectionId), reason,
+  }),
+  backend: (connectionId: string, backendVersion = "0.130.0"): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "backend-initialize", connectionId, sequence: rcNext(connectionId), backendVersion,
+  }),
+  select: (
+    connectionId: string,
+    origin: "thread-start" | "thread-resume" | "thread-fork",
+    threadId: string,
+    extra: {
+      readonly requestedThreadId?: string;
+      readonly parentThreadId?: string;
+      readonly ephemeral?: boolean;
+      readonly requestIdKind?: "native" | "native-helper";
+    } = {},
+  ): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "thread-candidate",
+    connectionId,
+    sequence: rcNext(connectionId),
+    origin,
+    requestIdKind: extra.requestIdKind ?? "native",
+    threadId,
+    ...(origin !== "thread-start" && extra.requestedThreadId === undefined ? { requestedThreadId: threadId } : {}),
+    ...(extra.requestedThreadId === undefined ? {} : { requestedThreadId: extra.requestedThreadId }),
+    ...(extra.parentThreadId === undefined ? {} : { parentThreadId: extra.parentThreadId }),
+    ...(extra.ephemeral === undefined ? {} : { ephemeral: extra.ephemeral }),
+  }),
+  work: (connectionId: string, threadId: string, turnId: string): NativeCodexTuiRelayMetadataEvent => {
+    const requestAfterSequence = rcNow(connectionId);
+    return {
+      kind: "turn-work-target", connectionId, sequence: rcNext(connectionId), requestIdKind: "native", threadId, turnId,
+      requestAfterSequence,
+    };
+  },
+  ended: (connectionId: string, threadId: string, turnId: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "turn-terminal", connectionId, sequence: rcNext(connectionId), threadId, turnId, status: "completed",
+  }),
+  started: (connectionId: string, threadId: string, turnId: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "turn-started", connectionId, sequence: rcNext(connectionId), threadId, turnId,
+  }),
+  questions: (connectionId: string, threadId: string, turnId: string, itemId = "ask-1"): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "async-questions", connectionId, sequence: rcNext(connectionId), itemId, questionCount: 1, threadId, turnId,
+  }),
+  tool: (connectionId: string, threadId: string, turnId: string, itemId = "tool-1"): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "item-phase", connectionId, sequence: rcNext(connectionId), phase: "started", itemKind: "commandExecution", itemId,
+    threadId, turnId, toolCategory: "command",
+  }),
+  interrupt: (connectionId: string, threadId: string, turnId: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "turn-interrupt-request", connectionId, sequence: rcNext(connectionId), requestIdKind: "native", threadId, turnId,
+  }),
+  lost: (connectionId: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "metadata-unavailable", connectionId, sequence: rcNext(connectionId), scope: "connection", reason: "json-unreadable",
+  }),
+};
+
+function recovering(options: { readonly resumeConversationId?: string } = {}): NativeCodexTuiRootFactsBinder {
+  rcSequences.clear();
+  const binder = createNativeCodexTuiRootFactsBinder({ ...options, reconnectRecovery: true });
+  binder.attestEmptyBackend();
+  return binder;
+}
+
+/** A recovering binder bound on A by connection C's own first turn `turn-1`. */
+function recoveringBound(): NativeCodexTuiRootFactsBinder {
+  const binder = recovering();
+  binder.observe(rc.init(C));
+  binder.observe(rc.backend(C));
+  binder.observe(rc.select(C, "thread-start", A));
+  binder.observe(rc.work(C, A, "turn-1"));
+  return binder;
+}
+
+test("reconnect recovery is opt-in: without it a stream close withdraws exactly as before", () => {
+  rcSequences.clear();
+  const binder = attested();
+  binder.observe(rc.init(C));
+  binder.observe(rc.select(C, "thread-start", A));
+  binder.observe(rc.work(C, A, "turn-1"));
+  binder.observe(rc.closed(C, "client-closed"));
+  assert.deepEqual(binder.current(), { ...withdrawnWith("generation-closed"), closeReason: "client-closed" });
+  binder.observe(rc.init(C2));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  assert.deepEqual(binder.current(), withdrawnWith("generation-closed"));
+  assert.equal(binder.callbackFacts(), null);
+});
+
+test("a recoverable close of a bound root is a distinct reconnecting phase with no live facts", () => {
+  for (const reason of ["client-closed", "backend-closed"] as const) {
+    const binder = recoveringBound();
+    binder.observe(rc.questions(C, A, "turn-1"));
+    binder.observe(rc.tool(C, A, "turn-1"));
+    assert.equal(binder.current().asyncInput, "pending");
+    const delivered: NativeCodexTuiRootFactsSnapshot[] = [];
+    binder.watch((snapshot) => delivered.push(snapshot));
+    binder.observe(rc.closed(C, reason));
+    assert.deepEqual(binder.current(), { phase: "reconnecting", connectionId: C, closeReason: reason });
+    assert.deepEqual(delivered.at(-1), binder.current());
+    assert.equal(binder.callbackFacts(), null);
+    assert.equal(binder.callbackBackendVersion(), null);
+    assert.equal(binder.discoveryBackendVersion(), null);
+    assert.equal(binder.reviewTurnSignal(A, "turn-1"), undefined);
+  }
+});
+
+test("the same exact TUI thread reconnect restores the same root under its own fresh generation", () => {
+  const binder = recoveringBound();
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  assert.deepEqual(binder.current(), { phase: "reconnecting", connectionId: C2 });
+  binder.observe(rc.backend(C2, "0.131.0"));
+  assert.equal(binder.discoveryBackendVersion(), null, "nothing is proved before the exact resume");
+  binder.observe(rc.select(C2, "thread-resume", A, { ephemeral: false }));
+  assert.deepEqual(binder.current(), { phase: "bound", connectionId: C2, rootThreadId: A, asyncInput: "unknown" });
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" });
+  assert.deepEqual(binder.callbackBackendVersion(), { version: "0.131.0", runId: C2, threadId: A });
+  assert.deepEqual(binder.discoveryBackendVersion(), { version: "0.131.0", runId: C2 });
+
+  // Its own next turn, requested after the resume, re-proves turn, activity,
+  // stop, and (at its live terminal) the question queue.
+  binder.observe(rc.work(C2, A, "turn-2"));
+  assert.equal(binder.current().rootTurnId, "turn-2");
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+  binder.observe(rc.ended(C2, A, "turn-2"));
+  assert.deepEqual(binder.current(), {
+    phase: "bound", connectionId: C2, rootThreadId: A, rootTurnId: "turn-2", asyncInput: "none",
+  });
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-2"), userStop: "none" });
+});
+
+test("a candidate that was not yet bound is restored as the same candidate and binds on its own first turn", () => {
+  const binder = recovering();
+  binder.observe(rc.init(C));
+  binder.observe(rc.select(C, "thread-start", A));
+  assert.equal(binder.current().phase, "candidate");
+  binder.observe(rc.closed(C, "backend-closed"));
+  assert.deepEqual(binder.current(), { phase: "reconnecting", connectionId: C, closeReason: "backend-closed" });
+  binder.observe(rc.init(C2));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  assert.deepEqual(binder.current(), { phase: "candidate", connectionId: C2, candidateThreadId: A, asyncInput: "unknown" });
+  assert.equal(binder.callbackFacts(), null);
+  binder.observe(rc.work(C2, A, "turn-1"));
+  assert.equal(binder.current().phase, "bound");
+  assert.equal(binder.current().rootThreadId, A);
+});
+
+test("repeated recovery has no cumulative limit and keeps the same selection epoch", () => {
+  const binder = recovering();
+  binder.observe(rc.init(C));
+  binder.observe(rc.select(C, "thread-start", OTHER));
+  binder.observe(rc.select(C, "thread-start", A)); // Same-connection `/new`: selection 1.
+  binder.observe(rc.work(C, A, "turn-1"));
+  assert.equal(binder.current().selection, 1);
+  let previous = C;
+  for (let index = 0; index < 200; index += 1) {
+    const next = `connection-r${index}`;
+    binder.observe(rc.closed(previous, index % 2 === 0 ? "client-closed" : "backend-closed"));
+    assert.equal(binder.current().phase, "reconnecting");
+    assert.equal(binder.current().selection, 1);
+    binder.observe(rc.init(next));
+    binder.observe(rc.select(next, "thread-resume", A));
+    assert.deepEqual(binder.current(), {
+      phase: "bound", connectionId: next, selection: 1, rootThreadId: A, asyncInput: "unknown",
+    });
+    binder.observe(rc.work(next, A, `turn-${index + 2}`));
+    assert.equal(binder.callbackFacts()?.runId, next);
+    previous = next;
+  }
+  // A pending reconnect whose own new connection closes before resuming stays
+  // pending (one epoch), and the next genuine connection still recovers.
+  binder.observe(rc.closed(previous));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.closed(C2, "backend-closed"));
+  assert.deepEqual(binder.current(), { phase: "reconnecting", connectionId: C2, selection: 1, closeReason: "backend-closed" });
+  binder.observe(rc.init(C3));
+  binder.observe(rc.select(C3, "thread-resume", A));
+  assert.equal(binder.current().phase, "bound");
+  assert.equal(binder.current().connectionId, C3);
+});
+
+test("same-connection /new, /resume, and /fork still re-arm, and the successor bound applies per generation", () => {
+  const binder = recoveringBound();
+  binder.observe(rc.select(C, "thread-resume", OTHER));
+  assert.deepEqual(binder.current(), { phase: "candidate", connectionId: C, selection: 1, candidateThreadId: OTHER, asyncInput: "none" });
+  binder.observe(rc.select(C, "thread-fork", A, { requestedThreadId: OTHER }));
+  assert.equal(binder.current().selection, 2);
+  binder.observe(rc.select(C, "thread-start", A));
+  assert.equal(binder.current().selection, 3);
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  assert.deepEqual(binder.current(), { phase: "candidate", connectionId: C2, selection: 3, candidateThreadId: A, asyncInput: "unknown" });
+  // 64 more re-arms on the new generation are allowed; the 65th withdraws.
+  for (let index = 0; index < 64; index += 1) binder.observe(rc.select(C2, "thread-start", `thread-${index}`));
+  assert.equal(binder.current().selection, 67);
+  binder.observe(rc.select(C2, "thread-start", "thread-past-bound"));
+  assert.equal(binder.current().withdrawal, "second-primary-thread-start");
+});
+
+test("terminal closes, unselected closes, and owner settlement withdraw instead of reconnecting", () => {
+  for (const reason of ["relay-stopped", "handshake-timeout", "backend-handshake-rejected", "preflight-overflow"] as const) {
+    const binder = recoveringBound();
+    binder.observe(rc.closed(C, reason));
+    assert.deepEqual(binder.current(), { ...withdrawnWith("generation-closed"), closeReason: reason });
+  }
+  // No named thread: connected only, or a candidate without the empty witness.
+  const connected = recovering();
+  connected.observe(rc.init(C));
+  connected.observe(rc.closed(C));
+  assert.deepEqual(connected.current(), { ...withdrawnWith("generation-closed"), closeReason: "client-closed" });
+  rcSequences.clear();
+  const unattested = createNativeCodexTuiRootFactsBinder({ reconnectRecovery: true });
+  unattested.observe(rc.init(C));
+  unattested.observe(rc.select(C, "thread-start", A));
+  unattested.observe(rc.closed(C));
+  assert.equal(unattested.current().phase, "withdrawn");
+
+  // The owner's real child exit while reconnecting: with nothing in between
+  // it is the exact withdrawn shape a non-recovering binder published.
+  const settled = recoveringBound();
+  settled.observe(rc.closed(C));
+  settled.withdraw("generation-closed");
+  assert.deepEqual(settled.current(), { ...withdrawnWith("generation-closed"), closeReason: "client-closed" });
+  settled.observe(rc.init(C2));
+  settled.observe(rc.select(C2, "thread-resume", A));
+  assert.deepEqual(settled.current(), withdrawnWith("generation-closed"), "never rebinds after withdrawal");
+
+  // After a later generation began, the owner's settlement carries no close evidence.
+  const later = recoveringBound();
+  later.observe(rc.closed(C));
+  later.observe(rc.init(C2));
+  later.withdraw("generation-closed");
+  assert.deepEqual(later.current(), { phase: "withdrawn", connectionId: C2, withdrawal: "generation-closed" });
+
+  // A pending connection that never initialized: a stream end keeps waiting,
+  // any other end is terminal.
+  const handshake = recoveringBound();
+  handshake.observe(rc.closed(C));
+  handshake.observe(rc.closed(C2, "client-closed"));
+  assert.deepEqual(handshake.current(), { phase: "reconnecting", connectionId: C });
+  handshake.observe(rc.closed(C3, "handshake-timeout"));
+  assert.deepEqual(handshake.current(), withdrawnWith("generation-closed"));
+});
+
+test("a mismatched, foreign, or unauthenticated reconnect flow withdraws without rebinding", () => {
+  const cases: readonly [string, (binder: NativeCodexTuiRootFactsBinder) => void, NativeCodexTuiRootWithdrawalReason][] = [
+    ["primary /new", (b) => b.observe(rc.select(C2, "thread-start", A)), "reconnect-thread-mismatch"],
+    ["another thread", (b) => b.observe(rc.select(C2, "thread-resume", OTHER)), "reconnect-thread-mismatch"],
+    ["inexact request", (b) => b.observe(rc.select(C2, "thread-resume", A, { requestedThreadId: OTHER })), "reconnect-thread-mismatch"],
+    ["child resume", (b) => b.observe(rc.select(C2, "thread-resume", A, { parentThreadId: OTHER })), "reconnect-thread-mismatch"],
+    ["ephemeral resume", (b) => b.observe(rc.select(C2, "thread-resume", A, { ephemeral: true })), "reconnect-thread-mismatch"],
+    ["fork", (b) => b.observe(rc.select(C2, "thread-fork", A)), "reconnect-thread-mismatch"],
+    ["work before resume", (b) => b.observe(rc.work(C2, A, "turn-2")), "work-without-fresh-thread"],
+    ["metadata loss", (b) => b.observe(rc.lost(C2)), "metadata-unavailable"],
+    ["second connection", (b) => b.observe(rc.init(C3)), "second-connection"],
+    ["foreign generation", (b) => b.observe(rc.select(C3, "thread-resume", A)), "metadata-unavailable"],
+  ];
+  for (const [label, act, withdrawal] of cases) {
+    const binder = recoveringBound();
+    binder.observe(rc.closed(C));
+    binder.observe(rc.init(C2));
+    act(binder);
+    assert.equal(binder.current().phase, "withdrawn", label);
+    assert.equal(binder.current().withdrawal, withdrawal, label);
+    binder.observe(rc.select(C2, "thread-resume", A));
+    assert.equal(binder.current().rootThreadId, undefined, label);
+    assert.equal(binder.callbackFacts(), null, label);
+  }
+
+  // An unauthenticated client never opens the pending generation.
+  const unauthenticated = recoveringBound();
+  unauthenticated.observe(rc.closed(C));
+  unauthenticated.observe(rc.init(C2, false));
+  assert.deepEqual(unauthenticated.current(), { phase: "reconnecting", connectionId: C });
+  unauthenticated.observe(rc.select(C2, "thread-resume", A));
+  assert.equal(unauthenticated.current().withdrawal, "metadata-unavailable");
+
+  // Child structure and helper traffic stay ignored; the exact resume still recovers.
+  const ignored = recoveringBound();
+  ignored.observe(rc.closed(C));
+  ignored.observe(rc.init(C2));
+  ignored.observe(rc.select(C2, "thread-start", OTHER, { parentThreadId: A }));
+  ignored.observe(rc.select(C2, "thread-start", OTHER, { ephemeral: true }));
+  ignored.observe(rc.select(C2, "thread-resume", OTHER, { requestIdKind: "native-helper" }));
+  assert.equal(ignored.current().phase, "reconnecting");
+  ignored.observe(rc.select(C2, "thread-resume", A));
+  assert.equal(ignored.current().rootThreadId, A);
+});
+
+test("delayed events of the closed generation can neither restore nor alter the recovered root", () => {
+  const binder = recoveringBound();
+  binder.observe(rc.closed(C));
+  // Before the new connection: the old generation's late exact resume and work.
+  binder.observe(rc.select(C, "thread-resume", A));
+  binder.observe(rc.work(C, A, "turn-9"));
+  binder.observe(rc.init(C));
+  assert.deepEqual(binder.current(), { phase: "reconnecting", connectionId: C }, "only its close evidence ended");
+  assert.equal(binder.callbackFacts(), null);
+
+  binder.observe(rc.init(C2));
+  binder.observe(rc.questions(C, A, "turn-1"));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  const restored = binder.current();
+  assert.deepEqual(restored, { phase: "bound", connectionId: C2, rootThreadId: A, asyncInput: "unknown" });
+
+  // After recovery: the old generation's question, tool, interrupt, terminal,
+  // work, loss, and close all change nothing.
+  binder.observe(rc.questions(C, A, "turn-1", "ask-late"));
+  binder.observe(rc.tool(C, A, "turn-1"));
+  binder.observe(rc.interrupt(C, A, "turn-1"));
+  binder.observe(rc.ended(C, A, "turn-1"));
+  binder.observe(rc.work(C, OTHER, "turn-x"));
+  binder.observe(rc.lost(C));
+  binder.observe(rc.closed(C, "relay-stopped"));
+  assert.equal(binder.current(), restored);
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" });
+});
+
+test("no stale question, tool, turn, activity, or stop survives recovery, and none empowers another thread", () => {
+  const binder = recoveringBound();
+  binder.observe(rc.questions(C, A, "turn-1"));
+  binder.observe(rc.tool(C, A, "turn-1"));
+  binder.observe(rc.started(C, A, "turn-1"));
+  binder.observe(rc.interrupt(C, A, "turn-1"));
+  assert.equal(binder.current().asyncInput, "pending");
+  assert.equal(binder.callbackFacts()?.userStop, "stopped");
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  // Live evidence for the kept thread or another one before the exact resume
+  // is attributed to nothing.
+  binder.observe(rc.questions(C2, A, "turn-1", "ask-2"));
+  binder.observe(rc.tool(C2, A, "turn-1", "tool-2"));
+  binder.observe(rc.started(C2, A, "turn-1"));
+  binder.observe(rc.questions(C2, OTHER, "turn-o", "ask-o"));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  assert.deepEqual(binder.current(), { phase: "bound", connectionId: C2, rootThreadId: A, asyncInput: "unknown" });
+  // The outstanding stop stays a stop until own work requested after the resume.
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "stopped" });
+  // A live tool for an unconfirmed turn waits for that exact own turn.
+  binder.observe(rc.tool(C2, A, "turn-2", "tool-3"));
+  assert.equal(binder.current().tool, undefined);
+  // An old turn's late terminal neither ends the gap nor makes anything idle.
+  binder.observe(rc.ended(C2, A, "turn-1"));
+  assert.equal(binder.current().asyncInput, "unknown");
+  assert.equal(binder.callbackFacts()?.activity.state, "unknown");
+  binder.observe(rc.work(C2, A, "turn-2"));
+  assert.deepEqual(binder.current().tool, { itemId: "tool-3", category: "command", phase: "started", turnId: "turn-2" });
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+
+  // Work on another thread is never adopted.
+  const foreign = recoveringBound();
+  foreign.observe(rc.closed(C));
+  foreign.observe(rc.init(C2));
+  foreign.observe(rc.select(C2, "thread-resume", A));
+  foreign.observe(rc.work(C2, OTHER, "turn-o"));
+  assert.equal(foreign.current().withdrawal, "work-on-another-thread");
+  assert.equal(foreign.callbackFacts(), null);
+});
+
+/** Own work on `connectionId` whose request frame was observed at `requestAfterSequence` (or carried none). */
+function rcWorkRequestedAt(
+  connectionId: string,
+  threadId: string,
+  turnId: string,
+  requestAfterSequence: number | null,
+): NativeCodexTuiRelayMetadataEvent {
+  return {
+    kind: "turn-work-target", connectionId, sequence: rcNext(connectionId), requestIdKind: "native", threadId, turnId,
+    ...(requestAfterSequence === null ? {} : { requestAfterSequence }),
+  };
+}
+
+test("work requested before the exact resume binds, publishes, and proves nothing for the recovered selection", () => {
+  const binder = recoveringBound();
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  const beforeResume = rcNow(C2); // A turn/start request sent before the resume response.
+  binder.observe(rc.select(C2, "thread-resume", A));
+  binder.observe(rc.tool(C2, A, "turn-early", "tool-early"));
+  binder.observe(rcWorkRequestedAt(C2, A, "turn-early", beforeResume));
+  binder.observe(rcWorkRequestedAt(C2, A, "turn-unordered", null));
+  assert.deepEqual(binder.current(), { phase: "bound", connectionId: C2, rootThreadId: A, asyncInput: "unknown" });
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" });
+  assert.equal(binder.reviewTurnSignal(A, "turn-early"), undefined);
+
+  // Valid new work requested after the resume is adopted; the early tool is not.
+  binder.observe(rc.work(C2, A, "turn-2"));
+  assert.deepEqual(binder.current(), {
+    phase: "bound", connectionId: C2, rootThreadId: A, rootTurnId: "turn-2", asyncInput: "unknown",
+  });
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+  // A late reply for the early request still cannot replace the adopted turn.
+  binder.observe(rcWorkRequestedAt(C2, A, "turn-early", beforeResume));
+  assert.equal(binder.current().rootTurnId, "turn-2");
+  assert.equal(binder.callbackFacts()?.activity.state, "unknown");
+
+  // A recovered candidate is not bound by such work either.
+  const candidate = recovering();
+  candidate.observe(rc.init(C));
+  candidate.observe(rc.select(C, "thread-start", A));
+  candidate.observe(rc.closed(C));
+  candidate.observe(rc.init(C2));
+  const early = rcNow(C2);
+  candidate.observe(rc.select(C2, "thread-resume", A));
+  candidate.observe(rcWorkRequestedAt(C2, A, "turn-early", early));
+  assert.deepEqual(candidate.current(), { phase: "candidate", connectionId: C2, candidateThreadId: A, asyncInput: "unknown" });
+  assert.equal(candidate.callbackFacts(), null);
+  candidate.observe(rc.work(C2, A, "turn-1"));
+  assert.equal(candidate.current().phase, "bound");
+  assert.equal(candidate.current().rootTurnId, "turn-1");
+
+  // Same-connection successor behavior is unchanged: its first own work binds
+  // without the recovered-selection order requirement.
+  const successor = recoveringBound();
+  successor.observe(rc.select(C, "thread-start", OTHER));
+  successor.observe(rcWorkRequestedAt(C, OTHER, "turn-o", null));
+  assert.equal(successor.current().rootThreadId, OTHER);
+  assert.equal(successor.current().rootTurnId, "turn-o");
+});
+
+test("a recovered selection never attributes an unscoped tool start to its confirmed turn", () => {
+  const unscopedTool = (itemId: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "item-phase", connectionId: C2, sequence: rcNext(C2), threadId: A,
+    phase: "started", itemKind: "commandExecution", toolCategory: "command", itemId,
+  });
+  // A recovered candidate: before and after its first confirmed turn binds it.
+  const binder = recovering();
+  binder.observe(rc.init(C));
+  binder.observe(rc.select(C, "thread-start", A));
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  binder.observe(unscopedTool("before-work"));
+  binder.observe(rc.work(C2, A, "turn-fresh"));
+  assert.equal(binder.current().phase, "bound");
+  assert.equal(binder.current().tool, undefined);
+  binder.observe(rc.tool(C2, A, "turn-fresh", "confirmed-tool"));
+  binder.observe(unscopedTool("after-work"));
+  assert.equal(binder.current().tool?.itemId, "confirmed-tool");
+
+  // A recovered bound root: the same rule after its next confirmed turn.
+  const bound = recoveringBound();
+  bound.observe(rc.closed(C));
+  bound.observe(rc.init(C2));
+  bound.observe(rc.select(C2, "thread-resume", A));
+  bound.observe(unscopedTool("before-work"));
+  bound.observe(rc.work(C2, A, "turn-2"));
+  assert.equal(bound.current().tool, undefined);
+  bound.observe(unscopedTool("after-work"));
+  assert.equal(bound.current().tool, undefined);
+});
+
+test("a recovered candidate rejects a different turn's completion before binding", () => {
+  const binder = recovering();
+  binder.observe(rc.init(C));
+  binder.observe(rc.select(C, "thread-start", A));
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  const complete = (turnId?: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "item-phase", connectionId: C2, sequence: rcNext(C2), threadId: A,
+    ...(turnId === undefined ? {} : { turnId }),
+    phase: "completed", itemKind: "commandExecution", toolCategory: "command", itemId: "shared-item",
+  });
+  binder.observe(rc.tool(C2, A, "turn-fresh", "shared-item"));
+  binder.observe(complete("turn-old"));
+  binder.observe(rc.work(C2, A, "turn-fresh"));
+  assert.equal(binder.current().tool?.phase, "started");
+  binder.observe(complete("turn-fresh"));
+  assert.equal(binder.current().tool?.phase, "completed");
+
+  // An item-matched completion that omits its turn still completes the tool.
+  const unscoped = recovering();
+  unscoped.observe(rc.init(C));
+  unscoped.observe(rc.select(C, "thread-start", A));
+  unscoped.observe(rc.closed(C));
+  unscoped.observe(rc.init(C2));
+  unscoped.observe(rc.select(C2, "thread-resume", A));
+  unscoped.observe(rc.tool(C2, A, "turn-fresh", "shared-item"));
+  unscoped.observe(complete());
+  unscoped.observe(rc.work(C2, A, "turn-fresh"));
+  assert.equal(unscoped.current().tool?.phase, "completed");
+});
+
+test("a prior turn's question on the new connection is never pending proof for the recovered root", () => {
+  const binder = recoveringBound();
+  binder.observe(rc.questions(C, A, "turn-1"));
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  binder.observe(rc.questions(C2, A, "turn-1", "ask-delayed"));
+  assert.equal(binder.current().asyncInput, "unknown");
+  binder.observe(rc.work(C2, A, "turn-2"));
+  assert.equal(binder.current().asyncInput, "unknown", "the confirmed turn is not the delayed question's turn");
+  binder.observe(rc.questions(C2, A, "turn-2", "ask-live"));
+  assert.equal(binder.current().asyncInput, "pending", "the confirmed turn's own question is pending proof");
+  binder.observe(rc.ended(C2, A, "turn-2"));
+  assert.equal(binder.current().asyncInput, "none");
+});
+
+test("question evidence of other threads on the closed generation is not inherited by a later selection", () => {
+  // Control: on the SAME connection that evidence leaves a successor's queue unproved.
+  const same = recoveringBound();
+  same.observe(rc.questions(C, OTHER, "turn-o"));
+  same.observe(rc.select(C, "thread-resume", OTHER));
+  assert.equal(same.current().asyncInput, "unknown");
+
+  const binder = recoveringBound();
+  binder.observe(rc.questions(C, OTHER, "turn-o"));
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  binder.observe(rc.select(C2, "thread-resume", OTHER));
+  assert.deepEqual(binder.current(), {
+    phase: "candidate", connectionId: C2, selection: 1, candidateThreadId: OTHER, asyncInput: "none",
+  });
+});
+
+test("question evidence another thread publishes on the new generation while reconnecting stays conservative there only", () => {
+  const unreadable = (connectionId: string, threadId: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "async-input-unreadable", connectionId, sequence: rcNext(connectionId), source: "questions", threadId,
+    turnId: "turn-o", itemId: "ask-gap",
+  });
+  for (const [label, evidence] of [
+    ["question", (c: string) => rc.questions(c, OTHER, "turn-o")],
+    ["gap", (c: string) => unreadable(c, OTHER)],
+  ] as const) {
+    // Exact A recovery on C2 inherits none of C1's queued questions; B's
+    // question or gap seen on C2 before the resume keeps a later /resume of B
+    // on that same C2 unproved.
+    const binder = recoveringBound();
+    binder.observe(rc.questions(C, A, "turn-1"));
+    binder.observe(rc.closed(C));
+    binder.observe(rc.init(C2));
+    binder.observe(evidence(C2));
+    binder.observe(rc.select(C2, "thread-resume", A));
+    assert.deepEqual(binder.current(), { phase: "bound", connectionId: C2, rootThreadId: A, asyncInput: "unknown" }, label);
+    binder.observe(rc.work(C2, A, "turn-2"));
+    binder.observe(rc.ended(C2, A, "turn-2"));
+    assert.equal(binder.current().asyncInput, "none", `${label}: no C1 question survives`);
+    binder.observe(rc.select(C2, "thread-resume", OTHER));
+    assert.deepEqual(binder.current(), {
+      phase: "candidate", connectionId: C2, selection: 1, candidateThreadId: OTHER, asyncInput: "unknown",
+    }, label);
+
+    // Not carried into a third generation: C2 closes before resuming, C3 recovers.
+    const third = recoveringBound();
+    third.observe(rc.closed(C));
+    third.observe(rc.init(C2));
+    third.observe(evidence(C2));
+    third.observe(rc.closed(C2));
+    third.observe(rc.init(C3));
+    third.observe(rc.select(C3, "thread-resume", A));
+    third.observe(rc.select(C3, "thread-resume", OTHER));
+    assert.equal(third.current().asyncInput, "none", `${label}: C2 evidence never reaches C3`);
+  }
+});
+
+test("stop evidence naming other threads before the exact resume never becomes the recovered root's stop", () => {
+  const binder = recoveringBound();
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  for (let index = 0; index < 40; index += 1) binder.observe(rc.interrupt(C2, `thread-f${index}`, "turn-f"));
+  binder.observe(rc.select(C2, "thread-resume", A));
+  assert.equal(binder.callbackFacts()?.userStop, "unknown", "only the unobserved gap, never a foreign stop");
+  binder.observe(rc.work(C2, A, "turn-2"));
+  assert.equal(binder.callbackFacts()?.userStop, "none");
+
+  // The saved thread's own interrupt is its stop; an unattributable one stays fail-closed.
+  const own = recoveringBound();
+  own.observe(rc.closed(C));
+  own.observe(rc.init(C2));
+  own.observe(rc.interrupt(C2, A, "turn-1"));
+  own.observe(rc.select(C2, "thread-resume", A));
+  assert.equal(own.callbackFacts()?.userStop, "stopped");
+
+  const unattributed = recoveringBound();
+  unattributed.observe(rc.closed(C));
+  unattributed.observe(rc.init(C2));
+  unattributed.observe({ kind: "turn-interrupt-request", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native" });
+  unattributed.observe(rc.select(C2, "thread-resume", A));
+  assert.equal(unattributed.callbackFacts()?.userStop, "unknown");
+  // Unattributable evidence after the resume is still ordered against later own work.
+  unattributed.observe(rc.work(C2, A, "turn-2"));
+  assert.equal(unattributed.callbackFacts()?.userStop, "none");
+});
+
+test("an exact restored root recovers its own thread, and its expected id attributes nothing while reconnecting", () => {
+  const binder = recovering({ resumeConversationId: B });
+  binder.observe(rc.init(C));
+  binder.observe(rc.select(C, "thread-resume", B));
+  binder.observe(rc.work(C, B, "turn-1"));
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.questions(C2, B, "turn-1"));
+  binder.observe(rc.select(C2, "thread-resume", B));
+  assert.deepEqual(binder.current(), { phase: "bound", connectionId: C2, rootThreadId: B, asyncInput: "unknown" });
+
+  // After a same-connection successor, the kept thread is the successor, not B.
+  const successor = recovering({ resumeConversationId: B });
+  successor.observe(rc.init(C));
+  successor.observe(rc.select(C, "thread-resume", B));
+  successor.observe(rc.select(C, "thread-start", A));
+  successor.observe(rc.closed(C));
+  successor.observe(rc.init(C2));
+  successor.observe(rc.select(C2, "thread-resume", B));
+  assert.equal(successor.current().withdrawal, "reconnect-thread-mismatch");
+});
+
+/* ------------------------------------- corroborated idle reconnect continuity */
+
+type TurnStatus = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "resume-anchor-turn" }>["status"];
+type ThreadStatus = NonNullable<Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "thread-candidate" }>["threadStatus"]>;
+
+const idleRc = {
+  resume: (connectionId: string, threadId: string, threadStatus?: ThreadStatus): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "thread-candidate", connectionId, sequence: rcNext(connectionId), origin: "thread-resume",
+    requestIdKind: "native", threadId, requestedThreadId: threadId,
+    ...(threadStatus === undefined ? {} : { threadStatus }),
+  }),
+  anchor: (connectionId: string, threadId: string, turnId: string, status: TurnStatus = "completed"): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "resume-anchor-turn", connectionId, sequence: rcNext(connectionId), threadId, turnId, status,
+  }),
+  status: (connectionId: string, threadId: string | undefined, status?: ThreadStatus): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "thread-status", connectionId, sequence: rcNext(connectionId),
+    ...(threadId === undefined ? {} : { threadId }), ...(status === undefined ? {} : { status }),
+  }),
+  terminal: (connectionId: string, threadId: string, turnId: string, status: "completed" | "interrupted" | "failed"): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "turn-terminal", connectionId, sequence: rcNext(connectionId), threadId, turnId, status,
+  }),
+};
+
+/** Bound on A by its own turn-1, which then completed live: idle, no stop, no question. */
+function idleBound(): NativeCodexTuiRootFactsBinder {
+  const binder = recoveringBound();
+  binder.observe(rc.ended(C, A, "turn-1"));
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C, activity: idle("turn-1"), userStop: "none" });
+  assert.equal(binder.current().asyncInput, "none");
+  return binder;
+}
+
+/** Close C recoverably and reconnect on C2 up to (excluding) the exact resume. */
+function reconnectTo(binder: NativeCodexTuiRootFactsBinder): void {
+  binder.observe(rc.closed(C));
+  binder.observe(rc.init(C2));
+  binder.observe(rc.backend(C2, "0.171.0"));
+}
+
+const RECOVERED_UNKNOWN = { phase: "bound", connectionId: C2, rootThreadId: A, asyncInput: "unknown" };
+
+/** Turn and input continuity recovered; stop knowledge never is. */
+const RECOVERED_IDLE_FACTS = { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "unknown" };
+
+test("an idle exact reconnect recovers Ready input only after the resume anchor names the same completed turn; stop stays unknown", () => {
+  const binder = idleBound();
+  const delivered: NativeCodexTuiRootFactsSnapshot[] = [];
+  binder.watch((snapshot) => delivered.push(snapshot));
+  reconnectTo(binder);
+  binder.observe(idleRc.resume(C2, A, "idle"));
+  // An idle resume alone proves nothing: the gap is unobserved.
+  assert.deepEqual(binder.current(), RECOVERED_UNKNOWN);
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" });
+  binder.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.deepEqual(binder.current(), { ...RECOVERED_UNKNOWN, asyncInput: "none" });
+  assert.deepEqual(delivered.at(-1), binder.current());
+  // The gap may have held a stop no provider read can rule out: no callback.
+  assert.deepEqual(binder.callbackFacts(), RECOVERED_IDLE_FACTS);
+
+  // Live evidence keeps its usual authority afterwards: a replayed terminal of
+  // the corroborated turn changes nothing, a turn someone else started never
+  // clears the stop, an observed stop is a stop, and only own work requested
+  // after it clears stop knowledge.
+  binder.observe(rc.ended(C2, A, "turn-1"));
+  assert.deepEqual(binder.callbackFacts()?.activity, idle("turn-1"));
+  binder.observe(rc.started(C2, A, "turn-2"));
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "unknown" });
+  binder.observe(rc.interrupt(C2, A, "turn-2"));
+  assert.equal(binder.callbackFacts()?.userStop, "stopped");
+  binder.observe(idleRc.terminal(C2, A, "turn-2", "interrupted"));
+  binder.observe(rc.work(C2, A, "turn-3"));
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-3"), userStop: "none" });
+});
+
+test("a second exact idle reconnect restores Ready without clearing stop uncertainty", () => {
+  const stops: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder) => void]> = [
+    ["no new stop", () => undefined],
+    ["unattributed interrupt", (b) => b.observe({ kind: "turn-interrupt-request", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native" })],
+    ["root interrupt", (b) => b.observe(rc.interrupt(C2, A, "turn-1"))],
+    ["unreadable completion", (b) => b.observe({ kind: "turn-lifecycle-unreadable", connectionId: C2, sequence: rcNext(C2), method: "turn/completed", threadId: A })],
+  ];
+  for (const [name, newStop] of stops) {
+    const binder = idleBound();
+    reconnectTo(binder);
+    binder.observe(idleRc.resume(C2, A, "idle"));
+    binder.observe(idleRc.anchor(C2, A, "turn-1"));
+    assert.equal(binder.current().asyncInput, "none", name);
+    newStop(binder);
+    binder.observe(rc.closed(C2));
+    binder.observe(rc.init(C3));
+    binder.observe(idleRc.resume(C3, A, "idle"));
+    assert.equal(binder.current().asyncInput, "unknown", `${name}: the next generation must prove it again`);
+    binder.observe(idleRc.anchor(C3, A, "turn-1"));
+    // Display continuity is separate from stop evidence: a new stop leaves the
+    // root idle (it is carried and recovered), only lost activity does not.
+    const displayable = name !== "unreadable completion";
+    assert.equal(binder.current().asyncInput, displayable ? "none" : "unknown", name);
+    assert.notEqual(binder.callbackFacts()?.userStop, "none", `${name}: stop knowledge is never cleared`);
+    if (name === "no new stop") assert.deepEqual(binder.callbackFacts(), { ...RECOVERED_IDLE_FACTS, runId: C3 });
+    if (name === "root interrupt") {
+      assert.deepEqual(binder.callbackFacts(), { ...RECOVERED_IDLE_FACTS, runId: C3, userStop: "stopped" },
+        "the new explicit stop survives the display proof");
+    }
+  }
+
+  // A newer turn on the next generation's anchor still refuses the carried turn.
+  const moved = idleBound();
+  reconnectTo(moved);
+  moved.observe(idleRc.resume(C2, A, "idle"));
+  moved.observe(idleRc.anchor(C2, A, "turn-1"));
+  moved.observe(rc.closed(C2));
+  moved.observe(rc.init(C3));
+  moved.observe(idleRc.resume(C3, A, "idle"));
+  moved.observe(idleRc.anchor(C3, A, "turn-gap"));
+  assert.equal(moved.current().asyncInput, "unknown");
+});
+
+test("a stop that leaves the last completed turn unchanged is never ruled out by the anchor", () => {
+  // Observed: an interrupt the backend rejects on the idle root (it names the
+  // completed turn and changes no history) voids the continuity for good.
+  const observed = idleBound();
+  reconnectTo(observed);
+  observed.observe(idleRc.resume(C2, A, "idle"));
+  observed.observe(rc.interrupt(C2, A, "turn-1"));
+  observed.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.deepEqual(observed.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "stopped" });
+  assert.equal(observed.current().asyncInput, "unknown");
+
+  // Unobserved: a gap stop leaves the same idle resume and the same completed
+  // anchor, so nothing distinguishes it. Stop knowledge therefore stays
+  // unknown, and the callback stays withheld, whatever the anchor says.
+  const gap = idleBound();
+  reconnectTo(gap);
+  gap.observe(idleRc.resume(C2, A, "idle"));
+  gap.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.equal(gap.callbackFacts()?.userStop, "unknown");
+  assert.notEqual(gap.callbackFacts()?.userStop, "none");
+});
+
+test("the anchor must name exactly the carried turn, completed, on an idle resume of the same root", () => {
+  const cases: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder) => void]> = [
+    ["newer turn in the gap", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-gap")); }],
+    ["same turn not completed", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-1", "interrupted")); }],
+    ["same turn failed", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-1", "failed")); }],
+    ["same turn in progress", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-1", "inProgress")); }],
+    ["active resume", (b) => { b.observe(idleRc.resume(C2, A, "active")); b.observe(idleRc.anchor(C2, A, "turn-1")); }],
+    ["notLoaded resume", (b) => { b.observe(idleRc.resume(C2, A, "notLoaded")); b.observe(idleRc.anchor(C2, A, "turn-1")); }],
+    ["resume status unread", (b) => { b.observe(idleRc.resume(C2, A)); b.observe(idleRc.anchor(C2, A, "turn-1")); }],
+    ["anchor of another thread", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, OTHER, "turn-1")); b.observe(idleRc.anchor(C2, A, "turn-1")); }],
+    ["no anchor at all", (b) => { b.observe(idleRc.resume(C2, A, "idle")); }],
+  ];
+  for (const [name, flow] of cases) {
+    const binder = idleBound();
+    reconnectTo(binder);
+    flow(binder);
+    assert.deepEqual(binder.current(), RECOVERED_UNKNOWN, name);
+    assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" }, name);
+    // The first anchor consumed the proof: a later matching one never revives
+    // it (with no anchor yet, that later one is the first and may prove it).
+    binder.observe(idleRc.anchor(C2, A, "turn-1"));
+    const idleResume = name === "no anchor at all";
+    assert.equal(binder.current().asyncInput, idleResume ? "none" : "unknown", `${name}: one chance only`);
+    assert.equal(binder.callbackFacts()?.userStop, "unknown", `${name}: stop is never recovered`);
+  }
+});
+
+test("an anchor contradicting the carried outcome, a question, or unproven idleness at the close carries nothing", () => {
+  const flows: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder) => void, "stopped" | "unknown"]> = [
+    // The (default `completed`) anchor below contradicts each carried outcome.
+    ["interrupted terminal, completed anchor", (b) => b.observe(idleRc.terminal(C, A, "turn-1", "interrupted")), "stopped"],
+    ["failed terminal, completed anchor", (b) => b.observe(idleRc.terminal(C, A, "turn-1", "failed")), "unknown"],
+    ["pending question", (b) => { b.observe(rc.questions(C, A, "turn-1")); b.observe(rc.closed(C)); }, "unknown"],
+    ["still busy", () => undefined, "unknown"],
+  ];
+  for (const [name, flow, stop] of flows) {
+    const binder = recoveringBound();
+    flow(binder);
+    if (binder.current().phase !== "reconnecting") reconnectTo(binder);
+    else { binder.observe(rc.init(C2)); binder.observe(rc.backend(C2)); }
+    binder.observe(idleRc.resume(C2, A, "idle"));
+    binder.observe(idleRc.anchor(C2, A, "turn-1"));
+    assert.equal(binder.current().asyncInput, "unknown", name);
+    assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: stop }, name);
+  }
+
+  // A stop before a live completion leaves a genuinely idle root: its display
+  // recovers on the matching completed anchor, and the stop stays a stop.
+  const stoppedThenCompleted = recoveringBound();
+  stoppedThenCompleted.observe(rc.interrupt(C, A, "turn-1"));
+  stoppedThenCompleted.observe(rc.ended(C, A, "turn-1"));
+  reconnectTo(stoppedThenCompleted);
+  stoppedThenCompleted.observe(idleRc.resume(C2, A, "idle"));
+  stoppedThenCompleted.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.equal(stoppedThenCompleted.current().asyncInput, "none");
+  assert.deepEqual(stoppedThenCompleted.callbackFacts(), { ...RECOVERED_IDLE_FACTS, userStop: "stopped" });
+});
+
+/* --------------------------- interrupted or failed terminal: display recovery only */
+
+/** Bound on A by its own turn-1, which then ended live with `outcome`. */
+function endedBound(outcome: "interrupted" | "failed", interruptFirst = outcome === "interrupted"): NativeCodexTuiRootFactsBinder {
+  const binder = recoveringBound();
+  if (interruptFirst) binder.observe(rc.interrupt(C, A, "turn-1"));
+  binder.observe(idleRc.terminal(C, A, "turn-1", outcome));
+  assert.deepEqual(binder.callbackFacts()?.activity, idle("turn-1"));
+  assert.equal(binder.current().asyncInput, "none");
+  return binder;
+}
+
+for (const [outcome, stop] of [["interrupted", "stopped"], ["failed", "unknown"]] as const) {
+  test(`a matching ${outcome} anchor restores the idle display on the same thread with no prompt, keeps the ${stop} stop, and never forms the no-stop candidate`, () => {
+    // Even over an attested complete close with a clean, correlated initialize:
+    // only a completed turn can ever re-arm delivery.
+    const binder = endedBound(outcome);
+    assert.equal(binder.callbackFacts()?.userStop, stop);
+    binder.observe(closedComplete(C));
+    binder.observe(rc.init(C2));
+    binder.observe(cleanBackend(C2));
+    binder.observe(idleRc.resume(C2, A, "idle"));
+    assert.deepEqual(binder.current(), RECOVERED_UNKNOWN, "an idle resume alone proves nothing");
+    binder.observe(idleRc.anchor(C2, A, "turn-1", outcome));
+    assert.deepEqual(binder.current(), { ...RECOVERED_UNKNOWN, asyncInput: "none" });
+    assert.deepEqual(binder.callbackFacts(), { ...RECOVERED_IDLE_FACTS, userStop: stop },
+      "display only: the recorded stop or uncertainty is never cleared");
+
+    // Repeated recovery carries the exact outcome again (never `completed`).
+    binder.observe(closedComplete(C2));
+    binder.observe(rc.init(C3));
+    binder.observe(cleanBackend(C3));
+    binder.observe(idleRc.resume(C3, A, "idle"));
+    binder.observe(idleRc.anchor(C3, A, "turn-1", outcome));
+    assert.deepEqual(binder.callbackFacts(), { ...RECOVERED_IDLE_FACTS, runId: C3, userStop: stop });
+    assert.equal(binder.current().asyncInput, "none");
+
+    // Live evidence afterwards keeps its authority: only own work clears it.
+    binder.observe(rc.work(C3, A, "turn-2"));
+    assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C3, activity: busy("turn-2"), userStop: "none" });
+
+    // A repeated reconnect whose anchor reports `completed` instead is refused.
+    const wrongOutcome = endedBound(outcome);
+    reconnectTo(wrongOutcome);
+    wrongOutcome.observe(idleRc.resume(C2, A, "idle"));
+    wrongOutcome.observe(idleRc.anchor(C2, A, "turn-1", outcome));
+    wrongOutcome.observe(rc.closed(C2));
+    wrongOutcome.observe(rc.init(C3));
+    wrongOutcome.observe(idleRc.resume(C3, A, "idle"));
+    wrongOutcome.observe(idleRc.anchor(C3, A, "turn-1"));
+    assert.equal(wrongOutcome.current().asyncInput, "unknown", "a repeated reconnect still requires the exact outcome");
+  });
+
+  test(`${outcome === "failed" ? "a" : "an"} ${outcome} terminal's display proof requires the identical anchor, an idle exact resume, and nothing contrary since the close`, () => {
+    const other = outcome === "interrupted" ? "failed" : "interrupted";
+    const cases: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder) => void]> = [
+      ["completed anchor", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-1")); }],
+      [`${other} anchor`, (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-1", other)); }],
+      ["in-progress anchor", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-1", "inProgress")); }],
+      ["newer turn in the gap", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, A, "turn-gap", outcome)); }],
+      ["anchor of another thread", (b) => { b.observe(idleRc.resume(C2, A, "idle")); b.observe(idleRc.anchor(C2, OTHER, "turn-1", outcome)); }],
+      ["active resume", (b) => { b.observe(idleRc.resume(C2, A, "active")); b.observe(idleRc.anchor(C2, A, "turn-1", outcome)); }],
+      ["root question before the anchor", (b) => {
+        b.observe(idleRc.resume(C2, A, "idle"));
+        b.observe(rc.questions(C2, A, "turn-1", "ask-live"));
+        b.observe(idleRc.anchor(C2, A, "turn-1", outcome));
+      }],
+      ["approval request before the anchor", (b) => {
+        b.observe(idleRc.resume(C2, A, "idle"));
+        b.observe({ kind: "input-request", connectionId: C2, sequence: rcNext(C2), requestId: "r1", method: "item/commandExecution/requestApproval" });
+        b.observe(idleRc.anchor(C2, A, "turn-1", outcome));
+      }],
+      ["waiting root status before the anchor", (b) => {
+        b.observe(idleRc.resume(C2, A, "idle"));
+        b.observe(idleRc.status(C2, A, "active"));
+        b.observe(idleRc.anchor(C2, A, "turn-1", outcome));
+      }],
+      ["root interrupt before the anchor", (b) => {
+        b.observe(idleRc.resume(C2, A, "idle"));
+        b.observe(rc.interrupt(C2, A, "turn-1"));
+        b.observe(idleRc.anchor(C2, A, "turn-1", outcome));
+      }],
+    ];
+    for (const [name, flow] of cases) {
+      const binder = endedBound(outcome);
+      reconnectTo(binder);
+      flow(binder);
+      assert.equal(binder.current().asyncInput === "none", false, name);
+      const facts = binder.callbackFacts();
+      assert.notEqual(facts?.activity.state, "idle", name);
+      assert.notEqual(facts?.userStop, "none", `${name}: never a cleared stop`);
+    }
+
+    // An unresolved question after the terminal (input not positively none at
+    // the close) carries nothing to prove.
+    const questioned = endedBound(outcome);
+    questioned.observe(rc.questions(C, A, "turn-unconfirmed"));
+    assert.notEqual(questioned.current().asyncInput, "none");
+    reconnectTo(questioned);
+    questioned.observe(idleRc.resume(C2, A, "idle"));
+    questioned.observe(idleRc.anchor(C2, A, "turn-1", outcome));
+    assert.notEqual(questioned.current().asyncInput, "none");
+  });
+}
+
+test("a conflicting terminal for the idle turn voids its display continuity: neither outcome's anchor restores Ready, and stop tracking is unchanged", () => {
+  const conflicts: ReadonlyArray<readonly [
+    "interrupted" | "failed" | "completed", "interrupted" | "failed" | "completed", "stopped" | "unknown",
+  ]> = [
+    ["interrupted", "completed", "stopped"],
+    ["failed", "completed", "unknown"],
+    ["interrupted", "failed", "stopped"],
+    ["completed", "interrupted", "stopped"],
+  ];
+  for (const [first, conflicting, stop] of conflicts) {
+    for (const anchored of [conflicting, first]) {
+      const name = `${first} then ${conflicting}, ${anchored} anchor`;
+      const binder = recoveringBound();
+      if (first === "interrupted") binder.observe(rc.interrupt(C, A, "turn-1"));
+      binder.observe(idleRc.terminal(C, A, "turn-1", first));
+      binder.observe(idleRc.terminal(C, A, "turn-1", conflicting));
+      // Live display and stop tracking are untouched by the change.
+      assert.deepEqual(binder.callbackFacts()?.activity, idle("turn-1"), name);
+      assert.equal(binder.callbackFacts()?.userStop, stop, name);
+      reconnectTo(binder);
+      binder.observe(idleRc.resume(C2, A, "idle"));
+      binder.observe(idleRc.anchor(C2, A, "turn-1", anchored));
+      assert.equal(binder.current().asyncInput, "unknown", `${name}: no Ready display`);
+      assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: stop }, name);
+    }
+  }
+
+  // A conflict observed AFTER an anchor corroborated the outcome on the
+  // recovered generation voids it for the next reconnect as well.
+  const recovered = endedBound("interrupted");
+  reconnectTo(recovered);
+  recovered.observe(idleRc.resume(C2, A, "idle"));
+  recovered.observe(idleRc.anchor(C2, A, "turn-1", "interrupted"));
+  assert.equal(recovered.current().asyncInput, "none");
+  recovered.observe(idleRc.terminal(C2, A, "turn-1", "completed"));
+  assert.equal(recovered.callbackFacts()?.userStop, "stopped");
+  recovered.observe(rc.closed(C2));
+  recovered.observe(rc.init(C3));
+  recovered.observe(idleRc.resume(C3, A, "idle"));
+  recovered.observe(idleRc.anchor(C3, A, "turn-1"));
+  assert.equal(recovered.current().asyncInput, "unknown");
+  assert.equal(recovered.callbackFacts()?.userStop, "stopped");
+});
+
+test("any contrary or unattributable root evidence since the close voids the carried continuity for good", () => {
+  const contrary: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder, at: "before" | "after") => void]> = [
+    ["root turn started", (b) => b.observe(rc.started(C2, A, "turn-gap"))],
+    ["root terminal", (b) => b.observe(rc.ended(C2, A, "turn-gap"))],
+    ["root interrupt", (b) => b.observe(rc.interrupt(C2, A, "turn-1"))],
+    ["unattributable interrupt", (b) => b.observe({ kind: "turn-interrupt-request", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native" })],
+    ["unreadable lifecycle", (b) => b.observe({ kind: "turn-lifecycle-unreadable", connectionId: C2, sequence: rcNext(C2), method: "turn/started" })],
+    ["root question", (b) => b.observe(rc.questions(C2, A, "turn-1"))],
+    ["root tool item", (b) => b.observe(rc.tool(C2, A, "turn-1"))],
+    ["server input request", (b) => b.observe({ kind: "input-request", connectionId: C2, sequence: rcNext(C2), requestId: "r1", method: "item/tool/requestUserInput" })],
+    ["ordinary input", (b) => b.observe({ kind: "ordinary-input", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native", threadId: A })],
+    ["root status active", (b) => b.observe(idleRc.status(C2, A, "active"))],
+    ["root status unreadable", (b) => b.observe(idleRc.status(C2, A))],
+    ["unattributed status", (b) => b.observe(idleRc.status(C2, undefined, "active"))],
+    ["root status systemError", (b) => b.observe(idleRc.status(C2, A, "systemError"))],
+  ];
+  for (const [name, inject] of contrary) {
+    for (const at of ["before", "after"] as const) {
+      const binder = idleBound();
+      reconnectTo(binder);
+      if (at === "before") inject(binder, at);
+      if (binder.current().phase === "withdrawn") continue;
+      binder.observe(idleRc.resume(C2, A, "idle"));
+      if (at === "after") inject(binder, at);
+      if (binder.current().phase === "withdrawn") continue;
+      binder.observe(idleRc.anchor(C2, A, "turn-1"));
+      const facts = binder.callbackFacts();
+      assert.notEqual(facts?.userStop, "none", `${name} ${at}: no stop is cleared`);
+      assert.ok(facts === null || facts.activity.state !== "idle"
+        || (facts.activity as { lastTurnId?: string }).lastTurnId !== "turn-1", `${name} ${at}: no corroborated idle`);
+      assert.notEqual(binder.current().asyncInput, "none", `${name} ${at}: no fabricated none`);
+    }
+  }
+
+  // Another thread's evidence on the new generation does not touch the root.
+  const sibling = idleBound();
+  reconnectTo(sibling);
+  sibling.observe(rc.started(C2, OTHER, "helper-turn"));
+  sibling.observe(idleRc.status(C2, OTHER, "active"));
+  sibling.observe(idleRc.resume(C2, A, "idle"));
+  sibling.observe(idleRc.status(C2, A, "idle"));
+  sibling.observe(rc.ended(C2, OTHER, "helper-turn"));
+  sibling.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.deepEqual(sibling.callbackFacts(), RECOVERED_IDLE_FACTS);
+  assert.equal(sibling.current().asyncInput, "none");
+
+  // A delayed event of the closed generation naming the root is contrary too.
+  const late = idleBound();
+  late.observe(rc.closed(C));
+  late.observe(rc.started(C, A, "turn-late"));
+  late.observe(rc.init(C2));
+  late.observe(idleRc.resume(C2, A, "idle"));
+  late.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.deepEqual(late.callbackFacts()?.activity, UNKNOWN);
+  assert.equal(late.current().asyncInput, "unknown");
+});
+
+test("wrong-thread reconnects still withdraw, and a waiting proof survives only another recoverable close", () => {
+  const wrong = idleBound();
+  reconnectTo(wrong);
+  wrong.observe(idleRc.resume(C2, OTHER, "idle"));
+  assert.equal(wrong.current().withdrawal, "reconnect-thread-mismatch");
+  wrong.observe(idleRc.anchor(C2, OTHER, "turn-1"));
+  assert.equal(wrong.callbackFacts(), null);
+
+  // Flapping: the uncorroborated proof carries to the next generation unchanged.
+  const flapping = idleBound();
+  reconnectTo(flapping);
+  flapping.observe(idleRc.resume(C2, A, "idle"));
+  flapping.observe(rc.closed(C2, "backend-closed"));
+  flapping.observe(rc.init(C3));
+  flapping.observe(idleRc.resume(C3, A, "idle"));
+  flapping.observe(idleRc.anchor(C3, A, "turn-1"));
+  assert.deepEqual(flapping.callbackFacts(), { ...RECOVERED_IDLE_FACTS, runId: C3 });
+  assert.equal(flapping.current().asyncInput, "none");
+  // A late anchor of the closed generation proves nothing about the current one.
+  const stale = idleBound();
+  reconnectTo(stale);
+  stale.observe(idleRc.resume(C2, A, "idle"));
+  stale.observe(rc.closed(C2, "backend-closed"));
+  stale.observe(idleRc.anchor(C2, A, "turn-1"));
+  stale.observe(rc.init(C3));
+  stale.observe(idleRc.resume(C3, A, "idle"));
+  assert.equal(stale.current().asyncInput, "unknown", "the closed generation's anchor never applies");
+  stale.observe(idleRc.anchor(C3, A, "turn-1"));
+  assert.equal(stale.current().asyncInput, "none", "the current generation's own anchor still can");
+
+  // An owner withdrawal while waiting discards it for good.
+  const withdrawn = idleBound();
+  reconnectTo(withdrawn);
+  withdrawn.observe(idleRc.resume(C2, A, "idle"));
+  withdrawn.withdraw("generation-closed");
+  withdrawn.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.equal(withdrawn.callbackFacts(), null);
+});
+
+/* -------------------------------------------- recovered terminal is history only */
+
+test("a recovered historical terminal is no live queue fence: a new same-turn question is unconfirmed, an unreadable one a gap, and old terminal replays change nothing", () => {
+  const corroborated = (): NativeCodexTuiRootFactsBinder => {
+    const binder = idleBound();
+    reconnectTo(binder);
+    binder.observe(idleRc.resume(C2, A, "idle"));
+    binder.observe(idleRc.anchor(C2, A, "turn-1"));
+    assert.equal(binder.current().asyncInput, "none");
+    return binder;
+  };
+
+  // A replay of the old terminal alone changes nothing.
+  const replay = corroborated();
+  replay.observe(rc.ended(C2, A, "turn-1"));
+  assert.equal(replay.current().asyncInput, "none");
+  assert.deepEqual(replay.callbackFacts()?.activity, idle("turn-1"));
+
+  // The new generation's readable question on the same turn is live evidence.
+  const readable = corroborated();
+  readable.observe(rc.questions(C2, A, "turn-1", "ask-new"));
+  assert.equal(readable.current().asyncInput, "unknown", "never none, never erased by the recovered terminal");
+  // An old terminal replay (before or after it) is no boundary for it.
+  readable.observe(rc.ended(C2, A, "turn-1"));
+  assert.equal(readable.current().asyncInput, "unknown");
+  const replayFirst = corroborated();
+  replayFirst.observe(rc.ended(C2, A, "turn-1"));
+  replayFirst.observe(rc.questions(C2, A, "turn-1", "ask-new"));
+  replayFirst.observe(rc.ended(C2, A, "turn-1"));
+  assert.equal(replayFirst.current().asyncInput, "unknown");
+
+  // An unreadable one on the same turn is a gap.
+  const unreadable = corroborated();
+  unreadable.observe({
+    kind: "async-input-unreadable", connectionId: C2, sequence: rcNext(C2), source: "questions",
+    itemId: "ask-garbled", threadId: A, turnId: "turn-1",
+  });
+  assert.equal(unreadable.current().asyncInput, "unknown");
+  unreadable.observe(rc.ended(C2, A, "turn-1"));
+  assert.equal(unreadable.current().asyncInput, "unknown");
+
+  // Only the live terminal of own work requested after the resume is a boundary.
+  readable.observe(rc.work(C2, A, "turn-2"));
+  readable.observe(rc.ended(C2, A, "turn-2"));
+  assert.equal(readable.current().asyncInput, "none");
+});
+
+/* ------------------------------------------------- attested no-stop continuity */
+
+/** A recoverable close the relay attested as carrying complete client metadata. */
+const closedComplete = (connectionId: string, reason: CloseReason = "client-closed"): NativeCodexTuiRelayMetadataEvent => ({
+  kind: "generation-closed", connectionId, sequence: rcNext(connectionId), reason, clientMetadataComplete: true,
+});
+
+/** The backend's relay-correlated answer to a prelude-free genuine initialize. */
+const cleanBackend = (connectionId: string): NativeCodexTuiRelayMetadataEvent => ({
+  kind: "backend-initialize", connectionId, sequence: rcNext(connectionId), backendVersion: "0.171.0", correlated: true,
+});
+
+/** Reconnect on `next` with a clean initialize, an idle exact resume, and the matching anchor. */
+function reprove(binder: NativeCodexTuiRootFactsBinder, next: string, beforeAnchor?: () => void): void {
+  binder.observe(rc.init(next));
+  binder.observe(cleanBackend(next));
+  binder.observe(idleRc.resume(next, A, "idle"));
+  beforeAnchor?.();
+  binder.observe(idleRc.anchor(next, A, "turn-1"));
+}
+
+test("an attested complete close with positive no-stop, re-proved by the next exact idle generation, restores userStop none", () => {
+  const binder = idleBound();
+  binder.observe(closedComplete(C));
+  binder.observe(rc.init(C2));
+  binder.observe(cleanBackend(C2));
+  binder.observe(idleRc.resume(C2, A, "idle"));
+  // The candidate is never a fact: nothing is restored before the re-proof.
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" });
+  binder.observe(idleRc.anchor(C2, A, "turn-1"));
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "none" });
+  assert.equal(binder.current().asyncInput, "none");
+
+  // Repeated: the restored generation's own attested close carries it again.
+  binder.observe(closedComplete(C2));
+  reprove(binder, C3);
+  assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C3, activity: idle("turn-1"), userStop: "none" });
+
+  // Live stop evidence afterwards still has full authority.
+  binder.observe(rc.interrupt(C3, A, "turn-1"));
+  assert.equal(binder.callbackFacts()?.userStop, "stopped");
+});
+
+test("no-stop continuity is never inherited across an unattested close, a stop, an intervening generation, or fresh doubt; Ready recovery stays independent", () => {
+  const C4 = "connection-four";
+  const FOREIGN = "connection-foreign";
+  const cases: ReadonlyArray<readonly [string, () => NativeCodexTuiRootFactsBinder, "idle" | "unknown", "unknown" | "stopped"]> = [
+    ["an unattested close", () => {
+      const b = idleBound();
+      b.observe(rc.closed(C));
+      reprove(b, C2);
+      return b;
+    }, "idle", "unknown"],
+    ["an explicit stop at the close", () => {
+      const b = idleBound();
+      b.observe(rc.interrupt(C, A, "turn-1"));
+      b.observe(closedComplete(C));
+      reprove(b, C2);
+      return b;
+    }, "idle", "stopped"],
+    ["an unknown stop at the close", () => {
+      const b = idleBound();
+      b.observe({ kind: "turn-interrupt-request", connectionId: C, sequence: rcNext(C), requestIdKind: "native" });
+      b.observe(closedComplete(C));
+      reprove(b, C2);
+      return b;
+    }, "idle", "unknown"],
+    ["only the prior gap's unknown at an attested close", () => {
+      const b = idleBound();
+      b.observe(rc.closed(C));
+      reprove(b, C2);
+      b.observe(closedComplete(C2));
+      reprove(b, C3);
+      return b;
+    }, "idle", "unknown"],
+    ["an intervening (non-genuine) generation", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.closed(FOREIGN));
+      reprove(b, C2);
+      return b;
+    }, "idle", "unknown"],
+    ["a non-genuine initialize in the gap", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(FOREIGN, false));
+      reprove(b, C2);
+      return b;
+    }, "idle", "unknown"],
+    ["a delayed event of the closed generation", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.backend(C));
+      reprove(b, C2);
+      return b;
+    }, "idle", "unknown"],
+    ["a pending generation closing before its resume", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(C2));
+      b.observe(closedComplete(C2));
+      reprove(b, C3);
+      return b;
+    }, "idle", "unknown"],
+    ["a waiting proof's generation closing before its anchor", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(C2));
+      b.observe(idleRc.resume(C2, A, "idle"));
+      b.observe(closedComplete(C2));
+      reprove(b, C3);
+      return b;
+    }, "idle", "unknown"],
+    ["a fresh root interrupt before the anchor", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      reprove(b, C2, () => b.observe(rc.interrupt(C2, A, "turn-1")));
+      return b;
+    }, "unknown", "stopped"],
+    ["a fresh unreadable lifecycle before the anchor", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      reprove(b, C2, () => b.observe({
+        kind: "turn-lifecycle-unreadable", connectionId: C2, sequence: rcNext(C2), method: "turn/completed", threadId: A,
+      }));
+      return b;
+    }, "unknown", "unknown"],
+    ["a fresh ordinary input before the anchor", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      reprove(b, C2, () => b.observe({ kind: "ordinary-input", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native", threadId: A }));
+      return b;
+    }, "unknown", "unknown"],
+    ["a fresh live question before the anchor", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      reprove(b, C2, () => b.observe(rc.questions(C2, A, "turn-1", "ask-live")));
+      return b;
+    }, "unknown", "unknown"],
+    ["a non-idle resume", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(C2));
+      b.observe(idleRc.resume(C2, A, "active"));
+      b.observe(idleRc.anchor(C2, A, "turn-1"));
+      return b;
+    }, "unknown", "unknown"],
+    ["an uncorrelated initialize (a prelude on the new connection)", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(C2));
+      b.observe(rc.backend(C2, "0.171.0"));
+      b.observe(idleRc.resume(C2, A, "idle"));
+      b.observe(idleRc.anchor(C2, A, "turn-1"));
+      return b;
+    }, "idle", "unknown"],
+    ["a withheld initialize proof", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(C2));
+      b.observe({ kind: "backend-initialize", connectionId: C2, sequence: rcNext(C2) });
+      b.observe(idleRc.resume(C2, A, "idle"));
+      b.observe(idleRc.anchor(C2, A, "turn-1"));
+      return b;
+    }, "idle", "unknown"],
+    ["no initialize answer before the resume", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(C2));
+      b.observe(idleRc.resume(C2, A, "idle"));
+      b.observe(cleanBackend(C2));
+      b.observe(idleRc.anchor(C2, A, "turn-1"));
+      return b;
+    }, "idle", "unknown"],
+    ["a second initialize answer before the anchor", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      reprove(b, C2, () => b.observe(cleanBackend(C2)));
+      return b;
+    }, "idle", "unknown"],
+    ["a mismatched anchor", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      b.observe(rc.init(C2));
+      b.observe(idleRc.resume(C2, A, "idle"));
+      b.observe(idleRc.anchor(C2, A, "turn-2"));
+      return b;
+    }, "unknown", "unknown"],
+    ["a restored root's later unattested close", () => {
+      const b = idleBound();
+      b.observe(closedComplete(C));
+      reprove(b, C2);
+      assert.equal(b.callbackFacts()?.userStop, "none");
+      b.observe(rc.closed(C2, "backend-closed"));
+      b.observe(rc.init(C3));
+      b.observe(idleRc.resume(C3, A, "idle"));
+      b.observe(idleRc.anchor(C3, A, "turn-1"));
+      b.observe(closedComplete(C3));
+      reprove(b, C4);
+      return b;
+    }, "idle", "unknown"],
+  ];
+  for (const [name, build, activity, stop] of cases) {
+    const binder = build();
+    const facts = binder.callbackFacts();
+    assert.ok(facts !== null, name);
+    assert.equal(facts.userStop, stop, `${name}: no stop is ever restored`);
+    assert.equal(facts.activity.state, activity, `${name}: Ready recovery is independent of the stop proof`);
+    if (activity === "idle") assert.equal(binder.current().asyncInput, "none", name);
+  }
+
+  // A wrong-thread reconnect after an attested close still withdraws.
+  const wrong = idleBound();
+  wrong.observe(closedComplete(C));
+  wrong.observe(rc.init(C2));
+  wrong.observe(idleRc.resume(C2, OTHER, "idle"));
+  assert.equal(wrong.current().withdrawal, "reconnect-thread-mismatch");
+  assert.equal(wrong.callbackFacts(), null);
+});
+
+test("restored no-stop covers only the re-proved history: fresh root input, approval, or a non-idle status revokes it; own work ends the window", () => {
+  const restored = (): NativeCodexTuiRootFactsBinder => {
+    const b = idleBound();
+    b.observe(closedComplete(C));
+    reprove(b, C2);
+    assert.equal(b.callbackFacts()?.userStop, "none");
+    return b;
+  };
+  const revoking: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder) => void]> = [
+    ["a same-turn question", (b) => b.observe(rc.questions(C2, A, "turn-1", "ask-after"))],
+    ["an unattributed question", (b) => b.observe({ kind: "async-questions", connectionId: C2, sequence: rcNext(C2), itemId: "ask-x", questionCount: 1 })],
+    ["an unreadable question", (b) => b.observe({
+      kind: "async-input-unreadable", connectionId: C2, sequence: rcNext(C2), source: "questions", threadId: A, turnId: "turn-1",
+    })],
+    ["a server approval request", (b) => b.observe({
+      kind: "input-request", connectionId: C2, sequence: rcNext(C2), requestId: "srv-1",
+      method: "item/commandExecution/requestApproval", threadId: A,
+    })],
+    ["an active root status", (b) => b.observe(idleRc.status(C2, A, "active"))],
+    ["an unreadable root status", (b) => b.observe(idleRc.status(C2, A))],
+    ["an unattributed non-idle status", (b) => b.observe(idleRc.status(C2, undefined, "systemError"))],
+  ];
+  for (const [name, contrary] of revoking) {
+    const b = restored();
+    contrary(b);
+    assert.equal(b.callbackFacts()?.userStop, "unknown", `${name} revokes the continued no-stop`);
+    // Revocation is for good: a later idle status never restores it.
+    b.observe(idleRc.status(C2, A, "idle"));
+    assert.equal(b.callbackFacts()?.userStop, "unknown", `${name}: never restored`);
+  }
+
+  // Harmless evidence keeps it: an idle root status, another thread's question
+  // or status.
+  const harmless = restored();
+  harmless.observe(idleRc.status(C2, A, "idle"));
+  harmless.observe(rc.questions(C2, OTHER, "other-turn", "ask-other"));
+  harmless.observe(idleRc.status(C2, OTHER, "active"));
+  assert.equal(harmless.callbackFacts()?.userStop, "none");
+
+  // Own work requested after the resume hands the root back to ordinary live
+  // knowledge: a later question no longer touches stop knowledge.
+  const own = restored();
+  own.observe(rc.work(C2, A, "turn-2"));
+  assert.equal(own.callbackFacts()?.userStop, "none");
+  own.observe(rc.questions(C2, A, "turn-2", "ask-own"));
+  assert.equal(own.callbackFacts()?.userStop, "none");
+});
+
+test("an explicit root stop observed on a pending generation before its resume survives that generation's close", () => {
+  for (const firstClose of [closedComplete, rc.closed] as const) {
+    const b = idleBound();
+    b.observe(firstClose(C));
+    b.observe(rc.init(C2));
+    b.observe(cleanBackend(C2));
+    b.observe(rc.interrupt(C2, A, "turn-1"));
+    b.observe(closedComplete(C2));
+    reprove(b, C3);
+    assert.equal(b.callbackFacts()?.userStop, "stopped", "the observed stop is never lost to the gap's unknown");
+    // A further clean reconnect keeps it stopped.
+    b.observe(closedComplete(C3));
+    b.observe(rc.init(C4_GEN));
+    b.observe(cleanBackend(C4_GEN));
+    b.observe(idleRc.resume(C4_GEN, A, "idle"));
+    b.observe(idleRc.anchor(C4_GEN, A, "turn-1"));
+    assert.equal(b.callbackFacts()?.userStop, "stopped");
+  }
+  // An unattributed stop request there stays (at least) unknown.
+  const unattributed = idleBound();
+  unattributed.observe(closedComplete(C));
+  unattributed.observe(rc.init(C2));
+  unattributed.observe(cleanBackend(C2));
+  unattributed.observe({ kind: "turn-interrupt-request", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native" });
+  unattributed.observe(closedComplete(C2));
+  reprove(unattributed, C3);
+  assert.equal(unattributed.callbackFacts()?.userStop, "unknown");
+});
+
+const C4_GEN = "connection-four-gen";
+
+test("a close whose relay dropped scanned bytes carries no idle or empty-queue continuity, even with a matching anchor; an explicit stop still counts", () => {
+  const dropped = (connectionId: string): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "generation-closed", connectionId, sequence: rcNext(connectionId), reason: "client-closed", forwardingIncomplete: true,
+  });
+  const b = idleBound();
+  b.observe(dropped(C));
+  reprove(b, C2);
+  assert.equal(b.current().asyncInput, "unknown", "a matching anchor never recovers an empty queue across it");
+  assert.deepEqual(b.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" });
+
+  // A waiting proof on a pending generation is voided by such a close too.
+  const waiting = idleBound();
+  waiting.observe(rc.closed(C));
+  waiting.observe(rc.init(C2));
+  waiting.observe(idleRc.resume(C2, A, "idle"));
+  waiting.observe(dropped(C2));
+  reprove(waiting, C3);
+  assert.equal(waiting.current().asyncInput, "unknown");
+
+  const stopped = idleBound();
+  stopped.observe(rc.interrupt(C, A, "turn-1"));
+  stopped.observe(dropped(C));
+  reprove(stopped, C2);
+  assert.equal(stopped.callbackFacts()?.userStop, "stopped");
+});
+
+test("a root ordinary-input submission revokes restored no-stop; only the accepted start's ordered own work hands off, clearing its own submission but never a later stop", () => {
+  const restored = (): NativeCodexTuiRootFactsBinder => {
+    const b = idleBound();
+    b.observe(closedComplete(C));
+    reprove(b, C2);
+    assert.equal(b.callbackFacts()?.userStop, "none");
+    return b;
+  };
+  const ordinary = (threadId?: string, requestIdKind: "native" | "native-helper" = "native"): NativeCodexTuiRelayMetadataEvent => ({
+    kind: "ordinary-input", connectionId: C2, sequence: rcNext(C2), requestIdKind, ...(threadId === undefined ? {} : { threadId }),
+  });
+
+  // A pending or rejected prompt: the submission alone revokes it for good.
+  for (const thread of [A, undefined]) {
+    const b = restored();
+    b.observe(ordinary(thread));
+    assert.equal(b.callbackFacts()?.userStop, "unknown", `submission on ${thread ?? "no thread"}`);
+    // A later question still finds it revoked (and no further change is needed).
+    b.observe(rc.questions(C2, A, "turn-1", "ask-later"));
+    assert.equal(b.callbackFacts()?.userStop, "unknown");
+  }
+  // A helper's or another thread's submission does not touch it.
+  const helper = restored();
+  helper.observe(ordinary(A, "native-helper"));
+  helper.observe(ordinary(OTHER));
+  assert.equal(helper.callbackFacts()?.userStop, "none");
+
+  // The accepted start: its request order includes its own submission, so it
+  // clears that doubt and hands off; a stop observed after it stays.
+  const accepted = restored();
+  accepted.observe(ordinary(A));
+  const after = rcNow(C2);
+  accepted.observe(rc.interrupt(C2, A, "turn-1"));
+  accepted.observe({
+    kind: "turn-work-target", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native", threadId: A, turnId: "turn-2",
+    requestAfterSequence: after,
+  });
+  assert.equal(accepted.callbackFacts()?.userStop, "stopped", "a later stop is never cleared");
+  const clean = restored();
+  clean.observe(ordinary(A));
+  const cleanAfter = rcNow(C2);
+  clean.observe({
+    kind: "turn-work-target", connectionId: C2, sequence: rcNext(C2), requestIdKind: "native", threadId: A, turnId: "turn-2",
+    requestAfterSequence: cleanAfter,
+  });
+  assert.deepEqual(clean.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+  // Handed off: ordinary live knowledge, no further revocation.
+  clean.observe(rc.questions(C2, A, "turn-2", "ask-live"));
+  assert.equal(clean.callbackFacts()?.userStop, "none");
+});

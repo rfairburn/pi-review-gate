@@ -227,6 +227,8 @@ export interface NativeHookLaunchPreparationInput {
   readonly bootstrap: NativeHookBootstrap;
   readonly platform: NodeJS.Platform;
   readonly claudeStatusLine?: boolean;
+  /** Private host state parent for reusable hosted Claude launch configuration. */
+  readonly claudeArtifactParent?: string;
   /** The configured argv tokens the launch composes from. */
   readonly args: readonly string[];
   /**
@@ -483,7 +485,7 @@ export class OwnedArtifactNamespace {
    * Only a real creation failure throws, which is the caller's existing
    * `unavailable` answer, reached before any plugin file is written.
    */
-  static create(prefix = "prg-native-hook-", preferPrivate = false): OwnedArtifactNamespace {
+  static create(prefix = "prg-native-hook-", preferPrivate = false, artifactParent = tmpdir()): OwnedArtifactNamespace {
     if (preferPrivate && process.platform === "win32") {
       const root = join(tmpdir(), `${prefix}${randomUUID()}`);
       const { outcome } = createSessionHostStateDirectory(root);
@@ -495,7 +497,7 @@ export class OwnedArtifactNamespace {
       namespace.#record(root, "directory");
       return namespace;
     }
-    const created = mkdtempSync(join(tmpdir(), prefix));
+    const created = mkdtempSync(join(artifactParent, prefix));
     // The mode is set explicitly, not left to the process umask.
     chmodSync(created, 0o700);
     // Canonicalize once so the paths handed to the provider are the paths the
@@ -760,7 +762,8 @@ export async function prepareNativeHookLaunch(
   // platform quoting rule can distort them.
   let namespace: OwnedArtifactNamespace | undefined;
   try {
-    namespace = OwnedArtifactNamespace.create();
+    namespace = OwnedArtifactNamespace.create(undefined, false,
+      input.backend === "claude" && input.platform !== "win32" ? input.claudeArtifactParent : undefined);
     // No second --settings and no statusLine in the hook plugin.
     const args = stageClaudeArtifacts(namespace, route, entrypoints, statusLineCommand);
     const staged = namespace;

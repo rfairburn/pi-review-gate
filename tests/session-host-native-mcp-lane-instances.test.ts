@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -141,6 +141,12 @@ class SpyObserver implements NativeStatusObserver {
 
 class SpyMcpLease {
   cleanupCount = 0;
+  /** #911: how often the owner withdrew this launch's Codex startup catalog. */
+  withdrawCount = 0;
+  withdrawStartupCatalog(): boolean {
+    this.withdrawCount += 1;
+    return true;
+  }
   readonly root = "/synthetic/mcp-root";
   readonly bootstrapFile = "/synthetic/mcp-root/bootstrap.json";
   cleanup(): Promise<NativeMcpArtifactCleanup> {
@@ -282,6 +288,7 @@ function makeHarness(label: string, overrides: {
   extra?: Partial<InstanceManagerOptions>;
   /** When set, a launch that asks for the Claude inbox receipt is answered `verified` with this version. */
   claudeVersion?: string;
+  claudeContinuity?: true;
   /** When set, a launch that asks for the Codex callback receipt is answered `verified` with this version. */
   codexVersion?: string;
 } = {}): Harness {
@@ -383,7 +390,8 @@ function makeHarness(label: string, overrides: {
       }
       : {}),
     ...((overrides.lane ?? "on") === "on"
-      ? { nativeMcpLane: overrides.laneOwner ?? { registrar, serverName: SERVER_NAME, delegate: overrides.delegate ?? delegate } }
+      ? { nativeMcpLane: overrides.laneOwner ?? { registrar, serverName: SERVER_NAME, delegate: overrides.delegate ?? delegate,
+        ...(overrides.claudeContinuity === true ? { claudeContinuity: true } : {}) } }
       : {}),
     ptyFactory: (descriptor) => ptyFactory(descriptor),
     ...(overrides.owned === true
@@ -480,6 +488,81 @@ const codexCall = (
 async function assertRefused(promise: Promise<unknown>, what: string): Promise<void> {
   await assert.rejects(promise, /native MCP lane/, what);
 }
+
+test("#911: Agents view continuation keeps one logical owner while an unrelated helper stays unowned", async () => {
+  await withHarness("agents-handoff", async (harness) => {
+    const id = await createClaude(harness);
+    const source = sourceFor(harness, id);
+    const handlers = harness.hookHandlers.get(id)!;
+    const paths = new Map([UUID_B, UUID_C, UUID_D].map((sid) => [sid, join(harness.root, `${sid}.jsonl`)]));
+    for (const path of paths.values()) writeFileSync(path, "");
+    let now = 100_000;
+    const event = (sid: string, fields: Partial<NativeHookEvent>): void => handlers.onEvent(hook({
+      session_id: sid, cwd: harness.workspace, transcript_path: paths.get(sid), relayStartedAtMs: now++, ...fields,
+    }));
+    const start = (sid: string, source: string): void => event(sid, { hook_event_name: "SessionStart", source });
+    const pre = (sid: string, key: string): void => event(sid, { hook_event_name: "PreToolUse",
+      tool_name: `mcp__${SERVER_NAME}__Echo`, tool_use_id: key });
+    instancesTest.setNativeMcpClearClockForTests(() => now);
+    try {
+      start(UUID_B, "startup");
+      pre(UUID_B, "toolu_before_left");
+      await callWith(source, "toolu_before_left");
+      const original = harness.delegate.calls.at(-1)?.context.run;
+      assert.ok(original);
+
+      let finish!: () => void;
+      harness.delegate.gate = new Promise<void>((resolve) => { finish = resolve; });
+      pre(UUID_B, "toolu_in_flight");
+      const inFlight = callWith(source, "toolu_in_flight");
+      const inFlightSignal = harness.delegate.calls.at(-1)?.context.signal;
+      harness.delegate.gate = undefined;
+
+      start(UUID_C, "startup"); // Claude's unrelated helper inherits the launch flags.
+      pre(UUID_C, "toolu_helper");
+      await assertRefused(callWith(source, "toolu_helper"), "the helper cannot act on the original scope");
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B);
+      start(UUID_D, "fork"); // The candidate can arrive before Claude writes its lineage record.
+      assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B);
+      pre(UUID_D, "toolu_during_handoff");
+      const fresh = callWith(source, "toolu_during_handoff");
+      appendFileSync(paths.get(UUID_B)!, `${JSON.stringify({ type: "continued-in", sessionId: UUID_B,
+        continuedInSessionId: UUID_D, timestamp: new Date().toISOString() })}\n`);
+      await until(() => harness.manager.readNativeConversationIdentity(id)?.conversationId === UUID_D, "continued conversation");
+      await fresh;
+      assert.equal(inFlightSignal?.aborted, false, "the original MCP connection did not cancel its admitted call");
+      finish();
+      await inFlight;
+      assert.equal(original.signal.aborted, false);
+      assert.equal(original.isCurrent(), true);
+      pre(UUID_B, "toolu_abandoned");
+      await assertRefused(callWith(source, "toolu_abandoned"), "the old foreground process cannot act as the continuation");
+      pre(UUID_D, "toolu_after_left");
+      await callWith(source, "toolu_after_left");
+      assert.equal(harness.delegate.calls.at(-1)?.context.run, original);
+      assert.equal(harness.delegate.calls.at(-1)?.context.conversationId, UUID_B, "managed work retains the logical conversation owner");
+      assert.equal(source.releaseCount, 0);
+
+      handlers.onFailure?.({ backend: "claude", reason: "input-timeout" });
+      assert.equal(original.signal.aborted, false, "a missing hook is not departure");
+      pre(UUID_D, "toolu_restored_after_gap");
+      await callWith(source, "toolu_restored_after_gap");
+      start(UUID_C, "resume");
+      assert.equal(original.signal.aborted, true, "an ordinary different conversation inherits no authority");
+      pre(UUID_C, "toolu_resume");
+      await callWith(source, "toolu_resume");
+      start(UUID_D, "resume");
+      pre(UUID_D, "toolu_return");
+      await callWith(source, "toolu_return");
+      assert.equal(harness.delegate.calls.at(-1)?.context.conversationId, UUID_B, "returning to the continuation restores its original owner key");
+      assert.equal(source.releaseCount, 0, "resume and return do not spend the transport");
+      harness.spawned[0]!.emitExit(0);
+      assert.equal(source.releaseCount, 1, "a genuine host-owned process exit still closes this launch");
+    } finally {
+      instancesTest.setNativeMcpClearClockForTests(undefined);
+    }
+  }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+});
 
 test("an unwired manager arms nothing and its launch request is unchanged", async () => {
   await withHarness("unwired", async (harness) => {
@@ -3136,5 +3219,106 @@ test("a declined owned Codex lane keeps no callback receipt and advertises nothi
     codexVersion: CODEX_CALLBACK_VERSION,
     extra: { nativeCodexCallback: true } as Partial<InstanceManagerOptions>,
     laneOwner: deliveryOwner({ registrar, delegate }),
+  });
+});
+
+/* ------------------------------------------------------------------------- *
+ * #911: the Codex startup catalog handed to a continuity launch              *
+ * ------------------------------------------------------------------------- */
+
+/** The fake registrar, plus the broker's own continuity marking of an opted-in bootstrap. */
+class ContinuityMcpRegistrar extends FakeMcpRegistrar {
+  override registerNativeMcpSource(
+    instanceId: string,
+    backend: NativeCliBackend,
+    endpoint: NativeMcpToolEndpoint,
+    options?: { readonly claudeContinuity?: true; readonly codexContinuity?: true },
+  ): NativeMcpRegistration {
+    const registration = super.registerNativeMcpSource(instanceId, backend, endpoint);
+    if (backend === "codex" && options?.codexContinuity === true) {
+      return { ...registration, bootstrap: { ...registration.bootstrap, codexContinuity: true } };
+    }
+    if (backend === "claude" && options?.claudeContinuity === true) {
+      return { ...registration, bootstrap: { ...registration.bootstrap, claudeContinuity: true } };
+    }
+    return registration;
+  }
+}
+
+test("#911: only a Codex continuity launch receives private copies of the fixed catalogs; delivery only where callbacks are on", async () => {
+  const cases = [
+    { label: "continuity-callback", continuity: true, callback: true, preProof: true, expected: "both" },
+    { label: "continuity-no-callback", continuity: true, callback: false, preProof: true, expected: "baseline" },
+    { label: "legacy-codex", continuity: false, callback: true, preProof: true, expected: "none" },
+    { label: "no-pre-proof-catalog", continuity: true, callback: true, preProof: false, expected: "none" },
+  ] as const;
+  for (const entry of cases) {
+    const registrar = new ContinuityMcpRegistrar();
+    const delegate = new FakeDelegate();
+    const laneOwner: NativeMcpLaneOwner = entry.preProof
+      ? { ...deliveryOwner({ registrar, delegate }), ...(entry.continuity ? { codexContinuity: true as const } : {}) }
+      : { registrar, serverName: SERVER_NAME, delegate, ...(entry.continuity ? { codexContinuity: true as const } : {}) };
+    await withHarness(`startup-catalog-${entry.label}`, async (harness) => {
+      const { id } = await launchOwnedCodex(harness);
+      const option = harness.providerCalls[0]!.nativeMcp!;
+      assert.equal(option.bootstrap.codexContinuity === true, entry.continuity, entry.label);
+      if (entry.expected === "none") {
+        assert.equal(option.startupCatalog, undefined, `${entry.label}: no startup catalog`);
+        return;
+      }
+      assert.deepEqual(option.startupCatalog, entry.expected === "both"
+        ? { baseline: canonicalCatalog(), delivery: deliveryCatalog() }
+        : { baseline: canonicalCatalog() }, entry.label);
+      // Copies: mutating what the launch received changes nothing the lane answers.
+      (option.startupCatalog!.baseline[0] as { name: string }).name = "Mutated";
+      const source = registrar.sources.find((candidate) => candidate.instanceId === id)!;
+      const listed = await list(source) as { name: string }[];
+      assert.equal(listed[0]!.name, canonicalCatalog()[0]!.name, `${entry.label}: the lane's own catalog is untouched`);
+      // Metadata only: no call is admitted and the delegate is never reached.
+      await assertRefused(codexCall(source, "DeliveryProbe", {}), `${entry.label}: no call is admitted`);
+      assert.equal(delegate.calls.length, 0);
+    }, {
+      owned: true,
+      codexVersion: CODEX_CALLBACK_VERSION,
+      ...(entry.callback ? { extra: { nativeCodexCallback: true } as Partial<InstanceManagerOptions> } : {}),
+      laneOwner,
+    });
+  }
+
+  // Claude, continuity or not, never receives one.
+  for (const continuity of [false, true]) {
+    const registrar = new ContinuityMcpRegistrar();
+    const delegate = new FakeDelegate();
+    await withHarness(`startup-catalog-claude-${continuity}`, async (harness) => {
+      await createClaude(harness);
+      assert.equal(harness.providerCalls[0]!.nativeMcp!.startupCatalog, undefined);
+    }, {
+      laneOwner: { ...deliveryOwner({ registrar, delegate }), ...(continuity ? { claudeContinuity: true as const } : {}) },
+      // Every Codex-side option on, so only the backend keeps Claude out.
+      owned: true,
+      extra: { nativeCodexCallback: true } as Partial<InstanceManagerOptions>,
+    });
+  }
+});
+
+test("#911: revoking a Codex continuity lane withdraws its startup catalog once, before lease cleanup", async () => {
+  const registrar = new ContinuityMcpRegistrar();
+  const delegate = new FakeDelegate();
+  await withHarness("startup-catalog-withdraw", async (harness) => {
+    const { id, backendLease } = await launchOwnedCodex(harness);
+    const source = registrar.sources.find((candidate) => candidate.instanceId === id)!;
+    const lease = harness.leases[0]!;
+    assert.equal(lease.withdrawCount, 0, "a live lane keeps its startup catalog");
+    // Backend settlement revokes the lane: the catalog is withdrawn with the registration.
+    backendLease.settle();
+    await until(() => source.releaseCount === 1, "the registration to be released");
+    assert.equal(lease.withdrawCount, 1);
+    await settle();
+    assert.equal(lease.withdrawCount, 1, "withdrawn exactly once");
+  }, {
+    owned: true,
+    codexVersion: CODEX_CALLBACK_VERSION,
+    extra: { nativeCodexCallback: true } as Partial<InstanceManagerOptions>,
+    laneOwner: { ...deliveryOwner({ registrar, delegate }), codexContinuity: true as const },
   });
 });

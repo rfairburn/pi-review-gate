@@ -90,7 +90,7 @@ import { nativeMcpServerNamePath, readNativeMcpServerName } from "../src/session
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import type { ProfilePreparer } from "../src/session-host/profiles";
-import { hostOwnershipPath, sessionHostStateDir } from "../src/session-host/roster-store";
+import { hostOwnershipPath, ROSTER_STORE_VERSION, sessionHostStateDir, writeRosterStore } from "../src/session-host/roster-store";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { queuedTask } from "./managed-tool-fixtures";
 
@@ -1680,7 +1680,7 @@ test("Main hands the real manager the native lane from host facts and drains its
   const senderLookups: string[] = [];
   const realSender = inboxManager.nativeClaudeInboxSender.bind(inboxManager);
   inboxManager.nativeClaudeInboxSender = (rowId) => { senderLookups.push(rowId); return realSender(rowId); };
-  assert.equal(claudeInbox.senderFor("row-main"), undefined, "no row, no sender");
+  assert.equal(claudeInbox.senderFor("row-main", CONVERSATION), undefined, "no row, no sender");
   assert.deepEqual(senderLookups, ["row-main"], "the lookup is the manager's own, by the runtime row id");
   assert.deepEqual(claudeInbox.lossFor?.("row-main"), { reason: "row-unknown" }, "#822: the loss label is the manager's own");
   // Codex callback (#682): Linux keeps its bounded probe receipt path only; the
@@ -1810,12 +1810,21 @@ for (const existsAtShutdown of [false, true]) {
       createdAt: now, updatedAt: now, tasks: [task], peakConcurrency: 1, totalTaskCount: 1, settledArchivedCount: 0,
     }, new Map()));
     assert.equal((await writeNativeManagedAssociations(stateRoot, owner, { groupRoots: [groupRoot], waveRoots: [waveRoot], bundles: [] })).status, "published");
+    // Keep this exact slot in the roster. Its simulated attachment below, not
+    // Main's fixture startup, supplies the provider conversation proof.
+    writeRosterStore(root.agentDir, { version: ROSTER_STORE_VERSION, entries: [{
+      slotId: owner.slotId, backend: "claude", workspace: root.workspace, nativeTargetId: "claude",
+    }] });
     const run = pending = startMain(root);
     const lane = (await mainReady(run)).nativeMcpLane;
     assert.ok(lane);
     const proved = makeRun();
-    assert.deepEqual(await lane.delegate.listTools(laneContext(identity, proved.run).context), canonicalCatalog());
+    assert.ok(lane.delegate.restoreAttachedClaude);
+    await lane.delegate.restoreAttachedClaude(laneContext({ ...identity, conversationId: randomUUID() }, proved.run).context);
+    assert.equal(run.owners.managers.length, 0, "an attachment with no exact saved association is not restored");
+    await lane.delegate.restoreAttachedClaude(laneContext(identity, proved.run).context);
     assert.deepEqual(run.owners.managers[0]!.associations().waveRoots, [waveRoot], "real manager restored the pre-existing wave reference");
+    assert.deepEqual(await lane.delegate.listTools(laneContext(identity, proved.run).context), canonicalCatalog());
     // Simulate collection after the owner loaded its record, before shutdown.
     // The negative control still has its exact directory and sentinel.
     if (!existsAtShutdown) rmSync(waveRoot, { recursive: true });
@@ -2073,7 +2082,7 @@ test("a Windows host arms the managed lane on its existing pair, opting Claude i
   const senderLookups: string[] = [];
   const realSender = inboxManager.nativeClaudeInboxSender.bind(inboxManager);
   inboxManager.nativeClaudeInboxSender = (rowId) => { senderLookups.push(rowId); return realSender(rowId); };
-  assert.equal(claudeInbox.senderFor("row-main"), undefined, "no row and no bound custody callback: no sender");
+  assert.equal(claudeInbox.senderFor("row-main", CONVERSATION), undefined, "no row and no bound custody callback: no sender");
   assert.deepEqual(senderLookups, ["row-main"], "the lookup is the manager's own, by the runtime row id");
   assert.ok(options.ownedCodexBackendFactory, "the existing owned Codex backend factory is unchanged");
   assert.equal(options.nativeCodexCallback, true, "Windows Codex runs may prove their own callback sender");
@@ -2107,7 +2116,7 @@ test("a Windows host arms the managed lane on its existing pair, opting Claude i
   const args = { tasks: [queuedTask("windows main start")] };
   const started = await lane.delegate.callTool(laneContext(identity, proved.run).context, { name: "SubtasksStart", arguments: args });
   assert.equal(started?.isError, false, text(started));
-  assert.equal(claudeInbox.senderFor("row-main"), undefined, "discovery and calls mint no Claude sender");
+  assert.equal(claudeInbox.senderFor("row-main", CONVERSATION), undefined, "discovery and calls mint no Claude sender");
 
   pending = undefined;
   assert.equal(await quitMain(run), 0, run.reports.join("\n"));
@@ -2151,7 +2160,7 @@ test("a macOS host arms the lane, opts Claude into its Darwin-proved inbox and o
   const senderLookups: string[] = [];
   const realSender = inboxManager.nativeClaudeInboxSender.bind(inboxManager);
   inboxManager.nativeClaudeInboxSender = (rowId) => { senderLookups.push(rowId); return realSender(rowId); };
-  assert.equal(claudeInbox.senderFor("row-main"), undefined, "no row and no Darwin proof: no sender");
+  assert.equal(claudeInbox.senderFor("row-main", CONVERSATION), undefined, "no row and no Darwin proof: no sender");
   assert.deepEqual(senderLookups, ["row-main"], "the lookup is the manager's own, by the runtime row id");
   // #682: macOS has no bounded `--version` runner, so owned Codex opts into its
   // callback ONLY through the owned backend's verified handshake proof - the same
@@ -2203,7 +2212,7 @@ test("a macOS host arms the lane, opts Claude into its Darwin-proved inbox and o
   }
   assert.deepEqual(run.owners.created.map((created) => created.identity.backend).sort(), ["claude", "codex"], "one hold per hand-built run");
   assert.equal(codexCallback.senderFor("row-main"), undefined, "discovery and refused calls mint no sender");
-  assert.equal(claudeInbox.senderFor("row-main"), undefined, "discovery and refused calls mint no Claude sender either");
+  assert.equal(claudeInbox.senderFor("row-main", CONVERSATION), undefined, "discovery and refused calls mint no Claude sender either");
 
   pending = undefined;
   assert.equal(await quitMain(run), 0, run.reports.join("\n"));

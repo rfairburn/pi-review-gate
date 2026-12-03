@@ -207,6 +207,8 @@ export interface RosterEntry {
    * document. It is independent of `nativeTargetId`: either may be absent.
    */
   readonly nativeConversationId?: string;
+  /** Opaque look-up key of this Claude launch's private daemon route; never a credential. */
+  readonly claudeAttachLaunchId?: string;
 }
 
 /**
@@ -399,6 +401,8 @@ export function parseStoredRoster(value: unknown): StoredRoster | undefined {
       && (!isNativeCliBackend(entry.backend) || !isNativeCliTargetId(entry.nativeTargetId))) return undefined;
     if (entry.nativeConversationId !== undefined
       && (!isNativeCliBackend(entry.backend) || !isNativeConversationId(entry.nativeConversationId))) return undefined;
+    if (entry.claudeAttachLaunchId !== undefined && (entry.backend !== "claude"
+      || typeof entry.claudeAttachLaunchId !== "string" || !/^[0-9a-f]{32}$/u.test(entry.claudeAttachLaunchId))) return undefined;
     seen.add(entry.slotId);
     localEntries += 1;
     entries.push({
@@ -410,6 +414,7 @@ export function parseStoredRoster(value: unknown): StoredRoster | undefined {
       ...(entry.backend !== undefined ? { backend: entry.backend } : {}),
       ...(entry.nativeTargetId !== undefined ? { nativeTargetId: entry.nativeTargetId } : {}),
       ...(entry.nativeConversationId !== undefined ? { nativeConversationId: entry.nativeConversationId } : {}),
+      ...(entry.claudeAttachLaunchId !== undefined ? { claudeAttachLaunchId: entry.claudeAttachLaunchId } : {}),
     });
   }
   // The remembered active entry is a LOCAL slot; a remote card never owns this

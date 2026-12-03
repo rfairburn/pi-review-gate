@@ -191,6 +191,8 @@ export interface NativeReviewHookEntrypoints {
 
 /** Input for one preparation. The caller owns every field; none is mutated. */
 export interface NativeReviewHookLaunchPreparationInput {
+  /** Private host state parent for reusable hosted Claude launch configuration. */
+  readonly claudeArtifactParent?: string;
   readonly backend: NativeCliBackend;
   /** Fresh bootstrap issued by the broker's native review registration for this launch. */
   readonly bootstrap: NativeReviewBootstrap;
@@ -490,7 +492,8 @@ export async function prepareNativeReviewHookLaunch(
     // permission proof); the observer lane keeps its own staging untouched. Only a
     // real creation failure throws, before any plugin file exists, and the catch
     // below answers `unavailable`.
-    namespace = OwnedArtifactNamespace.create("prg-native-review-", true);
+    namespace = OwnedArtifactNamespace.create("prg-native-review-", true,
+      input.backend === "claude" && input.platform !== "win32" ? input.claudeArtifactParent : undefined);
     const args = stageReviewPluginArtifacts(namespace, entrypoints);
     const staged = namespace;
     return {

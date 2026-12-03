@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +28,7 @@ import {
 import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
 import { NATIVE_MCP_SERVER_NAME_PREFIX } from "../src/session-host/native-mcp-server-name";
+import { NATIVE_MCP_STARTUP_CATALOG_FILE_NAME, readNativeMcpStartupCatalogFile } from "../src/session-host/native-mcp-relay";
 
 /**
  * #682: explicitly requested owned Codex callback compatibility evidence.
@@ -410,4 +412,94 @@ test("#682: a root-bound handshake proof admits the floor or newer, exactly as r
   ]) {
     assert.equal(readCodexBackendHandshakeVersion(proof, expected), undefined, JSON.stringify(proof));
   }
+});
+
+const STARTUP_BASELINE = [
+  { name: "SubtasksStart", description: "Start work.", inputSchema: { type: "object" } },
+  { name: "SubtasksInspect", inputSchema: { type: "object" } },
+];
+const STARTUP_DELIVERY = [{ name: "SubtasksWatch", description: "Watch work.", inputSchema: { type: "object" } }];
+const posixOnly = { skip: process.platform === "win32" ? "the staged catalog is read back through the POSIX proofs" : false };
+
+test("#911: the launcher stages the Codex startup catalog before spawn, with delivery metadata only beside this launch's verified receipt", posixOnly, async () => {
+  await fixture(async (_root, bin, workspace) => {
+    await fakeExecutable(join(bin, "codex"));
+    await fakeExecutable(join(bin, "claude"));
+    const continuity = (backend: "claude" | "codex") => {
+      const option = mcpOptionFor(backend);
+      return {
+        ...option,
+        bootstrap: { ...option.bootstrap, ...(backend === "codex" ? { codexContinuity: true as const } : { claudeContinuity: true as const }) },
+        startupCatalog: { baseline: STARTUP_BASELINE, delivery: STARTUP_DELIVERY },
+      };
+    };
+    const staged = (outcome: NativeMcpLaunchOutcome | undefined): unknown => {
+      assert.equal(outcome?.mcp, "prepared", JSON.stringify(outcome));
+      if (outcome?.mcp !== "prepared") throw new Error("unreachable");
+      const names = readdirSync(outcome.lease.root);
+      if (!names.includes(NATIVE_MCP_STARTUP_CATALOG_FILE_NAME)) return undefined;
+      const read = readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, outcome.backend === "codex"
+        ? continuity("codex").bootstrap : continuity("claude").bootstrap);
+      assert.equal(read.ok, true, JSON.stringify(read));
+      return read.ok ? read.tools : undefined;
+    };
+    const cases: Array<{ label: string; answer: string; platform?: "darwin"; request: boolean; expected: unknown }> = [
+      { label: "verified receipt", answer: `codex-cli ${SUPPORTED}\n`, request: true, expected: [...STARTUP_BASELINE, ...STARTUP_DELIVERY] },
+      { label: "unsupported version", answer: "codex-cli 0.170.0\n", request: true, expected: STARTUP_BASELINE },
+      { label: "unrecognized version", answer: "nonsense\n", request: true, expected: STARTUP_BASELINE },
+      { label: "no receipt requested", answer: `codex-cli ${SUPPORTED}\n`, request: false, expected: STARTUP_BASELINE },
+      // A handshake-only platform never gets an unproved offline Watch.
+      { label: "handshake-only platform", answer: `codex-cli ${SUPPORTED}\n`, platform: "darwin", request: true, expected: STARTUP_BASELINE },
+    ];
+    for (const entry of cases) {
+      const { runner } = syntheticRunner(completed(entry.answer));
+      const launched = await launcherFor(runner, entry.platform === undefined ? {} : { platform: entry.platform })("codex", {
+        workspace, env: { PATH: bin }, nativeMcp: continuity("codex"),
+        ...(entry.request ? { codexCallbackCompatibility: true } : {}),
+      });
+      try {
+        if (entry.platform === "darwin") {
+          assert.deepEqual(launched.codexCallbackCompatibility,
+            { compatibility: "declined", reason: "unsupported-platform", handshakeEligible: true });
+        }
+        assert.deepEqual(staged(launched.nativeMcp), entry.expected, entry.label);
+      } finally {
+        await releaseMcp(launched.nativeMcp);
+      }
+    }
+
+    // Never staged for a legacy Codex bootstrap, a Claude launch, or a non-owned launch.
+    const { runner } = syntheticRunner(completed(`codex-cli ${SUPPORTED}\n`));
+    const legacy = await launcherFor(runner)("codex", {
+      workspace, env: { PATH: bin }, codexCallbackCompatibility: true,
+      nativeMcp: { ...mcpOptionFor("codex"), startupCatalog: { baseline: STARTUP_BASELINE, delivery: STARTUP_DELIVERY } },
+    });
+    try {
+      assert.equal(staged(legacy.nativeMcp), undefined, "legacy Codex");
+    } finally {
+      await releaseMcp(legacy.nativeMcp);
+    }
+    const claude = await launcherFor(runner)("claude", { workspace, env: { PATH: bin }, nativeMcp: continuity("claude") });
+    try {
+      assert.equal(staged(claude.nativeMcp), undefined, "Claude");
+    } finally {
+      await releaseMcp(claude.nativeMcp);
+    }
+    const notOwned = await launcherFor(runner, { ownedCodexBackend: false })("codex", {
+      workspace, env: { PATH: bin }, nativeMcp: continuity("codex"),
+    });
+    assert.equal(notOwned.nativeMcp?.mcp, "unavailable", "a non-owned Codex launch stages nothing at all");
+
+    // An unusable catalog option stages nothing and changes nothing else.
+    const unusable = await launcherFor(runner)("codex", {
+      workspace, env: { PATH: bin }, codexCallbackCompatibility: true,
+      nativeMcp: { ...continuity("codex"), startupCatalog: { baseline: STARTUP_BASELINE, delivery: STARTUP_BASELINE } },
+    });
+    try {
+      assert.deepEqual(unusable.codexCallbackCompatibility, { compatibility: "verified", version: SUPPORTED });
+      assert.equal(staged(unusable.nativeMcp), undefined, "a duplicate-named catalog is refused whole");
+    } finally {
+      await releaseMcp(unusable.nativeMcp);
+    }
+  });
 });

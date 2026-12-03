@@ -877,6 +877,11 @@
         "title: a file replaced or truncated behind an in-flight hydration read publishes nothing"
       ]
     },
+    "tests/session-host-native-claude-daemon-attach.test.ts": {
+      "triage": "c",
+      "reason": "Real daemon inventory launch and executable trust cases are POSIX-only. Portable selector cases use synthetic inventories and the Windows refusal uses an injected platform.",
+      "via": "tests/helpers/scratch-fixture-base.ts"
+    },
     "tests/session-host-native-claude-darwin-inbox-endpoint.test.ts": {
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."

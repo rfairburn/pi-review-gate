@@ -6,7 +6,10 @@ import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writ
 import { lstat as lstatAsync, realpath as realpathAsync } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { IPty } from "@lydell/node-pty";
+import { readClaudeConversationContinuation } from "./native-claude-continuation";
+import { observeClaudeAttachmentStatus, type ClaudeAttachmentForegroundStatus } from "./native-claude-attachment-status";
 
 import { NativeAgentRegistry, PreparedProfile, ProfilePreparer, resolveWorkspaceDirectory } from "./profiles";
 import {
@@ -153,10 +156,11 @@ import type {
 	NativeReviewHookLaunchOutcome,
 } from "./native-review-hook-launch-prep";
 import { isClaudeReadOnlyTool, isCodexReadOnlyItemCategory } from "./native-review-tool-classifier";
-import { createSessionHostStateDirectory, ensureHostStateDir } from "./roster-store";
+import { createSessionHostStateDirectory, ensureHostStateDir, sessionHostStateDir } from "./roster-store";
 import {
 	NATIVE_CLI_DEFAULT_TARGET_IDS,
 	NATIVE_CODEX_OWNED_PROFILE_UNSUPPORTED_CODE,
+	NativeClaudeDaemonRestoreError,
 	type NativeCliNativeMcpOption,
 	type NativeCodexOwnedLaunchPlan,
 	type NativeCodexOwnedTuiConnection,
@@ -179,7 +183,10 @@ import {
 	type ClaudeInboxEndpointIdentity,
 	type ClaudeInboxSendCapability,
 } from "./native-claude-inbox-delivery";
-import { readClaudeInboxAnnouncement, type ClaudeInboxAnnouncementCandidate } from "./native-claude-inbox-announcement";
+import {
+	CLAUDE_INBOX_SOCKET_ENV, CLAUDE_INBOX_TOKEN_ENV, readClaudeInboxAnnouncement, selectClaudeInboxAnnouncement,
+	type ClaudeInboxAnnouncementCandidate,
+} from "./native-claude-inbox-announcement";
 import type { NativeClaudeInboxCompatibilityOutcome, NativeClaudeWindowsImage } from "./native-claude-version-probe";
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
 import type { NativeSessionToolScope } from "./native-session-tool-delegate";
@@ -1021,6 +1028,7 @@ export interface NativeInstanceView {
 	readonly exitCode?: number;
 	/** Bounded single-line public failure text; set only on `error` rows. */
 	readonly error?: string;
+	readonly claudeRestoreProblem?: NativeClaudeDaemonRestoreError["reason"];
 }
 
 export interface CreateInstanceOptions {
@@ -1078,6 +1086,8 @@ export interface CreateInstanceOptions {
 	 * posted.
 	 */
 	nativeResumeConversationId?: string;
+	/** A saved Claude route reference, supplied only by the owning roster. */
+	claudeAttachLaunchId?: string;
 	/**
 	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
 	 * makes this row's own launch preparation ensure its workspace exists with one
@@ -1167,6 +1177,7 @@ export interface NativeCliLaunchRequest {
 	 * fresh launch, exactly as before.
 	 */
 	readonly resumeConversationId?: string;
+	readonly claudeAttachRouting?: { readonly stateRoot: string; readonly slotId: string; readonly launchId?: string };
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
 	 * instruction that points at this manager's owned staged prompt file, plus the
@@ -1219,6 +1230,7 @@ export interface NativeCliInitialPrompt {
  * arrive.
  */
 export interface NativeCliLaunchDescriptor extends NativeLaunchDescriptor {
+	readonly claudeAttachRouting?: NativeClaudeHostedRoute;
 	readonly nativeHook?: NativeHookLaunchOutcome;
 	/**
 	 * Present only when the request armed the native MCP relay. `prepared` transfers
@@ -1254,6 +1266,21 @@ export interface NativeCliLaunchDescriptor extends NativeLaunchDescriptor {
 	 * launch is unaffected either way.
 	 */
 	readonly claudeInboxCompatibility?: NativeClaudeInboxCompatibilityOutcome;
+}
+
+/** The local launch adapter's exact private route; never a view or peer fact. */
+export interface NativeClaudeHostedRoute {
+	readonly launchId: string;
+	readonly conversationId: string;
+	readonly ownerConversationId?: string;
+	readonly attached: boolean;
+	readonly reviewPrepared?: true;
+	readonly statusLinePrepared?: true;
+	readonly transcriptPath?: string;
+	readonly inbox?: { readonly socketPath: string; readonly hookToken: string };
+	readonly refresh: (conversationId: string, signal: AbortSignal) => Promise<"idle" | "busy" | "waiting" | undefined>;
+	readonly publish: (conversationId: string, transcriptPath?: string,
+		inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string) => Promise<boolean>;
 }
 
 /**
@@ -1403,6 +1430,7 @@ export interface NativeMcpSourceRegistrar {
 		instanceId: string,
 		backend: NativeCliBackend,
 		endpoint: NativeMcpToolEndpoint,
+		options?: { readonly claudeContinuity?: true; readonly codexContinuity?: true },
 	): NativeMcpRegistration;
 }
 
@@ -1553,6 +1581,8 @@ export interface NativeMcpLaneToolCall {
  * for a name it does not expose.
  */
 export interface NativeMcpLaneDelegate {
+	/** Resume a proved attached Claude owner's saved work without inventing a tool call. */
+	restoreAttachedClaude?(context: NativeMcpLaneContext): Promise<void>;
 	listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]>;
 	callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined>;
 	/**
@@ -1574,6 +1604,9 @@ export interface NativeMcpLaneDelegate {
 export interface NativeMcpLaneOwner {
 	/** The broker registrar; structurally `NativeMcpStatusBroker.registerNativeMcpSource`. */
 	readonly registrar: NativeMcpSourceRegistrar;
+	/** Keep hosted Claude transport separate from its authenticated conversation scope. */
+	readonly claudeContinuity?: true;
+	readonly codexContinuity?: true;
 	/**
 	 * The trusted owning host's stable, persisted MCP server name. This manager
 	 * neither generates nor stores it; it only validates it once at construction and
@@ -1735,6 +1768,18 @@ export interface NativeStatusObserver {
 		connectionId: string,
 		selection: number,
 	): NativeCodexLiveNameProof | undefined;
+	/**
+	 * The current exact binding's positive workspace match from the observer's own
+	 * fresh root read, for this relay connection generation and selection only.
+	 */
+	readOwnedCodexWorkspaceProof?(
+		source: NativeOwnedCodexBackendObservationSource,
+		threadId: string,
+		connectionId: string,
+		selection: number,
+		/** The idle callback route: also require positive provider idle and no pending input. */
+		requireIdle: boolean,
+	): boolean;
 	/** Retire this observer. Idempotent; it never signals or waits on the child. */
 	dispose(): void;
 }
@@ -1962,6 +2007,8 @@ export interface NativeWindowsClaudeCustodyManagerComposition {
 }
 
 export interface InstanceManagerOptions {
+	/** Map a runtime row to its one existing local durable slot, when available. */
+	readonly claudeAttachSlot?: (rowId: string) => string | undefined;
 	/** Already-built gate package root (owning dist/src/index.js). */
 	packageRoot: string;
 	/** Pi executable (already resolved and version-probed by resolveNativePi). */
@@ -2327,6 +2374,10 @@ interface ManagedInstance {
 	 * created with. Immutable for the row; owner-private.
 	 */
 	nativeResumeConversationId?: string;
+	claudeAttachLaunchId?: string;
+	claudeAttachRouting?: NativeClaudeHostedRoute;
+	claudeAttachMcpProved?: true;
+	claudeDaemonForeground?: ClaudeAttachmentForegroundStatus;
 	/**
 	 * Native CLI rows only: the last exact provider conversation UUID this host may
 	 * durably remember for the row — the admitted resume intent until proof, then the
@@ -2401,6 +2452,7 @@ interface ManagedInstance {
 	activity: string[];
 	exitCode?: number;
 	error?: string;
+	claudeRestoreProblem?: NativeClaudeDaemonRestoreError["reason"];
 	profile?: PreparedProfile;
 	profileReleased: boolean;
 	/**
@@ -2813,6 +2865,7 @@ interface OwnedNativeReviewDirectory {
  * before.
  */
 interface OwnedNativeMcpLane {
+	readonly claudeContinuity?: ClaudeMcpContinuity;
 	/** The row's canonical workspace when the lane was armed; re-proved on every call. */
 	readonly workspace: string;
 	/** Aborted once at revocation. */
@@ -2820,11 +2873,17 @@ interface OwnedNativeMcpLane {
 	/** The broker registration of THIS launch, until revocation. */
 	registration?: NativeMcpRegistration;
 	/**
+	 * #911: withdraws this launch's staged Codex startup catalog (the adopted
+	 * lease's `withdrawStartupCatalog`), called once at revocation.
+	 */
+	withdrawStartupCatalog?: () => void;
+	/**
 	 * True for a Codex lane: its relay and conversation live in the run's OWNED
 	 * app-server backend, so a live TUI alone proves nothing and the exact ready
 	 * backend that was current at binding must still be running.
 	 */
 	readonly requiresOwnedBackend: boolean;
+	readonly codexContinuity?: true;
 	/** The exact owned backend captured when the lane bound; re-proved on every call. */
 	ownedBackend?: OwnedNativeCodexBackendResource;
 	/**
@@ -2905,7 +2964,31 @@ interface OwnedNativeMcpLaneScope {
 	 * root this scope serves. A scope without one is never followed to a successor.
 	 */
 	readonly codexSelection?: number;
+	readonly codexInitialConnection?: string;
 	ended: boolean;
+}
+
+interface ClaudeMcpContinuity {
+	/** The actual Claude UUID can change on Agents view continuation; the owner scope does not. */
+	providerId?: string;
+	transcript?: { readonly path: string; readonly since: number; readonly identity?: { readonly dev: number; readonly ino: number } };
+	readonly armedAt: number;
+	readonly forks: Map<string, ClaudeMcpFork>;
+	readonly spent: Map<string, number>;
+	readonly logicalIds: Map<string, string>;
+	promoting?: ClaudeMcpFork;
+	/** A real conversation end stops admission; transport stays available for a new start. */
+	end?: { readonly reason?: string; readonly relayAt?: number };
+	startRelayAt?: number;
+	lastAttachInbox?: { readonly sessionId: string; readonly socketPath: string; readonly hookToken: string };
+	monitoringDaemon?: true;
+}
+
+interface ClaudeMcpFork {
+	readonly event: NativeHookEvent;
+	readonly held: NativeHookEvent[];
+	checked?: Promise<void>;
+	announcement?: ClaudeInboxAnnouncementCandidate;
 }
 
 /** The one-use correlation ledger of a post-clear successor scope (#682). */
@@ -3565,6 +3648,9 @@ export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
  */
 export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
 
+const CLAUDE_MCP_HANDOFF_MS = 5_000;
+const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
+const CLAUDE_MCP_MAX_HOOK_AGE_MS = 30_000;
 
 /** The lane's clock: the machine-wide monotonic clock its relays stamp with. */
 function nativeMcpClearNow(): number {
@@ -3858,6 +3944,14 @@ function nativeMcpCodexRootWithdrawn(resource: OwnedNativeCodexBackendResource):
 	}
 }
 
+function nativeMcpCodexRootReconnecting(resource: OwnedNativeCodexBackendResource | undefined): boolean {
+	try {
+		return resource?.observationSource?.tuiRootFacts?.current().phase === "reconnecting";
+	} catch {
+		return false;
+	}
+}
+
 /**
  * #839: the owned TUI relay's CURRENT named candidate or bound root thread with its
  * in-session selection epoch, or `undefined` when it names none (empty, connected,
@@ -3865,7 +3959,7 @@ function nativeMcpCodexRootWithdrawn(resource: OwnedNativeCodexBackendResource):
  */
 function nativeCodexRootSelection(
 	resource: OwnedNativeCodexBackendResource,
-): { readonly threadId: string; readonly selection: number } | undefined {
+): { readonly threadId: string; readonly selection: number; readonly connectionId?: string } | undefined {
 	try {
 		const snapshot = resource.observationSource?.tuiRootFacts?.current();
 		if (snapshot === undefined || snapshot === null || typeof snapshot !== "object") return undefined;
@@ -3878,7 +3972,7 @@ function nativeCodexRootSelection(
 			|| typeof selection !== "number" || !Number.isSafeInteger(selection) || selection < 0) {
 			return undefined;
 		}
-		return { threadId, selection };
+		return { threadId, selection, ...(snapshot.connectionId === undefined ? {} : { connectionId: snapshot.connectionId }) };
 	} catch {
 		return undefined;
 	}
@@ -4816,6 +4910,7 @@ export class InstanceManager {
 	readonly #getSidebarTitleColumns?: () => number;
 	readonly #ptyFactory: PtyFactory;
 	readonly #nativeCliLaunch?: NativeCliLaunch;
+	readonly #claudeAttachSlot?: (rowId: string) => string | undefined;
 	/** The OPTIONAL owner-side native hook registrar, or absent for every existing host. */
 	readonly #nativeHookRegistrar?: NativeHookSourceRegistrar;
 	/** The OPTIONAL owner-side per-run status observer factory, paired with the registrar. */
@@ -4965,6 +5060,7 @@ export class InstanceManager {
 			throw new Error("session-host: nativeCliLaunch must be a function or absent");
 		}
 		this.#nativeCliLaunch = options.nativeCliLaunch;
+		this.#claudeAttachSlot = options.claudeAttachSlot;
 		// The optional native status source is ONE feature with two halves: a
 		// registrar with no reader, or a reader with no source, is a wiring mistake
 		// that would either stage private artifacts for nothing or leave a hosted row
@@ -5162,6 +5258,7 @@ export class InstanceManager {
 					? {}
 					: { statusSupport: record.nativeStatusSupport }),
 				...(record.callbackDelivery === undefined ? {} : { callbackDelivery: record.callbackDelivery }),
+				...(record.claudeRestoreProblem === undefined ? {} : { claudeRestoreProblem: record.claudeRestoreProblem }),
 			};
 			if (record.exitCode !== undefined) {
 				view.exitCode = record.exitCode;
@@ -5533,6 +5630,11 @@ export class InstanceManager {
 				throw new Error("session-host: the native conversation resume id must be an exact provider conversation id");
 			}
 		}
+		const claudeAttachLaunchId = options.claudeAttachLaunchId;
+		if (claudeAttachLaunchId !== undefined && (backend !== "claude" || nativeResumeConversationId === undefined
+			|| !/^[0-9a-f]{32}$/u.test(claudeAttachLaunchId))) {
+			throw new Error("session-host: an exact Claude attach route requires a saved Claude conversation");
+		}
 		// Synchronous known-owned duplicate fence and reservation BEFORE any
 		// await: concurrent deliberate opens of the same saved conversation
 		// cannot both spawn, including pending creations of siblings.
@@ -5557,6 +5659,7 @@ export class InstanceManager {
 						: { nativeResumeConversationId, nativeConversationId: nativeResumeConversationId }),
 					nativeConversationConfirmed: false,
 					nativeConversationLive: false,
+					...(claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId }),
 				}
 				: {}),
 			busy: null,
@@ -6692,8 +6795,8 @@ export class InstanceManager {
 			return nativeStatusRejected("malformed-observation");
 		}
 		const snapshot = read.snapshot;
-		record.busy = snapshot.busy;
-		record.pendingInput = snapshot.pendingInput;
+		record.busy = snapshot.busy ?? record.claudeDaemonForeground?.busy ?? null;
+		record.pendingInput = snapshot.pendingInput ?? record.claudeDaemonForeground?.pendingInput ?? null;
 		record.activeTasks = snapshot.activeTasks;
 		record.activeShells = snapshot.activeShells;
 		record.activity = boundedActivity(snapshot.activity);
@@ -7013,12 +7116,19 @@ export class InstanceManager {
 		// scope ends here at once, and only the exact successor start may open a fresh
 		// scope on the same transport (see #beforeNativeMcpClaudeHook).
 		const lane = run.mcpLane;
-		if (lane !== undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {
+		const continuity = lane?.claudeContinuity;
+		if (continuity !== undefined && continuity.providerId === undefined && record.claudeAttachRouting !== undefined
+			&& event.session_id !== record.claudeAttachRouting.conversationId) return;
+		if (lane !== undefined && continuity !== undefined
+			&& !this.#screenClaudeMcpHook(record, run, lane, continuity, event)) {
+			return;
+		}
+		if (lane !== undefined && continuity === undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {
 			// #839: the earlier activation's own end, delivered after the row returned to
 			// its conversation: neither the lane nor the observer may act on it.
 			return;
 		}
-		const clearPhase = lane !== undefined && event.backend === "claude"
+		const clearPhase = lane !== undefined && continuity === undefined && event.backend === "claude"
 			? this.#beforeNativeMcpClaudeHook(record, run, lane, event)
 			: undefined;
 		// A root PreToolUse a successor scope could correlate: the observer's positive
@@ -7038,7 +7148,8 @@ export class InstanceManager {
 		let dispatch: ClaudeInboxStartDispatch | undefined;
 		if (inbox !== undefined) {
 			const root = event.backend === "claude" && event.agent_id === undefined;
-			if (root && event.hook_event_name === "SessionEnd") {
+			if (root && event.hook_event_name === "SessionEnd"
+				&& (continuity === undefined || lane?.scope?.ended === true)) {
 				if (inbox.windowsCallbackAttempt !== undefined && event.session_id === inbox.windowsCallbackAttempt.sessionId) {
 					this.#cancelWindowsClaudeCallbackAttempt(inbox);
 				}
@@ -7082,8 +7193,10 @@ export class InstanceManager {
 		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
 		// same-conversation announcement whose endpoint is not yet proved.
 		const windowsCallback = record.nativeWindowsClaudeCustody?.callback;
-		const reconfirmRootStartIdentity = rootStart !== undefined && windowsCallback !== undefined
-			&& windowsCallback.statusRun === run && windowsCallback.inbox === inbox;
+		const reconfirmRootStartIdentity = rootStart !== undefined && (
+			(windowsCallback !== undefined && windowsCallback.statusRun === run && windowsCallback.inbox === inbox)
+			|| (continuity !== undefined && rootStart.sessionId === continuity.providerId
+				&& (continuity.end !== undefined || event.source === "resume")));
 		try {
 			observer.acceptHook(event, reconfirmRootStartIdentity);
 		} catch {
@@ -7108,6 +7221,26 @@ export class InstanceManager {
 		if (lane !== undefined && event.backend === "claude") {
 			this.#noteNativeMcpClearCorrelationEvent(record, run, lane, event, toolDispatch);
 		}
+		if (lane !== undefined && continuity !== undefined && event.hook_event_name === "SessionStart" && event.agent_id === undefined
+			&& event.session_id === continuity.providerId && record.nativeConversationLive === true
+			&& nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) {
+			const stamp = event.relayStartedAtMs;
+			if (stamp !== undefined && Number.isSafeInteger(stamp) && stamp >= 0 && stamp <= nativeMcpClearNow()) {
+					if (event.source !== "compact") continuity.startRelayAt = Math.max(continuity.startRelayAt ?? 0, stamp);
+			}
+			if (typeof event.transcript_path === "string") {
+				const path = event.transcript_path;
+				const previous = continuity.transcript;
+				if (previous === undefined || event.source === "resume") {
+					continuity.transcript = { path, since: event.source === "startup" ? continuity.armedAt : Date.now() };
+				}
+				const bound = continuity.transcript;
+				if (bound?.path === path && bound.identity === undefined) {
+					void this.#pinClaudeMcpTranscript(continuity, bound);
+				}
+			}
+			this.#publishNativeClaudeRoute(record, run);
+		}
 		// Only a root SessionStart whose identity the CURRENT observer positively
 		// emitted, and this manager accepted, DURING this exact dispatch may replace
 		// the binding and back the announcement the broker hands over next. A silent
@@ -7124,7 +7257,7 @@ export class InstanceManager {
 			const callback = record.nativeWindowsClaudeCustody?.callback;
 			if (callback?.inbox === inbox && callback.statusRun === run) {
 				this.#beginWindowsClaudeCallback(record, run, inbox);
-			} else {
+			} else if (continuity === undefined) {
 				this.#dropClaudeInboxBinding(inbox, "root-start-unpaired");
 			}
 		} else if (rootStart !== undefined && inbox !== undefined && !run.activated
@@ -7261,9 +7394,16 @@ export class InstanceManager {
 			this.#noteNativeMcpConversationLoss(record, run);
 			// And it ends this run's current Claude inbox binding (#682), and any
 			// Windows candidate wait (#839).
-			this.#cancelWindowsClaudeCallbackAttempt(run.claudeInbox);
-			this.#dropClaudeInboxBinding(run.claudeInbox, "conversation-lost");
-			this.#endWindowsClaudeRebindEntitlement(run.claudeInbox, () => true);
+			const continuity = run.mcpLane?.claudeContinuity;
+			if (continuity === undefined) {
+				this.#cancelWindowsClaudeCallbackAttempt(run.claudeInbox);
+				this.#dropClaudeInboxBinding(run.claudeInbox, "conversation-lost");
+				this.#endWindowsClaudeRebindEntitlement(run.claudeInbox, () => true);
+			} else if (continuity.end === undefined) {
+				// The restart identity survives an observation gap, even though new
+				// tool admission waits for fresh authenticated evidence.
+				return true;
+			}
 			if (record.nativeConversationId === undefined) {
 				return true;
 			}
@@ -7287,6 +7427,7 @@ export class InstanceManager {
 			&& !this.#nativeCodexExactResumeSuccessorIdentity(record, run, conversationId)) {
 			return false;
 		}
+		const firstProof = record.nativeConversationConfirmed !== true;
 		record.nativeConversationConfirmed = true;
 		record.nativeConversationLive = true;
 		// The MCP lane binds once to this run's first accepted proof and is revoked by
@@ -7308,6 +7449,7 @@ export class InstanceManager {
 			inbox.dispatch.acceptedConversationId = conversationId;
 		}
 		if (record.nativeConversationId === conversationId) {
+			if (firstProof && record.claudeAttachRouting?.attached !== true) this.#safeChanged(record.id);
 			return true;
 		}
 		// A genuine rebind to another conversation: whatever title the previous one
@@ -7622,6 +7764,7 @@ export class InstanceManager {
 	readNativeConversationIdentity(instanceId: string): {
 		readonly targetId: string;
 		readonly conversationId?: string;
+		readonly claudeAttachLaunchId?: string;
 	} | undefined {
 		const record = this.#records.get(instanceId);
 		if (record === undefined || !isNativeCliBackend(record.backend) || record.nativeCliTarget === undefined) {
@@ -7630,6 +7773,7 @@ export class InstanceManager {
 		return Object.freeze({
 			targetId: record.nativeCliTarget,
 			...(record.nativeConversationId === undefined ? {} : { conversationId: record.nativeConversationId }),
+			...(record.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: record.claudeAttachLaunchId }),
 		});
 	}
 
@@ -7644,7 +7788,8 @@ export class InstanceManager {
 	 */
 	hasProvedNativeConversation(instanceId: string): boolean {
 		const record = this.#records.get(instanceId);
-		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true;
+		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true
+			&& (record.claudeAttachRouting?.attached !== true || record.claudeAttachMcpProved === true);
 	}
 
 	/** Owner-only SessionSpawn outcome evidence: settlement cannot undo a possible native thread creation. */
@@ -7672,6 +7817,51 @@ export class InstanceManager {
 			return undefined;
 		}
 		return sender;
+	}
+
+	readonly #claudeManagedSenders = new WeakMap<NativeClaudeInboxSender, NativeClaudeInboxSender>();
+
+	/** Resolve a callback for its logical owner, never for the visible Claude pane. */
+	nativeManagedClaudeInboxSender(instanceId: string, conversationId: string): NativeClaudeInboxSender | undefined {
+		const record = this.#records.get(instanceId);
+		const run = record?.nativeStatusRun;
+		const lane = run?.mcpLane;
+		const state = lane?.claudeContinuity;
+		if (state === undefined) return this.nativeClaudeInboxSender(instanceId);
+		const scope = lane?.scope;
+		if (record === undefined || run === undefined || lane === undefined || scope?.conversationId !== conversationId) return undefined;
+		const live = (): boolean => state.forks.size === 0 && state.end === undefined
+			&& this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope);
+		if (!live()) return undefined;
+		const sender = this.nativeClaudeInboxSender(instanceId);
+		if (sender === undefined || sender.conversationId !== state.providerId) return undefined;
+		if (sender.conversationId === conversationId) return sender;
+		const cached = this.#claudeManagedSenders.get(sender);
+		if (cached !== undefined) return cached;
+		const alias: NativeClaudeInboxSender = Object.freeze({
+			...sender, conversationId, isCurrent: () => live() && sender.conversationId === state.providerId && sender.isCurrent(),
+		});
+		this.#claudeManagedSenders.set(sender, alias);
+		return alias;
+	}
+
+	/** Wait only for a temporarily uncertain Claude route, before any delivery attempt. */
+	async waitForManagedClaudeInboxSender(instanceId: string, conversationId: string, signal: AbortSignal): Promise<void> {
+		const record = this.#records.get(instanceId);
+		const run = record?.nativeStatusRun;
+		const lane = run?.mcpLane;
+		const state = lane?.claudeContinuity;
+		const scope = lane?.scope;
+		if (record === undefined || run === undefined || lane === undefined || state === undefined
+			|| scope?.conversationId !== conversationId || run.claudeInbox?.version === undefined) return;
+		const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
+		const inbox = run.claudeInbox;
+		while (!signal.aborted && performance.now() < deadline && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)
+			&& (state.forks.size > 0 || state.end !== undefined
+				|| (inbox.binding !== undefined && inbox.binding.sender === undefined))) {
+			if (this.nativeManagedClaudeInboxSender(instanceId, conversationId) !== undefined) return;
+			await delay(25, undefined, { signal, ref: false }).catch(() => undefined);
+		}
 	}
 
 	/**
@@ -7967,7 +8157,9 @@ export class InstanceManager {
 			: undefined;
 		if (inbox !== undefined && readiness !== undefined) inbox.dispatch = readiness;
 		try {
-			run.observer?.observeOwnedStartup?.();
+			// A new attach client tells us nothing about the already-running job's
+			// foreground state or its background membership.
+			if (record.claudeAttachRouting?.attached !== true) run.observer?.observeOwnedStartup?.();
 		} catch {
 			// An observer's own baseline claim is contained: the run stays live.
 		} finally {
@@ -8040,6 +8232,22 @@ export class InstanceManager {
 		if (mcp !== undefined && mcp.mcp === "prepared" && run.mcpLease === undefined) {
 			run.mcpLease = mcp.lease;
 			adopted = true;
+			// #911: a revoked lane must not leave a startup catalog a relay could still
+			// answer from; one revoked before this adoption withdraws it at once.
+			const lease = mcp.lease;
+			const withdraw: unknown = (lease as { withdrawStartupCatalog?: unknown }).withdrawStartupCatalog;
+			const lane = run.mcpLane;
+			if (typeof withdraw === "function" && lane !== undefined) {
+				const once = (): void => {
+					try {
+						(withdraw as () => unknown).call(lease);
+					} catch {
+						// The lease keeps the file for its own cleanup to report.
+					}
+				};
+				if (lane.revoked) once();
+				else lane.withdrawStartupCatalog = once;
+			}
 		}
 		// The review lane's staged files (#736) are adopted by the same decision, and for
 		// the same reason: only what THIS launch asked the provider to stage is ours to
@@ -8847,6 +9055,9 @@ export class InstanceManager {
 			return undefined;
 		}
 		const lane: OwnedNativeMcpLane = {
+			...(backend === "claude" && owner.claudeContinuity === true ? {
+				claudeContinuity: { armedAt: Date.now(), forks: new Map(), spent: new Map(), logicalIds: new Map() },
+			} : {}),
 			workspace,
 			controller: new AbortController(),
 			revoked: false,
@@ -8855,6 +9066,7 @@ export class InstanceManager {
 			conversationEndedAt: new Map(),
 			spentToolUseIds: new Set(),
 			requiresOwnedBackend: backend === "codex",
+			...(backend === "codex" && owner.codexContinuity === true ? { codexContinuity: true as const } : {}),
 		};
 		const delegate = owner.delegate;
 		const endpoint: NativeMcpToolEndpoint = {
@@ -8881,7 +9093,9 @@ export class InstanceManager {
 		};
 		let registration: NativeMcpRegistration;
 		try {
-			registration = owner.registrar.registerNativeMcpSource(record.id, backend, endpoint);
+			registration = owner.registrar.registerNativeMcpSource(record.id, backend, endpoint,
+				lane.claudeContinuity !== undefined ? { claudeContinuity: true }
+					: backend === "codex" && owner.codexContinuity === true ? { codexContinuity: true } : undefined);
 		} catch {
 			return undefined;
 		}
@@ -8903,7 +9117,20 @@ export class InstanceManager {
 		}
 		lane.registration = registration;
 		run.mcpLane = lane;
-		return { bootstrap, serverName: owner.serverName };
+		// #911: a Codex continuity launch may stage the fixed pre-proof catalog for the
+		// relay's startup listing. Fresh copies only, metadata only: the delivery copy
+		// rides only where this host has Codex callbacks on, and the launcher still
+		// adds it only beside that launch's own verified callback receipt.
+		const baseline = this.#nativeMcpPreProofTools;
+		const delivery = this.#nativeCodexCallback ? this.#nativeMcpDeliveryTools : undefined;
+		const startupCatalog = backend === "codex" && lane.codexContinuity === true && bootstrap.codexContinuity === true
+			&& baseline !== undefined
+			? {
+				baseline: structuredClone(baseline) as NativeMcpToolDescriptor[],
+				...(delivery === undefined ? {} : { delivery: structuredClone(delivery) as NativeMcpToolDescriptor[] }),
+			}
+			: undefined;
+		return { bootstrap, serverName: owner.serverName, ...(startupCatalog === undefined ? {} : { startupCatalog }) };
 	}
 
 	/**
@@ -8923,6 +9150,176 @@ export class InstanceManager {
 		}
 	}
 
+	/** Claude's Agents view can start an unrelated helper and a real continuation
+	 * side by side. Only the current UUID, an ordinary replacement, or the exact
+	 * provider-recorded continuation may affect this owned run. */
+	#screenClaudeMcpHook(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+		state: ClaudeMcpContinuity,
+		event: NativeHookEvent,
+	): boolean {
+		if (lane.revoked || event.backend !== "claude" || event.agent_id !== undefined) return true;
+		const sessionId = event.session_id;
+		if (event.hook_event_name === "SessionStart") {
+			if (!isNativeConversationId(sessionId) || !nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) return false;
+			if (state.providerId === undefined || state.promoting?.event === event) return true;
+			if (sessionId === state.providerId) {
+				return state.end === undefined || event.source === "resume" || event.source === "startup";
+			}
+			if (event.source === "fork") {
+				const transcript = state.transcript;
+				const scope = lane.scope;
+				const stamp = event.relayStartedAtMs;
+				if (stamp !== undefined && (stamp < Math.max(state.startRelayAt ?? 0,
+					nativeMcpClearNow() - CLAUDE_MCP_MAX_HOOK_AGE_MS) || stamp > nativeMcpClearNow())) return false;
+				if (transcript !== undefined && scope !== undefined && !scope.ended
+					&& state.forks.size < CLAUDE_MCP_MAX_PENDING_FORKS && !state.forks.has(sessionId)) {
+				const fork: ClaudeMcpFork = { event: Object.freeze({ ...event }), held: [] };
+					state.forks.set(sessionId, fork);
+				fork.checked = this.#followClaudeMcpContinuation(record, run, lane, scope, state, state.providerId, sessionId, transcript, fork);
+				}
+				return false;
+			}
+			// /clear and /resume create a new logical owner; they never inherit the
+			// predecessor's work. A resume/clear whose end hook was lost still recovers.
+			return event.source === "resume" || event.source === "clear";
+		}
+		if (state.providerId === undefined) return true;
+		if (sessionId !== state.providerId) {
+			const fork = typeof sessionId === "string" ? state.forks.get(sessionId) : undefined;
+			if (fork !== undefined && fork.held.length < 2 * NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS) {
+				// Claude waits for the hook ACK, not for its transcript append. Keep
+				// this small set until the exact candidate is accepted or discarded.
+				fork.held.push(Object.freeze({ ...event }));
+			}
+			return false;
+		}
+		if (event.hook_event_name === "SessionEnd") {
+			const stamp = event.relayStartedAtMs;
+			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
+			state.end = { reason: event.reason, relayAt: stamp };
+			this.#retireClaudeMcpKeys(lane);
+			if (event.reason === "clear" || event.reason === "resume" || event.reason === "logout"
+				|| event.reason === "prompt_input_exit") {
+				this.#endNativeMcpLaneScope(lane, lane.scope);
+			}
+			return true;
+		}
+		// An ambiguous end can race a provider restart. Keep the owner, but do not
+		// let a delayed turn or tool hook reopen it in place of a fresh root start.
+		return state.end === undefined;
+	}
+
+	async #followClaudeMcpContinuation(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+		scope: OwnedNativeMcpLaneScope,
+		state: ClaudeMcpContinuity,
+		fromSessionId: string,
+		toSessionId: string,
+		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
+		fork: ClaudeMcpFork,
+	): Promise<void> {
+		const current = (): boolean => this.#nativeMcpLaneRunFencesHold(record, run, lane)
+			&& lane.scope === scope && !scope.ended && state.providerId === fromSessionId
+			&& state.transcript === transcript && state.forks.get(toSessionId) === fork;
+		try {
+			const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
+			let retryMs = 25;
+			while (current() && performance.now() < deadline) {
+				if (await readClaudeConversationContinuation({ transcriptPath: transcript.path, fromSessionId, toSessionId,
+					notBeforeMs: transcript.since, ...(transcript.identity === undefined ? {} : { expectIdentity: transcript.identity }) })) {
+					if (!current()) return;
+					state.promoting = fork;
+					try {
+						this.#routeNativeHookEvent(record, run, fork.event);
+						if (state.providerId === toSessionId && fork.announcement !== undefined && run.claudeInbox !== undefined) {
+							this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, fork.announcement);
+						}
+						if (state.providerId === toSessionId) {
+							for (const event of fork.held) this.#routeNativeHookEvent(record, run, event);
+							if (record.claudeAttachRouting !== undefined) this.#observeNativeClaudeDaemon(record, run, record.claudeAttachRouting);
+						}
+					} finally {
+						state.promoting = undefined;
+					}
+					return;
+				}
+				await delay(Math.min(retryMs, Math.max(0, deadline - performance.now())), undefined,
+					{ signal: scope.controller.signal, ref: false });
+				retryMs = Math.min(retryMs * 2, 250);
+			}
+		} catch {
+			// A cancelled or unreadable witness cannot move authority. It also cannot
+			// invalidate the original session or spend its transport registration.
+		} finally {
+			if (state.forks.get(toSessionId) === fork) state.forks.delete(toSessionId);
+		}
+	}
+
+	#bindClaudeMcpContinuity(lane: OwnedNativeMcpLane, state: ClaudeMcpContinuity, conversationId: string): void {
+		const scope = lane.scope;
+		if (scope !== undefined && !scope.ended && state.providerId === conversationId) {
+			state.end = undefined;
+			return;
+		}
+		this.#retireClaudeMcpKeys(lane);
+		const continued = scope !== undefined && !scope.ended && state.promoting?.event.session_id === conversationId;
+		if (continued) {
+			state.logicalIds.set(conversationId, scope.conversationId);
+		} else {
+			this.#endNativeMcpLaneScope(lane, scope);
+			lane.scope = { conversationId: state.logicalIds.get(conversationId) ?? conversationId,
+				controller: new AbortController(), ended: false, successor: { pending: new Map() } };
+		}
+		state.providerId = conversationId;
+		state.transcript = undefined;
+		state.forks.clear();
+		state.startRelayAt = undefined;
+		state.end = undefined;
+		lane.everBound = true;
+	}
+
+	#publishNativeClaudeRoute(record: ManagedInstance, run: OwnedNativeStatusRun, announced?: ReturnType<typeof readClaudeInboxAnnouncement>): void {
+		const routing = record.claudeAttachRouting;
+		const state = run.mcpLane?.claudeContinuity;
+		const current = state?.providerId;
+		if (routing === undefined || state === undefined || current === undefined || run.retired
+			|| record.nativeStatusRun !== run || !record.nativeConversationLive) return;
+		if (announced?.sessionId === current) state.lastAttachInbox = announced;
+		if (state.lastAttachInbox?.sessionId !== current) state.lastAttachInbox = undefined;
+		const known = state.lastAttachInbox;
+		const inbox = known === undefined ? undefined : { socketPath: known.socketPath, hookToken: known.hookToken };
+		void routing.publish(current, state.transcript?.path, inbox, run.mcpLane?.scope?.conversationId).then((saved) => {
+			if (saved && record.claudeAttachRouting === routing && state.providerId === current && !run.retired
+				&& this.#records.get(record.id) === record) {
+				record.claudeAttachLaunchId = routing.launchId;
+				this.#safeChanged(record.id);
+			}
+		}, () => undefined);
+	}
+
+	async #pinClaudeMcpTranscript(state: ClaudeMcpContinuity, transcript: NonNullable<ClaudeMcpContinuity["transcript"]>): Promise<void> {
+		try {
+			const stat = await lstatAsync(transcript.path);
+			if (stat.isFile() && state.transcript === transcript && state.forks.size === 0) {
+				state.transcript = { ...transcript, identity: { dev: stat.dev, ino: stat.ino } };
+			}
+		} catch {
+			// A fresh Claude conversation can start before its transcript exists.
+		}
+	}
+
+	#retireClaudeMcpKeys(lane: OwnedNativeMcpLane): void {
+		const pending = lane.scope?.successor?.pending;
+		if (pending === undefined) return;
+		for (const id of pending.keys()) this.#spendNativeMcpClearCorrelation(lane, id);
+		pending.clear();
+	}
+
 	/**
 	 * Bind this run's lane to its first accepted conversation proof, once; any later
 	 * accepted proof of a DIFFERENT conversation revokes it. The exceptions are the
@@ -8938,6 +9335,11 @@ export class InstanceManager {
 	#noteNativeMcpConversation(record: ManagedInstance, run: OwnedNativeStatusRun, conversationId: string): void {
 		const lane = run.mcpLane;
 		if (lane === undefined || lane.revoked) {
+			return;
+		}
+		if (lane.claudeContinuity !== undefined) {
+			if (lane.claudeContinuity.providerId !== conversationId) record.claudeDaemonForeground = undefined;
+			this.#bindClaudeMcpContinuity(lane, lane.claudeContinuity, conversationId);
 			return;
 		}
 		const clear = lane.clear;
@@ -8993,6 +9395,7 @@ export class InstanceManager {
 					conversationId,
 					controller: new AbortController(),
 					codexSelection: current.selection,
+					codexInitialConnection: current.connectionId,
 					ended: false,
 				};
 				lane.retiredConversations.add(conversationId);
@@ -9030,7 +9433,7 @@ export class InstanceManager {
 				ended: false,
 				...(correlateFirstResume ? { successor: { pending: new Map() } } : {}),
 				...(selected !== undefined && selected.threadId === conversationId
-					? { codexSelection: selected.selection }
+					? { codexSelection: selected.selection, codexInitialConnection: selected.connectionId }
 					: {}),
 			};
 			lane.everBound = true;
@@ -9052,6 +9455,12 @@ export class InstanceManager {
 	 */
 	#noteNativeMcpConversationLoss(record: ManagedInstance, run: OwnedNativeStatusRun): void {
 		const lane = run.mcpLane;
+		if (lane?.claudeContinuity !== undefined) {
+			// No current observation is not a session death. Refuse new calls until the
+			// observer recovers; the authenticated launch and its managed owner stay alive.
+			this.#retireClaudeMcpKeys(lane);
+			return;
+		}
 		const clear = lane?.clear;
 		if (clear !== undefined && clear.endDispatch && !clear.endAccepted) {
 			clear.endAccepted = true;
@@ -9192,12 +9601,19 @@ export class InstanceManager {
 			return undefined;
 		}
 		const scope = lane.scope;
+		const continuity = lane.claudeContinuity;
 		if (lane.clear !== undefined || scope === undefined || scope.ended
-			|| record.nativeConversationLive !== true || record.nativeConversationId !== scope.conversationId) {
+			|| continuity?.end !== undefined || record.nativeConversationLive !== true
+			|| record.nativeConversationId !== (continuity?.providerId ?? scope.conversationId)) {
 			return undefined;
 		}
 		if (scope.connection !== undefined && this.#nativeMcpLiveConnection(lane) !== scope.connection) {
 			return undefined;
+		}
+		if (lane.codexContinuity === true && lane.ownedBackend !== undefined) {
+			const current = nativeCodexRootSelection(lane.ownedBackend);
+			if (current?.connectionId === undefined || current.threadId !== scope.conversationId
+				|| current.selection !== scope.codexSelection) return undefined;
 		}
 		return scope;
 	}
@@ -9219,8 +9635,10 @@ export class InstanceManager {
 		signal: AbortSignal | undefined,
 	): NativeMcpToolDescriptor[] | undefined {
 		const catalog = this.#nativeMcpPreProofTools;
+		const reconnecting = lane.codexContinuity === true && nativeMcpCodexRootReconnecting(lane.ownedBackend)
+			&& this.#nativeMcpLaneRunFencesHold(record, run, lane);
 		if (catalog === undefined || signal?.aborted === true
-			|| (lane.everBound && !this.#nativeMcpCodexSuccessorPending(record, run, lane))
+			|| (lane.everBound && lane.claudeContinuity === undefined && !reconnecting && !this.#nativeMcpCodexSuccessorPending(record, run, lane))
 			|| lane.revoked || run.mcpLane !== lane || run.retired || record.nativeStatusRun !== run
 			|| this.#disposed || this.#stopping || this.#records.get(record.id) !== record
 			|| record.stopAdmissionClosed || record.ptyExited
@@ -9603,8 +10021,24 @@ export class InstanceManager {
 		signal: AbortSignal | undefined,
 		invoke: (context: NativeMcpLaneContext) => Promise<T>,
 		call?: { readonly name: unknown; readonly toolUseId: unknown; readonly threadId?: unknown },
+		restoreAttachedClaude = false,
 	): Promise<T> {
+		const state = lane.claudeContinuity;
+		if (state !== undefined && isValidNativeMcpToolUseId(call?.toolUseId)) {
+			const fork = [...state.forks.values()].find((candidate) => candidate.held.some((edge) =>
+				edge.hook_event_name === "PreToolUse" && edge.tool_use_id === call.toolUseId));
+			if (fork?.checked !== undefined && signal?.aborted !== true) {
+				let cancel: (() => void) | undefined;
+				const cancelled = new Promise<void>((resolve) => {
+					cancel = resolve;
+					signal?.addEventListener("abort", cancel, { once: true });
+				});
+				try { await Promise.race([fork.checked, cancelled]); }
+				finally { if (cancel !== undefined) signal?.removeEventListener("abort", cancel); }
+			}
+		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		if (state !== undefined && signal?.aborted === true) throw new Error("session-host: the native MCP lane request was cancelled");
 		// Every tool-use key a Claude call presents before any successor scope (before
 		// the first proof, in the first conversation, or in the gap of any pending
 		// clear) is reserved as a VETO for
@@ -9619,7 +10053,12 @@ export class InstanceManager {
 		if (scope === undefined) {
 			throw new Error("session-host: the native MCP lane has no current proved conversation");
 		}
+		if (restoreAttachedClaude && (record.claudeAttachRouting?.attached !== true || run.backend !== "claude"
+			|| !record.claudeAttachMcpProved || this.#nativeMcpLiveConnection(lane) === undefined || call !== undefined)) {
+			throw new Error("session-host: no verified Claude attachment to recover");
+		}
 		if (scope.successor !== undefined
+			&& !restoreAttachedClaude
 			&& (call === undefined || !this.#consumeNativeMcpClearCorrelation(lane, scope.successor, call))) {
 			// A successor never reaches the delegate without its exact correlation; its
 			// discovery is served metadata-only before this point.
@@ -9633,13 +10072,17 @@ export class InstanceManager {
 			throw new Error("session-host: the native MCP lane refused a Codex call that does not name its bound root thread");
 		}
 		const conversationId = scope.conversationId;
+		const codexResource = lane.codexContinuity === true ? lane.ownedBackend : undefined;
+		const codexConnection = codexResource === undefined ? undefined : nativeCodexRootSelection(codexResource)?.connectionId;
 		// The request, the lane's transport, and this exact conversation scope: any of
 		// them ending ends the call.
 		const combined = AbortSignal.any(signal instanceof AbortSignal
 			? [signal, lane.controller.signal, scope.controller.signal]
 			: [lane.controller.signal, scope.controller.signal]);
 		const isCurrent = (): boolean =>
-			!combined.aborted && this.#nativeMcpLaneCurrentScope(record, run, lane) === scope;
+			!combined.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)
+			&& (codexResource === undefined || (codexConnection !== undefined
+				&& nativeCodexRootSelection(codexResource)?.connectionId === codexConnection));
 		const runScope = this.#nativeMcpLaneRunScope(record, run, lane, scope);
 		const context: NativeMcpLaneContext = Object.freeze({
 			rowId: record.id,
@@ -9733,10 +10176,20 @@ export class InstanceManager {
 		const runScope: NativeMcpLaneRunScope = Object.freeze({
 			signal,
 			isCurrent: (): boolean =>
-				!signal.aborted && this.#nativeMcpLaneCurrentScope(record, run, lane) === scope,
+				!signal.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope),
 		});
 		scope.runScope = runScope;
 		return runScope;
+	}
+
+	#nativeMcpOwnerScopeCurrent(
+		record: ManagedInstance, run: OwnedNativeStatusRun, lane: OwnedNativeMcpLane, scope: OwnedNativeMcpLaneScope,
+	): boolean {
+		// A Claude owner outlives individual transports and transient observation
+		// gaps. A new call still has to prove its current provider scope separately.
+		return lane.claudeContinuity === undefined && lane.codexContinuity !== true
+			? this.#nativeMcpLaneCurrentScope(record, run, lane) === scope
+			: lane.scope === scope && !scope.ended && this.#nativeMcpLaneRunFencesHold(record, run, lane);
 	}
 
 	/**
@@ -10060,7 +10513,8 @@ export class InstanceManager {
 		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		const successor = scope?.successor;
-		if (scope === undefined || successor === undefined || scope.conversationId !== conversationId) {
+		if (scope === undefined || successor === undefined
+			|| (lane.claudeContinuity?.providerId ?? scope.conversationId) !== conversationId) {
 			return;
 		}
 		const unconsumed = [...successor.pending.keys()];
@@ -10105,6 +10559,8 @@ export class InstanceManager {
 	): void {
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		const successor = scope?.successor;
+		const continuity = lane.claudeContinuity;
+		const providerId = continuity?.providerId ?? scope?.conversationId;
 		// A root tool edge for this server in any conversation this lane served OTHER
 		// than the current successor — the first conversation included — reserves its
 		// key as a veto for the lane's lifetime (#682). It never creates a correlation
@@ -10119,14 +10575,14 @@ export class InstanceManager {
 				|| event.hook_event_name === "PostToolUseFailure")
 			&& typeof event.session_id === "string"
 			&& (lane.retiredConversations.has(event.session_id) || (unbound && event.hook_event_name === "PreToolUse"))
-			&& (successor === undefined || event.session_id !== scope?.conversationId)
+			&& (successor === undefined || event.session_id !== providerId)
 			&& isValidNativeMcpToolUseId(seenId) && this.#nativeMcpClearToolName(event.tool_name) !== undefined) {
 			successor?.pending.delete(seenId);
 			this.#spendNativeMcpClearCorrelation(lane, seenId, lane.scope?.successor !== undefined || lane.clear !== undefined);
 			return;
 		}
 		if (scope === undefined || successor === undefined
-			|| event.agent_id !== undefined || event.session_id !== scope.conversationId) {
+			|| event.agent_id !== undefined || event.session_id !== providerId) {
 			return;
 		}
 		switch (event.hook_event_name) {
@@ -10136,12 +10592,15 @@ export class InstanceManager {
 				if (toolName === undefined || !isValidNativeMcpToolUseId(toolUseId)) {
 					return;
 				}
-				if (lane.spentToolUseIds.has(toolUseId) || successor.pending.has(toolUseId)) {
+				if (this.#nativeMcpKeySpent(lane, toolUseId) || successor.pending.has(toolUseId)) {
 					successor.pending.delete(toolUseId);
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}
 				const relayStarted = event.relayStartedAtMs;
+				if (continuity !== undefined && (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
+					|| relayStarted > nativeMcpClearNow() || relayStarted < Math.max(continuity.startRelayAt ?? 0,
+						nativeMcpClearNow() - CLAUDE_MCP_MAX_HOOK_AGE_MS))) return;
 				if (successor.quarantineUntil !== undefined
 					&& (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
 						|| relayStarted < successor.quarantineUntil || relayStarted > nativeMcpClearNow())) {
@@ -10153,7 +10612,7 @@ export class InstanceManager {
 					return;
 				}
 				if (dispatch === undefined || !dispatch.accepted || dispatch.toolUseId !== toolUseId
-					|| dispatch.sessionId !== scope.conversationId || dispatch.toolName !== event.tool_name) {
+					|| dispatch.sessionId !== providerId || dispatch.toolName !== event.tool_name) {
 					// No positive acceptance (for example a stale-prompt edge): never recorded,
 					// and its id is spent, so a later copy of it is a replay, not a request.
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
@@ -10242,6 +10701,12 @@ export class InstanceManager {
 		if (!isValidNativeMcpToolUseId(toolUseId)) {
 			return false;
 		}
+		const continuity = lane.claudeContinuity;
+		if (continuity !== undefined && (this.#nativeMcpKeySpent(lane, toolUseId)
+			|| continuity.spent.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS)) {
+			successor.pending.delete(toolUseId);
+			return false;
+		}
 		const entry = successor.pending.get(toolUseId);
 		if (entry === undefined) {
 			// A refused key is spent, so the same request can never become admissible
@@ -10261,12 +10726,35 @@ export class InstanceManager {
 	 * (`revokeOnFull` false) ordinary calls keep working, and recovery is refused.
 	 */
 	#spendNativeMcpClearCorrelation(lane: OwnedNativeMcpLane, toolUseId: string, revokeOnFull = true): void {
+		const continuity = lane.claudeContinuity;
+		if (continuity !== undefined) {
+			this.#expireClaudeMcpKeys(continuity);
+			if (!continuity.spent.has(toolUseId) && continuity.spent.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
+				continuity.spent.set(toolUseId, nativeMcpClearNow() + NATIVE_MCP_CLEAR_CORRELATION_TTL_MS + CLAUDE_MCP_MAX_HOOK_AGE_MS);
+			}
+			return;
+		}
 		if (lane.spentToolUseIds.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
 			lane.spentToolUseIds.add(toolUseId);
 		}
 		if (revokeOnFull && lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
 			this.#revokeNativeMcpLane(lane);
 		}
+	}
+
+	#expireClaudeMcpKeys(continuity: ClaudeMcpContinuity): void {
+		const now = nativeMcpClearNow();
+		for (const [id, expiresAt] of continuity.spent) {
+			if (expiresAt > now) break;
+			continuity.spent.delete(id);
+		}
+	}
+
+	#nativeMcpKeySpent(lane: OwnedNativeMcpLane, id: string): boolean {
+		const continuity = lane.claudeContinuity;
+		if (continuity === undefined) return lane.spentToolUseIds.has(id);
+		this.#expireClaudeMcpKeys(continuity);
+		return continuity.spent.has(id);
 	}
 
 	/* --------------------------------------------------------------------- *
@@ -10344,10 +10832,15 @@ export class InstanceManager {
 		inbox: OwnedNativeClaudeInbox,
 		binding: OwnedNativeClaudeInboxBinding,
 	): boolean {
+		const lane = run.mcpLane;
+		const state = lane?.claudeContinuity;
+		const live = state === undefined
+			? record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
+			: lane?.scope !== undefined && !lane.scope.ended && state.providerId === binding.sessionId
+				&& state.end === undefined && state.forks.size === 0;
 		return !binding.dropped && inbox.binding === binding
 			&& this.#claudeInboxRunCurrent(record, run, inbox)
-			&& record.nativeConversationLive === true
-			&& record.nativeConversationId === binding.sessionId
+			&& live
 			&& (binding.custodyCurrent === undefined || nativeWindowsCallbackFenceHolds(binding.custodyCurrent));
 	}
 
@@ -10369,17 +10862,25 @@ export class InstanceManager {
 	): void {
 		const pending = inbox.pendingRootStart;
 		inbox.pendingRootStart = undefined;
+		const announced = readClaudeInboxAnnouncement(candidate);
+		const fork = announced === undefined ? undefined : run.mcpLane?.claudeContinuity?.forks.get(announced.sessionId);
+		if (pending === undefined && fork !== undefined && this.#claudeInboxRunCurrent(record, run, inbox)) {
+			// This is the candidate from the held root start, not a binding. Only the
+			// original transcript's exact continuation can bring it back here.
+			fork.announcement ??= candidate;
+			return;
+		}
 		if (pending === undefined || !this.#claudeInboxRunCurrent(record, run, inbox)
 			|| pending.generation !== record.nativeStatusObserverGeneration) {
 			return;
 		}
-		const announced = readClaudeInboxAnnouncement(candidate);
 		if (announced === undefined || announced.sessionId !== pending.sessionId || pending.cwd !== inbox.workspace) {
 			return;
 		}
 		if (record.nativeConversationLive !== true || record.nativeConversationId !== announced.sessionId) {
 			return;
 		}
+		this.#publishNativeClaudeRoute(record, run, announced);
 		this.#dropClaudeInboxBinding(inbox, "replaced");
 		const binding: OwnedNativeClaudeInboxBinding = {
 			sessionId: announced.sessionId,
@@ -10576,6 +11077,9 @@ export class InstanceManager {
 		}
 		lane.revoked = true;
 		lane.clear = undefined;
+		const withdrawStartupCatalog = lane.withdrawStartupCatalog;
+		lane.withdrawStartupCatalog = undefined;
+		withdrawStartupCatalog?.();
 		// The current conversation scope ends with its transport: its calls and its
 		// exact-run object are aborted for good.
 		this.#endNativeMcpLaneScope(lane, lane.scope);
@@ -10717,6 +11221,11 @@ export class InstanceManager {
 			// A custody slot is the same kind of second owner: the wrapper may have exited
 			// while its supervisor/job proof has not settled. Staged files stay until that
 			// proof (and any required reader confirmation) releases the slot.
+			return;
+		}
+		if (record.claudeAttachRouting !== undefined && record.pty !== undefined
+			&& (run.mcpLane?.claudeContinuity?.monitoringDaemon === true || (run.mcpLane?.claudeContinuity?.forks.size ?? 0) > 0)) {
+			// The background job can outlive this client and still read the launch files.
 			return;
 		}
 		run.artifactsReleased = true;
@@ -10965,6 +11474,7 @@ export class InstanceManager {
 			const request: RelayedOwnedCodexBackendLaunchRequest = {
 				identity,
 				plan,
+				...(run?.mcpLane?.codexContinuity === true ? { reconnectRecovery: true as const } : {}),
 				...(rootToolEvidence === undefined ? {} : { rootToolEvidence }),
 				signal: controller.signal,
 				workspace: record.workspace,
@@ -11190,12 +11700,30 @@ export class InstanceManager {
 				return false;
 			}
 			if (handshake !== undefined
-				&& this.#codexHandshakeVersion(run, lane, handshake.runId)?.version !== handshake.version) {
+				&& this.#codexHandshakeVersion(run, lane, lane.codexContinuity === true ? undefined : handshake.runId)?.version !== handshake.version) {
 				return false;
 			}
 			const facts = readFacts();
-			return facts !== null && facts.threadId === conversationId
-				&& (handshake === undefined || facts.runId === handshake.runId);
+			if (facts === null || facts.threadId !== conversationId) return false;
+			if (lane.codexContinuity === true) {
+				const selected = nativeCodexRootSelection(resource);
+				if (selected?.connectionId !== facts.runId || facts.userStop !== "none"
+					|| (facts.activity?.state !== "busy" && facts.activity?.state !== "idle")) {
+					return false;
+				}
+				// A recovered relay generation re-proves the workspace with its OWN
+				// fresh root read: the retained conversation identity and the fresh
+				// relay run id alone never re-arm a write. Its idle route also needs
+				// that observer's current positive provider idle with no pending
+				// input: the TUI's relay facts and the observer's read travel on
+				// different sockets with no shared order.
+				if (selected.connectionId !== scope.codexInitialConnection
+					&& !this.#codexRecoveredWorkspaceProved(run, resource, conversationId, facts.runId,
+						selected.selection, facts.activity.state === "idle")) {
+					return false;
+				}
+			}
+			return handshake === undefined || lane.codexContinuity === true || facts.runId === handshake.runId;
 		};
 		if (!isCurrent()) return undefined;
 		const identity = resource.identity;
@@ -11237,6 +11765,52 @@ export class InstanceManager {
 		});
 		this.#codexCallbackSenders.set(scope, sender);
 		return sender;
+	}
+
+	/**
+	 * Whether this run's own status observer positively matched the row's
+	 * workspace for exactly this recovered relay generation and selection, with
+	 * its live proof current (and, for the idle route, positive provider idle and
+	 * no pending input). A throw, an absent observer, or an observer without the
+	 * proof is no proof.
+	 */
+	#codexRecoveredWorkspaceProved(
+		run: OwnedNativeStatusRun,
+		resource: OwnedNativeCodexBackendResource,
+		threadId: string,
+		connectionId: string,
+		selection: number,
+		requireIdle: boolean,
+	): boolean {
+		const observer = run.observer;
+		const source = resource.observationSource;
+		if (observer === undefined || source === undefined || typeof observer.readOwnedCodexWorkspaceProof !== "function") {
+			return false;
+		}
+		try {
+			return observer.readOwnedCodexWorkspaceProof(source, threadId, connectionId, selection, requireIdle) === true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Wait before the first write only, for this exact Codex owner's recovery. */
+	async waitForManagedCodexCallbackSender(instanceId: string, conversationId: string, signal: AbortSignal): Promise<void> {
+		const record = this.#records.get(instanceId);
+		const run = record?.nativeStatusRun;
+		const lane = run?.mcpLane;
+		const scope = lane?.scope;
+		const resource = lane?.ownedBackend;
+		if (record === undefined || run === undefined || lane?.codexContinuity !== true
+			|| scope?.conversationId !== conversationId || resource === undefined) return;
+		const current = nativeCodexRootSelection(resource);
+		if (!nativeMcpCodexRootReconnecting(resource) && (current?.threadId !== conversationId
+			|| current.connectionId === scope.codexInitialConnection)) return;
+		const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
+		while (!signal.aborted && performance.now() < deadline && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)) {
+			if (this.nativeCodexCallbackSender(instanceId) !== undefined) return;
+			await delay(25, undefined, { signal, ref: false }).catch(() => undefined);
+		}
 	}
 
 	/**
@@ -13417,6 +13991,7 @@ export class InstanceManager {
 		let ownedBackend: OwnedNativeCodexBackendResource | undefined;
 		const namedStartupTitle = options.backend === "codex" ? options.initialRequest?.title : undefined;
 		const preparationError = namedStartupTitle === undefined ? "launchPreparation" : "codexNamedStartup";
+		let daemonRestoreError: NativeClaudeDaemonRestoreError["reason"] | undefined;
 		try {
 			// 1. The selected workspace is the only setup fact this row needs: an
 			// existing absolute directory, canonicalized. No provider configuration,
@@ -13503,6 +14078,9 @@ export class InstanceManager {
 				&& !statusRun.claudeInbox.revoked
 				&& statusRun.bootstrap !== undefined
 				&& (!claudeInboxRequiresMcpLane || nativeMcp !== undefined);
+			const attachSlot = options.backend === "claude" && nativeMcp !== undefined && nativeHook !== undefined
+				&& this.#claudeAttachSlot !== undefined
+				? this.#claudeAttachSlot(record.id) : undefined;
 			const pendingProvider = Promise.resolve().then(() => launch(options.backend, {
 				workspace,
 				env: { ...this.#env },
@@ -13513,6 +14091,8 @@ export class InstanceManager {
 				...(record.nativeResumeConversationId === undefined
 					? {}
 					: { resumeConversationId: record.nativeResumeConversationId }),
+				...(attachSlot === undefined ? {} : { claudeAttachRouting: { stateRoot: sessionHostStateDir(record.agentDir),
+					slotId: attachSlot, ...(record.claudeAttachLaunchId === undefined ? {} : { launchId: record.claudeAttachLaunchId }) } }),
 				...(initialPrompt === undefined ? {} : { initialPrompt }),
 				...(claudeInboxCompatibility ? { claudeInboxCompatibility: true } : {}),
 				...(claudeInboxCompatibility && claudeInboxRequiresMcpLane
@@ -13538,7 +14118,8 @@ export class InstanceManager {
 						this.#adoptNativeHookLease(record, statusRun, descriptor);
 						return { kind: "provided" as const, descriptor };
 					},
-					(error: unknown) => ({ kind: "failed" as const, refusedOwnedProfile: isOwnedCodexProfileRefusal(error) }),
+					(error: unknown) => ({ kind: "failed" as const, refusedOwnedProfile: isOwnedCodexProfileRefusal(error),
+						daemonRestoreError: error instanceof NativeClaudeDaemonRestoreError ? error.reason : undefined }),
 				),
 				this.#awaitShutdownNotice().then(() => ({ kind: "aborted" as const })),
 				this.#awaitNativeLaunchCancellation(record).then(() => ({ kind: "cancelled" as const })),
@@ -13557,6 +14138,7 @@ export class InstanceManager {
 				throw new Error("session-host: the row was stopped before its native CLI child existed");
 			}
 			if (outcome.kind !== "provided") {
+				if (outcome.kind === "failed") daemonRestoreError = outcome.daemonRestoreError;
 				// The typed owned-profile refusal is mapped HERE, to one fixed existing row
 				// error and nothing else: the provider's exception object, its message, the
 				// configured profile spelling, its path, and its arguments never reach the row,
@@ -13569,16 +14151,34 @@ export class InstanceManager {
 						: "session-host: the native CLI launch provider did not produce a descriptor");
 			}
 			const descriptor = validatedNativeCliDescriptor(outcome.descriptor, workspace);
+			const claudeRoute = outcome.descriptor.claudeAttachRouting;
+			if (options.backend === "claude" && claudeRoute !== undefined && attachSlot !== undefined) {
+				if (!isNativeConversationId(claudeRoute.conversationId) || !/^[0-9a-f]{32}$/u.test(claudeRoute.launchId)
+					|| (record.nativeResumeConversationId !== undefined && record.nativeResumeConversationId !== claudeRoute.conversationId)
+					|| (claudeRoute.attached && (record.claudeAttachLaunchId !== claudeRoute.launchId || statusRun?.mcpLane?.claudeContinuity === undefined))) {
+					throw new Error("session-host: Claude daemon route does not match the admitted exact conversation");
+				}
+				record.claudeAttachRouting = claudeRoute;
+				if (claudeRoute.ownerConversationId !== undefined) {
+					statusRun?.mcpLane?.claudeContinuity?.logicalIds.set(claudeRoute.conversationId, claudeRoute.ownerConversationId);
+				}
+			}
 			// What the provider made of the bootstrap it was handed, for the OBSERVATION
 			// SOURCE only. The spawn descriptor above is unaffected either way, and the
 			// staged files this fulfillment carried were already adopted above.
-			this.#applyNativeHookOutcome(statusRun, outcome.descriptor);
-			// #736: what the provider made of the review bootstrap it was handed. An
-			// explicit refusal (or a descriptor silent about a lane this manager armed)
-			// drops ONLY this run's review lane; the status run, the MCP lane, the inbox,
-			// and the spawn descriptor above are all untouched either way.
-			this.#applyNativeReviewOutcome(record, statusRun, outcome.descriptor);
-			this.#applyNativeMcpOutcome(statusRun, outcome.descriptor);
+			if (record.claudeAttachRouting?.attached !== true) {
+				this.#applyNativeHookOutcome(statusRun, outcome.descriptor);
+				// #736: an explicit refusal or an absent outcome drops only the review lane.
+				this.#applyNativeReviewOutcome(record, statusRun, outcome.descriptor);
+				this.#applyNativeMcpOutcome(statusRun, outcome.descriptor);
+			} else if (statusRun !== undefined) {
+				// The exact existing job still owns its original configuration; the
+				// verified route re-arms the same lanes without staging attach argv flags.
+				if (record.claudeAttachRouting.statusLinePrepared === true) statusRun.claudeStatusLinePrepared = true;
+				if (record.claudeAttachRouting.reviewPrepared === true && statusRun.reviewRequested && statusRun.reviewLane !== undefined) {
+					statusRun.reviewLane.claudeEvidencePrepared = true;
+				}
+			}
 			this.#applyClaudeInboxOutcome(statusRun, outcome.descriptor);
 			this.#applyCodexCallbackOutcome(statusRun, outcome.descriptor);
 
@@ -13794,6 +14394,10 @@ export class InstanceManager {
 			// to the exact live handle and incarnation now, in the same synchronous stretch
 			// as the spawn, so no observation can ever land on a row this run is not it.
 			this.#activateNativeStatusRun(record, statusRun, ownedBackend);
+			const hostedClaude = record.claudeAttachRouting;
+			if (statusRun !== undefined && hostedClaude?.attached === true && statusRun.activated && !statusRun.retired) {
+				this.#activateNativeClaudeAttachment(record, statusRun, hostedClaude);
+			}
 			if (this.#records.get(record.id) === record) {
 				this.#safeChanged(record.id);
 			}
@@ -13811,6 +14415,7 @@ export class InstanceManager {
 			this.#retireOwnedCodexBackend(ownedBackend);
 			this.#abandonNativeStatusLaunch(record, statusRun);
 			this.#abandonNativeInitialPrompt(record);
+			record.claudeRestoreProblem = daemonRestoreError;
 			record.error = publicInstanceError(preparationError);
 			record.lifecycle = "error";
 			this.#releaseRegistration(record);
@@ -13822,6 +14427,66 @@ export class InstanceManager {
 			// those rows are answered by the process truth they actually hold.
 			record.nativeCliLaunchPending = false;
 		}
+	}
+
+	#activateNativeClaudeAttachment(record: ManagedInstance, run: OwnedNativeStatusRun, route: NativeClaudeHostedRoute): void {
+		const lane = run.mcpLane;
+		const state = lane?.claudeContinuity;
+		if (lane === undefined || state === undefined || !run.activated || run.retired) return;
+		// The exact inventoried daemon job and its authenticated persisted route
+		// supply the restore boundary; attaching does not fire a fresh Claude hook.
+		this.#routeNativeHookEvent(record, run, {
+			backend: "claude", hook_event_name: "SessionStart", source: "resume", session_id: route.conversationId,
+			cwd: record.workspace, transcript_path: route.transcriptPath, relayStartedAtMs: nativeMcpClearNow(),
+		});
+		if (route.inbox !== undefined && run.claudeInbox !== undefined) {
+			const candidate = selectClaudeInboxAnnouncement("claude", {
+				hook_event_name: "SessionStart", session_id: route.conversationId,
+			}, { [CLAUDE_INBOX_SOCKET_ENV]: route.inbox.socketPath, [CLAUDE_INBOX_TOKEN_ENV]: route.inbox.hookToken });
+			if (candidate !== undefined) this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, candidate);
+		}
+		this.#observeNativeClaudeDaemon(record, run, route);
+	}
+
+	#observeNativeClaudeDaemon(record: ManagedInstance, run: OwnedNativeStatusRun, route: NativeClaudeHostedRoute): void {
+		const lane = run.mcpLane;
+		const state = lane?.claudeContinuity;
+		if (lane === undefined || state === undefined || state.monitoringDaemon || !run.activated || run.retired) return;
+		state.monitoringDaemon = true;
+		void observeClaudeAttachmentStatus({
+			signal: lane.controller.signal,
+			read: async (signal) => {
+				const id = state.providerId;
+				if (id === undefined || state.end !== undefined || !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
+					return { state: "unavailable" };
+				}
+				if (route.attached && this.#nativeMcpLiveConnection(lane) === undefined) return { state: "unavailable" };
+				const next = await route.refresh(id, signal);
+				if (route.attached && (signal.aborted || this.#nativeMcpLiveConnection(lane) === undefined)) {
+					return { state: "unavailable" };
+				}
+				return { state: state.providerId === id && state.end === undefined ? next ?? "unavailable" : "unavailable" };
+			},
+			onStatus: (status) => {
+				if (!this.#nativeMcpLaneRunFencesHold(record, run, lane)) return;
+				const previous = record.claudeDaemonForeground;
+				record.claudeDaemonForeground = status;
+				if (route.attached && status.busy !== null && record.claudeAttachMcpProved !== true) {
+					record.claudeAttachMcpProved = true;
+					const delegate = this.#nativeMcpLane?.delegate;
+					const restore = delegate?.restoreAttachedClaude;
+					if (restore !== undefined) {
+						void this.#dispatchNativeMcpLane(record, run, lane, lane.controller.signal,
+							(context) => restore.call(delegate, context), undefined, true).catch(() => undefined);
+					}
+				}
+				if (record.busy === null || record.busy === previous?.busy || (route.attached && status.busy !== null)) record.busy = status.busy;
+				if (record.pendingInput === null || record.pendingInput === previous?.pendingInput || (route.attached && status.pendingInput !== null)) {
+					record.pendingInput = status.pendingInput;
+				}
+				this.#safeChanged(record.id);
+			},
+		}).catch(() => undefined);
 	}
 
 	/**

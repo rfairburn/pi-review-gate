@@ -180,11 +180,13 @@ import {
   isValidRosterRemoteOwnerId,
   isValidRosterWorkspace,
   openHostState as openProductionHostState,
+  sessionHostStateDir,
   type HostStateHandle,
   type HostStateOpenResult,
   type StoredRoster,
   type StoredRosterEntry,
 } from "./roster-store";
+import { pruneNativeManagedAssociations } from "./native-managed-association-store";
 import {
   PresentationRoster,
   type PresentationIdentity,
@@ -1187,6 +1189,7 @@ interface RosterRecord {
    * and never part of a public, peer, or network view.
    */
   nativeConversationId?: string;
+  claudeAttachLaunchId?: string;
   /**
    * Memory only, never persisted: this run's startup restoration created this
    * slot's current native row from its remembered conversation, so a settled
@@ -1732,7 +1735,7 @@ function productionDependencies(): MainDependencies {
       return {
         // The native session choices: the backend defaults only (#493).
         targets: listNativeCliNewSessionTargets(config),
-        launch: createNativeCliLauncher(config, { ownedCodexBackend: OWNED_NATIVE_CODEX_BACKEND }),
+        launch: createNativeCliLauncher(config, { ownedCodexBackend: OWNED_NATIVE_CODEX_BACKEND, claudeDaemonRestore: true }),
       };
     },
     createOwningHostService: (serviceDependencies) => createLocalOwningHostService(serviceDependencies),
@@ -1932,6 +1935,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let adoptingSlot: string | undefined;
   let rememberedActiveSlot: string | undefined;
   let lastPersistedRoster = "";
+  let rosterPruneGeneration = 0;
+  let lastPrunedSlotMembership: string | undefined;
   let rosterSaveFailureNoted = false;
   let rosterOverflowNoted = false;
   let rosterProblemNoted = false;
@@ -2161,7 +2166,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // loop, PID scan, or additional terminal owner). Each waiter is registered
   // for exactly one replacement child id and removed on settlement.
   const rowReadinessWaiters = new Map<string, Set<(forced: RowResumeReadiness | undefined) => void>>();
-  const deferredRowResumes = new Map<number, { readonly requestId: number; readonly id: string }>();
+  const deferredRowResumes = new Map<number, { readonly requestId: number; readonly id: string; readonly retryNative?: true }>();
   const deferredCreates = new Map<number, Extract<SidebarAction, { type: "create" }>>();
   /**
    * The frozen written-frame geometry of each checked Local create (#493) whose
@@ -3785,6 +3790,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       lifecycle: "error",
       hasLiveProcess: false,
       unavailable: true,
+      ...(canRetryClaudeRestore(record) ? { retryNativeRestore: true } : {}),
       ...(record.backend === undefined ? {} : { backend: record.backend }),
       busy: null,
       pendingInput: null,
@@ -3812,13 +3818,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       lifecycle: "error",
       hasLiveProcess: false,
       unavailable: true,
+      ...(canRetryClaudeRestore(record) ? { retryNativeRestore: true } : {}),
       ...(backend === undefined ? {} : { backend }),
       busy: null,
       pendingInput: null,
       inputSurface: false,
-      activity: [backend === undefined
+      activity: [record.unavailableReason ?? claudeRestoreReason(view.claudeRestoreProblem) ?? (backend === undefined
         ? "This conversation could not be restored; it was not replaced"
-        : `This ${sessionBackendDisplayLabel(backend)} conversation could not be restored; it was not replaced`],
+        : `This ${sessionBackendDisplayLabel(backend)} conversation could not be restored; it was not replaced`)],
       nativeSession: null,
     };
   }
@@ -3912,6 +3919,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     const identity = owner.readNativeConversationIdentity(rowId);
     if (identity === undefined) return;
     if (isNativeCliTargetId(identity.targetId)) record.nativeTargetId = identity.targetId;
+    if (identity.claudeAttachLaunchId !== undefined) record.claudeAttachLaunchId = identity.claudeAttachLaunchId;
     if (identity.conversationId !== undefined && isNativeConversationId(identity.conversationId)) {
       record.nativeConversationId = identity.conversationId;
     } else {
@@ -3935,6 +3943,18 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     return owner.hasProvedNativeConversation(view.id) !== true;
   }
 
+  function canRetryClaudeRestore(record: RosterRecord): boolean {
+    return record.backend === "claude" && isNativeConversationId(record.nativeConversationId)
+      && isNativeCliTargetId(record.nativeTargetId) && typeof record.workspace === "string";
+  }
+
+  function claudeRestoreReason(problem: NativeInstanceView["claudeRestoreProblem"]): string | undefined {
+    if (problem === "managed-route-unavailable") return "Claude is running this conversation in Agents view; its Review Gate route is not available to this host. The job was left running.";
+    if (problem === "workspace-mismatch") return "The live Claude job reports a different workspace. It was left running and the saved slot was kept.";
+    if (problem === "inventory-unavailable") return "Claude’s background inventory is unavailable; no duplicate session was started.";
+    return undefined;
+  }
+
   /**
    * Roster DTOs at their stable remembered positions: each remembered slot
    * contributes either its current manager row or, when it has none, its
@@ -3952,7 +3972,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         emitted.add(view.id);
         items.push(restoredNativeRowUnproved(record, view)
           ? toUnprovedRestoreItem(record, view)
-          : toSidebarItem(view));
+          : { ...toSidebarItem(view), ...(view.lifecycle === "exited" && view.hasLiveProcess === false
+              && canRetryClaudeRestore(record) ? { retryNativeRestore: true as const } : {}) });
         continue;
       }
       if (record.rowId !== undefined || record.unavailableReason === undefined) continue;
@@ -4204,6 +4225,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           ? { nativeTargetId: record.nativeTargetId } : {}),
         ...(isNativeCliBackend(record.backend) && isNativeConversationId(record.nativeConversationId)
           ? { nativeConversationId: record.nativeConversationId } : {}),
+        ...(record.backend === "claude" && record.claudeAttachLaunchId !== undefined
+          ? { claudeAttachLaunchId: record.claudeAttachLaunchId } : {}),
       });
     }
     const localId = localActiveId();
@@ -4261,7 +4284,28 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       return "failed";
     }
     lastPersistedRoster = serialized;
+    pruneCommittedRosterAssociations(projection);
     return "persisted";
+  }
+
+  /** Only a positively read or successfully committed roster authorizes removal. */
+  function pruneCommittedRosterAssociations(stored: StoredRoster): void {
+    const state = hostState;
+    const agentDir = sessionSetup?.nativeAgentDir;
+    if (state === undefined || state.problem !== undefined || typeof agentDir !== "string" || agentDir === "") return;
+    const ids = stored.entries.filter(isLocalRosterEntry).map((entry) => entry.slotId).sort();
+    const membership = JSON.stringify(ids);
+    if (lastPrunedSlotMembership === membership) return;
+    lastPrunedSlotMembership = membership;
+    const generation = ++rosterPruneGeneration;
+    const stillCurrent = (): boolean => !shutdownRequested && hostState === state && rosterPruneGeneration === generation;
+    void (async () => {
+      const retained = new Set(ids);
+      await nativeManagedLane?.awaitRemovedSlotHandoffs?.(retained);
+      if (stillCurrent()) await pruneNativeManagedAssociations(sessionHostStateDir(agentDir), retained, stillCurrent);
+    })().catch(() => {
+      if (stillCurrent()) lastPrunedSlotMembership = undefined;
+    });
   }
 
   /**
@@ -4288,6 +4332,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
             ? { nativeTargetId: entry.nativeTargetId } : {}),
           ...(isNativeCliBackend(entry.backend) && entry.nativeConversationId !== undefined
             ? { nativeConversationId: entry.nativeConversationId } : {}),
+          ...(entry.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: entry.claudeAttachLaunchId }),
         });
       }
     }
@@ -4417,6 +4462,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
             // of the remembered id, never a fallback for a missing identity.
             nativeCliTarget: restoreTargetId,
             nativeResumeConversationId: conversationId,
+            ...(entry.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: entry.claudeAttachLaunchId }),
           };
         }
         return { entry, createOptions, reason };
@@ -6644,7 +6690,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * settles it (an already-started child still completes), while shutdown does.
    * The listener and timer are always removed on settlement.
    */
-  function awaitRowReadiness(id: string, expectedSessionId: string | undefined): Promise<RowResumeReadiness> {
+  function awaitRowReadiness(id: string, expectedSessionId: string | undefined,
+    read = () => rowResumeReadiness(hostService.readRow(id), expectedSessionId)): Promise<RowResumeReadiness> {
     return new Promise<RowResumeReadiness>((resolve) => {
       let finished = false;
       let timer: NodeJS.Timeout | undefined;
@@ -6669,7 +6716,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         }
         let outcome: RowResumeReadiness;
         try {
-          outcome = rowResumeReadiness(hostService.readRow(id), expectedSessionId);
+          outcome = read();
         } catch {
           // A throwing metadata read is a readiness failure, never a leak: the
           // listener and deadline timer settle through the same path, so no
@@ -6695,7 +6742,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * replaced only when a new independently owned child actually became ready;
    * cancellation never kills a child that already started.
    */
-  function launchRowResume(requestId: number, id: string): void {
+  function launchRowResume(requestId: number, id: string, retryNative = false): void {
     if (!manager || !sidebar || shutdownRequested) return;
     const existing = rowResumeTasks.get(id);
     if (existing !== undefined) {
@@ -6720,7 +6767,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     task = (async () => {
       await Promise.resolve();
       try {
-        await runRowResume(record, requestId, id);
+        if (retryNative) await retryClaudeRestore(record, requestId, id);
+        else await runRowResume(record, requestId, id);
       } finally {
         if (rowResumeTasks.get(id) === record) rowResumeTasks.delete(id);
         if (rowResumeRequests.get(requestId)?.controller === controller) rowResumeRequests.delete(requestId);
@@ -6728,6 +6776,96 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       }
     })();
     rowResumeTaskSet.add(task);
+  }
+
+  async function retryClaudeRestore(
+    attempt: { readonly controller: AbortController; spawned: boolean }, requestId: number, itemId: string,
+  ): Promise<void> {
+    const owner = manager;
+    const ui = sidebar;
+    const slotId = slotIdFromRosterErrorItemId(itemId) ?? rowSlots.get(itemId);
+    const slot = slotId === undefined ? undefined : roster.getLocal(slotId);
+    if (owner === undefined || ui === undefined || shutdownRequested || attempt.controller.signal.aborted) return;
+    const fail = (reason: string): void => {
+      ui.clearRowReplacement(itemId);
+      if (shutdownRequested || attempt.controller.signal.aborted) return;
+      ui.failRowResume(requestId, reason);
+      syncRosterAndSchedule();
+    };
+    if (slot === undefined || !canRetryClaudeRestore(slot)) {
+      fail("This Claude slot no longer has an exact conversation to retry");
+      return;
+    }
+    const conversationId = slot.nativeConversationId;
+    const target = nativeCliRestoreTargetId("claude", slot.nativeTargetId);
+    const workspace = canonicalExistingDirectory(slot.workspace);
+    if (workspace === undefined || target === undefined || conversationId === undefined || nativeCliLaunch === undefined
+      || findRemoteNativeCliTarget(definedNativeCliTargets(), "claude", target) === null) {
+      fail("The saved Claude workspace or launch target is unavailable; the slot was kept");
+      return;
+    }
+    ui.noteRowReplacement(itemId);
+    const oldId = slot.rowId;
+    if (oldId !== undefined) {
+      const view = owner.list().find((entry) => entry.id === oldId);
+      if (oldId !== itemId || view === undefined || (view.lifecycle !== "exited" || view.hasLiveProcess !== false)
+        && !restoredNativeRowUnproved(slot, view)) {
+        fail("This Claude row has already changed; nothing was restarted");
+        return;
+      }
+      const wasSyncing = rosterSyncInProgress;
+      try {
+        // Removing a settled failed child must not remove the saved slot in its
+        // synchronous onChange. The next launch still adopts this same slot.
+        rosterSyncInProgress = true;
+        if (!owner.closeExited(oldId) && tryCloseError(owner, oldId, false) !== "closed") {
+          fail("The failed Claude attempt has not settled; the slot was kept");
+          return;
+        }
+        removedExitedIds.add(oldId);
+        rowSlots.delete(oldId);
+        slot.rowId = undefined;
+      } catch {
+        fail("The failed Claude attempt could not be removed; the slot was kept");
+        return;
+      } finally {
+        rosterSyncInProgress = wasSyncing;
+      }
+    }
+    slot.unavailableReason = "The exact Claude conversation could not be reopened; Retry keeps this slot";
+    slot.nativeRestoreAttempted = true;
+    attempt.spawned = true;
+    adoptingSlot = slot.slotId;
+    let created: Promise<string>;
+    try {
+      created = owner.create({ workspace, backend: "claude", nativeCliTarget: target, nativeResumeConversationId: conversationId,
+        ...(slot.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: slot.claudeAttachLaunchId }) });
+    } catch {
+      fail("Claude could not reopen the saved conversation; the slot was kept");
+      return;
+    } finally {
+      adoptingSlot = undefined;
+    }
+    try {
+      const id = await created;
+      const readiness = (): RowResumeReadiness => {
+        const view = owner.list().find((entry) => entry.id === id);
+        if (view === undefined || view.lifecycle === "error" || view.lifecycle === "exited") return "failed";
+        return view.lifecycle === "alive" && owner.hasProvedNativeConversation?.(id) === true
+          && owner.readNativeConversationIdentity?.(id)?.conversationId === conversationId ? "ready" : "pending";
+      };
+      if (await awaitRowReadiness(id, undefined, readiness) !== "ready" || readiness() !== "ready") {
+        slot.unavailableReason = "Claude did not verify the exact saved conversation; the slot was kept";
+        fail("Claude did not reopen the saved conversation; the slot was kept");
+        return;
+      }
+      if (!shutdownRequested && !attempt.controller.signal.aborted) ui.completeRowResume(requestId, itemId, id);
+      ui.clearRowReplacement(itemId);
+      syncRosterAndSchedule(true);
+      reconcileLayout(true);
+    } catch {
+      fail("Claude could not reopen the saved conversation; the slot was kept");
+    }
   }
 
   async function runRowResume(
@@ -9916,6 +10054,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         else deferredRowResumes.set(action.requestId, { requestId: action.requestId, id: action.id });
         scheduleRedraw();
         return;
+      case "retry-native-row":
+        if (negotiationReady) launchRowResume(action.requestId, action.id, true);
+        else deferredRowResumes.set(action.requestId, { requestId: action.requestId, id: action.id, retryNative: true });
+        scheduleRedraw();
+        return;
+      case "retry-native-row-cancel":
       case "resume-row-cancel": {
         deferredRowResumes.delete(action.requestId);
         const pending = rowResumeRequests.get(action.requestId);
@@ -10612,6 +10756,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       }
       hostState = opened.state;
       initializeRosterRecords(opened.state.roster);
+      if (opened.state.roster !== undefined && opened.state.problem === undefined) {
+        pruneCommittedRosterAssociations(opened.state.roster);
+      }
     }
     const activeSessionSetup = sessionSetup;
     const createTextField = (options: SidebarFieldFactoryOptions) => {
@@ -10958,9 +11105,16 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           // row without a current sender, nothing is sent.
           ...(managedClaudeInbox ? {
             claudeInbox: {
-              senderFor: (rowId: string) => {
-                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeClaudeInboxSender">>) | undefined;
-                return typeof current?.nativeClaudeInboxSender === "function" ? current.nativeClaudeInboxSender(rowId) : undefined;
+              senderFor: (rowId: string, conversationId: string) => {
+                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager,
+                  "nativeManagedClaudeInboxSender" | "nativeClaudeInboxSender">>) | undefined;
+                return typeof current?.nativeManagedClaudeInboxSender === "function"
+                  ? current.nativeManagedClaudeInboxSender(rowId, conversationId)
+                  : current?.nativeClaudeInboxSender?.(rowId);
+              },
+              waitForSender: async (rowId: string, conversationId: string, signal: AbortSignal) => {
+                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "waitForManagedClaudeInboxSender">>) | undefined;
+                await current?.waitForManagedClaudeInboxSender?.(rowId, conversationId, signal);
               },
               // #822: a diagnostic label for a missing sender; never a fence.
               lossFor: (rowId: string) => {
@@ -10978,6 +11132,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
               senderFor: (rowId: string) => {
                 const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "nativeCodexCallbackSender">>) | undefined;
                 return typeof current?.nativeCodexCallbackSender === "function" ? current.nativeCodexCallbackSender(rowId) : undefined;
+              },
+              waitForSender: async (rowId: string, conversationId: string, signal: AbortSignal) => {
+                const current = manager as (OwningHostManager & Partial<Pick<InstanceManager, "waitForManagedCodexCallbackSender">>) | undefined;
+                await current?.waitForManagedCodexCallbackSender?.(rowId, conversationId, signal);
               },
               // #822: a diagnostic label for a missing sender; never a fence.
               lossFor: (rowId: string) => {
@@ -11054,6 +11212,12 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       rows: layout.native.rows,
       getSupportedKeyboardFlags: () => terminal?.kittyProtocolActive ? observedFlags & 7 : 0,
       onChange: (id) => noteManagerChanged(id),
+      ...(hostState === undefined || !CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(dependencies.platform) ? {} : {
+        claudeAttachSlot: (rowId: string) => {
+          const slot = rowSlots.get(rowId);
+          return slot !== undefined && roster.getLocal(slot)?.rowId === rowId ? slot : undefined;
+        },
+      }),
       onTerminalDiagnostic: (id, event) => handleTerminalDiagnostic(id, event),
       onNativeClipboard: routeNativeClipboard,
       onNativeCliClipboard: routeNativeCliClipboard,
@@ -11100,7 +11264,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         // review source.
         ...(nativeReviewLane === undefined ? {} : { nativeReviewLane }),
         // The optional native MCP lane (#682) requires exactly this pair.
-        ...(nativeManagedLane === undefined ? {} : { nativeMcpLane: nativeManagedLane.lane }),
+        ...(nativeManagedLane === undefined ? {} : { nativeMcpLane: {
+          ...nativeManagedLane.lane,
+          codexContinuity: true as const,
+          ...(CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(dependencies.platform) ? { claudeContinuity: true as const } : {}),
+        } }),
         // Each Claude run of the armed lane proves its own inbox sender (#682),
         // scoped to runs whose own managed MCP lane registered and was prepared
         // (no probe and no inbox otherwise); no lane or an unsupported platform
@@ -11191,7 +11359,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         }
         deferredSavedOpens.clear();
         for (const deferred of deferredRowResumes.values()) {
-          launchRowResume(deferred.requestId, deferred.id);
+          launchRowResume(deferred.requestId, deferred.id, deferred.retryNative === true);
         }
         deferredRowResumes.clear();
         syncOuterMouseModes();

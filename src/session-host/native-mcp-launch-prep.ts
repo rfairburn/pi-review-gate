@@ -55,6 +55,15 @@
  * type and token from the status-hook observer bootstrap, which this module
  * never reads, carries, or reuses.
  *
+ * Codex startup catalog (#911). Only the lease of a Codex continuity launch
+ * exposes `stageStartupCatalog`: the launch adapter may stage, once and before
+ * the spawn, the host's fixed metadata-only discovery descriptors as one more
+ * private file under the fixed name the relay derives from its bootstrap's
+ * directory. It reuses this module's owned-root writer and proofs, is bound to
+ * the bootstrap's `instanceId` and `generation`, carries no token, and is
+ * removed by the same lease cleanup. Claude and legacy Codex leases have no
+ * such method, so their artifacts are exactly what they were.
+ *
  * Server name. Both providers receive ONE stable, host-wide MCP server name
  * that the trusted owning host supplies (`serverName`): the fixed prefix
  * {@link NATIVE_MCP_SERVER_NAME_PREFIX} followed by exactly
@@ -167,7 +176,10 @@
  * because Windows defers deleting a file while any handle is open: a held
  * handle would turn the relay's one-shot consumption into a pending delete
  * that neither cleanup nor the non-recursive root removal could observe or
- * finish. Windows identity is then the volume's file ID (an NTFS file
+ * finish. The one exception (#911) is the Codex startup catalog, which no
+ * relay ever consumes: its writable descriptor is kept until withdrawal or
+ * cleanup, so a withdrawal can empty that exact file even when its name cannot
+ * be removed, and the handle is closed before any removal. Windows identity is then the volume's file ID (an NTFS file
  * reference carries a reuse sequence number) inside the root's private DACL;
  * the root's own descriptor stays open until cleanup and is closed just
  * before its identity is re-checked and the empty root is removed. Cleanup
@@ -181,6 +193,7 @@ import {
   constants as fsConstants,
   fchmodSync,
   fstatSync,
+  ftruncateSync,
   lstatSync,
   mkdtempSync,
   openSync,
@@ -202,18 +215,22 @@ import type { PeerStatePermissionPolicy } from "./network/peer-state-permission-
 import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
 import {
   encodeNativeMcpBootstrap,
+  encodeNativeMcpStartupCatalog,
+  isNativeMcpCodexContinuityBootstrap,
   parseNativeMcpBootstrap,
   type NativeMcpBootstrap,
 } from "./native-mcp-protocol";
 import {
   NATIVE_MCP_BOOTSTRAP_FILE_NAME as BOOTSTRAP_FILE_NAME,
   NATIVE_MCP_RELAY_BOOTSTRAP_FLAG,
+  NATIVE_MCP_STARTUP_CATALOG_FILE_NAME as STARTUP_CATALOG_FILE_NAME,
   isCanonicalLocalNativeMcpPath,
   isProtectedNativeMcpSocketPath,
   proveWindowsNativeMcpAncestry,
   windowsNativeMcpClaimPath,
   type NativeMcpPathStats,
 } from "./native-mcp-relay";
+import type { NativeMcpToolDescriptor } from "./native-mcp-stdio";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 // Type-only: the launch adapter owns the one argv scanner, and this module only
 // reads the facts it already computed. There is no runtime import back.
@@ -334,7 +351,42 @@ export interface NativeMcpArtifactLease {
   /** Canonical path of the one-shot bootstrap file the relay consumes. */
   readonly bootstrapFile: string;
   cleanup(): Promise<NativeMcpArtifactCleanup>;
+  /**
+   * #911: present ONLY on the lease of a Codex continuity launch (a Codex
+   * bootstrap carrying `codexContinuity: true`); absent on every Claude and
+   * legacy Codex lease. Stages, at most once, before the provider child is
+   * spawned, the launch's metadata-only startup catalog
+   * ({@link NativeMcpStartupCatalogStaging}): the given fixed descriptors,
+   * bound to this bootstrap's `instanceId` and `generation`, in their one
+   * canonical bounded encoding, as one more private file in this lease's own
+   * root (fixed name, exclusive no-follow creation, protection proven before
+   * any byte, exactly like the bootstrap). It carries no token. The lease's
+   * cleanup removes it with the other owned entries. Never throws.
+   */
+  readonly stageStartupCatalog?: (tools: readonly NativeMcpToolDescriptor[]) => NativeMcpStartupCatalogStaging;
+  /**
+   * #911: present exactly where `stageStartupCatalog` is. The owner calls it
+   * when it revokes the launch's MCP lane: nothing may be staged afterwards,
+   * and a staged catalog is removed at once (identity-checked, like cleanup),
+   * so a relay that re-verifies the file before answering from it no longer
+   * can. A catalog whose name cannot be removed is emptied instead through the
+   * descriptor the lease holds on that exact inode (POSIX), so it fails the
+   * relay's non-empty rule. Returns true when no catalog file of this lease
+   * remains (one that could not be removed stays for cleanup to report).
+   * Never throws.
+   */
+  readonly withdrawStartupCatalog?: () => boolean;
 }
+
+/**
+ * #911: `staged` — the catalog file is complete and owned by the lease;
+ * `refused` — nothing was created (already attempted, lease cleaned up, an
+ * empty, malformed, or oversized catalog, or a path the relay would refuse);
+ * `failed` — staging failed after the file was created, and that file was
+ * rolled back (or, if it could not be removed safely, stays owned by the lease
+ * for its cleanup to report).
+ */
+export type NativeMcpStartupCatalogStaging = "staged" | "refused" | "failed";
 
 /**
  * The relay instruction is in THIS launch's configuration. It is never a claim
@@ -454,7 +506,11 @@ export type NativeMcpStagingStage =
   | "config-opened"
   /** The empty Claude config's protection is proven; no byte has been written yet. */
   | "config-protected"
-  | "config-written";
+  | "config-written"
+  /** #911: the Codex startup catalog, staged later through the lease. */
+  | "catalog-opened"
+  | "catalog-protected"
+  | "catalog-written";
 
 function refuse(reason: string): Error {
   return new Error(`pi-review-gate: refusing to prepare the native MCP relay; ${reason}`);
@@ -690,6 +746,8 @@ class OwnedMcpArtifacts {
   readonly #files: OwnedEntry[] = [];
   /** Created paths whose identity could never be read: never removed, always reported. */
   readonly #unverifiedFiles: string[] = [];
+  /** Owned files already rolled back individually ({@link discardFile}); reported as removed at cleanup. */
+  readonly #discarded: string[] = [];
   /** The Windows protection proof; `undefined` on POSIX. */
   readonly #windows: PeerStatePermissionPolicy | undefined;
   #result: NativeMcpArtifactCleanup | undefined;
@@ -788,7 +846,8 @@ class OwnedMcpArtifacts {
    * Creates one file exclusively, without following links, records it from its
    * own descriptor BEFORE changing its protection or writing, proves its
    * protection, and only then writes it fully. On Windows the descriptor is
-   * closed once the file is complete (see the module notes).
+   * closed once the file is complete (see the module notes), except for the
+   * non-consuming startup catalog (#911), which keeps it for withdrawal.
    */
   writeFile(
     name: string,
@@ -821,7 +880,7 @@ class OwnedMcpArtifacts {
     const bytes = Buffer.from(contents, "utf8");
     let offset = 0;
     while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);
-    if (this.#windows !== undefined) {
+    if (this.#windows !== undefined && name !== STARTUP_CATALOG_FILE_NAME) {
       // A held handle would defer the relay's consumption into a pending
       // delete; the identity stays recorded for cleanup.
       entry.fd = undefined;
@@ -856,9 +915,70 @@ class OwnedMcpArtifacts {
     }
   }
 
+  /** True while the root path still names the pinned directory this lease created (#911). */
+  get hasOwnedRoot(): boolean {
+    return this.#rootIntact();
+  }
+
+  /** True once cleanup ran; nothing may be staged afterwards. */
+  get cleanedUp(): boolean {
+    return this.#result !== undefined;
+  }
+
+  /**
+   * Rolls back one recorded file of this root before cleanup (#911): removes
+   * it only while the root is still the pinned directory and the path still
+   * names the recorded regular file; otherwise it stays recorded, so cleanup
+   * preserves and reports it. Returns true when the file is gone.
+   */
+  discardFile(path: string): boolean {
+    const index = this.#files.findIndex((entry) => entry.path === path);
+    if (index === -1 || this.#result !== undefined) return false;
+    const entry = this.#files[index]!;
+    if (this.#windows !== undefined) {
+      // Windows defers deleting a file with an open handle.
+      closeQuietly(entry.fd);
+      entry.fd = undefined;
+    }
+    try {
+      if (!this.#rootIntact()) return false;
+      const stats = lstatSync(path, { bigint: true });
+      if (!stats.isFile() || stats.isSymbolicLink() || !sameIdentity(entry, stats)) return false;
+      unlinkSync(path);
+    } catch {
+      return false;
+    }
+    closeQuietly(entry.fd);
+    entry.fd = undefined;
+    this.#files.splice(index, 1);
+    this.#discarded.push(path);
+    return true;
+  }
+
+  /**
+   * #911: empties one recorded file through the descriptor this lease still
+   * holds for it (every POSIX file; on Windows only the startup catalog), so
+   * the very inode that was staged can no longer pass a reader's non-empty rule even
+   * when its name could not be removed. A replacement at that name is never
+   * touched. The entry stays recorded for cleanup. Returns true when emptied.
+   */
+  invalidateRecordedFile(path: string): boolean {
+    const entry = this.#files.find((file) => file.path === path);
+    const fd = entry?.fd;
+    if (entry === undefined || fd === undefined || this.#result !== undefined) return false;
+    try {
+      const stats = fstatSync(fd, { bigint: true });
+      if (!stats.isFile() || !sameIdentity(entry, stats)) return false;
+      ftruncateSync(fd, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   cleanup(): NativeMcpArtifactCleanup {
     if (this.#result !== undefined) return this.#result;
-    const removed: string[] = [];
+    const removed: string[] = [...this.#discarded];
     const absent: string[] = [];
     const preserved: string[] = [...this.#unverifiedFiles];
     const windows = this.#windows !== undefined;
@@ -916,6 +1036,12 @@ class OwnedMcpArtifacts {
             continue;
           }
           try {
+            // Windows: a still-held handle (the startup catalog's, or a staging
+            // rollback's) is released first, so the removal is never deferred.
+            if (windows) {
+              closeQuietly(entry.fd);
+              entry.fd = undefined;
+            }
             unlinkSync(entry.path);
             removed.push(entry.path);
           } catch {
@@ -1238,6 +1364,9 @@ export async function prepareNativeMcpLaunch(
         root: staged.root,
         bootstrapFile,
         cleanup: async () => staged.cleanup(),
+        ...(backend === "codex" && isNativeMcpCodexContinuityBootstrap(bootstrap)
+          ? startupCatalogStager(staged, bootstrap, windows, probe)
+          : {}),
       },
     };
   } catch (error) {
@@ -1246,6 +1375,86 @@ export async function prepareNativeMcpLaunch(
     const rollback = error instanceof StagingRollbackError ? error.rollback : artifacts?.cleanup();
     return withRollback(unavailable(backend, "artifact-staging-failed"), rollback);
   }
+}
+
+/**
+ * #911: the one-shot startup catalog staging of one Codex continuity lease.
+ * The record is encoded (and so strictly validated and bounded) before any
+ * filesystem effect; the file path is re-proved the way the bootstrap's was;
+ * the file is then written through the same owned-root writer as the
+ * bootstrap. A failure after creation rolls back exactly that file.
+ */
+function startupCatalogStager(
+  artifacts: OwnedMcpArtifacts,
+  bootstrap: NativeMcpBootstrap,
+  windows: PeerStatePermissionPolicy | undefined,
+  probe: (stage: NativeMcpStagingStage) => void,
+): Required<Pick<NativeMcpArtifactLease, "stageStartupCatalog" | "withdrawStartupCatalog">> {
+  let attempted = false;
+  let staged = false;
+  const path = join(artifacts.root, STARTUP_CATALOG_FILE_NAME);
+  // Removes the recorded catalog; if its name cannot be removed, the exact staged
+  // inode is emptied through the lease's descriptor instead. Windows empties it
+  // first, because its discard closes that handle before trying to unlink.
+  const discardCatalog = (): boolean => {
+    if (windows !== undefined) artifacts.invalidateRecordedFile(path);
+    if (artifacts.discardFile(path)) return true;
+    if (windows === undefined) artifacts.invalidateRecordedFile(path);
+    return false;
+  };
+  const withdrawStartupCatalog = (): boolean => {
+    attempted = true;
+    if (!staged) return true;
+    // A name that cannot be removed (for example, a launch directory that is no
+    // longer writable) leaves an emptied inode the relay's re-verification
+    // refuses; the name stays for cleanup to report.
+    if (artifacts.cleanedUp || discardCatalog()) {
+      staged = false;
+      return true;
+    }
+    return false;
+  };
+  const stageStartupCatalog = (tools: readonly NativeMcpToolDescriptor[]): NativeMcpStartupCatalogStaging => {
+    if (attempted || artifacts.cleanedUp) return "refused";
+    attempted = true;
+    let encoded: string;
+    try {
+      encoded = encodeNativeMcpStartupCatalog({
+        version: 1,
+        type: "native_mcp_startup_catalog",
+        backend: "codex",
+        instanceId: bootstrap.instanceId,
+        generation: bootstrap.generation,
+        tools: tools as NativeMcpToolDescriptor[],
+      });
+    } catch {
+      return "refused";
+    }
+    // A protected path is not proof that it still names THIS lease's root: the
+    // pinned directory must still be there, unreplaced, right before creation.
+    if (containsControlCharacter(path)
+      || (windows === undefined ? !relayWouldAcceptBootstrapPath(path) : !isCanonicalLocalNativeMcpPath(path))
+      || !artifacts.hasOwnedRoot) {
+      return "refused";
+    }
+    try {
+      artifacts.writeFile(STARTUP_CATALOG_FILE_NAME, encoded, probe, ["catalog-opened", "catalog-protected", "catalog-written"]);
+      staged = true;
+      return "staged";
+    } catch {
+      // A file that could not be rolled back still counts as present, so a later
+      // withdrawal reports it rather than claiming nothing remains.
+      if (!discardCatalog()) {
+        try {
+          staged = lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+        } catch {
+          staged = true;
+        }
+      }
+      return "failed";
+    }
+  };
+  return { stageStartupCatalog, withdrawStartupCatalog };
 }
 
 /** Attach a rollback result only when it left something the caller must know about. */

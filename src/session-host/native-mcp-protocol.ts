@@ -17,7 +17,16 @@
  * - relay -> broker, first line, under the broker's shared 16 KiB pre-auth
  *   reader: `native_mcp_hello` {instanceId, generation, backend, token}.
  * - broker -> relay, once, only after authentication and admission:
- *   `native_mcp_ready`. Refusal of any kind is a silent close, never a reason.
+ *   `native_mcp_ready`. Refusal of any kind is a silent close, never a reason,
+ *   with one exception (#911): a hello that EXACTLY authenticates for a
+ *   continuity registration (Claude, or Codex opted in the same way) that is
+ *   merely at its concurrent connection bound
+ *   gets one `native_mcp_capacity` frame before the close, so its relay can
+ *   tell authenticated saturation (retryable without counting toward its
+ *   burst) apart. Release, a stale or unknown registration, and every other
+ *   refusal stay the same silent close, so they are NOT distinguishable: a
+ *   continuity relay's failed burst ends dormant, never closed. No other
+ *   registration, and no unauthenticated or stale hello, ever receives it.
  * - relay -> broker: `native_mcp_request` {seq, op:"list"} or
  *   {seq, op:"call", name, arguments, toolUseId?, threadId?}; `native_mcp_cancel` {seq}.
  * - broker -> relay: exactly one `native_mcp_response` per accepted request
@@ -46,6 +55,28 @@
  *
  * A connection that closes while a request is in flight leaves delivery and
  * completion both unknown. Neither end queues, replays, or retries anything.
+ *
+ * Claude continuity (#911). A Claude registration the host explicitly opts in
+ * carries one extra canonical bootstrap field, `claudeContinuity: true`. It is
+ * never present on a Codex record or on a Claude record the host did not opt
+ * in, so every legacy bootstrap keeps its exact bytes. On an opted-in record
+ * the relay reads the bootstrap without consuming it (the native Claude CLI
+ * starts further stdio server processes from the same `--mcp-config`, for
+ * example in its Agents view), the broker admits a bounded number of
+ * concurrent authenticated connections for that one registration without
+ * evicting any of them, and a relay whose broker connection closes may open a
+ * fresh one under the same registration. A fresh connection is a new
+ * correlation space: no request that may have been sent on a closed connection
+ * is ever re-sent on another. The hello and every other frame are unchanged.
+ *
+ * Codex continuity. A Codex registration the host explicitly opts in carries
+ * the Codex-only canonical field `codexContinuity: true` (last, like the
+ * Claude field, which a Codex record never carries). It gives a Codex relay
+ * the same non-consuming bootstrap read and broker-leg recovery, and its
+ * broker lane keeps the Codex concurrent connection bound without a lifetime
+ * admission budget. Every Codex call still carries only the `_meta.threadId`
+ * matching key the trusted owner compares with its own bound root; continuity
+ * changes no frame, key, or matching rule.
  */
 
 import { Buffer } from "node:buffer";
@@ -66,7 +97,7 @@ export const MAX_NATIVE_MCP_BOOTSTRAP_BYTES = 4096;
  */
 export const MAX_NATIVE_MCP_HELLO_BYTES = 1024;
 
-/** Largest broker control frame (`native_mcp_ready`), newline included. */
+/** Largest broker control frame (`native_mcp_ready` or `native_mcp_capacity`), newline included. */
 export const MAX_NATIVE_MCP_CONTROL_FRAME_BYTES = 128;
 
 /**
@@ -106,6 +137,17 @@ export interface NativeMcpBootstrap {
   readonly instanceId: string;
   readonly backend: NativeCliBackend;
   readonly token: string;
+  /**
+   * #911: present (and then exactly `true`) only on a Claude registration the
+   * host opted into continuity; see the module comment. Absent everywhere
+   * else, so legacy records encode byte-for-byte as before.
+   */
+  readonly claudeContinuity?: true;
+  /**
+   * Present (and then exactly `true`) only on a Codex registration the host
+   * opted into continuity; see the module comment. Never on a Claude record.
+   */
+  readonly codexContinuity?: true;
 }
 
 export interface NativeMcpHelloFrame {
@@ -120,6 +162,17 @@ export interface NativeMcpHelloFrame {
 export interface NativeMcpReadyFrame {
   readonly version: 1;
   readonly type: "native_mcp_ready";
+}
+
+/**
+ * #911: the one non-silent refusal, sent only to an exactly authenticated hello
+ * of a live continuity registration (Claude or Codex) at its concurrent
+ * connection bound.
+ * It carries nothing but its type; the broker closes right after it.
+ */
+export interface NativeMcpCapacityFrame {
+  readonly version: 1;
+  readonly type: "native_mcp_capacity";
 }
 
 export type NativeMcpRequestFrame =
@@ -149,7 +202,7 @@ export type NativeMcpResponseFrame =
   | { readonly version: 1; readonly type: "native_mcp_response"; readonly seq: number; readonly outcome: "result"; readonly result: Record<string, unknown> }
   | { readonly version: 1; readonly type: "native_mcp_response"; readonly seq: number; readonly outcome: "error"; readonly code: NativeMcpResponseErrorCode };
 
-export type NativeMcpServerFrame = NativeMcpReadyFrame | NativeMcpResponseFrame;
+export type NativeMcpServerFrame = NativeMcpReadyFrame | NativeMcpCapacityFrame | NativeMcpResponseFrame;
 
 const MAX_INSTANCE_ID_LENGTH = 128;
 const MAX_SOCKET_PATH_LENGTH = 2048;
@@ -158,7 +211,7 @@ const ID_PATTERN = /^[0-9a-f-]*[0-9a-f][0-9a-f-]*$/i;
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/i;
 const LOCAL_PIPE_ADDRESS_PATTERN = /^\\\\\.\\pipe\\prg-st-[0-9a-f]{32}$/;
 
-const BOOTSTRAP_KEYS: ReadonlySet<string> = new Set(["version", "type", "socketPath", "generation", "instanceId", "backend", "token"]);
+const BOOTSTRAP_KEYS: ReadonlySet<string> = new Set(["version", "type", "socketPath", "generation", "instanceId", "backend", "token", "claudeContinuity", "codexContinuity"]);
 const HELLO_KEYS: ReadonlySet<string> = new Set(["version", "type", "instanceId", "generation", "backend", "token"]);
 const READY_KEYS: ReadonlySet<string> = new Set(["version", "type"]);
 const LIST_KEYS: ReadonlySet<string> = new Set(["version", "type", "seq", "op"]);
@@ -243,7 +296,10 @@ function encodeBounded(message: object, maxBytes: number): string {
 /**
  * Validates one parsed bootstrap. Returns undefined (never throws) for any
  * missing, extra, or malformed field, so a foreign record can never
- * half-authenticate a relay.
+ * half-authenticate a relay. `claudeContinuity` (#911) is accepted only as the
+ * literal `true` on a Claude record and `codexContinuity` only as the literal
+ * `true` on a Codex record; any other value, or either key on the other
+ * family's record, refuses the whole record.
  */
 export function parseNativeMcpBootstrap(value: unknown): NativeMcpBootstrap | undefined {
   if (!isRecord(value) || !hasOnlyKeys(value, BOOTSTRAP_KEYS)) return undefined;
@@ -253,6 +309,9 @@ export function parseNativeMcpBootstrap(value: unknown): NativeMcpBootstrap | un
   if (!isValidNativeMcpInstanceId(value.generation)) return undefined;
   if (!isValidNativeMcpInstanceId(value.instanceId)) return undefined;
   if (!isValidToken(value.token)) return undefined;
+  if (value.claudeContinuity !== undefined && (value.claudeContinuity !== true || value.backend !== "claude")) return undefined;
+  if (value.codexContinuity !== undefined && (value.codexContinuity !== true || value.backend !== "codex")) return undefined;
+  // Fixed key order: the optional continuity field (at most one, by family), when present, is last.
   return {
     version: 1,
     type: "native_mcp_bootstrap",
@@ -261,7 +320,28 @@ export function parseNativeMcpBootstrap(value: unknown): NativeMcpBootstrap | un
     instanceId: value.instanceId,
     backend: value.backend,
     token: value.token,
+    ...(value.claudeContinuity === true ? { claudeContinuity: true as const } : {}),
+    ...(value.codexContinuity === true ? { codexContinuity: true as const } : {}),
   };
+}
+
+/** #911: true only for a validated Claude bootstrap the host opted into continuity. */
+export function isNativeMcpClaudeContinuityBootstrap(bootstrap: NativeMcpBootstrap): boolean {
+  return bootstrap.backend === "claude" && bootstrap.claudeContinuity === true;
+}
+
+/** True only for a validated Codex bootstrap the host opted into continuity. */
+export function isNativeMcpCodexContinuityBootstrap(bootstrap: NativeMcpBootstrap): boolean {
+  return bootstrap.backend === "codex" && bootstrap.codexContinuity === true;
+}
+
+/**
+ * True for a validated bootstrap of either family the host opted into
+ * continuity: the relay then reads it without consuming it, treats a broker
+ * `capacity` answer as retryable, and serves through a recovering lane.
+ */
+export function isNativeMcpContinuityBootstrap(bootstrap: NativeMcpBootstrap): boolean {
+  return isNativeMcpClaudeContinuityBootstrap(bootstrap) || isNativeMcpCodexContinuityBootstrap(bootstrap);
 }
 
 /**
@@ -291,6 +371,115 @@ export function decodeNativeMcpBootstrap(text: string): NativeMcpBootstrap | und
     return undefined;
   }
   return canonical === text ? bootstrap : undefined;
+}
+
+/**
+ * Largest accepted Codex startup catalog file, in bytes (#911). Far below the
+ * stdio `tools/list` and broker response bounds, so a catalog that fits here
+ * always fits one native MCP `tools/list` answer.
+ */
+export const MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES = 1024 * 1024;
+
+/**
+ * #911: the Codex-only startup discovery catalog launch preparation may stage
+ * beside a Codex continuity bootstrap. It is metadata only — the host's own
+ * fixed pre-proof descriptors (and, only with that launch's verified callback
+ * receipt, its fixed delivery descriptors) — bound to the launch by the
+ * bootstrap's `instanceId` and `generation`. It carries no token, grants
+ * nothing, and admits no call: every `tools/call` still waits for the
+ * authenticated broker connection.
+ */
+export interface NativeMcpStartupCatalog {
+  readonly version: 1;
+  readonly type: "native_mcp_startup_catalog";
+  readonly backend: "codex";
+  readonly instanceId: string;
+  readonly generation: string;
+  readonly tools: readonly NativeMcpStartupCatalogTool[];
+}
+
+/** One catalog entry: exactly the fixed pre-proof descriptor shape. */
+export interface NativeMcpStartupCatalogTool {
+  readonly name: string;
+  readonly description?: string;
+  readonly inputSchema: Record<string, unknown>;
+}
+
+const STARTUP_CATALOG_KEYS: ReadonlySet<string> = new Set(["version", "type", "backend", "instanceId", "generation", "tools"]);
+const STARTUP_CATALOG_TOOL_KEYS: ReadonlySet<string> = new Set(["name", "description", "inputSchema"]);
+
+/**
+ * Validates one parsed startup catalog. Returns undefined (never throws) for
+ * any missing, extra, or malformed field: a non-Codex backend, an empty or
+ * duplicate-named tool list, an entry with any key beside `name`,
+ * `description`, and `inputSchema`, or an input schema that is not a
+ * JSON-encodable `type: "object"` record. Schemas are copied through JSON.
+ */
+export function parseNativeMcpStartupCatalog(value: unknown): NativeMcpStartupCatalog | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, STARTUP_CATALOG_KEYS)) return undefined;
+  if (value.version !== NATIVE_MCP_BROKER_PROTOCOL_VERSION || value.type !== "native_mcp_startup_catalog") return undefined;
+  if (value.backend !== "codex") return undefined;
+  if (!isValidNativeMcpInstanceId(value.instanceId) || !isValidNativeMcpInstanceId(value.generation)) return undefined;
+  const entries = value.tools;
+  if (!Array.isArray(entries) || entries.length === 0) return undefined;
+  const names = new Set<string>();
+  const tools: NativeMcpStartupCatalogTool[] = [];
+  // An indexed walk, so a sparse hole reads as `undefined` and is refused, never skipped.
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry: unknown = entries[index];
+    if (!isRecord(entry) || !hasOnlyKeys(entry, STARTUP_CATALOG_TOOL_KEYS) || !isValidNativeMcpToolName(entry.name)
+      || names.has(entry.name) || !isRecord(entry.inputSchema)
+      || (entry.description !== undefined && typeof entry.description !== "string")) return undefined;
+    let inputSchema: unknown;
+    try {
+      inputSchema = JSON.parse(JSON.stringify(entry.inputSchema));
+    } catch {
+      return undefined;
+    }
+    if (!isRecord(inputSchema) || inputSchema.type !== "object") return undefined;
+    names.add(entry.name);
+    tools.push({
+      name: entry.name,
+      ...(entry.description === undefined ? {} : { description: entry.description }),
+      inputSchema,
+    });
+  }
+  return {
+    version: 1,
+    type: "native_mcp_startup_catalog",
+    backend: "codex",
+    instanceId: value.instanceId,
+    generation: value.generation,
+    tools,
+  };
+}
+
+/**
+ * The one canonical startup catalog encoding: fixed key order, no whitespace,
+ * one trailing newline, at most {@link MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES}.
+ * Throws for a malformed or oversized catalog.
+ */
+export function encodeNativeMcpStartupCatalog(catalog: NativeMcpStartupCatalog): string {
+  const parsed = parseNativeMcpStartupCatalog(catalog);
+  if (!parsed) throw new TypeError("native MCP startup catalog is malformed");
+  return encodeBounded(parsed, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES);
+}
+
+/**
+ * Decodes startup catalog file text. Like the bootstrap, the text must be
+ * byte-identical to the canonical encoding of the record it parses as.
+ */
+export function decodeNativeMcpStartupCatalog(text: string): NativeMcpStartupCatalog | undefined {
+  const value = parseBoundedLine(text, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES);
+  const catalog = parseNativeMcpStartupCatalog(value);
+  if (!catalog) return undefined;
+  let canonical: string;
+  try {
+    canonical = encodeNativeMcpStartupCatalog(catalog);
+  } catch {
+    return undefined;
+  }
+  return canonical === text ? catalog : undefined;
 }
 
 export function encodeNativeMcpHello(bootstrap: NativeMcpBootstrap): string {
@@ -373,12 +562,15 @@ export function encodeNativeMcpClientFrame(frame: NativeMcpClientFrame): string 
   return encoded;
 }
 
-/** Strict decode of one broker frame (ready or response). */
+/** Strict decode of one broker frame (ready, capacity, or response). */
 export function decodeNativeMcpServerFrame(line: string): NativeMcpServerFrame | undefined {
   const value = parseBoundedLine(line, MAX_NATIVE_MCP_RESPONSE_FRAME_BYTES);
   if (!value || value.version !== NATIVE_MCP_BROKER_PROTOCOL_VERSION) return undefined;
   if (value.type === "native_mcp_ready") {
     return hasOnlyKeys(value, READY_KEYS) ? { version: 1, type: "native_mcp_ready" } : undefined;
+  }
+  if (value.type === "native_mcp_capacity") {
+    return hasOnlyKeys(value, READY_KEYS) ? { version: 1, type: "native_mcp_capacity" } : undefined;
   }
   if (value.type !== "native_mcp_response" || !isSeq(value.seq)) return undefined;
   if (value.outcome === "result") {
@@ -394,7 +586,7 @@ export function decodeNativeMcpServerFrame(line: string): NativeMcpServerFrame |
 
 /** Throws RangeError (or a serialization error) when the frame cannot be sent. */
 export function encodeNativeMcpServerFrame(frame: NativeMcpServerFrame): string {
-  return encodeBounded(frame, frame.type === "native_mcp_ready" ? MAX_NATIVE_MCP_CONTROL_FRAME_BYTES : MAX_NATIVE_MCP_RESPONSE_FRAME_BYTES);
+  return encodeBounded(frame, frame.type === "native_mcp_response" ? MAX_NATIVE_MCP_RESPONSE_FRAME_BYTES : MAX_NATIVE_MCP_CONTROL_FRAME_BYTES);
 }
 
 export type NativeMcpFrameReadResult = "ok" | "stopped" | "overflow" | "invalid_utf8";

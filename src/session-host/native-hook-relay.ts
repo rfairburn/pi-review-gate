@@ -47,9 +47,29 @@
  * record. No active host issues that marker yet, so the branch is dormant. Its
  * closed result is separate and never reflected into the relay outcome; it has
  * no retry and ends inside the hook timeout.
+ *
+ * #912 durable attach route: a Claude conversation that outlives its host — a
+ * daemon background job still running when the host restarts — keeps the hook
+ * command the previous host installed, and the bootstrap that host injected into
+ * the provider's environment names a broker endpoint and token that died with
+ * it. An opted-in hook environment therefore additionally carries the EXACT
+ * path of one private durable route file the CURRENT host maintains
+ * (`CLAUDE_ATTACH_ROUTE_ENV`), and this relay then authenticates only with that
+ * route's fresh observer bootstrap. The route file is read and validated by the
+ * canonical storage reader, which this module reaches only through the injected
+ * `readClaudeAttachRoute` seam and never imports. A marked route that is
+ * missing, unreadable, expired, malformed, or carries no usable Claude observer
+ * bootstrap delivers NOTHING: the obsolete inline bootstrap is never a fallback,
+ * because dialing a live broker with a dead host's token is exactly the
+ * stale-generation traffic the broker refuses, and reusing it here would hide a
+ * broken route behind an unauthenticated observer. The marker's path, the
+ * route's contents, and every token never enter an outcome, stdout/stderr, or
+ * any other path. A non-Claude inline bootstrap is the Codex lane and never
+ * consults the route at all.
  */
 
 import { createConnection, type Socket } from "node:net";
+import { isAbsolute } from "node:path";
 import {
   readClaudeInboxAnnouncement,
   selectClaudeInboxAnnouncement,
@@ -65,6 +85,7 @@ import {
   encodeNativeHookFrame,
   nativeHookMonotonicMs,
   nativeHookRelayStampApplies,
+  parseNativeHookBootstrap,
   parseNativeHookBootstrapEnv,
   sanitizeNativeHookProviderInput,
   selectClaudeStatusLineMetadata,
@@ -120,13 +141,238 @@ export interface NativeHookRelayOptions {
     readonly stdinMs?: number;
     readonly connectMs?: number;
     readonly ackMs?: number;
+    /** #912: bound on one durable attach-route read; `0` or less never expires. */
+    readonly routeMs?: number;
   };
+  /**
+   * #912 seam for the durable attach route: the canonical storage reader
+   * (`readNativeClaudeAttachRoute`) for the exact path the route marker names.
+   * Wiring it is the host's decision; with no reader injected a marked route is
+   * simply unusable and this relay delivers nothing at all.
+   */
+  readonly readClaudeAttachRoute?: ReadClaudeAttachRoute;
   /**
    * #682 test seams for the Windows sibling branch only. `observe` receives
    * its separate closed result; nothing about it enters the relay outcome.
    */
   readonly windowsClaudeHook?: WindowsClaudeHookRelayOptions & {
     readonly observe?: (result: WindowsClaudeHookRelayResult) => void;
+  };
+}
+
+/**
+ * #912: the child-environment marker whose value is the EXACT path of the
+ * current host's private durable attach-route file. Its presence is the hook's
+ * whole opt-in, and the previous host's inline bootstrap stays in the same
+ * environment unused. It carries a path only — never a token, endpoint, or
+ * generation — and, like every other hook marker, the shared capability
+ * sanitizer must drop it from inherited child environments (./launch) so a
+ * stale value can never authenticate a later launch.
+ */
+export const CLAUDE_ATTACH_ROUTE_ENV = "PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE";
+
+/**
+ * Upper bound for one durable-route read, in milliseconds. Deliberately small:
+ * the marked path's whole stage sequence must finish inside the provider's own
+ * command-hook ceiling (see {@link CLAUDE_HOOK_PROVIDER_TIMEOUT_MS}), and this
+ * read is the one stage that lane added.
+ */
+export const CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS = 250;
+
+/**
+ * The provider's own command-hook ceiling for this lane, in milliseconds — the
+ * value the host writes into the generated hook configuration as
+ * `NATIVE_HOOK_TIMEOUT_SECONDS` (./native-hook-launch-prep). It is restated
+ * here rather than imported so this one-shot child's dependency closure stays
+ * what it was; the focused budget test fails if the two ever disagree.
+ */
+export const CLAUDE_HOOK_PROVIDER_TIMEOUT_MS = 5_000;
+
+/**
+ * The marked path's own stage budgets. The legacy (unmarked) path keeps
+ * {@link NATIVE_HOOK_STDIN_TIMEOUT_MS}, {@link NATIVE_HOOK_CONNECT_TIMEOUT_MS}
+ * and {@link NATIVE_HOOK_ACK_TIMEOUT_MS} exactly as they were; a relay that
+ * consulted a durable route runs these instead, so route read plus stdin plus
+ * connect plus acknowledgement stays under the provider ceiling with room for
+ * Node startup, module load, and exit.
+ */
+export const CLAUDE_HOOK_MARKED_STDIN_BUDGET_MS = 1_200;
+export const CLAUDE_HOOK_MARKED_CONNECT_BUDGET_MS = 1_200;
+export const CLAUDE_HOOK_MARKED_ACK_BUDGET_MS = 1_200;
+
+/** Largest route-pointer value this hook will hand to the canonical reader. */
+const MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES = 4096;
+
+/**
+ * The closed projection of one durable attach route as the OBSERVER lane
+ * consumes it: `hook` is the current host's fresh observer bootstrap and
+ * `generation` the current host generation that bootstrap was issued under. The
+ * sibling review lane reads `review` from the same record
+ * (./native-review-hook-relay). The canonical reader/validator lives in the
+ * storage lane; here a route is only ever a SOURCE of credentials, never an
+ * authority of its own, so every credential taken from it is re-validated with
+ * this module's own strict bootstrap parser.
+ */
+export interface NativeClaudeAttachRoute {
+  readonly generation?: string;
+  readonly hook?: NativeHookBootstrap;
+}
+
+/**
+ * The canonical route-reader seam: the marker's exact path in, a validated
+ * route or nothing out. The host wires the storage lane's
+ * `readNativeClaudeAttachRoute`; tests inject their own. A route the reader
+ * cannot validate must come back as nothing, never as a partial record.
+ */
+export type ReadClaudeAttachRoute = (
+  routePath: string,
+) => NativeClaudeAttachRoute | undefined | Promise<NativeClaudeAttachRoute | undefined>;
+
+/** Marker state. Only the branch that reads the route ever holds its path. */
+type ClaudeAttachRouteMarker =
+  | { readonly kind: "absent" }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "path"; readonly path: string };
+
+/** Outcome of one route read, closed and path-free. */
+type ClaudeAttachRouteRead =
+  | { readonly kind: "legacy" }
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "route"; readonly route: NativeClaudeAttachRoute };
+
+/**
+ * Classifies the route marker. Only the pointer's own shape is checked here —
+ * absolute, bounded, control-free — because that is all this side can honestly
+ * prove before handing the exact path to the canonical reader, which owns the
+ * ownership, permission, regular-file, and content validation.
+ */
+function selectClaudeAttachRouteMarker(env: NodeJS.ProcessEnv): ClaudeAttachRouteMarker {
+  const value = env[CLAUDE_ATTACH_ROUTE_ENV];
+  if (value === undefined) return { kind: "absent" };
+  if (typeof value !== "string" || value.length === 0
+    || Buffer.byteLength(value, "utf8") > MAX_CLAUDE_ATTACH_ROUTE_PATH_BYTES
+    || !isAbsolute(value) || /[\u0000-\u001f\u007f\u2028\u2029]/u.test(value)) return { kind: "invalid" };
+  return { kind: "path", path: value };
+}
+
+/**
+ * Reads the durable route behind the marker under its own bounded deadline.
+ * Never throws and never leaves an unhandled rejection: every failure — an
+ * unusable marker, no wired reader, a throw, a rejection, or an expired
+ * deadline — is the closed `unavailable`, which the caller reads as "marked but
+ * unusable" and answers by delivering nothing.
+ *
+ * The deadline timer is deliberately NOT unref'd, unlike this relay's socket
+ * and stdin timers: this read happens before any stream or socket handle exists,
+ * so an async reader that never settles and holds no handle would otherwise let
+ * this short-lived child exit early and silently instead of running the deadline
+ * into its closed outcome. It is cleared the moment the read or the deadline
+ * wins, so it never keeps the process alive past this attempt.
+ */
+async function readClaudeAttachRoute(
+  env: NodeJS.ProcessEnv,
+  options: NativeHookRelayOptions,
+): Promise<ClaudeAttachRouteRead> {
+  const marker = selectClaudeAttachRouteMarker(env);
+  if (marker.kind === "absent") return { kind: "legacy" };
+  const readRoute = options.readClaudeAttachRoute;
+  if (marker.kind !== "path" || readRoute === undefined) return { kind: "unavailable" };
+  let pending: Promise<NativeClaudeAttachRoute | undefined>;
+  try {
+    pending = Promise.resolve(readRoute(marker.path));
+  } catch {
+    return { kind: "unavailable" };
+  }
+  // A rejection that lands after the deadline already won is still handled.
+  pending = pending.catch(() => undefined);
+  const timeoutMs = options.timeouts?.routeMs ?? CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const route = timeoutMs > 0
+      ? await Promise.race([
+        pending,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs);
+        }),
+      ])
+      : await pending;
+    return route === undefined ? { kind: "unavailable" } : { kind: "route", route };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * The bootstrap this relay authenticates with, or `undefined` for "deliver
+ * nothing".
+ *
+ * - No route marker: exactly the pre-#912 lane, inline bootstrap only.
+ * - A non-Claude inline bootstrap: the Codex lane, for which the Claude route is
+ *   not a channel and whose behavior is unchanged, marker or no marker.
+ * - A marked route: every credential comes only from the validated route,
+ *   re-parsed here. A valid inline Claude bootstrap contributes exactly one
+ *   non-credential bit — the ordering flag of the launch that staged this
+ *   hook's command — and is never a fallback credential, so a broken route can
+ *   resurrect nothing.
+ */
+async function resolveHookBootstrap(
+  env: NodeJS.ProcessEnv,
+  options: NativeHookRelayOptions,
+): Promise<{ readonly bootstrap: NativeHookBootstrap | undefined; readonly routeConsulted: boolean }> {
+  const inline = parseNativeHookBootstrapEnv(env[NATIVE_HOOK_BOOTSTRAP_ENV]);
+  if (inline !== undefined && inline.backend !== "claude") return { bootstrap: inline, routeConsulted: false };
+  const read = await readClaudeAttachRoute(env, options);
+  if (read.kind === "legacy") return { bootstrap: inline, routeConsulted: false };
+  if (read.kind !== "route") return { bootstrap: undefined, routeConsulted: true };
+  const hook = parseNativeHookBootstrap(read.route.hook);
+  if (hook === undefined || hook.backend !== "claude") return { bootstrap: undefined, routeConsulted: true };
+  // A route that disagrees about which host generation issued its own
+  // credential is malformed, not merely old.
+  if (read.route.generation !== undefined && read.route.generation !== hook.generation) {
+    return { bootstrap: undefined, routeConsulted: true };
+  }
+  // `claudeStatusLineOrdering` describes the hook this surviving job actually
+  // runs — whether its own launch staged the statusLine command — and a fresh
+  // broker registration says nothing about that. So the flag is carried over
+  // from the valid inline Claude bootstrap while the endpoint, token,
+  // generation, and instance id come exclusively from the route: a fresh
+  // registration can neither disable ordering for a job that has a status line
+  // nor enable it for an older job that never staged one.
+  if (inline === undefined) return { bootstrap: hook, routeConsulted: true };
+  const { claudeStatusLineOrdering: _fromRoute, ...credentials } = hook;
+  return {
+    bootstrap: inline.claudeStatusLineOrdering === true
+      ? { ...credentials, claudeStatusLineOrdering: true }
+      : credentials,
+    routeConsulted: true,
+  };
+}
+
+/**
+ * The stage budgets this attempt runs under.
+ *
+ * An attempt that consulted a durable route is a longer process than the legacy
+ * one, and the provider's command-hook timeout is a ceiling on the WHOLE child,
+ * not on any one stage: the route read, the stdin read, the connect, and the
+ * acknowledgement run sequentially inside it. So the marked path trades its own
+ * narrower stage budgets for the added read, and the sum — plus Node startup —
+ * stays inside {@link CLAUDE_HOOK_PROVIDER_TIMEOUT_MS}. An attempt that never
+ * consulted a route keeps the original constants and an unchanged clock.
+ * Explicit caller-supplied stage timeouts always win over either default.
+ */
+function stageBudgetOptions(
+  options: NativeHookRelayOptions,
+  routeConsulted: boolean,
+): NativeHookRelayOptions {
+  if (!routeConsulted) return options;
+  return {
+    ...options,
+    timeouts: {
+      ...options.timeouts,
+      stdinMs: options.timeouts?.stdinMs ?? CLAUDE_HOOK_MARKED_STDIN_BUDGET_MS,
+      connectMs: options.timeouts?.connectMs ?? CLAUDE_HOOK_MARKED_CONNECT_BUDGET_MS,
+      ackMs: options.timeouts?.ackMs ?? CLAUDE_HOOK_MARKED_ACK_BUDGET_MS,
+    },
   };
 }
 
@@ -445,13 +691,23 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
   const relayStartedAtMs = nativeHookMonotonicMs();
   try {
     const env = options.env ?? process.env;
-    const bootstrap = parseNativeHookBootstrapEnv(env[NATIVE_HOOK_BOOTSTRAP_ENV]);
-    if (!bootstrap) return { status: "unconfigured" };
+    // #912: one resolution decides which credentials this attempt may use. When
+    // the durable route is marked it is the only source; when it is not, this is
+    // the pre-#912 inline lane. `undefined` means "no authenticated source":
+    // nothing is dialed and nothing is reported.
+    const resolved = await resolveHookBootstrap(env, options);
+    if (!resolved.bootstrap) return { status: "unconfigured" };
+    const bootstrap = resolved.bootstrap;
+    // An attempt that consulted a durable route runs this attempt's own stage
+    // budgets, so route read + stdin + connect + acknowledgement stay inside the
+    // provider's command-hook ceiling. Every other attempt keeps the constants it
+    // always had.
+    const stages = stageBudgetOptions(options, resolved.routeConsulted);
 
     if (options.claudeStatusLine === true) {
       if (bootstrap.backend !== "claude") return { status: "unconfigured" };
-      const read = await readBoundedStdin(options.stdin ?? process.stdin, MAX_CLAUDE_STATUS_LINE_STDIN_BYTES,
-        options.timeouts?.stdinMs ?? NATIVE_HOOK_STDIN_TIMEOUT_MS);
+      const read = await readBoundedStdin(stages.stdin ?? process.stdin, MAX_CLAUDE_STATUS_LINE_STDIN_BYTES,
+        stages.timeouts?.stdinMs ?? NATIVE_HOOK_STDIN_TIMEOUT_MS);
       if (read.kind !== "bytes") return { status: "error" };
       // Parsing, input bounds and transport loss on this command never produce a
       // hook-failure frame, including when the document looks like hook stdin.
@@ -461,30 +717,30 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
         version: 1, type: "claude_status_line", backend: "claude", instanceId: bootstrap.instanceId,
         generation: bootstrap.generation, token: bootstrap.token, relayStartedAtMs, ...selected,
       };
-      return await deliver(bootstrap, frame, "claude-status-line", undefined, options);
+      return await deliver(bootstrap, frame, "claude-status-line", undefined, stages);
     }
 
-    const stdin = options.stdin ?? process.stdin;
+    const stdin = stages.stdin ?? process.stdin;
     const read = await readBoundedStdin(
       stdin,
       MAX_NATIVE_HOOK_STDIN_BYTES,
-      options.timeouts?.stdinMs ?? NATIVE_HOOK_STDIN_TIMEOUT_MS,
+      stages.timeouts?.stdinMs ?? NATIVE_HOOK_STDIN_TIMEOUT_MS,
     );
-    if (read.kind === "timeout") return deliver(bootstrap, failureFrame(bootstrap, "input-timeout"), "failure", "input-timeout", options);
-    if (read.kind === "unavailable") return deliver(bootstrap, failureFrame(bootstrap, "input-unavailable"), "failure", "input-unavailable", options);
-    if (read.kind === "too-large") return deliver(bootstrap, failureFrame(bootstrap, "input-too-large"), "failure", "input-too-large", options);
+    if (read.kind === "timeout") return deliver(bootstrap, failureFrame(bootstrap, "input-timeout"), "failure", "input-timeout", stages);
+    if (read.kind === "unavailable") return deliver(bootstrap, failureFrame(bootstrap, "input-unavailable"), "failure", "input-unavailable", stages);
+    if (read.kind === "too-large") return deliver(bootstrap, failureFrame(bootstrap, "input-too-large"), "failure", "input-too-large", stages);
 
     let text: string;
     try {
       text = new TextDecoder("utf-8", { fatal: true }).decode(read.bytes);
     } catch {
-      return deliver(bootstrap, failureFrame(bootstrap, "input-not-utf8"), "failure", "input-not-utf8", options);
+      return deliver(bootstrap, failureFrame(bootstrap, "input-not-utf8"), "failure", "input-not-utf8", stages);
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch {
-      return deliver(bootstrap, failureFrame(bootstrap, "input-malformed"), "failure", "input-malformed", options);
+      return deliver(bootstrap, failureFrame(bootstrap, "input-malformed"), "failure", "input-malformed", stages);
     }
     const selected = sanitizeNativeHookProviderInput(parsed, bootstrap.backend);
     if (!selected.ok) {
@@ -501,9 +757,9 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
         return deliver(bootstrap, {
           ...failureFrame(bootstrap, reason),
           rejectedSnapshotBoundary,
-        }, "failure", reason, options);
+        }, "failure", reason, stages);
       }
-      return deliver(bootstrap, failureFrame(bootstrap, selected.reason), "failure", selected.reason, options);
+      return deliver(bootstrap, failureFrame(bootstrap, selected.reason), "failure", selected.reason, stages);
     }
     // Selection already returned only closed metadata; build the auth fields
     // last so no selected value can overwrite them.
@@ -518,9 +774,9 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
     // The ordinary broker exchange starts first and is unchanged; the Windows
     // sibling branch only runs beside it and both settle before the hook exits.
     const ordinary = announced === undefined
-      ? deliver(bootstrap, frame, "event", undefined, options)
-      : deliver(bootstrap, announced, "event", undefined, options, frame);
-    const [outcome] = await Promise.all([ordinary, windowsClaudeHookBranch(bootstrap, metadata, env, options)]);
+      ? deliver(bootstrap, frame, "event", undefined, stages)
+      : deliver(bootstrap, announced, "event", undefined, stages, frame);
+    const [outcome] = await Promise.all([ordinary, windowsClaudeHookBranch(bootstrap, metadata, env, stages)]);
     return outcome;
   } catch {
     // No provider text, token, or path is ever included in an outcome.
@@ -534,7 +790,13 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
  * deny, or block the native operation even when its own delivery failed.
  */
 if (require.main === module) {
-  void runNativeHookRelay({ claudeStatusLine: process.argv.length === 3 && process.argv[2] === CLAUDE_STATUS_LINE_RELAY_ARG }).then(
+  void runNativeHookRelay({
+    claudeStatusLine: process.argv.length === 3 && process.argv[2] === CLAUDE_STATUS_LINE_RELAY_ARG,
+    readClaudeAttachRoute: async (seedPath) => {
+      const route = await (await import("./native-claude-attach-routing-store")).readNativeClaudeAttachRoute(seedPath);
+      return route === undefined ? undefined : { hook: route.statusBootstrap, generation: route.statusBootstrap.generation };
+    },
+  }).then(
     () => process.exit(0),
     () => process.exit(0),
   );

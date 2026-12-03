@@ -151,7 +151,12 @@ withdraw observations to unknown under the source's own stale-read fences;
 a malformed or foreign-field observation is refused whole rather than partially
 applied. This lane is observation only: it never authorizes, denies, or blocks a
 provider operation, and it carries no Pi conversation identity, bootstrap, or
-attestation.
+attestation. The managed Claude `statusLine` command has a separate display-only
+sample type: only the exact session ID and optional bounded name are forwarded
+from its payload, and a sample cannot establish conversation identity or activity.
+Only a matching current root proved by the live run can use that name. This is
+launch-scoped metadata, not an attestation against another process with access to
+the same launch environment.
 
 **What the observer may and may not carry.** Only a closed allowlist of provider
 event metadata — event name plus bounded, control-free identifier, label, and
@@ -188,11 +193,18 @@ rollout—to derive status metadata. Record text is not kept as a history, logge
 broadcast; this is not a transcript-free or attestation-grade channel. There is no `HOME` or
 history scan, no session-directory search, no global clipboard watch, no raw
 recording, no extra listener or port for the hook lane, and no second conversation. Arming the
-observer changes no provider authentication, permission, model, or configuration
-default: it adds only that provider's documented per-session hook flags — pointing
-at the host's own private per-session artifacts, or adding one per-session
-configuration entry — and for a hosted Codex row it adds no flag, marker, or artifact
-of its own at all; it writes nothing to global or project settings,
+observer changes no provider authentication, permission, model, or saved
+configuration. It uses per-session observer configuration; a managed Claude
+`--settings` artifact can replace the effective `statusLine` for that launch only.
+The Windows candidate renders a command only for drive-qualified literal paths on
+its closed allowlist for Git Bash and Windows PowerShell. The command directly
+invokes the resolved Node executable with the resolved relay path, without a
+PowerShell text pipeline or executable lookup on `PATH`. On refusal it stages
+hooks only and does not arm title ordering. Native Windows shell qualification
+and a real Claude startup title and manual `/rename` check are still pending.
+The host never replaces an operator-supplied `--settings` flag. For a hosted Codex
+row it adds no observer flag, marker, or artifact of its own. It writes nothing to
+global or project settings,
 plugins, or any trust record, and bypasses no workspace-trust, sideload,
 marketplace, hook-disabling, or hook-review gate — those operator decisions can
 withhold the observation entirely. A provider's own task and shell numbers are
@@ -224,7 +236,11 @@ its own for such a launch; the only hooks it can add there are the opt-in automa
 review hooks described next, on the backend child only. Retiring the observer closes only its own connection,
 watcher, and timers: the relay keeps forwarding, and the owner's stop of the row's own
 resources — backend, relay, and PTY — is unchanged, and nothing about that row is
-reported settled until each of them proves its own actual end.
+reported settled until each of them proves its own actual end. Named `SessionSpawn`
+preparation and an admitted Codex `E` rename use separate bounded connectors to
+that row's exact private backend. They do not write through the observer or the
+TUI relay, send turns, answer provider requests, or extend the provider's trust or
+permission configuration.
 
 **Automatic review of a hosted native row is a third, separate broker family.** It is
 off unless the operator turns on a provider's toggle. When armed, one launch gets two
@@ -534,6 +550,13 @@ or unavailable authorization refuse rather than retarget or fall back locally. A
 possibly submitted rename with no confirmed result remains uncertain and is never
 replayed automatically. Losing the form or channel does not cancel or roll back
 owner work already admitted, and late replies cannot acquire another form's focus.
+
+The separate `roster-codex-rename-v1` capability uses the same pinned connection
+and current directional grant, but binds the current Codex thread through an
+opaque owner selection, not through a provider thread ID or the Pi session tuple.
+The owner rechecks the selection and authorization before the write; only a
+matching provider read-back confirms it. The retired caption capability supplies
+no authority and no fallback. Claude's sidebar name guide sends no rename request.
 
 The optional owner Saved capability (`roster-saved-v1`) also rides the existing
 roster channel under the same key, pin, and grant checks; acknowledging it

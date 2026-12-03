@@ -132,11 +132,12 @@ import {
   type RemoteNativeCliTarget,
 } from "./peer-create";
 import {
-  isOwnerNativeRenameFacts,
+  isOwnerCodexRenameFacts,
+  isOwnerCodexRenameRowStillCurrent,
   isOwnerRenameFacts,
-  type OwnerNativeRenameFacts,
-  type OwnerNativeRenameHandler,
-  type OwnerNativeRenameRequest,
+  type OwnerCodexRenameFacts,
+  type OwnerCodexRenameHandler,
+  type OwnerCodexRenameRequest,
   type OwnerRenameFacts,
   type OwnerRenameHandler,
   type OwnerRenameRequest,
@@ -362,21 +363,11 @@ export interface RosterBridgeHostOptions {
    */
   readonly createWorkspaceSupported?: boolean;
   /**
-   * The owner's ONE host-side ROW NAME provider for its native rows, supplied by
-   * Main, which already owns the only manager label, stable-slot caption, and
-   * roster publication.
-   *
-   * It is negotiated SEPARATELY from the native create lane: the
-   * {@link ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY} acknowledgement requires BOTH the
-   * validated native provider pair (create plus catalog) AND this callable, so an
-   * owner that launches native targets but never accepts a remote caption stays
-   * exactly what it was. Supplying it grants nothing by itself: every request is
-   * reauthorized against the current proved peer key and directional receiving
-   * grant immediately before the handler is reached, and the handler is handed the
-   * same minimal re-proof the other lanes use. It is never a Pi conversation
-   * rename and never a local mutation of anything belonging to the requester.
+   * The exact-thread Codex provider, never the legacy host-caption handler.
+   * The channel must negotiate it beside the native row/backend lane; the live
+   * grant and latest observed selection are re-proved at every guard call.
    */
-  readonly renameNativeOwnedSession?: OwnerNativeRenameHandler;
+  readonly renameCodexOwnedSession?: OwnerCodexRenameHandler;
   /**
    * The owner's Saved catalog view factory, supplied by Main together with
    * {@link RosterBridgeHostOptions.remoteHistoryDeleteExposed}. Supplying exactly
@@ -622,13 +613,12 @@ class OwnerBinding implements RosterBridgeChannelBinding {
   #inflightRename: { readonly requestId: string } | null = null;
   #renameSequence = 0;
   /**
-   * The native HOST ROW NAME lane's own one operation and one anti-replay
-   * admission high-water. They are deliberately SEPARATE from the Pi rename's: a
-   * host caption never queues behind a conversation rename, and neither lane can
-   * consume, replay, or invalidate the other's attempt number.
+   * The Codex lane's one operation and anti-replay high-water are separate from
+   * Pi rename: neither lane can consume, replay, or invalidate the other's attempt.
    */
   #inflightNativeRename: { readonly requestId: string } | null = null;
   #nativeRenameSequence = 0;
+  #nativeNameInventory: OwningHostInventorySnapshot | null = null;
   /** The validated Saved provider pair, or null when this host has none. */
   readonly #saved: SavedProviders | null;
   /**
@@ -925,12 +915,9 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         return typeof this.#options.renameOwnedSession === "function";
       }
       if (capability === ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY) {
-        // The strictest reading of the lane: this owner holds a native host-name
-        // provider AND the validated native provider pair that makes a native row
-        // exist at all. It states implementation support only — never authority,
-        // never a grant, and never that any particular row is nameable by this peer.
         return this.#native !== null
-          && typeof this.#options.renameNativeOwnedSession === "function";
+          && decision.capabilities.includes(ROSTER_BRIDGE_NATIVE_CAPABILITY)
+          && typeof this.#options.renameCodexOwnedSession === "function";
       }
       if (capability === ROSTER_BRIDGE_SAVED_CAPABILITY) {
         // Implementation support only: a real view factory AND a live policy
@@ -1044,6 +1031,12 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     this.#subscriptionId = subscriptionId;
     this.#subscriptionGeneration += 1;
     this.#subscriptionRun = watch.snapshot.hostRunId;
+    if (this.#nativeNameNegotiated()) {
+      const pending = this.#pending;
+      this.#nativeNameInventory = pending !== null
+        && (pending.hostRunId !== watch.snapshot.hostRunId || pending.revision > watch.snapshot.revision)
+        ? pending : watch.snapshot;
+    }
     this.#state = "subscribed";
     this.#publishedRun = null;
     this.#publishedRevision = 0;
@@ -1864,54 +1857,50 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     });
   }
 
-  // -------------------------------------------------- native host row name
+  // -------------------------------------------------- exact Codex rename
 
-  /** True only when this channel negotiated the native NAME lane AND this host has it. */
+  /** True only when this channel negotiated the exact Codex rename lane. */
   #nativeNameNegotiated(): boolean {
-    return this.#nativeNameAvailable()
-      && this.#capabilities.includes(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY);
+    return this.#capabilities.includes(ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY);
   }
 
-  /** The validated provider pair this lane needs, or null when this host has none. */
-  #nativeNameProvider(): OwnerNativeRenameHandler | null {
-    if (this.#native === null) return null;
-    const handler = this.#options.renameNativeOwnedSession;
-    return typeof handler === "function" ? handler : null;
-  }
-
-  /** The pair plus a callable provider: what the acknowledgement is allowed to claim. */
-  #nativeNameAvailable(): boolean {
-    return this.#nativeNameProvider() !== null;
-  }
-
-  #nativeRenameStillAuthorized(hostRunId: string): boolean {
+  #nativeRenameStillAuthorized(hostRunId: string, generation: number): boolean {
     const current = (): boolean => this.#state === "subscribed" && !this.#fenced
-      && this.#subscriptionRun === hostRunId;
+      && this.#subscriptionRun === hostRunId && this.#subscriptionGeneration === generation;
     if (!current() || !this.#authorized()) return false;
-    return current(); // Re-prove lifecycle/run after the authorizer callout.
+    return current(); // Re-prove lifecycle/run/subscription after the authorizer callout.
+  }
+
+  #nativeRenameSelectionCurrent(request: OwnerCodexRenameRequest): boolean {
+    const snapshot = this.#nativeNameInventory;
+    return snapshot?.hostRunId === request.hostRunId && isOwnerCodexRenameRowStillCurrent(
+      snapshot.rows.find((row) => row.id === request.rowId), request,
+    );
   }
 
   /**
-   * One deliberate HOST ROW NAME of one of this owner's native rows.
+   * One deliberate rename of an exact Codex selection on this owner.
    *
    * The exchange mirrors the Pi rename's admission shape — a strictly increasing
    * channel-wide attempt number, one in-flight operation, and one fixed result —
    * while sharing NONE of its state, and it never reaches the Pi conversation
-   * rename: this frame carries no native tuple and this binding holds no path from
+   * rename: this frame carries no Pi tuple and this binding holds no path from
    * it to `rename`. A frame on a channel that never negotiated the lane is a
    * protocol violation, so an old or capability-narrower peer keeps exactly the
    * lane it negotiated.
    */
   #onNativeRenameRequest(frame: RosterBridgeNativeRenameRequestFrame): void {
     if (this.#state === "finished") return;
-    const handler = this.#nativeNameProvider();
-    if (handler === null || !this.#nativeNameNegotiated()) {
+    const handler = this.#options.renameCodexOwnedSession;
+    if (typeof handler !== "function" || !this.#nativeNameNegotiated()) {
       this.#violation();
       return;
     }
-    if (!this.#nativeRenameStillAuthorized(frame.hostRunId)) return;
-    const reply = (facts: OwnerNativeRenameFacts): void => {
-      if (this.#nativeRenameStillAuthorized(frame.hostRunId)) {
+    const generation = this.#subscriptionGeneration;
+    const channelAuthorized = (): boolean => this.#nativeRenameStillAuthorized(frame.hostRunId, generation);
+    if (!channelAuthorized()) return;
+    const reply = (facts: OwnerCodexRenameFacts): void => {
+      if (channelAuthorized()) {
         this.#writeResult(
           { type: "rename_native_result", requestId: frame.requestId, outcome: facts },
           "rename_reply_dropped",
@@ -1929,28 +1918,33 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     }
     this.#nativeRenameSequence = frame.sequence;
     if (this.#inflightNativeRename !== null) {
-      // One host-name operation per channel. A second is refused, never queued,
+      // One Codex rename per channel. A second is refused, never queued,
       // evicted, retargeted, or run beside the first.
       reply({ kind: "refused" });
       return;
     }
     const inflight = { requestId: frame.requestId };
     this.#inflightNativeRename = inflight;
-    const request: OwnerNativeRenameRequest = Object.freeze({
+    const request: OwnerCodexRenameRequest = Object.freeze({
       hostRunId: frame.hostRunId,
       rowId: frame.rowId,
       backend: frame.backend,
+      nativeNameSelection: frame.nativeNameSelection,
       name: frame.name,
     });
-    const stillAuthorized = (): boolean => this.#nativeRenameStillAuthorized(frame.hostRunId);
-    // Owner work survives a lost channel. Only delivery belongs to this binding.
+    const stillAuthorized = (): boolean => channelAuthorized()
+      && this.#inflightNativeRename === inflight && this.#nativeRenameSelectionCurrent(request);
+    // No cancellation of an addressed write; a later re-proof stops a write not yet addressed.
     void Promise.resolve().then(async () => {
-      let facts: OwnerNativeRenameFacts = { kind: "unknown" };
+      let facts: OwnerCodexRenameFacts = { kind: "unknown" };
       try {
         if (stillAuthorized()) {
           const result = await handler(request, stillAuthorized);
-          if (isOwnerNativeRenameFacts(result)) facts = result;
-        }
+          if (isOwnerCodexRenameFacts(result)) {
+            const observed = { kind: result.kind };
+            if (isOwnerCodexRenameFacts(observed)) facts = observed;
+          }
+        } else facts = { kind: "refused" };
       } catch { /* An invoked failure cannot prove a no-op. */ }
       if (this.#inflightNativeRename !== inflight) return;
       this.#inflightNativeRename = null;
@@ -3376,6 +3370,12 @@ class OwnerBinding implements RosterBridgeChannelBinding {
       this.#terminateSubscription("run_changed", "run_changed");
       return;
     }
+    // Admission uses the newest owner observation even if it has not yet been
+    // published (e.g. the outgoing transfer or a catalog probe is held).
+    if (this.#nativeNameNegotiated()
+      && (this.#nativeNameInventory === null || snapshot.revision > this.#nativeNameInventory.revision)) {
+      this.#nativeNameInventory = snapshot;
+    }
     if (snapshot.hostRunId === this.#publishedRun && snapshot.revision <= this.#publishedRevision) return;
     if (this.#pending !== null && snapshot.revision <= this.#pending.revision) return;
     const replaced = this.#pending !== null;
@@ -3506,6 +3506,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
         {
           rosterSlotId: carryRosterSlots,
           backend: carryBackend,
+          nativeNameSelection: this.#nativeNameNegotiated(),
           statusSupport: carryStatusSupport,
           callbackDelivery: carryCallbackDelivery,
         },
@@ -3691,6 +3692,7 @@ class OwnerBinding implements RosterBridgeChannelBinding {
     this.#preparing = null;
     this.#pending = null;
     this.#subscriptionRun = null;
+    this.#nativeNameInventory = null;
     const watch = this.#watch;
     // Clearing the reference is what makes this once-only per watch: a later
     // explicit subscription installs a new watch with its own retirement.
@@ -3922,9 +3924,9 @@ export function createRosterBridgeHost(options: RosterBridgeHostOptions): Roster
   if (options.renameOwnedSession !== undefined && typeof options.renameOwnedSession !== "function") {
     throw new TypeError("roster metadata host requires a callable rename provider");
   }
-  if (options.renameNativeOwnedSession !== undefined
-    && typeof options.renameNativeOwnedSession !== "function") {
-    throw new TypeError("roster metadata host requires a callable native host-name provider");
+  if (options.renameCodexOwnedSession !== undefined
+    && typeof options.renameCodexOwnedSession !== "function") {
+    throw new TypeError("roster metadata host requires a callable Codex rename provider");
   }
   // The Saved pair is all-or-nothing: a view without a live delete policy (or the
   // reverse) is a partial configuration and is refused rather than defaulted.

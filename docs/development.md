@@ -1000,6 +1000,100 @@ native-child end-to-end rename, cross-machine operation, Windows UI,
 physical-terminal, or operator certification. Test presence alone does not
 establish a passing run, full-suite/CI success, or release approval.
 
+### Provider-owned sidebar names and startup titles (#903)
+
+**Local Edit:** the owner calls `openOwnedCodexNameEdit(rowId)` when the editor
+opens. The opaque, in-process, single-use admission pins the live run, ready
+owned lease, exact TUI connection and selection, and the read-only observer's
+live workspace proof. Without current proof there is no admission. Keep it
+with the form and consume it on submit; do not resolve a fresh admission then.
+
+**Paired Edit:** the viewer pins the opaque owner-minted `nativeNameSelection`
+from the written row when the editor opens and submits that same selection.
+The owner rechecks the run, row, selection, and live authorization on receipt,
+then calls `openOwnedCodexNameEdit(rowId, nativeNameSelection)` for that exact
+selection, never just the row's current thread. It passes the live authorization
+guard to `submitOwnedCodexNameEdit(admission, name, authorized)` so the write
+rechecks it at dispatch. Neither the in-process admission nor the provider
+thread ID crosses the network.
+
+The owner also publishes `nativeNameSelection` on that row's view: an opaque
+token of the owner's own minting for the exact live Codex selection its read
+proof established. It is not a provider thread id, is never persisted, and is
+absent for a Pi row, a Claude row, an unproved Codex row, and an exited row. One
+live scope keeps one token across repeated lists and later title updates; a
+renewed proof, a selection or run change, or a visit away and back mints a new
+one and retires the old value outright. A peer passes that token back as the
+optional second argument — `openOwnedCodexNameEdit(rowId, expectedSelection)` —
+and a token that no longer names the current scope is refused there, never mapped
+onto whatever thread runs now. Passing nothing keeps the local seam byte-for-byte
+unchanged.
+The token is a fresh UUID per exact proved selection, rotated on any move or renewed
+proof, never derived from or equal to a provider UUID, never persisted or replayed,
+and recomputed at the existing status boundaries and on the owner's own publish and
+Edit reads. A row with no proved live selection publishes no token, and a stale token
+is refused rather than mapped onto whatever thread is running. Lifecycle bookkeeping
+never delays a withdrawal: retiring the row's status run or settling its owned
+backend drops the cached token and proof immediately, with the row's notice deferred
+out of synchronous stop handling and carried by the settlement notice the row already
+gets.
+Because a proof can move while every status axis and the title stay identical —
+and the observer's own snapshot deduplication then owes the row no notice at all —
+the hosted Codex source reports its live-name-scope edges to the owner through a
+separate owner-private channel. The owner re-reads its exact live scope and gives
+the row its ordinary change notice only when the published token actually moved,
+so a subscriber is never left holding a retired token.
+
+`submitOwnedCodexNameEdit(admission, name)` sends at most one exact-thread
+`thread/name/set` on the dedicated write transport. `refused` means no write
+was sent. `unconfirmed` means a write may have happened; do not replay it.
+`renamed` requires both an ACK and a matching title from one ordinary exact-root
+read started after that ACK, within the same live scope and deadline. This also
+works if a name notification arrived first or the provider already had that
+name. It confirms the observed title, not disk durability. An unrelated or
+later read cannot complete a retired attempt. The usual verified title lane
+continues to update the label independently of the edit result; the write and
+its ACK never set it.
+The optional third argument, `{ stillAuthorized }`, is the peer-side
+reauthorization edge: the guard is consulted inside the same synchronous
+current-scope fence the write already requires — at admission, immediately before
+the single frame is handed to the socket, on the ACK, and before the read-back is
+reported — so a revocation or a throwing guard answers `refused` with nothing
+sent when it lands before the frame leaves, and `unconfirmed` when it lands after.
+A local caller that passes no guard is unaffected.
+The row is reserved before that guard is ever called, and the reservation is
+released even when the first fence refuses: a synchronous guard that tries to use
+another admission for the same row is refused instead of starting a second
+overlapping provider write.
+
+Local and peer Codex `E` use this owner seam. Only a peer that negotiated
+`roster-codex-rename-v1` receives the opaque selection token, never the provider
+thread ID. Claude `E` is read-only; managed Claude reads `statusLine.session_name`
+for the proved current conversation, not transcript titles. Host rosters do not
+persist native names or reuse them across conversation visits. Pi naming is unchanged.
+
+For Codex `SessionSpawn`, the private startup connector must complete `thread/start`
+with paginated history and `ephemeral: false`, `thread/name/set`, and exact
+`thread/read` before it closes and the TUI resumes that thread with one staged
+prompt operand. This connector is not the status reader or the TUI relay; it must
+not send a turn. Claude startup passes the attached `--name=<title>` option.
+
+Focused synthetic controls include `session-host-native-row-naming.test.ts`,
+`session-host-remote-native-name-ui.test.ts`, and
+`session-host-network-roster-bridge-native.test.ts` for the UI and peer fences;
+`session-host-native-hook-launch-prep.test.ts` and
+`session-host-native-status-integration.test.ts` for Claude observation;
+`session-host-native-codex-owned-manager.test.ts`,
+`session-host-native-codex-name-transport.test.ts`,
+`session-host-native-codex-owned-status.test.ts`, and
+`session-host-native-codex-rpc-status.test.ts` for the owned edit and read-back;
+and `session-host-native-codex-named-start.test.ts`,
+`session-host-native-codex-owned-composite.test.ts`, and
+`session-host-native-cli-launch.test.ts` for named startup. These fixtures are not
+live provider qualification. See the native guide's
+[version-specific observations](native-sidebar-agents.md#sources) for the separate
+compatibility probes.
+
 ### Network storage permission repair (#494)
 
 After `npm run build:test`, the focused files are:

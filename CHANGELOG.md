@@ -15,6 +15,17 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.376]
+
+### Fixed
+
+- **Use provider-owned sidebar names for Claude and Codex (#903):** Show
+  only the current verified conversation's provider name, falling back to
+  `Claude` or `Codex` when none is available. Local and peer Codex edits write
+  to the exact thread and verify the result; Claude Edit points to `/rename`.
+  `SessionSpawn` sets a native name before submitting the startup prompt.
+  Legacy host captions are ignored, and Pi naming is unchanged.
+
 ## [0.1.0-dev.375]
 
 ### Tests
@@ -1292,7 +1303,7 @@ No notable changes.
   Android may retain its last complete probed choices when a busy channel cannot
   refresh; the owner still revalidates creation.
   The capability adds no frame, field, grant, or permission. See
-  [Remote native create and host row name](docs/session-host-alpha.md#remote-native-create-and-host-row-name).
+  [Remote native create and host row name](docs/session-host-alpha.md#remote-native-create-and-provider-names).
 
 ### Changed
 

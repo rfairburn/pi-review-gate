@@ -37,9 +37,9 @@ import type {
 	RemoteNativeCliTarget,
 } from "../src/session-host/network/peer-create";
 import type {
-	OwnerNativeRenameFacts,
-	OwnerNativeRenameRequest,
-	PeerNativeRenameTarget,
+	OwnerCodexRenameFacts,
+	OwnerCodexRenameRequest,
+	PeerCodexRenameTarget,
 	PeerRenameController,
 } from "../src/session-host/network/peer-rename";
 import type { PeerUiHost, PeerUiSnapshot } from "../src/session-host/peer-ui-protocol";
@@ -82,7 +82,7 @@ async function start(
 		readonly nativeCreateOwnedSession?: PeerCoordinatorOptions["nativeCreateOwnedSession"];
 		readonly nativeCliTargets?: PeerCoordinatorOptions["nativeCliTargets"];
 		readonly nativeCliAvailability?: boolean;
-		readonly renameNativeOwnedSession?: PeerCoordinatorOptions["renameNativeOwnedSession"];
+		readonly renameCodexOwnedSession?: PeerCoordinatorOptions["renameCodexOwnedSession"];
 		readonly renameOwnedSession?: PeerCoordinatorOptions["renameOwnedSession"];
 		readonly createOwnedSession?: PeerCoordinatorOptions["createOwnedSession"];
 		readonly spawnOwnedSession?: PeerCoordinatorOptions["spawnOwnedSession"];
@@ -106,9 +106,9 @@ async function start(
 			: { nativeCreateOwnedSession: options.nativeCreateOwnedSession }),
 		...(options.nativeCliTargets === undefined ? {} : { nativeCliTargets: options.nativeCliTargets }),
 		...(options.nativeCliAvailability === undefined ? {} : { nativeCliAvailability: options.nativeCliAvailability }),
-		...(options.renameNativeOwnedSession === undefined
+		...(options.renameCodexOwnedSession === undefined
 			? {}
-			: { renameNativeOwnedSession: options.renameNativeOwnedSession }),
+			: { renameCodexOwnedSession: options.renameCodexOwnedSession }),
 		...(options.renameOwnedSession === undefined ? {} : { renameOwnedSession: options.renameOwnedSession }),
 		...(options.createWorkspaceSupported === undefined ? {} : { createWorkspaceSupported: options.createWorkspaceSupported }),
 	});
@@ -177,7 +177,7 @@ interface Pair {
 	readonly hostId: string;
 	readonly hostRunId: string;
 	readonly nativeCalls: OwnerNativeCreateRequest[];
-	readonly renameCalls: OwnerNativeRenameRequest[];
+	readonly renameCalls: OwnerCodexRenameRequest[];
 	readonly piRenameCalls: unknown[];
 	readonly piCalls: unknown[];
 	readonly guards: boolean[];
@@ -193,13 +193,13 @@ async function pair(
 	ownerRows: readonly NativeInstanceView[],
 	ownerOptions: {
 		readonly native?: boolean;
-		/** With `native`, omit the host-name provider while keeping the create pair. */
+		/** With `native`, omit the Codex rename provider while keeping the create pair. */
 		readonly nameLane?: boolean;
 		readonly targets?: PeerCoordinatorOptions["nativeCliTargets"];
 		/** With `native`, the owner's explicit fresh-probe declaration. */
 		readonly availability?: boolean;
 		readonly create?: (request: OwnerNativeCreateRequest, stillAuthorized: () => boolean) => Promise<OwnerCreateFacts>;
-		readonly rename?: (request: OwnerNativeRenameRequest, stillAuthorized: () => boolean) => Promise<OwnerNativeRenameFacts>;
+		readonly rename?: (request: OwnerCodexRenameRequest, stillAuthorized: () => boolean) => Promise<OwnerCodexRenameFacts>;
 		readonly renamePi?: PeerCoordinatorOptions["renameOwnedSession"];
 		readonly createPi?: PeerCoordinatorOptions["createOwnedSession"];
 		readonly spawn?: PeerCoordinatorOptions["spawnOwnedSession"];
@@ -212,7 +212,7 @@ async function pair(
 	const ownerFixture = createOwnedAgentDir(t);
 	const requesterFixture = createOwnedAgentDir(t);
 	const nativeCalls: OwnerNativeCreateRequest[] = [];
-	const renameCalls: OwnerNativeRenameRequest[] = [];
+	const renameCalls: OwnerCodexRenameRequest[] = [];
 	const piRenameCalls: unknown[] = [];
 	const piCalls: unknown[] = [];
 	const guards: boolean[] = [];
@@ -246,10 +246,10 @@ async function pair(
 				...(ownerOptions.nameLane === false
 					? {}
 					: {
-						renameNativeOwnedSession: ownerOptions.rename ?? (async (request, stillAuthorized) => {
+						renameCodexOwnedSession: ownerOptions.rename ?? (async (request, stillAuthorized) => {
 							renameCalls.push(request);
 							guards.push(stillAuthorized());
-							return { kind: "renamed-durable" };
+							return { kind: "renamed" };
 						}),
 					}),
 			}
@@ -313,17 +313,10 @@ test("prompted launch never uses blank create on an old paired owner", async t =
 	assert.equal(p.piCalls.length, 0);
 });
 
-/** The one native host-name method this coordinator's controller must expose. */
-function nativeRename(
-	side: Started,
-): NonNullable<ReturnType<typeof renameSlot>> {
-	const slot = side.coordinator.ownerRename.renameNativeSession;
-	assert.equal(typeof slot, "function", "the rename controller exposes the native host-name lane");
-	return slot as NonNullable<ReturnType<typeof renameSlot>>;
-}
-
-function renameSlot(side: Started): undefined | PeerRenameController["renameNativeSession"] {
-	return side.coordinator.ownerRename.renameNativeSession;
+function nativeRename(side: Started): NonNullable<PeerRenameController["renameCodexSession"]> {
+	const slot = side.coordinator.ownerRename.renameCodexSession;
+	assert.ok(slot, "the rename controller exposes the Codex lane");
+	return slot;
 }
 
 
@@ -574,34 +567,40 @@ test("a half native pair is refused at construction rather than defaulted", () =
 	);
 });
 
-// ------------------------------------------------ requester-side HOST ROW NAME
+// ------------------------------------------------ requester-side Codex rename
 
-/**
- * The requester's half of the separate native HOST ROW NAME lane: the one
- * controller's optional `renameNativeSession`, its fences, and what it refuses.
- */
+const SELECTION = "3afd7626-5ca2-48b6-80cd-7dccc0fb6f34";
+const NEXT_SELECTION = "8e210010-559e-46bb-88ee-e09380ad8a20";
+
+function codexNameRow(nativeNameSelection = SELECTION) {
+  return { ...rowView("native-row", { backend: "codex", nativeSession: null }), nativeNameSelection };
+}
 
 function renameTarget(
   pairValue: Pair,
   rowId = "native-row",
-  over: Partial<OwnerNativeRenameRequest> = {},
-): PeerNativeRenameTarget {
+  over: Partial<OwnerCodexRenameRequest> = {},
+): PeerCodexRenameTarget {
   return {
     hostId: pairValue.hostId,
     hostRunId: pairValue.hostRunId,
     rowId,
-    backend: "claude",
-    name: "Renamed row",
+    backend: "codex",
+    nativeNameSelection: SELECTION,
+    name: "Renamed  \u00e9",
     ...over,
   };
 }
 
 test("the owner's native name lane is described on the peer DTO, and a legacy owner is not", async (t) => {
-  const withName = await pair(t, [rowView("native-row", { backend: "claude" })], { native: true });
+  const withName = await pair(t, [codexNameRow()], { native: true });
   const described = hostOf(withName.requester.log.latest(), withName.hostId);
   assert.equal(described.nativeNameSupported, true,
     "an owner that negotiated the name lane is described as supporting it");
   assert.equal(described.nativeCli?.supported, true);
+  assert.equal(described.roster.rows?.[0]?.nativeNameSelection, SELECTION);
+  assert.equal("renameNativeSession" in withName.requester.coordinator.ownerRename, false,
+    "the real controller never implements the caption method");
 
   const legacy = await pair(t, [rowView("native-row")], {});
   const legacyHost = hostOf(legacy.requester.log.latest(), legacy.hostId);
@@ -610,23 +609,24 @@ test("the owner's native name lane is described on the peer DTO, and a legacy ow
   assert.deepEqual(legacyHost.nativeCli, { supported: false, targets: [], availability: "unknown" });
 });
 
-test("a host name reaches the owner's provider once with the exact fields and re-proof", async (t) => {
-  const p = await pair(t, [rowView("native-row", { backend: "claude" })], { native: true });
+test("a Codex rename reaches the owner's provider once with the exact fields and re-proof", async (t) => {
+  const p = await pair(t, [codexNameRow()], { native: true });
   const result = await nativeRename(p.requester)(renameTarget(p), STILL_CURRENT);
-  assert.deepEqual(result, { kind: "owner-result", facts: { kind: "renamed-durable" } });
+  assert.deepEqual(result, { kind: "owner-result", facts: { kind: "renamed" } });
   assert.deepEqual(p.renameCalls, [{
     hostRunId: p.hostRunId,
     rowId: "native-row",
-    backend: "claude",
-    name: "Renamed row",
-  }], "the exact run, row, observed backend, and verbatim caption reach the owner");
+    backend: "codex",
+    nativeNameSelection: SELECTION,
+    name: "Renamed  \u00e9",
+  }], "the exact run, row, Codex selection, and verbatim name reach the owner");
   assert.deepEqual(p.guards, [true], "the provider is handed the owner's live re-proof");
   assert.deepEqual(p.piRenameCalls, [], "the Pi conversation rename is never substituted");
 });
 
-test("the owner's four persistence truths reach the requester distinctly", async (t) => {
-  for (const kind of ["renamed-durable", "renamed-in-memory", "refused", "unknown"] as const) {
-    const p = await pair(t, [rowView("native-row", { backend: "claude" })], {
+test("all three provider outcomes reach the requester distinctly", async (t) => {
+  for (const kind of ["renamed", "refused", "unknown"] as const) {
+    const p = await pair(t, [codexNameRow()], {
       native: true,
       rename: async () => ({ kind }),
     });
@@ -635,77 +635,82 @@ test("the owner's four persistence truths reach the requester distinctly", async
   }
 });
 
-test("a host name is refused without a provider call when the row, backend, or run moved", async (t) => {
-  const p = await pair(t, [rowView("native-row", { backend: "claude" })], { native: true });
+test("stale selections, other providers and missing written proof never reach the provider", async (t) => {
+  const p = await pair(t, [codexNameRow(), rowView("pi-row"), rowView("claude-row", { backend: "claude" })], { native: true });
   // A row this side never observed.
   assert.deepEqual(await nativeRename(p.requester)(renameTarget(p, "row-9"), STILL_CURRENT),
     { kind: "not-sent", reason: "target-unavailable" });
-  // A backend the observed row does not report: never inferred from a caption.
+  // Neither a Claude nor a Pi row is a rename target for this lane.
+  assert.deepEqual(await nativeRename(p.requester)(renameTarget(p, "claude-row"), STILL_CURRENT),
+    { kind: "not-sent", reason: "target-unavailable" });
+  assert.deepEqual(await nativeRename(p.requester)(renameTarget(p, "pi-row"), STILL_CURRENT),
+    { kind: "not-sent", reason: "target-unavailable" });
   assert.deepEqual(await nativeRename(p.requester)(
-    renameTarget(p, "native-row", { backend: "codex" }), STILL_CURRENT,
-  ), { kind: "not-sent", reason: "target-unavailable" });
-  // A Pi row is never a native host-name target.
-  assert.deepEqual(await nativeRename(p.requester)(
-    renameTarget(p, "pi-row", { backend: "claude" }), STILL_CURRENT,
-  ), { kind: "not-sent", reason: "target-unavailable" });
+    { ...renameTarget(p), backend: "claude" } as unknown as PeerCodexRenameTarget, STILL_CURRENT,
+  ), { kind: "not-sent", reason: "invalid-request" });
+  assert.deepEqual(await nativeRename(p.requester)(renameTarget(p), {}),
+    { kind: "not-sent", reason: "invalid-request" });
   // The caller's own written-editor proof is required, not optional.
   assert.deepEqual(await nativeRename(p.requester)(renameTarget(p), {
     stillCurrent: (): boolean => false,
   }), { kind: "not-sent", reason: "target-unavailable" });
+  const stale = renameTarget(p);
+  p.owner.inventory.setRows([codexNameRow(NEXT_SELECTION)]);
+  await p.requester.log.waitFor((snapshot) =>
+    hostOf(snapshot, p.hostId).roster.rows?.[0]?.nativeNameSelection === NEXT_SELECTION, "rotated Codex selection");
+  assert.deepEqual(await nativeRename(p.requester)(stale, STILL_CURRENT),
+    { kind: "not-sent", reason: "target-unavailable" });
   assert.deepEqual(p.renameCalls, [], "none of these reached the owner's provider");
   assert.deepEqual(p.piRenameCalls, [], "and none of them became a Pi rename");
 });
 
-test("an owner with the create pair but no host-name provider is refused, never Pi-renamed", async (t) => {
-  // The requester DOES observe a typed native row, so this refusal is the
-  // capability itself and not a stale row: the owner never acknowledged the name
-  // lane, so no host-name frame exists to send at all.
-  const p = await pair(t, [rowView("native-row", { backend: "claude" })], {
+test("an owner with the create pair but no Codex rename provider is unsupported", async (t) => {
+  const p = await pair(t, [codexNameRow()], {
     native: true,
     nameLane: false,
   });
   const described = hostOf(p.requester.log.latest(), p.hostId);
   assert.equal(described.nativeCli?.supported, true, "the create lane is live");
   assert.notEqual(described.nativeNameSupported, true, "the name lane is not claimed");
+  assert.equal(described.roster.rows?.[0]?.nativeNameSelection, undefined);
   const result = await nativeRename(p.requester)(renameTarget(p), STILL_CURRENT);
   assert.deepEqual(result, { kind: "not-sent", reason: "capability-unsupported" });
   assert.deepEqual(p.renameCalls, []);
   assert.deepEqual(p.piRenameCalls, [], "no Pi conversation rename is attempted instead");
 });
 
-test("a fully legacy owner's untyped row is never a native host-name target", async (t) => {
+test("a fully legacy owner is never sent a Codex rename", async (t) => {
   const p = await pair(t, [rowView("native-row")], {});
   const result = await nativeRename(p.requester)(renameTarget(p), STILL_CURRENT);
-  assert.deepEqual(result, { kind: "not-sent", reason: "target-unavailable" },
-    "a row this side never observed as native is refused outright");
+  assert.deepEqual(result, { kind: "not-sent", reason: "capability-unsupported" });
   assert.deepEqual(p.renameCalls, []);
   assert.deepEqual(p.piRenameCalls, [], "and no Pi conversation rename is attempted instead");
 });
 
-test("a host name whose caller proof or row moves mid-flight is never reported as renamed", async (t) => {
+test("a confirmation that arrives after the same row rotated is not reported as current success", async (t) => {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  const p = await pair(t, [rowView("native-row", { backend: "claude" })], {
+  let entered = false;
+  const p = await pair(t, [codexNameRow()], {
     native: true,
-    rename: async (request, stillAuthorized) => {
-      await gate;
-      // The owner still applies its caption; this side's fence is what moved.
+    rename: async (_request, stillAuthorized) => {
+      // The write was addressed while it was still authorized; delay read-back.
       assert.equal(stillAuthorized(), true);
-      return { kind: "renamed-durable" };
+      entered = true;
+      await gate;
+      return { kind: "renamed" };
     },
   });
-  let holds = true;
-  const pending = nativeRename(p.requester)(renameTarget(p), { stillCurrent: () => holds });
-  // The owner's own row stops being the observed backend while the request waits.
-  p.owner.inventory.setRows([rowView("native-row", { backend: "codex" })]);
-  await new Promise((resolve) => setTimeout(resolve, 25));
-  holds = false;
-  release();
-  const result = await pending;
-  assert.ok(result.kind === "unknown" || result.kind === "not-sent",
-    `a fence that moved never claims success, got ${result.kind}`);
-  if (result.kind === "not-sent") {
-    assert.equal(result.reason, "target-unavailable");
+  const pending = nativeRename(p.requester)(renameTarget(p), STILL_CURRENT);
+  try {
+    await pollUntil(() => entered, "provider awaiting read-back");
+    p.owner.inventory.setRows([codexNameRow(NEXT_SELECTION)]);
+    await p.requester.log.waitFor((snapshot) =>
+      hostOf(snapshot, p.hostId).roster.rows?.[0]?.nativeNameSelection === NEXT_SELECTION, "rotated Codex selection");
+    release();
+    assert.deepEqual(await pending, { kind: "unknown" });
+  } finally {
+    release();
   }
 });
 

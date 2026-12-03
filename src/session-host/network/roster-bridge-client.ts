@@ -155,13 +155,13 @@ import {
   type PeerSavedSendOptions,
 } from "./peer-saved";
 import type {
-  OwnerNativeRenameRequest,
+  OwnerCodexRenameRequest,
   OwnerRenameRequest,
-  PeerNativeRenameResult,
+  PeerCodexRenameResult,
   PeerRenameOptions,
   PeerRenameResult,
 } from "./peer-rename";
-import { isOwnerNativeRenameRowStillCurrent, isOwnerRenameTupleStillCurrent } from "./peer-rename";
+import { isOwnerCodexRenameRowStillCurrent, isOwnerRenameTupleStillCurrent } from "./peer-rename";
 import type { RemoteSessionMetadata } from "./roster-metadata";
 import { isNativeCliBackend, isNativeCliTargetId } from "../session-backend";
 import {
@@ -456,21 +456,15 @@ export interface RosterBridgeViewer {
   readonly supportsRename: boolean;
   renameSession(request: OwnerRenameRequest, options?: PeerRenameOptions): Promise<PeerRenameResult>;
   /**
-   * True only when this owner acknowledged the SEPARATE native HOST ROW NAME
-   * lane. Descriptive only: it grants nothing, and a specific row is only ever one
-   * this owner still lists in a complete current snapshot under the run it names.
+   * True only when this owner acknowledged the separate exact Codex rename lane.
+   * Descriptive only; a rename also needs a current matching selection.
    */
   readonly supportsNativeName: boolean;
-  /**
-   * Ask this owner to host-name one of its native rows. It is a caption on the
-   * OWNER's row presentation and never a Pi conversation rename: the request
-   * carries no native conversation tuple, and this client never substitutes the Pi
-   * rename, a local caption, or a reconnect for it.
-   */
-  renameNativeSession(
-    request: OwnerNativeRenameRequest,
+  /** Ask the owner to rename the exact selected Codex thread; no fallback. */
+  renameCodexSession(
+    request: OwnerCodexRenameRequest,
     options?: PeerRenameOptions,
-  ): Promise<PeerNativeRenameResult>;
+  ): Promise<PeerCodexRenameResult>;
   /** Resolves on `hello_ack`; rejects on refusal, protocol failure, or channel loss. */
   readonly hello: Promise<void>;
   /** Subscribes and resolves with that subscription's first complete snapshot. */
@@ -608,7 +602,7 @@ interface PendingRename {
 interface PendingNativeRename {
   readonly frame: RosterBridgeNativeRenameRequestFrame;
   readonly deadlineAt: number;
-  readonly settle: (result: PeerNativeRenameResult) => void;
+  readonly settle: (result: PeerCodexRenameResult) => void;
   timer: NodeJS.Timeout | null;
 }
 
@@ -872,9 +866,9 @@ class ViewerBinding implements RosterBridgeViewer {
   #pendingRename: PendingRename | null = null;
   #renameSequence = 0;
   /**
-   * The native HOST ROW NAME lane's own one outstanding request and its own
+   * The Codex rename lane's own one outstanding request and its own
    * monotonic anti-replay high-water. They are deliberately separate from the Pi
-   * rename's so a host caption never queues behind a conversation rename and
+   * rename's so a Codex rename never queues behind a Pi rename and
    * neither lane can consume, replay, or invalidate the other's attempt number.
    */
   #pendingNativeRename: PendingNativeRename | null = null;
@@ -1652,31 +1646,26 @@ class ViewerBinding implements RosterBridgeViewer {
     if (this.#pendingRename !== null) this.#settleRename(this.#pendingRename, { kind: "unknown" });
   }
 
-  // ------------------------------------------------- native host row name
+  // ------------------------------------------------- exact Codex rename
 
   /**
-   * This side's only fence for one host-name request: a live subscription whose
-   * CURRENT complete snapshot names this exact owner run and still lists this exact
-   * row with the SAME native backend the request was built for. A stale or absent
-   * observation, a removed or replaced row, a run replacement, and a row whose
-   * reported backend moved are all refusals — never a retarget, and a backend is
-   * never inferred from a caption, a label, or the absence of Pi telemetry.
+   * A current complete roster must still name the exact run, row and Codex
+   * selection the request was built for. Never substitute a newer selection.
    */
-  #nativeRenameTargetCurrent(request: OwnerNativeRenameRequest): boolean {
+  #nativeRenameTargetCurrent(request: OwnerCodexRenameRequest): boolean {
     if (this.#stopRequested || this.#state !== "subscribed" || this.#projection.state !== "current"
       || this.#projection.hostRunId !== request.hostRunId) return false;
     const row = this.#projection.rows.find((candidate) => candidate.id === request.rowId);
-    return isOwnerNativeRenameRowStillCurrent(row, request);
+    return isOwnerCodexRenameRowStillCurrent(row, request);
   }
 
-  renameNativeSession(
-    request: OwnerNativeRenameRequest,
+  renameCodexSession(
+    request: OwnerCodexRenameRequest,
     options: PeerRenameOptions = {},
-  ): Promise<PeerNativeRenameResult> {
+  ): Promise<PeerCodexRenameResult> {
     if (this.#controlRefusalReason() !== null) return Promise.resolve({ kind: "not-sent", reason: "not-ready" });
-    // The owner acknowledged no native NAME lane for this channel, so no host-name
-    // frame exists to send at all — and the Pi conversation rename is never
-    // attempted in its place, because a native row has no conversation to rename.
+    // Without the new capability there is no request to send, including no
+    // fallback to Pi rename or the retired caption route.
     if (!this.supportsNativeName) {
       return Promise.resolve({ kind: "not-sent", reason: "capability-unsupported" });
     }
@@ -1691,25 +1680,26 @@ class ViewerBinding implements RosterBridgeViewer {
         hostRunId: request.hostRunId,
         rowId: request.rowId,
         backend: request.backend,
+        nativeNameSelection: request.nativeNameSelection,
         name: request.name,
         requestId: randomUUID(),
         sequence: this.#nativeRenameSequence + 1,
       });
-      // The wire owns all identifier/native/caption rules; no parallel schema.
+      // The wire owns all identifier, token and name rules.
       encodeRosterBridgeFrame(frame, this.#bounds);
       if (!this.#nativeRenameTargetCurrent(frame)) {
         return Promise.resolve({ kind: "not-sent", reason: "target-unavailable" });
       }
     } catch { return Promise.resolve({ kind: "not-sent", reason: "invalid-request" }); }
     this.#nativeRenameSequence = frame.sequence;
-    const outcome = deferred<PeerNativeRenameResult>();
+    const outcome = deferred<PeerCodexRenameResult>();
     const pending: PendingNativeRename = {
       frame, deadlineAt: Date.now() + this.#bounds.renameResultTimeoutMs,
       settle: (result) => outcome.resolve(result), timer: null,
     };
     this.#pendingNativeRename = pending;
     pending.timer = this.#arm(null, this.#bounds.renameResultTimeoutMs, () => {
-      // A silent owner is unobservable, not "nothing happened": the caption may
+      // A silent owner is unobservable, not "nothing happened": the rename may
       // already be applied, and nothing is re-sent, cancelled, or replayed.
       this.#settleNativeRename(pending, { kind: "unknown" });
     });
@@ -1741,13 +1731,13 @@ class ViewerBinding implements RosterBridgeViewer {
     if (pending === null || pending.frame.requestId !== frame.requestId) return;
     // An answer from a destination this side no longer observes is not this one's:
     // the outcome is unobservable, never retargeted onto a newer row or run.
-    const result: PeerNativeRenameResult = Date.now() < pending.deadlineAt
+    const result: PeerCodexRenameResult = Date.now() < pending.deadlineAt
       && this.#nativeRenameTargetCurrent(pending.frame)
       ? { kind: "owner-result", facts: frame.outcome } : { kind: "unknown" };
     this.#settleNativeRename(pending, result);
   }
 
-  #settleNativeRename(pending: PendingNativeRename, result: PeerNativeRenameResult): void {
+  #settleNativeRename(pending: PendingNativeRename, result: PeerCodexRenameResult): void {
     if (this.#pendingNativeRename !== pending) return;
     this.#pendingNativeRename = null;
     if (pending.timer !== null) clearTimeout(pending.timer);
@@ -2974,6 +2964,10 @@ class ViewerBinding implements RosterBridgeViewer {
     const transfer = this.#transfer;
     if (this.#isRetiringNoise(frame.subscriptionId)) return;
     if (this.#state !== "subscribed" || frame.subscriptionId !== this.#subscriptionId) return;
+    if (!this.supportsNativeName && frame.rows.some((row) => row.nativeNameSelection !== undefined)) {
+      this.#protocolFailure();
+      return;
+    }
     if (!this.supportsNative) {
       for (const row of frame.rows) {
         if (row.backend !== undefined) {

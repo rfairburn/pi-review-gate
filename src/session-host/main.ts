@@ -40,7 +40,7 @@ import {
   type ShutdownResult,
   type StatusRegistrar,
 } from "./instances";
-import type { SessionGeometry } from "./instances";
+import type { NativeCodexNameEdit, NativeCodexNameEditResult, SessionGeometry } from "./instances";
 import { resolveNativePi, RUNTIME_ROLE_ENV, EXECUTOR_TOOL_CATALOG_ENV, snapshotNativeEnvironment, supportsSessionHostKittyGraphics } from "./launch";
 import { configResolutionForEnv, NativeAgentRegistry, type ProfilePreparer } from "./profiles";
 import { createPeerCoordinator, PEER_REMOTE_REVIEW_SETTINGS_WAIT_MAX_MS, type PeerCoordinatorOptions, type PeerCoordinatorWithRemoteReviewSettingsExchange } from "./network/peer-coordinator";
@@ -85,14 +85,16 @@ import {
   type RemoteNativeCliTarget,
 } from "./network/peer-create";
 import {
-  isOwnerNativeRenameFacts,
+  isOwnerCodexRenameFacts,
+  isOwnerCodexRenameRequest,
+  isOwnerCodexRenameRowStillCurrent,
   isOwnerRenameFacts,
-  type OwnerNativeRenameFacts,
-  type OwnerNativeRenameRequest,
+  type OwnerCodexRenameFacts,
+  type OwnerCodexRenameRequest,
   type OwnerRenameFacts,
   type OwnerRenameRequest,
   type PeerCoordinatorWithRename,
-  type PeerNativeRenameResult,
+  type PeerCodexRenameResult,
   type PeerRenameResult,
 } from "./network/peer-rename";
 import { createNativeSavedCatalogView, type NativeSavedCatalogReadOptions } from "./network/native-saved-provider";
@@ -129,7 +131,6 @@ import {
   type SessionSpawnInput,
   type SessionSpawnOutcome,
 } from "./protocol";
-import { isNativeCaption, projectNativeCaptionLabel } from "./native-caption";
 import {
   readRemoteInputModes,
   readRemoteNativeIoSource,
@@ -264,7 +265,6 @@ import {
   isNativeCliBackend,
   isNativeCliNewSessionTarget,
   isNativeCliTargetId,
-  isNativeDisplayName,
   nativeCliRestoreTargetId,
   projectNativeCliNewSessionTargets,
   sessionBackendDisplayLabel,
@@ -323,13 +323,6 @@ const ROSTER_UNAVAILABLE_MESSAGE = "That remembered conversation is unavailable;
 const LOCAL_VIEW_DETACHED_MESSAGE = "No session is displayed. Every session keeps running; press enter on a row to display it.";
 const NO_LOCAL_VIEW_MESSAGE = "No session is displayed already; press enter on a row to display it";
 const ROSTER_SAVE_FAILURE_MESSAGE = "The session roster could not be saved; these rows will not be restored after a restart";
-/**
- * One native row's caption was applied to the live row but the durable roster
- * publication for it did not succeed, so it will not come back after a restart.
- * Reported per naming operation, never inferred from an earlier one-time roster
- * warning: the name is real for this session and honestly temporary.
- */
-const NATIVE_NAME_NOT_DURABLE_MESSAGE = "Named for this session only; the roster was not saved, so this name will not return after a restart";
 const ROSTER_OVERFLOW_MESSAGE = "The session roster is larger than this host can save; the saved roster was left unchanged";
 /**
  * Fixed notice for one reorder this host could not revalidate. A refused move
@@ -776,15 +769,6 @@ interface RemoteCloseConfirmationFrame {
   settled: boolean;
 }
 
-/**
- * One remote Edit frame and the outer geometry of its actual writer receipt.
- *
- * It is TYPED exactly like the sidebar's drawn candidate: a Pi conversation
- * rename frame carries the observed native tuple, and a native HOST ROW NAME
- * frame carries the observed backend instead. Main therefore can never accept a
- * native caption action against a Pi frame (or invent a tuple for a native row),
- * because the two shapes are not interchangeable.
- */
 type ReviewSettingsFrame = SidebarReviewSettingsPresentation & {
   readonly terminalCols: number;
   readonly terminalRows: number;
@@ -792,19 +776,13 @@ type ReviewSettingsFrame = SidebarReviewSettingsPresentation & {
   settled: boolean;
 };
 
-type EditFormFrame =
-  | (Extract<SidebarEditFormPresentation, { readonly kind: "pi" }> & {
-      readonly terminalCols: number;
-      readonly terminalRows: number;
-      readonly epoch: number;
-      settled: boolean;
-    })
-  | (Extract<SidebarEditFormPresentation, { readonly kind: "native" }> & {
-      readonly terminalCols: number;
-      readonly terminalRows: number;
-      readonly epoch: number;
-      settled: boolean;
-    });
+/** Exact written Edit form, fenced by a Pi tuple or the drawn Codex selection. */
+type EditFormFrame = SidebarEditFormPresentation & {
+  readonly terminalCols: number;
+  readonly terminalRows: number;
+  readonly epoch: number;
+  settled: boolean;
+};
 
 /**
  * One frozen New-form frame: exactly what the sidebar drew (host identity, the
@@ -927,21 +905,14 @@ function sameRemoteEditRow(a: SidebarRemoteEditRow | undefined, b: SidebarRemote
     && a.title === b.title && a.hostLabel === b.hostLabel;
 }
 
-/**
- * Value equality for one written native HOST ROW NAME highlight. It mirrors
- * {@link sameRemoteEditRow} with the row's observed native BACKEND in place of the
- * native conversation tuple, because a native row has no tuple and this side must
- * never compare or invent one. Only the minimal owner target, the drawn row and
- * height, the pane geometry, and the focus domain matter: never object identity and
- * never the sidebar's mouse-authorization key.
- */
+/** A selection-only change needs its own write, even when the card text is identical. */
 function sameRemoteNativeEditRow(
   a: SidebarRemoteNativeEditRow | undefined,
   b: SidebarRemoteNativeEditRow | undefined,
 ): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.hostId === b.hostId && a.hostRunId === b.hostRunId && a.rowId === b.rowId
-    && a.backend === b.backend
+    && a.backend === b.backend && a.nativeNameSelection === b.nativeNameSelection
     && a.row === b.row && a.height === b.height && a.cols === b.cols && a.rows === b.rows
     && a.focus === b.focus
     && a.title === b.title && a.hostLabel === b.hostLabel;
@@ -1196,13 +1167,6 @@ interface RosterRecord {
   sessionId?: string;
   workspace?: string;
   name?: string;
-  /**
-   * The operator's host-side DISPLAY NAME of a native CLI row, remembered on this
-   * stable slot. A caption only: it is never a provider conversation identity,
-   * never a resume target, and never restores or starts anything. A Pi slot never
-   * carries it (a Pi row's remembered name is `name` above).
-   */
-  displayName?: string;
   persistence?: "saved" | "unsaved" | "unknown";
   /**
    * The provider backend this slot's row was created with, present only for an
@@ -2883,14 +2847,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         createWorkspaceSupported: true,
         // Rename uses this same host's existing verified native-name operation.
         renameOwnedSession,
-        // The owner-side native HOST ROW NAME provider, on its OWN separately
-        // negotiated capability and only with real native launch support: an owner
-        // that hosts no native rows never acknowledges the lane. It goes through
-        // the ONE naming core above, never the Pi rename, and it never touches
-        // anything belonging to the requester.
-        ...(nativeCliLaunch === undefined ? {} : {
-          renameNativeOwnedSession: renameNativeOwnedSession,
-        }),
+        // Separately negotiated; peer Codex uses the same proof and provider
+        // read-back as local Codex Edit, never a host caption or Pi rename.
+        ...(nativeCliLaunch === undefined ? {} : { renameCodexOwnedSession }),
         // OWNER Saved serving: the real native Saved catalog view over the SAME
         // owning-host service (its guarded Resume/Delete primitives and its
         // non-mutating delete preparation) and the exact native listing inputs the
@@ -3818,16 +3777,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     const nativeBackend = isNativeCliBackend(record.backend) ? record.backend : undefined;
     return {
       id: rosterErrorItemId(record.slotId),
-      // A remembered native row keeps the caption the operator gave it, or its
-      // stable provider label when nobody captioned it: there is no provider
-      // conversation name to invent, and this row is never a Pi conversation this
-      // host could restart. The sidebar adds the drawn unavailable marker to this
-      // bare caption, so the label stays one caption and nothing else.
       label: nativeBackend === undefined
         ? (name !== undefined && name.trim().length > 0 ? name : "(unavailable conversation)")
-        : (record.displayName !== undefined && isNativeCaption(record.displayName)
-          ? projectNativeCaptionLabel(record.displayName)
-          : sessionBackendDisplayLabel(nativeBackend)),
+        : sessionBackendDisplayLabel(nativeBackend),
       workspace: record.workspace ?? "",
       agentDir: "",
       lifecycle: "error",
@@ -3847,14 +3799,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * manager row id, so the existing Delete, activation, and settlement guards
    * still act on the real row and its owned resources; only the drawn state is
    * the bounded unavailable placeholder, with a fixed reason rather than any raw
-   * provider or launcher text. The slot keeps its remembered conversation, target,
-   * and caption, so a later restart can try again.
+   * provider or launcher text. The slot keeps its remembered conversation and
+   * target so a later restart can try again.
    */
   function toUnprovedRestoreItem(record: RosterRecord, view: NativeInstanceView): SidebarItem {
     const backend = isNativeCliBackend(view.backend) ? view.backend : undefined;
     return {
       id: view.id,
-      label: view.label,
+      label: backend === undefined ? view.label : sessionBackendDisplayLabel(backend),
       workspace: view.workspace.length > 0 ? view.workspace : record.workspace ?? "",
       agentDir: view.agentDir,
       lifecycle: "error",
@@ -3952,10 +3904,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * identity is never wiped by a missing read. When the row answers without a
    * conversation id, the previously remembered id was positively withdrawn and
    * is forgotten rather than kept stale. Nothing here touches the Pi `sessionId`,
-   * name, or persistence fields. A row's own stored caption is copied to the
-   * slot's display name exactly when the manager reports one, so a Codex startup
-   * title survives a restart like an operator caption; a row without one leaves
-   * the remembered display name alone.
+   * name, or persistence fields, and it does not remember a native row label.
    */
   function syncNativeRestartIdentity(record: RosterRecord, rowId: string): void {
     const owner = manager;
@@ -3963,9 +3912,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     const identity = owner.readNativeConversationIdentity(rowId);
     if (identity === undefined) return;
     if (isNativeCliTargetId(identity.targetId)) record.nativeTargetId = identity.targetId;
-    // The row's own stored caption (an operator caption or a Codex startup title)
-    // is the slot's remembered display name. An uncaptioned row changes nothing.
-    if (identity.caption !== undefined && isNativeCaption(identity.caption)) record.displayName = identity.caption;
     if (identity.conversationId !== undefined && isNativeConversationId(identity.conversationId)) {
       record.nativeConversationId = identity.conversationId;
     } else {
@@ -4250,8 +4196,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           ? { sessionId: record.sessionId } : {}),
         ...(record.workspace !== undefined && isValidRosterWorkspace(record.workspace) ? { workspace: record.workspace } : {}),
         ...(record.name !== undefined && isValidRosterName(record.name) ? { name: record.name } : {}),
-        ...(record.displayName !== undefined && isNativeCaption(record.displayName)
-          ? { displayName: record.displayName } : {}),
         ...(record.persistence !== undefined ? { persistence: record.persistence } : {}),
         ...(record.backend === undefined ? {} : { backend: record.backend }),
         // Owner-private native restart identity, only on a native slot and only
@@ -4280,18 +4224,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
  */
 type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" | "failed" | "deferred";
 
-/** True only when the durable store is known to hold the current state. */
-function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
-  return outcome === "persisted" || outcome === "unchanged";
-}
-
   /**
    * Publish the roster only when it actually changed. A malformed or unwritable
    * store is never overwritten: persistence stays disabled and the bounded
-   * problem is surfaced once instead. The returned outcome says what THIS call
-   * achieved, so an operation that must not imply durability (naming one native
-   * row) can state its own truth instead of reading the one-time warning flags —
-   * which a previous notice, or the Edit form opening, may already have consumed.
+   * problem is surfaced once instead.
    */
   function persistRoster(): RosterPersistOutcome {
     const handle = hostState;
@@ -4346,7 +4282,6 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
           ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
           ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}),
           ...(entry.name !== undefined ? { name: entry.name } : {}),
-          ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
           ...(entry.persistence !== undefined ? { persistence: entry.persistence } : {}),
           ...(entry.backend !== undefined ? { backend: entry.backend } : {}),
           ...(isNativeCliBackend(entry.backend) && entry.nativeTargetId !== undefined
@@ -4482,7 +4417,6 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
             // of the remembered id, never a fallback for a missing identity.
             nativeCliTarget: restoreTargetId,
             nativeResumeConversationId: conversationId,
-            ...(isNativeCaption(entry.displayName) ? { label: entry.displayName } : {}),
           };
         }
         return { entry, createOptions, reason };
@@ -7912,135 +7846,44 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
     return "unknown";
   }
 
-  // --- The ONE native naming core, shared by the local Edit form and a remote owner request. ---
-
-  /**
-   * The closed per-operation outcome of one native HOST ROW NAME on THIS host.
-   *
-   * The two success kinds are the whole point of the core: a caption is applied to
-   * the live row, and it is only REMEMBERED when this host owns a durable slot for
-   * that row AND the roster publication for THIS operation actually took. Reporting
-   * `in-memory` as `durable` would tell an operator a name survives a restart when
-   * nothing established that, and reporting `durable` as `in-memory` would
-   * understate a name that really was stored.
-   */
-  type NativeNameOutcome =
-    | { readonly kind: "durable" }
-    /** Applied to the live row now; NOT established to survive a restart. */
-    | { readonly kind: "in-memory" }
-    | { readonly kind: "refused-row" }
-    | { readonly kind: "refused-not-native" }
-    | { readonly kind: "refused-name" }
-    /** This host's manager exposes no caption seam at all. */
-    | { readonly kind: "refused-unsupported" };
-
-  const NATIVE_NAME_REFUSED_ROW = "That row is no longer here; nothing was renamed";
-  const NATIVE_NAME_REFUSED_NOT_NATIVE
-    = "Only a native session row can be named here; use E on a Pi row to rename its conversation";
-  const NATIVE_NAME_REFUSED_NAME = "The name was not valid; nothing was renamed";
-  const NATIVE_NAME_REFUSED_UNSUPPORTED = "This host cannot name a native row; nothing was renamed";
-
-  /**
-   * Apply one native HOST ROW NAME on THIS host and report the truth about what
-   * happened — the single place both the local `rename-native` route and a remote
-   * owner request go through, so neither keeps its own copy of the caption,
-   * stable-slot, or durability logic.
-   *
-   * The manager replaces that row's ONE display label, and the remembered slot keeps
-   * the same caption so a later unavailable placeholder restores it. Nothing else
-   * acts: no provider is told anything, no Pi conversation rename is attempted, and
-   * no row is started, resumed, adopted, or retargeted. A row that vanished, changed
-   * kind, or carries an invalid caption updates nothing at all, and every refusal is
-   * positively established BEFORE anything mutates.
-   *
-   * A roster publication this host cannot classify (a throw) is reported honestly as
-   * NOT durable rather than as a refusal: the live caption really did change.
-   */
-  function applyNativeDisplayName(rowId: string, name: string): NativeNameOutcome {
-    const owner = manager;
-    if (owner === undefined || shutdownRequested) return { kind: "refused-row" };
-    const row = views.find((candidate) => candidate.id === rowId);
-    if (row === undefined) return { kind: "refused-row" };
-    if (!isNativeCliBackend(row.backend)) return { kind: "refused-not-native" };
-    if (!isNativeDisplayName(name)) return { kind: "refused-name" };
-    if (typeof owner.setNativeDisplayName !== "function") return { kind: "refused-unsupported" };
-    const applied = owner.setNativeDisplayName(rowId, name);
-    if (applied === "no-row") return { kind: "refused-row" };
-    if (applied === "not-native") return { kind: "refused-not-native" };
-    if (applied === "invalid-name") return { kind: "refused-name" };
-    // Remember the caption on the row's own durable slot, so a host restart
-    // restores it onto the unavailable placeholder. A row with no remembered slot
-    // yet keeps its live caption; nothing is guessed into a new slot.
-    const namedSlot = roster.getLocal(durableSlotForRow(rowId));
-    if (namedSlot !== undefined) namedSlot.displayName = name;
-    let persisted: RosterPersistOutcome = "failed";
-    try {
-      persisted = syncRosterAndSchedule();
-    } catch {
-      persisted = "failed";
-    }
-    if (namedSlot === undefined || !rosterStateIsDurable(persisted)) return { kind: "in-memory" };
-    return { kind: "durable" };
-  }
-
-  /**
-   * The ONE owner-side native HOST ROW NAME provider.
-   *
-   * It names THIS host's exact run, one exact row of that run, the native backend
-   * the requester last observed on that row, and the bounded replacement caption.
-   * Nothing here is a Pi conversation rename: no native tuple is accepted, no
-   * provider is contacted, and nothing belonging to the requester is touched. The
-   * request is resolved ONLY against this owner's authoritative inventory, read
-   * before the write for the exact run and row, and the minimal re-proof is checked
-   * immediately before the caption is applied — after every callout above — so a
-   * Revoke, a replaced grant, or a retired channel that landed after admission never
-   * renames anything.
-   *
-   * The reported facts carry this host's own per-operation persistence truth: a
-   * caption the owner applied but could not establish as durable is honestly
-   * `renamed-in-memory`, and a result this host cannot classify after the write was
-   * addressed is `unknown`, never a confident refusal.
-   */
-  function renameNativeOwnedSession(
-    request: OwnerNativeRenameRequest,
+  /** Peer and local Codex Edit share the owner's exact, single-use provider admission. */
+  async function renameCodexOwnedSession(
+    request: OwnerCodexRenameRequest,
     stillAuthorized: () => boolean,
-  ): Promise<OwnerNativeRenameFacts> {
-    const fail = (facts: OwnerNativeRenameFacts): Promise<OwnerNativeRenameFacts> =>
-      Promise.resolve(facts);
+  ): Promise<OwnerCodexRenameFacts> {
     const owner = manager;
-    if (owner === undefined || shutdownRequested) return fail({ kind: "refused" });
-    let before: OwningHostInventorySnapshot | undefined;
-    try { before = hostService.readInventorySnapshot(); } catch { return fail({ kind: "unknown" }); }
-    if (before === undefined) return fail({ kind: "unknown" });
-    if (before.hostRunId !== request.hostRunId) return fail({ kind: "refused" });
-    const row = before.rows.find((candidate) => candidate.id === request.rowId);
-    if (row === undefined) return fail({ kind: "refused" });
-    // The requester's observed backend is a fence: a row that now records another
-    // backend (or none) is never captioned by a stale request, and no backend is
-    // ever inferred here from a label or a missing status.
-    if (row.backend !== request.backend) return fail({ kind: "refused" });
-    if (!isNativeCliBackend(request.backend) || !isNativeDisplayName(request.name)) {
-      return fail({ kind: "refused" });
-    }
-    let authorized = false;
-    try { authorized = stillAuthorized() === true; } catch { /* No admission authority. */ }
-    if (!authorized || shutdownRequested || manager !== owner) return fail({ kind: "refused" });
-    const outcome = applyNativeDisplayName(request.rowId, request.name);
-    if (shutdownRequested || manager !== owner) {
-      // The caption may already be applied on a row this host still owns while this
-      // host can no longer classify the result: that is unobservable, not a positive
-      // establishment that nothing changed.
-      return outcome.kind === "durable" || outcome.kind === "in-memory"
-        ? fail({ kind: "unknown" })
-        : fail({ kind: "refused" });
-    }
-    switch (outcome.kind) {
-      case "durable": return fail({ kind: "renamed-durable" });
-      case "in-memory": return fail({ kind: "renamed-in-memory" });
-      case "refused-row":
-      case "refused-not-native":
-      case "refused-name":
-      case "refused-unsupported": return fail({ kind: "refused" });
+    if (typeof owner?.openOwnedCodexNameEdit !== "function"
+      || typeof owner.submitOwnedCodexNameEdit !== "function"
+      || !isOwnerCodexRenameRequest(request)) return { kind: "refused" };
+    const ownerCurrent = (): boolean => !shutdownRequested && manager === owner;
+    const authorized = (): boolean => {
+      try { return ownerCurrent() && stillAuthorized() === true && ownerCurrent(); }
+      catch { return false; }
+    };
+    if (!authorized()) return { kind: "refused" };
+    const selectionCurrent = (snapshot: OwningHostInventorySnapshot): boolean =>
+      snapshot.hostRunId === request.hostRunId
+      && isOwnerCodexRenameRowStillCurrent(snapshot.rows.find((row) => row.id === request.rowId), request);
+    let admission: NativeCodexNameEdit | undefined;
+    try {
+      const snapshot = hostService.readInventorySnapshot();
+      if (snapshot === undefined) return { kind: "unknown" };
+      if (!selectionCurrent(snapshot) || !authorized()) return { kind: "refused" };
+      admission = owner.openOwnedCodexNameEdit(request.rowId, request.nativeNameSelection);
+    } catch { return { kind: "refused" }; } // No provider mutation has been invoked.
+    if (admission === undefined || !authorized()) return { kind: "refused" };
+    try {
+      // The manager re-proves its own selection and calls this live peer guard
+      // at the actual provider write edge, not just on entry to Main.
+      const result = await owner.submitOwnedCodexNameEdit(admission, request.name, authorized);
+      const settledAuthorized = authorized();
+      if (result === "refused") return { kind: "refused" }; // Positively not sent.
+      if (!settledAuthorized || result !== "renamed") return { kind: "unknown" };
+      const after = hostService.readInventorySnapshot();
+      return after !== undefined && selectionCurrent(after) && authorized()
+        ? { kind: "renamed" } : { kind: "unknown" };
+    } catch {
+      return { kind: "unknown" };
     }
   }
 
@@ -8553,38 +8396,39 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
     scheduleRedraw();
   }
 
-  /**
-   * One deliberate `E` on a remote card whose OWNER row is a native CLI row.
-   *
-   * It mirrors {@link openRemoteNameEdit} with the row's observed BACKEND in place
-   * of the native conversation tuple: Main independently proves the exact written
-   * highlight, then the sidebar opens the SAME shared Edit form on a typed native
-   * target. A Pi rename is never substituted, no tuple is invented, and a row that
-   * the current observation no longer describes as that backend opens nothing.
-   */
+  /** Prove the written highlight before opening Codex Edit or read-only Claude Edit. */
   function openRemoteNativeNameEdit(
     action: Extract<SidebarAction, { type: "edit-remote-native" }>,
   ): void {
-    if (sidebar === undefined) return;
-    const shown = displayedMousePresentation?.sidebar.remoteNativeEdit;
-    const latest = latestMousePresentation?.sidebar.remoteNativeEdit;
-    if (shown === undefined || !sameRemoteNativeEditRow(shown, latest)
+    if (sidebar === undefined || shutdownRequested || externalEditorActive || !terminal || !terminalStarted) return;
+    const written = displayedMousePresentation;
+    const latest = latestMousePresentation;
+    const shown = written?.sidebar.remoteNativeEdit;
+    if (shown === undefined || !sameRemoteNativeEditRow(shown, latest?.sidebar.remoteNativeEdit)
+      || written?.remoteCloseEpoch !== remoteCloseHighlightEpoch || latest?.remoteCloseEpoch !== remoteCloseHighlightEpoch
+      || written.layout.cols !== clampDimension(terminal.columns, 80)
+      || written.layout.rows !== clampDimension(terminal.rows, 24)
       || shown.hostId !== action.hostId || shown.hostRunId !== action.hostRunId
-      || shown.rowId !== action.rowId || shown.backend !== action.backend) {
+      || shown.rowId !== action.rowId || shown.backend !== action.backend
+      || shown.nativeNameSelection !== action.nativeNameSelection) {
       sidebar.showError(REMOTE_NATIVE_NAME_NOT_DRAWN_NOTICE);
       scheduleRedraw();
       return;
     }
     const host = peerUiSnapshot?.hosts?.find((candidate) => candidate.id === action.hostId);
     const row = host?.roster.rows?.find((candidate) => candidate.id === action.rowId);
-    if (host?.state !== "connected" || host.nativeNameSupported !== true
+    if (host?.state !== "connected"
       || host.roster.state !== "current" || host.roster.hostRunId !== action.hostRunId
       || row?.backend !== action.backend
+      || (action.backend === "codex" && (host.nativeNameSupported !== true
+        || action.nativeNameSelection === undefined
+        || !isOwnerCodexRenameRowStillCurrent(row, { backend: action.backend, nativeNameSelection: action.nativeNameSelection })))
       || !sidebar.openRemoteNativeEdit({
         hostId: action.hostId,
         hostRunId: action.hostRunId,
         rowId: action.rowId,
         backend: action.backend,
+        ...(shown.nativeNameSelection === undefined ? {} : { nativeNameSelection: shown.nativeNameSelection }),
         currentName: row.label,
       })) {
       sidebar.showError(REMOTE_EDIT_TARGET_CHANGED_NOTICE);
@@ -8593,109 +8437,74 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
     scheduleRedraw();
   }
 
-  /** The fixed, truthful notice for one settled owner HOST ROW NAME result. */
-  function remoteNativeRenameNotice(result: PeerNativeRenameResult): string {
+  function remoteCodexRenameNotice(result: PeerCodexRenameResult): string {
     if (result.kind === "not-sent") {
       if (result.reason === "capability-unsupported") return REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE;
       if (result.reason === "busy" || result.reason === "limit") {
-        return "A remote row name is already pending or unavailable; nothing was sent";
+        return "Remote Codex rename busy or unavailable; nothing sent";
       }
-      return "Remote row naming was refused before sending; reopen Edit from the current row";
+      return "Codex rename not sent; reopen Edit from the current row";
     }
-    if (result.kind === "owner-result" && isOwnerNativeRenameFacts(result.facts)) {
-      switch (result.facts.kind) {
-        case "renamed-durable":
-          // Handled by the caller; a durable fact never reaches this notice.
-          return "The host named that session row";
-        case "renamed-in-memory":
-          // Truthful and never upgraded: the owner applied the caption but did NOT
-          // establish that it survives a restart, and this side says exactly that.
-          return "Named on the host, but the host could not confirm it was saved";
-        case "refused":
-          return "The owner refused this row name; nothing was renamed";
-        case "unknown":
-          return "UNCERTAIN: the host may have renamed that row; verify its current name before retrying";
-      }
+    if (result.kind === "owner-result" && isOwnerCodexRenameFacts(result.facts)) {
+      if (result.facts.kind === "refused") return "Owner refused Codex rename; nothing changed for this request";
+      if (result.facts.kind === "renamed") return "Codex confirmed the rename; verify the current row";
     }
-    return "UNCERTAIN: the host may have renamed that row; verify its current name before retrying";
+    return "UNCERTAIN: Codex rename unconfirmed. Check the name before retrying";
   }
 
-  /**
-   * Submit ONE frozen native HOST ROW NAME to the coordinator's existing rename
-   * controller. It reuses the Pi remote rename's written-frame, single-consume,
-   * last-instant-proof, and no-replay fences, and it is TYPED: only a native Edit
-   * frame can authorize it, so a Pi rename frame never becomes a caption and this
-   * side never invents a conversation tuple for a native row. Nothing is retried,
-   * replayed, cancelled, or retargeted, and no local caption is edited optimistically
-   * — the owner's next complete roster observation is the only thing that can carry
-   * a renamed row.
-   */
-  function launchRemoteNativeRename(
-    action: Extract<SidebarAction, { type: "rename-native-remote" }>,
+  /** Submit once from the written Codex frame; only ordinary observation updates the row. */
+  function launchRemoteCodexRename(
+    action: Extract<SidebarAction, { type: "rename-codex-remote" }>,
   ): void {
     const activeSidebar = sidebar;
     if (activeSidebar === undefined || shutdownRequested) return;
     if (action.renderToken <= consumedRemoteRenameToken) return; // No duplicate send or draft mutation.
     const frame = editFormFrame;
-    if (frame === undefined || frame.kind !== "native" || !frame.settled
+    if (frame === undefined || frame.kind !== "codex" || !frame.settled
       || frame.renderToken !== action.renderToken
       || frame.formGeneration !== action.formGeneration || frame.hostId !== action.hostId
       || frame.hostRunId !== action.hostRunId || frame.rowId !== action.rowId
-      || frame.backend !== action.backend || frame.name !== action.name
+      || frame.backend !== action.backend || frame.nativeNameSelection !== action.nativeNameSelection || frame.name !== action.name
       || !isCurrentEditFormFrame(frame)
-      || !activeSidebar.renameNativeOnPeerStillCurrent(action)) {
+      || !activeSidebar.renameCodexOnPeerStillCurrent(action)) {
       activeSidebar.failRename(action.requestId, REMOTE_EDIT_UNWRITTEN_NOTICE);
       scheduleRedraw();
       return;
     }
     consumedRemoteRenameToken = action.renderToken;
     editFormFrame = undefined;
-    let controller: Partial<PeerCoordinatorWithRename>["ownerRename"];
-    try { controller = (peerCoordinator as Partial<PeerCoordinatorWithRename> | undefined)?.ownerRename; }
-    catch { controller = undefined; }
-    if (controller === undefined) {
-      activeSidebar.failRename(action.requestId, REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE);
-      scheduleRedraw();
-      return;
-    }
-    const renameNative = typeof controller.renameNativeSession === "function"
-      ? controller.renameNativeSession.bind(controller)
-      : undefined;
-    if (renameNative === undefined) {
-      // This side's coordinator never learned the native name lane. The request is
-      // refused here and NEVER answered by the Pi conversation rename.
+    let renameCodex: NonNullable<Partial<PeerCoordinatorWithRename>["ownerRename"]>["renameCodexSession"];
+    try {
+      const controller = (peerCoordinator as Partial<PeerCoordinatorWithRename> | undefined)?.ownerRename;
+      const rename = controller?.renameCodexSession;
+      if (typeof rename === "function") renameCodex = rename.bind(controller);
+    } catch { /* No supported Codex rename controller. */ }
+    if (typeof renameCodex !== "function") {
       activeSidebar.failRename(action.requestId, REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE);
       scheduleRedraw();
       return;
     }
     const stillCurrent = (): boolean => isCurrentEditFormFrame(frame) && activeSidebar === sidebar
-      && activeSidebar.renameNativeOnPeerStillCurrent(action);
+      && activeSidebar.renameCodexOnPeerStillCurrent(action);
     void (async () => {
-      let result: PeerNativeRenameResult;
+      let result: PeerCodexRenameResult;
       try {
-        result = await renameNative({
+        result = await renameCodex({
           hostId: action.hostId,
           hostRunId: action.hostRunId,
           rowId: action.rowId,
           backend: action.backend,
+          nativeNameSelection: action.nativeNameSelection,
           name: action.name,
         }, { stillCurrent });
       } catch { result = { kind: "unknown" }; }
       if (shutdownRequested || sidebar !== activeSidebar) return;
-      // This side never claims a saved caption from its own cache: a durable owner
-      // fact closes the form, an in-memory fact closes it with the honest "not
-      // confirmed saved" notice, and anything else leaves the draft for the
-      // operator. In every case the caption itself arrives only with the owner's
-      // next complete roster observation.
-      const durable = result.kind === "owner-result" && isOwnerNativeRenameFacts(result.facts)
-        ? result.facts.kind : "";
-      if ((durable === "renamed-durable" || durable === "renamed-in-memory")
-        && activeSidebar.renameNativeOnPeerStillCurrent(action)) {
+      if (result.kind === "owner-result" && isOwnerCodexRenameFacts(result.facts)
+        && result.facts.kind === "renamed" && stillCurrent()) {
         activeSidebar.completeRename(action.requestId, "renamed");
-        if (durable === "renamed-in-memory") activeSidebar.showError(remoteNativeRenameNotice(result));
       } else {
         // requestId alone owns error delivery; a later form ignores this entirely.
-        activeSidebar.failRename(action.requestId, remoteNativeRenameNotice(result));
+        activeSidebar.failRename(action.requestId, remoteCodexRenameNotice(result));
       }
       reconcileLayout(true);
       scheduleRedraw();
@@ -10008,9 +9817,49 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
       case "rename-remote":
         launchRemoteRename(action);
         return;
-      case "rename-native-remote":
-        launchRemoteNativeRename(action);
+      case "rename-codex-remote":
+        launchRemoteCodexRename(action);
         return;
+      case "edit-owned-codex": {
+        const owner = manager;
+        const editor = sidebar;
+        if (!editor) return;
+        let admission: NativeCodexNameEdit | undefined;
+        if (views.some((row) => row.id === action.id && row.backend === "codex")
+          && typeof owner?.openOwnedCodexNameEdit === "function"
+          && typeof owner.submitOwnedCodexNameEdit === "function") {
+          // Pin the exact provider selection on this E press. Do not reopen or
+          // infer it later from the row id, displayed label, or current selection.
+          try { admission = owner.openOwnedCodexNameEdit(action.id); } catch { /* unavailable */ }
+        }
+        if (admission === undefined || !editor.openOwnedCodexEdit(action.id, admission)) {
+          editor.showError("Codex name unavailable; nothing was sent");
+        }
+        reconcileLayout(true);
+        return;
+      }
+      case "rename-owned-codex": {
+        const owner = manager;
+        const editor = sidebar;
+        if (!editor) return;
+        const admission = editor.takeOwnedCodexNameAdmission(action.requestId);
+        if (admission === undefined) return; // Not this form's first handoff.
+        const settle = (result: NativeCodexNameEditResult): void => {
+          if (shutdownRequested || sidebar !== editor) return;
+          // Only the ordinary manager onChange path publishes the observed label.
+          if (editor.settleOwnedCodexRename(action.requestId, result)) reconcileLayout(true);
+        };
+        if (typeof owner?.submitOwnedCodexNameEdit !== "function") {
+          settle("refused");
+          return;
+        }
+        try {
+          void owner.submitOwnedCodexNameEdit(admission, action.name).then(settle, () => settle("unconfirmed"));
+        } catch {
+          settle("unconfirmed");
+        }
+        return;
+      }
       case "edit": {
         if (!sidebar) return;
         const row = views.find((candidate) => candidate.id === action.id);
@@ -10051,51 +9900,6 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
             scheduleRedraw();
           },
         );
-        return;
-      }
-      case "rename-native": {
-        // A host-side CAPTION of one native row, through the ONE naming core this
-        // host also uses for a remote owner request. Nothing else acts: no provider
-        // is told anything, no Pi conversation rename is attempted, and no row is
-        // started, resumed, adopted, or retargeted. A row that vanished, changed
-        // kind, or carries an invalid caption updates nothing at all.
-        if (!manager || !sidebar) return;
-        const outcome = applyNativeDisplayName(action.id, action.name);
-        if (outcome.kind === "refused-row") {
-          sidebar.failRename(action.requestId, NATIVE_NAME_REFUSED_ROW);
-          scheduleRedraw();
-          return;
-        }
-        if (outcome.kind === "refused-not-native") {
-          sidebar.failRename(action.requestId, NATIVE_NAME_REFUSED_NOT_NATIVE);
-          scheduleRedraw();
-          return;
-        }
-        if (outcome.kind === "refused-name") {
-          sidebar.failRename(action.requestId, NATIVE_NAME_REFUSED_NAME);
-          scheduleRedraw();
-          return;
-        }
-        if (outcome.kind === "refused-unsupported") {
-          // No caption seam on this host's manager: nothing is renamed, and no
-          // other path (a Pi conversation rename above all) is substituted.
-          sidebar.failRename(action.requestId, NATIVE_NAME_REFUSED_UNSUPPORTED);
-          scheduleRedraw();
-          return;
-        }
-        sidebar.completeRename(action.requestId, "renamed");
-        reconcileLayout(true);
-        // The caption is applied to the live row either way. It is only
-        // REMEMBERED when this host owns a durable slot for the row AND the
-        // roster publication for this operation actually took, and that is what
-        // the operator is told. The roster's own one-time warning flags are not
-        // consulted here: opening the Edit form clears a standing notice,
-        // `completeRename` clears it again, and a flag set by an earlier failure
-        // stays set, so none of them says whether THIS name survived.
-        if (outcome.kind !== "durable") {
-          sidebar.showError(NATIVE_NAME_NOT_DURABLE_MESSAGE);
-          scheduleRedraw();
-        }
         return;
       }
       case "remove": {
@@ -10407,6 +10211,7 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
     sidebar?.invalidateCreateFormPresentation();
     editFormFrame = undefined;
     sidebar?.invalidateEditFormPresentation();
+    sidebar?.discardOwnedCodexNameAdmission();
     // An open LOCAL review settings never survives teardown: its unsaved draft
     // is discarded and its outstanding screens/edits settle as cancels (#653).
     try { sidebar?.cancelReviewSettings(); } catch { /* teardown continues */ }
@@ -11004,10 +10809,11 @@ function rosterStateIsDurable(outcome: RosterPersistOutcome): boolean {
     const nativeHookRegistrar = nativeHookRegistrarOf(broker);
     // The observer factory is this host's own: with the owned route on, a Codex run
     // still starts as the exact legacy hook source and only upgrades when the
-    // manager hands THAT run its own owned-backend capability. Claude rows and every
-    // host without the opt-in get the unchanged legacy factory behavior.
+    // manager hands THAT run its own owned-backend capability. Managed Claude
+    // enables the separate statusLine title channel, not transcript titles.
     const nativeStatusObserverFactory = createNativeStatusObserverFactory({
       ownedCodexBackend: OWNED_NATIVE_CODEX_BACKEND,
+      claudeStatusLine: true,
     });
     // The owned backend provider is the composite: the production owned launcher
     // (this host's one exact owned-process authority) fronted by the private TUI

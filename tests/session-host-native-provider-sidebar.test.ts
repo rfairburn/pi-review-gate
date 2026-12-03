@@ -854,7 +854,7 @@ test("known idle Claude and Codex rows keep Ready beside truthful background cou
     "both known-idle native rows keep the existing Ready activity line");
 });
 
-test("rename, exited resume, and unavailable activation all refuse a native row without a Pi path", () => {
+test("read-only Claude Edit, exited resume refusal, and unavailable activation never use the Pi path", () => {
   const harness = rosterWith([
     NATIVE_ITEM,
     { ...NATIVE_ITEM, id: "native-2", label: "Codex", backend: "codex", lifecycle: "exited", hasLiveProcess: false },
@@ -885,20 +885,19 @@ test("rename, exited resume, and unavailable activation all refuse a native row 
   harness.send(UP); // -> native-1 (alive)
   assert.equal(harness.controller.selectedId, "native-1");
   harness.send("e");
-  // E on a native row opens the host-side naming editor: no Pi rename/edit intent
-  // is emitted, and nothing is sent until the operator submits a name.
-  assert.deepEqual(harness.focusedActions(), [], "a native row emits no Pi rename/edit request");
-  assert.equal(harness.controller.focus, "form", "the existing Edit form owns the native row's name");
+  // E on a local Claude row opens Edit for display only, without any action.
+  assert.deepEqual(harness.focusedActions(), [], "Claude Edit emits no request");
+  assert.equal(harness.controller.focus, "form", "the existing Edit form displays the Claude row's name");
   harness.send(ESC);
   assert.equal(harness.controller.focus, "sidebar");
-  assert.deepEqual(harness.focusedActions(), [], "cancelling the naming editor emits nothing");
+  assert.deepEqual(harness.focusedActions(), [], "closing read-only Edit emits nothing");
   void rosterText(harness); // the roster must be drawn whole again before a row key acts
   harness.send(ENTER);
   assert.deepEqual(harness.focusedActions().at(-1), { type: "select", id: "native-1" },
     "selecting a live native row stays the ordinary select");
 });
 
-test("E on a remembered native placeholder refuses instead of captioning a stale slot", () => {
+test("E on a remembered native placeholder refuses to open Edit", () => {
   const harness = rosterWith([
     { ...NATIVE_ITEM, id: "native-3", lifecycle: "error", hasLiveProcess: false, unavailable: true,
       activity: ["This remembered Claude session has no known conversation; it was not restarted"] },
@@ -908,7 +907,7 @@ test("E on a remembered native placeholder refuses instead of captioning a stale
   harness.send(UP); // -> the unavailable placeholder
   assert.equal(harness.controller.selectedId, "native-3");
   harness.send("e");
-  assert.deepEqual(harness.focusedActions(), [], "a placeholder owns no row to caption");
+  assert.deepEqual(harness.focusedActions(), [], "a placeholder owns no live session to name");
   assert.equal(harness.controller.focus, "sidebar", "no editor opens on a stale slot");
   assert.ok(drawnNotice(
     harness.controller.render(40, 30).lines.map((line) => line.replace(SGR_PATTERN, "")),

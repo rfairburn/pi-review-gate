@@ -8,7 +8,6 @@ import test from "node:test";
 import {
   InstanceManager,
   isNativeViewerNativeCliInputSource,
-  MAX_LABEL_CHARS,
   MAX_NATIVE_CLI_TARGET_CHARS as MANAGER_MAX_NATIVE_CLI_TARGET_CHARS,
   type CreateInstanceOptions,
   type InstancePty,
@@ -29,7 +28,6 @@ import {
 import { SESSION_HOST_STARTUP_REQUEST_ENV, SESSION_HOST_TITLE_COLUMNS_ENV } from "../src/session-host/startup-request";
 import {
   MAX_NATIVE_CLI_TARGET_CHARS,
-  MAX_NATIVE_DISPLAY_NAME_CHARS,
   sessionBackendDisplayLabel,
   type NativeCliBackend,
 } from "../src/session-host/session-backend";
@@ -703,13 +701,13 @@ test("unsupported Pi inputs, an unknown backend, and a host without a provider a
     const refusals: CreateInstanceOptions[] = [
       { workspace: harness.workspace, backend: "claude", savedSession: admission },
       // A native startup request is admitted since #493 (see the native spawn tests),
-      // but never combined with a resume or a separate caption.
+      // but never combined with a resume or a separate label.
       {
         workspace: harness.workspace, backend: "claude", nativeCliTarget: "claude",
         nativeResumeConversationId: "0190a5c8-2b4e-7f00-8a00-000000000001",
         initialRequest: { title: "t", prompt: "do the thing" },
       },
-      { workspace: harness.workspace, backend: "codex", label: "caption", initialRequest: { title: "t", prompt: "do the thing" } },
+      { workspace: harness.workspace, backend: "codex", label: "separate", initialRequest: { title: "t", prompt: "do the thing" } },
       { workspace: harness.workspace, backend: "codex", profile: join(harness.root, "legacy-profile") },
       { workspace: harness.workspace, backend: "kittens" as never },
       { workspace: harness.workspace, backend: "" as never },
@@ -1004,68 +1002,6 @@ test("a native workspace that is a file or does not exist is refused before the 
       assert.equal(viewOf(harness.manager, id).lifecycle, "error",
         `${label}: the row reports the bounded launch error and nothing else`);
     }
-    await harness.manager.dispose();
-  } finally {
-    rmSync(harness.root, { recursive: true, force: true });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// One native row's host-side display name: the operator's caption of THIS
-// host's row. It replaces the row's single existing label field, is validated
-// before anything changes, and is never a provider conversation identity.
-// ---------------------------------------------------------------------------
-
-test("a native row's display name replaces its one label field and never invents a second identity", async () => {
-  const harness = makeNativeHarness("display-name");
-  try {
-    const nativeId = await withTimeout(
-      harness.manager.create({ workspace: harness.workspace, backend: "claude" }),
-      5000,
-      "native create",
-    );
-    const providerLabel = sessionBackendDisplayLabel("claude");
-    assert.equal(viewOf(harness.manager, nativeId).label, providerLabel,
-      "the stable provider label is in charge until the operator names the row");
-
-    assert.equal(harness.manager.setNativeDisplayName(nativeId, "Fleet work"), "set");
-    const named = viewOf(harness.manager, nativeId);
-    assert.equal(named.label, "Fleet work", "the name travels in the label field the host already transmits");
-    assert.equal(Object.hasOwn(named, "nativeDisplayName"), false,
-      "no second name field is invented beside the existing label");
-    assert.equal(named.backend, "claude", "the row's backend identity is untouched by a caption");
-    assert.equal(named.nativeSession, null, "a caption never becomes or reveals a conversation identity");
-    assert.equal(harness.manager.setNativeDisplayName(nativeId, "Fleet work"), "unchanged");
-    assert.equal(harness.manager.setNativeDisplayName(nativeId, "Fleet work 2"), "set");
-    assert.equal(viewOf(harness.manager, nativeId).label, "Fleet work 2", "a later name replaces the earlier one");
-
-    // Every rejected caption leaves the row exactly as it was: nothing is
-    // truncated, coerced, or partially applied.
-    const before = viewOf(harness.manager, nativeId).label;
-    for (const [label, bad] of [
-      ["empty", ""],
-      ["whitespace only", "   "],
-      ["surrounding whitespace", " Fleet "],
-      ["one line break", "fleet\nwork"],
-      ["a control character", "fleet\u0007work"],
-      ["a C1 control character", "fleet\u0085work"],
-      ["one character past the bound", "x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS + 1)],
-    ] as const) {
-      assert.equal(harness.manager.setNativeDisplayName(nativeId, bad), "invalid-name", `${label} is refused`);
-      assert.equal(viewOf(harness.manager, nativeId).label, before, `${label}: the row's label is untouched`);
-    }
-    assert.equal(harness.manager.setNativeDisplayName(nativeId, "x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS)), "set",
-      "the bound itself is admissible");
-    assert.equal(MAX_NATIVE_DISPLAY_NAME_CHARS, MAX_LABEL_CHARS,
-      "the caption bound is the row-label bound the manager already enforces, so no accepted name is refused downstream");
-
-    // Unknown rows own no caption, and a Pi row is never captioned here: its name
-    // belongs to the authenticated Pi rename path alone.
-    assert.equal(harness.manager.setNativeDisplayName(randomUUID(), "ghost"), "no-row");
-    const piId = await withTimeout(harness.manager.create({ workspace: harness.workspace2 }), 5000, "Pi create");
-    const piLabel = viewOf(harness.manager, piId).label;
-    assert.equal(harness.manager.setNativeDisplayName(piId, "not my caption"), "not-native");
-    assert.equal(viewOf(harness.manager, piId).label, piLabel, "the Pi row's label is untouched");
     await harness.manager.dispose();
   } finally {
     rmSync(harness.root, { recursive: true, force: true });

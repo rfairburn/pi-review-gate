@@ -36,7 +36,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import test, { afterEach } from "node:test";
 
 import {
@@ -56,7 +57,7 @@ import {
   type NativeInstanceView,
   type StatusRegistrar,
 } from "../src/session-host/instances";
-import { createNativeStatusObserver } from "../src/session-host/native-observer-factory";
+import { createNativeStatusObserver, createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
 import type {
   NativeHookArtifactCleanup,
   NativeHookArtifactLease,
@@ -64,6 +65,7 @@ import type {
 import {
   NATIVE_HOOK_BOOTSTRAP_ENV,
   encodeNativeHookBootstrapEnv,
+  nativeHookMonotonicMs,
   type NativeHookBootstrap,
 } from "../src/session-host/native-hook-protocol";
 import { runNativeHookRelay, type NativeHookRelayOutcome } from "../src/session-host/native-hook-relay";
@@ -233,7 +235,7 @@ interface Harness {
   dispose(): Promise<void>;
 }
 
-async function makeHarness(): Promise<Harness> {
+async function makeHarness(claudeStatusLine = false): Promise<Harness> {
   const root = makeOwnedRoot();
   const { packageRoot, piExecutable, home, agentDir } = makePackageFixture(root);
   const workspace = join(root, "workspace");
@@ -279,6 +281,7 @@ async function makeHarness(): Promise<Harness> {
             route: backend === "claude" ? "claude-settings-file" as const : "codex-session-start" as const,
             args: ["--hooks-file", lease.root],
             environment: { [NATIVE_HOOK_BOOTSTRAP_ENV]: "<prepared-by-this-launch>" },
+            ...(request.nativeHook?.claudeStatusLine === true ? { claudeStatusLinePrepared: true as const } : {}),
             lease,
           },
         }),
@@ -295,7 +298,9 @@ async function makeHarness(): Promise<Harness> {
     nativeCliLaunch: provider,
     // The two optional owner-side seams, exactly as a hosting Main supplies them.
     nativeHookRegistrar: broker,
-    nativeStatusObserverFactory: createNativeStatusObserver,
+    nativeStatusObserverFactory: claudeStatusLine
+      ? createNativeStatusObserverFactory({ claudeStatusLine: true })
+      : createNativeStatusObserver,
     onChange: (id) => {
       const view = manager.list().find((candidate) => candidate.id === id);
       if (view === undefined) return;
@@ -452,6 +457,158 @@ const claudeQueuedTaskCompletionRow = (sessionId: string, taskId: string): strin
     "</task-notification>",
   ].join("\n"),
 })}\n`;
+
+test("managed Claude uses only the statusLine name for the proved restored visit, including delivery before proof", async () => {
+  const harness = await makeHarness(true);
+  const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const titleRow = (sessionId: string, customTitle: string) => `${JSON.stringify({ type: "custom-title", sessionId, customTitle })}\n`;
+  try {
+    const id = await harness.manager.create({ workspace: harness.workspace, backend: "claude", nativeResumeConversationId: a });
+    assert.equal(harness.providerRequests[0]?.request.nativeHook?.claudeStatusLine, true);
+    const bootstrap = bootstrapOf(harness);
+    const transcript = transcriptFile(harness, "title-a.jsonl");
+    const otherTranscript = transcriptFile(harness, "title-b.jsonl");
+    appendFileSync(transcript, titleRow(a, "Private transcript title"));
+    const env = { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodeNativeHookBootstrapEnv(bootstrap) };
+    const statusLine = (sessionId: string, name?: string) => runNativeHookRelay({
+      claudeStatusLine: true, env, stdin: Readable.from([JSON.stringify({
+        session_id: sessionId, session_name: name, transcript_path: transcript, prompt: SECRET_PROMPT,
+      })]),
+    });
+    const restore = (path: string, sessionId: string) => claudeHook(path, sessionId, "SessionStart", {
+      source: "resume", cwd: harness.workspace,
+    });
+    const orderedBootstrap = { ...bootstrap, claudeStatusLineOrdering: true as const };
+    const orderedEnv = { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodeNativeHookBootstrapEnv(orderedBootstrap) };
+    const holdRelay = (claudeStatusLine: boolean, ordered = false) => {
+      const stdin = new PassThrough();
+      const outcome = runNativeHookRelay({ claudeStatusLine, env: ordered ? orderedEnv : env, stdin });
+      return { finish: (record: object) => { stdin.end(JSON.stringify(record)); return outcome; } };
+    };
+    const advanceClock = async () => {
+      const floor = nativeHookMonotonicMs();
+      while (nativeHookMonotonicMs() <= floor) await delay(1);
+    };
+
+    // A callback which cannot be attributed to the expected restore earns no title.
+    assert.equal((await statusLine(b, "Foreign title")).status, "accepted");
+    await harness.relay(bootstrap, restore(otherTranscript, b));
+    assert.equal(harness.view(id).label, "Claude");
+
+    // The callback starts and finishes before the proving relay even begins.
+    assert.equal((await statusLine(a, "Provider restored title")).status, "accepted");
+    assert.equal(harness.view(id).label, "Claude", "statusLine cannot prove identity on its own");
+    await advanceClock();
+    const delayedRestoreTitle = holdRelay(true);
+    await advanceClock();
+    assert.equal((await harness.relay(bootstrap, restore(transcript, a))).status, "accepted");
+    assert.equal(harness.view(id).label, "Provider restored title");
+    assert.equal((await delayedRestoreTitle.finish({ session_id: a, session_name: "Restored title delivered late" })).status, "accepted");
+    assert.equal(harness.view(id).label, "Restored title delivered late");
+    assert.deepEqual(harness.manager.readNativeConversationIdentity(id), { targetId: "claude", conversationId: a });
+    const beforeBadCallback = harness.view(id);
+    assert.equal((await statusLine(a, "Invalid\nname")).status, "error");
+    assert.deepEqual(harness.view(id), beforeBadCallback, "invalid statusLine metadata neither withdraws identity nor makes a status gap");
+
+    const earlierA = holdRelay(true);
+    await advanceClock();
+    // The fixture has no MCP lane. Hold an independently stamped delivery from
+    // the first A visit until after the second A visit has been proved and named.
+    const staleEndA = holdRelay(false, true);
+    const delayedEndA = holdRelay(false);
+    await advanceClock();
+    const delayedStartB = holdRelay(false);
+    await advanceClock();
+    assert.equal((await statusLine(b, "Provider B title")).status, "accepted");
+    assert.equal(harness.view(id).label, "Restored title delivered late", "the successor title does not move identity");
+    assert.equal((await delayedEndA.finish(claudeHook(transcript, a, "SessionEnd", { reason: "resume" }))).status, "accepted");
+    assert.equal(harness.view(id).label, "Claude", "the old root ended; the successor is not yet proved");
+    assert.equal((await delayedStartB.finish(restore(otherTranscript, b))).status, "accepted");
+    assert.equal(harness.view(id).label, "Provider B title", "a delayed end cannot erase a newer staged title for the proved successor");
+    await advanceClock();
+    await statusLine(a, "Not the live root");
+    assert.equal(harness.view(id).label, "Provider B title");
+
+    await advanceClock();
+    assert.equal((await harness.relay(orderedBootstrap, restore(transcript, a))).status, "accepted");
+    assert.equal(harness.view(id).label, "Claude", "no title carried from the previous A visit");
+    await advanceClock();
+    assert.equal((await earlierA.finish({ session_id: a, session_name: "Delayed previous A" })).status, "accepted");
+    assert.equal(harness.view(id).label, "Claude", "same UUID does not make an earlier visit's callback current");
+    const olderRename = holdRelay(true);
+    await advanceClock();
+    await statusLine(a, "Newer A title");
+    assert.equal((await olderRename.finish({ session_id: a, session_name: "Old A title" })).status, "accepted");
+    assert.equal(harness.view(id).label, "Newer A title");
+    assert.equal((await staleEndA.finish(claudeHook(transcript, a, "SessionEnd", { reason: "resume" }))).status,
+      "accepted", "the authenticated end reached the observer");
+    assert.equal(harness.view(id).label, "Newer A title", "an earlier A visit cannot clear the current A title");
+    assert.deepEqual(harness.manager.readNativeConversationIdentity(id), { targetId: "claude", conversationId: a });
+
+    await advanceClock();
+    const titleAcrossCompact = holdRelay(true);
+    await advanceClock();
+    assert.equal((await harness.relay({ ...bootstrap, claudeStatusLineOrdering: true },
+      claudeHook(transcript, a, "SessionStart", { source: "compact", cwd: harness.workspace }))).status, "accepted");
+    assert.equal((await titleAcrossCompact.finish({ session_id: a, session_name: "Same visit across compaction" })).status, "accepted");
+    assert.equal(harness.view(id).label, "Same visit across compaction");
+
+    await advanceClock();
+    const inFlightName = holdRelay(true);
+    await advanceClock();
+    await statusLine(a);
+    await inFlightName.finish({ session_id: a, session_name: "Name from before omission" });
+    assert.equal(harness.view(id).label, "Claude", "omission withdraws the title and fences earlier named callbacks");
+    assert.ok(!harness.viewsOf(id).some((view) => ["Private transcript title", "Foreign title", "Delayed previous A",
+      "Old A title", "Name from before omission", "Not the live root"].includes(view.label)));
+    await advanceClock();
+    await statusLine(a, "Current A title before end");
+    assert.equal(harness.view(id).label, "Current A title before end");
+    await advanceClock();
+    assert.equal((await harness.relay(orderedBootstrap, claudeHook(transcript, a, "SessionEnd", { reason: "resume" }))).status, "accepted");
+    assert.equal(harness.view(id).label, "Claude", "the current visit's own end withdraws its title");
+    assert.deepEqual(harness.manager.readNativeConversationIdentity(id), { targetId: "claude" });
+    await advanceClock();
+    assert.equal((await harness.relay(orderedBootstrap, restore(transcript, a))).status, "accepted");
+    await advanceClock();
+    await statusLine(a, "Current A title before invalidation");
+    assert.equal(harness.view(id).label, "Current A title before invalidation");
+    const capture = harness.manager.nativeStatusCapture(id);
+    assert.ok(capture);
+    capture.invalidate();
+    assert.equal((await statusLine(a, "Retired generation title")).status, "accepted", "the broker source is still registered");
+    assert.equal(harness.view(id).label, "Claude", "a retired observer generation cannot project a title");
+    await harness.manager.stop(id, { confirmed: true });
+    assert.notEqual((await statusLine(a, "Retired run title")).status, "accepted");
+    assert.equal(harness.view(id).label, "Claude");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("managed Claude can stage a title before the first exact startup proof", async () => {
+  const harness = await makeHarness(true);
+  try {
+    const id = await harness.create("claude");
+    const sessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const bootstrap = { ...bootstrapOf(harness), claudeStatusLineOrdering: true as const };
+    const transcript = transcriptFile(harness, "title-startup.jsonl");
+    const title = await runNativeHookRelay({
+      claudeStatusLine: true,
+      env: { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodeNativeHookBootstrapEnv(bootstrap) },
+      stdin: Readable.from([JSON.stringify({ session_id: sessionId, session_name: "Startup title" })]),
+    });
+    assert.equal(title.status, "accepted");
+    assert.equal(harness.view(id).label, "Claude");
+    assert.equal((await harness.relay(bootstrap, claudeHook(transcript, sessionId, "SessionStart", {
+      source: "startup", cwd: harness.workspace,
+    }))).status, "accepted");
+    assert.equal(harness.view(id).label, "Startup title");
+  } finally {
+    await harness.dispose();
+  }
+});
 
 test("a freshly spawned Claude row is known idle before any provider hook, and the provider's own boundary keeps it there", async () => {
   const harness = await makeHarness();

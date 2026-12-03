@@ -30,6 +30,7 @@ import { createLocalOwningHostService } from "../../src/session-host/owning-host
 import { createPeerCoordinator } from "../../src/session-host/network/peer-coordinator";
 import { nativeIoSourceEquals } from "../../src/session-host/network/session-content-protocol";
 import type { PeerNativeCopyReceipt, PeerNativeInputTarget } from "../../src/session-host/network/peer-content";
+import type { RemoteSessionMetadata } from "../../src/session-host/network/roster-metadata";
 import type { PeerUiSnapshot } from "../../src/session-host/peer-ui-protocol";
 import { COPY_TRIGGER, startOwnerFixture } from "./owner-fixture";
 
@@ -151,7 +152,7 @@ async function main(): Promise<void> {
       run: RUN,
       listenHost: "127.0.0.1",
       listenPort: 0,
-      backends: ["claude"],
+      backends: ["claude", "codex"],
       childScript: join(packageRoot(), "tests", "android-native-acceptance", "synthetic-native-cli.cjs"),
       rootParent: join(base, "owner"),
       marker: MARKER,
@@ -165,7 +166,7 @@ async function main(): Promise<void> {
         ownerSettled = await owner.shutdown(checkError === undefined ? "success" : "reported-failure");
       },
     });
-    log(`owner ready on port ${owner.port}, row ${owner.rows[0]?.rowId}`);
+    log(`owner ready on port ${owner.port}, rows ${owner.rows.map((row) => row.rowId).join(", ")}`);
 
     const viewerAgentDir = join(root, "viewer-agent");
     mkdirSync(viewerAgentDir, { mode: 0o700 });
@@ -240,11 +241,21 @@ async function main(): Promise<void> {
 
     await until(() => {
       const host = viewer.read().hosts?.[0];
-      return host?.state === "connected" && (host.roster.rows ?? []).some((row) => row.id === owner.rows[0]?.rowId);
-    }, "the owner roster with the fixture row", viewerWake);
-    log("paired and connected; the roster carries the fixture row");
+      return host?.state === "connected" && host.roster.state === "current" && host.roster.hostRunId === owner.hostRunId;
+    }, "the current roster from the exact owner run", viewerWake);
+    const roster = viewer.read().hosts?.[0]?.roster.rows;
+    assert.ok(roster !== undefined && roster !== null);
+    assert.equal(roster.length, 2, "the owner roster contains only the two fixture rows");
+    for (const [backend, label] of [["claude", "Claude"], ["codex", "Codex"]] as const) {
+      const ownedRow = owner.rows.find((row) => row.backend === backend);
+      assert.ok(ownedRow, `the owner staged its ${backend} row`);
+      const matches: RemoteSessionMetadata[] = roster.filter((row) => row.label === label);
+      assert.equal(matches.length, 1, `the current roster carries one exact '${label}' label`);
+      assert.equal(matches[0]?.id, ownedRow.rowId, `the '${label}' label belongs to the exact ${backend} fixture row`);
+    }
+    log("paired and connected; the roster carries exactly one Claude and one Codex fixture row");
 
-    const ownerRow = owner.rows[0]!;
+    const ownerRow = owner.rows.find((row) => row.backend === "claude")!;
     viewer.content.selectContent({
       hostId,
       hostRunId: owner.hostRunId,

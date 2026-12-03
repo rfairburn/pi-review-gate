@@ -81,7 +81,7 @@
  * claim, and this consumer never replies to, requests, or controls anything on
  * either lane.
  *
- * ## Exact restored root and the private conversation identity
+ * ## Exact initial root and the private conversation identity
  *
  * A consumer built with `resumeConversationId` B is a RESTORE consumer. It
  * accepts only a candidate or bound root that names exactly B; any other
@@ -90,7 +90,10 @@
  * The binder (configured with the same B by the composite) is what proves that
  * the genuine TUI's own resume of B on this connection produced the candidate;
  * this consumer adds no second root proof, no rebind of its own (an in-session
- * successor follows the source, see below), and no history read.
+ * successor follows the source), and no history read. A fresh named startup
+ * receives its exact initial UUID on the later owned-backend capability, not as
+ * restore intent, and also requires its own TUI selection and workspace-proved
+ * root read before reporting an identity or title.
  *
  * When the row's `workspace` is known, the ONE read-only observer is dialed with
  * it as its expected workspace, so the census's existing root `thread/read`
@@ -155,6 +158,7 @@ import { readNativeCodexOwnedObserverEndpoint } from "./native-codex-owned-compo
 import {
   NATIVE_CODEX_RPC_STATUS_SUPPORT,
   NativeCodexRpcStatusObserver,
+  type NativeCodexLiveNameProof,
   type NativeCodexRpcStatusLimits,
   type NativeCodexRpcStatusScheduler,
 } from "./native-codex-rpc-status";
@@ -244,10 +248,10 @@ export interface OwnedNativeCodexStatusObserverOptions {
   /**
    * Owner-private TITLE channel (issue #690): one ACTUAL user-facing title the
    * consumer's own validated root read reported for the exact conversation identity
-   * this owner already accepted, or an explicit `null` when that read positively
-   * reported no title. It is reported ONLY for an accepted identity, never before
-   * one, never after retirement, and never with a path, a preview, or any other
-   * provider text. Returns whether the owner accepted it.
+   * this owner already accepted, or `null` to withdraw the label when that matched
+   * read reported no usable title. It is reported ONLY for an accepted identity,
+   * never after retirement, and never with a path, a preview, or any other provider
+   * text. Returns whether the owner accepted it.
    */
   readonly onConversationTitle?: (conversationId: string, title: string | null) => boolean;
   /**
@@ -259,6 +263,16 @@ export interface OwnedNativeCodexStatusObserverOptions {
    * contained.
    */
   readonly onRootToolStarted?: (threadId: string, category: string) => void;
+  /**
+   * Owner-private LIVE NAME SCOPE channel (#903): called whenever the exact live
+   * Codex selection this consumer's read proof describes may have changed — its
+   * first mint, a renewed proof, or a withdrawal — independently of any published
+   * status or title. It carries nothing and is never called after disposal. The
+   * owner re-reads the proof itself; this consumer states only that the owner
+   * should look, so a proof-only change is never hidden by a deduplicated
+   * identical snapshot.
+   */
+  readonly onNameScopeChanged?: () => void;
 }
 
 /**
@@ -297,6 +311,7 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
   readonly #restoreConversationId: string | undefined;
   readonly #onConversationIdentity: ((conversationId: string | null) => boolean) | undefined;
   readonly #onConversationTitle: ((conversationId: string, title: string | null) => boolean) | undefined;
+  readonly #onNameScopeChanged: (() => void) | undefined;
   readonly #onRootToolStarted: ((threadId: string, category: string) => void) | undefined;
   /**
    * The root whose provider cwd the CURRENT observer positively matched to the
@@ -379,6 +394,9 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
     this.#onRootToolStarted = typeof options.onRootToolStarted === "function"
       ? options.onRootToolStarted
       : undefined;
+    this.#onNameScopeChanged = typeof options.onNameScopeChanged === "function"
+      ? options.onNameScopeChanged
+      : undefined;
   }
 
   /**
@@ -389,6 +407,19 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
   get support(): NativeStatusSupportMap | undefined {
     if (this.#switched) return NATIVE_CODEX_RPC_STATUS_SUPPORT;
     return this.#legacy?.support;
+  }
+
+  /** #903: only the currently adopted, workspace-proved read-only binding may back an edit. */
+  readOwnedCodexNameProof(
+    source: NativeOwnedCodexBackendObservationSource,
+    threadId: string,
+    connectionId: string,
+    selection: number,
+  ): NativeCodexLiveNameProof | undefined {
+    if (this.#disposed || this.#retired || this.#withdrawn || source !== this.#source
+      || threadId !== this.#boundRootThreadId || threadId !== this.#acceptedIdentity
+      || connectionId !== this.#boundConnectionId || selection !== this.#boundSelection) return undefined;
+    return this.#rpc?.liveNameProof;
   }
 
   /* ------------------------------------------------------------- hook lane */
@@ -554,6 +585,15 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
       this.#withdraw();
       return;
     }
+    const namedStartupId = this.#source?.namedStartupConversationId;
+    if (namedStartupId !== undefined && this.#rpc === undefined
+      && (this.#restoreMode || this.#workspace === undefined || selection !== 0
+        || !isNativeConversationId(namedStartupId) || threadId !== namedStartupId)) {
+      // The named start must begin with the exact initial selection, not a
+      // successor or a generic fresh candidate. The receipt alone proves neither.
+      this.#withdraw();
+      return;
+    }
 
     const tool = bound ? snapshot.tool : undefined;
     const asyncInput = snapshot.asyncInput ?? "unknown";
@@ -699,6 +739,12 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
               onRootTitle: (title) => {
                 this.#onRootTitle(rootThreadId, epoch, title);
               },
+              // #903: the live name proof's own edge, forwarded to the owner. It is
+              // deliberately not tied to snapshot publication: a proof can be minted
+              // or withdrawn while every published value stays identical.
+              onLiveNameScope: () => {
+                this.#notifyNameScope();
+              },
             }),
         ...(this.#scheduler === undefined ? {} : { scheduler: this.#scheduler }),
         ...(this.#limits === undefined ? {} : { limits: this.#limits }),
@@ -733,6 +779,20 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
     if (this.#restoreMode && this.#boundSelection === 0 && rootThreadId !== this.#restoreConversationId) return;
     this.#validatedRootId = rootThreadId;
     this.#reportIdentity();
+    // #903: the proof's first gain is only worth publishing once the identity it
+    // belongs to is accepted, so the owner is told again here.
+    this.#notifyNameScope();
+  }
+
+  /** #903: tell the owner its published live name scope may have moved. */
+  #notifyNameScope(): void {
+    const notify = this.#onNameScopeChanged;
+    if (notify === undefined || this.#disposed) return;
+    try {
+      notify();
+    } catch {
+      // The owner's own bookkeeping is never this consumer's failure.
+    }
   }
 
   /**
@@ -753,11 +813,10 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
 
   /**
    * The CURRENT observer's own validated root read reported the bound root's actual
-   * user-facing title, or positively reported that it has none, under every observer
-   * fence. A title is only ever about a conversation this owner already accepted, so
-   * nothing is reported before that proof and nothing is reported for a root this
-   * consumer never adopted. Unknown — a title the read could not carry — reports
-   * nothing at all, which is never the same claim as "no title".
+   * user-facing title, or withdrew the display title because that exact read had
+   * no usable name. A title is only ever about a conversation this owner already
+   * accepted, so nothing is reported before that proof or for a root this consumer
+   * never adopted. A failed, foreign, or stale read never reports a display title.
    */
   #onRootTitle(rootThreadId: string, epoch: number, title: string | null): void {
     if (this.#disposed || this.#retired || this.#withdrawn || epoch !== this.#epoch) return;

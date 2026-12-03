@@ -74,6 +74,8 @@
 
 import { isAbsolute, posix as posixPath } from "node:path";
 import { isRecord } from "../record-guard";
+import { isNativeConversationId } from "./native-conversation";
+import { isNativeProviderTitle } from "./protocol";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
 /**
@@ -98,18 +100,19 @@ export function nativeHookMonotonicMs(): number {
 }
 
 /**
- * #839: the events a relay stamps with its own start, all root Claude events: a
- * `PreToolUse` of an MCP tool (the only edge that can correlate a managed call),
- * a `SessionStart(source=resume)`, and a `SessionEnd`. The two lifecycle stamps
- * together tell a delayed end of an earlier visit from the current visit's end.
+ * Root Claude lifecycle and MCP correlation edges are stamped at relay start.
+ * Managed title observations use the same clock to fence callbacks by visit;
+ * this does not give a title observation any lifecycle authority.
  */
 export function nativeHookRelayStampApplies(
   backend: NativeCliBackend,
-  metadata: Pick<NativeHookEventMetadata, "hook_event_name" | "agent_id" | "tool_name" | "source">,
+  metadata: Pick<NativeHookEventMetadata, "hook_event_name" | "agent_id" | "tool_name" | "source" | "session_id">,
 ): boolean {
   if (backend !== "claude" || metadata.agent_id !== undefined) return false;
   if (metadata.hook_event_name === "SessionEnd") return true;
-  if (metadata.hook_event_name === "SessionStart") return metadata.source === "resume";
+  if (metadata.hook_event_name === "SessionStart") {
+    return metadata.source === "resume" || isNativeConversationId(metadata.session_id);
+  }
   return metadata.hook_event_name === "PreToolUse"
     && typeof metadata.tool_name === "string" && metadata.tool_name.startsWith("mcp__");
 }
@@ -130,6 +133,10 @@ export const MAX_NATIVE_HOOK_BOOTSTRAP_ENV_BYTES = 4096;
  * read without limit.
  */
 export const MAX_NATIVE_HOOK_STDIN_BYTES = 1_048_576;
+
+/** Smaller input bound for the statusLine document; unrelated fields never leave the relay. */
+export const MAX_CLAUDE_STATUS_LINE_STDIN_BYTES = 65_536;
+export const CLAUDE_STATUS_LINE_RELAY_ARG = "--claude-status-line";
 
 /**
  * Maximum entries admitted from a Claude Stop/SubagentStop `background_tasks`
@@ -273,6 +280,8 @@ export interface NativeHookBootstrap {
   instanceId: string;
   backend: NativeCliBackend;
   token: string;
+  /** Set by owned launch preparation only when it stages Claude's statusLine. */
+  claudeStatusLineOrdering?: true;
 }
 
 /**
@@ -489,7 +498,28 @@ export interface NativeHookAnnouncedEventFrame extends NativeHookEventFrame {
   claude_inbox_announcement: NativeHookClaudeInboxAttachment;
 }
 
-export type NativeHookFrame = NativeHookEventFrame | NativeHookAnnouncedEventFrame | NativeHookFailureFrame;
+/** Display-only Claude statusLine metadata. Neither field attests root identity. */
+export interface ClaudeStatusLineMetadata {
+  readonly session_id: string;
+  /** Exact provider title when present, not its projected display label. */
+  readonly session_name?: string;
+}
+
+export interface ClaudeStatusLineObservation extends ClaudeStatusLineMetadata {
+  readonly relayStartedAtMs: number;
+}
+
+export interface ClaudeStatusLineFrame extends ClaudeStatusLineObservation {
+  version: 1;
+  type: "claude_status_line";
+  instanceId: string;
+  generation: string;
+  backend: "claude";
+  token: string;
+}
+
+export type NativeHookFrame = NativeHookEventFrame | NativeHookAnnouncedEventFrame | NativeHookFailureFrame
+  | ClaudeStatusLineFrame;
 
 export type DecodedNativeHookFrame =
   | {
@@ -504,6 +534,11 @@ export type DecodedNativeHookFrame =
     readonly frame: NativeHookFailureFrame;
     /** Sanitized callback value with all auth fields removed. */
     readonly failure: NativeHookFailure;
+  }
+  | {
+    readonly kind: "claude-status-line";
+    readonly frame: ClaudeStatusLineFrame;
+    readonly observation: ClaudeStatusLineObservation;
   };
 
 /** Provider stdin selection outcome: sanitized metadata or a closed failure reason. */
@@ -609,6 +644,21 @@ const FAILURE_FRAME_KEYS: ReadonlySet<string> = new Set([
   "reason",
   "rejectedSnapshotBoundary",
 ]);
+const CLAUDE_STATUS_LINE_FRAME_KEYS: ReadonlySet<string> = new Set([
+  "version", "type", "instanceId", "generation", "backend", "token",
+  "session_id", "session_name", "relayStartedAtMs",
+]);
+
+/** Select only the root UI callback's two documented fields, without coercion. */
+export function selectClaudeStatusLineMetadata(value: unknown): ClaudeStatusLineMetadata | undefined {
+  if (!isRecord(value) || !isNativeConversationId(value.session_id)
+    || Object.hasOwn(value, "agent_id") || Object.hasOwn(value, "agent_transcript_path")
+    || Object.hasOwn(value, "hook_event_name")) return undefined;
+  if (!Object.hasOwn(value, "session_name")) return { session_id: value.session_id };
+  const name = value.session_name;
+  if (!isNativeProviderTitle(name)) return undefined;
+  return { session_id: value.session_id, session_name: name };
+}
 
 /** The closed field set of one rejected-snapshot boundary: kind plus bindings. */
 const REJECTED_SNAPSHOT_BOUNDARY_KEYS: ReadonlySet<string> = new Set([
@@ -627,6 +677,7 @@ const BOOTSTRAP_KEYS: ReadonlySet<string> = new Set([
   "instanceId",
   "backend",
   "token",
+  "claudeStatusLineOrdering",
 ]);
 const ACK_KEYS: ReadonlySet<string> = new Set(["version", "type", "accepted"]);
 
@@ -706,6 +757,8 @@ export function parseNativeHookBootstrap(value: unknown): NativeHookBootstrap | 
   if (!isValidGeneration(value.generation)) return undefined;
   if (!isValidNativeHookInstanceId(value.instanceId)) return undefined;
   if (!isValidToken(value.token)) return undefined;
+  const titleOrdering = Object.hasOwn(value, "claudeStatusLineOrdering");
+  if (titleOrdering && (backend !== "claude" || value.claudeStatusLineOrdering !== true)) return undefined;
   return {
     version: 1,
     socketPath: value.socketPath,
@@ -713,6 +766,7 @@ export function parseNativeHookBootstrap(value: unknown): NativeHookBootstrap | 
     instanceId: value.instanceId,
     backend,
     token: value.token,
+    ...(titleOrdering ? { claudeStatusLineOrdering: true } : {}),
   };
 }
 
@@ -1271,6 +1325,17 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
     return undefined;
   }
   if (!isRecord(parsed)) return undefined;
+  if (parsed.type === "claude_status_line") {
+    const { version, type, backend, instanceId, generation, token, relayStartedAtMs } = parsed;
+    if (!hasOnlyKeys(parsed, CLAUDE_STATUS_LINE_FRAME_KEYS) || version !== 1 || backend !== "claude"
+      || !isValidNativeHookInstanceId(instanceId) || !isValidGeneration(generation) || !isValidToken(token)
+      || typeof relayStartedAtMs !== "number" || !Number.isSafeInteger(relayStartedAtMs)
+      || relayStartedAtMs < 0) return undefined;
+    const metadata = selectClaudeStatusLineMetadata(parsed);
+    if (metadata === undefined) return undefined;
+    const observation = { ...metadata, relayStartedAtMs };
+    return { kind: "claude-status-line", frame: { version, type, backend, instanceId, generation, token, ...observation }, observation };
+  }
   if (parsed.type === "native_hook_event") {
     const frame = parseEventFrame(parsed);
     if (!frame) return undefined;

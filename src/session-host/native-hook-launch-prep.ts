@@ -19,11 +19,12 @@
  * - **Claude Code** merges hook layers additively, but a second `--settings`
  *   REPLACES the operator's flag-settings layer, so at most ONE `--settings`
  *   may ever be added, and only when the configured argv carries none in real
- *   option position. That file carries ONLY a `hooks` key. When the operator
- *   already supplies `--settings`, the approved session-only fallback is one
+ *   option position. That file carries `hooks` and, for opted-in managed Claude
+ *   launches with a renderable command, a display-only `statusLine`. When the
+ *   operator already supplies `--settings`, the approved session-only fallback is one
  *   additional `--plugin-dir` holding a hooks-only plugin (a minimal manifest
  *   plus its `hooks/hooks.json`, no JavaScript, no MCP server, no commands,
- *   no skills). `--plugin-dir` is documented as repeatable and session-scoped,
+ *   no skills or statusLine). `--plugin-dir` is documented as repeatable and session-scoped,
  *   and existing entries stay exactly as configured. Either route is still
  *   subject to the operator's own native policy — `disableSideloadFlags`,
  *   marketplace policy, and workspace trust can withhold hooks entirely. This
@@ -76,6 +77,7 @@ import {
   snapshotNativeEnvironment,
 } from "./launch";
 import {
+  CLAUDE_STATUS_LINE_RELAY_ARG,
   NATIVE_HOOK_BOOTSTRAP_ENV,
   encodeNativeHookBootstrapEnv,
   parseNativeHookBootstrap,
@@ -198,6 +200,8 @@ export interface NativeHookLaunchPrepared {
   readonly args: readonly string[];
   /** The single fresh child-environment entry, keyed by the canonical marker name. */
   readonly environment: Readonly<Record<string, string>>;
+  /** This particular settings artifact contains the Claude statusLine producer. */
+  readonly claudeStatusLinePrepared?: true;
   readonly lease: NativeHookArtifactLease;
 }
 
@@ -222,6 +226,7 @@ export interface NativeHookLaunchPreparationInput {
   /** Fresh bootstrap issued by the broker's native-only registration for this launch. */
   readonly bootstrap: NativeHookBootstrap;
   readonly platform: NodeJS.Platform;
+  readonly claudeStatusLine?: boolean;
   /** The configured argv tokens the launch composes from. */
   readonly args: readonly string[];
   /**
@@ -309,6 +314,29 @@ function resolveHookEntrypoints(
  */
 export function posixQuotedToken(token: string): string {
   return `'${token.replace(/'/gu, `'\\''`)}'`;
+}
+
+/**
+ * Render the Windows statusLine candidate from already resolved files. Claude
+ * uses Git Bash or PowerShell on Windows. A drive-prefixed command token with
+ * a double-quoted suffix invokes Node directly in both command grammars. Keep
+ * stdin on the native process; a PowerShell text pipeline can re-encode UTF-8.
+ * No escaping, path lookup, or alternate shell invocation on refusal.
+ */
+export function renderWindowsClaudeStatusLineCommand(entrypoints: NativeHookEntrypoints): string | undefined {
+  const node = entrypoints.nodeExecutable.replace(/\\/gu, "/");
+  const relay = entrypoints.relayEntry.replace(/\\/gu, "/");
+  for (const path of [node, relay]) {
+    // Only drive-rooted paths. Check for a disallowed character anywhere in
+    // the suffix, including at end of input. In double quotes, ASCII apostrophe,
+    // ampersand and parentheses are literal in both shells; quote variants,
+    // expansion syntax, control characters and non-ASCII spaces are not admitted.
+    // Reject components that would require path normalization or Win32 trimming.
+    if (!/^[A-Za-z]:\//u.test(path) || path.slice(3).split("/").some((part) =>
+      part.length === 0 || /[^\p{L}\p{M}\p{N}_. &()'-]/u.test(part)
+      || part.endsWith(".") || part.endsWith(" "))) return undefined;
+  }
+  return `${node.slice(0, 3)}"${node.slice(3)}" "${relay}" ${CLAUDE_STATUS_LINE_RELAY_ARG}`;
 }
 
 /** One TOML basic string, exactly as Codex's `-c` value parser expects it. */
@@ -604,14 +632,16 @@ function stageClaudeArtifacts(
   namespace: OwnedArtifactNamespace,
   route: "claude-settings-file" | "claude-plugin-dir",
   entrypoints: NativeHookEntrypoints,
+  statusLineCommand: string | undefined,
 ): string[] {
   const hooks = claudeHookEventMap(entrypoints);
   if (route === "claude-settings-file") {
-    // A flag-settings file with a single top-level key: every other settings
-    // layer and key the operator owns keeps its own value untouched.
+    // statusLine is a shell command, not the hooks' exec form. The ephemeral
+    // settings may replace the effective status line, but do not edit any settings layer.
+    const statusLine = statusLineCommand === undefined ? undefined : { type: "command", command: statusLineCommand };
     const settingsPath = namespace.writeFile(
       "claude-hook-settings.json",
-      `${JSON.stringify({ hooks })}\n`,
+      `${JSON.stringify({ hooks, statusLine })}\n`,
     );
     return ["--settings", settingsPath];
   }
@@ -678,14 +708,26 @@ export async function prepareNativeHookLaunch(
   const roleProbe = snapshotNativeEnvironment(input.env ?? {}, platform);
   rejectAndStripInheritedHostCapabilities(roleProbe);
 
+  const route = backend === "claude" && claudeSettingsAlreadyConfigured(input.scan)
+    ? "claude-plugin-dir" : "claude-settings-file";
+  const entrypoints = resolveHookEntrypoints(input.entrypoints);
+
+  // A refused Windows statusLine command leaves the exec-form hooks intact.
+  // Only a command actually included in the settings arms title ordering.
+  let statusLineCommand: string | undefined;
+  if (entrypoints !== null && backend === "claude" && route === "claude-settings-file" && input.claudeStatusLine === true) {
+    statusLineCommand = platform === "win32"
+      ? renderWindowsClaudeStatusLineCommand(entrypoints)
+      : [entrypoints.nodeExecutable, entrypoints.relayEntry, CLAUDE_STATUS_LINE_RELAY_ARG].map(posixQuotedToken).join(" ");
+  }
   let encodedBootstrap: string;
   try {
-    encodedBootstrap = encodeNativeHookBootstrapEnv(bootstrap);
+    const { claudeStatusLineOrdering: _ordering, ...registration } = bootstrap;
+    encodedBootstrap = encodeNativeHookBootstrapEnv(statusLineCommand === undefined
+      ? registration : { ...registration, claudeStatusLineOrdering: true });
   } catch {
     return unavailable(backend, "bootstrap-unusable");
   }
-
-  const entrypoints = resolveHookEntrypoints(input.entrypoints);
   if (entrypoints === null) return unavailable(backend, "hook-entry-unavailable");
 
   // The fresh marker is the same single entry for both backends and both
@@ -698,8 +740,8 @@ export async function prepareNativeHookLaunch(
       // launch stays exactly as configured and this row is reported unknown.
       return unavailable(backend, "operator-hook-override");
     }
-    // Only Codex needs a shell-delivered command, and only Codex can therefore
-    // be declined for a path the platform shell could not deliver literally.
+    // Of the ordinary hooks, only Codex needs a shell-delivered command and
+    // can be declined for a path the platform shell cannot deliver literally.
     const commands = buildHookCommands(entrypoints, platform, input.windowsCommandQuoter);
     if (commands === null) return unavailable(backend, "unsafe-command-quoting");
     // This route stages no file at all, so there is nothing to own or clean.
@@ -716,13 +758,11 @@ export async function prepareNativeHookLaunch(
   // Claude's exec form (`command` plus `args`) is spawned directly by the
   // provider with no shell involved, so the two paths travel as data and no
   // platform quoting rule can distort them.
-  const route: "claude-settings-file" | "claude-plugin-dir" = claudeSettingsAlreadyConfigured(input.scan)
-    ? "claude-plugin-dir"
-    : "claude-settings-file";
   let namespace: OwnedArtifactNamespace | undefined;
   try {
     namespace = OwnedArtifactNamespace.create();
-    const args = stageClaudeArtifacts(namespace, route, entrypoints);
+    // No second --settings and no statusLine in the hook plugin.
+    const args = stageClaudeArtifacts(namespace, route, entrypoints, statusLineCommand);
     const staged = namespace;
     return {
       observation: "prepared",
@@ -730,6 +770,7 @@ export async function prepareNativeHookLaunch(
       route,
       args,
       environment,
+      ...(statusLineCommand === undefined ? {} : { claudeStatusLinePrepared: true }),
       lease: {
         root: staged.root,
         cleanup: async () => staged.cleanup(),

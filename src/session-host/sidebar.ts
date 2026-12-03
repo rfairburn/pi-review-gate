@@ -270,6 +270,7 @@ import {
 } from "./peer-ui-protocol";
 import { isOwnerSavedWindowFacts, type OwnerSavedWindowFacts } from "./network/peer-saved";
 import { findRemoteNativeCliTarget } from "./network/peer-create";
+import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
 import {
   sidebarScrollbarGeometry,
   sidebarScrollbarOffsetAt,
@@ -302,6 +303,7 @@ import {
 } from "../settings/menu";
 import type { SettingTextEditRequest } from "../settings/text-input";
 import type { UiContext } from "../settings/ui";
+import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 
 /** One roster row: a top-level snapshot of one host-owned instance. */
 export interface SidebarItem {
@@ -546,6 +548,7 @@ export type SidebarAction =
   /** Detach only this sidebar's own content/input view (#474); never a stop, removal, or Quit. */
   | { readonly type: "detach-view" }
   | { readonly type: "edit"; readonly id: string; readonly nativeSession: SessionHostNativeSession }
+  | { readonly type: "edit-owned-codex"; readonly id: string }
   /** Open the saved-conversation picker and list the shared native catalog. */
   | { readonly type: "saved-list"; readonly requestId: number }
   /** Re-list after a successful saved-file deletion without losing the query. */
@@ -636,18 +639,8 @@ export type SidebarAction =
       readonly expectedSessionEpoch: number;
       readonly name: string;
     }
-  /**
-   * One deliberate host-side NAME of one native CLI row: the row id this Edit
-   * form opened on plus the complete replacement caption. It is never a Pi
-   * `rename` — no conversation identity, session id, or epoch is involved — and
-   * the caption is never sent to a provider or typed into the child's input.
-   */
-  | {
-      readonly type: "rename-native";
-      readonly requestId: number;
-      readonly id: string;
-      readonly name: string;
-    }
+  // Main takes the admission from this exact pending form, not from an action DTO.
+  | { readonly type: "rename-owned-codex"; readonly requestId: number; readonly name: string }
   /**
    * One deliberate REMOTE rename of the OWNER's Pi CONVERSATION name. It names
    * exactly the frozen owner target and native tuple this Edit form opened on, the
@@ -680,24 +673,20 @@ export type SidebarAction =
       readonly hostRunId: string;
       readonly rowId: string;
       readonly backend: NativeCliBackend;
+      /** Present only for a proved, rename-capable Codex selection. */
+      readonly nativeNameSelection?: string;
     }
-  /**
-   * One deliberate HOST ROW NAME of one OWNER native row: the frozen owner target,
-   * the backend recorded when the shared Edit form opened, the complete replacement
-   * caption, and the frozen id of the Edit frame the writer actually wrote. It is
-   * never a Pi `rename-remote` (no conversation identity is involved), never a
-   * local `rename-native`, and the caption is never sent to a provider or typed
-   * into the owner's child.
-   */
+  /** Rename the exact provider selection pinned by the written Codex Edit form. */
   | {
-      readonly type: "rename-native-remote";
+      readonly type: "rename-codex-remote";
       readonly requestId: number;
       readonly formGeneration: number;
       readonly renderToken: number;
       readonly hostId: string;
       readonly hostRunId: string;
       readonly rowId: string;
-      readonly backend: NativeCliBackend;
+      readonly backend: "codex";
+      readonly nativeNameSelection: string;
       readonly name: string;
     }
   | { readonly type: "quit" }
@@ -958,12 +947,9 @@ export interface SidebarMousePresentation {
    */
   readonly remoteEdit?: SidebarRemoteEditRow;
   /**
-   * The one completely drawn remote highlight eligible for a native HOST ROW NAME:
-   * a row whose owner reports the separate native-name capability, whose observation
-   * is current with an exact owner run, and whose row reports a native CLI backend.
-   * Undefined otherwise. Optional so an older captured presentation stays
-   * representable. Like `remoteEdit` it grants nothing: Main needs its own written
-   * receipt for this exact value.
+   * The completely drawn remote highlight eligible for read-only Claude Edit or
+   * a negotiated, exact Codex rename. Like `remoteEdit` it grants nothing: Main
+   * needs its own written receipt for this exact value.
    */
   readonly remoteNativeEdit?: SidebarRemoteNativeEditRow;
   /** Activates only entries captured by the exact sidebar render this token represents. */
@@ -1237,13 +1223,9 @@ export interface SidebarRemoteEditRow {
 }
 
 /**
- * One completely drawn remote highlight eligible for a native HOST ROW NAME,
- * captured at render time: the minimal owner target, the row's OBSERVED native
- * backend, and the drawn row/geometry. It is the native sibling of
- * {@link SidebarRemoteEditRow} and carries NO native conversation tuple, because
- * a native row has none and this record must never be filled in with an invented
- * one. Nothing here is authority — the owner revalidates its own row — and no
- * local id is ever present.
+ * One completely drawn remote native Edit highlight: the owner target, observed
+ * backend, Codex selection if applicable, and drawn geometry. It carries no Pi
+ * conversation tuple and grants no owner authority.
  */
 export interface SidebarRemoteNativeEditRow {
   readonly hostId: string;
@@ -1252,6 +1234,8 @@ export interface SidebarRemoteNativeEditRow {
   readonly rowId: string;
   /** Native backend this side OBSERVED on that same drawn row. */
   readonly backend: NativeCliBackend;
+  /** Exact opaque selection of that drawn Codex row; absent for Claude. */
+  readonly nativeNameSelection?: string;
   /** Pane row and complete card height this render actually drew. */
   readonly row: number;
   readonly height: number;
@@ -1910,15 +1894,19 @@ type EditFormTarget =
       readonly nativeSession: SessionHostNativeSession;
       readonly currentName: string;
     }
-  /**
-   * One native CLI row: a host-side caption only, so this branch carries the row
-   * id and a reference display snapshot and NO native conversation tuple. The
-   * provider is never told the caption and no Pi rename is attempted.
-   */
+  /** Claude Edit is display-only, local or remote, and carries no write target. */
   | {
-      readonly kind: "native";
+      readonly kind: "claude-read-only";
+      readonly currentName: string;
+      readonly hostLabel?: string;
+    }
+  | {
+      readonly kind: "owned-codex";
       readonly id: string;
       readonly currentName: string;
+      admission?: NativeCodexNameEdit;
+      // Terminal outcome belongs to this form, independently of draft validation.
+      outcome?: Exclude<NativeCodexNameEditResult, "renamed">;
     }
   | {
       readonly kind: "remote";
@@ -1931,24 +1919,18 @@ type EditFormTarget =
       /** Frozen bounded owner label drawn by the form (UI text only). */
       readonly hostLabel: string;
     }
-  /**
-   * One OWNER native CLI row: a host-side caption on the OWNER's row and nothing
-   * else. This branch carries the frozen exact owner target, the backend this side
-   * OBSERVED on that row, and a reference display snapshot — never a Pi
-   * conversation tuple, because a native row has none and this form must never
-   * manufacture one. The caption is never sent to a provider or typed into the
-   * owner's child, and it never becomes provider conversation identity.
-   */
+  /** One exact Codex selection of the owner, frozen when Edit opened. */
   | {
-      readonly kind: "remote-native";
+      readonly kind: "remote-codex";
       readonly hostId: string;
       readonly hostRunId: string;
       readonly rowId: string;
-      /** The backend observed on that owner row; a fence, never a guess. */
-      readonly backend: NativeCliBackend;
+      readonly backend: "codex";
+      readonly nativeNameSelection: string;
       readonly currentName: string;
-      /** Frozen bounded owner label drawn by the form (UI text only). */
       readonly hostLabel: string;
+      /** Once an observation breaks this scope, the same values cannot revive it. */
+      retired?: true;
     };
 
 /**
@@ -1960,11 +1942,8 @@ type EditFormTarget =
  * its own written boundary. Local Edit has no candidate at all.
  *
  * The candidate is TYPED: a Pi conversation rename frame carries the observed
- * native conversation tuple it was opened on, and a native HOST ROW NAME frame
- * carries the row's observed backend instead. The two are never merged into one
- * optional-everything record, so a native frame can never be answered by a Pi
- * rename that invented a tuple, and a Pi frame can never be answered as a
- * caption.
+ * native conversation tuple it was opened on, and a Codex frame carries the
+ * observed provider selection instead. Neither can authorize the other lane.
  */
 type EditFormCandidate =
   | {
@@ -1983,12 +1962,13 @@ type EditFormCandidate =
     }
   | {
       readonly token: number;
-      readonly kind: "native";
+      readonly kind: "codex";
       readonly formGeneration: number;
       readonly hostId: string;
       readonly hostRunId: string;
       readonly rowId: string;
-      readonly backend: NativeCliBackend;
+      readonly backend: "codex";
+      readonly nativeNameSelection: string;
       readonly name: string;
       readonly cols: number;
       readonly rows: number;
@@ -2003,8 +1983,9 @@ type SidebarEditFormPresentationBody =
       readonly nativeSessionEpoch: number;
     }
   | {
-      readonly kind: "native";
-      readonly backend: NativeCliBackend;
+      readonly kind: "codex";
+      readonly backend: "codex";
+      readonly nativeNameSelection: string;
     };
 
 export type SidebarEditFormPresentation = {
@@ -2959,15 +2940,12 @@ export const REMOTE_EDIT_UNWRITTEN_NOTICE =
   "That rename form is not the displayed form; nothing was sent";
 export const REMOTE_EDIT_CHANGED_NOTICE =
   "That remote session changed; reopen Edit before renaming";
-/**
- * Fixed notices for the separate native HOST ROW NAME lane. They never claim an
- * owner outcome, a retry, or a durability this side did not observe, and they
- * never suggest a Pi conversation rename as a substitute for a native row.
- */
 export const REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE =
-  "That owner does not offer naming a native session row; nothing was requested";
+  "That owner does not offer remote Codex rename; nothing was sent";
+const REMOTE_CODEX_NAME_NO_SELECTION_NOTICE =
+  "That Codex selection is unavailable; no rename was requested";
 export const REMOTE_NATIVE_NAME_NOT_DRAWN_NOTICE =
-  "Highlight a completely displayed native remote row to name it";
+  "Highlight a completely displayed native remote row to open Edit";
 export const NATIVE_REMOTE_PROVIDER_UNAVAILABLE_NOTICE =
   "That destination does not offer native sessions; choose Local or Pi";
 export const NATIVE_PROVIDER_SCOPE_CHANGED_NOTICE =
@@ -3052,6 +3030,7 @@ const REMOTE_SAVED_MAX_WINDOW_ROWS = 4096;
 const REMOTE_SAVED_MAX_WINDOWS = 3;
 const ITEM_LABEL_INPUT_MAX_CODEPOINTS = 400;
 const ERROR_TEXT_MAX_CODEPOINTS = 300;
+const OWNED_CODEX_RENAME_REFUSED_NOTICE = "Codex rename not sent; reopen Edit from the current row";
 const ROSTER_MIN_COLS = 12;
 const ROSTER_MIN_ROWS = 4;
 
@@ -4006,6 +3985,8 @@ function copyPeerRosterRow(value: unknown): PeerRosterRow | null {
     // absent: a backend is never inferred from a caption, a native conversation, a
     // missing status, or this host's own configuration.
     ...(isNativeCliBackend(source.backend) ? { backend: source.backend } : {}),
+    ...(source.backend === "codex" && isNativeNameSelection(source.nativeNameSelection)
+      ? { nativeNameSelection: source.nativeNameSelection } : {}),
     // The owner's own applicability declaration, kept only when the owner stated
     // one. Absence stays absence, so a legacy owner's rows keep the unchanged
     // unknown rendering, and nothing here ever declares a category unreportable on
@@ -4089,8 +4070,7 @@ function copyPeerHost(value: unknown): SidebarPeerHost | null {
   // well-formed boolean is kept; absent or malformed stays absent, which every
   // reader treats as NOT supported.
   const createWorkspaceSupported = displayBoolean(source.createWorkspaceSupported);
-  // Optional descriptive HOST ROW NAME support of the SEPARATE native lane. Absent
-  // or malformed means NOT supported; nothing is ever inferred from the roster.
+  // Separate Codex rename capability. Nothing is ever inferred from the roster.
   const nativeNameSupported = displayBoolean(source.nativeNameSupported);
   if (id === undefined || id.length === 0 || label === undefined || host === undefined
     || port === undefined || state === undefined
@@ -5751,6 +5731,12 @@ export class SidebarController {
       throw new Error("SidebarController.updateItems expects an array of SidebarItem");
     }
     this.rowStore = items.map((item) => copyItem(item));
+    const edit = this.editTarget;
+    if (edit?.kind === "owned-codex" && edit.admission !== undefined
+      && !this.rowStore.some((item) => item.id === edit.id && item.backend === "codex" && item.unavailable !== true)) {
+      delete edit.admission;
+      edit.outcome = "refused";
+    }
     this.rebuildEntries();
     if (this.pendingRowResume && !this.rowStore.some(item => item.id === this.pendingRowResume!.id
       && item.lifecycle === "exited" && item.hasLiveProcess !== true)) this.cancelRowResume();
@@ -5883,6 +5869,50 @@ export class SidebarController {
     });
   }
 
+  /** Open the shared editor with the opaque proof Main obtained on this E press. */
+  openOwnedCodexEdit(id: string, admission: NativeCodexNameEdit): boolean {
+    const item = this.currentEntry()?.item;
+    if (!this._visible || this._focus !== "sidebar" || item?.id !== id
+      || item.backend !== "codex" || item.unavailable === true) return false;
+    const target: EditFormTarget = {
+      kind: "owned-codex", id, admission,
+      currentName: sanitizeBounded(item.label.trim() || sessionBackendDisplayLabel("codex"), 256),
+    };
+    const opened = this.openEditForm(target);
+    if (!opened) delete target.admission;
+    return opened;
+  }
+
+  /** Hand off once, synchronously, to the Main handler for this form's exact request. */
+  takeOwnedCodexNameAdmission(requestId: number): NativeCodexNameEdit | undefined {
+    const target = this.editTarget;
+    if (!this._visible || this._focus !== "form" || this.formKind !== "edit"
+      || target?.kind !== "owned-codex" || this.pendingRename?.requestId !== requestId) return undefined;
+    const admission = target.admission;
+    delete target.admission;
+    return admission;
+  }
+
+  /** Settle only the form that handed off the proof; no label is written here. */
+  settleOwnedCodexRename(requestId: number, result: NativeCodexNameEditResult): boolean {
+    const target = this.editTarget;
+    if (target?.kind !== "owned-codex" || this.formKind !== "edit"
+      || this.pendingRename?.requestId !== requestId) return false;
+    this.discardOwnedCodexNameAdmission();
+    if (result === "renamed") this.completeRename(requestId, "renamed");
+    else {
+      target.outcome = result;
+      this.pendingRename = undefined;
+      this.editDraft = this.formField?.getValue() ?? this.editDraft;
+      this.createFormField(this.editDraft);
+    }
+    return true;
+  }
+
+  discardOwnedCodexNameAdmission(): void {
+    if (this.editTarget?.kind === "owned-codex") delete this.editTarget.admission;
+  }
+
   /**
    * Open the SAME Edit editor for one exact remote owner row, without selecting
    * it. The caller names the frozen target and the observed native tuple; the
@@ -5925,44 +5955,28 @@ export class SidebarController {
     });
   }
 
-  /**
-   * Open the SAME Edit editor for one exact OWNER native row, without selecting
-   * it. This is the host-name branch of the shared form: the caller names the
-   * frozen target and the backend this side OBSERVED on that row, and NO native
-   * conversation tuple is accepted or invented, because a native row has none.
-   * The CURRENT projection must still describe that exact row on that exact run
-   * with that same backend, and the owner must still be connected and report the
-   * separate native-name capability. Otherwise nothing opens: no sibling row, no
-   * older run, no Pi rename, no local fallback, and no reconnect. `currentName` is
-   * only the reference display snapshot; the owner's metadata stays the sole
-   * updated-caption source.
-   */
-  openRemoteNativeEdit(target: {
-    readonly hostId: string;
-    readonly hostRunId: string;
-    readonly rowId: string;
-    readonly backend: NativeCliBackend;
+  /** Open read-only Claude Edit or pin the written row's exact Codex selection. */
+  openRemoteNativeEdit(target: Pick<SidebarRemoteNativeEditRow,
+    "hostId" | "hostRunId" | "rowId" | "backend" | "nativeNameSelection"> & {
     readonly currentName: string;
   }): boolean {
-    if (!this._visible || this._focus !== "sidebar") return false;
-    if (typeof target.hostId !== "string" || target.hostId.length === 0) return false;
-    if (typeof target.hostRunId !== "string" || target.hostRunId.length === 0) return false;
-    if (typeof target.rowId !== "string" || target.rowId.length === 0) return false;
-    if (!isNativeCliBackend(target.backend)) return false;
-    if (typeof target.currentName !== "string") return false;
-    const entry = this.findRemoteEntry(target.hostId, target.rowId);
-    const remote = entry?.remote;
-    if (remote === undefined || remote.rosterState !== "current") return false;
-    if (remote.hostRunId !== target.hostRunId) return false;
-    if (this.remoteNativeNameHost(target.hostId, target.hostRunId) === undefined) return false;
-    if (!this.remoteNativeNameRowStillProjected(target)) return false;
+    if (!this._visible || this._focus !== "sidebar" || typeof target.currentName !== "string") return false;
+    const remote = this.currentEntry()?.remote;
+    if (remote?.hostId !== target.hostId || remote.row.id !== target.rowId
+      || !this.remoteNativeEditRowStillProjected(target)) return false;
+    const currentName = sanitizeBounded(target.currentName.trim() || sessionBackendDisplayLabel(target.backend), 256);
+    if (target.backend === "claude") {
+      return this.openEditForm({ kind: "claude-read-only", currentName, hostLabel: remote.hostLabel });
+    }
+    if (!isNativeNameSelection(target.nativeNameSelection)) return false;
     return this.openEditForm({
-      kind: "remote-native",
+      kind: "remote-codex",
       hostId: target.hostId,
       hostRunId: target.hostRunId,
       rowId: target.rowId,
-      backend: target.backend,
-      currentName: sanitizeBounded(target.currentName, 256),
+      backend: "codex",
+      nativeNameSelection: target.nativeNameSelection,
+      currentName,
       hostLabel: remote.hostLabel,
     });
   }
@@ -5974,12 +5988,26 @@ export class SidebarController {
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
     this.formKind = "edit";
-    if (target.kind === "remote") this.formGeneration += 1;
+    if (target.kind === "remote" || target.kind === "remote-codex") this.formGeneration += 1;
     this.editTarget = target;
     this.editDraft = "";
     this.formError = undefined;
     this.noticeError = undefined;
     this._focus = "form";
+    if (target.kind === "claude-read-only") {
+      // Main already exposes the same native keybinding loader it uses for
+      // editable fields. Read it once per open without starting a settings
+      // transaction or constructing an editor. Keep the field's precedence.
+      try {
+        const manager = this.reviewSettingsHost?.loadKeybindings?.().manager;
+        if (manager !== undefined) {
+          this.formMatchesCancel = (data) => !manager.matches(data, "app.clear")
+            && !manager.matches(data, "app.editor.external") && manager.matches(data, "app.interrupt");
+        }
+      } catch { /* Escape stays available if keybindings cannot be loaded. */ }
+      this.onInvalidate?.();
+      return true;
+    }
     this.createFormField(this.editDraft);
     return this.formField !== undefined;
   }
@@ -6002,12 +6030,12 @@ export class SidebarController {
     this.createFormField(this.editDraft);
   }
 
-  /** Shows a bounded error when Main rejects an edit before broker admission. */
+  /** Shows a bounded error only while this request still owns the open form. */
   failRename(requestId: number, message: string): void {
     if (this.pendingRename?.requestId !== requestId || this.formKind !== "edit") return;
     // A settled refusal/unknown leaves the draft, not its consumed send receipt.
     // Only this request's form is retired; an older reply cannot touch a new one.
-    if (this.editTarget?.kind === "remote" || this.editTarget?.kind === "remote-native") {
+    if (this.editTarget?.kind === "remote" || this.editTarget?.kind === "remote-codex") {
       this.invalidateEditFormPresentation();
     }
     this.pendingRename = undefined;
@@ -6136,6 +6164,16 @@ export class SidebarController {
       || before?.fingerprint !== after?.fingerprint
     );
     this.peerUiSnapshot = next;
+    const edit = this.editTarget;
+    if (edit?.kind === "remote-codex" && !edit.retired
+      && (!this.remoteNativeEditRowStillProjected(edit)
+        || previous?.identityFingerprint !== next.identityFingerprint
+        || previous?.hosts?.find((host) => host.id === edit.hostId)?.fingerprint
+          !== next.hosts?.find((host) => host.id === edit.hostId)?.fingerprint)) {
+      // Retire synchronously, even if the observed values return before redraw or send.
+      edit.retired = true;
+      this.invalidateEditFormPresentation();
+    }
     // A native provider choice is latched to its scope, so every observed move of
     // the chosen destination's scope advances the counter — including a move that
     // lands back on an earlier value. Without this, a reconnect to the SAME owner
@@ -9233,23 +9271,20 @@ export class SidebarController {
     }
     const nativeSession = entry.item.nativeSession;
     if (isNativeCliBackend(entry.item.backend)) {
-      // A native CLI row has no Pi conversation to rename, ever. What E does here
-      // is name THIS host's own row: a bounded host-side caption the host stores
-      // and draws, never sent to the provider and never typed into the child. No
-      // native tuple, provider call, status registration, or keystroke is needed,
-      // and the row is never resumed or adopted by naming it.
       if (entry.item.unavailable === true) {
-        // A remembered placeholder owns no row this host can caption; refusing
+        // A remembered placeholder owns no live row to edit; refusing
         // here keeps a stale slot from being renamed into something live.
         this.noticeError = "A remembered native row is not a live session to name";
         return;
       }
-      const current = entry.item.label.trim();
-      this.noticeError = undefined;
+      if (entry.item.backend === "codex") {
+        // Main asks the manager for fresh exact-conversation proof now, not on Enter.
+        this.emit({ type: "edit-owned-codex", id: entry.item.id });
+        return;
+      }
       this.openEditForm({
-        kind: "native",
-        id: entry.item.id,
-        currentName: current.length > 0 ? current : sessionBackendDisplayLabel(entry.item.backend),
+        kind: "claude-read-only",
+        currentName: entry.item.label.trim() || sessionBackendDisplayLabel(entry.item.backend),
       });
       return;
     }
@@ -9429,6 +9464,7 @@ export class SidebarController {
         hostRunId: nativeDrawn.hostRunId,
         rowId: nativeDrawn.rowId,
         backend: nativeDrawn.backend,
+        ...(nativeDrawn.nativeNameSelection === undefined ? {} : { nativeNameSelection: nativeDrawn.nativeNameSelection }),
       });
       return;
     }
@@ -9457,9 +9493,8 @@ export class SidebarController {
     const remote = entry.remote;
     if (remote.rosterState !== "current") return undefined;
     if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) return undefined;
-    // A native CLI row has no Pi conversation to rename: it belongs to the
-    // separate host-name lane, and the two intents are never both eligible for the
-    // same drawn card. The backend is the owner's typed fact, never inferred.
+    // Native CLI Edit is separate from Pi conversation rename. The backend is
+    // the owner's typed fact, never inferred.
     if (isNativeCliBackend(remote.row.backend)) return undefined;
     const native = remote.row.nativeSession;
     if (native === null || !isValidNativeSessionId(native.sessionId)
@@ -9505,35 +9540,7 @@ export class SidebarController {
     return this.entries.find((entry) => entry.key === key);
   }
 
-  /**
-   * The CURRENT snapshot's description of one owner host for a native HOST ROW
-   * NAME. Only a connected destination whose current complete observation carries
-   * this exact run and reports the SEPARATE native-name capability qualifies. An
-   * absent snapshot, an older DTO that carries no run or no such capability, and a
-   * `nativeNameSupported: false` owner never do: support is never inferred from a
-   * caption, a label, an endpoint, or a past success, and the Pi rename capability
-   * is never treated as this one.
-   */
-  private remoteNativeNameHost(hostId: string, hostRunId: string): PeerUiHost | undefined {
-    const host = (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === hostId);
-    if (host === undefined || host.state !== "connected") return undefined;
-    if (host.nativeNameSupported !== true) return undefined;
-    if (host.roster.state !== "current") return undefined;
-    if (host.roster.hostRunId !== hostRunId) return undefined;
-    return host;
-  }
-
-  /**
-   * The native name-edit highlight of one roster render record, or undefined when
-   * that render did not draw a complete eligible native remote card as its
-   * highlight. Eligibility reads the DRAWN card plus the CURRENT snapshot's
-   * description of its owner, and it is keyed on the owner's typed backend: a
-   * stale observation, an absent or empty owner run, a row whose backend is not a
-   * native CLI backend (or is unreported), a disconnected destination, a replaced
-   * owner run, and an owner that does not report the native-name capability each
-   * produce undefined. A Pi row's native conversation tuple is never consulted
-   * here, and no backend is ever inferred from a caption or a missing status.
-   */
+  /** Read the exact drawn native highlight; never replace its selection with a fresher one. */
   private remoteNativeNameRowFrom(shown: DisplayedRoster | undefined): SidebarRemoteNativeEditRow | undefined {
     const key = shown?.selectedKey;
     if (shown === undefined || key === undefined) return undefined;
@@ -9547,12 +9554,16 @@ export class SidebarController {
     if (remote.rosterState !== "current") return undefined;
     if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) return undefined;
     if (!isNativeCliBackend(remote.row.backend)) return undefined;
-    if (this.remoteNativeNameHost(remote.hostId, remote.hostRunId) === undefined) return undefined;
-    return Object.freeze({
+    const target = {
       hostId: remote.hostId,
       hostRunId: remote.hostRunId,
       rowId: remote.row.id,
       backend: remote.row.backend,
+      ...(remote.row.nativeNameSelection === undefined ? {} : { nativeNameSelection: remote.row.nativeNameSelection }),
+    };
+    if (!this.remoteNativeEditRowStillProjected(target)) return undefined;
+    return Object.freeze({
+      ...target,
       row: region.row,
       height: region.height,
       cols: shown.cols,
@@ -9563,7 +9574,7 @@ export class SidebarController {
     });
   }
 
-  /** The truthful bounded notice for a native host-name edit this side refuses. */
+  /** The truthful bounded notice for a native Edit this side refuses. */
   private remoteNativeNameRefusalNotice(remote: SidebarRemoteEntry | undefined): string {
     if (remote === undefined) return REMOTE_EDIT_NOT_DRAWN_NOTICE;
     if (remote.rosterState !== "current") return REMOTE_EDIT_STALE_NOTICE;
@@ -9572,9 +9583,12 @@ export class SidebarController {
     }
     const host = (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === remote.hostId);
     if (host === undefined || host.state !== "connected") return REMOTE_EDIT_TARGET_CHANGED_NOTICE;
-    if (host.nativeNameSupported !== true) return REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE;
     if (host.roster.state !== "current" || host.roster.hostRunId !== remote.hostRunId) {
       return REMOTE_EDIT_TARGET_CHANGED_NOTICE;
+    }
+    if (remote.row.backend === "codex") {
+      if (host.nativeNameSupported !== true) return REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE;
+      if (!isNativeNameSelection(remote.row.nativeNameSelection)) return REMOTE_CODEX_NAME_NO_SELECTION_NOTICE;
     }
     return REMOTE_EDIT_NOT_DRAWN_NOTICE;
   }
@@ -9616,25 +9630,16 @@ export class SidebarController {
       && native.epoch === target.nativeSession.epoch;
   }
 
-  /**
-   * Whether the CURRENT projection still names this exact row, owner run, and
-   * native backend for an open HOST ROW NAME form. A removed or replaced row, a new
-   * owner run, a stale observation, and a row that now reports another backend (or
-   * none) all refuse; the open form is never silently retargeted to a sibling, and
-   * a backend is never inferred from a caption or a missing status.
-   */
-  private remoteNativeNameRowStillProjected(
-    target: Pick<
-      Extract<EditFormTarget, { readonly kind: "remote-native" }>,
-      "hostId" | "hostRunId" | "rowId" | "backend"
-    >,
-  ): boolean {
-    const host = this.remoteNativeNameHost(target.hostId, target.hostRunId);
-    if (host === undefined) return false;
-    const rows = host.roster.rows;
-    if (rows === null) return false;
-    const row = rows.find((candidate) => candidate.id === target.rowId);
-    return row !== undefined && row.backend === target.backend;
+  /** Claude needs a current typed row; Codex also needs the exact negotiated selection. */
+  private remoteNativeEditRowStillProjected(target: Pick<SidebarRemoteNativeEditRow,
+    "hostId" | "hostRunId" | "rowId" | "backend" | "nativeNameSelection">): boolean {
+    const host = this.peerUiSnapshot?.hosts?.find((candidate) => candidate.id === target.hostId);
+    if (host?.state !== "connected" || host.roster.state !== "current"
+      || !target.hostRunId || host.roster.hostRunId !== target.hostRunId) return false;
+    const row = host.roster.rows?.find((candidate) => candidate.id === target.rowId);
+    if (target.backend === "claude") return row?.backend === "claude";
+    return host.nativeNameSupported === true && isNativeNameSelection(target.nativeNameSelection)
+      && isOwnerCodexRenameRowStillCurrent(row, { backend: target.backend, nativeNameSelection: target.nativeNameSelection });
   }
 
   /**
@@ -9836,7 +9841,10 @@ export class SidebarController {
       } finally {
         this.formInputSubmitKey = undefined;
       }
-    } else if (matchesKey(data, "escape")) this.escapeFromForm();
+    } else if (matchesKey(data, "escape")
+      || (this.formKind === "edit" && this.editTarget?.kind === "claude-read-only" && this.formMatchesCancel(data))) {
+      this.escapeFromForm();
+    }
   }
 
   /** Keep bracketed-paste chunks opaque to host actions; the native Editor still owns their contents. */
@@ -11815,7 +11823,7 @@ export class SidebarController {
       rowId: candidate.rowId,
       ...(candidate.kind === "pi"
         ? { nativeSessionId: candidate.nativeSessionId, nativeSessionEpoch: candidate.nativeSessionEpoch }
-        : { backend: candidate.backend }),
+        : { backend: candidate.backend, nativeNameSelection: candidate.nativeNameSelection }),
       name: candidate.name,
       cols: candidate.cols,
       rows: candidate.rows,
@@ -11849,8 +11857,9 @@ export class SidebarController {
    */
   private captureEditFormCandidate(name: string, cols: number, rows: number): void {
     const target = this.editTarget;
-    if (target === undefined || (target.kind !== "remote" && target.kind !== "remote-native")) return;
-    const candidateKind = target.kind === "remote" ? "pi" as const : "native" as const;
+    if (target === undefined || (target.kind !== "remote" && target.kind !== "remote-codex")) return;
+    if (target.kind === "remote-codex" && target.retired) return;
+    const candidateKind = target.kind === "remote" ? "pi" as const : "codex" as const;
     const previous = this.editFormCandidate;
     if (previous !== undefined && previous.kind === candidateKind
       && previous.formGeneration === this.formGeneration
@@ -11859,7 +11868,8 @@ export class SidebarController {
       && (target.kind === "remote"
         ? previous.kind === "pi" && previous.nativeSessionId === target.nativeSession.sessionId
           && previous.nativeSessionEpoch === target.nativeSession.epoch
-        : previous.kind === "native" && previous.backend === target.backend)
+        : previous.kind === "codex" && previous.backend === target.backend
+          && previous.nativeNameSelection === target.nativeNameSelection)
       && previous.cols === cols && previous.rows === rows) return;
     this.editFormCandidate = target.kind === "remote"
       ? {
@@ -11878,12 +11888,13 @@ export class SidebarController {
       }
       : {
         token: this.editFormTokenSequence++,
-        kind: "native",
+        kind: "codex",
         formGeneration: this.formGeneration,
         hostId: target.hostId,
         hostRunId: target.hostRunId,
         rowId: target.rowId,
         backend: target.backend,
+        nativeNameSelection: target.nativeNameSelection,
         name,
         cols,
         rows,
@@ -11928,38 +11939,23 @@ export class SidebarController {
       && selected.row.id === target.rowId && this.remoteEditRowStillProjected(target);
   }
 
-  /**
-   * The caller's last-instant proof for one frozen native HOST ROW NAME: the
-   * immutable action Main is holding still matches THIS open Edit form — same
-   * request id still owning it, same form generation, same frozen owner target and
-   * observed backend, same drawn name draft — and the owner is still connected,
-   * native-name-supporting, and still reporting that exact run, row, and backend.
-   * Nothing is re-derived from a later roster index, caption, or selection, and a
-   * Pi conversation tuple is never consulted or invented for a native row.
-   */
-  renameNativeOnPeerStillCurrent(submission: {
-    readonly requestId: number;
-    readonly formGeneration: number;
-    readonly hostId: string;
-    readonly hostRunId: string;
-    readonly rowId: string;
-    readonly backend: NativeCliBackend;
-    readonly name: string;
-  }): boolean {
+  /** Last-instant proof that this pending Codex draft still owns its exact selection. */
+  renameCodexOnPeerStillCurrent(submission: Extract<SidebarAction, { type: "rename-codex-remote" }>): boolean {
     if (!this._visible || this._focus !== "form") return false;
     if (this.formKind !== "edit") return false;
     if (this.pendingRename?.requestId !== submission.requestId) return false;
     if (this.formGeneration !== submission.formGeneration) return false;
     const target = this.editTarget;
-    if (target === undefined || target.kind !== "remote-native") return false;
+    if (target?.kind !== "remote-codex" || target.retired) return false;
     if (target.hostId !== submission.hostId || target.hostRunId !== submission.hostRunId) return false;
-    if (target.rowId !== submission.rowId || target.backend !== submission.backend) return false;
+    if (target.rowId !== submission.rowId || target.backend !== submission.backend
+      || target.nativeNameSelection !== submission.nativeNameSelection) return false;
     if (this.editDraft !== submission.name) return false;
     const field = this.formField;
     if (field === undefined || field.getValue() !== submission.name) return false;
     const selected = this.currentEntry()?.remote;
     return selected?.hostId === target.hostId && selected.hostRunId === target.hostRunId
-      && selected.row.id === target.rowId && this.remoteNativeNameRowStillProjected(target);
+      && selected.row.id === target.rowId && this.remoteNativeEditRowStillProjected(target);
   }
 
   // --- Settings: ONE grouped entry whose submenus reuse the existing panes. ---
@@ -14750,35 +14746,39 @@ export class SidebarController {
   }
 
   private submitRename(submission: SessionHostFieldSubmission): void {
-    if (this.pendingRename || this.formKind !== "edit" || !this.editTarget) return;
+    if (this.pendingRename || this.formKind !== "edit" || !this.editTarget
+      || this.editTarget.kind === "claude-read-only") return;
     const name = submission.value;
+    if (this.editTarget.kind === "owned-codex" && this.editTarget.admission === undefined) {
+      this.editTarget.outcome ??= "refused";
+      this.editDraft = name;
+      this.createFormField(name);
+      return;
+    }
     if (!isValidRenameName(name)) {
       this.formError = submission.value.length === 0 ? "New name is required" : "New name must be valid and at most 1024 UTF-8 bytes";
       this.editDraft = name;
       this.createFormField(name);
       return;
     }
-    if (this.editTarget.kind === "native" || this.editTarget.kind === "remote-native") {
-      // The shared native display-name rule decides here, so an oversized or
-      // otherwise unusable caption emits nothing at all: no row changes, and
-      // nothing is ever written toward the provider or its input. Both the local
-      // row and the OWNER's native row are host-side captions under the ONE rule,
-      // and neither is ever routed to the Pi conversation rename below.
+    if (this.editTarget.kind === "remote-codex" || this.editTarget.kind === "owned-codex") {
+      // Both Codex paths use the native name bound; an invalid
+      // draft emits nothing and does not consume the form's admission.
       if (!isNativeDisplayName(name)) {
         this.formError = `Name must be one line of at most ${MAX_NATIVE_DISPLAY_NAME_CHARS} characters`;
         this.editDraft = name;
         this.createFormField(name);
         return;
       }
-      if (this.editTarget.kind === "remote-native") {
-        this.submitNativeRenameOnPeer(name);
+      if (this.editTarget.kind === "remote-codex") {
+        this.submitCodexRenameOnPeer(name);
         return;
       }
       const requestId = this.nextRequestId++;
       this.pendingRename = { requestId };
       this.editDraft = name;
       this.formError = undefined;
-      this.emit({ type: "rename-native", requestId, id: this.editTarget.id, name });
+      this.emit({ type: "rename-owned-codex", requestId, name });
       return;
     }
     if (this.editTarget.kind === "remote") {
@@ -14848,37 +14848,27 @@ export class SidebarController {
     });
   }
 
-  /**
-   * One deliberate HOST ROW NAME of one OWNER native row, through the SAME shared
-   * Edit form. Nothing is sent unless the live projection still names this exact
-   * row on this exact owner run with this same native backend and a
-   * native-name-supporting connected owner, and unless the form this renderer drew
-   * completely is the one the writer reported written with this same draft. A
-   * too-small, covered, queued, held, stale, or since-changed frame sends nothing,
-   * and a refusal never substitutes a Pi conversation rename, a local caption, or a
-   * reconnect.
-   */
-  private submitNativeRenameOnPeer(name: string): void {
+  /** Only a written draft for the still-current Codex selection can submit. */
+  private submitCodexRenameOnPeer(name: string): void {
     const target = this.editTarget;
-    if (target === undefined || target.kind !== "remote-native") return;
+    if (target?.kind !== "remote-codex") return;
     const selected = this.currentEntry()?.remote;
-    if (selected?.hostId !== target.hostId || selected.hostRunId !== target.hostRunId
-      || selected.row.id !== target.rowId || !this.remoteNativeNameRowStillProjected(target)) {
+    if (target.retired || selected?.hostId !== target.hostId || selected.hostRunId !== target.hostRunId
+      || selected.row.id !== target.rowId || !this.remoteNativeEditRowStillProjected(target)) {
       this.formError = REMOTE_EDIT_CHANGED_NOTICE;
       this.createFormField(name);
       return;
     }
     const drawn = this.editFormCandidate;
-    if (drawn === undefined || drawn.kind !== "native"
+    if (drawn === undefined || drawn.kind !== "codex"
       || !drawn.written
       || drawn.formGeneration !== this.formGeneration
       || drawn.hostId !== target.hostId
       || drawn.hostRunId !== target.hostRunId
       || drawn.rowId !== target.rowId
       || drawn.backend !== target.backend
+      || drawn.nativeNameSelection !== target.nativeNameSelection
       || drawn.name !== name) {
-      // The exact displayed form is the only thing that may submit, and only a
-      // NATIVE Edit frame: a Pi rename frame can never authorize a caption.
       this.formError = REMOTE_EDIT_UNWRITTEN_NOTICE;
       this.createFormField(name);
       return;
@@ -14888,7 +14878,7 @@ export class SidebarController {
     this.editDraft = name;
     this.formError = undefined;
     this.emit({
-      type: "rename-native-remote",
+      type: "rename-codex-remote",
       requestId,
       formGeneration: drawn.formGeneration,
       renderToken: drawn.token,
@@ -14896,6 +14886,7 @@ export class SidebarController {
       hostRunId: target.hostRunId,
       rowId: target.rowId,
       backend: target.backend,
+      nativeNameSelection: target.nativeNameSelection,
       name,
     });
   }
@@ -17183,17 +17174,15 @@ export class SidebarController {
    * highlight shows the hint when a name edit could actually be requested for that
    * drawn card, on either of its two independent lanes: a Pi rename (current
    * observation, exact owner run, connected owner that reports rename support, and
-   * an observed native tuple), or this side's native HOST ROW NAME (the owner's own
-   * reported native backend plus an owner that reports the separate native-name
-   * capability). Both lanes require the same current observation and exact owner
-   * run. An ineligible card shows no affordance it cannot honor. A remembered native
+   * an observed native tuple), a proved Codex selection with negotiated support,
+   * or read-only Claude Edit. All require the current observation and exact owner run. An ineligible card shows no affordance it cannot honor. A remembered native
    * placeholder is the local case of the same rule: `E` there would only refuse, so
    * the hint is not drawn for it (issue #277).
    */
   private editHintAppliesToHighlight(): boolean {
     const entry = this.currentEntry();
     if (entry === undefined || entry.kind !== "remote") {
-      // A remembered native placeholder is not a live row this host can caption,
+      // A remembered native placeholder is not a session this Edit can open,
       // so it advertises no naming affordance it would refuse (issue #277).
       const item = entry?.kind === "item" ? entry.item : undefined;
       return !(item !== undefined && isNativeCliBackend(item.backend) && item.unavailable === true);
@@ -17202,11 +17191,13 @@ export class SidebarController {
     if (remote === undefined) return false;
     if (remote.rosterState !== "current") return false;
     if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) return false;
-    // The two lanes are independent: an owner that can rename Pi rows but not name
-    // native ones, and the reverse, each advertise the hint for exactly what they
-    // can honour. Neither is ever inferred from a caption or a missing status.
-    if (isNativeCliBackend(remote.row.backend)
-      && this.remoteNativeNameHost(remote.hostId, remote.hostRunId) !== undefined) return true;
+    if (isNativeCliBackend(remote.row.backend)) {
+      return this.remoteNativeEditRowStillProjected({
+        hostId: remote.hostId, hostRunId: remote.hostRunId, rowId: remote.row.id,
+        backend: remote.row.backend,
+        ...(remote.row.nativeNameSelection === undefined ? {} : { nativeNameSelection: remote.row.nativeNameSelection }),
+      });
+    }
     if (remote.row.nativeSession === null) return false;
     return this.remoteRenameHost(remote.hostId, remote.hostRunId) !== undefined;
   }
@@ -17242,10 +17233,7 @@ export class SidebarController {
     const ordinaryFooter = (withMoveKey: boolean) => [
       `${this.toggleLabel} toggle`,
       "enter open",
-      // The edit hint appears only for a highlight a name edit can actually act
-      // on: a local row, or a remote card whose owner is connected, currently
-      // observed on its exact run, and reports rename support with an observed
-      // native tuple. An ineligible card shows no affordance it cannot honour.
+      // An ineligible card shows no Edit affordance it cannot honour.
       ...(this._focus === "sidebar" && this.editHintAppliesToHighlight() ? ["e edit name"] : []),
       ...(this._focus === "sidebar"
         ? ["d stop/remove"]
@@ -17802,19 +17790,20 @@ export class SidebarController {
     // (bounded to the pane), so no row is added anywhere and the local Edit
     // header stays byte-identical.
     const newForm = this.formKind === "new";
-    // Both remote branches share this ONE editor: a Pi conversation rename and a
-    // native HOST ROW NAME are told apart by their typed target, and the header
-    // names the owner either way so the operator can see whose row they are typing
-    // into. No second Edit form and no second field exist.
     const remoteEditTarget = editing && this.editTarget !== undefined
-      && (this.editTarget.kind === "remote" || this.editTarget.kind === "remote-native")
+      && (this.editTarget.kind === "remote" || this.editTarget.kind === "remote-codex")
       ? this.editTarget
       : undefined;
+    const editHostLabel = this.editTarget?.kind === "claude-read-only"
+      ? this.editTarget.hostLabel : remoteEditTarget?.hostLabel;
     const header = editing
-      ? remoteEditTarget === undefined
+      ? editHostLabel === undefined
         ? " Edit native session name "
-        : truncateToWidth(` Edit native session name - ${remoteEditTarget.hostLabel} `, cols, "...", true)
+        : truncateToWidth(` Edit native session name - ${editHostLabel} `, cols, "...", true)
       : " New session ";
+    if (editing && this.editTarget?.kind === "claude-read-only") {
+      return this.renderReadOnlyClaudeEdit(header, this.editTarget.currentName, cols, rows);
+    }
     const hints = editing
       ? [`${this.formHints.submit} save`, `${this.formHints.cancel} cancel`, `${this.formHints.clear} clear`, `${this.formHints.externalEditor} external editor`]
       : [`${this.formHints.submit} create`, `${this.formHints.cancel} cancel`, `${this.formHints.complete} complete`, `${this.formHints.clear} clear`, `${this.formHints.externalEditor} external editor`];
@@ -17882,12 +17871,16 @@ export class SidebarController {
       const currentName = sanitizeBounded(this.editTarget?.currentName ?? "", 256);
       lines.push(wrapRow(truncateToWidth(currentName, cols, "...", true), cols));
     }
+    const codexOutcome = editing && this.editTarget?.kind === "owned-codex" ? this.editTarget.outcome : undefined;
+    const error = codexOutcome === "refused" ? OWNED_CODEX_RENAME_REFUSED_NOTICE
+      : codexOutcome === "unconfirmed" ? "Name may have changed; Codex rename unconfirmed. Check before retrying"
+        : this.formError;
     const statusLine = this.pendingCreate !== undefined
       ? wrapRow(` Starting (request ${this.pendingCreate.requestId}) `, cols)
       : this.pendingRename !== undefined
         ? wrapRow(" Saving native name... ", cols)
-        : this.formError !== undefined
-          ? wrapRow(` ! ${this.formError} `, cols)
+        : error !== undefined
+          ? wrapRow(` ! ${error} `, cols)
           : undefined;
     // The Provider line takes the single spacer row the New form has always kept
     // below the editor whenever that row carries no real pending/error status,
@@ -18062,6 +18055,23 @@ export class SidebarController {
             ? { column: Math.min(createWorkspaceValueStart + 1, cols - 1), row: createWorkspaceRow }
             : fieldCursor,
     };
+  }
+
+  private renderReadOnlyClaudeEdit(header: string, currentName: string, cols: number, rows: number): { lines: string[] } {
+    this.invalidateFormPanePresentations();
+    const guidance = wrapHintLines([
+      "Direct editing of a Claude session name from the sidebar is unsupported. Use /rename from within the session instead.",
+    ], cols);
+    if (guidance === undefined || visibleWidth(header) > cols || rows < 4 + guidance.length) {
+      return this.renderFormPaneTooSmall(cols, rows);
+    }
+    const lines = [
+      wrapRow(header, cols, this.paint("header")),
+      wrapRow(" Current name (display only): ", cols),
+      wrapRow(sanitizeBounded(currentName, 256), cols),
+      ...guidance.map((line) => wrapRow(line, cols)),
+    ];
+    return { lines: [...lines, ...blankLines(rows - lines.length - 1), wrapRow("esc close", cols, this.paint("hint"))] };
   }
 
   /** Host-owned editor for the two reserved sidebar chords. */

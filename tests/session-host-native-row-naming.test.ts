@@ -1,23 +1,6 @@
 /**
- * Focused UI tests for naming one native Claude/Codex sidebar row (issue #277
- * host-UI slice).
- *
- * The contract these tests pin is deliberately narrow. `E` on a live native row
- * opens the SAME Edit editor the host already has, and what it edits is a
- * host-side CAPTION of this host's own row:
- *
- * - no Pi native-session tuple, provider rename call, status registration, or
- *   PTY keystroke is needed for a native row to be nameable;
- * - the submitted intent is its own `rename-native` action carrying only the row
- *   id and the complete replacement name — never the Pi `rename` action, and
- *   never anything aimed at the provider or the child's input;
- * - an empty, oversized, control-bearing, or whitespace-padded caption emits
- *   nothing at all and leaves the row and the form untouched;
- * - the drawn card title is the caption when one exists and the stable provider
- *   label when it does not, and a remembered placeholder keeps its caption while
- *   still stating that it is unavailable; and
- * - a Pi row's `E` still emits the ordinary `edit` intent with its observed
- *   native tuple, so the authenticated Pi rename path is unchanged.
+ * Focused UI tests for read-only local Claude Edit and Codex rename (#903),
+ * with the existing Pi edit intent and native roster title display unchanged.
  *
  * Everything here is pure frontend: the controller renders and emits action DTOs,
  * so no process, PTY, filesystem, config, or provider work happens.
@@ -26,7 +9,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
+import { KeybindingsManager } from "pi-session-host-tui";
 
+import type { NativeCodexNameEdit } from "../src/session-host/native-codex-name-edit";
 import { MAX_NATIVE_DISPLAY_NAME_CHARS } from "../src/session-host/session-backend";
 import {
   SIDEBAR_GENERATED_SGR_ALLOWLIST,
@@ -38,8 +23,11 @@ import {
 
 const SGR_PATTERN = /\x1b\[[0-9;]*m/g;
 const ALT_LEFT = "\x1b[1;3D";
+const ALT_RIGHT = "\x1b[1;3C";
 const ENTER = "\r";
 const ESC = "\x1b";
+const ESC_REPEAT = "\x1b[27;1:2u";
+const ESC_RELEASE = "\x1b[27;1:3u";
 const UP = "\x1b[A";
 
 /** One live native Claude row, exactly as the host projects it. */
@@ -117,8 +105,8 @@ function makeController(options: SidebarControllerOptions = {}): Harness {
 }
 
 /** Draw the roster with these rows, sidebar-focused, with the LAST card highlighted. */
-function rosterWith(items: SidebarItem[]): Harness {
-  const harness = makeController({ initialVisible: false });
+function rosterWith(items: SidebarItem[], options: SidebarControllerOptions = {}): Harness {
+  const harness = makeController({ initialVisible: false, ...options });
   harness.controller.updateItems(items);
   harness.send(ALT_LEFT);
   assert.equal(harness.controller.focus, "sidebar");
@@ -133,95 +121,161 @@ function rosterWith(items: SidebarItem[]): Harness {
 
 const drawnText = (harness: Harness): string => harness.text().join("\n");
 
-// ---------------------------------------------------------------------------
-// E opens the naming editor on a native row without any Pi conversation.
-// ---------------------------------------------------------------------------
-
-test("E on a live native row opens the Edit form and emits nothing on its own", () => {
-  const harness = rosterWith([nativeItem()]);
+test("local Codex E asks Main for exact proof; the form hands it off once without publishing it", () => {
+  const harness = rosterWith([nativeItem({ backend: "codex", label: "Provider title" })]);
+  const { controller } = harness;
+  const admission = Object.freeze({}) as NativeCodexNameEdit;
   harness.send("e");
-
-  assert.equal(harness.controller.focus, "form",
-    "a native row is nameable with no native tuple, provider call, or registration");
-  assert.deepEqual(harness.focusedActions(), [], "opening the editor emits no rename, edit, create, or select");
-  const text = drawnText(harness);
-  assert.ok(text.includes(" Edit native session name "), text);
-  assert.ok(text.includes("Current name (display only"), text);
-  assert.ok(text.includes("Claude"), "the row's current caption is shown, not an invented conversation name");
-});
-
-test("submitting a native name emits one rename-native intent and nothing that could reach a provider", () => {
-  const harness = rosterWith([nativeItem()]);
-  harness.send("e");
-  harness.send("Fleet work");
+  assert.deepEqual(harness.focusedActions(), [{ type: "edit-owned-codex", id: "native-1" }]);
+  assert.equal(controller.focus, "sidebar", "E never opens a caption editor without Main's proof");
+  assert.equal(controller.openOwnedCodexEdit("native-1", admission), true);
+  assert.ok(drawnText(harness).includes("Provider title"));
+  harness.send("Proposed title");
   harness.send(ENTER);
-
-  const actions = harness.focusedActions();
-  assert.deepEqual(actions, [{ type: "rename-native", requestId: 1, id: "native-1", name: "Fleet work" }],
-    "the intent names only this host's row id and the complete replacement caption");
-  assert.equal(actions.some((action) => action.type === "rename"), false,
-    "a native caption is never emitted as the Pi conversation rename");
-  assert.equal(actions.some((action) => action.type === "edit"), false);
-  assert.ok(drawnText(harness).includes("Saving native name..."), "the request is honestly pending");
-
-  harness.baseline = harness.actions.length;
-  harness.controller.completeRename(1, "renamed");
-  assert.equal(harness.controller.focus, "sidebar", "the rename closes the editor back onto the roster");
-  assert.deepEqual(harness.focusedActions(), [], "completion emits nothing further");
-});
-
-test("a rejected native rename leaves the draft and reports the failure without retrying", () => {
-  const harness = rosterWith([nativeItem()]);
-  harness.send("e");
-  harness.send("Fleet work");
+  assert.deepEqual(harness.focusedActions().at(-1), { type: "rename-owned-codex", requestId: 1, name: "Proposed title" });
+  assert.equal(controller.takeOwnedCodexNameAdmission(2), undefined, "another request cannot take the proof");
+  assert.equal(controller.takeOwnedCodexNameAdmission(1), admission);
+  assert.equal(controller.takeOwnedCodexNameAdmission(1), undefined, "the proof is no longer held by the form");
+  harness.send(ESC);
+  assert.equal(controller.focus, "sidebar");
+  assert.equal(controller.openOwnedCodexEdit("native-1", Object.freeze({}) as NativeCodexNameEdit), true);
+  harness.send("x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS + 1));
   harness.send(ENTER);
-  harness.controller.failRename(1, "That row is no longer here; nothing was renamed");
-
-  const text = drawnText(harness);
-  assert.ok(text.includes("! That row is no longer here; nothing was renamed"), text);
-  assert.equal(harness.controller.focus, "form", "the operator keeps the editor and the draft");
-  assert.deepEqual(harness.focusedActions(),
-    [{ type: "rename-native", requestId: 1, id: "native-1", name: "Fleet work" }],
-    "a refusal never re-emits the intent");
+  assert.match(drawnText(harness), /Name must be one line/);
+  controller.updateItems([]);
+  assert.match(drawnText(harness), /Codex rename not sent/, "row loss supersedes the validation error immediately");
+  controller.updateItems([nativeItem({ backend: "codex", label: "Provider title" })]);
+  harness.send("\x15");
+  harness.send("New draft");
+  harness.send(ENTER);
+  assert.equal(harness.focusedActions().filter((action) => action.type === "rename-owned-codex").length, 1,
+    "a removed row cannot revive an admission when its card returns");
+  assert.ok(drawnText(harness).includes("Codex rename not sent"));
+  assert.match(drawnText(harness), /New draft/);
 });
 
-// ---------------------------------------------------------------------------
-// An unusable caption updates nothing.
-// ---------------------------------------------------------------------------
+test("local Claude E draws only the current name, guidance, and Escape; keys and paste never write", () => {
+  let fieldCreations = 0;
+  const harness = rosterWith([piItem(), nativeItem({ label: "Current Claude title" })], {
+    createTextField: () => { fieldCreations += 1; throw new Error("unexpected editor"); },
+  });
+  const { controller } = harness;
+  controller.setActiveMainOwner("pi-1");
+  harness.send("e");
+  assert.equal(controller.focus, "form");
+  const frame = harness.text(48, 14);
+  const text = frame.map((line) => line.trim()).filter(Boolean);
+  assert.deepEqual(text.slice(0, 3), ["Edit native session name", "Current name (display only):", "Current Claude title"]);
+  assert.equal(text.slice(3, -1).join(" "),
+    "Direct editing of a Claude session name from the sidebar is unsupported. Use /rename from within the session instead.");
+  assert.equal(frame.at(-1)?.trim(), "esc close");
+  assert.equal(controller.render(48, 14).cursor, undefined);
 
-test("empty, control-bearing, and oversized captions emit nothing and keep the row's name", () => {
-  for (const [label, typed, notice] of [
-    ["empty", "", "! New name is required"],
-    ["whitespace only", "   ", "! New name must be valid and at most 1024 UTF-8 bytes"],
-    ["surrounding whitespace", " Fleet ", `! Name must be one line of at most ${MAX_NATIVE_DISPLAY_NAME_CHARS} characters`],
-    ["one character past the bound", "x".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS + 1),
-      `! Name must be one line of at most ${MAX_NATIVE_DISPLAY_NAME_CHARS} characters`],
-  ] as const) {
-    const harness = rosterWith([nativeItem()]);
-    harness.send("e");
-    if (typed.length > 0) harness.send(typed);
-    harness.send(ENTER);
-
-    assert.deepEqual(harness.focusedActions(), [], `${label}: nothing is emitted`);
-    assert.equal(harness.controller.focus, "form", `${label}: the editor stays open`);
-    assert.ok(drawnText(harness).includes(notice), `${label}: the refusal is drawn: ${drawnText(harness)}`);
+  for (const input of [ENTER, "/rename Wrong title", ENTER, "\x07", ESC_REPEAT,
+    "\x1b[20", "0~", "Pasted title", ENTER, ESC, ALT_LEFT, ALT_RIGHT, "\x1b[20", "1~", ENTER]) {
+    harness.send(input);
+    assert.equal(controller.focus, "form", `inert input must not dismiss Edit: ${JSON.stringify(input)}`);
   }
+  assert.equal(fieldCreations, 0, "read-only Edit never creates an editor");
+  assert.deepEqual(harness.text(48, 14), frame, "the rendered title and guidance never become a draft or pending save");
+  assert.deepEqual(harness.actions.slice(harness.baseline), [], "no rename, caption, or forwarded child input");
+
+  harness.send(ESC);
+  harness.send(ESC_REPEAT);
+  assert.equal(controller.focus, "sidebar");
+  assert.equal(controller.visible, true);
+  assert.equal(controller.selectedId, "native-1");
+  assert.equal(controller.activeMainOwnerID, "pi-1");
+  assert.equal(controller.items.find((item) => item.id === "native-1")?.label, "Current Claude title");
+  assert.doesNotMatch(drawnText(harness), /Edit native session name/);
+  harness.send(ALT_RIGHT); // ordinary return to the existing owner, not selection of Claude
+  assert.equal(controller.focus, "main");
+  harness.send(ESC_REPEAT);
+  harness.send(ESC_RELEASE);
+  assert.deepEqual(harness.actions.slice(harness.baseline), [], "dismissal and the held Escape never reach Main's child");
 });
 
-test("a control character in a native caption is refused before anything is emitted", () => {
-  const harness = rosterWith([nativeItem()]);
+test("read-only Claude Edit honors the configured interrupt without opening an editor", () => {
+  const manager = new KeybindingsManager({
+    "app.clear": { defaultKeys: "ctrl+c" },
+    "app.editor.external": { defaultKeys: "ctrl+g" },
+    "app.interrupt": { defaultKeys: "escape" },
+  }, { "app.interrupt": "ctrl+x" });
+  let fieldCreations = 0;
+  const harness = rosterWith([piItem(), nativeItem()], {
+    reviewSettings: {
+      open: async () => assert.fail("Edit must not start a review-settings transaction"),
+      loadKeybindings: () => ({ manager, run: (operation) => operation() }),
+    },
+    createTextField: () => { fieldCreations += 1; throw new Error("unexpected editor"); },
+  });
+  const { controller } = harness;
+  controller.setActiveMainOwner("pi-1");
   harness.send("e");
-  // The field itself never accepts a control byte, so the refusal is proven at
-  // the boundary that validates the submitted value.
-  harness.send("Fleet\u0007work");
-  harness.send(ENTER);
-  const emitted = harness.focusedActions();
-  assert.equal(emitted.filter((action) => action.type === "rename-native").length, 0,
-    "no caption containing a control character is ever emitted");
-  for (const action of emitted) {
-    assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(JSON.stringify(action)),
-      `an emitted action carries a control character: ${JSON.stringify(action)}`);
-  }
+  assert.equal(harness.text().at(-1)?.trim(), "esc close");
+  harness.send("\x1b[200~");
+  harness.send("\x18"); // Ctrl+X within a streamed paste is opaque.
+  harness.send("\x1b[201~");
+  assert.equal(controller.focus, "form");
+  harness.send("\x18");
+  assert.equal(controller.focus, "sidebar");
+  assert.equal(controller.visible, true);
+  assert.equal(controller.selectedId, "native-1");
+  assert.equal(controller.activeMainOwnerID, "pi-1");
+  void harness.text();
+  harness.send("e");
+  assert.equal(controller.focus, "form");
+  harness.send(ESC);
+  assert.equal(controller.focus, "sidebar", "Escape still closes even when app.interrupt is remapped");
+  assert.equal(fieldCreations, 0);
+  assert.deepEqual(harness.actions.slice(harness.baseline), [], "neither dismissal emits an action or child input");
+});
+
+test("local Claude Edit consumes the return chord and the reserved toggle dismisses normally", () => {
+  const harness = rosterWith([nativeItem()]);
+  const { controller } = harness;
+  controller.setActiveMainOwner("native-1");
+  harness.send("e");
+  harness.send("\x1b[1;3:1C"); // Kitty Alt+Right press, claimed by the form
+  assert.equal(controller.focus, "form");
+  harness.send(ALT_LEFT);
+  assert.equal(controller.focus, "main");
+  assert.equal(controller.visible, false);
+  assert.equal(controller.activeMainOwnerID, "native-1");
+  harness.send("\x1b[1;3:2C");
+  harness.send("\x1b[1;3:3C");
+  assert.deepEqual(harness.actions.slice(harness.baseline), [{ type: "visibility", visible: false }]);
+  harness.send(ALT_LEFT);
+  assert.equal(controller.focus, "sidebar");
+  assert.doesNotMatch(drawnText(harness), /Edit native session name/);
+});
+
+test("local Claude Edit has no clickable field and retains ordinary wide roster click dismissal", () => {
+  const harness = rosterWith([piItem(), nativeItem({ label: "Current Claude title" })]);
+  const { controller } = harness;
+  harness.send("e");
+  const rows = 24;
+  const rosterCols = 40;
+  const formCols = 48;
+  const roster = controller.renderRoster(rosterCols, rows).lines;
+  const form = controller.renderForm(formCols, rows);
+  const mouse = controller.captureMousePresentation();
+  const titleRow = form.lines.findIndex((line) => line.includes("Current Claude title"));
+  assert.ok(titleRow >= 0);
+  assert.equal(mouse.activateFormRowAt(2, titleRow, formCols, rows), false, "the name is not a mouse target");
+  const claudeRow = roster.findIndex((line) => line.includes("Current Claude title"));
+  assert.ok(claudeRow >= 0);
+  assert.equal(mouse.activateRosterAt(2, claudeRow, rosterCols, rows), true);
+  assert.equal(controller.focus, "form", "clicking the same highlight leaves Edit open");
+  assert.deepEqual(harness.actions.slice(harness.baseline), []);
+
+  const piRow = roster.findIndex((line) => line.includes("old name"));
+  assert.ok(piRow >= 0);
+  assert.equal(mouse.activateRosterAt(2, piRow, rosterCols, rows), true);
+  assert.equal(controller.focus, "main");
+  assert.deepEqual(harness.actions.slice(harness.baseline), [{ type: "select", id: "pi-1" }],
+    "the different row dismisses Edit and only activates the clicked row");
+  assert.doesNotMatch(controller.renderForm(formCols, rows).lines.join("\n"), /Edit native session name/);
 });
 
 // ---------------------------------------------------------------------------
@@ -262,7 +316,7 @@ test("the native card title is the operator's caption, or the stable provider la
   assert.ok(unnamedPlaceholder.includes("Claude (unavailable)"), unnamedPlaceholder);
 });
 
-test("E on a remembered native placeholder refuses instead of captioning a stale slot", () => {
+test("E on a remembered native placeholder refuses to open Edit", () => {
   const harness = rosterWith([nativeItem({
     lifecycle: "error",
     hasLiveProcess: false,
@@ -272,7 +326,7 @@ test("E on a remembered native placeholder refuses instead of captioning a stale
   assert.equal(drawnText(harness).includes("e edit name"), false,
     "the footer advertises no naming affordance the placeholder would refuse");
   harness.send("e");
-  assert.deepEqual(harness.focusedActions(), [], "a placeholder owns no row to caption");
+  assert.deepEqual(harness.focusedActions(), [], "a placeholder owns no live session to name");
   assert.equal(harness.controller.focus, "sidebar", "no editor opens on a stale slot");
   assert.ok(drawnText(harness).includes("A remembered native row is not a live session to name"),
     drawnText(harness));
@@ -294,6 +348,4 @@ test("E on a Pi row still emits the ordinary edit intent with its observed nativ
     id: "pi-1",
     nativeSession: { sessionId: "11111111-1111-4111-8111-111111111111", epoch: 1, name: "old name" },
   }], "the Pi conversation rename keeps its authenticated tuple-carrying intent");
-  assert.equal(harness.focusedActions().some((action) => action.type === "rename-native"), false,
-    "a Pi row never takes the host-side caption path");
 });

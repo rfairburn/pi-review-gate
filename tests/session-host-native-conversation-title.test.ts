@@ -8,9 +8,8 @@
  * runs a real Claude or Codex binary, reads provider state, or proves that a real
  * provider emits any particular title field; the provider-side semantics are pinned
  * in the Claude acquisition, Codex RPC, Codex status, and owned-status suites. What
- * this file pins is the manager's side of the settled contract: precedence, the
- * manual-intent latch, attribution, ephemerality, and the fact that no new field,
- * persistence, or provider write appears anywhere.
+ * this file pins is the manager's side of the settled contract: attribution,
+ * ephemerality, and bounded display of an exact provider title without persistence.
  */
 
 import assert from "node:assert/strict";
@@ -35,8 +34,7 @@ import {
   type StatusRegistrar,
 } from "../src/session-host/instances";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
-import { MAX_NATIVE_DISPLAY_NAME_CHARS } from "../src/session-host/session-backend";
-import { MAX_NATIVE_SESSION_NAME_LENGTH } from "../src/session-host/protocol";
+import { MAX_NATIVE_SESSION_NAME_LENGTH, MAX_SESSION_SPAWN_TITLE_BYTES } from "../src/session-host/protocol";
 import type { NativeHookSourceHandlers } from "../src/session-host/broker";
 
 const UUID_B = "1d6f2b9e-3c4a-4e5f-9a0b-1c2d3e4f5a6b";
@@ -333,55 +331,23 @@ test("staleness: a retired generation, a stopped run, or an exited row cannot wr
   });
 });
 
-test("manual captions outrank a provider title in every order, including an equal one", async () => {
-  await withHarness("precedence", async (harness) => {
-    // Caption first: the provider can never move the row again.
-    const first = await harness.manager.create({ workspace: harness.workspace, backend: "claude" } as CreateInstanceOptions);
-    const firstObserver = lastObserver(harness);
-    assert.equal(harness.manager.setNativeDisplayName(first, "My review box"), "set");
-    assert.equal(labelOf(harness, first), "My review box");
-    assert.equal(adopt(firstObserver), false, "a captioned row refuses the provider title");
-    assert.equal(labelOf(harness, first), "My review box", "a caption outranks the provider");
-
-    // Caption after an automatic title: the caption wins and latches.
-    const second = await harness.manager.create({ workspace: harness.workspace, backend: "claude" } as CreateInstanceOptions);
-    const secondObserver = lastObserver(harness);
-    adopt(secondObserver);
-    assert.equal(labelOf(harness, second), TITLE);
-    assert.equal(harness.manager.setNativeDisplayName(second, "Hand named"), "set");
-    assert.equal(labelOf(harness, second), "Hand named");
-    assert.equal(secondObserver.title(UUID_B, "A later provider title"), false,
-      "an accepted caption ends the automatic lane for this row");
-    assert.equal(labelOf(harness, second), "Hand named");
-
-    // EQUAL to the automatic title: still "unchanged", and STILL a latched caption.
-    const equal = await harness.manager.create({ workspace: harness.workspace, backend: "claude" } as CreateInstanceOptions);
-    const equalObserver = lastObserver(harness);
-    adopt(equalObserver);
-    assert.equal(labelOf(harness, equal), TITLE);
-    assert.equal(harness.manager.setNativeDisplayName(equal, TITLE), "unchanged",
-      "the text really was already equal");
-    assert.equal(equalObserver.title(UUID_B, "A different provider title"), false,
-      "the equal caption established manual intent, not a no-op");
-    assert.equal(labelOf(harness, equal), TITLE);
-
-    // EQUAL to the provider default: a valid, durable opt-out that latches too.
-    const defaulted = await harness.manager.create({ workspace: harness.workspace, backend: "claude" } as CreateInstanceOptions);
-    const defaultedObserver = lastObserver(harness);
-    assert.equal(harness.manager.setNativeDisplayName(defaulted, "Claude"), "unchanged");
-    assert.equal(defaultedObserver.title(UUID_B, TITLE), false, "captioning with the default is still opt-out");
-    assert.equal(labelOf(harness, defaulted), "Claude");
-
-    // A configured (restored) initial label is a caption from the start.
-    const restored = await harness.manager.create({
-      workspace: harness.workspace,
-      backend: "codex",
-      label: "Restored caption",
-    } as CreateInstanceOptions);
-    const restoredObserver = lastObserver(harness);
-    assert.equal(labelOf(harness, restored), "Restored caption");
-    assert.equal(adopt(restoredObserver), false, "a configured caption is manual intent from the start");
-    assert.equal(labelOf(harness, restored), "Restored caption");
+test("neither native provider adopts a configured label; Pi label behavior is unchanged", async () => {
+  await withHarness("provider-only", async (harness) => {
+    for (const [backend, fallback] of [["claude", "Claude"], ["codex", "Codex"]] as const) {
+      const id = await harness.manager.create({ workspace: harness.workspace, backend, label: "Old host label" });
+      const observer = lastObserver(harness);
+      assert.equal(labelOf(harness, id), fallback);
+      assert.deepEqual(harness.manager.readNativeConversationIdentity(id), { targetId: backend });
+      assert.equal(adopt(observer), true);
+      assert.equal(labelOf(harness, id), TITLE);
+      assert.equal(observer.title(UUID_B, "Renamed by the provider"), true);
+      assert.equal(labelOf(harness, id), "Renamed by the provider");
+      assert.equal(observer.title(UUID_B, null), true);
+      assert.equal(labelOf(harness, id), fallback, "no old host-label fallback");
+    }
+    const pi = await harness.manager.create({ workspace: harness.workspace, label: "Pi label" });
+    assert.equal(labelOf(harness, pi), "Pi label");
+    assert.equal(harness.manager.readNativeConversationIdentity(pi), undefined);
   });
 });
 
@@ -392,7 +358,7 @@ test("validation: an unusable automatic title is refused whole, never clipped, a
     assert.equal(observer.identity(UUID_B), true);
 
     for (const unusable of ["", "   ", " padded ", "two\nlines", "a\ttab", `nul\u0000`,
-      "x".repeat(MAX_NATIVE_SESSION_NAME_LENGTH + 1)]) {
+      "x".repeat(MAX_SESSION_SPAWN_TITLE_BYTES + 1)]) {
       assert.equal(observer.title(UUID_B, unusable), false, `${JSON.stringify(unusable.slice(0, 12))}… is refused`);
       assert.equal(labelOf(harness, id), "Claude", `nothing was written by ${JSON.stringify(unusable.slice(0, 12))}…`);
     }
@@ -403,46 +369,27 @@ test("validation: an unusable automatic title is refused whole, never clipped, a
     assert.equal(observer.title("latest", "Foreign"), false);
     assert.equal(observer.title(`${UUID_B}x`, "Foreign"), false);
 
-    // The manual path keeps its own closed vocabulary, and a Pi row keeps its rename
-    // path: neither is reachable through the title lane.
-    assert.equal(harness.manager.setNativeDisplayName(id, ""), "invalid-name");
-    assert.equal(labelOf(harness, id), TITLE);
     const pi = await harness.manager.create({ workspace: harness.workspace } as CreateInstanceOptions);
-    assert.equal(harness.manager.setNativeDisplayName(pi, "Not a native row"), "not-native");
     assert.equal(harness.manager.readNativeConversationIdentity(pi), undefined,
       "a Pi row has no native identity, and so no title subject either");
     assert.equal(harness.manager.list().find((row) => row.id === pi)?.label, "(session starting)");
   });
 });
 
-test("an automatic title is measured by the published-label bound, never by the manual caption's", async () => {
+test("a provider title uses its own byte ceiling; only the published label is clipped", async () => {
   await withHarness("bounds", async (harness) => {
-    assert.ok(MAX_NATIVE_DISPLAY_NAME_CHARS < MAX_NATIVE_SESSION_NAME_LENGTH,
-      "the manual caption bound really is the narrower of the two");
-
-    // A provider title LONGER than the operator's own caption bound is ordinary
-    // display text this host must be able to show: it publishes whole.
-    const long = `Investigating why the census read raced the ${"generation".repeat(6)} boundary`;
-    assert.ok(long.length > MAX_NATIVE_DISPLAY_NAME_CHARS, `the fixture really is over the caption bound: ${long.length}`);
     const id = await harness.manager.create({ workspace: harness.workspace, backend: "claude" } as CreateInstanceOptions);
     const observer = lastObserver(harness);
     assert.equal(observer.identity(UUID_B), true);
-    assert.equal(observer.title(UUID_B, long), true, "a valid provider title is never discarded for its length");
-    assert.equal(labelOf(harness, id), long, "and it publishes whole, unclipped");
-
-    // The same text as a MANUAL caption is still refused: the operator's input bound
-    // is unchanged, and this is not a way around it.
-    assert.equal(harness.manager.setNativeDisplayName(id, long), "invalid-name");
-    assert.equal(labelOf(harness, id), long, "a refused caption changes nothing");
-
-    // What the published label cannot carry is refused whole: a row's label travels
-    // to a peer under the canonical native-name bound, and a title that could not
-    // survive that trip is never half-published.
-    assert.equal(observer.title(UUID_B, "y".repeat(MAX_NATIVE_SESSION_NAME_LENGTH + 1)), false);
-    assert.equal(labelOf(harness, id), long);
-    assert.equal(observer.title(UUID_B, "y".repeat(MAX_NATIVE_SESSION_NAME_LENGTH)), true,
-      "the canonical bound itself is inclusive");
-    assert.equal(labelOf(harness, id), "y".repeat(MAX_NATIVE_SESSION_NAME_LENGTH));
+    const long = "y".repeat(MAX_SESSION_SPAWN_TITLE_BYTES);
+    const bounded = `${"y".repeat(MAX_NATIVE_SESSION_NAME_LENGTH - 1)}…`;
+    assert.equal(observer.title(UUID_B, long), true);
+    assert.equal(labelOf(harness, id), bounded);
+    assert.equal(observer.title(UUID_B, `${long}y`), false);
+    assert.equal(labelOf(harness, id), bounded, "a refused provider title changes nothing");
+    const before = changesFor(harness, id);
+    assert.equal(observer.title(UUID_B, `${long.slice(1)}z`), true, "the full provider observation still updates");
+    assert.equal(changesFor(harness, id), before, "no redundant notice when the display projection is unchanged");
 
     // Non-ASCII is measured the same way the published label measures it: code points,
     // not UTF-16 units, so a title with astral and accented text is not refused for nothing.
@@ -453,36 +400,6 @@ test("an automatic title is measured by the published-label bound, never by the 
     assert.ok(emoji.length > MAX_NATIVE_SESSION_NAME_LENGTH, "while its UTF-16 length is already over it");
     assert.equal(observer.title(UUID_B, emoji), true);
     assert.equal(labelOf(harness, id), emoji);
-  });
-});
-
-test("a manual caption survives later provider renames and a conversation reset", async () => {
-  await withHarness("latch", async (harness) => {
-    const id = await harness.manager.create({ workspace: harness.workspace, backend: "claude" } as CreateInstanceOptions);
-    const observer = lastObserver(harness);
-    assert.equal(adopt(observer), true);
-    assert.equal(labelOf(harness, id), TITLE, "before the edit, the provider's title names the row");
-
-    assert.equal(harness.manager.setNativeDisplayName(id, "Kept by hand"), "set");
-    assert.equal(labelOf(harness, id), "Kept by hand");
-
-    // A later provider rename of the SAME conversation cannot move a captioned row.
-    assert.equal(observer.title(UUID_B, "Renamed again by the provider"), false);
-    assert.equal(labelOf(harness, id), "Kept by hand");
-
-    // A genuine conversation reset or rebind keeps the caption: it belongs to the row,
-    // not to one conversation, and the new conversation's title is refused too.
-    assert.equal(observer.identity(UUID_C), true);
-    assert.equal(labelOf(harness, id), "Kept by hand");
-    assert.equal(observer.title(UUID_C, "The new conversation's own title"), false);
-    assert.equal(labelOf(harness, id), "Kept by hand");
-
-    // A live identity loss and a fresh proof change nothing either.
-    assert.equal(observer.identity(null), true);
-    assert.equal(observer.identity(UUID_C), true);
-    assert.equal(labelOf(harness, id), "Kept by hand");
-    assert.equal(observer.title(UUID_C, "Still refused"), false);
-    assert.equal(labelOf(harness, id), "Kept by hand");
   });
 });
 
@@ -498,10 +415,8 @@ test("ephemerality: an automatic title never reaches the restart identity or any
     assert.deepEqual(restart, { targetId: "claude-a", conversationId: UUID_B });
     assert.equal(JSON.stringify(restart).includes(TITLE), false);
 
-    // The row survives its own exit with its restart identity; the automatic title is
-    // not restorable state, so nothing about it is remembered anywhere the manager
-    // exposes. The exited row's label keeps what it last showed, and no channel can
-    // write a new one.
+    // Exit keeps the last presentation on the now-finished row, but the title
+    // is not part of its restart identity and can no longer be changed.
     harness.spawned.at(-1)!.emitExit(0);
     assert.equal(harness.manager.readNativeConversationIdentity(id)?.conversationId, UUID_B);
     assert.equal(observer.title(UUID_B, "After the exit"), false);

@@ -45,6 +45,7 @@ import type { InstanceLifecycle, NativeInstanceView } from "../instances";
 import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "../native-callback-delivery-state";
 import { readNativeStatusSupport, type NativeStatusSupportMap } from "../native-status";
 import { isSessionBackend, type SessionBackend } from "../session-backend";
+import { isNativeNameSelection } from "./peer-rename";
 import {
   MAX_ACTIVITY_LINE_LENGTH,
   MAX_ACTIVITY_LINES,
@@ -146,6 +147,8 @@ export interface RemoteSessionMetadata {
    * handed the field, so its strict decoder keeps the pre-native row shape.
    */
   readonly backend?: SessionBackend;
+  /** Owner-minted UUIDv4 for the current Codex proof/visit, never a provider id. */
+  readonly nativeNameSelection?: string;
   /**
    * The owner row's own declared per-category status applicability, present only
    * when the owner row reports one AND the peer negotiated the native-status
@@ -185,6 +188,8 @@ export interface RemoteSessionMetadataProjectionOptions {
    * it never derives a backend from anything else on the row.
    */
   readonly backend?: boolean;
+  /** Carry the current selection only when the Codex rename lane was negotiated. */
+  readonly nativeNameSelection?: boolean;
   /**
    * Carry the owner row's own status applicability declaration. The owner sets this
    * only for a peer that negotiated the native-status capability; absent or false
@@ -599,6 +604,7 @@ const ALLOWED_ROW_KEYS: ReadonlySet<string> = new Set([
   "rosterSlotId",
   "label",
   "backend",
+  "nativeNameSelection",
   "workspace",
   "lifecycle",
   "hasLiveProcess",
@@ -642,6 +648,7 @@ function buildRow(
   carry: {
     readonly rosterSlotId: boolean;
     readonly backend: boolean;
+    readonly nativeNameSelection: boolean;
     readonly statusSupport: boolean;
     readonly callbackDelivery: boolean;
   },
@@ -651,6 +658,12 @@ function buildRow(
   const error = readError(ownField(record, "error"));
   const rosterSlotId = carry.rosterSlotId ? readRosterSlotId(ownField(record, "rosterSlotId")) : undefined;
   const backend = carry.backend ? readBackend(ownField(record, "backend")) : undefined;
+  // Projection never copies a token on a non-Codex owner row. The decoder must
+  // reject that combination rather than silently accepting a malformed peer row.
+  const nativeNameSelection = carry.nativeNameSelection && (backend === "codex" || rejectUnknownNativeKeys)
+    ? ownField(record, "nativeNameSelection") : undefined;
+  if (nativeNameSelection !== undefined
+    && (backend !== "codex" || !isNativeNameSelection(nativeNameSelection))) invalidRow();
   const statusSupport = carry.statusSupport ? readStatusSupport(ownField(record, "statusSupport")) : undefined;
   const callbackDelivery = carry.callbackDelivery ? readCallbackDelivery(ownField(record, "callbackDelivery")) : undefined;
   return {
@@ -658,6 +671,7 @@ function buildRow(
     ...(rosterSlotId === undefined ? {} : { rosterSlotId }),
     label: requiredText(ownField(record, "label"), MAX_REMOTE_LABEL_BYTES, MAX_REMOTE_LABEL_CHARS),
     ...(backend === undefined ? {} : { backend }),
+    ...(nativeNameSelection === undefined ? {} : { nativeNameSelection }),
     workspace: requiredExactText(ownField(record, "workspace"), MAX_REMOTE_WORKSPACE_BYTES),
     lifecycle: readLifecycle(ownField(record, "lifecycle")),
     hasLiveProcess: readBoolean(ownField(record, "hasLiveProcess")),
@@ -691,13 +705,14 @@ function buildRow(
  * only ever copies what the owner row itself reports.
  */
 export function toRemoteSessionMetadata(
-  view: NativeInstanceView,
+  view: NativeInstanceView & { readonly nativeNameSelection?: string },
   options?: RemoteSessionMetadataProjectionOptions,
 ): RemoteSessionMetadata {
   try {
     return buildRow(view, false, {
       rosterSlotId: options?.rosterSlotId === true,
       backend: options?.backend === true,
+      nativeNameSelection: options?.nativeNameSelection === true && options?.backend === true,
       statusSupport: options?.statusSupport === true,
       callbackDelivery: options?.callbackDelivery === true,
     });
@@ -727,7 +742,9 @@ export function parseRemoteSessionMetadata(value: unknown): RemoteSessionMetadat
     // The strict decoder accepts the optional native fields so a negotiated
     // transfer round-trips; an un-negotiated owner never emits them, and an
     // unknown backend value is still a malformed row rather than a guess.
-    return buildRow(record, true, { rosterSlotId: true, backend: true, statusSupport: true, callbackDelivery: true });
+    return buildRow(record, true, {
+      rosterSlotId: true, backend: true, nativeNameSelection: true, statusSupport: true, callbackDelivery: true,
+    });
   } catch {
     return null;
   }

@@ -251,16 +251,17 @@ import {
 	type PeerCoordinatorWithCreate,
 	type RemoteNativeCliTarget,
 } from "./peer-create";
-import { isNativeCliBackend, isNativeCliTargetId, isNativeDisplayName } from "../session-backend";
+import { isNativeCliBackend, isNativeCliTargetId } from "../session-backend";
 import {
-	isOwnerNativeRenameRowStillCurrent,
+	isOwnerCodexRenameRowStillCurrent,
+	isOwnerCodexRenameRequest,
 	isOwnerRenameTupleStillCurrent,
-	type OwnerNativeRenameHandler,
-	type OwnerNativeRenameRequest,
+	type OwnerCodexRenameHandler,
+	type OwnerCodexRenameRequest,
 	type OwnerRenameHandler,
 	type PeerCoordinatorWithRename,
-	type PeerNativeRenameResult,
-	type PeerNativeRenameTarget,
+	type PeerCodexRenameResult,
+	type PeerCodexRenameTarget,
 	type PeerRenameController,
 	type PeerRenameOptions,
 	type PeerRenameResult,
@@ -725,20 +726,11 @@ export interface PeerCoordinatorOptions {
 	 */
 	readonly createWorkspaceSupported?: boolean;
 	/**
-	 * The host's ONE owner-side native HOST ROW NAME provider, supplied by Main,
-	 * which already owns the only manager label, stable-slot caption, and roster
-	 * publication.
-	 *
-	 * It is negotiated as its OWN optional capability, and the owner bridge only
-	 * acknowledges it when this provider is present AND the validated native create
-	 * provider and target catalog are: an owner that launches native targets but
-	 * never accepts a remote caption stays exactly what it was. Every request is
-	 * reauthorized against the current TLS-proved peer key and current directional
-	 * receiving grant immediately before it is reached, and Main's own naming core
-	 * owns the write. This option grants no requester anything, stores no name here,
-	 * and is never routed to the Pi conversation rename.
+	 * Main's exact-thread Codex provider. The owner bridge checks the current
+	 * inventory and channel; the provider must also re-resolve and re-prove the
+	 * local selection at the write edge. No legacy caption handler is accepted.
 	 */
-	readonly renameNativeOwnedSession?: OwnerNativeRenameHandler;
+	readonly renameCodexOwnedSession?: OwnerCodexRenameHandler;
 	/**
 	 * OWNER side: the host's real Saved catalog view factory, supplied by Main.
 	 *
@@ -1159,22 +1151,18 @@ function normalizeRenameTarget(value: unknown): PeerRenameTarget | null {
 }
 
 /**
- * One validated native HOST ROW NAME request on its own closed, frozen copy. Only
- * the fields the owner request names are copied: a UI intent's request id, form
- * generation, drawn-frame token, or any other extra field never reaches the
- * transport. The backend must be the closed native identity and the caption must
- * satisfy the shared native display-name rule, so a value the owner would refuse to
- * store is never submitted on its behalf.
+ * Capture only the exact written Codex rename fields, not UI bookkeeping or
+ * whatever selection a newer snapshot might report.
  */
-function normalizeNativeRenameTarget(value: unknown): PeerNativeRenameTarget | null {
+function normalizeNativeRenameTarget(value: unknown): PeerCodexRenameTarget | null {
 	if (!isRecord(value)) return null;
-	const { hostId, hostRunId, rowId, backend, name } = value;
+	const { hostId, hostRunId, rowId, backend, nativeNameSelection, name } = value;
 	if (typeof hostId !== "string" || hostId.length === 0) return null;
 	if (!isRosterBridgeIdentifier(hostRunId)) return null;
 	if (!isRosterBridgeIdentifier(rowId)) return null;
-	if (!isNativeCliBackend(backend)) return null;
-	if (!isNativeDisplayName(name)) return null;
-	return Object.freeze({ hostId, hostRunId, rowId, backend, name });
+	const request = { hostRunId, rowId, backend, nativeNameSelection, name };
+	if (!isOwnerCodexRenameRequest(request)) return null;
+	return Object.freeze({ hostId, ...request });
 }
 
 /** The five requester Saved operations, matching the controller's methods. */
@@ -1906,10 +1894,10 @@ class OwnedPeerCoordinator implements
 	readonly #ownerRenameController: PeerRenameController = {
 		renameSession: (target: PeerRenameTarget, options: PeerRenameOptions): Promise<PeerRenameResult> =>
 			this.#renameSession(target, options),
-		renameNativeSession: (
-			target: PeerNativeRenameTarget,
+		renameCodexSession: (
+			target: PeerCodexRenameTarget,
 			options: PeerRenameOptions,
-		): Promise<PeerNativeRenameResult> => this.#renameNativeSession(target, options),
+		): Promise<PeerCodexRenameResult> => this.#renameNativeSession(target, options),
 	};
 	/**
 	 * The ONE requester-side Saved controller: a property of this coordinator rather
@@ -2288,16 +2276,13 @@ class OwnedPeerCoordinator implements
 				// The owner's workspace-creation declaration is handed over only as an exact
 				// `true`; the bridge acknowledges it only beside a creation lane it serves.
 				...(this.#options.createWorkspaceSupported === true ? { createWorkspaceSupported: true } : {}),
-				// The native HOST ROW NAME provider is handed over exactly like the other
-				// owner providers: never wrapped, never called here, and passed only when the
-				// caller really supplied it alongside the validated native pair, so an owner
-				// that launches native targets but never accepts a remote caption keeps its
-				// exact previous capability set.
-				...(this.#options.renameNativeOwnedSession === undefined
+				// Only the exact-thread provider can equip the Codex rename lane, and
+				// only alongside the validated native row/backend lane.
+				...(this.#options.renameCodexOwnedSession === undefined
 					|| this.#options.nativeCreateOwnedSession === undefined
 					|| this.#options.nativeCliTargets === undefined
 					? {}
-					: { renameNativeOwnedSession: this.#options.renameNativeOwnedSession }),
+					: { renameCodexOwnedSession: this.#options.renameCodexOwnedSession }),
 				// The owner Saved pair exists only with the caller's REAL view factory:
 				// the factory itself (never wrapped or called here; the bridge creates one
 				// view per binding lazily after an authorized request) plus this
@@ -3563,12 +3548,8 @@ class OwnedPeerCoordinator implements
 					// one. An owner acknowledges it only beside the native lane and only when
 					// it explicitly declared fresh probing; it grants nothing either way.
 					ROSTER_BRIDGE_NATIVE_AVAILABILITY_CAPABILITY,
-					// The SEPARATE native HOST ROW NAME lane is offered on its own, for the
-					// same reason Rename is: this implementation knows that exchange and holds
-					// the controller. It is a statement about THIS side only — an owner
-					// acknowledges it solely when it really holds the native provider pair AND a
-					// host-name provider, so a legacy or provider-less owner keeps its exact
-					// previous capability set and is asked nothing it cannot answer.
+					// Exact Codex rename is a separate optional exchange. Never offer the
+					// retired caption-write lane, even to an older owner.
 					ROSTER_BRIDGE_NATIVE_NAME_CAPABILITY,
 					// The native STATUS APPLICABILITY lane is offered on its own for the same
 					// reason: this implementation decodes the optional row field and renders it
@@ -4387,30 +4368,20 @@ class OwnedPeerCoordinator implements
 	}
 
 	/**
-	 * Send one requester HOST ROW NAME through the destination's EXISTING connected
-	 * metadata viewer, and never throw.
-	 *
-	 * This is the native sibling of {@link PeerCoordinator.#renameSession} and it is
-	 * deliberately NOT a Pi conversation rename: a native CLI row has no conversation
-	 * identity, so the request names the exact owner run, the exact row, the backend
-	 * this side OBSERVED on that row, and the caption the caller's own written editor
-	 * holds. A stale or `never` observation, an absent row, a row that reports no
-	 * backend, and a row whose reported backend moved are refused rather than quietly
-	 * retargeted, and nothing is renamed, replayed, cancelled, retried, or invented
-	 * locally here. Absent owner support is an honest refusal; the Pi rename, a local
-	 * caption write, and a reconnect are never substituted for it.
+	 * Send one exact Codex rename through the existing metadata viewer, never
+	 * substituting a newer selection, caption write, Pi rename, or reconnect.
 	 *
 	 * Every borrowed fact is captured BEFORE any callout and revalidated at admission,
 	 * again inside the raw viewer's ordered write boundary, and again after the
 	 * operation completes. The caller's REQUIRED written-editor proof is combined with
 	 * those independent facts, which are then re-proved AFTER that arbitrary callback
-	 * returns, so a reentrant proof can never authorize a caption on its own. A
+	 * returns, so a reentrant proof can never authorize a rename on its own. A
 	 * completed result whose fences no longer hold is reported `unknown`.
 	 */
 	async #renameNativeSession(
-		target: PeerNativeRenameTarget,
+		target: PeerCodexRenameTarget,
 		options: PeerRenameOptions,
-	): Promise<PeerNativeRenameResult> {
+	): Promise<PeerCodexRenameResult> {
 		let invoked = false;
 		try {
 			return await this.#renameNativeSessionFenced(target, options, () => {
@@ -4424,15 +4395,15 @@ class OwnedPeerCoordinator implements
 	}
 
 	async #renameNativeSessionFenced(
-		target: PeerNativeRenameTarget,
+		target: PeerCodexRenameTarget,
 		options: PeerRenameOptions,
 		markInvoked: () => void,
-	): Promise<PeerNativeRenameResult> {
+	): Promise<PeerCodexRenameResult> {
 		if (this.#closed || this.#tearingDown) return { kind: "not-sent", reason: "not-ready" };
 		const request = normalizeNativeRenameTarget(target);
 		if (request === null) return { kind: "not-sent", reason: "invalid-request" };
 		// The caller's last-instant proof is REQUIRED, exactly as for the Pi rename:
-		// the caption comes from the caller's own written editor, and this coordinator
+		// the name comes from the caller's own written editor, and this coordinator
 		// holds no written-name authority of its own to substitute for it.
 		let proofValue: unknown;
 		try {
@@ -4462,11 +4433,7 @@ class OwnedPeerCoordinator implements
 			|| metadata === null
 			|| client === null
 		) return { kind: "not-sent", reason: "target-unavailable" };
-		if (!this.#nativeRenameFenceHolds(runtime, viewer, metadata, client, destinationEpoch, request)) {
-			return { kind: "not-sent", reason: "target-unavailable" };
-		}
-		// The owner acknowledged no native NAME lane for this channel: no host-name
-		// frame exists to send, and neither a Pi rename nor a local caption is attempted.
+		// An ordinary native channel can still read labels, but cannot rename.
 		let supported = false;
 		try {
 			supported = viewer.supportsNativeName === true;
@@ -4474,22 +4441,26 @@ class OwnedPeerCoordinator implements
 			supported = false;
 		}
 		if (!supported) return { kind: "not-sent", reason: "capability-unsupported" };
+		if (!this.#nativeRenameFenceHolds(runtime, viewer, metadata, client, destinationEpoch, request)) {
+			return { kind: "not-sent", reason: "target-unavailable" };
+		}
 		if (!callerHolds()) return { kind: "not-sent", reason: "target-unavailable" };
 		if (!this.#nativeRenameFenceHolds(runtime, viewer, metadata, client, destinationEpoch, request)) {
 			return { kind: "not-sent", reason: "target-unavailable" };
 		}
 		markInvoked();
-		const wire: OwnerNativeRenameRequest = {
+		const wire: OwnerCodexRenameRequest = {
 			hostRunId: request.hostRunId,
 			rowId: request.rowId,
 			backend: request.backend,
+			nativeNameSelection: request.nativeNameSelection,
 			name: request.name,
 		};
-		const result = await viewer.renameNativeSession(wire, {
+		const result = await viewer.renameCodexSession(wire, {
 			// The last-instant half of the SAME fence, evaluated synchronously by the
 			// raw viewer immediately before its queued write calls `channel.send`: the
 			// caller's proof, then this side's independent facts re-proved after it, so a
-			// request whose destination, pin, identity, run, row, or backend moved while
+			// request whose destination, pin, identity, run, row, or selection moved while
 			// it waited in the send queue is never submitted at all.
 			stillCurrent: () => {
 				if (!callerHolds()) return false;
@@ -4500,18 +4471,17 @@ class OwnedPeerCoordinator implements
 		if (result.kind === "not-sent") return result;
 		if (!this.#nativeRenameFenceHolds(runtime, viewer, metadata, client, destinationEpoch, request)) {
 			// The request may already have been submitted, so nothing here can claim it
-			// never happened; an answer from a replaced destination, run, row, or backend
-			// is not this request's and is never reported as this caption's success.
+			// never happened; a result for an old selection never names a successor.
 			return { kind: "unknown" };
 		}
 		return result;
 	}
 
 	/**
-	 * The native host-name fence: every fact one protected owner request borrowed
+	 * The exact Codex rename fence: every fact one protected owner request borrowed
 	 * (runtime identity, viewer, metadata channel, borrowed client, destination
 	 * epoch, pin, this side's identity) AND this side still observing the exact
-	 * requested run and row, with that row still reporting the SAME native backend,
+	 * requested run, row and opaque Codex selection,
 	 * in a complete current roster observation.
 	 */
 	#nativeRenameFenceHolds(
@@ -4520,7 +4490,7 @@ class OwnedPeerCoordinator implements
 		metadata: PeerByteChannel,
 		client: PeerClient,
 		destinationEpoch: number,
-		request: Pick<PeerNativeRenameTarget, "hostRunId" | "rowId" | "backend">,
+		request: Pick<PeerCodexRenameTarget, "hostRunId" | "rowId" | "backend" | "nativeNameSelection">,
 	): boolean {
 		if (this.#runtime.get(runtime.id) !== runtime) return false;
 		if (!this.#protectedRequestFenceHolds(runtime, viewer, metadata, client, destinationEpoch)) return false;
@@ -4528,7 +4498,7 @@ class OwnedPeerCoordinator implements
 		if (roster.state !== "current" || roster.rows === null) return false;
 		if (roster.hostRunId !== request.hostRunId) return false;
 		const row = roster.rows.find((candidate) => candidate.id === request.rowId);
-		return isOwnerNativeRenameRowStillCurrent(row, request);
+		return isOwnerCodexRenameRowStillCurrent(row, request);
 	}
 
 	// ------------------------------------------------- owner Saved (requester side)
@@ -7184,18 +7154,16 @@ class OwnedPeerCoordinator implements
 			// coordinator's own DTO (an absent field would be an older coordinator), and
 			// never authority: the owner re-proves the exact advertised descriptor itself.
 			nativeCli: this.#nativeHostFacts(runtime),
-			// Descriptive support for the SEPARATE native HOST ROW NAME lane, read live
+			// Descriptive support for exact Codex rename, read live
 			// from the same viewer. Like every other fact here it states what the owner
-			// acknowledged and nothing more: it authorizes no caption, and the owner
-			// re-proves the exact run, row, and backend on every request.
+			// acknowledged and nothing more: the owner must prove the exact selection.
 			nativeNameSupported: this.#nativeNameHostSupport(runtime),
 		});
 	}
 
 	/**
-	 * Descriptive native HOST ROW NAME capability for one destination; never
-	 * authority and never a caption. True only while this destination is connected
-	 * over a live metadata viewer whose owner acknowledged the SEPARATE native-name
+	 * Descriptive Codex rename capability for one destination; never authority.
+	 * True only while connected over a live metadata viewer whose owner acknowledged the separate
 	 * capability, with a live channel and borrowed client. It deliberately does NOT
 	 * require a current roster row or backend: capability description and per-request
 	 * fencing are separate facts, and a destination that cannot currently be named is
@@ -7568,12 +7536,9 @@ function assertOptions(options: unknown): PeerCoordinatorOptions {
 		// owner rename support this host cannot honour. It is never called here.
 		throw new TypeError("peer coordinator rename provider is invalid");
 	}
-	if (options.renameNativeOwnedSession !== undefined
-		&& typeof options.renameNativeOwnedSession !== "function") {
-		// The same rule for the native HOST ROW NAME provider: a non-callable value
-		// would otherwise look like support this host cannot honour. It is never
-		// called here, and it never falls back to the Pi rename above.
-		throw new TypeError("peer coordinator native host-name provider is invalid");
+	if (options.renameCodexOwnedSession !== undefined
+		&& typeof options.renameCodexOwnedSession !== "function") {
+		throw new TypeError("peer coordinator Codex rename provider is invalid");
 	}
 	// The native pair is all-or-nothing, like the owner Saved pair: a native create
 	// provider without an explicit target catalog (or a catalog without a provider)

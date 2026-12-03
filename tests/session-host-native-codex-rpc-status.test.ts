@@ -2143,12 +2143,13 @@ test("the public surface is observation-only: no control call is reachable", () 
     "connected",
     "generation",
     "knownDescendantCount",
+    "liveNameProof",
     "rootBlocked",
     "rootThreadId",
     "rootTurnActive",
     "serverRequestCount",
     "snapshot",
-  ], "everything else is a read-only fact, not a command");
+  ], "the owner proof can only ask the ordinary read-only census for a title receipt");
   for (const forbidden of ["send", "call", "request", "subscribe", "resume", "terminate", "clean", "interrupt"]) {
     assert.equal(methods.includes(forbidden), false, `${forbidden} must not be reachable`);
   }
@@ -2520,6 +2521,47 @@ test("a root that reports no title is a positive none, while an unvalidated root
     assert.deepEqual(unread, [], "a read that failed claims nothing, not even an absence");
   } finally {
     await unreadableRoot.close();
+  }
+});
+
+test("a matched but unusable title withdraws only the display title, not the live proof", { timeout: 5_000 }, async (t) => {
+  const titles: (string | null)[] = [];
+  const h = await startHarness({}, {
+    expectedWorkspace: "/owned/worktree",
+    onRootTitle: (title) => titles.push(title),
+  });
+  try {
+    const proof = h.observer.liveNameProof;
+    assert.ok(proof);
+    assert.equal(typeof titles[0], "string");
+    const before = h.observations.length;
+    h.server.setThread({ ...POPULATION[0]!, name: "😀".repeat(257) });
+    const unusable = proof.refreshTitle(t.signal);
+    await h.scheduler.advance(500);
+    await h.quiet();
+    assert.equal(await unusable, undefined, "an unusable name does not corroborate any title, even no title");
+    assert.deepEqual(titles.slice(1), [null], "the display channel withdraws the stale title");
+    assert.equal(h.observer.liveNameProof, proof, "name usability is not a binding fact");
+    assert.equal(h.observations.length, before, "no title or withdrawal is published as status");
+
+    h.server.setThread({ ...POPULATION[0]!, name: null });
+    const absent = proof.refreshTitle(t.signal);
+    await h.scheduler.advance(500);
+    await h.quiet();
+    assert.equal(await absent, null, "an explicit absence remains distinct in read-back");
+
+    const beforeFailure = titles.length;
+    h.server.unreadable.add(ROOT);
+    const failed = proof.refreshTitle(t.signal);
+    await h.scheduler.advance(500);
+    await h.quiet();
+    assert.equal(await failed, undefined, "a failed read corroborates nothing");
+    assert.equal(titles.length, beforeFailure, "a failed read does not signal a display withdrawal");
+    assert.equal(h.observer.liveNameProof, undefined, "a read failure, unlike an unusable title, withdraws proof");
+  } finally {
+    await h.close();
+    assert.equal(h.scheduler.pendingTimerCount, 0);
+    assert.equal(h.server.connectionCount, 0);
   }
 });
 

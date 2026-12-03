@@ -23,9 +23,8 @@ import { execFileSync } from "node:child_process";
 import { isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
-import { MAX_NATIVE_SESSION_NAME_LENGTH, isValidNativeSessionId } from "./protocol";
+import { MAX_NATIVE_SESSION_NAME_LENGTH, isValidNativeSessionId, isValidRenameName } from "./protocol";
 import { isNativeConversationId } from "./native-conversation";
-import { isNativeCaption } from "./native-caption";
 import {
   isNativeCliBackend,
   isNativeCliTargetId,
@@ -48,7 +47,7 @@ import {
  * - `roster.json` — the bounded ordered roster: ONE ordered entry sequence that
  *   mixes, for each remembered sidebar slot, the last observed CURRENT
  *   authenticated native conversation id, its explicit workspace, and optional
- *   display name/persistence evidence, with each remembered REMOTE card's
+ *   Pi conversation name/persistence evidence, with each remembered REMOTE card's
  *   durable presentation identity (#477), plus the remembered active local slot.
  *   Publication is a same-directory exclusive temp file (mode 0600) plus fsync
  *   and an atomic rename; a reader observes either the previous committed roster
@@ -176,20 +175,6 @@ export interface RosterEntry {
   readonly workspace?: string;
   /** Last observed native conversation name (display only). */
   readonly name?: string;
-  /**
-   * The operator's own host-side DISPLAY NAME of a native CLI row, keyed to this
-   * stable slot.
-   *
-   * This is a caption this host chose for its own row, NOT a conversation name: it
-   * is what the operator typed (or restored), and nothing else. A live row may also
-   * be titled by the provider's own actual conversation title, but that title is
-   * EPHEMERAL and is deliberately never stored here — a remembered native slot
-   * restores this text as its row caption and nothing else. It is never a provider
-   * identity, never sent to a provider, and never itself a session, a resume target,
-   * or an auto-start. A Pi slot never carries it (a Pi row's name is the observed
-   * `name` above).
-   */
-  readonly displayName?: string;
   /** Last observed native persistence evidence for this binding. */
   readonly persistence?: RosterPersistence;
   /**
@@ -400,12 +385,10 @@ export function parseStoredRoster(value: unknown): StoredRoster | undefined {
     if (entry.sessionId !== undefined && !isValidNativeSessionId(entry.sessionId)) return undefined;
     if (entry.workspace !== undefined && !isValidRosterWorkspace(entry.workspace)) return undefined;
     if (entry.name !== undefined && !isValidRosterName(entry.name)) return undefined;
-    // A remembered host-side row caption follows the shared native caption rule
-    // (an operator caption, or a Codex SessionSpawn startup title under the same
-    // bound the request was admitted with), not the provider conversation-name
-    // rule: an unbounded or control-bearing caption is a malformed document,
-    // never a truncated guess.
-    if (entry.displayName !== undefined && !isNativeCaption(entry.displayName)) return undefined;
+    // Read compatibility only: older documents admitted operator captions and
+    // Codex SessionSpawn startup titles up to the original byte bound. Validate
+    // with that same rule, then omit the field from the parsed roster and saves.
+    if (entry.displayName !== undefined && !isValidRenameName(entry.displayName)) return undefined;
     if (entry.persistence !== undefined && !isPersistence(entry.persistence)) return undefined;
     // The closed backend set only: an unknown provider identity is a malformed
     // document, never a value normalized to Pi or to the first known backend.
@@ -423,7 +406,6 @@ export function parseStoredRoster(value: unknown): StoredRoster | undefined {
       ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
       ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}),
       ...(entry.name !== undefined ? { name: entry.name } : {}),
-      ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
       ...(entry.persistence !== undefined ? { persistence: entry.persistence } : {}),
       ...(entry.backend !== undefined ? { backend: entry.backend } : {}),
       ...(entry.nativeTargetId !== undefined ? { nativeTargetId: entry.nativeTargetId } : {}),

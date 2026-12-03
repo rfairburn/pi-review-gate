@@ -15,8 +15,8 @@
  * - the owner's native create reuses the one manager's existing
  *   `startSession({ workspace, backend, nativeCliTarget })` seam, in the exact
  *   owner run, and never selects, activates, or focuses anything;
- * - the owner's host-name provider answers with its own per-operation persistence
- *   truth and never reaches the Pi conversation rename;
+ * - the owner's Codex rename uses its exact provider admission and live peer
+ *   guard, never a host caption or Pi conversation rename;
  * - a native provider choice on a remote destination dispatches to the one
  *   create controller's OPTIONAL native method and never to the Pi create.
  */
@@ -36,12 +36,8 @@ import type {
   PeerNativeTargetsRefreshResult,
   RemoteNativeCliTarget,
 } from "../src/session-host/network/peer-create";
-import type {
-  OwnerNativeRenameFacts,
-  OwnerNativeRenameHandler,
-  OwnerNativeRenameRequest,
-  OwnerRenameHandler,
-} from "../src/session-host/network/peer-rename";
+import type { OwnerCodexRenameHandler, OwnerCodexRenameRequest } from "../src/session-host/network/peer-rename";
+import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "../src/session-host/native-codex-name-edit";
 import type { CreateInstanceOptions } from "../src/session-host/instances";
 import type { SidebarNativeCliTarget } from "../src/session-host/sidebar";
 import { remotePeerHost, remoteRosterRow } from "./helpers/session-host-main-remote";
@@ -55,6 +51,8 @@ const DOWN = "\x1b[B";
 const UP = "\x1b[A";
 const TAB = "\t";
 const SHIFT_TAB = "\x1b[Z";
+const SELECTION = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const OTHER_SELECTION = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 const LOCAL_TARGETS: readonly SidebarNativeCliTarget[] = [
   { id: "claude", backend: "claude", label: "Claude Code (default)" },
@@ -90,13 +88,15 @@ function recordingHosting(calls: LaunchCall[]) {
   });
 }
 
-function ownerRunId(peer: FakePeerCoordinator): string {
+function ownerInventory(peer: FakePeerCoordinator) {
   const inventory = peer.options?.inventory as unknown as OwningHostService | undefined;
   assert.ok(inventory, "the coordinator receives the host's one authoritative inventory");
   const snapshot = inventory.readInventorySnapshot();
   assert.ok(snapshot, "the one manager reports an observable inventory");
-  return snapshot.hostRunId;
+  return snapshot;
 }
+
+function ownerRunId(peer: FakePeerCoordinator): string { return ownerInventory(peer).hostRunId; }
 
 /** One provider Main is expected to have handed the coordinator. */
 function provider<T>(peer: FakePeerCoordinator, key: string): T {
@@ -112,19 +112,21 @@ test("without native launch support Main hands over no native owner provider at 
   assert.equal(options["nativeCreateOwnedSession"], undefined,
     "a host with no native launcher never claims a native create provider");
   assert.equal(options["nativeCliTargets"], undefined);
-  assert.equal(options["renameNativeOwnedSession"], undefined,
-    "and it never claims the ability to host-name a native row");
+  assert.equal(options["renameCodexOwnedSession"], undefined,
+    "and it never claims the Codex rename lane");
   assert.equal(typeof options["createOwnedSession"], "function",
     "the Pi owner create stays exactly as before");
 });
 
-test("with native launch support Main hands over the native create, catalog, and host-name providers", async (t) => {
+test("with native launch support Main hands over the native create, catalog, and Codex rename providers", async (t) => {
   const calls: LaunchCall[] = [];
-  const { peer } = await peerMainHarness(t, undefined, { nativeCliHosting: recordingHosting(calls) });
+  const { harness, peer } = await peerMainHarness(t, undefined, { nativeCliHosting: recordingHosting(calls) });
+  t.after(async () => { assert.equal(await closeWithSignal(harness), 0); });
   const options = peer.options as unknown as Record<string, unknown>;
   assert.equal(typeof options["nativeCreateOwnedSession"], "function");
   assert.equal(typeof options["nativeCliTargets"], "function");
-  assert.equal(typeof options["renameNativeOwnedSession"], "function");
+  assert.equal(typeof options["renameCodexOwnedSession"], "function");
+  assert.equal(options["renameNativeOwnedSession"], undefined, "the legacy caption provider is gone");
 });
 
 test("the owner's native create reuses the one manager seam in the exact run, selecting nothing", async (t) => {
@@ -225,39 +227,97 @@ test("a configured named worker profile is never advertised or launched as a rem
   }
 });
 
-test("the owner's host-name provider reports its own persistence truth and never renames a Pi conversation", async (t) => {
+test("owner Codex rename requires the exact token and live proof through dispatch and settlement", async (t) => {
   const calls: LaunchCall[] = [];
   const { harness, peer } = await peerMainHarness(t, undefined, { nativeCliHosting: recordingHosting(calls) });
   const manager = harness.manager as FakeManager;
   try {
-    const create = provider<OwnerNativeCreateHandler>(peer, "nativeCreateOwnedSession");
-    const rename = provider<OwnerNativeRenameHandler>(peer, "renameNativeOwnedSession");
-    const piRename = provider<OwnerRenameHandler>(peer, "renameOwnedSession");
-    const runId = ownerRunId(peer);
-    const started = await create({
-      hostRunId: runId, workspace: "/srv/owner/named", backend: "claude", targetId: "claude",
-    }, () => true);
-    assert.equal(started.kind, "started");
-    const rowId = started.kind === "started" ? started.rowId : "";
-
-    const request: OwnerNativeRenameRequest = {
-      hostRunId: runId, rowId, backend: "claude", name: "Renamed on the host",
+    const rename = provider<OwnerCodexRenameHandler>(peer, "renameCodexOwnedSession");
+    const rowId = await manager.create({ workspace: "/srv/owner/codex", backend: "codex" });
+    const claudeId = await manager.create({ workspace: "/srv/owner/claude", backend: "claude" });
+    const rowIndex = manager.views.findIndex((row) => row.id === rowId);
+    const select = (nativeNameSelection: string): void => {
+      const row = { ...manager.views[rowIndex]!, nativeNameSelection };
+      manager.views[rowIndex] = row;
+      manager.onChange?.(rowId);
     };
-    const facts: OwnerNativeRenameFacts = await rename(request, () => true);
-    // The synthetic manager has no durable native caption store, so the honest
-    // answer is the in-memory truth, never a claim that it was saved.
-    assert.ok(facts.kind === "renamed-durable" || facts.kind === "renamed-in-memory"
-      || facts.kind === "refused" || facts.kind === "unknown", `a closed fact kind: ${facts.kind}`);
-    assert.deepEqual(manager.renameCalls, [], "a HOST ROW NAME never reaches the Pi conversation rename");
+    select(SELECTION);
+    const initialLabel = manager.views[rowIndex]!.label;
+    assert.equal(ownerInventory(peer).rows.find((row) => row.id === rowId)?.nativeNameSelection,
+      SELECTION, "the owner's inventory copies the same opaque token for the network");
+    const request: OwnerCodexRenameRequest = {
+      hostRunId: ownerRunId(peer), rowId, backend: "codex", nativeNameSelection: SELECTION,
+      name: "Exact provider name",
+    };
+    assert.deepEqual(await rename(request, () => true), { kind: "refused" }, "no manager seam, no fallback");
 
-    // A row this owner no longer records as that backend is refused outright.
-    const moved = await rename({ ...request, backend: "codex" }, () => true);
-    assert.deepEqual(moved, { kind: "refused" });
-    // And a request naming a different owner run is refused before any mutation.
-    const otherRun = await rename({ ...request, hostRunId: "not-this-run" }, () => true);
-    assert.deepEqual(otherRun, { kind: "refused" });
+    const opened: Array<[string, string | undefined]> = [];
+    const sent: string[] = [];
+    let captions = 0;
+    let canOpen = true;
+    let authorized = true;
+    let afterOpen: () => void = () => {};
+    let beforeWrite: () => void = () => {};
+    let afterWrite: () => void = () => {};
+    let result: NativeCodexNameEditResult = "renamed";
+    let admission: NativeCodexNameEdit | undefined;
+    Object.assign(manager, {
+      setNativeDisplayName: () => { captions += 1; },
+      openOwnedCodexNameEdit: (id: string, expected?: string) => {
+        opened.push([id, expected]);
+        assert.equal(expected, SELECTION);
+        afterOpen();
+        admission = canOpen ? Object.freeze({}) as NativeCodexNameEdit : undefined;
+        return admission;
+      },
+      submitOwnedCodexNameEdit: async (proof: NativeCodexNameEdit, name: string, guard?: () => boolean) => {
+        assert.equal(proof, admission);
+        admission = undefined;
+        beforeWrite();
+        if (guard?.() !== true) return "refused";
+        sent.push(name);
+        afterWrite();
+        return result;
+      },
+    });
+    const guard = () => authorized;
+    const refused = { kind: "refused" };
+    assert.deepEqual(await rename(request, () => false), refused);
+    assert.deepEqual(await rename(request, () => { throw new Error("revoked"); }), refused);
+    assert.deepEqual(await rename({ ...request, hostRunId: "other-run" }, guard), refused);
+    assert.deepEqual(await rename({ ...request, rowId: claudeId }, guard), refused);
+    assert.deepEqual(await rename({ ...request, nativeNameSelection: OTHER_SELECTION }, guard), refused);
+    assert.deepEqual(opened, [], "unproved or unauthorized requests never ask for admission");
+
+    canOpen = false;
+    assert.deepEqual(await rename(request, guard), refused);
+    assert.deepEqual(opened, [[rowId, SELECTION]]);
+    canOpen = true;
+    afterOpen = () => { authorized = false; };
+    assert.deepEqual(await rename(request, guard), refused, "revocation during admission blocks submit");
+    afterOpen = () => {};
+    authorized = true;
+    beforeWrite = () => { authorized = false; };
+    assert.deepEqual(await rename(request, guard), refused, "the live guard reaches the provider write edge");
+    assert.deepEqual(sent, []);
+
+    authorized = true;
+    beforeWrite = () => {};
+    afterWrite = () => { authorized = false; };
+    assert.deepEqual(await rename(request, guard), { kind: "unknown" }, "revocation after dispatch is not a no-op");
+    authorized = true;
+    afterWrite = () => { select(OTHER_SELECTION); };
+    assert.deepEqual(await rename(request, guard), { kind: "unknown" }, "confirmation cannot name a successor");
+    select(SELECTION);
+    afterWrite = () => {};
+    result = "unconfirmed";
+    assert.deepEqual(await rename(request, guard), { kind: "unknown" });
+    result = "renamed";
+    assert.deepEqual(await rename(request, guard), { kind: "renamed" });
+    assert.deepEqual(sent, Array(4).fill(request.name));
+    assert.equal(manager.views[rowIndex]!.label, initialLabel, "the provider ACK is not a title observation");
     assert.deepEqual(manager.renameCalls, []);
-    void piRename;
+    assert.equal(captions, 0);
   } finally {
     assert.equal(await closeWithSignal(harness), 0);
   }

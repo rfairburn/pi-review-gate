@@ -700,6 +700,7 @@ async function main() {
     fixtureRun: run,
     fixturePort: ready.port,
     fixtureHostFingerprint: ready.hostFingerprint,
+    fixtureHostRunId: ready.hostRunId,
     fixtureMarker: marker,
     // Production pairs with the saved host-record label as its peer display label
     // (`HostConnectionRegistry` passes `plan.label`, and the transport sends it as the

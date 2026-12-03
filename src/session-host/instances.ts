@@ -20,7 +20,6 @@ import {
   MAX_NATIVE_CLI_ARGS,
   isNativeCliBackend,
   isNativeCliTargetId,
-  isNativeDisplayName,
   resolveSessionBackend,
   sessionBackendDisplayLabel,
   type NativeCliBackend,
@@ -61,7 +60,6 @@ import {
 	hasCompleteSessionIdle,
 	MAX_SESSION_SPAWN_TITLE_BYTES,
 	isValidNativeSessionId,
-	isValidNativeDisplayName,
 	isValidNativeSessionFile,
 	isValidRenameName,
 	parseSessionHostsSnapshot,
@@ -133,6 +131,7 @@ import type {
 import { NATIVE_HOOK_TIMEOUT_SECONDS } from "./native-hook-launch-prep";
 import { nativeHookMonotonicMs } from "./native-hook-protocol";
 import type {
+	ClaudeStatusLineObservation,
 	NativeHookBootstrap,
 	NativeHookEvent,
 	NativeHookFailure,
@@ -160,7 +159,9 @@ import {
 	NATIVE_CODEX_OWNED_PROFILE_UNSUPPORTED_CODE,
 	type NativeCliNativeMcpOption,
 	type NativeCodexOwnedLaunchPlan,
+	type NativeCodexOwnedTuiConnection,
 } from "./native-cli-launch";
+import type { RelayedOwnedCodexBackendLaunchRequest } from "./native-codex-owned-composite";
 import {
 	isValidNativeMcpServerName,
 	type NativeMcpArtifactLease,
@@ -195,7 +196,7 @@ import {
 	type NativeMcpToolEndpoint,
 } from "./native-mcp-stdio";
 import { isNativeConversationId } from "./native-conversation";
-import { isNativeCaption, projectNativeCaptionLabel } from "./native-caption";
+import { projectNativeProviderTitleLabel } from "./native-provider-title";
 import { prepareNativeInitialPrompt, type NativeInitialPromptLease } from "./native-initial-prompt";
 import type {
 	OwnedCodexBackendLaunchIdentity,
@@ -206,6 +207,10 @@ import type {
 import type { NativeCodexTuiRootCallbackFactsReader, NativeCodexTuiRootFactsSource } from "./native-codex-tui-root-facts";
 import type { NativeCodexRootToolEvidenceSink } from "./native-codex-root-item-evidence";
 import { deliverNativeCodexManagedCallback, type NativeCodexManagedDeliveryResult } from "./native-codex-managed-delivery";
+import { renameNativeCodexThread } from "./native-codex-name-transport";
+import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
+import { NATIVE_CODEX_RPC_DEFAULT_REQUEST_TIMEOUT_MS } from "./native-codex-rpc";
+import type { NativeCodexLiveNameProof } from "./native-codex-rpc-status";
 import {
 	isCodexCallbackPlatformDeclined,
 	isCodexCallbackSupportedCliVersion,
@@ -972,6 +977,23 @@ export interface NativeInstanceView {
 	readonly nativeSession: SessionHostNativeSession | null;
 	/** Retained current binding for exited-row restart only; never revives live command availability. */
 	readonly lastNativeSession?: SessionHostNativeSession;
+	/**
+	 * #903: this row's CURRENT ephemeral peer selection proof — an opaque token this
+	 * host mints for ITSELF for the exact live Codex provider selection its own
+	 * visit/read proof positively established, which is the same exact scope the
+	 * owner's own Edit admission pins. It carries no provider conversation id, no
+	 * name, and nothing a peer can compare against either; it is never persisted and
+	 * never remembered into a history a peer could replay. It keeps ONE value while
+	 * that exact proved selection remains the row's current scope (so repeated lists
+	 * and later title updates of the same row publish the same token), and a new value
+	 * is minted for a renewed proof, any selection or run change, or a visit away and
+	 * back to the same conversation. It is ABSENT for a Pi row, a Claude row, a Codex
+	 * row whose read proof is not currently held, and an exited row — absence states
+	 * nothing about whether the row has a conversation. A peer presents the token it
+	 * was handed to prove WHICH selection it means; the owner re-proves it against the
+	 * current scope and never maps a stale token onto whatever thread runs now.
+	 */
+	readonly nativeNameSelection?: string;
 	/** Observed owned logical background work (tasks + automatic review); null means unknown, never 0. */
 	readonly backgroundTasks?: number | null;
 	/** Observed owned background shell jobs not yet confirmed settled; null means unknown, never 0. */
@@ -1001,19 +1023,8 @@ export interface NativeInstanceView {
 	readonly error?: string;
 }
 
-/** Closed outcome of one {@linkcode InstanceManager.setNativeDisplayName} call. */
-export type NativeDisplayNameResult =
-	| "set"
-	| "unchanged"
-	/** No such row (or the manager is shutting down): nothing changed. */
-	| "no-row"
-	/** The row is not a native CLI row: its name belongs to the Pi rename path. */
-	| "not-native"
-	/** The value failed the shared native display-name bound: nothing changed. */
-	| "invalid-name";
-
 export interface CreateInstanceOptions {
-	/** Legacy/test-only initial display label; production creation omits it and waits for native metadata. */
+	/** Legacy/test-only initial Pi display label. Native rows use only their provider's label and title. */
 	label?: string;
 	/** Explicit workspace directory for the instance's child process. */
 	workspace: string;
@@ -1034,9 +1045,9 @@ export interface CreateInstanceOptions {
 	 * session start. A Pi row receives them through its existing staged startup
 	 * request. A native CLI row (issue #493) receives the prompt through one owned
 	 * file-backed startup instruction (see ./native-initial-prompt) and the title
-	 * through its provider's own native title option where one exists (Claude), or
-	 * otherwise as this row's stored caption (Codex). Neither ever travels through
-	 * argv or the environment verbatim except the Claude title option itself.
+	 * through Claude's native title option or the owned Codex backend's named
+	 * startup. Neither travels through argv or the environment verbatim except
+	 * the Claude title option itself.
 	 */
 	initialRequest?: { readonly title: string; readonly prompt: string };
 	/**
@@ -1095,6 +1106,8 @@ export interface CreateInstanceOptions {
  */
 export interface NativeCliNativeHookLaunchOption {
 	readonly bootstrap: NativeHookBootstrap;
+	/** This run's observer has opted into Claude's ephemeral statusLine producer. */
+	readonly claudeStatusLine?: boolean;
 }
 
 /**
@@ -1157,7 +1170,7 @@ export interface NativeCliLaunchRequest {
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
 	 * instruction that points at this manager's owned staged prompt file, plus the
-	 * exact requested title for a provider with a native title option. The original
+	 * exact requested native title. The original
 	 * prompt is never part of this request. Absence is every other launch, exactly
 	 * as before.
 	 */
@@ -1191,7 +1204,7 @@ export interface NativeCliLaunchRequest {
 /** The provider-facing half of one native startup request; never the prompt text. */
 export interface NativeCliInitialPrompt {
 	readonly instruction: string;
-	/** Present only for a backend whose provider takes a native title option (Claude). */
+	/** Exact provider title; for Codex, a named-start requirement, not an argv operand. */
 	readonly title?: string;
 }
 
@@ -1324,10 +1337,8 @@ export type OwnedCodexBackendFactory = (
  *
  * It is the settled next-phase seam for a fresh-session status reader: it carries
  * the identity and endpoint of THIS lease and one private accessor for the
- * observer bearer, and nothing else — no command line, no environment, no
- * provider arguments, no root or conversation selection, and no wire or roster
- * shape. It is never stored on a view, serialized, or logged; a consumer that
- * needs a status registration builds it elsewhere from these facts.
+ * observer bearer. It contains no command line, environment, provider arguments,
+ * or wire or roster shape. It is never stored on a view, serialized, or logged.
  */
 export interface NativeOwnedCodexBackendObservationSource {
 	readonly leaseId: string;
@@ -1346,6 +1357,8 @@ export interface NativeOwnedCodexBackendObservationSource {
 	 * and an unsubscribe that detaches itself.
 	 */
 	readonly tuiRootFacts?: NativeCodexTuiRootFactsSource;
+	/** Fresh named startup only: the exact initial root to prove, never a saved restore or a proof. */
+	readonly namedStartupConversationId?: string;
 }
 
 /**
@@ -1675,6 +1688,8 @@ export interface NativeStatusObserver {
 	acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void;
 	/** One closed failure report from this run's own authenticated relay. */
 	acceptFailure(failure: NativeHookFailure): void;
+	/** Display-only Claude metadata using this observer's independently proved root. */
+	acceptClaudeStatusLine?(observation: ClaudeStatusLineObservation): void;
 	/**
 	 * Optional: retire THIS observer's own internal callbacks and generations. It is
 	 * called before {@linkcode NativeStatusObserver.dispose} when present. The
@@ -1713,6 +1728,13 @@ export interface NativeStatusObserver {
 	 * never reports the observer's message anywhere.
 	 */
 	observeOwnedCodexBackend?(source: NativeOwnedCodexBackendObservationSource): void;
+	/** #903: the current exact binding's live workspace proof, with read-only refresh authority. */
+	readOwnedCodexNameProof?(
+		source: NativeOwnedCodexBackendObservationSource,
+		threadId: string,
+		connectionId: string,
+		selection: number,
+	): NativeCodexLiveNameProof | undefined;
 	/** Retire this observer. Idempotent; it never signals or waits on the child. */
 	dispose(): void;
 }
@@ -1771,8 +1793,7 @@ export interface NativeStatusObserverContext {
 	 * The manager accepts it only under the same exact run fences as
 	 * {@linkcode NativeStatusObserverContext.emitConversationIdentity}, and only for
 	 * the conversation this row currently has proved and live: a title for another,
-	 * unproved, or superseded conversation is refused. It is refused outright once the
-	 * operator captioned the row, because their caption outranks any provider title.
+	 * unproved, or superseded conversation is refused.
 	 * The accepted value is EPHEMERAL: it is never persisted, never becomes the
 	 * roster's remembered display name, and is withdrawn when the conversation it was
 	 * proved for is rebound or lost. `true` means the title was accepted.
@@ -1804,6 +1825,19 @@ export interface NativeStatusObserverContext {
 	 * scope or admits a call.
 	 */
 	readonly emitRootTranscriptRebound?: (conversationId: string) => void;
+	/**
+	 * Owner-private LIVE NAME SCOPE channel (#903): a hosted Codex source reports
+	 * here whenever the exact live selection its read proof describes may have
+	 * changed — its first mint once the identity it belongs to was accepted, a
+	 * renewed proof, or a withdrawal. It carries nothing, asks for nothing, and is
+	 * deliberately separate from {@linkcode NativeStatusObserverContext.emit}: the
+	 * owner re-reads its own proof and gives the row its ordinary notice ONLY if the
+	 * published ephemeral selection token actually moved, so a proof-only change is
+	 * never lost to a status snapshot that deduplicated as identical. It states no
+	 * status, identity, title, or provider value, and changes nothing on a row whose
+	 * token is already what it should be.
+	 */
+	readonly notifyNativeNameScope?: () => void;
 }
 
 /**
@@ -2267,13 +2301,8 @@ interface ManagedInstance {
 	/**
 	 * The row's display label. A Pi row's label is the last authenticated native
 	 * conversation name (or a placeholder until one is observed). A native CLI
-	 * row's label is the EFFECTIVE caption of that row: the operator's caption when
-	 * they gave one, else the one actual provider conversation title this row's own
-	 * source positively proved, else the stable provider label. The two contributing
-	 * values are kept apart privately (see {@linkcode ManagedInstance.nativeCaption}
-	 * and {@linkcode ManagedInstance.nativeConversationTitle}); this stays the ONE
-	 * published field, so every surface that already transmits `label` carries the
-	 * caption, a provider title, or the default without any new field or identity.
+	 * row's label is the bounded display projection of this row's observed current
+	 * provider title, or the stable provider label when none is known.
 	 */
 	label: string;
 	nativeSession: SessionHostNativeSession | null;
@@ -2307,9 +2336,8 @@ interface ManagedInstance {
 	 */
 	nativeConversationId?: string;
 	/**
-	 * True once the restoring row's expected conversation was positively proved by
-	 * its own live run (or, for a fresh row, once any identity was proved). Until
-	 * then a restoring row accepts only its expected id.
+	 * True once this row's own live run proved a conversation. A restoring or
+	 * fresh named run has an exact initial conversation expectation.
 	 */
 	nativeConversationConfirmed?: boolean;
 	/**
@@ -2317,22 +2345,6 @@ interface ManagedInstance {
 	 * then can an explicit `null` withdraw it.
 	 */
 	nativeConversationLive?: boolean;
-	/**
-	 * Native CLI rows only: the operator's own caption for this row, present from the
-	 * moment one is EXPLICITLY accepted — before any comparison with the text the row
-	 * already shows, so manual intent is a stored fact and never something inferred
-	 * from a string match. While it is present it outranks any provider title and no
-	 * automatic title can be accepted for the row.
-	 *
-	 * This is the durable half of the row's name: the host core remembers it as the
-	 * slot's display name. It is never written to a provider, never a conversation
-	 * rename, and never derived from provider text.
-	 *
-	 * A Codex SessionSpawn startup title (issue #493) is stored here too, exactly as
-	 * requested and under the SessionSpawn title bound; the row's published `label`
-	 * is then its bounded display projection, never a second stored copy.
-	 */
-	nativeCaption?: string;
 	/**
 	 * Native CLI rows only: this launch's owned file-backed startup prompt (issue
 	 * #493). Created synchronously by this manager before the provider runs, so it
@@ -2342,6 +2354,8 @@ interface ManagedInstance {
 	 * positively settled) and no owned Codex backend of this launch is unsettled.
 	 */
 	nativeInitialPrompt?: OwnedNativeInitialPrompt;
+	/** This fresh named Codex launch may have created a provider thread, even after settlement. */
+	nativeNamedStartupMayHaveCreatedThread?: true;
 	/**
 	 * Native CLI rows only: the one actual provider conversation title this row's own
 	 * live source positively proved for its CURRENT proved conversation. EPHEMERAL by
@@ -2351,6 +2365,19 @@ interface ManagedInstance {
 	 * claim that the provider has no title.
 	 */
 	nativeConversationTitle?: string;
+	/**
+	 * #903: the opaque peer selection proof currently published for this row's exact
+	 * proved Codex name scope, plus the exact scope it was minted for. Both are
+	 * EPHEMERAL and owner-private: never persisted, never part of a stored roster
+	 * record or restart identity, never a provider conversation id, and withdrawn the
+	 * moment that proof is no longer the row's current one. They exist so repeated
+	 * publications of the SAME live scope carry the SAME token while a renewed proof, a
+	 * selection or run change, or an away-and-back visit mints a NEW token instead of
+	 * handing out the old value again.
+	 */
+	nativeNameSelection?: string;
+	/** #903: the exact live scope {@linkcode ManagedInstance.nativeNameSelection} was minted for. */
+	nativeNameSelectionScope?: OwnedCodexNameScopeWitness;
 	busy: boolean | null;
 	pendingInput: boolean | null;
 	inputSurface: boolean;
@@ -2589,6 +2616,7 @@ interface ManagedInstance {
  * another row.
  */
 interface OwnedNativeStatusRun {
+	claudeStatusLinePrepared?: true;
 	readonly rowId: string;
 	readonly backend: NativeCliBackend;
 	/** The broker registration issued for THIS launch, or absent if it never armed. */
@@ -3135,6 +3163,36 @@ interface OwnedNativeCodexBackendResource {
 	observationDelivered: boolean;
 	/** True once retirement was requested: no TUI of this launch may exist. */
 	retired: boolean;
+}
+
+export type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
+
+interface OwnedCodexNameScope {
+	readonly record: ManagedInstance;
+	readonly run: OwnedNativeStatusRun;
+	readonly observer: NativeStatusObserver;
+	readonly resource: OwnedNativeCodexBackendResource;
+	readonly threadId: string;
+	readonly connectionId: string;
+	readonly selection: number;
+	readonly proof: NativeCodexLiveNameProof;
+}
+
+/**
+ * #903: the exact live scope one published peer selection token was minted for, kept
+ * privately on the row so a later publication can tell whether it is still THE same
+ * proved selection (same token) or a different one (new token). It is the shape of
+ * {@linkcode OwnedCodexNameScope} without the row itself, and it is never published,
+ * persisted, or compared by anything outside this manager.
+ */
+interface OwnedCodexNameScopeWitness {
+	readonly run: OwnedNativeStatusRun;
+	readonly observer: NativeStatusObserver;
+	readonly resource: OwnedNativeCodexBackendResource;
+	readonly threadId: string;
+	readonly connectionId: string;
+	readonly selection: number;
+	readonly proof: NativeCodexLiveNameProof;
 }
 
 /**
@@ -4175,6 +4233,7 @@ function validShutdownRequest(value: unknown): boolean {
 /** Fixed public diagnostics never copy upstream arguments, env, config, or token material. */
 const PUBLIC_INSTANCE_ERRORS = {
 	launchPreparation: "session-host: instance launch preparation failed",
+	codexNamedStartup: "session-host: named Codex startup ended before the TUI could start",
 	ptySetup: "session-host: instance PTY setup failed",
 	outputParsing: "session-host: instance output parsing failed",
 	queryReply: "session-host: instance query reply write failed",
@@ -4575,14 +4634,6 @@ function validateLabel(label: unknown): string {
 	return label;
 }
 
-/** A native row's explicit caption: admitted whole by the shared caption rule, never clipped. */
-function validateNativeCaption(caption: unknown): string {
-	if (!isNativeCaption(caption)) {
-		throw new Error("session-host: a native row caption must be a bounded single-line name");
-	}
-	return caption;
-}
-
 function validateInitialRequest(value: unknown): { title: string; prompt: string } {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
 		throw new Error("session-host: initial request requires exact title and prompt strings");
@@ -4798,6 +4849,8 @@ export class InstanceManager {
 	/** #682: the inbox opt-in is scoped to runs whose own MCP lane is kept. */
 	readonly #nativeClaudeInboxRequiresMcpLane: boolean;
 	readonly #ownedCodexBackendFactory?: OwnedCodexBackendFactory;
+	readonly #codexNameEdits = new WeakMap<NativeCodexNameEdit, OwnedCodexNameScope>();
+	readonly #codexNameEditsInFlight = new WeakSet<ManagedInstance>();
 	/** #682 (Codex callback): the trusted host's opt-in; requires the lane and the owned factory. */
 	readonly #nativeCodexCallback: boolean;
 	/** #682 (Codex callback): the verified receipt version of each run whose lane was kept. */
@@ -5076,10 +5129,17 @@ export class InstanceManager {
 	list(): NativeInstanceView[] {
 		const views: NativeInstanceView[] = [];
 		for (const record of this.#records.values()) {
+			// #903: the row's ephemeral peer selection proof is minted from the SAME
+			// exact live scope read the owner's own Edit admission pins, so publishing it
+			// asks the provider nothing and never invents a second authority. A Pi row, a
+			// Claude row, an unproved Codex row, and an exited row read no scope at all and
+			// so publish no token.
+			const nameSelection = this.#nativeNameSelectionToken(record, this.#readOwnedCodexNameScope(record));
 			const view: NativeInstanceView & { exitCode?: number; error?: string } = {
 				id: record.id,
 				label: record.label,
 				...(record.backend === undefined ? {} : { backend: record.backend }),
+				...(nameSelection === undefined ? {} : { nativeNameSelection: nameSelection }),
 				nativeSession: record.nativeSession ? Object.freeze(nativeSessionForPresentation(record.nativeSession)) : null,
 				...(record.lastNativeSession ? { lastNativeSession: Object.freeze(nativeSessionForPresentation(record.lastNativeSession)) } : {}),
 				workspace: record.workspace,
@@ -5112,47 +5172,6 @@ export class InstanceManager {
 			views.push(Object.freeze(view));
 		}
 		return views;
-	}
-
-	/**
-	 * Caption exactly one native CLI row by replacing the ONE display label field
-	 * this host already transmits for it.
-	 *
-	 * The name is a caption on THIS host's row presentation and nothing else. It
-	 * is never written to the child, never typed into its input, never sent to a
-	 * provider, and never a Pi conversation rename: {@linkcode rename} through the
-	 * authenticated registration stays the only conversation-name path, and a row
-	 * that is not a native CLI row is refused here so no call can be mistaken for
-	 * one. The value is validated against the shared native display-name rule
-	 * before anything changes, so an empty, oversized, or control-bearing value
-	 * updates nothing. A settled row is captioned too — the caption belongs to the
-	 * row, not to the live process.
-	 *
-	 * Precedence is data, never arrival order or a string comparison: this caption,
-	 * then a provider title this row's own source proved, then the stable provider
-	 * label. Capturing a caption therefore also ends any automatic provider title on
-	 * that row: nothing the provider supplied can move the row's text again. The
-	 * closed result stays `set | unchanged | no-row | not-native | invalid-name`, and
-	 * `unchanged` means only that the TEXT was already equal — the caption is still
-	 * established, which is what makes captioning a row with its own provider label a
-	 * real, durable opt-out.
-	 */
-	setNativeDisplayName(id: string, name: string): NativeDisplayNameResult {
-		if (this.#disposed || this.#stopping) return "no-row";
-		const record = this.#records.get(id);
-		if (record === undefined) return "no-row";
-		if (!isNativeCliBackend(record.backend)) return "not-native";
-		if (!isNativeDisplayName(name)) return "invalid-name";
-		// Manual intent is recorded FIRST, before any comparison with the text the row
-		// currently shows. The equality shortcut may then skip only the text write and
-		// the publish — never the caption: a caption that happens to equal the provider
-		// default, or an automatic provider title the row had acquired, is still the
-		// operator taking the row over, and it still latches.
-		record.nativeCaption = name;
-		if (record.label === name) return "unchanged";
-		record.label = name;
-		this.#safeChanged(record.id);
-		return "set";
 	}
 
 	/**
@@ -5442,18 +5461,9 @@ export class InstanceManager {
 		const nativeCliTarget = options?.nativeCliTarget === undefined
 			? undefined
 			: validateNativeCliTarget(options.nativeCliTarget);
-		// A native CLI row starts from its stable provider label: a provider's own
-		// conversation title, like an operator's caption, is only ever known once the
-		// row exists, so nothing here waits for a name or invents one. An explicit
-		// label on a native row is its stored CAPTION (a remembered slot restores
-		// exactly this way): it is admitted whole by the caption rule and published
-		// through the bounded label projection, never clipped in storage.
-		const explicitCaption = options?.label !== undefined && isNativeCliBackend(backend)
-			? validateNativeCaption(options.label)
-			: undefined;
-		let label = options?.label === undefined
-			? (isNativeCliBackend(backend) ? sessionBackendDisplayLabel(backend) : "(session starting)")
-			: (explicitCaption !== undefined ? projectNativeCaptionLabel(explicitCaption) : validateLabel(options.label));
+		const label = isNativeCliBackend(backend)
+			? sessionBackendDisplayLabel(backend)
+			: (options?.label === undefined ? "(session starting)" : validateLabel(options.label));
 		if (typeof options?.workspace !== "string" || options.workspace === "") {
 			throw new Error("session-host: create requires an explicit workspace directory");
 		}
@@ -5502,10 +5512,7 @@ export class InstanceManager {
 			if (savedSession !== undefined) {
 				throw new Error("session-host: a native CLI row never opens a Pi saved conversation");
 			}
-			// A native startup request (issue #493) is a FRESH conversation with its own
-			// exact title: it can never be combined with a restoration, which resumes an
-			// existing conversation, or with a configured caption, which would leave two
-			// competing names for one row.
+			// A native startup request creates a fresh conversation, never a restoration.
 			if (initialRequest !== undefined && options.nativeResumeConversationId !== undefined) {
 				throw new Error("session-host: a native startup request cannot be combined with a conversation resume");
 			}
@@ -5526,12 +5533,6 @@ export class InstanceManager {
 				throw new Error("session-host: the native conversation resume id must be an exact provider conversation id");
 			}
 		}
-		// A Codex startup title has no native provider option, so it is honored as this
-		// row's stored caption, exactly as requested (issue #493). The published label is
-		// that caption's bounded display projection; the stored caption stays whole.
-		const startupCaption = backend === "codex" && initialRequest !== undefined ? initialRequest.title : undefined;
-		const nativeCaption = explicitCaption ?? startupCaption;
-		if (startupCaption !== undefined) label = projectNativeCaptionLabel(startupCaption);
 		// Synchronous known-owned duplicate fence and reservation BEFORE any
 		// await: concurrent deliberate opens of the same saved conversation
 		// cannot both spawn, including pending creations of siblings.
@@ -5556,11 +5557,6 @@ export class InstanceManager {
 						: { nativeResumeConversationId, nativeConversationId: nativeResumeConversationId }),
 					nativeConversationConfirmed: false,
 					nativeConversationLive: false,
-					// An explicit initial label on a native row is a CONFIGURED caption
-					// (a remembered slot restores exactly this way), and a Codex startup
-					// title is the caption the requester asked for, so either latches from
-					// the start and no automatic provider title can displace it.
-					...(nativeCaption === undefined ? {} : { nativeCaption }),
 				}
 				: {}),
 			busy: null,
@@ -6707,6 +6703,13 @@ export class InstanceManager {
 		// The same revision fence the Pi status path uses: an observation this row
 		// accepted is never reinterpreted by an older one's later failure.
 		record.statusRevision += 1;
+		// #903: an accepted observation is exactly where a Codex row's proved name scope
+		// can have moved (its first workspace-proved read, a renewed proof, a successor
+		// selection). Re-mint or withdraw the row's ephemeral peer token here, BEFORE the
+		// ordinary notice below, so that notice carries the value the next `list()`
+		// reports. This is what publishes a first token with no title change at all, and
+		// withdraws it the moment the proof stops being this row's current one.
+		this.#nativeNameSelectionToken(record, this.#readOwnedCodexNameScope(record));
 		this.#safeChanged(record.id);
 		return nativeStatusAccepted();
 	}
@@ -6757,6 +6760,9 @@ export class InstanceManager {
 		this.#revokeNativeMcpLane(record.nativeStatusRun?.mcpLane);
 		this.#revokeClaudeInbox(record.nativeStatusRun?.claudeInbox);
 		record.statusRevision += 1;
+		// #903: this generation can no longer prove a live name scope, so the row's
+		// ephemeral peer token goes with it before the notice below republishes the row.
+		this.#nativeNameSelectionToken(record, this.#readOwnedCodexNameScope(record));
 		this.#safeChanged(record.id);
 		return nativeStatusAccepted();
 	}
@@ -6828,6 +6834,15 @@ export class InstanceManager {
 			registration = registrar.registerNativeHookSource(record.id, backend, {
 				onEvent: (event) => this.#routeNativeHookEvent(record, run, event),
 				onFailure: (failure) => this.#routeNativeHookFailure(record, run, failure),
+				...(backend !== "claude" ? {} : {
+					onClaudeStatusLine: (observation: ClaudeStatusLineObservation) => {
+						if (run.claudeStatusLinePrepared !== true || run.retired
+							|| record.nativeStatusRun !== run || this.#records.get(record.id) !== record
+							|| (run.activated && run.captureGeneration !== record.nativeStatusObserverGeneration)) return;
+						// No hook/status side effects, even if this optional consumer throws.
+						run.observer?.acceptClaudeStatusLine?.(observation);
+					},
+				}),
 				...(inbox === undefined
 					? {}
 					: {
@@ -6884,6 +6899,9 @@ export class InstanceManager {
 					this.#emitNativeRootToolRequest(record, run, conversationId, toolUseId, toolName),
 				emitRootTranscriptRebound: (conversationId) =>
 					this.#noteNativeRootTranscriptRebound(record, run, conversationId),
+				notifyNativeNameScope: () => {
+					this.#noteNativeCodexNameScope(record, run);
+				},
 			});
 		} catch {
 			this.#retireNativeStatusRun(run);
@@ -7210,8 +7228,10 @@ export class InstanceManager {
 	 * A string must be one exact provider UUID. A restoring row whose expected id is
 	 * not yet proved accepts only that id (which confirms it), or (#839) an owned
 	 * Codex row's in-session successor of that exact restore; once confirmed, a
-	 * later positively proved id follows the provider's own current conversation. An
-	 * explicit `null` clears the remembered identity only while a proved identity is
+	 * later positively proved id follows the provider's own current conversation.
+	 * An unconfirmed fresh named launch only accepts its receipt's exact UUID or
+	 * the current successor of its exact initial TUI resume.
+	 * An explicit `null` clears the remembered identity only while a proved identity is
 	 * active in this live run; before any proof it changes nothing, so a restoring
 	 * row keeps its admitted id for a durable retry. Normal retirement never clears.
 	 */
@@ -7257,9 +7277,14 @@ export class InstanceManager {
 		if (!isNativeConversationId(conversationId)) {
 			return false;
 		}
+		const namedStartupId = record.nativeCodexBackend?.observationSource?.namedStartupConversationId;
+		if (namedStartupId !== undefined && record.nativeConversationConfirmed !== true && conversationId !== namedStartupId
+			&& !this.#nativeCodexExactResumeSuccessorIdentity(record, run, conversationId)) {
+			return false;
+		}
 		const expected = record.nativeResumeConversationId;
 		if (expected !== undefined && record.nativeConversationConfirmed !== true && conversationId !== expected
-			&& !this.#nativeCodexRestoredSuccessorIdentity(record, run, conversationId)) {
+			&& !this.#nativeCodexExactResumeSuccessorIdentity(record, run, conversationId)) {
 			return false;
 		}
 		record.nativeConversationConfirmed = true;
@@ -7295,15 +7320,12 @@ export class InstanceManager {
 	}
 
 	/**
-	 * Drop this row's automatic provider title, if it holds one, and let the row's
-	 * effective text fall back to what it was before the provider spoke. An operator
-	 * caption owns the label outright, so only the stored title is dropped there.
+	 * Drop this row's provider title and return to the stable provider label.
 	 * Returns whether the row's published label changed.
 	 */
 	#withdrawNativeConversationTitle(record: ManagedInstance): boolean {
 		if (record.nativeConversationTitle === undefined) return false;
 		delete record.nativeConversationTitle;
-		if (record.nativeCaption !== undefined) return false;
 		const provider = sessionBackendDisplayLabel(record.backend ?? "pi");
 		if (record.label === provider) return false;
 		record.label = provider;
@@ -7321,18 +7343,11 @@ export class InstanceManager {
 	 * On top of those fences a title belongs to ONE conversation: it is accepted only
 	 * for the exact id this row currently has proved and holds live, so a late,
 	 * stale-generation, cross-row, or foreign-conversation title can never name this
-	 * row. Once the operator captioned the row, every automatic title is refused: a
-	 * caption outranks the provider, and no provider string moves a captioned row.
+	 * row.
 	 *
-	 * A title must satisfy the host's canonical PUBLISHED-LABEL bound — the one a Pi
-	 * row's observed native name and a peer's roster label already satisfy, so an
-	 * accepted title always travels out unchanged — and never the narrower manual-caption
-	 * input bound, which is an operator-typed limit with no claim on text the host merely
-	 * displays. An unusable title is refused whole, never clipped, so nothing silently
-	 * rewrites provider text. `null` withdraws a title
-	 * that is currently held and changes nothing otherwise. The accepted value is
-	 * ephemeral: it lands only in the row's effective label, never in the roster's
-	 * remembered display name, and never travels to a provider.
+	 * Keep the exact provider title privately for the current conversation and
+	 * project it to the bounded published label. `null` withdraws it; invalid titles
+	 * change nothing. The title is never persisted or sent back to a provider.
 	 */
 	#emitNativeConversationTitle(
 		record: ManagedInstance,
@@ -7358,22 +7373,241 @@ export class InstanceManager {
 			|| record.nativeConversationLive !== true) {
 			return false;
 		}
-		// The operator's caption outranks any provider title, for as long as it stands.
-		if (record.nativeCaption !== undefined) return false;
 		if (title === null) {
 			if (record.nativeConversationTitle === undefined) return false;
 			const changed = this.#withdrawNativeConversationTitle(record);
 			if (changed) this.#safeChanged(record.id);
 			return true;
 		}
-		if (!isValidNativeDisplayName(title)) return false;
+		const label = projectNativeProviderTitleLabel(title);
+		if (label === undefined) return false;
 		if (record.nativeConversationTitle === title) return true;
 		record.nativeConversationTitle = title;
-		if (record.label !== title) {
-			record.label = title;
+		if (record.label !== label) {
+			record.label = label;
 			this.#safeChanged(record.id);
 		}
 		return true;
+	}
+
+	/**
+	 * #903: this row's CURRENT opaque peer selection proof, minted from the exact live
+	 * scope {@linkcode readOwnedCodexNameScope} just read for it.
+	 *
+	 * The value is a fresh UUID of THIS host's own minting: it encodes no provider
+	 * conversation id, no name, and no ordering, and nothing derives it from either.
+	 * It is stable while the row keeps proving the SAME scope — so a row's repeated
+	 * lists and every later title update publish one value — and it is a different
+	 * value as soon as the proof is renewed, the selection or run changes, or the
+	 * operator visits another conversation and comes back. The superseded value is not
+	 * kept anywhere: this manager stores only the token that is current, so an old
+	 * token is simply unknown rather than remembered and re-checkable.
+	 *
+	 * `undefined` (with nothing stored) is what a Pi row, a Claude row, a Codex row
+	 * that does not currently hold its visit/read proof, and an exited row publish.
+	 */
+	#nativeNameSelectionToken(
+		record: ManagedInstance | undefined,
+		scope: OwnedCodexNameScope | undefined,
+	): string | undefined {
+		if (record === undefined) return undefined;
+		if (scope === undefined) {
+			// Nothing may keep a token published for a scope this row no longer proves.
+			if (record.nativeNameSelection !== undefined) {
+				delete record.nativeNameSelection;
+				delete record.nativeNameSelectionScope;
+			}
+			return undefined;
+		}
+		const minted = record.nativeNameSelectionScope;
+		if (record.nativeNameSelection !== undefined && minted !== undefined
+			&& minted.run === scope.run && minted.observer === scope.observer
+			&& minted.resource === scope.resource && minted.threadId === scope.threadId
+			&& minted.connectionId === scope.connectionId && minted.selection === scope.selection
+			&& minted.proof === scope.proof) {
+			return record.nativeNameSelection;
+		}
+		record.nativeNameSelection = randomUUID();
+		record.nativeNameSelectionScope = Object.freeze({
+			run: scope.run,
+			observer: scope.observer,
+			resource: scope.resource,
+			threadId: scope.threadId,
+			connectionId: scope.connectionId,
+			selection: scope.selection,
+			proof: scope.proof,
+		});
+		return record.nativeNameSelection;
+	}
+
+	/**
+	 * #903: the owner-private edge a hosted Codex source reports when its live name
+	 * scope may have moved. The row's ephemeral peer selection token is re-read
+	 * through the SAME exact live scope the owner's own Edit admission pins, and the
+	 * row gets its ordinary change notice ONLY when that token actually moved.
+	 *
+	 * This path exists because a proof can change with nothing else changed: a root
+	 * read or a renewed one can leave every published value identical — and a walk
+	 * that is superseded publishes nothing at all — in which case the observer's own
+	 * snapshot deduplication owes the row no notice whatsoever. Without this edge a
+	 * subscriber could keep a retired token forever and never be handed its
+	 * replacement. Nothing here reads the provider, publishes a value, or touches a
+	 * status axis.
+	 */
+	#noteNativeCodexNameScope(record: ManagedInstance, run: OwnedNativeStatusRun): void {
+		if (run.retired || !run.activated || record.nativeStatusRun !== run
+			|| this.#records.get(record.id) !== record) {
+			return;
+		}
+		const previous = record.nativeNameSelection;
+		const next = this.#nativeNameSelectionToken(record, this.#readOwnedCodexNameScope(record));
+		if (previous !== next && this.#records.get(record.id) === record) this.#safeChanged(record.id);
+	}
+
+	/**
+	 * #903: pin an editor to this row's exact live provider selection at open, not
+	 * submit.
+	 *
+	 * With no `expectedSelection` this stays the untouched local seam: the row's
+	 * current proved scope is pinned, or nothing is. A peer integration hands back the
+	 * opaque `nativeNameSelection` token its roster was given, and that token then
+	 * becomes part of the admission: it must name this exact current scope. A token from a
+	 * superseded selection, a renewed proof, or an away-and-back visit is refused here
+	 * — it never silently renames onto whatever thread is running now — and the row is
+	 * given its ordinary notice so the peer converges on the current proof instead of
+	 * replaying the old one. A token is never a capability: an unproved row, a Claude
+	 * or Pi row, and an exited row still answer `undefined`, and no provider
+	 * conversation id crosses this seam in either direction.
+	 */
+	openOwnedCodexNameEdit(instanceId: string, expectedSelection?: string): NativeCodexNameEdit | undefined {
+		const record = this.#records.get(instanceId);
+		const scope = this.#readOwnedCodexNameScope(record);
+		const previous = record?.nativeNameSelection;
+		const token = this.#nativeNameSelectionToken(record, scope);
+		if (scope === undefined || record === undefined
+			|| (expectedSelection !== undefined && (token === undefined || expectedSelection !== token))) {
+			if (record !== undefined && previous !== token && this.#records.get(record.id) === record) {
+				// Evidence moved out from under whatever this row last published.
+				this.#safeChanged(record.id);
+			}
+			return undefined;
+		}
+		const admission = Object.freeze({}) as NativeCodexNameEdit;
+		this.#codexNameEdits.set(admission, scope);
+		return admission;
+	}
+
+	/**
+	 * #903: at most one exact provider write, never a local caption or a TUI edit.
+	 *
+	 * `guard` is the optional peer-side reauthorization edge: a
+	 * remote edit is admitted on the owner, but the grant that justified it can be
+	 * revoked while the initiator's form is open. The guard is folded into the SAME
+	 * synchronous current-scope fence the write already requires — at admission,
+	 * immediately before the single `thread/name/set` is handed to the socket, on the
+	 * provider's ACK, and again before the observed read-back is reported — so a
+	 * revocation (or a guard that throws) BEFORE the frame leaves answers `refused` with
+	 * nothing sent, and one AFTER it left answers `unconfirmed` instead of ever claiming
+	 * `renamed`. A local caller that passes no guard behaves exactly as before.
+	 */
+	async submitOwnedCodexNameEdit(
+		admission: NativeCodexNameEdit,
+		name: string,
+		guard?: () => boolean,
+	): Promise<NativeCodexNameEditResult> {
+		const scope = this.#codexNameEdits.get(admission);
+		if (scope === undefined) return "refused";
+		// An uncallable guard has authorized nothing; fail closed before any write.
+		if (guard !== undefined && typeof guard !== "function") return "refused";
+		this.#codexNameEdits.delete(admission);
+		const { record, resource, threadId, proof } = scope;
+		const authorized = (): boolean => {
+			if (guard === undefined) return true;
+			try {
+				return guard() === true;
+			} catch {
+				// A guard that cannot answer has not authorized anything, and its own
+				// failure never escapes to the caller.
+				return false;
+			}
+		};
+		const isCurrent = (): boolean => {
+			if (!authorized()) return false;
+			const current = this.#readOwnedCodexNameScope(record);
+			return current !== undefined && current.run === scope.run && current.observer === scope.observer
+				&& current.resource === resource && current.threadId === threadId
+				&& current.connectionId === scope.connectionId && current.selection === scope.selection
+				&& current.proof === proof;
+		};
+		// Reserve this row BEFORE anything can call the caller's guard. A synchronous
+		// The guard is host code: if it submitted another admission for this
+		// same row, an in-flight check that ran first would let that nested attempt
+		// reserve the row and start its own provider write, and whichever attempt
+		// finished first would then clear the other's reservation. Reservation first
+		// makes the nested attempt answer `refused` and leaves exactly one write.
+		if (this.#codexNameEditsInFlight.has(record)) return "refused";
+		this.#codexNameEditsInFlight.add(record);
+		const controller = new AbortController();
+		const signal = AbortSignal.any([controller.signal, resource.controller.signal]);
+		const timeoutMs = NATIVE_CODEX_RPC_DEFAULT_REQUEST_TIMEOUT_MS;
+		const deadline = performance.now() + timeoutMs;
+		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		const currentBeforeDeadline = () => !signal.aborted && isCurrent() && performance.now() < deadline;
+		try {
+			// The scope and authorization fence runs INSIDE the reservation, so a
+			// refusal here still releases the reservation on the way out.
+			if (!isCurrent()) return "refused";
+			const attempt = renameNativeCodexThread({ lease: resource.lease, threadId, name, isCurrent: currentBeforeDeadline, signal });
+			const result = await attempt.outcome;
+			await attempt.socketClosed;
+			if (result.kind === "not-sent") return "refused";
+			if (result.kind !== "accepted" || !currentBeforeDeadline()) return "unconfirmed";
+			// Even if a notification/read preceded the ACK (or the title didn't change),
+			// require one ordinary read started AFTER it. Never promote the requested text.
+			const title = await proof.refreshTitle(signal);
+			return title === name && currentBeforeDeadline() ? "renamed" : "unconfirmed";
+		} catch {
+			return "unconfirmed";
+		} finally {
+			clearTimeout(timer);
+			controller.abort();
+			this.#codexNameEditsInFlight.delete(record);
+		}
+	}
+
+	#readOwnedCodexNameScope(record: ManagedInstance | undefined): OwnedCodexNameScope | undefined {
+		const run = record?.nativeStatusRun;
+		const observer = run?.observer;
+		const resource = record?.nativeCodexBackend;
+		const source = resource?.observationSource;
+		const facts = source?.tuiRootFacts;
+		const pty = run?.capturePty;
+		if (record === undefined || record.backend !== "codex" || run?.backend !== "codex"
+			|| observer === undefined || resource === undefined || source === undefined || facts === undefined
+			|| pty === undefined || !this.#nativeCliInputAdmissible(record, pty)) return undefined;
+		try {
+			if (typeof observer.readOwnedCodexNameProof !== "function") return undefined;
+			const status = resource.lease.status();
+			if (status.identity.leaseId !== resource.identity.leaseId || status.identity.generation !== resource.identity.generation
+				|| status.phase !== "ready" || status.ready !== true || status.stopRequested !== false
+				|| status.exitObserved !== false || status.settled !== false) return undefined;
+			const snapshot = facts.current();
+			const threadId = snapshot.phase === "bound" ? snapshot.rootThreadId
+				: snapshot.phase === "candidate" ? snapshot.candidateThreadId : undefined;
+			const { connectionId } = snapshot;
+			const selection = snapshot.selection === undefined ? 0 : snapshot.selection;
+			if (!isNativeConversationId(threadId) || typeof connectionId !== "string" || connectionId.length === 0
+				|| !Number.isSafeInteger(selection) || selection < 0) return undefined;
+			const proof = observer.readOwnedCodexNameProof(source, threadId, connectionId, selection);
+			if (proof === undefined || record.nativeConversationLive !== true || record.nativeConversationId !== threadId
+				|| record.nativeStatusRun !== run || run.observer !== observer || run.retired || !run.activated
+				|| run.capture === undefined || record.nativeCliIncarnation !== run.captureIncarnation
+				|| record.nativeStatusObserverGeneration !== run.captureGeneration || !this.#nativeCliInputAdmissible(record, pty)
+				|| record.nativeCodexBackend !== resource || !resource.ready || resource.retired || resource.settled) return undefined;
+			return { record, run, observer, resource, threadId, connectionId, selection, proof };
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
@@ -7388,8 +7622,6 @@ export class InstanceManager {
 	readNativeConversationIdentity(instanceId: string): {
 		readonly targetId: string;
 		readonly conversationId?: string;
-		/** The row's own stored caption (operator caption or Codex startup title), when it has one. */
-		readonly caption?: string;
 	} | undefined {
 		const record = this.#records.get(instanceId);
 		if (record === undefined || !isNativeCliBackend(record.backend) || record.nativeCliTarget === undefined) {
@@ -7398,7 +7630,6 @@ export class InstanceManager {
 		return Object.freeze({
 			targetId: record.nativeCliTarget,
 			...(record.nativeConversationId === undefined ? {} : { conversationId: record.nativeConversationId }),
-			...(record.nativeCaption === undefined ? {} : { caption: record.nativeCaption }),
 		});
 	}
 
@@ -7414,6 +7645,11 @@ export class InstanceManager {
 	hasProvedNativeConversation(instanceId: string): boolean {
 		const record = this.#records.get(instanceId);
 		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true;
+	}
+
+	/** Owner-only SessionSpawn outcome evidence: settlement cannot undo a possible native thread creation. */
+	mayHaveCreatedNamedCodexThread(instanceId: string): boolean {
+		return this.#records.get(instanceId)?.nativeNamedStartupMayHaveCreatedThread === true;
 	}
 
 	/**
@@ -7848,7 +8084,10 @@ export class InstanceManager {
 			return;
 		}
 		const outcome = readNativeHookLaunchOutcome(descriptor);
-		if (outcome === undefined || outcome.observation === "prepared") {
+		if (outcome === undefined) return;
+		if (outcome.observation === "prepared") {
+			if (run.backend === "claude" && outcome.backend === "claude" && outcome.route === "claude-settings-file"
+				&& outcome.claudeStatusLinePrepared === true) run.claudeStatusLinePrepared = true;
 			return;
 		}
 		this.#retireNativeStatusRun(run);
@@ -8868,13 +9107,12 @@ export class InstanceManager {
 	}
 
 	/**
-	 * #839: whether an owned Codex restoring row's not-yet-confirmed identity is the
-	 * in-session successor of its exact restore. The row's own restore-mode root
-	 * facts reach a selection above 0 only after the genuine TUI's exact resume of
-	 * the row's expected thread made the initial candidate, so the relay naming this
-	 * conversation under such a selection is that proof. Nothing else qualifies.
+	 * #839: the exact-initial-resume binder used by restore and fresh named startup
+	 * reaches a selection above 0 only after this TUI's exact resume of the expected
+	 * thread. The current relay selection corroborates the observer's independently
+	 * validated successor before any initial conversation has been accepted.
 	 */
-	#nativeCodexRestoredSuccessorIdentity(
+	#nativeCodexExactResumeSuccessorIdentity(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun,
 		conversationId: string,
@@ -10372,6 +10610,23 @@ export class InstanceManager {
 			return;
 		}
 		run.retired = true;
+		// #903: the live name scope died with this run's callbacks, so the ephemeral peer
+		// selection token it published is withdrawn NOW — not when a later `list()` or
+		// `openOwnedCodexNameEdit()` happens to look. This cannot come from the observer's
+		// own proof-edge callback: every callback of a retired run is fenced out, including
+		// that one. The row's ordinary notice is DEFERRED a microtask because this is
+		// synchronous stop/dispose bookkeeping and a host callback that reentered the
+		// lifecycle here could observe a half-torn-down row; backend settlement or the row's
+		// exit also notices it, and a second ordinary notice is harmless.
+		const retiredRecord = this.#records.get(run.rowId);
+		if (retiredRecord !== undefined && retiredRecord.nativeNameSelectionScope?.run === run) {
+			this.#nativeNameSelectionToken(retiredRecord, undefined);
+			queueMicrotask(() => {
+				if (this.#records.get(retiredRecord.id) === retiredRecord) {
+					this.#safeChanged(retiredRecord.id);
+				}
+			});
+		}
 		// The MCP lane's proof source is this run's observer, so its callbacks retire
 		// with the run's (#682); its staged files stay with the run's settlement.
 		this.#revokeNativeMcpLane(run.mcpLane);
@@ -10603,6 +10858,7 @@ export class InstanceManager {
 		record: ManagedInstance,
 		plan: NativeCodexOwnedLaunchPlan,
 		run: OwnedNativeStatusRun | undefined,
+		namedStartupTitle: string | undefined,
 	): OwnedNativeCodexBackendResource {
 		const factory = this.#ownedCodexBackendFactory;
 		if (factory === undefined) {
@@ -10706,16 +10962,26 @@ export class InstanceManager {
 		} : undefined;
 		let created: unknown;
 		try {
-			created = factory({
+			const request: RelayedOwnedCodexBackendLaunchRequest = {
 				identity,
 				plan,
 				...(rootToolEvidence === undefined ? {} : { rootToolEvidence }),
 				signal: controller.signal,
 				workspace: record.workspace,
+				...(namedStartupTitle === undefined ? {} : {
+					namedStartupTitle,
+					noteNamedStartupMayHaveCreatedThread: (possible: boolean) => {
+						if (resource !== undefined && record.nativeCodexBackend === resource) {
+							if (possible) record.nativeNamedStartupMayHaveCreatedThread = true;
+							else delete record.nativeNamedStartupMayHaveCreatedThread;
+						}
+					},
+				}),
 				...(record.nativeResumeConversationId === undefined
 					? {}
 					: { resumeConversationId: record.nativeResumeConversationId }),
-			});
+			};
+			created = factory(request);
 		} catch {
 			// The factory reports its own failure; no message, argument, or path of theirs
 			// is ever carried into this row's state.
@@ -10771,6 +11037,7 @@ export class InstanceManager {
 	async #awaitOwnedCodexBackendReady(
 		record: ManagedInstance,
 		resource: OwnedNativeCodexBackendResource,
+		namedStartup: boolean,
 	): Promise<OwnedCodexBackendReady> {
 		const outcome = await Promise.race([
 			Promise.resolve(resource.lease.readiness).then(
@@ -10810,22 +11077,40 @@ export class InstanceManager {
 			this.#retireOwnedCodexBackend(resource);
 			throw new Error("session-host: the owned Codex backend ended before its TUI could start");
 		}
+		const { ready } = outcome;
+		const tuiRootFacts = ready.tuiRootFacts;
+		let namedStartupConversationId: string | undefined;
+		if (namedStartup) {
+			// Only the exact lease's composite readiness carries this private receipt,
+			// after native title readback and preparation socket closure. A bare backend
+			// or generic ready shape cannot authorize the named TUI.
+			const receipt = Object.getOwnPropertyDescriptor(ready, "namedStartupConversationId");
+			if (receipt?.enumerable !== false || !isNativeConversationId(receipt.value)
+				|| typeof tuiRootFacts?.current !== "function" || typeof tuiRootFacts?.watch !== "function") {
+				throw new Error("session-host: the owned Codex backend did not prove named startup");
+			}
+			namedStartupConversationId = receipt.value;
+		} else if (ready.namedStartupConversationId !== undefined) {
+			throw new Error("session-host: unexpected Codex named startup receipt");
+		}
 		resource.ready = true;
 		const identity = resource.identity;
 		// The one observation source of this backend, minted once from this fulfilled
 		// lease: its endpoint comes from this lease's own banner, and the bearer stays
 		// reachable only through the accessor. Nothing here is stored on a view or a log.
-		resource.observationSource = Object.freeze({
+		const source: NativeOwnedCodexBackendObservationSource = {
 			leaseId: identity.leaseId,
 			generation: identity.generation,
-			endpoint: outcome.ready.endpoint,
-			readObserverBearer: (): string => outcome.ready.readObserverBearer(),
+			endpoint: ready.endpoint,
+			readObserverBearer: (): string => ready.readObserverBearer(),
 			// Forwarded once, as the exact value this lease's readiness carried: a
 			// bare backend lease simply has none, and the manager never invents one.
-			...(outcome.ready.tuiRootFacts === undefined
-				? {}
-				: { tuiRootFacts: outcome.ready.tuiRootFacts }),
-		});
+			...(tuiRootFacts === undefined ? {} : { tuiRootFacts }),
+		};
+		if (namedStartupConversationId !== undefined) {
+			Object.defineProperty(source, "namedStartupConversationId", { value: namedStartupConversationId });
+		}
+		resource.observationSource = Object.freeze(source);
 		if (record.nativeStatusRun?.reviewLane?.codexEvidencePrepared) {
 			try {
 				const reader = outcome.ready.tuiRootCallbackFacts;
@@ -11094,6 +11379,12 @@ export class InstanceManager {
 			return;
 		}
 		resource.settled = true;
+		// #903: a settled backend is no longer a capability this row can prove a live name
+		// scope on, so any peer selection token minted for it is withdrawn here, BEFORE the
+		// ordinary notice this path already sends carries the row's new shape.
+		if (record.nativeNameSelectionScope?.resource === resource) {
+			this.#nativeNameSelectionToken(record, undefined);
+		}
 		this.#retireOwnedCodexBackend(resource);
 		// A Codex MCP lane carried by this backend ends with it (#682). The row's
 		// retained status identity is untouched; only the lane is revoked.
@@ -13124,6 +13415,8 @@ export class InstanceManager {
 		// manager's ownership until its own settlement, and every path below must request
 		// its exact owned termination rather than forget it.
 		let ownedBackend: OwnedNativeCodexBackendResource | undefined;
+		const namedStartupTitle = options.backend === "codex" ? options.initialRequest?.title : undefined;
+		const preparationError = namedStartupTitle === undefined ? "launchPreparation" : "codexNamedStartup";
 		try {
 			// 1. The selected workspace is the only setup fact this row needs: an
 			// existing absolute directory, canonicalized. No provider configuration,
@@ -13136,7 +13429,7 @@ export class InstanceManager {
 			// 1b. A fresh SessionSpawn startup request (issue #493): the exact prompt is
 			// staged in this manager's own private file BEFORE the provider runs, and the
 			// row owns the lease from this instant. The provider only ever sees the short
-			// generated instruction (and, for Claude, the exact title). A staging refusal
+			// generated instruction and the exact title. A staging refusal
 			// is an ordinary preparation failure: no child of this launch can exist.
 			let initialPrompt: NativeCliInitialPrompt | undefined;
 			if (options.initialRequest !== undefined) {
@@ -13144,7 +13437,7 @@ export class InstanceManager {
 				record.nativeInitialPrompt = { lease, abandoned: false, released: false };
 				initialPrompt = {
 					instruction: lease.instruction,
-					...(options.backend === "claude" ? { title: options.initialRequest.title } : {}),
+					title: options.initialRequest.title,
 				};
 			}
 
@@ -13180,7 +13473,11 @@ export class InstanceManager {
 			statusRun = this.#armNativeStatusRun(record, options.backend);
 			const nativeHook = statusRun?.bootstrap === undefined
 				? undefined
-				: { bootstrap: statusRun.bootstrap };
+				: {
+					bootstrap: statusRun.bootstrap,
+					...(options.backend === "claude" && typeof statusRun.observer?.acceptClaudeStatusLine === "function"
+						? { claudeStatusLine: true } : {}),
+				};
 			// The OPTIONAL native MCP lane (#682) of this same run, armed in the same
 			// pre-spawn stretch. Without a lane owner (or without an armed status run) it
 			// is undefined and the request is exactly what it always was.
@@ -13305,7 +13602,10 @@ export class InstanceManager {
 				throw new Error("session-host: the owned Codex backend plan is unusable");
 			}
 			const ownedPlan = ownedPlanReading.state === "plan" ? ownedPlanReading.plan : undefined;
-			let ownedConnection: { readonly args: readonly string[]; readonly env: Readonly<Record<string, string | undefined>> } | undefined;
+			if (namedStartupTitle !== undefined && ownedPlan === undefined) {
+				throw new Error("session-host: a named Codex startup requires an owned backend");
+			}
+			let ownedConnection: NativeCodexOwnedTuiConnection | undefined;
 			if (ownedPlan !== undefined) {
 				// The last look before a process of this launch can exist. The race above
 				// already answers a Stop that arrived during preparation; this re-checks the
@@ -13314,8 +13614,8 @@ export class InstanceManager {
 				if (record.stopAdmissionClosed) {
 					throw new Error("session-host: the row was stopped before its native CLI child existed");
 				}
-				ownedBackend = this.#createOwnedCodexBackend(record, ownedPlan, statusRun);
-				const ready = await this.#awaitOwnedCodexBackendReady(record, ownedBackend);
+				ownedBackend = this.#createOwnedCodexBackend(record, ownedPlan, statusRun, namedStartupTitle);
+				const ready = await this.#awaitOwnedCodexBackendReady(record, ownedBackend, namedStartupTitle !== undefined);
 				// THE final fence, re-proved on THIS caller's continuation and not on the
 				// helper's: returning from an await is itself a gap in which a confirmed row
 				// Stop, a removal, a manager shutdown, or this backend's own exit can land — and
@@ -13337,7 +13637,16 @@ export class InstanceManager {
 				// Read the private connection material once, in the same synchronous stretch
 				// that spawns from it: a fresh child-only environment carrying the bearer, and
 				// nothing that ever enters a view, a log, or the row's stored state.
-				ownedConnection = ready.createTuiConnection();
+				const connection = ready.createTuiConnection();
+				if (namedStartupTitle === undefined) {
+					ownedConnection = connection;
+				} else {
+					const namedStartupConversationId = ownedBackend.observationSource?.namedStartupConversationId;
+					if (namedStartupConversationId === undefined) {
+						throw new Error("session-host: missing Codex named startup receipt");
+					}
+					ownedConnection = { ...connection, namedStartupConversationId };
+				}
 			}
 
 			// 3. Synchronous spawn stretch: nothing yields until the handlers and the
@@ -13376,6 +13685,10 @@ export class InstanceManager {
 				// pre-spawn fence is therefore re-proved HERE, after that callback and
 				// immediately before either variant can spawn; a shutdown/disposal or closed
 				// admission discovered now still creates nothing.
+				if (namedStartupTitle !== undefined && (ownedBackend === undefined || ownedBackend.retired
+					|| ownedBackend.settled || record.nativeCodexBackend !== ownedBackend || ownedCodexBackendKnownEnded(ownedBackend))) {
+					throw new Error("session-host: the owned Codex backend closed before named TUI spawn");
+				}
 				if (this.#stopping || this.#disposed || record.stopAdmissionClosed
 					|| this.#records.get(record.id) !== record) {
 					throw new Error("session-host: native CLI launch admission closed before spawn");
@@ -13470,7 +13783,7 @@ export class InstanceManager {
 				// and only its own settlement releases them.
 				this.#abandonNativeStatusLaunch(record, statusRun);
 				this.#abandonNativeInitialPrompt(record);
-				record.error = publicInstanceError("ptySetup");
+				record.error = publicInstanceError(namedStartupTitle === undefined ? "ptySetup" : preparationError);
 				record.lifecycle = "error";
 				this.#releaseRegistration(record);
 				this.#releaseProfile(record);
@@ -13498,7 +13811,7 @@ export class InstanceManager {
 			this.#retireOwnedCodexBackend(ownedBackend);
 			this.#abandonNativeStatusLaunch(record, statusRun);
 			this.#abandonNativeInitialPrompt(record);
-			record.error = publicInstanceError("launchPreparation");
+			record.error = publicInstanceError(preparationError);
 			record.lifecycle = "error";
 			this.#releaseRegistration(record);
 			this.#releaseProfile(record);

@@ -5,11 +5,10 @@
  * EVIDENCE SCOPE: every child is a synthetic PTY and every descriptor comes from
  * an injected provider. Nothing here runs a real Claude or Codex binary or
  * proves what a real provider does with the instruction. What it proves is the
- * manager contract: the provider sees only the generated instruction (plus the
- * exact Claude title), the owned file holds the exact prompt until the child's
- * actual settlement, a Codex title is the row's one stored caption with a
- * bounded published label, and routed registration is advertised only when
- * installed and fenced to the live parent.
+ * manager contract: the provider sees only the generated instruction and exact
+ * title, the owned file holds the exact prompt until the child's settlement,
+ * standalone Codex cannot serve a titled request, and routed registration is
+ * advertised only when installed and fenced to the live parent.
  */
 
 import assert from "node:assert/strict";
@@ -30,8 +29,8 @@ import {
   type StatusRegistrar,
 } from "../src/session-host/instances";
 import { decodeNativeInitialPromptFile } from "../src/session-host/native-initial-prompt";
-import { MAX_NATIVE_SESSION_NAME_LENGTH, isValidNativeDisplayName } from "../src/session-host/protocol";
-import { MAX_NATIVE_DISPLAY_NAME_CHARS, type NativeCliBackend } from "../src/session-host/session-backend";
+import { MAX_SESSION_SPAWN_TITLE_BYTES } from "../src/session-host/protocol";
+import type { NativeCliBackend } from "../src/session-host/session-backend";
 
 class SpyPty implements InstancePty {
   static #nextPid = 820_000;
@@ -153,7 +152,9 @@ async function settle(): Promise<void> {
 test("a Claude startup request hands the provider only the instruction and exact title; the file outlives startup until exit", async (t) => {
   const h = harness(t);
   const prompt = bigPrompt();
-  const title = "  Exact Claude title, ünicode, --flag-looking ".padEnd(700, "x");
+  const prefix = "  Exact Claude title, ünicode, --flag-looking ";
+  const title = prefix + "x".repeat(MAX_SESSION_SPAWN_TITLE_BYTES - Buffer.byteLength(prefix));
+  assert.equal(Buffer.byteLength(title), 1024);
   const id = await h.manager.create({ workspace: h.workspace, backend: "claude", nativeCliTarget: "claude", initialRequest: { title, prompt } });
   assert.equal(h.calls.length, 1);
   const request = h.calls[0]!.request;
@@ -170,7 +171,7 @@ test("a Claude startup request hands the provider only the instruction and exact
   const view = h.manager.list().find((row) => row.id === id);
   assert.equal(view?.lifecycle, "alive");
   assert.equal(view?.label, "Claude", "Claude names itself natively; the host invents no caption");
-  assert.equal(h.manager.readNativeConversationIdentity(id)?.caption, undefined);
+  assert.deepEqual(h.manager.readNativeConversationIdentity(id), { targetId: "claude" });
 
   await settle();
   assert.ok(existsSync(path), "a live child (possibly still at its trust prompt) keeps the file");
@@ -180,43 +181,22 @@ test("a Claude startup request hands the provider only the instruction and exact
   assert.equal(existsSync(dirname(path)), false, "and its owned root");
 });
 
-test("a Codex startup title becomes the row's one stored caption with a bounded published label", async (t) => {
+test("a titled SessionSpawn cannot use standalone Codex or fall back to a host label or prompt", async (t) => {
   const h = harness(t);
-  const title = "  Codex friendly title ".padEnd(1000, "y");
-  assert.ok(Buffer.byteLength(title, "utf8") <= 1024);
+  const title = "Private Codex title";
   const id = await h.manager.create({
     workspace: h.workspace, backend: "codex", nativeCliTarget: "codex", initialRequest: { title, prompt: "do it" },
   });
   const request = h.calls[0]!.request;
-  assert.equal(request.initialPrompt?.title, undefined, "Codex has no native title option: no title argument is sent");
-  assert.equal(h.manager.readNativeConversationIdentity(id)?.caption, title,
-    "the full accepted title is stored exactly once, untrimmed and unclipped");
-  const label = h.manager.list().find((row) => row.id === id)!.label;
-  assert.notEqual(label, title, "the published label is a display projection, not the stored title");
-  assert.ok(isValidNativeDisplayName(label) && Array.from(label).length <= MAX_NATIVE_SESSION_NAME_LENGTH);
-  assert.ok(label.endsWith("…") && title.trim().startsWith(label.slice(0, -1)), "a shortened display is marked");
-
-  // A short title is its own label.
-  const short = await h.manager.create({
-    workspace: h.workspace, backend: "codex", nativeCliTarget: "codex", initialRequest: { title: "Short", prompt: "p" },
-  });
-  assert.equal(h.manager.list().find((row) => row.id === short)!.label, "Short");
-
-  // The manual rename rule is unchanged: 80 code units, never the startup bound.
-  assert.equal(h.manager.setNativeDisplayName(id, "m".repeat(MAX_NATIVE_DISPLAY_NAME_CHARS + 1)), "invalid-name");
-  assert.equal(h.manager.readNativeConversationIdentity(id)?.caption, title);
-});
-
-test("a remembered long caption restores whole as the caption, published through the projection", async (t) => {
-  const h = harness(t);
-  const caption = "Remembered startup caption ".padEnd(900, "z");
-  const id = await h.manager.create({ workspace: h.workspace, backend: "codex", nativeCliTarget: "codex", label: caption });
-  assert.equal(h.manager.readNativeConversationIdentity(id)?.caption, caption, "restore never drops the full caption");
-  assert.ok(isValidNativeDisplayName(h.manager.list().find((row) => row.id === id)!.label));
-  await assert.rejects(
-    () => h.manager.create({ workspace: h.workspace, backend: "codex", label: "bad\ncaption" }),
-    /caption/u,
-  );
+  assert.equal(request.initialPrompt?.title, title, "the launcher must see the named-start requirement");
+  const view = h.manager.list().find((row) => row.id === id)!;
+  assert.equal(view.lifecycle, "error");
+  assert.equal(view.label, "Codex");
+  assert.match(view.error ?? "", /named Codex startup ended before the TUI/u);
+  assert.doesNotMatch(view.error ?? "", /Private Codex title|do it/u);
+  assert.deepEqual(h.manager.readNativeConversationIdentity(id), { targetId: "codex" });
+  assert.equal(h.spawned.length, 0, "no TUI means no startup instruction was submitted");
+  assert.equal(existsSync(stagedPath(request.initialPrompt!.instruction)), false);
 });
 
 test("a provider failure before any child releases the owned file at once", async (t) => {

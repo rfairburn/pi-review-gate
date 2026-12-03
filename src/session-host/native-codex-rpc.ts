@@ -62,13 +62,10 @@
  * The ONE deliberate exception on the read side is the user-facing TITLE of the
  * thread a workspace-comparing {@linkcode NativeCodexRpcTransport.readThreadInWorkspace}
  * was asked about (issue #690): that one field is the provider's own name for the
- * conversation, and this host displays it on the row that read it. It is decoded
- * under the host's canonical published-label bound — the same bound a Pi row's
- * observed native name and a roster peer's label already satisfy, deliberately not
- * the operator's narrower manual-caption input bound — and an unusable title is
- * refused whole, never clipped. It is carried only on that root read — never on a
- * descendant census row — and it never travels back out: the host never writes a
- * provider title.
+ * conversation, retained exactly within the private native title byte bound.
+ * An unusable title is refused whole, never clipped. It is carried only on that
+ * root read, never on a descendant census row. This read-only transport never
+ * writes a provider title.
  *
  * The one deliberate exception is a CALLER-SUPPLIED workspace comparison: a
  * `thread/read` made through {@linkcode NativeCodexRpcTransport.readThreadInWorkspace}
@@ -84,7 +81,7 @@ import net from "node:net";
 import path from "node:path";
 import WebSocket from "ws";
 import { isRecord } from "../record-guard";
-import { isValidNativeDisplayName } from "./protocol";
+import { isNativeProviderTitle } from "./protocol";
 
 /* ------------------------------------------------------------------ bounds */
 
@@ -477,9 +474,8 @@ export interface NativeCodexThreadWorkspaceRead {
    * field alone — never from `preview`, `agentNickname`, a path, or any other text
    * the row carries.
    *
-   * - a string: the actual title, already satisfying this host's canonical
-   *   published-label bound (an unusable title is never clipped into one, and the
-   *   operator's narrower manual-caption input bound never narrows it).
+   * - a string: the exact provider title, within the private observation bound,
+   *   not the published label or operator's manual rename input.
    * - `null`: the provider positively reports NO title — the `name` key is `null`, or
    *   the key is missing entirely, which is also what a freshly started thread looks
    *   like before one is set.
@@ -541,7 +537,7 @@ export function decodeNativeCodexThreadReadInWorkspace(
   const title: string | null | undefined
     = rawTitle === undefined || rawTitle === null
       ? null
-      : isValidNativeDisplayName(rawTitle) ? rawTitle : undefined;
+      : isNativeProviderTitle(rawTitle) ? rawTitle : undefined;
   return {
     row,
     workspaceMatches: nativeCodexWorkspaceMatches(nested.cwd, expectedWorkspace),
@@ -932,8 +928,8 @@ export class NativeCodexRpcTransport {
   /**
    * The same read-only `thread/read` (history excluded) plus an in-place
    * comparison of that thread's provider cwd with the caller's exact known
-   * workspace. Only the closed verdict is returned; the cwd is dropped at this
-   * edge. Null when the row is unreadable.
+   * workspace. The cwd is dropped at this edge; only the closed verdict, decoded
+   * row and its optional name observation are returned. Null when the row is unreadable.
    */
   readThreadInWorkspace(threadId: string, expectedWorkspace: string): Promise<NativeCodexThreadWorkspaceRead | null> {
     const id = readBoundedText(threadId, NATIVE_CODEX_RPC_MAX_ID_CHARS);

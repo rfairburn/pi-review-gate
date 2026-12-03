@@ -192,6 +192,13 @@ export interface OwnedCodexBackendReady {
    * reads it, for its own callback composition. Never published.
    */
   readonly tuiRootCallbackFacts?: NativeCodexTuiRootCallbackFactsReader;
+  /**
+   * Owner-private initial TUI resume target for a fresh named startup, present
+   * only after native name readback and preparation socket closure. Not a saved
+   * restore intent or a root binding; never logged, persisted, or published as
+   * readiness metadata.
+   */
+  readonly namedStartupConversationId?: string;
 }
 
 /**

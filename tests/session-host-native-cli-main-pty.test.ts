@@ -61,13 +61,13 @@
  *    `OwnedPidExitWatcher` on every fixture-REPORTED PID — both the codex TUI
  *    and its backend — plus the Main runner's real `@lydell/node-pty` `onExit`
  *    journal for the manager-owned TUI PTY.
- * - OBSERVATION ARMING IS REAL, HOOK DELIVERY IS NOT. The host arms every
+ * - OBSERVATION ARMING IS REAL, CALLBACK DELIVERY IS NOT. The host arms every
  *    provider row it can. The claude-backed launch appends its documented
- *    hook-only `--settings` layer, the child receives the fresh per-launch
- *    native-hook opt-in marker (a different marker family from the Pi
- *    session-host bootstrap, which stays absent), and the host publishes the
- *    observer's static applicability declaration. A SYNTHETIC fixture never
- *    runs a hook, so no hook event ever arrives; what the claude-backed row
+ *    `--settings` layer with hooks and a display-only status line. The child
+ *    receives the fresh per-launch native-hook opt-in marker with title ordering
+ *    enabled (the separate Pi session-host bootstrap stays absent), and the host
+ *    publishes the observer's static applicability declaration. A SYNTHETIC
+ *    fixture runs neither callback, so what the claude-backed row
  *    shows is ONLY what that run's own owner is entitled to state from the
  *    spawn it holds — idle, nothing pending, 0 tasks, 0 shells, `Ready` — and
  *    never a provider-reported lifecycle fact. The OWNED codex-backed launch is
@@ -149,7 +149,7 @@ import {
   CLAUDE_NATIVE_HOOK_EVENTS,
   NATIVE_HOOK_TIMEOUT_SECONDS,
 } from "../src/session-host/native-hook-launch-prep";
-import { NATIVE_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-hook-protocol";
+import { CLAUDE_STATUS_LINE_RELAY_ARG, NATIVE_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-hook-protocol";
 import { NATIVE_STATUS_NOT_APPLICABLE_TEXT } from "../src/session-host/native-status";
 
 import {
@@ -290,6 +290,15 @@ const redact = (tokens) => {
   return out;
 };
 const envValue = (name) => (process.env[name] === undefined ? "absent" : "present");
+// Journal only the non-secret ordering bit, never the bootstrap or a parse error.
+const claudeStatusLineOrdering = () => {
+  try {
+    const marker = JSON.parse(process.env[${JSON.stringify(NATIVE_HOOK_BOOTSTRAP_ENV)}] ?? "null");
+    return marker?.backend === "claude" && marker.claudeStatusLineOrdering === true;
+  } catch {
+    return false;
+  }
+};
 const remoteIndex = argv.indexOf("--remote");
 const authNameIndex = argv.indexOf("--remote-auth-token-env");
 const authEnvName = authNameIndex >= 0 ? argv[authNameIndex + 1] : undefined;
@@ -309,6 +318,7 @@ const self = {
   target: process.env.PRG_SYNTH_TARGET === undefined ? "absent" : process.env.PRG_SYNTH_TARGET,
   boot: envValue(${JSON.stringify(SESSION_HOST_BOOTSTRAP_ENV)}),
   hook: envValue(${JSON.stringify(NATIVE_HOOK_BOOTSTRAP_ENV)}),
+  claudeStatusLineOrdering: claudeStatusLineOrdering(),
   runtimeRole: envValue("PI_REVIEW_GATE_RUNTIME_ROLE"),
   nodeOptions: envValue("NODE_OPTIONS"),
   remote: remoteIndex >= 0,
@@ -515,6 +525,8 @@ interface FixtureRecord {
   boot?: string;
   /** Presence only: a fresh native-hook bootstrap is never copied into a witness. */
   hook?: string;
+  /** True only for the Claude bootstrap with the status-line ordering marker. */
+  claudeStatusLineOrdering?: boolean;
   /** Presence only: the delegated test-process role variable is never copied. */
   runtimeRole?: string;
   nodeOptions?: string;
@@ -966,9 +978,8 @@ function expectedHookEntrypoints(candidate: CandidatePackage): HookEntrypoints {
   const relayEntry = join(candidate.root, "dist", "src", "session-host", "native-hook-relay.js");
   assert.ok(statSync(relayEntry).isFile(),
     `the staged candidate package must carry the compiled native hook relay the armed launch names: ${relayEntry}`);
-  // The expected command strings below quote each path literally. If a fixture
-  // path ever needed shell or TOML escaping, this fails instead of quietly
-  // comparing a form the launcher would never deliver.
+  // Keep the existing fixture path bounds. The shell-form status line below
+  // also quotes each token independently, unlike the exec-form hooks.
   for (const path of [process.execPath, relayEntry]) {
     assert.ok(!/[\\"\u0000-\u001f]/u.test(path),
       `the hook command path ${JSON.stringify(path)} needs escaping this witness does not model`);
@@ -982,10 +993,9 @@ function expectedHookEntrypoints(candidate: CandidatePackage): HookEntrypoints {
  * releases the artifact lease once the provider source and the PTY settle, so
  * the file is only guaranteed present now.
  *
- * Only the non-secret shape is checked: a flag-settings layer carrying nothing
- * but `hooks`, exactly the events this host observes, and one command handler
- * naming the Node interpreter and the compiled relay. No token, instance id,
- * socket path, or generation can satisfy it, and none is ever printed.
+ * Only the non-secret shape is checked: exactly the observed hook events with
+ * exec-form handlers, plus one shell-form status line. Both name the fixture's
+ * Node interpreter and staged relay; no launch credential belongs in the file.
  */
 function assertClaudeHookSettingsFile(options: {
   readonly settingsPath: string;
@@ -1005,8 +1015,8 @@ function assertClaudeHookSettingsFile(options: {
   assert.equal(statSync(settingsPath).mode & 0o777, 0o600,
     "the staged settings file stays private to this process");
   const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(parsed), ["hooks"],
-    "the flag-settings layer carries ONLY the hooks key, so every other settings layer and key keeps its own value");
+  assert.deepEqual(Object.keys(parsed), ["hooks", "statusLine"],
+    "the flag-settings layer carries ONLY the hooks and statusLine keys");
   const hooks = parsed.hooks as Record<string, unknown>;
   assert.deepEqual(Object.keys(hooks), [...CLAUDE_NATIVE_HOOK_EVENTS],
     "the generated map names exactly the events this host observes, in order");
@@ -1025,6 +1035,10 @@ function assertClaudeHookSettingsFile(options: {
       onFailure: "continue",
     }, `the generated ${event} hook is the compiled relay's exec form, with no matcher, no condition, and no secret`);
   }
+  assert.deepEqual(parsed.statusLine, {
+    type: "command",
+    command: [entrypoints.nodeExecutable, entrypoints.relayEntry, CLAUDE_STATUS_LINE_RELAY_ARG].map(shellQuote).join(" "),
+  }, "the status line is exactly the POSIX-quoted relay command with its fixed status-line argument");
 }
 
 /**
@@ -1040,7 +1054,7 @@ function claudeObserverFlags(
   assert.equal(generated.length, 2,
     `the claude-backed child receives exactly the shim's base argv plus the two generated --settings tokens and nothing else; its own argv was ${JSON.stringify(argv)}`);
   assert.equal(generated[0], "--settings",
-    "the claude route is the single hook-only --settings layer, because the configured argv carries no --settings of its own");
+    "the claude route is the single --settings layer for hooks and the status line, because the configured argv carries no --settings of its own");
   const settingsPath = generated[1] ?? "";
   assertClaudeHookSettingsFile({ settingsPath, ...context });
   return ["--settings", settingsPath];
@@ -1048,7 +1062,7 @@ function claudeObserverFlags(
 
 /**
  * The Claude TUI is the default target's interactive child plus exactly the one
- * generated hook-only `--settings` pair: the unchanged base argv, then those two
+ * generated `--settings` pair: the unchanged base argv, then those two
  * tokens, and nothing else. Used as a non-throwing fresh-start witness so a
  * partial or unexpected record can never stand in for the launched child.
  */
@@ -1303,6 +1317,8 @@ async function createNativeFixtureSession(options: {
     options.ownedCodex
       ? "the owned Codex launch declines this host's hook preparation entirely, so its TUI receives no marker"
       : "this launch's own fresh native-hook opt-in marker reaches its provider child, which is what lets the armed observer authenticate a later hook");
+  assert.equal(hello.claudeStatusLineOrdering, !options.ownedCodex,
+    "only the Claude child receives title ordering paired with its staged status-line callback");
 
   if (backend !== undefined) {
     assert.equal(backend.hello.role, "backend",
@@ -1519,9 +1535,9 @@ test("real public Main hosts a real Pi row, a synthetic native CLI fixture, and 
 
   // --- Two native provider rows through the actual New form Provider control. ---
   // The claude-backed fixture is the default Claude target, one Down past Pi.
-  // Its armed launch adds exactly one hook-only `--settings` layer, because the
-  // default target carries no argv of its own; the file it points at is read
-  // and validated here, while the row is still live.
+  // Its armed launch adds exactly one `--settings` layer for hooks and the status
+  // line, because the default target carries no argv of its own. The file is
+  // read and validated here while the row is still live.
   const claudeFixture = await createNativeFixtureSession({
     driver,
     workspace: workspaceClaude,
@@ -1537,7 +1553,7 @@ test("real public Main hosts a real Pi row, a synthetic native CLI fixture, and 
     tuiArgvMatches: (argv) => claudeTuiArgvMatches(argv, fixtureScript, CLAUDE_TAG, ownedTmpRoot),
     assertTuiArgv: (argv) => assert.deepEqual(argv,
       [fixtureScript, CLAUDE_TAG, ...claudeObserverFlags(argv ?? [], { ownedTmpRoot, entrypoints: hookEntrypoints })],
-      "the claude-backed child sees exactly the shim's base argv plus this launch's own generated hook-only --settings pair, in order"),
+      "the claude-backed child sees exactly the shim's base argv plus this launch's own generated --settings pair, in order"),
   });
   await driver.waitFrame((text) => headerNamesOwner(text, "Claude")
     && nativePaneText(text).includes(`FX ${CLAUDE_TAG} HELLO pid=${claudeFixture.pid}`)

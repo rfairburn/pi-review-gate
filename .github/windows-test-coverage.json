@@ -141,17 +141,21 @@
     },
     "tests/background-shell-integration.test.ts": {
       "triage": "a",
-      "reason": "One case, \"tracks exact ShellStart call liveness until the job settles\" (L135-150), runs a real PowerShell Start-Sleep through production ShellStart, stops it with ShellStop and checks settlement. The other cases use POSIX shell syntax (L108, L266), so only this case maps to Windows.",
+      "reason": "The pinned cases use real PowerShell through production ShellStart to check liveness through stop and settlement, urgent crash wakes, and immediate routine-match wakes while the agent is busy.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
           "filter": [
-            "tracks exact ShellStart call liveness until the job settles"
+            "tracks exact ShellStart call liveness until the job settles",
+            "^gives a crash the urgent lane$",
+            "^delivers the first routine match immediately while the agent is busy \\(no settlement hold\\)$"
           ]
         }
       ],
       "nativeCases": [
-        "tracks exact ShellStart call liveness until the job settles"
+        "tracks exact ShellStart call liveness until the job settles",
+        "gives a crash the urgent lane",
+        "delivers the first routine match immediately while the agent is busy (no settlement hold)"
       ]
     },
     "tests/background-shell-jobs.test.ts": {

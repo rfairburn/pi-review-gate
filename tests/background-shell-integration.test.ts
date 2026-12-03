@@ -267,7 +267,12 @@ describe("bg-shell against real processes", () => {
 
   it("gives a crash the urgent lane", async () => {
     const { sent, call } = wire();
-    await call("ShellStart", { command: "echo boom >&2; exit 3", label: "crash" });
+    await call("ShellStart", {
+      command: process.platform === "win32"
+        ? "[Console]::Error.WriteLine('boom'); exit 3"
+        : "echo boom >&2; exit 3",
+      label: "crash",
+    });
     expect(await until(() => sent.length > 0)).toBe(true);
     expect(sent[0].content).toContain("exited 3");
     expect(sent[0].delivery).toEqual({ deliverAs: "steer", triggerTurn: true });
@@ -616,7 +621,9 @@ describe("wake coalescing", () => {
     const { sent, call, handlers } = wire();
     handlers.agent_start?.();
     const started = await call("ShellStart", {
-      command: "for i in 1 2 3 4; do echo \"checkpoint $i\"; sleep 0.7; done",
+      command: process.platform === "win32"
+        ? "foreach ($i in 1..4) { Write-Output \"checkpoint $i\"; Start-Sleep -Milliseconds 700 }"
+        : "for i in 1 2 3 4; do echo \"checkpoint $i\"; sleep 0.7; done",
       label: "live-match",
       wake_on: { exit: false, match: ["checkpoint"] },
     });

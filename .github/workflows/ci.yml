@@ -606,11 +606,14 @@ jobs:
           dist-test/tests/codex-utf8-stream.test.js
           dist-test/tests/session-host-payload-transport.test.js
       - name: ShellStart liveness through real PowerShell (native)
-        # Only this case of the file runs a real PowerShell process through
-        # production ShellStart and ShellStop; its other cases use POSIX shell
-        # syntax, so the name filter is required.
+        # Keep the liveness pin and select only the two native wake cases.
         timeout-minutes: 5
-        run: node --test --test-name-pattern="tracks exact ShellStart call liveness until the job settles" dist-test/tests/background-shell-integration.test.js
+        run: >-
+          node --test
+          --test-name-pattern="tracks exact ShellStart call liveness until the job settles"
+          --test-name-pattern="^gives a crash the urgent lane$"
+          --test-name-pattern="^delivers the first routine match immediately while the agent is busy \(no settlement hold\)$"
+          dist-test/tests/background-shell-integration.test.js
       - name: Test scratch wrapper junction cleanup and ancestor replacement (native)
         # Only these two cases build real NTFS directory junctions: owned-root
         # cleanup that must not follow a junction, and a junction-replaced

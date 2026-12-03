@@ -15,6 +15,15 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.375]
+
+### Tests
+
+- **Background shell wakes on native Windows (Refs #833):** run two existing
+  cases in Windows CI with PowerShell fixtures for urgent crash wakes and
+  immediate routine-match wakes while the agent is busy. Bash fixtures,
+  assertions, and product behavior are unchanged.
+
 ## [0.1.0-dev.374]
 
 ### Fixed

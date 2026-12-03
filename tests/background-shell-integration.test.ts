@@ -306,11 +306,19 @@ describe("bg-shell against real processes", () => {
   it("reads back a slice of the log on demand", async () => {
     const { call } = wire();
     const id = textOf(await call("ShellStart", {
-      command: "for i in 1 2 3 4 5; do echo line$i; done; exit 0",
+      command: process.platform === "win32"
+        ? "1..5 | ForEach-Object { [Console]::WriteLine('line' + $_) }; exit 0"
+        : "for i in 1 2 3 4 5; do echo line$i; done; exit 0",
       label: "counter",
     })).match(/as (job\d+)/)![1];
 
-    await new Promise((r) => setTimeout(r, 600));
+    if (process.platform === "win32") {
+      expect(await until(async () =>
+        /\nline1\r?\nline2\r?\nline3\r?\nline4\r?\nline5\r?\n/.test(textOf(await call("ShellLog", { id }))),
+      )).toBe(true);
+    } else {
+      await new Promise((r) => setTimeout(r, 600));
+    }
 
     const log = textOf(await call("ShellLog", { id, lines: 3 }));
     expect(log).toContain("line5");
@@ -320,14 +328,29 @@ describe("bg-shell against real processes", () => {
   it("writes to a running job's stdin", async () => {
     const { call } = wire();
     const id = textOf(await call("ShellStart", {
-      command: "read x; echo got:$x; exit 0",
+      command: process.platform === "win32"
+        ? "[Console]::WriteLine('shell-send-reader-ready'); $x = [Console]::In.ReadLine(); " +
+          "[Console]::WriteLine('got:' + $x); exit 0"
+        : "read x; echo got:$x; exit 0",
       label: "reader",
     })).match(/as (job\d+)/)![1];
 
-    await new Promise((r) => setTimeout(r, 300));
+    if (process.platform === "win32") {
+      expect(await until(async () =>
+        /\nshell-send-reader-ready\r?\n/.test(textOf(await call("ShellLog", { id }))),
+      )).toBe(true);
+    } else {
+      await new Promise((r) => setTimeout(r, 300));
+    }
     await call("ShellSend", { id, text: "hello" });
-    await new Promise((r) => setTimeout(r, 500));
-    expect(textOf(await call("ShellLog", { id }))).toContain("got:hello");
+    if (process.platform === "win32") {
+      expect(await until(async () =>
+        /\ngot:hello\r?\n/.test(textOf(await call("ShellLog", { id }))),
+      )).toBe(true);
+    } else {
+      await new Promise((r) => setTimeout(r, 500));
+      expect(textOf(await call("ShellLog", { id }))).toContain("got:hello");
+    }
   });
 
   // Finding 3: a child that exits mid-write must not take the host down. The

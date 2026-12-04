@@ -500,7 +500,7 @@ test("the transport is handed the operating system's anchored executable and a d
   assert.notEqual(resolvedSystemRoot.toLowerCase(), planted.toLowerCase(), "the planted root never reaches the child environment");
   assert.equal(options.env.PATH, join(resolvedSystemRoot, "System32"));
   assert.equal(options.env.PSModulePath, join(dirname(file), "Modules"));
-  assert.equal(options.cwd, dirname(file));
+  assert.equal(options.cwd, join(resolvedSystemRoot, "System32"), "only the subprocess working directory needs an ordinary Win32 spelling");
   assert.deepEqual(JSON.parse(options.input), { v: internals.HELPER_PROTOCOL, path: internals.canonicalWindowsTarget(target) }, "only the canonical target travels, as JSON data");
   assert.equal(existsSync(join(root, "agent")), false, "nothing was created: the planted helper was never launched");
 });

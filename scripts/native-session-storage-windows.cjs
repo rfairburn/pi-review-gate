@@ -543,7 +543,10 @@ function prepareWindowsNativeSessionDirectory(target, probe = {}) {
         input: `${encodeRequest({ v: HELPER_PROTOCOL, path: canonical })}\n`,
         timeoutMs: HELPER_TIMEOUT_MS,
         maxBufferBytes: HELPER_MAX_OUTPUT_BYTES,
-        cwd: helperDirectory,
+        // CreateProcessW rejects the device namespace as a current directory.
+        // Use the OS-derived DOS directory for cwd only; the executable and
+        // module paths still use the OS anchor, not a drive-based lookup.
+        cwd: systemDirectory,
         env: {
           SystemRoot: systemRoot,
           WINDIR: systemRoot,

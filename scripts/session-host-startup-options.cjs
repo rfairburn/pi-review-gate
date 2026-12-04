@@ -16,8 +16,8 @@
  *   --fork[=value], --session-dir[=value], --no-session
  *   and a nonempty inherited PI_CODING_AGENT_SESSION_DIR.
  *
- * It also declines Pi 1.7.0's `--agent-dir <dir>` profile override, which would
- * repoint every hosted native Pi row to another agent directory (see
+ * It also declines the `--agent-dir <dir>` profile override introduced in
+ * Pi 1.7.0, which would repoint every hosted native Pi row (see
  * AGENT_DIR_FLAG below). PI_CODING_AGENT_DIR stays the supported host-wide
  * selection and is never rejected here.
  *
@@ -48,7 +48,8 @@
  * exact-token scan of the argument vector that runs before and independently of
  * the normal option parser, so a known value-taking flag never shields it
  * (`--model --agent-dir B` still selects B). That scan stops at the first
- * literal `--`, and Pi 1.7.0 recognizes no `--agent-dir=value` spelling. The
+ * literal `--` and recognizes no `--agent-dir=value` spelling in either
+ * Pi 1.7.0 or 1.8.0. The
  * session host pins ONE canonical agent directory for every native Pi row, so
  * an effective hosted `--agent-dir` is declined the same way: by a raw scan of
  * the same effective sequence that stops on the first literal `--`, never by
@@ -70,9 +71,9 @@ const BLOCKED_LONG_OPTIONS = new Set([
 const BLOCKED_SHORT_OPTIONS = new Set(["c", "r"]);
 
 /**
- * Pi 1.7.0's command-line form of PI_CODING_AGENT_DIR: the exact split token
+ * Pi's command-line form of PI_CODING_AGENT_DIR: the exact split token
  * `--agent-dir <dir>`. It is declined rather than blocked-listed, because the
- * blocked list also matches attached `--name=value` spellings and Pi 1.7.0 does
+ * blocked list also matches attached `--name=value` spellings and Pi does
  * NOT treat `--agent-dir=value` as a profile selection — that spelling stays
  * ordinary unknown-extension-flag data. The session host pins one canonical
  * agent directory for every native Pi row (the sidebar roster, the exclusive
@@ -178,7 +179,7 @@ function effectiveNativeArgs(args) {
 }
 
 /**
- * True when Pi 1.7.0's early profile scan would repoint the launch to another
+ * True when Pi's early profile scan would repoint the launch to another
  * agent directory: the exact `--agent-dir` token appears anywhere before the
  * first literal `--`. Deliberately independent of the value-consuming group
  * walk, so a preceding value-taking flag cannot hide it.

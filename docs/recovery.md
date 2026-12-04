@@ -104,6 +104,11 @@ runtime and restores only that conversation's integrity-checked sidecar state.
 The temporary startup session is shut down and cannot leak its review window or
 execution associations into the resumed session.
 
+Pi 1.8.0 defers creating a fresh session directory until the first message.
+Review Gate prepares the directory confirmed by the live session so commands
+can save state before any message, as on Pi 1.7.0. This does not create a Pi
+transcript or let the sidecar writer create missing directories on its own.
+
 A failed session-sidecar publication attempts to remove only the unpublished
 temporary file created by that write. Cleanup is best-effort: removal failure
 never hides the publication error, and the previous committed sidecar,

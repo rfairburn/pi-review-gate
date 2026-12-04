@@ -28,7 +28,7 @@ export function boundDeliveryDiagnostic(error: unknown): string {
 const SAFE_DIAGNOSTIC_ERRNO_PATTERN = /^[A-Z][A-Z0-9_]{0,39}$/;
 
 /**
- * A trusted diagnostic for session-state restore/quarantine failures, derived
+ * A trusted diagnostic for session storage preparation, restore, or quarantine failures, derived
  * only from fixed categories or Node errno codes. Raw error message text is
  * never used: JSON.parse errors may quote sidecar content (including pending
  * message text) and filesystem/validation errors may repeat unbounded paths.

@@ -15,6 +15,41 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.380]
+
+### Compatibility
+
+- **Pi 1.8.0 (#914):** The session host provisions exact Pi 1.8.0 when it needs
+  a managed runtime. The shipped TUI dependency alias, the locked CI Pi UI
+  runtime, the locked CI browser agent-core runtime, and the version-sensitive
+  acceptance pins move to that same exact release. The launch minimum stays
+  stable Pi 1.0.4 and native clipboard and external-editor handoff keep stable
+  Pi 1.3.0 as their eligibility floor, so explicit `--pi-executable` selections
+  and older supported runtimes still run under the existing package, provenance,
+  and version checks. Eligibility is not a claim of verified compatibility.
+- **One Pi release, four pins (#914, Refs #850):** The browser agent-core
+  fixture, the pinned full UI fixture, the sidebar's managed fallback default,
+  and the shipped TUI alias are contracted against each other by equality in the
+  CI workflow contract instead of only being repeated as literals. #850 was the
+  browser fixture left behind on its own older release while the UI and managed
+  pins moved; a partial bump now fails the contract rather than drifting.
+- **Unchanged Pi CLI argument contract (#914):** In the published 1.7.0 and
+  1.8.0 packages `dist/cli/args.js` and `dist/cli/agent-dir-arg.js` are
+  byte-identical and `pi --help` output is identical, so the existing
+  `--agent-dir` startup preflight and its defensive child guard keep exactly the
+  behavior they were introduced with.
+- **Fresh Pi session state (#914):** Pi 1.8 waits until the first message to
+  create session storage. Review Gate prepares the directory confirmed by Pi's
+  live fresh session so commands such as `/subtask-add` can save state before
+  the first message, as on 1.7. Existing sessions and the sidecar writer's
+  no-mkdir contract are unchanged.
+- **Managed-default compatibility coverage retained (#914):** A completed
+  discovery written under an older managed default still loses to the current
+  pin while that older generation survives on disk, and an explicit selection of
+  an older generation still reuses its completed discovery. The covered
+  generations stay the historical 1.3.0 and 1.5.2 pins plus the release that was
+  the managed default immediately before this one (1.7.0).
+
 ## [0.1.0-dev.379]
 
 ### Tests

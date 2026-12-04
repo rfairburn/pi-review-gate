@@ -457,6 +457,19 @@
         "native Windows PowerShell host support keeps both-shell parity with the default probe"
       ]
     },
+    "tests/native-session-storage.test.ts": {
+      "triage": "a",
+      "reason": "Exercises fresh default and custom session storage with real Pi RPC and refuses creation through a real Windows junction.",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-launcher",
+          "filter": "full",
+          "env": {
+            "PI_REVIEW_GATE_REQUIRE_PI_HOST": "1"
+          }
+        }
+      ]
+    },
     "tests/native-tool-evidence.test.ts": {
       "triage": "b",
       "reason": "Portable bounded tool-evidence projection and Pi display parity fixtures.",

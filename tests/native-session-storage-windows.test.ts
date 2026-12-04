@@ -370,6 +370,20 @@ test("renaming, deleting, or replacing a validated ancestor is blocked while pro
   assert.equal(invocations.length, 1, "production handed exactly one invocation to the transport");
   const [file, args, options] = invocations[0];
 
+  // Distinguish a failure to launch the system image from a failure that
+  // requires the full encoded command. No session request is sent here.
+  const shortCommand = Buffer.from("[Console]::Out.WriteLine('ready')", "utf16le").toString("base64");
+  const smoke = spawnSync(file, [...args.slice(0, -1), shortCommand], {
+    cwd: options.cwd,
+    env: options.env,
+    windowsHide: true,
+    timeout: options.timeoutMs,
+    encoding: "utf8",
+  });
+  assert.ifError(smoke.error);
+  assert.equal(smoke.status, 0, smoke.stderr);
+  assert.equal(smoke.stdout.trim(), "ready");
+
   const child = spawn(file, args, {
     cwd: options.cwd,
     env: options.env,

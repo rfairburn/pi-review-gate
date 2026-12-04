@@ -34,7 +34,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 
 type SpawnOptions = {
@@ -87,6 +87,7 @@ const FILE_SHARE_WRITE = 0x00000002;
 const FILE_SHARE_DELETE = 0x00000004;
 const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
 const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+const SYSTEM_POWERSHELL_LAUNCH = "\\\\.\\GLOBALROOT\\SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
 function fixtureRoot(t: { after: (fn: () => void) => void }): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "prg-session-custody-")));
@@ -262,8 +263,13 @@ test("the launch location is anchored by the operating system, never by the envi
       assert.equal(overridden, null, "the operating system's anchor does not resolve off Windows");
       return;
     }
-    assert.equal(overridden, anchored, "the anchor and the fixed shape select the executable");
-    assert.ok(statSync(overridden as string).isFile(), "the anchored executable is a real file");
+    assert.equal(overridden, SYSTEM_POWERSHELL_LAUNCH, "only the Win32 device spelling of the fixed OS image is used to launch");
+    const image = statSync(overridden as string, { bigint: true });
+    const filesystemImage = statSync(anchored, { bigint: true });
+    assert.ok(image.isFile() && filesystemImage.isFile(), "both OS spellings name a real file");
+    assert.ok(image.ino > 0n, "the file identity is available");
+    assert.equal(image.dev, filesystemImage.dev, "both OS spellings name the same volume");
+    assert.equal(image.ino, filesystemImage.ino, "both OS spellings name the same system image");
   } finally {
     if (saved.systemRoot === undefined) delete process.env.SystemRoot;
     else process.env.SystemRoot = saved.systemRoot;
@@ -502,7 +508,7 @@ test("the transport is handed the operating system's anchored executable and a d
   }), FIXED_FAILURE);
   assert.equal(captured.length, 1, "exactly one transport call");
   const { file, args, options } = captured[0];
-  assert.equal(file, join(internals.SYSTEM_ROOT_OBJECT, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "the executable comes from the operating system's own anchor");
+  assert.equal(file, SYSTEM_POWERSHELL_LAUNCH, "the executable comes from the operating system's own anchor");
   assert.ok(!file.toLowerCase().includes(root.toLowerCase()), "the planted location was never selected");
   assert.ok(statSync(plantedExecutable).isFile(), "the planted decoy sits at the shape the environment used to select");
   assert.deepEqual(args, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", internals.WINDOWS_CUSTODY_ENCODED]);
@@ -513,8 +519,8 @@ test("the transport is handed the operating system's anchored executable and a d
   assert.equal(internals.canonicalWindowsTarget(resolvedSystemRoot), resolvedSystemRoot, "the derived system root is a canonical local path");
   assert.notEqual(resolvedSystemRoot.toLowerCase(), planted.toLowerCase(), "the planted root never reaches the child environment");
   assert.equal(options.env.PATH, join(resolvedSystemRoot, "System32"));
-  assert.equal(options.env.PSModulePath, join(dirname(file), "Modules"));
-  assert.equal(options.cwd, join(resolvedSystemRoot, "System32"), "only the subprocess working directory needs an ordinary Win32 spelling");
+  assert.equal(options.env.PSModulePath, join(internals.SYSTEM_ROOT_OBJECT, "System32", "WindowsPowerShell", "v1.0", "Modules"), "module paths retain the filesystem spelling of the same OS anchor");
+  assert.equal(options.cwd, join(resolvedSystemRoot, "System32"), "the subprocess working directory remains the OS-derived System32 directory");
   assert.deepEqual(JSON.parse(options.input), { v: internals.HELPER_PROTOCOL, path: internals.canonicalWindowsTarget(target) }, "only the canonical target travels, as JSON data");
   assert.equal(existsSync(join(root, "agent")), false, "nothing was created: the planted helper was never launched");
 });

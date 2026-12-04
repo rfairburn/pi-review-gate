@@ -80,10 +80,12 @@
  * - The helper's location is anchored by the operating system before anything
  *   is launched, not chosen by the environment and not attested afterwards by
  *   the helper itself. The executable is
- *   `\\?\GLOBALROOT\SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe`:
+ *   `\\.\GLOBALROOT\SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe`:
  *   the object-manager `\SystemRoot` link the operating system maintains for its
- *   own system directory, reached through the extended namespace so no drive
- *   mapping or search order is involved. `SystemRoot`, `WINDIR`, `PATH`, and a
+ *   own system directory, reached through the Win32 device namespace so no
+ *   drive mapping or search order is involved. The `\\?\` spelling of the same
+ *   object works for filesystem access but CreateProcessW rejects it here.
+ *   `SystemRoot`, `WINDIR`, `PATH`, and a
  *   planted copy therefore cannot select it, and nothing about the candidate is
  *   taken from its own output. The child environment is derived rather than
  *   inherited - the resolved `SystemRoot`, `System32` on `PATH`, the fixed
@@ -442,16 +444,19 @@ function canonicalWindowsTarget(target) {
  * anything is launched.
  */
 const SYSTEM_ROOT_OBJECT = "\\\\?\\GLOBALROOT\\SystemRoot";
+const SYSTEM_ROOT_LAUNCH_OBJECT = "\\\\.\\GLOBALROOT\\SystemRoot";
+const SYSTEM_POWERSHELL_DIRECTORY = ["System32", "WindowsPowerShell", "v1.0"];
 
 /**
  * The system PowerShell, resolved from the operating system's own anchor before
- * any launch: `\\?\GLOBALROOT\SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe`.
+ * any launch. Use its Win32 device spelling for process creation; do not
+ * resolve the executable to a drive-qualified path, even if that would launch.
  * The environment is never consulted, so `SystemRoot`, `WINDIR`, `PATH`, or a
  * planted copy cannot move this. Null when the anchor does not resolve to a real
  * file.
  */
 function resolveSystemPowerShell() {
-  const candidate = path.win32.join(SYSTEM_ROOT_OBJECT, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const candidate = path.win32.join(SYSTEM_ROOT_LAUNCH_OBJECT, ...SYSTEM_POWERSHELL_DIRECTORY, "powershell.exe");
   try {
     return fs.statSync(candidate).isFile() ? candidate : null;
   } catch {
@@ -535,7 +540,7 @@ function prepareWindowsNativeSessionDirectory(target, probe = {}) {
     const systemRoot = fs.realpathSync.native(SYSTEM_ROOT_OBJECT);
     if (canonicalWindowsTarget(systemRoot) === null) throw storageFailure();
     const systemDirectory = path.win32.join(systemRoot, "System32");
-    const helperDirectory = path.win32.dirname(executable);
+    const helperDirectory = path.win32.join(SYSTEM_ROOT_OBJECT, ...SYSTEM_POWERSHELL_DIRECTORY);
     child = spawn(
       executable,
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", WINDOWS_CUSTODY_ENCODED],

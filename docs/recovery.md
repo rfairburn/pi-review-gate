@@ -108,6 +108,9 @@ Pi 1.8.0 defers creating a fresh session directory until the first message.
 Review Gate prepares the directory confirmed by the live session so commands
 can save state before any message, as on Pi 1.7.0. This does not create a Pi
 transcript or let the sidecar writer create missing directories on its own.
+If Pi already loaded the transcript, or Review Gate cannot verify fresh
+storage and hold a stable directory for creation, it does not recreate the
+missing storage and disables persistence for that session.
 
 A failed session-sidecar publication attempts to remove only the unpublished
 temporary file created by that write. Cleanup is best-effort: removal failure

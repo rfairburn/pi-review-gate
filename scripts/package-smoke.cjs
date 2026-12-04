@@ -727,6 +727,10 @@ function runPackageSmoke(scratch) {
   for (const required of [
     "dist/src/index.js",
     "dist/src/web/cli.js",
+    // Fresh Pi session storage must find the packaged custody helpers, not a
+    // source checkout or an ambient runtime installation.
+    "scripts/native-session-storage-posix.cjs",
+    "scripts/native-session-storage-windows.cjs",
     "scripts/pi-review-gate.sh",
     // Native Windows entry point and its Node helper (issue 108): shipped so
     // the .cmd launcher works from an npm installation without Bash/WSL,

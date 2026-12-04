@@ -1,6 +1,6 @@
-import { lstatSync, mkdirSync, realpathSync, statSync, type BigIntStats } from "node:fs";
-import { basename, dirname, join, normalize, parse, resolve, sep } from "node:path";
-import { syncDirectoryBestEffort } from "./file-publication";
+import { spawnSync } from "node:child_process";
+import { statSync } from "node:fs";
+import { basename, dirname, join, normalize, resolve } from "node:path";
 import type { SessionPersistenceIdentity } from "./session-state";
 
 function fact(value: unknown, name: string): unknown {
@@ -18,12 +18,6 @@ function hasCode(error: unknown, code: string): boolean {
 
 function storageError(): Error {
   return new Error("the missing Pi session directory could not be prepared safely");
-}
-
-function directoryIdentity(path: string): BigIntStats {
-  const info = lstatSync(path, { bigint: true });
-  if (!info.isDirectory() || info.ino <= 0n) throw storageError();
-  return info;
 }
 
 /**
@@ -44,9 +38,13 @@ export async function prepareNativeSessionStorage(context: unknown, identity: Se
     if (!hasCode(error, "ENOENT")) throw error;
   }
 
-  // The public live manager must agree on directory, workspace, and session
-  // identity. An explicit session file outside the manager's storage, or a
-  // missing previously named/restored transcript, cannot authorize creation.
+  // The native runner exposes its actual SessionManager on the live context.
+  // In the published Pi v1.8.0 SessionManager, `flushed` is false for a new
+  // conversation and true on loading a transcript, even a header-only file.
+  // `isPersisted()` describes the storage mode, not whether the file was
+  // written. Require the observed native field to be explicitly false; an
+  // unsupported/ambiguous manager or a loaded session may not create storage.
+  // The public manager must also agree on directory, workspace and identity.
   // Pi's public SessionManager#getSessionDir/getHeader supply these facts;
   // newSession derives the basename from that exact header (Pi v1.8.0,
   // packages/coding-agent/src/core/session-manager.ts). The installed-Pi
@@ -55,7 +53,9 @@ export async function prepareNativeSessionStorage(context: unknown, identity: Se
   const sessionDir = readLive(manager, "getSessionDir");
   const header = readLive(manager, "getHeader");
   const timestamp = fact(header, "timestamp");
-  if (normalize(identity.sessionFile) !== identity.sessionFile || /[\x00-\x1f\x7f]/u.test(identity.sessionFile)
+  if (typeof manager !== "object" || manager === null
+    || Object.getOwnPropertyDescriptor(manager, "flushed")?.value !== false
+    || normalize(identity.sessionFile) !== identity.sessionFile || /[\x00-\x1f\x7f]/u.test(identity.sessionFile)
     || !/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/iu.test(identity.sessionId)
     || typeof sessionDir !== "string" || sessionDir.length === 0 || resolve(sessionDir) !== parent
     || readLive(manager, "getSessionFile") !== identity.sessionFile
@@ -66,53 +66,19 @@ export async function prepareNativeSessionStorage(context: unknown, identity: Se
     throw storageError();
   }
 
-  const root = parse(parent).root;
-  const chain: Array<{ path: string; identity: BigIntStats }> = [{ path: root, identity: directoryIdentity(root) }];
-  const unchanged = () => {
-    for (const { path, identity } of chain) {
-      const current = directoryIdentity(path);
-      if (current.dev !== identity.dev || current.ino !== identity.ino) throw storageError();
-    }
-  };
-  let dir = root;
-  let systemAlias: { path: string; target: string } | undefined;
-  const createdParents: string[] = [];
-  for (const component of parent.slice(root.length).split(sep).filter(Boolean)) {
-    const next = join(dir, component);
-    // These macOS aliases are part of the system directory layout. No other
-    // symlink can redirect creation, including a custom storage component.
-    if (process.platform === "darwin" && dir === root && (next === "/var" || next === "/tmp")) {
-      const target = `/private${next}`;
-      if (realpathSync(next) === target) {
-        chain.push({ path: "/private", identity: directoryIdentity("/private") });
-        chain.push({ path: target, identity: directoryIdentity(target) });
-        systemAlias = { path: next, target };
-        dir = target;
-        continue;
-      }
-    }
-    let info: BigIntStats;
-    try {
-      info = directoryIdentity(next);
-    } catch (error) {
-      if (!hasCode(error, "ENOENT")) throw error;
-      unchanged();
-      try {
-        mkdirSync(next, { mode: 0o700 });
-        createdParents.push(dir);
-      } catch (mkdirError) {
-        if (!hasCode(mkdirError, "EEXIST")) throw mkdirError;
-      }
-      info = directoryIdentity(next);
-    }
-    chain.push({ path: next, identity: info });
-    dir = next;
-  }
-  unchanged();
-  for (const createdParent of createdParents.reverse()) {
-    unchanged();
-    await syncDirectoryBestEffort(createdParent);
-  }
-  unchanged();
-  if (systemAlias && realpathSync(systemAlias.path) !== systemAlias.target) throw storageError();
+  const scripts = join(__dirname, "..", "..", "scripts");
+  if (process.platform === "win32") {
+    const { prepareWindowsNativeSessionDirectory } = require(join(scripts, "native-session-storage-windows.cjs")) as {
+      prepareWindowsNativeSessionDirectory(target: string): void;
+    };
+    prepareWindowsNativeSessionDirectory(parent);
+  } else if (process.platform === "linux" || process.platform === "darwin") {
+    // The child may change its own cwd; the live extension must never do so.
+    // No ambient Node preload or custom executable participates in custody.
+    const result = spawnSync(process.execPath, [join(scripts, "native-session-storage-posix.cjs")], {
+      cwd: "/", env: { NODE_DISABLE_COMPILE_CACHE: "1" }, input: JSON.stringify(parent),
+      stdio: ["pipe", "ignore", "ignore"], timeout: 10_000,
+    });
+    if (result.error || result.signal || result.status !== 0) throw storageError();
+  } else throw storageError();
 }

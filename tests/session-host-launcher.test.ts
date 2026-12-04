@@ -2556,11 +2556,11 @@ test("a valid cached runtime is reused without any npm invocation", async (t) =>
 // completed discovery and nothing is purged. Three generations a previous build
 // could have recorded as its own implicit managed default are covered: the
 // historical 1.3.0 pin, the historical 1.5.2 pin, and the release that was the
-// managed default immediately before the current one (1.6.1, superseded by this
-// 1.7.0 default).
+// managed default immediately before the current one (1.7.0, superseded by this
+// 1.8.0 default).
 const STALE_MANAGED_PI_VERSION = "1.3.0";
 const EARLIER_MANAGED_PI_VERSION = "1.5.2";
-const PREVIOUS_MANAGED_PI_VERSION = "1.6.1";
+const PREVIOUS_MANAGED_PI_VERSION = "1.7.0";
 
 /**
  * Write exactly the record a previous build's writer produced for its own

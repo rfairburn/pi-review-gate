@@ -224,7 +224,7 @@ function stageNetworkFixture(t: TestContext, prefix: string) {
  * Additive and closed: an unlisted release is never admitted, whichever pin the operator
  * or CI states.
  */
-const AUDITED_NATIVE_PI_VERSIONS: readonly string[] = Object.freeze(["1.6.1", "1.7.0"]);
+const AUDITED_NATIVE_PI_VERSIONS: readonly string[] = Object.freeze(["1.6.1", "1.7.0", "1.8.0"]);
 
 /** One exact stable `X.Y.Z` and nothing looser: no prefix, whitespace, prerelease or build suffix. */
 function exactStablePiVersion(raw: string): string | undefined {
@@ -255,8 +255,8 @@ function canonicalNativePiVersion(): string | undefined {
  *
  * Selection is explicit and closed: `PI_REVIEW_GATE_EXPECT_PI_VERSION` — the operator pin
  * every other native lane already honours — wins; otherwise the release the canonical CI
- * runtime manifest installs is used. CI requires the exact 1.7.0 pin, while an
- * isolated compatibility run can still require 1.6.1 with the same checks. A
+ * runtime manifest installs is used. CI requires the exact 1.8.0 pin, while an
+ * isolated compatibility run can still require 1.6.1 or 1.7.0 with the same checks. A
  * malformed or unaudited pin is never a silent fallback: the case states that exact reason
  * through the existing skip-or-fail gate, so required-host mode fails on it instead of
  * running a runtime this lane was not audited for.
@@ -279,6 +279,19 @@ function canonicalNativePiVersion(): string | undefined {
  * `dist/modes/interactive/components/trust-selector.js` and `dist/core/project-trust.js`
  * still spell the startup project-trust question below, and the package still declares
  * `bin.pi` as `dist/bundle/cli.js`.
+ *
+ * Pi 1.8.0 was audited against 1.7.0 from its own published tarball and the matching
+ * `@earendil-works/pi-tui@1.8.0` tarball. `clipboard-command.js` is byte-identical and
+ * `dist/utils/clipboard.js` now calls `isWSL(platform, env)`, which retains the existing
+ * `/proc/version` fallback and adds `WSL_INTEROP` detection
+ * (producer pair, the 100,000-character encoded bound, the clipboard-command set and the
+ * `getNativeClipboard()` probe path unchanged), `dist/tui-alt-screen.js` is byte-identical
+ * (selection frames), `dist/core/keybindings.js` differs only by that same `isWSL` refactor
+ * (`app.message.copy` still Ctrl+X), `dist/modes/interactive/components/trust-selector.js`
+ * and `dist/core/project-trust.js` still spell the startup project-trust question below,
+ * and the package still declares `bin.pi` as `dist/bundle/cli.js`. The matching peer's
+ * `dist/keys.js` now also drops C1 control codepoints during input parsing; that does not
+ * touch the copy key table or the selection frames this lane exercises.
  */
 function selectAuditedNativePiVersion(): { readonly version: string } | { readonly reason: string } {
   const stated = process.env.PI_REVIEW_GATE_EXPECT_PI_VERSION?.trim();

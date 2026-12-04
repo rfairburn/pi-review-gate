@@ -145,8 +145,27 @@ interface CapsuleBody {
  * `_InteractiveMode.handleCopyCommand` alias, `dist/core/keybindings.js` is byte-identical
  * (`app.message.copy` unchanged), and the public SDK entry (`exports["."]` → `dist/index.js`,
  * `main` unchanged) still exports the `SessionManager` runtime this proof reads.
+ *
+ * Pi 1.8.0 was audited against 1.7.0 from its own published tarball before being listed:
+ * `clipboard-command.js` is byte-identical, and `dist/utils/clipboard.js` now calls
+ * `isWSL(platform, env)`, which retains `/proc/version` and adds `WSL_INTEROP` (the `emitOsc52` →
+ * `copyToClipboard` pair, the 100,000-character encoded OSC 52 bound and the
+ * clipboard-command set therefore unchanged), `dist/tui-alt-screen.js` is byte-identical in
+ * the matching `@earendil-works/pi-tui@1.8.0` peer (the `TuiAltScreen.copySelection` /
+ * `copyTextToClipboard` frames unchanged), the bundle chunk keeps the
+ * `_InteractiveMode.handleCopyCommand` alias, `dist/core/keybindings.js` differs only by that
+ * same `isWSL` refactor (`app.message.copy` unchanged), and the public SDK entry
+ * (`exports["."]` → `dist/index.js`, `main` unchanged) still exports the
+ * `SessionManager` runtime this proof reads. Pi 1.8.0 did change `SessionManager`
+ * fresh-session behavior — the session directory is now created lazily when the first
+ * session file is written rather than eagerly in the constructor, and a session opened
+ * without a custom directory no longer pre-creates or pins that directory — but this
+ * proof does not exercise those fresh-session paths: its saved-session catalog reads the
+ * explicit-directory `SessionManager.listAll` branch, which still lists and sorts the
+ * supplied directory, and its witness seeds session files and then resumes those
+ * already-seeded files, never creating a fresh session directory.
  */
-const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0"] as const;
+const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0"] as const;
 
 /** The PTY writers are already settled; no more clipboard helpers can start. */
 async function settleClipboardHelpers(path: string, receipt: BigIntStats, minimumClosed: number): Promise<void> {

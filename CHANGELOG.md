@@ -91,6 +91,12 @@ dates.
   The Windows storage CI step keeps its original cap; separate lease tests
   cover the added NTFS cases. None of this enables the managed Windows Claude
   daemon attach, restore, or callback paths.
+- **Windows Claude private attach fixture (Refs #912):** A synthetic client
+  resumes inside the original five-second selector window using a one-use
+  native grant. The tests cover cancellation even if an earlier listener
+  suppresses its event, fragmented Unicode selector echoes that must not reach
+  the terminal, and detach that stops only the owned client. The managed host
+  still does not dispatch this attach path.
 
 ## [0.1.0-dev.379]
 

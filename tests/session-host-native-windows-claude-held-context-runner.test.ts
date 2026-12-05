@@ -670,12 +670,12 @@ test("inert: no product module imports the held-context runner or its contract",
         if (/createWindowsClaudeHeldContextRunner|buildWindowsClaudeHeldContextRunnerLaunch/u.test(code)) offenders.push(path);
         continue;
       }
-      // Two more declared inert consumers (#912), neither imported by a product
-      // path (see their own suites): the attach-selector commitment reads the
-      // contract only (to pin the observed inventory spec), and the held attach
-      // coordinator reads the contract and the attach client. Neither imports
-      // the runner module, constructs a runner, or renders a runner launch.
-      if (entry.name === "native-windows-claude-attach-selector-commitment.ts" || entry.name === "native-windows-claude-held-attach-coordinator.ts") {
+      // The inert selector commitment pins the observed inventory spec. The
+      // inert held attach coordinator and ConPTY adapter use the contract and
+      // the reviewed attach client renderer. None imports the runner module,
+      // constructs a runner, or renders a runner launch.
+      if (entry.name === "native-windows-claude-attach-selector-commitment.ts" || entry.name === "native-windows-claude-held-attach-coordinator.ts"
+        || entry.name === "native-windows-claude-held-attach-conpty.ts") {
         const code = text.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
         if (/native-windows-claude-held-context-runner"|createWindowsClaudeHeldContextRunner|buildWindowsClaudeHeldContextRunnerLaunch/u.test(code)) {
           offenders.push(path);
@@ -1784,9 +1784,10 @@ test("inert: no product module imports the attach client, and it starts nothing 
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) { walk(path); continue; }
-      // The inert held attach coordinator is the one composer; its own suite checks nothing imports it.
+      // The inert coordinator and the inert ConPTY adapter are the composers;
+      // their own suites check that no product module imports them.
       if (!entry.name.endsWith(".ts") || entry.name === "native-windows-claude-held-context-attach-client.ts"
-        || entry.name === "native-windows-claude-held-attach-coordinator.ts") continue;
+        || entry.name === "native-windows-claude-held-attach-coordinator.ts" || entry.name === "native-windows-claude-held-attach-conpty.ts") continue;
       if (/native-windows-claude-held-context-attach-client|startWindowsClaudeHeldAttachClient/u.test(readFileSync(path, "utf8"))) offenders.push(path);
     }
   };

@@ -1005,6 +1005,9 @@ test("inert: no product path imports the producer, its contract, or the shared l
     // The inert held attach coordinator composes the commitment and the attach
     // client; its own suite checks there is no product caller.
     "native-windows-claude-held-attach-coordinator.ts",
+    // The inert held attach ConPTY adapter claims one issued grant and renders
+    // its pinned context; its own suite checks there is no product caller.
+    "native-windows-claude-held-attach-conpty.ts",
     "native-windows-claude-agents-inventory-args.ts",
     "native-windows-claude-daemon-inventory-shape.ts",
     commitment,
@@ -1030,9 +1033,10 @@ test("inert: no product path imports the producer, its contract, or the shared l
   assert.doesNotMatch(commitmentCode,
     /child_process|node-pty|spawn\(|execFile|CreateProcess|OpenProcess|GetProcessTimes|QueryFullProcessImageName/u,
     "the retention sink starts and contacts no process");
-  // The producer and the inert held attach coordinator are the ONLY importers:
+  // The producer, the inert held attach coordinator, and the inert held attach
+  // ConPTY adapter (which only claims an issued grant) are the ONLY importers:
   // the private retention sink is not reachable from any product activation
-  // path (the coordinator suite asserts nothing imports the coordinator).
+  // path (the coordinator and adapter suites assert nothing imports them).
   const importers: string[] = [];
   const walkImporters = (path: string): void => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
@@ -1043,8 +1047,9 @@ test("inert: no product path imports the producer, its contract, or the shared l
     }
   };
   walkImporters(root);
-  assert.deepEqual(importers.sort(), ["native-windows-claude-daemon-inventory.ts", "native-windows-claude-held-attach-coordinator.ts"],
-    "only the inert producer and the inert coordinator import the private retention sink");
+  assert.deepEqual(importers.sort(), [
+    "native-windows-claude-daemon-inventory.ts", "native-windows-claude-held-attach-conpty.ts", "native-windows-claude-held-attach-coordinator.ts",
+  ], "only the inert producer, the inert coordinator, and the inert held attach ConPTY adapter import the private retention sink");
 });
 
 /* ----------------------------------------- attach-selector commitment cases */

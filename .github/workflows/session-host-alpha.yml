@@ -337,6 +337,13 @@ jobs:
         # starts, and no provider, credential, daemon, or network is used.
         timeout-minutes: 10
         run: node --test dist-test/tests/session-host-native-windows-claude-held-attach-coordinator.test.js
+      - name: Native Windows Claude held attach ConPTY (inert)
+        # #912: one issued grant from an owned synthetic observation drives the
+        # trusted System32 Windows PowerShell 5.1 helper, wrapper, inbox
+        # pseudoconsole, and one suspended synthetic held client; no Claude
+        # build, provider, credential, daemon, or network is used.
+        timeout-minutes: 10
+        run: node --test dist-test/tests/session-host-native-windows-claude-held-attach-conpty.test.js
       - name: Native Windows borrowed Claude inbox one-write transport (inert)
         # #911/#912: owned copied-Node pipe servers and synthetic values only;
         # no signed-in provider, real inbox, credential, or product caller.

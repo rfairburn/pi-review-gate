@@ -838,25 +838,49 @@ export async function consumeWindowsNativeClaudeAttachSelectorCommitment(
     const stale = freshnessReason(record.facts, performance.now(), record.maxAgeMs);
     if (stale !== undefined) return commitRefused(stale);
 
-    return Object.freeze({
-      status: "committed",
-      grant: Object.freeze({
-        authority: "client-attempt-only",
-        selector: record.facts.selector,
-        sessionId: record.facts.sessionId,
-        workspace: record.facts.workspace,
-        slotId: record.target.slotId,
-        launchId: record.target.launchId,
-        bootstrapGeneration: binding.bootstrapGeneration,
-        providerVersion: record.facts.providerVersion,
-        image: record.facts.image,
-        configStamp: record.facts.configStamp,
-        heldContext: record.facts.heldContext,
-        freshUntilMs: record.facts.issuedAtMs + record.maxAgeMs,
-      }),
+    const grant: WindowsClaudeAttachClientAttemptGrant = Object.freeze({
+      authority: "client-attempt-only",
+      selector: record.facts.selector,
+      sessionId: record.facts.sessionId,
+      workspace: record.facts.workspace,
+      slotId: record.target.slotId,
+      launchId: record.target.launchId,
+      bootstrapGeneration: binding.bootstrapGeneration,
+      providerVersion: record.facts.providerVersion,
+      image: record.facts.image,
+      configStamp: record.facts.configStamp,
+      heldContext: record.facts.heldContext,
+      freshUntilMs: record.facts.issuedAtMs + record.maxAgeMs,
     });
+    // Only this exact frozen object is an issued grant; a copy is never one.
+    ISSUED_GRANTS.add(grant);
+    return Object.freeze({ status: "committed", grant });
   } catch {
     // A throwing getter, proxy trap, or malformed value is a refusal, never an exception.
     return commitRefused("invalid-input");
+  }
+}
+
+/**
+ * Grants this module issued that nobody has claimed yet, keyed by the exact
+ * frozen grant object (never a copy or reconstruction).
+ */
+const ISSUED_GRANTS = new WeakSet<object>();
+
+/**
+ * Claim one issued grant for its single launch attempt. Returns `true` exactly
+ * once, and only for the exact object a commit returned. A copy, a hand-built
+ * look-alike, or a second claim returns `false`, so a grant can never start a
+ * second attempt (no replay). The grant itself is neither changed nor exposed.
+ * Never throws.
+ */
+export function claimWindowsClaudeAttachClientAttemptGrant(grant: unknown): boolean {
+  try {
+    if (grant === null || typeof grant !== "object") return false;
+    if (!ISSUED_GRANTS.has(grant)) return false;
+    ISSUED_GRANTS.delete(grant);
+    return true;
+  } catch {
+    return false;
   }
 }

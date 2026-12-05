@@ -389,8 +389,9 @@ host owns, asked to resume exactly one conversation:
   conversation in its original slot; another failure keeps the slot. A genuinely
   stopped conversation uses the provider's exact `--resume <UUID>`.
 - **Claude Agents-view continuity and live attachment.** These paths are enabled
-  on Linux and macOS, not on Windows. Press **plain Left in Claude Code** to open
-  its Agents view; this is not the Pi sidebar shortcut. On return, Review Gate
+  on Linux and macOS and for the default direct Claude executable on native
+  Windows when the managed lane is active. Press **plain Left in Claude Code**
+  to open its Agents view; this is not the Pi sidebar shortcut. Review Gate
   follows only a provider-verified continuation in the same workspace, keeping
   the managed owner without retrying work of uncertain outcome. After a host
   restart, the host can reopen a live Agents-view job only when the provider
@@ -399,6 +400,17 @@ host owns, asked to resume exactly one conversation:
   the new sidebar attachment does not stop the job. Status comes from the job's
   foreground observations, not a fresh-launch baseline or inferred background
   counts. An already-running job with no verifiable bridge is left alone.
+  Ctrl+Z is not forwarded from hosted panes, including on Windows. You can quit
+  Review Gate with a live Windows attachment and reopen it later. Quit may report
+  that it had to close the owned terminal client forcibly; that does not stop
+  the background daemon.
+- **Windows validation tradeoff.** Windows relays read the current route from
+  the host's private state directory using the seed path in the generated hook
+  arguments, without a PowerShell read on each hook. The host uses ordinary
+  Claude inventory and the exact saved slot for reattach. It trusts Claude's
+  authenticated, session-bound local named-pipe announcement for callbacks; it
+  does not independently attest the pipe peer's PID or OS identity. A missing
+  or invalid route never falls back to credentials from a previous launch.
 - **What this does not add.** In-pane `/resume` remains the provider's own
   feature. An owned Codex row does follow its own in-pane `/new`, `/resume`, or
   `/fork` on the same connection (see
@@ -412,12 +424,14 @@ host owns, asked to resume exactly one conversation:
   sender declined delivery while the provider was waiting for that approval.
   After a TUI disconnect, a separate probe recovered the exact thread and
   workspace and showed Ready only after fresh provider evidence. A reconnect
-  does not clear an approval if its closure was never observed. Windows Claude
-  Code 2.1.336 was
-  observed to move a conversation to a separate background process in Agents
-  view and to detach without stopping that job. Those provider observations
-  do not, on their own, verify a managed Claude bridge on Windows. These probes
-  do not validate macOS runtime behavior.
+  does not clear an approval if its closure was never observed. In the real
+  Windows sidebar with Claude Code 2.1.337, an Agents-view continuation retained
+  its slot, received one callback and reply in the successor, and reattached to
+  the same daemon after restart. Quit closed the attach client without stopping
+  that daemon. After the daemon was stopped, Retry following a controlled
+  pre-launch refusal resumed the same UUID without replaying the callback.
+  These targeted checks do not qualify the full Windows suite or validate macOS
+  runtime behavior.
 
 ## What the host owns, and what it never infers
 

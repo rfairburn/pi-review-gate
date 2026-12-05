@@ -19,14 +19,18 @@ dates.
 
 ### Fixed
 
-- **Hosted Claude in Agents view on Linux and macOS (Refs #911):** Pressing Left can move
+- **Hosted Claude in Agents view (Refs #911):** Pressing Left can move
   a live conversation to a new Claude process and start new MCP relays. Review
   Gate keeps the managed owner and its callback route across the continuation,
   accepts replacement relays for the live launch, and does not replay calls of
   uncertain outcome. A different conversation does not inherit that work.
+  Native Windows uses the same flow for the default direct Claude executable
+  with the managed lane active, and reads the protected route without a hook
+  helper process.
 - **Claude sidebar Resume and Retry (Refs #912):** Reopen the exact conversation
   in its saved slot, including a live Claude job with a verifiable Review Gate
-  bridge on Linux and macOS. Detaching leaves the job running. The card uses
+  bridge on Linux, macOS, and native Windows. Closing the attached terminal
+  leaves the job running. The card uses
   live provider status, and a failed restore keeps the slot available for Retry.
 - **Hosted Codex reconnect (Refs #911, #912):** Restore tools, status, and callback
   access after the TUI proves it rejoined the same owned thread. Do not replay
@@ -53,6 +57,12 @@ dates.
   startup catalog while first readiness is delayed or all 16 named-pipe slots
   are occupied. It also verifies that bad credentials, invalid protocol, and
   a withdrawn catalog do not authorize a tool call.
+- **Native Windows Claude (Refs #911, #912):** The real sidebar with Claude Code
+  2.1.337 adopted the exact Agents-view successor, sent one callback to it and
+  received one reply, reattached to the same daemon after restart, and left the
+  daemon alive on Quit. After a deliberate stop, Retry reopened the same UUID in
+  the same slot following an injected pre-launch refusal, without replay. This
+  qualifies the targeted flow, not the full suite or package smoke test.
 - **Windows Claude continuation transcript reader (Refs #911):** On native
   Windows the Claude continuation check now reads the original transcript only
   through one native file handle. That handle must be an ordinary local file at
@@ -60,8 +70,10 @@ dates.
   It is refused while another process has the file open for writing.
   A new Windows CI step covers this with synthetic transcripts: the canonical
   path is accepted, and junction, hard-link, replaced-file, open-writer,
-  non-canonical path, and unavailable-helper cases are refused. Hosted Claude continuation is still
-  not enabled on Windows, and nothing changes on Linux or macOS.
+  non-canonical path, and unavailable-helper cases are refused. The managed
+  Windows path can read the bound transcript on fork if it missed the initial
+  file pin, but does not discard a pin that it already has. Linux and macOS are
+  unchanged.
 - **Windows Claude held-context runner groundwork (Refs #912):** This adds a
   separate native runner for exact inventory observations. The managed host
   does not use it to restore Windows Claude sessions. It runs only `--version`
@@ -89,8 +101,8 @@ dates.
   native fixture checks for joint image/artifact holds and client-only detach,
   and a borrowed inbox transport that does not retry sends of uncertain outcome.
   The Windows storage CI step keeps its original cap; separate lease tests
-  cover the added NTFS cases. None of this enables the managed Windows Claude
-  daemon attach, restore, or callback paths.
+  cover the added NTFS cases. These stricter fixtures are separate from the
+  ordinary managed Windows attach and callback path described above.
 - **Windows Claude private attach fixture (Refs #912):** A synthetic client
   resumes inside the original five-second selector window using a one-use
   native grant. The tests cover cancellation even if an earlier listener

@@ -11,15 +11,17 @@
  * platforms: a non-Windows run proves nothing about NTFS.
  *
  * Fixture parent. The store requires the whole chain from the drive root down
- * to the state root to pass the reviewed ancestry walk, so the owned root is
- * created beneath the first verified local parent whose ancestry the unmodified
- * policy proves: the runner's temporary directory, else the host
- * `LOCALAPPDATA` (the same proven fallback the Windows native MCP lane uses
- * when a stock `Temp` is too broad). No candidate proving is a failure, never a
- * skip. Only the policy-seam cases (an observing or refusing staging
+ * to the state root to pass the reviewed ancestry walk with every component's
+ * identity and change time stable across each proof, so the owned root is
+ * created beneath the first local parent where the unmodified store itself
+ * proves a fresh protected probe root (created and removed by this test): the
+ * host `LOCALAPPDATA`, else the runner's temporary directory. A temporary
+ * directory the production DACL helper writes into on every call can pass the
+ * walk alone yet never the store's fence. No candidate proving is a failure,
+ * never a skip. Only the policy-seam cases (an observing or refusing staging
  * protection) override one method; every other verdict stays the policy's own.
- * A host whose stock temporary directory cannot be proven is exercised as its
- * own negative case.
+ * A host whose stock temporary directory the store cannot prove is exercised as
+ * its own negative case.
  *
  * Windows acceptance job command:
  *   node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
@@ -29,10 +31,10 @@ import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
-  renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
+  renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import test from "node:test";
 
 import {
@@ -86,38 +88,105 @@ function broaden(target: string, grant: string): void {
 }
 
 let verifiedParent: string | undefined;
+/** How each fixture-parent candidate fared, for the round-trip case's diagnostic and the failure message. */
+const parentSelection: string[] = [];
+const PROBE_LAUNCH_ID = "0123456789abcdef0123456789abcdef";
 
 /**
- * The first verified local parent whose whole ancestry the unmodified policy
- * proves: the runner's temporary directory, else the host LOCALAPPDATA.
+ * Whether the UNMODIFIED production store proves a fresh protected state root
+ * beneath `parent`: a probe root and state root this test creates private at
+ * creation, one read-only store call (`absent` is reachable only after the
+ * store's complete state-root fence accepted), then removal of exactly that
+ * probe root. Returns the store's own verdict. A definite creator `failed`
+ * (nothing was created) rejects only this candidate, so the next parent is
+ * still tried; an `existing` or `created-unverified` probe path is never
+ * adopted or removed and stops the selection (fail closed).
  */
-function provenParent(): string {
+async function storeVerdictBeneath(parent: string): Promise<string> {
+  const probe = join(parent, `prg-attach-win-probe-${randomBytes(6).toString("hex")}`);
+  const made = creator.createPrivateStateDirectory(probe);
+  if (made.outcome === "failed") return `probe creation failed:${made.reason ?? "?"}`;
+  if (made.outcome !== "created-protected") {
+    return assert.fail(`probe root ${made.outcome} (${made.reason ?? "?"}): neither adopted nor removed`);
+  }
+  const stateRoot = join(probe, "session-host");
+  const madeState = creator.createPrivateStateDirectory(stateRoot);
+  if (madeState.outcome !== "created-protected" && madeState.outcome !== "failed") {
+    return assert.fail(`probe state root ${madeState.outcome} (${madeState.reason ?? "?"}): neither adopted nor removed; containing probe left in place`);
+  }
+  try {
+    if (madeState.outcome === "failed") return `probe state root creation failed:${madeState.reason ?? "?"}`;
+    const read = await readNativeClaudeAttachSeed(stateRoot, PROBE_LAUNCH_ID, {}, storage(production()));
+    assert.deepEqual(entries(stateRoot), [], "the probe read wrote nothing");
+    return read.status === "absent" ? "absent" : `${read.status}:${"reason" in read ? read.reason : "?"}`;
+  } finally {
+    // Only the exact directories this probe proved it created, and only while
+    // empty: unexpected contents fail the cleanup instead of being deleted.
+    if (madeState.outcome === "created-protected") rmdirSync(stateRoot);
+    rmdirSync(probe);
+    assert.equal(existsSync(probe), false, "the probe root was removed");
+  }
+}
+
+/**
+ * The first local parent beneath which the unmodified production store itself
+ * proves a fresh protected state root: the host LOCALAPPDATA, else the runner's
+ * temporary directory. The shared ancestry walk alone is not enough: the store's
+ * fence also requires every component's identity AND change time to stay stable
+ * across each proof, and the production DACL helper (Windows PowerShell)
+ * writes into its inherited `%TEMP%` on every call, so a parent that is that
+ * temporary directory moves under every proof and the store refuses it
+ * (`invalid-state-root`) even where the walk alone proves it. The same-profile
+ * LOCALAPPDATA is therefore tried first; either candidate is admitted only on
+ * the store's own verdict. No candidate proving is a failure, never a skip.
+ */
+async function provenParent(): Promise<string> {
   if (verifiedParent !== undefined) return verifiedParent;
   const real = production();
-  const tried: string[] = [];
-  for (const candidate of [tmpdir(), process.env.LOCALAPPDATA]) {
-    if (typeof candidate !== "string" || candidate.length === 0) continue;
+  parentSelection.length = 0;
+  for (const [label, candidate] of [["LOCALAPPDATA", process.env.LOCALAPPDATA], ["temporary directory", tmpdir()]] as const) {
+    if (typeof candidate !== "string" || candidate.length === 0) {
+      parentSelection.push(`${label}: unset`);
+      continue;
+    }
     let canonical: string;
     try {
       canonical = realpathSync.native(candidate);
     } catch {
+      parentSelection.push(`${label}: unresolvable`);
       continue;
     }
-    const verdict = proveWindowsNativeMcpAncestry(canonical, real);
-    tried.push(verdict);
-    if (verdict === "proven") {
+    // The walk is a cheap precondition: no probe directory is created beneath a
+    // parent whose ancestry is already unprovable.
+    const ancestry = proveWindowsNativeMcpAncestry(canonical, real);
+    if (ancestry !== "proven") {
+      parentSelection.push(`${label}: ancestry ${ancestry}`);
+      continue;
+    }
+    const verdict = await storeVerdictBeneath(canonical);
+    parentSelection.push(`${label}: ancestry proven, store ${verdict}`);
+    if (verdict === "absent") {
       verifiedParent = canonical;
       return canonical;
     }
   }
-  return assert.fail(`no verified local fixture parent: the unmodified policy proved neither the temporary directory nor LOCALAPPDATA (${tried.join(", ")})`);
+  return assert.fail(`no verified local fixture parent: the unmodified store proved a fresh protected root beneath neither LOCALAPPDATA nor the temporary directory (${parentSelection.join("; ")})`);
 }
 
+/** Nested fixture paths whose creation was not proven; their containing owned root is retained, never deleted. */
+const fixturePathsRequiringPreservation = new Set<string>();
+
 /** A fresh root created private at creation beneath `parent`, removed after the case. */
-function ownedRoot(t: { after(fn: () => void): void }, parent: string = provenParent()): string {
+async function ownedRoot(t: { after(fn: () => void): void }, explicitParent?: string): Promise<string> {
+  const parent = explicitParent ?? await provenParent();
   const root = join(parent, `prg-attach-win-${randomBytes(6).toString("hex")}`);
   assert.deepEqual(creator.createPrivateStateDirectory(root), { outcome: "created-protected" });
   t.after(() => {
+    const preserve = [...fixturePathsRequiringPreservation].find((path) => path.startsWith(root + sep));
+    if (preserve !== undefined) {
+      fixturePathsRequiringPreservation.delete(preserve);
+      return; // The fixture assertion reported why this tree must be retained.
+    }
     rmSync(root, { recursive: true, force: true });
     assert.equal(existsSync(root), false, "the owned root was removed");
   });
@@ -128,8 +197,21 @@ function ownedRoot(t: { after(fn: () => void): void }, parent: string = provenPa
 /** A separately protected state directory created private at creation. */
 function protectedDirectory(parent: string, name = "session-host"): string {
   const path = join(parent, name);
-  assert.deepEqual(creator.createPrivateStateDirectory(path), { outcome: "created-protected" });
+  createFixtureDirectory(path);
   return path;
+}
+
+/**
+ * Create one nested fixture directory private at creation. Any outcome other
+ * than `created-protected` marks the path so its containing owned root is left
+ * in place (never adopted or deleted) and fails the case.
+ */
+function createFixtureDirectory(path: string): void {
+  const made = creator.createPrivateStateDirectory(path);
+  if (made.outcome !== "created-protected") {
+    fixturePathsRequiringPreservation.add(path);
+    assert.fail(`fixture directory ${path}: ${made.outcome} (${made.reason ?? "?"}); containing fixture left in place`);
+  }
 }
 
 /**
@@ -221,7 +303,7 @@ function snapshot(directory: string): Array<[string, string, bigint, bigint]> {
 }
 
 test("real Windows: production opt-in stays off and the store refuses without an explicit policy", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   assert.equal(nativeClaudeAttachProtectionSupport(), "unverifiable");
   assert.equal(nativeClaudeAttachProtectionSupport("win32", storage(production())), "verifiable");
@@ -232,7 +314,7 @@ test("real Windows: production opt-in stays off and the store refuses without an
 });
 
 test("real Windows: pre-spawn rollback is unavailable and leaves protected records untouched", native, async (t) => {
-  const stateRoot = protectedDirectory(ownedRoot(t));
+  const stateRoot = protectedDirectory(await ownedRoot(t));
   const options = storage(production());
   const seed = await createdSeed(stateRoot, options);
   assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), {}, options),
@@ -243,7 +325,7 @@ test("real Windows: pre-spawn rollback is unavailable and leaves protected recor
 });
 
 test("real Windows: a separately protected state root publishes, reloads, and rearms seed and route", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   // The unmodified production policy, end to end.
   const options = storage(production());
@@ -286,22 +368,27 @@ test("real Windows: a separately protected state root publishes, reloads, and re
   const reloaded = await readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, options);
   assert.equal(reloaded.status === "loaded" ? reloaded.route.mcpBootstrap.generation : undefined, NEXT_GENERATION);
   assert.deepEqual(entries(storeDir(stateRoot)), [`${seed.launchId}.json`, `${seed.launchId}.seed.json`].sort(), "no staging residue");
-  t.diagnostic(`verified fixture parent: ${provenParent() === realpathSync.native(tmpdir()) ? "temporary directory" : "LOCALAPPDATA"}`);
+  t.diagnostic(`verified fixture parent selection: ${parentSelection.join("; ")}`);
 });
 
 test("real Windows: a protected state root beneath an unprovable stock temporary directory is refused without writes", native, async (t) => {
   const temporary = realpathSync.native(tmpdir());
   const real = production();
-  if (proveWindowsNativeMcpAncestry(temporary, real) === "proven") {
-    // Nothing to refuse here: this runner's temporary ancestry is provable, and
-    // the round-trip case above already runs beneath it.
-    t.diagnostic("the temporary directory ancestry is provable on this host; no stock-Temp refusal to exercise");
+  const ancestry = proveWindowsNativeMcpAncestry(temporary, real);
+  if (ancestry === "proven" && await storeVerdictBeneath(temporary) === "absent") {
+    // Nothing to refuse here: the unmodified store proves a fresh protected
+    // root beneath this runner's temporary directory.
+    t.diagnostic("the store proves a protected root beneath the temporary directory on this host; no stock-Temp refusal to exercise");
     return;
   }
-  // The temporary ancestry lets another principal replace an entry (for example
-  // a stock Temp granting write and delete): a state root beneath it is refused
-  // even though the root and the state root themselves are privately protected.
-  const root = ownedRoot(t, temporary);
+  // Either the temporary ancestry lets another principal replace an entry (for
+  // example a stock Temp granting write and delete), or the walk alone proves it
+  // but the store's stamp-stable fence cannot (the DACL helper's own writes to
+  // its inherited `%TEMP%` move that directory's change time under every
+  // proof). Either way a state root beneath it is refused even though the root
+  // and the state root themselves are privately protected.
+  t.diagnostic(`temporary directory ancestry: ${ancestry}`);
+  const root = await ownedRoot(t, temporary);
   const stateRoot = protectedDirectory(root);
   assertPrivate(stateRoot, "dir");
   const options = storage(real);
@@ -312,7 +399,7 @@ test("real Windows: a protected state root beneath an unprovable stock temporary
 });
 
 test("real Windows: an ancestor that loses replacement protection mid-call refuses staging, publication, and the read result", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const options = storage(production());
 
   // Read fence: the ancestor is broadened after the entry check, during the
@@ -355,7 +442,7 @@ test("real Windows: an ancestor that loses replacement protection mid-call refus
 });
 
 test("real Windows: an ancestor DACL change during a retried ancestry proof is refused, never reported as absence", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const ancestor = join(root, "final-ancestor");
   mkdirSync(ancestor);
   const stateRoot = protectedDirectory(ancestor);
@@ -400,7 +487,7 @@ test("real Windows: an ancestor DACL change during a retried ancestry proof is r
 });
 
 test("real Windows: a higher ancestor invalidated during the pre-write store-directory proof stops staging before any byte", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const ancestor = join(root, "pre-write-ancestor");
   mkdirSync(ancestor);
   const stateRoot = protectedDirectory(ancestor);
@@ -469,7 +556,7 @@ test("real Windows: a higher ancestor invalidated during the pre-write store-dir
 });
 
 test("real Windows: a replacement private state root is refused even when the original store directory keeps its identity", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const ancestor = join(root, "replacement-ancestor");
   mkdirSync(ancestor);
   const stateRoot = protectedDirectory(ancestor);
@@ -519,7 +606,7 @@ test("real Windows: a replacement private state root is refused even when the or
     "the original state root and store directory were proven before the swap");
   const displaced = join(ancestor, "displaced-root");
   renameSync(stateRoot, displaced);
-  assert.deepEqual(creator.createPrivateStateDirectory(stateRoot), { outcome: "created-protected" });
+  createFixtureDirectory(stateRoot);
   renameSync(join(displaced, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME), directory);
   swapped = true;
   const read = await pending;
@@ -535,7 +622,7 @@ test("real Windows: a replacement private state root is refused even when the or
 });
 
 test("real Windows: a seed whose final name loses its private DACL is never returned and never repaired", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const real = production();
   // Production verdicts throughout; the final `.seed.json` name (never the
@@ -575,7 +662,7 @@ test("real Windows: a seed whose final name loses its private DACL is never retu
 });
 
 test("real Windows: an untrusted parent, an unprotected state root, a junction, or a non-canonical spelling is refused without writes", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const options = storage(production());
 
   // A parent that becomes broad: the same state root is accepted while no other
@@ -613,7 +700,7 @@ test("real Windows: an untrusted parent, an unprotected state root, a junction, 
 });
 
 test("real Windows: DACL, representation, and junction changes after publication fail closed without writes", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const options = storage(production());
   const directory = storeDir(stateRoot);
@@ -688,7 +775,7 @@ test("real Windows: DACL, representation, and junction changes after publication
 });
 
 test("real Windows: cross-seed mismatch, a forged seed, and a Windows inbox are refused without byte writes", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const real = production();
   const options = storage(real);
@@ -738,7 +825,7 @@ test("real Windows: cross-seed mismatch, a forged seed, and a Windows inbox are 
 });
 
 test("real Windows: a refused staging protection or a replaced staging entry never commits and leaves no secret", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const directory = storeDir(stateRoot);
   // The production policy with an observing staging protection: every staging
@@ -814,7 +901,7 @@ function daemonInbox(overrides: Record<string, unknown> = {}): NonNullable<Nativ
 }
 
 test("real Windows: an exact daemon inbox candidate is restart-readable, kept across a same-UUID rearm, and withheld after a UUID change", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const directory = storeDir(stateRoot);
   const seed = await createdSeed(stateRoot, storage(production()));
@@ -888,7 +975,7 @@ test("real Windows: an exact daemon inbox candidate is restart-readable, kept ac
 });
 
 test("real Windows: a preserving rearm takes the candidate only from the exact protected route it replaces", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const directory = storeDir(stateRoot);
   const options = storage(production());
@@ -961,7 +1048,7 @@ test("real Windows: a preserving rearm takes the candidate only from the exact p
 });
 
 test("real Windows: malformed, POSIX-shaped, foreign, tampered, or unprotected daemon inbox candidates refuse without writes", native, async (t) => {
-  const root = ownedRoot(t);
+  const root = await ownedRoot(t);
   const stateRoot = protectedDirectory(root);
   const directory = storeDir(stateRoot);
   const real = production();

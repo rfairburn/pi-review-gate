@@ -11,8 +11,10 @@
  * answers with a fixed acknowledgement or verdict: no live provider, account,
  * credential, or network is involved, and no host or launcher opt-in exists.
  * Every token is a synthetic fixture. Fixtures live under a fresh owned root
- * created private at creation and removed after each case. Every case skips on
- * other platforms.
+ * created private at creation and removed after each case, beneath the first
+ * local parent (LOCALAPPDATA, else the temporary directory) where the
+ * unmodified store itself proves a fresh protected probe root. Every case skips
+ * on other platforms.
  *
  * Windows acceptance job command:
  *   node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-claude-attach-route-windows-relay-windows-native.test.js
@@ -20,7 +22,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +34,7 @@ import {
   createNativeClaudeAttachSeed,
   nativeClaudeAttachRoutePath,
   nativeClaudeAttachSeedPath,
+  readNativeClaudeAttachSeed,
   writeNativeClaudeAttachRoute,
   type NativeClaudeAttachRouteInput,
   type NativeClaudeAttachSeed,
@@ -74,9 +77,51 @@ const token = (): string => randomBytes(32).toString("hex");
 
 let verifiedParent: string | undefined;
 
-function provenParent(): string {
+/**
+ * Whether the unmodified production store proves a fresh protected state root
+ * beneath `parent`: a probe root this test creates private at creation, one
+ * read-only store call (`absent` only after the store's complete state-root
+ * fence accepted), then removal of exactly that probe root. A definite creator
+ * `failed` (nothing was created) rejects only this candidate; an `existing` or
+ * `created-unverified` probe path is never adopted or removed (fail closed).
+ */
+async function storeVerdictBeneath(parent: string): Promise<string> {
+  const probe = join(parent, `prg-attach-rl-probe-${randomBytes(6).toString("hex")}`);
+  const made = creator.createPrivateStateDirectory(probe);
+  if (made.outcome === "failed") return `probe creation failed:${made.reason ?? "?"}`;
+  if (made.outcome !== "created-protected") {
+    return assert.fail(`probe root ${made.outcome} (${made.reason ?? "?"}): neither adopted nor removed`);
+  }
+  const stateRoot = join(probe, "session-host");
+  const madeState = creator.createPrivateStateDirectory(stateRoot);
+  if (madeState.outcome !== "created-protected" && madeState.outcome !== "failed") {
+    return assert.fail(`probe state root ${madeState.outcome} (${madeState.reason ?? "?"}): neither adopted nor removed; containing probe left in place`);
+  }
+  try {
+    if (madeState.outcome === "failed") return `probe state root creation failed:${madeState.reason ?? "?"}`;
+    const read = await readNativeClaudeAttachSeed(stateRoot, "0123456789abcdef0123456789abcdef", {}, storage());
+    return read.status === "absent" ? "absent" : `${read.status}:${"reason" in read ? read.reason : "?"}`;
+  } finally {
+    // Only the exact directories this probe proved it created, and only while
+    // empty: unexpected contents fail the cleanup instead of being deleted.
+    if (madeState.outcome === "created-protected") rmdirSync(stateRoot);
+    rmdirSync(probe);
+    assert.equal(existsSync(probe), false, "the probe root was removed");
+  }
+}
+
+/**
+ * The first local parent beneath which the unmodified store itself proves a
+ * fresh protected state root: LOCALAPPDATA, else the temporary directory. The
+ * ancestry walk alone is not enough: the store's fence also needs each
+ * component's change time stable across every proof, and the production DACL
+ * helper writes into its inherited `%TEMP%` on every call. No candidate
+ * proving is a failure, never a skip.
+ */
+async function provenParent(): Promise<string> {
   if (verifiedParent !== undefined) return verifiedParent;
-  for (const candidate of [tmpdir(), process.env.LOCALAPPDATA]) {
+  const tried: string[] = [];
+  for (const [label, candidate] of [["LOCALAPPDATA", process.env.LOCALAPPDATA], ["temporary directory", tmpdir()]] as const) {
     if (!candidate) continue;
     let canonical: string;
     try {
@@ -84,22 +129,35 @@ function provenParent(): string {
     } catch {
       continue;
     }
-    if (proveWindowsNativeMcpAncestry(canonical, production()) === "proven") return (verifiedParent = canonical);
+    const ancestry = proveWindowsNativeMcpAncestry(canonical, production());
+    if (ancestry !== "proven") {
+      tried.push(`${label}: ancestry ${ancestry}`);
+      continue;
+    }
+    const verdict = await storeVerdictBeneath(canonical);
+    tried.push(`${label}: store ${verdict}`);
+    if (verdict === "absent") return (verifiedParent = canonical);
   }
-  return assert.fail("the unmodified policy proved neither the temporary directory nor LOCALAPPDATA");
+  return assert.fail(`the unmodified store proved a protected root beneath neither LOCALAPPDATA nor the temporary directory (${tried.join("; ")})`);
 }
 
 /** A fresh private state root beneath a proven parent, removed after the case. */
-function ownedStateRoot(t: { after(fn: () => void | Promise<void>): void; diagnostic(message: string): void }): string {
-  const root = join(provenParent(), `prg-attach-rl-${randomBytes(6).toString("hex")}`);
+async function ownedStateRoot(t: { after(fn: () => void | Promise<void>): void; diagnostic(message: string): void }): Promise<string> {
+  const root = join(await provenParent(), `prg-attach-rl-${randomBytes(6).toString("hex")}`);
   assert.deepEqual(creator.createPrivateStateDirectory(root), { outcome: "created-protected" });
+  // The nested state root is proven before any recursive teardown exists: a
+  // definite failure created nothing, so only the empty owned root is removed;
+  // an existing or unverified object leaves the tree untouched.
+  const stateRoot = join(root, "session-host");
+  const madeState = creator.createPrivateStateDirectory(stateRoot);
+  if (madeState.outcome === "failed") rmdirSync(root);
+  assert.equal(madeState.outcome, "created-protected",
+    `fixture state root ${madeState.outcome} (${madeState.reason ?? "?"}); no recursive cleanup of ${root}`);
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
     assert.equal(existsSync(root), false, "the owned root was removed");
     t.diagnostic("owned fixture root removed");
   });
-  const stateRoot = join(root, "session-host");
-  assert.deepEqual(creator.createPrivateStateDirectory(stateRoot), { outcome: "created-protected" });
   return stateRoot;
 }
 
@@ -261,7 +319,7 @@ function assertQuiet(run: ChildRun, secrets: readonly string[], label: string): 
 }
 
 test("real Windows observer CLI: a cold argv-marked run authenticates from the current route only, and a rearmed route moves it", native, async (t) => {
-  const stateRoot = ownedStateRoot(t);
+  const stateRoot = await ownedStateRoot(t);
   const children = childTracker(t);
   const seed = await createdSeed(stateRoot);
   const first = credentials();
@@ -314,7 +372,7 @@ test("real Windows observer CLI: a cold argv-marked run authenticates from the c
 });
 
 test("real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back", native, async (t) => {
-  const stateRoot = ownedStateRoot(t);
+  const stateRoot = await ownedStateRoot(t);
   const children = childTracker(t);
   const owner = await createdSeed(stateRoot);
   const routeless = await createdSeed(stateRoot);
@@ -354,7 +412,7 @@ test("real Windows observer CLI: missing, invalid, conflicted, or stale-only rou
 });
 
 test("real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential", native, async (t) => {
-  const stateRoot = ownedStateRoot(t);
+  const stateRoot = await ownedStateRoot(t);
   const children = childTracker(t);
   const seed = await createdSeed(stateRoot);
   const c = credentials();
@@ -383,7 +441,7 @@ test("real Windows review CLI: an argv-marked Stop authenticates from the curren
 });
 
 test("real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing", native, async (t) => {
-  const stateRoot = ownedStateRoot(t);
+  const stateRoot = await ownedStateRoot(t);
   const seed = await createdSeed(stateRoot);
   const c = credentials();
   await publish(stateRoot, seed, c, 1);

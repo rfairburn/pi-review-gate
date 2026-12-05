@@ -2845,12 +2845,27 @@ test("only the item-free resume and notLoaded page shape can name the resume anc
         mask += 1;
         await tuiRequest(tui, harness.upstream, jsonFrame(message, { maskKey: Buffer.from([mask, 1, 2, 3]) }));
       };
+      // The relay scans each backend chunk, projecting synchronously, before it
+      // forwards that chunk unchanged, and it originates nothing toward the TUI.
+      // So the TUI holding every backend byte sent so far proves the relay read
+      // and scanned all of them. A fixed sleep proved neither: when teardown won
+      // that race, the relay closed its backend socket with the final response
+      // still unread, the kernel reset the fake backend (an unhandled
+      // `read ECONNRESET`), and a not-anchored verdict passed without the
+      // response ever being scanned.
+      const forwardedFloor = tui.received.length;
+      let backendBytes = 0;
+      const respond = (message: Record<string, unknown>): void => {
+        const frame = jsonFrame(message);
+        backendBytes += frame.length;
+        harness.upstream.send(frame);
+      };
       await request({ id: "init", method: "initialize", params: { clientInfo: { name: "codex-tui" }, capabilities: { requiredHumanApproval: true } } });
       await request({ id: 5, method: "thread/resume", params: { threadId: thread, excludeTurns: true } });
-      harness.upstream.send(jsonFrame({ id: 5, result: {
+      respond({ id: 5, result: {
         thread: { id: thread, status: { type: "idle" }, ...(entry.resumeTurns === undefined ? {} : { turns: entry.resumeTurns }) },
         turnsBackwardsCursor: cursor,
-      } }));
+      } });
       await until(() => eventsOfKind(harness.events, "thread-candidate").length === 1, `${entry.name}: resume`);
       if (entry.sharedId === true) {
         // An unanchored read from an older cursor, still outstanding.
@@ -2866,16 +2881,16 @@ test("only the item-free resume and notLoaded page shape can name the resume anc
       });
       if (entry.sharedId === true) {
         // The OLDER list's otherwise valid item-free page answers first.
-        harness.upstream.send(jsonFrame({ id: 6, result: { data: [
+        respond({ id: 6, result: { data: [
           { id: "turn-older-page", status: "completed", items: [] },
-        ], nextCursor: "even-older" } }));
+        ], nextCursor: "even-older" } });
       }
-      harness.upstream.send(jsonFrame({ id: 6, result: { data: [
+      respond({ id: 6, result: { data: [
         { id: "turn-newest", status: "completed", items: entry.items },
         ...(entry.older === undefined ? [] : [entry.older]),
-      ], nextCursor: null } }));
+      ], nextCursor: null } });
+      await tui.waitForReceived(forwardedFloor + backendBytes);
       if (entry.anchored) await until(() => eventsOfKind(harness.events, "resume-anchor-turn").length === 1, `${entry.name}: anchor`);
-      else await sleep(40);
       assert.equal(eventsOfKind(harness.events, "resume-anchor-turn").length, entry.anchored ? 1 : 0, entry.name);
       tui.destroy();
     } finally {

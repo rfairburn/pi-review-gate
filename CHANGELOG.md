@@ -58,8 +58,11 @@ dates.
   are occupied. It also verifies that bad credentials, invalid protocol, and
   a withdrawn catalog do not authorize a tool call.
 - **Native test fixtures (Refs #911, #912):** Keep mock Codex lanes alive for
-  their existing request deadlines. The Darwin reproof fixture checks the
-  required path suffix even if parallel tests change an ancestor.
+  their existing request deadlines, and wait for the last resume-anchor frame
+  before tearing down the relay fixture. The Darwin reproof fixture checks the
+  required path suffix even if parallel tests change an ancestor. The native
+  Windows route-store and relay fixtures check a disposable state root with
+  the real storage policy before selecting a test parent.
 - **Native Windows Claude (Refs #911, #912):** The real sidebar with Claude Code
   2.1.337 adopted the exact Agents-view successor, sent one callback to it and
   received one reply, reattached to the same daemon after restart, and left the

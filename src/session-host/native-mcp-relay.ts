@@ -1894,7 +1894,7 @@ export interface NativeMcpClaudeAttachRouteReadContext {
 }
 
 /**
- * The production route reader: the bounded native Windows helper for the
+ * The production route reader: a bounded local Windows read for the
  * closed Windows argv locator, the canonical store reader for the environment
  * marker. Neither ever falls back to the other.
  */
@@ -1903,11 +1903,8 @@ async function readNativeMcpRelayClaudeAttachRoute(
   context: NativeMcpClaudeAttachRouteReadContext,
 ): Promise<NativeClaudeAttachRoute | undefined> {
   if (context.channel === "windows-argv") {
-    const { readNativeClaudeAttachRouteForWindowsRelay } = await import("./native-claude-attach-route-windows-relay-read");
-    return readNativeClaudeAttachRouteForWindowsRelay(seedPath, {
-      deadlineAtMs: context.deadlineAtMs ?? Number.NaN,
-      ...(context.signal === undefined ? {} : { signal: context.signal }),
-    });
+    const { readLocalWindowsClaudeAttachRoute } = await import("./native-claude-attach-route-windows-local-read");
+    return readLocalWindowsClaudeAttachRoute(seedPath, context.deadlineAtMs ?? Number.NaN, context.signal);
   }
   return readNativeClaudeAttachRoute(seedPath);
 }

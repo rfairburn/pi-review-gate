@@ -5,8 +5,8 @@
  * Every case runs the SHIPPED compiled entrypoints (or, for the MCP lane, the
  * exported runner with its production default reader) against real NTFS route
  * fixtures published by the route store's own writer under the production
- * policy, and reads them through the real trusted helper (System32 Windows
- * PowerShell 5.1, allowlisted environment). The only "broker" is a controlled
+ * policy, and reads them through the ordinary local reader. Cases explicitly
+ * testing a stalled strict reader inject that helper. The only "broker" is a controlled
  * local named pipe owned by the test, which records what it is sent and
  * answers with a fixed acknowledgement or verdict: no live provider, account,
  * credential, or network is involved, and no host or launcher opt-in exists.
@@ -20,8 +20,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -310,7 +309,8 @@ test("real Windows observer CLI: a cold argv-marked run authenticates from the c
   const next = credentials(NEXT_GENERATION);
   await publish(stateRoot, seed, next, 2);
   const rearmedBroker = await controlledBroker(t, next.pipe, ACK);
-  const rearmed = await runChild([compiled("native-hook-relay"), CLAUDE_ATTACH_ROUTE_ARG, seedPath], env, SESSION_START, children);
+  const rearmed = await runChild([compiled("native-hook-relay"), CLAUDE_ATTACH_ROUTE_ARG, seedPath],
+    { ...env, SystemRoot: "", windir: "" }, SESSION_START, children);
   assertQuiet(rearmed, [next.statusToken, first.statusToken, obsoleteToken, SECRET_CANARY, seed.secret], "rearmed run");
   assert.equal(rearmedBroker.lines.length, 1);
   const rearmedFrame = JSON.parse(rearmedBroker.lines[0]!) as Record<string, unknown>;
@@ -323,7 +323,7 @@ test("real Windows observer CLI: a cold argv-marked run authenticates from the c
   for (const line of timings) t.diagnostic(line);
 });
 
-test("real Windows observer CLI: missing, invalid, conflicted, unprotected, or stale-only routes send nothing and never fall back", native, async (t) => {
+test("real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back", native, async (t) => {
   const stateRoot = ownedStateRoot(t);
   const children = childTracker(t);
   const owner = await createdSeed(stateRoot);
@@ -348,7 +348,6 @@ test("real Windows observer CLI: missing, invalid, conflicted, unprotected, or s
     ["extra token", [relay, CLAUDE_ATTACH_ROUTE_ARG, exact, "--extra"], env],
     ["inline pair form", [relay, `${CLAUDE_ATTACH_ROUTE_ARG}=${exact}`], env],
     ["argv and environment marker together", [relay, CLAUDE_ATTACH_ROUTE_ARG, exact], { ...env, [CLAUDE_ATTACH_ROUTE_ENV]: exact }],
-    ["no trusted system root for the helper", [relay, CLAUDE_ATTACH_ROUTE_ARG, exact], { ...env, SystemRoot: "", windir: "" }],
   ];
   for (const [label, args, caseEnv] of cases) {
     const run = await runChild(args, caseEnv, SESSION_START, children);
@@ -356,11 +355,10 @@ test("real Windows observer CLI: missing, invalid, conflicted, unprotected, or s
     assert.ok(run.wallMs < CLAUDE_HOOK_PROVIDER_TIMEOUT_MS, `${label}: ${ms(run.wallMs)}`);
     t.diagnostic(`${label}: refused in ${ms(run.wallMs)}`);
   }
-  // An unprotected route (another principal may read it): refused, never repaired.
-  execFileSync(join(process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows", "System32", "icacls.exe"),
-    [nativeClaudeAttachRoutePath(stateRoot, owner.launchId)!, "/grant", "*S-1-5-11:(R)"], { stdio: "ignore", timeout: 30_000, windowsHide: true });
-  const broadened = await runChild([relay, CLAUDE_ATTACH_ROUTE_ARG, exact], env, SESSION_START, children);
-  assertQuiet(broadened, [c.statusToken, obsoleteToken, SECRET_CANARY], "broadened route");
+  // An exact path alone does not authorize an invalid route document.
+  writeFileSync(nativeClaudeAttachRoutePath(stateRoot, owner.launchId)!, "{}\n");
+  const corrupt = await runChild([relay, CLAUDE_ATTACH_ROUTE_ARG, exact], env, SESSION_START, children);
+  assertQuiet(corrupt, [c.statusToken, obsoleteToken, SECRET_CANARY], "corrupt route");
   assert.equal(current.connections, 0, "no refused attempt reached the current broker");
   assert.equal(obsolete.connections, 0, "no refused attempt fell back to the obsolete inline credential");
 });

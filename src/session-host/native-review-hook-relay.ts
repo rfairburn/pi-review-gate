@@ -1212,12 +1212,11 @@ if (require.main === module) {
     process.exitCode = 0;
   };
   void runNativeReviewHookRelay({ readClaudeAttachRoute: async (seedPath, context) => {
-    // #911/#912: the closed Windows argv locator reads through the bounded
-    // native helper under this read's own budget; the environment marker keeps
-    // the canonical store reader. Neither ever falls back to the other.
+    // The Windows argv locator uses a bounded local read, not a helper. The
+    // environment marker keeps the canonical store reader. Neither falls back.
     const route = context?.channel === "windows-argv"
-      ? await (await import("./native-claude-attach-route-windows-relay-read"))
-        .readNativeClaudeAttachRouteForWindowsRelay(seedPath, { deadlineAtMs: context.deadlineAtMs ?? Number.NaN })
+      ? await (await import("./native-claude-attach-route-windows-local-read"))
+        .readLocalWindowsClaudeAttachRoute(seedPath, context.deadlineAtMs ?? Number.NaN)
       : await (await import("./native-claude-attach-routing-store")).readNativeClaudeAttachRoute(seedPath);
     return route === undefined ? undefined : { review: route.reviewBootstrap, generation: route.statusBootstrap.generation };
   } }).then(finish, finish);

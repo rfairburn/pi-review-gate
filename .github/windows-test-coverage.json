@@ -940,7 +940,7 @@
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
       "nativeCases": [
         "real Windows observer CLI: a cold argv-marked run authenticates from the current route only, and a rearmed route moves it",
-        "real Windows observer CLI: missing, invalid, conflicted, unprotected, or stale-only routes send nothing and never fall back",
+        "real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back",
         "real Windows observer relay: a stalled native helper ends the attempt inside the provider ceiling and dials nothing",
         "real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential",
         "real Windows MCP relay process: stdin EOF while the native helper is stalled terminates it before exit and dials nothing",

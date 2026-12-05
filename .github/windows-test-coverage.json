@@ -224,6 +224,15 @@
       "triage": "c",
       "reason": "Symlink and chmod-race cases skip on win32 (L442, 705, 732, 809, 963)."
     },
+    "tests/claude-daemon-inbox-pipe-send.test.ts": {
+      "triage": "a",
+      "reason": "Windows Node LOCAL named-pipe delivery with synthetic messages; one write, closed failures, and no retries.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "one call writes the fixed two frames, once, to the announced pipe",
+        "a row retired between the connect and the write fence writes zero bytes"
+      ]
+    },
     "tests/claude-executor-interrupt.test.ts": {
       "triage": "c",
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."
@@ -1342,8 +1351,10 @@
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
     "tests/session-host-native-windows-claude-callback.test.ts": {
-      "triage": "b",
-      "reason": "Real InstanceManager and custody adapter with in-memory supervisor/PTY fakes; platform injected."
+      "triage": "a",
+      "reason": "The ordinary managed daemon bind uses the native Windows sender mint. Existing custody fixtures use in-memory supervisors and PTYs.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": ["an ordinary Windows managed Claude row binds only the authenticated exact daemon announcement"]
     },
     "tests/session-host-native-windows-claude-custody-instances.test.ts": {
       "triage": "b",

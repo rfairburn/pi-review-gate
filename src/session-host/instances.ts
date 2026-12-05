@@ -14,6 +14,7 @@ import {
 	type WindowsClaudeTranscriptIdentity,
 } from "./native-claude-continuation";
 import { observeClaudeAttachmentStatus, type ClaudeAttachmentForegroundStatus } from "./native-claude-attachment-status";
+import type { NativeClaudeAttachWindowsDaemonInbox } from "./native-claude-attach-routing-store";
 
 import { NativeAgentRegistry, PreparedProfile, ProfilePreparer, resolveWorkspaceDirectory } from "./profiles";
 import {
@@ -182,6 +183,7 @@ import {
 	claudeInboxEndpointRule,
 	createClaudeDarwinInboxSendCapability,
 	createClaudeInboxSendCapability,
+	createClaudeWindowsBorrowedInboxSendCapability,
 	createClaudeWindowsCustodyInboxSendCapability,
 	isClaudeInboxSupportedCliVersion,
 	proveClaudeInboxDarwinEndpoint,
@@ -192,6 +194,12 @@ import {
 	CLAUDE_INBOX_SOCKET_ENV, CLAUDE_INBOX_TOKEN_ENV, readClaudeInboxAnnouncement, selectClaudeInboxAnnouncement,
 	type ClaudeInboxAnnouncementCandidate,
 } from "./native-claude-inbox-announcement";
+import {
+	readWindowsClaudeDaemonInboxAnnouncement,
+	selectWindowsClaudeDaemonInboxAnnouncement,
+	type WindowsClaudeDaemonInboxAnnouncementCandidate,
+} from "./native-windows-claude-daemon-inbox-announcement";
+import { createWindowsClaudeDaemonInboxPipeSend } from "./native-windows-claude-daemon-inbox-pipe-send";
 import type { NativeClaudeInboxCompatibilityOutcome, NativeClaudeWindowsImage } from "./native-claude-version-probe";
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
 import type { NativeSessionToolScope } from "./native-session-tool-delegate";
@@ -1283,9 +1291,13 @@ export interface NativeClaudeHostedRoute {
 	readonly statusLinePrepared?: true;
 	readonly transcriptPath?: string;
 	readonly inbox?: { readonly socketPath: string; readonly hookToken: string };
+	/** Ordinary Windows route; its daemon pipe is independent of the root custody wrapper. */
+	readonly windowsManaged?: true;
+	readonly windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox;
 	readonly refresh: (conversationId: string, signal: AbortSignal) => Promise<"idle" | "busy" | "waiting" | undefined>;
 	readonly publish: (conversationId: string, transcriptPath?: string,
-		inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string) => Promise<boolean>;
+		inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string,
+		windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox) => Promise<boolean>;
 }
 
 /**
@@ -3060,6 +3072,7 @@ interface ClaudeMcpFork {
 	readonly held: NativeHookEvent[];
 	checked?: Promise<void>;
 	announcement?: ClaudeInboxAnnouncementCandidate;
+	windowsAnnouncement?: WindowsClaudeDaemonInboxAnnouncementCandidate;
 }
 
 /** The one-use correlation ledger of a post-clear successor scope (#682). */
@@ -7056,6 +7069,10 @@ export class InstanceManager {
 					: {
 						onClaudeInboxAnnouncement: (candidate: ClaudeInboxAnnouncementCandidate) =>
 							this.#acceptClaudeInboxAnnouncement(record, run, inbox, candidate),
+						...(this.#shutdownPlatform !== "win32" ? {} : {
+							onWindowsClaudeDaemonInboxAnnouncement: (candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) =>
+								this.#acceptWindowsClaudeDaemonInbox(record, run, inbox, candidate, true),
+						}),
 					}),
 			});
 		} catch {
@@ -9455,6 +9472,9 @@ export class InstanceManager {
 						if (state.providerId === toSessionId && fork.announcement !== undefined && run.claudeInbox !== undefined) {
 							this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, fork.announcement);
 						}
+						if (state.providerId === toSessionId && fork.windowsAnnouncement !== undefined && run.claudeInbox !== undefined) {
+							this.#acceptWindowsClaudeDaemonInbox(record, run, run.claudeInbox, fork.windowsAnnouncement, true);
+						}
 						if (state.providerId === toSessionId) {
 							for (const event of fork.held) this.#routeNativeHookEvent(record, run, event);
 							if (record.claudeAttachRouting !== undefined) this.#observeNativeClaudeDaemon(record, run, record.claudeAttachRouting);
@@ -9500,7 +9520,8 @@ export class InstanceManager {
 		lane.everBound = true;
 	}
 
-	#publishNativeClaudeRoute(record: ManagedInstance, run: OwnedNativeStatusRun, announced?: ReturnType<typeof readClaudeInboxAnnouncement>): void {
+	#publishNativeClaudeRoute(record: ManagedInstance, run: OwnedNativeStatusRun,
+		announced?: ReturnType<typeof readClaudeInboxAnnouncement>, windowsInbox?: NativeClaudeAttachWindowsDaemonInbox): void {
 		const routing = record.claudeAttachRouting;
 		const state = run.mcpLane?.claudeContinuity;
 		const current = state?.providerId;
@@ -9510,7 +9531,11 @@ export class InstanceManager {
 		if (state.lastAttachInbox?.sessionId !== current) state.lastAttachInbox = undefined;
 		const known = state.lastAttachInbox;
 		const inbox = known === undefined ? undefined : { socketPath: known.socketPath, hookToken: known.hookToken };
-		void routing.publish(current, state.transcript?.path, inbox, run.mcpLane?.scope?.conversationId).then((saved) => {
+		const owner = run.mcpLane?.scope?.conversationId;
+		const publication = windowsInbox?.sessionId === current && routing.windowsManaged === true
+			? routing.publish(current, state.transcript?.path, inbox, owner, windowsInbox)
+			: routing.publish(current, state.transcript?.path, inbox, owner);
+		void publication.then((saved) => {
 			if (saved && record.claudeAttachRouting === routing && state.providerId === current && !run.retired
 				&& this.#records.get(record.id) === record) {
 				record.claudeAttachLaunchId = routing.launchId;
@@ -11209,6 +11234,50 @@ export class InstanceManager {
 		inbox.binding = binding;
 		noteClaudeInboxBindForTests("started");
 		void this.#bindClaudeInbox(record, run, inbox, binding, candidate);
+	}
+
+	/** The broker delivers this after the same authenticated root hook. */
+	#acceptWindowsClaudeDaemonInbox(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		inbox: OwnedNativeClaudeInbox,
+		candidate: WindowsClaudeDaemonInboxAnnouncementCandidate,
+		persist: boolean,
+	): void {
+		if (record.claudeAttachRouting?.windowsManaged !== true) return;
+		const announced = readWindowsClaudeDaemonInboxAnnouncement(candidate);
+		const version = inbox.version;
+		if (announced === undefined || version === undefined || !this.#claudeInboxRunCurrent(record, run, inbox)) return;
+		const pending = inbox.pendingRootStart;
+		if (pending?.sessionId !== announced.sessionId) {
+			const fork = run.mcpLane?.claudeContinuity?.forks.get(announced.sessionId);
+			if (fork !== undefined) fork.windowsAnnouncement ??= candidate;
+			return;
+		}
+		if (pending.cwd !== inbox.workspace || pending.generation !== record.nativeStatusObserverGeneration
+			|| record.nativeConversationLive !== true || record.nativeConversationId !== announced.sessionId) return;
+		inbox.pendingRootStart = undefined;
+		this.#dropClaudeInboxBinding(inbox, "replaced");
+		const binding: OwnedNativeClaudeInboxBinding = {
+			sessionId: announced.sessionId,
+			launchId: `claude-inbox-${randomBytes(12).toString("hex")}`,
+			dropped: false,
+		};
+		inbox.binding = binding;
+		const isCurrent = (): boolean => record.nativeConversationLive === true
+			&& record.nativeConversationId === binding.sessionId
+			&& this.#claudeInboxBindingCurrent(record, run, inbox, binding);
+		const send = createWindowsClaudeDaemonInboxPipeSend({ candidate, sessionId: binding.sessionId, isCurrent });
+		const created = send.ok ? createClaudeWindowsBorrowedInboxSendCapability({
+			launchId: binding.launchId, sessionId: binding.sessionId, claudeVersion: version, isCurrent, send: send.send,
+		}) : undefined;
+		if (!created?.ok) {
+			this.#dropClaudeInboxBinding(inbox, "sender-create-failed");
+			return;
+		}
+		binding.sender = Object.freeze({ conversationId: binding.sessionId, capability: created.capability, isCurrent });
+		if (persist) this.#publishNativeClaudeRoute(record, run, undefined, announced);
+		this.#safeChanged(record.id);
 	}
 
 	/**
@@ -14624,17 +14693,17 @@ export class InstanceManager {
 				// a row that is eligible on this host's own facts. A decline returns
 				// undefined and the unchanged direct spawn below runs exactly as it always
 				// did; an admitted row has no direct fallback of any kind.
-				const custody = this.#admitNativeWindowsClaudeCustody(
+				const windowsManaged = this.#shutdownPlatform === "win32" && record.claudeAttachRouting?.windowsManaged === true;
+				const custody = windowsManaged ? undefined : this.#admitNativeWindowsClaudeCustody(
 					record, options.backend, launchTarget, workspace, ownedPlan !== undefined, statusRun, outcome.descriptor,
 				);
 				if (custody !== undefined) {
 					await this.#launchNativeCliCustody(record, custody, statusRun);
 					return;
 				}
-				// #682: on Windows a Claude callback exists only through the custody callback
-				// channel. A row that takes the direct spawn keeps ordinary non-callback tool
-				// access: its inbox slot is revoked, so no sender or Watch can be offered.
-				if (this.#shutdownPlatform === "win32") {
+				// A managed Windows route can bind the independent daemon pipe via its
+				// authenticated hook. Other direct Windows rows have no inbox transport.
+				if (this.#shutdownPlatform === "win32" && !windowsManaged) {
 					this.#revokeClaudeInbox(statusRun?.claudeInbox);
 				}
 				// #682: the injected selection runs synchronously but is foreign code, so it
@@ -14801,6 +14870,15 @@ export class InstanceManager {
 				hook_event_name: "SessionStart", session_id: route.conversationId,
 			}, { [CLAUDE_INBOX_SOCKET_ENV]: route.inbox.socketPath, [CLAUDE_INBOX_TOKEN_ENV]: route.inbox.hookToken });
 			if (candidate !== undefined) this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, candidate);
+		}
+		if (route.windowsManaged === true && route.windowsDaemonInbox?.sessionId === route.conversationId && run.claudeInbox !== undefined) {
+			// The selected live job and protected rearmed slot agree on this exact
+			// session; use its previously authenticated candidate without republishing it.
+			const inbox = route.windowsDaemonInbox;
+			const candidate = selectWindowsClaudeDaemonInboxAnnouncement("claude", {
+				hook_event_name: "SessionStart", session_id: inbox.sessionId,
+			}, { [CLAUDE_INBOX_SOCKET_ENV]: inbox.endpoint, [CLAUDE_INBOX_TOKEN_ENV]: inbox.hookToken }, this.#shutdownPlatform);
+			if (candidate !== undefined) this.#acceptWindowsClaudeDaemonInbox(record, run, run.claudeInbox, candidate, false);
 		}
 		this.#observeNativeClaudeDaemon(record, run, route);
 	}

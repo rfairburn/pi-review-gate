@@ -360,6 +360,12 @@ jobs:
         # no signed-in provider, real inbox, credential, or product caller.
         timeout-minutes: 10
         run: node --test dist-test/tests/session-host-native-windows-claude-inbox-borrowed-transport.test.js
+      - name: Managed Windows Claude inbox binding and local named-pipe delivery
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=1
+          dist-test/tests/claude-daemon-inbox-pipe-send.test.js
+          dist-test/tests/session-host-native-windows-claude-callback.test.js
       - name: Native Windows Claude private route storage
         # #912: native NTFS proofs against the real permission policy. Each
         # case owns its fixture; no provider or signed-in account is needed.

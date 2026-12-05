@@ -4052,6 +4052,7 @@ export function createNativeCliLauncher(
         launchId: fresh.seed.launchId,
         conversationId: initial.providerConversationId,
         attached: false,
+        windowsManaged: true as const,
         ...(initial.reviewBootstrap === undefined ? {} : { reviewPrepared: true as const }),
         ...(initial.statusBootstrap.claudeStatusLineOrdering === true ? { statusLinePrepared: true as const } : {}),
         refresh: async () => undefined,

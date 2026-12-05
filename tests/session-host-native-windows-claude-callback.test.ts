@@ -72,6 +72,8 @@ import {
   parseWindowsClaudeHookMarker,
 } from "../src/session-host/native-windows-claude-hook-relay";
 import { createWindowsClaudeCallbackCustodyComposition } from "../src/session-host/native-windows-claude-host-composition";
+import { selectWindowsClaudeDaemonInboxAnnouncement } from "../src/session-host/native-windows-claude-daemon-inbox-announcement";
+import { CLAUDE_INBOX_SOCKET_ENV, CLAUDE_INBOX_TOKEN_ENV } from "../src/session-host/native-claude-inbox-announcement";
 import { createNativeStatusObserver } from "../src/session-host/native-observer-factory";
 import type { BigIntStats } from "node:fs";
 import {
@@ -465,6 +467,7 @@ interface HarnessOptions {
   readonly catalog?: boolean;
   /** The provider descriptor's argv (default `["--interactive"]`). */
   readonly descriptorArgs?: readonly string[];
+  readonly windowsManaged?: boolean;
 }
 
 /** The fingerprint of the synthetic verified Claude image; `ino` changes on a replacement. */
@@ -596,7 +599,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       const claudeInboxCompatibility = request.claudeInboxCompatibility !== true
         ? undefined
         : (options.receipt ?? "verified") === "verified"
-          ? Object.freeze({ compatibility: "verified", version: SUPPORTED, windowsImage: VERIFIED_IMAGE })
+          ? Object.freeze({ compatibility: "verified", version: options.windowsManaged ? "2.1.337" : SUPPORTED, windowsImage: VERIFIED_IMAGE })
           : Object.freeze({ compatibility: "declined", reason: "version-unsupported" });
       return {
         file: TARGET_PATH,
@@ -605,6 +608,10 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         cwd: request.workspace,
         ...(nativeHook === undefined ? {} : { nativeHook: nativeHook as unknown as NativeCliLaunchDescriptor["nativeHook"] }),
         ...(nativeMcp === undefined ? {} : { nativeMcp: nativeMcp as unknown as NativeCliLaunchDescriptor["nativeMcp"] }),
+        ...(options.windowsManaged ? { claudeAttachRouting: {
+          launchId: "ab".repeat(16), conversationId: SESSION_A, attached: false, windowsManaged: true as const,
+          refresh: async () => undefined, publish: async () => true,
+        } } : {}),
         ...(claudeInboxCompatibility === undefined
           ? {}
           : { claudeInboxCompatibility: claudeInboxCompatibility as NativeCliLaunchDescriptor["claudeInboxCompatibility"] }),
@@ -629,6 +636,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       ? createNativeStatusObserver(context)
       : new SpyObserver(context),
     nativeClaudeInbox: true,
+    ...(options.windowsManaged ? { claudeAttachSlot: () => "exact-managed-slot" } : {}),
     ...(options.lane === false ? {} : {
       nativeMcpLane: laneOwner(lane, options.catalog === true
         ? {
@@ -766,6 +774,41 @@ test.after(() => {
 });
 
 /* ------------------------------------------------------------------- tests */
+
+test("an ordinary Windows managed Claude row binds only the authenticated exact daemon announcement", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const h = makeHarness({ windowsManaged: true });
+  t.after(() => h.dispose());
+  const id = await h.manager.create({ workspace: h.workspace, backend: "claude" });
+  assert.equal(h.spawned.length, 1);
+  assert.equal(h.selects.length, 0, "the ordinary Windows managed route never starts callback custody");
+  const offer = (session: string): void => {
+    const candidate = selectWindowsClaudeDaemonInboxAnnouncement("claude", {
+      hook_event_name: "SessionStart", session_id: session,
+    }, {
+      [CLAUDE_INBOX_SOCKET_ENV]: String.raw`\\.\pipe\LOCAL\prg-test-daemon`,
+      [CLAUDE_INBOX_TOKEN_ENV]: "synthetic-test-credential",
+    }, "win32");
+    assert.ok(candidate);
+    handlers(h, id).onWindowsClaudeDaemonInboxAnnouncement!(candidate);
+  };
+
+  offer(SESSION_A);
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "an announcement with no proved root is not a binding");
+  rootStart(h, id, SESSION_A);
+  offer(SESSION_B);
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined, "the exact root may not lend its binding to another UUID");
+  offer(SESSION_A);
+  const sender = h.manager.nativeClaudeInboxSender(id);
+  assert.ok(sender);
+  assert.equal(sender.conversationId, SESSION_A);
+  assert.equal(sender.isCurrent(), true);
+  assert.equal(h.manager.nativeManagedClaudeInboxSender(id, SESSION_B), undefined);
+  h.spawned[0]!.emitExit(0);
+  assert.equal(sender.isCurrent(), false);
+  assert.equal(h.manager.nativeClaudeInboxSender(id), undefined);
+});
 
 test("one correlated bind and one callback attempt; the derived key crosses only the private startup", async (t) => {
   const h = makeHarness();

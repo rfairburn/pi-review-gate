@@ -123,6 +123,7 @@ import {
   parseWindowsClaudeInboxBorrowedPin,
   type WindowsClaudeInboxBorrowedPin,
 } from "./native-windows-claude-inbox-borrowed";
+import { encodeWindowsClaudeInboxBorrowedFrames } from "./native-windows-claude-inbox-frames";
 import {
   WINDOWS_IMAGE_BINDING_PS_HELPERS,
   WINDOWS_IMAGE_BINDING_PS_HOLD,
@@ -182,9 +183,6 @@ const NONCE_PATTERN = /^[0-9a-f]{32}$/u;
  * base64 boundary — is refused before anything is decoded.
  */
 const GRANT_MAX_CHARS = 1 + 1 + 7 + 1 + 36 + 1 + 5464 + 1 + 87384 + 1;
-const TOKEN_PATTERN = /^[A-Za-z0-9+/=_.~-]{8,4096}$/u;
-/** A lone UTF-16 surrogate (a strict UTF-8 encoder refuses it). */
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /**
  * How Node spawns the helper: private anonymous pipes, hidden, NOT detached,
@@ -307,39 +305,12 @@ function sent(bytes: number): WindowsClaudeInboxBorrowedTransportResult {
 /**
  * The landed fixed two-frame Claude inbox encoding, computed in Node only to
  * know the exact byte count a `SENT` record must report (the helper forms the
- * bytes itself from the same rules): the auth frame `{"type":"auth","token":
- * ...}` and the user frame with the content escaped like `JSON.stringify`
- * (backslash, quote, the 32 C0 controls with `\b \t \n \f \r` short forms and
- * lowercase `\u00xx` otherwise). `null` for any input outside the landed
- * grammar and bounds.
+ * bytes itself from the same rules). It lives in
+ * `./native-windows-claude-inbox-frames`, the one pure owner of those bytes
+ * shared with the native named-pipe sender, and is re-exported here unchanged
+ * so this module's closed surface and behavior stay exactly as pinned.
  */
-export function encodeWindowsClaudeInboxBorrowedFrames(sessionId: unknown, token: unknown, content: unknown): Buffer | null {
-  if (typeof sessionId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(sessionId)) return null;
-  if (typeof token !== "string" || !TOKEN_PATTERN.test(token)) return null;
-  if (typeof content !== "string" || content.length === 0 || content.length > WINDOWS_CLAUDE_INBOX_BORROWED_LIMITS.contentMaxBytes) return null;
-  if (LONE_SURROGATE.test(content)) return null;
-  const contentBytes = Buffer.byteLength(content, "utf8");
-  if (contentBytes < 1 || contentBytes > WINDOWS_CLAUDE_INBOX_BORROWED_LIMITS.contentMaxBytes) return null;
-  let escaped = "";
-  for (let index = 0; index < content.length; index += 1) {
-    const code = content.charCodeAt(index);
-    if (code === 0x5c) escaped += "\\\\";
-    else if (code === 0x22) escaped += '\\"';
-    else if (code === 8) escaped += "\\b";
-    else if (code === 9) escaped += "\\t";
-    else if (code === 10) escaped += "\\n";
-    else if (code === 12) escaped += "\\f";
-    else if (code === 13) escaped += "\\r";
-    else if (code < 0x20) escaped += `\\u${code.toString(16).padStart(4, "0")}`;
-    else escaped += content[index];
-  }
-  const user = Buffer.from(`{"type":"user","session_id":"${sessionId}","message":{"role":"user","content":"${escaped}"}}\n`, "utf8");
-  const auth = Buffer.from(`{"type":"auth","token":"${token}"}\n`, "utf8");
-  if (user.length > WINDOWS_CLAUDE_INBOX_BORROWED_LIMITS.frameMaxBytes || auth.length > WINDOWS_CLAUDE_INBOX_BORROWED_LIMITS.frameMaxBytes) {
-    return null;
-  }
-  return Buffer.concat([auth, user]);
-}
+export { encodeWindowsClaudeInboxBorrowedFrames };
 
 /* ------------------------------------------------------------------ scripts */
 

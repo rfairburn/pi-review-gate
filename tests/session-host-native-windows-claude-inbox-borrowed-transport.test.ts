@@ -699,6 +699,7 @@ test("inert: closed surface, no product caller, and no generic process, IPC, or 
   assert.deepEqual(imports, [
     "./native-windows-claude-custody-scripts",
     "./native-windows-claude-inbox-borrowed",
+    "./native-windows-claude-inbox-frames",
     "./native-windows-image-binding-source",
     "node:child_process",
     "node:crypto",

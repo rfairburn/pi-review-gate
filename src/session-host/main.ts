@@ -11212,7 +11212,9 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       rows: layout.native.rows,
       getSupportedKeyboardFlags: () => terminal?.kittyProtocolActive ? observedFlags & 7 : 0,
       onChange: (id) => noteManagerChanged(id),
-      ...(hostState === undefined || !CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(dependencies.platform) ? {} : {
+      // A managed Windows Claude launch uses the same durable roster slot as POSIX.
+      // Its launcher carries the route in hook arguments rather than the environment.
+      ...(hostState === undefined || !managedClaudeInbox ? {} : {
         claudeAttachSlot: (rowId: string) => {
           const slot = rowSlots.get(rowId);
           return slot !== undefined && roster.getLocal(slot)?.rowId === rowId ? slot : undefined;
@@ -11267,7 +11269,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         ...(nativeManagedLane === undefined ? {} : { nativeMcpLane: {
           ...nativeManagedLane.lane,
           codexContinuity: true as const,
-          ...(CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(dependencies.platform) ? { claudeContinuity: true as const } : {}),
+          ...(managedClaudeInbox ? { claudeContinuity: true as const } : {}),
         } }),
         // Each Claude run of the armed lane proves its own inbox sender (#682),
         // scoped to runs whose own managed MCP lane registered and was prepared

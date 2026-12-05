@@ -365,6 +365,14 @@ jobs:
         # case owns its fixture; no provider or signed-in account is needed.
         timeout-minutes: 20
         run: node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
+      - name: Native Windows marked launcher genuine lease chain
+        # #912: the marked launcher's genuine hook, review, and MCP lease proofs
+        # and its initial route through the real serialized store, against
+        # owned protected NTFS fixtures and the real permission policy. The
+        # synthetic provider image is never executed; no provider, account,
+        # credential, or network is used. The file's portable cases run too.
+        timeout-minutes: 20
+        run: node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-cli-windows-attach-route-launch.test.js
       - name: Bounded native Windows Claude private route reader
         # Owned NTFS fixtures exercise cold reads and DACL refusal with no
         # provider account. The route-store fixture setup also verifies DACLs.

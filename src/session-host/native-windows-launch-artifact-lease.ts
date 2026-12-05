@@ -1241,6 +1241,15 @@ interface ProofRecord {
 
 const proofRecords = new WeakMap<object, ProofRecord>();
 
+/** Release only the lease that issued this proof, even after a failed recheck. Never deletes artifacts. */
+export function releaseWindowsLaunchArtifactProofLease(
+  proof: WindowsLaunchArtifactProof,
+  lease: WindowsLaunchArtifactLease,
+): WindowsLaunchArtifactReleaseReceipt | undefined {
+  const record = proofRecords.get(proof);
+  return record !== undefined && record.lease === lease ? releaseState(record.state) : undefined;
+}
+
 function expired(state: LeaseState): boolean {
   return !(performance.now() < state.expiresAt);
 }

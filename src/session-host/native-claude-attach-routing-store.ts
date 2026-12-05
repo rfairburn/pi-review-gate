@@ -487,13 +487,26 @@ export type NativeClaudeAttachSeedReadResult =
 export type NativeClaudeAttachRouteWriteResult =
   /** The new route committed (atomic rename succeeded). */
   | { readonly status: "published"; readonly revision: number }
-  /** Nothing was published: the inputs or the existing state refused the save. */
+  /**
+   * Nothing was published: the inputs or the existing state refused the save.
+   * `publication-fenced` comes only from
+   * {@link writeNativeClaudeAttachRouteWithPublicationFence}, when the caller's
+   * fence refused (or threw) at one of its storage edges.
+   */
   | {
     readonly status: "refused";
-    readonly reason: NativeClaudeAttachUnavailableReason | "invalid-route";
+    readonly reason: NativeClaudeAttachUnavailableReason | "invalid-route" | "publication-fenced";
   }
   /** Publication did not commit; the previous committed route is intact. */
   | { readonly status: "failed"; readonly reason: "publication-failed" };
+
+/**
+ * A caller's synchronous publication fence: it may only answer, never change
+ * what is saved. Only an own `true` lets the next storage mutation go ahead.
+ * Anything else (`false`, another value, or a throw) refuses the publication
+ * with `publication-fenced`, and nothing the fence threw reaches the result.
+ */
+export type NativeClaudeAttachPublicationFence = () => boolean;
 
 /**
  * The outcome of {@link rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox}.
@@ -515,6 +528,52 @@ export interface NativeClaudeAttachPublicationHooks {
   readonly beforeStaging?: () => void | Promise<void>;
   /** Runs after the staging file is written, fsynced and closed, before the commit rechecks. */
   readonly beforeCommit?: (temporaryPath: string) => void | Promise<void>;
+  /**
+   * Diagnostic only: called synchronously, once, with the fixed label of the
+   * store step that stopped a route publication that did not publish. It runs
+   * only after the result is decided and every own-staging cleanup has run, so
+   * it never sits between a check and the mutation it guards; what it throws is
+   * ignored, and it cannot change the result. It is honored only as an own data
+   * property: an accessor or an inherited value is never read or called.
+   * Carries no path, id, or content.
+   */
+  readonly onRefused?: (step: NativeClaudeAttachPublicationStep) => void;
+}
+
+/**
+ * The fixed, path-free label of the route-publication step that stopped a
+ * publication (see {@link NativeClaudeAttachPublicationHooks.onRefused}):
+ * state-root and launch checks, fence edges (`*-fence` a guard refusal,
+ * `*-moved` its callback-free recheck), the store directory, the seed and
+ * route reads, the route document, each staging step, the staging read-back,
+ * each commit-time revalidation and identity comparison, and the rename. A
+ * read-back that ran also names how it failed (see {@link PublicationReadbackFailure});
+ * a bare read-back label means the read itself did not complete.
+ */
+export type NativeClaudeAttachPublicationStep =
+  | `${PublicationReadbackPhase}:${PublicationReadbackFailure}`
+  | "queued" | "state-root" | "launch-id" | "state-root-moved" | "entry-fence" | "entry-moved"
+  | "store-directory" | "seed-read" | "route-read" | "route-document"
+  | "before-staging-hook" | "staging-directories" | "staging-create-fence" | "staging-create-moved" | "staging-create"
+  | "staging-protection" | "staging-private-proof" | "staging-write-fence" | "staging-write-moved" | "staging-write"
+  | "before-commit-hook" | "staging-readback-directories" | "staging-readback"
+  | "commit-directories" | "commit-seed-revalidation" | "commit-target-revalidation" | "commit-recheck-directories"
+  | "commit-staging-identity" | "commit-seed-identity" | "commit-target-identity"
+  | "commit-fence" | "commit-moved" | "commit-rename";
+
+/** The three publication read-backs that compare a file with what was verified. */
+type PublicationReadbackPhase = "staging-readback" | "commit-seed-revalidation" | "commit-target-revalidation";
+
+/**
+ * How a read-back failed, by fixed label only (never a path, stamp, or byte):
+ * the entry was absent, the private reader refused it (with the reader's own
+ * reason), its full stamp differed from the verified one, or its bytes did.
+ */
+type PublicationReadbackFailure = "absent" | "stamp" | "bytes" | `reader-${NativeClaudeAttachUnavailableReason}`;
+
+/** Mutable step record of one serialized publication; plain assignments only, no callbacks. */
+interface PublicationTrace {
+  step: NativeClaudeAttachPublicationStep;
 }
 
 /**
@@ -727,8 +786,9 @@ export async function createNativeClaudeAttachSeed(
   }
   const path = nativeClaudeAttachSeedPath(stateRoot, seed.launchId);
   if (path === undefined) return { status: "refused", reason: "invalid-launch-id" };
+  // Seed creation passes no publication fence, so `stage` never answers "fenced" here.
   const staged = await stage(body, path, inOriginalDirectories, hooks, win);
-  if (staged === undefined) return { status: "refused", reason: "unsafe-path" };
+  if (staged === undefined || staged === "fenced") return { status: "refused", reason: "unsafe-path" };
   if (staged === "failed") return { status: "failed", reason: "publication-failed" };
   try {
     // Atomic no-overwrite commit: `link` fails with EEXIST when an entry already
@@ -1024,6 +1084,108 @@ export function writeNativeClaudeAttachRoute(
   if (win === "unsupported") {
     return Promise.resolve({ status: "refused", reason: "unsupported-platform" });
   }
+  return writeRouteFor(stateRoot, seed, input, hooks, win, undefined);
+}
+
+/**
+ * Windows storage only: {@link writeNativeClaudeAttachRoute} for a marked
+ * launch's INITIAL route write, with that launch's publication guard
+ * evaluated INSIDE this store's serialized write, so its verdict is current at
+ * each storage mutation rather than only when the call was made.
+ *
+ * The guard is not a caller-chosen callback: `guard` is honored only when the
+ * marked launcher registered exactly that fence for exactly this state root,
+ * seed object, and route input object (`claimInitialWindowsRouteFence` in
+ * `native-cli-launch`). The store claims that registration once, at call
+ * time; any other value (an unregistered callable, a reused or already claimed
+ * fence, or a mismatched write) is refused WITHOUT being invoked.
+ *
+ * Every rule of `writeNativeClaudeAttachRoute` still applies unchanged (exact
+ * seed, launch binding, directory identities, private staging, commit-time
+ * identity fences). In addition the guard runs, synchronously and with no
+ * await before the mutation it guards, at four storage edges:
+ *
+ * 1. once this write's turn in the per-route queue has come, after the state
+ *    root checks, immediately before the store directory is created;
+ * 2. after the asynchronous seed and route reads (and the `beforeStaging`
+ *    hook), immediately before the staging entry is exclusively created;
+ * 3. after the staging entry's Windows DACL protection and private-file proof
+ *    (the permission helpers), immediately before the credential-bearing
+ *    route body is written into it;
+ * 4. after the asynchronous staging write, staging verification, and
+ *    commit-time identity checks (and the `beforeCommit` hook), immediately
+ *    before the atomic rename.
+ *
+ * The guard's own code (and any permission helper it reaches) could change
+ * what the store already checked, so its `true` is never the last word: right
+ * after it, and still before the mutation, the store re-proves WITHOUT running
+ * any policy, hook, or caller code that each verified directory is still the
+ * exact object (pathname plus handle identity) and that every component the
+ * last Windows permission fence accepted for it (each ancestor, the state
+ * root, and the directory itself) still carries exactly the protection stamp
+ * that fence proved (a DACL edit advances the change time), and that each file
+ * the edge depends on (the staging entry, the seed, the target or its absence)
+ * still has exactly its recorded stamp. A changed identity or protection stamp
+ * refuses with `unsafe-path` and never touches a replacement.
+ *
+ * A refusal at (1) or (2) mutates nothing of this publication. A refusal at (3)
+ * closes the descriptor before any body byte is written and compares cleanup
+ * only against the stamp recorded before the guard ran. A refusal at (3) or
+ * (4) leaves any prior committed route intact and removes only this call's own
+ * staging entry, with the existing exact-stamp cleanup (an entry that no
+ * longer positively identifies as its own, or that sits in a directory that
+ * no longer proves private, is left untouched). Neither the seed
+ * nor a previously committed route is ever removed here. A guard refusal
+ * answers `{ status: "refused", reason: "publication-fenced" }`.
+ *
+ * The guard is a refuse-only verdict. Its checks are sequential per storage
+ * edge, not one jointly held fence: a verdict it reached earlier in the same
+ * evaluation can be invalidated by later synchronous code, and nothing here
+ * holds it past the mutation it guards. An unclaimable guard, and every
+ * non-Windows backend, refuses before anything is touched or invoked.
+ */
+export function writeNativeClaudeAttachRouteWithPublicationFence(
+  stateRoot: string,
+  seed: NativeClaudeAttachSeed,
+  input: NativeClaudeAttachRouteInput,
+  guard: NativeClaudeAttachPublicationFence,
+  hooks: NativeClaudeAttachPublicationHooks = {},
+  storage: NativeClaudeAttachStorageOptions = {},
+): Promise<NativeClaudeAttachRouteWriteResult> {
+  const win = selectBackend(storage);
+  if (win === "unsupported" || win === undefined) {
+    return Promise.resolve({ status: "refused", reason: "unsupported-platform" });
+  }
+  // Claimed once from the marked launcher's private registration for exactly this
+  // write (looked up lazily, so ordinary store calls never load the launcher).
+  let held: NativeClaudeAttachPublicationFence | undefined;
+  try {
+    const launcher = require("./native-cli-launch") as typeof import("./native-cli-launch");
+    held = launcher.claimInitialWindowsRouteFence(guard, stateRoot, seed, input);
+  } catch {
+    return Promise.resolve({ status: "refused", reason: "publication-fenced" });
+  }
+  if (held === undefined) return Promise.resolve({ status: "refused", reason: "publication-fenced" });
+  const claimed = held;
+  const allows = (): boolean => {
+    try {
+      return Reflect.apply(claimed, undefined, []) === true;
+    } catch {
+      return false;
+    }
+  };
+  return writeRouteFor(stateRoot, seed, input, hooks, win, allows);
+}
+
+/** The shared validation and enqueue of one ordinary (or fenced) route publication. */
+function writeRouteFor(
+  stateRoot: string,
+  seed: NativeClaudeAttachSeed,
+  input: NativeClaudeAttachRouteInput,
+  hooks: NativeClaudeAttachPublicationHooks,
+  win: StorageBackend,
+  fence: (() => boolean) | undefined,
+): Promise<NativeClaudeAttachRouteWriteResult> {
   const exactSeed = copySeed(seed);
   if (exactSeed === undefined) return Promise.resolve({ status: "refused", reason: "invalid-seed" });
   const route = copyRoute(input);
@@ -1036,7 +1198,7 @@ export function writeNativeClaudeAttachRoute(
   if (win === undefined && route.windowsDaemonInbox !== undefined) {
     return Promise.resolve({ status: "refused", reason: "invalid-route" });
   }
-  return enqueueWrite(stateRoot, exactSeed, route, hooks, win, false).then((result): NativeClaudeAttachRouteWriteResult =>
+  return enqueueWrite(stateRoot, exactSeed, route, hooks, win, false, fence).then((result): NativeClaudeAttachRouteWriteResult =>
     (result.status === "published" ? { status: "published", revision: result.revision } : result));
 }
 
@@ -1083,7 +1245,7 @@ export function rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox(
   if (route === undefined || route.inbox !== undefined || route.windowsDaemonInbox !== undefined) {
     return Promise.resolve({ status: "refused", reason: "invalid-route" });
   }
-  return enqueueWrite(stateRoot, exactSeed, route, hooks, win, true).then((result): NativeClaudeAttachRouteRearmResult =>
+  return enqueueWrite(stateRoot, exactSeed, route, hooks, win, true, undefined).then((result): NativeClaudeAttachRouteRearmResult =>
     (result.status === "published"
       ? { status: "published", revision: result.revision, windowsDaemonInbox: result.preserved ? "preserved" : "absent" }
       : result));
@@ -1101,16 +1263,47 @@ function enqueueWrite(
   hooks: NativeClaudeAttachPublicationHooks,
   win: StorageBackend,
   preserveWindowsDaemonInbox: boolean,
+  fence: (() => boolean) | undefined,
 ): Promise<SerializedWriteResult> {
   const key = nativeClaudeAttachRoutePath(stateRoot, seed.launchId) ?? "";
   const previous = writeTails.get(key) ?? Promise.resolve();
-  const operation = previous.then(() => writeSerialized(stateRoot, seed, route, hooks, win, preserveWindowsDaemonInbox))
+  // A fence is evaluated only inside `writeSerialized`, i.e. once this write's
+  // turn has come: never while an earlier write for the same route still runs.
+  const trace: PublicationTrace = { step: "queued" };
+  const settled = previous.then(() => writeSerialized(stateRoot, seed, route, hooks, win, preserveWindowsDaemonInbox, fence, trace))
     .catch((): SerializedWriteResult => ({ status: "failed", reason: "publication-failed" }));
-  const tail = operation.then(() => undefined);
+  // The queue tail is the only observer of the settled result. It is registered
+  // before the caller's chain below, so the optional test-only diagnostic runs
+  // before the caller sees the result, without adding a settlement step and
+  // without being able to change the result or the tail.
+  const tail = settled.then((result) => { reportRefusedStep(hooks, result, trace); });
   writeTails.set(key, tail);
-  return operation.finally(() => {
+  return settled.finally(() => {
     if (writeTails.get(key) === tail) writeTails.delete(key);
   });
+}
+
+/**
+ * Diagnostic only (never passed in production): reports the fixed label of the
+ * step that stopped a write that did not publish, once its outcome and every
+ * own cleanup are settled. Only an own data-property function is called, never
+ * an accessor or an inherited value, and nothing here (discovery included) can
+ * throw out of it.
+ */
+function reportRefusedStep(
+  hooks: NativeClaudeAttachPublicationHooks,
+  result: SerializedWriteResult,
+  trace: PublicationTrace,
+): void {
+  if (result.status === "published") return;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(hooks, "onRefused");
+    if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) return;
+    const onRefused: unknown = descriptor.value;
+    if (typeof onRefused === "function") Reflect.apply(onRefused, undefined, [trace.step]);
+  } catch {
+    // A diagnostic can never change the result.
+  }
 }
 
 const writeTails = new Map<string, Promise<void>>();
@@ -1125,16 +1318,39 @@ async function writeSerialized(
   hooks: NativeClaudeAttachPublicationHooks,
   win: StorageBackend,
   preserveWindowsDaemonInbox: boolean,
+  fence: (() => boolean) | undefined,
+  trace: PublicationTrace,
 ): Promise<SerializedWriteResult> {
+  // One fenced storage edge: the guard's verdict, then — because the guard's own
+  // code may have changed what was already checked — a callback-free recheck
+  // (`recheck` runs no policy, hook, or caller code) of every identity the next
+  // mutation relies on. An absent fence (every ordinary, rearm, and POSIX
+  // publication) is never evaluated and adds no recheck.
+  const fenceEdge = (recheck: () => boolean): "fenced" | "moved" | undefined => {
+    if (fence === undefined) return undefined;
+    if (!fence()) return "fenced";
+    return recheck() ? undefined : "moved";
+  };
+  trace.step = "state-root";
   const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
   if (rootIdentity === undefined) return { status: "refused", reason: "invalid-state-root" };
+  trace.step = "launch-id";
   const path = nativeClaudeAttachRoutePath(stateRoot, seed.launchId);
   const seedPath = nativeClaudeAttachSeedPath(stateRoot, seed.launchId);
   if (path === undefined || seedPath === undefined) return { status: "refused", reason: "invalid-launch-id" };
   // Every path mutation (mkdir, exclusive create, unlink, rename) runs
   // synchronously right after a synchronous check that both directories are
   // still the verified ones, so no await can separate check and mutation.
+  trace.step = "state-root-moved";
   if (!sameDirectoryNow(stateRoot, rootIdentity, win)) return { status: "refused", reason: "unsafe-path" };
+  // Fence edge 1 (this write's queue turn, before the store directory): nothing
+  // is awaited between this verdict, the state root's callback-free identity
+  // recheck, and the directory creation below.
+  const entry = fenceEdge(() => sameDirectoryObjectNow(stateRoot, rootIdentity, win));
+  if (entry !== undefined) trace.step = entry === "fenced" ? "entry-fence" : "entry-moved";
+  if (entry === "fenced") return { status: "refused", reason: "publication-fenced" };
+  if (entry === "moved") return { status: "refused", reason: "unsafe-path" };
+  trace.step = "store-directory";
   const directory = join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
   const made = makeStoreDirectory(directory, win);
   if (made !== "ok") return made === "failed" ? { status: "failed", reason: "publication-failed" } : { status: "refused", reason: "unsafe-path" };
@@ -1142,12 +1358,18 @@ async function writeSerialized(
   if (directoryIdentity === undefined) return { status: "refused", reason: "unsafe-path" };
   const inOriginalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity, win)
     && sameDirectoryNow(directory, directoryIdentity, win);
+  // A fenced edge after the store directory exists: both directories, then the
+  // edge's own file identities, all rechecked callback-free after the guard.
+  const fencedEdge = (files: () => boolean): "fenced" | "moved" | undefined => fenceEdge(() =>
+    sameDirectoryObjectNow(stateRoot, rootIdentity, win) && sameDirectoryObjectNow(directory, directoryIdentity, win) && files());
   // The durable seed is the publishing authority: it must exist and be exactly
   // this seed, so a route is never published from unproved input.
+  trace.step = "seed-read";
   const durableSeed = await readSeedState(seedPath, seed.launchId, {}, win);
   if (durableSeed.status === "absent") return { status: "refused", reason: "seed-absent" };
   if (durableSeed.status !== "loaded") return { status: "refused", reason: durableSeed.reason };
   if (!sameSeed(durableSeed.value.seed, seed)) return { status: "refused", reason: "seed-mismatch" };
+  trace.step = "route-read";
   const existing = await readRouteState(path, seed.launchId, {}, win);
   if (existing.status === "unavailable") return { status: "refused", reason: existing.reason };
   // A committed route is replaceable only by the same launch authority.
@@ -1164,6 +1386,7 @@ async function writeSerialized(
   // then requires that exact object and those exact bytes to still be in place
   // at the rename, so a candidate replaced after this read refuses instead of
   // being re-published. Any tuple or UUID difference withholds the candidate.
+  trace.step = "route-document";
   let published = route;
   let preserved = false;
   if (preserveWindowsDaemonInbox && win !== undefined && existing.status === "loaded") {
@@ -1188,27 +1411,65 @@ async function writeSerialized(
   if (Buffer.byteLength(body, "utf8") > MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES) {
     return { status: "refused", reason: "oversized" };
   }
-  const staged = await stage(body, path, inOriginalDirectories, hooks, win);
+  // Fence edges 2 and 3 run inside `stage`: immediately before the exclusive
+  // create, and immediately before the body is written into the protected entry.
+  // After the guard's verdict at either edge, the seed and the target (or its
+  // verified absence) are also rechecked callback-free against the exact stamps
+  // loaded above, so code the guard ran cannot change the publishing authority
+  // and still have this call create a staging entry or write route bytes into it.
+  const loadedSeedStamp = durableSeed.value.identity;
+  const loadedTargetStamp = existing.status === "absent" ? null : existing.value.identity;
+  const stagingEdge = (files: () => boolean): "fenced" | "moved" | undefined => fencedEdge(() =>
+    sameFileAtCommit(seedPath, loadedSeedStamp) && sameFileAtCommit(path, loadedTargetStamp) && files());
+  const staged = await stage(body, path, inOriginalDirectories, hooks, win, stagingEdge, trace);
+  // `stage` records its own stopping step.
   if (staged === undefined) return { status: "refused", reason: "unsafe-path" };
+  if (staged === "fenced") return { status: "refused", reason: "publication-fenced" };
   if (staged === "failed") return { status: "failed", reason: "publication-failed" };
   try {
+    trace.step = "commit-directories";
     if (!inOriginalDirectories()) {
       staged.remove();
       return { status: "refused", reason: "unsafe-path" };
     }
-    const seedStamp = await sameEntry(seedPath, durableSeed.value, win);
-    const targetStamp = existing.status === "absent" ? null : await sameEntry(path, existing.value, win);
+    trace.step = "commit-seed-revalidation";
+    const seedStamp = await sameEntry(seedPath, durableSeed.value, win, trace, "commit-seed-revalidation");
+    // The seed read-back's own outcome, kept across the target read-back.
+    const seedStep = trace.step;
+    trace.step = "commit-target-revalidation";
+    const targetStamp = existing.status === "absent" ? null
+      : await sameEntry(path, existing.value, win, trace, "commit-target-revalidation");
     // No await from here to the rename: the entries the comparisons examined
     // must still be exactly what every one of these paths names right now, and
     // the staging entry must still be the inode this call created.
-    if (seedStamp === undefined || targetStamp === undefined
-      || !inOriginalDirectories()
-      || !sameFileAtCommit(staged.path, staged.stamp)
-      || !sameFileAtCommit(seedPath, seedStamp)
-      || !sameFileAtCommit(path, targetStamp)) {
+    // The same comparisons in the same short-circuit order; the first that
+    // fails is named, removes only this call's own staging entry, and refuses.
+    const refuseCommit = (step: NativeClaudeAttachPublicationStep): SerializedWriteResult => {
+      trace.step = step;
       staged.remove();
       return { status: "refused", reason: "unsafe-path" };
+    };
+    if (seedStamp === undefined) return refuseCommit(seedStep);
+    if (targetStamp === undefined) return refuseCommit(trace.step);
+    if (!inOriginalDirectories()) return refuseCommit("commit-recheck-directories");
+    if (!sameFileAtCommit(staged.path, staged.stamp)) return refuseCommit("commit-staging-identity");
+    if (!sameFileAtCommit(seedPath, seedStamp)) return refuseCommit("commit-seed-identity");
+    if (!sameFileAtCommit(path, targetStamp)) return refuseCommit("commit-target-identity");
+    // Fence edge 4 (before commit), after every commit-time identity check and
+    // still with no await before the rename. The guard's verdict is followed by
+    // a callback-free recheck of the directories, the staging entry, the seed,
+    // and the target (or its absence) against the stamps compared above, so
+    // code the guard ran cannot redirect the rename onto a replacement. A
+    // refusal removes only this call's own staging entry (exact stamps, and
+    // only inside the original directories); the seed and any prior route stay.
+    const commit = fencedEdge(() => sameFileAtCommit(staged.path, staged.stamp)
+      && sameFileAtCommit(seedPath, seedStamp) && sameFileAtCommit(path, targetStamp));
+    if (commit !== undefined) {
+      trace.step = commit === "fenced" ? "commit-fence" : "commit-moved";
+      staged.remove();
+      return { status: "refused", reason: commit === "fenced" ? "publication-fenced" : "unsafe-path" };
     }
+    trace.step = "commit-rename";
     renameSync(staged.path, path);
   } catch {
     staged.remove();
@@ -1222,8 +1483,12 @@ async function writeSerialized(
  * Create this call's private staging entry next to `path` and write `body` into
  * it through the descriptor. Returns the staging entry with a `remove()` that
  * unlinks only a file still positively identified as this call's own inside the
- * verified directory, `undefined` when a check refused, or `"failed"` when the
- * write itself failed.
+ * verified directory, `undefined` when a check refused, `"fenced"` when the
+ * caller's publication guard refused before the staging entry was created
+ * (nothing was created) or before the body was written (the empty entry is
+ * removed by its exact stamps), or `"failed"` when the write itself failed.
+ * `fencedEdge` evaluates the guard plus its callback-free identity recheck
+ * (`files` adds the edge's own file identities); seed creation passes none.
  */
 async function stage(
   body: string,
@@ -1231,7 +1496,9 @@ async function stage(
   inOriginalDirectories: () => boolean,
   hooks: NativeClaudeAttachPublicationHooks,
   win: StorageBackend,
-): Promise<Staged | "failed" | undefined> {
+  fencedEdge: (files: () => boolean) => "fenced" | "moved" | undefined = () => undefined,
+  trace: PublicationTrace = { step: "queued" },
+): Promise<Staged | "failed" | "fenced" | undefined> {
   const temporary = `${path}.tmp.${randomUUID()}`;
   let stamp: FileStamp | undefined;
   const unlinkOwn = (exact: boolean): boolean => {
@@ -1259,9 +1526,20 @@ async function stage(
     unlinkOwn(true);
   };
   let file: number | undefined;
+  // A guard refusal (or a callback-free recheck failure) at the body-write edge.
+  let refusal: "fenced" | "moved" | undefined;
   try {
+    trace.step = "before-staging-hook";
     await hooks.beforeStaging?.();
+    trace.step = "staging-directories";
     if (!inOriginalDirectories()) return undefined;
+    // Fence edge 2: after every await before staging, with none before the
+    // create; the directories are rechecked callback-free after the guard.
+    const create = fencedEdge(() => true);
+    if (create !== undefined) trace.step = create === "fenced" ? "staging-create-fence" : "staging-create-moved";
+    if (create === "fenced") return "fenced";
+    if (create === "moved") return undefined;
+    trace.step = "staging-create";
     file = openSync(temporary, "wx", Number(PRIVATE_FILE_MODE));
     try {
       // The identity is recorded from the exclusive-create descriptor itself, so
@@ -1276,6 +1554,7 @@ async function stage(
         // proven a protected private DACL (the policy re-proves the private
         // parent first), and the protected object must still be this
         // descriptor's own object and still empty, BEFORE any byte is written.
+        trace.step = "staging-protection";
         const created = stamp;
         if (created === undefined || !win.protectCreatedFile(temporary)) throw new Error("staging protection refused");
         const protectedStamp = win.descriptorStamp(temporary, file);
@@ -1288,6 +1567,7 @@ async function stage(
         // bound to this exact empty, descriptor-bound stamp (a DACL edit
         // advances the change time), the original directories are rechecked, and
         // the stamp must still be that one, all before any secret byte is written.
+        trace.step = "staging-private-proof";
         const observed = lstatSync(temporary, { bigint: true });
         if (!sameStamp(fileStamp(observed), protectedStamp) || !win.privateFile(temporary, observed)
           || !inOriginalDirectories()) {
@@ -1297,7 +1577,19 @@ async function stage(
         if (settled === undefined || !sameStamp(settled, protectedStamp)) throw new Error("staging changed after its private proof");
         stamp = settled;
       }
+      // Fence edge 3: after the staging permission helpers (DACL protection and
+      // the private-file proof), immediately before the credential-bearing body
+      // is written. After the guard, the directories and this entry's exact
+      // empty stamp are rechecked callback-free. A refusal writes nothing: the
+      // descriptor is closed below and only the exact-owned cleanup runs.
+      const write = fencedEdge(() => stamp !== undefined && sameFileAtCommit(temporary, stamp));
+      if (write !== undefined) {
+        trace.step = write === "fenced" ? "staging-write-fence" : "staging-write-moved";
+        refusal = write;
+        throw new Error("the publication guard refused the staging write");
+      }
       // Written and synced through the descriptor, never the pathname.
+      trace.step = "staging-write";
       await writeStaging(file, body, "utf8");
       await syncStaging(file);
     } finally {
@@ -1310,18 +1602,25 @@ async function stage(
         // remove the file this call owns without adopting a replacement. On
         // Windows the stamp is the pathname's, bound to this descriptor, so it is
         // only refreshed while the name still names this descriptor's object.
-        const settled = win === undefined ? fileStamp(fstatSync(opened, { bigint: true })) : win.descriptorStamp(temporary, opened);
-        if (settled !== undefined) stamp = settled;
+        // After a body-write edge refusal nothing was written by this call, so
+        // the stamp recorded BEFORE the guard ran stays the only cleanup witness:
+        // an entry changed in place by the guard's code is never adopted.
+        if (refusal === undefined) {
+          const settled = win === undefined ? fileStamp(fstatSync(opened, { bigint: true })) : win.descriptorStamp(temporary, opened);
+          if (settled !== undefined) stamp = settled;
+        }
       } catch {
         // An unusable descriptor proves nothing; cleanup then leaves the entry.
       } finally {
         await closeStaging(opened);
       }
     }
+    trace.step = "before-commit-hook";
     await hooks.beforeCommit?.(temporary);
-    const verified = stamp !== undefined && inOriginalDirectories()
-      ? await sameStaging(temporary, stamp, body, win)
-      : undefined;
+    trace.step = "staging-readback-directories";
+    const readable = stamp !== undefined && inOriginalDirectories() ? stamp : undefined;
+    if (readable !== undefined) trace.step = "staging-readback";
+    const verified = readable !== undefined ? await sameStaging(temporary, readable, body, win, trace) : undefined;
     if (verified === undefined) {
       remove();
       return undefined;
@@ -1330,7 +1629,8 @@ async function stage(
   } catch {
     if (file !== undefined) await closeStaging(file).catch(() => undefined);
     remove();
-    return "failed";
+    if (refusal === "fenced") return "fenced";
+    return refusal === "moved" ? undefined : "failed";
   }
 }
 
@@ -1373,11 +1673,10 @@ async function syncVerifiedDirectory(path: string, expected: FileIdentity): Prom
 /** Stamp of this call's staging inode when it still holds exactly `body`. */
 async function sameStaging(
   temporary: string, created: FileStamp, body: string, win: StorageBackend,
+  trace: PublicationTrace,
 ): Promise<FileStamp | undefined> {
   const read = await readPrivateFile(temporary, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, {}, win);
-  return read.status === "read" && sameStamp(read.identity, created)
-    && read.bytes.equals(Buffer.from(body, "utf8"))
-    ? read.identity : undefined;
+  return checkedPublicationReadback(read, created, Buffer.from(body, "utf8"), trace, "staging-readback");
 }
 
 /** The full stamp of one object, as recorded from its own descriptor or lookup. */
@@ -1398,18 +1697,55 @@ function sameStamp(left: FileStamp, right: FileStamp): boolean {
 /** Stamp of `path` when it still names the verified entry with the recorded bytes. */
 async function sameEntry(
   path: string, previous: { identity: FileStamp; bytes: Buffer }, win: StorageBackend,
+  trace: PublicationTrace, phase: PublicationReadbackPhase,
 ): Promise<FileStamp | undefined> {
   const read = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, {}, win);
   // The ORIGINAL full stamp, not merely the inode number: an inode can be reused
   // immediately after an unlink, and the same name can be rewritten with identical
   // bytes, so only the content stamps prove this is the entry that was validated.
-  return read.status === "read" && sameStamp(read.identity, previous.identity)
-    && read.bytes.equals(previous.bytes)
-    ? read.identity : undefined;
+  return checkedPublicationReadback(read, previous.identity, previous.bytes, trace, phase);
+}
+
+/**
+ * The read-back verdict shared by {@link sameStaging} and {@link sameEntry}:
+ * the read's stamp only when it is a read with exactly the verified full stamp
+ * and exactly the verified bytes (the same three conditions, in the same
+ * order). On a failure, records only its fixed label on `trace`.
+ */
+function checkedPublicationReadback(
+  read: PrivateRead, stamp: FileStamp, bytes: Buffer, trace: PublicationTrace, phase: PublicationReadbackPhase,
+): FileStamp | undefined {
+  if (read.status === "absent") trace.step = `${phase}:absent`;
+  else if (read.status === "unavailable") trace.step = `${phase}:reader-${read.reason}`;
+  else if (!sameStamp(read.identity, stamp)) trace.step = `${phase}:stamp`;
+  else if (!read.bytes.equals(bytes)) trace.step = `${phase}:bytes`;
+  else return read.identity;
+  return undefined;
 }
 
 function sameDirectoryNow(path: string, expected: FileIdentity, win: StorageBackend = undefined): boolean {
   const current = verifiedDirectoryIdentity(path, win);
+  return current !== undefined && current.dev === expected.dev && current.ino === expected.ino;
+}
+
+/**
+ * Callback-free identity recheck: `path` still names the directory object
+ * `expected` that an earlier policy-backed proof verified. It runs no
+ * permission policy, hook, or caller code (pathname and handle identity only),
+ * so a publication guard cannot vouch for a directory its own code replaced.
+ */
+function sameDirectoryObjectNow(path: string, expected: FileIdentity, win: StorageBackend): boolean {
+  let current: FileIdentity | undefined;
+  if (win !== undefined) {
+    current = win.directoryObjectNow(path);
+  } else {
+    try {
+      const stats = lstatSync(path, { bigint: true });
+      current = stats.isDirectory() && !stats.isSymbolicLink() ? { dev: stats.dev, ino: stats.ino } : undefined;
+    } catch {
+      current = undefined;
+    }
+  }
   return current !== undefined && current.dev === expected.dev && current.ino === expected.ino;
 }
 
@@ -1763,6 +2099,12 @@ function loadStateDirectoryCreator(): ((target: string) => unknown) | undefined 
 class WindowsAttachStorage {
   readonly #policy: PeerStatePermissionPolicy;
   readonly #proofs = new Set<string>();
+  /**
+   * For each directory, the exact component stamps (ancestors, state root, and
+   * the directory itself) its most recent complete fence accepted, so a later
+   * callback-free recheck can compare protection as well as identity.
+   */
+  readonly #acceptedDirectories = new Map<string, ReadonlyMap<string, string>>();
   /** The state root whose ancestry every later fence re-proves. */
   #stateRoot: string | undefined;
   /** The complete handle identity the state root was first proven with. */
@@ -1871,6 +2213,24 @@ class WindowsAttachStorage {
   }
 
   /**
+   * The object `path` names right now (a non-reparse directory whose pathname
+   * and opened handle are bound to one object), WITHOUT consulting the
+   * permission policy: no helper or caller code runs. Only a recheck of a
+   * directory already proven by {@link directoryIdentity}: its identity, and
+   * the exact protection stamps of every component that proof accepted.
+   * Undefined for a directory never proven, or any changed stamp.
+   */
+  directoryObjectNow(path: string): FileIdentity | undefined {
+    const accepted = this.#acceptedDirectories.get(path);
+    const observed = this.#observeDirectory(path);
+    if (accepted === undefined || observed === undefined || observed.stamp !== accepted.get(path)) return undefined;
+    // Every component the last fence accepted must still carry its exact
+    // stamp: an in-place DACL change on the directory or any ancestor advances
+    // that component's change time, without changing the handle identity.
+    return [...accepted].every(([component, stamp]) => componentStamp(component) === stamp) ? observed.identity : undefined;
+  }
+
+  /**
    * One complete fence. Each step only proves its own object at the moment it
    * runs, so a component accepted early (an ancestor, or the state root) could
    * lose its protection while a later step runs without changing anything that
@@ -1910,6 +2270,7 @@ class WindowsAttachStorage {
       // the same state-root stamp; the walk's own stamp stays in the recheck set.
       if (accepted.get(root) === rootProof.stamp
         && [...accepted].every(([component, stamp]) => componentStamp(component) === stamp)) {
+        this.#acceptedDirectories.set(path, new Map(accepted));
         return identity;
       }
     }

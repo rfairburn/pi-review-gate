@@ -25,6 +25,8 @@ import {
   readNativeClaudeAttachRouteForLaunch,
   readNativeClaudeAttachSeed,
   writeNativeClaudeAttachRoute,
+  writeNativeClaudeAttachRouteWithPublicationFence,
+  type NativeClaudeAttachPublicationHooks,
   type NativeClaudeAttachRoute,
   type NativeClaudeAttachRouteInput,
   type NativeClaudeAttachSeed,
@@ -279,6 +281,22 @@ test("POSIX storage never consults a supplied Windows policy and keeps its exact
     loaded.status === "loaded" ? loaded.route : undefined);
   assert.equal(statSync(routeFile(stateRoot, seed)).mode & 0o777, 0o600);
   assert.deepEqual(calls, [], "the Windows policy was never consulted");
+});
+
+test("the publication-fenced write is Windows-only: POSIX storage refuses it without consulting the fence or writing", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const seed = await createdSeed(stateRoot);
+  const calls: string[] = [];
+  let consulted = 0;
+  for (const options of [undefined, { windowsPermissions: untouchablePolicy(calls) }]) {
+    assert.deepEqual(await writeNativeClaudeAttachRouteWithPublicationFence(stateRoot, seed, routeInput(),
+      () => { consulted += 1; return true; }, {}, options), { status: "refused", reason: "unsupported-platform" });
+  }
+  assert.equal(consulted, 0, "the fence was never consulted");
+  assert.deepEqual(calls, [], "the Windows policy was never consulted");
+  assert.equal(existsSync(routeFile(stateRoot, seed)), false, "nothing was written");
+  // The ordinary POSIX publication is unchanged.
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput()), { status: "published", revision: 1 });
 });
 
 test("POSIX storage refuses the separate Windows daemon inbox family and keeps its documents unchanged", async (t) => {
@@ -809,6 +827,119 @@ test("a byte-identical replacement of the staging file is never committed", asyn
   assert.deepEqual(storeEntries(stateRoot).filter((name) => !name.includes(".tmp.")), before);
   // A normal publication still works afterwards.
   assert.equal((await createNativeClaudeAttachSeed(stateRoot)).status, "created");
+});
+
+test("the refused-step diagnostic names the stopping step only after a write settles, and never changes its result", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const seed = await createdSeed(stateRoot);
+  const steps: string[] = [];
+  const onRefused = (step: string): void => { steps.push(step); };
+  // A publication reports nothing.
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), { onRefused }),
+    { status: "published", revision: 1 });
+  assert.equal(steps.length, 0, "a publication reports no step");
+  const path = routeFile(stateRoot, seed);
+  const committed = readFileSync(path);
+
+  // A staging entry replaced before commit fails the staging read-back; the
+  // diagnostic is called once, after the call's own outcome is decided.
+  let replacement: Buffer | undefined;
+  let reportedBeforeSettled = false;
+  let settled = false;
+  const pending = writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-2" }), {
+    beforeCommit: (staged) => { replacement = replaceIdenticalBytes(staged); },
+    onRefused: (step) => { steps.push(step); reportedBeforeSettled = settled === false; },
+  });
+  assert.deepEqual(await pending.finally(() => { settled = true; }), { status: "refused", reason: "unsafe-path" });
+  assert.deepEqual(steps, ["staging-readback:stamp"]);
+  assert.equal(reportedBeforeSettled, true, "reported as part of the write, never later");
+  assert.equal(readFileSync(path).equals(committed), true);
+  const residue = stagingResidue(stateRoot);
+  assert.equal(residue.length, 1);
+  assert.equal(readFileSync(join(storeDir(stateRoot), residue[0]!)).equals(replacement!), true);
+  unlinkSync(join(storeDir(stateRoot), residue[0]!));
+
+  // A throwing test hook fails the write at that hook, its own staging removed.
+  steps.length = 0;
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-3" }), {
+    beforeCommit: () => { throw new Error("synthetic hook failure"); },
+    onRefused,
+  }), { status: "failed", reason: "publication-failed" });
+  assert.deepEqual(steps, ["before-commit-hook"]);
+  assert.deepEqual(stagingResidue(stateRoot), []);
+
+  // A throwing diagnostic changes nothing.
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-4" }), {
+    beforeStaging: () => { throw new Error("synthetic hook failure"); },
+    onRefused: () => { throw new Error("synthetic diagnostic failure"); },
+  }), { status: "failed", reason: "publication-failed" });
+  assert.equal(readFileSync(path).equals(committed), true);
+  assertEntries(stateRoot, [`${seed.launchId}.seed.json`, `${seed.launchId}.json`]);
+});
+
+test("a hostile refused-step diagnostic never changes a promised result and never holds the route queue", { timeout: 30_000 }, async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const seed = await createdSeed(stateRoot);
+  // Every way of reaching `onRefused` other than an own data property: a
+  // throwing accessor, an inherited function, and a proxy whose descriptor and
+  // `onRefused` reads throw. None is ever read as a value or called.
+  let hostileReads = 0;
+  const inherited: string[] = [];
+  const failBeforeStaging = (): never => { throw new Error("synthetic hook failure"); };
+  const accessor = (extra: NativeClaudeAttachPublicationHooks = {}): NativeClaudeAttachPublicationHooks =>
+    Object.defineProperty({ ...extra }, "onRefused", {
+      enumerable: true,
+      get: () => { hostileReads += 1; throw new Error("synthetic diagnostic getter failure"); },
+    });
+  const prototypeOnly = Object.assign(
+    Object.create({ onRefused: (step: string): void => { inherited.push(step); } }) as NativeClaudeAttachPublicationHooks,
+    { beforeStaging: failBeforeStaging },
+  );
+  const proxied = new Proxy<NativeClaudeAttachPublicationHooks>({ beforeStaging: failBeforeStaging }, {
+    getOwnPropertyDescriptor: () => { throw new Error("synthetic descriptor failure"); },
+    get: (target, key, receiver) => {
+      if (key === "onRefused") {
+        hostileReads += 1;
+        throw new Error("synthetic diagnostic getter failure");
+      }
+      return Reflect.get(target, key, receiver) as unknown;
+    },
+  });
+
+  // A publication never looks for a diagnostic.
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), accessor()),
+    { status: "published", revision: 1 });
+  assert.equal(hostileReads, 0, "a publication never reads the diagnostic");
+  const path = routeFile(stateRoot, seed);
+
+  // Non-publications queued ahead of an ordinary same-route write: each keeps
+  // its own promised result, and the later write still gets its turn and
+  // publishes. The first is a store refusal: a valid-shaped seed for the same
+  // launch (so the same route queue) whose secret does not match the durable one.
+  const mismatched: NativeClaudeAttachSeed = { ...seed, secret: "f".repeat(64) };
+  const refusal = writeNativeClaudeAttachRoute(stateRoot, mismatched, routeInput({ slotId: "slot-2" }), accessor());
+  const failures = [
+    writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-2" }), accessor({ beforeStaging: failBeforeStaging })),
+    writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-3" }), prototypeOnly),
+    writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-4" }), proxied),
+  ];
+  const next = writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-5" }));
+  assert.deepEqual(await refusal, { status: "refused", reason: "seed-mismatch" });
+  for (const failed of failures) assert.deepEqual(await failed, { status: "failed", reason: "publication-failed" });
+  assert.deepEqual(await next, { status: "published", revision: 2 });
+  assert.equal(hostileReads, 0, "a hostile diagnostic is never read");
+  assert.deepEqual(inherited, [], "an inherited diagnostic is never called");
+  assert.equal((await readNativeClaudeAttachRoute(seedFile(stateRoot, seed)))?.slotId, "slot-5");
+  assert.equal(existsSync(path), true);
+  assertEntries(stateRoot, [`${seed.launchId}.seed.json`, `${seed.launchId}.json`]);
+
+  // An own data-property diagnostic is still reported directly, once.
+  const steps: string[] = [];
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ slotId: "slot-6" }), {
+    beforeStaging: failBeforeStaging,
+    onRefused: (step) => { steps.push(step); },
+  }), { status: "failed", reason: "publication-failed" });
+  assert.deepEqual(steps, ["before-staging-hook"]);
 });
 
 test("a staging entry whose stamps change without its bytes is never committed", async (t) => {

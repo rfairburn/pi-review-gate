@@ -1,7 +1,8 @@
 import { constants as fsConstants, lstatSync, realpathSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { open, readlink, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, win32 as windowsPath } from "node:path";
+import { types as utilTypes } from "node:util";
 import {
   assertSingleExecutableName,
   containsControlCharacter,
@@ -32,6 +33,8 @@ import { buildNativeClaudeAttachInvocation, resolveNativeClaudeDaemonAttach } fr
 import {
   createNativeClaudeAttachSeed, isNativeClaudeAttachRouteForTarget, nativeClaudeAttachProtectionSupport,
   nativeClaudeAttachSeedPath, readNativeClaudeAttachRouteForLaunch, readNativeClaudeAttachSeed, writeNativeClaudeAttachRoute,
+  writeNativeClaudeAttachRouteWithPublicationFence,
+  type NativeClaudeAttachPublicationFence,
   type NativeClaudeAttachSeed, type NativeClaudeAttachRouteInput, type NativeClaudeAttachRouteWriteResult,
   type NativeClaudeAttachSeedCreateResult, type NativeClaudeAttachStorageOptions,
 } from "./native-claude-attach-routing-store";
@@ -101,6 +104,14 @@ import {
 } from "./session-backend";
 import { isValidRenameName, MAX_SESSION_SPAWN_TITLE_BYTES } from "./protocol";
 import { isValidRosterWorkspace } from "./roster-store";
+import {
+  WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX,
+  releaseWindowsLaunchArtifactProofLease,
+  verifyWindowsLaunchArtifactProof,
+  type WindowsLaunchArtifactLane,
+  type WindowsLaunchArtifactLease,
+  type WindowsLaunchArtifactProof,
+} from "./native-windows-launch-artifact-lease";
 
 /**
  * Native interactive CLI launch descriptors (issue #277, launch-adapter slice).
@@ -823,27 +834,62 @@ export interface NativeCliLauncherOptions {
  * 3. The status/observer hooks, the review lane when its bootstrap was supplied,
  *    and the MCP relay definition are prepared with exactly that locator through
  *    the landed carrier seams, so none of them carries an inline credential and
- *    no bootstrap marker enters the child environment. The hook and review
- *    lanes must also report that they staged under the caller-proved state root
- *    (`windowsProtectedArtifactParent`).
+ *    no bootstrap marker enters the child environment. Each of these marked
+ *    lanes — and only these: no unmarked or POSIX launch — is also handed the
+ *    caller's state root as its explicit `windowsProtectedArtifactStateRoot`
+ *    (and no artifact parent), so it stages its one artifact through the
+ *    opaque Windows launch-artifact lease. Each must hand back that lease and
+ *    its opaque proof (`windowsProtectedArtifact: { lease, proof }`, own data
+ *    properties only), and the proof must verify through
+ *    `verifyWindowsLaunchArtifactProof` for the lane's own lease lane, that
+ *    exact state root, and the validated argv snapshot the descriptor is
+ *    composed from; the lease root captured with the lane's cleanup at
+ *    acquisition must be exactly that lease's directory, directly under the
+ *    state root, holding the proved operand. No string a lane reports stands
+ *    in for the proof. Cleanup authority is bound to that verified lease: its
+ *    own `release` runs in the rollback and in the handed-off cleanup, and a
+ *    lane cleanup result is handed back only when it matches that lease's
+ *    receipt. Marked lanes are handed a private frozen empty base argv, and
+ *    the descriptor is composed only from it and the proved operands.
  * 4. Once the argv is rendered, and only while the executable still matches
- *    the probe's no-follow fingerprint, the initial route — exact fresh provider
- *    UUID, canonical workspace, slot, and the exact bootstraps the prepared
- *    lanes will read — is published; that same UUID is the launch's
- *    `--session-id`. The fingerprint is rechecked again just before return.
+ *    the probe's no-follow fingerprint and every captured lane proof verifies
+ *    again, the initial route — exact fresh provider UUID, canonical
+ *    workspace, slot, and the exact bootstraps the prepared lanes will read —
+ *    is published; that same UUID is the launch's `--session-id`. That proof
+ *    pass and then the fingerprint (the initial write's fence) run before the
+ *    store call and again INSIDE the store's serialized write: after its queue
+ *    turn and immediately before each storage mutation it makes (store
+ *    directory, staging entry, the credential-bearing body write after the
+ *    staging permission helpers, commit), each verdict followed by the
+ *    store's callback-free identity recheck, so a proof revoked or an image
+ *    changed during the store's own asynchronous steps or permission helpers
+ *    refuses before that mutation.
+ *    Every lane proof and then the fingerprint are rechecked again,
+ *    synchronously, immediately before return. At every one of these
+ *    boundaries the image fence runs LAST, after the proof pass. Each pass is
+ *    sequential per boundary, not one jointly held fence (see the final
+ *    dispatch prerequisite below); later hosted republications are unfenced.
  *
  * Any shortfall — a missing or malformed bootstrap, a split broker generation,
  * an ineligible or unprovable target, an unsettled probe, a refused seed, a
  * lane that declines, returns a malformed outcome, carries an inline marker
  * (the marked lanes' environments are validated empty and NEVER applied to the
- * child, not even ahead of validation), or lacks the protected-staging proof,
- * an MCP relay that is not the route-only `claude-mcp-config` / `claude-tui`
- * definition (a lease reporting a `bootstrapFile` is an inline credential), a
+ * child, not even ahead of validation), or lacks a lease proof that verifies
+ * as above (a reported string, a forged, swapped, rebound, released, or
+ * expired proof, or an accessor in its place), an MCP relay that is not the
+ * route-only `claude-mcp-config` / `claude-tui` definition (a lease reporting
+ * a `bootstrapFile` is an inline credential), a lane proof that stops
+ * verifying before publication or before return, a
  * changed executable, a refused publication, or an exception inside any of
  * these checks — refuses the WHOLE attempt through ONE closed rollback: every
- * lease the attempt acquired is released once, the seed and any initial route
- * still bound to it are released through exactly one store-owned abort, and the
- * unmarked launch is never started in its place. A saved-route resume
+ * lease the attempt acquired is released once (a proved lane through its exact
+ * proof/lease registry entry, any other through the cleanup callable captured
+ * at acquisition), exactly one store-owned abort is requested for the seed and
+ * any initial route still bound to it, and the unmarked launch is never
+ * started in its place. That abort's answer is the store's: when it cannot
+ * release them (`"retained"`), a route already committed before a later
+ * refusal (for example the pre-return proof pass) stays under the store's own
+ * protection; nothing here deletes it by pathname. A saved-route resume
  * (`launchId` or `resumeConversationId`) is refused, not attempted: this option
  * creates and attaches nothing.
  *
@@ -852,14 +898,41 @@ export interface NativeCliLauncherOptions {
  * pre-spawn abort of exactly the saved seed, and the irreversible handoff that
  * disarms it once the child owns the route.
  *
- * Two prerequisites are deliberately NOT supplied by this module and keep the
- * option fail-closed until they land in their own modules: the attach-route
- * store's owned abort (`NativeCliWindowsClaudeAttachRouteStore.abortLaunch`;
- * without it the launcher is refused at construction, so no unreleasable seed is
- * ever created), and Windows hook/review preparations that stage under the
- * supplied artifact parent with the existing Windows protection proof and report
- * it (without that every marked attempt declines and is aborted). The caller's
- * final pre-spawn image check is likewise host-integration work.
+ * Prerequisites deliberately NOT supplied by this module:
+ *
+ * - The attach-route store's owned abort
+ *   (`NativeCliWindowsClaudeAttachRouteStore.abortLaunch`). Without it the
+ *   launcher is refused at construction, so no unreleasable seed is ever
+ *   created; the production store does not provide it yet.
+ * - A FINAL DISPATCH VERIFIER in the host that spawns the descriptor. This
+ *   module's last proof check runs synchronously right before the descriptor
+ *   is returned; it cannot see the asynchronous gap between that return and
+ *   the caller's spawn, in which a lease can expire (its own TTL), be
+ *   released, or lose its protection. A marked descriptor therefore never
+ *   claims its lane artifacts still prove at spawn: it carries each lane's
+ *   lease and proof (`windowsProtectedArtifact`) so the spawning host can, and
+ *   must, call `verifyWindowsLaunchArtifactProof` for each enabled lane
+ *   (lanes `native-hook-observer`, `native-review-hook`, `native-mcp-config`;
+ *   the request's state root; that lane's `args`) immediately before spawning,
+ *   together with its own final pre-spawn image check, and treat any failure
+ *   as a confirmed pre-spawn refusal (`abort()`, then release the lane leases).
+ *   These proofs are sequential, not one joint held fence: a later helper
+ *   can invalidate or outlast a prior lane verdict even within a pass. Host
+ *   activation needs to close that gap as well as the return-to-spawn gap.
+ *
+ * - A MEASURED COST before the option is enabled anywhere. Each lane proof is
+ *   verified up to seven times by the launcher (lane check, before the
+ *   publication call, at each of the production store's four fenced storage
+ *   edges, before return), and each production verification re-proves the state
+ *   root's ancestry and every lease entry synchronously through the Windows
+ *   permission helper. Those checks are fail-closed (a concurrent change under
+ *   the same state root can refuse an attempt), and their blocking time has
+ *   not been measured.
+ *
+ * Lane lease release is retention, not deletion: the lease deletes nothing,
+ * so a lane's cleanup releases the lease (revoking its proof) and reports
+ * every retained entry as preserved. The pre-spawn abort releases only the
+ * seed and its route through the store; neither removes a native artifact.
  */
 export interface NativeCliWindowsClaudeAttachRouteOption {
   /**
@@ -879,11 +952,26 @@ export interface NativeCliWindowsClaudeAttachRouteOption {
 export interface NativeCliWindowsClaudeAttachRouteStore {
   seedPath(stateRoot: string, launchId: string): string | undefined;
   createSeed(stateRoot: string, storage: NativeClaudeAttachStorageOptions): Promise<NativeClaudeAttachSeedCreateResult>;
+  /**
+   * Publish one route. `fence` is passed ONLY for a marked attempt's initial
+   * publication (every later hosted republication omits it). A store handed a
+   * fence must evaluate it inside its serialized write, immediately before each
+   * storage mutation (the store directory, the staging entry, the body write,
+   * and the commit), must not mutate after any verdict other than `true`, and
+   * must recheck what it verified without running caller code after each
+   * verdict; the production store does so through
+   * `writeNativeClaudeAttachRouteWithPublicationFence`, which honors the fence
+   * only by claiming this launcher's private registration of exactly this
+   * initial write (see {@link claimInitialWindowsRouteFence}).
+   * The launcher still checks the same fence before calling and refuses the
+   * attempt whenever any evaluation refused, whatever the store answers.
+   */
   writeRoute(
     stateRoot: string,
     seed: NativeClaudeAttachSeed,
     input: NativeClaudeAttachRouteInput,
     storage: NativeClaudeAttachStorageOptions,
+    fence?: NativeClaudeAttachPublicationFence,
   ): Promise<NativeClaudeAttachRouteWriteResult>;
   /**
    * PREREQUISITE (store-owned abort): release ONE refused (or, through the
@@ -904,12 +992,51 @@ export interface NativeCliWindowsClaudeAttachRouteStore {
   ): Promise<"released" | "retained">;
 }
 
-/** Production store writes: the store's own exports, never with publication hooks. */
+/**
+ * #912 Windows: the marked launcher's private registrations of each initial
+ * route write's fence, keyed by that exact fence and bound to the exact state
+ * root, seed object, and route input object of that one write. Only the marked
+ * hosted route registers here (right before its initial store call, removed
+ * again when the call settles); nothing else can add an entry.
+ */
+const initialWindowsRouteFences = new WeakMap<NativeClaudeAttachPublicationFence, {
+  readonly stateRoot: string;
+  readonly seed: NativeClaudeAttachSeed;
+  readonly input: NativeClaudeAttachRouteInput;
+}>();
+
+/**
+ * #912 Windows: claim, ONCE, the fence this launcher registered for exactly
+ * this initial write. Answers the fence only when `fence` is that registered
+ * callable and `stateRoot`, `seed`, and `input` are the very values it was
+ * registered with, and then consumes that registration.
+ * Anything else answers `undefined` without invoking `fence`. The attach-route
+ * store calls this from its fenced write, so a caller-chosen callback can never
+ * be activated inside the store.
+ */
+export function claimInitialWindowsRouteFence(
+  fence: unknown, stateRoot: string, seed: NativeClaudeAttachSeed, input: NativeClaudeAttachRouteInput,
+): NativeClaudeAttachPublicationFence | undefined {
+  if (typeof fence !== "function") return undefined;
+  const callable = fence as NativeClaudeAttachPublicationFence;
+  const write = initialWindowsRouteFences.get(callable);
+  if (write === undefined || write.stateRoot !== stateRoot || write.seed !== seed || write.input !== input) return undefined;
+  initialWindowsRouteFences.delete(callable);
+  return callable;
+}
+
+/**
+ * Production store writes: the store's own exports, never with publication
+ * hooks. Only the initial marked publication carries a fence, and it goes
+ * through the store's fenced write; every other publication is the ordinary one.
+ */
 const WINDOWS_CLAUDE_ATTACH_ROUTE_STORE: NativeCliWindowsClaudeAttachRouteStore = Object.freeze({
   seedPath: (stateRoot: string, launchId: string) => nativeClaudeAttachSeedPath(stateRoot, launchId),
   createSeed: (stateRoot: string, storage: NativeClaudeAttachStorageOptions) => createNativeClaudeAttachSeed(stateRoot, {}, storage),
   writeRoute: (stateRoot: string, seed: NativeClaudeAttachSeed, input: NativeClaudeAttachRouteInput,
-    storage: NativeClaudeAttachStorageOptions) => writeNativeClaudeAttachRoute(stateRoot, seed, input, {}, storage),
+    storage: NativeClaudeAttachStorageOptions, fence?: NativeClaudeAttachPublicationFence) => (fence === undefined
+    ? writeNativeClaudeAttachRoute(stateRoot, seed, input, {}, storage)
+    : writeNativeClaudeAttachRouteWithPublicationFence(stateRoot, seed, input, fence, {}, storage)),
 });
 
 /**
@@ -919,6 +1046,14 @@ const WINDOWS_CLAUDE_ATTACH_ROUTE_STORE: NativeCliWindowsClaudeAttachRouteStore 
  * floor the Windows borrowed inbox and daemon inventory already pin.
  */
 const WINDOWS_CLAUDE_ATTACH_ROUTE_MIN_CLI_VERSION = CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION;
+
+/**
+ * #912 Windows: the private, frozen base argv of every marked launch (the plain
+ * default Claude target carries no configured args). Marked preparations are
+ * handed it, and the descriptor is composed from it, so no array a preparation
+ * could retain and mutate ever reaches the descriptor.
+ */
+const MARKED_WINDOWS_BASE_ARGV: readonly string[] = Object.freeze([]);
 
 /** One fixed refusal of a marked Windows attempt; it never carries a path, id, or credential. */
 function refuseWindowsAttachRoute(reason: string): Error {
@@ -954,7 +1089,9 @@ function refuseWindowsAttachRoute(reason: string): Error {
  * abort keeps it refused at construction): a host that discards a marked
  * descriptor without spawning it, receives it late (after the request it
  * answered was cancelled or superseded), or fails its own final pre-spawn
- * image check with the child CONFIRMED never created must call `abort()` and,
+ * image check or final dispatch verification of the lane proofs (see
+ * NativeCliWindowsClaudeAttachRouteOption) with the child CONFIRMED never
+ * created must call `abort()` and,
  * separately, release the lane leases. A spawn that was attempted but whose
  * outcome is unconfirmed is NOT a pre-spawn state: the child may already own
  * the route, so `abort()` is not a safe rollback there. A confirmed child
@@ -967,8 +1104,8 @@ export interface NativeCliWindowsClaudeAttachRouteStaging {
 
 /**
  * #912 Windows: one lease a marked attempt acquired, with the cleanup callable
- * captured ONCE at acquisition. Rollback invokes exactly this callable on this
- * receiver and never re-reads the outcome or the lease.
+ * captured ONCE at acquisition for rollback of an unproved lane. A proved lane
+ * is released only through its authenticated lease record.
  */
 interface WindowsMarkedLease {
   readonly lease: object;
@@ -983,22 +1120,81 @@ interface WindowsMarkedLease {
 
 /**
  * #912 Windows: the lease a successful marked descriptor hands its caller in
- * place of the preparation's live lease: the root and cleanup captured at
- * acquisition, so the caller's separate release invokes exactly the callable
- * the rollback would have used, on its original receiver, without re-reading
- * the preparation's lease.
+ * place of the preparation's live lease: the exact proved root and a cleanup
+ * operation that releases the registered lease and reports its retention.
  */
 type NativeHookArtifactCleanupResult = Awaited<ReturnType<Extract<NativeHookLaunchOutcome, { observation: "prepared" }>["lease"]["cleanup"]>>;
 type NativeReviewHookArtifactCleanupResult = Awaited<ReturnType<Extract<NativeReviewHookLaunchOutcome, { review: "prepared" }>["lease"]["cleanup"]>>;
 type NativeMcpArtifactCleanupResult = Awaited<ReturnType<Extract<NativeMcpLaunchOutcome, { mcp: "prepared" }>["lease"]["cleanup"]>>;
 
-function handOffWindowsMarkedLease<Result, Root extends string | null>(
-  owned: WindowsMarkedLease,
-  root: Root,
-): { readonly root: Root; cleanup(): Promise<Result> } {
+function handOffWindowsMarkedLease<Result>(
+  proved: WindowsMarkedProof,
+): { readonly root: string; cleanup(): Promise<Result> } {
   return Object.freeze({
-    root,
-    cleanup: async (): Promise<Result> => await Reflect.apply(owned.cleanup, owned.lease, []) as Result,
+    root: proved.root,
+    cleanup: async (): Promise<Result> => windowsMarkedCleanupFromReceipt(proved, releaseVerifiedWindowsLease(proved)) as Result,
+  });
+}
+
+/** The exact registered lease's release receipt; never invokes an untrusted callback or method. */
+function releaseVerifiedWindowsLease(proved: WindowsMarkedProof): object | undefined {
+  try {
+    const receipt = releaseWindowsLaunchArtifactProofLease(proved.proof, proved.lease);
+    return plainObject(receipt);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A dense frozen copy of an own-data string array (no proxy, no accessor), or `undefined`. Never throws. */
+function ownStringArray(value: unknown): readonly string[] | undefined {
+  return snapshotLaneArgv(value);
+}
+
+/**
+ * The cleanup result one verified lease's release receipt implies, in the
+ * lane's own shape (the shape its producer reports): the observer and review
+ * lanes report `removed` and every not-absent entry as `preserved`, with the
+ * receipt itself; the relay reports nothing `removed`, confirmed-missing
+ * entries as `absent`, and everything else as `preserved`. Without a usable
+ * receipt the whole lease directory is preserved. Never throws.
+ */
+function windowsMarkedCleanupFromReceipt(proved: WindowsMarkedProof, receipt: object | undefined): object {
+  const root = proved.root;
+  const absolute = (entry: string): string => (entry === "." ? root : windowsPath.join(root, entry));
+  const entries: { readonly entry: string; readonly absent: boolean }[] = [];
+  let removed: readonly string[] = [];
+  let usable = receipt !== undefined;
+  try {
+    const listed: unknown = ownDataValue(receipt, "entries");
+    const named = ownStringArray(ownDataValue(receipt, "removed"));
+    if (!Array.isArray(listed) || utilTypes.isProxy(listed) || named === undefined) usable = false;
+    else {
+      removed = named;
+      for (let index = 0; index < listed.length && usable; index += 1) {
+        const item = ownDataValue(listed, String(index));
+        const entry = ownDataValue(item, "entry");
+        const state = ownDataValue(item, "state");
+        if (typeof entry !== "string" || typeof state !== "string") usable = false;
+        else entries.push({ entry, absent: state === "absent" });
+      }
+    }
+  } catch {
+    usable = false;
+  }
+  if (proved.lane === "native-mcp-config") {
+    if (!usable) return Object.freeze({ removed: Object.freeze([]), absent: Object.freeze([]), preserved: Object.freeze([root]) });
+    return Object.freeze({
+      removed: Object.freeze([]),
+      absent: Object.freeze(entries.filter((item) => item.absent).map((item) => absolute(item.entry))),
+      preserved: Object.freeze(entries.filter((item) => !item.absent).map((item) => absolute(item.entry))),
+    });
+  }
+  if (!usable) return Object.freeze({ removed: Object.freeze([]), preserved: Object.freeze([root]) });
+  return Object.freeze({
+    removed: Object.freeze(removed.map(absolute)),
+    preserved: Object.freeze(entries.filter((item) => !item.absent).map((item) => absolute(item.entry))),
+    windowsProtectedArtifactReceipt: receipt,
   });
 }
 
@@ -1014,6 +1210,11 @@ interface WindowsMarkedAttempt {
   readonly leases: WindowsMarkedLease[];
   /** Leases already released by the rollback, so each is released once. */
   readonly released: WeakSet<object>;
+  /**
+   * The VERIFIED opaque lane leases (one per proved lane), so the rollback
+   * releases each exact lease itself, not only through the lane cleanup.
+   */
+  readonly verified: WindowsMarkedProof[];
   /** The one store-owned abort of `seed`, latched before the store is called (shared by every caller). */
   abort?: Promise<"released" | "retained">;
   /** Set by the staging handoff: the child owns the route, so no abort may run. */
@@ -1023,7 +1224,7 @@ interface WindowsMarkedAttempt {
 }
 
 function newWindowsMarkedAttempt(): WindowsMarkedAttempt {
-  return { leases: [], released: new WeakSet<object>(), committed: false, pendingRouteWrites: new Set<Promise<boolean>>() };
+  return { leases: [], released: new WeakSet<object>(), verified: [], committed: false, pendingRouteWrites: new Set<Promise<boolean>>() };
 }
 
 /**
@@ -1053,7 +1254,7 @@ function captureWindowsMarkedLease(outcome: unknown): WindowsMarkedLease | undef
     // be read never costs the attempt the callable it needs for rollback.
     let root: string | null | undefined;
     try {
-      const value: unknown = (lease as { root?: unknown }).root;
+      const value = ownDataValue(lease, "root");
       root = typeof value === "string" || value === null ? value : undefined;
     } catch {
       root = undefined;
@@ -1096,18 +1297,21 @@ function isEmptyLaneEnvironment(value: unknown): boolean {
 }
 
 /**
- * A dense, frozen snapshot of an untrusted argv fragment: a real array whose
- * every index is an own string, each read exactly once. `undefined` for a
- * sparse array, a non-string entry, or a read that throws. Never throws.
+ * A dense, frozen snapshot of an untrusted argv fragment: a real, non-proxy
+ * array whose every index is an own DATA property holding a string, each read
+ * exactly once through its descriptor (an accessor is never invoked).
+ * `undefined` for a proxy, a sparse array, an accessor or non-string entry, or
+ * a read that throws. Never throws.
  */
 function snapshotLaneArgv(value: unknown): readonly string[] | undefined {
   try {
-    if (!Array.isArray(value)) return undefined;
+    if (!Array.isArray(value) || utilTypes.isProxy(value)) return undefined;
     const length = value.length;
     const copy: string[] = [];
     for (let index = 0; index < length; index += 1) {
-      if (!Object.prototype.hasOwnProperty.call(value, index)) return undefined;
-      const entry: unknown = value[index];
+      const descriptor = Object.getOwnPropertyDescriptor(value, index);
+      if (descriptor === undefined || !Object.hasOwn(descriptor, "value")) return undefined;
+      const entry: unknown = descriptor.value;
       if (typeof entry !== "string") return undefined;
       copy.push(entry);
     }
@@ -1140,37 +1344,166 @@ function isMarkedWindowsLaneArgv(route: string, argv: readonly string[]): boolea
 }
 
 /**
+ * #912 Windows: ONE marked lane's proved Windows launch artifact, recorded
+ * once at its lane check and frozen: the exact lease object and opaque proof
+ * the preparation handed back, the lease lane, and the validated argv
+ * snapshot the proof verified for (and the descriptor is composed from).
+ * Every later check re-verifies from this record; nothing is re-read from the
+ * outcome, and no earlier verdict is reused.
+ */
+interface WindowsMarkedProof {
+  readonly lane: WindowsLaunchArtifactLane;
+  readonly lease: WindowsLaunchArtifactLease;
+  readonly proof: WindowsLaunchArtifactProof;
+  readonly operand: readonly string[];
+  /** The lease directory (directly under the state root) holding the proved artifact. */
+  readonly root: string;
+  /** The acquisition record whose own-data root matched the proved operand. */
+  readonly owned: WindowsMarkedLease;
+}
+
+/**
+ * The value of one OWN DATA property of a non-proxy object: `undefined` for a
+ * proxy, a missing or inherited property, or an accessor (which is never
+ * invoked). Never throws.
+ */
+function ownDataValue(holder: unknown, key: string): unknown {
+  try {
+    if (holder === null || typeof holder !== "object" || utilTypes.isProxy(holder)) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(holder, key);
+    return descriptor !== undefined && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A non-proxy object, or `undefined`. Never throws. */
+function plainObject(value: unknown): object | undefined {
+  return value !== null && typeof value === "object" && !utilTypes.isProxy(value) ? value : undefined;
+}
+
+/**
+ * Verify one marked lane proof, freshly, for exactly `lane`, `stateRoot`, and
+ * `operand`, through the lease module's own `verifyWindowsLaunchArtifactProof`
+ * (always that verifier; there is no substitute). The expectation is a frozen
+ * object with a fresh frozen copy of the operand, so nothing can alter what a
+ * later check compares. Only an answer whose own data `ok` is exactly `true`
+ * proves. Never throws.
+ */
+function verifyWindowsMarkedProof(
+  record: Pick<WindowsMarkedProof, "lane" | "operand"> & { readonly lease: object; readonly proof: object },
+  stateRoot: string,
+): boolean {
+  try {
+    const answer: unknown = verifyWindowsLaunchArtifactProof(record.proof, Object.freeze({
+      lease: record.lease as WindowsLaunchArtifactLease,
+      lane: record.lane,
+      stateRoot,
+      operand: Object.freeze([...record.operand]),
+    }));
+    return ownDataValue(answer, "ok") === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The one artifact path a marked lane's validated argv names (its separate or attached operand). */
+function markedWindowsLaneArtifactPath(operand: readonly string[]): string | undefined {
+  if (operand.length === 2) return operand[1];
+  const prefix = `${CLAUDE_MCP_CONFIG_OPTION}=`;
+  return operand.length === 1 && operand[0]!.startsWith(prefix) ? operand[0]!.slice(prefix.length) : undefined;
+}
+
+/**
+ * Prove one marked lane's protected artifact: the outcome's own data
+ * `windowsProtectedArtifact` must hold own data `lease` and `proof` objects
+ * (no proxy, no accessor is ever invoked), and the proof must verify for the
+ * lane, `stateRoot`, and the validated argv snapshot `operand`. The captured
+ * cleanup lease's root (read once at acquisition) must then correspond
+ * exactly: it is the directory directly under `stateRoot`, named as a lease
+ * directory, that directly holds the proved artifact path. Returns the frozen
+ * record every later re-verification uses, or `undefined`. Never throws.
+ *
+ * Cleanup authority is bound to the exact proof/lease pair, not the root
+ * string or any callable supplied by the lane. Outcomes refused before proof
+ * admission retain their existing captured cleanup where available.
+ */
+function proveWindowsMarkedArtifact(
+  outcome: object,
+  lane: WindowsLaunchArtifactLane,
+  stateRoot: string,
+  operand: readonly string[],
+  owned: WindowsMarkedLease,
+): WindowsMarkedProof | undefined {
+  try {
+    const held = plainObject(ownDataValue(outcome, "windowsProtectedArtifact"));
+    const lease = plainObject(ownDataValue(held, "lease"));
+    const proof = plainObject(ownDataValue(held, "proof"));
+    if (lease === undefined || proof === undefined) return undefined;
+    const frozenOperand = Object.freeze([...operand]);
+    if (!verifyWindowsMarkedProof({ lane, lease, proof, operand: frozenOperand }, stateRoot)) return undefined;
+    // The proved operand is the lease's own (the verifier compared it), so its
+    // artifact path names the lease directory the captured cleanup must own.
+    const artifactPath = markedWindowsLaneArtifactPath(frozenOperand);
+    const root = owned.root;
+    if (artifactPath === undefined || typeof root !== "string" || windowsPath.dirname(artifactPath) !== root
+      || windowsPath.dirname(root) !== stateRoot || !windowsPath.basename(root).startsWith(WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX)
+      || windowsPath.join(stateRoot, windowsPath.basename(root)) !== root) {
+      return undefined;
+    }
+    return Object.freeze({
+      lane,
+      lease: lease as WindowsLaunchArtifactLease,
+      proof: proof as WindowsLaunchArtifactProof,
+      operand: frozenOperand,
+      root,
+      owned,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The marked observer's or review lane's outcome checks, run BEFORE anything of
  * the outcome reaches the child: a prepared Claude outcome on an allowed route,
  * with that route's exact argv shape, an acquired lease (`lease`, captured at
  * acquisition), and an EMPTY environment (the route is the lane's only
  * credential source). Returns the validated dense argv SNAPSHOT the launch
- * composes from, `"unmarked"` on any shortfall, or `"unproved"` for an
- * otherwise marked outcome without the protected-staging proof for
- * `stateRoot`. Never throws.
+ * composes from, with the lane's frozen proof record; `"unmarked"` on any
+ * shortfall; or `"unproved"` for an otherwise marked outcome whose Windows
+ * launch-artifact lease proof does not verify for `lane`, `stateRoot`, and
+ * that snapshot (see {@link proveWindowsMarkedArtifact}). Never throws.
  */
 function checkMarkedWindowsLane(
   outcome: unknown,
   kind: "observation" | "review",
   routes: readonly string[],
+  lane: WindowsLaunchArtifactLane,
   stateRoot: string,
   lease: WindowsMarkedLease | undefined,
-): { readonly args: readonly string[]; readonly route: string; readonly claudeStatusLinePrepared: boolean } | "unmarked" | "unproved" {
+): {
+  readonly args: readonly string[]; readonly route: string; readonly claudeStatusLinePrepared: boolean;
+  readonly proof: WindowsMarkedProof;
+} | "unmarked" | "unproved" {
   try {
     if (outcome === null || typeof outcome !== "object" || lease === undefined || lease.root === undefined) return "unmarked";
     const fields = outcome as {
       observation?: unknown; review?: unknown; backend?: unknown; route?: unknown; args?: unknown;
-      environment?: unknown; windowsProtectedArtifactParent?: unknown; claudeStatusLinePrepared?: unknown;
+      environment?: unknown; claudeStatusLinePrepared?: unknown;
     };
     if (fields[kind] !== "prepared" || fields.backend !== "claude") return "unmarked";
     const route: unknown = fields.route;
     if (typeof route !== "string" || !routes.includes(route)) return "unmarked";
-    const args = snapshotLaneArgv(fields.args);
+    // Own data only: an accessor-backed `args` is never invoked.
+    const args = snapshotLaneArgv(ownDataValue(outcome, "args"));
     if (args === undefined || !isMarkedWindowsLaneArgv(route, args) || !isEmptyLaneEnvironment(fields.environment)) {
       return "unmarked";
     }
-    if (fields.windowsProtectedArtifactParent !== stateRoot) return "unproved";
-    return { args, route, claudeStatusLinePrepared: kind === "observation" && fields.claudeStatusLinePrepared === true };
+    const claudeStatusLinePrepared = kind === "observation" && fields.claudeStatusLinePrepared === true;
+    const proof = proveWindowsMarkedArtifact(outcome, lane, stateRoot, args, lease);
+    if (proof === undefined) return "unproved";
+    return { args: proof.operand, route, claudeStatusLinePrepared, proof };
   } catch {
     return "unmarked";
   }
@@ -1182,14 +1515,17 @@ function checkMarkedWindowsLane(
  * server name, with its one `--mcp-config=<file>` token and an acquired lease
  * (`lease`, captured at acquisition) that reports NO `bootstrapFile` (a
  * route-only preparation writes no inline credential record). Returns the
- * validated dense argv SNAPSHOT the launch composes from, or `undefined`.
- * Never throws.
+ * validated dense argv SNAPSHOT the launch composes from, with the lane's
+ * frozen proof record; `undefined` on any shortfall; or `"unproved"` when the
+ * `native-mcp-config` lease proof does not verify for `stateRoot` and that
+ * snapshot (see {@link proveWindowsMarkedArtifact}). Never throws.
  */
 function checkMarkedWindowsMcp(
   outcome: unknown,
   serverName: string,
+  stateRoot: string,
   lease: WindowsMarkedLease | undefined,
-): { readonly args: readonly string[] } | undefined {
+): { readonly args: readonly string[]; readonly proof: WindowsMarkedProof } | "unproved" | undefined {
   try {
     // A relay lease always owns a root directory: its root must be a string.
     if (outcome === null || typeof outcome !== "object" || lease === undefined || typeof lease.root !== "string") return undefined;
@@ -1202,8 +1538,11 @@ function checkMarkedWindowsMcp(
       || (lease.lease as { bootstrapFile?: unknown }).bootstrapFile !== undefined) {
       return undefined;
     }
-    const args = snapshotLaneArgv(fields.args);
-    return args !== undefined && isMarkedWindowsLaneArgv("claude-mcp-config", args) ? { args } : undefined;
+    // Own data only: an accessor-backed `args` is never invoked.
+    const args = snapshotLaneArgv(ownDataValue(outcome, "args"));
+    if (args === undefined || !isMarkedWindowsLaneArgv("claude-mcp-config", args)) return undefined;
+    const proof = proveWindowsMarkedArtifact(outcome, "native-mcp-config", stateRoot, args, lease);
+    return proof === undefined ? "unproved" : { args: proof.operand, proof };
   } catch {
     return undefined;
   }
@@ -2901,11 +3240,15 @@ export function createNativeCliLauncher(
     return attempt.abort;
   };
   // #912 Windows: the closed rollback of a refused marked attempt — every lease it
-  // acquired, once each, through the cleanup callable captured at acquisition,
-  // then its seed through the one store-owned abort. A no-op for every other
+  // acquired, once each, through the proof registry (or the captured cleanup
+  // for a lane that never proved), then its seed through the one store-owned abort. A no-op for every other
   // launch, whose record stays empty.
   const rollbackWindowsAttempt = async (attempt: WindowsMarkedAttempt): Promise<void> => {
-    for (const owned of attempt.leases) await releaseWindowsMarkedLease(attempt.released, owned);
+    for (const owned of attempt.leases) {
+      const proved = attempt.verified.find((record) => record.owned === owned);
+      if (proved === undefined) await releaseWindowsMarkedLease(attempt.released, owned);
+      else releaseVerifiedWindowsLease(proved);
+    }
     await abortWindowsAttempt(attempt);
   };
   // The staging lifecycle a successful marked descriptor carries (see
@@ -3292,11 +3635,57 @@ export function createNativeCliLauncher(
     // the store's Windows rules with this launcher's explicit storage opt-in, for
     // exactly this seed, workspace, and slot, and never carries an inbox (a
     // Windows route has none).
+    //
+    // The FIRST publication alone is fenced by `checkInitialWrite` (the lane
+    // proofs, then the image LAST; it answers one fixed refusal or nothing and
+    // never throws by contract). That fence is evaluated once before the store
+    // call and then handed to the store, which evaluates it again inside its
+    // serialized write — after this write's queue turn and immediately before
+    // each storage mutation (store directory, staging entry, body write after
+    // the staging permission helpers, commit), with a callback-free identity
+    // recheck after every verdict — so a proof revoked or an image changed
+    // during the store's own asynchronous steps or permission helpers refuses
+    // before that mutation instead of only at the pre-return check. Each evaluation is sequential per storage edge, not one held joint
+    // fence: a later synchronous helper (a proof verification, the store's own
+    // DACL checks) can still invalidate an earlier verdict of the same pass, and
+    // nothing holds any verdict past the mutation it guards or up to the spawn
+    // (the host's final dispatch verification). Later republications through
+    // this hosted route carry no fence.
     function makeWindowsClaudeRoute(
       marked: { readonly request: NonNullable<typeof windowsRouteRequest>; readonly seed: NativeClaudeAttachSeed },
       initial: Pick<NativeClaudeAttachRouteInput, "providerConversationId" | "mcpBootstrap" | "statusBootstrap" | "reviewBootstrap">,
+      checkInitialWrite: () => Error | undefined,
     ): NativeClaudeHostedRoute {
       const storage = windowsAttachRouteStorage!;
+      let initialCheck: (() => Error | undefined) | undefined = checkInitialWrite;
+      /**
+       * The initial write's fence over the current attempt. Its first refusal is
+       * sticky (every later evaluation refuses too) and is recorded as one fixed
+       * launcher refusal; nothing a check might throw is ever carried onward.
+       */
+      const initialFence = (check: () => Error | undefined) => {
+        const state: { refusal?: Error; aborted?: true } = {};
+        const fence = (): boolean => {
+          if (state.refusal !== undefined || state.aborted === true) return false;
+          if (attempt.abort !== undefined || attempt.committed) {
+            state.aborted = true;
+            return false;
+          }
+          try {
+            state.refusal = check();
+          } catch {
+            state.refusal = refuseWindowsAttachRoute("the initial route's publication fence could not be evaluated");
+          }
+          if (state.refusal !== undefined) return false;
+          // A synchronous re-entry during the pass that latched the abort is still seen.
+          if (attempt.abort !== undefined) {
+            state.aborted = true;
+            return false;
+          }
+          return true;
+        };
+        return { fence, state };
+      };
       return Object.freeze({
         launchId: marked.seed.launchId,
         conversationId: initial.providerConversationId,
@@ -3314,16 +3703,45 @@ export function createNativeCliLauncher(
           if (inbox !== undefined || attempt.abort !== undefined) return false;
           const writing = Promise.resolve().then(async (): Promise<boolean> => {
             if (attempt.abort !== undefined) return false;
-            try {
-              const result = await windowsAttachRouteStore.writeRoute(marked.request.stateRoot, marked.seed, {
-                ...initial, workspace: cwd, slotId: marked.request.slotId, providerConversationId,
-                ...(transcriptPath === undefined ? {} : { transcriptPath }),
-                ...(ownerConversationId === undefined ? {} : { ownerConversationId }),
-              }, storage);
-              return result?.status === "published";
-            } catch {
+            // Run in the store-write microtask, not the caller's earlier turn.
+            // Any refusal reaches the outer launch rollback rather than being
+            // mistaken for a store publication failure.
+            const check = initialCheck;
+            initialCheck = undefined;
+            const fenced = check === undefined ? undefined : initialFence(check);
+            if (fenced !== undefined && !fenced.fence()) {
+              if (fenced.state.refusal !== undefined) throw fenced.state.refusal;
               return false;
             }
+            const input: NativeClaudeAttachRouteInput = {
+              ...initial, workspace: cwd, slotId: marked.request.slotId, providerConversationId,
+              ...(transcriptPath === undefined ? {} : { transcriptPath }),
+              ...(ownerConversationId === undefined ? {} : { ownerConversationId }),
+            };
+            let published = false;
+            // The store honors the fence only by claiming this exact registration.
+            if (fenced !== undefined) {
+              initialWindowsRouteFences.set(fenced.fence, { stateRoot: marked.request.stateRoot, seed: marked.seed, input });
+            }
+            try {
+              // Only the initial write hands the store its fence; republications keep
+              // the exact four-argument call.
+              const result = fenced === undefined
+                ? await windowsAttachRouteStore.writeRoute(marked.request.stateRoot, marked.seed, input, storage)
+                : await windowsAttachRouteStore.writeRoute(marked.request.stateRoot, marked.seed, input, storage, fenced.fence);
+              published = result?.status === "published";
+            } catch {
+              published = false;
+            } finally {
+              if (fenced !== undefined) initialWindowsRouteFences.delete(fenced.fence);
+            }
+            // A refusal at any fenced edge refuses the attempt whatever the store
+            // answered: the production store has mutated nothing after it (at the
+            // commit edge it removed only its own staging entry), and a store that
+            // committed anyway receives an abort request; it can retain the route.
+            if (fenced?.state.refusal !== undefined) throw fenced.state.refusal;
+            if (fenced?.state.aborted === true) return false;
+            return published;
           });
           attempt.pendingRouteWrites.add(writing);
           try {
@@ -3420,6 +3838,9 @@ export function createNativeCliLauncher(
     const markedArgv: { hook?: readonly string[]; review?: readonly string[]; mcp?: readonly string[] } = {};
     // The validated observer route and status-line ordering fact, each read once.
     let markedHookFacts: { readonly route: string; readonly claudeStatusLinePrepared: boolean } | undefined;
+    // The frozen lease-proof records of a marked attempt's lanes, recorded at each
+    // lane check. Every later boundary re-verifies all of them afresh.
+    const markedProofs: { hook?: WindowsMarkedProof; review?: WindowsMarkedProof; mcp?: WindowsMarkedProof } = {};
     if (windowsRouteRequest !== undefined) {
       if (target.id !== NATIVE_CLI_DEFAULT_TARGET_IDS.claude || command !== "claude"
         || args.length !== 0 || Object.keys(sharedEnv).length !== 0) {
@@ -3453,8 +3874,9 @@ export function createNativeCliLauncher(
       const created = await windowsAttachRouteStore.createSeed(windowsRouteRequest.stateRoot, windowsAttachRouteStorage!);
       if (created?.status !== "created") throw refuseWindowsAttachRoute("the private route seed could not be created");
       // From here on this attempt owns a durable seed: every refusal below — and
-      // any exception — releases it through the one store-owned abort in the
-      // closed rollback (`rollbackWindowsAttempt`), with exactly this saved seed.
+      // any exception — requests the one store-owned abort for exactly this saved
+      // seed in the closed rollback (`rollbackWindowsAttempt`); the store may
+      // retain it.
       // The created seed is read ONCE: the rollback's abort, the locator, and every
       // publication refer to this one reference.
       const seed = created.seed;
@@ -3465,12 +3887,19 @@ export function createNativeCliLauncher(
       }
       windowsRoute = Object.freeze({ request: windowsRouteRequest, seed, seedPath });
     }
-    // The artifact parent a routed Claude launch offers its preparations: the
-    // POSIX route's state root, or the marked Windows route's. On Windows the
-    // MCP preparation honors it today; a marked hook or review lane must prove it
-    // staged under it (`windowsProtectedArtifactParent`, checked by
-    // `checkMarkedWindowsLane` below) or the attempt declines.
-    const routeArtifactParent = attachRouting?.stateRoot ?? windowsRoute?.request.stateRoot;
+    // The artifact parent a routed POSIX Claude launch offers its preparations
+    // (exactly as before). A marked Windows launch offers none: each of its lanes
+    // is handed the route's state root ONLY as the explicit
+    // `windowsProtectedArtifactStateRoot`, and must hand back the lease proof
+    // `checkMarkedWindowsLane` / `checkMarkedWindowsMcp` verify below.
+    const routeArtifactParent = windowsRoute === undefined ? attachRouting?.stateRoot : undefined;
+    const markedLaneStaging = windowsRoute === undefined
+      ? {}
+      : { claudeAttachRouteSeedPath: windowsRoute.seedPath, windowsProtectedArtifactStateRoot: windowsRoute.request.stateRoot };
+    // Re-verify every captured lane proof afresh (never a cached verdict).
+    const markedProofsStillVerify = (): boolean => windowsRoute !== undefined
+      && [markedProofs.hook, markedProofs.review, markedProofs.mcp].every((record) => record === undefined
+        || verifyWindowsMarkedProof(record, windowsRoute.request.stateRoot));
 
     // Owner-supplied native status hooks. This runs only when the request
     // explicitly armed them, and only after the shared sanitizer already
@@ -3516,16 +3945,19 @@ export function createNativeCliLauncher(
         throw refuse("the native hook launch option must carry the broker's native hook bootstrap object");
       }
       if (ownedFacts === undefined) {
-        const scan = scanNativeArgPositions(backend, args, target.id);
+        // #912 Windows: a marked observer gets the private frozen empty base argv,
+        // never the configured array the launcher composes from.
+        const preparationArgs = windowsRoute === undefined ? args : MARKED_WINDOWS_BASE_ARGV;
+        const scan = scanNativeArgPositions(backend, preparationArgs, target.id);
         nativeHook = await nativeHookPreparation({
           backend,
           bootstrap: bootstrap as NativeHookBootstrap,
           platform,
-          args,
+          args: preparationArgs,
           scan,
           env: windowsRoute === undefined ? env : isolatedMarkedPreparationEnv(env),
           ...(routeArtifactParent === undefined ? {} : { claudeArtifactParent: routeArtifactParent }),
-          ...(windowsRoute === undefined ? {} : { claudeAttachRouteSeedPath: windowsRoute.seedPath }),
+          ...markedLaneStaging,
           ...(backend === "claude" && request.nativeHook.claudeStatusLine === true ? { claudeStatusLine: true } : {}),
           ...(platform === "win32"
             ? { windowsCommandQuoter: (token: string): string => loadLauncherHelpers().cmdQuote(token) }
@@ -3544,24 +3976,23 @@ export function createNativeCliLauncher(
         }
       }
     }
-    // PREREQUISITE (protected marked staging): the hook and review files of a
-    // marked Windows launch name commands Claude executes, so their owned root
-    // must sit under the caller-proved state root, proved with the existing
-    // Windows protection rules — not under an unproved system temp ancestor. A
-    // preparation proves that by reporting the exact artifact parent it staged
-    // under and proved as `windowsProtectedArtifactParent`. The shipped hook and
-    // review preparations ignore the artifact parent on Windows and report no
-    // such proof, so a marked attempt declines (and is aborted) until that
-    // preparation-seam change exists; unmarked staging is untouched.
-    // A marked observer must be prepared, staged under the proved state root, and
+    // Protected marked staging: the hook and review files (and the MCP relay
+    // definition) of a marked Windows launch name commands Claude executes, so
+    // each is staged through the opaque Windows launch-artifact lease directly
+    // under the caller-proved state root. A lane proves that only with the lease
+    // and opaque proof it hands back, verified here for its lane, that root, and
+    // the validated argv snapshot — never with a string it reports.
+    // A marked observer must be prepared, proved under the state root, and
     // carry NO inline marker: the route is its only credential source. A refusal
     // here leaves every release to the closed rollback.
     if (windowsRoute !== undefined) {
       const checked = checkMarkedWindowsLane(nativeHook, "observation", ["claude-settings-file", "claude-plugin-dir"],
-        windowsRoute.request.stateRoot, markedHookLease);
+        "native-hook-observer", windowsRoute.request.stateRoot, markedHookLease);
       if (checked === "unmarked") throw refuseWindowsAttachRoute("the status hooks could not be marked with the route locator");
       if (checked === "unproved") throw refuseWindowsAttachRoute("the status hooks were not staged under the protected state root");
       markedArgv.hook = checked.args;
+      markedProofs.hook = checked.proof;
+      attempt.verified.push(checked.proof);
       markedHookFacts = Object.freeze({ route: checked.route, claudeStatusLinePrepared: checked.claudeStatusLinePrepared });
       nativeHookInstanceId = windowsRoute.request.status.instanceId;
     }
@@ -3606,7 +4037,7 @@ export function createNativeCliLauncher(
             platform,
             env: windowsRoute === undefined ? env : isolatedMarkedPreparationEnv(env),
             ...(routeArtifactParent === undefined ? {} : { claudeArtifactParent: routeArtifactParent }),
-            ...(windowsRoute === undefined ? {} : { claudeAttachRouteSeedPath: windowsRoute.seedPath }),
+            ...markedLaneStaging,
             ...(backend === "codex"
               ? {
                 ownedCodexBackend: ownedFacts !== undefined,
@@ -3645,13 +4076,15 @@ export function createNativeCliLauncher(
     // A review outcome on a marked attempt that never asked for one (unreachable:
     // the lane runs only for a requested review) is refused just the same.
     if (windowsRoute !== undefined && (windowsRoute.request.review !== undefined || nativeReview !== undefined)) {
-      const checked = checkMarkedWindowsLane(nativeReview, "review", ["claude-plugin-dir"], windowsRoute.request.stateRoot,
-        markedReviewLease);
+      const checked = checkMarkedWindowsLane(nativeReview, "review", ["claude-plugin-dir"], "native-review-hook",
+        windowsRoute.request.stateRoot, markedReviewLease);
       if (checked === "unmarked" || windowsRoute.request.review === undefined) {
         throw refuseWindowsAttachRoute("the review lane could not be marked with the route locator");
       }
       if (checked === "unproved") throw refuseWindowsAttachRoute("the review lane was not staged under the protected state root");
       markedArgv.review = checked.args;
+      markedProofs.review = checked.proof;
+      attempt.verified.push(checked.proof);
     }
 
     // Owner-supplied native MCP relay (#682). Runs only when the request armed
@@ -3667,16 +4100,17 @@ export function createNativeCliLauncher(
           backend,
           bootstrap: mcpBootstrap,
           platform,
-          scan: ownedFacts?.scan ?? scanNativeArgPositions(backend, args, target.id),
+          scan: ownedFacts?.scan ?? scanNativeArgPositions(backend, windowsRoute === undefined ? args : MARKED_WINDOWS_BASE_ARGV, target.id),
           env: windowsRoute === undefined ? env : isolatedMarkedPreparationEnv(env),
           ownedCodexBackend: ownedFacts !== undefined,
           serverName: mcpServerName,
           ...(routeArtifactParent === undefined ? {} : { artifactParent: routeArtifactParent }),
-          ...(windowsRoute === undefined ? {} : { claudeAttachRouteSeedPath: windowsRoute.seedPath }),
+          ...markedLaneStaging,
         });
       } catch (error) {
         // #912 Windows: a marked attempt's leases (and seed) are released only by
-        // its closed rollback, through the cleanups captured at acquisition.
+        // its closed rollback: a proved lane through its exact proof/lease registry
+        // entry, any other through the cleanup callable captured at acquisition.
         if (windowsRoute === undefined) {
           if (nativeHook !== undefined && nativeHook.observation === "prepared") {
             await nativeHook.lease.cleanup().catch(() => undefined);
@@ -3694,11 +4128,18 @@ export function createNativeCliLauncher(
     // #912 Windows: the marked MCP relay must be exactly the route-only Claude TUI
     // definition (`claude-mcp-config` placed `claude-tui`) whose lease reports no
     // `bootstrapFile`: an inline bootstrap record is a second credential this
-    // attempt must never stage. Anything else declines the whole attempt.
+    // attempt must never stage. Its `native-mcp-config` lease proof must verify
+    // for the state root and its one attached token. Anything else declines the
+    // whole attempt.
     if (windowsRoute !== undefined) {
-      const checked = mcpServerName === undefined ? undefined : checkMarkedWindowsMcp(nativeMcp, mcpServerName, markedMcpLease);
+      const checked = mcpServerName === undefined
+        ? undefined
+        : checkMarkedWindowsMcp(nativeMcp, mcpServerName, windowsRoute.request.stateRoot, markedMcpLease);
       if (checked === undefined) throw refuseWindowsAttachRoute("the MCP relay could not be marked with the route locator");
+      if (checked === "unproved") throw refuseWindowsAttachRoute("the MCP relay was not staged under the protected state root");
       markedArgv.mcp = checked.args;
+      markedProofs.mcp = checked.proof;
+      attempt.verified.push(checked.proof);
     }
     const preparedMcp = nativeMcp !== undefined && nativeMcp.mcp === "prepared" ? nativeMcp : undefined;
     let claudeHostedRoute: NativeClaudeHostedRoute | undefined;
@@ -3877,19 +4318,27 @@ export function createNativeCliLauncher(
       // shape); the route binds it to the canonical workspace, the exact slot, and
       // the very bootstraps the prepared lanes will read through the one locator.
       // It is PUBLISHED only after the argv is composed, bounded, and rendered
-      // (below), still before the caller can spawn anything, so no later refusal
-      // can leave a committed route naming a launch that never ran. A refused
-      // publication refuses the attempt (the catch below releases every lease);
-      // there is no unmarked or inline-credential fallback.
+      // (below), still before the caller can spawn anything, so only the
+      // pre-return proof and image checks can refuse after it commits; such a
+      // refusal requests the one store-owned abort of the seed and that route,
+      // and a route the store reports `"retained"` stays committed under the
+      // store's protection (never deleted by pathname here). A refused
+      // publication refuses the attempt (the closed rollback releases every
+      // lease); there is no unmarked or inline-credential fallback.
       let pendingWindowsRoute: { readonly route: NativeClaudeHostedRoute; readonly uuid: string } | undefined;
       if (windowsRoute !== undefined) {
         const hookLease = markedHookLease;
         const mcpLease = markedMcpLease;
         const reviewLease = markedReviewLease;
         const hookFacts = markedHookFacts;
+        const hookProof = markedProofs.hook;
+        const reviewProof = markedProofs.review;
+        const mcpProof = markedProofs.mcp;
         if (hookFacts === undefined || hookLease === undefined || mcpLease === undefined || markedArgv.hook === undefined
-          || markedArgv.mcp === undefined || mcpServerName === undefined
-          || (windowsRoute.request.review !== undefined && (reviewLease === undefined || markedArgv.review === undefined))) {
+          || markedArgv.mcp === undefined || mcpServerName === undefined || hookProof === undefined || mcpProof === undefined
+          || (windowsRoute.request.review !== undefined
+            && (reviewLease === undefined || markedArgv.review === undefined || reviewProof === undefined))
+          || (windowsRoute.request.review === undefined && reviewProof !== undefined)) {
           throw refuseWindowsAttachRoute("a marked lane is no longer prepared");
         }
         // The marked descriptor's lane results are rebuilt, BEFORE the route is
@@ -3898,6 +4347,11 @@ export function createNativeCliLauncher(
         // callable on the original receiver). The preparations' live outcomes are
         // never handed to the caller, so a lease whose accessors were consumed or
         // changed after acquisition still leaves the caller one usable release.
+        // Each carries the exact lease and opaque proof its check verified, for
+        // the spawning host's final dispatch verification (see
+        // NativeCliWindowsClaudeAttachRouteOption); it never claims the proof
+        // still holds at spawn.
+        const protectedArtifact = (record: WindowsMarkedProof) => Object.freeze({ lease: record.lease, proof: record.proof });
         nativeHook = Object.freeze({
           observation: "prepared" as const,
           backend: "claude" as const,
@@ -3905,7 +4359,8 @@ export function createNativeCliLauncher(
           args: markedArgv.hook,
           environment: Object.freeze({}),
           ...(hookFacts.claudeStatusLinePrepared ? { claudeStatusLinePrepared: true as const } : {}),
-          lease: handOffWindowsMarkedLease<NativeHookArtifactCleanupResult, string | null>(hookLease, hookLease.root ?? null),
+          lease: handOffWindowsMarkedLease<NativeHookArtifactCleanupResult>(hookProof),
+          windowsProtectedArtifact: protectedArtifact(hookProof),
         });
         nativeReview = windowsRoute.request.review === undefined ? undefined : Object.freeze({
           review: "prepared" as const,
@@ -3913,7 +4368,8 @@ export function createNativeCliLauncher(
           route: "claude-plugin-dir" as const,
           args: markedArgv.review!,
           environment: Object.freeze({}),
-          lease: handOffWindowsMarkedLease<NativeReviewHookArtifactCleanupResult, string | null>(reviewLease!, reviewLease!.root ?? null),
+          lease: handOffWindowsMarkedLease<NativeReviewHookArtifactCleanupResult>(reviewProof!),
+          windowsProtectedArtifact: protectedArtifact(reviewProof!),
         });
         nativeMcp = Object.freeze({
           mcp: "prepared" as const,
@@ -3922,8 +4378,8 @@ export function createNativeCliLauncher(
           placement: "claude-tui" as const,
           serverName: mcpServerName,
           args: markedArgv.mcp,
-          // The marked MCP check admitted only a string root.
-          lease: handOffWindowsMarkedLease<NativeMcpArtifactCleanupResult, string>(mcpLease, mcpLease.root as string),
+          lease: handOffWindowsMarkedLease<NativeMcpArtifactCleanupResult>(mcpProof),
+          windowsProtectedArtifact: protectedArtifact(mcpProof),
         });
         const uuid = randomUUID();
         const route = makeWindowsClaudeRoute(windowsRoute, {
@@ -3933,6 +4389,15 @@ export function createNativeCliLauncher(
             : windowsRoute.request.status,
           mcpBootstrap: windowsRoute.request.mcp,
           ...(windowsRoute.request.review === undefined ? {} : { reviewBootstrap: windowsRoute.request.review }),
+        }, (): Error | undefined => {
+          // The initial write's fence: every lane proof, then the image LAST.
+          if (!markedProofsStillVerify()) {
+            return refuseWindowsAttachRoute("a protected lane artifact no longer proves before the route was published");
+          }
+          if (!stillVerifiedWindowsImage()) {
+            return refuseWindowsAttachRoute("the verified Claude image changed before the route was published");
+          }
+          return undefined;
         });
         pendingWindowsRoute = { route, uuid };
         restoreArgs = ["--session-id", uuid];
@@ -3950,7 +4415,10 @@ export function createNativeCliLauncher(
       const composeArgv = (withReview: boolean): string[] => {
         const composed = composeNativeArgs(
           backend,
-          args,
+          // #912 Windows: a marked launch composes from its private frozen empty
+          // base argv (the plain default target has none), never from an array a
+          // preparation was ever handed.
+          windowsRoute === undefined ? args : MARKED_WINDOWS_BASE_ARGV,
           target.id,
           // #912 Windows: a marked descriptor is composed ONLY from the dense argv
           // snapshots its lanes were validated with.
@@ -4056,12 +4524,20 @@ export function createNativeCliLauncher(
       }
       // #912 Windows: the argv is final and rendered, so the initial route is
       // published now — the last fallible step before the caller can spawn.
-      // The executable is rechecked against the probe's no-follow fingerprint first:
-      // an image replaced during staging never receives a route.
+      // Every lane's lease proof is verified afresh first, for the exact lease,
+      // lane, state root, and argv snapshot the descriptor was composed from: a
+      // lease released, expired, or changed during the asynchronous steps since
+      // its lane check never receives a route. The executable is rechecked
+      // against the probe's no-follow fingerprint LAST, after those (synchronous,
+      // helper-backed) proofs: an image replaced during staging or during the
+      // proof pass never receives a route. The same fence then travels into the
+      // store's serialized write and runs again after its queue turn and
+      // immediately before each storage mutation (store directory, staging
+      // entry, body write, commit), so a revocation or image change during the
+      // store's own awaits or staging permission helpers refuses before that
+      // mutation (see makeWindowsClaudeRoute). These
+      // are sequential per-edge verdicts only, not a held joint fence.
       if (pendingWindowsRoute !== undefined) {
-        if (!stillVerifiedWindowsImage()) {
-          throw refuseWindowsAttachRoute("the verified Claude image changed before the route was published");
-        }
         if (!await pendingWindowsRoute.route.publish(pendingWindowsRoute.uuid)) {
           throw refuseWindowsAttachRoute("the initial route could not be published");
         }
@@ -4091,6 +4567,19 @@ export function createNativeCliLauncher(
         // (the caller's own pre-spawn check is a separate host-integration step).
         // Past this point nothing here can refuse: the seed and route travel with
         // the descriptor's staging lifecycle (its pre-spawn abort, or the handoff).
+        // The last proof pass, synchronous with the return (nothing is awaited
+        // between it and the descriptor leaving): a lease released, expired, or
+        // changed after the store's commit fence refuses here, and the closed
+        // rollback requests the one store-owned abort of the seed and the route
+        // just committed for it; a route the store reports `"retained"` stays
+        // committed under its protection (nothing here deletes it). It proves
+        // nothing about the caller's later spawn: that final dispatch
+        // verification is the host's prerequisite (see
+        // NativeCliWindowsClaudeAttachRouteOption).
+        if (!markedProofsStillVerify()) {
+          throw refuseWindowsAttachRoute("a protected lane artifact no longer proves before the descriptor was returned");
+        }
+        // The image fence is the LAST guard before return, after the proof pass.
         if (!stillVerifiedWindowsImage()) {
           throw refuseWindowsAttachRoute("the verified Claude image changed before the descriptor was returned");
         }
@@ -4109,9 +4598,11 @@ export function createNativeCliLauncher(
       };
     } catch (error) {
       // #912 Windows: a marked attempt refused here (fingerprint mismatch, refused
-      // publication, render or bound refusal) releases its leases, its seed, and
-      // any initial route still bound to it ONLY in the closed rollback below,
-      // through the cleanups captured at acquisition.
+      // or fenced publication, render or bound refusal) is cleaned up ONLY by the
+      // closed rollback below: each proved lease through its exact proof/lease
+      // registry entry (any unproved one through the cleanup captured at
+      // acquisition), then one store-owned abort request for its seed and any
+      // initial route still bound to it, which the store may answer `"retained"`.
       if (windowsRoute === undefined) {
         if (nativeHook !== undefined && nativeHook.observation === "prepared") {
           await nativeHook.lease.cleanup().catch(() => undefined);

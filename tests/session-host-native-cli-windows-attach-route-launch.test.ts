@@ -8,21 +8,38 @@
  * are recording seams; the attach-route store is a recording seam that also
  * stands in for the store-owned abort this option requires (the real store does
  * not export one yet, and the real store's Windows DACL proofs are covered by
- * its own native suite). The lane preparations are controlled seams that report
- * the protected-staging proof the option requires (the shipped Windows hook and
- * review preparations cannot yet stage under the state root), and one case runs
- * the REAL hook and review preparations to show their staged artifacts carry
- * the locator yet are declined for lacking that proof. No provider, credential,
- * configuration, broker, or process is touched, and every staged artifact and
- * fixture directory is removed in `finally`.
+ * its own native suite).
+ *
+ * Lane proofs. A marked lane is accepted only with the opaque Windows
+ * launch-artifact lease proof it hands back (`windowsProtectedArtifact`), and a
+ * portable suite cannot open a real lease. So the controlled lane seams issue
+ * FIXTURE proofs from a fixture registry. The launcher has no verifier option
+ * (it always calls the lease module's exported verifier), so this file mocks
+ * that export, scoped to its own process: fixture proofs go to a fixture
+ * verifier mirroring the lease verifier's admission (issued object, held lease
+ * by reference, unreleased, exact lane, state root, and operand); every other
+ * proof goes to the original verifier. Its limits, spelled out: it proves
+ * nothing about NTFS protection, identity, expiry timing, or staged bytes —
+ * those belong to the lease module's own native suites. Separate cases switch
+ * fixture verification off, so the production verifier alone decides, and show
+ * that the retired reported string, forged objects, and fixture proofs all
+ * refuse there. The genuine cases (real Windows host only; each declared as a
+ * required native case in `.github/windows-test-coverage.json` and run by the
+ * Windows acceptance job) run the REAL hook, review, and MCP preparations
+ * against a real protected state root with the production verifier, one of
+ * them as a single chain and six through the real serialized store: genuine
+ * leases, a synthetic never-executed provider descriptor, and no process. No provider, credential, configuration, broker, or process
+ * is touched, and every staged artifact and fixture directory is removed in
+ * `finally` (a real lease deletes nothing; its owned fixture parent is removed
+ * after every lease is released).
  */
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
-import test from "node:test";
+import test, { mock, type TestContext } from "node:test";
 
 import { normalizeConfig } from "../src/config";
 import {
@@ -33,8 +50,22 @@ import {
   type NativeCliWindowsClaudeAttachRouteStore,
 } from "../src/session-host/native-cli-launch";
 import {
+  WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX,
+  verifyWindowsLaunchArtifactProof,
+  type WindowsLaunchArtifactLane,
+} from "../src/session-host/native-windows-launch-artifact-lease";
+import {
   NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME,
+  createNativeClaudeAttachSeed,
+  nativeClaudeAttachRoutePath,
+  nativeClaudeAttachSeedPath,
+  writeNativeClaudeAttachRoute,
+  writeNativeClaudeAttachRouteWithPublicationFence,
+  type NativeClaudeAttachPublicationFence,
+  type NativeClaudeAttachPublicationHooks,
+  type NativeClaudeAttachPublicationStep,
   type NativeClaudeAttachRouteInput,
+  type NativeClaudeAttachRouteWriteResult,
   type NativeClaudeAttachSeed,
   type NativeClaudeAttachStorageOptions,
 } from "../src/session-host/native-claude-attach-routing-store";
@@ -48,6 +79,7 @@ import { NATIVE_MCP_SERVER_NAME_PREFIX } from "../src/session-host/native-mcp-se
 import type { NativeReviewHookLaunchOutcome } from "../src/session-host/native-review-hook-launch-prep";
 import { NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV, type NativeReviewBootstrap } from "../src/session-host/native-review-hook-protocol";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import type {
   WindowsClaudeVersionProbe,
   WindowsClaudeVersionProbeRequest,
@@ -66,8 +98,15 @@ const STATE_ROOT = String.raw`C:\Users\dev\AppData\Local\pi-review-gate\session-
 const SLOT = "slot-912-windows";
 const LAUNCH_ID = "0123456789abcdef0123456789abcdef";
 const SEED_PATH = win32.join(STATE_ROOT, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME, `${LAUNCH_ID}.seed.json`);
-/** A synthetic relay artifact root; a relay lease always owns a root directory. */
-const MCP_ROOT = win32.join(STATE_ROOT, "mcp-synthetic");
+/** Synthetic lease directories (directly under the state root) and the artifacts each fixture proof names. */
+const fixtureLeaseRoot = (n: number): string => win32.join(STATE_ROOT, `${WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX}00000000-0000-4000-8000-00000000000${n}`);
+const HOOK_ROOT = fixtureLeaseRoot(1);
+const REVIEW_ROOT = fixtureLeaseRoot(2);
+/** A relay lease always owns a root directory. */
+const MCP_ROOT = fixtureLeaseRoot(3);
+const HOOK_SETTINGS = win32.join(HOOK_ROOT, "claude-hook-settings.json");
+const REVIEW_PLUGIN = win32.join(REVIEW_ROOT, "claude-review-plugin");
+const MCP_CONFIG = win32.join(MCP_ROOT, "claude-mcp-config.json");
 const SERVER_NAME = `${NATIVE_MCP_SERVER_NAME_PREFIX}${"0".repeat(32)}`;
 const SUPPORTED_WINDOWS = "2.1.336";
 const LIFECYCLE = Object.freeze({ launch: "suspended-image-name-matched", exactChild: "exited-clean", descendants: "witnessed-empty" } as const);
@@ -104,15 +143,20 @@ function inertPolicy(): PeerStatePermissionPolicy {
 
 interface StoreCalls {
   seeds: { stateRoot: string; storage: NativeClaudeAttachStorageOptions }[];
-  routes: { stateRoot: string; seed: NativeClaudeAttachSeed; input: NativeClaudeAttachRouteInput; storage: NativeClaudeAttachStorageOptions }[];
+  routes: {
+    stateRoot: string; seed: NativeClaudeAttachSeed; input: NativeClaudeAttachRouteInput; storage: NativeClaudeAttachStorageOptions;
+    /** The publication fence handed to the store (only the initial write carries one), and how many arguments the call passed. */
+    fence: NativeClaudeAttachPublicationFence | undefined; arity: number;
+  }[];
   aborts: { stateRoot: string; seed: NativeClaudeAttachSeed; storage: NativeClaudeAttachStorageOptions }[];
 }
 const SEED: NativeClaudeAttachSeed = Object.freeze({ version: 1, launchId: LAUNCH_ID, secret: "d4".repeat(32), createdAt: "2026-12-04T00:00:00.000Z" });
 function recordingStore(answers: {
   seed?: "created" | "refused";
   route?: "published" | "refused";
-  /** Runs inside the route write, before it answers. */
-  duringWrite?: () => Promise<void>;
+  /** Runs inside the route write, before it answers; handed that write's publication fence, if any, and its exact arguments. */
+  duringWrite?: (fence: NativeClaudeAttachPublicationFence | undefined,
+    write: { stateRoot: string; seed: NativeClaudeAttachSeed; input: NativeClaudeAttachRouteInput }) => Promise<void>;
   /** The store-owned abort's answer (default "released"). */
   abort?: "released" | "retained" | "throw";
   /** Runs inside the abort, before it answers. */
@@ -132,9 +176,10 @@ function recordingStore(answers: {
         calls.seeds.push({ stateRoot, storage });
         return answers.seed === "refused" ? { status: "refused", reason: "invalid-state-root" } : { status: "created", seed: SEED };
       },
-      writeRoute: async (stateRoot, seed, input, storage) => {
-        calls.routes.push({ stateRoot, seed, input: structuredClone(input), storage });
-        await answers.duringWrite?.();
+      writeRoute: async (stateRoot, seed, input, storage, ...rest: [NativeClaudeAttachPublicationFence?]) => {
+        const fence = rest[0];
+        calls.routes.push({ stateRoot, seed, input: structuredClone(input), storage, fence, arity: 4 + rest.length });
+        await answers.duringWrite?.(fence, { stateRoot, seed, input });
         return answers.route === "refused" ? { status: "refused", reason: "invalid-route" } : { status: "published", revision: calls.routes.length };
       },
       // Stand-in for the store-owned abort prerequisite.
@@ -161,10 +206,12 @@ function echoingProbe(answer: string | "unsettled" = SUPPORTED_WINDOWS): { probe
   return { probe, calls };
 }
 
+/** What one lane preparation was handed: the locator, any artifact parent, and the explicit protected root. */
+interface LaneInput { seedPath: unknown; artifactParent: unknown; protectedRoot: unknown }
 interface Recorder {
-  hook: { seedPath: unknown; artifactParent: unknown }[];
-  review: { seedPath: unknown; artifactParent: unknown }[];
-  mcp: { seedPath: unknown; artifactParent: unknown }[];
+  hook: LaneInput[];
+  review: LaneInput[];
+  mcp: LaneInput[];
   cleanups: { hook: number; review: number; mcp: number };
   /** Roots the REAL preparations staged, and their file texts at staging time. */
   roots: string[];
@@ -173,8 +220,169 @@ interface Recorder {
 function newRecorder(): Recorder {
   return { hook: [], review: [], mcp: [], cleanups: { hook: 0, review: 0, mcp: 0 }, roots: [], texts: [] };
 }
+const laneInput = (input: { claudeAttachRouteSeedPath?: string; windowsProtectedArtifactStateRoot?: string }, artifactParent: unknown): LaneInput =>
+  ({ seedPath: input.claudeAttachRouteSeedPath, artifactParent, protectedRoot: input.windowsProtectedArtifactStateRoot });
+/** What every marked lane is handed: the one locator and the explicit protected root, never an artifact parent. */
+const MARKED_LANE_INPUT: LaneInput = Object.freeze({ seedPath: SEED_PATH, artifactParent: undefined, protectedRoot: STATE_ROOT });
 
 type Preparations = Pick<NativeCliLauncherOptions, "nativeHookPreparation" | "nativeReviewPreparation" | "nativeMcpPreparation">;
+
+/** The lease verifier's shape (the launcher always calls the lease module's own export). */
+type ProofVerifier = typeof verifyWindowsLaunchArtifactProof;
+
+/**
+ * FIXTURE lease proofs (see the header for their limits): opaque frozen
+ * objects the fixture registry recognizes, each bound to the fixture lease
+ * object that issued it, one lane, one state root, and one exact operand. A
+ * fixture lease has its own idempotent `release()`, which revokes its proof and
+ * answers one frozen receipt, as a real lease does; the fixture lane cleanups
+ * release it and report that receipt in the producers' shapes.
+ */
+interface FixtureProofRecord {
+  readonly lease: object;
+  readonly lane: WindowsLaunchArtifactLane;
+  readonly stateRoot: string;
+  readonly operand: readonly string[];
+  readonly releaseRegistered: () => NonNullable<ReturnType<ProofRelease>>;
+  released: boolean;
+}
+type ProofRelease = typeof import("../src/session-host/native-windows-launch-artifact-lease").releaseWindowsLaunchArtifactProofLease;
+const fixtureProofs = new WeakMap<object, FixtureProofRecord>();
+interface FixtureArtifact {
+  readonly artifact: { readonly lease: object; readonly proof: object };
+  /** The fixture lease's own release (idempotent): revokes the proof, answers the receipt. */
+  release(): object;
+  /** Release calls so far. */
+  releases(): number;
+  /** The cleanup result the lane's producer would report for this lease, after releasing it. */
+  laneCleanup(): object;
+}
+function fixtureArtifact(
+  lane: WindowsLaunchArtifactLane, operand: readonly string[], stateRoot: string = STATE_ROOT,
+  onRegistryRelease: () => void = () => undefined,
+): FixtureArtifact {
+  const path = operand.length === 2 ? operand[1]! : operand[0]!.slice(operand[0]!.indexOf("=") + 1);
+  const root = win32.dirname(path);
+  const receipt: NonNullable<ReturnType<ProofRelease>> = Object.freeze({
+    lane, leaseName: win32.basename(root), complete: false, blocker: "held-identity-release-unavailable",
+    removed: Object.freeze([] as string[]),
+    entries: Object.freeze([
+      Object.freeze({ entry: win32.basename(path), kind: "file" as const, state: "retained-intact" as const }),
+      Object.freeze({ entry: ".", kind: "directory" as const, state: "retained-intact" as const }),
+    ]),
+  });
+  let releases = 0;
+  const release = (): typeof receipt => { releases += 1; record.released = true; return receipt; };
+  const record: FixtureProofRecord = {
+    lease: {}, lane, stateRoot, operand: Object.freeze([...operand]), released: false,
+    releaseRegistered: () => { onRegistryRelease(); return release(); },
+  };
+  const lease = { fixtureLease: lane, release };
+  (record as { lease: object }).lease = lease;
+  const proof = Object.freeze(Object.create(null) as object);
+  fixtureProofs.set(proof, record);
+  return {
+    artifact: Object.freeze({ lease, proof }),
+    release,
+    releases: () => releases,
+    laneCleanup: () => {
+      const released = release();
+      return lane === "native-mcp-config"
+        ? { removed: [], absent: [], preserved: [path, root] }
+        : { removed: [], preserved: [path, root], windowsProtectedArtifactReceipt: released };
+    },
+  };
+}
+/** Mirrors the lease verifier's admission, for fixture proofs only. */
+const fixtureVerifier: ProofVerifier = (proof, expected) => {
+  const record = typeof proof === "object" && proof !== null ? fixtureProofs.get(proof) : undefined;
+  if (record === undefined) return { ok: false, reason: "unrecognized-proof" };
+  if (expected.lease !== record.lease) return { ok: false, reason: "lease-mismatch" };
+  if (record.released) return { ok: false, reason: "released" };
+  if (expected.lane !== record.lane) return { ok: false, reason: "lane-mismatch" };
+  if (expected.stateRoot !== record.stateRoot) return { ok: false, reason: "root-mismatch" };
+  if (expected.operand.length !== record.operand.length || expected.operand.some((token, index) => token !== record.operand[index])) {
+    return { ok: false, reason: "operand-mismatch" };
+  }
+  return { ok: true };
+};
+
+/**
+ * The launcher has NO verifier option: it always calls the lease module's
+ * exported `verifyWindowsLaunchArtifactProof`. This suite mocks that export,
+ * scoped to this test file's process: a proof the fixture registry issued is
+ * judged by the fixture verifier while `fixtureVerification.enabled`; every
+ * other proof (forged objects, and every genuine proof of the native case)
+ * goes to the ORIGINAL verifier. Cases that must see the production verifier
+ * alone switch fixture verification off.
+ */
+const leaseModule = require("../src/session-host/native-windows-launch-artifact-lease") as typeof import("../src/session-host/native-windows-launch-artifact-lease");
+const launcherModule = require("../src/session-host/native-cli-launch") as typeof import("../src/session-host/native-cli-launch");
+const originalVerifier: ProofVerifier = leaseModule.verifyWindowsLaunchArtifactProof;
+const originalRelease: ProofRelease = leaseModule.releaseWindowsLaunchArtifactProofLease;
+const fixtureVerification = { enabled: true };
+mock.method(leaseModule, "verifyWindowsLaunchArtifactProof", ((proof, expected) =>
+  fixtureVerification.enabled && typeof proof === "object" && proof !== null && fixtureProofs.has(proof)
+    ? fixtureVerifier(proof, expected)
+    : originalVerifier(proof, expected)) as ProofVerifier);
+mock.method(leaseModule, "releaseWindowsLaunchArtifactProofLease", ((proof, lease) => {
+  const record = typeof proof === "object" && proof !== null ? fixtureProofs.get(proof) : undefined;
+  if (!fixtureVerification.enabled || record === undefined) return originalRelease(proof, lease);
+  return record.lease === lease ? record.releaseRegistered() : undefined;
+}) as ProofRelease);
+
+/** One marked fixture lane outcome's tunable parts (defaults: a genuine fixture proof for exactly what is staged). */
+interface FixtureLaneShape {
+  /** The `windowsProtectedArtifact` field, or a replacement; `"absent"` omits it. */
+  artifact?: (issued: FixtureArtifact) => unknown;
+  /** Extra outcome fields (for example the retired `windowsProtectedArtifactParent` string). */
+  extra?: Record<string, unknown>;
+  /** The captured lease root (default: the fixture lease directory). */
+  root?: string | null;
+}
+
+/** A marked observer outcome: `--settings` naming the fixture lease's settings file, proved for that exact operand. */
+function fixtureHookOutcome(recorder: Recorder, input: { backend: string; windowsProtectedArtifactStateRoot?: string },
+  shape: FixtureLaneShape = {}, statusLine = false): NativeHookLaunchOutcome {
+  const args = ["--settings", HOOK_SETTINGS];
+  const issued = fixtureArtifact("native-hook-observer", args, input.windowsProtectedArtifactStateRoot ?? "<no protected root>", () => { recorder.cleanups.hook += 1; });
+  const artifact = shape.artifact === undefined ? issued.artifact : shape.artifact(issued);
+  return {
+    observation: "prepared",
+    backend: input.backend,
+    route: "claude-settings-file",
+    args,
+    environment: {},
+    ...(statusLine ? { claudeStatusLinePrepared: true as const } : {}),
+    ...(artifact === "absent" ? {} : { windowsProtectedArtifact: artifact }),
+    ...shape.extra,
+    lease: {
+      root: shape.root === undefined ? HOOK_ROOT : shape.root,
+      cleanup: async () => { recorder.cleanups.hook += 1; return issued.laneCleanup(); },
+    },
+  } as unknown as NativeHookLaunchOutcome;
+}
+
+/** A marked review outcome: `--plugin-dir` naming the fixture lease's plugin directory, proved for that exact operand. */
+function fixtureReviewOutcome(recorder: Recorder, input: { backend: string; windowsProtectedArtifactStateRoot?: string },
+  shape: FixtureLaneShape = {}): NativeReviewHookLaunchOutcome {
+  const args = ["--plugin-dir", REVIEW_PLUGIN];
+  const issued = fixtureArtifact("native-review-hook", args, input.windowsProtectedArtifactStateRoot ?? "<no protected root>", () => { recorder.cleanups.review += 1; });
+  const artifact = shape.artifact === undefined ? issued.artifact : shape.artifact(issued);
+  return {
+    review: "prepared",
+    backend: input.backend,
+    route: "claude-plugin-dir",
+    args,
+    environment: {},
+    ...(artifact === "absent" ? {} : { windowsProtectedArtifact: artifact }),
+    ...shape.extra,
+    lease: {
+      root: shape.root === undefined ? REVIEW_ROOT : shape.root,
+      cleanup: async () => { recorder.cleanups.review += 1; return issued.laneCleanup(); },
+    },
+  } as unknown as NativeReviewHookLaunchOutcome;
+}
 
 /**
  * A lease whose `cleanup` property yields a callable on its FIRST read and throws
@@ -198,80 +406,90 @@ function rereadRefusingLease(onCleanup: () => void, root: string | null = null):
 /** The controlled MCP seam: route-only (closed locator pair, no bootstrap file) when marked, or `answer`. */
 type McpAnswer = "prepared" | "unavailable" | "codex-placement" | "throw" | "inline-bootstrap" | "wrong-route" | "null"
   | "empty-args" | "empty-operand" | "sparse-args" | "rereading-cleanup" | "null-root";
-function mcpSeam(recorder: Recorder, answer: McpAnswer = "prepared"): NonNullable<Preparations["nativeMcpPreparation"]> {
+function mcpSeam(recorder: Recorder, answer: McpAnswer = "prepared", shape: FixtureLaneShape = {}): NonNullable<Preparations["nativeMcpPreparation"]> {
   return async (input) => {
-    recorder.mcp.push({ seedPath: input.claudeAttachRouteSeedPath, artifactParent: input.artifactParent });
+    recorder.mcp.push(laneInput(input, input.artifactParent));
     if (answer === "throw") throw new Error("synthetic MCP preparation failure");
     if (answer === "null") return null as unknown as NativeMcpLaunchOutcome;
     if (answer === "unavailable") return { mcp: "unavailable", backend: input.backend, reason: "artifact-path-unprotected" } as NativeMcpLaunchOutcome;
-    const serverArgs = input.claudeAttachRouteSeedPath === undefined
-      ? ["relay.js", "--bootstrap-file", "C:\\synthetic\\bootstrap.json"]
-      : ["relay.js", NATIVE_CLAUDE_ATTACH_ROUTE_ARG, input.claudeAttachRouteSeedPath];
+    const marked = input.claudeAttachRouteSeedPath !== undefined;
+    // A marked relay names its lease's one config file (the locator travels inside
+    // that file); an unmarked one keeps its inline synthetic definition.
+    const args = answer === "empty-args" ? []
+      : answer === "empty-operand" ? ["--mcp-config="]
+        : answer === "sparse-args" ? new Array<string>(1)
+          : marked ? [`--mcp-config=${MCP_CONFIG}`]
+            : [`--mcp-config=${JSON.stringify({ args: ["relay.js", "--bootstrap-file", "C:\\synthetic\\bootstrap.json"] })}`];
+    const issued = fixtureArtifact("native-mcp-config", marked ? [`--mcp-config=${MCP_CONFIG}`] : args,
+      input.windowsProtectedArtifactStateRoot ?? "<no protected root>", () => { recorder.cleanups.mcp += 1; });
+    const artifact = !marked ? "absent" : shape.artifact === undefined ? issued.artifact : shape.artifact(issued);
+    const root = answer === "null-root" ? null : shape.root === undefined ? MCP_ROOT : shape.root;
     return {
       mcp: "prepared",
       backend: input.backend,
       route: answer === "wrong-route" ? "claude-mcp-config-file" : "claude-mcp-config",
       placement: answer === "codex-placement" ? "codex-owned-backend" : "claude-tui",
       serverName: input.serverName,
-      args: answer === "empty-args" ? []
-        : answer === "empty-operand" ? ["--mcp-config="]
-          : answer === "sparse-args" ? new Array<string>(1)
-            : [`--mcp-config=${JSON.stringify({ args: serverArgs })}`],
+      args,
+      ...(artifact === "absent" ? {} : { windowsProtectedArtifact: artifact }),
+      ...shape.extra,
       lease: answer === "rereading-cleanup"
-        ? rereadRefusingLease(() => { recorder.cleanups.mcp += 1; }, MCP_ROOT)
+        ? rereadRefusingLease(() => { recorder.cleanups.mcp += 1; issued.release(); }, MCP_ROOT)
         : {
-          root: answer === "null-root" ? null : MCP_ROOT,
+          root,
           // An inline bootstrap record beside the route locator: a second credential.
           ...(answer === "inline-bootstrap" ? { bootstrapFile: String.raw`C:\synthetic\bootstrap.json` } : {}),
-          cleanup: async () => { recorder.cleanups.mcp += 1; return { removed: [], preserved: [] }; },
+          cleanup: async () => { recorder.cleanups.mcp += 1; return issued.laneCleanup(); },
         },
     } as unknown as NativeMcpLaunchOutcome;
   };
 }
 
 /**
- * Controlled marked lanes standing in for the prerequisite Windows hook/review
- * preparations: each carries the locator it was given in its argv, adds no
- * inline marker when marked, and reports the protected-staging proof
- * (`windowsProtectedArtifactParent`) for the parent it was handed — unless
- * `unproved` withholds it.
+ * Controlled marked lanes standing in for the protected Windows hook, review,
+ * and MCP preparations: a marked lane adds no inline marker, names its fixture
+ * lease's artifact in its argv, and hands back a FIXTURE lease proof for
+ * exactly that operand under the explicit protected root it was handed (none
+ * without one). `unproved` instead reports only the retired
+ * `windowsProtectedArtifactParent` string; `shapes` tamper with one lane.
  */
 function markedPreparations(recorder: Recorder, options: {
   statusLine?: boolean;
-  unproved?: "hook" | "review";
+  unproved?: "hook" | "review" | "mcp";
+  shapes?: { hook?: FixtureLaneShape; review?: FixtureLaneShape; mcp?: FixtureLaneShape };
   hook?: Preparations["nativeHookPreparation"];
   review?: Preparations["nativeReviewPreparation"];
   mcp?: McpAnswer;
 } = {}): Preparations {
+  const shapeOf = (lane: "hook" | "review" | "mcp"): FixtureLaneShape => options.unproved === lane
+    ? { artifact: () => "absent", extra: { windowsProtectedArtifactParent: STATE_ROOT } }
+    : options.shapes?.[lane] ?? {};
   return {
     nativeHookPreparation: options.hook ?? (async (input) => {
-      recorder.hook.push({ seedPath: input.claudeAttachRouteSeedPath, artifactParent: input.claudeArtifactParent });
-      const marked = input.claudeAttachRouteSeedPath !== undefined;
+      recorder.hook.push(laneInput(input, input.claudeArtifactParent));
+      if (input.claudeAttachRouteSeedPath !== undefined) return fixtureHookOutcome(recorder, input, shapeOf("hook"), options.statusLine === true);
       return {
         observation: "prepared",
         backend: input.backend,
         route: "claude-settings-file",
-        args: ["--settings", marked ? `hook-settings:${NATIVE_CLAUDE_ATTACH_ROUTE_ARG}=${input.claudeAttachRouteSeedPath}` : "hook-settings:inline"],
-        environment: marked ? {} : { [NATIVE_HOOK_BOOTSTRAP_ENV]: "inline" },
-        ...(options.statusLine === true ? { claudeStatusLinePrepared: true as const } : {}),
-        ...(options.unproved === "hook" ? {} : { windowsProtectedArtifactParent: input.claudeArtifactParent }),
+        args: ["--settings", "hook-settings:inline"],
+        environment: { [NATIVE_HOOK_BOOTSTRAP_ENV]: "inline" },
         lease: { root: null, cleanup: async () => { recorder.cleanups.hook += 1; return { removed: [], preserved: [] }; } },
       } as unknown as NativeHookLaunchOutcome;
     }),
     nativeReviewPreparation: options.review ?? (async (input) => {
-      recorder.review.push({ seedPath: input.claudeAttachRouteSeedPath, artifactParent: input.claudeArtifactParent });
-      const marked = input.claudeAttachRouteSeedPath !== undefined;
+      recorder.review.push(laneInput(input, input.claudeArtifactParent));
+      if (input.claudeAttachRouteSeedPath !== undefined) return fixtureReviewOutcome(recorder, input, shapeOf("review"));
       return {
         review: "prepared",
         backend: input.backend,
         route: "claude-plugin-dir",
-        args: ["--plugin-dir", marked ? `review-plugin:${NATIVE_CLAUDE_ATTACH_ROUTE_ARG}=${input.claudeAttachRouteSeedPath}` : "review-plugin:inline"],
-        environment: marked ? {} : { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: "inline" },
-        ...(options.unproved === "review" ? {} : { windowsProtectedArtifactParent: input.claudeArtifactParent }),
+        args: ["--plugin-dir", "review-plugin:inline"],
+        environment: { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: "inline" },
         lease: { root: null, cleanup: async () => { recorder.cleanups.review += 1; return { removed: [], preserved: [] }; } },
       } as unknown as NativeReviewHookLaunchOutcome;
     }),
-    nativeMcpPreparation: mcpSeam(recorder, options.mcp),
+    nativeMcpPreparation: mcpSeam(recorder, options.mcp, shapeOf("mcp")),
   };
 }
 
@@ -291,7 +509,7 @@ async function realPreparations(recorder: Recorder): Promise<Preparations> {
   const reviewModule = await import("../src/session-host/native-review-hook-launch-prep");
   return {
     nativeHookPreparation: async (input) => {
-      recorder.hook.push({ seedPath: input.claudeAttachRouteSeedPath, artifactParent: input.claudeArtifactParent });
+      recorder.hook.push(laneInput(input, input.claudeArtifactParent));
       const outcome = await hookModule.prepareNativeHookLaunch(input);
       if (outcome.observation === "prepared" && outcome.lease.root !== null) {
         recorder.roots.push(outcome.lease.root);
@@ -300,7 +518,7 @@ async function realPreparations(recorder: Recorder): Promise<Preparations> {
       return outcome;
     },
     nativeReviewPreparation: async (input) => {
-      recorder.review.push({ seedPath: input.claudeAttachRouteSeedPath, artifactParent: input.claudeArtifactParent });
+      recorder.review.push(laneInput(input, input.claudeArtifactParent));
       const outcome = await reviewModule.prepareNativeReviewHookLaunch(input);
       if (outcome.review === "prepared" && outcome.lease.root !== null) {
         recorder.roots.push(outcome.lease.root);
@@ -374,7 +592,11 @@ function options(extra: Partial<NativeCliLauncherOptions>): NativeCliLauncherOpt
 
 const CONFIG = normalizeConfig({ enabled: true, externalAgents: {} });
 
-/** One opted-in launcher over the controlled marked lanes and a recording store. */
+/**
+ * One opted-in launcher over the controlled marked lanes and a recording store,
+ * whose fixture lane proofs the scoped verifier mock admits (see
+ * `fixtureVerification`).
+ */
 function markedLauncher(recorder: Recorder, store: NativeCliWindowsClaudeAttachRouteStore, extra: Partial<NativeCliLauncherOptions> = {}) {
   return createNativeCliLauncher(CONFIG, options({
     ...markedPreparations(recorder),
@@ -396,7 +618,7 @@ test("an opted-in owned Windows fresh launch hands one exact locator to hooks, r
       windowsClaudeVersionProbe: probe,
       windowsClaudeAttachRoute: { windowsPermissions: policy },
       windowsClaudeAttachRouteStore: store,
-    }));
+      }));
     const descriptor = await launcher("claude", markedRequest(bin, workspace, { claudeInboxCompatibility: true }));
     try {
       // One seed, created first under the caller's state root with the explicit storage opt-in.
@@ -404,14 +626,29 @@ test("an opted-in owned Windows fresh launch hands one exact locator to hooks, r
       assert.equal(calls.seeds[0]!.stateRoot, STATE_ROOT);
       assert.equal(calls.seeds[0]!.storage.windowsPermissions, policy);
 
-      // ONE exact locator and the caller's proved state root, handed to every enabled lane.
+      // ONE exact locator and the caller's state root as the explicit protected
+      // root (never an artifact parent), handed to every enabled lane.
       for (const lane of [recorder.hook, recorder.review, recorder.mcp]) {
-        assert.deepEqual(lane, [{ seedPath: SEED_PATH, artifactParent: STATE_ROOT }]);
+        assert.deepEqual(lane, [MARKED_LANE_INPUT]);
       }
-      const markedTokens = descriptor.args.filter((arg) => arg.includes(NATIVE_CLAUDE_ATTACH_ROUTE_ARG));
-      assert.equal(markedTokens.length, 3, "the hook settings, review plugin, and MCP definition each carry the closed flag");
-      for (const token of markedTokens) {
-        assert.ok(token.includes(SEED_PATH) || token.includes(JSON.stringify(SEED_PATH).slice(1, -1)), "with the same exact locator");
+      // The descriptor carries exactly the three proved lease operands, each once
+      // (the locator itself travels inside the staged artifacts).
+      for (const operand of ["--settings", HOOK_SETTINGS, "--plugin-dir", REVIEW_PLUGIN, `--mcp-config=${MCP_CONFIG}`]) {
+        assert.equal(descriptor.args.filter((arg) => arg === operand).length, 1, operand);
+      }
+      assert.equal(descriptor.args.indexOf(HOOK_SETTINGS), descriptor.args.indexOf("--settings") + 1);
+      assert.equal(descriptor.args.indexOf(REVIEW_PLUGIN), descriptor.args.indexOf("--plugin-dir") + 1);
+      // Each marked lane result carries the exact lease and proof its check verified,
+      // for the spawning host's own final dispatch verification.
+      for (const [lane, result, operand] of [
+        ["native-hook-observer", descriptor.nativeHook, ["--settings", HOOK_SETTINGS]],
+        ["native-review-hook", descriptor.nativeReview, ["--plugin-dir", REVIEW_PLUGIN]],
+        ["native-mcp-config", descriptor.nativeMcp, [`--mcp-config=${MCP_CONFIG}`]],
+      ] as const) {
+        const held = (result as { windowsProtectedArtifact?: { lease: unknown; proof: unknown } } | undefined)?.windowsProtectedArtifact;
+        assert.ok(held !== undefined && Object.isFrozen(held), `${lane}: the proved artifact is handed on, frozen`);
+        assert.deepEqual(fixtureVerifier(held.proof, { lease: held.lease as never, lane, stateRoot: STATE_ROOT, operand }), { ok: true });
+        assert.deepEqual((result as { args: readonly string[] }).args, operand);
       }
 
       // The exact initial record: fresh UUID, canonical workspace, exact slot, exact bootstraps.
@@ -420,6 +657,8 @@ test("an opted-in owned Windows fresh launch hands one exact locator to hooks, r
       assert.equal(published.stateRoot, STATE_ROOT);
       assert.deepEqual(published.seed, SEED);
       assert.equal(published.storage.windowsPermissions, policy);
+      assert.equal(typeof published.fence, "function", "the initial write hands the store its publication fence");
+      assert.equal(published.arity, 5);
       const uuid = published.input.providerConversationId;
       assert.ok(isNativeConversationId(uuid));
       assert.deepEqual(published.input, {
@@ -461,6 +700,8 @@ test("an opted-in owned Windows fresh launch hands one exact locator to hooks, r
       const transcript = String.raw`C:\Users\dev\.claude\projects\w\${uuid}.jsonl`;
       assert.equal(await route.publish(uuid, transcript), true);
       assert.deepEqual(calls.routes[1]!.input, { ...published.input, transcriptPath: transcript });
+      assert.equal(calls.routes[1]!.fence, undefined, "a later republication carries no fence");
+      assert.equal(calls.routes[1]!.arity, 4, "and keeps the exact four-argument store call");
     } finally {
       await releaseLeases(descriptor);
     }
@@ -497,7 +738,6 @@ test("every refusal after the seed exists releases the leases and aborts exactly
           hook: async (input) => ({
             observation: "prepared", backend: input.backend, route: "claude-settings-file", args: ["--settings", "x"],
             environment: { [NATIVE_HOOK_BOOTSTRAP_ENV]: "inline" },
-            windowsProtectedArtifactParent: input.claudeArtifactParent,
             lease: { root: null, cleanup: async () => ({ removed: [], preserved: [] }) },
           }) as unknown as NativeHookLaunchOutcome,
         },
@@ -508,8 +748,9 @@ test("every refusal after the seed exists releases the leases and aborts exactly
         lanes: { hook: async () => { throw new Error("synthetic hook preparation failure"); } },
         pattern: /synthetic hook preparation failure/u, cleanups: { hook: 0, review: 0, mcp: 0 }, routes: 0,
       },
-      { name: "an observer without the protected-staging proof", lanes: { unproved: "hook" }, pattern: /status hooks were not staged under the protected state root/u, cleanups: { hook: 1, review: 0, mcp: 0 }, routes: 0 },
-      { name: "a review lane without the protected-staging proof", lanes: { unproved: "review" }, pattern: /review lane was not staged under the protected state root/u, cleanups: { hook: 1, review: 1, mcp: 0 }, routes: 0 },
+      { name: "an observer reporting only the retired parent string", lanes: { unproved: "hook" }, pattern: /status hooks were not staged under the protected state root/u, cleanups: { hook: 1, review: 0, mcp: 0 }, routes: 0 },
+      { name: "a review lane reporting only the retired parent string", lanes: { unproved: "review" }, pattern: /review lane was not staged under the protected state root/u, cleanups: { hook: 1, review: 1, mcp: 0 }, routes: 0 },
+      { name: "an MCP relay reporting only the retired parent string", lanes: { unproved: "mcp" }, pattern: /MCP relay was not staged under the protected state root/u, cleanups: { hook: 1, review: 1, mcp: 1 }, routes: 0 },
       { name: "a refused initial publication", lanes: {}, store: { route: "refused" }, pattern: /initial route could not be published/u, cleanups: { hook: 1, review: 1, mcp: 1 }, routes: 1 },
     ];
     for (const { name, lanes, store: storeAnswers, pattern, cleanups, routes } of cases) {
@@ -520,7 +761,7 @@ test("every refusal after the seed exists releases the leases and aborts exactly
         windowsClaudeVersionProbe: echoingProbe().probe,
         windowsClaudeAttachRoute: { windowsPermissions: inertPolicy() },
         windowsClaudeAttachRouteStore: store,
-      }));
+          }));
       await assert.rejects(launcher("claude", markedRequest(bin, workspace)), pattern, name);
       assert.equal(calls.seeds.length, 1, `${name}: one seed was created`);
       assert.equal(calls.aborts.length, 1, `${name}: the store-owned abort ran exactly once`);
@@ -556,7 +797,6 @@ test("marked observer and review outcomes are validated before any environment a
           hook: async (input) => ({
             observation: "prepared", backend: input.backend, route: "claude-settings-file", args: ["--settings", "x"],
             environment: { [NATIVE_HOOK_BOOTSTRAP_ENV]: `${STATUS_TOKEN}\nsecond-line` },
-            windowsProtectedArtifactParent: input.claudeArtifactParent,
             lease: countingLease(recorder, "hook"),
           }) as unknown as NativeHookLaunchOutcome,
         }),
@@ -568,7 +808,6 @@ test("marked observer and review outcomes are validated before any environment a
           review: async (input) => ({
             review: "prepared", backend: input.backend, route: "claude-plugin-dir", args: ["--plugin-dir", "y"],
             environment: { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: `${REVIEW_TOKEN}\nsecond-line` },
-            windowsProtectedArtifactParent: input.claudeArtifactParent,
             lease: countingLease(recorder, "review"),
           }) as unknown as NativeReviewHookLaunchOutcome,
         }),
@@ -580,7 +819,6 @@ test("marked observer and review outcomes are validated before any environment a
           review: async (input) => ({
             review: "prepared", backend: input.backend, route: "claude-plugin-dir", args: ["--plugin-dir", "y"],
             environment: { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: "inline" },
-            windowsProtectedArtifactParent: input.claudeArtifactParent,
             lease: countingLease(recorder, "review"),
           }) as unknown as NativeReviewHookLaunchOutcome,
         }),
@@ -591,7 +829,7 @@ test("marked observer and review outcomes are validated before any environment a
         lanes: (recorder) => ({
           hook: async (input) => ({
             observation: "prepared", backend: input.backend, route: "claude-settings-file", args: ["--settings", "x"],
-            environment: new Map(), windowsProtectedArtifactParent: input.claudeArtifactParent, lease: countingLease(recorder, "hook"),
+            environment: new Map(), lease: countingLease(recorder, "hook"),
           }) as unknown as NativeHookLaunchOutcome,
         }),
         pattern: /status hooks could not be marked/u, cleanups: { hook: 1, review: 0, mcp: 0 }, lanesRun: { review: 0, mcp: 0 },
@@ -602,7 +840,7 @@ test("marked observer and review outcomes are validated before any environment a
           hook: async (input) => ({
             observation: "prepared", backend: input.backend, route: "claude-settings-file", args: ["--settings", "x"],
             environment: Object.create({ [NATIVE_HOOK_BOOTSTRAP_ENV]: "inherited" }),
-            windowsProtectedArtifactParent: input.claudeArtifactParent, lease: countingLease(recorder, "hook"),
+            lease: countingLease(recorder, "hook"),
           }) as unknown as NativeHookLaunchOutcome,
         }),
         pattern: /status hooks could not be marked/u, cleanups: { hook: 1, review: 0, mcp: 0 }, lanesRun: { review: 0, mcp: 0 },
@@ -612,7 +850,7 @@ test("marked observer and review outcomes are validated before any environment a
         lanes: (recorder) => ({
           hook: async (input) => ({
             observation: "prepared", backend: input.backend, route: "claude-settings-file", args: ["--plugin-dir", "x"],
-            environment: {}, windowsProtectedArtifactParent: input.claudeArtifactParent, lease: countingLease(recorder, "hook"),
+            environment: {}, lease: countingLease(recorder, "hook"),
           }) as unknown as NativeHookLaunchOutcome,
         }),
         pattern: /status hooks could not be marked/u, cleanups: { hook: 1, review: 0, mcp: 0 }, lanesRun: { review: 0, mcp: 0 },
@@ -623,7 +861,7 @@ test("marked observer and review outcomes are validated before any environment a
           lanes: (recorder: Recorder): Lanes => ({
             review: async (input) => ({
               review: "prepared", backend: input.backend, route: "claude-plugin-dir", args: [...args.keys()].length === 0 ? [] : args,
-              environment: {}, windowsProtectedArtifactParent: input.claudeArtifactParent, lease: countingLease(recorder, "review"),
+              environment: {}, lease: countingLease(recorder, "review"),
             }) as unknown as NativeReviewHookLaunchOutcome,
           }),
           pattern: /review lane could not be marked/u, cleanups: { hook: 1, review: 1, mcp: 0 }, lanesRun: { review: 0, mcp: 0 },
@@ -638,7 +876,7 @@ test("marked observer and review outcomes are validated before any environment a
         lanes: (recorder) => ({
           hook: async (input) => ({
             observation: "prepared", backend: input.backend, route: "claude-settings-file", args: ["--settings", "x"],
-            environment: null, windowsProtectedArtifactParent: input.claudeArtifactParent, lease: countingLease(recorder, "hook"),
+            environment: null, lease: countingLease(recorder, "hook"),
           }) as unknown as NativeHookLaunchOutcome,
         }),
         pattern: /status hooks could not be marked/u, cleanups: { hook: 1, review: 0, mcp: 0 }, lanesRun: { review: 0, mcp: 0 },
@@ -650,7 +888,7 @@ test("marked observer and review outcomes are validated before any environment a
           hook: async (input) => {
             const outcome = {
               observation: "prepared", backend: input.backend, route: "claude-settings-file",
-              environment: {}, windowsProtectedArtifactParent: input.claudeArtifactParent, lease: countingLease(recorder, "hook"),
+              environment: {}, lease: countingLease(recorder, "hook"),
             };
             Object.defineProperty(outcome, "args", { get: () => { throw new Error("synthetic outcome read failure"); } });
             return outcome as unknown as NativeHookLaunchOutcome;
@@ -664,14 +902,14 @@ test("marked observer and review outcomes are validated before any environment a
         pattern: /review lane could not be marked/u, cleanups: { hook: 1, review: 0, mcp: 0 }, lanesRun: { review: 0, mcp: 0 },
       },
       {
-        // A lease whose cleanup throws synchronously cannot stop the rest of the rollback.
-        name: "an observer lease whose cleanup throws, beside a declined relay",
+        // A proved observer's unrelated wrapper cleanup must not run at all.
+        name: "a proved observer whose wrapper cleanup would throw, beside a declined relay",
         lanes: (recorder) => ({
           mcp: "unavailable",
+          // A fully proved observer, so the attempt reaches the relay before refusing.
           hook: async (input) => ({
-            observation: "prepared", backend: input.backend, route: "claude-settings-file", args: ["--settings", "x"],
-            environment: {}, windowsProtectedArtifactParent: input.claudeArtifactParent,
-            lease: { root: null, cleanup: () => { recorder.cleanups.hook += 1; throw new Error("synthetic cleanup failure"); } },
+            ...fixtureHookOutcome(recorder, input) as object,
+            lease: { root: HOOK_ROOT, cleanup: () => { recorder.cleanups.hook += 10; throw new Error("untrusted cleanup must not run"); } },
           }) as unknown as NativeHookLaunchOutcome,
         }),
         pattern: /MCP relay could not be marked/u, cleanups: { hook: 1, review: 1, mcp: 0 }, lanesRun: { review: 1, mcp: 1 },
@@ -713,7 +951,7 @@ test("a marked MCP relay must be the route-only claude-mcp-config definition pla
       const { store, calls } = recordingStore();
       const launcher = markedLauncher(recorder, store, markedPreparations(recorder, { mcp: answer }));
       await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /MCP relay could not be marked/u, answer);
-      assert.deepEqual(recorder.mcp, [{ seedPath: SEED_PATH, artifactParent: STATE_ROOT }], `${answer}: the relay was handed the locator`);
+      assert.deepEqual(recorder.mcp, [MARKED_LANE_INPUT], `${answer}: the relay was handed the locator`);
       assert.equal(calls.aborts.length, 1, `${answer}: exactly one store-owned abort`);
       assert.deepEqual(calls.aborts[0]!.seed, SEED);
       assert.deepEqual(recorder.cleanups, cleanups, `${answer}: every acquired lease released exactly once`);
@@ -795,8 +1033,9 @@ test("the irreversible handoff disarms the pre-spawn abort, and an unconfirmed s
   });
 });
 
-test("a marked refusal releases each lease through the cleanup captured at acquisition, never a re-read", async () => {
+test("a marked refusal releases proved leases without invoking the captured preparation cleanup", async () => {
   await launcherFixture(async (bin, workspace) => {
+    let observerCleanupCalls = 0;
     // A declined relay: the observer's cleanup can no longer be re-read.
     {
       const recorder = newRecorder();
@@ -806,11 +1045,12 @@ test("a marked refusal releases each lease through the cleanup captured at acqui
         ...marked,
         nativeHookPreparation: async (input) => ({
           ...(await marked.nativeHookPreparation!(input) as object),
-          lease: rereadRefusingLease(() => { recorder.cleanups.hook += 1; }),
+          lease: rereadRefusingLease(() => { observerCleanupCalls += 1; }, HOOK_ROOT),
         }) as unknown as NativeHookLaunchOutcome,
       });
       await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /MCP relay could not be marked/u);
-      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 0 }, "the captured observer cleanup ran exactly once");
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 0 }, "the registry released both proved leases once");
+      assert.equal(observerCleanupCalls, 0, "the captured observer wrapper never runs after proof admission");
       assert.equal(calls.aborts.length, 1);
       assert.equal(calls.routes.length, 0);
     }
@@ -820,7 +1060,7 @@ test("a marked refusal releases each lease through the cleanup captured at acqui
       const { store, calls } = recordingStore({ route: "refused" });
       const launcher = markedLauncher(recorder, store, markedPreparations(recorder, { mcp: "rereading-cleanup" }));
       await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /initial route could not be published/u);
-      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "the captured relay cleanup ran exactly once");
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "each proved lease released once");
       assert.equal(calls.aborts.length, 1);
       assert.deepEqual(calls.aborts[0]!.seed, SEED);
     }
@@ -851,7 +1091,7 @@ test("a marked descriptor is composed from the validated argv snapshots, not the
       assert.equal(descriptor.args.includes("--dangerously-skip-permissions"), false);
       assert.equal(descriptor.args.includes("unvalidated"), false);
       assert.equal(descriptor.args.filter((arg) => arg === "--settings").length, 1);
-      assert.ok(descriptor.args.some((arg) => arg.startsWith("hook-settings:") && arg.includes(SEED_PATH)));
+      assert.deepEqual(descriptor.args.slice(descriptor.args.indexOf("--settings"), descriptor.args.indexOf("--settings") + 2), ["--settings", HOOK_SETTINGS]);
     } finally {
       await releaseLeases(descriptor);
     }
@@ -951,7 +1191,7 @@ test("a store abort that synchronously re-enters the lifecycle sees the abort la
   });
 });
 
-test("a successful marked descriptor hands off the captured leases, so the caller's separate release never re-reads a preparation lease", async () => {
+test("a successful marked descriptor hands off cleanup by authenticated proof, with no preparation method re-read", async () => {
   await launcherFixture(async (bin, workspace) => {
     const recorder = newRecorder();
     const { store, calls } = recordingStore();
@@ -960,7 +1200,7 @@ test("a successful marked descriptor hands off the captured leases, so the calle
       ...marked,
       nativeHookPreparation: async (input) => ({
         ...(await marked.nativeHookPreparation!(input) as object),
-        lease: rereadRefusingLease(() => { recorder.cleanups.hook += 1; }),
+        lease: rereadRefusingLease(() => { recorder.cleanups.hook += 1; }, HOOK_ROOT),
       }) as unknown as NativeHookLaunchOutcome,
     });
     const descriptor = await launcher("claude", markedRequest(bin, workspace));
@@ -975,7 +1215,7 @@ test("a successful marked descriptor hands off the captured leases, so the calle
       await releaseLeases(descriptor);
     }
     assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 },
-      "the caller's release runs every captured cleanup once, without re-reading a consumed accessor");
+      "the caller releases each proved lease once, without re-reading a consumed accessor");
   });
 });
 
@@ -1082,38 +1322,47 @@ test("the store abort callable and the created seed are each read once: publicat
   });
 });
 
-test("the shipped Windows hook and review preparations stage the locator but, lacking the protected-staging proof, are declined and aborted", async () => {
+test("the shipped hook, review, and MCP preparations are handed the explicit protected root and decline an unprovable one with no fallback staging", async () => {
+  // STATE_ROOT is synthetic: no lease can be opened under it on any host (off
+  // Windows the protected request is refused outright), so each REAL lane
+  // declines before any temporary-directory write, and the attempt is aborted.
   await launcherFixture(async (bin, workspace) => {
-    // The real observer: it stages under system temp, ignoring the artifact parent.
-    {
+    const mcpModule = await import("../src/session-host/native-mcp-launch-prep");
+    const cases: { name: string; lanes: (recorder: Recorder) => Promise<Preparations>; pattern: RegExp; staged: Partial<Record<"hook" | "review" | "mcp", number>> }[] = [
+      {
+        name: "the real observer",
+        lanes: async (recorder) => ({ nativeHookPreparation: (await realPreparations(recorder)).nativeHookPreparation }),
+        pattern: /status hooks could not be marked/u, staged: { hook: 1 },
+      },
+      {
+        name: "the real review lane beside a fixture observer",
+        lanes: async (recorder) => ({ nativeReviewPreparation: (await realPreparations(recorder)).nativeReviewPreparation }),
+        pattern: /review lane could not be marked/u, staged: { hook: 1, review: 1 },
+      },
+      {
+        name: "the real MCP relay beside fixture hook and review lanes",
+        lanes: async (recorder) => ({
+          nativeMcpPreparation: async (input) => {
+            recorder.mcp.push(laneInput(input, input.artifactParent));
+            return mcpModule.prepareNativeMcpLaunch(input);
+          },
+        }),
+        pattern: /MCP relay could not be marked/u, staged: { hook: 1, review: 1, mcp: 1 },
+      },
+    ];
+    for (const { name, lanes, pattern, staged } of cases) {
       const recorder = newRecorder();
       const { store, calls } = recordingStore();
-      const launcher = markedLauncher(recorder, store, await realPreparations(recorder));
-      await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /status hooks were not staged under the protected state root/u);
-      assert.deepEqual(recorder.hook, [{ seedPath: SEED_PATH, artifactParent: STATE_ROOT }]);
-      assert.equal(recorder.roots.length, 1);
-      const escapedLocator = JSON.stringify(SEED_PATH).slice(1, -1);
-      assert.ok(recorder.texts[0]!.some((text) => text.includes(escapedLocator) && text.includes(NATIVE_CLAUDE_ATTACH_ROUTE_ARG)),
-        "the staged observer names the one exact locator through the closed carrier flag");
-      for (const token of TOKENS) assert.equal(recorder.texts[0]!.some((text) => text.includes(token)), false, "and no token");
-      assert.equal(existsSync(recorder.roots[0]!), false, "its unproved temporary root is released");
-      assert.deepEqual([recorder.review, recorder.mcp], [[], []], "nothing after the declined observer is staged");
-      assert.equal(calls.aborts.length, 1);
-      assert.equal(calls.routes.length, 0);
-    }
-    // A proved observer beside the real review preparation.
-    {
-      const recorder = newRecorder();
-      const { store, calls } = recordingStore();
-      const real = await realPreparations(recorder);
-      const launcher = markedLauncher(recorder, store, { nativeReviewPreparation: real.nativeReviewPreparation });
-      await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /review lane was not staged under the protected state root/u);
-      assert.equal(recorder.roots.length, 1);
-      assert.ok(recorder.texts[0]!.some((text) => text.includes(JSON.stringify(SEED_PATH).slice(1, -1))), "the staged review plugin names the locator");
-      assert.equal(existsSync(recorder.roots[0]!), false, "its unproved temporary root is released");
-      assert.equal(recorder.cleanups.hook, 1);
-      assert.equal(calls.aborts.length, 1);
-      assert.equal(calls.routes.length, 0);
+      const launcher = markedLauncher(recorder, store, await lanes(recorder));
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)), pattern, name);
+      const handed = { hook: recorder.hook.length, review: recorder.review.length, mcp: recorder.mcp.length };
+      assert.deepEqual(handed, { hook: 0, review: 0, mcp: 0, ...staged }, `${name}: lanes prepared`);
+      for (const lane of [recorder.hook, recorder.review, recorder.mcp]) {
+        for (const entry of lane) assert.deepEqual(entry, MARKED_LANE_INPUT, `${name}: the explicit protected root, never an artifact parent`);
+      }
+      assert.deepEqual(recorder.roots, [], `${name}: no prepared outcome carried a fallback temporary root (declined-lane temp writes are covered by the preparations' own suites)`);
+      assert.equal(calls.aborts.length, 1, `${name}: the seed is aborted`);
+      assert.equal(calls.routes.length, 0, `${name}: no route`);
     }
   });
 });
@@ -1289,6 +1538,7 @@ test("without the opt-in, or without attach routing, a Windows launch composes e
         routed: descriptor.claudeAttachRouting !== undefined,
         staged: descriptor.windowsClaudeAttachRouteStaging !== undefined,
         seedPaths: [...recorder.hook, ...recorder.review, ...recorder.mcp].map((entry) => entry.seedPath),
+        protectedRoots: [...recorder.hook, ...recorder.review, ...recorder.mcp].map((entry) => entry.protectedRoot),
       };
       await releaseLeases(descriptor);
       for (const root of recorder.roots) assert.equal(existsSync(root), false, "each unmarked staged root is released");
@@ -1301,6 +1551,7 @@ test("without the opt-in, or without attach routing, a Windows launch composes e
     assert.ok(baseline.shape.env.includes(NATIVE_HOOK_BOOTSTRAP_ENV), "the unmarked launch keeps its inline observer marker");
     assert.ok(!baseline.shape.args.includes("--session-id"));
     assert.deepEqual(baseline.shape.seedPaths, [undefined, undefined, undefined]);
+    assert.deepEqual(baseline.shape.protectedRoots, [undefined, undefined, undefined], "no unmarked lane is handed a protected root");
 
     // A routed request on a launcher without the opt-in is still ignored on Windows.
     const { store, calls } = recordingStore();
@@ -1356,4 +1607,1370 @@ test("the opt-in is Windows-only, needs a usable policy, and is refused until a 
   for (const platform of ["linux", "darwin", "win32"] as const) {
     assert.equal(typeof createNativeCliLauncher(CONFIG, { platform }), "function");
   }
+});
+
+/** A fixture proof the fixture verifier would accept for a DIFFERENT expectation. */
+const OTHER_ROOT = String.raw`C:\Users\dev\AppData\Local\pi-review-gate\other-host`;
+
+test("a forged, swapped, rebound, released, or accessor-borne lane proof never grants staging, on any lane", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    type Lane = "hook" | "review" | "mcp";
+    const laneRefusal: Record<Lane, RegExp> = {
+      hook: /status hooks were not staged under the protected state root/u,
+      review: /review lane was not staged under the protected state root/u,
+      mcp: /MCP relay was not staged under the protected state root/u,
+    };
+    const laneCleanups: Record<Lane, { hook: number; review: number; mcp: number }> = {
+      hook: { hook: 1, review: 0, mcp: 0 },
+      review: { hook: 1, review: 1, mcp: 0 },
+      mcp: { hook: 1, review: 1, mcp: 1 },
+    };
+    const hookOperand = ["--settings", HOOK_SETTINGS];
+    const reviewOperand = ["--plugin-dir", REVIEW_PLUGIN];
+    const mcpOperand = [`--mcp-config=${MCP_CONFIG}`];
+    let accessorReads = 0;
+    const counted = <T>(value: T): T => { accessorReads += 1; return value; };
+    const cases: { name: string; lane: Lane; shape: FixtureLaneShape }[] = [
+      { name: "forged lease and proof objects", lane: "hook", shape: { artifact: () => ({ lease: {}, proof: {} }) } },
+      { name: "a proof with no lease", lane: "hook", shape: { artifact: (issued) => ({ proof: issued.artifact.proof }) } },
+      { name: "a string proof", lane: "review", shape: { artifact: (issued) => ({ lease: issued.artifact.lease, proof: "proof" }) } },
+      {
+        name: "a genuine proof beside another lease object (swapped lease)", lane: "hook",
+        shape: { artifact: (issued) => ({ lease: fixtureArtifact("native-hook-observer", hookOperand).artifact.lease, proof: issued.artifact.proof }) },
+      },
+      { name: "another lane's proof (swapped lane)", lane: "hook", shape: { artifact: () => fixtureArtifact("native-review-hook", hookOperand).artifact } },
+      { name: "the observer's proof on the review lane", lane: "review", shape: { artifact: () => fixtureArtifact("native-hook-observer", reviewOperand).artifact } },
+      { name: "the review proof on the relay", lane: "mcp", shape: { artifact: () => fixtureArtifact("native-review-hook", mcpOperand).artifact } },
+      { name: "a proof rebound to another state root", lane: "mcp", shape: { artifact: () => fixtureArtifact("native-mcp-config", mcpOperand, OTHER_ROOT).artifact } },
+      { name: "a proof rebound to another root on the observer", lane: "hook", shape: { artifact: () => fixtureArtifact("native-hook-observer", hookOperand, OTHER_ROOT).artifact } },
+      {
+        name: "a proof for another artifact than the argv names", lane: "review",
+        shape: { artifact: () => fixtureArtifact("native-review-hook", ["--plugin-dir", win32.join(REVIEW_ROOT, "another-plugin")]).artifact },
+      },
+      { name: "a released (revoked) proof; genuine expiry is covered by the genuine chain", lane: "hook", shape: { artifact: (issued) => { issued.release(); return issued.artifact; } } },
+      { name: "a released relay proof", lane: "mcp", shape: { artifact: (issued) => { issued.release(); return issued.artifact; } } },
+      { name: "a captured cleanup root that is another lease", lane: "hook", shape: { root: REVIEW_ROOT } },
+      { name: "a null captured cleanup root", lane: "review", shape: { root: null } },
+      { name: "a captured relay root that is the state root itself", lane: "mcp", shape: { root: STATE_ROOT } },
+      { name: "a proxy around the genuine artifact", lane: "hook", shape: { artifact: (issued) => new Proxy(issued.artifact, {}) } },
+      { name: "an artifact inheriting the genuine fields", lane: "review", shape: { artifact: (issued) => Object.create(issued.artifact) as object } },
+      {
+        name: "an accessor-borne proof", lane: "mcp",
+        shape: {
+          artifact: (issued) => Object.defineProperty({ lease: issued.artifact.lease }, "proof", {
+            enumerable: true, get: () => counted(issued.artifact.proof),
+          }),
+        },
+      },
+    ];
+    for (const { name, lane, shape } of cases) {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const launcher = markedLauncher(recorder, store, markedPreparations(recorder, { shapes: { [lane]: shape } }));
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)), laneRefusal[lane], name);
+      assert.equal(calls.aborts.length, 1, `${name}: exactly one store-owned abort`);
+      assert.deepEqual(calls.aborts[0]!.seed, SEED, `${name}: of exactly the saved seed`);
+      assert.equal(calls.routes.length, 0, `${name}: no route publication and no fallback`);
+      assert.deepEqual(recorder.cleanups, laneCleanups[lane], `${name}: every acquired lease released exactly once`);
+    }
+    // An accessor in place of the whole artifact is never invoked either.
+    {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const launcher = markedLauncher(recorder, store, markedPreparations(recorder, {
+        hook: async (input) => {
+          const outcome = fixtureHookOutcome(recorder, input, { artifact: () => "absent" });
+          const genuine = fixtureArtifact("native-hook-observer", hookOperand, STATE_ROOT);
+          return Object.defineProperty(outcome, "windowsProtectedArtifact", { enumerable: true, get: () => counted(genuine.artifact) });
+        },
+      }));
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)), laneRefusal.hook, "an accessor-borne artifact");
+      assert.equal(calls.aborts.length, 1);
+      assert.equal(calls.routes.length, 0);
+    }
+    assert.equal(accessorReads, 0, "no proof accessor was ever invoked");
+  });
+});
+
+test("with fixture verification off the production verifier decides: retired strings, forged objects, and fixture proofs all refuse", async (t) => {
+  await launcherFixture(async (bin, workspace) => {
+    fixtureVerification.enabled = false;
+    const verify = t.mock.method(leaseModule, "verifyWindowsLaunchArtifactProof");
+    try {
+      const cases: { name: string; lanes: Parameters<typeof markedPreparations>[1] }[] = [
+        { name: "fixture proofs", lanes: {} },
+        { name: "the retired parent string", lanes: { unproved: "hook" } },
+        { name: "forged objects", lanes: { shapes: { hook: { artifact: () => Object.freeze({ lease: Object.freeze({}), proof: Object.freeze({}) }) } } } },
+      ];
+      for (const { name, lanes } of cases) {
+        verify.mock.resetCalls();
+        const recorder = newRecorder();
+        const { store, calls } = recordingStore();
+        const launcher = markedLauncher(recorder, store, markedPreparations(recorder, lanes));
+        await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /status hooks were not staged under the protected state root/u, name);
+        assert.equal(calls.aborts.length, 1, `${name}: aborted`);
+        assert.equal(calls.routes.length, 0, `${name}: no route`);
+        assert.deepEqual(recorder.cleanups, { hook: 1, review: 0, mcp: 0 }, `${name}: the observer lease is released`);
+        if (name === "the retired parent string") {
+          assert.equal(verify.mock.callCount(), 0, `${name}: nothing to verify`);
+        } else {
+          // The lease module's own verifier ran, for exactly this lane, root, and argv.
+          assert.equal(verify.mock.callCount(), 1, `${name}: the production verifier ran once`);
+          const [, expected] = verify.mock.calls[0]!.arguments;
+          assert.equal(expected.lane, "native-hook-observer");
+          assert.equal(expected.stateRoot, STATE_ROOT);
+          assert.deepEqual(expected.operand, ["--settings", HOOK_SETTINGS]);
+          assert.ok(Object.isFrozen(expected) && Object.isFrozen(expected.operand), `${name}: a frozen expectation`);
+          assert.deepEqual(verify.mock.calls[0]!.result, { ok: false, reason: "unrecognized-proof" });
+        }
+      }
+    } finally {
+      verify.mock.restore();
+      fixtureVerification.enabled = true;
+    }
+  });
+  // There is no verifier option to substitute: an unknown option key changes nothing.
+  assert.equal(Object.hasOwn(createNativeCliLauncher(CONFIG, { platform: "win32" }), "windowsLaunchArtifactProofVerifier"), false);
+});
+
+test("every lane proof is re-verified at the publication and descriptor boundaries: a later release fails closed", async (t) => {
+  await launcherFixture(async (bin, workspace) => {
+    // Released after its lane check, while a later lane prepares: refused before publication.
+    {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      let hookIssued: FixtureArtifact | undefined;
+      const marked = markedPreparations(recorder, { shapes: { hook: { artifact: (issued) => { hookIssued = issued; return issued.artifact; } } } });
+      const launcher = markedLauncher(recorder, store, {
+        ...marked,
+        nativeMcpPreparation: async (input) => { hookIssued!.release(); return marked.nativeMcpPreparation!(input); },
+      });
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)),
+        /protected lane artifact no longer proves before the route was published/u);
+      assert.equal(calls.routes.length, 0, "a lease that stopped proving never receives a route");
+      assert.equal(calls.aborts.length, 1);
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 });
+    }
+    // Released while the route is being published: refused before return, and the
+    // abort releases the seed with the route just bound to it.
+    for (const lane of ["review", "mcp"] as const) {
+      const recorder = newRecorder();
+      let issued: FixtureArtifact | undefined;
+      const { store, calls } = recordingStore({ duringWrite: async () => { issued?.release(); } });
+      const launcher = markedLauncher(recorder, store, markedPreparations(recorder, {
+        shapes: { [lane]: { artifact: (own: FixtureArtifact) => { issued = own; return own.artifact; } } },
+      }));
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)),
+        /protected lane artifact no longer proves before the descriptor was returned/u, lane);
+      assert.equal(calls.routes.length, 1, `${lane}: the route was published`);
+      assert.equal(calls.aborts.length, 1, `${lane}: then aborted with its seed`);
+      assert.deepEqual(calls.aborts[0]!.seed, SEED);
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, `${lane}: every lease released once`);
+    }
+    // A verifier that throws, or answers anything but an own `ok: true`, proves nothing.
+    for (const [name, verifier] of [
+      ["a throwing verifier", (() => { throw new Error("synthetic verifier failure"); }) as ProofVerifier],
+      ["a truthy non-true answer", (() => ({ ok: 1 })) as unknown as ProofVerifier],
+      ["an inherited ok", (() => Object.create({ ok: true })) as unknown as ProofVerifier],
+    ] as const) {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const swapped = t.mock.method(leaseModule, "verifyWindowsLaunchArtifactProof", verifier);
+      try {
+        await assert.rejects(markedLauncher(recorder, store)("claude", markedRequest(bin, workspace)),
+          /status hooks were not staged under the protected state root/u, name);
+      } finally {
+        swapped.mock.restore();
+      }
+      assert.equal(calls.aborts.length, 1, name);
+      assert.equal(calls.routes.length, 0, name);
+    }
+  });
+});
+
+/**
+ * Real Windows host only: the REAL hook, review, and MCP preparations against a
+ * real protected state root (made by the production protected creator under a
+ * disposable, exclusively created LOCALAPPDATA parent), checked by the
+ * production verifier (no seam). The provider descriptor is synthetic and never
+ * executed; the store, probe, and target trust stay recording seams. A real
+ * lease deletes nothing on release, so teardown releases every lease first and
+ * then removes exactly the owned parent, by its recorded identity.
+ */
+// The genuine Windows launch-artifact lease chain needs a real Windows host:
+// each such case skips elsewhere through the inline guard the Windows coverage
+// manifest contract recognizes, and is listed there as a required native case.
+
+test("genuine chain: the real marked lanes' lease proofs compose one descriptor; swapped, released, or expired genuine proofs refuse", { skip: process.platform !== "win32" }, async (t) => {
+  const creator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
+    createPrivateStateDirectory: (target: string) => { outcome: string };
+  };
+  const hookModule = await import("../src/session-host/native-hook-launch-prep");
+  const reviewModule = await import("../src/session-host/native-review-hook-launch-prep");
+  const mcpModule = await import("../src/session-host/native-mcp-launch-prep");
+  const localAppData = process.env.LOCALAPPDATA;
+  if (typeof localAppData !== "string" || localAppData.length === 0) throw new Error("the genuine chain needs LOCALAPPDATA");
+  const releases: Array<() => Promise<unknown>> = [];
+  const tree = mkdtempSync(join(realpathSync.native(localAppData), "prg-ncl-"));
+  const identity = lstatSync(tree, { bigint: true });
+  assert.ok(!identity.isSymbolicLink() && identity.isDirectory());
+  t.after(async () => {
+    for (const release of releases) await release().catch(() => undefined);
+    const current = lstatSync(tree, { bigint: true });
+    assert.ok(!current.isSymbolicLink() && current.isDirectory() && current.dev === identity.dev && current.ino === identity.ino);
+    rmSync(tree, { recursive: true, force: false });
+  });
+  const stateRoot = join(tree, "state");
+  assert.equal(creator.createPrivateStateDirectory(stateRoot).outcome, "created-protected");
+  const entrypoints = { nodeExecutable: join(tree, "node.exe"), relayEntry: join(tree, "relay.js") };
+  writeFileSync(entrypoints.nodeExecutable, "x");
+  writeFileSync(entrypoints.relayEntry, "// never invoked\n");
+  const seedPath = win32.join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME, `${LAUNCH_ID}.seed.json`);
+
+  /** The real preparations, with only the synthetic entrypoints injected, every lease registered for teardown. */
+  const genuine = (tap: { hook?: (outcome: NativeHookLaunchOutcome) => void } = {}): Preparations => ({
+    nativeHookPreparation: async (input) => {
+      const outcome = await hookModule.prepareNativeHookLaunch({ ...input, entrypoints });
+      if (outcome.observation === "prepared") releases.push(() => outcome.lease.cleanup());
+      tap.hook?.(outcome);
+      return outcome;
+    },
+    nativeReviewPreparation: async (input) => {
+      const outcome = await reviewModule.prepareNativeReviewHookLaunch({ ...input, entrypoints });
+      if (outcome.review === "prepared") releases.push(() => outcome.lease.cleanup());
+      return outcome;
+    },
+    nativeMcpPreparation: async (input) => {
+      const outcome = await mcpModule.prepareNativeMcpLaunch({ ...input, entrypoints });
+      if (outcome.mcp === "prepared") releases.push(() => outcome.lease.cleanup());
+      return outcome;
+    },
+  });
+  const launcherOver = (preparations: Preparations, store: NativeCliWindowsClaudeAttachRouteStore) => createNativeCliLauncher(CONFIG, options({
+    ...preparations,
+    windowsClaudeVersionProbe: echoingProbe().probe,
+    windowsClaudeAttachRoute: { windowsPermissions: inertPolicy() },
+    windowsClaudeAttachRouteStore: store,
+  }));
+  const request = (bin: string, workspace: string): NativeCliLaunchRequest => markedRequest(bin, workspace, {
+    claudeAttachRouting: { stateRoot, slotId: SLOT },
+  });
+
+  await launcherFixture(async (bin, workspace) => {
+    // All three genuine proofs verify: one descriptor, composed from their operands.
+    {
+      const { store, calls } = recordingStore();
+      const descriptor = await launcherOver(genuine(), store)("claude", request(bin, workspace));
+      try {
+        assert.equal(calls.routes.length, 1);
+        assert.deepEqual(calls.aborts, []);
+        const lanes = [
+          ["native-hook-observer", descriptor.nativeHook],
+          ["native-review-hook", descriptor.nativeReview],
+          ["native-mcp-config", descriptor.nativeMcp],
+        ] as const;
+        const leaseNames = new Set<string>();
+        for (const [lane, result] of lanes) {
+          assert.ok(result !== undefined && "args" in result && result.windowsProtectedArtifact !== undefined, `${lane}: prepared and proved`);
+          const held = result.windowsProtectedArtifact;
+          assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, { lease: held.lease, lane, stateRoot, operand: result.args }), { ok: true },
+            `${lane}: the handed-on proof still verifies at return (the host re-verifies at spawn)`);
+          assert.equal(result.lease.root, win32.join(stateRoot, held.lease.leaseName), `${lane}: the captured root is the lease directory`);
+          leaseNames.add(held.lease.leaseName);
+          for (const token of result.args) assert.equal(descriptor.args.filter((arg) => arg === token).length, 1, `${lane}: ${token}`);
+        }
+        assert.equal(leaseNames.size, 3, "three distinct leases");
+        assert.deepEqual(readdirSync(stateRoot).sort(), [...leaseNames].sort(), "only the three leases exist under the state root");
+        // The locator travels inside the staged artifacts; no token anywhere.
+        const settings = descriptor.nativeHook?.observation === "prepared" ? descriptor.nativeHook.args : [];
+        const mcp = descriptor.nativeMcp?.mcp === "prepared" ? descriptor.nativeMcp.args[0]! : "";
+        for (const text of [readFileSync(settings[settings.length - 1]!, "utf8"), readFileSync(mcp.slice(mcp.indexOf("=") + 1), "utf8")]) {
+          assert.ok(text.includes(JSON.stringify(seedPath).slice(1, -1)) && text.includes(NATIVE_CLAUDE_ATTACH_ROUTE_ARG));
+          for (const token of TOKENS) assert.equal(text.includes(token), false);
+        }
+        assertNoCredentialAnywhere(descriptor);
+      } finally {
+        await releaseLeases(descriptor);
+      }
+      // Release is retention: each proof is revoked and nothing is deleted.
+      const hook = descriptor.nativeHook?.observation === "prepared" ? descriptor.nativeHook : undefined;
+      assert.ok(hook?.windowsProtectedArtifact !== undefined);
+      assert.deepEqual(verifyWindowsLaunchArtifactProof(hook.windowsProtectedArtifact.proof, {
+        lease: hook.windowsProtectedArtifact.lease, lane: "native-hook-observer", stateRoot, operand: hook.args,
+      }), { ok: false, reason: "released" });
+      assert.ok(existsSync(hook.args[hook.args.length - 1]!), "the released artifact is retained, not deleted");
+    }
+    // A genuine observer proof swapped onto the review lane refuses.
+    {
+      const { store, calls } = recordingStore();
+      let observer: NativeHookLaunchOutcome | undefined;
+      const real = genuine({ hook: (outcome) => { observer = outcome; } });
+      const launcher = launcherOver({
+        ...real,
+        nativeReviewPreparation: async (input) => {
+          const outcome = await real.nativeReviewPreparation!(input);
+          const swapped = observer?.observation === "prepared" ? observer.windowsProtectedArtifact : undefined;
+          return { ...outcome, windowsProtectedArtifact: swapped } as NativeReviewHookLaunchOutcome;
+        },
+      }, store);
+      await assert.rejects(launcher("claude", request(bin, workspace)), /review lane was not staged under the protected state root/u);
+      assert.equal(calls.aborts.length, 1);
+      assert.equal(calls.routes.length, 0);
+    }
+    // A genuine proof released by a later step refuses before publication.
+    {
+      const { store, calls } = recordingStore();
+      let observer: NativeHookLaunchOutcome | undefined;
+      const real = genuine({ hook: (outcome) => { observer = outcome; } });
+      const launcher = launcherOver({
+        ...real,
+        nativeMcpPreparation: async (input) => {
+          if (observer?.observation === "prepared") observer.windowsProtectedArtifact?.lease.release();
+          return real.nativeMcpPreparation!(input);
+        },
+      }, store);
+      await assert.rejects(launcher("claude", request(bin, workspace)), /no longer proves before the route was published/u);
+      assert.equal(calls.routes.length, 0);
+      assert.equal(calls.aborts.length, 1);
+    }
+    // A genuine proof whose lease expires during publication refuses before return.
+    {
+      const realNow = performance.now.bind(performance);
+      let offset = 0;
+      const now = t.mock.method(performance, "now", () => realNow() + offset);
+      try {
+        const { store, calls } = recordingStore({ duringWrite: async () => { offset = 31 * 60_000; } });
+        await assert.rejects(launcherOver(genuine(), store)("claude", request(bin, workspace)),
+          /no longer proves before the descriptor was returned/u);
+        assert.equal(calls.routes.length, 1);
+        assert.equal(calls.aborts.length, 1);
+      } finally {
+        now.mock.restore();
+      }
+    }
+  });
+});
+
+test("the image fence is the last guard at both boundaries: a replacement during a proof pass is never published or returned", async (t) => {
+  await launcherFixture(async (bin, workspace) => {
+    const file = join(bin, "claude.exe");
+    // Verifications in order: three lane checks (1-3), the pre-publication pass
+    // (4-6), and the pre-return pass (7-9). The image is replaced inside the first
+    // verification of a boundary pass, after every earlier image check ran.
+    for (const [label, trigger, pattern, routes] of [
+      ["the pre-publication proof pass", 4, /verified Claude image changed before the route was published/u, 0],
+      ["the pre-return proof pass", 7, /verified Claude image changed before the descriptor was returned/u, 1],
+    ] as const) {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const through = leaseModule.verifyWindowsLaunchArtifactProof;
+      let count = 0;
+      const counting = t.mock.method(leaseModule, "verifyWindowsLaunchArtifactProof", ((proof, expected) => {
+        count += 1;
+        if (count === trigger) appendFileSync(file, `replaced during ${label}\n`);
+        return through(proof, expected);
+      }) as ProofVerifier);
+      try {
+        await assert.rejects(markedLauncher(recorder, store)("claude", markedRequest(bin, workspace)), pattern, label);
+      } finally {
+        counting.mock.restore();
+      }
+      assert.equal(count, trigger + 2, `${label}: the whole proof pass ran, and the image fence after it`);
+      assert.equal(calls.routes.length, routes, `${label}: route publications`);
+      assert.equal(calls.aborts.length, 1, `${label}: the seed (and any route bound to it) is aborted`);
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, `${label}: every lease released once`);
+    }
+  });
+});
+
+test("a proof revoked in a queued MCP callback cannot authorize the first route write", async (t) => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore();
+    const preparations = markedPreparations(recorder, { shapes: { hook: {
+      artifact: (issued) => { hookIssued = issued; return issued.artifact; },
+    } } });
+    let hookIssued: FixtureArtifact | undefined;
+    let revocationQueued = false;
+    let revoked = false;
+    const through = leaseModule.verifyWindowsLaunchArtifactProof;
+    const verifying = t.mock.method(leaseModule, "verifyWindowsLaunchArtifactProof", ((proof, expected) => {
+      const result = through(proof, expected);
+      if (expected.lane === "native-mcp-config" && result.ok && !revocationQueued) {
+        revocationQueued = true;
+        queueMicrotask(() => { hookIssued!.release(); revoked = true; });
+      }
+      return result;
+    }) as ProofVerifier);
+    try {
+      await assert.rejects(markedLauncher(recorder, store, preparations)("claude", markedRequest(bin, workspace)),
+        /no longer proves before the route was published/u);
+    } finally {
+      verifying.mock.restore();
+    }
+    assert.equal(revoked, true, "the queued revocation ran before the store call");
+    assert.equal(calls.routes.length, 0);
+    assert.equal(calls.aborts.length, 1);
+    assert.deepEqual(calls.aborts[0]!.seed, SEED);
+  });
+});
+
+test("the initial write's store-side fence answers current state: a revocation or image change inside the store call refuses", async (t) => {
+  await launcherFixture(async (bin, workspace) => {
+    const file = join(bin, "claude.exe");
+    const through = leaseModule.verifyWindowsLaunchArtifactProof;
+    // An allowing evaluation inside the store runs the whole proof pass, then the
+    // image: lane checks (1-3), the pre-call pass (4-6), the store's own
+    // evaluation (7-9), and the pre-return pass (10-12).
+    {
+      const recorder = newRecorder();
+      let count = 0;
+      let inside: { before: number; verdict: boolean; after: number } | undefined;
+      let claims: unknown[] | undefined;
+      const { store, calls } = recordingStore({
+        duringWrite: async (fence, { stateRoot, seed, input }) => {
+          // The launcher registered exactly this fence for exactly this write; the
+          // store-side claim answers it once, and nothing else, without invoking it.
+          const before0 = count;
+          const claim = launcherModule.claimInitialWindowsRouteFence;
+          claims = [
+            claim(() => true, stateRoot, seed, input),
+            claim(fence, `${stateRoot}`.concat("x"), seed, input),
+            claim(fence, stateRoot, { ...seed }, input),
+            claim(fence, stateRoot, seed, structuredClone(input)),
+            claim(fence, stateRoot, seed, input),
+            claim(fence, stateRoot, seed, input),
+          ];
+          assert.equal(count, before0, "claiming invokes no fence");
+          const before = count;
+          const verdict = fence!();
+          inside = { before, verdict, after: count };
+        },
+      });
+      const counting = t.mock.method(leaseModule, "verifyWindowsLaunchArtifactProof", ((proof, expected) => {
+        count += 1;
+        return through(proof, expected);
+      }) as ProofVerifier);
+      let descriptor: NativeCliLaunchDescriptor;
+      try {
+        descriptor = await markedLauncher(recorder, store)("claude", markedRequest(bin, workspace));
+      } finally {
+        counting.mock.restore();
+      }
+      try {
+        assert.deepEqual(inside, { before: 6, verdict: true, after: 9 }, "the store-side evaluation verified every lane again");
+        assert.equal(claims?.length, 6);
+        assert.deepEqual(claims!.slice(0, 4), [undefined, undefined, undefined, undefined],
+          "an unregistered callable, or another state root, seed, or input object, is never claimed");
+        assert.equal(claims![4], calls.routes[0]!.fence, "the exact registration is claimed");
+        assert.equal(claims![5], undefined, "a registration is claimed at most once");
+        assert.equal(count, 12);
+        assert.deepEqual(calls.aborts, []);
+      } finally {
+        await releaseLeases(descriptor);
+      }
+    }
+    // A lane revoked inside the store call, after the pre-call check passed: the
+    // fence refuses (stickily), and the attempt is refused even though this seam
+    // ignores the verdict and answers "published".
+    for (const lane of ["hook", "review", "mcp"] as const) {
+      const recorder = newRecorder();
+      let issued: FixtureArtifact | undefined;
+      const verdicts: boolean[] = [];
+      const { store, calls } = recordingStore({
+        duringWrite: async (fence) => {
+          issued!.release();
+          verdicts.push(fence!(), fence!());
+        },
+      });
+      const launcher = markedLauncher(recorder, store, markedPreparations(recorder, {
+        shapes: { [lane]: { artifact: (own: FixtureArtifact) => { issued = own; return own.artifact; } } },
+      }));
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)),
+        /protected lane artifact no longer proves before the route was published/u, lane);
+      assert.deepEqual(verdicts, [false, false], `${lane}: refused, and the refusal is sticky`);
+      assert.equal(calls.routes.length, 1, lane);
+      assert.equal(calls.aborts.length, 1, `${lane}: one store-owned abort`);
+      assert.deepEqual(calls.aborts[0]!.seed, SEED);
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, `${lane}: every lease released once`);
+    }
+    // An image replaced during the store-side proof pass is refused only after
+    // that whole pass: the image fence stays LAST.
+    {
+      const recorder = newRecorder();
+      let count = 0;
+      let trigger = -1;
+      let observed: { verdict: boolean; after: number } | undefined;
+      const { store, calls } = recordingStore({
+        duringWrite: async (fence) => {
+          trigger = count + 1;
+          const verdict = fence!();
+          observed = { verdict, after: count };
+        },
+      });
+      const counting = t.mock.method(leaseModule, "verifyWindowsLaunchArtifactProof", ((proof, expected) => {
+        count += 1;
+        if (count === trigger) appendFileSync(file, "replaced during the store-side proof pass\n");
+        return through(proof, expected);
+      }) as ProofVerifier);
+      try {
+        await assert.rejects(markedLauncher(recorder, store)("claude", markedRequest(bin, workspace)),
+          /verified Claude image changed before the route was published/u);
+      } finally {
+        counting.mock.restore();
+      }
+      assert.deepEqual(observed, { verdict: false, after: trigger + 2 }, "the whole proof pass ran before the image fence refused");
+      assert.equal(calls.aborts.length, 1);
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 });
+    }
+  });
+});
+
+/**
+ * Real Windows host only: the genuine marked lanes and the REAL attach-route
+ * store's serialized write (its Windows backend under the unmodified
+ * production permission policy), through a seam that mirrors the production
+ * store but adds the store's existing test hooks. The store has no owned abort
+ * yet, so `abortLaunch` is a recording stand-in that deletes nothing (and
+ * answers `"retained"`): a refused attempt's seed therefore stays, which also
+ * proves nothing here deletes it. Teardown is the genuine chain's.
+ */
+const GENUINE_SERIALIZED_STORE_PROOF_REFUSAL = /no longer proves before the route was published/u;
+const GENUINE_SERIALIZED_STORE_IMAGE_REFUSAL = /verified Claude image changed before the route was published/u;
+
+/**
+ * One genuine serialized-store chain: its own protected fixture tree directly
+ * under LOCALAPPDATA (removed in `t.after`), genuine lanes, the real store,
+ * and the closed-trace recorders every subcase reports through. Each subcase
+ * is its own declared test (selectable alone by its exact title) over a fresh
+ * chain, so no subcase depends on what an earlier one retained.
+ *
+ * Closed trace of one refused attempt (compared as a whole, so a divergence
+ * reports every phase at once): the test hooks reached (and each revocation
+ * completed), every store-side fence verdict with its lane-verification count,
+ * how many launcher registrations the store claimed, the store's own resolved
+ * write result, every permission-policy refusal (the pass-through recorder
+ * still runs the production policy for every verdict), and the launcher's
+ * refusal reduced to the expected pattern or else its full fixed text. The
+ * ancestor-stamp changes across the attempt (drive root down to the store
+ * directory) are reported as a diagnostic: they explain an identity refusal
+ * but are not themselves asserted, since lane staging legitimately moves the
+ * state root's stamp. The same stamps are also sampled immediately before and
+ * after each claimed fence evaluation (one sample per evaluation, by fixed role
+ * names only) and reported after settlement, never asserted: a changed role
+ * means only that the two observations differed (an ancestor change around
+ * the call, or a transient observation failure), not that an ancestor
+ * necessarily changed during the proof pass itself; a quiet window is
+ * inconclusive (the change, if any, raced before the window or was not
+ * observable), and no sample stands in for any production decision.
+ */
+async function genuineSerializedStoreChain(t: TestContext) {
+  const creator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
+    createPrivateStateDirectory: (target: string) => { outcome: string };
+  };
+  const hookModule = await import("../src/session-host/native-hook-launch-prep");
+  const reviewModule = await import("../src/session-host/native-review-hook-launch-prep");
+  const mcpModule = await import("../src/session-host/native-mcp-launch-prep");
+  const localAppData = process.env.LOCALAPPDATA;
+  if (typeof localAppData !== "string" || localAppData.length === 0) throw new Error("the genuine chain needs LOCALAPPDATA");
+  const localAppDataRoot = realpathSync.native(localAppData);
+  const releases: Array<() => Promise<unknown>> = [];
+  const tree = mkdtempSync(join(localAppDataRoot, "prg-ncl-"));
+  const identity = lstatSync(tree, { bigint: true });
+  assert.ok(!identity.isSymbolicLink() && identity.isDirectory());
+  t.after(async () => {
+    for (const release of releases) await release().catch(() => undefined);
+    const current = lstatSync(tree, { bigint: true });
+    assert.ok(!current.isSymbolicLink() && current.isDirectory() && current.dev === identity.dev && current.ino === identity.ino);
+    rmSync(tree, { recursive: true, force: false });
+  });
+  const stateRoot = join(tree, "state");
+  assert.equal(creator.createPrivateStateDirectory(stateRoot).outcome, "created-protected");
+  const entrypoints = { nodeExecutable: join(tree, "node.exe"), relayEntry: join(tree, "relay.js") };
+  writeFileSync(entrypoints.nodeExecutable, "x");
+  writeFileSync(entrypoints.relayEntry, "// never invoked\n");
+  const policy = createPeerStatePermissionPolicy({ platform: "win32" });
+  const storeDirectory = join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
+
+  /** The genuine lanes' handed-back proofs, captured so a scenario can revoke one and check them all afterwards. */
+  type Proved = { lane: WindowsLaunchArtifactLane; held: { lease: { release(): unknown }; proof: object }; args: readonly string[] };
+  const genuine = (proved: Proved[]): Preparations => {
+    const capture = (lane: WindowsLaunchArtifactLane, outcome: unknown): void => {
+      const value = outcome as { windowsProtectedArtifact?: Proved["held"]; args?: readonly string[] };
+      if (value.windowsProtectedArtifact !== undefined && value.args !== undefined) {
+        proved.push({ lane, held: value.windowsProtectedArtifact, args: [...value.args] });
+      }
+    };
+    return {
+      nativeHookPreparation: async (input) => {
+        const outcome = await hookModule.prepareNativeHookLaunch({ ...input, entrypoints });
+        if (outcome.observation === "prepared") releases.push(() => outcome.lease.cleanup());
+        capture("native-hook-observer", outcome);
+        return outcome;
+      },
+      nativeReviewPreparation: async (input) => {
+        const outcome = await reviewModule.prepareNativeReviewHookLaunch({ ...input, entrypoints });
+        if (outcome.review === "prepared") releases.push(() => outcome.lease.cleanup());
+        capture("native-review-hook", outcome);
+        return outcome;
+      },
+      nativeMcpPreparation: async (input) => {
+        const outcome = await mcpModule.prepareNativeMcpLaunch({ ...input, entrypoints });
+        if (outcome.mcp === "prepared") releases.push(() => outcome.lease.cleanup());
+        capture("native-mcp-config", outcome);
+        return outcome;
+      },
+    };
+  };
+  /**
+   * The production store's exact calls (ordinary write, or the fenced write when
+   * a fence is handed over), plus the store's own test hooks. With `holdQueue`,
+   * an earlier ordinary write for the same route first occupies the per-route
+   * queue (and then fails before staging, publishing nothing); `holdQueue` runs
+   * after the fenced write is enqueued behind it and before its queue turn.
+   * The handed fence is forwarded unchanged: the store claims the launcher's own
+   * registration of it (observation, if any, is done by {@link verificationProbe}).
+   * Every fenced write's own resolved result (or that it threw) is recorded,
+   * and the store's own label of the step that stopped any write.
+   */
+  const realStore = (hooks: NativeClaudeAttachPublicationHooks, seams: { holdQueue?: () => void } = {}) => {
+    const { holdQueue } = seams;
+    const calls = {
+      seeds: [] as NativeClaudeAttachSeed[], fenced: 0, aborts: [] as NativeClaudeAttachSeed[], results: [] as unknown[],
+      steps: [] as NativeClaudeAttachPublicationStep[],
+    };
+    // The store's own diagnostic: the fixed label of the step that stopped a
+    // write, reported only after that write's outcome and cleanup are settled.
+    const traced: NativeClaudeAttachPublicationHooks = { ...hooks, onRefused: (step) => { calls.steps.push(step); } };
+    const fencedWrite = async (root: string, seed: NativeClaudeAttachSeed, input: NativeClaudeAttachRouteInput,
+      options: NativeClaudeAttachStorageOptions, fence: NativeClaudeAttachPublicationFence): Promise<NativeClaudeAttachRouteWriteResult> => {
+      if (holdQueue === undefined) return writeNativeClaudeAttachRouteWithPublicationFence(root, seed, input, fence, traced, options);
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => { open = resolve; });
+      const holder = writeNativeClaudeAttachRoute(root, seed, input, {
+        beforeStaging: async () => {
+          await gate;
+          throw new Error("synthetic queue holder refusal");
+        },
+      }, options);
+      const queued = writeNativeClaudeAttachRouteWithPublicationFence(root, seed, input, fence, traced, options);
+      holdQueue();
+      open();
+      assert.deepEqual(await holder, { status: "failed", reason: "publication-failed" }, "the queue holder published nothing");
+      return queued;
+    };
+    const store: NativeCliWindowsClaudeAttachRouteStore = {
+      seedPath: (root, launchId) => nativeClaudeAttachSeedPath(root, launchId),
+      createSeed: async (root, options) => {
+        const created = await createNativeClaudeAttachSeed(root, {}, options);
+        if (created.status === "created") calls.seeds.push(created.seed);
+        return created;
+      },
+      writeRoute: async (root, seed, input, options, handed) => {
+        if (handed === undefined) return writeNativeClaudeAttachRoute(root, seed, input, traced, options);
+        calls.fenced += 1;
+        // Exactly the production adapter: the launcher's registered fence, forwarded as handed.
+        try {
+          const result = await fencedWrite(root, seed, input, options, handed);
+          calls.results.push(result);
+          return result;
+        } catch (error) {
+          calls.results.push({ threw: true });
+          throw error;
+        }
+      },
+      abortLaunch: async (_root, seed) => {
+        calls.aborts.push(seed);
+        return "retained";
+      },
+    };
+    return { store, calls };
+  };
+  /**
+   * A pass-through of the unmodified production policy (every verdict is still
+   * the production helper's) that records each refusal it raises, labeled by
+   * the store role of the path, never the path itself.
+   */
+  const tracedPolicy = (base: PeerStatePermissionPolicy = policy) => {
+    const refusals: string[] = [];
+    const label = (path: string): string => {
+      if (path === stateRoot) return "state-root";
+      if (path === storeDirectory) return "store-directory";
+      if (win32.dirname(path) === storeDirectory) return /\.tmp\./u.test(win32.basename(path)) ? "store-staging" : "store-entry";
+      if (path === tree) return "fixture-tree";
+      if (path === localAppDataRoot) return "LOCALAPPDATA";
+      // A higher ancestor by its depth below the drive root (the drive root is 0),
+      // the same role names the ancestor-stamp diagnostic uses.
+      if (stateRoot.toLowerCase().startsWith(`${path.toLowerCase().replace(/\\$/u, "")}\\`)) {
+        return `ancestor-${path.split("\\").filter((part) => part.length > 0).length - 1}`;
+      }
+      return "other";
+    };
+    const traced = (method: string, check: (path: string) => void) => (path: string): void => {
+      try {
+        check(path);
+      } catch (error) {
+        refusals.push(`${method}:${label(path)}`);
+        throw error;
+      }
+    };
+    const wrapped = {
+      assertOwnerControlledDirectory: traced("assertOwnerControlledDirectory", (path) => base.assertOwnerControlledDirectory(path)),
+      ...(base.assertReplacementProtectedAncestor === undefined ? {} : {
+        assertReplacementProtectedAncestor: traced("assertReplacementProtectedAncestor",
+          (path: string) => base.assertReplacementProtectedAncestor!(path)),
+      }),
+      ...(base.assertProtectedExecutable === undefined ? {} : {
+        assertProtectedExecutable: traced("assertProtectedExecutable", (path: string) => base.assertProtectedExecutable!(path)),
+      }),
+      assertPrivateDirectory: traced("assertPrivateDirectory", (path) => base.assertPrivateDirectory(path)),
+      assertPrivateFile: traced("assertPrivateFile", (path) => base.assertPrivateFile(path)),
+      protectCreatedDirectory: traced("protectCreatedDirectory", (path) => base.protectCreatedDirectory(path)),
+      protectCreatedFile: traced("protectCreatedFile", (path) => base.protectCreatedFile(path)),
+    } as PeerStatePermissionPolicy;
+    return { policy: wrapped, refusals };
+  };
+  /** Every component from the drive root down to the store directory, by role, with its volume, index, and change time. */
+  const ancestorStamps = (): Map<string, string> => {
+    const components: string[] = [];
+    for (let current = storeDirectory; ; current = win32.dirname(current)) {
+      components.unshift(current);
+      if (win32.dirname(current) === current) break;
+    }
+    const stamps = new Map<string, string>();
+    components.forEach((component, index) => {
+      const role = component === storeDirectory ? "store-directory" : component === stateRoot ? "state-root"
+        : component === tree ? "fixture-tree" : component === localAppDataRoot ? "LOCALAPPDATA" : `ancestor-${index}`;
+      try {
+        const stats = lstatSync(component, { bigint: true });
+        stamps.set(role, `${stats.dev}:${stats.ino}:${stats.ctimeNs}`);
+      } catch {
+        stamps.set(role, "missing");
+      }
+    });
+    return stamps;
+  };
+  const changedRoles = (from: Map<string, string>, to: Map<string, string>): string[] =>
+    [...to].filter(([role, stamp]) => from.get(role) !== stamp).map(([role]) => role);
+  /** One claimed fence evaluation's window: its index, its verdict, and the fixed roles whose stamp changed inside it. */
+  type InWindowSample = { evaluation: number; fence: "allowed" | "refused"; changed: string[]; quiet: boolean };
+  const launcherOver = (preparations: Preparations, store: NativeCliWindowsClaudeAttachRouteStore,
+    windowsPermissions: PeerStatePermissionPolicy = policy) => createNativeCliLauncher(CONFIG, options({
+    ...preparations,
+    windowsClaudeVersionProbe: echoingProbe().probe,
+    windowsClaudeAttachRoute: { windowsPermissions },
+    windowsClaudeAttachRouteStore: store,
+  }));
+  const request = (bin: string, workspace: string): NativeCliLaunchRequest => markedRequest(bin, workspace, {
+    claudeAttachRouting: { stateRoot, slotId: SLOT },
+  });
+  const stagingEntries = (): string[] => readdirSync(storeDirectory).filter((name) => name.includes(".tmp."));
+  /** A refused attempt: no route, the seed kept, no staging residue, one exact abort, and no lane authority left. */
+  const assertRefusedWithoutRoute = (label: string, calls: ReturnType<typeof realStore>["calls"], proved: Proved[]): void => {
+    assert.equal(calls.seeds.length, 1, `${label}: one seed`);
+    const seed = calls.seeds[0]!;
+    assert.equal(calls.fenced, 1, `${label}: one fenced initial write`);
+    assert.equal(existsSync(nativeClaudeAttachRoutePath(stateRoot, seed.launchId)!), false, `${label}: no route was committed`);
+    assert.equal(existsSync(nativeClaudeAttachSeedPath(stateRoot, seed.launchId)!), true, `${label}: the seed is not deleted`);
+    assert.deepEqual(stagingEntries(), [], `${label}: no staging residue`);
+    assert.equal(calls.aborts.length, 1, `${label}: exactly one store-owned abort`);
+    assert.equal(calls.aborts[0], seed, `${label}: of exactly the created seed`);
+    assert.equal(proved.length, 3, `${label}: three genuine lanes`);
+    for (const { lane, held, args } of proved) {
+      assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, { lease: held.lease as never, lane, stateRoot, operand: args }),
+        { ok: false, reason: "released" }, `${label}: ${lane} keeps no authority`);
+    }
+  };
+  const leaseOf = (proved: Proved[], lane: WindowsLaunchArtifactLane): Proved["held"]["lease"] => {
+    const found = proved.find((entry) => entry.lane === lane);
+    assert.ok(found !== undefined, `${lane} was proved`);
+    return found.held.lease;
+  };
+
+  /**
+   * Counts every verification (the genuine preparations also verify their own
+   * proofs, so totals are compared per fence evaluation, never absolutely) and
+   * records each store-side fence evaluation: its verdict and how many lane
+   * verifications it ran. `onVerify` sees the running count; `onEvaluate` sees
+   * each verdict. Observation goes through a test-scoped mock of the store's
+   * claim lookup that CALLS THROUGH to the real lookup (so only the launcher's
+   * own registration of the exact initial write is ever claimed) and wraps the
+   * claimed fence, forwarding the launcher's verdict unchanged. Diagnostic
+   * only: each claimed evaluation's ancestor stamps are sampled immediately
+   * before and after the call through, recording just the evaluation index,
+   * whether the fence allowed or refused, the fixed role names that changed
+   * inside that window, and whether the window was quiet.
+   */
+  const verificationProbe = (onVerify: (count: number) => void = () => undefined,
+    onEvaluate: (verdict: boolean) => void = () => undefined) => {
+    const through = leaseModule.verifyWindowsLaunchArtifactProof;
+    const realClaim = launcherModule.claimInitialWindowsRouteFence;
+    const state = {
+      count: 0, claimed: 0, evaluations: [] as Array<{ verdict: boolean; verified: number }>,
+      windows: [] as InWindowSample[],
+    };
+    const mocked = t.mock.method(leaseModule, "verifyWindowsLaunchArtifactProof", ((proof, expected) => {
+      state.count += 1;
+      onVerify(state.count);
+      return through(proof, expected);
+    }) as ProofVerifier);
+    const claim = t.mock.method(launcherModule, "claimInitialWindowsRouteFence", ((fence, root, seed, input) => {
+      const claimed = realClaim(fence, root, seed, input);
+      if (claimed === undefined) return undefined;
+      state.claimed += 1;
+      return () => {
+        const before = state.count;
+        const opened = ancestorStamps();
+        const verdict = claimed();
+        const closed = ancestorStamps();
+        state.evaluations.push({ verdict, verified: state.count - before });
+        const changed = changedRoles(opened, closed);
+        state.windows.push({
+          evaluation: state.evaluations.length, fence: verdict ? "allowed" : "refused", changed, quiet: changed.length === 0,
+        });
+        onEvaluate(verdict);
+        return verdict;
+      };
+    }) as typeof realClaim);
+    return { state, restore: () => { mocked.mock.restore(); claim.mock.restore(); } };
+  };
+  const allowed = { verdict: true, verified: 3 };
+  /**
+   * The settled attempt's in-window samples as fixed diagnostic text. With
+   * `hooks`, an expected test hook (for instance the revocation) that was never
+   * reached is labeled distinctly, so a refusal that came before the intended
+   * revocation is not read as that revocation's refusal.
+   */
+  const inWindowReport = (probe: ReturnType<typeof verificationProbe>,
+    hooks?: { expected: readonly string[]; reached: readonly string[] }): string => {
+    const missing = hooks === undefined ? [] : hooks.expected.filter((hook) => !hooks.reached.includes(hook));
+    const report = {
+      ...(hooks === undefined ? {} : {
+        hooks: missing.length === 0 ? "expected-hooks-reached" : "expected-hook-not-reached",
+        ...(missing.length === 0 ? {} : { missingHooks: missing }),
+      }),
+      samples: probe.state.windows,
+    };
+    return `in-window ancestor samples ${JSON.stringify(report)} (a quiet window is inconclusive: a pre-window race or an `
+      + "unobservable change; samples decide nothing)";
+  };
+
+  /**
+   * The refused attempt's safety post-conditions, observed (never asserted
+   * here) right after it settles and before any teardown: whether a route was
+   * committed, whether the seed is retained, the store directory's staging
+   * residue, the store-owned aborts and whether they name exactly the created
+   * seed, and each genuine lane's remaining authority.
+   */
+  const safetyObservations = (calls: ReturnType<typeof realStore>["calls"], proved: Proved[]) => {
+    const seed = calls.seeds[0];
+    return {
+      seeds: calls.seeds.length,
+      fencedWrites: calls.fenced,
+      routeCommitted: seed === undefined ? "no seed" : existsSync(nativeClaudeAttachRoutePath(stateRoot, seed.launchId)!),
+      seedRetained: seed === undefined ? "no seed" : existsSync(nativeClaudeAttachSeedPath(stateRoot, seed.launchId)!),
+      stagingResidue: existsSync(storeDirectory) ? stagingEntries().length : "no store directory",
+      aborts: calls.aborts.length,
+      abortNamesTheSeed: seed !== undefined && calls.aborts.length === 1 && calls.aborts[0] === seed,
+      laneAuthority: proved.map(({ lane, held, args }) => {
+        const verdict = verifyWindowsLaunchArtifactProof(held.proof, { lease: held.lease as never, lane, stateRoot, operand: args });
+        return `${lane}:${verdict.ok ? "ok" : verdict.reason}`;
+      }).sort(),
+    };
+  };
+  const refusedSafety = {
+    seeds: 1,
+    fencedWrites: 1,
+    routeCommitted: false,
+    seedRetained: true,
+    stagingResidue: 0,
+    aborts: 1,
+    abortNamesTheSeed: true,
+    laneAuthority: ["native-hook-observer:released", "native-mcp-config:released", "native-review-hook:released"],
+  };
+
+  /**
+   * Run one attempt that must be refused, and compare its closed trace AND its
+   * safety post-conditions with `expected` as one report, before anything else
+   * is asserted (so a divergent trace still reports route absence, seed
+   * retention, staging cleanup, and the exact abort before teardown). `hooks`
+   * is the subcase's own record of the test hooks it reached (and of each
+   * revocation it completed); `steps` (in the store result report) is the
+   * store's own fixed label of the step that stopped the write; `atHook` (if
+   * recorded) is the ancestor-stamp snapshot taken inside the revoking hook;
+   * `observe` adds the subcase's own post-conditions with their expectation.
+   */
+  const refusedAttempt = async (label: string, attempt: {
+    launch: () => Promise<NativeCliLaunchDescriptor>;
+    probe: ReturnType<typeof verificationProbe>;
+    calls: ReturnType<typeof realStore>["calls"];
+    traced: ReturnType<typeof tracedPolicy>;
+    proved: Proved[];
+    hooks: readonly string[];
+    atHook?: () => Map<string, string> | undefined;
+    observe?: { actual: () => Record<string, unknown>; expected: Record<string, unknown> };
+    pattern: RegExp;
+    expected: {
+      hooks: readonly string[];
+      evaluations: ReadonlyArray<{ verdict: boolean; verified: number }>;
+      store: readonly unknown[];
+      steps: readonly NativeClaudeAttachPublicationStep[];
+    };
+  }): Promise<void> => {
+    const start = ancestorStamps();
+    let outcome: { readonly refusal: string } | { readonly descriptor: NativeCliLaunchDescriptor };
+    try {
+      outcome = { descriptor: await attempt.launch() };
+    } catch (error) {
+      outcome = { refusal: error instanceof Error ? error.message : String(error) };
+    } finally {
+      attempt.probe.restore();
+    }
+    const end = ancestorStamps();
+    const atHook = attempt.atHook?.();
+    const churn = {
+      attempt: changedRoles(start, end),
+      ...(atHook === undefined ? {} : { beforeHook: changedRoles(start, atHook), afterHook: changedRoles(atHook, end) }),
+    };
+    t.diagnostic(`${label}: ancestor stamps changed ${JSON.stringify(churn)}`);
+    const inWindow = inWindowReport(attempt.probe, { expected: attempt.expected.hooks, reached: attempt.hooks });
+    t.diagnostic(`${label}: ${inWindow}`);
+    // Observed before any lease is released here, so a launch that wrongly
+    // succeeded reports its live lane authority and committed route.
+    const safety = safetyObservations(attempt.calls, attempt.proved);
+    const observed = attempt.observe?.actual();
+    if ("descriptor" in outcome) await releaseLeases(outcome.descriptor);
+    const refusal = "refusal" in outcome ? outcome.refusal : "launched";
+    assert.deepEqual({
+      hooks: attempt.hooks,
+      evaluations: attempt.probe.state.evaluations,
+      claimed: attempt.probe.state.claimed,
+      store: attempt.calls.results,
+      steps: attempt.calls.steps,
+      policyRefusals: attempt.traced.refusals,
+      refusal: attempt.pattern.test(refusal) ? attempt.pattern.source : refusal,
+      safety,
+      ...(observed === undefined ? {} : { observed }),
+    }, {
+      ...attempt.expected,
+      claimed: 1,
+      policyRefusals: [],
+      refusal: attempt.pattern.source,
+      safety: refusedSafety,
+      ...(attempt.observe === undefined ? {} : { observed: attempt.observe.expected }),
+    }, `${label}: closed trace and safety report (ancestor stamps changed: ${JSON.stringify(churn)}; ${inWindow})`);
+    assert.match(refusal, attempt.pattern, label);
+  };
+  const fenced = { status: "refused", reason: "publication-fenced" };
+
+  return {
+    stateRoot, storeDirectory, policy, genuine, realStore, tracedPolicy, ancestorStamps, launcherOver, request,
+    stagingEntries, assertRefusedWithoutRoute, leaseOf, verificationProbe, allowed, refusedAttempt, fenced, inWindowReport,
+  };
+}
+
+type GenuineSerializedStoreChain = Awaited<ReturnType<typeof genuineSerializedStoreChain>>;
+type GenuineProved = Parameters<GenuineSerializedStoreChain["genuine"]>[0];
+
+/** One declared subcase: a fresh genuine chain and launcher fixture. */
+async function genuineSerializedStoreCase(t: TestContext,
+  run: (chain: GenuineSerializedStoreChain, bin: string, workspace: string) => Promise<void>): Promise<void> {
+  const chain = await genuineSerializedStoreChain(t);
+  await launcherFixture((bin, workspace) => run(chain, bin, workspace));
+}
+
+// Sanity: an allowing fence through the real store publishes the initial
+// route, the fence having verified all three lanes at each of the store's
+// four edges.
+test("genuine chain through the real serialized store: an allowing fence verifies all three lanes at each of the four edges and publishes the initial route", { skip: process.platform !== "win32" }, async (t) => {
+  await genuineSerializedStoreCase(t, async (chain, bin, workspace) => {
+    const proved: GenuineProved = [];
+    const probe = chain.verificationProbe();
+    const traced = chain.tracedPolicy();
+    const { store, calls } = chain.realStore({});
+    let descriptor: NativeCliLaunchDescriptor;
+    try {
+      descriptor = await chain.launcherOver(chain.genuine(proved), store, traced.policy)("claude", chain.request(bin, workspace));
+    } finally {
+      probe.restore();
+      t.diagnostic(`allowing control: ${chain.inWindowReport(probe)}`);
+    }
+    try {
+      assert.deepEqual({
+        evaluations: probe.state.evaluations,
+        claimed: probe.state.claimed,
+        store: calls.results,
+        steps: calls.steps,
+        policyRefusals: traced.refusals,
+      }, {
+        evaluations: [chain.allowed, chain.allowed, chain.allowed, chain.allowed],
+        claimed: 1,
+        store: [{ status: "published", revision: 1 }],
+        steps: [],
+        policyRefusals: [],
+      }, "entry, staging create, body write, and commit edges; the real lookup claimed the launcher's registration once");
+      assert.equal(calls.fenced, 1);
+      assert.deepEqual(calls.aborts, []);
+      const route = nativeClaudeAttachRoutePath(chain.stateRoot, calls.seeds[0]!.launchId)!;
+      assert.equal(existsSync(route), true, "the initial route is committed");
+      assert.deepEqual(chain.stagingEntries(), []);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+  });
+});
+
+// Each revocation is refused at the exact edge it precedes; the proof pass
+// stops at the first lane that no longer proves (hook, review, mcp order).
+// Revoked after this write is enqueued, before its queue turn: refused at the entry edge.
+test("genuine chain through the real serialized store: revocation after queue entry is refused at the entry edge and commits no route", { skip: process.platform !== "win32" }, async (t) => {
+  await genuineSerializedStoreCase(t, async (chain, bin, workspace) => {
+    const proved: GenuineProved = [];
+    const hooks: string[] = [];
+    const probe = chain.verificationProbe();
+    const traced = chain.tracedPolicy();
+    const { store, calls } = chain.realStore({
+      beforeStaging: () => { hooks.push("beforeStaging"); },
+      beforeCommit: () => { hooks.push("beforeCommit"); },
+    }, {
+      holdQueue: () => {
+        hooks.push("holdQueue");
+        chain.leaseOf(proved, "native-hook-observer").release();
+        hooks.push("released:native-hook-observer");
+      },
+    });
+    await chain.refusedAttempt("queue entry", {
+      launch: () => chain.launcherOver(chain.genuine(proved), store, traced.policy)("claude", chain.request(bin, workspace)),
+      probe, calls, traced, proved, hooks, pattern: GENUINE_SERIALIZED_STORE_PROOF_REFUSAL,
+      expected: {
+        hooks: ["holdQueue", "released:native-hook-observer"],
+        evaluations: [{ verdict: false, verified: 1 }],
+        store: [chain.fenced],
+        steps: ["entry-fence"],
+      },
+    });
+    chain.assertRefusedWithoutRoute("queue entry", calls, proved);
+  });
+});
+
+// Revoked during the store's pre-staging awaits: refused before the staging entry exists.
+test("genuine chain through the real serialized store: revocation before staging is refused at the staging edge and commits no route", { skip: process.platform !== "win32" }, async (t) => {
+  await genuineSerializedStoreCase(t, async (chain, bin, workspace) => {
+    const proved: GenuineProved = [];
+    const hooks: string[] = [];
+    let atHook: Map<string, string> | undefined;
+    const probe = chain.verificationProbe();
+    const traced = chain.tracedPolicy();
+    const { store, calls } = chain.realStore({
+      beforeStaging: () => {
+        hooks.push("beforeStaging");
+        atHook = chain.ancestorStamps();
+        chain.leaseOf(proved, "native-review-hook").release();
+        hooks.push("released:native-review-hook");
+      },
+      beforeCommit: () => { hooks.push("beforeCommit"); },
+    });
+    await chain.refusedAttempt("before staging", {
+      launch: () => chain.launcherOver(chain.genuine(proved), store, traced.policy)("claude", chain.request(bin, workspace)),
+      probe, calls, traced, proved, hooks, atHook: () => atHook, pattern: GENUINE_SERIALIZED_STORE_PROOF_REFUSAL,
+      expected: {
+        hooks: ["beforeStaging", "released:native-review-hook"],
+        evaluations: [chain.allowed, { verdict: false, verified: 2 }],
+        store: [chain.fenced],
+        steps: ["staging-create-fence"],
+      },
+    });
+    assert.equal(hooks.includes("beforeCommit"), false, "no staging entry was created");
+    chain.assertRefusedWithoutRoute("before staging", calls, proved);
+  });
+});
+
+// Revoked after the staging write, before commit: only the store's own staging entry is removed.
+test("genuine chain through the real serialized store: revocation before commit is refused at the commit edge and commits no route", { skip: process.platform !== "win32" }, async (t) => {
+  await genuineSerializedStoreCase(t, async (chain, bin, workspace) => {
+    const proved: GenuineProved = [];
+    const hooks: string[] = [];
+    let staged: string | undefined;
+    let atHook: Map<string, string> | undefined;
+    const probe = chain.verificationProbe();
+    const traced = chain.tracedPolicy();
+    const { store, calls } = chain.realStore({
+      beforeCommit: (temporary) => {
+        hooks.push("beforeCommit");
+        staged = temporary;
+        atHook = chain.ancestorStamps();
+        chain.leaseOf(proved, "native-mcp-config").release();
+        hooks.push("released:native-mcp-config");
+      },
+    });
+    await chain.refusedAttempt("before commit", {
+      launch: () => chain.launcherOver(chain.genuine(proved), store, traced.policy)("claude", chain.request(bin, workspace)),
+      probe, calls, traced, proved, hooks, atHook: () => atHook, pattern: GENUINE_SERIALIZED_STORE_PROOF_REFUSAL,
+      observe: {
+        actual: () => ({ ownStagingRemoved: staged === undefined ? "not staged" : !existsSync(staged) }),
+        expected: { ownStagingRemoved: true },
+      },
+      expected: {
+        hooks: ["beforeCommit", "released:native-mcp-config"],
+        evaluations: [chain.allowed, chain.allowed, chain.allowed, { verdict: false, verified: 3 }],
+        store: [chain.fenced],
+        steps: ["commit-fence"],
+      },
+    });
+    assert.ok(staged !== undefined && !existsSync(staged), "the staging entry was removed by its owner");
+    chain.assertRefusedWithoutRoute("before commit", calls, proved);
+  });
+});
+
+// Revoked inside a STAGING PERMISSION HELPER (the production policy's
+// protection of the route staging entry, which here also releases the
+// review lease): refused at the body-write edge while the entry is still
+// empty, so no route byte is ever written; only its own empty entry goes.
+test("genuine chain through the real serialized store: revocation in a staging permission helper is refused at the body-write edge and commits no route", { skip: process.platform !== "win32" }, async (t) => {
+  await genuineSerializedStoreCase(t, async (chain, bin, workspace) => {
+    const proved: GenuineProved = [];
+    const hooks: string[] = [];
+    let stagedPath: string | undefined;
+    let atHook: Map<string, string> | undefined;
+    const sizes: Array<number | null> = [];
+    const traced = chain.tracedPolicy();
+    const base = traced.policy;
+    const helperPolicy: PeerStatePermissionPolicy = {
+      assertOwnerControlledDirectory: (path) => base.assertOwnerControlledDirectory(path),
+      ...(base.assertReplacementProtectedAncestor === undefined ? {}
+        : { assertReplacementProtectedAncestor: (path: string) => base.assertReplacementProtectedAncestor!(path) }),
+      assertPrivateDirectory: (path) => base.assertPrivateDirectory(path),
+      assertPrivateFile: (path) => base.assertPrivateFile(path),
+      protectCreatedDirectory: (path) => base.protectCreatedDirectory(path),
+      protectCreatedFile: (path) => {
+        const result = base.protectCreatedFile(path);
+        // Route staging only (`<launch>.json.tmp.<uuid>`); seed staging is unchanged.
+        if (/^[0-9a-f]{32}\.json\.tmp\./u.test(win32.basename(path))) {
+          hooks.push("protectCreatedFile:route-staging");
+          stagedPath = path;
+          atHook = chain.ancestorStamps();
+          chain.leaseOf(proved, "native-review-hook").release();
+          hooks.push("released:native-review-hook");
+        }
+        return result;
+      },
+    } as PeerStatePermissionPolicy;
+    const probe = chain.verificationProbe(undefined, (verdict) => {
+      if (!verdict) sizes.push(stagedPath !== undefined && existsSync(stagedPath) ? lstatSync(stagedPath).size : null);
+    });
+    const { store, calls } = chain.realStore({ beforeCommit: () => { hooks.push("beforeCommit"); } });
+    await chain.refusedAttempt("staging permission helper", {
+      launch: () => chain.launcherOver(chain.genuine(proved), store, helperPolicy)("claude", chain.request(bin, workspace)),
+      probe, calls, traced, proved, hooks, atHook: () => atHook, pattern: GENUINE_SERIALIZED_STORE_PROOF_REFUSAL,
+      observe: {
+        actual: () => ({
+          sizesAtRefusal: [...sizes],
+          ownStagingRemoved: stagedPath === undefined ? "not staged" : !existsSync(stagedPath),
+        }),
+        expected: { sizesAtRefusal: [0], ownStagingRemoved: true },
+      },
+      expected: {
+        hooks: ["protectCreatedFile:route-staging", "released:native-review-hook"],
+        evaluations: [chain.allowed, chain.allowed, { verdict: false, verified: 2 }],
+        store: [chain.fenced],
+        steps: ["staging-write-fence"],
+      },
+    });
+    assert.deepEqual(sizes, [0], "the staging entry was still empty when the guard refused");
+    assert.equal(hooks.includes("beforeCommit"), false, "the write, sync, and commit steps were never reached");
+    assert.ok(stagedPath !== undefined && !existsSync(stagedPath), "the empty own staging entry was removed");
+    chain.assertRefusedWithoutRoute("staging permission helper", calls, proved);
+  });
+});
+
+// The image replaced inside the FIRST lane verification of the commit edge's
+// proof pass: that whole pass still runs, then the image fence refuses
+// before the rename.
+test("genuine chain through the real serialized store: an image replaced during the commit edge's proof pass is refused and commits no route", { skip: process.platform !== "win32" }, async (t) => {
+  await genuineSerializedStoreCase(t, async (chain, bin, workspace) => {
+    const proved: GenuineProved = [];
+    const hooks: string[] = [];
+    let armed = false;
+    let atHook: Map<string, string> | undefined;
+    const probe = chain.verificationProbe(() => {
+      if (!armed) return;
+      armed = false;
+      appendFileSync(join(bin, "claude.exe"), "replaced during the commit edge\n");
+      hooks.push("image-replaced");
+    });
+    const traced = chain.tracedPolicy();
+    const { store, calls } = chain.realStore({
+      beforeCommit: () => {
+        hooks.push("beforeCommit");
+        atHook = chain.ancestorStamps();
+        armed = true;
+      },
+    });
+    await chain.refusedAttempt("image at commit", {
+      launch: () => chain.launcherOver(chain.genuine(proved), store, traced.policy)("claude", chain.request(bin, workspace)),
+      probe, calls, traced, proved, hooks, atHook: () => atHook, pattern: GENUINE_SERIALIZED_STORE_IMAGE_REFUSAL,
+      expected: {
+        hooks: ["beforeCommit", "image-replaced"],
+        evaluations: [chain.allowed, chain.allowed, chain.allowed, { verdict: false, verified: 3 }],
+        store: [chain.fenced],
+        steps: ["commit-fence"],
+      },
+    });
+    chain.assertRefusedWithoutRoute("image at commit", calls, proved);
+  });
+});
+
+test("a marked preparation never holds the composed base argv, and marked outcome argv is read as own data only", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    // A preparation that tries to rewrite the base argv it was handed.
+    {
+      const recorder = newRecorder();
+      const { store } = recordingStore();
+      const marked = markedPreparations(recorder);
+      const handed: unknown[] = [];
+      const rewrite = (args: unknown): void => {
+        handed.push(args);
+        try {
+          (args as string[]).push("--dangerously-skip-permissions", "--settings", "unvalidated");
+        } catch {
+          // A frozen array refuses the write.
+        }
+      };
+      const launcher = markedLauncher(recorder, store, {
+        ...marked,
+        nativeHookPreparation: async (input) => {
+          rewrite(input.args);
+          const outcome = await marked.nativeHookPreparation!(input);
+          // Later lanes run after the observer was validated; it retains the array.
+          return outcome;
+        },
+        nativeMcpPreparation: async (input) => { rewrite(handed[0]); return marked.nativeMcpPreparation!(input); },
+      });
+      const descriptor = await launcher("claude", markedRequest(bin, workspace));
+      try {
+        assert.equal(handed.length, 2);
+        assert.ok(Object.isFrozen(handed[0]) && (handed[0] as unknown[]).length === 0, "the observer was handed the private frozen empty base argv");
+        assert.equal(descriptor.args.includes("--dangerously-skip-permissions"), false);
+        assert.equal(descriptor.args.includes("unvalidated"), false);
+        assert.equal(descriptor.args.filter((arg) => arg === "--settings").length, 1);
+      } finally {
+        await releaseLeases(descriptor);
+      }
+    }
+    // Outcome argv that is accessor-backed or a proxy is refused without invoking anything.
+    let reads = 0;
+    const accessorElement = (): string[] => {
+      const args = ["--settings"];
+      Object.defineProperty(args, 1, { enumerable: true, get: () => { reads += 1; return HOOK_SETTINGS; } });
+      return args;
+    };
+    const cases: { name: string; shape: (outcome: Record<string, unknown>) => void }[] = [
+      { name: "an accessor-backed operand", shape: (outcome) => { outcome.args = accessorElement(); } },
+      { name: "a proxy argv", shape: (outcome) => { outcome.args = new Proxy(["--settings", HOOK_SETTINGS], {}); } },
+      {
+        name: "an accessor-backed args property",
+        shape: (outcome) => {
+          delete outcome.args;
+          Object.defineProperty(outcome, "args", { enumerable: true, get: () => { reads += 1; return ["--settings", HOOK_SETTINGS]; } });
+        },
+      },
+    ];
+    for (const { name, shape } of cases) {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const launcher = markedLauncher(recorder, store, markedPreparations(recorder, {
+        hook: async (input) => {
+          const outcome = fixtureHookOutcome(recorder, input) as unknown as Record<string, unknown>;
+          shape(outcome);
+          return outcome as unknown as NativeHookLaunchOutcome;
+        },
+      }));
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /status hooks could not be marked/u, name);
+      assert.equal(calls.aborts.length, 1, `${name}: aborted`);
+      assert.equal(calls.routes.length, 0, `${name}: no route`);
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 0, mcp: 0 }, `${name}: the observer lease is released`);
+    }
+    assert.equal(reads, 0, "no argv accessor was ever invoked");
+  });
+});
+
+test("cleanup authority is bound to the verified lease: an unrelated cleanup callable reporting the right root cannot stand in for it", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    let unrelated = 0;
+    let shadowed = 0;
+    const unrelatedLease = { root: HOOK_ROOT, cleanup: async () => { unrelated += 1; return { removed: [String.raw`C:\elsewhere`], preserved: [] }; } };
+    const withUnrelatedCleanup = (recorder: Recorder, capture: (issued: FixtureArtifact) => void): Preparations => markedPreparations(recorder, {
+      hook: async (input) => ({
+        ...fixtureHookOutcome(recorder, input, { artifact: (issued) => {
+          Object.defineProperty(issued.artifact.lease, "release", { get: () => { shadowed += 1; throw new Error("untrusted release getter"); } });
+          capture(issued);
+          return issued.artifact;
+        } }) as object,
+        lease: unrelatedLease,
+      }) as unknown as NativeHookLaunchOutcome,
+    });
+    // A successful descriptor: the handed-off cleanup releases the VERIFIED lease
+    // itself and reports that lease's receipt, never the unrelated result.
+    {
+      const recorder = newRecorder();
+      const { store } = recordingStore();
+      let issued: FixtureArtifact | undefined;
+      const descriptor = await markedLauncher(recorder, store, withUnrelatedCleanup(recorder, (own) => { issued = own; }))(
+        "claude", markedRequest(bin, workspace));
+      const hook = descriptor.nativeHook?.observation === "prepared" ? descriptor.nativeHook : undefined;
+      assert.ok(hook !== undefined && issued !== undefined);
+      assert.equal(issued.releases(), 0, "nothing is released before the caller's cleanup");
+      const result = await hook.lease.cleanup();
+      assert.equal(unrelated, 0, "a same-root callback is not cleanup authority");
+      assert.equal(shadowed, 0, "cleanup never reads the lease's public release property");
+      assert.equal(issued.releases(), 1, "the registry released the exact verified lease");
+      const receipt = issued.release();
+      assert.deepEqual(result, { removed: [], preserved: [HOOK_SETTINGS, HOOK_ROOT], windowsProtectedArtifactReceipt: receipt },
+        "the result is derived from the verified lease's own receipt");
+      assert.equal((result as { windowsProtectedArtifactReceipt?: unknown }).windowsProtectedArtifactReceipt, receipt);
+      assert.deepEqual(fixtureVerifier(hook.windowsProtectedArtifact!.proof, {
+        lease: hook.windowsProtectedArtifact!.lease, lane: "native-hook-observer", stateRoot: STATE_ROOT, operand: hook.args,
+      }), { ok: false, reason: "released" }, "its proof is revoked");
+      // The registry receipt is adapted separately for each lane.
+      const review = descriptor.nativeReview?.review === "prepared" ? await descriptor.nativeReview.lease.cleanup() : undefined;
+      const mcp = descriptor.nativeMcp?.mcp === "prepared" ? await descriptor.nativeMcp.lease.cleanup() : undefined;
+      assert.equal(Object.isFrozen(review), true, "review gets its registry-derived result");
+      assert.deepEqual(review, { removed: [], preserved: [REVIEW_PLUGIN, REVIEW_ROOT], windowsProtectedArtifactReceipt: (review as { windowsProtectedArtifactReceipt: unknown }).windowsProtectedArtifactReceipt });
+      assert.equal(Object.isFrozen(mcp), true, "MCP gets its registry-derived result");
+      assert.deepEqual(mcp, { removed: [], absent: [], preserved: [MCP_CONFIG, MCP_ROOT] });
+      await descriptor.windowsClaudeAttachRouteStaging!.abort();
+    }
+    // A refused attempt: the rollback releases the verified lease too.
+    {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      let issued: FixtureArtifact | undefined;
+      const launcher = markedLauncher(recorder, store, {
+        ...withUnrelatedCleanup(recorder, (own) => { issued = own; }),
+        nativeMcpPreparation: mcpSeam(recorder, "unavailable"),
+      });
+      await assert.rejects(launcher("claude", markedRequest(bin, workspace)), /MCP relay could not be marked/u);
+      assert.ok(issued !== undefined && issued.releases() === 1, "rollback released the exact verified observer lease");
+      assert.equal(unrelated, 0, "rollback never invokes a same-root callback for a proved lane");
+      assert.equal(shadowed, 0);
+      assert.equal(calls.aborts.length, 1);
+    }
+    // A root accessor is not admission evidence. An unproved lane instead uses
+    // its captured cleanup callable exactly once, never reads the fake root.
+    {
+      let reads = 0;
+      let cleaned = 0;
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const preparations = markedPreparations(recorder, { hook: async (input) => ({
+        ...fixtureHookOutcome(recorder, input),
+        lease: { get root() { reads += 1; return HOOK_ROOT; }, cleanup: async () => { cleaned += 1; return { removed: [], preserved: [] }; } },
+      }) as unknown as NativeHookLaunchOutcome });
+      await assert.rejects(markedLauncher(recorder, store, preparations)("claude", markedRequest(bin, workspace)), /status hooks could not be marked/u);
+      assert.equal(reads, 0);
+      assert.equal(cleaned, 1);
+      assert.equal(calls.routes.length, 0);
+      assert.equal(calls.aborts.length, 1);
+    }
+  });
 });

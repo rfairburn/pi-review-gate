@@ -1016,8 +1016,23 @@
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
     "tests/session-host-native-cli-windows-attach-route-launch.test.ts": {
-      "triage": "b",
-      "reason": "#912 Windows marked fresh-launch staging: injected \"win32\" launcher platform with recording version-probe, target-trust, attach-route store, and MCP preparation seams; the real hook and review preparations stage only owned temporary artifacts. The header states no live Windows claim, and no case compares process.platform."
+      "triage": "a",
+      "reason": "#912 Windows marked fresh-launch staging. Portable cases inject a \"win32\" launcher platform with recording version-probe, target-trust, attach-route store, and MCP preparation seams. The genuine cases need a real Windows host: real hook, review, and MCP lease proofs under the production verifier and permission policy, one composed chain and six through the real serialized store, against owned protected NTFS fixtures with a never-executed provider image.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "genuine chain: the real marked lanes' lease proofs compose one descriptor; swapped, released, or expired genuine proofs refuse",
+        "genuine chain through the real serialized store: an allowing fence verifies all three lanes at each of the four edges and publishes the initial route",
+        "genuine chain through the real serialized store: revocation after queue entry is refused at the entry edge and commits no route",
+        "genuine chain through the real serialized store: revocation before staging is refused at the staging edge and commits no route",
+        "genuine chain through the real serialized store: revocation before commit is refused at the commit edge and commits no route",
+        "genuine chain through the real serialized store: revocation in a staging permission helper is refused at the body-write edge and commits no route",
+        "genuine chain through the real serialized store: an image replaced during the commit edge's proof pass is refused and commits no route"
+      ]
     },
     "tests/session-host-native-cli-windows-delivery.test.ts": {
       "triage": "b",

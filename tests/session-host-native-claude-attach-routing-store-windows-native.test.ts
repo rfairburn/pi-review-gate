@@ -29,7 +29,7 @@ import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
-  renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync,
+  renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync, writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -49,6 +49,8 @@ import {
   readNativeClaudeAttachSeed,
   rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox,
   writeNativeClaudeAttachRoute,
+  writeNativeClaudeAttachRouteWithPublicationFence,
+  type NativeClaudeAttachPublicationHooks,
   type NativeClaudeAttachRouteInput,
   type NativeClaudeAttachSeed,
   type NativeClaudeAttachStorageOptions,
@@ -801,6 +803,364 @@ test("real Windows: a refused staging protection or a replaced staging entry nev
   assert.ok(replacement !== undefined && existsSync(replacement), "the replacement is left untouched");
   unlinkSync(replacement!);
   assert.deepEqual(snapshot(directory), before);
+});
+
+/**
+ * The store honors a fence only by claiming the marked launcher's private
+ * registration of an initial write (`claimInitialWindowsRouteFence`). These
+ * store-level fault-injection cases have no launcher, so each one mocks that
+ * claim lookup for its own test only (`t.mock`, restored after the case) to
+ * hand a test fence through; one case restores the real lookup and proves an
+ * unregistered callable is refused without being invoked.
+ */
+const launcherModule = require("../src/session-host/native-cli-launch") as typeof import("../src/session-host/native-cli-launch");
+const realClaim = launcherModule.claimInitialWindowsRouteFence;
+function injectFences(t: { mock: { method: typeof test.mock.method } }): { restore(): void } {
+  const mocked = t.mock.method(launcherModule, "claimInitialWindowsRouteFence",
+    ((fence: unknown) => (typeof fence === "function" ? fence : undefined)) as typeof realClaim);
+  return { restore: () => mocked.mock.restore() };
+}
+
+/** The fenced write with `fence` (claimable only under {@link injectFences}). */
+function fencedWrite(
+  stateRoot: string, seed: NativeClaudeAttachSeed, input: NativeClaudeAttachRouteInput, fence: () => boolean,
+  hooks: NativeClaudeAttachPublicationHooks = {}, options: NativeClaudeAttachStorageOptions = {},
+): ReturnType<typeof writeNativeClaudeAttachRouteWithPublicationFence> {
+  return writeNativeClaudeAttachRouteWithPublicationFence(stateRoot, seed, input, fence, hooks, options);
+}
+const refusedByFence = { status: "refused", reason: "publication-fenced" };
+
+test("real Windows: a publication fence is re-evaluated inside the serialized write before the directory, staging, body write, and commit", native, async (t) => {
+  const stateRoot = protectedDirectory(ownedRoot(t));
+  const directory = storeDir(stateRoot);
+  const options = storage(production());
+  const fenced = fencedWrite;
+  const injected = injectFences(t);
+
+  // An allowing fence runs at exactly the four storage edges, each after the
+  // awaited step (and test hook) before it.
+  const seed = await createdSeed(stateRoot, options);
+  const order: string[] = [];
+  assert.deepEqual(await fenced(stateRoot, seed, routeInput(), () => { order.push("fence"); return true; }, {
+    beforeStaging: () => { order.push("beforeStaging"); },
+    beforeCommit: () => { order.push("beforeCommit"); },
+  }, options), { status: "published", revision: 1 });
+  assert.deepEqual(order, ["fence", "beforeStaging", "fence", "fence", "beforeCommit", "fence"],
+    "entry, staging create, body write, commit");
+  const published = snapshot(directory);
+
+  // Queue turn: while an earlier write for the same route holds the queue the
+  // fence is not consulted; a revocation after enqueue refuses at the entry edge.
+  {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    let allowed = true;
+    let calls = 0;
+    const holder = writeNativeClaudeAttachRoute(stateRoot, seed, nextGeneration(), {
+      beforeStaging: async () => {
+        await gate;
+        throw new Error("synthetic queue holder refusal");
+      },
+    }, options);
+    const queued = fenced(stateRoot, seed, nextGeneration(), () => { calls += 1; return allowed; }, {
+      beforeStaging: () => assert.fail("a write refused at its queue turn never reaches staging"),
+    }, options);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 0, "the fence waits for this write's queue turn");
+    allowed = false;
+    open();
+    assert.deepEqual(await holder, { status: "failed", reason: "publication-failed" });
+    assert.deepEqual(await queued, refusedByFence);
+    assert.equal(calls, 1, "refused at the entry edge");
+    assert.deepEqual(snapshot(directory), published, "nothing was mutated");
+  }
+
+  // Before staging, for a fresh seed's first publication: no staging entry is
+  // created and no route exists afterwards.
+  {
+    const fresh = await createdSeed(stateRoot, options);
+    const before = snapshot(directory);
+    let allowed = true;
+    let calls = 0;
+    assert.deepEqual(await fenced(stateRoot, fresh, routeInput(), () => { calls += 1; return allowed; }, {
+      beforeStaging: () => { allowed = false; },
+      beforeCommit: () => assert.fail("no staging entry is created after a refused fence"),
+    }, options), refusedByFence);
+    assert.equal(calls, 2, "refused at the staging edge");
+    assert.equal(existsSync(routeFile(stateRoot, fresh)), false, "no route was committed");
+    assert.deepEqual(snapshot(directory), before, "the seed is untouched and nothing was staged");
+  }
+
+  // Before commit: after the staging write and every commit-time identity
+  // check. Only this call's own staging entry is removed; the seed stays.
+  {
+    const fresh = await createdSeed(stateRoot, options);
+    const before = snapshot(directory);
+    let allowed = true;
+    let calls = 0;
+    let staged: string | undefined;
+    assert.deepEqual(await fenced(stateRoot, fresh, routeInput(), () => { calls += 1; return allowed; }, {
+      beforeCommit: (temporary) => {
+        assert.equal(existsSync(temporary), true);
+        staged = temporary;
+        allowed = false;
+      },
+    }, options), refusedByFence);
+    assert.equal(calls, 4, "refused at the commit edge");
+    assert.ok(staged !== undefined && !existsSync(staged), "this call's own staging entry was removed");
+    assert.equal(existsSync(routeFile(stateRoot, fresh)), false, "no route was committed");
+    assert.deepEqual(snapshot(directory), before, "the seed is untouched");
+  }
+
+  // The commit edge in front of an existing route: the prior route stays intact.
+  {
+    let allowed = true;
+    assert.deepEqual(await fenced(stateRoot, seed, nextGeneration(), () => allowed, {
+      beforeCommit: () => { allowed = false; },
+    }, options), refusedByFence);
+    const loaded = await readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, options);
+    assert.equal(loaded.status === "loaded" ? loaded.route.revision : undefined, 1);
+    assert.equal(loaded.status === "loaded" ? loaded.route.mcpBootstrap.generation : undefined, GENERATION);
+  }
+
+  // A throwing fence or any answer but `true` refuses, carrying nothing onward.
+  const settled = snapshot(directory);
+  for (const [name, fence] of [
+    ["a throwing fence", () => { throw new Error("synthetic fence text must not surface"); }],
+    ["a truthy number", () => 1],
+    ["a truthy object", () => ({})],
+    ["not a function", "allowed"],
+  ] as const) {
+    const result = await fenced(stateRoot, seed, nextGeneration(), fence as unknown as () => boolean, {}, options);
+    assert.deepEqual(result, refusedByFence, name);
+    assert.deepEqual(snapshot(directory), settled, name);
+  }
+  // With the REAL claim lookup (unmocked), a callable no marked launcher
+  // registered for this exact write is refused without ever being invoked.
+  injected.restore();
+  assert.equal(launcherModule.claimInitialWindowsRouteFence, realClaim, "the real lookup is in place");
+  let rawConsulted = false;
+  for (const [name, guard] of [
+    ["an unregistered function", () => { rawConsulted = true; return true; }],
+    ["a look-alike object", Object.freeze(Object.create(null) as object)],
+  ] as const) {
+    const result = await writeNativeClaudeAttachRouteWithPublicationFence(stateRoot, seed, nextGeneration(),
+      guard as unknown as () => boolean, {}, options);
+    assert.deepEqual(result, refusedByFence, name);
+  }
+  assert.equal(rawConsulted, false, "an unregistered callback is never activated");
+  assert.deepEqual(snapshot(directory), settled);
+  // Without the explicit Windows opt-in nothing is consulted or written.
+  let consulted = false;
+  assert.deepEqual(await fenced(stateRoot, seed, nextGeneration(), () => { consulted = true; return true; }),
+    { status: "refused", reason: "unsupported-platform" });
+  assert.equal(consulted, false);
+  assert.deepEqual(snapshot(directory), settled);
+});
+
+/** Create one protected private file at `path` holding `bytes` (this test's own object). */
+function plantProtected(path: string, bytes: Buffer): void {
+  const fd = openSync(path, "wx");
+  try {
+    production().protectCreatedFile(path);
+    writeSync(fd, bytes, 0, bytes.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+test("real Windows: guard code that replaces a checked identity or broadens a directory and still answers true never commits", native, async (t) => {
+  injectFences(t);
+  const stateRoot = protectedDirectory(ownedRoot(t));
+  const directory = storeDir(stateRoot);
+  const options = storage(production());
+
+  // A fresh seed's first publication: at the commit edge (the 4th evaluation)
+  // the guard plants an entry at the absent target, then allows. The store's
+  // callback-free recheck sees the target is no longer absent and refuses; the
+  // planted entry is never overwritten and only the own staging entry goes.
+  {
+    const seed = await createdSeed(stateRoot, options);
+    const target = routeFile(stateRoot, seed);
+    const plantedBytes = Buffer.from("synthetic planted entry\n", "utf8");
+    let calls = 0;
+    let staged: string | undefined;
+    const result = await fencedWrite(stateRoot, seed, routeInput(), () => {
+      calls += 1;
+      if (calls === 4) plantProtected(target, plantedBytes);
+      return true;
+    }, { beforeCommit: (temporary) => { staged = temporary; } }, options);
+    assert.deepEqual(result, { status: "refused", reason: "unsafe-path" });
+    assert.equal(calls, 4);
+    assert.ok(readFileSync(target).equals(plantedBytes), "the replacement at the target is untouched");
+    assert.ok(staged !== undefined && !existsSync(staged), "only this call's own staging entry was removed");
+    assert.equal(entries(directory).some((name) => name.includes(".tmp.")), false);
+    unlinkSync(target);
+  }
+
+  // In front of a committed route: at the commit edge the guard replaces the
+  // seed with a byte-identical protected copy, then allows. The recheck refuses;
+  // the replacement seed and the committed route are left exactly as they are.
+  {
+    const seed = await createdSeed(stateRoot, options);
+    assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), {}, options), { status: "published", revision: 1 });
+    const seedPath = seedFile(stateRoot, seed);
+    const route = readFileSync(routeFile(stateRoot, seed));
+    let replacement: bigint | undefined;
+    let calls = 0;
+    const result = await fencedWrite(stateRoot, seed, nextGeneration(), () => {
+      calls += 1;
+      if (calls === 4) {
+        const bytes = readFileSync(seedPath);
+        unlinkSync(seedPath);
+        plantProtected(seedPath, bytes);
+        replacement = lstatSync(seedPath, { bigint: true }).ino;
+      }
+      return true;
+    }, {}, options);
+    assert.deepEqual(result, { status: "refused", reason: "unsafe-path" });
+    assert.equal(calls, 4);
+    assert.equal(lstatSync(seedPath, { bigint: true }).ino, replacement, "the replacement seed is untouched");
+    assert.ok(readFileSync(routeFile(stateRoot, seed)).equals(route), "the committed route is unchanged");
+    assert.equal(entries(directory).some((name) => name.includes(".tmp.")), false);
+  }
+
+  // In front of a committed route: at the commit edge the guard broadens the
+  // store directory, or an ancestor (the state root), IN PLACE (same object
+  // identity, wider DACL), then allows. The callback-free recheck compares the
+  // exact accepted component stamps, so it refuses without running policy code;
+  // no new revision is committed, and because the directory no longer proves
+  // private the exact-owned cleanup leaves this call's staging entry alone.
+  for (const [name, broadened] of [
+    ["the store directory", (root: string) => storeDir(root)],
+    ["an ancestor", (root: string) => root],
+  ] as const) {
+    const root = protectedDirectory(ownedRoot(t));
+    const seed = await createdSeed(root, options);
+    assert.deepEqual(await writeNativeClaudeAttachRoute(root, seed, routeInput(), {}, options), { status: "published", revision: 1 }, name);
+    const route = readFileSync(routeFile(root, seed));
+    let calls = 0;
+    let staged: string | undefined;
+    const result = await fencedWrite(root, seed, nextGeneration(), () => {
+      calls += 1;
+      if (calls === 4) broaden(broadened(root), "(R)");
+      return true;
+    }, { beforeCommit: (temporary) => { staged = temporary; } }, options);
+    assert.deepEqual(result, { status: "refused", reason: "unsafe-path" }, name);
+    assert.equal(calls, 4, name);
+    assert.ok(readFileSync(routeFile(root, seed)).equals(route), `${name}: no new revision was committed`);
+    assert.ok(staged !== undefined && existsSync(staged), `${name}: an entry in a directory that no longer proves private is left alone`);
+  }
+});
+
+test("real Windows: a stale seed proof stops the next fenced staging mutation", native, async (t) => {
+  injectFences(t);
+  const stateRoot = protectedDirectory(ownedRoot(t));
+  // At the staging-create edge (2nd evaluation) or the body-write edge (3rd),
+  // the guard changes the verified seed IN PLACE (same object, same bytes, new
+  // times) and still allows. The store's callback-free recheck compares the
+  // seed against the exact stamp it loaded, so the staging entry is never
+  // created (edge 2) or never receives a route byte (edge 3).
+  for (const edge of [2, 3]) {
+    let protectedRouteEntries = 0;
+    let reachedBeforeCommit = false;
+    const options = storage(stagingSeamPolicy((path) => {
+      production().protectCreatedFile(path);
+      if (/^[0-9a-f]{32}\.json\.tmp\./u.test(basename(path))) protectedRouteEntries += 1;
+    }));
+    const seed = await createdSeed(stateRoot, options);
+    const seedPath = seedFile(stateRoot, seed);
+    const seedBytes = readFileSync(seedPath);
+    let calls = 0;
+    const result = await fencedWrite(stateRoot, seed, routeInput(), () => {
+      if (++calls === edge) {
+        const later = new Date(Date.now() + 120_000);
+        utimesSync(seedPath, later, later);
+      }
+      return true;
+    }, { beforeCommit: () => { reachedBeforeCommit = true; } }, options);
+    assert.deepEqual(result, { status: "refused", reason: "unsafe-path" }, `edge ${edge}`);
+    assert.equal(calls, edge, `edge ${edge}: no later evaluation`);
+    assert.equal(protectedRouteEntries, edge === 2 ? 0 : 1, `edge ${edge}: the staging create was ${edge === 2 ? "never reached" : "the last step"}`);
+    assert.equal(reachedBeforeCommit, false, `edge ${edge}: no body was written`);
+    assert.ok(readFileSync(seedPath).equals(seedBytes), `edge ${edge}: the store did not alter the seed bytes`);
+    assert.equal(existsSync(routeFile(stateRoot, seed)), false, `edge ${edge}: no route was committed`);
+    assert.equal(entries(storeDir(stateRoot)).some((name) => name.includes(".tmp.")), false, `edge ${edge}: no staging residue`);
+  }
+});
+
+test("real Windows: a staging permission helper that revokes the guard stops the publication before any route byte is written", native, async (t) => {
+  injectFences(t);
+  const stateRoot = protectedDirectory(ownedRoot(t));
+  const directory = storeDir(stateRoot);
+  let allowed = true;
+  let revokedIn: string | undefined;
+  // The production policy, except that protecting a ROUTE staging entry also
+  // revokes the guard's authority (as a synchronous helper invalidating a lease
+  // or the pinned image would). Seed staging is protected unchanged.
+  const options = storage(stagingSeamPolicy((path) => {
+    production().protectCreatedFile(path);
+    if (/^[0-9a-f]{32}\.json\.tmp\./u.test(basename(path))) {
+      revokedIn = path;
+      allowed = false;
+    }
+  }));
+  const seed = await createdSeed(stateRoot, options);
+  const before = snapshot(directory);
+  const sizesAtRefusal: number[] = [];
+  let calls = 0;
+  let committed = false;
+  const result = await fencedWrite(stateRoot, seed, routeInput(), () => {
+    calls += 1;
+    if (!allowed && revokedIn !== undefined) sizesAtRefusal.push(statSync(revokedIn).size);
+    return allowed;
+  }, { beforeCommit: () => { committed = true; } }, options);
+  assert.deepEqual(result, refusedByFence);
+  assert.equal(calls, 3, "refused at the body-write edge, after the staging permission helpers");
+  assert.deepEqual(sizesAtRefusal, [0], "the staging entry was still empty when the guard refused");
+  assert.equal(committed, false, "the write, sync, and commit steps were never reached");
+  assert.ok(revokedIn !== undefined && !existsSync(revokedIn), "the empty own staging entry was removed");
+  assert.equal(existsSync(routeFile(stateRoot, seed)), false, "no route was committed");
+  assert.deepEqual(snapshot(directory), before, "the seed is untouched and nothing remains");
+});
+
+test("real Windows: a guard that changes the empty staging entry in place and refuses at the body edge leaves that entry alone", native, async (t) => {
+  injectFences(t);
+  const stateRoot = protectedDirectory(ownedRoot(t));
+  const directory = storeDir(stateRoot);
+  const options = storage(production());
+  const seed = await createdSeed(stateRoot, options);
+  const seedPath = seedFile(stateRoot, seed);
+  const seedBytes = readFileSync(seedPath);
+  const seedIno = lstatSync(seedPath, { bigint: true }).ino;
+  let calls = 0;
+  let changed: string | undefined;
+  let committed = false;
+  // At the body-write edge (the 3rd evaluation) the guard touches the empty
+  // staging entry in place (same inode, new times) and refuses. The refusal
+  // must not refresh the recorded stamp, so the exact-owned cleanup no longer
+  // recognizes the changed entry and leaves it where it is.
+  const result = await fencedWrite(stateRoot, seed, routeInput(), () => {
+    calls += 1;
+    if (calls === 3) {
+      const staging = entries(directory).filter((name) => name.includes(".json.tmp."));
+      assert.equal(staging.length, 1, "exactly this call's staging entry exists");
+      changed = join(directory, staging[0]!);
+      const later = new Date(Date.now() + 120_000);
+      utimesSync(changed, later, later);
+      return false;
+    }
+    return true;
+  }, { beforeCommit: () => { committed = true; } }, options);
+  assert.deepEqual(result, refusedByFence);
+  assert.equal(calls, 3);
+  assert.equal(committed, false);
+  assert.ok(changed !== undefined && existsSync(changed), "the entry changed after the recorded stamp is left in place");
+  assert.equal(statSync(changed).size, 0, "no route byte was written into it");
+  assert.ok(readFileSync(seedPath).equals(seedBytes), "the seed bytes are intact");
+  assert.equal(lstatSync(seedPath, { bigint: true }).ino, seedIno, "the seed object is intact");
+  assert.equal(existsSync(routeFile(stateRoot, seed)), false, "no route was committed");
+  unlinkSync(changed);
 });
 
 /* ------------------------------------------- Windows daemon inbox lane (#912) */

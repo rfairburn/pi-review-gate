@@ -13,12 +13,23 @@
  * PowerShell 5.1 helper against ONE dedicated owned synthetic fixture per
  * case: a private directory created private at creation through the shared
  * state-directory creator beneath a parent the unmodified ancestry policy
- * proves, holding a synthetic PE image (never executed) and an exact state
- * root with three lane trees whose files are protected by the unmodified
- * file protector. Content is fixed nonsecret JSON. No provider, account,
- * token, route store, lease, launcher, or global setting is involved, nothing
- * outside the owned directory is modified, and the owned directory is
- * removed after each case.
+ * proves, holding a synthetic PE image and an exact state root with three
+ * lane trees whose files are protected by the unmodified file protector.
+ * Content is fixed nonsecret JSON. No provider, account, token, route store,
+ * lease, launcher, or global setting is involved, nothing outside the owned
+ * directory is modified, and the owned directory is removed after each case.
+ *
+ * The query-only cases (`native: ...`) exercise the unchanged production
+ * helper: the synthetic image is held as a file and NEVER executed.
+ *
+ * The test-only fixture cases (`fixture ...` portable, `native fixture: ...`
+ * native) use the private helper `tests/native-windows-joint-suspended-fixture.ts`,
+ * which reuses that helper's sealed prefix in the same process and DOES create
+ * the synthetic image suspended: the positive case resumes and executes it once
+ * (it only writes an owned sentinel to a private pipe and exits 0); the veto
+ * case terminates it without ever resuming it. Only the shared generated
+ * synthetic PE (`tests/native-windows-claude-synthetic-image.ts`) is ever
+ * created; no real Claude executable, provider, or credential is involved.
  *
  * Directed suite, run by its explicit path rather than the top-level CI glob.
  * Windows focused command (after `npm run build:test`):
@@ -65,6 +76,24 @@ import {
 } from "../../src/session-host/native-windows-joint-launch-fence";
 import { createPeerStatePermissionPolicy } from "../../src/session-host/network/peer-state-permissions";
 import { syntheticClaudeImage } from "../native-windows-claude-synthetic-image";
+import {
+  SUSPENDED_FIXTURE_CLEANUP_MS,
+  SUSPENDED_FIXTURE_MAX_DEADLINE_MS,
+  SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT,
+  SUSPENDED_FIXTURE_STAGES,
+  SUSPENDED_FIXTURE_SUFFIX_TEMPLATE,
+  SUSPENDED_FIXTURE_VETOED_EXIT,
+  composeSuspendedFixtureLaunch,
+  observeGenuinePromiseRejection,
+  runSuspendedFixture,
+  spliceSuspendedFixtureSource,
+  suspendedFixtureArtifacts,
+  suspendedFixtureVote,
+  type SuspendedFixtureLaunch,
+  type SuspendedFixtureOptions,
+  type SuspendedFixtureResult,
+  type SuspendedFixtureView,
+} from "../native-windows-joint-suspended-fixture";
 
 const creator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
   createPrivateStateDirectory: (target: string) => { outcome: string; reason?: string };
@@ -619,7 +648,11 @@ function pinOf(path: string): { path: string; dev: string; ino: string } {
   return { path, dev: String(stats.dev), ino: String(stats.ino) };
 }
 
-function nativeFixture(t: { after(fn: () => void): void }, observerKind: "plugin" | "settings" = "plugin"): NativeFixture {
+function nativeFixture(
+  t: { after(fn: () => void): void },
+  observerKind: "plugin" | "settings" = "plugin",
+  syntheticImage: Buffer = syntheticClaudeImage("fixture 0.0.0\n", "[]\n"),
+): NativeFixture {
   const owned = join(provenParent(), `prg-wjf-${randomBytes(6).toString("hex")}`);
   privateDir(owned);
   t.after(() => {
@@ -630,7 +663,7 @@ function nativeFixture(t: { after(fn: () => void): void }, observerKind: "plugin
   const imageDir = join(owned, "image");
   privateDir(imageDir);
   const image = join(imageDir, "pinned.exe");
-  const imageBytes = syntheticClaudeImage("fixture 0.0.0\n", "[]\n");
+  const imageBytes = syntheticImage;
   writeFileSync(image, imageBytes, { flag: "wx" });
   const root = join(owned, "state");
   privateDir(root);
@@ -1074,4 +1107,722 @@ test("native: a pinned image that is the trusted helper interpreter, by path or 
     assert.deepEqual(result, { status: "refused", reason: "invalid-request", helper: "not-started" }, label);
     assert.equal(asked, 0, label);
   }
+});
+
+/* ------------------------- test-only fixture: one held set across one suspended create and one resume */
+
+const FIXTURE_SENTINEL = "0123456789abcdef";
+const FIXTURE_ART = suspendedFixtureArtifacts(FIXTURE_SENTINEL);
+const FIXTURE_CLIENT = "CLIENT PID=4321 CT=133000000000000000 SUSPEND=1 JOB=1 TOTAL=1";
+
+function fixtureSpec(): WindowsJointLaunchFenceSpec {
+  const spec = portableSpec();
+  spec.image.size = String(FIXTURE_ART.image.length);
+  return spec as WindowsJointLaunchFenceSpec;
+}
+
+/** A HELD record whose image object carries the fixture image's full length and digest. */
+function fixtureHeld(spec: WindowsJointLaunchFenceSpec, tamper?: (records: Record<string, unknown>[]) => void): string {
+  const imageAt = planWindowsJointLaunchFence(spec)!.entries.findIndex((entry) => entry.role === "image");
+  return heldRecords(spec, (records) => {
+    const image = records[imageAt]!;
+    image.size = String(FIXTURE_ART.image.length);
+    image.sha256 = FIXTURE_ART.imageSha256;
+    (image.evidence as { fileLength: number }).fileLength = FIXTURE_ART.image.length;
+    tamper?.(records);
+  });
+}
+
+interface FixtureFakeContext {
+  nonce: string;
+  heldBody: string;
+  /** The native resume cutoff the fake reads back from the rendered source. */
+  resumeEndQpc: number;
+  count: number;
+}
+
+interface FixtureFakeStep {
+  lines: string[];
+  exit?: number | "hang";
+}
+
+interface FixtureFakeScript {
+  held?: (spec: WindowsJointLaunchFenceSpec) => string[];
+  afterCreate?: (ctx: FixtureFakeContext) => FixtureFakeStep;
+  afterDecision?: (ctx: FixtureFakeContext, decision: "grant" | "veto") => FixtureFakeStep;
+}
+
+interface FixtureFakeRun {
+  spawn: WindowsJointLaunchFenceSpawn;
+  /** Every stdin line after the startup frame. */
+  lines: string[];
+  ended: () => boolean;
+  killed: () => boolean;
+  source: () => string;
+}
+
+function settledLine(kind: string, stage: string, resumed: 0 | 1, child: string, job = "empty", check = "skipped", release = "ok"): string {
+  return `SETTLED ${kind} ${stage} RESUMED=${resumed} COUNT=${resumed} CHILD=${child} JOB=${job} CHECK=${check} RELEASE=${release} CODE=00000000`;
+}
+
+/** The exact veto settlement: the final held recheck (CHECKED, byte-identical to HELD) before `SETTLED vetoed ... CHECK=ok`. */
+function vetoedTail(ctx: FixtureFakeContext): string[] {
+  return [ctx.heldBody.replace(/^HELD /u, "CHECKED "), settledLine("vetoed", "decide", 0, "terminated", "empty", "ok")];
+}
+
+function grantedTail(ctx: FixtureFakeContext, resumedAt = ctx.resumeEndQpc - 5_000): string[] {
+  return [
+    `RESUMED PID=4321 CT=133000000000000000 PREV=1 COUNT=1 T=${resumedAt.toFixed(3)}`,
+    `EXITED CODE=0 BYTES=${FIXTURE_ART.stdout.length} OUT=${FIXTURE_ART.stdoutSha256} JOB=empty TOTAL=1`,
+    ctx.heldBody.replace(/^HELD /u, "CHECKED "),
+    `RELEASED N=${ctx.count}`,
+  ];
+}
+
+/** A scripted fake of the composed fixture helper; it never touches the filesystem or starts anything. */
+function fixtureFake(spec: WindowsJointLaunchFenceSpec, script: FixtureFakeScript = {}): FixtureFakeRun {
+  const lines: string[] = [];
+  let ended = false;
+  let killed = false;
+  let source = "";
+  const count = planWindowsJointLaunchFence(spec)!.entries.length;
+  const spawn: WindowsJointLaunchFenceSpawn = () => {
+    const child = new EventEmitter() as ChildProcess & EventEmitter;
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    Object.assign(child, { stdin, stdout, stderr, pid: 4242 });
+    let closed = false;
+    const close = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (closed) return;
+      closed = true;
+      stdout.end();
+      stderr.end();
+      stdout.once("end", () => setImmediate(() => child.emit("close", code, signal)));
+      stdout.resume();
+    };
+    (child as { kill: () => boolean }).kill = () => { killed = true; close(null, "SIGTERM"); return true; };
+    (child as { unref: () => void }).unref = () => undefined;
+    const ctx: FixtureFakeContext = { nonce: "", heldBody: "", resumeEndQpc: 0, count };
+    const write = (bodies: string[]): void => {
+      if (bodies.length > 0) stdout.write(bodies.map((body) => `PRG-WJF1 ${ctx.nonce} ${body}\n`).join(""));
+    };
+    const step = (result: FixtureFakeStep): void => {
+      write(result.lines);
+      if (result.exit !== undefined && result.exit !== "hang") close(result.exit, null);
+    };
+    let buffer = "";
+    let frameDone = false;
+    let phase: "create" | "decide" | "done" = "create";
+    let decisionLine: string | undefined;
+    stdin.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("ascii");
+      if (!frameDone) {
+        const header = /^PRG-WJF1 ([0-9]{8})\n/u.exec(buffer);
+        if (header === null || buffer.length < header[0].length + Number(header[1])) return;
+        source = buffer.slice(header[0].length, header[0].length + Number(header[1]));
+        buffer = buffer.slice(header[0].length + Number(header[1]));
+        frameDone = true;
+        ctx.nonce = /\$Nonce='([0-9a-f]{32})'/u.exec(source)![1]!;
+        ctx.resumeEndQpc = Number(/\$CutoffMs=\[double\]'([0-9.]+)'/u.exec(source)![1]) - SUSPENDED_FIXTURE_CLEANUP_MS;
+        const held = script.held?.(spec) ?? [fixtureHeld(spec)];
+        ctx.heldBody = held[held.length - 1] ?? "";
+        write(held);
+      }
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0 && !closed) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        lines.push(line);
+        if (phase === "create") {
+          if (line !== suspendedFixtureVote("AUTH", "CREATE", ctx.nonce, ctx.heldBody)) {
+            write(["REFUSED auth-mismatch RELEASE=ok CODE=00000000"]);
+            close(WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT, null);
+            return;
+          }
+          phase = "decide";
+          step(script.afterCreate?.(ctx) ?? { lines: [FIXTURE_CLIENT] });
+        } else if (phase === "decide" && decisionLine === undefined) {
+          decisionLine = line;
+        } else {
+          phase = "done";
+          write([settledLine("refused", "fixture-residual", 0, "terminated")]);
+          close(SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT, null);
+          return;
+        }
+        newline = buffer.indexOf("\n");
+      }
+    });
+    stdin.on("finish", () => {
+      ended = true;
+      if (closed) return;
+      if (phase === "create") {
+        write(["REFUSED auth-eof RELEASE=ok CODE=00000000"]);
+        close(WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT, null);
+        return;
+      }
+      if (phase !== "decide") return;
+      phase = "done";
+      const grant = suspendedFixtureVote("AUTH", "RESUME", ctx.nonce, FIXTURE_CLIENT);
+      const veto = suspendedFixtureVote("VETO", "RESUME", ctx.nonce, FIXTURE_CLIENT);
+      if (decisionLine !== grant && decisionLine !== veto) {
+        write([settledLine("refused", decisionLine === undefined ? "fixture-decide-eof" : "fixture-decide-mismatch", 0, "terminated")]);
+        close(SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT, null);
+        return;
+      }
+      const decision = decisionLine === grant ? "grant" : "veto";
+      step(script.afterDecision?.(ctx, decision) ?? (decision === "grant"
+        ? { lines: grantedTail(ctx), exit: 0 }
+        : { lines: vetoedTail(ctx), exit: SUSPENDED_FIXTURE_VETOED_EXIT }));
+    });
+    setImmediate(() => child.emit("spawn"));
+    return child;
+  };
+  return { spawn, lines, ended: () => ended, killed: () => killed, source: () => source };
+}
+
+const fixtureProbe = (run: FixtureFakeRun) => ({ platform: "win32" as const, spawn: run.spawn, helperHost: FAKE_HOST });
+const fixtureOptions = (decide: SuspendedFixtureOptions["decide"] = () => true): SuspendedFixtureOptions => ({ deadlineMs: 10_000, sentinel: FIXTURE_SENTINEL, decide });
+
+test("fixture artifacts: the only image is the known synthetic PE, selected by a 16-hex sentinel, read whole through the held prefix", () => {
+  assert.ok(FIXTURE_ART.image.length >= 64 && FIXTURE_ART.image.length <= 64 * 1024);
+  assert.deepEqual(FIXTURE_ART.image, syntheticClaudeImage(`prg-wjf-sentinel ${FIXTURE_SENTINEL}\n`, "[]\n"));
+  assert.equal(FIXTURE_ART.stdout.toString("ascii"), `prg-wjf-sentinel ${FIXTURE_SENTINEL}\n`);
+  assert.equal(FIXTURE_ART.imageSha256, createHash("sha256").update(FIXTURE_ART.image).digest("hex"));
+  for (const bad of ["", "0123456789ABCDEF", "0123456789abcde", "../x", 7 as never]) assert.throws(() => suspendedFixtureArtifacts(bad));
+});
+
+test("fixture composition: the sealed production prefix is reused byte-for-byte at one pinned boundary, with re-pinned bootstrap length and SHA", () => {
+  const spec = fixtureSpec();
+  const plan = planWindowsJointLaunchFence(spec)!;
+  const nonce = "b".repeat(32);
+  const launch = composeSuspendedFixtureLaunch(PS_PATH, spec, 9_000, nonce, 123_456.5, FIXTURE_SENTINEL);
+  // The builder takes only a sentinel: a supplied artifact object (caller-chosen pins) is refused before rendering.
+  assert.throws(() => composeSuspendedFixtureLaunch(PS_PATH, spec, 9_000, nonce, 123_456.5, FIXTURE_ART as never), /sentinel/u);
+  assert.throws(() => composeSuspendedFixtureLaunch(PS_PATH, spec, 9_000, nonce, 123_456.5, "'+(evil)+'"), /sentinel/u);
+  const base = buildWindowsJointLaunchFenceLaunch(PS_PATH, plan, 9_000, nonce, undefined, 123_456.5);
+  assert.equal(launch.baseSource, base.source, "composed from the unchanged production render");
+  const boundary = "\nJfAwait 'RECHECK' $Line\n";
+  const prefix = base.source.slice(0, base.source.indexOf(boundary));
+  assert.ok(launch.source.startsWith(`${prefix}\n`), "every open, check, watchdog, and the HELD emission are kept byte-for-byte");
+  assert.equal(launch.source.includes("JfAwait 'RECHECK'"), false, "the published recheck edge is not reachable");
+  assert.equal(launch.source.split("JfAwait 'CREATE' $Line").length - 1, 1, "one CREATE vote over the exact HELD line");
+  // The startup frame pins the composed source; the bootstrap pins its length and SHA.
+  const sha = createHash("sha256").update(launch.source, "ascii").digest("hex");
+  assert.deepEqual(launch.startupFrame, Buffer.concat([Buffer.from(`PRG-WJF1 ${String(launch.source.length).padStart(8, "0")}\n`, "ascii"), Buffer.from(launch.source, "ascii")]));
+  const bootstrap = Buffer.from(launch.args[4]!, "base64").toString("utf16le");
+  const baseBootstrap = Buffer.from(base.args[4]!, "base64").toString("utf16le");
+  assert.ok(bootstrap.includes(`if($BootLen -ne ${launch.source.length}){JfBootFail 55}`));
+  assert.ok(bootstrap.includes(`-cne '${sha}'){JfBootFail 57}`));
+  const baseSha = createHash("sha256").update(base.source, "ascii").digest("hex");
+  assert.equal(
+    bootstrap,
+    baseBootstrap.replace(`-ne ${base.source.length})`, `-ne ${launch.source.length})`).replace(baseSha, sha),
+    "only the two pins differ from the production bootstrap",
+  );
+  assert.deepEqual(launch.args.slice(0, 4), base.args.slice(0, 4));
+  assert.equal(launch.file, base.file);
+  assert.equal(launch.cwd, base.cwd);
+  // The funnel replaces the refusal path BEFORE the interop, the CREATE vote, any job, or any create.
+  const source = launch.source;
+  const funnel = source.indexOf("function JfRefuse([string]$stage){if($JxS.Rechecking)");
+  // PowerShell variables are case-insensitive and dynamically scoped: no suffix local may shadow the prefix's
+  // interop types or zero handle that `JfState`/`JfRelease` read (measured: a local `$t` broke `$T::NtQueryDirectoryFile`).
+  assert.deepEqual(SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.match(/\$(?:k|a|t|z)=/giu), null);
+  assert.ok(funnel > prefix.length, "the funnel is part of the suffix");
+  for (const later of ["DefineDynamicAssembly([Reflection.AssemblyName]::new('PrgJx')", "JfAwait 'CREATE' $Line", "$JX::CreateJobObjectW(", "$JX::CreateProcessW("]) {
+    assert.ok(source.indexOf(later) > funnel, later);
+  }
+  // One open call in total (the prefix's): nothing is reopened by path; no PID/handle reopen API at all.
+  assert.equal(source.split("CreateFileW(").length - 1, 1);
+  for (const forbidden of [
+    "OpenProcess", "OpenThread", "DuplicateHandle", "ShellExecute", "WinExec", "Start-Process", "Invoke-Expression", "Add-Type",
+    "WriteFile", "DeleteFile", "MoveFile", "SetSecurityInfo", "SetFileInformationByHandle", "LoadLibrary", "-EncodedCommand",
+  ]) {
+    assert.equal(source.slice(prefix.length).includes(forbidden), false, forbidden);
+  }
+  // Exactly one create, suspended, job-listed, one-entry handle list, canonical app path, fixed command line.
+  assert.equal(source.split("$JX::CreateProcessW(").length - 1, 1);
+  // CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT: no console host joins the job.
+  assert.ok(source.includes("$JxMade=$JX::CreateProcessW((JfW $JxImg),(JfW $JxCmd),$Z,$Z,$true,0x0008040C,$JxEnv,$null,$JxSi,$JxPi)"));
+  assert.ok(source.includes("$JxCmd='\"'+$JxImg+'\" --version'"));
+  assert.ok(source.includes("[IntPtr]0x2000D,$jl,[IntPtr]8") && source.includes("[IntPtr]0x20002,$hb,[IntPtr]8"));
+  assert.ok(source.includes("[BitConverter]::ToUInt32($JxLimR,16) -eq 0x2000"), "KILL_ON_JOB_CLOSE read back");
+  // Full held recheck immediately before the create, before the resume, and before the release.
+  const order = (a: string, b: string): void => assert.ok(source.indexOf(a) >= 0 && source.indexOf(a) < source.indexOf(b), `${a} < ${b}`);
+  order("$JxAl=JxAttr $JxS.Wr", "$JxR1=JxRecheckAll");
+  order("$JxR1=JxRecheckAll", "$JxS.Maybe=$true");
+  order("$JxS.Maybe=$true", "$JxMade=$JX::CreateProcessW(");
+  order("$JxDecision=JxDecide $JxClient", "$JxR2=JxRecheckAll");
+  order("$JxR2=JxRecheckAll", "$JxA2=JxAdmit");
+  order("$JxA2=JxAdmit", "$JX::ResumeThread($JxS.T)");
+  order("$JX::ResumeThread($JxS.T)", "$JxR3=JxRecheckAll");
+  order("$JxR3=JxRecheckAll", "if(-not (JfRelease)){JfRefuse 'release'}");
+  assert.equal(source.split("$JX::ResumeThread(").length - 1, 1, "exactly one resume call site");
+  // A veto settles the child, then rechecks every held object and emits CHECKED, before the release and the receipt.
+  const settle = source.slice(source.indexOf("function JxSettle("), source.indexOf("function JfRefuse([string]$stage){if($JxS.Rechecking)"));
+  const inSettle = (a: string, b: string): void => assert.ok(settle.indexOf(a) >= 0 && settle.indexOf(a) < settle.indexOf(b), `settle: ${a} < ${b}`);
+  inSettle("$JxTd=JxTeardown", "if($kind -ceq 'vetoed'){$JxS.Rechecking=$true");
+  inSettle("$rs=JxRecheckAll", "if($chk -ceq 'ok'){try{JfLine $cl}");
+  inSettle("if($chk -ceq 'ok'){try{JfLine $cl}", "try{[void](JfRelease)}");
+  inSettle("if($chk -cne 'ok'){$kind='refused';$stage=$JxS.RecheckStage}", "try{[void](JfRelease)}");
+  inSettle("try{[void](JfRelease)}", "' CHECK='+$chk+'");
+  assert.ok(source.includes("if($JxS.Rechecking){$JxS.RecheckStage=$stage;throw 'jx-recheck'}"), "a refusal during the veto recheck is caught, not an exit before release");
+  assert.ok(source.includes("if($JxPrev -ne 1){JxSettle 'uncertain' 'fixture-resume'}"));
+  assert.ok(source.includes("if((JxSuspend $JxS.T) -cne '1'){return 'not-suspended'}"));
+  assert.ok(source.includes("if($task.Result -ne 0){JfRefuse 'fixture-residual'}"), "control sealed at EOF before the resume");
+  assert.ok(source.includes("$JxS.Maybe -and -not $JxS.Created"), "a create that may have happened is never reported not-created");
+  assert.ok(source.includes(`$st.F.S -ceq '${FIXTURE_ART.image.length}' -and $st.Sha -ceq '${FIXTURE_ART.imageSha256}'`));
+  assert.ok(source.includes(`$JxOut.Length -ne ${FIXTURE_ART.stdout.length} -or $JxOsha -cne '${FIXTURE_ART.stdoutSha256}'`));
+  // The splice refuses an ambiguous or missing boundary and a changed tail.
+  assert.throws(() => spliceSuspendedFixtureSource(base.source.replace(boundary, "\n"), "x"));
+  assert.throws(() => spliceSuspendedFixtureSource(`${base.source}${boundary}exit 0`, "x"));
+  assert.throws(() => spliceSuspendedFixtureSource(base.source.replace("JfStall 'after-grant'", "JfStall 'other'"), "x"));
+  assert.throws(() => spliceSuspendedFixtureSource(base.source.replace("JfLine $Line\nJfAwait", "JfAwait"), "x"));
+});
+
+test("fixture composition: only a spec is re-planned canonically; structural plans, forged pins, and wrong image sizes are refused before rendering", () => {
+  const spec = fixtureSpec();
+  const plan = planWindowsJointLaunchFence(spec)!;
+  const nonce = "c".repeat(32);
+  const compose = (input: unknown, sentinel: string = FIXTURE_SENTINEL): SuspendedFixtureLaunch =>
+    composeSuspendedFixtureLaunch(PS_PATH, input as WindowsJointLaunchFenceSpec, 9_000, nonce, 123_456.5, sentinel);
+  const imageAt = plan.entries.findIndex((entry) => entry.role === "image");
+  const withImagePin = (pin: Record<string, string>) => ({
+    entries: plan.entries.map((entry, index) => (index === imageAt ? { ...entry, pin: { ...entry.pin, ...pin } } : entry)),
+  });
+  // An already-validated canonical plan object, a structural copy of it, and plans carrying literal-injecting pins
+  // are all caller-chosen plans: never rendered.
+  for (const [label, input] of [
+    ["canonical plan object", plan],
+    ["structural plan copy", { entries: plan.entries.map((entry) => ({ ...entry })) }],
+    ["structural plan with forged size pin", withImagePin({ size: "'+(evil)+'" })],
+    ["structural plan with forged dev pin", withImagePin({ dev: "1'+(evil)+'" })],
+    ["structural plan with forged ino pin", withImagePin({ ino: "'+(evil)+'" })],
+    ["plan-shaped spec", { ...spec, entries: plan.entries }],
+    ["spec with forged dev pin", { ...spec, image: { ...spec.image, dev: "'+(evil)+'" } }],
+    ["spec with forged size pin", { ...spec, image: { ...spec.image, size: `${FIXTURE_ART.image.length}'+(evil)+'` } }],
+    ["proxied spec", new Proxy(spec, {})],
+  ] as const) {
+    assert.throws(() => compose(input), /^Error: plan$/u, label);
+  }
+  // The canonical plan must pin exactly the known synthetic PE's length; any other (even valid) size is refused.
+  for (const size of [String(FIXTURE_ART.image.length + 1), String(FIXTURE_ART.image.length - 1), portableSpec().image.size]) {
+    assert.throws(() => compose({ ...spec, image: { ...spec.image, size } }), /^Error: image size$/u, size);
+  }
+  // A sentinel is validated before the spec; forged synthetic bytes are never an input.
+  assert.throws(() => compose(spec, FIXTURE_ART.image as never), /sentinel/u);
+  assert.throws(() => compose(plan, "nope"), /sentinel/u);
+  // The positive known-source output: the canonical plan's render, pinned to artifacts derived from the sentinel only.
+  const launch = compose(spec);
+  const base = buildWindowsJointLaunchFenceLaunch(PS_PATH, plan, 9_000, nonce, undefined, 123_456.5);
+  assert.equal(launch.baseSource, base.source);
+  assert.deepEqual(compose(JSON.parse(JSON.stringify(spec))), launch, "deterministic from the spec alone");
+  assert.ok(launch.source.includes(`$st.F.S -ceq '${FIXTURE_ART.image.length}' -and $st.Sha -ceq '${FIXTURE_ART.imageSha256}'`));
+  assert.ok(launch.source.includes(`$JxOut.Length -ne ${FIXTURE_ART.stdout.length} -or $JxOsha -cne '${FIXTURE_ART.stdoutSha256}'`));
+  assert.equal(launch.source.includes("evil"), false);
+  const other = suspendedFixtureArtifacts("fedcba9876543210");
+  if (other.image.length === FIXTURE_ART.image.length) {
+    const second = compose(spec, "fedcba9876543210");
+    assert.ok(second.source.includes(`$st.Sha -ceq '${other.imageSha256}'`) && !second.source.includes(FIXTURE_ART.imageSha256));
+  }
+});
+
+test("fixture stages: every literal the suffix can refuse or settle with is in the closed vocabulary", () => {
+  const known = [...WINDOWS_JOINT_LAUNCH_FENCE_HELPER_STAGES, ...SUSPENDED_FIXTURE_STAGES] as readonly string[];
+  for (const match of SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.matchAll(/JfRefuse '([a-z-]+)'/gu)) assert.ok(known.includes(match[1]!), match[1]);
+  for (const match of SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.matchAll(/JxSettle '[a-z]+' '([a-z-]+)'/gu)) assert.ok(known.includes(match[1]!), match[1]);
+  const admit = SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.slice(
+    SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.indexOf("function JxAdmit{"),
+    SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.indexOf("function JxDecide("),
+  );
+  const reasons = [...admit.matchAll(/return '([a-z-]+)'\}/gu)].map((match) => match[1]!);
+  assert.equal(reasons.length, 7, "every admission refusal reason");
+  for (const reason of reasons) assert.ok(known.includes(`fixture-client-${reason}`), reason);
+});
+
+test("fixture requests refuse before any spawn", async () => {
+  const spec = fixtureSpec();
+  const probe = { platform: "win32" as const, spawn: noSpawn(), helperHost: FAKE_HOST };
+  const notStarted = (reason: string): SuspendedFixtureResult => ({ status: "not-created", reason, helper: "not-started" } as SuspendedFixtureResult);
+  assert.deepEqual(await runSuspendedFixture(spec, fixtureOptions(), { ...probe, platform: "linux" }), notStarted("unsupported-platform"));
+  assert.deepEqual(await runSuspendedFixture(spec, fixtureOptions(), { platform: "win32", helperHost: FAKE_HOST }), notStarted("invalid-request"));
+  for (const deadlineMs of [5_999, SUSPENDED_FIXTURE_MAX_DEADLINE_MS + 1, 1.5]) {
+    assert.deepEqual(await runSuspendedFixture(spec, { ...fixtureOptions(), deadlineMs }, probe), notStarted("invalid-request"));
+  }
+  assert.deepEqual(await runSuspendedFixture(spec, { ...fixtureOptions(), sentinel: "nope" }, probe), notStarted("invalid-request"));
+  assert.deepEqual(await runSuspendedFixture(spec, { ...fixtureOptions(), decide: true as never }, probe), notStarted("invalid-request"));
+  assert.deepEqual(await runSuspendedFixture(spec, { ...fixtureOptions(), extra: 1 } as never, probe), notStarted("invalid-request"));
+  // The spec must pin exactly the fixture image's length; an arbitrary binary is never admitted.
+  assert.deepEqual(await runSuspendedFixture(portableSpec() as WindowsJointLaunchFenceSpec, fixtureOptions(), probe), notStarted("invalid-request"));
+  const helperAsImage = { ...spec, image: { ...spec.image, dev: FAKE_HOST.dev, ino: FAKE_HOST.ino } };
+  assert.deepEqual(await runSuspendedFixture(helperAsImage, fixtureOptions(), probe), notStarted("invalid-request"));
+});
+
+test("fixture supervisor: classified hold, one CREATE vote, one synchronous owner grant over the admitted suspended child, one sealed RESUME vote, exited", async () => {
+  const spec = fixtureSpec();
+  const run = fixtureFake(spec);
+  const views: SuspendedFixtureView[] = [];
+  const result = await runSuspendedFixture(spec, fixtureOptions((view) => { views.push(view); return true; }), fixtureProbe(run));
+  assert.equal(result.status, "exited", JSON.stringify(result));
+  if (result.status !== "exited") return;
+  assert.equal(views.length, 1);
+  assert.deepEqual(views[0]!.client, { pid: "4321", creation: "133000000000000000" });
+  assert.equal(views[0]!.objects.length, planWindowsJointLaunchFence(spec)!.entries.length);
+  assert.equal(run.lines.length, 2);
+  assert.match(run.lines[0]!, /^AUTH CREATE [0-9a-f]{64}$/u);
+  assert.match(run.lines[1]!, /^AUTH RESUME [0-9a-f]{64}$/u);
+  assert.equal(run.ended(), true, "stdin sealed after the single decision");
+  assert.equal(result.stdoutSha256, FIXTURE_ART.stdoutSha256);
+  assert.equal(result.objects.find((object) => object.role === "image")!.sha256, FIXTURE_ART.imageSha256);
+});
+
+test("fixture supervisor: a false, throwing, or asynchronous owner decision vetoes after the suspended create; no resume", async () => {
+  const spec = fixtureSpec();
+  for (const decide of [() => false, () => { throw new Error("no"); }, () => Promise.resolve(true) as never, () => 1 as never]) {
+    const run = fixtureFake(spec);
+    const result = await runSuspendedFixture(spec, fixtureOptions(decide), fixtureProbe(run));
+    assert.equal(result.status, "vetoed", JSON.stringify(result));
+    assert.match(run.lines[1]!, /^VETO RESUME [0-9a-f]{64}$/u);
+    assert.equal(run.ended(), true);
+  }
+});
+
+test("fixture supervisor: a rejected genuine Promise is an immediate veto, observed without adoption: no resume vote, the exact veto receipt, no unhandled rejection", async () => {
+  const spec = fixtureSpec();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let speciesReads = 0;
+    let constructorReads = 0;
+    let thenCalls = 0;
+    // A genuine Promise subclass whose species and prototype `constructor` run code: neither may be invoked.
+    class HostilePromise extends Promise<unknown> {}
+    Object.defineProperty(HostilePromise, Symbol.species, { get: () => { speciesReads += 1; return Promise; }, configurable: true });
+    Object.defineProperty(HostilePromise.prototype, "constructor", { get: () => { constructorReads += 1; return HostilePromise; }, configurable: true });
+    const hostile: unknown[] = [];
+    const writableConstructor = { value: HostilePromise, writable: true, enumerable: false, configurable: false };
+    const writablePromises: object[] = [];
+    const cases: readonly (readonly [string, () => unknown])[] = [
+      ["Promise.reject", () => Promise.reject(new Error("owner rejected"))],
+      ["frozen rejected Promise", () => Object.freeze(Promise.reject(new Error("frozen")))],
+      // Immutable genuine promises whose descriptors already establish a code-free species: observed without mutation.
+      ["non-configurable undefined constructor", () => Object.defineProperty(Promise.reject(new Error("owner rejected")), "constructor", { value: undefined })],
+      ["non-configurable intrinsic constructor", () => Object.defineProperty(Promise.reject(new Error("intrinsic")), "constructor", { value: Promise })],
+      ["read-only constructor with no species", () => Object.defineProperty(Promise.reject(new Error("default species")),
+        "constructor", { value: Object.create(null) })],
+      ["read-only constructor with intrinsic data species", () => Object.defineProperty(Promise.reject(new Error("data species")),
+        "constructor", { value: { [Symbol.species]: Promise } })],
+      ["frozen with a code-free foreign prototype", () => Object.freeze(Object.setPrototypeOf(Promise.reject(new Error("proto")), Object.create(Promise.prototype)))],
+      ["rejected Promise subclass", () => { const value = HostilePromise.reject(new Error("subclass")); hostile.push(value); return value; }],
+      // A non-configurable but writable foreign constructor: its value is pinned for the call and the exact descriptor restored.
+      ["rejected Promise with a non-configurable writable constructor", () => {
+        const promise = Object.defineProperty(Promise.reject(new Error("writable constructor")), "constructor", writableConstructor);
+        writablePromises.push(promise);
+        return promise;
+      }],
+      ["fulfilled Promise", () => Promise.resolve(true)],
+      // The fulfillment value gains a throwing `then` getter after the owner returns: it is never forwarded or looked up.
+      ["fulfilled Promise with a late then getter", () => {
+        const payload = {};
+        const promise = Promise.resolve(payload);
+        Object.defineProperty(payload, "then", { get: () => { thenCalls += 1; throw new Error("then read"); } });
+        return promise;
+      }],
+      ["thenable", () => ({ then: () => { thenCalls += 1; } })],
+      ["false", () => false],
+      ["throw", () => { throw new Error("no"); }],
+      ["wrong type", () => "true"],
+    ];
+    for (const [label, make] of cases) {
+      const run = fixtureFake(spec);
+      let asked = 0;
+      const result = await runSuspendedFixture(spec, fixtureOptions((() => {
+        asked += 1;
+        return make();
+      }) as SuspendedFixtureOptions["decide"]), fixtureProbe(run));
+      assert.deepEqual(result, { status: "vetoed", helper: "closed", client: { pid: "4321", creation: "133000000000000000" } }, label);
+      assert.equal(asked, 1, `${label}: one synchronous owner call`);
+      assert.equal(run.lines.length, 2, `${label}: one CREATE vote and one sealed decision`);
+      assert.match(run.lines[1]!, /^VETO RESUME [0-9a-f]{64}$/u, label);
+      assert.equal(run.lines.some((line) => line.startsWith("AUTH RESUME")), false, `${label}: no resume authorization`);
+      assert.equal(run.ended(), true, `${label}: stdin sealed`);
+    }
+    // Let any pending rejection tracking run before asserting nothing surfaced.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, [], "no owner rejection is ever unhandled");
+    assert.equal(speciesReads, 0, "the subclass species getter is never invoked");
+    assert.equal(constructorReads, 0, "the subclass constructor getter is never invoked");
+    assert.equal(thenCalls, 0, "a thenable's then is never invoked");
+    assert.equal(hostile.length, 1);
+    for (const value of hostile) assert.equal(Object.hasOwn(value as object, "constructor"), false, "no residue on the owner's promise");
+    assert.equal(writablePromises.length, 1);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(writablePromises[0]!, "constructor"), writableConstructor, "the exact constructor descriptor is restored");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("fixture owner-result observer: genuine promises are observed only where no owner code runs; the rest is an explicit unobservable veto", () => {
+  let speciesReads = 0;
+  let constructorReads = 0;
+  let trapCalls = 0;
+  let thenCalls = 0;
+  class HostilePromise extends Promise<unknown> {}
+  Object.defineProperty(HostilePromise, Symbol.species, { get: () => { speciesReads += 1; return Promise; }, configurable: true });
+  Object.defineProperty(HostilePromise.prototype, "constructor", { get: () => { constructorReads += 1; return HostilePromise; }, configurable: true });
+  const counting = <T extends object>(target: T): T => new Proxy(target, {
+    get: (...args) => { trapCalls += 1; return Reflect.get(...args); },
+    getOwnPropertyDescriptor: (...args) => { trapCalls += 1; return Reflect.getOwnPropertyDescriptor(...args); },
+    getPrototypeOf: (...args) => { trapCalls += 1; return Reflect.getPrototypeOf(...args); },
+    defineProperty: (...args) => { trapCalls += 1; return Reflect.defineProperty(...args); },
+  });
+  const extensibleHostile = HostilePromise.resolve(1);
+  const writableDescriptor = { value: HostilePromise, writable: true, enumerable: false, configurable: false };
+  const frozenWritable = Object.preventExtensions(Object.defineProperty(Promise.resolve(1), "constructor", writableDescriptor));
+  // Fulfilled values only: the unobservable cases below must not create a real unhandled rejection in this test.
+  const cases: readonly (readonly [string, unknown, string])[] = [
+    ["literal true", true, "not-promise"],
+    ["wrong type", "true", "not-promise"],
+    ["thenable", { then: () => { thenCalls += 1; } }, "not-promise"],
+    ["proxied promise", counting(Promise.resolve(1)), "not-promise"],
+    ["plain", Promise.resolve(1), "observed"],
+    ["frozen", Object.freeze(Promise.resolve(1)), "observed"],
+    ["non-configurable undefined constructor", Object.defineProperty(Promise.resolve(1), "constructor", { value: undefined }), "observed"],
+    ["non-configurable intrinsic constructor", Object.defineProperty(Promise.resolve(1), "constructor", { value: Promise }), "observed"],
+    ["read-only constructor with no species", Object.defineProperty(Promise.resolve(1), "constructor", { value: Object.create(null) }), "observed"],
+    ["read-only constructor with intrinsic data species", Object.defineProperty(Promise.resolve(1), "constructor", { value: { [Symbol.species]: Promise } }), "observed"],
+    ["read-only constructor with a species getter", Object.defineProperty(Promise.resolve(1), "constructor", { value: Object.defineProperty({}, Symbol.species, { get: () => { speciesReads += 1; return Promise; } }) }), "unobservable"],
+    ["frozen null-prototype promise", Object.freeze(Object.setPrototypeOf(Promise.resolve(1), null)), "observed"],
+    ["extensible hostile subclass (pinned, restored)", extensibleHostile, "observed"],
+    ["frozen hostile subclass", Object.freeze(HostilePromise.resolve(1)), "unobservable"],
+    ["non-configurable constructor getter", Object.defineProperty(Promise.resolve(1), "constructor", { get: () => { constructorReads += 1; return Promise; } }), "unobservable"],
+    ["non-extensible, non-configurable writable foreign constructor (pinned, restored)", frozenWritable, "observed"],
+    ["non-configurable read-only foreign constructor", Object.defineProperty(Promise.resolve(1), "constructor", { value: HostilePromise }), "unobservable"],
+    ["frozen with a proxied prototype", Object.freeze(Object.setPrototypeOf(Promise.resolve(1), counting(Object.create(Promise.prototype)))), "unobservable"],
+  ];
+  for (const [label, value, expected] of cases) assert.equal(observeGenuinePromiseRejection(value), expected, label);
+  assert.equal(Object.hasOwn(extensibleHostile, "constructor"), false, "the pinned constructor is removed again");
+  assert.deepEqual(Object.getOwnPropertyDescriptor(frozenWritable, "constructor"), writableDescriptor, "the writable constructor descriptor is restored exactly");
+  assert.equal(speciesReads, 0, "no species getter runs");
+  assert.equal(constructorReads, 0, "no constructor getter runs");
+  assert.equal(trapCalls, 0, "no proxy trap runs");
+  assert.equal(thenCalls, 0, "no user then runs");
+});
+
+test("fixture supervisor: a literal true returned after the resume cutoff is sealed as a veto; no AUTH RESUME is written", async () => {
+  const spec = fixtureSpec();
+  // deadlineMs 10_000 on the injected clock: kill point 9_600 (the fixture's 400 ms kill reserve), resume cutoff 4_000 earlier.
+  const resumeEnd = 10_000 - 400 - SUSPENDED_FIXTURE_CLEANUP_MS;
+  for (const lateBy of [0, 1, 500]) {
+    let clock = 0;
+    let asked = 0;
+    const run = fixtureFake(spec);
+    const result = await runSuspendedFixture(spec, fixtureOptions(() => { asked += 1; clock = resumeEnd + lateBy; return true; }), { ...fixtureProbe(run), now: () => clock });
+    const label = `true returned ${lateBy} ms at/after the cutoff`;
+    assert.deepEqual(result, { status: "vetoed", helper: "closed", client: { pid: "4321", creation: "133000000000000000" } }, label);
+    assert.equal(asked, 1, label);
+    assert.equal(run.lines.length, 2, label);
+    assert.match(run.lines[1]!, /^VETO RESUME [0-9a-f]{64}$/u, label);
+    assert.equal(run.lines.some((line) => line.startsWith("AUTH RESUME")), false, `${label}: no resume authorization`);
+    assert.equal(run.ended(), true, label);
+  }
+  // Control: the same synchronous true returned just before the cutoff still grants.
+  let clock = 0;
+  const run = fixtureFake(spec);
+  const granted = await runSuspendedFixture(spec, fixtureOptions(() => { clock = resumeEnd - 1; return true; }), { ...fixtureProbe(run), now: () => clock });
+  assert.equal(granted.status, "exited", JSON.stringify(granted));
+  assert.match(run.lines[1]!, /^AUTH RESUME [0-9a-f]{64}$/u);
+});
+
+test("fixture supervisor: a hold that misses the fixture image digest or does not classify never gets a CREATE vote", async () => {
+  const spec = fixtureSpec();
+  const imageAt = planWindowsJointLaunchFence(spec)!.entries.findIndex((entry) => entry.role === "image");
+  for (const held of [
+    () => [heldRecords(spec, (records) => { records[imageAt]!.size = String(FIXTURE_ART.image.length); (records[imageAt]!.evidence as { fileLength: number }).fileLength = FIXTURE_ART.image.length; })],
+    () => [fixtureHeld(spec, (records) => { records.at(-1)!.links = 2; })],
+    () => [fixtureHeld(spec), fixtureHeld(spec)],
+    () => [`${fixtureHeld(spec)}x`],
+  ]) {
+    let asked = 0;
+    const run = fixtureFake(spec, { held });
+    const result = await runSuspendedFixture(spec, fixtureOptions(() => { asked += 1; return true; }), fixtureProbe(run));
+    assert.equal(result.status, "not-created", JSON.stringify(result));
+    assert.equal(result.status === "not-created" && result.reason, "unprovable");
+    assert.equal(asked, 0);
+    assert.deepEqual(run.lines, [], "no vote was written");
+  }
+});
+
+test("fixture supervisor: one closed pre-create refusal after the vote is not-created; wrong, duplicated, late, missing, or unclosed records after it are uncertain", async () => {
+  const spec = fixtureSpec();
+  const refusedAfterVote = fixtureFake(spec, { afterCreate: () => ({ lines: ["REFUSED fixture-create RELEASE=ok CODE=00000002"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) });
+  assert.deepEqual(await runSuspendedFixture(spec, fixtureOptions(), fixtureProbe(refusedAfterVote)), {
+    status: "not-created", reason: "helper-refused", helper: "closed", helperStage: "fixture-create", helperRelease: "ok",
+  });
+  const cases: Array<[string, FixtureFakeScript, number]> = [
+    ["unknown record after the vote", { afterCreate: () => ({ lines: ["BOGUS"], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, 0],
+    ["transport loss after the vote", { afterCreate: () => ({ lines: [], exit: 1 }) }, 0],
+    ["closed pre-create refusal with the wrong exit", { afterCreate: () => ({ lines: ["REFUSED fixture-create RELEASE=ok CODE=00000000"], exit: 0 }) }, 0],
+    ["unknown refusal stage", { afterCreate: () => ({ lines: ["REFUSED fixture-elsewhere RELEASE=ok CODE=00000000"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, 0],
+    ["client then a pre-create refusal", { afterDecision: () => ({ lines: ["REFUSED fixture-create RELEASE=ok CODE=00000000"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, 1],
+    ["duplicated client", { afterCreate: () => ({ lines: [FIXTURE_CLIENT, FIXTURE_CLIENT] }) }, 0],
+    ["duplicated resume", { afterDecision: (ctx) => { const tail = grantedTail(ctx); return { lines: [tail[0]!, ...tail], exit: 0 }; } }, 1],
+    ["late resume", { afterDecision: (ctx) => ({ lines: grantedTail(ctx, ctx.resumeEndQpc + 1), exit: 0 }) }, 1],
+    ["missing exit record", { afterDecision: (ctx) => ({ lines: grantedTail(ctx).filter((line) => !line.startsWith("EXITED")), exit: 0 }) }, 1],
+    ["wrong sentinel digest", { afterDecision: (ctx) => ({ lines: grantedTail(ctx).map((line) => line.replace(FIXTURE_ART.stdoutSha256, "0".repeat(64))), exit: 0 }) }, 1],
+    ["missing release record", { afterDecision: (ctx) => ({ lines: grantedTail(ctx).slice(0, 3), exit: 0 }) }, 1],
+    ["transport loss after the grant", { afterDecision: (ctx) => ({ lines: grantedTail(ctx).slice(0, 1), exit: 1 }) }, 1],
+    ["settled with an unproven job", { afterDecision: () => ({ lines: [settledLine("refused", "fixture-exit-timeout", 1, "unknown", "unknown")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, 1],
+    ["settled uncertain resume", { afterDecision: () => ({ lines: [settledLine("uncertain", "fixture-resume", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT + 1 }) }, 1],
+    ["resumed flag contradicting the records", { afterDecision: () => ({ lines: [settledLine("refused", "fixture-stdout", 1, "exited")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, 1],
+    ["success records with a refusal exit", { afterDecision: (ctx) => ({ lines: grantedTail(ctx), exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, 1],
+  ];
+  for (const [label, script, decisions] of cases) {
+    let asked = 0;
+    const run = fixtureFake(spec, script);
+    const result = await runSuspendedFixture(spec, fixtureOptions(() => { asked += 1; return true; }), fixtureProbe(run));
+    assert.equal(result.status, "uncertain", `${label}: ${JSON.stringify(result)}`);
+    assert.ok(asked <= 1 && (decisions === 0 || asked === 1), label);
+    assert.match(run.lines[0]!, /^AUTH CREATE /u, `${label}: the vote had been written`);
+  }
+  // A veto reported without the exact settlement, with a resume, without the final held recheck proof, or from any
+  // stage but `decide`, is never accepted as a veto.
+  const checked = (ctx: FixtureFakeContext): string => ctx.heldBody.replace(/^HELD /u, "CHECKED ");
+  const vetoCases: Array<[string, (ctx: FixtureFakeContext) => string[]]> = [
+    ["unproven child", (ctx) => [checked(ctx), settledLine("vetoed", "decide", 0, "unknown", "empty", "ok")]],
+    ["resumed", (ctx) => [checked(ctx), settledLine("vetoed", "decide", 1, "terminated", "empty", "ok")]],
+    ["no CHECKED record", () => [settledLine("vetoed", "decide", 0, "terminated", "empty", "ok")]],
+    ["recheck skipped", (ctx) => [checked(ctx), settledLine("vetoed", "decide", 0, "terminated", "empty", "skipped")]],
+    ["recheck failed", (ctx) => [checked(ctx), settledLine("vetoed", "decide", 0, "terminated", "empty", "failed")]],
+    ["CHECKED differing from HELD", () => [
+      fixtureHeld(spec, (records) => { records.at(-1)!.sha256 = "cd".repeat(32); }).replace(/^HELD /u, "CHECKED "),
+      settledLine("vetoed", "decide", 0, "terminated", "empty", "ok"),
+    ]],
+    ["CHECKED after SETTLED", (ctx) => [settledLine("vetoed", "decide", 0, "terminated", "empty", "ok"), checked(ctx)]],
+    ["wrong veto stage", (ctx) => [checked(ctx), settledLine("vetoed", "fixture-resume", 0, "terminated", "empty", "ok")]],
+    ["veto stage from the pre-create phase", (ctx) => [checked(ctx), settledLine("vetoed", "fixture-create", 0, "terminated", "empty", "ok")]],
+    ["release failed", (ctx) => [checked(ctx), settledLine("vetoed", "decide", 0, "terminated", "empty", "ok", "failed")]],
+  ];
+  for (const [label, lines] of vetoCases) {
+    const run = fixtureFake(spec, { afterDecision: (ctx) => ({ lines: lines(ctx), exit: SUSPENDED_FIXTURE_VETOED_EXIT }) });
+    const result = await runSuspendedFixture(spec, fixtureOptions(() => false), fixtureProbe(run));
+    assert.equal(result.status, "uncertain", `${label}: ${JSON.stringify(result)}`);
+  }
+  // A veto whose final held recheck failed is a settled refusal naming that stage, never a veto.
+  const vetoRecheckFailed = fixtureFake(spec, { afterDecision: () => ({ lines: [settledLine("refused", "recheck-descriptor", 0, "terminated", "empty", "failed")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) });
+  assert.deepEqual(await runSuspendedFixture(spec, fixtureOptions(() => false), fixtureProbe(vetoRecheckFailed)), {
+    status: "refused-settled", helper: "closed", stage: "recheck-descriptor", resumed: false, child: "terminated", helperRelease: "ok", kernelCode: "00000000",
+  });
+  // Terminal receipts from a phase the run never reached are uncertain, never not-created or settled.
+  const wrongPhase: Array<[string, FixtureFakeScript, boolean]> = [
+    ["resume-stage refusal before any CLIENT", { afterCreate: () => ({ lines: ["REFUSED fixture-resume RELEASE=ok CODE=00000000"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, true],
+    ["post-resume refusal before any CLIENT", { afterCreate: () => ({ lines: ["REFUSED fixture-stdout RELEASE=ok CODE=00000000"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, true],
+    ["decision refusal before any CLIENT", { afterCreate: () => ({ lines: ["REFUSED fixture-decide-eof RELEASE=ok CODE=00000000"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, true],
+    ["post-resume settled stage without a resume", { afterDecision: () => ({ lines: [settledLine("refused", "fixture-stdout", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, false],
+    ["pre-create settled stage after CLIENT", { afterDecision: () => ({ lines: [settledLine("refused", "fixture-create-deadline", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, false],
+    ["decision settled stage after a resume", { afterDecision: (ctx) => ({ lines: [grantedTail(ctx)[0]!, settledLine("refused", "fixture-decide-eof", 1, "exited")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["decision settled stage before any CLIENT", { afterCreate: () => ({ lines: [settledLine("refused", "fixture-decide-eof", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["re-admission refusal after veto", { afterDecision: () => ({ lines: [settledLine("refused", "fixture-client-not-suspended", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, false],
+    ["veto recheck failure on grant", { afterDecision: () => ({ lines: [settledLine("refused", "recheck-descriptor", 0, "terminated", "empty", "failed")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["exit timeout after EXITED", { afterDecision: (ctx) => ({ lines: [...grantedTail(ctx).slice(0, 2), settledLine("refused", "fixture-exit-timeout", 1, "exited")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["release refusal before CHECKED", { afterDecision: (ctx) => ({ lines: [...grantedTail(ctx).slice(0, 2), settledLine("refused", "release", 1, "exited", "empty", "skipped", "failed")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["release refusal claiming release succeeded", { afterDecision: (ctx) => ({ lines: [...grantedTail(ctx).slice(0, 3), settledLine("refused", "release", 1, "exited")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["stdout refusal claiming termination after exit zero", { afterDecision: (ctx) => ({ lines: [grantedTail(ctx)[0]!, settledLine("refused", "fixture-stdout", 1, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["job-settle refusal claiming termination after exit zero", { afterDecision: (ctx) => ({ lines: [grantedTail(ctx)[0]!, settledLine("refused", "fixture-job-settle", 1, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["failed veto recheck after CHECKED", { afterDecision: (ctx) => ({ lines: [checked(ctx), settledLine("refused", "recheck-descriptor", 0, "terminated", "empty", "failed")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, false],
+    ["terminated child after EXITED", { afterDecision: (ctx) => ({ lines: [...grantedTail(ctx).slice(0, 2), settledLine("refused", "recheck-descriptor", 1, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["deadline settled before any CLIENT",{ afterCreate: () => ({ lines: [settledLine("refused", "deadline", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+  ];
+  for (const [label, script, grant] of wrongPhase) {
+    const run = fixtureFake(spec, script);
+    const result = await runSuspendedFixture(spec, fixtureOptions(() => grant), fixtureProbe(run));
+    assert.equal(result.status, "uncertain", `${label}: ${JSON.stringify(result)}`);
+  }
+  // Valid refusals stay accepted at the milestone they belong to.
+  const validLate: Array<[string, (ctx: FixtureFakeContext) => string[], string, "ok" | "failed"]> = [
+    ["recheck failure after EXITED", (ctx) => [...grantedTail(ctx).slice(0, 2), settledLine("refused", "recheck-descriptor", 1, "exited")], "recheck-descriptor", "ok"],
+    ["release failure after the grant's CHECKED", (ctx) => [...grantedTail(ctx).slice(0, 3), settledLine("refused", "release", 1, "exited", "empty", "skipped", "failed")], "release", "failed"],
+  ];
+  for (const [label, lines, stage, release] of validLate) {
+    const run = fixtureFake(spec, { afterDecision: (ctx) => ({ lines: lines(ctx), exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) });
+    assert.deepEqual(await runSuspendedFixture(spec, fixtureOptions(), fixtureProbe(run)), {
+      status: "refused-settled", helper: "closed", stage, resumed: true, child: "exited", helperRelease: release, kernelCode: "00000000",
+    }, label);
+  }
+  // A created child refused at admission before any CLIENT is settled (never resumed), not uncertain.
+  const admissionRefused = fixtureFake(spec, { afterCreate: () => ({ lines: [settledLine("refused", "fixture-client-not-suspended", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) });
+  assert.deepEqual(await runSuspendedFixture(spec, fixtureOptions(), fixtureProbe(admissionRefused)), {
+    status: "refused-settled", helper: "closed", stage: "fixture-client-not-suspended", resumed: false, child: "terminated", helperRelease: "ok", kernelCode: "00000000",
+  });
+  // A closed exact post-create refusal (after a resume) is reported as settled, with the resume.
+  const refusedSettled = fixtureFake(spec, { afterDecision: (ctx) => ({ lines: [grantedTail(ctx)[0]!, settledLine("refused", "fixture-stdout", 1, "exited")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) });
+  assert.deepEqual(await runSuspendedFixture(spec, fixtureOptions(), fixtureProbe(refusedSettled)), {
+    status: "refused-settled", helper: "closed", stage: "fixture-stdout", resumed: true, child: "exited", helperRelease: "ok", kernelCode: "00000000",
+  });
+});
+
+test("native fixture: one held set across one suspended synthetic create and one resume: exact exit, owned sentinel stdout, settled job, rechecked and released", native, async (t) => {
+  const sentinel = randomBytes(8).toString("hex");
+  const artifacts = suspendedFixtureArtifacts(sentinel);
+  const fixture = nativeFixture(t, "plugin", artifacts.image);
+  const spawn = observed();
+  const outcomes: Record<string, string> = {};
+  let view: SuspendedFixtureView | undefined;
+  const started = performance.now();
+  const result = await runSuspendedFixture(fixture.spec, {
+    deadlineMs: SUSPENDED_FIXTURE_MAX_DEADLINE_MS,
+    sentinel,
+    decide: (seen) => {
+      view = seen;
+      // The child is created and suspended; every held object is still held.
+      outcomes["write image"] = attempt(() => closeSync(openSync(fixture.image, "r+")));
+      outcomes["write mcp"] = attempt(() => closeSync(openSync(fixture.mcp, "r+")));
+      outcomes["rename image dir"] = attempt(() => renameSync(fixture.imageDir, `${fixture.imageDir}-moved`));
+      outcomes["rename review"] = attempt(() => renameSync(fixture.review, `${fixture.review}-moved`));
+      return true;
+    },
+  }, { spawn: spawn.spawn });
+  const elapsed = performance.now() - started;
+  await spawn.closedPromise();
+  t.diagnostic(`suspended fixture: ${JSON.stringify(result.status === "exited" ? { ...result, objects: result.objects.length } : result)}; held attempts ${JSON.stringify(outcomes)}; helper exit ${JSON.stringify(spawn.children[0]?.exit)}; ${elapsed.toFixed(0)} ms`);
+  assert.equal(result.status, "exited", JSON.stringify(result));
+  if (result.status !== "exited") return;
+  for (const [name, outcome] of Object.entries(outcomes)) assert.notEqual(outcome, "succeeded", name);
+  assert.ok(view !== undefined && view.client.pid === result.client.pid);
+  assert.equal(spawn.count(), 1, "one trusted helper process for the hold, the create, and the resume");
+  assert.deepEqual(spawn.children[0]!.exit, { code: 0, signal: null });
+  assert.equal(result.stdoutSha256, artifacts.stdoutSha256);
+  assert.equal(result.objects.find((object) => object.role === "image")!.sha256, artifacts.imageSha256);
+  assert.ok(elapsed <= SUSPENDED_FIXTURE_MAX_DEADLINE_MS + 250);
+  assertReleased(fixture);
+});
+
+test("native fixture: a veto after the suspended create terminates the child without resume and releases the held set", native, async (t) => {
+  const sentinel = randomBytes(8).toString("hex");
+  const artifacts = suspendedFixtureArtifacts(sentinel);
+  const fixture = nativeFixture(t, "plugin", artifacts.image);
+  const spawn = observed();
+  let asked = 0;
+  let heldWrite = "";
+  const result = await runSuspendedFixture(fixture.spec, {
+    deadlineMs: SUSPENDED_FIXTURE_MAX_DEADLINE_MS,
+    sentinel,
+    decide: () => {
+      asked += 1;
+      heldWrite = attempt(() => closeSync(openSync(fixture.image, "r+")));
+      return false;
+    },
+  }, { spawn: spawn.spawn });
+  await spawn.closedPromise();
+  t.diagnostic(`veto: ${JSON.stringify(result)}; write while held ${heldWrite}; helper exit ${JSON.stringify(spawn.children[0]?.exit)}`);
+  assert.equal(result.status, "vetoed", JSON.stringify(result));
+  assert.equal(asked, 1);
+  assert.notEqual(heldWrite, "succeeded");
+  assert.deepEqual(spawn.children[0]!.exit, { code: SUSPENDED_FIXTURE_VETOED_EXIT, signal: null });
+  assert.match(spawn.children[0]!.writes.join(""), /VETO RESUME [0-9a-f]{64}\n/u);
+  assert.equal(spawn.children[0]!.writes.join("").includes("AUTH RESUME"), false, "no resume vote was ever written");
+  assertReleased(fixture);
 });

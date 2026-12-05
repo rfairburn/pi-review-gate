@@ -35,6 +35,7 @@
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,12 +44,14 @@ import test, { mock, type TestContext } from "node:test";
 
 import { normalizeConfig } from "../src/config";
 import {
+  NativeClaudeDaemonRestoreError,
   createNativeCliLauncher,
   fenceUnsupportedWindowsMarkedDescriptor,
   type NativeCliLaunchDescriptor,
   type NativeCliLaunchRequest,
   type NativeCliLauncherOptions,
   type NativeCliWindowsClaudeAttachRouteStore,
+  type NativeCliWindowsClaudeSlotCheck,
 } from "../src/session-host/native-cli-launch";
 import {
   InstanceManager,
@@ -74,8 +77,12 @@ import {
   type NativeClaudeAttachPublicationFence,
   type NativeClaudeAttachPublicationHooks,
   type NativeClaudeAttachPublicationStep,
+  type NativeClaudeAttachRoute,
   type NativeClaudeAttachRouteInput,
+  type NativeClaudeAttachRouteReadResult,
+  type NativeClaudeAttachRouteRearmResult,
   type NativeClaudeAttachRouteWriteResult,
+  type NativeClaudeAttachSeedReadResult,
   type NativeClaudeAttachSeed,
   type NativeClaudeAttachStorageOptions,
 } from "../src/session-host/native-claude-attach-routing-store";
@@ -157,6 +164,8 @@ interface StoreCalls {
     stateRoot: string; seed: NativeClaudeAttachSeed; input: NativeClaudeAttachRouteInput; storage: NativeClaudeAttachStorageOptions;
     /** The publication fence handed to the store (only the initial write carries one), and how many arguments the call passed. */
     fence: NativeClaudeAttachPublicationFence | undefined; arity: number;
+    /** The in-turn exact-slot check (only a saved-slot resume's stored write carries one). */
+    expectSlot?: NativeCliWindowsClaudeSlotCheck;
   }[];
   aborts: { stateRoot: string; seed: NativeClaudeAttachSeed; storage: NativeClaudeAttachStorageOptions }[];
 }
@@ -173,7 +182,7 @@ function recordingStore(answers: {
   duringAbort?: () => Promise<void>;
   /** Runs SYNCHRONOUSLY as the abort is entered, before anything is awaited. */
   reenterAbort?: () => void;
-} = {}): { store: Required<NativeCliWindowsClaudeAttachRouteStore>; calls: StoreCalls } {
+} = {}): { store: Required<Pick<NativeCliWindowsClaudeAttachRouteStore, "seedPath" | "createSeed" | "writeRoute" | "abortLaunch">>; calls: StoreCalls } {
   const calls: StoreCalls = { seeds: [], routes: [], aborts: [] };
   return {
     calls,
@@ -186,9 +195,10 @@ function recordingStore(answers: {
         calls.seeds.push({ stateRoot, storage });
         return answers.seed === "refused" ? { status: "refused", reason: "invalid-state-root" } : { status: "created", seed: SEED };
       },
-      writeRoute: async (stateRoot, seed, input, storage, ...rest: [NativeClaudeAttachPublicationFence?]) => {
+      writeRoute: async (stateRoot, seed, input, storage, ...rest: [NativeClaudeAttachPublicationFence?, NativeCliWindowsClaudeSlotCheck?]) => {
         const fence = rest[0];
-        calls.routes.push({ stateRoot, seed, input: structuredClone(input), storage, fence, arity: 4 + rest.length });
+        calls.routes.push({ stateRoot, seed, input: structuredClone(input), storage, fence, arity: 4 + rest.length,
+          ...(rest[1] === undefined ? {} : { expectSlot: rest[1] }) });
         await answers.duringWrite?.(fence, { stateRoot, seed, input });
         return answers.route === "refused" ? { status: "refused", reason: "invalid-route" } : { status: "published", revision: calls.routes.length };
       },
@@ -3882,6 +3892,7 @@ test("fresh managed route: wrappers, shims, resumes, saved launch ids, Codex, an
       const descriptor = await createNativeCliLauncher(config, options({
         ...freshPreparations(recorder), windowsClaudeVersionProbe: echoingProbe().probe,
         windowsClaudeAttachRouteStore: store, claudeDaemonRestore: true,
+        windowsClaudeAgentJob: async () => assert.fail(`${label}: no saved-slot inventory runs`),
       }))("claude", request);
       try {
         assert.deepEqual(calls, { seeds: [], routes: [], aborts: [] }, `${label}: no seed or route`);
@@ -3897,7 +3908,10 @@ test("fresh managed route: wrappers, shims, resumes, saved launch ids, Codex, an
       }
     };
     await unrouted(wrapperConfig, markedRequest(bin, workspace, { targetId: "external:cw" }), "a configured wrapper");
-    const resumed = await unrouted(CONFIG, markedRequest(bin, workspace, { targetId: "claude", resumeConversationId: "77777777-7777-4777-8777-777777777777" }), "a plain resume");
+    // A resume WITHOUT the manager's attach routing is still the plain unrouted
+    // exact resume; a routed resume is the saved-slot reopen (covered below).
+    const resumed = await unrouted(CONFIG, markedRequest(bin, workspace, { targetId: "claude", claudeAttachRouting: undefined,
+      resumeConversationId: "77777777-7777-4777-8777-777777777777" }), "a plain resume");
     assert.equal(resumed.args[resumed.args.indexOf("--resume") + 1], "77777777-7777-4777-8777-777777777777");
     await unrouted(CONFIG, markedRequest(bin, workspace, { claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: SLOT, launchId: LAUNCH_ID } }),
       "a saved launch id (the later saved-slot rearm)");
@@ -3961,6 +3975,728 @@ test("fresh managed route: an explicit inbox compatibility request keeps the exi
       assert.equal(descriptor.claudeInboxCompatibility?.compatibility, "verified");
       assert.equal(calls.routes.length, 1);
       assertNoCredentialAnywhere(descriptor);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+  });
+});
+
+/* ------------------------------------------------------------------------------
+ * #911/#912 Windows: the SAVED SLOT reopen of a daemon-restore launcher
+ * (`claudeDaemonRestore` on win32 with attach routing and an exact resume UUID).
+ * Portable: the platform is injected; the attach-route store (including its typed
+ * saved-slot reads and candidate-preserving rearm), the lanes, and the bounded
+ * same-profile job read are recording seams. No provider process exists.
+ * ---------------------------------------------------------------------------- */
+
+const SAVED_UUID = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const OWNER_UUID = "6a1f3e2d-4b5c-4d6e-8f70-819a2b3c4d5e";
+const OLD_GENERATION = "88888888-8888-4888-8888-888888888888";
+const OLD_TOKENS = ["e5".repeat(32), "f6".repeat(32), "a7".repeat(32)];
+const SELECTOR = "a1b2c3d4";
+const DAEMON_PID = 4242;
+const DAEMON_CANDIDATE = Object.freeze({
+  sessionId: SAVED_UUID, endpoint: "\\\\.\\pipe\\LOCAL\\prg-synthetic-daemon-inbox", hookToken: "synthetic-daemon-token-0123456789",
+});
+const SEED_DIGEST = createHash("sha256").update(`pi-review-gate-native-claude-attach-seed:v1\n${SEED.secret}`).digest("hex");
+
+/** The protected route a previous host published for the saved slot (the prior generation's bootstraps). */
+function savedRoute(workspace: string, overrides: Record<string, unknown> = {}): NativeClaudeAttachRoute {
+  return {
+    version: 1, launchId: LAUNCH_ID, revision: 3, updatedAt: "2026-12-04T00:00:00.000Z", launchSecretSha256: SEED_DIGEST,
+    workspace, slotId: SLOT, providerConversationId: SAVED_UUID, ownerConversationId: OWNER_UUID,
+    mcpBootstrap: mcpBootstrap({ generation: OLD_GENERATION, token: OLD_TOKENS[1]! }),
+    statusBootstrap: { ...statusBootstrap({ generation: OLD_GENERATION, token: OLD_TOKENS[0]! }), claudeStatusLineOrdering: true },
+    reviewBootstrap: reviewBootstrap({ generation: OLD_GENERATION, token: OLD_TOKENS[2]! }),
+    windowsDaemonInbox: { ...DAEMON_CANDIDATE },
+    ...overrides,
+  } as unknown as NativeClaudeAttachRoute;
+}
+
+type JobOutcome = Awaited<ReturnType<NonNullable<NativeCliLauncherOptions["windowsClaudeAgentJob"]>>>;
+const liveJob = (workspace: string, overrides: Record<string, unknown> = {}): JobOutcome => ({
+  outcome: "exact-live-job", sessionId: SAVED_UUID, workspace, selector: { kind: "short-id", value: SELECTOR },
+  pid: DAEMON_PID, providerStatus: "idle", providerState: "done", ...overrides,
+}) as unknown as JobOutcome;
+const notLive = (reason: "no-entry" | "exact-job-not-live"): JobOutcome => ({ outcome: "no-matching-live-job", reason });
+const jobUnavailable = (reason: string): JobOutcome => ({ outcome: "unavailable", reason }) as unknown as JobOutcome;
+
+/** A job-read seam answering `answers` in order (the last one repeats), recording each request. */
+function jobSeam(answers: (JobOutcome | "throw")[]) {
+  const calls: { file: string; workspace: string; sessionId: string; env: NodeJS.ProcessEnv; signal?: AbortSignal }[] = [];
+  const read: NonNullable<NativeCliLauncherOptions["windowsClaudeAgentJob"]> = async (request) => {
+    calls.push({ ...request });
+    const answer = answers[Math.min(calls.length, answers.length) - 1]!;
+    if (answer === "throw") throw new Error("synthetic inventory failure");
+    return answer;
+  };
+  return { read, calls };
+}
+
+interface SavedCalls {
+  reads: { kind: "seed" | "route"; stateRoot: string; launchId: string; storage: NativeClaudeAttachStorageOptions }[];
+  rearms: { stateRoot: string; seed: NativeClaudeAttachSeed; input: NativeClaudeAttachRouteInput; storage: NativeClaudeAttachStorageOptions;
+    expectSlot?: NativeCliWindowsClaudeSlotCheck }[];
+  /** Restore writes the in-turn exact-slot check refused (nothing staged or committed). */
+  slotRefusals: ("rearm" | "write")[];
+}
+/**
+ * The recording store plus the saved-slot reads and the candidate-preserving
+ * rearm, over one mutable committed route (`state.route`). A published rearm
+ * commits the next revision with the input's bootstraps and, like the real store,
+ * keeps the candidate of the route it REPLACES only for the same UUID. `rearm`
+ * forces a receipt marker; `readBack: "stale"` keeps reads at the pre-rearm route.
+ * Like the real serialized store, a rearm or write first lets an earlier queued
+ * publication finish (`beforeTurn`), then loads the prior route, then runs the
+ * caller's in-turn check (`beforeStaging`); a throwing check fails the write.
+ */
+function savedStore(route: NativeClaudeAttachRoute | NativeClaudeAttachRouteReadResult, answers: {
+  seed?: NativeClaudeAttachSeedReadResult;
+  rearm?: "preserved" | "absent" | "refused" | "throw";
+  reads?: false;
+  readBack?: "stale";
+  beforeTurn?: (kind: "rearm" | "write") => void;
+} = {}) {
+  const base = recordingStore();
+  const saved: SavedCalls = { reads: [], rearms: [], slotRefusals: [] };
+  const inTurnCheck = async (kind: "rearm" | "write", expectSlot: NativeCliWindowsClaudeSlotCheck | undefined): Promise<boolean> => {
+    try {
+      await expectSlot?.();
+      return true;
+    } catch {
+      saved.slotRefusals.push(kind);
+      return false;
+    }
+  };
+  const fixed: NativeClaudeAttachRouteReadResult | undefined = "status" in route ? route as NativeClaudeAttachRouteReadResult : undefined;
+  const state = { route: fixed === undefined ? route as NativeClaudeAttachRoute : undefined };
+  const store: NativeCliWindowsClaudeAttachRouteStore = {
+    ...base.store,
+    ...(answers.reads === false ? {} : {
+      readSeed: async (stateRoot: string, launchId: string, storage: NativeClaudeAttachStorageOptions) => {
+        saved.reads.push({ kind: "seed", stateRoot, launchId, storage });
+        return answers.seed ?? { status: "loaded", seed: SEED };
+      },
+      readRoute: async (stateRoot: string, launchId: string, storage: NativeClaudeAttachStorageOptions): Promise<NativeClaudeAttachRouteReadResult> => {
+        saved.reads.push({ kind: "route", stateRoot, launchId, storage });
+        return fixed ?? { status: "loaded", route: structuredClone(state.route!) };
+      },
+    }),
+    writeRoute: async (stateRoot, seed, input, storage, ...rest: [NativeClaudeAttachPublicationFence?, NativeCliWindowsClaudeSlotCheck?]) => {
+      answers.beforeTurn?.("write");
+      if (!await inTurnCheck("write", rest[1])) return { status: "failed", reason: "publication-failed" };
+      return base.store.writeRoute(stateRoot, seed, input, storage, ...rest);
+    },
+    rearmRoute: async (stateRoot, seed, input, storage, expectSlot?: NativeCliWindowsClaudeSlotCheck): Promise<NativeClaudeAttachRouteRearmResult> => {
+      saved.rearms.push({ stateRoot, seed, input: structuredClone(input), storage, ...(expectSlot === undefined ? {} : { expectSlot }) });
+      if (answers.rearm === "throw") throw new Error("synthetic rearm failure");
+      if (answers.rearm === "refused") return { status: "refused", reason: "launch-mismatch" };
+      answers.beforeTurn?.("rearm");
+      const prior = state.route;
+      if (!await inTurnCheck("rearm", expectSlot)) return { status: "failed", reason: "publication-failed" };
+      const revision = (prior?.revision ?? 0) + 1;
+      const kept = prior?.windowsDaemonInbox !== undefined && prior.providerConversationId === input.providerConversationId
+        ? prior.windowsDaemonInbox : undefined;
+      if (prior !== undefined && answers.readBack !== "stale") {
+        const { windowsDaemonInbox: _replaced, reviewBootstrap: _review, transcriptPath: _transcript, ...rest } = prior;
+        state.route = {
+          ...rest, ...structuredClone(input), revision, ownerConversationId: input.ownerConversationId ?? input.providerConversationId,
+          ...(kept === undefined ? {} : { windowsDaemonInbox: kept }),
+        } as NativeClaudeAttachRoute;
+      }
+      return { status: "published", revision, windowsDaemonInbox: answers.rearm ?? (kept === undefined ? "absent" : "preserved") };
+    },
+  };
+  return { store, calls: base.calls, saved, state };
+}
+
+function savedRequest(bin: string, workspace: string, overrides: Partial<NativeCliLaunchRequest> = {}): NativeCliLaunchRequest {
+  return markedRequest(bin, workspace, {
+    targetId: "claude", resumeConversationId: SAVED_UUID,
+    claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: SLOT, launchId: LAUNCH_ID },
+    ...overrides,
+  });
+}
+
+/** No credential of THIS or the prior generation in the provider argv or environment. */
+function assertNoOldOrNewCredential(descriptor: NativeCliLaunchDescriptor): void {
+  assertNoCredentialAnywhere(descriptor);
+  const surfaces = [...descriptor.args, descriptor.commandLine ?? "", ...Object.values(descriptor.env).map(String)];
+  for (const token of [...OLD_TOKENS, DAEMON_CANDIDATE.hookToken]) {
+    assert.equal(surfaces.some((value) => value.includes(token)), false, "no saved credential reaches provider argv or environment");
+  }
+}
+
+test("saved slot: an exact live job is rearmed with the current bootstraps and reopened by the ordinary direct attach", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([liveJob(workspace)]);
+    const probe = echoingProbe();
+    const descriptor = await freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobs.read, windowsClaudeVersionProbe: probe.probe })(
+      "claude", savedRequest(bin, workspace));
+
+    // The ordinary direct attach client of the exact unique selector: no wrapper, lane, or hook argv.
+    assert.equal(descriptor.file, join(bin, "claude.exe"));
+    assert.deepEqual(descriptor.args, ["attach", SELECTOR]);
+    assert.equal(descriptor.commandLine, undefined, "the direct native image, no cmd.exe rendering");
+    assert.equal(descriptor.cwd, workspace);
+    for (const lane of ["nativeHook", "nativeMcp", "nativeReview", "windowsClaudeAttachRouteStaging"] as const) {
+      assert.equal(descriptor[lane], undefined, `${lane}: nothing is staged for an attach`);
+    }
+    assert.deepEqual([recorder.hook, recorder.review, recorder.mcp], [[], [], []], "no lane was prepared");
+    assert.deepEqual([calls.seeds.length, calls.routes.length, calls.aborts.length], [0, 0, 0], "no new seed, no plain write, nothing aborted");
+    assertNoOldOrNewCredential(descriptor);
+    assert.equal(probe.calls.length, 0, "no version probe without an inbox compatibility request");
+
+    // (a) the saved seed and route were read with the Windows storage opt-in, read
+    // again immediately before the rearm and once more inside its serialized turn
+    // (exact tuple under the original seed), and read back after the rearm to bind
+    // the exposed candidate to that revision.
+    assert.deepEqual(saved.reads.map((read) => [read.kind, read.stateRoot, read.launchId]),
+      Array.from({ length: 4 }, () => [["seed", STATE_ROOT, LAUNCH_ID], ["route", STATE_ROOT, LAUNCH_ID]]).flat());
+    assert.equal(typeof saved.reads[0]!.storage.windowsPermissions?.assertPrivateFile, "function");
+
+    // (b) exactly one candidate-preserving rearm with the CURRENT generation's bootstraps.
+    assert.equal(saved.rearms.length, 1);
+    assert.deepEqual(saved.rearms[0]!.seed, SEED);
+    assert.equal(typeof saved.rearms[0]!.expectSlot, "function", "the attached rearm carries the in-turn exact-slot check");
+    assert.deepEqual(saved.rearms[0]!.input, {
+      mcpBootstrap: mcpBootstrap(),
+      statusBootstrap: { ...statusBootstrap(), claudeStatusLineOrdering: true },
+      reviewBootstrap: reviewBootstrap(),
+      workspace, slotId: SLOT, providerConversationId: SAVED_UUID, ownerConversationId: OWNER_UUID,
+    });
+    // The job was read before the rearm and again (same UUID, selector, PID) before the descriptor.
+    assert.equal(jobs.calls.length, 2);
+    for (const call of jobs.calls) {
+      assert.deepEqual([call.file, call.workspace, call.sessionId], [join(bin, "claude.exe"), workspace, SAVED_UUID]);
+      assert.equal(Object.keys(call.env).some((name) => /BOOTSTRAP|ATTACH_ROUTE/iu.test(name)), false, "the inventory sees no marker");
+    }
+
+    // The established attached route shape, with the stored candidate still known.
+    const route = descriptor.claudeAttachRouting! as typeof descriptor.claudeAttachRouting & {
+      windowsManaged?: true; windowsDaemonInbox?: unknown;
+      publish: (c: string, t?: string, i?: { socketPath: string; hookToken: string }, o?: string, w?: unknown) => Promise<boolean>;
+    };
+    assert.equal(route.attached, true);
+    assert.equal(route.windowsManaged, true);
+    assert.equal(route.launchId, LAUNCH_ID);
+    assert.equal(route.conversationId, SAVED_UUID);
+    assert.equal(route.ownerConversationId, OWNER_UUID);
+    assert.equal(route.reviewPrepared, true);
+    assert.equal(route.statusLinePrepared, true);
+    assert.equal(route.inbox, undefined);
+    assert.deepEqual(route.windowsDaemonInbox, DAEMON_CANDIDATE);
+
+    // Refresh: ordinary inventory, bound to the original UUID and the attached daemon PID.
+    const signal = new AbortController().signal;
+    assert.equal(await route.refresh(SAVED_UUID, signal), "idle");
+    assert.equal(jobs.calls.length, 3);
+    assert.equal(jobs.calls[2]!.signal, signal);
+    assert.equal(await route.refresh(OWNER_UUID, signal), undefined, "another UUID is never refreshed");
+    assert.equal(jobs.calls.length, 3);
+    const pidBound = savedStore(savedRoute(workspace));
+    const pidJobs = jobSeam([liveJob(workspace), liveJob(workspace), liveJob(workspace, { pid: DAEMON_PID + 1 })]);
+    const pidDescriptor = await freshLauncher(newRecorder(), pidBound.store, {}, { windowsClaudeAgentJob: pidJobs.read })(
+      "claude", savedRequest(bin, workspace));
+    assert.equal(await pidDescriptor.claudeAttachRouting!.refresh(SAVED_UUID, signal), undefined, "another daemon PID is never reported");
+
+    // Republication: no candidate -> the preserving rearm; a fresh candidate -> written as given; never an inbox.
+    assert.equal(await route.publish(SAVED_UUID, undefined, undefined, OWNER_UUID), true);
+    assert.equal(saved.rearms.length, 2);
+    assert.equal("windowsDaemonInbox" in saved.rearms[1]!.input, false);
+    assert.equal(saved.rearms[1]!.expectSlot, undefined, "a later republication carries no restore check");
+    const fresh = { sessionId: SAVED_UUID, endpoint: "\\\\.\\pipe\\LOCAL\\prg-synthetic-daemon-inbox-2", hookToken: "synthetic-daemon-token-abcdefghij" };
+    assert.equal(await route.publish(SAVED_UUID, undefined, undefined, OWNER_UUID, fresh), true);
+    assert.equal(calls.routes.length, 1);
+    assert.deepEqual(calls.routes[0]!.input.windowsDaemonInbox, fresh);
+    assert.equal(calls.routes[0]!.arity, 4);
+    assert.equal(await route.publish(SAVED_UUID, undefined, { socketPath: "C:\\x", hookToken: "y" }), false);
+    assert.equal(await route.publish(SAVED_UUID, undefined, undefined, undefined, "not a candidate"), false);
+    assert.deepEqual([saved.rearms.length, calls.routes.length], [2, 1]);
+  });
+});
+
+test("saved slot: an attach with an explicit inbox compatibility request uses the existing Windows version receipt", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const { store, saved } = savedStore(savedRoute(workspace));
+    const probe = echoingProbe();
+    const descriptor = await freshLauncher(newRecorder(), store, {}, {
+      windowsClaudeAgentJob: jobSeam([liveJob(workspace)]).read, windowsClaudeVersionProbe: probe.probe,
+    })("claude", savedRequest(bin, workspace, { claudeInboxCompatibility: true }));
+    assert.deepEqual(descriptor.args, ["attach", SELECTOR]);
+    assert.equal(probe.calls.length, 1);
+    assert.equal(probe.calls[0]!.target.file, descriptor.file);
+    assert.equal(probe.calls[0]!.target.rowId, ROW);
+    assert.equal(descriptor.claudeInboxCompatibility?.compatibility, "verified");
+    assert.equal(saved.rearms.length, 1);
+
+    // An unsettled probe child is typed unknown settlement, before any rearm or attach.
+    const unsettled = savedStore(savedRoute(workspace));
+    await assert.rejects(freshLauncher(newRecorder(), unsettled.store, {}, {
+      windowsClaudeAgentJob: jobSeam([liveJob(workspace)]).read, windowsClaudeVersionProbe: echoingProbe("unsettled").probe,
+    })("claude", savedRequest(bin, workspace, { claudeInboxCompatibility: true })),
+    (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable");
+    assert.equal(unsettled.saved.rearms.length, 0);
+    assert.deepEqual([unsettled.calls.seeds, unsettled.calls.routes], [[], []]);
+  });
+});
+
+test("saved slot: a stopped-slot resume with an unsettled version probe is typed unknown settlement and releases its lanes", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    await assert.rejects(freshLauncher(recorder, store, {}, {
+      windowsClaudeAgentJob: jobSeam([notLive("exact-job-not-live")]).read, windowsClaudeVersionProbe: echoingProbe("unsettled").probe,
+    })("claude", savedRequest(bin, workspace, { claudeInboxCompatibility: true })),
+    (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable");
+    assert.deepEqual([calls.seeds.length, calls.routes.length, saved.rearms.length], [0, 0, 0], "no route is published and nothing is rearmed");
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "every lease this launch was handed is released once");
+
+    // A FRESH launch keeps its existing untyped refusal for the same probe outcome.
+    const fresh = recordingStore();
+    await assert.rejects(freshLauncher(newRecorder(), fresh.store, {}, { windowsClaudeVersionProbe: echoingProbe("unsettled").probe })(
+      "claude", markedRequest(bin, workspace, { claudeInboxCompatibility: true })),
+    (error) => !(error instanceof NativeClaudeDaemonRestoreError) && /could not settle its exact child/u.test((error as Error).message));
+  });
+});
+
+test("saved slot: the attached route exposes only the candidate of the committed rearm revision", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    // A same-UUID republication replaces candidate A with B after the launcher's
+    // first route read (here: during the inventory read). The store's rearm keeps
+    // B, so B (never the stale A) is what the attached route exposes.
+    const replaced = { ...DAEMON_CANDIDATE, endpoint: "\\\\.\\pipe\\LOCAL\\prg-synthetic-daemon-inbox-b", hookToken: "synthetic-daemon-token-replacement-b" };
+    const { store, state, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([liveJob(workspace)]);
+    let swapped = false;
+    const descriptor = await freshLauncher(newRecorder(), store, {}, {
+      windowsClaudeAgentJob: async (request) => {
+        if (!swapped) {
+          swapped = true;
+          state.route = { ...state.route!, revision: state.route!.revision + 1, windowsDaemonInbox: { ...replaced } } as NativeClaudeAttachRoute;
+        }
+        return jobs.read(request);
+      },
+    })("claude", savedRequest(bin, workspace));
+    assert.deepEqual(descriptor.args, ["attach", SELECTOR]);
+    assert.equal(saved.rearms.length, 1);
+    const route = descriptor.claudeAttachRouting as typeof descriptor.claudeAttachRouting & { windowsDaemonInbox?: unknown };
+    assert.deepEqual(route.windowsDaemonInbox, replaced, "the committed revision's candidate");
+    assertNoOldOrNewCredential(descriptor);
+
+    // A same-UUID republication that supersedes the committed rearm revision
+    // DURING the final inventory query (same selector and PID) is caught by the
+    // revision check of the read-back that follows it: typed refusal, no retry.
+    const superseded = savedStore(savedRoute(workspace));
+    const finalJobs = jobSeam([liveJob(workspace)]);
+    await assert.rejects(freshLauncher(newRecorder(), superseded.store, {}, {
+      windowsClaudeAgentJob: async (request) => {
+        if (finalJobs.calls.length === 1) {
+          const prior = superseded.state.route!;
+          superseded.state.route = { ...prior, revision: prior.revision + 1, windowsDaemonInbox: { ...replaced } } as NativeClaudeAttachRoute;
+        }
+        return finalJobs.read(request);
+      },
+    })("claude", savedRequest(bin, workspace)),
+    (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable");
+    assert.equal(finalJobs.calls.length, 2);
+    assert.equal(superseded.saved.rearms.length, 1);
+    assert.deepEqual(superseded.calls.routes.length, 0);
+
+    // A read-back that cannot show the committed revision (stale), a candidate that
+    // vanished from it, or one present beside an "absent" receipt refuses typed.
+    for (const [label, answers, routeOverrides] of [
+      ["stale read-back", { readBack: "stale" }, {}],
+      ["preserved receipt without a committed candidate", { rearm: "preserved" }, { windowsDaemonInbox: undefined }],
+      ["absent receipt beside a committed candidate", { rearm: "absent" }, {}],
+    ] as [string, Parameters<typeof savedStore>[1], Record<string, unknown>][]) {
+      const refused = savedStore(savedRoute(workspace, routeOverrides), answers);
+      const refusedJobs = jobSeam([liveJob(workspace)]);
+      await assert.rejects(freshLauncher(newRecorder(), refused.store, {}, { windowsClaudeAgentJob: refusedJobs.read })(
+        "claude", savedRequest(bin, workspace)),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable", label);
+      assert.equal(refused.saved.rearms.length, 1, `${label}: one rearm, never retried`);
+      assert.equal(refusedJobs.calls.length, 2, `${label}: one re-query, no retry, no descriptor`);
+    }
+  });
+});
+
+test("saved slot: a seed rebound to another UUID before the write is retained and refuses both attach and resume", async () => {
+  const OTHER_UUID = "3c9e1d2a-7b4f-4e8a-9c61-5d2f8a0b7e19";
+  const rebound = (prior: NativeClaudeAttachRoute): NativeClaudeAttachRoute => ({
+    ...prior, revision: prior.revision + 1, providerConversationId: OTHER_UUID, ownerConversationId: OTHER_UUID,
+    windowsDaemonInbox: { ...DAEMON_CANDIDATE, sessionId: OTHER_UUID },
+  }) as NativeClaudeAttachRoute;
+  await launcherFixture(async (bin, workspace) => {
+    // LIVE: the same seed is rebound to another UUID while the inventory runs. The
+    // tuple re-read right before the rearm refuses: no rearm, no write, no fallback.
+    {
+      const recorder = newRecorder();
+      const { store, calls, saved, state } = savedStore(savedRoute(workspace));
+      const jobs = jobSeam([liveJob(workspace)]);
+      let other: NativeClaudeAttachRoute | undefined;
+      await assert.rejects(freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          if (other === undefined) state.route = other = rebound(state.route!);
+          return jobs.read(request);
+        },
+      })("claude", savedRequest(bin, workspace)),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable");
+      assert.equal(jobs.calls.length, 1, "live: no further inventory");
+      assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0], "live: nothing is rearmed or written");
+      assert.deepEqual(state.route, other, "live: the other UUID's route is retained");
+      assert.deepEqual([recorder.hook, recorder.review, recorder.mcp], [[], [], []], "live: no lane was prepared");
+    }
+
+    // LIVE, same UUID: a same-UUID republication meanwhile lends its latest
+    // metadata (owner, transcript) to the rearm and the attached route.
+    {
+      const NEW_OWNER = "9d4b2c1e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
+      const transcriptPath = join(workspace, `${SAVED_UUID}.jsonl`);
+      const { store, saved, state } = savedStore(savedRoute(workspace));
+      const jobs = jobSeam([liveJob(workspace)]);
+      let bumped = false;
+      const descriptor = await freshLauncher(newRecorder(), store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          if (!bumped) {
+            bumped = true;
+            state.route = { ...state.route!, revision: state.route!.revision + 1, ownerConversationId: NEW_OWNER, transcriptPath } as NativeClaudeAttachRoute;
+          }
+          return jobs.read(request);
+        },
+      })("claude", savedRequest(bin, workspace));
+      assert.deepEqual(descriptor.args, ["attach", SELECTOR]);
+      assert.equal(saved.rearms.length, 1);
+      assert.equal(saved.rearms[0]!.input.ownerConversationId, NEW_OWNER);
+      assert.equal(saved.rearms[0]!.input.transcriptPath, transcriptPath);
+      const route = descriptor.claudeAttachRouting! as typeof descriptor.claudeAttachRouting & { transcriptPath?: string };
+      assert.equal(route.ownerConversationId, NEW_OWNER);
+      assert.equal(route.transcriptPath, transcriptPath);
+    }
+
+    // STOPPED: the same seed is rebound to another UUID during the final inventory.
+    // The tuple re-read after it refuses before the stored-resume write and every
+    // staged lease is released; the other UUID's route is retained.
+    {
+      const recorder = newRecorder();
+      const { store, calls, saved, state } = savedStore(savedRoute(workspace));
+      const jobs = jobSeam([notLive("exact-job-not-live")]);
+      let other: NativeClaudeAttachRoute | undefined;
+      await assert.rejects(freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          if (jobs.calls.length === 1) state.route = other = rebound(state.route!);
+          return jobs.read(request);
+        },
+      })("claude", savedRequest(bin, workspace)),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable");
+      assert.equal(jobs.calls.length, 2, "stopped: the final inventory ran once, never retried");
+      assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0], "stopped: nothing is rearmed or written");
+      assert.notEqual(other, undefined);
+      assert.deepEqual(state.route, other, "stopped: the other UUID's route is retained");
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "stopped: every staged lease is released once");
+    }
+  });
+});
+
+test("saved slot: the in-turn check retains queued UUID rebinds and newer same-UUID owners", async () => {
+  const OTHER_UUID = "3c9e1d2a-7b4f-4e8a-9c61-5d2f8a0b7e19";
+  await launcherFixture(async (bin, workspace) => {
+    for (const [kind, providerConversationId] of [
+      ["rearm", OTHER_UUID], ["write", OTHER_UUID],
+      ["rearm", SAVED_UUID], ["write", SAVED_UUID],
+    ] as const) {
+      // The queued publication commits once the restore write's serialized turn
+      // has come, i.e. after every launcher-side re-read prepared the write and
+      // before the write loads its prior route: another UUID, or only a newer owner.
+      const label = `${kind} (${providerConversationId === SAVED_UUID ? "same UUID, newer owner" : "other UUID"})`;
+      const recorder = newRecorder();
+      let other: NativeClaudeAttachRoute | undefined;
+      const fixture = savedStore(savedRoute(workspace), {
+        beforeTurn: (turn) => {
+          if (turn !== kind || other !== undefined) return;
+          const prior = fixture.state.route!;
+          fixture.state.route = other = {
+            ...prior, revision: prior.revision + 1, providerConversationId, ownerConversationId: OTHER_UUID,
+            windowsDaemonInbox: { ...DAEMON_CANDIDATE, sessionId: providerConversationId },
+          } as NativeClaudeAttachRoute;
+        },
+      });
+      const jobs = jobSeam([kind === "rearm" ? liveJob(workspace) : notLive("exact-job-not-live")]);
+      await assert.rejects(freshLauncher(recorder, fixture.store, {}, { windowsClaudeAgentJob: jobs.read })(
+        "claude", savedRequest(bin, workspace)),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable", label);
+      assert.notEqual(other, undefined, `${label}: the queued update ran before the restore write loaded its prior route`);
+      assert.deepEqual(fixture.saved.slotRefusals, [kind], `${label}: the in-turn exact-slot check refused`);
+      assert.deepEqual(fixture.state.route, other, `${label}: the newer route is retained, never replaced`);
+      assert.deepEqual([fixture.calls.seeds.length, fixture.calls.routes.length], [0, 0], `${label}: nothing staged or committed`);
+      assert.equal(fixture.saved.rearms.length, kind === "rearm" ? 1 : 0, `${label}: one restore attempt, never retried or switched`);
+      assert.equal(jobs.calls.length, kind === "rearm" ? 1 : 2, `${label}: no further inventory`);
+      if (kind === "write") assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, `${label}: every staged lease is released once`);
+    }
+  });
+});
+
+test("saved slot: a stopped-slot resume carries the latest same-UUID owner into both the descriptor and the stored write", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    // Only the logical owner changes, during the final inventory read.
+    const NEW_OWNER = "9d4b2c1e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
+    const recorder = newRecorder();
+    const { store, calls, saved, state } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([notLive("exact-job-not-live")]);
+    const descriptor = await freshLauncher(recorder, store, {}, {
+      windowsClaudeAgentJob: async (request) => {
+        if (jobs.calls.length === 1) {
+          state.route = { ...state.route!, revision: state.route!.revision + 1, ownerConversationId: NEW_OWNER } as NativeClaudeAttachRoute;
+        }
+        return jobs.read(request);
+      },
+    })("claude", savedRequest(bin, workspace));
+    try {
+      assert.equal(jobs.calls.length, 2);
+      assert.equal(descriptor.args[descriptor.args.indexOf("--resume") + 1], SAVED_UUID);
+      assert.deepEqual([saved.rearms.length, saved.slotRefusals.length, calls.seeds.length], [0, 0, 0]);
+      assert.equal(calls.routes.length, 1);
+      assert.equal(calls.routes[0]!.input.ownerConversationId, NEW_OWNER, "the stored write carries the latest owner");
+      assert.equal(calls.routes[0]!.input.providerConversationId, SAVED_UUID);
+      assert.equal("windowsDaemonInbox" in calls.routes[0]!.input, false, "still candidate-free");
+      assert.equal(descriptor.claudeAttachRouting!.ownerConversationId, NEW_OWNER, "the descriptor carries the latest owner");
+      assertNoOldOrNewCredential(descriptor);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 });
+  });
+});
+
+test("saved slot: a stopped exact job resumes the same slot and UUID with fresh route-only lanes and no old credential", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    for (const reason of ["exact-job-not-live", "no-entry"] as const) {
+      const recorder = newRecorder();
+      const { store, calls, saved } = savedStore(savedRoute(workspace));
+      const jobs = jobSeam([notLive(reason)]);
+      const descriptor = await freshLauncher(recorder, store, { statusLine: true }, { windowsClaudeAgentJob: jobs.read })(
+        "claude", savedRequest(bin, workspace));
+      try {
+        assert.equal(jobs.calls.length, 2, `${reason}: rechecked after preparation, before the resume route is written`);
+        assert.deepEqual(jobs.calls.map((call) => call.sessionId), [SAVED_UUID, SAVED_UUID]);
+        assert.equal(descriptor.file, join(bin, "claude.exe"));
+        assert.equal(descriptor.args.filter((arg) => arg === "--resume").length, 1);
+        assert.equal(descriptor.args[descriptor.args.indexOf("--resume") + 1], SAVED_UUID);
+        assert.ok(!descriptor.args.includes("--session-id") && !descriptor.args.includes("attach"), `${reason}: one exact resume only`);
+        // Every lane is freshly generated for this host, under the SAVED seed's exact locator.
+        for (const lane of [recorder.hook, recorder.review, recorder.mcp]) assert.deepEqual(lane, [FRESH_LANE_INPUT]);
+        assertNoOldOrNewCredential(descriptor);
+        assert.equal(calls.seeds.length, 0, `${reason}: the saved seed is reused, never a second one`);
+        assert.equal(saved.rearms.length, 0, `${reason}: nothing is rearmed`);
+        // The initial route: a plain write with only THIS host's current bootstraps and no candidate.
+        assert.equal(calls.routes.length, 1);
+        assert.deepEqual(calls.routes[0]!.seed, SEED);
+        // No fence; the stored write carries only the in-turn exact-slot check.
+        assert.equal(calls.routes[0]!.arity, 6);
+        assert.equal(calls.routes[0]!.fence, undefined);
+        assert.equal(typeof calls.routes[0]!.expectSlot, "function");
+        assert.deepEqual(calls.routes[0]!.input, {
+          statusBootstrap: { ...statusBootstrap(), claudeStatusLineOrdering: true },
+          mcpBootstrap: mcpBootstrap(),
+          reviewBootstrap: reviewBootstrap(),
+          workspace, slotId: SLOT, providerConversationId: SAVED_UUID, ownerConversationId: OWNER_UUID,
+        });
+        const route = descriptor.claudeAttachRouting! as typeof descriptor.claudeAttachRouting & { windowsManaged?: true; windowsDaemonInbox?: unknown };
+        assert.equal(route.attached, false);
+        assert.equal(route.windowsManaged, true);
+        assert.equal(route.conversationId, SAVED_UUID);
+        assert.equal(route.ownerConversationId, OWNER_UUID);
+        assert.equal(route.windowsDaemonInbox, undefined, `${reason}: the stopped daemon's candidate is not carried`);
+        assert.equal(await route.refresh(SAVED_UUID, new AbortController().signal), undefined);
+        // A later same-session republication goes through the preserving rearm.
+        assert.equal(await route.publish(SAVED_UUID, undefined, undefined, OWNER_UUID), true);
+        assert.equal(saved.rearms.length, 1);
+        assert.equal(calls.routes.length, 1);
+      } finally {
+        await releaseLeases(descriptor);
+      }
+      assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 });
+    }
+  });
+});
+
+test("saved slot: a resume refuses typed if the job becomes live or the inventory turns inconclusive during preparation", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const transitions: [string, JobOutcome | "throw", NativeClaudeDaemonRestoreError["reason"]][] = [
+      ["became live", liveJob(workspace), "inventory-unavailable"],
+      ["inventory failed", jobUnavailable("inventory-output-failed"), "inventory-unavailable"],
+      ["liveness unknown", jobUnavailable("job-state-without-process-evidence"), "inventory-unavailable"],
+      ["inventory threw", "throw", "inventory-unavailable"],
+      ["workspace mismatch", jobUnavailable("workspace-mismatch"), "workspace-mismatch"],
+    ];
+    for (const [label, later, reason] of transitions) {
+      for (const request of [savedRequest(bin, workspace),
+        savedRequest(bin, workspace, { claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: SLOT } })]) {
+        const recorder = newRecorder();
+        const { store, calls, saved } = savedStore(savedRoute(workspace));
+        const jobs = jobSeam([notLive("exact-job-not-live"), later]);
+        await assert.rejects(freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobs.read })("claude", request),
+          (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === reason, label);
+        assert.equal(jobs.calls.length, 2, `${label}: one recheck, never retried`);
+        assert.equal(calls.routes.length, 0, `${label}: the resume route is never written`);
+        assert.equal(saved.rearms.length, 0, `${label}: never switched to an attach rearm`);
+        assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, `${label}: every staged lease is released once`);
+      }
+    }
+  });
+});
+
+test("saved slot: an exact UUID without a saved launch id resumes under a new seed only when no job is live", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const request = savedRequest(bin, workspace, { claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: SLOT } });
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const descriptor = await freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobSeam([notLive("no-entry")]).read })("claude", request);
+    try {
+      assert.equal(descriptor.args[descriptor.args.indexOf("--resume") + 1], SAVED_UUID);
+      assert.ok(!descriptor.args.includes("--session-id"));
+      assert.deepEqual(saved.reads, [], "no saved route is read without a launch id");
+      assert.equal(calls.seeds.length, 1, "one new seed for this slot");
+      assert.equal(calls.routes.length, 1);
+      assert.equal(calls.routes[0]!.input.providerConversationId, SAVED_UUID);
+      assert.equal("ownerConversationId" in calls.routes[0]!.input, false);
+      assertNoOldOrNewCredential(descriptor);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+
+    // A live job with no matching protected binding is refused: nothing is attached, started, or staged.
+    const live = savedStore(savedRoute(workspace));
+    const liveRecorder = newRecorder();
+    await assert.rejects(freshLauncher(liveRecorder, live.store, {}, { windowsClaudeAgentJob: jobSeam([liveJob(workspace)]).read })("claude", request),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable");
+    assert.deepEqual(live.calls, { seeds: [], routes: [], aborts: [] });
+    assert.deepEqual([live.saved.reads, live.saved.rearms], [[], []]);
+    assert.deepEqual([liveRecorder.hook, liveRecorder.review, liveRecorder.mcp], [[], [], []]);
+  });
+});
+
+test("saved slot: missing, unsafe, inconsistent, or unknown cases refuse typed with no attach, start, resume, or retry", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    type Case = {
+      label: string;
+      route?: NativeClaudeAttachRoute | NativeClaudeAttachRouteReadResult;
+      store?: Parameters<typeof savedStore>[1];
+      jobs?: (JobOutcome | "throw")[];
+      request?: Partial<NativeCliLaunchRequest>;
+      reason: NativeClaudeDaemonRestoreError["reason"];
+      jobCalls: number;
+      rearms: number;
+    };
+    const cases: Case[] = [
+      { label: "seed absent", store: { seed: { status: "absent" } }, reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "seed unsafe", store: { seed: { status: "unavailable", reason: "unsafe-path" } }, reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "route absent", route: { status: "absent" }, reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "route bound to another seed", route: savedRoute(workspace, { launchSecretSha256: "0".repeat(64) }), reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "route for another workspace", route: savedRoute(join(workspace, "other")), reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "route for another slot", route: savedRoute(workspace, { slotId: "slot-other" }), reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "route for another UUID", route: savedRoute(workspace, { providerConversationId: OWNER_UUID, windowsDaemonInbox: undefined }), reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "store without saved reads", store: { reads: false }, reason: "managed-route-unavailable", jobCalls: 0, rearms: 0 },
+      { label: "inventory ambiguous", jobs: [jobUnavailable("ambiguous-selector")], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "inventory unattributed", jobs: [jobUnavailable("unattributed-session")], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "liveness unknown", jobs: [jobUnavailable("job-state-without-process-evidence")], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "inventory failed", jobs: [jobUnavailable("inventory-output-failed")], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "inventory threw", jobs: ["throw"], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "workspace mismatch", jobs: [jobUnavailable("workspace-mismatch")], reason: "workspace-mismatch", jobCalls: 1, rearms: 0 },
+      { label: "live row for another workspace", jobs: [liveJob(join(workspace, "other"))], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "live row with a malformed selector", jobs: [liveJob(workspace, { selector: { kind: "short-id", value: "ZZZZZZZZ" } })], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "live row without a positive PID", jobs: [liveJob(workspace, { pid: 0 })], reason: "inventory-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "review lane dropped while detached", jobs: [liveJob(workspace)], request: { nativeReview: undefined }, reason: "managed-route-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "review lane added while detached", jobs: [liveJob(workspace)], route: savedRoute(workspace, { reviewBootstrap: undefined }), reason: "managed-route-unavailable", jobCalls: 1, rearms: 0 },
+      { label: "rearm refused", jobs: [liveJob(workspace)], store: { rearm: "refused" }, reason: "managed-route-unavailable", jobCalls: 1, rearms: 1 },
+      { label: "rearm threw", jobs: [liveJob(workspace)], store: { rearm: "throw" }, reason: "managed-route-unavailable", jobCalls: 1, rearms: 1 },
+      { label: "rearm preserved an unknown candidate", jobs: [liveJob(workspace)], route: savedRoute(workspace, { windowsDaemonInbox: undefined }), store: { rearm: "preserved" }, reason: "managed-route-unavailable", jobCalls: 2, rearms: 1 },
+      { label: "re-query reports another PID", jobs: [liveJob(workspace), liveJob(workspace, { pid: DAEMON_PID + 1 })], reason: "inventory-unavailable", jobCalls: 2, rearms: 1 },
+      { label: "re-query reports another selector", jobs: [liveJob(workspace), liveJob(workspace, { selector: { kind: "short-id", value: "deadbeef" } })], reason: "inventory-unavailable", jobCalls: 2, rearms: 1 },
+      { label: "job ended before the descriptor", jobs: [liveJob(workspace), notLive("exact-job-not-live")], reason: "inventory-unavailable", jobCalls: 2, rearms: 1 },
+      { label: "re-query failed", jobs: [liveJob(workspace), "throw"], reason: "inventory-unavailable", jobCalls: 2, rearms: 1 },
+    ];
+    for (const entry of cases) {
+      const recorder = newRecorder();
+      const { store, calls, saved } = savedStore(entry.route ?? savedRoute(workspace), entry.store);
+      const jobs = jobSeam(entry.jobs ?? [notLive("no-entry")]);
+      await assert.rejects(freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobs.read })("claude", savedRequest(bin, workspace, entry.request)),
+        (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === entry.reason, entry.label);
+      assert.equal(jobs.calls.length, entry.jobCalls, `${entry.label}: inventory reads (never retried)`);
+      assert.equal(saved.rearms.length, entry.rearms, `${entry.label}: rearms`);
+      assert.deepEqual(calls, { seeds: [], routes: [], aborts: [] }, `${entry.label}: no seed, plain route write, or abort`);
+      assert.deepEqual([recorder.hook, recorder.review, recorder.mcp], [[], [], []], `${entry.label}: no lane for a resume or fallback`);
+    }
+
+    // A malformed saved-slot request is refused typed before any read or inventory.
+    for (const [overrides, reason] of [
+      [{ claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: SLOT, launchId: "not-a-launch-id" } }, /not one exact launch id/u],
+      [{ nativeHook: undefined }, /status bootstrap is required/u],
+      [{ nativeMcp: { bootstrap: mcpBootstrap({ generation: OLD_GENERATION }), serverName: SERVER_NAME } }, /one broker endpoint and generation/u],
+    ] as [Partial<NativeCliLaunchRequest>, RegExp][]) {
+      const { store, calls, saved } = savedStore(savedRoute(workspace));
+      const jobs = jobSeam([liveJob(workspace)]);
+      await assert.rejects(freshLauncher(newRecorder(), store, {}, { windowsClaudeAgentJob: jobs.read })("claude", savedRequest(bin, workspace, overrides)),
+        (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable", String(reason));
+      assert.deepEqual([saved.reads, saved.rearms, jobs.calls, calls.seeds, calls.routes], [[], [], [], [], []], String(reason));
+    }
+  });
+});
+
+test("saved slot: a resume lane that is not route-only, or a refused resume publication, is typed and releases the staged lanes", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const cases: [string, Parameters<typeof freshPreparations>[1], "published" | "refused", number, { hook: number; review: number; mcp: number }][] = [
+      ["status hooks unavailable", { hook: "unavailable" }, "published", 1, { hook: 0, review: 0, mcp: 1 }],
+      ["status hooks inline", { hook: "inline-env" }, "published", 1, { hook: 1, review: 1, mcp: 1 }],
+      ["review lane inline", { review: "inline-env" }, "published", 1, { hook: 1, review: 1, mcp: 1 }],
+      ["MCP relay with an inline bootstrap", { mcp: "inline-bootstrap" }, "published", 1, { hook: 1, review: 1, mcp: 1 }],
+      ["refused resume publication", {}, "refused", 2, { hook: 1, review: 1, mcp: 1 }],
+    ];
+    for (const [label, lanes, routeAnswer, jobCalls, cleanups] of cases) {
+      const recorder = newRecorder();
+      const { store, saved } = savedStore(savedRoute(workspace));
+      const publication = recordingStore({ route: routeAnswer });
+      const jobs = jobSeam([notLive("exact-job-not-live")]);
+      await assert.rejects(freshLauncher(recorder, { ...store, writeRoute: publication.store.writeRoute }, lanes, {
+        windowsClaudeAgentJob: jobs.read,
+      })("claude", savedRequest(bin, workspace)),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable", label);
+      assert.equal(jobs.calls.length, jobCalls, `${label}: inventory reads (the recheck runs only after the lane checks)`);
+      assert.equal(publication.calls.routes.length, routeAnswer === "refused" ? 1 : 0, `${label}: one publication at most, never retried`);
+      assert.deepEqual(saved.rearms, [], `${label}: never switched to an attach rearm`);
+      assert.deepEqual(recorder.cleanups, cleanups, `${label}: every lease this launch was handed is released once`);
+    }
+
+    // A FRESH launch keeps its existing fixed diagnostic for the same refusals.
+    const fresh = recordingStore({ route: "refused" });
+    await assert.rejects(freshLauncher(newRecorder(), fresh.store)("claude", markedRequest(bin, workspace)),
+      (error) => !(error instanceof NativeClaudeDaemonRestoreError) && assertFreshRouteRefusal(error, /initial route could not be published/u));
+  });
+});
+
+test("fresh managed route: republication preserves through the store's rearm and the initial write stays plain", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const descriptor = await freshLauncher(newRecorder(), store, {}, {
+      windowsClaudeAgentJob: async () => assert.fail("a fresh launch reads no inventory"),
+    })("claude", markedRequest(bin, workspace));
+    try {
+      assert.equal(calls.routes.length, 1, "the initial route is one plain write");
+      assert.equal(saved.rearms.length, 0);
+      const route = descriptor.claudeAttachRouting! as typeof descriptor.claudeAttachRouting & {
+        windowsManaged?: true; publish: (c: string, t?: string, i?: undefined, o?: string, w?: unknown) => Promise<boolean>;
+      };
+      assert.equal(route.windowsManaged, true);
+      const uuid = route.conversationId;
+      assert.equal(await route.publish(uuid), true);
+      assert.equal(saved.rearms.length, 1, "no candidate: the preserving rearm, never an overwrite");
+      assert.equal(saved.rearms[0]!.input.providerConversationId, uuid);
+      const candidate = { sessionId: uuid, endpoint: "\\\\.\\pipe\\LOCAL\\prg-synthetic-daemon-inbox", hookToken: "synthetic-daemon-token-0123456789" };
+      assert.equal(await route.publish(uuid, undefined, undefined, undefined, candidate), true);
+      assert.equal(calls.routes.length, 2);
+      assert.deepEqual(calls.routes[1]!.input.windowsDaemonInbox, candidate);
     } finally {
       await releaseLeases(descriptor);
     }

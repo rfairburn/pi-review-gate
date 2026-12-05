@@ -114,6 +114,16 @@
  * refuses an expired, released, or failed lease before re-proving everything.
  * Any difference found while re-proving poisons the lease.
  *
+ * ## Held layout (internal read copy, no authority)
+ *
+ * `projectWindowsLaunchArtifactHeldLayout` admits exactly what verification
+ * admits, runs only the helper-free closing pass (no policy helper), and
+ * returns a deeply frozen `authority: "none"` copy of the recorded layout:
+ * decimal identities, paths, fixed children, sizes, and recorded digests. It
+ * never changes the lease (a refusal does not poison it), is never accepted as
+ * a proof or release authority, and proves no DACL, current contents, spawn,
+ * or native hold; a later held pass must still run its own fresh checks.
+ *
  * ## Release (no deletion yet)
  *
  * Release revokes every proof at once, classifies each recorded entry
@@ -965,13 +975,22 @@ function proveRecorded(state: LeaseState, verdicts: Set<string>): void {
   fenced(verdicts, (fence) => {
     proveStateRoot(state, fence);
     proveEntries(state, fence);
-    requireRealDirectory(state.stateRoot, state.root, "changed");
-    requireHeldIdentity(state.rootFd, state.root, "directory");
-    for (const entry of state.entries) {
-      if (entry.kind === "directory") directoryIntact(entry);
-      else fileIntact(entry);
-    }
+    recordedIntact(state);
   });
+}
+
+/**
+ * The helper-free closing pass over the root and every recorded entry:
+ * identity (path and held handle), exact child set, held bytes, size, and
+ * link count. Runs no policy helper and changes nothing.
+ */
+function recordedIntact(state: LeaseState): void {
+  requireRealDirectory(state.stateRoot, state.root, "changed");
+  requireHeldIdentity(state.rootFd, state.root, "directory");
+  for (const entry of state.entries) {
+    if (entry.kind === "directory") directoryIntact(entry);
+    else fileIntact(entry);
+  }
 }
 
 /* --------------------------------------------------------------- creation */
@@ -1306,6 +1325,147 @@ export function verifyWindowsLaunchArtifactProof(
   // The proof chain took time; an expiry inside it is still an expiry.
   if (expired(state)) return { ok: false, reason: "expired" };
   return { ok: true };
+}
+
+/* ------------------------------------------------------ held layout (internal) */
+
+/** Largest identity component admitted into a layout: an unsigned 64-bit value. */
+const MAX_LAYOUT_IDENTITY = (1n << 64n) - 1n;
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+
+/** One recorded entry, as a read copy. Identity and size are decimal strings, never converted numbers. */
+export type WindowsLaunchArtifactHeldLayoutEntry =
+  | {
+    /** Relative to the lease directory; `"."` is the lease directory itself. */
+    readonly relative: string;
+    readonly path: string;
+    readonly kind: "directory";
+    readonly dev: string;
+    readonly ino: string;
+    /** Exactly the names this lease created inside the directory, sorted. */
+    readonly children: readonly string[];
+  }
+  | {
+    readonly relative: string;
+    readonly path: string;
+    readonly kind: "file";
+    readonly dev: string;
+    readonly ino: string;
+    readonly size: string;
+    /** The recorded complete SHA-256, for comparison by a later held pass only. Never log or serialize it. */
+    readonly sha256: string;
+  };
+
+/**
+ * INTERNAL read-only projection of one staged lease's recorded layout.
+ *
+ * It grants nothing (`authority: "none"`): it is never recognized as a proof,
+ * a lease, or release authority; it cannot renew the lease; and it proves
+ * neither a DACL, the current contents, a publish, a spawn, nor a native hold.
+ * It is ready input to a later fresh held pass, which must still run its own
+ * helpers and checks. It carries no file bytes, handle, SID, ACL, or
+ * last-write time; its digests are not public and must not be logged or
+ * serialized into any result.
+ */
+export interface WindowsLaunchArtifactHeldLayout {
+  readonly authority: "none";
+  readonly stateRoot: string;
+  readonly leaseName: string;
+  readonly lane: WindowsLaunchArtifactLane;
+  /** The exact argv tokens the proof was issued for. */
+  readonly argv: readonly string[];
+  readonly root: { readonly dev: string; readonly ino: string };
+  /** In creation order: every parent precedes its children. */
+  readonly entries: readonly WindowsLaunchArtifactHeldLayoutEntry[];
+  /** The lease deadline on this process's `performance.now()` clock; meaningful only in this process. */
+  readonly expiresAt: number;
+}
+
+export type WindowsLaunchArtifactHeldLayoutResult =
+  | { readonly ok: true; readonly layout: WindowsLaunchArtifactHeldLayout }
+  | { readonly ok: false; readonly reason: WindowsLaunchArtifactRefusal };
+
+/** A complete recorded identity component as bounded decimal; never fabricated, converted, or truncated. */
+function layoutIdentity(value: unknown): string {
+  if (typeof value !== "bigint" || value <= 0n || value > MAX_LAYOUT_IDENTITY) throw new LeaseRefusal("changed");
+  return value.toString(10);
+}
+
+/**
+ * Project the exact recorded layout of one staged lease, as a deeply frozen
+ * read copy. Admission is exactly {@link verifyWindowsLaunchArtifactProof}'s:
+ * the exact issued proof, the caller's own lease object, the exact lane,
+ * state-root spelling, and argv tokens, and a staged, unexpired, unreleased
+ * lease. Instead of the policy helpers it runs only the existing helper-free
+ * closing pass (root and every recorded entry: identity, exact child set, held
+ * size, link count, and complete digest), then rechecks expiry.
+ *
+ * It never changes the lease: a refusal here does not poison it, and nothing
+ * is created, deleted, renewed, or re-protected. A positive result is NOT a
+ * verification (see {@link WindowsLaunchArtifactHeldLayout}).
+ */
+export function projectWindowsLaunchArtifactHeldLayout(
+  proof: unknown,
+  expected: WindowsLaunchArtifactProofExpectation,
+): WindowsLaunchArtifactHeldLayoutResult {
+  if (typeof proof !== "object" || proof === null) return { ok: false, reason: "unrecognized-proof" };
+  const record = proofRecords.get(proof);
+  if (record === undefined) return { ok: false, reason: "unrecognized-proof" };
+  const expectation = snapshotOwnData(expected);
+  if (expectation === undefined || expectation.lease !== record.lease) return { ok: false, reason: "lease-mismatch" };
+  const { state, operand } = record;
+  if (state.phase === "released") return { ok: false, reason: "released" };
+  if (state.phase !== "staged") return { ok: false, reason: "lease-failed" };
+  if (expired(state)) return { ok: false, reason: "expired" };
+  if (expectation.lane !== state.lane) return { ok: false, reason: "lane-mismatch" };
+  if (expectation.stateRoot !== state.stateRoot) return { ok: false, reason: "root-mismatch" };
+  if (!sameOwnTokens(expectation.operand, operand)) return { ok: false, reason: "operand-mismatch" };
+  if (process.platform !== "win32") return { ok: false, reason: "platform-unsupported" };
+  let layout: WindowsLaunchArtifactHeldLayout;
+  try {
+    // Only recorded, held values are projected: a missing handle, pin, or
+    // identity component refuses rather than being filled in from a path.
+    if (state.rootFd === undefined || state.entries.length === 0) throw new LeaseRefusal("changed");
+    const root = Object.freeze({ dev: layoutIdentity(state.root.dev), ino: layoutIdentity(state.root.ino) });
+    const entries = state.entries.map((entry): WindowsLaunchArtifactHeldLayoutEntry => {
+      if (entry.fd === undefined) throw new LeaseRefusal("changed");
+      const common = {
+        relative: entry.relative === "" ? "." : entry.relative,
+        path: entry.path,
+        dev: layoutIdentity(entry.dev),
+        ino: layoutIdentity(entry.ino),
+      };
+      if (entry.kind === "directory") {
+        return Object.freeze({ ...common, kind: "directory", children: Object.freeze([...entry.children].sort()) });
+      }
+      const { size, mtimeNs, sha256 } = entry;
+      if (typeof size !== "bigint" || size < 0n || size > BigInt(MAX_ARTIFACT_TEXT_BYTES) || typeof mtimeNs !== "bigint"
+        || typeof sha256 !== "string" || !SHA256_HEX.test(sha256)) throw new LeaseRefusal("changed");
+      return Object.freeze({ ...common, kind: "file", size: size.toString(10), sha256 });
+    });
+    if (entries[0]!.relative !== "." || entries[0]!.kind !== "directory" || entries[0]!.path !== win32.join(state.stateRoot, state.leaseName)) {
+      throw new LeaseRefusal("changed");
+    }
+    // The existing helper-free closing pass, after the copy: what was copied
+    // is what is bound to the held objects now.
+    if (!canonicalSpelling(state.stateRoot)) throw new LeaseRefusal("changed");
+    recordedIntact(state);
+    layout = Object.freeze({
+      authority: "none",
+      stateRoot: state.stateRoot,
+      leaseName: state.leaseName,
+      lane: state.lane,
+      argv: Object.freeze([...operand]),
+      root,
+      entries: Object.freeze(entries),
+      expiresAt: state.expiresAt,
+    });
+  } catch (error) {
+    return { ok: false, reason: refusalOf(error, "changed") };
+  }
+  // The pass took time; an expiry inside it is still an expiry.
+  if (expired(state)) return { ok: false, reason: "expired" };
+  return { ok: true, layout };
 }
 
 /* -------------------------------------------------------------------- lease */

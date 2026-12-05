@@ -41,6 +41,19 @@
  * proves the never-resumed child terminated, the console closed to EOF, and no
  * sentinel. The detached rendering is pinned to its reviewed template bytes.
  *
+ * The lease-ring cases (`lease ring: ...` portable, `native lease ring: ...`
+ * native) use the private TEST-ONLY adapter
+ * `tests/native-windows-joint-lease-fence-adapter.ts`: three genuine staged
+ * launch-artifact leases (settings observer, plugin review, attached MCP
+ * config) on one owned protected state root are projected through the
+ * existing held-layout read copy, composed into this helper's exact fixture
+ * spec, and held in ONE real read-only pass whose single vote re-projects the
+ * original lease references and compares every held object to the staged
+ * layout. Nothing is executed (the synthetic image is only held as a file),
+ * no provider is involved, and the result carries counts and timings only. It
+ * measures one held pass; it does not replace or integrate any fenced store
+ * edge or managed backend.
+ *
  * Directed suite, run by its explicit path rather than the top-level CI glob.
  * Windows focused command (after `npm run build:test`):
  *   node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/directed/session-host-native-windows-joint-launch-fence.test.js
@@ -51,7 +64,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   appendFileSync, closeSync, existsSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync,
-  statSync, symlinkSync, unlinkSync, writeFileSync,
+  statSync, symlinkSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -75,6 +88,7 @@ import {
   planWindowsJointLaunchFence,
   proveWindowsJointLaunchFence,
   windowsJointLaunchFenceAuthorization,
+  type WindowsJointLaunchFenceHeldObject,
   type WindowsJointLaunchFenceHeldView,
   type WindowsJointLaunchFenceHelperHost,
   type WindowsJointLaunchFenceOptions,
@@ -84,8 +98,32 @@ import {
   type WindowsJointLaunchFenceSpawn,
   type WindowsJointLaunchFenceSpec,
 } from "../../src/session-host/native-windows-joint-launch-fence";
+import {
+  WINDOWS_LAUNCH_ARTIFACT_CLASSIFICATION,
+  WINDOWS_LAUNCH_ARTIFACT_MARKER,
+  openWindowsLaunchArtifactLease,
+  type WindowsLaunchArtifactEnvelope,
+  type WindowsLaunchArtifactHeldLayout,
+  type WindowsLaunchArtifactHeldLayoutEntry,
+  type WindowsLaunchArtifactLease,
+} from "../../src/session-host/native-windows-launch-artifact-lease";
 import { createPeerStatePermissionPolicy } from "../../src/session-host/network/peer-state-permissions";
 import { syntheticClaudeImage } from "../native-windows-claude-synthetic-image";
+import {
+  JOINT_LEASE_FENCE_DEADLINE_MS,
+  JOINT_LEASE_ROLE_LANES,
+  JOINT_LEASE_TTL_MARGIN_MS,
+  composeJointLeaseRing,
+  leasesOutlive,
+  measureJointLeaseFence,
+  pinFromHeld,
+  jointLeaseVote,
+  pinPath,
+  reprojectedIdentically,
+  type JointLeaseFenceMeasurement,
+  type JointLeaseRef,
+  type JointLeaseRole,
+} from "../native-windows-joint-lease-fence-adapter";
 import {
   CONPTY_STAGES_CREATED_BEFORE_CLIENT,
   CONPTY_STAGES_PRE_CREATE_AFTER_VOTE,
@@ -2430,4 +2468,479 @@ test("native conpty fixture: a veto after the suspended pseudoconsole create ter
   assert.ok(Number.isFinite(result.timings.settleMs) && result.timings.settleMs >= 0);
   assert.ok(elapsed <= SUSPENDED_FIXTURE_MAX_DEADLINE_MS + 250, "the original 20 s cap holds");
   assertReleased(fixture);
+});
+
+/* ------------------------------------------- three staged leases, one held pass */
+
+const LR_ROOT = `${OWNED}\\state`;
+const LR_IMAGE = { path: IMAGE, dev: "1234", ino: "90", size: "4096" } as const;
+const LR_STATE = { path: LR_ROOT, dev: "1234", ino: "91" } as const;
+const LR_SETTINGS_TEXT = "{\"hooks\":{}}\n";
+const LR_MANIFEST_TEXT = "{\"name\":\"example-plugin\",\"version\":\"1.0.0\",\"description\":\"synthetic example\"}\n";
+const LR_HOOKS_TEXT = "{\"hooks\":{}}\n";
+const LR_MCP_TEXT = "{\"mcpServers\":{}}\n";
+const sha256Text = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+
+type LayoutEntry = Mutable<WindowsLaunchArtifactHeldLayoutEntry>;
+type Layouts = Record<JointLeaseRole, Mutable<WindowsLaunchArtifactHeldLayout>>;
+
+/** Three synthetic staged layouts on one root, in the exact shape the projection returns (plain, mutable copies). */
+function syntheticLeaseLayouts(): Layouts {
+  let next = 100;
+  const make = (role: JointLeaseRole, index: number): Mutable<WindowsLaunchArtifactHeldLayout> => {
+    const leaseName = `prg-launch-artifacts-00000000-0000-4000-8000-00000000000${index}`;
+    const dir = `${LR_ROOT}\\${leaseName}`;
+    const directory = (relative: string, children: string[]): LayoutEntry =>
+      ({ relative, path: relative === "." ? dir : `${dir}\\${relative}`, kind: "directory", dev: "1234", ino: String(next++), children });
+    const file = (relative: string, text: string): LayoutEntry =>
+      ({ relative, path: `${dir}\\${relative}`, kind: "file", dev: "1234", ino: String(next++), size: String(Buffer.byteLength(text, "utf8")), sha256: sha256Text(text) });
+    let entries: LayoutEntry[];
+    let argv: string[];
+    if (role === "review") {
+      entries = [
+        directory(".", ["example-plugin"]),
+        directory("example-plugin", [".claude-plugin", "hooks"]),
+        directory("example-plugin\\.claude-plugin", ["plugin.json"]),
+        directory("example-plugin\\hooks", ["hooks.json"]),
+        file("example-plugin\\.claude-plugin\\plugin.json", LR_MANIFEST_TEXT),
+        file("example-plugin\\hooks\\hooks.json", LR_HOOKS_TEXT),
+      ];
+      argv = ["--plugin-dir", `${dir}\\example-plugin`];
+    } else {
+      const name = role === "observer" ? "example-settings.json" : "example-mcp.json";
+      entries = [directory(".", [name]), file(name, role === "observer" ? LR_SETTINGS_TEXT : LR_MCP_TEXT)];
+      argv = role === "observer" ? ["--settings", `${dir}\\${name}`] : [`--mcp-config=${dir}\\${name}`];
+    }
+    return {
+      authority: "none",
+      stateRoot: LR_ROOT,
+      leaseName,
+      lane: JOINT_LEASE_ROLE_LANES[role],
+      argv,
+      root: { dev: LR_STATE.dev, ino: LR_STATE.ino },
+      entries,
+      expiresAt: performance.now() + 600_000,
+    };
+  };
+  return { observer: make("observer", 1), review: make("review", 2), mcp: make("mcp", 3) };
+}
+
+/** Handle-bound ancestor pins of the synthetic plan (drive root through the image directory). */
+const LR_ANCESTORS: ReadonlyMap<string, { dev: string; ino: string }> = new Map([
+  ["C:\\", { dev: "1234", ino: "10" }],
+  ["C:\\fixtures", { dev: "1234", ino: "11" }],
+  [OWNED, { dev: "1234", ino: "12" }],
+  [`${OWNED}\\image`, { dev: "1234", ino: "13" }],
+]);
+const pinSyntheticAncestor = (path: string) => LR_ANCESTORS.get(path) ?? null;
+
+const composeRing = (
+  layouts: Layouts,
+  image: Mutable<typeof LR_IMAGE> | Record<string, string> = { ...LR_IMAGE },
+  stateRoot = { ...LR_STATE },
+  pinAncestor: (path: string) => { dev: string; ino: string; size?: string } | null = pinSyntheticAncestor,
+) => composeJointLeaseRing(layouts as never, stateRoot, image as never, pinAncestor, performance.now() + JOINT_LEASE_FENCE_DEADLINE_MS);
+
+/** An independently built held view: the plan of a hand-built spec over the same synthetic data. */
+function syntheticHeldView(layouts: Layouts): Mutable<WindowsJointLaunchFenceHeldObject>[] {
+  const entries = Object.values(layouts).flatMap((layout) => layout.entries);
+  const lanePath = (layout: Mutable<WindowsLaunchArtifactHeldLayout>) => layout.entries[1]!.path;
+  const plan = planWindowsJointLaunchFence({
+    image: { ...LR_IMAGE },
+    stateRoot: { ...LR_STATE },
+    lanes: {
+      observer: { kind: "settings", path: lanePath(layouts.observer) },
+      review: { kind: "plugin", path: lanePath(layouts.review) },
+      mcp: { kind: "mcp-config", path: lanePath(layouts.mcp) },
+    },
+    objects: entries.map((entry) => ({ path: entry.path, dev: entry.dev, ino: entry.ino })),
+  });
+  assert.ok(plan !== null);
+  return plan.entries.map((entry, index) => {
+    const staged = entries.find((candidate) => candidate.path === entry.path);
+    const fileId = `1234:${index.toString(16).padStart(32, "0")}`;
+    if (entry.role === "ancestor") return { path: entry.path, role: entry.role, ...LR_ANCESTORS.get(entry.path)!, fileId, links: 1, size: "0", sha256: "" };
+    if (entry.role === "image") return { path: entry.path, role: entry.role, dev: LR_IMAGE.dev, ino: LR_IMAGE.ino, fileId, links: 1, size: LR_IMAGE.size, sha256: "f".repeat(64) };
+    if (entry.role === "state-root") return { path: entry.path, role: entry.role, dev: LR_STATE.dev, ino: LR_STATE.ino, fileId, links: 1, size: "0", sha256: "" };
+    assert.ok(staged !== undefined, entry.path);
+    return staged.kind === "file"
+      ? { path: entry.path, role: entry.role, dev: staged.dev, ino: staged.ino, fileId, links: 1, size: staged.size, sha256: staged.sha256 }
+      : { path: entry.path, role: entry.role, dev: staged.dev, ino: staged.ino, fileId, links: 1, size: "0", sha256: "" };
+  });
+}
+
+test("lease ring: three staged layouts compose into the canonical plan, and only the exact held view matches", () => {
+  const layouts = syntheticLeaseLayouts();
+  const composed = composeRing(layouts);
+  assert.equal(composed.ok, true, composed.ok ? undefined : composed.reason);
+  if (!composed.ok) return;
+  const { ring } = composed;
+  // C:\, C:\fixtures, the owned directory, the image directory; the image; the state root; ten lane objects.
+  assert.deepEqual([ring.heldObjects, ring.laneObjects, ring.laneFiles], [4 + 1 + 1 + 10, 10, 4]);
+  const surface = JSON.stringify(ring);
+  assert.equal(surface, JSON.stringify({ authority: "none", heldObjects: 16, laneObjects: 10, laneFiles: 4 }), "counts only on its face");
+  const view = syntheticHeldView(layouts);
+  assert.equal(ring.matches(view), true);
+  const variants: Array<[string, (objects: Mutable<WindowsJointLaunchFenceHeldObject>[]) => unknown]> = [
+    ["wrong digest", (objects) => { objects.find((object) => object.role === "lane-file")!.sha256 = sha256Text("other"); }],
+    ["wrong size", (objects) => { objects.find((object) => object.role === "lane-file")!.size = "999"; }],
+    ["wrong identity", (objects) => { objects.find((object) => object.role === "lane-dir")!.ino = "77777"; }],
+    ["wrong ancestor identity", (objects) => { objects.find((object) => object.role === "ancestor" && object.path === OWNED)!.ino = "77777"; }],
+    ["wrong ancestor volume", (objects) => { objects.find((object) => object.role === "ancestor")!.dev = "4321"; }],
+    ["wrong volume", (objects) => { objects.find((object) => object.role === "lane-file")!.dev = "4321"; }],
+    ["wrong image size", (objects) => { objects.find((object) => object.role === "image")!.size = "4097"; }],
+    ["extra link", (objects) => { objects.find((object) => object.role === "lane-file")!.links = 2; }],
+    ["role swapped", (objects) => { objects.find((object) => object.role === "lane-file")!.role = "lane-dir"; }],
+    ["case alias", (objects) => { const object = objects.find((entry) => entry.role === "lane-file")!; object.path = object.path.toUpperCase(); }],
+    ["duplicated file id", (objects) => { objects[objects.length - 1]!.fileId = objects[objects.length - 2]!.fileId; }],
+    ["extra object", (objects) => { objects.push({ ...objects[objects.length - 1]!, path: `${LR_ROOT}\\extra.json`, fileId: "1234:ffff" }); }],
+    ["missing object", (objects) => { objects.pop(); }],
+    ["reordered", (objects) => { objects.reverse(); }],
+  ];
+  for (const [label, mutate] of variants) {
+    const objects = syntheticHeldView(layouts);
+    mutate(objects);
+    assert.equal(ring.matches(objects), false, label);
+  }
+});
+
+test("lease ring: misused digests, identities, extra objects, foreign shapes, and expiry refuse before any helper", () => {
+  const variants: Array<[string, (layouts: Layouts) => void, string]> = [
+    ["malformed digest", (l) => { (l.mcp.entries[1] as { sha256: string }).sha256 = "XYZ"; }, "layout-mismatch"],
+    ["identity duplicated across leases", (l) => { l.mcp.entries[1]!.ino = l.observer.entries[1]!.ino; }, "layout-mismatch"],
+    ["identity of the image", (l) => { l.review.entries[4]!.ino = LR_IMAGE.ino; }, "layout-mismatch"],
+    ["identity of the state root", (l) => { l.review.entries[0]!.ino = LR_STATE.ino; }, "layout-mismatch"],
+    ["cross-volume entry", (l) => { l.observer.entries[1]!.dev = "999"; }, "layout-mismatch"],
+    ["volume beyond 32 bits", (l) => { l.review.entries[2]!.dev = "4294967296"; }, "layout-mismatch"],
+    ["zero index", (l) => { l.mcp.entries[0]!.ino = "0"; }, "layout-mismatch"],
+    ["extra staged object", (l) => {
+      (l.review.entries[1] as { children: string[] }).children = [".claude-plugin", "commands", "hooks"];
+      l.review.entries.push({ relative: "example-plugin\\commands", path: `${l.review.entries[1]!.path}\\commands`, kind: "directory", dev: "1234", ino: "5000", children: [] });
+    }, "layout-mismatch"],
+    ["child name without an entry", (l) => { (l.observer.entries[0] as { children: string[] }).children = ["example-settings.json", "other.json"]; }, "layout-mismatch"],
+    ["missing lease-relative sentinel", (l) => { l.mcp.entries[0]!.relative = ""; }, "layout-mismatch"],
+    ["separated MCP operand", (l) => { l.mcp.argv = ["--mcp-config", l.mcp.entries[1]!.path]; }, "layout-mismatch"],
+    ["observer argv in another role", (l) => { l.observer.argv = ["--plugin-dir", l.observer.entries[1]!.path]; }, "layout-mismatch"],
+    ["review layout in the observer role", (l) => { l.observer = { ...l.review, lane: "native-hook-observer" }; }, "layout-mismatch"],
+    ["lane from another role", (l) => { l.mcp.lane = "native-hook-observer"; }, "layout-mismatch"],
+    ["root identity differs", (l) => { l.review.root = { dev: "1234", ino: "92" }; }, "layout-mismatch"],
+    ["another state-root spelling", (l) => { l.observer.stateRoot = LR_ROOT.toLowerCase(); }, "layout-mismatch"],
+    ["authority claimed", (l) => { (l.observer as { authority: string }).authority = "proof"; }, "layout-mismatch"],
+    ["foreign lease name", (l) => { l.mcp.leaseName = "foreign"; }, "layout-mismatch"],
+    ["expiring inside the pass", (l) => { l.review.expiresAt = performance.now() + JOINT_LEASE_FENCE_DEADLINE_MS; }, "ttl-insufficient"],
+  ];
+  for (const [label, mutate, reason] of variants) {
+    const layouts = syntheticLeaseLayouts();
+    mutate(layouts);
+    assert.deepEqual(composeRing(layouts), { ok: false, reason }, label);
+  }
+  assert.deepEqual(composeRing(syntheticLeaseLayouts(), { ...LR_IMAGE, dev: "4321" }), { ok: false, reason: "identity-unbound" }, "cross-volume image");
+  const { size: _size, ...sizeless } = LR_IMAGE;
+  assert.deepEqual(composeRing(syntheticLeaseLayouts(), sizeless), { ok: false, reason: "identity-unbound" }, "image without exact size");
+  const ancestorVariants: Array<[string, (path: string) => { dev: string; ino: string; size?: string } | null, string]> = [
+    ["unpinnable ancestor", (path) => (path === OWNED ? null : pinSyntheticAncestor(path)), "identity-unbound"],
+    ["cross-volume ancestor", (path) => (path === "C:\\" ? { dev: "4321", ino: "10" } : pinSyntheticAncestor(path)), "identity-unbound"],
+    ["zero ancestor index", (path) => (path === OWNED ? { dev: "1234", ino: "0" } : pinSyntheticAncestor(path)), "identity-unbound"],
+    ["ancestor pinned as a file", (path) => (path === OWNED ? { dev: "1234", ino: "12", size: "1" } : pinSyntheticAncestor(path)), "identity-unbound"],
+    ["ancestor aliasing the state root", (path) => (path === OWNED ? { dev: "1234", ino: LR_STATE.ino } : pinSyntheticAncestor(path)), "layout-mismatch"],
+    ["two ancestors one object", (path) => (path === "C:\\fixtures" ? { dev: "1234", ino: "10" } : pinSyntheticAncestor(path)), "layout-mismatch"],
+  ];
+  for (const [label, pinAncestor, reason] of ancestorVariants) {
+    assert.deepEqual(composeRing(syntheticLeaseLayouts(), { ...LR_IMAGE }, { ...LR_STATE }, pinAncestor), { ok: false, reason }, label);
+  }
+  const layouts = syntheticLeaseLayouts();
+  const passEnd = performance.now() + JOINT_LEASE_FENCE_DEADLINE_MS;
+  layouts.mcp.expiresAt = passEnd + JOINT_LEASE_TTL_MARGIN_MS;
+  assert.equal(leasesOutlive(layouts as never, passEnd), false, "the margin is strict");
+  layouts.mcp.expiresAt = passEnd + JOINT_LEASE_TTL_MARGIN_MS + 1;
+  assert.equal(leasesOutlive(layouts as never, passEnd), true);
+});
+
+test("lease ring: handle pins bind through the reviewed identity rule and refuse what the helper cannot pin", () => {
+  const held = { dev: 7n, ino: 42n, size: 4096n };
+  const none = () => undefined;
+  assert.deepEqual(pinFromHeld({ dev: 7n, ino: 42n }, held, none), { dev: "7", ino: "42", size: "4096" });
+  assert.deepEqual(pinFromHeld({ dev: 7n, ino: 42n }, { dev: 7n, ino: 42n }, none), { dev: "7", ino: "42" });
+  assert.deepEqual(pinFromHeld({ dev: 0n, ino: 42n }, held, () => ({ dev: 7n, ino: 42n })), { dev: "7", ino: "42", size: "4096" }, "a volume-less path stat corroborated by a reopened handle");
+  assert.equal(pinFromHeld({ dev: 0n, ino: 42n }, held, none), null, "uncorroborated");
+  assert.equal(pinFromHeld({ dev: 0n, ino: 42n }, held, () => ({ dev: 8n, ino: 42n })), null, "foreign witness");
+  assert.equal(pinFromHeld({ dev: 7n, ino: 43n }, held, none), null, "foreign index");
+  assert.equal(pinFromHeld({ dev: 8n, ino: 42n }, held, none), null, "cross-volume");
+  assert.equal(pinFromHeld({ dev: 0n, ino: 42n }, { ...held, dev: 0n }, () => ({ dev: 0n, ino: 42n })), null, "zero volume");
+  assert.equal(pinFromHeld({ dev: 7n, ino: 0n }, { ...held, ino: 0n }, none), null, "zero index");
+  assert.equal(pinFromHeld({ dev: 1n << 32n, ino: 42n }, { ...held, dev: 1n << 32n }, none), null, "volume beyond 32 bits");
+  assert.equal(pinFromHeld({ dev: 7n, ino: 1n << 64n }, { ...held, ino: 1n << 64n }, none), null, "index beyond 64 bits");
+  assert.equal(pinFromHeld({ dev: 7n, ino: 42n }, { ...held, size: 0n }, none), null, "empty image");
+  // Read-only, on this checkout's own objects: a directory pin carries no size; a file pin carries its exact size.
+  const directory = pinPath(process.cwd(), "directory");
+  assert.ok(directory !== null && directory.size === undefined && /^[1-9][0-9]*$/u.test(directory.ino));
+  const manifest = pinPath(join(process.cwd(), "package.json"), "file");
+  assert.ok(manifest !== null && manifest.size === String(statSync(join(process.cwd(), "package.json")).size));
+  assert.equal(pinPath(process.cwd(), "file"), null, "wrong kind");
+  assert.equal(pinPath(join(process.cwd(), `absent-${randomBytes(4).toString("hex")}`), "file"), null, "missing");
+});
+
+test("lease ring: the measured pass refuses non-own-data inputs and unrecognized references before any helper", async () => {
+  const proof = (): object => Object.freeze(Object.create(null));
+  const ref = (role: JointLeaseRole) => ({ lease: {}, proof: proof(), lane: JOINT_LEASE_ROLE_LANES[role], stateRoot: LR_ROOT, operand: ["--settings", `${LR_ROOT}\\x.json`] });
+  const input = () => ({ stateRoot: LR_ROOT, image: IMAGE, observer: ref("observer"), review: ref("review"), mcp: ref("mcp") });
+  const invalid: Array<[string, unknown, unknown?]> = [
+    ["proxy", new Proxy(input(), {})],
+    ["accessor", Object.defineProperty(input(), "image", { get: () => IMAGE, enumerable: true })],
+    ["extra key", { ...input(), extra: 1 }],
+    ["lane outside its role", { ...input(), review: { ...ref("review"), lane: "native-hook-observer" } }],
+    ["root outside the input", { ...input(), mcp: { ...ref("mcp"), stateRoot: `${LR_ROOT}x` } }],
+    ["the same reference twice", (() => { const value = input(); return { ...value, mcp: { ...value.observer, lane: "native-mcp-config" } }; })()],
+    ["operand accessor", { ...input(), mcp: { ...ref("mcp"), operand: Object.defineProperty([], "0", { get: () => "x", enumerable: true }) } }],
+    ["event accessor", input(), Object.defineProperty({}, "onHeld", { get: () => () => undefined, enumerable: true })],
+    ["async event", input(), { onHeld: async () => undefined }],
+    ["generator event", input(), { onHeld: function* () { yield undefined; } }],
+    ["plain callback", input(), { onHeld: () => undefined }],
+    ["unknown action", input(), { onHeld: "release-all" }],
+    ["unknown event", input(), { onSpawn: () => undefined }],
+  ];
+  for (const [label, value, events] of invalid) {
+    const result = await measureJointLeaseFence(value, events);
+    assert.equal(result.authority, "none", label);
+    assert.equal(result.refusal, "invalid-input", label);
+    assert.deepEqual([result.helper, result.counts.helperSpawns, result.counts.votes], ["not-started", 0, 0], label);
+  }
+  // A void-returning callback that queues a revocation is refused before it runs or any helper starts.
+  let queued = 0;
+  let revoked = false;
+  const deferred = await measureJointLeaseFence(input(), { onHeld: () => { queued += 1; queueMicrotask(() => { revoked = true; }); } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([deferred.refusal, deferred.helper, deferred.counts.helperSpawns, deferred.counts.votes, queued, revoked], ["invalid-input", "not-started", 0, 0, 0, false]);
+  const unrecognized = await measureJointLeaseFence(input());
+  assert.equal(unrecognized.refusal, IS_WINDOWS ? "lease-refused" : "unsupported-platform");
+  assert.deepEqual([unrecognized.helper, unrecognized.counts.helperSpawns, unrecognized.timings.passMs], ["not-started", 0, 0]);
+});
+
+test("lease ring: the vote withholds the recheck from a deferred or failed fixture event before any lease check", async () => {
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown): void => { rejections.push(reason); };
+  process.on("unhandledRejection", onRejection);
+  try {
+    let revoked = false;
+    let staged = 0;
+    let matched = 0;
+    const stillStaged = (): boolean => { staged += 1; return !revoked; };
+    const matches = (): boolean => { matched += 1; return true; };
+    // The event schedules its invalidation for later and returns at once: the
+    // leases still look staged at vote time, but the vote is withheld.
+    const deferred = jointLeaseVote(() => new Promise<void>((resolve) => setImmediate(() => { revoked = true; resolve(); })), stillStaged, matches);
+    assert.deepEqual(deferred, { grant: false, cause: "invalidated-at-hold" });
+    assert.deepEqual([revoked, staged, matched], [false, 0, 0], "no lease check ran and no grant raced the pending invalidation");
+    assert.deepEqual(jointLeaseVote(() => Promise.reject(new Error("fixture")), stillStaged, matches), { grant: false, cause: "invalidated-at-hold" });
+    assert.deepEqual(jointLeaseVote(() => ({ then: () => undefined }), stillStaged, matches), { grant: false, cause: "invalidated-at-hold" }, "thenable");
+    assert.deepEqual(jointLeaseVote(() => true, stillStaged, matches), { grant: false, cause: "invalidated-at-hold" }, "any returned value");
+    assert.deepEqual(jointLeaseVote(() => { throw new Error("fixture"); }, stillStaged, matches), { grant: false, cause: "invalidated-at-hold" });
+    assert.deepEqual([staged, matched], [0, 0]);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(revoked, true, "the deferred invalidation did run later");
+    assert.deepEqual(rejections, [], "a rejected event promise is inert");
+    // Synchronous events, then the lease and ring checks in order.
+    assert.deepEqual(jointLeaseVote(() => undefined, () => false, matches), { grant: false, cause: "invalidated-at-hold" });
+    assert.deepEqual(jointLeaseVote(undefined, () => true, () => false), { grant: false, cause: "ring-mismatch" });
+    assert.deepEqual(jointLeaseVote(undefined, () => { throw new Error("fixture"); }, matches), { grant: false, cause: "invalidated-at-hold" });
+    assert.deepEqual(jointLeaseVote(() => undefined, () => true, () => true), { grant: true });
+  } finally {
+    process.off("unhandledRejection", onRejection);
+  }
+});
+
+test("lease ring: re-projection checks every lease deadline against one fresh timestamp after all three projections", () => {
+  const layouts = syntheticLeaseLayouts();
+  layouts.observer.expiresAt = 1_000;
+  layouts.review.expiresAt = 5_000;
+  layouts.mcp.expiresAt = 5_000;
+  let clock = 900;
+  const calls: string[] = [];
+  const projectRole = (role: JointLeaseRole) => {
+    calls.push(role);
+    // The first lease's deadline passes while the final projection runs.
+    if (role === "mcp") clock = 1_000;
+    return structuredClone(layouts[role]) as never;
+  };
+  const now = (): number => { calls.push("now"); return clock; };
+  assert.equal(reprojectedIdentically(layouts as never, projectRole, now), false, "the first lease expired during the sequence");
+  assert.deepEqual(calls, ["observer", "review", "mcp", "now"], "one timestamp, after all three projections");
+  clock = 900;
+  assert.equal(reprojectedIdentically(layouts as never, (role) => structuredClone(layouts[role]) as never, () => 999), true);
+  assert.equal(reprojectedIdentically(layouts as never, (role) => structuredClone(layouts[role]) as never, () => Number.NaN), false, "uncertain clock");
+  assert.equal(reprojectedIdentically(layouts as never, (role) => (role === "review" ? null : structuredClone(layouts[role]) as never), () => 0), false, "revoked");
+  assert.equal(reprojectedIdentically(layouts as never, (role) => ({ ...structuredClone(layouts[role]), leaseName: "changed" }) as never, () => 0), false, "changed");
+  assert.equal(reprojectedIdentically(layouts as never, () => { throw new Error("fixture"); }, () => 0), false, "throw");
+});
+
+const LR_MARK = { marker: WINDOWS_LAUNCH_ARTIFACT_MARKER, classification: WINDOWS_LAUNCH_ARTIFACT_CLASSIFICATION } as const;
+const LR_HANDLER = { type: "command", command: "C:\\Fixture\\node.exe", args: ["C:\\Fixture\\relay.js"], timeout: 5, onFailure: "continue" };
+const LR_HOOK_MAP = { SessionStart: [{ hooks: [LR_HANDLER] }], Stop: [{ hooks: [LR_HANDLER] }] };
+const LR_ENVELOPES: Record<JointLeaseRole, WindowsLaunchArtifactEnvelope> = {
+  observer: { ...LR_MARK, kind: "claude-settings", name: "example-settings.json", text: `${JSON.stringify({ hooks: LR_HOOK_MAP })}\n` },
+  review: {
+    ...LR_MARK,
+    kind: "claude-plugin",
+    name: "example-plugin",
+    manifest: `${JSON.stringify({ name: "example-plugin", version: "1.0.0", description: "synthetic example" })}\n`,
+    hooks: `${JSON.stringify({ hooks: LR_HOOK_MAP })}\n`,
+  },
+  mcp: {
+    ...LR_MARK,
+    kind: "claude-mcp-config",
+    name: "example-mcp.json",
+    text: `${JSON.stringify({ mcpServers: { "pi-review-gate": { type: "stdio", command: "C:\\Fixture\\node.exe", args: ["C:\\Fixture\\relay.js"] } } })}\n`,
+  },
+};
+
+interface LeaseRingFixture {
+  owned: string;
+  image: string;
+  root: string;
+  input: { stateRoot: string; image: string } & Record<JointLeaseRole, JointLeaseRef>;
+  leases: Record<JointLeaseRole, WindowsLaunchArtifactLease>;
+  /** Every staged lane file. */
+  files: string[];
+  stage(role: JointLeaseRole): JointLeaseRef;
+}
+
+/**
+ * One owned protected fixture per case: a private directory beneath the proven
+ * parent, the benign synthetic image, one exact private state root, and three
+ * genuine leases staged on it. Afterwards every lease is released (nothing is
+ * deleted by a lease) and exactly this owned directory is removed by identity.
+ */
+function leaseRingFixture(t: { after(fn: () => void): void }): LeaseRingFixture {
+  const owned = join(provenParent(), `prg-wjl-${randomBytes(6).toString("hex")}`);
+  privateDir(owned);
+  const ownedIdentity = lstatSync(owned, { bigint: true });
+  const opened: WindowsLaunchArtifactLease[] = [];
+  t.after(() => {
+    for (const lease of opened) lease.release();
+    const current = lstatSync(owned, { bigint: true });
+    assert.ok(!current.isSymbolicLink() && current.isDirectory() && current.dev === ownedIdentity.dev && current.ino === ownedIdentity.ino, "only the owned fixture");
+    rmSync(owned, { recursive: true, force: false });
+    assert.equal(existsSync(owned), false, "the owned fixture was removed");
+  });
+  assert.equal(realpathSync.native(owned), owned, "the owned directory is spelled canonically");
+  const imageDir = join(owned, "image");
+  privateDir(imageDir);
+  const image = join(imageDir, "pinned.exe");
+  writeFileSync(image, syntheticClaudeImage("fixture 0.0.0\n", "[]\n"), { flag: "wx" });
+  const root = join(owned, "state");
+  privateDir(root);
+  const stage = (role: JointLeaseRole): JointLeaseRef => {
+    const lane = JOINT_LEASE_ROLE_LANES[role];
+    const open = openWindowsLaunchArtifactLease({ stateRoot: root, lane });
+    assert.equal(open.ok, true, open.ok ? undefined : open.reason);
+    if (!open.ok) throw new Error("unreachable");
+    opened.push(open.lease);
+    const staged = open.lease.stage(LR_ENVELOPES[role]);
+    assert.equal(staged.ok, true, staged.ok ? undefined : staged.reason);
+    if (!staged.ok) throw new Error("unreachable");
+    return { lease: open.lease, proof: staged.proof, lane, stateRoot: root, operand: staged.operand };
+  };
+  const observer = stage("observer");
+  const review = stage("review");
+  const mcp = stage("mcp");
+  const files = [
+    observer.operand[1]!,
+    join(review.operand[1]!, ".claude-plugin", "plugin.json"),
+    join(review.operand[1]!, "hooks", "hooks.json"),
+    mcp.operand[0]!.slice("--mcp-config=".length),
+  ];
+  return {
+    owned, image, root, files, stage,
+    input: { stateRoot: root, image, observer, review, mcp },
+    leases: { observer: observer.lease, review: review.lease, mcp: mcp.lease },
+  };
+}
+
+/** Counts and timings only; the owned path, identities, and digests never appear. */
+function ringDiagnostic(setupMs: number, result: JointLeaseFenceMeasurement): string {
+  const { counts, timings } = result;
+  return `lease ring: setup+staging ${setupMs.toFixed(0)} ms; compose ${timings.composeMs} ms; measured pass ${timings.passMs} ms`
+    + `${timings.heldAfterMs !== undefined ? `; entry->HELD ${timings.heldAfterMs} ms` : ""}${timings.settledAfterMs !== undefined ? `; entry->helper close ${timings.settledAfterMs} ms` : ""}`
+    + `; held ${counts.heldObjects} (lane ${counts.laneObjects}, files ${counts.laneFiles}); helper spawns ${counts.helperSpawns}; votes ${counts.votes}`;
+}
+
+function assertRedacted(result: JointLeaseFenceMeasurement, fixture: LeaseRingFixture): void {
+  const surface = JSON.stringify(result);
+  assert.equal(result.authority, "none");
+  for (const secret of [fixture.owned, fixture.root, ...Object.values(fixture.leases).map((lease) => lease.leaseName)]) {
+    assert.equal(surface.includes(secret), false, "no path or lease name in the result");
+  }
+  assert.doesNotMatch(surface, /[0-9a-f]{64}/u, "no digest in the result");
+  assert.deepEqual(Object.keys(result).sort(), ["authority", "counts", "helper", "outcome", "timings", ...(result.refusal ? ["refusal"] : []), ...(result.fenceRefusal ? ["fenceRefusal"] : []), ...(result.helperStage ? ["helperStage"] : [])].sort());
+}
+
+test("native lease ring: one fresh jointly held pass over three genuine staged leases (settings observer, plugin review, MCP) holds, rechecks, and releases", native, async (t) => {
+  const setupStarted = performance.now();
+  const fixture = leaseRingFixture(t);
+  const setupMs = performance.now() - setupStarted;
+  // The adapter's closed `probe-writes` action: a held lane file or the image that opens for write withholds the vote.
+  const result = await measureJointLeaseFence(fixture.input, { onHeld: "probe-writes" });
+  t.diagnostic(ringDiagnostic(setupMs, result));
+  assert.equal(result.outcome, "held-rechecked-released", JSON.stringify(result));
+  assert.equal(result.refusal, undefined);
+  assert.equal(result.helper, "closed");
+  // Image ancestors (drive root through the image directory), the image, the state root, and 2 + 6 + 2 lane objects.
+  const heldObjects = fixture.owned.split("\\").length + 1 + 1 + 1 + 10;
+  assert.deepEqual(result.counts, { leases: 3, heldObjects, laneObjects: 10, laneFiles: 4, helperSpawns: 1, trustedInterpreterSpawns: 1, votes: 1 });
+  // Released: every held file opens for write again (the leases' own read handles share writing).
+  for (const path of [...fixture.files, fixture.image]) assert.equal(attempt(() => closeSync(openSync(path, "r+"))), "succeeded", "write open after release");
+  assert.ok(result.timings.passMs > 0 && result.timings.passMs <= JOINT_LEASE_FENCE_DEADLINE_MS + 1_000, "one bounded pass");
+  assertRedacted(result, fixture);
+});
+
+test("native lease ring: an in-place changed lease and a foreign proof are refused before any helper starts", native, async (t) => {
+  {
+    const fixture = leaseRingFixture(t);
+    const path = fixture.files[3]!;
+    const before = lstatSync(path).size;
+    const fd = openSync(path, "r+");
+    try {
+      writeSync(fd, "X", readFileSync(path, "utf8").indexOf("Fixture"));
+    } finally {
+      closeSync(fd);
+    }
+    assert.equal(lstatSync(path).size, before, "same size, same object, different bytes");
+    const result = await measureJointLeaseFence(fixture.input);
+    t.diagnostic(`changed: ${result.refusal}; spawns ${result.counts.helperSpawns}`);
+    assert.deepEqual([result.outcome, result.refusal, result.helper, result.counts.helperSpawns, result.counts.votes], ["refused", "lease-refused", "not-started", 0, 0]);
+    assertRedacted(result, fixture);
+  }
+  {
+    const fixture = leaseRingFixture(t);
+    const other = fixture.stage("observer");
+    const swapped = await measureJointLeaseFence({ ...fixture.input, observer: { ...fixture.input.observer, proof: other.proof } });
+    assert.deepEqual([swapped.refusal, swapped.counts.helperSpawns], ["lease-refused", 0], "a proof under a lease that did not issue it");
+    const foreignOperand = await measureJointLeaseFence({ ...fixture.input, observer: { ...fixture.input.observer, operand: other.operand } });
+    assert.deepEqual([foreignOperand.refusal, foreignOperand.counts.helperSpawns], ["lease-refused", 0], "another lease's argv under the original proof");
+    assertRedacted(swapped, fixture);
+  }
+});
+
+test("native lease ring: a lease revoked inside the hold is caught by the vote's re-projection; the helper declines, closes, and releases", native, async (t) => {
+  const fixture = leaseRingFixture(t);
+  // The adapter's closed `revoke-review` action releases exactly the original review lease, synchronously,
+  // through its proof: a shadowing `release` member on the lease instance is never read.
+  const reviewLease = fixture.leases.review;
+  let releaseReads = 0;
+  Object.defineProperty(reviewLease, "release", {
+    configurable: true,
+    get: () => { releaseReads += 1; throw new Error("unexpected lease member access"); },
+  });
+  const result = await measureJointLeaseFence(fixture.input, { onHeld: "revoke-review" }).finally(() => {
+    Reflect.deleteProperty(reviewLease, "release");
+  });
+  assert.equal(releaseReads, 0, "the closed action never reads the lease's release member");
+  t.diagnostic(ringDiagnostic(0, result));
+  assert.deepEqual(fixture.leases.review.stage(LR_ENVELOPES.review), { ok: false, reason: "released" }, "the review lease was revoked");
+  assert.deepEqual([result.outcome, result.refusal, result.fenceRefusal, result.helper], ["refused", "invalidated-at-hold", "declined", "closed"], JSON.stringify(result));
+  assert.equal(result.helperStage, "auth-eof", "the helper refused at its wait; no recheck ran");
+  assert.deepEqual([result.counts.helperSpawns, result.counts.trustedInterpreterSpawns, result.counts.votes], [1, 1, 1]);
+  for (const path of [...fixture.files, fixture.image]) assert.equal(attempt(() => closeSync(openSync(path, "r+"))), "succeeded", "write open after release");
+  assertRedacted(result, fixture);
 });

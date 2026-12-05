@@ -19,12 +19,15 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
+	closeSync,
+	fstatSync,
 	linkSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
@@ -32,6 +35,7 @@ import {
 	rmSync,
 	symlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -43,6 +47,8 @@ import {
 	WINDOWS_LAUNCH_ARTIFACT_MARKER,
 	WINDOWS_LAUNCH_ARTIFACT_RELEASE_BLOCKER,
 	openWindowsLaunchArtifactLease,
+	projectWindowsLaunchArtifactHeldLayout,
+	releaseWindowsLaunchArtifactProofLease,
 	verifyWindowsLaunchArtifactProof,
 	type WindowsLaunchArtifactEnvelope,
 	type WindowsLaunchArtifactLane,
@@ -129,6 +135,44 @@ function grantEveryoneRead(path: string): void {
 	execFileSync(icacls(), [path, "/grant", EVERYONE_READ], { stdio: "ignore", timeout: 30_000, windowsHide: true });
 }
 
+/** An independently opened handle's complete identity, as decimal (a path stat may omit the volume). */
+function heldDecimalIdentity(path: string): { dev: string; ino: string } {
+	const fd = openSync(path, "r");
+	try {
+		const stats = fstatSync(fd, { bigint: true });
+		return { dev: stats.dev.toString(10), ino: stats.ino.toString(10) };
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function sha256Of(text: string): string {
+	return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function assertDeepFrozen(value: unknown, at = "layout"): void {
+	if (typeof value !== "object" || value === null) return;
+	assert.ok(Object.isFrozen(value), `${at} is frozen`);
+	for (const key of Reflect.ownKeys(value)) {
+		assertDeepFrozen((value as Record<PropertyKey, unknown>)[key], `${at}.${String(key)}`);
+	}
+}
+
+/** Run `body` under a controlled monotonic clock: `now(real, read)` answers each read. */
+function withMonotonicClock<T>(now: (real: number, read: number) => number, body: () => T): { result: T; reads: number } {
+	const { performance: clock } = require("node:perf_hooks") as typeof import("node:perf_hooks");
+	const ownNow = Object.getOwnPropertyDescriptor(clock, "now");
+	const realNow = clock.now.bind(clock);
+	let reads = 0;
+	Object.defineProperty(clock, "now", { configurable: true, writable: true, value: () => now(realNow(), reads++) });
+	try {
+		return { result: body(), reads };
+	} finally {
+		if (ownNow === undefined) delete (clock as { now?: unknown }).now;
+		else Object.defineProperty(clock, "now", ownNow);
+	}
+}
+
 test("native: launch artifact lease stages and proves one settings artifact, then retains it", { skip: SKIP }, (t) => {
 	const fixture = leaseFixture(t);
 	const stateRoot = fixture.stateRoot();
@@ -152,6 +196,10 @@ test("native: launch artifact lease stages and proves one settings artifact, the
 	const lane = "native-hook-observer" as const;
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand: [...operand] }), { ok: true });
 	assert.deepEqual(lease.stage(LEASE_SETTINGS), { ok: false, reason: "already-staged" });
+	const projected = projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand: [...operand] });
+	assert.equal(projected.ok, true, projected.ok ? undefined : projected.reason);
+	if (!projected.ok) throw new Error("unreachable");
+	assert.deepEqual(projected.layout.entries.map((entry) => [entry.relative, entry.kind]), [[".", "directory"], ["example-settings.json", "file"]]);
 
 	const receipt = lease.release();
 	assert.equal(receipt.complete, false);
@@ -165,6 +213,7 @@ test("native: launch artifact lease stages and proves one settings artifact, the
 	assert.ok(!JSON.stringify(receipt).includes(stateRoot), "the receipt carries no absolute path");
 	assert.equal(lease.release(), receipt, "release is idempotent");
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "released" });
+	assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "released" });
 	assert.deepEqual(lease.stage(LEASE_SETTINGS), { ok: false, reason: "released" });
 	// Nothing was deleted: cleanup is reported as blocked, not done.
 	assert.equal(readFileSync(expectedPath, "utf8"), LEASE_SETTINGS_TEXT);
@@ -181,6 +230,70 @@ test("native: launch artifact lease proves a plugin directory with its nested de
 	assert.equal(readFileSync(join(pluginRoot, ".claude-plugin", "plugin.json"), "utf8"), LEASE_MANIFEST_TEXT);
 	assert.equal(readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8"), LEASE_HOOKS_TEXT);
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane: "native-review-hook", stateRoot, operand }), { ok: true });
+
+	// The internal held-layout projection: an exact, deeply frozen, own-data read
+	// copy of the recorded layout with no authority, no bytes, and no handle.
+	const lane = "native-review-hook" as const;
+	const leaseDir = join(stateRoot, lease.leaseName);
+	const before = performance.now();
+	const projected = projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand: [...operand] });
+	assert.equal(projected.ok, true, projected.ok ? undefined : projected.reason);
+	if (!projected.ok) throw new Error("unreachable");
+	const { layout } = projected;
+	const { expiresAt, ...rest } = layout;
+	assert.equal(typeof expiresAt, "number");
+	assert.ok(expiresAt > before && expiresAt <= before + 10 * 60_000, "the deadline is this process's monotonic lease deadline");
+	assert.deepStrictEqual(rest, {
+		authority: "none",
+		stateRoot,
+		leaseName: lease.leaseName,
+		lane,
+		argv: ["--plugin-dir", pluginRoot],
+		root: heldDecimalIdentity(stateRoot),
+		entries: [
+			{ relative: ".", path: leaseDir, kind: "directory", ...heldDecimalIdentity(leaseDir), children: ["example-plugin"] },
+			{ relative: "example-plugin", path: pluginRoot, kind: "directory", ...heldDecimalIdentity(pluginRoot), children: [".claude-plugin", "hooks"] },
+			{
+				relative: "example-plugin\\.claude-plugin",
+				path: join(pluginRoot, ".claude-plugin"),
+				kind: "directory",
+				...heldDecimalIdentity(join(pluginRoot, ".claude-plugin")),
+				children: ["plugin.json"],
+			},
+			{ relative: "example-plugin\\hooks", path: join(pluginRoot, "hooks"), kind: "directory", ...heldDecimalIdentity(join(pluginRoot, "hooks")), children: ["hooks.json"] },
+			{
+				relative: "example-plugin\\.claude-plugin\\plugin.json",
+				path: join(pluginRoot, ".claude-plugin", "plugin.json"),
+				kind: "file",
+				...heldDecimalIdentity(join(pluginRoot, ".claude-plugin", "plugin.json")),
+				size: String(Buffer.byteLength(LEASE_MANIFEST_TEXT, "utf8")),
+				sha256: sha256Of(LEASE_MANIFEST_TEXT),
+			},
+			{
+				relative: "example-plugin\\hooks\\hooks.json",
+				path: join(pluginRoot, "hooks", "hooks.json"),
+				kind: "file",
+				...heldDecimalIdentity(join(pluginRoot, "hooks", "hooks.json")),
+				size: String(Buffer.byteLength(LEASE_HOOKS_TEXT, "utf8")),
+				sha256: sha256Of(LEASE_HOOKS_TEXT),
+			},
+		],
+	});
+	for (const identity of [layout.root, ...layout.entries]) {
+		assert.match(identity.dev, /^[1-9][0-9]*$/u);
+		assert.match(identity.ino, /^[1-9][0-9]*$/u);
+	}
+	assertDeepFrozen(layout);
+	// A layout is never authority: not a proof, not a lease, not release authority.
+	assert.deepEqual(verifyWindowsLaunchArtifactProof(layout, { lease, lane, stateRoot, operand }), { ok: false, reason: "unrecognized-proof" });
+	assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(layout, { lease, lane, stateRoot, operand }), { ok: false, reason: "unrecognized-proof" });
+	assert.equal(releaseWindowsLaunchArtifactProofLease(layout as unknown as WindowsLaunchArtifactProof, lease), undefined);
+	const asLease = layout as unknown as WindowsLaunchArtifactLease;
+	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease: asLease, lane, stateRoot, operand }), { ok: false, reason: "lease-mismatch" });
+	// Each call is a fresh read copy, and projecting changed nothing.
+	const again = projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand });
+	assert.ok(again.ok && again.layout !== layout);
+	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: true });
 	assert.deepEqual(lease.release().entries.map((entry) => [entry.entry, entry.state]), [
 		["example-plugin\\hooks\\hooks.json", "retained-intact"],
 		["example-plugin\\.claude-plugin\\plugin.json", "retained-intact"],
@@ -202,6 +315,19 @@ test("native: launch artifact MCP proof binds the single attached --mcp-config t
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand: ["--mcp-config", path] }), { ok: false, reason: "operand-mismatch" });
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand: [`--mcp-config=${path}`, "--"] }), { ok: false, reason: "operand-mismatch" });
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand: [`--mcp-config=${path}`] }), { ok: true });
+	assert.equal(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }).ok, true);
+	// One byte edited in place: same size, same identity, different content.
+	const fd = openSync(path, "r+");
+	try {
+		writeSync(fd, "X", LEASE_MCP_TEXT.indexOf("Fixture"));
+	} finally {
+		closeSync(fd);
+	}
+	assert.equal(lstatSync(path).size, Buffer.byteLength(LEASE_MCP_TEXT, "utf8"));
+	assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
+	// The projection did not poison the lease: verification reaches its own recheck.
+	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
+	assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "lease-failed" });
 	lease.release();
 });
 
@@ -266,6 +392,24 @@ test("native: launch artifact proof cannot be forged, copied, substituted from a
 	});
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(a.proof, proxiedExpectation), { ok: false, reason: "lease-mismatch" });
 	assert.equal(invoked, 0);
+	// The held-layout projection admits exactly what verification admits.
+	const project = projectWindowsLaunchArtifactHeldLayout;
+	assert.deepEqual(project(b.proof, { lease: first, lane, stateRoot, operand: b.operand }), { ok: false, reason: "lease-mismatch" });
+	assert.deepEqual(project(a.proof, { lease: second, lane, stateRoot, operand: a.operand }), { ok: false, reason: "lease-mismatch" });
+	for (const copy of [{ ...a.proof }, Object.create(a.proof), Object.assign(Object.create(null), a.proof), JSON.parse(JSON.stringify(a.proof)), "proof", undefined]) {
+		assert.deepEqual(project(copy, { lease: first, lane, stateRoot, operand: a.operand }), { ok: false, reason: "unrecognized-proof" });
+	}
+	assert.deepEqual(project(a.proof, { lease: first, lane: "native-review-hook", stateRoot, operand: a.operand }), { ok: false, reason: "lane-mismatch" });
+	assert.deepEqual(project(a.proof, { lease: first, lane, stateRoot: stateRoot.toUpperCase(), operand: a.operand }), { ok: false, reason: "root-mismatch" });
+	assert.deepEqual(project(a.proof, { lease: first, lane, stateRoot, operand: b.operand }), { ok: false, reason: "operand-mismatch" });
+	assert.deepEqual(project(a.proof, { lease: first, lane, stateRoot, operand: [a.operand[0]!, a.operand[1]!.toUpperCase()] }), { ok: false, reason: "operand-mismatch" });
+	assert.deepEqual(project(a.proof, { lease: first, lane, stateRoot, operand: overridden }), { ok: false, reason: "operand-mismatch" });
+	assert.deepEqual(project(a.proof, getterExpectation as unknown as Parameters<typeof project>[1]), { ok: false, reason: "lease-mismatch" });
+	assert.deepEqual(project(a.proof, proxiedExpectation), { ok: false, reason: "lease-mismatch" });
+	assert.equal(invoked, 0);
+	const own = project(a.proof, { lease: first, lane, stateRoot, operand: a.operand });
+	assert.ok(own.ok && own.layout.leaseName === first.leaseName && own.layout.leaseName !== second.leaseName);
+	assert.deepEqual(own.layout.argv, a.operand);
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(a.proof, { lease: first, lane, stateRoot, operand: a.operand }), { ok: true });
 	first.release();
 	second.release();
@@ -290,10 +434,14 @@ test("native: launch artifact proof refuses modified bytes, and stays refused", 
 	const path = operand[1]!;
 	appendFileSync(path, " ");
 	const lane = "native-hook-observer" as const;
+	// The read-only projection refuses without poisoning; verification then
+	// reaches (and fails) its own recheck.
+	assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
 	// Restoring the bytes does not revive a poisoned lease.
 	writeFileSync(path, LEASE_SETTINGS_TEXT);
 	assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "lease-failed" });
+	assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "lease-failed" });
 	assert.deepEqual(lease.release().entries[0], { entry: "example-settings.json", kind: "file", state: "preserved-changed" });
 	assert.equal(readFileSync(path, "utf8"), LEASE_SETTINGS_TEXT, "a modified entry is preserved, never deleted");
 });
@@ -321,6 +469,7 @@ test("native: launch artifact proof refuses a replaced file or a hard link and p
 		const { proof, operand } = stageLease(lease, LEASE_SETTINGS);
 		const alias = join(stateRoot, "alias.json");
 		linkSync(operand[1]!, alias);
+		assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
 		assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
 		lease.release();
 		assert.equal(readFileSync(alias, "utf8"), LEASE_SETTINGS_TEXT);
@@ -336,6 +485,7 @@ test("native: launch artifact proof refuses a planted junction or foreign entry 
 		const { proof, operand } = stageLease(lease, LEASE_PLUGIN);
 		const pluginRoot = operand[1]!;
 		mkdirSync(join(pluginRoot, "commands"));
+		assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
 		assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "changed" });
 		assert.equal(lease.release().entries.find((entry) => entry.entry === "example-plugin")?.state, "preserved-changed");
 		assert.ok(lstatSync(join(pluginRoot, "commands")).isDirectory(), "the foreign entry is untouched");
@@ -455,7 +605,17 @@ test("native: launch artifact lease expiry refuses staging and verification and 
 		const stateRoot = fixture.stateRoot();
 		const lease = fixture.open(stateRoot, lane, 30_000);
 		const { proof, operand } = stageLease(lease, LEASE_SETTINGS);
+		const expectation = { lease, lane, stateRoot, operand };
+		// The projection refuses an expired lease on entry, and an expiry reached
+		// during its pass, under a controlled clock; neither changes the lease.
+		const late = withMonotonicClock((real) => real + 3_600_000, () => projectWindowsLaunchArtifactHeldLayout(proof, expectation));
+		assert.deepEqual(late.result, { ok: false, reason: "expired" });
+		const during = withMonotonicClock((real, read) => (read === 0 ? real : real + 3_600_000), () => projectWindowsLaunchArtifactHeldLayout(proof, expectation));
+		assert.ok(during.reads >= 2, "the entry check saw an active lease and the closing check saw it expired");
+		assert.deepEqual(during.result, { ok: false, reason: "expired" });
+		assert.equal(projectWindowsLaunchArtifactHeldLayout(proof, expectation).ok, true);
 		await new Promise((resolve) => setTimeout(resolve, lease.remainingMs() + 50));
+		assert.deepEqual(projectWindowsLaunchArtifactHeldLayout(proof, expectation), { ok: false, reason: "expired" });
 		assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane, stateRoot, operand }), { ok: false, reason: "expired" });
 		assert.deepEqual(lease.release().entries[0], { entry: "example-settings.json", kind: "file", state: "retained-intact" });
 	}

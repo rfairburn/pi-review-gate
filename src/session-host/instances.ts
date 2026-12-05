@@ -3034,10 +3034,12 @@ interface ClaudeMcpContinuity {
 	lastAttachInbox?: { readonly sessionId: string; readonly socketPath: string; readonly hookToken: string };
 	monitoringDaemon?: true;
 	/**
-	 * #911 Windows only, fixed when the lane is armed: a fork continuation needs a
-	 * pinned pre-fork transcript witness, and the witness, its captures, and pending
-	 * forks are invalidated by every identity or transcript change the lane sees.
-	 * POSIX continuity never sets it and keeps its behavior unchanged.
+	 * #911 Windows only, fixed when the lane is armed: the bookkeeping of the optional
+	 * pinned pre-fork transcript witness — its captures, the identity and fork epochs a
+	 * continuation read must span, and the successors refused while nothing was bound.
+	 * The witness, its captures, and pending forks are invalidated by every identity or
+	 * transcript change the lane sees. POSIX continuity never sets it and keeps its
+	 * behavior unchanged.
 	 */
 	readonly windows?: ClaudeMcpWindowsWitness;
 }
@@ -3060,9 +3062,10 @@ interface ClaudeMcpWindowsWitness {
 	/** The dispatch-local root observer verdict of the hook being dispatched now. */
 	dispatch?: { readonly sessionId: unknown; acceptedConversationId?: string };
 	/**
-	 * Successor UUIDs refused as forks while the witness was unpinned (or before any
-	 * root bound). Never evicted: a replay of one after a fresh pin is still refused,
-	 * and once it holds its bound every later fork is refused.
+	 * Successor UUIDs refused as forks before this lane had a bound predecessor and
+	 * its transcript (or after that witness was genuinely invalidated). Never evicted:
+	 * a replay of one after a fresh pin is still refused, and once it holds its bound
+	 * every later fork is refused.
 	 */
 	readonly unpinnedSeen: Set<string>;
 }
@@ -3734,7 +3737,7 @@ export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 10
 
 const CLAUDE_MCP_HANDOFF_MS = 5_000;
 const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
-/** #911: the bound of the Windows set of successor UUIDs refused while unpinned. */
+/** #911: the bound of the Windows set of successor UUIDs refused while nothing was bound. */
 const CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS = 64;
 /** #911: the bounded number of Windows witness proof attempts per capture. */
 const CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS = 4;
@@ -7370,8 +7373,20 @@ export class InstanceManager {
 				if (typeof event.transcript_path === "string" && rootAdmitted) {
 					const path = event.transcript_path;
 					if (continuity.transcript === undefined || event.source === "resume") {
+						const previous = continuity.transcript;
+						const since = event.source === "startup" ? continuity.armedAt : Date.now();
 						windows.capture = undefined;
-						continuity.transcript = { path, since: event.source === "startup" ? continuity.armedAt : Date.now() };
+						// #911 Windows: a resume of the same live conversation on the same transcript
+						// path is the same file in the same logical scope, so its pinned pre-fork witness
+						// carries over: a fork arriving before any recapture is still refused a
+						// replacement file the original proof would reject. The fresh object still
+						// fences every read that began against the old binding, and the fresh floor
+						// refuses the earlier activation's record. A changed or omitted path was
+						// already invalidated by the screen, so nothing stale is ever carried across a
+						// rebind, and an unpinned lane stays unpinned for the capture to fill in.
+						continuity.transcript = previous?.path === path && previous.windowsIdentity !== undefined
+							? { path, since, windowsIdentity: previous.windowsIdentity }
+							: { path, since };
 					}
 					const bound = continuity.transcript;
 					if (bound.path === path && bound.windowsIdentity === undefined) {
@@ -9347,10 +9362,16 @@ export class InstanceManager {
 				// #911 Windows: every fork candidate is screened before the unbound and
 				// same-UUID shortcuts, and fences any capture begun before it. A fork never
 				// opens a first scope without a proved predecessor, never names the current
-				// UUID, and needs the exact live predecessor with a pinned pre-fork witness.
-				// A successor refused while unpinned (or unbound) is remembered for the
-				// lane's lifetime, so a replay after a fresh pin is still refused; once the
-				// non-evicting set holds its bound, every later fork is refused.
+				// UUID, and needs the exact live predecessor with that predecessor's own bound
+				// root transcript. A pinned pre-fork witness is used whenever the lane has one;
+				// a startup whose proof never answered (the fresh transcript file was not ready
+				// yet, and no later admitted hook re-captured it) is not refused on that account
+				// alone: the same exact bounded native read of that one bound path then answers
+				// with no expected file identity, and only its verdict moves any authority.
+				// A successor refused while nothing was bound (or after the witness was
+				// genuinely invalidated) is remembered for the lane's lifetime, so a replay
+				// after a fresh pin is still refused; once the non-evicting set holds its
+				// bound, every later fork is refused.
 				// The vetoes compare lowercase UUID keys (the validator and the native reader
 				// accept either hex case); the live-predecessor check and the proof keep the
 				// exact provider strings.
@@ -9359,11 +9380,16 @@ export class InstanceManager {
 				if (successorKey === state.providerId?.toLowerCase()) return false;
 				if (windows.unpinnedSeen.has(successorKey)
 					|| windows.unpinnedSeen.size >= CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS) return false;
-				if (state.providerId === undefined || state.transcript?.windowsIdentity === undefined) {
+				if (state.providerId === undefined || state.transcript === undefined) {
 					windows.unpinnedSeen.add(successorKey);
 					return false;
 				}
-				if (record.nativeConversationLive !== true || record.nativeConversationId !== state.providerId) return false;
+				// #911 Windows: an accepted ordinary `SessionEnd` keeps this UUID and its
+				// logical owner for a later recovery, but `state.end` already makes that owner
+				// unavailable for MCP calls, so it can never start a new follow. Only an
+				// admitted root that clears the end makes a follow eligible again.
+				if (state.end !== undefined || record.nativeConversationLive !== true
+					|| record.nativeConversationId !== state.providerId) return false;
 			}
 			if (state.providerId === undefined) return true;
 			if (windows !== undefined && sessionId.toLowerCase() === state.providerId.toLowerCase()) {
@@ -9416,6 +9442,14 @@ export class InstanceManager {
 			const stamp = event.relayStartedAtMs;
 			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
 			state.end = { reason: event.reason, relayAt: stamp };
+			if (state.windows !== undefined) {
+				// #911 Windows: an end that keeps this owner for a later recovery still ends
+				// every pending continuation follow and its witness capture now, so a verdict
+				// answering after the end (or after the recovery) can transfer nothing. The
+				// bound transcript path and any pinned witness stay for that recovery.
+				state.windows.capture = undefined;
+				state.forks.clear();
+			}
 			this.#retireClaudeMcpKeys(lane);
 			if (event.reason === "clear" || event.reason === "resume" || event.reason === "logout"
 				|| event.reason === "prompt_input_exit") {
@@ -9440,13 +9474,15 @@ export class InstanceManager {
 		fork: ClaudeMcpFork,
 	): Promise<void> {
 		// #911 Windows: the exact live predecessor, with no identity loss in between,
-		// before the proof is read and again after it answers.
+		// before the proof is read and again after it answers. A pinned witness stays
+		// current only while this exact transcript object is still the bound one, so a
+		// re-pin, a rebind, or an invalidation ends the follow.
 		const windows = state.windows;
 		const identityEpoch = windows?.identityEpoch;
 		const current = (): boolean => this.#nativeMcpLaneRunFencesHold(record, run, lane)
 			&& lane.scope === scope && !scope.ended && state.providerId === fromSessionId
 			&& state.transcript === transcript && state.forks.get(toSessionId) === fork
-			&& (windows === undefined || (windows.identityEpoch === identityEpoch && transcript.windowsIdentity !== undefined
+			&& (windows === undefined || (windows.identityEpoch === identityEpoch
 				&& record.nativeConversationLive === true && record.nativeConversationId === fromSessionId));
 		try {
 			const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
@@ -9457,9 +9493,10 @@ export class InstanceManager {
 			let retryMs = 25;
 			while (current() && performance.now() < deadline && inWindow()) {
 				const proved = windows !== undefined
-					// #911 Windows: only through the pinned pre-fork witness, never a numeric identity.
-					? await this.#readClaudeMcpWindowsWitness({ transcriptPath: transcript.path,
-						fromSessionId, toSessionId, notBeforeMs: transcript.since, expectWindowsIdentity: transcript.windowsIdentity },
+					// #911 Windows: the same exact bounded native read of the one bound transcript,
+					// through the pinned witness when the lane has one, else with no expected file
+					// identity. Never a numeric identity, and never the successor's own transcript.
+					? await this.#readClaudeMcpWindowsWitness(transcript, fromSessionId, toSessionId,
 						deadline, scope.controller.signal)
 					: await readClaudeConversationContinuation({ transcriptPath: transcript.path, fromSessionId, toSessionId,
 						notBeforeMs: transcript.since, ...(transcript.identity === undefined ? {} : { expectIdentity: transcript.identity }) });
@@ -9612,16 +9649,30 @@ export class InstanceManager {
 	}
 
 	/**
-	 * #911 Windows: one continuation read through the pinned pre-fork witness, raced
-	 * against the remaining handoff deadline (the native helper's own timeout is
-	 * longer) and the scope's cancellation. A late or cancelled read proves nothing.
+	 * #911 Windows: one continuation read of the ONE transcript this lane bound from
+	 * its own authenticated root, raced against the remaining handoff deadline (the
+	 * native helper's own timeout is longer) and the scope's cancellation. A late or
+	 * cancelled read proves nothing. The query is always built here, from the exact
+	 * transcript object the fork was screened against: while that object holds a pinned
+	 * pre-fork witness every read (and every retry) presents exactly that witness, and
+	 * a lane that never pinned reads the same exact bounded window with no expected
+	 * file identity — the read itself opens and verifies the exact file on one handle.
+	 * A pinned read is therefore never retried unpinned, and no read ever carries the
+	 * POSIX numeric identity a Windows handle cannot map onto.
 	 */
 	async #readClaudeMcpWindowsWitness(
-		query: Parameters<typeof readClaudeConversationContinuation>[0],
+		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
+		fromSessionId: string,
+		toSessionId: string,
 		deadline: number,
 		signal: AbortSignal,
 	): Promise<boolean> {
-		if (query.expectWindowsIdentity === undefined || signal.aborted) return false;
+		if (signal.aborted) return false;
+		const query: Parameters<typeof readClaudeConversationContinuation>[0] = Object.freeze({
+			transcriptPath: transcript.path, fromSessionId, toSessionId, notBeforeMs: transcript.since,
+			...(transcript.windowsIdentity === undefined
+				? {} : { expectWindowsIdentity: transcript.windowsIdentity }),
+		});
 		const stop = new AbortController();
 		const onAbort = (): void => stop.abort();
 		signal.addEventListener("abort", onAbort, { once: true });

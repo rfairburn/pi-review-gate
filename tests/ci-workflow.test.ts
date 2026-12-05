@@ -1737,10 +1737,10 @@ test("the launcher artifact lease suites run in their own bounded native Windows
   const step = stepOf(job, "Launcher artifact lease (native NTFS and portable envelope)");
   const command = withoutComments(step);
   assert.equal(command.match(/^        run: (.+)$/m)?.[1],
-    "node --test --test-concurrency=1 --test-timeout=120000 "
+    "node --test --test-concurrency=1 --test-timeout=480000 "
       + "dist-test/tests/launch-artifact-lease-windows-native.test.js "
       + "dist-test/tests/launch-artifact-lease-envelope.test.js",
-    "the native NTFS lease suite and the portable envelope suite run whole, serialized, with the same per-test limit");
+    "the native NTFS lease suite and the portable envelope suite run whole, serialized, with an eight-minute file limit");
   for (const suite of ["launch-artifact-lease-windows-native", "launch-artifact-lease-envelope"]) {
     assert.ok(existsSync(join(projectRoot, "tests", `${suite}.test.ts`)), `${suite} must exist as a test source`);
   }

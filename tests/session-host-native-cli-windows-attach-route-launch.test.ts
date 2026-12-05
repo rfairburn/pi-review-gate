@@ -1514,6 +1514,8 @@ test("partial, malformed, or inadequate marked requests are refused before any p
 test("wrappers and cmd shims are never admitted to the marked lane", async () => {
   await launcherFixture(async (bin, workspace) => {
     await writeFile(join(bin, "node.exe"), "MZ never invoked\n");
+    // Executable on POSIX hosts too, so discovery admits the explicit command portably.
+    await chmod(join(bin, "node.exe"), 0o755);
     await writeFile(join(bin, "wrapper.js"), "// never invoked\n");
     const wrapperConfig = normalizeConfig({
       enabled: true,
@@ -1523,7 +1525,10 @@ test("wrappers and cmd shims are never admitted to the marked lane", async () =>
       [wrapperConfig, markedRequest(bin, workspace, { targetId: "external:cw" }), "a configured wrapper target"],
       [CONFIG, markedRequest(bin, workspace, { env: { ...LAUNCH_ENV(bin), PATHEXT: ".CMD" } }), "a cmd shim"],
     ] as const) {
-      if (label === "a cmd shim") await writeFile(join(bin, "claude.cmd"), "@echo never invoked\r\n");
+      if (label === "a cmd shim") {
+        await writeFile(join(bin, "claude.cmd"), "@echo never invoked\r\n");
+        await chmod(join(bin, "claude.cmd"), 0o755);
+      }
       const recorder = newRecorder();
       const { store, calls } = recordingStore();
       const probe = echoingProbe();
@@ -3881,6 +3886,8 @@ test("fresh managed route: wrappers, shims, resumes, saved launch ids, Codex, an
   await launcherFixture(async (bin, workspace) => {
     // A configured wrapper and a cmd shim keep the unrouted ordinary launch (inline markers, no seed).
     await writeFile(join(bin, "node.exe"), "MZ never invoked\n");
+    // Executable on POSIX hosts too, so discovery admits the explicit command portably.
+    await chmod(join(bin, "node.exe"), 0o755);
     await writeFile(join(bin, "wrapper.js"), "// never invoked\n");
     const wrapperConfig = normalizeConfig({
       enabled: true,
@@ -3918,6 +3925,7 @@ test("fresh managed route: wrappers, shims, resumes, saved launch ids, Codex, an
     // A cmd shim is never admitted either. Its cmd.exe rendering depends on this
     // host's trusted Windows root, so only the route outcome is asserted here.
     await writeFile(join(bin, "claude.cmd"), "@echo never invoked\r\n");
+    await chmod(join(bin, "claude.cmd"), 0o755);
     {
       const recorder = newRecorder();
       const { store, calls } = recordingStore();

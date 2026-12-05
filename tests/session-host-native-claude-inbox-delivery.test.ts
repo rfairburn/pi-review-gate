@@ -1319,20 +1319,57 @@ test("#911/#912 borrowed: opaque and private; refused off Windows; pre-spawn ref
   await seen.closed;
   assert.equal(seen.spawns, 1);
 
-  // Inert: no product source mints a borrowed capability or reaches the adapter (and so its
-  // spawn seam); only the adapter itself calls the delivery mint.
+  // Inert: no product source reaches the experimental helper adapter (and so its spawn seam).
+  // The one product mint is the host's ordinary callback: the instance manager mints exactly
+  // once, from the Node pipe-send callback of the exact authenticated Windows announcement, and
+  // no other product source mints a borrowed capability at all.
   const root = join(__dirname, "..", "..", "src");
   const delivery = join(root, "session-host", "native-claude-inbox-delivery.ts");
   const adapter = join(root, "session-host", "native-windows-claude-inbox-borrowed-sender.ts");
+  const ordinaryCaller = join(root, "session-host", "instances.ts");
+  const pipeSend = join(root, "session-host", "native-windows-claude-daemon-inbox-pipe-send.ts");
   const listTs = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = join(dir, entry.name);
     return entry.isDirectory() ? listTs(full) : entry.isFile() && entry.name.endsWith(".ts") ? [full] : [];
   });
+  const count = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+  const pipeSendCallers: string[] = [];
   for (const file of listTs(root)) {
     if (file === delivery || file === adapter) continue;
     const text = readFileSync(file, "utf8");
-    assert.equal(text.includes("createClaudeWindowsBorrowedInboxSendCapability"), false, `${file} must not mint a borrowed capability`);
+    if (file === ordinaryCaller) {
+      assert.equal(count(text, "createClaudeWindowsBorrowedInboxSendCapability"), 2, "the instance manager imports the mint and calls it once");
+      assert.equal(count(text, "createClaudeWindowsBorrowedInboxSendCapability({"), 1);
+      assert.equal(count(text, "createWindowsClaudeDaemonInboxPipeSend("), 1, "one ordinary pipe-send callback per accepted announcement");
+      assert.match(text, /^import \{ createWindowsClaudeDaemonInboxPipeSend \} from "\.\/native-windows-claude-daemon-inbox-pipe-send";\r?$/mu);
+      assert.match(
+        text,
+        /const send = createWindowsClaudeDaemonInboxPipeSend\(\{ candidate, sessionId: binding\.sessionId, isCurrent \}\);\s+const created = send\.ok \? createClaudeWindowsBorrowedInboxSendCapability\(\{\s+launchId: binding\.launchId, sessionId: binding\.sessionId, claudeVersion: version, isCurrent, send: send\.send,\s+\}\) : undefined;/u,
+        "the only product mint sends through the exact announcement's own pipe-send callback, bound to the same session and currency",
+      );
+    } else {
+      assert.equal(text.includes("createClaudeWindowsBorrowedInboxSendCapability"), false, `${file} must not mint a borrowed capability`);
+      if (file !== pipeSend && text.includes("native-windows-claude-daemon-inbox-pipe-send")) pipeSendCallers.push(file);
+    }
     assert.equal(text.includes("mintWindowsClaudeInboxBorrowedSendCapability"), false, `${file} must not mint through the adapter`);
     assert.equal(text.includes("native-windows-claude-inbox-borrowed-sender"), false, `${file} must not import the adapter`);
+  }
+  assert.deepEqual(pipeSendCallers, [], "only the instance manager reaches the ordinary pipe-send callback");
+  // The ordinary callback is ordinary Node socket I/O: it imports only delivery types (never the
+  // mint), and no helper process, borrowed transport, or custody script.
+  const pipeSendText = readFileSync(pipeSend, "utf8");
+  const pipeSendImports = [...pipeSendText.matchAll(/^import (?:type )?\{?([\s\S]*?)\}? from "([^"]+)";\r?$/gmu)];
+  assert.deepEqual(pipeSendImports.map((m) => m[2]).sort(), [
+    "./native-claude-inbox-delivery",
+    "./native-windows-claude-daemon-inbox-announcement",
+    "./native-windows-claude-inbox-frames",
+    "node:events",
+    "node:net",
+    "node:perf_hooks",
+    "node:stream",
+  ]);
+  const deliveryImport = pipeSendImports.find((m) => m[2] === "./native-claude-inbox-delivery")![1]!;
+  for (const name of deliveryImport.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "")) {
+    assert.match(name, /^type \w+$/u, "the ordinary callback imports delivery types only, never a mint");
   }
 });

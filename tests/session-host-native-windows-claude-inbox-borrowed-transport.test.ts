@@ -708,11 +708,21 @@ test("inert: closed surface, no product caller, and no generic process, IPC, or 
   for (const absent of ["process.kill", "node:net", "createConnection", "net.connect", "console.", "appendFile", "writeFile", "preflightWindowsClaudeInboxBorrowed", "SupBorrowed", "SupPeerOpen", "IsProcessInJob"]) {
     assert.ok(!code.includes(absent), `the transport module must not name ${absent}`);
   }
-  // Inert: no product source names the transport or the shared binding component except the two helpers.
-  // The one module that names the transport is its inert callback adapter, which itself has no product caller.
+  // Inert: no product source names the transport, and the shared binding component is named only by
+  // the borrowed transport, the mapping proof, and the test-only Windows hook daemon witness — which
+  // itself has no product caller. The one module that names the transport is its inert callback
+  // adapter, which itself has no product caller. The host's ordinary Windows callback (the Node
+  // pipe-send) is neither: it names no transport, adapter, or shared binding component.
   const sharedUsers: string[] = [];
+  const witnessPath = path.join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-hook-daemon-witness.ts");
+  const witnessCallers: string[] = [];
   for (const file of listTs(path.join(PROJECT_ROOT, "src"))) {
     const text = readFileSync(file, "utf8");
+    if (file !== witnessPath && text.includes("native-windows-claude-hook-daemon-witness")) witnessCallers.push(path.basename(file));
+    if (file === witnessPath) {
+      assert.equal([...text.matchAll(/^import \{[^}]*\} from "\.\/native-windows-image-binding-source";\r?$/gmu)].length, 1,
+        "the daemon witness composes the shared binding fragments through one import");
+    }
     if (file !== MODULE_SOURCE_PATH && file !== SENDER_SOURCE_PATH) {
       assert.ok(!text.includes("native-windows-claude-inbox-borrowed-transport"), `${file} must not import the inert transport`);
       assert.ok(!text.includes("createWindowsClaudeInboxBorrowedTransport"), `${file} must not wire the inert transport`);
@@ -721,7 +731,12 @@ test("inert: closed surface, no product caller, and no generic process, IPC, or 
     }
     if (file !== SHARED_SOURCE_PATH && text.includes("native-windows-image-binding-source")) sharedUsers.push(path.basename(file));
   }
-  assert.deepEqual(sharedUsers.sort(), ["native-windows-claude-inbox-borrowed-transport.ts", "native-windows-image-mapping-proof.ts"]);
+  assert.deepEqual(sharedUsers.sort(), [
+    "native-windows-claude-hook-daemon-witness.ts",
+    "native-windows-claude-inbox-borrowed-transport.ts",
+    "native-windows-image-mapping-proof.ts",
+  ]);
+  assert.deepEqual(witnessCallers, [], "no product source imports or invokes the test-only daemon witness");
 });
 
 function listTs(dir: string): string[] {

@@ -57,6 +57,11 @@ dates.
   startup catalog while first readiness is delayed or all 16 named-pipe slots
   are occupied. It also verifies that bad credentials, invalid protocol, and
   a withdrawn catalog do not authorize a tool call.
+- **Native test fixtures (Refs #911, #912):** Keep mock Codex lanes alive for
+  their existing request deadlines, and give the complete NTFS lease test file
+  a separate bounded budget. The dormant hook witness checks the listener's
+  ACL entries rather than their text spelling, and the Darwin reproof test
+  checks its required path suffix even if parallel tests change an ancestor.
 - **Native Windows Claude (Refs #911, #912):** The real sidebar with Claude Code
   2.1.337 adopted the exact Agents-view successor, sent one callback to it and
   received one reply, reattached to the same daemon after restart, and left the

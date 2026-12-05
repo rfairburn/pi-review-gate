@@ -1694,13 +1694,24 @@ test("on the macOS branch, churn before the spawn and during the run is re-prove
 
   // Valid evidence survives: the moved stamp is re-proved before the spawn and after the run.
   await agentsScript(cwd, churnAndCensus);
-  const reproofs: string[] = [];
+  const reproofs: { beforeSpawn: string[]; afterRun: string[] } = { beforeSpawn: [], afterRun: [] };
   const run = await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
     identity, beforeSpawn: async () => { await churn([bin]); return undefined; },
-  }), { host: darwin, assess, acl: async (path) => { reproofs.push(path); return "no-acl"; } });
+  }), { host: darwin, assess, acl: async (path) => {
+    const childRan = await readFile(marker).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    });
+    (childRan ? reproofs.afterRun : reproofs.beforeSpawn).push(path);
+    return "no-acl";
+  } });
   assert.equal(run.kind, "completed", JSON.stringify(run));
   if (run.kind === "completed") assert.equal(run.stdout, census);
-  assert.deepEqual(reproofs, [bin, file, bin, file], "one fenced suffix re-proof before the spawn and one after the run, from the moved ancestor down");
+  // A parallel test may also move an ancestor's directory stamp (e.g. /tmp),
+  // extending a proof upward without changing this fixture's required suffix.
+  for (const [phase, paths] of Object.entries(reproofs)) {
+    assert.deepEqual(paths.slice(-2), [bin, file], `${phase} re-proves the moved ancestor and target in order`);
+  }
   await rm(marker);
 
   // An ACL that appeared while the hook was pending: refused before the spawn.

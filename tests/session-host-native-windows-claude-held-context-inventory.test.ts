@@ -956,6 +956,12 @@ test("the deadline is sampled again at publication, after synchronous classifica
 
 /* ------------------------------------------------------------ structure */
 
+// A quote-independent reference to the producer module. The negative lookahead
+// keeps the neutral shape module ("...-inventory-shape") a distinct name, so this
+// matches the producer itself in any load form: a double- or single-quoted import,
+// a namespace import, a re-export, a `require`, or a dynamic `import`.
+const inventoryProducerReference = /native-windows-claude-daemon-inventory(?![\w-])/u;
+
 test("one shared argv literal and no import cycle", () => {
   assert.equal(WINDOWS_CLAUDE_AGENTS_INVENTORY_ARGS, SHARED_INVENTORY_ARGS);
   assert.equal(WINDOWS_CLAUDE_HELD_CONTEXT_INVENTORY_ARGS, SHARED_INVENTORY_ARGS);
@@ -972,11 +978,51 @@ test("one shared argv literal and no import cycle", () => {
   assert.match(inventory, /from "\.\/native-windows-claude-held-context-contract"/u);
   // Its one runner import is the reviewed-instance check; it constructs no runner and starts nothing itself.
   assert.match(inventory, /import \{ isReviewedWindowsClaudeHeldContextRunner \} from "\.\/native-windows-claude-held-context-runner";/u);
-  assert.doesNotMatch(inventory, /createWindowsClaudeHeldContextRunner|native-windows-claude-version-runner|child_process|\bspawn\(/u,
-    "the producer composes no runner and starts nothing itself");
+  assert.doesNotMatch(inventory, /createWindowsClaudeHeldContextRunner|native-windows-claude-version-runner|\bspawn(?:Sync)?\s*\(|execFileSync|execSync|(?<![.\w])exec\s*\(|shell:\s*true|powershell|cmd\.exe|node-pty/iu,
+    "the producer composes no runner, renders no shell, and starts no process beyond the one exact-job read below");
+  // The producer's one and only process effect is the ordinary exact-job read's
+  // bounded direct inventory run: the allowed `execFile` import is the producer's
+  // ONLY child-process dependency, it has one call site, and no other process API
+  // appears. The held-context observation path therefore stays runner-only.
+  assert.match(inventory, /^import \{ execFile \} from "node:child_process";$/mu, "it imports execFile alone");
+  // Any further `child_process` reference in the comment-stripped producer — a
+  // `require("node:child_process").fork(...)`, a second or namespace import, or a
+  // bare `require("child_process")` — raises this count above one.
+  assert.equal([...inventory.matchAll(/child_process/gu)].length, 1,
+    "the pinned execFile import is the producer's only child-process module reference");
+  assert.equal([...inventory.matchAll(/\bexecFile\s*\(/gu)].length, 1, "one execFile call site in the whole producer");
+  // The exact-job reader itself: the shared frozen inventory argv, one bounded
+  // same-profile run in the caller's workspace, and a signal-0 liveness check.
+  const exactJobStart = inventory.indexOf("export async function readWindowsClaudeAgentJob(");
+  assert.notEqual(exactJobStart, -1, "the ordinary exact-job reader exists");
+  const exactJobEnd = inventory.slice(exactJobStart).search(/\r?\n\}\r?\n/u);
+  assert.notEqual(exactJobEnd, -1, "the ordinary exact-job reader body ends");
+  const exactJobRead = inventory.slice(exactJobStart, exactJobStart + exactJobEnd);
+  assert.match(exactJobRead, /execFile\(request\.file, \[\.\.\.WINDOWS_CLAUDE_AGENTS_INVENTORY_ARGS\],/u, "it runs the shared frozen inventory argv");
+  assert.match(exactJobRead, /cwd: request\.workspace/u);
+  assert.match(exactJobRead, /shell: false/u);
+  assert.match(exactJobRead, /windowsHide: true/u);
+  assert.match(exactJobRead, /timeout: WINDOWS_CLAUDE_DAEMON_INVENTORY_TIMEOUT_MS/u);
+  assert.match(exactJobRead, /maxBuffer: WINDOWS_CLAUDE_DAEMON_INVENTORY_MAX_OUTPUT_BYTES/u);
+  // Same-profile environment: the reader binds the selected configuration from
+  // the caller's env, builds the inventory leg environment for that configuration,
+  // and hands exactly that environment (plus the workspace `PWD`) to the run, so
+  // the child never inherits the host environment and queries another configuration.
+  assert.match(exactJobRead, /const config = selectWindowsClaudeDaemonConfig\(request\.env\);/u,
+    "the configuration basis comes from the caller's env");
+  assert.match(exactJobRead, /const env = buildWindowsClaudeDaemonLegEnvironment\(request\.env, "inventory", config\);/u,
+    "the leg environment is built for that configuration and the inventory leg");
+  assert.match(exactJobRead, /env: \{ \.\.\.env, PWD: request\.workspace \},/u,
+    "the run receives the pinned leg environment, never the host environment");
+  assert.equal([...exactJobRead.matchAll(/^\s*env:/gmu)].length, 1, "one environment option, the pinned leg environment");
+  assert.deepEqual([...exactJobRead.matchAll(/process\.kill\(([^)]*)\)/gu)].map((match) => match[1].replace(/\s+/gu, " ")), ["job.pid, 0"],
+    "its only signal is the signal-0 liveness check");
+  // The ordinary path runs no version probe, no held-context leg, and no selection commitment.
+  assert.doesNotMatch(exactJobRead, /WINDOWS_CLAUDE_VERSION|windowsExactImageRun|classifyWindowsNativeExecutable|HeldContext|AttachSelector|retainWindowsClaudeAttachSelector/u,
+    "the exact-job read starts the bounded inventory command and nothing else");
   // No cycle: neither held-context module, nor the shape module, imports the inventory module.
   for (const name of ["native-windows-claude-held-context-runner.ts", "native-windows-claude-held-context-contract.ts", "native-windows-claude-daemon-inventory-shape.ts"]) {
-    assert.doesNotMatch(code(name), /native-windows-claude-daemon-inventory"/u, name);
+    assert.doesNotMatch(code(name), inventoryProducerReference, name);
   }
   const shape = code("native-windows-claude-daemon-inventory-shape.ts");
   assert.deepEqual([...shape.matchAll(/from "([^"]+)"/gu)].map((match) => match[1]), ["node:path", "./native-windows-claude-version-probe"]);
@@ -989,6 +1035,9 @@ test("one shared argv literal and no import cycle", () => {
 
 test("inert: no product path imports the producer, its contract, or the shared literal", () => {
   const root = join(__dirname, "..", "..", "src");
+  // Exemptions bind to canonical src/session-host paths, never to basenames: a
+  // same-named file elsewhere under src inherits no exemption.
+  const sessionHostPath = (name: string): string => join(root, "session-host", name);
   // The attach-selector commitment module is the private retention sink: the
   // producer registers a native held-workspace live selector into it through a
   // one-shot provenance proof, and no selector getter exists. The commitment
@@ -1011,21 +1060,42 @@ test("inert: no product path imports the producer, its contract, or the shared l
     "native-windows-claude-agents-inventory-args.ts",
     "native-windows-claude-daemon-inventory-shape.ts",
     commitment,
-  ]);
+  ].map(sessionHostPath));
+  // The ordinary Windows launcher is the one product caller, and only of the
+  // exact-job reader: `readWindowsClaudeAgentJob`, the fixed bounded same-profile
+  // direct inventory run. The strict held runner, selector, and artifact surface
+  // stays unreachable from it, so the held-context producer stays inert.
+  const ordinaryCaller = sessionHostPath("native-cli-launch.ts");
+  const strictSurface = /native-windows-claude-held-context-|native-windows-claude-held-attach-|native-windows-claude-agents-inventory-args|native-windows-claude-daemon-inventory-shape|native-windows-claude-attach-selector-commitment|observeWindowsNativeClaudeHeldContextInventory|resolveWindowsNativeClaudeDaemonInventory|previewWindowsClaudeDaemonAttachInvocation|readWindowsClaudeDaemonProcessIncarnation|retainWindowsClaudeAttachSelector|WINDOWS_CLAUDE_HELD_CONTEXT|WindowsClaudeHeldContext/u;
   const offenders: string[] = [];
+  const ordinaryCallers: string[] = [];
   const walk = (path: string): void => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const child = join(path, entry.name);
       if (entry.isDirectory()) { walk(child); continue; }
-      if (!entry.name.endsWith(".ts") || allowed.has(entry.name)) continue;
+      if (!entry.name.endsWith(".ts") || allowed.has(child)) continue;
       const text = readFileSync(child, "utf8");
-      if (/native-windows-claude-daemon-inventory"|native-windows-claude-daemon-inventory-shape|native-windows-claude-agents-inventory-args|native-windows-claude-held-context-|observeWindowsNativeClaudeHeldContextInventory/u.test(text)) {
-        offenders.push(child);
-      }
+      const productCode = text.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
+      if (!inventoryProducerReference.test(productCode)
+        && !/native-windows-claude-daemon-inventory-shape|native-windows-claude-agents-inventory-args|native-windows-claude-held-context-|observeWindowsNativeClaudeHeldContextInventory/u.test(text)) continue;
+      if (child !== ordinaryCaller) { offenders.push(child); continue; }
+      ordinaryCallers.push(child);
+      // The launcher's ONLY reference to the producer module is the runtime named
+      // import of the exact-job reader. A namespace import, a re-export, a
+      // `require`, or a dynamic `import` of the same module would reach the
+      // re-exported shared literal and the strict held-context surface through it,
+      // so the comment-stripped launcher may mention that module exactly once.
+      assert.match(productCode, /^import \{ readWindowsClaudeAgentJob \} from "\.\/native-windows-claude-daemon-inventory";$/mu,
+        "the launcher's one reference is the runtime named import of the exact-job reader");
+      assert.equal([...productCode.matchAll(/native-windows-claude-daemon-inventory/gu)].length, 1,
+        "the launcher loads the producer module exactly once and never namespace-imports, re-exports, requires, or dynamically imports it");
+      assert.doesNotMatch(productCode, strictSurface,
+        "the ordinary launcher never reaches the strict held-context producer, its contract, the shared literal, or the retention sink");
     }
   };
   walk(root);
   assert.deepEqual(offenders, []);
+  assert.deepEqual(ordinaryCallers, [ordinaryCaller],"the ordinary launcher is the only product caller of the producer");
   // The retention sink starts no process, opens no provider contact, and
   // infers no daemon identity.
   const commitmentCode = readFileSync(join(root, "session-host", commitment), "utf8")
@@ -1043,13 +1113,20 @@ test("inert: no product path imports the producer, its contract, or the shared l
       const child = join(path, entry.name);
       if (entry.isDirectory()) { walkImporters(child); continue; }
       if (!entry.name.endsWith(".ts")) continue;
-      if (readFileSync(child, "utf8").includes("native-windows-claude-attach-selector-commitment\"")) importers.push(entry.name);
+      // Quote-independent and comment-stripped: any load form of the sink module
+      // (a double- or single-quoted import under any binding name, a re-export, a
+      // `require`, or a dynamic `import`) counts, so an ordinary launcher
+      // dependency cannot reach the private selector through a differently
+      // written import.
+      const productCode = readFileSync(child, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
+      if (/native-windows-claude-attach-selector-commitment(?![\w-])/u.test(productCode)) importers.push(child);
     }
   };
   walkImporters(root);
   assert.deepEqual(importers.sort(), [
     "native-windows-claude-daemon-inventory.ts", "native-windows-claude-held-attach-conpty.ts", "native-windows-claude-held-attach-coordinator.ts",
-  ], "only the inert producer, the inert coordinator, and the inert held attach ConPTY adapter import the private retention sink");
+  ].map(sessionHostPath).sort(), "only the inert producer, the inert coordinator, and the inert held attach ConPTY adapter import the private retention sink");
 });
 
 /* ----------------------------------------- attach-selector commitment cases */

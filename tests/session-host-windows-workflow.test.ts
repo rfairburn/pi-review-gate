@@ -611,7 +611,23 @@ test("alpha compiles tests directly and runs only explicit focused test files", 
   const relayStep = stepOf(job, "Real Windows native MCP broker-to-relay bootstrap acceptance");
   assert.match(relayStep, /^        run: node --test dist-test\/tests\/session-host-native-mcp-windows-relay\.test\.js\s*$/m,
     "the real Windows broker-to-relay native MCP bootstrap acceptance must run as an explicit compiled file");
-  assert.match(relayStep, /^        timeout-minutes: 8\s*$/m, "the relay acceptance step keeps its own finite cap");
+  assert.match(relayStep, /^        timeout-minutes: 15\s*$/m, "the relay acceptance step keeps its own finite cap");
+  // The step cap covers several real Windows cases; each case stays bounded on
+  // its own, well inside the step cap, so one hang cannot consume the step.
+  const relaySource = readText(join(projectRoot, "tests", "session-host-native-mcp-windows-relay.test.ts"));
+  const caseTimeout = /^const TEST_TIMEOUT_MS = (\d+) \* 60_000;$/m.exec(relaySource);
+  assert.ok(caseTimeout, "the relay acceptance cases declare one finite per-case timeout");
+  assert.ok(Number(caseTimeout[1]) > 0 && Number(caseTimeout[1]) < 15, "each relay acceptance case is capped below the step cap");
+  assert.match(relaySource, /^const native = \{\n[\s\S]*?^  timeout: TEST_TIMEOUT_MS,\n\};$/m, "the native case options carry the per-case timeout");
+  // Discover every top-level case regardless of line wrapping: the title and
+  // its options argument may be split across lines.
+  const relayCases = [...relaySource.matchAll(/^test\(\s*(["'`])((?:(?!\1)[\s\S])*)\1\s*,\s*([^,]+?)\s*,/gm)];
+  const realWindowsCases = relayCases.filter((match) => /real Windows/u.test(match[2]!));
+  assert.equal(relayCases.length, (relaySource.match(/^test\(/gm) ?? []).length, "every top-level relay case declaration is parsed");
+  assert.ok(realWindowsCases.length > 0, "the relay acceptance file declares real Windows cases");
+  for (const match of realWindowsCases) {
+    assert.equal(match[3], "native", `every real Windows relay case is bounded by the native options: ${match[2]}`);
+  }
   assert.equal(conditions(relayStep).length, 0, "the relay acceptance step must not become conditionally skippable");
   assert.equal(job.match(/dist-test\/tests\/session-host-native-mcp-windows-relay\.test\.js/g)?.length, 1,
     "the real Windows relay acceptance is selected exactly once");

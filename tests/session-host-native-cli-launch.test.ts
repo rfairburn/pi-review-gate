@@ -605,7 +605,55 @@ test("the adapter keeps no second Windows cmd detector or interpreter validator"
   const shared = readFileSync(resolve("src/cli-launch-preparation.ts"), "utf8");
   for (const text of [source, shared]) {
     assert.doesNotMatch(text, /isFullyQualifiedWindowsPath/u, "no duplicated fully-qualified-path detector");
-    assert.doesNotMatch(text, /win32Path|path\.win32|win32 as /u, "no Windows path handling of its own: the launcher owns it");
+    assert.doesNotMatch(text, /win32Path|path\.win32/u, "no ad hoc Windows path module of its own");
+  }
+  assert.doesNotMatch(shared, /win32 as /u, "the shared preparation has no Windows path module: the launcher owns discovery");
+  // The adapter may compose and compare Windows marked-lane lease metadata
+  // (the lease root and its artifact entries) with the Win32 path helpers, but
+  // only by joining and splitting names it already holds: never classifying,
+  // resolving, or normalizing a command, and never near executable discovery.
+  const win32Imports = source.match(/\bwin32 as (\w+)/gu) ?? [];
+  assert.ok(win32Imports.length <= 1, "at most one Win32 path helper import");
+  const win32Alias = /\bwin32 as (\w+)/u.exec(source)?.[1];
+  if (win32Alias !== undefined) {
+    const uses = [...source.matchAll(new RegExp(`\\b${win32Alias}\\.(\\w+)`, "gu"))].map((match) => match[1]);
+    assert.ok(uses.length > 0, "an imported Win32 path helper is actually used");
+    for (const method of uses) {
+      assert.ok(["join", "dirname", "basename"].includes(method!), `Win32 path helper ${method} is metadata composition only`);
+    }
+    // Every reference lives inside one of the two marked-lane lease metadata
+    // helpers (the lease root/artifact containment proof and the receipt
+    // cleanup projection); a new caller anywhere else fails here.
+    // A top-level function body spans from its declaration to the next
+    // column-0 closing brace; anything after that brace is module scope again.
+    const leaseMetadataHelpers = new Set(["proveWindowsMarkedArtifact", "windowsMarkedCleanupFromReceipt"]);
+    const misplacedWin32Uses = (text: string, alias: string): string[] => {
+      const misplaced: string[] = [];
+      let enclosing: string | undefined;
+      for (const line of text.split("\n")) {
+        const declared = /^(?:export )?(?:async )?function (\w+)/u.exec(line)?.[1];
+        if (declared !== undefined) enclosing = declared;
+        if (!/^\s*import\b/u.test(line) && new RegExp(`\\b${alias}\\.`, "u").test(line)
+          && (enclosing === undefined || !leaseMetadataHelpers.has(enclosing))) {
+          misplaced.push(`${enclosing ?? "module scope"}: ${line.trim()}`);
+        }
+        if (/^\}/u.test(line)) enclosing = undefined;
+      }
+      return misplaced;
+    };
+    assert.deepEqual(misplacedWin32Uses(source, win32Alias), [], "Win32 path helpers are used only for marked-lane lease metadata");
+    // The guard itself: a module-scope helper right after an allowed body is caught.
+    assert.deepEqual(misplacedWin32Uses([
+      "function windowsMarkedCleanupFromReceipt(root: string): string {",
+      "  return windowsPath.join(root, \"entry\");",
+      "}",
+      "const leak = (directory: string, name: string): string => windowsPath.join(directory, name);",
+    ].join("\n"), "windowsPath"), ["module scope: const leak = (directory: string, name: string): string => windowsPath.join(directory, name);"],
+    "the lease-metadata guard rejects a Win32 call outside the allowed function bodies");
+    for (const line of source.split("\n").filter((text) => new RegExp(`\\b${win32Alias}\\.`, "u").test(text))) {
+      assert.doesNotMatch(line, /PATHEXT|\.cmd|\.bat|\.exe|cmd\.exe|ComSpec|executable|resolveApplicationCommand|locateCliExecutable|isWindowsBatchFile/iu,
+        "Win32 path helpers never touch command or interpreter discovery");
+    }
   }
   assert.match(source, /from "\.\.\/cli-launch-preparation"/u, "the native adapter renders through the shared preparation");
   assert.doesNotMatch(source, /resolveTrustedWindowsCmd\(|commandLine: `\/d/u, "no batch rendering of its own");

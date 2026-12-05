@@ -619,9 +619,25 @@ test("inactive: closed export surface, no imports, no runtime capability, and no
   // The #682 Windows root hook relay helper imports only the pure endpoint
   // parser (never the fixed functions) to validate a record's endpoint.
   const relayHelper = join(srcRoot, "session-host", "native-windows-claude-hook-relay.ts");
+  // The test-only Windows hook daemon witness imports exactly the pure endpoint
+  // parser and its PowerShell grammar (never the fixed functions) to guard the
+  // endpoints it is handed; it has no product caller, so it is no live wiring.
+  const daemonWitness = join(srcRoot, "session-host", "native-windows-claude-hook-daemon-witness.ts");
+  const daemonWitnessCallers: string[] = [];
   for (const file of listTs(srcRoot)) {
     if (file === MODULE_SOURCE_PATH) continue;
     const text = readFileSync(file, "utf8");
+    if (file !== daemonWitness && text.includes("native-windows-claude-hook-daemon-witness")) daemonWitnessCallers.push(file);
+    if (file === daemonWitness) {
+      const imports = [...text.matchAll(/^import \{([^}]*)\} from "\.\/native-windows-claude-inbox-peer";$/gmu)]
+        .map((m) => m[1].split(",").map((name) => name.trim()).filter((name) => name !== ""));
+      assert.deepEqual(imports, [["WINDOWS_CLAUDE_INBOX_LOCAL_PIPE_PS_PATTERN", "parseWindowsClaudeInboxLocalEndpoint"]],
+        "the daemon witness imports only the endpoint parser and its grammar, once");
+      assert.equal(text.split("native-windows-claude-inbox-peer").length - 1, 1, "the daemon witness names the module only in that import");
+      assert.ok(!text.includes("SupPeerOpen") && !text.includes("SupPeerHeld"), `${file} must not wire the fixed function`);
+      assert.ok(!text.includes("WINDOWS_CLAUDE_INBOX_PEER_"), `${file} must not compose the fixed peer source or contract`);
+      continue;
+    }
     if (file === relayHelper) {
       const imports = [...text.matchAll(/^import \{([^}]*)\} from "\.\/native-windows-claude-inbox-peer";$/gmu)].map((m) => m[1].trim());
       assert.deepEqual(imports, ["parseWindowsClaudeInboxLocalEndpoint"], "the relay helper imports only the endpoint parser");
@@ -657,4 +673,5 @@ test("inactive: closed export surface, no imports, no runtime capability, and no
     }
     assert.ok(!text.includes("SupPeerOpen") && !text.includes("SupPeerHeld"), `${file} must not wire the fixed function`);
   }
+  assert.deepEqual(daemonWitnessCallers, [], "no product source imports or invokes the test-only daemon witness");
 });

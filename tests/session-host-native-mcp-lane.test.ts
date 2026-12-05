@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import test, { afterEach } from "node:test";
+import test, { afterEach, type TestContext } from "node:test";
 
 import {
   __test as brokerTest,
@@ -3291,7 +3291,15 @@ test("#911 Codex startup catalog: refused catalogs, Claude, and legacy relays ke
   await server.close();
 });
 
-test("#911 Codex startup catalog: the lane falls back only for the first unsent listing — never a cancelled, busy, closed, or later one", async () => {
+function keepMockRecoveryTestAlive(t: TestContext): void {
+  // Unlike the real relay, the in-memory lane has no stdio handle keeping the
+  // loop alive while it waits on its intentionally unref'ed request timer.
+  const keepAlive = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(keepAlive));
+}
+
+test("#911 Codex startup catalog: the lane falls back only for the first unsent listing — never a cancelled, busy, closed, or later one", { timeout: 5_000 }, async (t) => {
+  keepMockRecoveryTestAlive(t);
   const pending = (): Promise<NativeMcpLaneOpenResult> => new Promise(() => undefined);
   const timings: NativeMcpRecoveryTimings = { initialDelayMs: 10, maxDelayMs: 20, maxConsecutiveFailures: 2, sendWaitMs: 40 };
   const startup = { startupCatalog: STARTUP_TOOLS };
@@ -3404,7 +3412,8 @@ test("#911 Codex startup catalog: a catalog withdrawn after relay startup is re-
   assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
 });
 
-test("#911 Codex startup catalog: refusal, protocol failure and withdrawal suppress fallback; connection capacity does not", async () => {
+test("#911 Codex startup catalog: refusal, protocol failure and withdrawal suppress fallback; connection capacity does not", { timeout: 5_000 }, async (t) => {
+  keepMockRecoveryTestAlive(t);
   const timings: NativeMcpRecoveryTimings = { initialDelayMs: 5, maxDelayMs: 10, maxConsecutiveFailures: 2, sendWaitMs: 60 };
   const listOnce = (lane: NativeMcpRecoveringLane) => lane.listTools({ signal: new AbortController().signal });
   const pending = new Promise<NativeMcpLaneOpenResult>(() => undefined);

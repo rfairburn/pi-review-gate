@@ -1167,6 +1167,96 @@ async function stopFixture(fixture: Fixture, tag: string): Promise<void> {
   await requireClose(fixture.closed, tag);
 }
 
+/* ------------------------------------------------ listener DACL precondition */
+
+const LISTENER_SID_LINE = "$Si=[Security.Principal.SecurityIdentifier][Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
+const LISTENER_HOOK_LINE = "if($null -eq $Sec){ImRefuse 'listener'}";
+const LISTENER_REFUSE_LINE = "if($SecOk -ne $true){ImRefuse 'listener-security'}";
+
+/** The exact rendered listener-security block, from its first assignment to its refusal. */
+function listenerSecurityBlock(source: string): string {
+  const start = source.indexOf("$Si=$null;$Sec=$null;$Raw=$null");
+  const end = source.indexOf(LISTENER_REFUSE_LINE);
+  assert.ok(start >= 0 && end > start, "the rendered listener-security block must exist");
+  const block = source.slice(start, end + LISTENER_REFUSE_LINE.length);
+  for (const anchor of [LISTENER_SID_LINE, LISTENER_HOOK_LINE]) {
+    assert.equal(block.split(anchor).length, 2, `exactly one ${anchor}`);
+  }
+  return block;
+}
+
+test("the listener precondition checks the protected DACL structurally and never by SDDL spelling", () => {
+  const block = listenerSecurityBlock(launch().source);
+  assert.equal(/Sddl|-cnotmatch|-cmatch|\.Contains\(/u.test(block), false, "no textual SDDL matching");
+  assert.ok(block.includes("$Sec.SetAccessRuleProtection($true,$false)"));
+  assert.ok(block.includes("[Security.AccessControl.RawSecurityDescriptor]::new($Sec.GetSecurityDescriptorBinaryForm(),0)"));
+  // DACL present (0x0004) and protected (0x1000), exactly one ACE, exactly that SID and mask.
+  assert.ok(block.includes("($Cf -band 0x1004) -eq 0x1004"));
+  assert.ok(block.includes("$Dacl.Count -eq 1"));
+  assert.ok(block.includes("$Ace.SecurityIdentifier.Equals($Si)"));
+  assert.ok(block.includes("[int]$Ace.AceFlags -eq 0"));
+  assert.ok(block.includes("$Ace.AccessMask -eq $WantMask"));
+  assert.ok(block.includes("$WantMask=[int][IO.Pipes.PipeAccessRights]::ReadWrite -bor [int][IO.Pipes.PipeAccessRights]::Synchronize"));
+  assert.ok(block.includes("$Rules.Count -ne 1"));
+  // Fail closed: only an explicit $true admits, and any exception refuses.
+  assert.ok(block.includes("}catch{$SecOk=$false}"));
+  assert.ok(block.endsWith(LISTENER_REFUSE_LINE));
+  // The check gates the listener: nothing is created before it passes.
+  const source = launch().source;
+  assert.ok(source.indexOf(LISTENER_REFUSE_LINE) < source.indexOf("$Srv=New-Object IO.Pipes.NamedPipeServerStream"));
+});
+
+test("native: the listener DACL check admits a SID SDDL aliases and refuses every widened or foreign DACL", { skip: !native, timeout: 60_000 }, async () => {
+  const block = listenerSecurityBlock(launch().source);
+  // SDDL can spell a SID as an alias (LocalSystem as `SY`, a local RID 500 as
+  // `LA`), which the old textual match refused. The fixed LocalSystem SID is the
+  // runner-independent alias case; admission is asserted by a plain marker,
+  // never by how SDDL serializes the descriptor.
+  const system = "[Security.Principal.SecurityIdentifier]'S-1-5-18'";
+  const reraw = "$Raw=[Security.AccessControl.RawSecurityDescriptor]::new($Sec.GetSecurityDescriptorBinaryForm(),0)";
+  const cases: ReadonlyArray<readonly [string, string | null, string]> = [
+    ["current", null, ""],
+    ["aliased-system", system, ""],
+    ["extra-everyone", null, "$Sec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.SecurityIdentifier]'S-1-1-0','ReadWrite','Allow')))"],
+    ["unprotected", null, "$Sec.SetAccessRuleProtection($false,$false)|Out-Null"],
+    ["foreign-only", null, "[void]$Sec.RemoveAccessRule((New-Object IO.Pipes.PipeAccessRule($Si,'ReadWrite','Allow')));$Sec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.SecurityIdentifier]'S-1-1-0','ReadWrite','Allow')))"],
+    ["wider-rights", null, "$Sec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($Si,'FullControl','Allow')))"],
+    ["extra-deny", null, "$Sec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($Si,'Write','Deny')))"],
+    ["no-dacl", null, "$Raw=$null"],
+  ];
+  // The exact rendered block runs once per case inside one function; the only
+  // insertions are an optional SID substitution right after the real SID line
+  // and an optional DACL mutation right after construction.
+  const checked = block
+    .replace(LISTENER_SID_LINE, () => `${LISTENER_SID_LINE}\nif($null -ne $SidOf){$Si=& $SidOf}`)
+    .replace(LISTENER_HOOK_LINE, () => `${LISTENER_HOOK_LINE}\nif($null -ne $Mutate){. $Mutate}`);
+  const body = cases.map(([name, sid, mutate]) => {
+    const sidOf = sid === null ? "$null" : `{${sid}}`;
+    const after = mutate === "" ? "$null" : mutate === "$Raw=$null" ? `{${mutate}}` : `{${mutate};${reraw}}`;
+    return `try{AclCase ${sidOf} ${after}|ForEach-Object{'CASE ${name} '+$_}}catch{'CASE ${name} '+$_.Exception.Message}`;
+  }).join("\n");
+  const source = `$ErrorActionPreference='Stop'\nfunction ImRefuse([string]$s){throw ('refused '+$s)}\n`
+    + `function AclCase($SidOf,$Mutate){\n${checked}\n'admitted'}\n${body}\n'ACLDONE'\n`;
+  const fixture = startPowerShell(source, "acl");
+  try {
+    await fixture.waitFor(/^ACLDONE$/u, 45_000);
+    await requireClose(fixture.closed, "acl");
+  } finally {
+    await stopFixture(fixture, "acl");
+  }
+  const result = new Map<string, string>();
+  for (const line of fixture.lines) {
+    const match = /^CASE (\S+) (.*)$/u.exec(line);
+    if (match !== null) result.set(match[1]!, match[2]!);
+  }
+  const evidence = JSON.stringify(fixture.lines);
+  assert.equal(result.get("current"), "admitted", evidence);
+  assert.equal(result.get("aliased-system"), "admitted", evidence);
+  for (const name of ["extra-everyone", "unprotected", "foreign-only", "wider-rights", "extra-deny", "no-dacl"]) {
+    assert.equal(result.get(name), "refused listener-security", `${name}: ${evidence}`);
+  }
+});
+
 /**
  * The liveness fixture: it opens the announced endpoint exactly the way the
  * witness does (`FILE_READ_ATTRIBUTES` only), asks the shared query fragment

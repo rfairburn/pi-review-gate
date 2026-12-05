@@ -846,11 +846,22 @@ test("#911 nothing but a genuine announced Windows root SessionStart attaches, a
     readonly label: string;
     readonly env?: NodeJS.ProcessEnv;
     readonly stdinValue?: unknown;
+    /**
+     * A valid #682 POSIX announcement is never a Windows daemon inbox, but it is
+     * not refused either: the stock POSIX selection runs first, on its own
+     * platform rule (the host's process platform, not this attempt's), so on a
+     * provable POSIX host it attaches through the separate POSIX family.
+     */
+    readonly posixFallback?: { readonly socket_path: string; readonly hook_token: string };
   }[] = [
     { label: "no announcement in the environment" },
     { label: "only the endpoint", env: inboxEnv(DAEMON_ENDPOINT) },
     { label: "only the token", env: inboxEnv(undefined, DAEMON_TOKEN) },
-    { label: "a POSIX socket address", env: inboxEnv(POSIX_SOCKET, DAEMON_TOKEN) },
+    {
+      label: "a POSIX socket address",
+      env: inboxEnv(POSIX_SOCKET, DAEMON_TOKEN),
+      posixFallback: { socket_path: POSIX_SOCKET, hook_token: DAEMON_TOKEN },
+    },
     { label: "an empty pipe segment", env: inboxEnv("\\\\.\\pipe\\LOCAL\\", DAEMON_TOKEN) },
     { label: "a trailing dot segment", env: inboxEnv("\\\\.\\pipe\\LOCAL\\fixture.", DAEMON_TOKEN) },
     { label: "a nested pipe segment", env: inboxEnv("\\\\.\\pipe\\LOCAL\\a\\b", DAEMON_TOKEN) },
@@ -881,7 +892,14 @@ test("#911 nothing but a genuine announced Windows root SessionStart attaches, a
     assert.equal(outcome.status, "accepted", `${caseOf.label}: the ordinary event is still delivered`);
     assert.equal(outcome.delivered, "event", caseOf.label);
     assert.deepEqual(dialed.map((entry) => entry.socketPath), [FRESH.socketPath], caseOf.label);
-    assert.equal(frame?.[WINDOWS_ATTACHMENT_FIELD], undefined, `${caseOf.label}: nothing attached`);
+    assert.equal(frame?.[WINDOWS_ATTACHMENT_FIELD], undefined, `${caseOf.label}: no Windows daemon inbox attached`);
+    if (caseOf.posixFallback !== undefined && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(process.platform)) {
+      // Exactly the #682 stock attachment, never a Windows field beside it, and
+      // the Windows daemon endpoint never reaches the wire.
+      assert.deepEqual(frame?.[POSIX_ATTACHMENT_FIELD], caseOf.posixFallback, `${caseOf.label}: the stock POSIX path attaches`);
+      assert.equal(wire.includes(DAEMON_ENDPOINT), false, `${caseOf.label}: no Windows endpoint on the wire`);
+      continue;
+    }
     assert.equal(frame?.[POSIX_ATTACHMENT_FIELD], undefined, `${caseOf.label}: no POSIX substitution either`);
     // A refused announcement never reaches the wire in any form, and a forged
     // stdin value never becomes one.

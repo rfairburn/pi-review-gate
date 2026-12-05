@@ -15,7 +15,7 @@
  * These cases repeat the full ancestor proof, so they run in their own bounded
  * native Windows CI step beside the portable envelope suite, not in the native
  * storage step:
- *   node --test --test-concurrency=1 --test-timeout=120000 dist-test/tests/launch-artifact-lease-windows-native.test.js dist-test/tests/launch-artifact-lease-envelope.test.js
+ *   node --test --test-concurrency=1 --test-timeout=480000 dist-test/tests/launch-artifact-lease-windows-native.test.js dist-test/tests/launch-artifact-lease-envelope.test.js
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

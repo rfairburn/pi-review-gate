@@ -34,8 +34,12 @@
  *    LF is a refusal, never trimmed) and the dot rule; nothing is normalized;
  * 3. the helper creates its OWN protected hook listener on the caller-supplied
  *    endpoint: a protected DACL (`SetAccessRuleProtection($true,$false)`, no
- *    inheritance) with exactly one allow rule for the current-user SID, read back
- *    as `D:P(A;;0x<hex>;;;S-1-…)` naming that SID and refused otherwise; one
+ *    inheritance) with exactly one allow rule for the current-user SID, checked
+ *    structurally on the exact binary descriptor the listener is created from
+ *    (DACL present and protected, exactly one explicit non-inherited Allow ACE,
+ *    that SID compared as a `SecurityIdentifier`, mask exactly
+ *    `ReadWrite|Synchronize`) and on the managed rule view, never by SDDL
+ *    spelling (SDDL may alias a SID, e.g. `LA` for RID 500); refused otherwise; one
  *    instance, byte mode, async, and the connection handle verified
  *    NON-inheritable;
  * 4. exactly one connection is awaited inside the helper's own monotonic budget
@@ -179,7 +183,7 @@
  * | the same query after the server disconnected the instance | `0xC00000B0` `STATUS_PIPE_NOT_CONNECTED` |
  * | `GetNamedPipeClientProcessId` / `GetNamedPipeServerProcessId` after the peer closed only its pipe | still TRUE — a PID is never connection evidence |
  * | `GetNamedPipeHandleStateW` / `GetFinalPathNameByHandleW` on those handles | FALSE `ERROR_INVALID_PARAMETER` / 0 — no readback, never claimed |
- * | protected `PipeSecurity` read back | `D:P(A;;0x12019b;;;S-1-…)` |
+ * | protected `PipeSecurity` read back (binary DACL) | protected, one explicit Allow ACE, current-user SID, mask `0x0012019b` (SDDL text varies by SID, so it is never matched) |
  * | `SafeHandle.IsInvalid` after `NamedPipeServerStream.Dispose()` | still FALSE (never a closure signal) |
  * | `SafeHandle.IsClosed` after the same `Dispose()` | TRUE (the closure signal this helper uses) |
  * | `GetHandleInformation` on the raw listener handle after `Dispose()`, no connection accepted | FALSE, `ERROR_INVALID_HANDLE` (6) |
@@ -677,16 +681,30 @@ ImDeadline
 $Verifier=ImOpen $PID
 $VerifierKey=$null
 if($Verifier -ne $Z){$VerifierKey=ImSequenceKey $Verifier}
-$Si=$null;$Sddl=$null;$Sec=$null
+$Si=$null;$Sec=$null;$Raw=$null
 try{
 $Si=[Security.Principal.SecurityIdentifier][Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $Sec=New-Object IO.Pipes.PipeSecurity
 $Sec.SetAccessRuleProtection($true,$false)|Out-Null
 $Sec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($Si,'ReadWrite','Allow')))
-$Sddl=$Sec.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+$Raw=[Security.AccessControl.RawSecurityDescriptor]::new($Sec.GetSecurityDescriptorBinaryForm(),0)
 }catch{$Sec=$null}
 if($null -eq $Sec){ImRefuse 'listener'}
-if($null -eq $Si -or $null -eq $Sddl -or $Sddl -cnotmatch '^D:P\(A;;0x[0-9a-f]+;;;S-1-[0-9-]+\)$' -or -not $Sddl.Contains($Si.Value)){ImRefuse 'listener-security'}
+# Structural, spelling-free: the exact descriptor bytes the listener is created
+# from carry a present, protected DACL of exactly one explicit Allow ACE for the
+# current user's SID with exactly ReadWrite|Synchronize, and nothing else.
+$SecOk=$false
+try{
+$Cf=[int]$Raw.ControlFlags;$Dacl=$Raw.DiscretionaryAcl
+$WantMask=[int][IO.Pipes.PipeAccessRights]::ReadWrite -bor [int][IO.Pipes.PipeAccessRights]::Synchronize
+if($null -ne $Si -and ($Cf -band 0x1004) -eq 0x1004 -and $null -ne $Dacl -and $Dacl.Count -eq 1){
+$Ace=$Dacl[0]
+$SecOk=($Ace -is [Security.AccessControl.CommonAce] -and $Ace.AceType -eq [Security.AccessControl.AceType]::AccessAllowed -and $Ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and -not $Ace.IsCallback -and [int]$Ace.AceFlags -eq 0 -and $Ace.SecurityIdentifier -is [Security.Principal.SecurityIdentifier] -and $Ace.SecurityIdentifier.Equals($Si) -and $Ace.AccessMask -eq $WantMask)}
+$Rules=$Sec.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+if(-not $Sec.AreAccessRulesProtected -or $Rules.Count -ne 1){$SecOk=$false}
+else{$R=$Rules[0];if($R.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $R.IsInherited -or [int]$R.InheritanceFlags -ne 0 -or [int]$R.PropagationFlags -ne 0 -or -not $R.IdentityReference.Equals($Si) -or [int]$R.PipeAccessRights -ne $WantMask){$SecOk=$false}}
+}catch{$SecOk=$false}
+if($SecOk -ne $true){ImRefuse 'listener-security'}
 try{$Srv=New-Object IO.Pipes.NamedPipeServerStream($HookName,[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,0,0,$Sec)}catch{$Srv=$null}
 if($null -eq $Srv){ImRefuse 'listener'}
 try{$Safe=$Srv.SafePipeHandle}catch{$Safe=$null}

@@ -286,6 +286,7 @@
  * fakes and owned synthetic images only, and no live Claude parity or
  * compatibility is claimed.
  */
+import { execFile } from "node:child_process";
 import { lstat, open as openFile, realpath as resolveRealPath } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 
@@ -579,6 +580,57 @@ function unavailable(reason: WindowsClaudeDaemonUnavailableReason): WindowsClaud
 
 function noLiveJob(reason: WindowsClaudeDaemonNoLiveJobReason): WindowsClaudeDaemonInventoryOutcome {
   return Object.freeze({ outcome: "no-matching-live-job", reason });
+}
+
+/**
+ * Read the provider's exact same-profile job for an ordinary Windows launch.
+ * The caller supplies its already resolved executable and canonical workspace.
+ * Unlike the held-context API this does not attest to the executable, selector,
+ * or PID across a later attach. It runs only the bounded inventory command; a
+ * failed query or a PID no longer reporting live is unknown, never a Resume.
+ */
+export async function readWindowsClaudeAgentJob(request: {
+  readonly file: string;
+  readonly workspace: string;
+  readonly sessionId: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal;
+}): Promise<WindowsClaudeDaemonInventoryOutcome> {
+  if (process.platform !== "win32") return unavailable("unsupported-platform");
+  if (request.signal?.aborted) return unavailable("aborted");
+  if (!/^[A-Za-z]:\\[^\r\n\0]+\.exe$/iu.test(request.file) || !CLAUDE_SESSION_UUID.test(request.sessionId)
+    || windowsClaudeDaemonDirectoryPath(request.workspace) === null) return unavailable("invalid-request");
+  const config = selectWindowsClaudeDaemonConfig(request.env);
+  if (config === null) return unavailable("invalid-request");
+  const env = buildWindowsClaudeDaemonLegEnvironment(request.env, "inventory", config);
+  if (env === null) return unavailable("invalid-request");
+  // Claude can create configuration on an inventory query if it is not initialized.
+  const file = await lstat(config.file).catch(() => undefined);
+  if (!file?.isFile() || file.size === 0) return unavailable("config-uninitialized");
+  if (request.signal?.aborted) return unavailable("aborted");
+  try {
+    const stdout = await new Promise<string>((resolve, reject) => {
+      execFile(request.file, [...WINDOWS_CLAUDE_AGENTS_INVENTORY_ARGS], {
+        cwd: request.workspace,
+        env: { ...env, PWD: request.workspace },
+        signal: request.signal,
+        shell: false,
+        windowsHide: true,
+        encoding: "utf8",
+        timeout: WINDOWS_CLAUDE_DAEMON_INVENTORY_TIMEOUT_MS,
+        maxBuffer: WINDOWS_CLAUDE_DAEMON_INVENTORY_MAX_OUTPUT_BYTES,
+      }, (error, output) => error === null ? resolve(output) : reject(error));
+    });
+    if (request.signal?.aborted) return unavailable("aborted");
+    const job = classifyWindowsNativeClaudeAgentsInventory(stdout, request);
+    if (job.outcome === "exact-live-job") {
+      if (job.pid <= 1 || job.pid === process.pid) return unavailable("inventory-unrecognized");
+      process.kill(job.pid, 0); // Liveness only, no signal or process identity claim.
+    }
+    return job;
+  } catch {
+    return unavailable(request.signal?.aborted ? "aborted" : "inventory-output-failed");
+  }
 }
 
 /* ------------------------------------------------------------- classifier */

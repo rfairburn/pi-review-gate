@@ -482,6 +482,32 @@
       "triage": "b",
       "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
     },
+    "tests/native-windows-claude-hook-daemon-witness.test.ts": {
+      "triage": "a",
+      "reason": "Native Windows kernel witness over one accepted, host-owned protected LOCAL hook connection: the peer PID comes only from `GetNamedPipeClientProcessId`, the chain walks kernel-reported creators with every handle retained, the nearest hop is proved by the shared class-44 image binding, the announced endpoint is named by `GetNamedPipeServerProcessId` on a FILE_READ_ATTRIBUTES-only handle, and ordering uses the class-92 same-boot kernel sequence. Every case runs against real fixture processes, so no Linux stand-in can cover it; no provider or callback authority.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "native: the kernel names the peer, binds the pinned image, proves the endpoint process, and orders the chain monotonically",
+        "native: a hook peer born after the witness helper refuses the kernel sequence bound",
+        "native: a peer that closed only its pipe while still running refuses `peer-gone`, never a live PID",
+        "native: a peer that queued bytes refuses `peer-data` and never reads them",
+        "native: a departed intermediate refuses closed",
+        "native: an image outside the chain refuses `hops` and never widens the walk",
+        "native: a byte-identical different image file refuses `image-fingerprint`",
+        "native: the nearest same-image hop that is not the pinned instance refuses `pin-mismatch`",
+        "native: an endpoint the fixture did not mint is never opened, whatever PID claims it",
+        "native: a distinct owned endpoint process refuses `daemon-object` even with the image bound",
+        "native: a departed endpoint refuses `daemon-open`",
+        "native: the endpoint's own handle reports gone once its server end closes while the server lives",
+        "native: cancellation kills the exact owned helper once and settlement is confirmed",
+        "native: no connection inside the budget refuses `accept` and settles"
+      ]
+    },
     "tests/native-windows-claude-hook-forwarder.test.ts": {
       "triage": "a",
       "reason": "Mostly portable fake sockets, plus one real local transport round trip per platform: a Unix-socket case that skips on win32 and a Windows-only named-pipe case. The named-pipe case is the only CI proof that the hook client stays connected after its record until the peer closes, which the supervisor's liveness guard requires (#805).",
@@ -1351,7 +1377,7 @@
     },
     "tests/session-host-native-windows-claude-held-attach-coordinator.test.ts": {
       "triage": "a",
-      "reason": "#912: the native cases run the inert held attach coordinator up to the selector handoff with no fake seam: a genuine held-workspace observation through the real held-context runner and the trusted System32 Windows PowerShell 5.1 over an owned synthetic PE32+ fixture, the exact saved private route published by the route store and read by the bounded Windows reader under an owned private state root, the one-use selector commitment, and the reviewed launch renderer over the pinned context, then the closed selector-transport-unavailable refusal (nothing is dispatched; no Claude build, provider, credential, daemon, terminal, or network); wrong UUID, slot, route, generation, configuration, changed or aborting owner, stale observation, and spent freshness are refused; skip !== win32. Portable admission, platform-gate, and inertness cases also run here and in the Linux full suite.",
+      "reason": "#912: the native cases run the inert held attach coordinator up to the selector handoff with no fake seam: a genuine held-workspace observation through the real held-context runner and the trusted System32 Windows PowerShell 5.1 over an owned synthetic PE32+ fixture, the exact saved private route published by the route store and read by the bounded Windows reader under an owned private state root, the one-use selector commitment, and the reviewed launch renderer over the pinned context, then the closed selector-transport-unavailable refusal (nothing is dispatched; no Claude build, provider, credential, daemon, terminal, or network); wrong UUID, slot, route, generation, configuration, changed or aborting owner, stale observation, and spent freshness are refused. The explicit internal bridge cases run the same shared chain over the owned attach-mode synthetic fixture and hand the original issued grant to the real private held ConPTY adapter: the exact held client resumes inside the original five-second freshness and detaches exactly; an owner change, an asynchronous or rejected owner answer, or an abort after the bridge started and before the grant resumes nothing and settles; mismatch, spent window, replay, and duplicate or overlapping dispatch through either entry are refused before the adapter starts, with exactly two counted route reads per observation (no product caller, Claude build, provider, credential, daemon, or network); skip !== win32. Portable admission, bridge admission, platform-gate, and inertness cases also run here and in the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1363,12 +1389,16 @@
         "refusals before the mint: a hand-built observation, an aborted signal, or a changed owner",
         "native: a genuine saved-slot observation passes every check and is refused at the selector handoff, never dispatched",
         "native: the pinned context is never re-observed; a configuration changed after the observation still binds the observed identities",
-        "native: wrong UUID, slot, route, generation, or configuration, a changed or aborting owner, and stale or spent freshness are refused"
+        "native: wrong UUID, slot, route, generation, or configuration, a changed or aborting owner, and stale or spent freshness are refused",
+        "native bridge: the exact saved route and the original issued grant resume the exact held client inside the original freshness, then detach exactly with no replay",
+        "native bridge: an owner change or an abort after the bridge started and before the grant resumes nothing and settles",
+        "native bridge: an exact mismatch, a spent startup window, or an owner change before the handoff is refused before the adapter starts, and the refusal-only entry is unchanged",
+        "native bridge: overlapping attempts on one observation through both entries cost exactly two route reads, and only one reaches the handoff"
       ]
     },
     "tests/session-host-native-windows-claude-held-attach-conpty.test.ts": {
       "triage": "a",
-      "reason": "#912: the native cases run the inert held attach ConPTY adapter end to end with no fake seam below the grant: a genuine held-workspace observation through the real held-context runner over an owned synthetic PE32+ attach-mode fixture, the exact saved private route published by the route store and read by the bounded Windows reader under an owned private state root, the one-use selector commitment's issued grant, and then the real trusted System32 Windows PowerShell 5.1 helper, wrapper, inbox pseudoconsole, and suspended held client (exact parameters, console, job, and held context checked natively before and at the resume edge; genuine VT, exact cwd and PWD, input, natural exit, and client-only detach with an unrelated sentinel surviving); veto, cancellation, a grant at the cutoff, a configuration changed after the observation, adapter mismatches, staleness, and replay resume nothing (no Claude build, provider, credential, daemon, or network); skip !== win32. Portable grammar, classifier, forged-grant, and inertness cases also run here and in the Linux full suite.",
+      "reason": "#912: the native cases run the inert held attach ConPTY adapter end to end with no fake seam below the grant: a genuine held-workspace observation through the real held-context runner over an owned synthetic PE32+ attach-mode fixture, the exact saved private route published by the route store and read by the bounded Windows reader under an owned private state root, the one-use selector commitment's issued grant, and then the real trusted System32 Windows PowerShell 5.1 helper, wrapper, inbox pseudoconsole, and suspended held client (exact parameters, console, job, and held context checked natively before and at the resume edge; genuine VT, exact cwd and PWD, input, natural exit, and client-only detach with an unrelated sentinel surviving); veto, cancellation, an owner change queued at the native CLIENT report without an abort (a synchronous owner examined in the seal turn), a grant at the cutoff, a configuration changed after the observation, adapter mismatches, staleness, and replay resume nothing (no Claude build, provider, credential, daemon, or network); skip !== win32. Portable grammar, classifier, forged-grant, and inertness cases also run here and in the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1381,6 +1411,7 @@
         "native: detach terminates only the owned client; an unrelated sentinel survives",
         "native: a client echoing its attach operand in fragments is stopped before any of it reaches the terminal",
         "native: a veto, a cancellation, an expired grant at the native edge, and a changed configuration resume nothing",
+        "native: an owner change queued at the native CLIENT report without an abort is seen by a synchronous owner in the seal turn; nothing resumes",
         "native: adapter mismatches and staleness consume the grant and start nothing"
       ]
     },

@@ -205,17 +205,18 @@ test("adapter: a forged, copied, or malformed grant is refused before anything r
 test("inert: no product module imports the adapter; it has no scenario, override, or fallback surface", () => {
   const root = join(__dirname, "..", "..", "src");
   const name = "native-windows-claude-held-attach-conpty.ts";
-  const offenders: string[] = [];
+  const importers: string[] = [];
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) { walk(path); continue; }
       if (!entry.name.endsWith(".ts") || entry.name === name) continue;
-      if (/native-windows-claude-held-attach-conpty|startWindowsClaudeHeldAttachConpty/u.test(readFileSync(path, "utf8"))) offenders.push(path);
+      if (/native-windows-claude-held-attach-conpty|startWindowsClaudeHeldAttachConpty/u.test(readFileSync(path, "utf8"))) importers.push(path);
     }
   };
   walk(root);
-  assert.deepEqual(offenders, []);
+  // Only the coordinator's explicit internal bridge entry, which no product module imports (its own suite checks that).
+  assert.deepEqual(importers, [join(root, "session-host", "native-windows-claude-held-attach-coordinator.ts")]);
   const code = readFileSync(join(root, "session-host", name), "utf8").replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
   // Not the synthetic bridge, the old launch boundary, the runner, the coordinator, the route store, or the launcher.
   assert.doesNotMatch(code, /windows-conpty-interactive-handoff|startWindowsConptyInteractiveBridge|startWindowsClaudeHeldAttachClient|buildWindowsClaudeHeldAttachClientLaunch/u);
@@ -1026,6 +1027,57 @@ test("native: a veto, a cancellation, an expired grant at the native edge, and a
   }
   assert.equal(readFileSync(join(fx.configDir, ".claude.json"), "utf8"), "{\"fixture\":true}\n");
   assert.ok(existsSync(join(fx.workspace, ANCHOR_NAME)));
+});
+
+test("native: an owner change queued at the native CLIENT report without an abort is seen by a synchronous owner in the seal turn; nothing resumes", native, async (t) => {
+  const fx = await fixture();
+  const issued = await issue(fx);
+  // The host's current-owner predicate turns false in a microtask queued at the ACTUAL native CLIENT report, with
+  // no abort anywhere. A synchronous owner answers `grant` only while that predicate is true, so its answer must be
+  // examined in the turn that seals it: a grant decided earlier and written later would be stale.
+  let current = true;
+  let asked = 0;
+  let queuedAtClient = false;
+  const answers: string[] = [];
+  const progress: string[] = [];
+  const bridge = startWindowsClaudeHeldAttachConpty(inputFor(fx, issued, {
+    onProgress: ({ record }) => {
+      progress.push(record.tag);
+      if (record.tag === "CLIENT") {
+        queuedAtClient = true;
+        queueMicrotask(() => { current = false; });
+      }
+    },
+    owner: () => {
+      asked += 1;
+      const answer = current ? "grant" : "veto";
+      answers.push(answer);
+      return answer;
+    },
+  }));
+  const ready = await bridge.ready;
+  settleOnExit(t, bridge, ready);
+  assert.equal(ready.kind, "unavailable", `a stale grant resumed the client: ${JSON.stringify(ready.kind === "unavailable" ? ready.receipt : ready.launch)}`);
+  const receipt = await bridge.settled;
+  t.diagnostic(`owner change at CLIENT: ${receipt.kind}/${receipt.stage} decision=${receipt.decision} answers=${answers.join(",")} progress=${progress.join(",")}`);
+  assert.equal(queuedAtClient, true, "the owner change was queued at the native CLIENT report");
+  assert.equal(current, false);
+  assert.equal(asked, 1, "the owner was asked exactly once");
+  assert.deepEqual(answers, ["veto"], "the synchronous owner saw the change before answering");
+  assert.equal(receipt.kind, "vetoed", JSON.stringify(receipt));
+  assert.equal(receipt.decision, "veto");
+  assert.equal(receipt.grantSent, false, "no grant frame was written");
+  assert.equal(receipt.facts.decision, "veto", "the helper read exactly the veto");
+  assert.equal(receipt.facts.control, undefined, "no trailing, duplicate, or malformed control frame");
+  assert.equal(receipt.facts.t_granted, undefined);
+  assert.ok(progress.includes("CLIENT") && !progress.includes("GRANTED") && !progress.includes("RESUMED"), progress.join(","));
+  assertZeroResume(receipt, "owner change at CLIENT");
+  assertSettled(receipt, "owner change at CLIENT");
+  assertNoSelector("owner change at CLIENT", receipt, progress.join("\n"));
+  // The claimed grant is spent: no replay and no cached decision.
+  const again = await startWindowsClaudeHeldAttachConpty(inputFor(fx, issued)).ready;
+  assert.equal(again.kind, "unavailable");
+  if (again.kind === "unavailable") assert.equal(again.receipt.nodeRefusal, "grant-unissued");
 });
 
 test("native: adapter mismatches and staleness consume the grant and start nothing", native, async () => {

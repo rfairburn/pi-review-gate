@@ -4,12 +4,12 @@
  *
  * ## What this module is (and is not)
  *
- * The held attach coordinator still refuses at the handoff
- * (`selector-transport-unavailable`) and nothing here changes it. This module
- * is the separately reviewed adapter that a future, separately authorized
- * caller could hand a committed grant to. Nothing in the launcher, main,
- * instances, coordinator, host composition, route store, or any provider
- * imports it; only its tests construct it. It writes no configuration,
+ * The held attach coordinator's refusal-only entry still refuses at the
+ * handoff (`selector-transport-unavailable`) and nothing here changes it. This
+ * module is the separately reviewed adapter a committed grant can be handed
+ * to. Nothing in the launcher, main, instances, host composition, route store,
+ * or any provider imports it; only the coordinator's explicit internal bridge
+ * entry (itself without a product caller) and tests reach it. It writes no configuration,
  * republishes no route, contacts no daemon, lists or scans no process, changes
  * no provider authentication or global state, and has no POSIX path.
  *
@@ -76,7 +76,8 @@
  *    reviewed `HcParamsOk`), the console (see below), and the held context
  *    unchanged. It reports `CLIENT` and waits for ONE final go/veto.
  * 6. Node asks its owner once, bound to that PID and creation, and writes
- *    `GRANT` (or `VETO`) as the LAST control input, sealing the private stdin.
+ *    `GRANT` (or `VETO`) as the LAST control input, sealing the private stdin
+ *    (a synchronous answer in the same turn it was asked; see Deadline).
  *    After the decision the helper repeats EVERY admission check at the
  *    resume edge, then the absolute cutoff, and only then calls
  *    `ResumeThread` once. It releases its holds only after a proven resume
@@ -143,11 +144,21 @@
  * starts nothing. The helper checks it before each stage, in the decision
  * wait, and last before `ResumeThread`. Node samples its counter (captured at
  * module load, so a later patch of `process.hrtime` cannot move it) at the
- * locator, report, and decision edges: at or after the cutoff it sends no
- * selector, asks no owner, and writes only the cancellation (never a grant or
- * a veto). At each edge the frame (locator, grant, or veto) is prepared first
- * and the abort state and clock are read immediately before the write; the
- * report edge's checked sample is the decision's `observedAt`.
+ * locator, report, owner, and decision edges: at or after the cutoff it sends
+ * no selector, asks no owner, and writes only the cancellation (never a grant
+ * or a veto). At each edge the frame (locator, grant, or veto) is prepared
+ * first and the abort state and clock are read immediately before the write;
+ * the owner edge's checked sample is the decision's `observedAt`.
+ *
+ * The owner is asked one deferred turn after the `CLIENT` report (so a
+ * cancellation or owner change already queued when the report arrived runs
+ * first), after the sealed-decision, abort, and cutoff checks are repeated. A
+ * direct synchronous `grant` or `veto` answer is sealed in that SAME turn, with
+ * the decision edge's checks repeated immediately before the write: nothing
+ * can run between a synchronous owner's answer and the seal, so an owner that
+ * examines its own currency examines it in the seal turn. A thenable (or an
+ * invalid) answer keeps the asynchronous path: it is settled first, then the
+ * decision edge's checks run before the write.
  *
  * ## Cancellation
  *
@@ -156,8 +167,8 @@
  * listener-method override). Node listens through the captured
  * `events.addAbortListener`, which an earlier listener's
  * `stopImmediatePropagation()` cannot suppress, and also re-reads the
- * signal's actual state through that getter at the locator, report, and
- * decision edges, so an abort is honored even when no event reached Node
+ * signal's actual state through that getter at the locator, report, owner,
+ * and decision edges, so an abort is honored even when no event reached Node
  * (including an owner that aborts synchronously while returning `grant`).
  * Before the decision seals, an abort seals exactly ONE `CANCEL` as the last
  * control input (stdin ends with it, so nothing can follow it); after a
@@ -1725,7 +1736,10 @@ export interface WindowsClaudeHeldAttachConptyClientReport {
   readonly deadlineCounterMs: number;
 }
 
-/** The ONE final go/veto, asked once, bound to that client's PID and creation. */
+/**
+ * The ONE final go/veto, asked once, bound to that client's PID and creation. A direct synchronous answer is
+ * sealed in the same turn it is returned (after the abort and cutoff are re-read); a Promise answer is settled first.
+ */
 export type WindowsClaudeHeldAttachConptyOwner = (
   report: WindowsClaudeHeldAttachConptyClientReport,
   control: { readonly signal: AbortSignal },
@@ -2146,14 +2160,8 @@ function startHeldBridge(options: HeldBridgeOptions): WindowsClaudeHeldAttachCon
     const clientCreation = record.facts.creation!;
     const reportEdge = edgeCheck();
     if (reportEdge.stop !== undefined) { sealEdge(reportEdge.stop); return; }
-    const observedAt = reportEdge.at;
+    let observedAt = reportEdge.at;
     const report: WindowsClaudeHeldAttachConptyClientReport = Object.freeze({ clientPid, clientCreation, sinceSpawnMs, deadlineCounterMs: counterDeadlineMs });
-    let answer: Promise<WindowsClaudeHeldAttachConptyDecision>;
-    try {
-      answer = Promise.resolve(owner(report, Object.freeze({ signal: ownerAbort.signal })));
-    } catch {
-      answer = Promise.reject(new Error("owner threw"));
-    }
     const decide = (value: unknown): void => {
       if (settledDone || terminating || decision !== "none" || decisionInputEnded) return;
       // Decision edge: an abort the owner caused while answering (even one whose event never reached Node) wins.
@@ -2181,7 +2189,37 @@ function startHeldBridge(options: HeldBridgeOptions): WindowsClaudeHeldAttachCon
       }
       endDecision(frame);
     };
-    answer.then(decide, () => decide(undefined)).catch(() => terminate("decision"));
+    /*
+     * Owner edge, one deferred turn after the report (a cancellation or owner change already queued when CLIENT
+     * arrived runs first). The sealed-decision, actual-abort, and cutoff checks are repeated BEFORE the owner is
+     * asked; a direct synchronous `grant` or `veto` is then sealed by `decide` in this SAME turn (which repeats the
+     * same checks immediately before the write), so nothing can run between the owner's answer and the seal. Any
+     * other answer (a thenable, or an invalid value) keeps the asynchronous path: it is settled first and then
+     * decided, exactly as before. The owner is asked at most once; a throw or a rejection is an owner error (veto).
+     */
+    const ask = (): void => {
+      if (settledDone || terminating || decision !== "none" || decisionInputEnded) return;
+      const ownerEdge = edgeCheck();
+      if (ownerEdge.stop !== undefined) { sealEdge(ownerEdge.stop); return; }
+      observedAt = ownerEdge.at;
+      let answer: unknown;
+      try {
+        answer = owner(report, Object.freeze({ signal: ownerAbort.signal }));
+      } catch {
+        decide(undefined);
+        return;
+      }
+      if (answer === "grant" || answer === "veto") { decide(answer); return; }
+      let settledAnswer: Promise<unknown>;
+      try {
+        settledAnswer = Promise.resolve(answer);
+      } catch {
+        decide(undefined);
+        return;
+      }
+      settledAnswer.then(decide, () => decide(undefined)).catch(() => terminate("decision"));
+    };
+    Promise.resolve().then(ask).catch(() => terminate("decision"));
   };
   const makePty = (clientPid: number): WindowsClaudeHeldAttachConptyPty => {
     const pty: WindowsClaudeHeldAttachConptyPty = {

@@ -323,6 +323,15 @@ jobs:
         # no signed-in provider, borrowed pipe, or callback write.
         timeout-minutes: 10
         run: node --test dist-test/tests/session-host-native-windows-image-mapping-proof.test.js
+      - name: Native Windows Claude hook-peer to daemon-endpoint kernel witness (inert)
+        # #911/#912: one accepted, host-owned protected LOCAL hook connection
+        # whose peer process is named only by the kernel, bounded ancestry walked
+        # over retained query-only handles, the shared class-44 image binding,
+        # and the class-92 same-boot kernel sequence gate. Owned synthetic
+        # PowerShell and Node fixture processes and private LOCAL pipes only; no
+        # provider, account, credential, daemon mutation, or product caller.
+        timeout-minutes: 12
+        run: node --test dist-test/tests/native-windows-claude-hook-daemon-witness.test.js
       - name: Native Windows Claude held-context inventory observation
         # #912: the explicit, authority-free held-context inventory observation
         # through the real held-context runner and the trusted System32 Windows
@@ -332,9 +341,11 @@ jobs:
         run: node --test dist-test/tests/session-host-native-windows-claude-held-context-inventory.test.js
       - name: Native Windows Claude held attach coordinator (inert)
         # #912: the real runner, route store, and bounded reader exercise an
-        # owned synthetic observation up to the private selector handoff.
-        # Trusted System32 Windows PowerShell 5.1; no attach client or ConPTY
-        # starts, and no provider, credential, daemon, or network is used.
+        # owned synthetic observation up to the private selector handoff; the
+        # refusal-only entry starts nothing, and the explicit internal bridge
+        # cases hand the issued grant to the private ConPTY adapter for one
+        # owned synthetic held client. Trusted System32 Windows PowerShell 5.1;
+        # no provider, credential, daemon, network, or product caller is used.
         timeout-minutes: 10
         run: node --test dist-test/tests/session-host-native-windows-claude-held-attach-coordinator.test.js
       - name: Native Windows Claude held attach ConPTY (inert)

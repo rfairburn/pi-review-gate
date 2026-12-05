@@ -97,6 +97,14 @@ dates.
   suppresses its event, fragmented Unicode selector echoes that must not reach
   the terminal, and detach that stops only the owned client. The managed host
   still does not dispatch this attach path.
+- **Windows Claude saved-slot attach composition (Refs #912):** An internal,
+  test-only entry runs the existing saved-slot checks and passes the issued
+  one-use grant to the private attach adapter. Its native tests show the
+  synthetic client resuming inside the original five-second window and
+  detaching. An owner change or cancellation before the grant resumes nothing.
+  The owner check now runs in the same step that writes the grant, so an owner
+  change resumes nothing even without a cancellation. The existing entry still refuses, and the managed host still does not
+  dispatch this attach path.
 
 ## [0.1.0-dev.379]
 

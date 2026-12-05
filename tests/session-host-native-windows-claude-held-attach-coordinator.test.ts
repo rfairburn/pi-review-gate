@@ -21,6 +21,16 @@
  * build, provider account, credential, network, daemon, terminal, or
  * configuration outside the owned root is used.
  *
+ * Bridge cases (`startWindowsClaudeHeldAttachBridge`, the explicit internal
+ * entry that no product module imports) run the SAME chain over the same
+ * owned fixture (its second image is the attach-mode synthetic client,
+ * `syntheticClaudeAttachImage`) and then hand the original issued grant to
+ * the real private ConPTY adapter: the exact held client resumes inside the
+ * original freshness and detaches, or — when the owner changes or the caller
+ * aborts after the bridge started and before the grant — nothing resumes and
+ * the adapter's verified settlement is the outcome. Exact VT and selector
+ * privacy at the terminal are covered by the separate ConPTY adapter suite.
+ *
  * Windows acceptance job command:
  *   node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-windows-claude-held-attach-coordinator.test.js
  */
@@ -45,19 +55,26 @@ import {
   type WindowsClaudeHeldContextInventoryObservation,
 } from "../src/session-host/native-windows-claude-daemon-inventory";
 import {
+  WINDOWS_CLAUDE_HELD_ATTACH_COORDINATOR_MAX_ROUTE_READS,
   WINDOWS_CLAUDE_HELD_ATTACH_COORDINATOR_MIN_STARTUP_MS,
   attemptWindowsClaudeHeldAttachClient,
+  startWindowsClaudeHeldAttachBridge,
+  windowsClaudeHeldAttachBridgeLifecycle,
+  windowsClaudeHeldAttachCoordinatorRouteReadsIssued,
   type WindowsClaudeHeldAttachAttemptInput,
   type WindowsClaudeHeldAttachAttemptResult,
+  type WindowsClaudeHeldAttachBridgeOutcome,
+  type WindowsClaudeHeldAttachBridgeResult,
 } from "../src/session-host/native-windows-claude-held-attach-coordinator";
 import { windowsNativeClaudeAttachSelectorFreshUntil } from "../src/session-host/native-windows-claude-attach-selector-commitment";
+import { WINDOWS_CLAUDE_HELD_ATTACH_CONPTY_PRE_READY_MAX } from "../src/session-host/native-windows-claude-held-attach-conpty";
 import { createWindowsClaudeHeldContextRunner } from "../src/session-host/native-windows-claude-held-context-runner";
 import { resolveWindowsClaudePowerShell } from "../src/session-host/native-windows-claude-host-composition";
 import { proveWindowsNativeMcpAncestry } from "../src/session-host/native-mcp-relay";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import { windowsClaudeTargetAncestors } from "../src/session-host/native-windows-claude-version-probe";
-import { syntheticClaudeImage } from "./native-windows-claude-synthetic-image";
+import { SYNTHETIC_CLAUDE_ATTACH_BANNER, syntheticClaudeAttachImage, syntheticClaudeImage } from "./native-windows-claude-synthetic-image";
 
 const IS_WINDOWS = process.platform === "win32";
 const native = { skip: IS_WINDOWS ? false : "native held attach requires a Windows host; a POSIX skip is not Windows evidence" };
@@ -172,6 +189,115 @@ test("refusals before the mint: a hand-built observation, an aborted signal, or 
   }
 });
 
+test("bridge admission: unknown keys (an owner, progress hook, grant, or selector), a bad terminal size, or the attempt's own malformed input are refused before any read or mint", async () => {
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ["caller owner callback", { owner: () => "grant" }],
+    ["caller progress hook", { onProgress: () => undefined }],
+    ["caller grant", { grant: {} }],
+    ["caller selector", { selector: SHORT }],
+    ["caller helper environment", { helperEnvironment: { SystemRoot: "C:\\Windows" } }],
+    ["columns out of range", { cols: 501, rows: 30 }],
+    ["columns without rows", { cols: 80 }],
+    ["fractional rows", { cols: 80, rows: 24.5 }],
+    ["string size", { cols: "80", rows: "24" }],
+    ["caller route fallback", { route: { seedPath: "C:\\s", fallback: "store" } }],
+    ["no generation", { expected: { bootstrapGeneration: "", config: { basis: "config-dir", dir: "C:\\c" } } }],
+  ];
+  for (const [label, overrides] of cases) {
+    let vetoes = 0;
+    const input = { ...shapedInput(overrides), isCurrent: () => { vetoes += 1; return true; } };
+    const result = await startWindowsClaudeHeldAttachBridge(input as never);
+    assert.deepEqual(result, { status: "refused", reason: "invalid-input", spent: false }, label);
+    assert.equal(vetoes, 0, `${label}: refused before the owner veto`);
+  }
+  assert.deepEqual(await startWindowsClaudeHeldAttachBridge(null as never), { status: "refused", reason: "invalid-input", spent: false });
+  const hostile = shapedInput();
+  Object.defineProperty(hostile, "target", { enumerable: true, get() { throw new Error("hostile"); } });
+  assert.deepEqual(await startWindowsClaudeHeldAttachBridge(hostile), { status: "refused", reason: "invalid-input", spent: false });
+  if (!IS_WINDOWS) {
+    // Off Windows the shared gate refuses a well-shaped request before anything runs (not Windows evidence).
+    assert.deepEqual(await startWindowsClaudeHeldAttachBridge({ ...shapedInput(), cols: 80, rows: 24 }), { status: "refused", reason: "unsupported-platform", spent: false });
+  }
+});
+
+/** A stand-in adapter bridge reproducing the adapter's readiness sequence: resolve `ready`, then drain pre-ready output one microtask later. */
+function fakeAdapterBridge() {
+  const listeners = new Set<(data: string) => void>();
+  let kills = 0;
+  let resolveReady!: (value: unknown) => void;
+  let resolveSettled!: (value: unknown) => void;
+  const ready = new Promise((resolve) => { resolveReady = resolve; });
+  const settled = new Promise((resolve) => { resolveSettled = resolve; });
+  const pty = {
+    pid: 4242, cols: 80, rows: 24, pendingTerminalBytes: 0, settled,
+    onData(listener: (data: string) => void) { listeners.add(listener); return { dispose: () => { listeners.delete(listener); } }; },
+    onExit() { return { dispose: () => undefined }; },
+    write() { /* unused */ }, resize() { /* unused */ }, pause() { /* unused */ }, resume() { /* unused */ },
+    kill() { kills += 1; },
+  };
+  const emit = (text: string): void => { for (const listener of [...listeners]) listener(text); };
+  return {
+    bridge: { ready, settled } as never,
+    emit,
+    kills: () => kills,
+    becomeReady(preReady: readonly string[]): void {
+      resolveReady({ kind: "resumed", launch: { clientPid: "4242", clientCreation: "1", wrapperPid: "1", terminalPeerPid: "1", resumedCounterMs: 1, deadlineCounterMs: 2, sinceSpawnMs: 1 }, pty });
+      queueMicrotask(() => { for (const text of preReady) emit(text); });
+    },
+    settle(kind: string, resumed: string): void {
+      resolveSettled({ kind, stage: "settled", facts: { resumed }, timing: {}, decision: "grant", grantSent: true, ready: true, detachSent: true, locatorSent: true });
+    },
+  };
+}
+
+const tick = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve); });
+
+test("bridge PTY: output the adapter drains right after readiness reaches a caller subscribing immediately after `await ready`, in order; an unclaimed overflow fails closed", async () => {
+  // Control: a plain readiness hop subscribes after the adapter's drain and loses the startup output.
+  const control = fakeAdapterBridge();
+  const hop = (control.bridge as { ready: Promise<{ pty: { onData(l: (d: string) => void): unknown } }> }).ready.then((value) => value);
+  control.becomeReady(["BANNER\r\n"]);
+  const lost: string[] = [];
+  (await hop).pty.onData((data) => { lost.push(data); });
+  await tick();
+  assert.deepEqual(lost, [], "the hazard is real: a hop past the drain misses startup output");
+
+  const fake = fakeAdapterBridge();
+  const lifecycle = windowsClaudeHeldAttachBridgeLifecycle(fake.bridge);
+  fake.becomeReady(["BANNER\r\n", "PROMPT> "]);
+  const ready = await lifecycle.ready;
+  assert.equal(ready.kind, "resumed");
+  if (ready.kind !== "resumed") return;
+  assert.equal("pid" in ready.pty, false);
+  const first: string[] = [];
+  ready.pty.onData((data) => { first.push(data); });
+  await tick();
+  assert.deepEqual(first, ["BANNER\r\n", "PROMPT> "], "startup output handed to the first listener, in order");
+  const second: string[] = [];
+  ready.pty.onData((data) => { second.push(data); });
+  fake.emit("LIVE");
+  assert.deepEqual(first, ["BANNER\r\n", "PROMPT> ", "LIVE"]);
+  assert.deepEqual(second, ["LIVE"], "later listeners get live output only");
+  fake.settle("detached", "1");
+  assert.deepEqual(await lifecycle.settled, { kind: "detached", decision: "grant", resumed: true });
+  assert.deepEqual(await ready.pty.settled, { kind: "detached", decision: "grant", resumed: true });
+  assert.equal(fake.kills(), 0);
+
+  // More than the adapter's own pre-ready bound with no listener: dropped, nothing delivered, exact detach once.
+  const flood = fakeAdapterBridge();
+  const floodLifecycle = windowsClaudeHeldAttachBridgeLifecycle(flood.bridge);
+  flood.becomeReady(["x".repeat(WINDOWS_CLAUDE_HELD_ATTACH_CONPTY_PRE_READY_MAX), "y"]);
+  const floodReady = await floodLifecycle.ready;
+  await tick();
+  assert.equal(flood.kills(), 1);
+  if (floodReady.kind !== "resumed") return assert.fail("resumed");
+  const flooded: string[] = [];
+  floodReady.pty.onData((data) => { flooded.push(data); });
+  flood.emit("after");
+  assert.deepEqual(flooded, []);
+  assert.equal(flood.kills(), 1);
+});
+
 test("inert: no product module imports the coordinator, and it has no launch, process, terminal, file, or publication API", () => {
   const root = join(__dirname, "..", "..", "src");
   const name = "native-windows-claude-held-attach-coordinator.ts";
@@ -181,16 +307,31 @@ test("inert: no product module imports the coordinator, and it has no launch, pr
       const path = join(dir, entry.name);
       if (entry.isDirectory()) { walk(path); continue; }
       if (!entry.name.endsWith(".ts") || entry.name === name) continue;
-      if (/native-windows-claude-held-attach-coordinator|attemptWindowsClaudeHeldAttachClient/u.test(readFileSync(path, "utf8"))) offenders.push(path);
+      if (/native-windows-claude-held-attach-coordinator|attemptWindowsClaudeHeldAttachClient|startWindowsClaudeHeldAttachBridge/u.test(readFileSync(path, "utf8"))) offenders.push(path);
     }
   };
   walk(root);
   assert.deepEqual(offenders, []);
   const code = readFileSync(join(root, "session-host", name), "utf8")
     .replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
-  // Never dispatched: the launch boundary's start is not even imported, and no
-  // spawn, terminal, or pseudoconsole surface exists here.
-  assert.doesNotMatch(code, /startWindowsClaudeHeldAttachClient|spawnPty|node-pty|child_process|node:fs|\.write\(|process\.kill|\.kill\(/u);
+  // One shared implementation: both entries run the same preparation, and only
+  // the explicit bridge entry hands the grant to the private ConPTY adapter,
+  // exactly once, with no other launch surface and no progress hook.
+  assert.equal([...code.matchAll(/await prepareHeldAttach\(/gu)].length, 2);
+  assert.equal([...code.matchAll(/startWindowsClaudeHeldAttachConpty\(/gu)].length, 1);
+  assert.equal([...code.matchAll(/grant: prepared\.grant/gu)].length, 1);
+  assert.doesNotMatch(code, /claimWindowsClaudeAttachClientAttemptGrant|onProgress/u);
+  assert.equal(WINDOWS_CLAUDE_HELD_ATTACH_COORDINATOR_MAX_ROUTE_READS, 2);
+  // The only terminal writes are the exact PTY delegations to the adapter's own
+  // client PTY (input, and the exact detach for the caller and for a startup
+  // handoff overflow); no spawn, terminal, or pseudoconsole surface exists here.
+  const delegations = /\bpty\.(?:write\(data\)|kill\(\))/gu;
+  assert.equal([...code.matchAll(delegations)].length, 3);
+  // One reader call site, and every read it issues is counted.
+  assert.match(code, /routeReadsIssued \+= 1;\s+const read = await readNativeClaudeAttachRouteWindowsBounded\(/u);
+  assert.doesNotMatch(code.replace(delegations, ""), /startWindowsClaudeHeldAttachClient|spawnPty|node-pty|child_process|node:fs|\.write\(|process\.kill|\.kill\(/u);
+  // No host, launch, instance, or callback code is reachable from here.
+  assert.doesNotMatch(code, /from "\.\.?\/(?:[^"]*\/)?(?:main|instances|native-cli-launch|index)"|callback/u);
   assert.doesNotMatch(code, /writeNativeClaudeAttachRoute|createNativeClaudeAttachSeed|readNativeClaudeAttachRouteForLaunch|observeWindowsNativeClaudeHeldContextInventory|lstat|realpath|statSync/u);
   // The bounded reader is the only route source, its helper environment comes
   // from the reviewed builder over the host environment, and the reviewed
@@ -199,8 +340,9 @@ test("inert: no product module imports the coordinator, and it has no launch, pr
   assert.match(code, /buildWindowsClaudeCustodySupervisorEnvironment\(process\.env, process\.env\.USERPROFILE\)/u);
   assert.equal([...code.matchAll(/buildWindowsClaudePrivateAttachContextSource\(spec\)/gu)].length, 1);
   assert.doesNotMatch(code, /buildWindowsClaudeHeldAttachClientLaunch|startWindowsConptyInteractiveBridge/u);
-  // The only outcome is a closed refusal; no result ever names the selector.
+  // Every outcome is a closed refusal or the bridge's typed lifecycle; no result names the selector.
   assert.doesNotMatch(code, /status: "(?:started|spawn-uncertain)"/u);
+  assert.equal([...code.matchAll(/\{ status: "bridged"/gu)].length, 1);
 });
 
 /* --------------------------------------------------------------- native */
@@ -233,6 +375,8 @@ function provenParent(): string {
 interface ChainFixture {
   readonly root: string;
   readonly exe: string;
+  /** The attach-mode synthetic client (same version and inventory output), used only by the bridge cases. */
+  readonly attachExe: string;
   readonly workspace: string;
   readonly configDir: string;
   readonly otherConfigDir: string;
@@ -286,13 +430,15 @@ async function makeChainFixture(): Promise<ChainFixture> {
   };
   const exe = join(bin, "fixture.exe");
   writeFileSync(exe, syntheticClaudeImage(VERSION_STDOUT, `${JSON.stringify([row], null, 2)}\n`));
+  const attachExe = join(bin, "fixture-attach.exe");
+  writeFileSync(attachExe, syntheticClaudeAttachImage(VERSION_STDOUT, `${JSON.stringify([row], null, 2)}\n`));
   const stateRoot = join(root, "session-host");
   assert.deepEqual(creator!.createPrivateStateDirectory(stateRoot), { outcome: "created-protected" });
   const seed = await createdSeed(stateRoot);
   const otherSeed = await createdSeed(stateRoot);
   await publish(stateRoot, seed, routeInput(workspace, SLOT), 1);
   await publish(stateRoot, otherSeed, routeInput(workspace, "slot-2"), 1);
-  return { root, exe, workspace, configDir, otherConfigDir, mutableConfigDir, stateRoot, seed, otherSeed };
+  return { root, exe, attachExe, workspace, configDir, otherConfigDir, mutableConfigDir, stateRoot, seed, otherSeed };
 }
 
 async function createdSeed(stateRoot: string): Promise<NativeClaudeAttachSeed> {
@@ -340,17 +486,17 @@ function nativeSourceEnv(): Record<string, string> {
 const runners = new Map<string, ReturnType<typeof createWindowsClaudeHeldContextRunner>>();
 
 /** One genuine native held-workspace observation of the fixture, through the reviewed runner. */
-async function observe(fixture: ChainFixture, configDir = fixture.configDir): Promise<{ readonly observation: WindowsClaudeHeldContextInventoryObservation; readonly freshUntil: number }> {
+async function observe(fixture: ChainFixture, configDir = fixture.configDir, exe = fixture.exe): Promise<{ readonly observation: WindowsClaudeHeldContextInventoryObservation; readonly freshUntil: number }> {
   const powershellPath = resolveWindowsClaudePowerShell()!;
   let runner = runners.get(powershellPath);
   if (runner === undefined) {
     runner = createWindowsClaudeHeldContextRunner({ powershellPath });
     runners.set(powershellPath, runner);
   }
-  const stats = lstatSync(fixture.exe, { bigint: true });
-  assert.ok(windowsClaudeTargetAncestors(fixture.exe) !== null);
+  const stats = lstatSync(exe, { bigint: true });
+  assert.ok(windowsClaudeTargetAncestors(exe) !== null);
   const observation = await observeWindowsNativeClaudeHeldContextInventory({
-    file: fixture.exe,
+    file: exe,
     identity: { dev: stats.dev, ino: stats.ino, size: stats.size, mtimeNs: stats.mtimeNs, ctimeNs: stats.ctimeNs },
     // A fake credential beside the selection never reaches the target.
     env: { ...nativeSourceEnv(), CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_API_KEY: "sk-ant-fixture-never-forwarded" },
@@ -470,7 +616,8 @@ test("native: wrong UUID, slot, route, generation, or configuration, a changed o
       overrides: (h) => ({ target: { ...h.input().target, slotId: "slot-2" } }),
     },
     {
-      label: "another launch's saved route", reason: "route-mismatch", spent: false,
+      // The bounded reader takes its launch from the seed's name: another launch's seed is refused before any read.
+      label: "another launch's saved route", reason: "route-mismatch", spent: false, noRead: true,
       overrides: () => ({ route: { seedPath: seedPath(fixture, fixture.otherSeed) } }),
     },
     {
@@ -511,12 +658,275 @@ test("native: wrong UUID, slot, route, generation, or configuration, a changed o
     const h = harness(fixture, observation, entry.veto === undefined ? undefined : (call) => entry.veto!(call, freshUntil, controller));
     entry.before?.(freshUntil);
     const started = performance.now();
+    const readsBefore = windowsClaudeHeldAttachCoordinatorRouteReadsIssued();
     const result = await attemptWindowsClaudeHeldAttachClient(h.input(entry.overrides?.(h, controller) ?? {}));
     const elapsed = performance.now() - started;
     assertRefused(result, entry.reason, entry.spent, entry.label);
-    if (entry.noRead) t.diagnostic(`${entry.label}: ${ms(elapsed)}`);
+    if (entry.noRead) {
+      assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued(), readsBefore, `${entry.label}: no protected route read`);
+      t.diagnostic(`${entry.label}: ${ms(elapsed)}`);
+    }
     if (entry.lastVeto !== undefined) assert.equal(h.events.at(-1), `current-${entry.lastVeto}`, `${entry.label}: stopped at veto ${entry.lastVeto}`);
   }
   // No route was republished and no configuration written by any refusal.
+  assert.equal(readFileSync(join(fixture.configDir, ".claude.json"), "utf8"), "{\"fixture\":true}\n");
+});
+
+/* -------------------------------------------------- native: explicit bridge */
+
+const COLS = 300;
+const ROWS = 30;
+
+/** Plain text of VT output (CSI, OSC, and other escapes removed). */
+function plain(text: string): string {
+  return text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/gu, "")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/gu, "")
+    .replace(/\u001b[@-_]/gu, "");
+}
+
+async function waitFor(check: () => boolean, limitMs: number, label: string): Promise<void> {
+  const end = performance.now() + limitMs;
+  while (!check()) {
+    if (performance.now() >= end) assert.fail(`${label}: not reached within ${limitMs} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function assertNoSelector(label: string, ...values: unknown[]): void {
+  for (const value of values) assert.ok(!(typeof value === "string" ? value : JSON.stringify(value)).includes(SHORT), `${label}: no selector`);
+}
+
+/** A started bridge always detaches (if resumed) and settles before the shared fixture is removed. */
+function settleBridge(t: { after(fn: () => Promise<void>): void }, result: WindowsClaudeHeldAttachBridgeResult): void {
+  if (result.status !== "bridged") return;
+  t.after(async () => {
+    const ready = await result.ready;
+    if (ready.kind === "resumed") ready.pty.kill();
+    await result.settled;
+  });
+}
+
+test("native bridge: the exact saved route and the original issued grant resume the exact held client inside the original freshness, then detach exactly with no replay", native, async (t) => {
+  const fixture = await chainFixture();
+  const { observation, freshUntil } = await observe(fixture, fixture.configDir, fixture.attachExe);
+  const observedAt = performance.now();
+  const h = harness(fixture, observation);
+  const readsBefore = windowsClaudeHeldAttachCoordinatorRouteReadsIssued();
+  const result = await startWindowsClaudeHeldAttachBridge({ ...h.input(), cols: COLS, rows: ROWS });
+  settleBridge(t, result);
+  const bridgedAt = performance.now();
+  // Exactly two real bounded route reads (mint and commit) for the observation.
+  assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, 2, "route reads to the handoff");
+  assert.equal(result.status, "bridged", JSON.stringify(result));
+  if (result.status !== "bridged") return;
+  // Only the typed lifecycle: no grant, selector, route, path, or receipt field.
+  assert.deepEqual(Object.keys(result).sort(), ["ready", "settled", "spent", "status"]);
+  // No replay or duplicate while the bridge runs (window still open): the observation's one commitment is spent
+  // for both entries, refused before any route read.
+  const again = harness(fixture, observation);
+  assertRefused(await startWindowsClaudeHeldAttachBridge(again.input()) as WindowsClaudeHeldAttachAttemptResult, "already-minted", true, "bridge replay");
+  assertRefused(await attemptWindowsClaudeHeldAttachClient(again.input()), "already-minted", true, "attempt replay");
+  assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, 2, "replays issued no read");
+  const ready = await result.ready;
+  const resumedAt = performance.now();
+  if (ready.kind !== "resumed") return assert.fail(`not resumed: ${JSON.stringify(ready.outcome)}; events ${h.events.join(",")}`);
+  // The four shared vetoes, then exactly ONE final decision for the suspended client, inside the original freshness.
+  assert.deepEqual(h.events, ["current-1", "current-2", "current-3", "current-4", "current-5"]);
+  assert.ok(h.times[4]! < freshUntil, "the final owner decision ran before the original freshness instant");
+  // `resumed` is reported only from the reconciled native resume strictly before the ORIGINAL freshness cutoff.
+  // The exact PTY: no process id, no native receipt.
+  assert.equal("pid" in ready.pty, false);
+  assert.deepEqual(Object.keys(ready.pty).sort(), ["cols", "kill", "onData", "onExit", "pause", "pendingTerminalBytes", "resize", "resume", "rows", "settled", "write"]);
+  assert.equal(ready.pty.cols, COLS);
+  assert.equal(ready.pty.rows, ROWS);
+  let output = "";
+  ready.pty.onData((data) => { output += data; });
+  const exits: number[] = [];
+  ready.pty.onExit(({ exitCode }) => { exits.push(exitCode); });
+  await waitFor(() => plain(output).includes("READY"), 10_000, "client banner");
+  const text = plain(output);
+  assert.ok(text.includes(SYNTHETIC_CLAUDE_ATTACH_BANNER), "the held synthetic client's banner");
+  assert.ok(text.includes(`CWD=${fixture.workspace}`), `exact held workspace: ${JSON.stringify(text)}`);
+  ready.pty.kill();
+  const outcome: WindowsClaudeHeldAttachBridgeOutcome = await result.settled;
+  assert.deepEqual(outcome, { kind: "detached", decision: "grant", resumed: true });
+  assert.deepEqual(await ready.pty.settled, outcome);
+  assert.deepEqual(exits, [0]);
+  assertNoSelector("bridge", result, ready, outcome, output);
+  t.diagnostic(`observation→bridge started ${ms(bridgedAt - observedAt)} (two bounded route reads, mint, commit, checks); `
+    + `observation→resumed ${ms(resumedAt - observedAt)}; resumed ${ms(freshUntil - resumedAt)} before the original freshness instant `
+    + `(issue→resumed ${ms(resumedAt - (freshUntil - 5_000))} of 5000 ms)`);
+  // Once the original freshness instant has passed, a later attempt is refused before any read (no rearm).
+  await waitFor(() => performance.now() > freshUntil, 6_000, "original freshness instant");
+  assertRefused(await startWindowsClaudeHeldAttachBridge(harness(fixture, observation).input()) as WindowsClaudeHeldAttachAttemptResult, "stale", false, "late attempt");
+  assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, 2, "two route reads in total for the observation");
+  assert.equal(h.events.length, 5, "the settled bridge never asked its owner again");
+  assert.equal(readFileSync(join(fixture.configDir, ".claude.json"), "utf8"), "{\"fixture\":true}\n");
+});
+
+test("native bridge: an owner change or an abort after the bridge started and before the grant resumes nothing and settles", native, async (t) => {
+  const fixture = await chainFixture();
+  const cases: Array<{
+    readonly label: string;
+    readonly veto?: (call: number, controller: AbortController) => boolean;
+    /** Abort right after the bridge started (before the helper can report a suspended client). */
+    readonly abortOnStart?: boolean;
+    readonly outcome: WindowsClaudeHeldAttachBridgeOutcome;
+    readonly lastVeto: number;
+  }> = [
+    {
+      label: "owner changed at the suspended client's final decision", lastVeto: 5,
+      veto: (call) => call < 5,
+      outcome: { kind: "vetoed", decision: "veto", resumed: false },
+    },
+    {
+      label: "owner predicate answers asynchronously (not the synchronous contract)", lastVeto: 5,
+      veto: (call) => (call < 5 ? true : Promise.resolve(true) as unknown as boolean),
+      outcome: { kind: "vetoed", decision: "veto", resumed: false },
+    },
+    {
+      // A rejected Promise is a veto; its rejection is handled, so the owned client still reaches verified settlement.
+      label: "owner predicate returns a rejected Promise", lastVeto: 5,
+      veto: (call) => (call < 5 ? true : Promise.reject(new Error("owner lookup failed")) as unknown as boolean),
+      outcome: { kind: "vetoed", decision: "veto", resumed: false },
+    },
+    {
+      label: "the final decision aborts and answers true", lastVeto: 5,
+      veto: (call, controller) => { if (call === 5) controller.abort(); return true; },
+      outcome: { kind: "cancelled", decision: "cancelled", resumed: false },
+    },
+    {
+      // The helper stops before it creates any client: a verified `not-created` settlement, never a resume.
+      label: "aborted after the bridge started, before any client report", lastVeto: 4, abortOnStart: true,
+      outcome: { kind: "not-created", decision: "cancelled", resumed: false },
+    },
+  ];
+  for (const entry of cases) {
+    const { observation } = await observe(fixture, fixture.configDir, fixture.attachExe);
+    const controller = new AbortController();
+    const h = harness(fixture, observation, entry.veto === undefined ? undefined : (call) => entry.veto!(call, controller));
+    const readsBefore = windowsClaudeHeldAttachCoordinatorRouteReadsIssued();
+    const result = await startWindowsClaudeHeldAttachBridge({ ...h.input({ signal: controller.signal }), cols: COLS, rows: ROWS });
+    settleBridge(t, result);
+    if (entry.abortOnStart === true) controller.abort();
+    assert.equal(result.status, "bridged", `${entry.label}: ${JSON.stringify(result)}`);
+    if (result.status !== "bridged") continue;
+    // The grant went to the adapter once: while it runs, the observation cannot be bridged again.
+    assertRefused(await startWindowsClaudeHeldAttachBridge(harness(fixture, observation).input()) as WindowsClaudeHeldAttachAttemptResult, "already-minted", true, `${entry.label}: replay`);
+    const ready = await result.ready;
+    assert.equal(ready.kind, "unavailable", `${entry.label}: nothing resumed`);
+    // The adapter classifies `vetoed`, `cancelled`, and `not-created` only with zero resume (or a proven one) AND verified
+    // settlement (jobs witnessed empty, pipes, pseudoconsole, and handles closed); anything else is unsettled.
+    const outcome = await result.settled;
+    assert.deepEqual(outcome, entry.outcome, entry.label);
+    if (ready.kind === "unavailable") assert.deepEqual(ready.outcome, entry.outcome, `${entry.label}: ready outcome`);
+    assert.equal(h.events.at(-1), `current-${entry.lastVeto}`, `${entry.label}: stopped at veto ${entry.lastVeto}`);
+    assert.equal(h.events.length, entry.lastVeto, `${entry.label}: no further owner decision`);
+    assertNoSelector(entry.label, result, ready, outcome);
+    assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, 2, `${entry.label}: two route reads`);
+  }
+  assert.equal(readFileSync(join(fixture.configDir, ".claude.json"), "utf8"), "{\"fixture\":true}\n");
+});
+
+test("native bridge: an exact mismatch, a spent startup window, or an owner change before the handoff is refused before the adapter starts, and the refusal-only entry is unchanged", native, async (t) => {
+  const fixture = await chainFixture();
+  const cases: Array<{
+    readonly label: string;
+    readonly reason: string;
+    readonly spent: boolean;
+    readonly veto?: (call: number, freshUntil: number) => boolean;
+    readonly overrides?: (h: AttemptHarness) => Partial<WindowsClaudeHeldAttachAttemptInput>;
+    readonly lastVeto?: number;
+    /** Real bounded route reads this refusal issued. */
+    readonly reads: number;
+  }> = [
+    {
+      label: "another launch's saved route", reason: "route-mismatch", spent: false, reads: 0,
+      overrides: () => ({ route: { seedPath: seedPath(fixture, fixture.otherSeed) } }),
+    },
+    {
+      label: "wrong slot", reason: "route-mismatch", spent: false, reads: 1,
+      overrides: (h) => ({ target: { ...h.input().target, slotId: "slot-2" } }),
+    },
+    {
+      label: "wrong route generation", reason: "generation-mismatch", spent: true, reads: 2,
+      overrides: (h) => ({ expected: { ...h.input().expected, bootstrapGeneration: OTHER_GENERATION } }),
+    },
+    {
+      label: "wrong configuration", reason: "config-mismatch", spent: true, reads: 2,
+      overrides: (h) => ({ expected: { ...h.input().expected, config: { basis: "config-dir", dir: fixture.otherConfigDir } } }),
+    },
+    {
+      label: "startup window spent after the commit", reason: "budget", spent: true, lastVeto: 3, reads: 2,
+      veto: (call, freshUntil) => { if (call === 3) blockUntil(freshUntil - WINDOWS_CLAUDE_HELD_ATTACH_COORDINATOR_MIN_STARTUP_MS + 50); return true; },
+    },
+    { label: "owner changed at the shared final veto", reason: "owner-changed", spent: true, veto: (call) => call < 4, lastVeto: 4, reads: 2 },
+  ];
+  for (const entry of cases) {
+    const { observation, freshUntil } = await observe(fixture, fixture.configDir, fixture.attachExe);
+    const h = harness(fixture, observation, entry.veto === undefined ? undefined : (call) => entry.veto!(call, freshUntil));
+    const readsBefore = windowsClaudeHeldAttachCoordinatorRouteReadsIssued();
+    const result = await startWindowsClaudeHeldAttachBridge({ ...h.input(entry.overrides?.(h) ?? {}), cols: COLS, rows: ROWS });
+    settleBridge(t, result);
+    // A refusal is the closed literal alone: no ready, settled, or PTY exists, so nothing was started.
+    assertRefused(result as WindowsClaudeHeldAttachAttemptResult, entry.reason, entry.spent, entry.label);
+    assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, entry.reads, `${entry.label}: route reads`);
+    if (entry.lastVeto !== undefined) assert.equal(h.events.at(-1), `current-${entry.lastVeto}`, `${entry.label}: stopped at veto ${entry.lastVeto}`);
+    assert.ok(!h.events.includes("current-5"), `${entry.label}: no final client decision`);
+  }
+  // The refusal-only entry still refuses at the handoff for the attach-mode image, and its grant can never be
+  // bridged afterwards (no second commitment, no duplicate dispatch through the other entry).
+  const { observation } = await observe(fixture, fixture.configDir, fixture.attachExe);
+  const h = harness(fixture, observation);
+  assertRefused(await attemptWindowsClaudeHeldAttachClient(h.input()), "selector-transport-unavailable", true, "refusal-only entry");
+  assert.deepEqual(h.events, ["current-1", "current-2", "current-3", "current-4"]);
+  const afterRefusal = await startWindowsClaudeHeldAttachBridge(harness(fixture, observation).input());
+  settleBridge(t, afterRefusal);
+  assertRefused(afterRefusal as WindowsClaudeHeldAttachAttemptResult, "already-minted", true, "bridge after the refusal-only entry");
+  assert.equal(readFileSync(join(fixture.configDir, ".claude.json"), "utf8"), "{\"fixture\":true}\n");
+});
+
+test("native bridge: overlapping attempts on one observation through both entries cost exactly two route reads, and only one reaches the handoff", native, async (t) => {
+  const fixture = await chainFixture();
+  // Bridge first: the overlapping refusal-only attempt is refused before any owner veto or read.
+  {
+    const { observation } = await observe(fixture, fixture.configDir, fixture.attachExe);
+    const bridgeOwner = harness(fixture, observation);
+    const attemptOwner = harness(fixture, observation);
+    const readsBefore = windowsClaudeHeldAttachCoordinatorRouteReadsIssued();
+    const [bridged, attempted] = await Promise.all([
+      startWindowsClaudeHeldAttachBridge({ ...bridgeOwner.input(), cols: COLS, rows: ROWS }),
+      attemptWindowsClaudeHeldAttachClient(attemptOwner.input()),
+    ]);
+    settleBridge(t, bridged);
+    assertRefused(attempted, "in-flight", false, "overlapping refusal-only attempt");
+    assert.deepEqual(attemptOwner.events, [], "refused before its owner veto (and so before any read)");
+    assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, 2, "two route reads for both calls together");
+    assert.equal(bridged.status, "bridged", JSON.stringify(bridged));
+    if (bridged.status !== "bridged") return;
+    const ready = await bridged.ready;
+    if (ready.kind !== "resumed") return assert.fail(`not resumed: ${JSON.stringify(ready.outcome)}`);
+    assert.deepEqual(bridgeOwner.events, ["current-1", "current-2", "current-3", "current-4", "current-5"]);
+    ready.pty.kill();
+    assert.deepEqual(await bridged.settled, { kind: "detached", decision: "grant", resumed: true });
+    assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, 2, "still two route reads after settlement");
+  }
+  // Refusal-only attempt first: the overlapping bridge is refused without I/O and nothing is started.
+  {
+    const { observation } = await observe(fixture, fixture.configDir, fixture.attachExe);
+    const attemptOwner = harness(fixture, observation);
+    const bridgeOwner = harness(fixture, observation);
+    const readsBefore = windowsClaudeHeldAttachCoordinatorRouteReadsIssued();
+    const [attempted, bridged] = await Promise.all([
+      attemptWindowsClaudeHeldAttachClient(attemptOwner.input()),
+      startWindowsClaudeHeldAttachBridge({ ...bridgeOwner.input(), cols: COLS, rows: ROWS }),
+    ]);
+    settleBridge(t, bridged);
+    assertRefused(bridged as WindowsClaudeHeldAttachAttemptResult, "in-flight", false, "overlapping bridge");
+    assert.deepEqual(bridgeOwner.events, []);
+    assertRefused(attempted, "selector-transport-unavailable", true, "refusal-only attempt");
+    assert.equal(windowsClaudeHeldAttachCoordinatorRouteReadsIssued() - readsBefore, 2, "two route reads for both calls together");
+  }
   assert.equal(readFileSync(join(fixture.configDir, ".claude.json"), "utf8"), "{\"fixture\":true}\n");
 });

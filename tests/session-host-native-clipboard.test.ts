@@ -92,8 +92,25 @@ const MIN_CLIPBOARD_PI: readonly [number, number, number] = [1, 3, 0];
  * 1.6.1's), and the same `copySelection` / `copyTextToClipboard` selection frames. That
  * release's own changes — OSC 7577 program resume, the new `--agent-dir` flag, removal of
  * install telemetry, and the Windows `SIGBREAK` shutdown fix — touch none of these files.
+ *
+ * Pi 1.8.0 was vetted here from its own published tarball against 1.7.0:
+ * `clipboard-command.js` is byte-identical (SHA-256
+ * 0217e7833c895a814f714b50b82482603168f27fe46424d67f6b57aecbf38114), while
+ * `dist/utils/clipboard.js` now calls `isWSL(platform, env)`. The helper retains the
+ * existing `/proc/version` fallback and adds `WSL_INTEROP` detection. This leaves
+ * the `emitOsc52` → `copyToClipboard` producer pair and the
+ * `MAX_OSC52_ENCODED_LENGTH = 100_000` encoded OSC 52 bound unchanged. The matching
+ * `@earendil-works/pi-tui@1.8.0` peer ships a byte-identical `dist/tui-alt-screen.js`
+ * (7c3074e2f083e65664d50375c472aa5fa7df611356d937f8076cebdc8db8e303), and the 1.8.0
+ * bundle chunk still carries the same `emitOsc52` → `copyToClipboard` producer pair, the
+ * `_InteractiveMode` class alias with its `handleCopyCommand`, and the same
+ * `copySelection` / `copyTextToClipboard` selection frames. That chunk is not
+ * byte-identical to 1.7.0's — it also inlines the changed `SessionManager` implementation
+ * (including `getCustomSessionDir`). This gate's claim is therefore limited to the
+ * verified producer call chain, the encoded-size bound, and the stack frames it matches,
+ * not whole-chunk equivalence.
  */
-const VETTED_PRODUCER_RELEASES = new Set(["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0"]);
+const VETTED_PRODUCER_RELEASES = new Set(["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0"]);
 
 /**
  * A scratch Pi CLI package with its own resolvable `@earendil-works/pi-tui` peer, so
@@ -258,7 +275,7 @@ test("native producer provenance accepts actual native selection and Main copy p
     `Error\n    at async InteractiveMode.handleCopyCommand (${nativeFile}:40:10)`), true);
   assert.equal(isNativeClipboardOrigin(runtime, sites,
     `Error\n    at async _InteractiveMode.handleCopyCommand (${nativeFile}:40:10)`), true,
-    "the bundled Pi Main class alias, source-verified from 1.3.0 through 1.7.0, is accepted");
+    "the bundled Pi Main class alias, source-verified from 1.3.0 through 1.8.0, is accepted");
   const unbundled = selectionStack.replace(/TuiAltScreen.copyTextToClipboard \(.+?:30:10\)/,
     `TuiAltScreen.copyTextToClipboard (${pathToFileURL(join(runtime.tuiRoot!, "dist", "tui-alt-screen.js")).href}:30:10)`);
   assert.equal(isNativeClipboardOrigin(runtime, sites, unbundled), true);

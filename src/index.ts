@@ -51,6 +51,7 @@ import {
 } from "./tool-protection/coordinator";
 import { queueModelDelivery } from "./durable-delivery";
 import { replaceReviewGateState, sessionPersistenceIdentity, SessionStateCwdMismatchError, SessionStateStore } from "./session-state";
+import { prepareNativeSessionStorage } from "./native-session-storage";
 import {
   registerBackgroundShell,
   type BackgroundShellHost,
@@ -844,7 +845,11 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
     let restoredRevision: number | undefined;
     let damagedReviewRestart = false;
     if (stateStore) {
+      let preparingStorage = true;
       try {
+        await prepareNativeSessionStorage(context, stateStore.identity);
+        if (sessionEpoch !== restoreSessionEpoch) return;
+        preparingStorage = false;
         const restored = await stateStore.restore(currentCwd, state.checkpointScope);
         if (restored) {
           if (restored.reviewCutover === "damaged_checkpoint") {
@@ -906,7 +911,13 @@ export async function activate(pi: unknown, dependencies: ActivationDependencies
           await executionTools.restoreAssociations({ waveRoots: [], bundles: [], groupRoots: [] }, activityRestoreOptions, notifyRestore);
         }
       } catch (error) {
-        if (error instanceof SessionStateCwdMismatchError) {
+        if (preparingStorage) {
+          if (sessionEpoch !== restoreSessionEpoch) return;
+          const reason = safeRestoreFailureDiagnostic(error);
+          stateStore.markUnavailable(`session storage preparation failed: ${reason}`);
+          await sendNoticeUnlessItThrows(context ?? pi,
+            `review gate: Pi session storage could not be prepared (${reason}); review-gate persistence is disabled for this session. Check the native session directory and restart`);
+        } else if (error instanceof SessionStateCwdMismatchError) {
           await handleCwdMismatchRestore(context ?? pi, stateStore, error, currentCwd);
         } else {
           // Fail closed: never overwrite a sidecar that failed to restore.

@@ -209,8 +209,23 @@ const CLIPBOARD_COMMANDS = ["pbcopy", "xclip", "xsel", "wl-copy", "termux-clipbo
  * `bin.pi` as `dist/bundle/cli.js`. That release's OSC 7577 program-resume output is a new
  * unrelated OSC number: it is neither the capsule OSC nor OSC 52, so this proof's owned
  * interception and the surface's default deny both keep ignoring it.
+ * Pi 1.8.0 was audited the same way, from its own published tarball plus the matching
+ * `@earendil-works/pi-tui@1.8.0` tarball. `dist/utils/clipboard.js` now uses
+ * `isWSL(p, env)` for its WSL branch. The helper retains the existing `/proc/version`
+ * fallback, adds `WSL_INTEROP` detection, and now also supplies WSL detection for
+ * `dist/core/keybindings.js`. The `emitOsc52` → `copyToClipboard` pair, the
+ * 100,000-character encoded OSC 52 bound, and the `pbcopy`/`xclip`/`xsel`/`wl-copy
+ * -t text/plain`/`termux-clipboard-set` commands used by this proof are unchanged.
+ * `app.message.copy` still defaults to `ctrl+x`; the explicit copy gestures in this
+ * proof use the owned `keybindings.json` remap to `f6` (`ESC [ 17 ~`) to exercise
+ * the live native binding.
+ * `clipboard-command.js`, the matching `@earendil-works/pi-tui@1.8.0` peer's
+ * `dist/tui-alt-screen.js`, and the `bin.pi` bundle `dist/bundle/cli.js` are all
+ * byte-identical to 1.7.0's, so the `TuiAltScreen.copySelection` /
+ * `copyTextToClipboard` frames, the `_InteractiveMode.handleCopyCommand` alias, and the
+ * package-declared bundled executable stay as audited.
  */
-const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0"] as const;
+const AUDITED_PI_VERSIONS = ["1.3.0", "1.4.0", "1.5.0", "1.5.1", "1.5.2", "1.6.0", "1.6.1", "1.7.0", "1.8.0"] as const;
 
 /**
  * The exact public `@earendil-works/pi-tui` release this package declares for its

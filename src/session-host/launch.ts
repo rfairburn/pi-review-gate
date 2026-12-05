@@ -852,7 +852,7 @@ export interface NativeLaunchOptions {
  *   tool filters remain intact. Native arguments are forwarded byte-for-byte
  *   except `--scheduler`; native mode preserves an inherited scheduler value
  *   unless that flag explicitly enables it. Startup session-selection args and
- *   Pi 1.7.0's `--agent-dir` profile override (see
+ *   Pi's `--agent-dir` profile override (introduced in 1.7.0) (see
  *   scripts/session-host-startup-options.cjs) still reject before any
  *   filesystem mutation, while native `PI_CODING_AGENT_SESSION_DIR` remains
  *   available as ordinary shared Pi setup and `PI_CODING_AGENT_DIR` stays the
@@ -905,7 +905,7 @@ export function prepareNativeLaunch(options: NativeLaunchOptions): NativeLaunchD
   // parent startup preflight or later role/capability checks.
   const env = snapshotNativeEnvironment(options.env ?? process.env, platform);
 
-  // Reject parent startup session arguments and Pi 1.7.0's early `--agent-dir`
+  // Reject parent startup session arguments and Pi's early `--agent-dir`
   // profile override before any filesystem mutation, profile work, or bootstrap
   // injection. Saved-session selection remains an ordinary native Pi operation;
   // this host does not attach a child to a live conversation. Native setup may

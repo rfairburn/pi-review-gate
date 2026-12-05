@@ -16,7 +16,7 @@
  * exact pair I expect, written no earlier than my floor?" — and nothing else.
  *
  * Boundaries (fail closed):
- * - Exactly one file is opened, exactly once: no-follow and NON-BLOCKING, so
+ * - POSIX: exactly one file is opened, exactly once: no-follow and NON-BLOCKING, so
  *   a FIFO or device at the exact name cannot stall the open. The type
  *   (regular file) and the optional `expectIdentity` are checked on that same
  *   handle, and the bounded tail is read through it, so no second open or
@@ -48,6 +48,21 @@
  *   keys stay ordinary and never outrank a match.
  * - Any read failure, truncation, identity change, or invalid UTF-8 is false.
  *
+ * Native Windows (separate slice): Node cannot prove no-follow on Windows, so
+ * there the same question is answered from a window read by the exact native
+ * handle reader (./native-windows-claude-transcript-reader): every ancestor is
+ * held non-reparse without delete sharing, the exact leaf is positively an
+ * ordinary single-link NTFS/ReFS disk file whose handle-reported path is exactly
+ * the requested path, held with read-only sharing (refused while any writer
+ * holds it, and unwritable while read), and the bounded tail, its boundary
+ * byte, and the 128-bit identity and unchanged size/last-write rechecks all
+ * come from that one handle. The framing rules and
+ * the record decision below are unchanged. Node's numeric `dev`/`ino` cannot be
+ * mapped exactly onto that handle's identity, so a numeric `expectIdentity` is
+ * refused there; the Windows fence is `expectWindowsIdentity`, taken from a held
+ * handle by {@link proveClaudeTranscriptWindowsIdentity}. No trusted System32
+ * Windows PowerShell 5.1 or helper environment means no proof: false.
+ *
  * Privacy: record text never leaves this function; only a boolean returns.
  */
 
@@ -55,6 +70,18 @@ import { basename, isAbsolute } from "node:path";
 
 import { isNativeConversationId } from "./native-conversation";
 import { MAX_NATIVE_JSONL_WINDOW_BYTES, readNativeJsonlTail, type NativeJsonlFileIdentity } from "./native-jsonl-tail";
+import {
+  buildWindowsClaudeCustodySupervisorEnvironment,
+  resolveWindowsClaudePowerShell,
+} from "./native-windows-claude-host-composition";
+import {
+  createWindowsClaudeTranscriptReader,
+  windowsClaudeTranscriptRecords,
+  type WindowsClaudeTranscriptIdentity,
+  type WindowsClaudeTranscriptReader,
+} from "./native-windows-claude-transcript-reader";
+
+export type { WindowsClaudeTranscriptIdentity } from "./native-windows-claude-transcript-reader";
 
 /** The provider's record type for an Agents-view continuation. */
 export const CLAUDE_CONTINUED_IN_RECORD_TYPE = "continued-in";
@@ -68,8 +95,16 @@ export interface ClaudeConversationContinuationQuery {
   readonly toSessionId: string;
   /** Wall-clock epoch milliseconds floor (launch or current binding time). */
   readonly notBeforeMs: number;
-  /** When supplied, the opened file must still be this exact file. */
+  /**
+   * POSIX: when supplied, the opened file must still be this exact file.
+   * Refused on native Windows, where it cannot be mapped exactly.
+   */
   readonly expectIdentity?: NativeJsonlFileIdentity;
+  /**
+   * Native Windows: when supplied, the proved handle must still be this exact
+   * file (from {@link proveClaudeTranscriptWindowsIdentity}). Refused elsewhere.
+   */
+  readonly expectWindowsIdentity?: WindowsClaudeTranscriptIdentity;
   /**
    * Wall-clock epoch milliseconds "now" used to refuse future timestamps.
    * Defaults to `Date.now()` at the time the window was read; tests inject it.
@@ -219,6 +254,79 @@ function classify(text: string): RecordClass {
   return { kind: "continuation", record };
 }
 
+/** Optional seams; production omits them. */
+export interface ClaudeConversationContinuationDependencies {
+  /**
+   * Native Windows only: the exact handle reader. Default: the reader over the
+   * trusted System32 Windows PowerShell 5.1 and the allowlisted helper
+   * environment, resolved per call; none resolvable means false.
+   */
+  readonly windowsReader?: WindowsClaudeTranscriptReader;
+}
+
+/** The production Windows reader for this call, or undefined when no proof is possible. */
+function hostWindowsTranscriptReader(): WindowsClaudeTranscriptReader | undefined {
+  const powershellPath = resolveWindowsClaudePowerShell();
+  if (powershellPath === undefined) return undefined;
+  try {
+    return createWindowsClaudeTranscriptReader({
+      powershellPath,
+      helperEnvironment: () => buildWindowsClaudeCustodySupervisorEnvironment(process.env, process.env.USERPROFILE),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/** The exact transcript path named for `fromSessionId`, or null. */
+function admittedTranscriptPath(transcriptPath: unknown, fromSessionId: unknown): string | null {
+  if (!isNativeConversationId(fromSessionId)) return null;
+  if (typeof transcriptPath !== "string" || !isAbsolute(transcriptPath)) return null;
+  const expectedName = `${fromSessionId}.jsonl`;
+  if (!transcriptPath.endsWith(expectedName) || basename(transcriptPath) !== expectedName) return null;
+  return transcriptPath;
+}
+
+/**
+ * Native Windows: the bounded tail records read by the exact proved handle, or
+ * null. The reader returns nothing unless every handle proof held for the
+ * handle that read the bytes.
+ */
+async function readWindowsTranscriptTail(
+  path: string,
+  expectWindowsIdentity: WindowsClaudeTranscriptIdentity | undefined,
+  reader: WindowsClaudeTranscriptReader | undefined,
+): Promise<readonly string[] | null> {
+  if (reader === undefined) return null;
+  const result = await reader.read({ path, mode: "read", maxWindowBytes: MAX_NATIVE_JSONL_WINDOW_BYTES,
+    ...(expectWindowsIdentity === undefined ? {} : { expectIdentity: expectWindowsIdentity }) });
+  if (result === null || result.mode !== "read") return null;
+  return windowsClaudeTranscriptRecords(result.window);
+}
+
+/**
+ * Native Windows binding-time identity of the exact transcript, taken from a
+ * held, fully proved handle (the same path proofs as the read; no content is
+ * read), or undefined. Undefined on every other platform, where the caller's
+ * existing numeric identity applies unchanged.
+ */
+export async function proveClaudeTranscriptWindowsIdentity(
+  query: { readonly transcriptPath: string; readonly fromSessionId: string },
+  dependencies: ClaudeConversationContinuationDependencies = {},
+): Promise<WindowsClaudeTranscriptIdentity | undefined> {
+  try {
+    if (process.platform !== "win32") return undefined;
+    const path = admittedTranscriptPath(query.transcriptPath, query.fromSessionId);
+    if (path === null) return undefined;
+    const reader = dependencies.windowsReader ?? hostWindowsTranscriptReader();
+    if (reader === undefined) return undefined;
+    const result = await reader.read({ path, mode: "identity" });
+    return result !== null && result.mode === "identity" ? result.identity : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Read the original conversation's transcript and confirm that its newest
  * continuation record names exactly `fromSessionId` -> `toSessionId` with a
@@ -226,18 +334,26 @@ function classify(text: string): RecordClass {
  */
 export async function readClaudeConversationContinuation(
   query: ClaudeConversationContinuationQuery,
+  dependencies: ClaudeConversationContinuationDependencies = {},
 ): Promise<boolean> {
   try {
-    const { transcriptPath, fromSessionId, toSessionId, notBeforeMs, expectIdentity, nowMs } = query;
+    const { transcriptPath, fromSessionId, toSessionId, notBeforeMs, expectIdentity, expectWindowsIdentity, nowMs } = query;
     if (!isNativeConversationId(fromSessionId) || !isNativeConversationId(toSessionId)) return false;
     if (fromSessionId.toLowerCase() === toSessionId.toLowerCase()) return false;
     if (!isFiniteEpochMs(notBeforeMs)) return false;
     if (nowMs !== undefined && !isFiniteEpochMs(nowMs)) return false;
-    if (typeof transcriptPath !== "string" || !isAbsolute(transcriptPath)) return false;
-    const expectedName = `${fromSessionId}.jsonl`;
-    if (!transcriptPath.endsWith(expectedName) || basename(transcriptPath) !== expectedName) return false;
+    if (admittedTranscriptPath(transcriptPath, fromSessionId) === null) return false;
 
-    const records = await readBoundedTranscriptTail(transcriptPath, expectIdentity);
+    let records: readonly string[] | null;
+    if (process.platform === "win32") {
+      // A numeric identity cannot be mapped exactly onto the handle's identity.
+      if (expectIdentity !== undefined) return false;
+      records = await readWindowsTranscriptTail(transcriptPath, expectWindowsIdentity,
+        dependencies.windowsReader ?? hostWindowsTranscriptReader());
+    } else {
+      if (expectWindowsIdentity !== undefined) return false;
+      records = await readBoundedTranscriptTail(transcriptPath, expectIdentity);
+    }
     if (records === null) return false;
     const now = nowMs ?? Date.now();
 

@@ -10,6 +10,12 @@
  * exact bound transcript decides, that only the exact pair inside the time
  * floor confirms it, and that every partial, stale, foreign, malformed, or
  * unreadable input is plainly false without touching the file.
+ *
+ * This is the POSIX reader contract. On native Windows the same question is
+ * answered through the exact native handle reader instead (numeric identity is
+ * refused there, and fixture paths must be canonical), which
+ * session-host-native-windows-claude-transcript-reader covers on a real
+ * Windows runner; every case here skips on Windows by design.
  */
 
 import assert from "node:assert/strict";
@@ -17,7 +23,9 @@ import { constants as fsConstants, promises as fsPromises } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import test, { afterEach } from "node:test";
+import nodeTest, { afterEach } from "node:test";
+
+const test = (process.platform === "win32" ? nodeTest.skip : nodeTest) as typeof nodeTest;
 
 import {
   readClaudeConversationContinuation,

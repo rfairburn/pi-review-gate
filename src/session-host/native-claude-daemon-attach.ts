@@ -106,6 +106,28 @@ import {
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "./native-hook-protocol";
 import { NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV } from "./native-review-hook-protocol";
+import {
+  CLAUDE_SESSION_UUID,
+  CLAUDE_SHORT_JOB_ID,
+  PROVIDER_STATES,
+  PROVIDER_STATUSES,
+  PROVIDER_WAITING_FOR,
+  hasOwn,
+  own,
+  parseClaudeAgentsInventoryRows,
+  type NativeClaudeAgentsInventoryRow,
+  type NativeClaudeProviderState,
+  type NativeClaudeProviderStatus,
+  type NativeClaudeProviderWaitingFor,
+} from "./native-claude-agents-inventory-rows";
+
+// The row vocabularies are the shared contract in ./native-claude-agents-inventory-rows;
+// they stay re-exported here so this module's published outcome types are unchanged.
+export type {
+  NativeClaudeProviderState,
+  NativeClaudeProviderStatus,
+  NativeClaudeProviderWaitingFor,
+} from "./native-claude-agents-inventory-rows";
 
 /** The exact argv of the inventory read. */
 export const CLAUDE_AGENTS_INVENTORY_ARGS: readonly string[] = Object.freeze(["agents", "--json", "--all"]);
@@ -150,29 +172,7 @@ export const CLAUDE_AGENTS_INVENTORY_CLEANUP_MS = 1_000;
  */
 export const CLAUDE_ATTACH_SELECTION_MAX_AGE_MS = 5_000;
 
-const CLAUDE_SHORT_JOB_ID = /^[a-f0-9]{8}$/u;
-const CLAUDE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const CLAUDE_VERSION_STDOUT = /^(\d{1,6}\.\d{1,6}\.\d{1,6}) \(Claude Code\)\r?\n?$/u;
-
-export type NativeClaudeProviderStatus = "idle" | "busy" | "waiting";
-const PROVIDER_STATUSES: ReadonlySet<string> = new Set<NativeClaudeProviderStatus>(["idle", "busy", "waiting"]);
-
-export type NativeClaudeProviderState = "working" | "blocked" | "done" | "failed" | "stopped";
-const PROVIDER_STATES: ReadonlySet<string> = new Set<NativeClaudeProviderState>([
-  "working", "blocked", "done", "failed", "stopped",
-]);
-
-export type NativeClaudeProviderWaitingFor =
-  | "permission prompt"
-  | "input needed"
-  | "sandbox request"
-  | "worker request"
-  | "dialog open";
-const PROVIDER_WAITING_FOR: ReadonlySet<string> = new Set<NativeClaudeProviderWaitingFor>([
-  "permission prompt", "input needed", "sandbox request", "worker request", "dialog open",
-]);
-
-const PROVIDER_KINDS: ReadonlySet<string> = new Set(["interactive", "background"]);
 
 // ---------------------------------------------------------------------------
 // Executable trust and image checks
@@ -1181,20 +1181,6 @@ function noLiveJob(reason: NativeClaudeNoLiveJobReason): NativeClaudeDaemonAttac
   return Object.freeze({ outcome: "no-matching-live-job", reason });
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function own(row: Record<string, unknown>, key: string): unknown {
-  return Object.prototype.hasOwnProperty.call(row, key) ? row[key] : undefined;
-}
-
-function hasOwn(row: Record<string, unknown>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(row, key);
-}
-
 function isAbsoluteNormalized(path: unknown): path is string {
   return typeof path === "string" && path.length > 0 && !path.includes("\0")
     && path.startsWith("/") && (path === "/" || !path.endsWith("/")) && posix.normalize(path) === path;
@@ -1300,52 +1286,6 @@ async function observeConfig(watch: ConfigWatch): Promise<string | undefined> {
 // ---------------------------------------------------------------------------
 // Classification
 
-interface InventoryRow {
-  readonly kind: string;
-  readonly sessionId: string | undefined;
-  readonly id: string | undefined;
-  readonly raw: Record<string, unknown>;
-}
-
-/**
- * Parse stdout into rows, validating what uniqueness and selection rely on for
- * every row: a plain object, a documented `kind`, a UUID-shaped `sessionId`
- * when present, and a well-formed short `id` on every background row (and on
- * any interactive row that supplies one): selector uniqueness is only
- * authoritative over the complete set of background ids. Anything else is
- * unrecognized as a whole — an unreadable row could hide a duplicate.
- */
-function parseInventory(stdout: string): readonly InventoryRow[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    return undefined;
-  }
-  if (!Array.isArray(parsed)) return undefined;
-  const rows: InventoryRow[] = [];
-  for (const entry of parsed) {
-    if (!isPlainRecord(entry)) return undefined;
-    const kind = own(entry, "kind");
-    if (typeof kind !== "string" || !PROVIDER_KINDS.has(kind)) return undefined;
-    const sessionId = own(entry, "sessionId");
-    // Every present identity must be a session UUID; case is kept for matching,
-    // so a case variant of the target stays a distinct ambiguity.
-    if (hasOwn(entry, "sessionId")
-      && (typeof sessionId !== "string" || !CLAUDE_SESSION_UUID.test(sessionId.toLowerCase()))) return undefined;
-    const id = own(entry, "id");
-    if ((kind === "background" || hasOwn(entry, "id"))
-      && (typeof id !== "string" || !CLAUDE_SHORT_JOB_ID.test(id))) return undefined;
-    rows.push({
-      kind,
-      sessionId: typeof sessionId === "string" ? sessionId : undefined,
-      id: typeof id === "string" ? id : undefined,
-      raw: entry,
-    });
-  }
-  return rows;
-}
-
 /**
  * Classify one `claude agents --json --all` stdout against an exact session
  * UUID and workspace. Pure; exported for tests. Its `exact-live-job` carries no
@@ -1367,12 +1307,12 @@ export function classifyNativeClaudeAgentsInventory(
   if (typeof sessionId !== "string" || !CLAUDE_SESSION_UUID.test(sessionId) || !isAbsoluteNormalized(workspace)) {
     return unavailable("invalid-request");
   }
-  const rows = parseInventory(stdout);
+  const rows = parseClaudeAgentsInventoryRows(stdout);
   if (rows === undefined) return unavailable("inventory-unrecognized");
   // A row without a session UUID cannot be ruled out as the requested session.
   if (rows.some((row) => row.sessionId === undefined)) return unavailable("unattributed-session");
 
-  const matches: InventoryRow[] = [];
+  const matches: NativeClaudeAgentsInventoryRow[] = [];
   for (const row of rows) {
     if (row.sessionId === sessionId) matches.push(row);
     else if (row.sessionId?.toLowerCase() === sessionId) return unavailable("ambiguous-session");

@@ -436,6 +436,75 @@
  *   a stop. An evidence sequence that is not a safe non-negative integer is
  *   treated as never cleared. Missing evidence is never `none`.
  *
+ * ## Callback server input fence (#911)
+ *
+ * `callbackServerInput()` is a third owner-private read beside
+ * `callbackFacts()`, equally unpublished: it never changes `current()`,
+ * `asyncInput`, activity, display, or stop knowledge, and never wakes a
+ * watcher. It answers whether the provider is waiting on the operator through
+ * a server request (approval, elicitation, or tool user input) on the bound
+ * root, from THIS relay generation's own typed `input-request` and
+ * `input-response` metadata, which share the relay's synchronous per-
+ * generation order with every other fact here (unlike an observer RPC read,
+ * which travels on another socket). It is `null` whenever `callbackFacts()` is
+ * `null`, and otherwise pairs the same `threadId` and `runId` with:
+ *
+ * - `pending` while any open request of this generation names the root, or
+ *   names no readable thread (it may be the root's, so it counts against it);
+ * - `unknown` for good on this generation once its request/response balance
+ *   can no longer be proved: a duplicate open request id (one reply could not
+ *   prove both closed), a reply naming no open request or another method (an
+ *   unbalanced or foreign reply), an unreadable request id or method, more
+ *   open requests than the bound retains, or the relay's own payload-free
+ *   `input-uncertain` (an allowlisted request it could not key or retain, a
+ *   reused open id, an unattributable malformed reply, or a reply naming no
+ *   open backend request; the relay never projects those as `input-request`
+ *   or `input-response`, so this source could not otherwise see them);
+ * - `unknown` for good, for the root only, once a malformed reply named the
+ *   one open root request it matched (same typed id and method): that request
+ *   leaves the map, but its thread's closure stays unproved, and another
+ *   thread's malformed reply never fences this root;
+ * - `none` only otherwise.
+ *
+ * Requests are keyed by the relay id's text AND its JSON type: the number `7`
+ * and the string `"7"` are two requests, each closed only by its own reply.
+ * Retained state is a bounded map of open request keys to their closed method
+ * and readable thread (never a question, option, or answer), a bounded set of
+ * threads whose closure is unproved, a bounded set of threads answered on this
+ * generation, and sticky flags. Requests naming another readable thread are kept only so their own
+ * replies balance; they never fence this root. Attribution is evaluated at the
+ * read against the CURRENT root, so a request seen before the root (or an
+ * in-session successor, #839) was selected still counts once it names it. An
+ * open request closes ONLY on the TUI's own reply to that exact id and
+ * method (whether or not the reply carried an error), and only once that reply
+ * reached the backend: the relay projects the reply when it scans it
+ * (`forwardingPending`), and the request stays `pending` until the relay's
+ * `input-responses-forwarded` receipt (its backend-bound write completed
+ * without error) covers it. Ordinary input, own work, a terminal, an
+ * async-question reply, or an observer status never clears it.
+ *
+ * A recoverable close retires the closed generation's request ids with every
+ * other root fact (they never correlate a later generation's replies), but not
+ * the evidence that operator input may still be open: each thread a still-open
+ * request named is kept, callback-only, in the bounded set of unproved
+ * threads, and the read stays `unknown` for good while the current root is in
+ * that set. A request whose reply was scanned but never acknowledged as
+ * forwarded before the close is still unresolved and kept the same way; one
+ * whose reply was acknowledged is closed and carries nothing, whatever other
+ * bytes the close reports dropped (`forwardingIncomplete` still governs only
+ * display and stop continuity). A request naming no readable thread, an unprovable balance, or more
+ * threads than the bound retains instead make every root `unknown` for good.
+ * Nothing on a later generation clears that evidence: not the reconnect, not
+ * positively ordered own work (which still clears the gap's stop as before),
+ * and not a matched reply to a request of the new generation. Another thread's
+ * attributable evidence never fences this root, and a close whose requests were
+ * all matched carries nothing. Only a withdrawal (terminal for this source,
+ * whose lifetime is its owned backend) discards it. A close with a request
+ * still open never carries the attested no-stop candidate, but callback
+ * balance uncertainty alone (an unmatched or malformed reply, say) never vetoes
+ * an otherwise attested no-stop candidate: it is callback-only evidence and
+ * independent of user-stop knowledge.
+ *
  * ## Backend version proof (#682)
  *
  * `callbackBackendVersion()` is a second owner-private read beside
@@ -466,8 +535,11 @@ import type {
   NativeCodexCallbackRootFacts,
 } from "./native-codex-callback-composition";
 import {
+  NATIVE_CODEX_TUI_RELAY_INPUT_REQUEST_METHODS,
   NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS,
+  NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS,
   type NativeCodexTuiRelayGenerationCloseReason,
+  type NativeCodexTuiRelayInputRequestMethod,
   type NativeCodexTuiRelayMetadataEvent,
   type NativeCodexTuiRelayRootEdgeNotice,
   type NativeCodexTuiRelayToolCategory,
@@ -593,6 +665,30 @@ export interface NativeCodexTuiRootCallbackFactsReader {
    * without it proves nothing. Never blocks and never throws.
    */
   discoveryBackendVersion?(): NativeCodexBackendDiscoveryProof | null;
+  /**
+   * #911: the bound root's server operator-input state on the CURRENT relay
+   * generation (see "Callback server input fence"); `null` whenever
+   * `callbackFacts()` is. Optional: a reader without it proves nothing, so an
+   * owner must treat its absence as not `none`. Never blocks and never throws.
+   */
+  callbackServerInput?(): NativeCodexCallbackServerInputProof | null;
+}
+
+/**
+ * #911: closed server operator-input state of the bound root on one relay
+ * generation. Only `none` is a positive proof that nothing is waiting.
+ */
+export type NativeCodexTuiRootServerInput = "none" | "pending" | "unknown";
+
+/**
+ * #911: one owner-private read of {@linkcode NativeCodexTuiRootServerInput},
+ * paired with the exact `runId` and bound root `threadId` `callbackFacts()`
+ * named at that read.
+ */
+export interface NativeCodexCallbackServerInputProof {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly serverInput: NativeCodexTuiRootServerInput;
 }
 
 /**
@@ -634,6 +730,8 @@ export interface NativeCodexTuiRootFactsBinder extends NativeCodexTuiRootFactsSo
   callbackBackendVersion(): NativeCodexBackendVersionProof | null;
   /** #682: always present on the binder itself (see "Backend version proof"). */
   discoveryBackendVersion(): NativeCodexBackendDiscoveryProof | null;
+  /** #911: always present on the binder itself (see "Callback server input fence"). */
+  callbackServerInput(): NativeCodexCallbackServerInputProof | null;
   /** One-shot witness that the owned backend's pre-attach census was empty. */
   attestEmptyBackend(): void;
   /** Sticky withdrawal; later events can never rebind. Idempotent. */
@@ -656,6 +754,41 @@ type TurnStartedEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kin
 type TurnInterruptRequestEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "turn-interrupt-request" }>;
 type TurnLifecycleUnreadableEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "turn-lifecycle-unreadable" }>;
 type ResumeAnchorTurnEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "resume-anchor-turn" }>;
+type InputRequestEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-request" }>;
+type InputResponseEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-response" }>;
+type InputUncertainEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-uncertain" }>;
+type InputForwardedEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-responses-forwarded" }>;
+
+/** #911: the relay's closed operator-input methods, re-checked so an injected event proves nothing. */
+const SERVER_INPUT_METHODS: ReadonlySet<string> = new Set<string>(NATIVE_CODEX_TUI_RELAY_INPUT_REQUEST_METHODS);
+
+/** #911: open server input requests retained per generation; the relay's own correlation bound. */
+const MAX_SERVER_INPUT_REQUESTS = NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS;
+
+/**
+ * #911: one open server input request: its closed method and readable thread
+ * only, plus the relay sequence of the TUI's matched reply once it was scanned
+ * but not yet acknowledged as forwarded to the backend.
+ */
+interface OpenServerInputRequest {
+  readonly method: NativeCodexTuiRelayInputRequestMethod;
+  readonly threadId: string | undefined;
+  readonly replyAt?: number;
+}
+
+/**
+ * #911: one generation-local correlation key: the bounded relay id text
+ * together with its JSON type (the number `7` and the string `"7"` are
+ * different requests). An absent type is its own untyped key, so it never
+ * matches a typed one; an unreadable id or type is null.
+ */
+function serverInputRequestKey(requestId: unknown, requestIdType: unknown): string | null {
+  if (typeof requestId !== "string" || requestId.length === 0 || requestId.length > NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS) {
+    return null;
+  }
+  const prefix = requestIdType === undefined ? "?" : requestIdType === "number" ? "n" : requestIdType === "string" ? "s" : null;
+  return prefix === null ? null : `${prefix}:${requestId}`;
+}
 
 type TurnTerminalStatus = TurnTerminalEvent["status"];
 
@@ -1017,6 +1150,24 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   /** Callback facts only: request position of the latest own root work. */
   #ownWorkAfter = Number.NEGATIVE_INFINITY;
   /**
+   * #911 server input fence only: this generation's open server input requests
+   * by typed relay request id (bounded). Kept across an in-session successor re-arm
+   * (same generation) and discarded with the generation itself.
+   */
+  readonly #serverInputRequests = new Map<string, OpenServerInputRequest>();
+  /** #911: this generation's request/response balance can no longer be proved (sticky). */
+  #serverInputUnproved = false;
+  /**
+   * #911: threads whose operator input this owned backend can no longer prove
+   * closed (bounded): a request still open (including one whose reply was
+   * scanned but never acknowledged as forwarded) when an earlier generation
+   * closed, or a malformed reply to a matched request. Callback-only; it survives reconnects and in-session
+   * successors and ends with a withdrawal.
+   */
+  readonly #unprovedServerInputThreads = new Set<string>();
+  /** #911: input uncertainty no thread scope can hold (sticky until withdrawal). */
+  #serverInputUnprovedForGood = false;
+  /**
    * Backend version proof only (#682): `undefined` until this generation's
    * backend answered its genuine initialize; `null` when that answer proved no
    * stable version, or once a second answer was projected (sticky).
@@ -1042,6 +1193,25 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const stop = this.#rootStop;
     const userStop = stop.stopped > after ? "stopped" as const : stop.unknown > after ? "unknown" as const : "none" as const;
     return Object.freeze({ threadId, runId, activity: this.#activity, userStop });
+  }
+
+  callbackServerInput(): NativeCodexCallbackServerInputProof | null {
+    const facts = this.callbackFacts();
+    if (facts === null) return null;
+    // #911: a closed generation's unresolved input fences its own threads (or,
+    // unattributable, every root) whatever this generation later observed.
+    let serverInput: NativeCodexTuiRootServerInput = this.#serverInputUnproved || this.#serverInputUnprovedForGood
+      || this.#unprovedServerInputThreads.has(facts.threadId) ? "unknown" : "none";
+    if (serverInput === "none") {
+      for (const request of this.#serverInputRequests.values()) {
+        // A request naming no readable thread may be the root's: it counts.
+        if (request.threadId === undefined || request.threadId === facts.threadId) {
+          serverInput = "pending";
+          break;
+        }
+      }
+    }
+    return Object.freeze({ threadId: facts.threadId, runId: facts.runId, serverInput });
   }
 
   reviewTurnSignal(threadId: string, turnId: string): AbortSignal | undefined {
@@ -1142,6 +1312,9 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // A withdrawn source never carries stale root facts.
     this.#reconnect = undefined;
     this.#discardRootFacts();
+    this.#discardServerInput();
+    this.#unprovedServerInputThreads.clear();
+    this.#serverInputUnprovedForGood = false;
     this.#unselectedQuestionThreads.clear();
     this.#backendVersion = null;
     this.#publish();
@@ -1348,11 +1521,129 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         this.#syncReviewTurn();
         return;
       case "input-request":
+        // Never published: the RPC lane keeps its provider status display. Only
+        // the owner-private callback server input fence retains it (#911).
+        this.#observeServerInputRequest(event);
+        return;
       case "input-response":
-        // Deliberately unretained: legacy server-request input stays with the
-        // RPC lane's provider status; this source keeps no request map.
+        this.#observeServerInputResponse(event);
+        return;
+      case "input-responses-forwarded":
+        this.#observeServerInputForwarded(event);
+        return;
+      case "input-uncertain":
+        this.#observeServerInputUncertain(event);
         return;
     }
+  }
+
+  /**
+   * #911: one server input request of this generation (see "Callback server
+   * input fence"). An id or method this source cannot read, a duplicate open
+   * id, or more open requests than the bound retains make this generation's
+   * balance unprovable for good.
+   */
+  #observeServerInputRequest(event: InputRequestEvent): void {
+    const requestKey = serverInputRequestKey(event.requestId, event.requestIdType);
+    const method = event.method;
+    if (requestKey === null || typeof method !== "string" || !SERVER_INPUT_METHODS.has(method)
+      || this.#serverInputRequests.has(requestKey) || this.#serverInputRequests.size >= MAX_SERVER_INPUT_REQUESTS) {
+      this.#serverInputUnproved = true;
+      return;
+    }
+    const threadId = event.threadId;
+    this.#serverInputRequests.set(requestKey, Object.freeze({
+      method,
+      // An unreadable thread is kept as none, which counts against the root.
+      threadId: typeof threadId === "string" && threadId.length > 0 ? threadId : undefined,
+    }));
+  }
+
+  /**
+   * #911: the TUI's own reply to one server input request. Only a reply to an
+   * open request of the same typed id AND method closes it (an error reply is
+   * still the TUI's answer); any other reply is unbalanced or foreign and makes
+   * this generation's balance unprovable for good, as does a second reply to a
+   * request whose reply was already scanned. The relay projects a reply when it
+   * scans it, before its backend write completes (`forwardingPending`): that
+   * request stays open, marked with the reply's sequence, until an
+   * `input-responses-forwarded` receipt covers it.
+   */
+  #observeServerInputResponse(event: InputResponseEvent): void {
+    const requestKey = serverInputRequestKey(event.requestId, event.requestIdType);
+    const open = requestKey === null ? undefined : this.#serverInputRequests.get(requestKey);
+    if (requestKey === null || open === undefined || open.method !== event.method || open.replyAt !== undefined) {
+      this.#serverInputUnproved = true;
+      return;
+    }
+    if (event.forwardingPending === true) {
+      this.#serverInputRequests.set(requestKey, Object.freeze({ ...open, replyAt: evidenceSequence(event) }));
+    } else {
+      this.#serverInputRequests.delete(requestKey);
+    }
+  }
+
+  /**
+   * #911: the relay's receipt that every reply scanned at or before
+   * `replyThrough` reached the backend: each such scanned request closes. A
+   * receipt that is not an earlier sequence of this generation proves nothing.
+   */
+  #observeServerInputForwarded(event: InputForwardedEvent): void {
+    const through = event.replyThrough;
+    if (!Number.isSafeInteger(through) || through < 0 || through >= evidenceSequence(event)) return;
+    for (const [key, request] of this.#serverInputRequests) {
+      if (request.replyAt !== undefined && request.replyAt <= through) this.#serverInputRequests.delete(key);
+    }
+  }
+
+  /**
+   * #911: the relay could not account for some operator input exactly. Only a
+   * malformed reply naming the one open request of this generation it matched
+   * (same typed id and method) keeps that request's attribution: its thread
+   * stays unproved for good, and it never fences another root. Every other
+   * uncertainty leaves this generation's balance unprovable for good.
+   */
+  #observeServerInputUncertain(event: InputUncertainEvent): void {
+    if (event.reason === "reply-malformed") {
+      const requestKey = serverInputRequestKey(event.requestId, event.requestIdType);
+      const open = requestKey === null ? undefined : this.#serverInputRequests.get(requestKey);
+      if (requestKey !== null && open !== undefined && open.method === event.method && open.replyAt === undefined) {
+        this.#serverInputRequests.delete(requestKey);
+        this.#markServerInputThreadUnproved(open.threadId);
+        return;
+      }
+    }
+    this.#serverInputUnproved = true;
+  }
+
+  /** #911: one thread's input closure is unprovable for good; unattributable or overflow fences every root. */
+  #markServerInputThreadUnproved(threadId: string | undefined): void {
+    if (threadId === undefined || (!this.#unprovedServerInputThreads.has(threadId)
+      && this.#unprovedServerInputThreads.size >= MAX_SERVER_INPUT_REQUESTS)) {
+      this.#serverInputUnprovedForGood = true;
+    } else {
+      this.#unprovedServerInputThreads.add(threadId);
+    }
+  }
+
+  /** #911: a generation's request correlation ends with that generation. */
+  #discardServerInput(): void {
+    this.#serverInputRequests.clear();
+    this.#serverInputUnproved = false;
+  }
+
+  /**
+   * #911: a recoverable close loses correlation, not the evidence that input
+   * may remain open. Each still-unresolved request's thread is kept (bounded),
+   * including one whose reply was scanned but never acknowledged as forwarded;
+   * an unreadable thread, an unprovable balance, or overflow fences every root.
+   * A request whose reply was acknowledged is closed and carries nothing, even
+   * if the close later reports other dropped bytes.
+   */
+  #retireServerInputGeneration(): void {
+    if (this.#serverInputUnproved) this.#serverInputUnprovedForGood = true;
+    for (const { threadId } of this.#serverInputRequests.values()) this.#markServerInputThreadUnproved(threadId);
+    this.#discardServerInput();
   }
 
   /**
@@ -2176,8 +2467,12 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       // Only an explicit, positively observed `none` over an attested complete
       // generation after a `completed` turn becomes a candidate; the prior
       // gap's `unknown`, an interrupted turn, and a failed turn never do.
+      // #911: an attested close with a request still open is defensively never
+      // positive continuity. Sticky callback balance uncertainty is callback-
+      // only and independent of user-stop evidence, so it never vetoes it.
       const noStop = idle !== undefined && idle.outcome === "completed" && clientMetadataComplete
-        && this.#reconnectProof === undefined && this.callbackFacts()?.userStop === "none";
+        && this.#reconnectProof === undefined && this.callbackFacts()?.userStop === "none"
+        && this.#serverInputRequests.size === 0;
       pending = Object.freeze({
         threadId,
         bound: this.#rootThreadId !== undefined,
@@ -2187,6 +2482,9 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       });
     }
     this.#discardRootFacts();
+    // #911: the closed generation's request ids belong to it alone, but its
+    // unresolved input stays callback-only uncertainty for the threads it named.
+    this.#retireServerInputGeneration();
     // Question evidence other threads published on the closed generation is
     // not evidence about any later selection.
     this.#unselectedQuestionThreads.clear();

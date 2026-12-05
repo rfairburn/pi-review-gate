@@ -26,6 +26,14 @@
  * stay in ./session-host-native-mcp-windows-bootstrap.test.ts. A non-Windows
  * run skips with its reason and is never Windows evidence.
  *
+ * #911 (Codex startup catalog and continuity capacity): the cases below the
+ * first one stage a Codex continuity bootstrap and its startup catalog
+ * through the same production policy, and drive an in-process relay with no
+ * protection seam over the broker's real named pipe from a synthetic stdio
+ * client. They cover a held first ready, all 16 authenticated slots held, a
+ * bad credential, a first-open protocol violation, and a withdrawn catalog.
+ * They are transport evidence only, with the same scope limits as above.
+ *
  * Secret hygiene: the token lives only in the broker, the protected bootstrap
  * file, and the relay's hello. It is never placed in argv or the child
  * environment (both are asserted), never read back into an assertion message,
@@ -36,12 +44,19 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 
 import { terminateProcessTree, waitForPromiseBounded } from "../src/adapters/process";
-import { createStatusBroker, type NativeMcpRegistration, type NativeMcpStatusBroker } from "../src/session-host/broker";
+import {
+  __test as brokerTest,
+  createStatusBroker,
+  type NativeMcpRegistration,
+  type NativeMcpStatusBroker,
+} from "../src/session-host/broker";
 import { scanNativeArgPositions } from "../src/session-host/native-cli-launch";
 import { NATIVE_MANAGED_HOST_LANE_SUPPORTED_PLATFORMS } from "../src/session-host/native-managed-host-lane";
 import {
@@ -50,24 +65,46 @@ import {
   prepareNativeMcpLaunch,
   type NativeMcpArtifactLease,
 } from "../src/session-host/native-mcp-launch-prep";
-import { encodeNativeMcpBootstrap, isNativeMcpLocalPipeAddress } from "../src/session-host/native-mcp-protocol";
 import {
+  encodeNativeMcpBootstrap,
+  encodeNativeMcpHello,
+  isNativeMcpLocalPipeAddress,
+  type NativeMcpBootstrap,
+} from "../src/session-host/native-mcp-protocol";
+import {
+  NATIVE_MCP_BOOTSTRAP_FILE_NAME,
   NATIVE_MCP_RELAY_BOOTSTRAP_FLAG,
+  NATIVE_MCP_STARTUP_CATALOG_FILE_NAME,
+  NativeMcpRecoveringLane,
   proveWindowsNativeMcpAncestry,
+  runNativeMcpRelay,
   windowsNativeMcpClaimPath,
+  type NativeMcpRelayLane,
+  type NativeMcpRelayOutcome,
   type NativeMcpRelayStartupFailure,
 } from "../src/session-host/native-mcp-relay";
-import type {
-  NativeMcpCallToolRequest,
-  NativeMcpCallToolResult,
-  NativeMcpListToolsRequest,
-  NativeMcpStdioCloseReason,
-  NativeMcpToolDescriptor,
-  NativeMcpToolEndpoint,
+import {
+  NATIVE_MCP_ERROR,
+  type NativeMcpCallToolRequest,
+  type NativeMcpCallToolResult,
+  type NativeMcpListToolsRequest,
+  type NativeMcpStdioCloseReason,
+  type NativeMcpToolDescriptor,
+  type NativeMcpToolEndpoint,
 } from "../src/session-host/native-mcp-stdio";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import { peerStorageRefusalDetail } from "../src/session-host/network/peer-storage-diagnostics";
+
+/**
+ * The one-shot bootstrap file of an ordinary unmarked launch. Every lease these
+ * cases prepare is unmarked, so it always has one; a marked (route-only) launch
+ * (#912) stages no credential record at all and asserts its absence instead.
+ */
+function bootstrapFileOf(lease: { readonly bootstrapFile?: string }): string {
+  assert.ok(lease.bootstrapFile !== undefined, "an unmarked launch must stage a bootstrap file");
+  return lease.bootstrapFile;
+}
 
 type Json = Record<string, any>;
 
@@ -117,6 +154,10 @@ async function waitFor(predicate: () => boolean, label: string, timeoutMs: numbe
     if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+async function settle(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Resolves on settlement or rejects at the bound; never leaves its timer behind. */
@@ -399,7 +440,8 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
       assert.fail(`production Windows staging was declined (${outcome.reason}${outcome.rollback === undefined ? "" : ", rollback preserved entries"})${detail}`);
     }
     lease = outcome.lease;
-    const { root, bootstrapFile } = lease;
+    const { root } = lease;
+    const bootstrapFile = bootstrapFileOf(lease);
     assert.equal(JSON.stringify([root, bootstrapFile, outcome.args, minimalRelayEnv]).includes(token), false,
       "staged paths, launch arguments, and the child environment must not carry the token");
     assert.equal(path.dirname(root), fixture);
@@ -574,6 +616,739 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
       process.emitWarning(summary);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// #911 on real Windows: the Codex startup catalog and continuity capacity.
+//
+// Windows counterparts of the POSIX-only #911 cases in
+// ./session-host-native-mcp-lane.test.ts. Production staging stages the
+// Codex continuity bootstrap and its startup catalog through the production
+// Windows DACL policy under an owned fixture. The relay runs in this process
+// through `runNativeMcpRelay` with NO protection seam, so it uses the
+// production Windows bootstrap and catalog readers (the full ancestry,
+// private-directory, and private-file proofs) and the production endpoint
+// trust rule. It dials the existing broker's real authenticated local named
+// pipe. The only seams are the continuity recovery timings, and, where a
+// case says so, a `connect` that sends an already-trusted dial through a
+// test-owned named-pipe proxy or scripted pipe. The MCP client is a
+// synthetic stdio stand-in. No provider CLI, model, live configuration, host
+// lane, or callback is involved, so passing here is transport evidence, not
+// provider-launch or live-client evidence.
+
+const THREAD_A = "019a0000-0000-7000-8000-00000000000a";
+/** The launch's fixed metadata-only startup catalog; deliberately not the broker's own answer. */
+const STARTUP_TOOLS: NativeMcpToolDescriptor[] = [
+  { name: "SubtasksStart", description: "fixed start metadata", inputSchema: { type: "object", properties: { task: { type: "string" } } } },
+  { name: "SubtasksWatch", description: "fixed watch metadata", inputSchema: { type: "object" } },
+];
+/** The owner's live answer, distinct from the startup catalog so the two can never be confused. */
+const BROKER_TOOLS: NativeMcpToolDescriptor[] = [
+  { name: "SubtasksStart", description: "live start", inputSchema: { type: "object" } },
+  { name: "SubtasksInspect", description: "live inspect", inputSchema: { type: "object" } },
+];
+const RAN = { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false };
+/** Fast continuity timings (a recovery seam only); every protection proof stays production. */
+const RECOVERY = { initialDelayMs: 20, maxDelayMs: 100, maxConsecutiveFailures: 3, sendWaitMs: 300 } as const;
+/**
+ * Relay startup and a startup listing each run the production Windows proof
+ * chain synchronously (one bounded system PowerShell helper per proof).
+ */
+const PROOF_DEADLINE_MS = 2 * 60_000;
+const NOT_SENT = /not sent and nothing ran/u;
+
+/** A recording Codex owner: the only thing a relay may reach through the broker. */
+class CodexEndpoint implements NativeMcpToolEndpoint {
+  listCalls = 0;
+  readonly calls: Array<{ name: string; arguments: Record<string, unknown>; threadId: string | undefined }> = [];
+
+  async listTools(_request: NativeMcpListToolsRequest): Promise<readonly NativeMcpToolDescriptor[]> {
+    this.listCalls += 1;
+    return BROKER_TOOLS;
+  }
+
+  async callTool(request: NativeMcpCallToolRequest): Promise<NativeMcpCallToolResult | undefined> {
+    this.calls.push({ name: request.name, arguments: request.arguments, threadId: request.threadId });
+    return RAN;
+  }
+}
+
+/**
+ * The synthetic MCP client on the in-process relay's stdio. Every line is
+ * screened against the supplied secrets before it is parsed. A screening
+ * failure is kept and rethrown by every accessor, so no assertion can print
+ * a secret.
+ */
+class SyntheticStdioClient {
+  readonly input = new PassThrough();
+  readonly output = new PassThrough();
+  readonly #frames: Json[] = [];
+  readonly #secrets: readonly string[];
+  #buffer = "";
+  #fault: Error | undefined;
+
+  constructor(secrets: readonly string[]) {
+    this.#secrets = secrets.filter((secret) => secret.length > 0);
+    this.output.setEncoding("utf8");
+    this.output.on("data", (chunk: string) => {
+      if (this.#fault !== undefined) return;
+      this.#buffer += chunk;
+      let newline: number;
+      while ((newline = this.#buffer.indexOf("\n")) >= 0) {
+        const line = this.#buffer.slice(0, newline);
+        this.#buffer = this.#buffer.slice(newline + 1);
+        try {
+          this.#frames.push(parseScreenedJson(line, this.#secrets, "relay stdout"));
+        } catch (error) {
+          this.#fault = error instanceof Error ? error : new Error("relay stdout was unreadable (content withheld)");
+          this.#buffer = "";
+          return;
+        }
+      }
+    });
+  }
+
+  get frames(): readonly Json[] {
+    if (this.#fault !== undefined) throw this.#fault;
+    return this.#frames;
+  }
+
+  send(message: Json): void {
+    this.input.write(`${JSON.stringify(message)}\n`);
+  }
+
+  async response(id: number | string, timeoutMs: number): Promise<Json> {
+    await waitFor(() => this.frames.some((frame) => frame.id === id), `relay response ${String(id)}`, timeoutMs);
+    return this.frames.find((frame) => frame.id === id)!;
+  }
+
+  notified(method: string): boolean {
+    return this.frames.some((frame) => frame.method === method && frame.id === undefined);
+  }
+
+  async initialize(timeoutMs: number): Promise<void> {
+    this.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "prg-synthetic-codex-consumer", version: "1" } } });
+    const initialized = await this.response(0, timeoutMs);
+    assert.equal(initialized.result?.serverInfo?.name, "pi-review-gate");
+    assert.equal(initialized.result?.capabilities?.tools?.listChanged, true, "a continuity relay advertises rediscovery");
+    this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  }
+
+  call(id: string, args: Record<string, unknown> = {}): void {
+    this.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "SubtasksStart", arguments: args, _meta: { threadId: THREAD_A } } });
+  }
+
+  list(id: string): void {
+    this.send({ jsonrpc: "2.0", id, method: "tools/list" });
+  }
+}
+
+/** A raw client on the broker's real named pipe, for filling slots and probing refusals. */
+class RawPipeClient {
+  readonly frames: Json[] = [];
+  closed = false;
+  #buffer = "";
+
+  constructor(readonly socket: net.Socket) {
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      this.#buffer += chunk;
+      let newline: number;
+      while ((newline = this.#buffer.indexOf("\n")) >= 0) {
+        // Broker frames never carry a token; a non-JSON line is recorded as a fixed marker.
+        const line = this.#buffer.slice(0, newline);
+        this.#buffer = this.#buffer.slice(newline + 1);
+        try {
+          this.frames.push(JSON.parse(line) as Json);
+        } catch {
+          this.frames.push({ unparsed: true });
+        }
+      }
+    });
+    socket.on("close", () => { this.closed = true; });
+  }
+}
+
+interface StartedCodexRelay {
+  readonly outcome: Promise<NativeMcpRelayOutcome>;
+  readonly started: Promise<NativeMcpRelayLane>;
+}
+
+interface StagedCodexLaunch {
+  readonly lease: NativeMcpArtifactLease;
+  readonly bootstrapFile: string;
+  readonly catalogFile: string;
+}
+
+interface PipeProxy {
+  readonly address: string;
+  /** The relay-to-broker lines that crossed, as frame types only: a hello's token is never retained. */
+  relayFrameTypes(): string[];
+  /** The `op` of every request line that crossed. */
+  relayRequestOps(): string[];
+  release(): void;
+}
+
+interface McpLaneCounts {
+  readonly inFlight: number;
+  readonly activeConnections: number;
+  readonly sources: number;
+}
+
+/** Everything one #911 Windows case owns; `withNativeCodexFixture` settles all of it. */
+interface NativeCodexFixture {
+  readonly policy: PeerStatePermissionPolicy;
+  readonly fixture: string;
+  readonly broker: NativeMcpStatusBroker;
+  register(endpoint: NativeMcpToolEndpoint): NativeMcpRegistration;
+  stage(bootstrap: NativeMcpBootstrap): Promise<StagedCodexLaunch>;
+  cleanupLease(staged: StagedCodexLaunch): Promise<void>;
+  client(secrets: readonly string[]): SyntheticStdioClient;
+  startRelay(bootstrapFile: string, client: SyntheticStdioClient, connect?: (address: string) => net.Socket): StartedCodexRelay;
+  /** A recorded dial of `address`, whatever address the relay asked for. */
+  dial(address: string, opened: net.Socket[]): net.Socket;
+  authenticate(bootstrap: NativeMcpBootstrap): Promise<RawPipeClient>;
+  /** Sends one hello line on a fresh connection and waits for the broker to close it. */
+  helloUntilClosed(line: string, label: string): Promise<RawPipeClient>;
+  holdingProxy(target: string): Promise<PipeProxy>;
+  scriptedPipe(onConnection: (socket: net.Socket) => void): Promise<string>;
+  counts(): McpLaneCounts;
+}
+
+function localTestPipe(label: string): string {
+  return `\\\\.\\pipe\\prg-test-${label}-${randomBytes(16).toString("hex")}`;
+}
+
+function variantHello(bootstrap: NativeMcpBootstrap, overrides: { token?: string; generation?: string }): string {
+  return `${JSON.stringify({
+    version: 1,
+    type: "native_mcp_hello",
+    instanceId: bootstrap.instanceId,
+    generation: overrides.generation ?? bootstrap.generation,
+    backend: bootstrap.backend,
+    token: overrides.token ?? bootstrap.token,
+  })}\n`;
+}
+
+/**
+ * Runs `body` with an owned, production-protected fixture and the existing
+ * broker on its generated local named pipe. On every outcome, the teardown
+ * ends each relay's stdio and waits, bounded, for it to settle. It destroys
+ * every socket and server this case opened, releases each registration,
+ * disposes the broker, and cleans each lease. Only then does it remove the
+ * fixture, nonrecursively. If anything stays unsettled, the fixture is left
+ * in place and reported.
+ */
+async function withNativeCodexFixture(body: (context: NativeCodexFixture) => Promise<void>): Promise<void> {
+  const policy = createPeerStatePermissionPolicy({ platform: "win32" });
+  let fixture: string | undefined;
+  let broker: NativeMcpStatusBroker | undefined;
+  const registrations: NativeMcpRegistration[] = [];
+  const leases: Array<{ lease: NativeMcpArtifactLease; cleaned: boolean }> = [];
+  const relays: Array<{ client: SyntheticStdioClient; outcome: Promise<NativeMcpRelayOutcome> }> = [];
+  /** Every fixture-owned pipe socket, with a close promise registered when it was created. */
+  const sockets = new Map<net.Socket, Promise<void>>();
+  let closingSockets = false;
+  const servers: net.Server[] = [];
+  let passed = false;
+  try {
+    // The launch-prep suite's owned-fixture base: a host temporary directory
+    // may grant Modify to other principals (and is then correctly refused),
+    // so the base is the trusted host's LOCALAPPDATA. It must pass the
+    // unchanged production ancestry walk before anything is created beneath
+    // it. Only the uniquely named child created here then gets a private DACL
+    // from that same policy; nothing pre-existing is changed, and the child is
+    // removed nonrecursively at teardown. A refusal is product evidence,
+    // never a skip.
+    const localAppData = process.env.LOCALAPPDATA;
+    if (typeof localAppData !== "string" || localAppData.length === 0) {
+      assert.fail("the #911 Windows fixtures need the host's LOCALAPPDATA");
+    }
+    const base = fs.realpathSync.native(localAppData);
+    if (proveWindowsNativeMcpAncestry(base, policy) !== "proven") {
+      assert.fail(`production Windows fixture ancestry could not be proven; ${ancestryDiagnostic(base, policy)}`);
+    }
+    fixture = fs.mkdtempSync(path.join(base, "prg-mcp-codex-"));
+    const fixtureRefusal = refusalReason(() => policy.protectCreatedDirectory(fixture!));
+    if (fixtureRefusal !== undefined) {
+      assert.fail(`the production policy could not protect the owned fixture (${fixtureRefusal}); ${ancestryDiagnostic(base, policy)}`);
+    }
+    broker = await createStatusBroker();
+    assert.equal(isNativeMcpLocalPipeAddress(broker.socketPath), true, "the Windows broker owns a generated local named pipe");
+    const ownedBroker = broker;
+    const ownedFixture = fixture;
+
+    const track = (socket: net.Socket): net.Socket => {
+      sockets.set(socket, new Promise<void>((resolve) => socket.once("close", () => resolve())));
+      socket.on("error", () => undefined);
+      // A socket created or accepted once teardown began is destroyed at once.
+      if (closingSockets) socket.destroy();
+      return socket;
+    };
+    const connectRaw = async (): Promise<RawPipeClient> => {
+      const socket = track(net.createConnection({ path: ownedBroker.socketPath }));
+      await bounded(new Promise<void>((resolve, reject) => {
+        socket.once("connect", () => resolve());
+        socket.once("error", reject);
+      }), REPLY_DEADLINE_MS, "a raw named-pipe connection");
+      return new RawPipeClient(socket);
+    };
+    const listen = async (server: net.Server, address: string): Promise<void> => {
+      servers.push(server);
+      await bounded(new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(address, () => resolve());
+      }), REPLY_DEADLINE_MS, "a test-owned named pipe to listen");
+    };
+
+    const context: NativeCodexFixture = {
+      policy,
+      fixture: ownedFixture,
+      broker: ownedBroker,
+      register: (endpoint) => {
+        const registration = ownedBroker.registerNativeMcpSource(randomUUID(), "codex", endpoint, { codexContinuity: true });
+        registrations.push(registration);
+        assert.equal(registration.bootstrap.codexContinuity, true);
+        assert.equal(registration.bootstrap.socketPath, ownedBroker.socketPath, "the bootstrap names the broker's own pipe");
+        return registration;
+      },
+      stage: async (bootstrap) => {
+        const env = relayEnvironment();
+        const serverName = `${NATIVE_MCP_SERVER_NAME_PREFIX}${randomBytes(16).toString("hex")}`;
+        const outcome = await prepareNativeMcpLaunch({
+          backend: "codex",
+          bootstrap,
+          platform: "win32",
+          scan: scanNativeArgPositions("codex", [], "synthetic-target"),
+          env,
+          ownedCodexBackend: true,
+          serverName,
+          artifactParent: ownedFixture,
+        });
+        if (outcome.mcp !== "prepared") {
+          const detail = outcome.reason === "artifact-path-unprotected" ? `; ${ancestryDiagnostic(ownedFixture, policy)}` : "";
+          assert.fail(`production Windows Codex staging was declined (${outcome.reason}${outcome.rollback === undefined ? "" : ", rollback preserved entries"})${detail}`);
+        }
+        const lease = outcome.lease;
+        leases.push({ lease, cleaned: false });
+        const token = bootstrap.token;
+        const bootstrapFile = bootstrapFileOf(lease);
+        assert.equal(outcome.route, "codex-owned-backend-config");
+        assert.equal(outcome.args.length, 2);
+        assert.equal(outcome.args[0], "-c");
+        assert.ok(outcome.args[1]!.includes(serverName), "the generated Codex override names this launch's server");
+        assert.equal(JSON.stringify([lease.root, bootstrapFile, outcome.args, env]).includes(token), false,
+          "staged paths, launch arguments, and the child environment must not carry the token");
+        assert.equal(path.dirname(lease.root), ownedFixture);
+        assert.equal(path.dirname(bootstrapFile), lease.root);
+        assert.equal(path.basename(bootstrapFile), NATIVE_MCP_BOOTSTRAP_FILE_NAME);
+        assert.equal(typeof lease.stageStartupCatalog, "function", "only a Codex continuity lease offers the startup catalog");
+        assert.equal(lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
+        const catalogFile = path.join(lease.root, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+        assert.equal(refusalReason(() => policy.assertPrivateDirectory(lease.root)), undefined, "the staged root carries a proven private DACL");
+        assert.equal(refusalReason(() => policy.assertPrivateFile(bootstrapFile)), undefined, "the staged bootstrap carries a proven private DACL");
+        assert.equal(refusalReason(() => policy.assertPrivateFile(catalogFile)), undefined, "the staged startup catalog carries a proven private DACL");
+        assert.equal(fs.readFileSync(catalogFile, "utf8").includes(token), false, "the startup catalog is tokenless");
+        return { lease, bootstrapFile, catalogFile };
+      },
+      cleanupLease: async (staged) => {
+        const entry = leases.find((candidate) => candidate.lease === staged.lease);
+        assert.ok(entry !== undefined && !entry.cleaned, "a lease this case staged and has not cleaned");
+        const cleanup = await staged.lease.cleanup();
+        entry.cleaned = true;
+        assert.deepEqual(cleanup.preserved, [], "lease cleanup preserved nothing");
+        assert.equal(fs.existsSync(staged.lease.root), false, "the launch directory is gone");
+      },
+      client: (secrets) => new SyntheticStdioClient(secrets),
+      startRelay: (bootstrapFile, client, connect) => {
+        let resolveLane!: (lane: NativeMcpRelayLane) => void;
+        let rejectLane!: (error: unknown) => void;
+        const started = new Promise<NativeMcpRelayLane>((resolve, reject) => { resolveLane = resolve; rejectLane = reject; });
+        started.catch(() => undefined);
+        // No `platform` or `permissions`: the production Windows readers and trust rule.
+        const outcome = runNativeMcpRelay({
+          argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, bootstrapFile],
+          env: {},
+          input: client.input,
+          output: client.output,
+          connect,
+          recovery: RECOVERY,
+          onStarted: (_session, lane) => resolveLane(lane),
+        });
+        relays.push({ client, outcome });
+        void outcome.then((value) => { if (value.status !== "ended") rejectLane(new Error(`relay ended at startup: ${value.status}`)); });
+        return { outcome, started };
+      },
+      dial: (address, opened) => {
+        const socket = track(net.createConnection({ path: address }));
+        opened.push(socket);
+        return socket;
+      },
+      authenticate: async (bootstrap) => {
+        const client = await connectRaw();
+        client.socket.write(encodeNativeMcpHello(bootstrap));
+        await waitFor(() => client.frames.length > 0 || client.closed, "an authenticated ready or a close", REPLY_DEADLINE_MS);
+        assert.deepEqual(client.frames, [{ version: 1, type: "native_mcp_ready" }], "the raw hello authenticates");
+        return client;
+      },
+      helloUntilClosed: async (line, label) => {
+        const client = await connectRaw();
+        client.socket.write(line);
+        await waitFor(() => client.closed, `${label}: closed by the broker`, REPLY_DEADLINE_MS);
+        return client;
+      },
+      holdingProxy: async (target) => {
+        // Forwards the relay's bytes at once and withholds the broker's until released.
+        const address = localTestPipe("proxy");
+        const types: string[] = [];
+        const ops: string[] = [];
+        let pending = "";
+        let released = false;
+        const held: Array<() => void> = [];
+        const server = net.createServer((downstream) => {
+          track(downstream);
+          const upstream = track(net.createConnection({ path: target }));
+          downstream.on("data", (chunk: Buffer) => {
+            pending += chunk.toString("utf8");
+            let newline: number;
+            while ((newline = pending.indexOf("\n")) >= 0) {
+              const line = pending.slice(0, newline);
+              pending = pending.slice(newline + 1);
+              try {
+                const frame = JSON.parse(line) as Json;
+                types.push(String(frame.type));
+                if (frame.type === "native_mcp_request") ops.push(String(frame.op));
+              } catch {
+                types.push("<unparsed>");
+              }
+            }
+            upstream.write(chunk);
+          });
+          upstream.on("data", (chunk: Buffer) => {
+            if (released) downstream.write(chunk);
+            else held.push(() => downstream.write(chunk));
+          });
+          upstream.on("close", () => downstream.destroy());
+          downstream.on("close", () => upstream.destroy());
+        });
+        await listen(server, address);
+        return {
+          address,
+          relayFrameTypes: () => [...types],
+          relayRequestOps: () => [...ops],
+          release: () => {
+            released = true;
+            for (const write of held.splice(0)) write();
+          },
+        };
+      },
+      scriptedPipe: async (onConnection) => {
+        const address = localTestPipe("scripted");
+        const server = net.createServer((socket) => {
+          track(socket);
+          onConnection(socket);
+          socket.resume();
+        });
+        await listen(server, address);
+        return address;
+      },
+      counts: () => (ownedBroker as unknown as { __nativeMcpLaneCountsForTests(): McpLaneCounts }).__nativeMcpLaneCountsForTests(),
+    };
+    await body(context);
+    passed = true;
+  } finally {
+    const errors: unknown[] = [];
+    let unsettled = false;
+    // Each in-process relay settles once its stdio input ends.
+    for (const relay of relays) {
+      try {
+        relay.client.input.end();
+      } catch {
+        // Already ended.
+      }
+      const settled = await waitForPromiseBounded(relay.outcome, EXIT_DEADLINE_MS);
+      if (settled.kind !== "fulfilled") {
+        unsettled = true;
+        errors.push(new Error(`an in-process relay did not settle within ${EXIT_DEADLINE_MS}ms after its input ended`));
+      }
+    }
+    closingSockets = true;
+    for (const socket of sockets.keys()) socket.destroy();
+    for (const server of servers) {
+      try {
+        await bounded(new Promise<void>((resolve) => server.close(() => resolve())), BROKER_DISPOSE_DEADLINE_MS, "a test-owned named pipe to close");
+      } catch (error) {
+        unsettled = true;
+        errors.push(error);
+      }
+    }
+    for (const registration of registrations) registration.release();
+    if (broker !== undefined) {
+      try {
+        await bounded(broker.dispose(), BROKER_DISPOSE_DEADLINE_MS, "broker disposal");
+      } catch (error) {
+        unsettled = true;
+        errors.push(error);
+      }
+    }
+    // destroy() only starts teardown: every fixture-owned socket (a dial still
+    // pending at a failed assertion included) must confirm its close.
+    try {
+      await bounded(Promise.all(sockets.values()), BROKER_DISPOSE_DEADLINE_MS, "all fixture-owned pipe sockets to close");
+    } catch (error) {
+      unsettled = true;
+      errors.push(error);
+    }
+    if (fixture !== undefined && unsettled) {
+      errors.push(new Error(`the owned fixture and its contents were left in place for unsettled relay or pipe handles: ${fixture}`));
+    } else if (fixture !== undefined) {
+      for (const entry of leases) {
+        if (entry.cleaned) continue;
+        try {
+          const cleanup = await entry.lease.cleanup();
+          entry.cleaned = true;
+          if (cleanup.preserved.length > 0) errors.push(new Error(`lease cleanup preserved ${cleanup.preserved.length} unverifiable entries`));
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      try {
+        // Nonrecursive: anything a lease deliberately preserved stays and is reported.
+        fs.rmdirSync(fixture);
+      } catch (error) {
+        errors.push(new Error(`the owned fixture could not be removed nonrecursively (${(error as NodeJS.ErrnoException).code ?? "unknown"}): ${fixture}`));
+      }
+    }
+    if (errors.length > 0) {
+      const summary = `#911 Windows Codex fixture teardown: ${errors.map((error) => error instanceof Error ? error.message : String(error)).join("; ")}`;
+      if (passed) throw new Error(summary);
+      process.emitWarning(summary);
+    }
+  }
+}
+
+test("#911 real Windows: a held first broker ready keeps the protected startup catalog session; nothing is dispatched before ready, then exactly one call", native, async () => {
+  await withNativeCodexFixture(async (context) => {
+    const endpoint = new CodexEndpoint();
+    const registration = context.register(endpoint);
+    const staged = await context.stage(registration.bootstrap);
+    const proxy = await context.holdingProxy(context.broker.socketPath);
+    const dials: net.Socket[] = [];
+    const client = context.client([registration.bootstrap.token]);
+    // The production trust rule approves the broker's pipe; only then is the dial sent through the holding proxy.
+    const relay = context.startRelay(staged.bootstrapFile, client, () => context.dial(proxy.address, dials));
+    const lane = await bounded(relay.started, PROOF_DEADLINE_MS, "relay startup through the production readers");
+    assert.ok(lane instanceof NativeMcpRecoveringLane);
+    await client.initialize(REPLY_DEADLINE_MS);
+    await waitFor(() => context.counts().activeConnections === 1, "the hello was admitted; its ready is withheld", REPLY_DEADLINE_MS);
+    assert.equal(lane.connected, false);
+
+    // The first listing cannot acquire the held broker: the original staged catalog answers it.
+    client.list("startup-list");
+    const startup = await client.response("startup-list", PROOF_DEADLINE_MS);
+    assert.equal(startup.error, undefined, "no startup error that would make the client end this server");
+    assert.deepEqual(startup.result.tools, STARTUP_TOOLS, "exactly the launch's original staged catalog");
+    assert.equal(lane.startupCatalogServed, true);
+    assert.equal(endpoint.listCalls, 0, "the owner was never reached");
+    assert.deepEqual(proxy.relayFrameTypes(), ["native_mcp_hello"], "no request crossed the pipe before ready");
+
+    // A call before ready waits, bounded, for the authenticated broker and is answered "not sent".
+    client.call("early-call");
+    assert.match((await client.response("early-call", REPLY_DEADLINE_MS)).result.content[0].text, NOT_SENT);
+    assert.equal(endpoint.calls.length, 0, "nothing was dispatched before ready");
+    assert.deepEqual(proxy.relayFrameTypes(), ["native_mcp_hello"]);
+
+    // The late ready arrives on the same first pipe connection: rediscovery is announced, nothing is replayed.
+    proxy.release();
+    await waitFor(() => lane.connected, "the late ready was adopted", REPLY_DEADLINE_MS);
+    await waitFor(() => client.notified("notifications/tools/list_changed"), "rediscovery announced", REPLY_DEADLINE_MS);
+    assert.equal(dials.length, 1, "the same relay leg; no redial");
+    assert.equal(lane.recoveries, 0);
+    assert.equal(endpoint.listCalls + endpoint.calls.length, 0, "neither the listing nor the early call was replayed");
+
+    // Exactly one call reaches the owner through the broker's named pipe.
+    client.call("call", { task: "x" });
+    assert.deepEqual((await client.response("call", REPLY_DEADLINE_MS)).result, RAN);
+    assert.deepEqual(endpoint.calls, [{ name: "SubtasksStart", arguments: { task: "x" }, threadId: THREAD_A }]);
+    assert.deepEqual(proxy.relayRequestOps(), ["call"]);
+
+    // A later listing is the ordinary live path: the broker's own answer.
+    client.list("relist");
+    assert.deepEqual((await client.response("relist", REPLY_DEADLINE_MS)).result.tools, BROKER_TOOLS);
+    assert.equal(endpoint.listCalls, 1);
+    assert.equal(endpoint.calls.length, 1);
+
+    client.input.end();
+    assert.deepEqual(await bounded(relay.outcome, EXIT_DEADLINE_MS, "relay exit after input end"),
+      { status: "ended", reason: "input_ended", laneClosedFirst: false });
+    await waitFor(() => context.counts().activeConnections === 0, "the broker observed the lane close", REPLY_DEADLINE_MS);
+    assert.equal(fs.existsSync(staged.catalogFile), true, "the relay never consumes the catalog; the lease removes it");
+    assert.equal(fs.existsSync(staged.bootstrapFile), true, "a continuity bootstrap is never consumed");
+    await context.cleanupLease(staged);
+    assert.deepEqual(fs.readdirSync(context.fixture), []);
+  });
+});
+
+test("#911 real Windows: with all 16 authenticated Codex slots held, capacity is temporary and evicts nobody; one freed slot serves the same relay session exactly one call", native, async () => {
+  await withNativeCodexFixture(async (context) => {
+    const limit = brokerTest.nativeMcpCodexConnectionLimit;
+    assert.equal(limit, 16, "the fixed concurrent bound of a Codex registration");
+    const endpoint = new CodexEndpoint();
+    const registration = context.register(endpoint);
+    const { bootstrap } = registration;
+    const staged = await context.stage(bootstrap);
+
+    // Fill every authenticated slot over the real named pipe.
+    const incumbents: RawPipeClient[] = [];
+    for (let index = 0; index < limit; index += 1) incumbents.push(await context.authenticate(bootstrap));
+    assert.equal(context.counts().activeConnections, limit);
+    const beyond = await context.helloUntilClosed(encodeNativeMcpHello(bootstrap), "a valid hello beyond the bound");
+    assert.deepEqual(beyond.frames, [{ version: 1, type: "native_mcp_capacity" }], "one capacity frame, never ready");
+    // Bad credentials at the bound are refused silently: no capacity frame reveals the registration.
+    const badToken = await context.helloUntilClosed(variantHello(bootstrap, { token: randomBytes(32).toString("hex") }), "a wrong token at the bound");
+    assert.deepEqual(badToken.frames, [], "a wrong token closes silently");
+    const stale = await context.helloUntilClosed(variantHello(bootstrap, { generation: randomUUID() }), "a stale generation at the bound");
+    assert.deepEqual(stale.frames, [], "a stale generation closes silently");
+
+    // The relay dials the broker's real pipe itself; the seam only records each production dial.
+    const dials: net.Socket[] = [];
+    const client = context.client([bootstrap.token]);
+    const relay = context.startRelay(staged.bootstrapFile, client, (address) => context.dial(address, dials));
+    const lane = await bounded(relay.started, PROOF_DEADLINE_MS, "relay startup through the production readers");
+    assert.ok(lane instanceof NativeMcpRecoveringLane);
+    // Before any tools request (so no failed discovery can be what keeps rechecks running), the
+    // capacity answers must outlast the ordinary failure budget. Generic failures would make the
+    // lane dormant after maxConsecutiveFailures attempts, with no further dial.
+    await waitFor(() => dials.length >= RECOVERY.maxConsecutiveFailures + 1,
+      "capacity answers are retried past the ordinary failure budget", REPLY_DEADLINE_MS);
+    assert.equal(lane.dormant, false, "capacity is never counted toward the burst");
+    assert.equal(lane.isClosed, false);
+    assert.equal(lane.connected, false);
+    assert.equal(endpoint.listCalls + endpoint.calls.length, 0);
+    await client.initialize(REPLY_DEADLINE_MS);
+
+    // Capacity is temporary: the first listing gets the original staged catalog, and nothing is dispatched.
+    client.list("startup-list");
+    const startup = await client.response("startup-list", PROOF_DEADLINE_MS);
+    assert.equal(startup.error, undefined);
+    assert.deepEqual(startup.result.tools, STARTUP_TOOLS, "exactly the launch's original staged catalog");
+    assert.equal(lane.startupCatalogServed, true);
+    client.call("early-call");
+    assert.match((await client.response("early-call", REPLY_DEADLINE_MS)).result.content[0].text, NOT_SENT);
+    assert.equal(endpoint.listCalls + endpoint.calls.length, 0, "nothing was dispatched while saturated");
+    const dialsAfterAnswer = dials.length;
+    await waitFor(() => dials.length >= dialsAfterAnswer + 3, "capped rechecks continue while saturated", REPLY_DEADLINE_MS);
+    assert.equal(lane.connected, false);
+    assert.equal(lane.isClosed, false, "capacity never ends the relay");
+    assert.equal(lane.dormant, false, "capacity never exhausts the recovery burst");
+    assert.equal(lane.startupFailure, undefined);
+    assert.equal(incumbents.some((incumbent) => incumbent.closed), false, "no incumbent was evicted");
+    assert.equal(context.counts().activeConnections, limit);
+
+    // Free one slot: the same relay session takes it, announces rediscovery, and stops rechecking.
+    incumbents[0]!.socket.destroy();
+    await waitFor(() => lane.connected, "the freed slot was taken by the waiting relay", REPLY_DEADLINE_MS);
+    await waitFor(() => client.notified("notifications/tools/list_changed"), "rediscovery announced", REPLY_DEADLINE_MS);
+    assert.ok(lane.recoveries >= 1, "a later attempt, not the first, connected");
+    assert.equal(context.counts().activeConnections, limit, "the relay holds exactly the freed slot");
+    assert.equal(incumbents.slice(1).some((incumbent) => incumbent.closed), false, "the other incumbents were not evicted");
+    const dialsAtConnect = dials.length;
+    await settle(4 * RECOVERY.maxDelayMs);
+    assert.equal(dials.length, dialsAtConnect, "rechecks stop once a live lane exists");
+
+    // Exactly one call reaches the owner; a later listing is the broker's own answer.
+    client.call("call", { task: "after-capacity" });
+    assert.deepEqual((await client.response("call", REPLY_DEADLINE_MS)).result, RAN);
+    assert.deepEqual(endpoint.calls, [{ name: "SubtasksStart", arguments: { task: "after-capacity" }, threadId: THREAD_A }]);
+    client.list("relist");
+    assert.deepEqual((await client.response("relist", REPLY_DEADLINE_MS)).result.tools, BROKER_TOOLS);
+    assert.equal(endpoint.listCalls, 1);
+
+    // The bound still holds with the relay inside it, and the relay is not displaced by a newcomer.
+    const later = await context.helloUntilClosed(encodeNativeMcpHello(bootstrap), "a valid hello at the bound again");
+    assert.deepEqual(later.frames, [{ version: 1, type: "native_mcp_capacity" }]);
+    assert.equal(lane.connected, true);
+    assert.equal(endpoint.calls.length, 1, "nothing was replayed");
+
+    client.input.end();
+    assert.deepEqual(await bounded(relay.outcome, EXIT_DEADLINE_MS, "relay exit after input end"),
+      { status: "ended", reason: "input_ended", laneClosedFirst: false });
+    for (const incumbent of incumbents) incumbent.socket.destroy();
+    await waitFor(() => context.counts().activeConnections === 0, "every connection closed", REPLY_DEADLINE_MS);
+    await context.cleanupLease(staged);
+    assert.deepEqual(fs.readdirSync(context.fixture), []);
+  });
+});
+
+test("#911 real Windows: bad credentials, a first-open protocol violation, and a withdrawn startup catalog fail closed with nothing dispatched", native, async () => {
+  await withNativeCodexFixture(async (context) => {
+    const endpoint = new CodexEndpoint();
+    const registration = context.register(endpoint);
+    const { bootstrap } = registration;
+    const staged = await context.stage(bootstrap);
+
+    // Bad credentials: a protected launch whose bootstrap carries an unregistered token. Its catalog
+    // is valid, but the broker's silent refusal suppresses the startup fallback.
+    const decoyToken = randomBytes(32).toString("hex");
+    const decoy = await context.stage({ ...bootstrap, token: decoyToken });
+    const refusedDials: net.Socket[] = [];
+    const refusedClient = context.client([bootstrap.token, decoyToken]);
+    const refused = context.startRelay(decoy.bootstrapFile, refusedClient, (address) => context.dial(address, refusedDials));
+    const refusedLane = await bounded(refused.started, PROOF_DEADLINE_MS, "bad-credential relay startup");
+    assert.ok(refusedLane instanceof NativeMcpRecoveringLane);
+    await refusedClient.initialize(REPLY_DEADLINE_MS);
+    // State, not events, so an already-fired close cannot be missed: a dial that wrote its hello
+    // and was then destroyed is one whose silent broker refusal the relay has observed.
+    await waitFor(() => refusedDials.some((socket) => socket.bytesWritten > 0 && socket.destroyed),
+      "the broker's silent refusal reached the relay", REPLY_DEADLINE_MS);
+    refusedClient.list("startup-list");
+    assert.equal((await refusedClient.response("startup-list", PROOF_DEADLINE_MS)).error?.code, NATIVE_MCP_ERROR.internalError,
+      "a refusal keeps the startup discovery failure");
+    assert.equal(refusedLane.startupCatalogServed, false);
+    refusedClient.call("refused-call");
+    assert.match((await refusedClient.response("refused-call", REPLY_DEADLINE_MS)).result.content[0].text, NOT_SENT);
+    assert.equal(context.counts().activeConnections, 0, "no bad-credential connection was admitted");
+    refusedClient.input.end();
+    assert.deepEqual(await bounded(refused.outcome, EXIT_DEADLINE_MS, "bad-credential relay exit"),
+      { status: "ended", reason: "input_ended", laneClosedFirst: false });
+
+    // Protocol: a pipe that answers the hello with something other than ready ends the relay at its first open.
+    let scriptedHellos = 0;
+    const scripted = await context.scriptedPipe((socket) => socket.once("data", () => {
+      scriptedHellos += 1;
+      socket.end(`{"version":1,"type":"nope"}\n`);
+    }));
+    const protocolClient = context.client([bootstrap.token]);
+    const protocol = context.startRelay(staged.bootstrapFile, protocolClient, () => context.dial(scripted, []));
+    assert.deepEqual(await bounded(protocol.outcome, PROOF_DEADLINE_MS, "protocol relay exit"), { status: "protocol" });
+    assert.equal(scriptedHellos, 1, "exactly one open was attempted");
+    assert.deepEqual(protocolClient.frames, [], "the client was answered nothing");
+
+    // Withdrawn: the host withdraws the catalog after relay startup, before the first listing.
+    const proxy = await context.holdingProxy(context.broker.socketPath);
+    const withdrawnClient = context.client([bootstrap.token]);
+    const withdrawn = context.startRelay(staged.bootstrapFile, withdrawnClient, () => context.dial(proxy.address, []));
+    const withdrawnLane = await bounded(withdrawn.started, PROOF_DEADLINE_MS, "withdrawn-catalog relay startup");
+    assert.ok(withdrawnLane instanceof NativeMcpRecoveringLane);
+    await withdrawnClient.initialize(REPLY_DEADLINE_MS);
+    await waitFor(() => context.counts().activeConnections === 1, "held first ready", REPLY_DEADLINE_MS);
+    assert.equal(staged.lease.withdrawStartupCatalog!(), true, "the lease withdrew its staged catalog");
+    assert.equal(fs.existsSync(staged.catalogFile), false);
+    withdrawnClient.list("startup-list");
+    assert.equal((await withdrawnClient.response("startup-list", PROOF_DEADLINE_MS)).error?.code, NATIVE_MCP_ERROR.internalError,
+      "a withdrawn catalog is re-verified away before it could answer");
+    assert.equal(withdrawnLane.startupCatalogServed, false);
+    assert.deepEqual(proxy.relayFrameTypes(), ["native_mcp_hello"], "no request crossed before ready");
+    withdrawnClient.input.end();
+    assert.deepEqual(await bounded(withdrawn.outcome, EXIT_DEADLINE_MS, "withdrawn-catalog relay exit"),
+      { status: "ended", reason: "input_ended", laneClosedFirst: false });
+
+    assert.equal(endpoint.listCalls + endpoint.calls.length, 0, "no denial path ever reached the owner");
+    await waitFor(() => context.counts().activeConnections === 0, "every lane closed", REPLY_DEADLINE_MS);
+    await context.cleanupLease(decoy);
+    await context.cleanupLease(staged);
+    assert.deepEqual(fs.readdirSync(context.fixture), []);
+  });
 });
 
 // ---------------------------------------------------------------------------

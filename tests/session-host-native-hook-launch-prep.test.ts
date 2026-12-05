@@ -20,6 +20,9 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import { createStatusBroker } from "../src/session-host/broker";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_ARG } from "../src/session-host/native-claude-attach-route-carrier";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "../src/session-host/native-claude-attach-routing-store";
+import { selectNativeHookRelayInvocation } from "../src/session-host/native-hook-relay";
 import {
   NATIVE_HOOK_BOOTSTRAP_ENV,
   encodeNativeHookBootstrapEnv,
@@ -44,6 +47,17 @@ import {
   type NativeHookLaunchPreparationInput,
 } from "../src/session-host/native-hook-launch-prep";
 import { resolveWindowsClaudePowerShell } from "../src/session-host/native-windows-claude-host-composition";
+import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  claudeObserverLaunchArtifactEnvelope,
+  readWindowsProtectedArtifactRequest,
+} from "../src/session-host/native-hook-launch-prep";
+import {
+  WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX,
+  WINDOWS_LAUNCH_ARTIFACT_RELEASE_BLOCKER,
+  validateWindowsLaunchArtifactEnvelope,
+  verifyWindowsLaunchArtifactProof,
+} from "../src/session-host/native-windows-launch-artifact-lease";
 
 /**
  * Per-launch native status hook preparation (issue #277, launch-preparation
@@ -361,6 +375,161 @@ test("the Windows Claude renderer refuses nonliteral paths in either command pos
     assert.equal(renderWindowsClaudeStatusLineCommand({ nodeExecutable, relayEntry: path }), undefined,
       `refuses relay ${JSON.stringify(path)}`);
   }
+});
+
+/**
+ * #912: the store's own seed spelling, used as the marked launch's pointer. No
+ * case here opens it: the carrier validates the string and the child's reader
+ * owns the file, so a synthetic path is the honest fixture for both.
+ */
+const WINDOWS_ROUTE_SEED
+  = `C:\\Users\\op\\AppData\\Local\\pi-review-gate\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+
+test("the Windows Claude renderer appends the route locator byte for byte, and refuses what it cannot quote", () => {
+  const entrypoints = {
+    nodeExecutable: "C:\\Program Files\\Node (test) & tool.exe",
+    relayEntry: "d:/Claude's Cafe\u0301 日本語 ２/.host/native-hook-relay.js",
+  };
+  const unmarked = renderWindowsClaudeStatusLineCommand(entrypoints);
+  const marked = renderWindowsClaudeStatusLineCommand(entrypoints, WINDOWS_ROUTE_SEED);
+  assert.ok(unmarked !== undefined && marked !== undefined, "both render");
+  // An unmarked command is a literal prefix of the marked one: the two existing
+  // positions do not move, and nothing else is added.
+  assert.ok(marked.startsWith(`${unmarked} `), "the locator is appended, not woven in");
+  assert.equal(marked.endsWith(` ${NATIVE_CLAUDE_ATTACH_ROUTE_ARG} "${WINDOWS_ROUTE_SEED}"`), true,
+    "the pointer keeps the store's backslash spelling inside one quoted token");
+  // Split the rendered command the way a shell would, and hand the tail to the
+  // child's own parser: the pointer it recovers is the caller's exact string.
+  const tokens = (marked.match(/"[^"]*"|[^ "]+/gu) ?? []).map((token) => token.replace(/^"|"$/gu, ""));
+  const from = tokens.indexOf("--claude-status-line");
+  assert.ok(from >= 0, "the statusLine flag is still there");
+  assert.deepEqual(selectNativeHookRelayInvocation(tokens.slice(from)).route, { kind: "path", path: WINDOWS_ROUTE_SEED });
+  // A pointer this grammar cannot quote is refused outright. A marked launch
+  // never receives an unmarked `statusLine`, whose only credential could be a
+  // previous host generation's.
+  for (const unquotable of [
+    WINDOWS_ROUTE_SEED.replace("state", "state$home"), WINDOWS_ROUTE_SEED.replace("state", "state`x"),
+    WINDOWS_ROUTE_SEED.replace("state", "state\"x"), WINDOWS_ROUTE_SEED.replace("state", "state%x"),
+    WINDOWS_ROUTE_SEED.replace("state", "state;x"), WINDOWS_ROUTE_SEED.replace("state", "state|x"),
+  ]) {
+    assert.equal(renderWindowsClaudeStatusLineCommand(entrypoints, unquotable), undefined, JSON.stringify(unquotable));
+  }
+  // The same refusal applies to the two command positions, with or without a route.
+  assert.equal(renderWindowsClaudeStatusLineCommand({ nodeExecutable: "node.exe", relayEntry: "D:/r.js" }, WINDOWS_ROUTE_SEED), undefined);
+});
+
+test("#912 a marked Windows Claude launch carries the locator in every hook and stages no inline credential", async () => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node.exe");
+    const relay = join(bin, "native-hook-relay.js");
+    await writeFile(node, "x");
+    await writeFile(relay, "// never invoked\n");
+    const marked = {
+      platform: "win32" as const,
+      claudeStatusLine: true,
+      entrypoints: { nodeExecutable: node, relayEntry: relay },
+      claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+      bootstrap: { ...bootstrapFor("claude"), claudeStatusLineOrdering: true as const },
+    };
+    const settings = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], marked))));
+    const plugin = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", ["--settings", "/op/s.json"], marked))));
+    assert.equal(settings.route, "claude-settings-file");
+    assert.equal(plugin.route, "claude-plugin-dir");
+    for (const [outcome, file] of [
+      [settings, settings.args[1]!] as const,
+      [plugin, join(plugin.args[1]!, "hooks", "hooks.json")] as const,
+    ]) {
+      const staged = JSON.parse(readFileSync(file, "utf8")) as {
+        hooks: Record<string, { hooks: { type: string; command: string; args: string[] }[] }[]>;
+        statusLine?: { type: string; command: string };
+      };
+      for (const event of CLAUDE_NATIVE_HOOK_EVENTS) {
+        const entry = staged.hooks[event]![0]!.hooks[0]!;
+        // The pointer joins the relay's own argv as one pair, so the provider
+        // hands it to the child verbatim.
+        assert.deepEqual(entry.args, [relay, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_SEED], event);
+      }
+      // The Windows `statusLine` command only exists when this fixture's own
+      // paths are Windows paths: on a POSIX runner the staged artifacts are real,
+      // but the command grammar this renderer owns refuses POSIX spellings, and
+      // an unrenderable command is omitted rather than approximated. The locator
+      // in the exec-form hooks above is unaffected: it is argv data, not shell.
+      if (outcome === settings && process.platform === "win32") {
+        assert.equal(outcome.claudeStatusLinePrepared, true);
+        assert.equal(staged.statusLine?.command.endsWith(` ${NATIVE_CLAUDE_ATTACH_ROUTE_ARG} "${WINDOWS_ROUTE_SEED}"`), true,
+          "the generated statusLine carries the same pointer, unaltered");
+      } else {
+        assert.equal(outcome.claudeStatusLinePrepared, undefined, "no Windows statusLine for a plugin route or POSIX fixture paths");
+        assert.equal(staged.statusLine, undefined);
+      }
+      // The route is this launch's ONLY credential source: no inline marker is
+      // serialized into the child environment, and no token appears anywhere in
+      // the outcome or the staged artifact.
+      assert.deepEqual(Object.keys(outcome.environment), [], "a marked launch stages no inline bootstrap marker");
+      const text = `${JSON.stringify(outcome)}\n${readFileSync(file, "utf8")}`;
+      for (const secret of [TOKEN, INSTANCE_ID, GENERATION]) {
+        assert.ok(!text.includes(secret), `${secret} never enters a marked launch's command, environment, or artifact`);
+      }
+      await outcome.lease.cleanup();
+    }
+  });
+});
+
+test("#912 an unusable route locator declines the hook lane closed, with nothing staged", async (t) => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node.exe");
+    const relay = join(bin, "native-hook-relay.js");
+    await writeFile(node, "x");
+    await writeFile(relay, "// never invoked\n");
+    const entrypoints = { nodeExecutable: node, relayEntry: relay };
+    // Every marked-but-uncarriable request declines the lane: the route sibling
+    // instead of the seed, a POSIX pointer on a POSIX launch (whose provider
+    // child already has the environment marker, so an ignored opt-in would look
+    // like a carried route), and a pointer for a Codex launch, where no hosted
+    // Claude child exists to receive it.
+    const unusable: Array<{ backend?: "claude" | "codex"; overrides: Partial<NativeHookLaunchPreparationInput> }> = [
+      { overrides: { claudeAttachRouteSeedPath: `C:\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.json` } },
+      { overrides: { platform: "darwin", claudeAttachRouteSeedPath: "/home/u/state/native-claude-attach-route/x.seed.json" } },
+      { backend: "codex", overrides: { claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED } },
+      { overrides: { claudeAttachRouteSeedPath: "\\\\server\\share\\native-claude-attach-route\\0123456789abcdef0123456789abcdef.seed.json" } },
+      { overrides: { claudeAttachRouteSeedPath: "" } },
+    ];
+    // "Nothing was staged" is measured on this lane's own one root-creation
+    // call, not on a count of the shared system temp directory: other test files
+    // run in parallel and create or remove `prg-native-hook-*` roots at any
+    // moment, which can move that count without this lane staging anything. The
+    // builtin `fs` exports object is what the product module's named import
+    // resolves through at call time, so the mock observes the real call site
+    // (`require`, not a namespace import, because `esModuleInterop` would hand
+    // this file a copy). The original implementation still runs.
+    const fs = require("node:fs") as typeof import("node:fs");
+    const createRoot = t.mock.method(fs, "mkdtempSync");
+    try {
+      for (const caseOf of unusable) {
+        const outcome = unavailable(await prepareNativeHookLaunch(preparationInput(caseOf.backend ?? "claude", [], {
+          platform: "win32", claudeStatusLine: true, entrypoints, ...caseOf.overrides,
+        })));
+        assert.equal(outcome.reason, "attach-route-locator-unusable", JSON.stringify(caseOf.overrides));
+        assert.equal(createRoot.mock.callCount(), 0, `${JSON.stringify(caseOf.overrides)}: a refusal stages nothing`);
+      }
+      const ordinary = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], {
+        platform: "win32", claudeStatusLine: true, entrypoints,
+      }))));
+      // The same preparation that DOES stage, counted by the same observation:
+      // without this the zero assertions above would pass for the wrong reason.
+      assert.ok(createRoot.mock.callCount() > 0, "an unmarked launch creates its root through the call this test watches");
+      assert.deepEqual(ordinary.environment[NATIVE_HOOK_BOOTSTRAP_ENV] !== undefined, true, "an unmarked launch keeps its marker");
+      const staged = JSON.parse(readFileSync(ordinary.args[1]!, "utf8")) as {
+        hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+      };
+      for (const event of CLAUDE_NATIVE_HOOK_EVENTS) {
+        assert.deepEqual(staged.hooks[event]![0]!.hooks[0]!.args, [relay], "an unmarked hook argv gains nothing");
+      }
+      await ordinary.lease.cleanup();
+    } finally {
+      createRoot.mock.restore();
+    }
+  });
 });
 
 /** Run the staged candidate with UTF-8 statusLine JSON directly on the shell's stdin. */
@@ -1084,4 +1253,389 @@ test("a missing hook entrypoint leaves the row unknown instead of failing the op
     assert.equal(hook.route, "claude-settings-file");
     await hook.lease.cleanup();
   });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in Windows protected staging through the launch-artifact lease. The
+// structural cases run everywhere and stage nothing; the native cases run only
+// on a real Windows host, against a uniquely named private tree this test
+// creates directly under LOCALAPPDATA through the production protected creator
+// (the production ancestry rule refuses a host temp directory that grants other
+// principals write access), and remove exactly that tree, by recorded identity.
+// ---------------------------------------------------------------------------
+
+const PROTECTED_ROOT = "C:\\PrgSynthetic\\state";
+const PROTECTED_SEED = `${PROTECTED_ROOT}\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+const PROTECTED_ENTRYPOINTS = {
+  nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+  relayEntry: "C:\\prg\\dist\\src\\session-host\\native-hook-relay.js",
+};
+const NATIVE_PROTECTED_SKIP = process.platform === "win32" ? false : "the Windows launch-artifact lease requires a real Windows host";
+
+test("protected staging: every rendered observer artifact fits the lease's closed observer schema and stays marked", () => {
+  const routeArgv = [NATIVE_CLAUDE_ATTACH_ROUTE_ARG, PROTECTED_SEED];
+  const statusLine = renderWindowsClaudeStatusLineCommand(PROTECTED_ENTRYPOINTS, PROTECTED_SEED);
+  assert.ok(statusLine !== undefined);
+  const cases = [
+    ["claude-settings-file", statusLine],
+    ["claude-settings-file", undefined],
+    ["claude-plugin-dir", undefined],
+  ] as const;
+  for (const [route, command] of cases) {
+    const envelope = claudeObserverLaunchArtifactEnvelope(route, PROTECTED_ENTRYPOINTS, command, routeArgv);
+    assert.deepEqual(validateWindowsLaunchArtifactEnvelope("native-hook-observer", envelope),
+      { ok: true, kind: route === "claude-settings-file" ? "claude-settings" : "claude-plugin" }, `${route} ${String(command)}`);
+    const text = envelope.kind === "claude-plugin" ? envelope.hooks : envelope.text;
+    const staged = JSON.parse(text) as {
+      hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+      statusLine?: { command: string };
+    };
+    for (const event of CLAUDE_NATIVE_HOOK_EVENTS) {
+      assert.deepEqual(staged.hooks[event]![0]!.hooks[0]!.args, [PROTECTED_ENTRYPOINTS.relayEntry, ...routeArgv], event);
+    }
+    if (command === undefined) assert.equal(staged.statusLine, undefined);
+    else assert.equal(staged.statusLine?.command.endsWith(` ${NATIVE_CLAUDE_ATTACH_ROUTE_ARG} "${PROTECTED_SEED}"`), true);
+    for (const secret of [TOKEN, INSTANCE_ID, GENERATION]) assert.ok(!JSON.stringify(envelope).includes(secret));
+  }
+  // The review lane's closed lane never admits the observer's settings file.
+  assert.deepEqual(
+    validateWindowsLaunchArtifactEnvelope("native-review-hook", claudeObserverLaunchArtifactEnvelope("claude-settings-file", PROTECTED_ENTRYPOINTS, undefined, routeArgv)),
+    { ok: false, reason: "kind-not-permitted" },
+  );
+});
+
+test("protected staging: the lease envelope carries exactly the bytes the default route stages", async () => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node");
+    const relay = join(bin, "native-hook-relay.js");
+    await fakeExecutable(node);
+    await writeFile(relay, "// never invoked\n");
+    const entrypoints = { nodeExecutable: node, relayEntry: relay };
+    const settings = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], { entrypoints }))));
+    const settingsEnvelope = claudeObserverLaunchArtifactEnvelope("claude-settings-file", entrypoints, undefined, []);
+    assert.equal(settingsEnvelope.kind, "claude-settings");
+    assert.equal(settingsEnvelope.name, "claude-hook-settings.json");
+    assert.equal(readFileSync(settings.args[1]!, "utf8"), settingsEnvelope.text);
+    assert.equal(settings.windowsProtectedArtifact, undefined, "the default route holds no lease");
+
+    const plugin = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", ["--settings", "/op/s.json"], { entrypoints }))));
+    const pluginEnvelope = claudeObserverLaunchArtifactEnvelope("claude-plugin-dir", entrypoints, undefined, []);
+    assert.equal(pluginEnvelope.kind, "claude-plugin");
+    if (pluginEnvelope.kind !== "claude-plugin") throw new Error("unreachable");
+    assert.equal(pluginEnvelope.name, "claude-observer-plugin");
+    assert.equal(plugin.args[1]!.endsWith(pluginEnvelope.name), true);
+    assert.equal(readFileSync(join(plugin.args[1]!, ".claude-plugin", "plugin.json"), "utf8"), pluginEnvelope.manifest);
+    assert.equal(readFileSync(join(plugin.args[1]!, "hooks", "hooks.json"), "utf8"), pluginEnvelope.hooks);
+    await settings.lease.cleanup();
+    await plugin.lease.cleanup();
+  });
+});
+
+test("protected staging: the opt-in counts only as an own string data property", () => {
+  assert.deepEqual(readWindowsProtectedArtifactRequest({}), { requested: false });
+  assert.deepEqual(readWindowsProtectedArtifactRequest({ windowsProtectedArtifactStateRoot: undefined }), { requested: false });
+  assert.deepEqual(readWindowsProtectedArtifactRequest({ windowsProtectedArtifactStateRoot: PROTECTED_ROOT }),
+    { requested: true, stateRoot: PROTECTED_ROOT });
+  assert.deepEqual(readWindowsProtectedArtifactRequest({ windowsProtectedArtifactStateRoot: 42 }), { requested: true, stateRoot: undefined });
+  const inherited = Object.create({ windowsProtectedArtifactStateRoot: PROTECTED_ROOT }) as object;
+  assert.deepEqual(readWindowsProtectedArtifactRequest(inherited), { requested: true, stateRoot: undefined });
+  let reads = 0;
+  const accessor = {};
+  Object.defineProperty(accessor, "windowsProtectedArtifactStateRoot", { enumerable: true, get: () => { reads += 1; return PROTECTED_ROOT; } });
+  assert.deepEqual(readWindowsProtectedArtifactRequest(accessor), { requested: true, stateRoot: undefined });
+  assert.equal(reads, 0, "an accessor is refused without running it");
+  assert.deepEqual(readWindowsProtectedArtifactRequest(new Proxy({ windowsProtectedArtifactStateRoot: PROTECTED_ROOT }, {})),
+    { requested: true, stateRoot: undefined });
+  // A proxy can never prove the option absent, and none of its traps runs.
+  let traps = 0;
+  const counting: ProxyHandler<object> = new Proxy({}, { get: () => { traps += 1; return undefined; } });
+  assert.deepEqual(readWindowsProtectedArtifactRequest(new Proxy({}, counting)), { requested: true, stateRoot: undefined });
+  const concealingPrototype = Object.create(new Proxy({}, counting)) as object;
+  assert.deepEqual(readWindowsProtectedArtifactRequest(concealingPrototype), { requested: true, stateRoot: undefined });
+  // An own root does not excuse a proxied prototype, which could supply the seed mark.
+  // (`defineProperty`, not assignment: `[[Set]]` would itself consult the proxy's `set` trap.)
+  const ownRootOverProxy = Object.defineProperty(Object.create(new Proxy({}, counting)) as object, "windowsProtectedArtifactStateRoot", {
+    value: PROTECTED_ROOT, enumerable: true, configurable: true, writable: true,
+  });
+  assert.deepEqual(readWindowsProtectedArtifactRequest(ownRootOverProxy), { requested: true, stateRoot: undefined });
+  assert.equal(traps, 0, "no proxy trap ran");
+  assert.deepEqual(readWindowsProtectedArtifactRequest(Object.create(null) as object), { requested: false });
+  assert.deepEqual(readWindowsProtectedArtifactRequest(Object.create({ unrelated: 1 }) as object), { requested: false });
+});
+
+test("protected staging: an opt-in a proxy conceals still declines, with no temp write or lease", async (t) => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node.exe");
+    const relay = join(bin, "native-hook-relay.js");
+    await writeFile(node, "x");
+    await writeFile(relay, "// never invoked\n");
+    const base = preparationInput("claude", [], {
+      platform: "win32", entrypoints: { nodeExecutable: node, relayEntry: relay },
+      claudeAttachRouteSeedPath: PROTECTED_SEED, windowsProtectedArtifactStateRoot: PROTECTED_ROOT,
+    });
+    // Every trap hides the opt-in and answers everything else faithfully.
+    const conceal: ProxyHandler<NativeHookLaunchPreparationInput> = {
+      get: (target, key) => (key === "windowsProtectedArtifactStateRoot" ? undefined : Reflect.get(target, key)),
+      has: (target, key) => key !== "windowsProtectedArtifactStateRoot" && Reflect.has(target, key),
+      getOwnPropertyDescriptor: (target, key) =>
+        (key === "windowsProtectedArtifactStateRoot" ? undefined : Reflect.getOwnPropertyDescriptor(target, key)),
+    };
+    const { windowsProtectedArtifactStateRoot: _hidden, ...ownFields } = base;
+    const viaPrototype = Object.assign(
+      Object.create(new Proxy({ windowsProtectedArtifactStateRoot: PROTECTED_ROOT } as NativeHookLaunchPreparationInput, conceal)) as NativeHookLaunchPreparationInput,
+      ownFields,
+    );
+    const fs = require("node:fs") as typeof import("node:fs");
+    const leaseModule = require("../src/session-host/native-windows-launch-artifact-lease") as typeof import("../src/session-host/native-windows-launch-artifact-lease");
+    const createRoot = t.mock.method(fs, "mkdtempSync");
+    const openLease = t.mock.method(leaseModule, "openWindowsLaunchArtifactLease");
+    try {
+      // An ordinary input whose `env` getter erases the opt-in once read: the
+      // entry-time snapshot still sees the (unusable) root and declines.
+      const erasing = { ...base, windowsProtectedArtifactStateRoot: "" } as NativeHookLaunchPreparationInput;
+      Object.defineProperty(erasing, "env", {
+        enumerable: true,
+        configurable: true,
+        get: () => {
+          Reflect.deleteProperty(erasing, "windowsProtectedArtifactStateRoot");
+          return {};
+        },
+      });
+      // An ordinary input with an own root and NO own seed, whose `env` getter
+      // installs a proxy prototype supplying the matching seed only after the
+      // entry-time snapshot: the late mark is never read, and the request stays unmarked.
+      let seedReads = 0;
+      const { claudeAttachRouteSeedPath: _seed, ...unmarkedFields } = base;
+      const lateMark = { ...unmarkedFields } as NativeHookLaunchPreparationInput;
+      Object.defineProperty(lateMark, "env", {
+        enumerable: true,
+        configurable: true,
+        get: () => {
+          Object.setPrototypeOf(lateMark, new Proxy({}, {
+            get: (target, key) => {
+              if (key !== "claudeAttachRouteSeedPath") return Reflect.get(target, key);
+              seedReads += 1;
+              return PROTECTED_SEED;
+            },
+          }));
+          return {};
+        },
+      });
+      for (const [name, input] of [
+        ["proxied input", new Proxy(base, conceal)],
+        ["proxied prototype", viaPrototype],
+        ["getter-erased opt-in", erasing],
+        ["late proxy-prototype seed", lateMark],
+      ] as const) {
+        const outcome = unavailable(owned.track(await prepareNativeHookLaunch(input)));
+        assert.equal(outcome.reason, "protected-artifact-unavailable", name);
+        assert.equal(createRoot.mock.callCount(), 0, `${name}: no temporary root`);
+        assert.equal(openLease.mock.callCount(), 0, `${name}: no lease`);
+      }
+      assert.equal(seedReads, 0, "the late proxy-prototype seed was never read");
+    } finally {
+      createRoot.mock.restore();
+      openLease.mock.restore();
+    }
+  });
+});
+
+test("protected staging: a request that cannot be honored declines before any temp write or lease", async (t) => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node.exe");
+    const relay = join(bin, "native-hook-relay.js");
+    await writeFile(node, "x");
+    await writeFile(relay, "// never invoked\n");
+    const entrypoints = { nodeExecutable: node, relayEntry: relay };
+    const otherSeed = `C:\\PrgOther\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+    const cases: Array<{ name: string; backend?: "claude" | "codex"; reason?: string; input: Partial<NativeHookLaunchPreparationInput> }> = [
+      { name: "POSIX descriptor", input: { platform: "darwin", windowsProtectedArtifactStateRoot: PROTECTED_ROOT } },
+      { name: "unmarked Windows launch", input: { windowsProtectedArtifactStateRoot: PROTECTED_ROOT } },
+      { name: "seed of another root", input: { windowsProtectedArtifactStateRoot: PROTECTED_ROOT, claudeAttachRouteSeedPath: otherSeed } },
+      {
+        name: "non-canonical root spelling",
+        input: { windowsProtectedArtifactStateRoot: "c:\\PrgSynthetic\\state", claudeAttachRouteSeedPath: PROTECTED_SEED.replace("C:", "c:") },
+      },
+      { name: "root with trailing separator", input: { windowsProtectedArtifactStateRoot: `${PROTECTED_ROOT}\\`, claudeAttachRouteSeedPath: PROTECTED_SEED } },
+      { name: "Codex backend", backend: "codex", input: { windowsProtectedArtifactStateRoot: PROTECTED_ROOT } },
+      { name: "non-string option", input: { windowsProtectedArtifactStateRoot: 7 as unknown as string, claudeAttachRouteSeedPath: PROTECTED_SEED } },
+      {
+        name: "malformed seed",
+        reason: "attach-route-locator-unusable",
+        input: { windowsProtectedArtifactStateRoot: PROTECTED_ROOT, claudeAttachRouteSeedPath: PROTECTED_SEED.replace(".seed.json", ".json") },
+      },
+      ...(process.platform === "win32" ? [] : [{
+        name: "valid request on a non-Windows host",
+        input: { windowsProtectedArtifactStateRoot: PROTECTED_ROOT, claudeAttachRouteSeedPath: PROTECTED_SEED },
+      }]),
+    ];
+    const fs = require("node:fs") as typeof import("node:fs");
+    const leaseModule = require("../src/session-host/native-windows-launch-artifact-lease") as typeof import("../src/session-host/native-windows-launch-artifact-lease");
+    const createRoot = t.mock.method(fs, "mkdtempSync");
+    const openLease = t.mock.method(leaseModule, "openWindowsLaunchArtifactLease");
+    try {
+      for (const caseOf of cases) {
+        const outcome = unavailable(owned.track(await prepareNativeHookLaunch(preparationInput(caseOf.backend ?? "claude", [], {
+          platform: "win32", claudeStatusLine: true, entrypoints, ...caseOf.input,
+        }))));
+        assert.equal(outcome.reason, caseOf.reason ?? "protected-artifact-unavailable", caseOf.name);
+        assert.equal(outcome.rollback, undefined, caseOf.name);
+        assert.equal(createRoot.mock.callCount(), 0, `${caseOf.name}: no temporary root`);
+        assert.equal(openLease.mock.callCount(), 0, `${caseOf.name}: no lease`);
+      }
+      // The inherited form of the same request is refused too.
+      const inherited = Object.assign(
+        Object.create({ windowsProtectedArtifactStateRoot: PROTECTED_ROOT }) as NativeHookLaunchPreparationInput,
+        preparationInput("claude", [], { platform: "win32", entrypoints, claudeAttachRouteSeedPath: PROTECTED_SEED }),
+      );
+      assert.equal(unavailable(owned.track(await prepareNativeHookLaunch(inherited))).reason, "protected-artifact-unavailable");
+      assert.equal(createRoot.mock.callCount(), 0);
+      assert.equal(openLease.mock.callCount(), 0);
+      // The same watch does see the default route stage, so the zeros above are real.
+      const ordinary = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], { platform: "win32", entrypoints }))));
+      assert.ok(createRoot.mock.callCount() > 0);
+      assert.equal(ordinary.windowsProtectedArtifact, undefined);
+      await ordinary.lease.cleanup();
+    } finally {
+      createRoot.mock.restore();
+      openLease.mock.restore();
+    }
+  });
+});
+
+interface ProtectedTree {
+  readonly tree: string;
+  readonly stateRoot: string;
+  readonly entrypoints: { readonly nodeExecutable: string; readonly relayEntry: string };
+  seedFor(stateRoot: string): string;
+}
+
+/**
+ * One disposable parent directly under LOCALAPPDATA, owned because
+ * `mkdtempSync` created it exclusively, holding two synthetic entrypoint files
+ * and a protected `state` child: the lease's state root, made separately by the
+ * production protected creator. Teardown releases every registered cleanup
+ * first (the lease deletes nothing), then removes exactly the owned parent, by
+ * its recorded identity and never through a link.
+ */
+function protectedTree(t: { after: (fn: () => Promise<void> | void) => void }, cleanups: Array<() => Promise<unknown>>): ProtectedTree {
+  const creator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
+    createPrivateStateDirectory: (target: string) => { outcome: string };
+  };
+  const localAppData = process.env.LOCALAPPDATA;
+  if (typeof localAppData !== "string" || localAppData.length === 0) throw new Error("native protected fixtures need LOCALAPPDATA");
+  // The disposable parent is OWNED because `mkdtempSync` created it exclusively
+  // (a fresh unique name; an existing one fails). Ownership comes from that
+  // exclusive creation, and the recorded identity only guards the removal path.
+  // Teardown is registered before the protected creator runs for the child.
+  const tree = mkdtempSync(join(realpathSync.native(localAppData), "prg-nhp-"));
+  const identity = lstatSync(tree, { bigint: true });
+  assert.ok(!identity.isSymbolicLink() && identity.isDirectory());
+  t.after(async () => {
+    for (const cleanup of cleanups) await cleanup();
+    const current = lstatSync(tree, { bigint: true });
+    assert.ok(!current.isSymbolicLink() && current.isDirectory() && current.dev === identity.dev && current.ino === identity.ino);
+    rmSync(tree, { recursive: true, force: false });
+  });
+  // The protected state root is a child of the owned parent, made by the
+  // production protected creator and required to be `created-protected`.
+  const stateRoot = join(tree, "state");
+  assert.equal(creator.createPrivateStateDirectory(stateRoot).outcome, "created-protected");
+  const nodeExecutable = join(tree, "node.exe");
+  const relayEntry = join(tree, "native-hook-relay.js");
+  writeFileSync(nodeExecutable, "x");
+  writeFileSync(relayEntry, "// never invoked\n");
+  return {
+    tree,
+    stateRoot,
+    entrypoints: { nodeExecutable, relayEntry },
+    seedFor: (root) => join(root, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME, "0123456789abcdef0123456789abcdef.seed.json"),
+  };
+}
+
+test("native: an honored observer request stages only under one exact lease proof and retains it honestly", { skip: NATIVE_PROTECTED_SKIP }, async (t) => {
+  const cleanups: Array<() => Promise<unknown>> = [];
+  const fixtureTree = protectedTree(t, cleanups);
+  const { stateRoot, entrypoints } = fixtureTree;
+  const seed = fixtureTree.seedFor(stateRoot);
+  const fs = require("node:fs") as typeof import("node:fs");
+  const createRoot = t.mock.method(fs, "mkdtempSync");
+  try {
+    const request = {
+      platform: "win32" as const,
+      claudeStatusLine: true,
+      entrypoints,
+      claudeAttachRouteSeedPath: seed,
+      windowsProtectedArtifactStateRoot: stateRoot,
+      bootstrap: { ...bootstrapFor("claude"), claudeStatusLineOrdering: true as const },
+    };
+    const settings = prepared(await prepareNativeHookLaunch(preparationInput("claude", [], request)));
+    cleanups.push(() => settings.lease.cleanup());
+    const held = settings.windowsProtectedArtifact;
+    assert.ok(held !== undefined, "the prepared outcome holds the lease and its proof");
+    const leaseName = held.lease.leaseName;
+    assert.ok(leaseName.startsWith(WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX));
+    assert.deepEqual(readdirSync(stateRoot), [leaseName], "the lease is the only thing created under the root");
+    const leaseRoot = join(stateRoot, leaseName);
+    const settingsPath = join(leaseRoot, "claude-hook-settings.json");
+    assert.equal(settings.route, "claude-settings-file");
+    assert.deepEqual(settings.args, ["--settings", settingsPath]);
+    assert.ok(Object.isFrozen(settings.args), "the args are the proof's own frozen operand");
+    assert.equal(settings.lease.root, leaseRoot);
+    assert.deepEqual(Object.keys(settings.environment), [], "no inline credential");
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, {
+      lease: held.lease, lane: "native-hook-observer", stateRoot, operand: settings.args,
+    }), { ok: true });
+    // The exact bytes the default route would have staged, marked everywhere.
+    const statusLine = renderWindowsClaudeStatusLineCommand(entrypoints, seed);
+    const envelope = claudeObserverLaunchArtifactEnvelope("claude-settings-file", entrypoints, statusLine,
+      [NATIVE_CLAUDE_ATTACH_ROUTE_ARG, seed]);
+    if (envelope.kind === "claude-plugin") throw new Error("unreachable");
+    assert.equal(readFileSync(settingsPath, "utf8"), envelope.text);
+    assert.equal(settings.claudeStatusLinePrepared, statusLine === undefined ? undefined : true);
+
+    const plugin = prepared(await prepareNativeHookLaunch(preparationInput("claude", ["--settings", "C:\\op\\s.json"], request)));
+    cleanups.push(() => plugin.lease.cleanup());
+    const pluginHeld = plugin.windowsProtectedArtifact;
+    assert.ok(pluginHeld !== undefined);
+    const pluginRoot = join(stateRoot, pluginHeld.lease.leaseName, "claude-observer-plugin");
+    assert.equal(plugin.route, "claude-plugin-dir");
+    assert.deepEqual(plugin.args, ["--plugin-dir", pluginRoot]);
+    const hooks = JSON.parse(readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")) as {
+      hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+    };
+    for (const event of CLAUDE_NATIVE_HOOK_EVENTS) {
+      assert.deepEqual(hooks.hooks[event]![0]!.hooks[0]!.args, [entrypoints.relayEntry, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, seed], event);
+    }
+    assert.equal(createRoot.mock.callCount(), 0, "no temporary root on the protected route");
+
+    // Cleanup releases the lease, deletes nothing, and says so.
+    const cleanup = await settings.lease.cleanup();
+    assert.deepEqual(cleanup.removed, []);
+    assert.deepEqual(cleanup.preserved, [settingsPath, leaseRoot]);
+    assert.equal(cleanup.windowsProtectedArtifactReceipt?.complete, false);
+    assert.equal(cleanup.windowsProtectedArtifactReceipt?.blocker, WINDOWS_LAUNCH_ARTIFACT_RELEASE_BLOCKER);
+    assert.ok(existsSync(settingsPath), "the retained file is still there, as reported");
+    assert.equal(await settings.lease.cleanup(), cleanup, "cleanup is idempotent");
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, {
+      lease: held.lease, lane: "native-hook-observer", stateRoot, operand: settings.args,
+    }), { ok: false, reason: "released" });
+    assert.deepEqual((await plugin.lease.cleanup()).preserved.length, 6, "plugin dir, two subdirectories, two files, lease root");
+  } finally {
+    createRoot.mock.restore();
+  }
+});
+
+test("native: a real protected root with another root's seed refuses without opening a lease", { skip: NATIVE_PROTECTED_SKIP }, async (t) => {
+  const cleanups: Array<() => Promise<unknown>> = [];
+  const fixtureTree = protectedTree(t, cleanups);
+  const { stateRoot, entrypoints } = fixtureTree;
+  const outcome = unavailable(await prepareNativeHookLaunch(preparationInput("claude", [], {
+    platform: "win32",
+    entrypoints,
+    claudeAttachRouteSeedPath: fixtureTree.seedFor(join(fixtureTree.tree, "other")),
+    windowsProtectedArtifactStateRoot: stateRoot,
+  })));
+  assert.equal(outcome.reason, "protected-artifact-unavailable");
+  assert.deepEqual(readdirSync(stateRoot), [], "nothing was created under the root");
 });

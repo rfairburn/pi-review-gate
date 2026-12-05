@@ -1719,6 +1719,40 @@ test("the native Windows storage step also runs the Network storage protection p
   assert.match(run, /--test-concurrency=1 --test-timeout=120000/, "the native storage files stay serialized and bounded");
 });
 
+test("the launcher artifact lease suites run in their own bounded native Windows step, apart from the storage step", () => {
+  const job = blockOf(readWorkflow(), "windows-launcher", 2);
+  const storage = stepOf(job, "Protected peer state and native ACL storage (not terminal UI readiness)");
+  // The storage step keeps exactly its three serialized files under its own cap.
+  assert.equal(storage.match(/^        run: (.+)$/m)?.[1],
+    "node --test --test-concurrency=1 --test-timeout=120000 "
+      + "dist-test/tests/session-host-peer-state-permissions-windows-native.test.js "
+      + "dist-test/tests/session-host-network-peer-state-default.test.js "
+      + "dist-test/tests/session-host-storage-protection-windows-native.test.js",
+    "the storage step runs exactly its three existing files, serialized and bounded");
+  const step = stepOf(job, "Launcher artifact lease (native NTFS and portable envelope)");
+  const command = withoutComments(step);
+  assert.equal(command.match(/^        run: (.+)$/m)?.[1],
+    "node --test --test-concurrency=1 --test-timeout=120000 "
+      + "dist-test/tests/launch-artifact-lease-windows-native.test.js "
+      + "dist-test/tests/launch-artifact-lease-envelope.test.js",
+    "the native NTFS lease suite and the portable envelope suite run whole, serialized, with the same per-test limit");
+  for (const suite of ["launch-artifact-lease-windows-native", "launch-artifact-lease-envelope"]) {
+    assert.ok(existsSync(join(projectRoot, "tests", `${suite}.test.ts`)), `${suite} must exist as a test source`);
+  }
+  assert.doesNotMatch(command, /^        (?:if|continue-on-error):/m, "the artifact lease step stays unconditional and required");
+  const cap = Number(command.match(/^        timeout-minutes: (\d+)$/m)?.[1]);
+  assert.equal(cap, 12, "the artifact lease step has its own twelve-minute cap");
+  const storageCap = Number(storage.match(/^        timeout-minutes: (\d+)$/m)?.[1]);
+  assert.equal(storageCap, 8, "the storage step keeps its existing cap");
+  assert.ok(storageCap + cap <= 20, "the two native steps together stay within the combined twenty-minute bound");
+  const carriers = stepsOf(job).filter((entry) => entry.includes("dist-test/tests/launch-artifact-lease-"));
+  assert.deepEqual(carriers.map((entry) => entry.match(/^      - name: (.+)$/m)?.[1]),
+    ["Launcher artifact lease (native NTFS and portable envelope)"], "the lease suites run only in their own step");
+  // The native lease cases live only in their own suite, never in the storage file.
+  assert.doesNotMatch(readFileSync(join(projectRoot, "tests", "session-host-storage-protection-windows-native.test.ts"), "utf8"),
+    /native-windows-launch-artifact-lease/, "the native storage suite does not carry the launch-artifact lease cases");
+});
+
 // Issue #277: the native interactive CLI hosting path is only proven on a real
 // Windows host. These assertions pin the two additive native steps — one per
 // existing Windows job — as unconditional executions of the two new compiled

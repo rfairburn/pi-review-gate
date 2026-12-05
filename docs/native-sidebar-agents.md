@@ -406,9 +406,18 @@ host owns, asked to resume exactly one conversation:
 - **Runtime qualification.** Linux native-client probes exercised Claude
   Agents-view continuation (2.1.334), live daemon attachment and bridge recovery
   (2.1.335), and Codex startup recovery with a delayed broker or full connection
-  slots (0.171.0). Hosted Codex recovery includes Windows transport and startup
-  catalog protection, but these probes do not validate macOS or Windows runtime
-  behavior.
+  slots (0.171.0). On Windows, a live hosted Codex 0.173.0 kept the same thread
+  and MCP relay in both startup cases, dispatched no tool call before broker
+  readiness, and dispatched one authorized call afterward. A captured callback
+  sender declined delivery while the provider was waiting for that approval.
+  After a TUI disconnect, a separate probe recovered the exact thread and
+  workspace and showed Ready only after fresh provider evidence. A reconnect
+  does not clear an approval if its closure was never observed. Windows Claude
+  Code 2.1.336 was
+  observed to move a conversation to a separate background process in Agents
+  view and to detach without stopping that job. Those provider observations
+  do not, on their own, verify a managed Claude bridge on Windows. These probes
+  do not validate macOS runtime behavior.
 
 ## What the host owns, and what it never infers
 
@@ -1297,10 +1306,11 @@ managed tools still work. Once the supervisor is chosen, a failure to start
 Claude under it ends that launch attempt rather than starting Claude a second
 time; a failed check at the session match leaves Claude running without
 callbacks. These checks assume a same-user trust boundary: they do not defend
-against another program running as the same Windows user. Windows callback support in this composition is
-covered by synthetic tests; its live acceptance against a Claude session on
-Windows is still pending. Codex proves its owned
-backend's version through a bounded `--version` probe on Linux, or through that
+against another program running as the same Windows user. A live Windows probe
+with Claude Code 2.1.336 additionally verified one callback in the exact
+conversation started under the held supervisor. That probe did not verify a
+callback to an Agents-view continuation or a daemon after host restart. Codex
+proves its owned backend's version through a bounded `--version` probe on Linux, or through that
 backend's own handshake on macOS and Windows. Either way, the version must be a plain stable
 `major.minor.patch` at or above the minimum. Prerelease, build-tagged,
 malformed, and older versions get no callbacks. The minimums are the tested

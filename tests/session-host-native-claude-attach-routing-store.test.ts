@@ -29,6 +29,7 @@ import {
   type NativeClaudeAttachRouteInput,
   type NativeClaudeAttachSeed,
 } from "../src/session-host/native-claude-attach-routing-store";
+import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 
 /**
  * Focused hermetic tests for the hosted Claude attach rendezvous store (#912
@@ -229,16 +230,99 @@ function stagingResidue(stateRoot: string): string[] {
   return storeEntries(stateRoot).filter((name) => name.includes(".tmp."));
 }
 
+/** A policy whose every method fails the case: proves it is never consulted. */
+function untouchablePolicy(calls: string[]): PeerStatePermissionPolicy {
+  const record = (name: string) => (): never => {
+    calls.push(name);
+    throw new Error(`${name} must not be consulted`);
+  };
+  return {
+    assertOwnerControlledDirectory: record("assertOwnerControlledDirectory"),
+    assertReplacementProtectedAncestor: record("assertReplacementProtectedAncestor"),
+    assertPrivateDirectory: record("assertPrivateDirectory"),
+    assertPrivateFile: record("assertPrivateFile"),
+    protectCreatedDirectory: record("protectCreatedDirectory"),
+    protectCreatedFile: record("protectCreatedFile"),
+  };
+}
+
 nodeTest("privacy is claimed only on platforms this store can verify", () => {
   assert.equal(nativeClaudeAttachProtectionSupport("linux"), "verifiable");
   assert.equal(nativeClaudeAttachProtectionSupport("darwin"), "verifiable");
   for (const platform of ["win32", "freebsd", "openbsd", "netbsd", "sunos", "aix", "cygwin"] as NodeJS.Platform[]) {
     assert.equal(nativeClaudeAttachProtectionSupport(platform), "unverifiable", platform);
   }
+  // Windows is verifiable only with the explicit policy opt-in; no other
+  // platform becomes verifiable through it, and a non-policy value is no opt-in.
+  const policy = untouchablePolicy([]);
+  assert.equal(nativeClaudeAttachProtectionSupport("win32", { windowsPermissions: policy }), "verifiable");
+  assert.equal(nativeClaudeAttachProtectionSupport("win32", { windowsPermissions: {} as PeerStatePermissionPolicy }), "unverifiable");
+  for (const platform of ["freebsd", "openbsd", "netbsd", "sunos", "aix", "cygwin"] as NodeJS.Platform[]) {
+    assert.equal(nativeClaudeAttachProtectionSupport(platform, { windowsPermissions: policy }), "unverifiable", platform);
+  }
+});
+
+test("POSIX storage never consults a supplied Windows policy and keeps its exact behavior", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const calls: string[] = [];
+  const options = { windowsPermissions: untouchablePolicy(calls) };
+  const created = await createNativeClaudeAttachSeed(stateRoot, {}, options);
+  assert.equal(created.status, "created");
+  if (created.status !== "created") throw new Error("unreachable");
+  const seed = created.seed;
+  assert.deepEqual(await readNativeClaudeAttachSeed(stateRoot, seed.launchId, {}, options), { status: "loaded", seed });
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput({ inbox: inbox() }), {}, options),
+    { status: "published", revision: 1 });
+  const loaded = await readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, options);
+  assert.equal(loaded.status === "loaded" ? loaded.route.inbox?.sessionId : undefined, PROVIDER_ID, "POSIX keeps storing the inbox");
+  assert.deepEqual(await readNativeClaudeAttachRoute(seedFile(stateRoot, seed), {}, options),
+    loaded.status === "loaded" ? loaded.route : undefined);
+  assert.equal(statSync(routeFile(stateRoot, seed)).mode & 0o777, 0o600);
+  assert.deepEqual(calls, [], "the Windows policy was never consulted");
+});
+
+test("POSIX storage refuses the separate Windows daemon inbox family and keeps its documents unchanged", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const seed = await createdSeed(stateRoot);
+  // Synthetic values only.
+  const candidate = {
+    sessionId: PROVIDER_ID, endpoint: "\\\\.\\pipe\\LOCAL\\prg-synthetic-daemon-inbox", hookToken: "synthetic-daemon-token-0123456789",
+  };
+  for (const input of [routeInput({ windowsDaemonInbox: candidate }), routeInput({ inbox: inbox(), windowsDaemonInbox: candidate })]) {
+    assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, input), { status: "refused", reason: "invalid-route" });
+  }
+  assert.equal(existsSync(routeFile(stateRoot, seed)), false, "nothing was written");
+  const path = await published(stateRoot, seed, routeInput({ inbox: inbox() }));
+  assert.equal(readFileSync(path, "utf8").includes("windowsDaemonInbox"), false, "POSIX documents never carry the Windows member");
+
+  // An honestly digested document carrying the Windows member is not a POSIX route.
+  const unsigned = {
+    format: NATIVE_CLAUDE_ATTACH_ROUTE_FORMAT,
+    version: NATIVE_CLAUDE_ATTACH_ROUTE_VERSION,
+    revision: 1,
+    launchId: seed.launchId,
+    launchSecretSha256: sha256(`${SEED_DOMAIN}\n${seed.secret}`),
+    workspace: WORKSPACE,
+    slotId: "slot-1",
+    providerConversationId: PROVIDER_ID,
+    mcpBootstrap: mcpBootstrap(),
+    statusBootstrap: statusBootstrap(),
+    windowsDaemonInbox: candidate,
+    updatedAt: new Date().toISOString(),
+  };
+  replaceFile(path, `${JSON.stringify({ ...unsigned, integritySha256: sha256(canonicalStableJson(unsigned)) })}\n`);
+  const before = readFileSync(path);
+  assert.deepEqual(await readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId), { status: "unavailable", reason: "malformed" });
+  assert.equal(await readNativeClaudeAttachRoute(seedFile(stateRoot, seed)), undefined);
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput()), { status: "refused", reason: "malformed" });
+  assert.equal(readFileSync(path).equals(before), true, "the refused document is left exactly as found");
 });
 
 nodeTest("an unverifiable platform refuses every entry point and writes nothing", { skip: SUPPORTED }, async (t) => {
   const stateRoot = makeStateRoot(t);
+  // A value that is not a complete permission policy is no Windows opt-in.
+  assert.deepEqual(await createNativeClaudeAttachSeed(stateRoot, {}, { windowsPermissions: {} as PeerStatePermissionPolicy }),
+    { status: "refused", reason: "unsupported-platform" });
   assert.deepEqual(await createNativeClaudeAttachSeed(stateRoot), { status: "refused", reason: "unsupported-platform" });
   assert.deepEqual(await readNativeClaudeAttachSeed(stateRoot, OTHER_LAUNCH_ID), {
     status: "unavailable", reason: "unsupported-platform",

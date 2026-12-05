@@ -16,6 +16,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test, { afterEach } from "node:test";
 import { __test as brokerTest, createStatusBroker as createStatusBrokerImpl, type StatusBroker, type StatusBrokerOptions } from "../src/session-host/broker";
+import type { NativeReviewStatusBroker } from "../src/session-host/broker";
+import { decodeNativeHookAck, encodeNativeHookFrame, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
+import { decodeNativeMcpServerFrame, encodeNativeMcpHello, type NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
+import {
+  decodeNativeReviewServerFrame,
+  encodeNativeReviewRequestFrame,
+  type NativeReviewBootstrap,
+} from "../src/session-host/native-review-hook-protocol";
 import {
   type SessionHostBootstrap,
   type SessionHostNativeSession,
@@ -34,6 +42,14 @@ import {
   type SessionHostHostsResult,
   type SessionHostsSnapshot,
 } from "../src/session-host/protocol";
+
+// #911/#912: the Windows Claude protected daemon inbox announcement cases ride
+// this already Windows-classified entry point so they run wherever it runs
+// (full-file on the Windows acceptance job, and in the Linux/macOS full suite).
+// They reuse this file's bind/connect address shim and keep their own cleanup
+// scoped inside their own suite.
+import "./native-windows-claude-daemon-inbox-announcement.cases";
+import "./session-host-native-windows-claude-daemon-inbox-announcement.cases";
 
 const INSTANCE_A = "11111111-1111-4111-8111-111111111111";
 const INSTANCE_B = "22222222-2222-4222-8222-222222222222";
@@ -3080,4 +3096,225 @@ test("workspace creation is advertised only from an explicit declaration and an 
   ));
   assert.equal(declaredReceived.length, 1, "a creation-altered replay never invokes the host again");
   await disposeBroker(broker);
+});
+
+// ---------------------------------------------------------------------------
+// Retained native route credentials after release and across broker generations
+// ---------------------------------------------------------------------------
+//
+// FIXTURE-ONLY SCOPE: each case owns its brokers and registers synthetic native
+// sources directly. A "retained route" is only the three exact bootstraps one
+// launch was issued (status hook, MCP, review), held as serialized bytes the way
+// a durable route would hold them. No provider, route file, marker, or host runs.
+// These cases prove the broker's existing live-authorization fences only: a
+// released exact registration authenticates nothing, a new broker generation
+// never adopts old credentials even when the same instance id registers again,
+// and refused probes never disturb other exact registrations.
+
+const NATIVE_ROUTE_SESSION = "44444444-4444-4444-8444-444444444444";
+
+type NativeRouteFamily = "hook" | "mcp" | "review";
+
+interface RetainedNativeRoute {
+  readonly hook: NativeHookBootstrap;
+  readonly mcp: NativeMcpBootstrap;
+  readonly review: NativeReviewBootstrap;
+}
+
+interface NativeRouteSources {
+  readonly route: RetainedNativeRoute;
+  readonly calls: Record<NativeRouteFamily, number>;
+  release(): void;
+}
+
+function nativeRouteBroker(broker: StatusBroker): NativeReviewStatusBroker {
+  return broker as NativeReviewStatusBroker;
+}
+
+/** Register one instance id in all three native families of one broker. */
+function registerNativeRoute(broker: StatusBroker, instanceId: string): NativeRouteSources {
+  const native = nativeRouteBroker(broker);
+  const calls: Record<NativeRouteFamily, number> = { hook: 0, mcp: 0, review: 0 };
+  const hook = native.registerNativeHookSource(instanceId, "claude", {
+    onEvent: () => { calls.hook += 1; },
+    onFailure: () => undefined,
+  });
+  const mcp = native.registerNativeMcpSource(instanceId, "claude", {
+    listTools: async () => { calls.mcp += 1; return []; },
+    callTool: async () => { calls.mcp += 1; return { content: [] }; },
+  }, { claudeContinuity: true });
+  const review = native.registerNativeReviewSource(instanceId, "claude", {
+    onReviewRequest: async () => { calls.review += 1; return { action: "allow" }; },
+  });
+  return {
+    route: { hook: hook.bootstrap, mcp: mcp.bootstrap, review: review.bootstrap },
+    calls,
+    release: () => {
+      hook.release();
+      mcp.release();
+      review.release();
+    },
+  };
+}
+
+function nativeRouteHookLine(bootstrap: NativeHookBootstrap, overrides: { generation?: string; token?: string } = {}): string {
+  return encodeNativeHookFrame({
+    version: 1,
+    type: "native_hook_event",
+    instanceId: bootstrap.instanceId,
+    generation: overrides.generation ?? bootstrap.generation,
+    backend: bootstrap.backend,
+    token: overrides.token ?? bootstrap.token,
+    hook_event_name: "SessionStart",
+    session_id: NATIVE_ROUTE_SESSION,
+    cwd: process.cwd(),
+    source: "startup",
+  });
+}
+
+function nativeRouteMcpLine(bootstrap: NativeMcpBootstrap, overrides: { generation?: string; token?: string } = {}): string {
+  return encodeNativeMcpHello({
+    ...bootstrap,
+    generation: overrides.generation ?? bootstrap.generation,
+    token: overrides.token ?? bootstrap.token,
+  });
+}
+
+function nativeRouteReviewLine(bootstrap: NativeReviewBootstrap, overrides: { generation?: string; token?: string } = {}): string {
+  return encodeNativeReviewRequestFrame({
+    version: 1,
+    type: "native_review_request",
+    instanceId: bootstrap.instanceId,
+    generation: overrides.generation ?? bootstrap.generation,
+    backend: bootstrap.backend,
+    token: overrides.token ?? bootstrap.token,
+    event: "Stop",
+    sessionId: NATIVE_ROUTE_SESSION,
+  });
+}
+
+/** The broker's refusal: a silent close with no answer bytes at all. */
+async function expectNativeRouteRefusal(socketPath: string, line: string, label: string): Promise<void> {
+  const socket = await connectClient(socketPath);
+  let received = "";
+  socket.on("data", (chunk: Buffer) => { received += chunk.toString("utf8"); });
+  await expectBrokerRejection(socket, () => socket.write(line));
+  assert.equal(received, "", `${label}: refused without any answer`);
+}
+
+/** One authenticated exchange: the first answer line, after which the client closes. */
+async function nativeRouteAnswer(socketPath: string, line: string): Promise<string> {
+  const socket = await connectClient(socketPath);
+  let received = "";
+  socket.on("data", (chunk: Buffer) => { received += chunk.toString("utf8"); });
+  socket.write(line);
+  await waitFor(() => received.includes("\n") || socket.destroyed);
+  const newline = received.indexOf("\n");
+  socket.destroy();
+  await clients.get(socket)?.closePromise;
+  assert.notEqual(newline, -1, "the broker answered the authenticated exchange");
+  return received.slice(0, newline);
+}
+
+async function expectNativeRouteRefusedEverywhere(
+  socketPath: string,
+  route: RetainedNativeRoute,
+  label: string,
+  overrides: { generation?: string; token?: (family: NativeRouteFamily) => string } = {},
+): Promise<void> {
+  const pick = (family: NativeRouteFamily) => ({
+    ...(overrides.generation === undefined ? {} : { generation: overrides.generation }),
+    ...(overrides.token === undefined ? {} : { token: overrides.token(family) }),
+  });
+  await expectNativeRouteRefusal(socketPath, nativeRouteHookLine(route.hook, pick("hook")), `${label} (status hook)`);
+  await expectNativeRouteRefusal(socketPath, nativeRouteMcpLine(route.mcp, pick("mcp")), `${label} (MCP)`);
+  await expectNativeRouteRefusal(socketPath, nativeRouteReviewLine(route.review, pick("review")), `${label} (review)`);
+}
+
+async function expectNativeRouteAcceptedEverywhere(socketPath: string, route: RetainedNativeRoute): Promise<void> {
+  assert.equal(decodeNativeHookAck(await nativeRouteAnswer(socketPath, nativeRouteHookLine(route.hook)))?.accepted, true);
+  assert.equal(decodeNativeMcpServerFrame(await nativeRouteAnswer(socketPath, nativeRouteMcpLine(route.mcp)))?.type, "native_mcp_ready");
+  assert.equal(decodeNativeReviewServerFrame(await nativeRouteAnswer(socketPath, nativeRouteReviewLine(route.review)))?.type, "native_review_response");
+}
+
+test("released exact native route registrations refuse their retained credentials while unrelated exact registrations keep authenticating", async () => {
+  const broker = await createStatusBroker();
+  const failed = registerNativeRoute(broker, INSTANCE_A);
+  const unrelated = registerNativeRoute(broker, INSTANCE_B);
+  const retainedBytes = JSON.stringify(failed.route);
+  const retained = JSON.parse(retainedBytes) as RetainedNativeRoute;
+  const counts = () => ({
+    mcp: (broker as unknown as { __nativeMcpLaneCountsForTests(): { sources: number } }).__nativeMcpLaneCountsForTests().sources,
+    review: (broker as unknown as { __nativeReviewLaneCountsForTests(): { sources: number } }).__nativeReviewLaneCountsForTests().sources,
+  });
+  assert.deepEqual(counts(), { mcp: 2, review: 2 });
+
+  // The retained bytes are real credentials while their registrations are live.
+  await expectNativeRouteAcceptedEverywhere(broker.socketPath, retained);
+  await waitFor(() => failed.calls.hook === 1 && failed.calls.review === 1);
+  const callsBeforeRelease = { ...failed.calls };
+
+  // The owner's synchronous release of exactly these three registrations.
+  failed.release();
+  assert.deepEqual(counts(), { mcp: 1, review: 1 }, "only the released route's sources are gone");
+  await expectNativeRouteRefusedEverywhere(broker.socketPath, retained, "retained bytes after release");
+  assert.deepEqual(failed.calls, callsBeforeRelease, "no refused probe reached a released source");
+
+  // Stale probes of another row, and cross-family use of its tokens, are refused too.
+  await expectNativeRouteRefusal(broker.socketPath,
+    nativeRouteReviewLine(unrelated.route.review, { token: unrelated.route.hook.token }), "a status token on the review family");
+  await expectNativeRouteRefusal(broker.socketPath,
+    nativeRouteHookLine(unrelated.route.hook, { token: unrelated.route.mcp.token }), "an MCP token on the status family");
+  await expectNativeRouteRefusal(broker.socketPath,
+    nativeRouteMcpLine(unrelated.route.mcp, { token: unrelated.route.review.token }), "a review token on the MCP family");
+  await expectNativeRouteRefusal(broker.socketPath,
+    nativeRouteHookLine(unrelated.route.hook, { token: retained.hook.token }), "the released row's token on another instance");
+  // A repeated release is idempotent and still names only its own registrations.
+  failed.release();
+  assert.deepEqual(unrelated.calls, { hook: 0, mcp: 0, review: 0 }, "no refused probe reached the unrelated sources");
+  assert.deepEqual(counts(), { mcp: 1, review: 1 });
+
+  // The unrelated exact registrations are untouched and still authenticate.
+  await expectNativeRouteAcceptedEverywhere(broker.socketPath, unrelated.route);
+  await waitFor(() => unrelated.calls.hook === 1 && unrelated.calls.review === 1);
+  assert.equal(JSON.stringify(retained), retainedBytes, "the retained bytes were presented unchanged");
+  unrelated.release();
+  await disposeBroker(broker);
+});
+
+test("a fresh broker generation refuses retained native route credentials even when the same instance id registers again", async () => {
+  const previous = await createStatusBroker();
+  const original = registerNativeRoute(previous, INSTANCE_C);
+  const retainedBytes = JSON.stringify(original.route);
+  const retained = JSON.parse(retainedBytes) as RetainedNativeRoute;
+  original.release();
+  await disposeBroker(previous);
+
+  // The next host generation registers the SAME id in every family. Its endpoint is
+  // new, so the retained credentials are presented there (the retained endpoint is gone).
+  const current = await createStatusBroker();
+  assert.notEqual(current.generation, retained.hook.generation);
+  const reissued = registerNativeRoute(current, INSTANCE_C);
+  for (const family of ["hook", "mcp", "review"] as const) {
+    assert.equal(reissued.route[family].instanceId, INSTANCE_C);
+    assert.equal(reissued.route[family].generation, current.generation);
+  }
+
+  await expectNativeRouteRefusedEverywhere(current.socketPath, retained, "retained bytes on a new generation");
+  // Each fence alone refuses: the old generation with the new tokens, and the new
+  // generation with the old tokens.
+  await expectNativeRouteRefusedEverywhere(current.socketPath, reissued.route, "old generation, reissued tokens", {
+    generation: retained.hook.generation,
+  });
+  await expectNativeRouteRefusedEverywhere(current.socketPath, reissued.route, "new generation, retained tokens", {
+    token: (family) => retained[family].token,
+  });
+  assert.deepEqual(reissued.calls, { hook: 0, mcp: 0, review: 0 }, "no refused probe reached the reissued sources");
+
+  // Positive control: the reissued credentials themselves authenticate.
+  await expectNativeRouteAcceptedEverywhere(current.socketPath, reissued.route);
+  await waitFor(() => reissued.calls.hook === 1 && reissued.calls.review === 1);
+  assert.equal(JSON.stringify(retained), retainedBytes, "the retained bytes were presented unchanged");
+  reissued.release();
+  await disposeBroker(current);
 });

@@ -30,13 +30,67 @@ dates.
   live provider status, and a failed restore keeps the slot available for Retry.
 - **Hosted Codex reconnect (Refs #911, #912):** Restore tools, status, and callback
   access after the TUI proves it rejoined the same owned thread. Do not replay
-  anything of uncertain outcome.
+  anything of uncertain outcome. Callbacks stay blocked while that thread has a
+  provider approval pending. Reconnecting or starting another turn does not
+  clear an approval whose closure was not observed.
 - **Hosted Codex slow startup (Refs #911, #912):** When the host cannot answer
   Codex's first tool listing in time, including when all broker connection
   slots are temporarily full, the relay can answer from the launch's private
   fixed tool list so Codex keeps the tool server. Calls still wait for the
   authenticated host and run at most once. Watch is listed only with this
   launch's verified callback receipt. Claude is unchanged.
+
+### Verification
+
+- **Native Windows Codex (Refs #911, #912):** Live Codex 0.173.0 kept the same
+  thread and MCP relay with the first broker response held and with all broker
+  slots occupied. In each case no call dispatched before readiness and one
+  authorized call dispatched afterward. A captured callback sender refused
+  delivery during a provider approval, before the approved tool call. A separate
+  live reconnect recovered the exact thread and workspace. This does not qualify
+  Windows Claude daemon bridging or macOS runtime behavior.
+- **Windows Codex MCP regressions (Refs #911):** Windows CI covers the protected
+  startup catalog while first readiness is delayed or all 16 named-pipe slots
+  are occupied. It also verifies that bad credentials, invalid protocol, and
+  a withdrawn catalog do not authorize a tool call.
+- **Windows Claude continuation transcript reader (Refs #911):** On native
+  Windows the Claude continuation check now reads the original transcript only
+  through one native file handle. That handle must be an ordinary local file at
+  exactly the requested path, with no junction, link, alias, or substitute name.
+  It is refused while another process has the file open for writing.
+  A new Windows CI step covers this with synthetic transcripts: the canonical
+  path is accepted, and junction, hard-link, replaced-file, open-writer,
+  non-canonical path, and unavailable-helper cases are refused. Hosted Claude continuation is still
+  not enabled on Windows, and nothing changes on Linux or macOS.
+- **Windows Claude held-context runner groundwork (Refs #912):** This adds a
+  separate native runner for exact inventory observations. The managed host
+  does not use it to restore Windows Claude sessions. It runs only `--version`
+  or `agents --json --all` on the exact
+  verified executable. From before the child starts until after its owned job
+  ends, it keeps open the executable, the workspace, one existing entry inside
+  the workspace, the configuration folders, and the existing `.claude.json`.
+  On NTFS, each held folder contains an entry the runner keeps open, so the
+  folder cannot become a junction while held. Other file systems, junctions,
+  and empty workspaces are refused. Nothing it holds can be deleted or
+  renamed while open, and the executable and `.claude.json` also cannot be
+  written. Workspace contents are not made read-only, and the runner never
+  reads the configuration file.
+  A new Windows CI step runs it on synthetic fixtures: a minimal executable
+  and a copy of Node. The tests check that runs settle, that writing
+  `.claude.json` and renaming held objects from inside the job fail, that
+  turning the held workspace into a junction fails while an unheld empty
+  folder can still be converted, and that junction, identity, and spelling
+  mismatches are refused before any child starts. A cancelled run, or a failing
+  caller clock, never produces a successful result. The existing version
+  check is unchanged. This does not show that Claude used that configuration,
+  and it does not enable managed Windows Claude attach.
+- **Windows Claude launch and callback groundwork (Refs #911, #912):** Add
+  protected route and artifact staging, an exact saved-slot selector commitment,
+  native fixture checks for joint image/artifact holds and client-only detach,
+  and a borrowed inbox transport that does not retry sends of uncertain outcome.
+  The Windows storage CI step keeps its original cap; separate lease tests
+  cover the added NTFS cases. None of this enables the managed Windows Claude
+  daemon attach, restore, or callback paths.
 
 ## [0.1.0-dev.379]
 

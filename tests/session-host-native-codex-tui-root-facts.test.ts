@@ -748,7 +748,7 @@ test("watch delivers the current snapshot once, then changes only, with no event
   throwing();
 });
 
-test("input request and response facts are deliberately unretained", () => {
+test("input request and response facts never change the published snapshot (only the private #911 fence keeps them)", () => {
   const binder = boundBinder();
   const before = binder.current();
   binder.observe({
@@ -4734,4 +4734,601 @@ test("a root ordinary-input submission revokes restored no-stop; only the accept
   // Handed off: ordinary live knowledge, no further revocation.
   clean.observe(rc.questions(C2, A, "turn-2", "ask-live"));
   assert.equal(clean.callbackFacts()?.userStop, "none");
+});
+
+/* ============================================ callback server input fence (#911) */
+
+type InputMethod = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-request" }>["method"];
+
+const ELICITATION: InputMethod = "mcpServer/elicitation/request";
+const COMMAND_APPROVAL: InputMethod = "item/commandExecution/requestApproval";
+const FILE_APPROVAL: InputMethod = "item/fileChange/requestApproval";
+const SERVER_INPUT_METHODS: readonly InputMethod[] = [
+  ELICITATION,
+  COMMAND_APPROVAL,
+  FILE_APPROVAL,
+  "item/permissions/requestApproval",
+  "item/tool/requestUserInput",
+];
+
+/** The backend asked this TUI something; `threadId: null` omits the thread (unreadable). */
+function serverRequest(
+  requestId: string,
+  method: InputMethod,
+  threadId: string | null = A,
+  connectionId = C,
+): NativeCodexTuiRelayMetadataEvent {
+  return {
+    kind: "input-request", connectionId, sequence: nextSequence(), requestId, method,
+    ...(threadId === null ? {} : { threadId }),
+  };
+}
+
+/** The TUI's own reply to that server request. */
+function serverReply(requestId: string, method: InputMethod, hasError = false, connectionId = C): NativeCodexTuiRelayMetadataEvent {
+  return { kind: "input-response", connectionId, sequence: nextSequence(), requestId, method, hasError };
+}
+
+function serverInputOf(binder: NativeCodexTuiRootFactsBinder): string | undefined {
+  return binder.callbackServerInput()?.serverInput;
+}
+
+test("#911: an exact-root elicitation or approval is pending until the TUI's own matched reply; activity, stop, and the snapshot are untouched", () => {
+  for (const method of SERVER_INPUT_METHODS) {
+    const binder = cbBound();
+    binder.observe(turnStarted(A, "turn-1"));
+    const delivered: NativeCodexTuiRootFactsSnapshot[] = [];
+    binder.watch((snapshot) => delivered.push(snapshot));
+    const before = binder.current();
+    const facts = { threadId: A, runId: C, activity: busy("turn-1"), userStop: "none" };
+    assert.deepEqual(binder.callbackServerInput(), { threadId: A, runId: C, serverInput: "none" }, method);
+
+    binder.observe(serverRequest("srv-1", method));
+    const proof = binder.callbackServerInput();
+    assert.deepEqual(proof, { threadId: A, runId: C, serverInput: "pending" }, method);
+    assert.ok(Object.isFrozen(proof), "an immutable read");
+    // Blocking never overwrites factual activity, stop, display, or the queue.
+    assert.deepEqual(factsOf(binder), facts, method);
+    assert.equal(binder.current(), before, `${method}: the published snapshot object is unchanged`);
+    assert.equal(delivered.length, 1, `${method}: only the attach delivery`);
+
+    // Unrelated input never closes it: ordinary input, a foreign request and its
+    // own reply, an async reply, an idle status, item traffic, and own work.
+    binder.observe({ kind: "ordinary-input", connectionId: C, sequence: nextSequence(), requestIdKind: "native", threadId: A });
+    binder.observe(serverRequest("srv-child", COMMAND_APPROVAL, "thread-child"));
+    binder.observe(serverReply("srv-child", COMMAND_APPROVAL));
+    binder.observe({ kind: "async-question-reply", connectionId: C, sequence: nextSequence(), answers: [{ itemId: "call-q" }], threadId: A, turnId: "turn-1" });
+    binder.observe({ kind: "thread-status", connectionId: C, sequence: nextSequence(), threadId: A, status: "idle" });
+    binder.observe(item(A, "command", "started", { itemId: "tool-1", turnId: "turn-1" }));
+    binder.observe(ownWork(A, "turn-1"));
+    assert.equal(serverInputOf(binder), "pending", `${method}: unrelated input never clears it`);
+
+    // The exact reply (same id and method) re-arms.
+    binder.observe(serverReply("srv-1", method));
+    assert.deepEqual(binder.callbackServerInput(), { threadId: A, runId: C, serverInput: "none" }, method);
+    assert.deepEqual(factsOf(binder), facts, method);
+  }
+
+  // A reply that carried an error is still the TUI's own answer to that request.
+  const declined = cbBound();
+  declined.observe(serverRequest("srv-e", ELICITATION));
+  declined.observe(serverReply("srv-e", ELICITATION, true));
+  assert.equal(serverInputOf(declined), "none");
+
+  // Two open requests: one reply closes only its own.
+  const two = cbBound();
+  two.observe(serverRequest("srv-1", COMMAND_APPROVAL));
+  two.observe(serverRequest("srv-2", FILE_APPROVAL));
+  two.observe(serverReply("srv-1", COMMAND_APPROVAL));
+  assert.equal(serverInputOf(two), "pending");
+  two.observe(serverReply("srv-2", FILE_APPROVAL));
+  assert.equal(serverInputOf(two), "none");
+});
+
+test("#911: a turn terminal, an interrupt, or positively ordered own work never clears an open root request", () => {
+  const binder = cbBound();
+  binder.observe(serverRequest("srv-1", ELICITATION));
+  binder.observe(turnEnded(A, "turn-1", "completed"));
+  binder.observe(stopRequest(A, "turn-2"));
+  binder.observe(ownWork(A, "turn-2"));
+  binder.observe(turnEnded(A, "turn-2", "interrupted"));
+  binder.observe(ownWork(A, "turn-3"));
+  assert.deepEqual(factsOf(binder), { threadId: A, runId: C, activity: busy("turn-3"), userStop: "none" });
+  assert.equal(serverInputOf(binder), "pending", "only the matched reply closes it");
+  binder.observe(serverReply("srv-1", ELICITATION));
+  assert.equal(serverInputOf(binder), "none");
+});
+
+test("#911: exact root scoping: an unattributed request counts against the root; another thread's request never does, and its own reply balances", () => {
+  const unattributed = cbBound();
+  unattributed.observe(serverRequest("srv-1", ELICITATION, null));
+  assert.equal(serverInputOf(unattributed), "pending", "it may be the root's");
+  unattributed.observe(serverReply("srv-1", ELICITATION));
+  assert.equal(serverInputOf(unattributed), "none");
+
+  const foreign = cbBound();
+  foreign.observe(serverRequest("srv-child", ELICITATION, "thread-child"));
+  foreign.observe(serverRequest("srv-helper", COMMAND_APPROVAL, "thread-helper"));
+  assert.equal(serverInputOf(foreign), "none", "another thread's open request never fences this root");
+  foreign.observe(serverReply("srv-child", ELICITATION));
+  foreign.observe(serverReply("srv-helper", COMMAND_APPROVAL));
+  assert.equal(serverInputOf(foreign), "none", "its reply is balanced, not foreign");
+
+  // Evidence before the root exists is attributed at the read, to the CURRENT root.
+  const early = attested();
+  early.observe(initialize());
+  early.observe(serverRequest("srv-a", FILE_APPROVAL, A));
+  early.observe(serverRequest("srv-o", FILE_APPROVAL, OTHER));
+  early.observe(startCandidate(A));
+  assert.equal(early.callbackServerInput(), null, "a candidate is no callback root");
+  early.observe(ownWork(A, "turn-1"));
+  assert.equal(serverInputOf(early), "pending");
+  early.observe(serverReply("srv-a", FILE_APPROVAL));
+  assert.equal(serverInputOf(early), "none", "the other thread's open request is not the root's");
+
+  // #839: an in-session successor keeps this generation's open requests, so one
+  // naming the successor fences it once it binds.
+  const successor = cbBound();
+  successor.observe(serverRequest("srv-b", ELICITATION, "thread-b"));
+  assert.equal(serverInputOf(successor), "none");
+  successor.observe(startCandidate("thread-b"));
+  successor.observe(ownWork("thread-b", "turn-b1"));
+  assert.equal(successor.callbackFacts()?.threadId, "thread-b");
+  assert.equal(serverInputOf(successor), "pending");
+  successor.observe(serverReply("srv-b", ELICITATION));
+  assert.equal(serverInputOf(successor), "none");
+});
+
+test("#911: a duplicate, unbalanced, foreign, unreadable, or over-bound request/reply leaves the root's server input unknown for the generation", () => {
+  const cases: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder) => void]> = [
+    ["duplicate open id", (b) => {
+      b.observe(serverRequest("srv-1", ELICITATION));
+      b.observe(serverRequest("srv-1", ELICITATION));
+      b.observe(serverReply("srv-1", ELICITATION));
+    }],
+    ["duplicate open id of another thread", (b) => {
+      b.observe(serverRequest("srv-1", COMMAND_APPROVAL, OTHER));
+      b.observe(serverRequest("srv-1", COMMAND_APPROVAL, OTHER));
+    }],
+    ["reply naming no open request", (b) => b.observe(serverReply("srv-unknown", COMMAND_APPROVAL))],
+    ["reply naming another method", (b) => {
+      b.observe(serverRequest("srv-1", COMMAND_APPROVAL));
+      b.observe(serverReply("srv-1", FILE_APPROVAL));
+    }],
+    ["second reply to a closed request", (b) => {
+      b.observe(serverRequest("srv-1", FILE_APPROVAL));
+      b.observe(serverReply("srv-1", FILE_APPROVAL));
+      b.observe(serverReply("srv-1", FILE_APPROVAL));
+    }],
+    ["unreadable request id", (b) => b.observe(serverRequest("", ELICITATION))],
+    ["unreadable reply id", (b) => b.observe(serverReply("", ELICITATION))],
+    ["method outside the closed set", (b) => b.observe(serverRequest("srv-1", "item/tool/call" as never))],
+    ["more open requests than the bound retains", (b) => {
+      for (let index = 0; index < 33; index += 1) b.observe(serverRequest(`srv-${index}`, COMMAND_APPROVAL, OTHER));
+    }],
+  ];
+  for (const [label, flow] of cases) {
+    const binder = cbBound();
+    flow(binder);
+    assert.deepEqual(binder.callbackServerInput(), { threadId: A, runId: C, serverInput: "unknown" }, label);
+    assert.deepEqual(factsOf(binder), { threadId: A, runId: C, activity: busy("turn-1"), userStop: "none" },
+      `${label}: activity and stop are untouched`);
+    // Nothing within the generation proves the balance again.
+    binder.observe(serverRequest("srv-late", ELICITATION));
+    binder.observe(serverReply("srv-late", ELICITATION));
+    binder.observe(turnEnded(A, "turn-1"));
+    binder.observe(ownWork(A, "turn-2"));
+    assert.equal(serverInputOf(binder), "unknown", `${label}: sticky for the generation`);
+  }
+
+  // Exactly the bound is still balanced and provable.
+  const full = cbBound();
+  for (let index = 0; index < 32; index += 1) full.observe(serverRequest(`srv-${index}`, COMMAND_APPROVAL, OTHER));
+  assert.equal(serverInputOf(full), "none");
+});
+
+test("#911: metadata loss or withdrawal leaves no server input proof at all", () => {
+  const lost = cbBound();
+  lost.observe(serverRequest("srv-1", ELICITATION));
+  lost.observe({ kind: "metadata-unavailable", connectionId: C, sequence: nextSequence(), scope: "message", reason: "correlation-overflow" });
+  assert.equal(lost.callbackServerInput(), null);
+  assert.equal(lost.callbackFacts(), null);
+  lost.observe(serverReply("srv-1", ELICITATION));
+  assert.equal(lost.callbackServerInput(), null, "a withdrawn source never revives");
+
+  const foreignGeneration = cbBound();
+  foreignGeneration.observe(serverReply("srv-1", ELICITATION, false, C2));
+  assert.equal(foreignGeneration.callbackServerInput(), null, "another generation's traffic withdraws");
+
+  const empty = createNativeCodexTuiRootFactsBinder();
+  assert.equal(empty.callbackServerInput(), null);
+});
+
+test("#911: unresolved server input survives a recoverable close as scoped callback-only uncertainty: own work, a stop's recovery, and a matched reply to a new request never close it", () => {
+  for (const [label, threadId] of [["root", A], ["unattributed", null], ["another thread", OTHER]] as const) {
+    // Another thread's attributable doubt never fences this root; the root's own
+    // or an unattributable doubt does, for good on this owned backend.
+    const expected = label === "another thread" ? "none" : "unknown";
+    const binder = idleBound();
+    binder.observe({ kind: "input-request", connectionId: C, sequence: rcNext(C), requestId: "srv-1", method: ELICITATION, ...(threadId === null ? {} : { threadId }) });
+    // Even if the relay attested the close (it never should with an unanswered request).
+    binder.observe(closedComplete(C));
+    reprove(binder, C2);
+    assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "unknown" },
+      `${label}: Ready display recovers, stop knowledge does not`);
+    assert.equal(binder.current().asyncInput, "none", `${label}: the published queue is untouched`);
+    assert.deepEqual(binder.callbackServerInput(), { threadId: A, runId: C2, serverInput: expected },
+      `${label}: the reconnect itself proves no closure`);
+    // The closed generation's request id is not this generation's: its late
+    // reply is ignored and closes nothing.
+    binder.observe({ kind: "input-response", connectionId: C, sequence: rcNext(C), requestId: "srv-1", method: ELICITATION, hasError: false });
+    assert.equal(serverInputOf(binder), expected, `${label}: a late reply on the closed generation closes nothing`);
+    // Exact accepted own work restores activity and stop knowledge as before...
+    binder.observe(rc.work(C2, A, "turn-2"));
+    assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" }, label);
+    assert.equal(serverInputOf(binder), expected, `${label}: own work is no closure proof`);
+    // ...and so does a user stop's recovery through newer own work.
+    binder.observe(rc.interrupt(C2, A, "turn-2"));
+    assert.equal(binder.callbackFacts()?.userStop, "stopped", label);
+    binder.observe(idleRc.terminal(C2, A, "turn-2", "interrupted"));
+    binder.observe(rc.work(C2, A, "turn-3"));
+    assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-3"), userStop: "none" }, label);
+    assert.equal(serverInputOf(binder), expected, `${label}: a stop's recovery is no closure proof`);
+    // A balanced request/reply of the new generation is that request's closure only.
+    binder.observe({ kind: "input-request", connectionId: C2, sequence: rcNext(C2), requestId: "srv-2", method: FILE_APPROVAL, threadId: A });
+    assert.equal(serverInputOf(binder), label === "another thread" ? "pending" : "unknown", label);
+    binder.observe({ kind: "input-response", connectionId: C2, sequence: rcNext(C2), requestId: "srv-2", method: FILE_APPROVAL, hasError: false });
+    assert.equal(serverInputOf(binder), expected, `${label}: a matched reply to a new request never closes the old one`);
+    // A same-id reply on the new generation correlates nothing: it is unbalanced.
+    binder.observe({ kind: "input-response", connectionId: C2, sequence: rcNext(C2), requestId: "srv-1", method: ELICITATION, hasError: false });
+    assert.equal(serverInputOf(binder), "unknown", `${label}: a reply naming no open request of this generation`);
+    assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-3"), userStop: "none" },
+      `${label}: activity and stop facts stay independent of the fence`);
+  }
+
+  // A second recoverable close keeps the first close's root doubt: a later
+  // generation's balanced traffic and reconnect never retire it.
+  const twice = idleBound();
+  twice.observe({ kind: "input-request", connectionId: C, sequence: rcNext(C), requestId: "srv-1", method: COMMAND_APPROVAL, threadId: A });
+  twice.observe(closedComplete(C));
+  reprove(twice, C2);
+  twice.observe({ kind: "input-request", connectionId: C2, sequence: rcNext(C2), requestId: "srv-2", method: COMMAND_APPROVAL, threadId: A });
+  twice.observe({ kind: "input-response", connectionId: C2, sequence: rcNext(C2), requestId: "srv-2", method: COMMAND_APPROVAL, hasError: false });
+  twice.observe(closedComplete(C2));
+  reprove(twice, C3);
+  assert.equal(twice.callbackFacts()?.runId, C3);
+  assert.equal(serverInputOf(twice), "unknown", "the earlier generation's doubt crosses every later reconnect");
+
+  // Another thread's doubts stay scoped while they fit the bound; one more
+  // distinct thread than it retains fences every root, also for good.
+  const scoped = idleBound();
+  for (let index = 0; index < 32; index += 1) {
+    scoped.observe({ kind: "input-request", connectionId: C, sequence: rcNext(C), requestId: `srv-${index}`, method: COMMAND_APPROVAL, threadId: `thread-o${index}` });
+  }
+  scoped.observe(closedComplete(C));
+  reprove(scoped, C2);
+  assert.equal(serverInputOf(scoped), "none", "exactly the bound of other threads never fences this root");
+  scoped.observe({ kind: "input-request", connectionId: C2, sequence: rcNext(C2), requestId: "srv-o0", method: COMMAND_APPROVAL, threadId: "thread-o0" });
+  scoped.observe(closedComplete(C2));
+  reprove(scoped, C3);
+  assert.equal(serverInputOf(scoped), "none", "a thread already retained adds nothing");
+  scoped.observe({ kind: "input-request", connectionId: C3, sequence: rcNext(C3), requestId: "srv-x", method: COMMAND_APPROVAL, threadId: "thread-x" });
+  scoped.observe(closedComplete(C3));
+  const C4 = "connection-four";
+  reprove(scoped, C4);
+  assert.equal(scoped.callbackFacts()?.runId, C4);
+  assert.equal(serverInputOf(scoped), "unknown", "overflow is unattributable: every root is fenced");
+
+  // A balanced generation still carries attested continuity exactly as before.
+  const balanced = idleBound();
+  balanced.observe({ kind: "input-request", connectionId: C, sequence: rcNext(C), requestId: "srv-1", method: COMMAND_APPROVAL, threadId: A });
+  balanced.observe({ kind: "input-response", connectionId: C, sequence: rcNext(C), requestId: "srv-1", method: COMMAND_APPROVAL, hasError: false });
+  balanced.observe(closedComplete(C));
+  reprove(balanced, C2);
+  assert.deepEqual(balanced.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "none" });
+  assert.equal(serverInputOf(balanced), "none");
+
+  // A request the new generation itself sees before its anchor fences the root.
+  const fresh = idleBound();
+  fresh.observe(closedComplete(C));
+  reprove(fresh, C2, () => fresh.observe({ kind: "input-request", connectionId: C2, sequence: rcNext(C2), requestId: "srv-2", method: FILE_APPROVAL, threadId: A }));
+  assert.equal(serverInputOf(fresh), "pending");
+  assert.equal(fresh.callbackFacts()?.userStop, "unknown", "and voids the carried no-stop proof as before");
+});
+
+test("#911: the relay's payload-free input uncertainty leaves the root's server input unknown for the generation and survives reconnect without changing attested no-stop continuity", () => {
+  const reasons = ["request-uncorrelated", "request-ambiguous", "reply-malformed", "reply-unmatched"] as const;
+  for (const reason of reasons) {
+    const binder = cbBound();
+    binder.observe(turnStarted(A, "turn-1"));
+    const before = binder.current();
+    binder.observe({ kind: "input-uncertain", connectionId: C, sequence: nextSequence(), reason });
+    assert.deepEqual(binder.callbackServerInput(), { threadId: A, runId: C, serverInput: "unknown" }, reason);
+    assert.deepEqual(factsOf(binder), { threadId: A, runId: C, activity: busy("turn-1"), userStop: "none" }, `${reason}: facts untouched`);
+    assert.equal(binder.current(), before, `${reason}: snapshot untouched`);
+    binder.observe(serverRequest("srv-1", ELICITATION));
+    binder.observe(serverReply("srv-1", ELICITATION));
+    binder.observe(turnEnded(A, "turn-1"));
+    binder.observe(ownWork(A, "turn-2"));
+    assert.equal(serverInputOf(binder), "unknown", `${reason}: sticky for the generation`);
+  }
+
+  // A duplicate reply after a drained answer leaves the relay quiescent, so its
+  // close stays attested: exact idle recovery restores no-stop as before, while
+  // the unproved balance still fences the callback.
+  const closing = idleBound();
+  closing.observe({ kind: "input-uncertain", connectionId: C, sequence: rcNext(C), reason: "reply-unmatched" });
+  closing.observe(closedComplete(C));
+  reprove(closing, C2);
+  assert.deepEqual(closing.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "none" },
+    "callback-only uncertainty never changes the attested stop fact");
+  assert.equal(serverInputOf(closing), "unknown", "the closed generation's doubt survives the reconnect");
+  closing.observe(rc.work(C2, A, "turn-2"));
+  assert.deepEqual(closing.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+  assert.equal(serverInputOf(closing), "unknown", "own work does not prove approval closure");
+
+  // A request still open at an attested close still never carries no-stop.
+  const open = idleBound();
+  open.observe({ kind: "input-request", connectionId: C, sequence: rcNext(C), requestId: "srv-1", method: ELICITATION, threadId: OTHER });
+  open.observe(closedComplete(C));
+  reprove(open, C2);
+  assert.deepEqual(open.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "unknown" });
+  assert.equal(serverInputOf(open), "none", "another thread's open request still never fences this root");
+
+  // Callback-only: before the anchor it fences callbacks without defeating the
+  // carried idle proof (display and stop facts are independent of it).
+  const reconnecting = idleBound();
+  reconnecting.observe(closedComplete(C));
+  reprove(reconnecting, C2, () => reconnecting.observe({ kind: "input-uncertain", connectionId: C2, sequence: rcNext(C2), reason: "reply-unmatched" }));
+  assert.deepEqual(reconnecting.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "none" });
+  assert.equal(reconnecting.current().asyncInput, "none");
+  assert.equal(serverInputOf(reconnecting), "unknown");
+
+  // After the anchor it never revokes the restored no-stop proof or the snapshot.
+  const recovered = idleBound();
+  recovered.observe(closedComplete(C));
+  reprove(recovered, C2);
+  const before = recovered.current();
+  recovered.observe({ kind: "input-uncertain", connectionId: C2, sequence: rcNext(C2), reason: "reply-unmatched" });
+  assert.equal(recovered.current(), before);
+  assert.equal(recovered.callbackFacts()?.userStop, "none");
+  assert.equal(serverInputOf(recovered), "unknown");
+});
+
+/** #911: a typed server request on the reconnect order (the relay always supplies the id type). */
+function typedRequest(
+  connectionId: string, requestId: string, requestIdType: "number" | "string", method: InputMethod, threadId: string | null,
+): NativeCodexTuiRelayMetadataEvent {
+  return {
+    kind: "input-request", connectionId, sequence: rcNext(connectionId), requestId, requestIdType, method,
+    ...(threadId === null ? {} : { threadId }),
+  };
+}
+
+function typedReply(connectionId: string, requestId: string, requestIdType: "number" | "string", method: InputMethod): NativeCodexTuiRelayMetadataEvent {
+  return { kind: "input-response", connectionId, sequence: rcNext(connectionId), requestId, requestIdType, method, hasError: false };
+}
+
+/** The relay's live reply projection: scanned, its backend write not yet complete. */
+function scannedReply(
+  connectionId: string, requestId: string, requestIdType: "number" | "string", method: InputMethod,
+): NativeCodexTuiRelayMetadataEvent & { readonly sequence: number } {
+  return {
+    kind: "input-response", connectionId, sequence: rcNext(connectionId), forwardingPending: true, requestId, requestIdType, method,
+    hasError: false,
+  };
+}
+
+/** The relay's receipt that every reply scanned through `replyThrough` reached the backend. */
+function forwardedThrough(connectionId: string, replyThrough: number): NativeCodexTuiRelayMetadataEvent {
+  return { kind: "input-responses-forwarded", connectionId, sequence: rcNext(connectionId), replyThrough };
+}
+
+/** #911: the relay's malformed reply to the one open request it matched, naming that request's correlation. */
+function malformedReply(
+  connectionId: string, requestId: string, requestIdType: "number" | "string", method: InputMethod,
+): NativeCodexTuiRelayMetadataEvent {
+  return { kind: "input-uncertain", connectionId, sequence: rcNext(connectionId), reason: "reply-malformed", requestId, requestIdType, method };
+}
+
+/** A recoverable close whose relay could not prove every scanned byte reached its peer. */
+const closedDropped = (connectionId: string): NativeCodexTuiRelayMetadataEvent => ({
+  kind: "generation-closed", connectionId, sequence: rcNext(connectionId), reason: "client-closed", forwardingIncomplete: true,
+});
+
+test("#911: a scanned reply stays pending until the relay acknowledges its backend write; an unacknowledged reply keeps its thread unproved across reconnect, own work, and a stop's recovery", () => {
+  for (const [label, threadId] of [["root", A], ["unattributed", null], ["another thread", OTHER]] as const) {
+    const expected = label === "another thread" ? "none" : "unknown";
+    for (const close of [closedDropped, (connectionId: string) => rc.closed(connectionId)]) {
+      const binder = idleBound();
+      binder.observe(typedRequest(C, "srv-1", "string", FILE_APPROVAL, threadId));
+      binder.observe(scannedReply(C, "srv-1", "string", FILE_APPROVAL));
+      assert.equal(serverInputOf(binder), label === "another thread" ? "none" : "pending",
+        `${label}: a scanned reply is not yet a closure`);
+      // The close comes before any receipt: the reply may never have reached the backend.
+      binder.observe(close(C));
+      reprove(binder, C2);
+      assert.equal(binder.callbackFacts()?.userStop, "unknown", label);
+      assert.deepEqual(binder.callbackServerInput(), { threadId: A, runId: C2, serverInput: expected }, label);
+      binder.observe(rc.work(C2, A, "turn-2"));
+      assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" }, label);
+      assert.equal(serverInputOf(binder), expected, `${label}: own work proves no forwarding`);
+      binder.observe(rc.interrupt(C2, A, "turn-2"));
+      binder.observe(idleRc.terminal(C2, A, "turn-2", "interrupted"));
+      binder.observe(rc.work(C2, A, "turn-3"));
+      assert.deepEqual(binder.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-3"), userStop: "none" }, label);
+      // A new generation's acknowledged reply proves nothing about the old one.
+      binder.observe(typedRequest(C2, "srv-2", "string", FILE_APPROVAL, A));
+      const reply = scannedReply(C2, "srv-2", "string", FILE_APPROVAL);
+      binder.observe(reply);
+      binder.observe(forwardedThrough(C2, reply.sequence));
+      assert.equal(serverInputOf(binder), expected, `${label}: a new generation's matched reply proves nothing about the old one`);
+    }
+  }
+
+  // Live: only a receipt covering the reply's own scan closes it.
+  const live = idleBound();
+  live.observe(typedRequest(C, "srv-1", "string", FILE_APPROVAL, A));
+  live.observe(typedRequest(C, "srv-2", "string", COMMAND_APPROVAL, A));
+  const first = scannedReply(C, "srv-1", "string", FILE_APPROVAL);
+  live.observe(first);
+  live.observe(forwardedThrough(C, first.sequence - 1));
+  assert.equal(serverInputOf(live), "pending", "a receipt before the reply's scan covers nothing");
+  const second = scannedReply(C, "srv-2", "string", COMMAND_APPROVAL);
+  live.observe(second);
+  live.observe(forwardedThrough(C, first.sequence));
+  assert.equal(serverInputOf(live), "pending", "the later reply is still in flight");
+  live.observe({ kind: "input-responses-forwarded", connectionId: C, sequence: rcNext(C), replyThrough: Number.MAX_SAFE_INTEGER });
+  assert.equal(serverInputOf(live), "pending", "a receipt naming a later sequence proves nothing");
+  live.observe(forwardedThrough(C, second.sequence));
+  assert.deepEqual(live.callbackServerInput(), { threadId: A, runId: C, serverInput: "none" });
+  assert.deepEqual(live.callbackFacts(), { threadId: A, runId: C, activity: idle("turn-1"), userStop: "none" }, "facts untouched");
+
+  // A second reply to a request already scanned is unbalanced.
+  const twice = idleBound();
+  twice.observe(typedRequest(C, "srv-1", "string", FILE_APPROVAL, OTHER));
+  twice.observe(scannedReply(C, "srv-1", "string", FILE_APPROVAL));
+  twice.observe(scannedReply(C, "srv-1", "string", FILE_APPROVAL));
+  assert.equal(serverInputOf(twice), "unknown");
+
+  // Positive controls: an acknowledged reply carries nothing across an attested
+  // close, a plain close, or a close that dropped other bytes.
+  const attested = idleBound();
+  attested.observe(typedRequest(C, "srv-1", "string", FILE_APPROVAL, A));
+  const attestedReply = scannedReply(C, "srv-1", "string", FILE_APPROVAL);
+  attested.observe(attestedReply);
+  attested.observe(forwardedThrough(C, attestedReply.sequence));
+  attested.observe(closedComplete(C));
+  reprove(attested, C2);
+  assert.deepEqual(attested.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "none" });
+  assert.deepEqual(attested.callbackServerInput(), { threadId: A, runId: C2, serverInput: "none" });
+
+  const plain = idleBound();
+  plain.observe(typedRequest(C, "srv-1", "string", FILE_APPROVAL, A));
+  const plainReply = scannedReply(C, "srv-1", "string", FILE_APPROVAL);
+  plain.observe(plainReply);
+  plain.observe(forwardedThrough(C, plainReply.sequence));
+  plain.observe(rc.closed(C));
+  reprove(plain, C2);
+  assert.deepEqual(plain.callbackFacts(), RECOVERED_IDLE_FACTS);
+  plain.observe(rc.work(C2, A, "turn-2"));
+  assert.deepEqual(plain.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+  assert.equal(serverInputOf(plain), "none", "an acknowledged reply leaves nothing behind");
+
+  // Mixed: the root approval drained, then an unrelated write was dropped.
+  const mixed = idleBound();
+  mixed.observe(typedRequest(C, "srv-1", "string", FILE_APPROVAL, A));
+  const mixedReply = scannedReply(C, "srv-1", "string", FILE_APPROVAL);
+  mixed.observe(mixedReply);
+  mixed.observe(forwardedThrough(C, mixedReply.sequence));
+  assert.equal(serverInputOf(mixed), "none");
+  mixed.observe(closedDropped(C));
+  reprove(mixed, C2);
+  assert.deepEqual(mixed.callbackFacts(), { threadId: A, runId: C2, activity: UNKNOWN, userStop: "unknown" },
+    "the dropped write still voids display continuity and keeps the gap's stop");
+  mixed.observe(rc.work(C2, A, "turn-2"));
+  assert.deepEqual(mixed.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+  assert.deepEqual(mixed.callbackServerInput(), { threadId: A, runId: C2, serverInput: "none" },
+    "an acknowledged approval is never re-fenced by an unrelated dropped write");
+
+  // A dropped-bytes close with no reply on it fences nothing either.
+  const quiet = idleBound();
+  quiet.observe(closedDropped(C));
+  reprove(quiet, C2);
+  assert.equal(serverInputOf(quiet), "none");
+});
+
+test("#911: a malformed reply to the matched open request keeps that request's own thread unproved; another thread's never fences the root", () => {
+  // Another thread's request: the root stays clear, live and across reconnect.
+  const other = idleBound();
+  other.observe(typedRequest(C, "41", "number", COMMAND_APPROVAL, OTHER));
+  other.observe(malformedReply(C, "41", "number", COMMAND_APPROVAL));
+  assert.equal(serverInputOf(other), "none", "another thread's malformed reply never fences the root");
+  other.observe(closedComplete(C));
+  reprove(other, C2);
+  assert.deepEqual(other.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "none" });
+  assert.equal(serverInputOf(other), "none");
+
+  // ...but that thread itself stays fenced once it is the root (#839 successor).
+  const successor = cbBound();
+  successor.observe({ ...serverRequest("41", COMMAND_APPROVAL, "thread-b"), requestIdType: "number" } as NativeCodexTuiRelayMetadataEvent);
+  successor.observe({
+    kind: "input-uncertain", connectionId: C, sequence: nextSequence(), reason: "reply-malformed",
+    requestId: "41", requestIdType: "number", method: COMMAND_APPROVAL,
+  });
+  assert.equal(serverInputOf(successor), "none");
+  successor.observe(startCandidate("thread-b"));
+  successor.observe(ownWork("thread-b", "turn-b1"));
+  assert.equal(successor.callbackFacts()?.threadId, "thread-b");
+  assert.equal(serverInputOf(successor), "unknown", "the affected thread remains fenced");
+
+  // The root's own request: unknown for good, across reconnect and own work.
+  const root = idleBound();
+  root.observe(typedRequest(C, "41", "number", ELICITATION, A));
+  root.observe(malformedReply(C, "41", "number", ELICITATION));
+  assert.deepEqual(root.callbackFacts(), { threadId: A, runId: C, activity: idle("turn-1"), userStop: "none" }, "facts untouched");
+  assert.equal(serverInputOf(root), "unknown");
+  root.observe(closedComplete(C));
+  reprove(root, C2);
+  root.observe(rc.work(C2, A, "turn-2"));
+  assert.deepEqual(root.callbackFacts(), { threadId: A, runId: C2, activity: busy("turn-2"), userStop: "none" });
+  assert.equal(serverInputOf(root), "unknown");
+
+  // Unattributable or uncorrelated malformed replies fence every root.
+  const cases: ReadonlyArray<readonly [string, (b: NativeCodexTuiRootFactsBinder) => void]> = [
+    ["request naming no thread", (b) => {
+      b.observe(typedRequest(C, "41", "number", COMMAND_APPROVAL, null));
+      b.observe(malformedReply(C, "41", "number", COMMAND_APPROVAL));
+    }],
+    ["no open request of that id", (b) => b.observe(malformedReply(C, "41", "number", COMMAND_APPROVAL))],
+    ["another method", (b) => {
+      b.observe(typedRequest(C, "41", "number", COMMAND_APPROVAL, OTHER));
+      b.observe(malformedReply(C, "41", "number", FILE_APPROVAL));
+    }],
+    ["another id type", (b) => {
+      b.observe(typedRequest(C, "41", "number", COMMAND_APPROVAL, OTHER));
+      b.observe(malformedReply(C, "41", "string", COMMAND_APPROVAL));
+    }],
+    ["no correlation", (b) => {
+      b.observe(typedRequest(C, "41", "number", COMMAND_APPROVAL, OTHER));
+      b.observe({ kind: "input-uncertain", connectionId: C, sequence: rcNext(C), reason: "reply-malformed" });
+    }],
+  ];
+  for (const [label, flow] of cases) {
+    const binder = idleBound();
+    flow(binder);
+    assert.equal(serverInputOf(binder), "unknown", label);
+  }
+});
+
+test("#911: a numeric and a string request id with the same text are two requests, each closed only by its own reply", () => {
+  // Concurrent approvals on other threads, both answered before reconnect: clear.
+  const others = idleBound();
+  others.observe(typedRequest(C, "7", "number", COMMAND_APPROVAL, OTHER));
+  others.observe(typedRequest(C, "7", "string", FILE_APPROVAL, "thread-helper"));
+  others.observe(typedReply(C, "7", "number", COMMAND_APPROVAL));
+  others.observe(typedReply(C, "7", "string", FILE_APPROVAL));
+  assert.equal(serverInputOf(others), "none", "neither is a duplicate of the other");
+  others.observe(closedComplete(C));
+  reprove(others, C2);
+  assert.deepEqual(others.callbackFacts(), { threadId: A, runId: C2, activity: idle("turn-1"), userStop: "none" });
+  assert.deepEqual(others.callbackServerInput(), { threadId: A, runId: C2, serverInput: "none" });
+
+  // The root's numeric request is not closed by the other thread's string reply.
+  const scoped = cbBound();
+  scoped.observe({ ...serverRequest("7", COMMAND_APPROVAL, A), requestIdType: "number" } as NativeCodexTuiRelayMetadataEvent);
+  scoped.observe({ ...serverRequest("7", COMMAND_APPROVAL, OTHER), requestIdType: "string" } as NativeCodexTuiRelayMetadataEvent);
+  scoped.observe({ ...serverReply("7", COMMAND_APPROVAL), requestIdType: "string" } as NativeCodexTuiRelayMetadataEvent);
+  assert.equal(serverInputOf(scoped), "pending");
+  scoped.observe({ ...serverReply("7", COMMAND_APPROVAL), requestIdType: "number" } as NativeCodexTuiRelayMetadataEvent);
+  assert.equal(serverInputOf(scoped), "none");
+
+  // A reply of the other id type, or an unreadable type, is unbalanced.
+  const mismatched = cbBound();
+  mismatched.observe({ ...serverRequest("7", COMMAND_APPROVAL, OTHER), requestIdType: "number" } as NativeCodexTuiRelayMetadataEvent);
+  mismatched.observe({ ...serverReply("7", COMMAND_APPROVAL), requestIdType: "string" } as NativeCodexTuiRelayMetadataEvent);
+  assert.equal(serverInputOf(mismatched), "unknown");
+  const unreadable = cbBound();
+  unreadable.observe({ ...serverRequest("7", COMMAND_APPROVAL, OTHER), requestIdType: "bigint" } as unknown as NativeCodexTuiRelayMetadataEvent);
+  assert.equal(serverInputOf(unreadable), "unknown");
 });

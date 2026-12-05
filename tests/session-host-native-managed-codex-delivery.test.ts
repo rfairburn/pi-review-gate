@@ -58,6 +58,7 @@ import type {
   NativeCodexBackendDiscoveryProof,
   NativeCodexBackendVersionProof,
   NativeCodexTuiRootFactsSnapshot,
+  NativeCodexTuiRootServerInput,
 } from "../src/session-host/native-codex-tui-root-facts";
 import type { NativeCodexOwnedLaunchPlan, NativeCodexOwnedTuiConnection } from "../src/session-host/native-cli-launch";
 import {
@@ -395,6 +396,13 @@ class FakeOwnedLease {
   /** #682 candidate seam: the root-free (pre-bind) handshake proof this lease's reader answers. */
   discoveryVersion: NativeCodexBackendDiscoveryProof | null = null;
   discoveryVersionReads = 0;
+  /**
+   * #911: the server input state this lease's reader pairs with `facts` (the
+   * real binder's shape). `serverInputProof`, when set, is answered verbatim
+   * instead, so absent, foreign, or malformed proofs can be driven.
+   */
+  serverInput: NativeCodexTuiRootServerInput = "none";
+  serverInputProof?: () => unknown;
   snapshot: NativeCodexTuiRootFactsSnapshot = Object.freeze({ phase: "bound" as const, rootThreadId: THREAD_A });
   stopRequested = false;
   #settled = false;
@@ -442,6 +450,11 @@ class FakeOwnedLease {
         discoveryBackendVersion: () => {
           this.discoveryVersionReads += 1;
           return this.discoveryVersion;
+        },
+        callbackServerInput: () => {
+          if (this.serverInputProof !== undefined) return this.serverInputProof();
+          const facts = this.facts;
+          return facts === null ? null : { threadId: facts.threadId, runId: facts.runId, serverInput: this.serverInput };
         },
       },
     } as unknown as OwnedCodexBackendReady);
@@ -1546,6 +1559,123 @@ test("end to end: a withdrawn root revokes the run; nothing is sent and no socke
     customType: "pi-review-subtask-watch", content: "watch", executions: [], delivery: { deliverAs: "steer" as const, triggerTurn: true },
   }) as unknown as ManagedNativeEvent)), /no longer current; nothing was sent/);
   assert.equal(harness.app.upgrades, 0);
+});
+
+test("#911: a pending or unproved server operator-input request on the exact root opens no socket and dispatches nothing, even through a captured sender; only its matched closure re-arms, and nothing is replayed", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const harness = await realHarness(scratch);
+  const a = await harness.createCodex(THREAD_A);
+  a.lease.facts = busy();
+  const task = await startTask(harness, a.id, "codex approval pending");
+  const sink = harness.owners.created[0]!.nativeEventSink!;
+  const sender = harness.manager.nativeCodexCallbackSender(a.id);
+  assert.ok(sender, "an ordinary busy root has its sender");
+
+  // The provider is waiting on the operator (an MCP elicitation, a command or
+  // file approval): the busy activity and the no-stop proof are unchanged.
+  a.lease.serverInput = "pending";
+  assert.equal(sender.isCurrent(), false, "the captured sender is fenced");
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined, "and none is minted");
+  assert.deepEqual(harness.manager.nativeCodexCallbackSenderLoss(a.id), { reason: "server-input-pending" }, "#822: the loss is labelled");
+  const direct = await sender.deliver({ clientUserMessageId: "direct-pending", text: "steer while approval waits" });
+  assert.deepEqual(direct, { route: "precheck-declined", reason: "not-current", delivery: "not-delivered" });
+  a.lease.facts = idle();
+  const directIdle = await sender.deliver({ clientUserMessageId: "direct-pending-idle", text: "queue while approval waits" });
+  assert.equal(directIdle.delivery, "not-delivered", "the idle route is fenced the same way");
+  a.lease.facts = busy();
+
+  writeFileSync(scratch.release, "go\n");
+  await waitFor(() => task.state === "landed", 20_000);
+  await waitFor(() => harness.sinkCalls.some((call) => call.outcome !== undefined), 8000);
+  await settle(200);
+  assert.equal(task.state, "landed", "a fenced delivery never changes the worker outcome");
+  assert.equal(harness.sinkCalls.length, 1, "one attempt, never retried");
+  assert.match(harness.sinkCalls[0]!.outcome ?? "", /no current verified callback sender/);
+
+  // An unbalanced or foreign reply leaves the closure unproved: still fenced.
+  a.lease.serverInput = "unknown";
+  assert.equal(sender.isCurrent(), false);
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined);
+  const event: ManagedNativeEvent = Object.freeze({
+    customType: "pi-review-subtask-event", kind: "completion", executionId: "exec", taskId: task.taskId, state: "landed",
+    content: "later completion", diagnostic: undefined, delivery: { deliverAs: "steer" as const, triggerTurn: true },
+  });
+  await assert.rejects(Promise.resolve(sink(event)), /no current verified callback sender/);
+  assert.equal(harness.app.upgrades, 0, "no callback socket was ever opened while input was pending or unproved");
+
+  // The TUI's own matched reply closes it: the same scoped sender re-arms, and
+  // only a NEW event is sent, once. The fenced completion is never replayed.
+  a.lease.serverInput = "none";
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), sender, "the same lane scope's sender re-arms");
+  assert.equal(harness.manager.nativeCodexCallbackSenderLoss(a.id), undefined);
+  await sink(event);
+  await settle(200);
+  assert.equal(harness.app.upgrades, 1, "exactly one connection, for the new event only");
+  assert.deepEqual(harness.app.methods(), ["initialize", "turn/steer"]);
+  const steers = harness.app.frames.filter((frame) => frame.method === "turn/steer");
+  assert.equal(steers.length, 1);
+  assert.equal((steers[0]!.params as { input: Array<{ text: string }> }).input[0]!.text, "later completion");
+  await waitFor(() => harness.app.openSockets() === 0, 4000);
+});
+
+test("#911: a server operator-input request that opens while the callback transport handshakes is fenced at the write edge; nothing is written or resent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const harness = await realHarness(scratch);
+  const a = await harness.createCodex(THREAD_A);
+  a.lease.facts = busy();
+  let open: () => void = () => undefined;
+  harness.app.initializeGate = new Promise<void>((resolve) => { open = resolve; });
+  const task = await startTask(harness, a.id, "codex approval race");
+  writeFileSync(scratch.release, "go\n");
+  await waitFor(() => task.state === "landed", 20_000);
+  await waitFor(() => harness.app.methods().includes("initialize"), 8000);
+  // The root asks the operator for approval while `initialize` is unanswered.
+  a.lease.serverInput = "pending";
+  open();
+  await waitFor(() => harness.sinkCalls.some((call) => call.outcome !== undefined), 8000);
+  assert.match(harness.sinkCalls[0]!.outcome ?? "", /not delivered/);
+  assert.deepEqual(harness.app.methods(), ["initialize"], "no callback frame was written");
+  // Resolution re-arms the sender, but the declined attempt is never resent.
+  a.lease.serverInput = "none";
+  assert.ok(harness.manager.nativeCodexCallbackSender(a.id));
+  await settle(200);
+  assert.deepEqual(harness.app.methods(), ["initialize"], "nothing replays the fenced attempt");
+  assert.equal(harness.sinkCalls.length, 1);
+  await waitFor(() => harness.app.openSockets() === 0, 4000);
+});
+
+test("#911: a missing, throwing, foreign, or malformed server input proof never grants a sender or a socket", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const harness = await realHarness(scratch);
+  const a = await harness.createCodex(THREAD_A);
+  a.lease.facts = busy();
+  const sender = harness.manager.nativeCodexCallbackSender(a.id);
+  assert.ok(sender);
+  const cases: ReadonlyArray<readonly [string, () => unknown]> = [
+    ["absent (undefined)", () => undefined],
+    ["null", () => null],
+    ["throwing", () => { throw new Error("reader boom"); }],
+    ["another generation", () => ({ threadId: THREAD_A, runId: "another-generation", serverInput: "none" })],
+    ["another thread", () => ({ threadId: THREAD_B, runId: RELAY_GENERATION, serverInput: "none" })],
+    ["an unknown state", () => ({ threadId: THREAD_A, runId: RELAY_GENERATION, serverInput: "inactive" })],
+    ["no state", () => ({ threadId: THREAD_A, runId: RELAY_GENERATION })],
+  ];
+  for (const [label, proof] of cases) {
+    a.lease.serverInputProof = proof;
+    assert.equal(sender.isCurrent(), false, label);
+    assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined, label);
+    const direct = await sender.deliver({ clientUserMessageId: `direct-${label.replace(/[^a-z]/g, "-")}`, text: "late" });
+    assert.equal(direct.delivery, "not-delivered", label);
+  }
+  assert.equal(harness.app.upgrades, 0, "no socket for any unproved state");
+  a.lease.serverInputProof = undefined;
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), sender, "the real proof re-arms the same sender");
 });
 
 test("an unverified or unsupported receipt authorizes no sender; Claude launches ask for nothing", linuxOnly, async (t) => {

@@ -36,8 +36,10 @@ import {
 } from "../src/session-host/native-review-hook-protocol";
 import {
   CLAUDE_ATTACH_ROUTE_ENV,
+  CLAUDE_ATTACH_ROUTE_ARG,
   nativeReviewUnavailableMessage,
   runNativeReviewHookRelay,
+  selectNativeReviewHookRelayArgvRoute,
   type NativeClaudeAttachRoute,
   type NativeReviewHookRelayOptions,
   type ReadClaudeAttachRoute,
@@ -304,6 +306,107 @@ test("an unusable marker value never reaches the canonical reader", async () => 
     assert.equal(reader.calls, 0, `${JSON.stringify(marker)}: never handed to the reader`);
     assert.equal(dialed.length, 0, `${JSON.stringify(marker)}: nothing is dialed`);
   }
+});
+
+/**
+ * #912: the argv channel. A hosted Windows provider fork reproduces the command
+ * this host generated for the review hook but drops the host's per-launch
+ * environment, so the pointer has to arrive after the provider event name in
+ * argv — and a pointer that cannot be trusted has to end this in the standard
+ * not-reviewed notice, never in the previous host generation's credential.
+ *
+ * The channel is Windows-only and closed: the pointer is validated by the same
+ * carrier rule the host applied, so these cases use the store's own Windows seed
+ * spelling and an explicit Windows launch, while every legacy case above keeps
+ * `ROUTE_PATH` and the environment marker it has always used. None of this needs
+ * a Windows runner: the broker dial is faked and the platform is an option.
+ */
+const WINDOWS_ROUTE_PATH = "C:\\state\\native-claude-attach-route\\0123456789abcdef0123456789abcdef.seed.json";
+
+function argvLocator(routePath?: string): string[] {
+  return routePath === undefined ? ["Stop"] : ["Stop", CLAUDE_ATTACH_ROUTE_ARG, routePath];
+}
+
+test("#912 an argv locator authenticates the held request with the route's fresh bootstrap only", async () => {
+  const seen: string[] = [];
+  const { outcome, stdout } = await run({
+    // The fork's whole environment: nothing this host marked.
+    env: {},
+    argv: argvLocator(WINDOWS_ROUTE_PATH),
+    platform: "win32",
+    connect: fakeConnect(),
+    readClaudeAttachRoute: routeReader({ generation: FRESH_GENERATION, review: FRESH }, (routePath) => seen.push(routePath)),
+  });
+  assert.deepEqual(outcome, { status: "allow" });
+  assert.equal(stdout.text, "");
+  assert.deepEqual(seen, [WINDOWS_ROUTE_PATH], "the pointer is read exactly as the host wrote it");
+  assert.deepEqual(dialed.map((entry) => entry.socketPath), [FRESH.socketPath]);
+  assert.ok(dialed[0]!.lines.join("").includes(FRESH.token), "the current host's route credential authenticates the review");
+});
+
+test("#912 every marked-but-unclosed invocation is the not-reviewed notice, whatever else the child carries", async () => {
+  const codexInline: NativeReviewBootstrap = { ...OBSOLETE, backend: "codex" };
+  const broken: Array<{ label: string; argv: string[]; platform?: NodeJS.Platform }> = [
+    { label: "no operand", argv: ["Stop", CLAUDE_ATTACH_ROUTE_ARG] },
+    { label: "an empty operand", argv: ["Stop", CLAUDE_ATTACH_ROUTE_ARG, ""] },
+    { label: "an operand that is another flag", argv: ["Stop", CLAUDE_ATTACH_ROUTE_ARG, CLAUDE_ATTACH_ROUTE_ARG] },
+    { label: "two pointers", argv: ["Stop", CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_PATH, CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_PATH] },
+    { label: "the `--flag=value` spelling", argv: [`${CLAUDE_ATTACH_ROUTE_ARG}=${WINDOWS_ROUTE_PATH}`] },
+    // A marker that is not in the slot this host generated: the pointer is here,
+    // but the command line is not this command, so nothing is inferred from it.
+    { label: "a misplaced marker", argv: [CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_PATH, "Stop"] },
+    { label: "an extra token", argv: [...argvLocator(WINDOWS_ROUTE_PATH), "surprise"] },
+    // A tool-observation event is a legitimate first token; an unknown one is not.
+    { label: "an unknown event name", argv: ["NotAnEvent", CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_PATH] },
+    // Not a Windows launch, or not a Windows pointer: this channel exists for the
+    // Windows fork and nowhere else.
+    { label: "a POSIX launch", argv: argvLocator(WINDOWS_ROUTE_PATH), platform: "linux" },
+    { label: "a POSIX pointer", argv: argvLocator(ROUTE_PATH) },
+    // The route sibling rather than the seed.
+    { label: "the route sibling", argv: argvLocator(WINDOWS_ROUTE_PATH.replace(".seed.json", ".json")) },
+  ];
+  for (const caseOf of broken) {
+    for (const inline of [undefined, OBSOLETE, codexInline]) {
+      dialed.length = 0;
+      const reader = countingReader({ review: FRESH });
+      const { outcome, stdout } = await run({
+        // A legacy Codex inline bootstrap is the case that matters most: this
+        // child has a working-looking credential within reach, and a broken argv
+        // marker must still stop it instead of letting the old shortcut answer.
+        env: envWith(inline, undefined),
+        argv: caseOf.argv,
+        platform: caseOf.platform ?? "win32",
+        connect: fakeConnect(),
+        readClaudeAttachRoute: reader,
+      });
+      const label = `${caseOf.label} with ${inline === undefined ? "no" : inline.backend} inline`;
+      assert.deepEqual(outcome, { status: "unavailable", reason: "unconfigured" }, label);
+      assert.equal(stdout.text, notice("unconfigured"), label);
+      assert.equal(reader.calls, 0, `${label}: no pointer is guessed at`);
+      assert.deepEqual(dialed, [], `${label}: nothing is dialed, fresh or obsolete`);
+      assert.equal(stdout.text.includes(OBSOLETE_TOKEN), false, `${label}: no credential surfaces`);
+    }
+  }
+  // Two channels, one well-formed pointer each: a conflict, refused the same way.
+  dialed.length = 0;
+  const conflicted = await run({
+    env: envWith(OBSOLETE, ROUTE_PATH),
+    argv: argvLocator(WINDOWS_ROUTE_PATH),
+    platform: "win32",
+    connect: fakeConnect(),
+    readClaudeAttachRoute: countingReader({ review: FRESH }),
+  });
+  assert.deepEqual(conflicted.outcome, { status: "unavailable", reason: "unconfigured" }, "two pointers for one launch is a conflict");
+  assert.deepEqual(dialed, []);
+  // The child's own parser agrees with the relay on every one of these shapes.
+  assert.deepEqual(selectNativeReviewHookRelayArgvRoute(argvLocator(WINDOWS_ROUTE_PATH)), { kind: "path", path: WINDOWS_ROUTE_PATH });
+  assert.deepEqual(selectNativeReviewHookRelayArgvRoute(["Stop"]), { kind: "absent" });
+  assert.deepEqual(selectNativeReviewHookRelayArgvRoute(["Stop", CLAUDE_ATTACH_ROUTE_ARG]), { kind: "invalid" });
+  assert.deepEqual(selectNativeReviewHookRelayArgvRoute([CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_PATH, "Stop"]), { kind: "invalid" });
+  assert.deepEqual(selectNativeReviewHookRelayArgvRoute([`${CLAUDE_ATTACH_ROUTE_ARG}=${WINDOWS_ROUTE_PATH}`]), { kind: "invalid" });
+  // A PostToolUse event is this lane's other legitimate first token.
+  assert.deepEqual(selectNativeReviewHookRelayArgvRoute(["PostToolUse", CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_PATH]),
+    { kind: "path", path: WINDOWS_ROUTE_PATH });
 });
 
 test("a missing, unreadable, or malformed route never synthesizes review authority", async () => {

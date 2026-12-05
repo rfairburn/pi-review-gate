@@ -37,7 +37,9 @@ import {
   encodeNativeMcpStartupCatalog,
   type NativeMcpBootstrap,
 } from "../src/session-host/native-mcp-protocol";
+import type { NativeClaudeAttachRoute } from "../src/session-host/native-claude-attach-routing-store";
 import {
+  CLAUDE_ATTACH_ROUTE_ARG,
   NATIVE_MCP_BOOTSTRAP_FILE_NAME,
   NATIVE_MCP_RELAY_BOOTSTRAP_FLAG,
   NATIVE_MCP_STARTUP_CATALOG_FILE_NAME,
@@ -48,6 +50,7 @@ import {
   readNativeMcpBootstrapFile,
   readNativeMcpStartupCatalogFile,
   runNativeMcpRelay,
+  selectNativeMcpRelayCredentialArgv,
   type NativeMcpBrokerLane,
   type NativeMcpLaneOpenResult,
   NativeMcpRecoveringLane,
@@ -78,6 +81,10 @@ const INSTANCE_PI = "11111111-1111-4111-8111-111111111111";
 const WINDOWS_PIPE_ADDRESS = /^\\\\\.\\pipe\\prg-st-[0-9a-f]{32}$/;
 /** Cases that need a usable private bootstrap: the reader refuses every Windows bootstrap by design. */
 const posixBootstrap = { skip: process.platform === "win32" ? "Private bootstrap requires POSIX ownership checks" : false };
+// A marked launch's endpoint is this host's own broker endpoint, so the route
+// round trip runs where that endpoint is a Windows named pipe. The closed argv
+// rule and both refusal branches are proven portably, without a broker.
+const WINDOWS_ONLY = { skip: process.platform === "win32" ? false : "The route's broker endpoint is this host's own, and the marked launch names a Windows pipe" };
 
 // The worker root is longer than a Unix socket address allows. Keep every
 // socket inode under the root and express only the bind/connect address
@@ -1227,6 +1234,166 @@ test("the relay fails closed on worker roles, bad argv, invalid or stale bootstr
   // The disposed broker's socket no longer exists: refused before any connect.
   assert.deepEqual(await run([NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, gone]), { status: "unprotected" });
   assert.equal(endpoint.calls.length + endpoint.listCalls.length, 0);
+});
+
+/**
+ * #912: a hosted Windows Claude launch carries its credential POINTER in the
+ * argv the provider reproduces verbatim, and it stages no bootstrap file at all.
+ * These cases pin both halves of that contract on the MCP lane: the closed argv
+ * rule (nothing else is accepted, and a marker that could name two things is
+ * refused rather than guessed), and the fact that the pointer really is a
+ * credential source — the relay authenticates from the route read it names.
+ */
+test("#912 the MCP lane takes exactly one closed credential channel, and a broken locator is usage", async () => {
+  const seed = `C:\\state\\native-claude-attach-route\\${"a".repeat(32)}.seed.json`;
+  const pair = [CLAUDE_ATTACH_ROUTE_ARG, seed];
+  const bootstrapPair = [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, "B:\\launch\\native-mcp-bootstrap.json"];
+
+  // The two accepted channels, read apart from the environment.
+  assert.deepEqual(selectNativeMcpRelayCredentialArgv(pair), { kind: "route", seedPath: seed });
+  assert.deepEqual(selectNativeMcpRelayCredentialArgv(bootstrapPair),
+    { kind: "bootstrap", bootstrapFile: "B:\\launch\\native-mcp-bootstrap.json" });
+  // Every other shape: a missing operand, a repeated or extra token, both
+  // channels in one invocation, an unrelated flag, or nothing at all.
+  for (const broken of [
+    [], [CLAUDE_ATTACH_ROUTE_ARG], [CLAUDE_ATTACH_ROUTE_ARG, seed, "extra"], [...pair, ...pair],
+    [...pair, ...bootstrapPair], [...bootstrapPair, ...pair], ["--claude-attach-routes", seed],
+    [CLAUDE_ATTACH_ROUTE_ARG, ""], [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG],
+    // A route marker shoved into the bootstrap operand slot names no file. Both
+    // spellings are refused where they appear, rather than carried onward as a
+    // plausible filename.
+    [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, CLAUDE_ATTACH_ROUTE_ARG],
+    [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, `${CLAUDE_ATTACH_ROUTE_ARG}=${seed}`],
+  ]) {
+    assert.deepEqual(selectNativeMcpRelayCredentialArgv(broken), { kind: "usage" }, JSON.stringify(broken));
+  }
+
+  // The relay answers the same closed refusal, and does it before any filesystem
+  // or broker effect: a marked launch with a broken pointer dials nothing.
+  const run = (argv: string[], env: NodeJS.ProcessEnv = {}, platform?: NodeJS.Platform): Promise<NativeMcpRelayOutcome> =>
+    runNativeMcpRelay({ argv, env, platform, input: new PassThrough(), output: new PassThrough() });
+  for (const broken of [[CLAUDE_ATTACH_ROUTE_ARG], [...pair, "extra"], [...pair, ...pair], [CLAUDE_ATTACH_ROUTE_ARG, ""]]) {
+    assert.deepEqual(await run(broken, {}, "win32"), { status: "usage" }, JSON.stringify(broken));
+  }
+  // The channel is Windows-only and carries the store's own seed spelling, so a
+  // pointer that could not have come from this host's Windows store is refused
+  // here rather than carried to the seed reader. The platform is an option, so
+  // both branches are proven on every runner.
+  assert.deepEqual(await run([CLAUDE_ATTACH_ROUTE_ARG, "C:\\Users\\op\\native-mcp-bootstrap.json"], {}, "win32"),
+    { status: "usage" }, "a Windows path that is not the store's seed is refused");
+  assert.deepEqual(await run([CLAUDE_ATTACH_ROUTE_ARG, "C:\\state\\native-claude-attach-route\\0123456789abcdef0123456789abcdef.json"], {}, "win32"),
+    { status: "usage" }, "the route sibling is refused");
+  assert.deepEqual(await run(pair, {}, "linux"), { status: "usage" }, "a POSIX launch is not this channel");
+  assert.deepEqual(await run([CLAUDE_ATTACH_ROUTE_ARG, "/home/u/state/native-claude-attach-route/0123456789abcdef0123456789abcdef.seed.json"], {}, "win32"),
+    { status: "usage" }, "a POSIX pointer is refused");
+  // Two pointers for one launch is a conflict, never a precedence or a merge. The
+  // bootstrap-file pair beside the environment marker stays the existing route
+  // mode (that launch has a bootstrap file by construction); only the argv
+  // locator duplicates the channel, because it names a route of its own.
+  assert.deepEqual(await run(pair, { PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE: seed }, "win32"), { status: "usage" });
+  // A misplaced marker is the same hazard in its sharpest form: the bootstrap
+  // lane's legacy environment route deliberately skips bootstrap-file
+  // validation, so a marker left standing as a filename would let this
+  // ambiguous invocation consume a route the host never staged for it. The
+  // invocation is refused, and no credential source is read at all.
+  for (const marker of [CLAUDE_ATTACH_ROUTE_ARG, `${CLAUDE_ATTACH_ROUTE_ARG}=${seed}`]) {
+    const input = new PassThrough();
+    input.end();
+    let reads = 0;
+    const result = await runNativeMcpRelay({
+      argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, marker],
+      env: { PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE: seed },
+      platform: "win32",
+      input,
+      output: new PassThrough(),
+      readClaudeAttachRoute: async () => { reads += 1; return undefined; },
+    });
+    assert.deepEqual(result, { status: "usage" }, JSON.stringify(marker));
+    assert.equal(reads, 0, "a misplaced marker must not select the environment route");
+  }
+});
+
+test("#912 a marked MCP launch authenticates from its route read and reads no credential file", WINDOWS_ONLY, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint);
+  const seed = `C:\\state\\native-claude-attach-route\\${"b".repeat(32)}.seed.json`;
+  const route: NativeClaudeAttachRoute = {
+    version: 1,
+    launchId: "b".repeat(32),
+    revision: 1,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    launchSecretSha256: "c".repeat(64),
+    workspace: "/work/project",
+    slotId: "slot-1",
+    providerConversationId: "0f8fad5b-d9cb-469f-a165-70867728950e",
+    ownerConversationId: "0f8fad5b-d9cb-469f-a165-70867728950e",
+    mcpBootstrap: registration.bootstrap,
+    statusBootstrap: {
+      version: 1, socketPath: registration.bootstrap.socketPath, generation: registration.bootstrap.generation,
+      instanceId: registration.bootstrap.instanceId, backend: "claude", token: "d".repeat(64),
+    },
+  };
+  const readAttempts: string[] = [];
+  const client = new StdioClient();
+  const outcome = runNativeMcpRelay({
+    argv: [CLAUDE_ATTACH_ROUTE_ARG, seed],
+    env: {},
+    platform: "win32",
+    input: client.input,
+    output: client.output,
+    readClaudeAttachRoute: async (seedPath) => {
+      readAttempts.push(seedPath);
+      return route;
+    },
+  });
+  void outcome.then((value) => { if (value.status !== "ended") throw new Error(value.status); });
+
+  const init = await client.initialize();
+  assert.equal(init.result.serverInfo.name, "pi-review-gate", "the route's own bootstrap authenticated the lane");
+  assert.deepEqual(readAttempts, [seed], "the locator is read exactly as the host wrote it");
+  client.send({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.deepEqual((await client.response(1)).result, { tools: TOOLS });
+  assert.equal(endpoint.listCalls.length, 1);
+
+  client.input.end();
+  await outcome;
+  registration.release();
+  await broker.dispose();
+});
+
+test("#912 a marked MCP launch whose route cannot be read dials nothing and forwards no tool call", WINDOWS_ONLY, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint);
+  const seed = `C:\\state\\native-claude-attach-route\\${"e".repeat(32)}.seed.json`;
+  const client = new StdioClient();
+  const outcome = runNativeMcpRelay({
+    argv: [CLAUDE_ATTACH_ROUTE_ARG, seed],
+    env: {},
+    platform: "win32",
+    input: client.input,
+    output: client.output,
+    // The store's own answer for a seed that is absent, expired, or unreadable.
+    readClaudeAttachRoute: async () => undefined,
+  });
+  void registration;
+  client.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "c", version: "1" } } });
+  client.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "SubtasksInspect", arguments: { id: "x" } } });
+  // The tool call is never answered: no credential, no lane, no forward.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(endpoint.calls.length + endpoint.listCalls.length, 0, "an unreadable route authenticates nothing");
+  // The stdio session answers `initialize` from its own descriptors; the tool
+  // call is what needs a broker, and it is never answered without a credential.
+  assert.equal(client.frames.some((frame) => frame.id === 1), false, "the relay answers no tool call it cannot authenticate");
+  client.input.end();
+  const settled = await Promise.race([
+    outcome.then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000)),
+  ]);
+  assert.ok(settled, "closing the client's stdin ends a relay that never authenticated");
+  await broker.dispose();
 });
 
 test("the socket-path walk trusts only paths no other local user can replace", () => {

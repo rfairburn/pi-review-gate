@@ -123,7 +123,23 @@
  *   projected as operator input. The relay records only that the backend asked
  *   the TUI something, and whether the TUI's own reply carried an error. It
  *   never answers, never forwards an answer it did not see the TUI send, and
- *   never reads the question, its options, or the answer.
+ *   never reads the question, its options, or the answer. `input-response` is
+ *   projected only for a well-formed JSON-RPC response to the exact open
+ *   request. An allowlisted request the relay cannot key or prove fresh, a
+ *   request reusing an open id, an operator request reusing any backend request
+ *   id already seen on the generation, a malformed reply to an open operator
+ *   request, and a TUI reply
+ *   naming no open backend request each project a payload-free
+ *   `input-uncertain` instead (#911); a reply positively matched to an open
+ *   non-operator backend request projects nothing. Both input projections
+ *   carry the id's JSON type (`requestIdType`), because the number `7` and the
+ *   string `"7"` are distinct requests; a malformed reply to a matched open
+ *   operator request names that request's correlation so its attribution is
+ *   kept. `input-response` is projected when the reply is scanned, before its
+ *   write to the backend completes (`forwardingPending: true`); only a later
+ *   `input-responses-forwarded` receipt, emitted when the backend-bound write
+ *   of the chunk that completed the reply succeeds (with no earlier
+ *   backend-bound write failure on the generation), proves it was forwarded.
  * - Asynchronous questions are NOT server requests. `async-questions` projects a
  *   completed `agentMessage` item carrying `delivery: "async"` questions as its
  *   item id, envelope thread/turn ids, and question count only.
@@ -249,6 +265,15 @@ export const NATIVE_CODEX_TUI_RELAY_MAX_PENDING_TUI_REQUESTS = 64;
  */
 export const NATIVE_CODEX_TUI_RELAY_CLOSE_ATTESTATION_WAIT_MS = 500;
 export const NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS = 32;
+
+/**
+ * #911: backend request ids remembered per generation (operator and ordinary
+ * alike, never evicted) so an operator request can be proved FRESH: a reused id
+ * could let a late duplicate of an earlier reply look like its answer. Once
+ * full, ordinary traffic still flows, but an unseen operator request has no
+ * freshness proof and is reported as uncertain.
+ */
+const MAX_SEEN_SERVER_REQUEST_IDS = 4096;
 
 /** Provider ids are short; a longer one is not projected. */
 export const NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS = 256;
@@ -603,10 +628,19 @@ export interface NativeCodexTuiRelayTurnWorkTargetEvent extends NativeCodexTuiRe
   readonly requestAfterSequence?: number;
 }
 
+/**
+ * #911: the JSON type of a backend request's id. JSON-RPC treats the number
+ * `7` and the string `"7"` as different ids, so `requestId` (the id's text)
+ * correlates a request with its reply only together with this type.
+ */
+export type NativeCodexTuiRelayRequestIdType = "number" | "string";
+
 /** The backend asked the TUI something (approval, question, elicitation). */
 export interface NativeCodexTuiRelayInputRequestEvent extends NativeCodexTuiRelayEventBase {
   readonly kind: "input-request";
   readonly requestId: string;
+  /** #911: always supplied by the relay; a consumer treats absence as its own untyped key. */
+  readonly requestIdType?: NativeCodexTuiRelayRequestIdType;
   readonly method: NativeCodexTuiRelayInputRequestMethod;
   readonly threadId?: string;
 }
@@ -617,9 +651,72 @@ export interface NativeCodexTuiRelayInputRequestEvent extends NativeCodexTuiRela
  */
 export interface NativeCodexTuiRelayInputResponseEvent extends NativeCodexTuiRelayEventBase {
   readonly kind: "input-response";
+  /**
+   * #911: the relay projects a reply when it scans it, before its write to the
+   * backend completes, and always sets this. The reply reached the backend only
+   * once a later `input-responses-forwarded` covers this event's `sequence`.
+   */
+  readonly forwardingPending?: true;
   readonly requestId: string;
+  /** #911: the answered request's id type (see {@link NativeCodexTuiRelayRequestIdType}). */
+  readonly requestIdType?: NativeCodexTuiRelayRequestIdType;
   readonly method: NativeCodexTuiRelayInputRequestMethod;
   readonly hasError: boolean;
+}
+
+/**
+ * #911: every client-to-backend chunk up to and including the one that carried
+ * the `input-response` with sequence `replyThrough` was written to the backend
+ * successfully (its write callback completed without error), and no earlier
+ * backend-bound write of this generation failed. Socket writes complete in
+ * order, so it acknowledges every reply scanned at or before that sequence. It
+ * is emitted only while the generation is still open; a reply whose write
+ * never completed before the close is never acknowledged.
+ */
+export interface NativeCodexTuiRelayInputResponsesForwardedEvent extends NativeCodexTuiRelayEventBase {
+  readonly kind: "input-responses-forwarded";
+  readonly replyThrough: number;
+}
+
+/**
+ * #911: closed reasons this generation's operator-input balance can no longer
+ * be proved. `request-uncorrelated`: an allowlisted request whose id the relay
+ * cannot key or prove fresh (its id history is full); `request-ambiguous`: a
+ * backend request reusing an open id, or an operator request reusing any
+ * backend request id already seen on this generation; `reply-malformed`: the
+ * TUI's reply to an open operator request was not a well-formed JSON-RPC
+ * response (no `method`, exactly one of `result`/`error`, an `error` that is
+ * an object with an integer `code` and a string `message`, `jsonrpc` absent or
+ * `"2.0"`, well-formed text);
+ * `reply-unmatched`: a TUI reply naming no request this relay saw open (or an
+ * unreadable id), including a second reply to one already answered.
+ */
+export type NativeCodexTuiRelayInputUncertainReason =
+  | "request-uncorrelated"
+  | "request-ambiguous"
+  | "reply-malformed"
+  | "reply-unmatched";
+
+/**
+ * #911: payload-free evidence that the TUI may hold, or may have dropped,
+ * operator input the relay could not account for exactly. It names no thread
+ * or content, never changes forwarding, and means only that a consumer must
+ * stop treating this generation's request/response balance as proved. A TUI
+ * reply positively matched to a non-operator backend request is never
+ * reported.
+ *
+ * Only a `reply-malformed` for the one open operator request its id matched
+ * also names that request's correlation (`requestId`, `requestIdType`, and
+ * `method`, exactly as its `input-request` carried them), so a consumer can
+ * keep that request's own attribution instead of treating the doubt as
+ * unattributable. Every other uncertainty names no request.
+ */
+export interface NativeCodexTuiRelayInputUncertainEvent extends NativeCodexTuiRelayEventBase {
+  readonly kind: "input-uncertain";
+  readonly reason: NativeCodexTuiRelayInputUncertainReason;
+  readonly requestId?: string;
+  readonly requestIdType?: NativeCodexTuiRelayRequestIdType;
+  readonly method?: NativeCodexTuiRelayInputRequestMethod;
 }
 
 /** A typed item started or completed on this connection. */
@@ -804,6 +901,8 @@ export type NativeCodexTuiRelayMetadataEvent =
   | NativeCodexTuiRelayTurnWorkTargetEvent
   | NativeCodexTuiRelayInputRequestEvent
   | NativeCodexTuiRelayInputResponseEvent
+  | NativeCodexTuiRelayInputResponsesForwardedEvent
+  | NativeCodexTuiRelayInputUncertainEvent
   | NativeCodexTuiRelayItemPhaseEvent
   | NativeCodexTuiRelayAsyncQuestionsEvent
   | NativeCodexTuiRelayAsyncQuestionReplyEvent
@@ -949,6 +1048,11 @@ function idKeyOf(value: unknown): { readonly key: string; readonly text: string 
   const text = readBoundedId(value);
   if (text === null) return null;
   return typeof value === "number" ? { key: `n:${text}`, text } : { key: `s:${text}`, text };
+}
+
+/** #911: the JSON type of a keyed id (its key's private prefix). */
+function idTypeOf(key: { readonly key: string }): NativeCodexTuiRelayRequestIdType {
+  return key.key.startsWith("n:") ? "number" : "string";
 }
 
 /** Locate `\r\n\r\n` in a bounded buffer, or -1. */
@@ -2402,6 +2506,20 @@ class MetadataTap {
   #nextEvidenceToken = 0;
   readonly #pendingInputRequests = new Map<string, NativeCodexTuiRelayInputRequestMethod>();
   /**
+   * #911: correlation keys of open backend requests OUTSIDE the operator
+   * allowlist (bounded), so the TUI's positively matched replies to them stay
+   * harmless. Once a request could not be keyed or retained here, an unmatched
+   * reply can no longer be told apart from one, so it is reported as uncertain.
+   */
+  readonly #pendingOtherServerRequests = new Set<string>();
+  #otherServerRequestsUnbounded = false;
+  /**
+   * #911: every backend request id this generation projected or forwarded
+   * (bounded by {@link MAX_SEEN_SERVER_REQUEST_IDS}, never evicted: an evicted
+   * id could make a duplicate reply look fresh). Ids only, no content.
+   */
+  readonly #seenServerRequestIds = new Set<string>();
+  /**
    * Close completeness only: correlation keys of genuine-generation requests
    * still awaiting their answer, client to backend and backend to client
    * (bounded). Any request it cannot key or retain latches `#inFlightUnbounded`.
@@ -2478,7 +2596,7 @@ class MetadataTap {
     }
     if (message.id !== undefined) {
       this.#settleInFlight(this.#inFlightServerRequests, message.id);
-      this.#handleTuiReply(message);
+      this.#handleTuiReply(message, isWellFormedText);
     }
   }
 
@@ -2880,30 +2998,87 @@ class MetadataTap {
     this.#emit(event);
   }
 
-  #handleTuiReply(message: Record<string, unknown>): void {
+  #handleTuiReply(message: Record<string, unknown>, isWellFormedText: () => boolean): void {
     // The TUI replying to a server request is the only reply this relay reports,
-    // and only because it first observed that server request.
+    // and only because it first observed that server request. Its content is
+    // never read: only the envelope's shape decides whether it answered.
     const key = idKeyOf(message.id);
-    if (key === null) return;
-    const method = this.#pendingInputRequests.get(key.key);
-    if (method === undefined) return;
+    const method = key === null ? undefined : this.#pendingInputRequests.get(key.key);
+    if (key === null || method === undefined) {
+      // A positively matched reply to an open non-operator request is harmless.
+      if (key !== null && this.#pendingOtherServerRequests.delete(key.key)) return;
+      // #911: anything else may answer (or drop) operator input this relay
+      // cannot name: unbalanced, foreign, duplicate, or unreadable.
+      this.#emit({ kind: "input-uncertain", reason: "reply-unmatched" });
+      return;
+    }
     this.#pendingInputRequests.delete(key.key);
+    const hasResult = message.result !== undefined;
+    const error = message.error;
+    const hasError = error !== undefined;
+    // A real JSON-RPC error still answers the request; `error: null` or a
+    // malformed error object does not, and neither does a frame with `method`.
+    const validError = !hasError
+      || (isRecord(error) && Number.isSafeInteger(error.code) && typeof error.message === "string");
+    if (message.method !== undefined || hasResult === hasError || !validError
+      || (message.jsonrpc !== undefined && message.jsonrpc !== "2.0") || !isWellFormedText()) {
+      // #911: not a well-formed answer, so nothing proves the operator answered.
+      // The doubt is about this one matched request: it keeps its correlation,
+      // so its own thread attribution survives.
+      this.#emit({
+        kind: "input-uncertain", reason: "reply-malformed", requestId: key.text, requestIdType: idTypeOf(key), method,
+      });
+      return;
+    }
     this.#emit({
       kind: "input-response",
+      forwardingPending: true,
       requestId: key.text,
+      requestIdType: idTypeOf(key),
       method,
-      hasError: message.error !== undefined,
+      hasError,
     });
   }
 
   #handleServerRequest(method: string, message: Record<string, unknown>): void {
     // Only the allowlisted human-input/approval methods are operator input.
     // Everything else the backend may request is forwarded untouched and is
-    // never projected or correlated.
-    if (!PROJECTED_INPUT_REQUEST_METHODS.has(method)) return;
-    const inputMethod = method as NativeCodexTuiRelayInputRequestMethod;
+    // never projected; its key is kept (#911) only so the TUI's reply to it
+    // is recognized as harmless.
     const key = idKeyOf(message.id);
-    if (key === null) return;
+    const ambiguous = key !== null
+      && (this.#pendingInputRequests.has(key.key) || this.#pendingOtherServerRequests.has(key.key));
+    // #911: generation id history, so an operator request is admitted only
+    // with an id never used before on this generation.
+    const reused = key !== null && this.#seenServerRequestIds.has(key.key);
+    const historyHasRoom = this.#seenServerRequestIds.size < MAX_SEEN_SERVER_REQUEST_IDS;
+    if (key !== null && historyHasRoom && !reused) this.#seenServerRequestIds.add(key.key);
+    if (!PROJECTED_INPUT_REQUEST_METHODS.has(method)) {
+      if (ambiguous) {
+        // A reply to this id could no longer be attributed to one request.
+        this.#emit({ kind: "input-uncertain", reason: "request-ambiguous" });
+        return;
+      }
+      if (key === null || this.#pendingOtherServerRequests.size >= NATIVE_CODEX_TUI_RELAY_MAX_PENDING_TUI_REQUESTS) {
+        this.#otherServerRequestsUnbounded = true;
+        return;
+      }
+      if (!this.#otherServerRequestsUnbounded) this.#pendingOtherServerRequests.add(key.key);
+      return;
+    }
+    const inputMethod = method as NativeCodexTuiRelayInputRequestMethod;
+    if (key === null || (!reused && !historyHasRoom)) {
+      // #911: the TUI may show this operator request, but no reply could be
+      // correlated with it (no key), or its id cannot be proved fresh. Never
+      // silently forwarded as if nothing waited.
+      this.#emit({ kind: "input-uncertain", reason: "request-uncorrelated" });
+      return;
+    }
+    if (ambiguous || reused) {
+      // A late duplicate of an earlier reply to this id could look like its answer.
+      this.#emit({ kind: "input-uncertain", reason: "request-ambiguous" });
+      return;
+    }
     const params = isRecord(message.params) ? message.params : null;
     const threadId = params === null ? null : readBoundedId(params.threadId);
     if (this.#pendingInputRequests.size >= NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS) {
@@ -2912,7 +3087,9 @@ class MetadataTap {
       this.#onOverflow();
     }
     this.#pendingInputRequests.set(key.key, inputMethod);
-    const event: Record<string, unknown> = { kind: "input-request", requestId: key.text, method: inputMethod };
+    const event: Record<string, unknown> = {
+      kind: "input-request", requestId: key.text, requestIdType: idTypeOf(key), method: inputMethod,
+    };
     if (threadId !== null) event.threadId = threadId;
     this.#emit(event);
   }
@@ -3674,6 +3851,14 @@ class RelayConnection {
    * buffered (undrained) when this generation was torn down.
    */
   #forwardingIncomplete = false;
+  /**
+   * #911: some client-to-backend bytes were dropped or failed in the write
+   * (sticky): no later write completion can prove a reply forwarded, since its
+   * earlier fragments may be the ones lost.
+   */
+  #backendForwardingFailed = false;
+  /** #911: the sequence of the latest `input-response` this generation projected. */
+  #lastInputReplyScan: number | undefined;
   /** Forwarded chunks whose socket write callback has not yet completed. */
   #pendingForwardWrites = 0;
   /**
@@ -3885,12 +4070,15 @@ class RelayConnection {
     if (this.#phase === "forwarding") {
       const backendSocket = this.#backendSocket;
       if (backendSocket === null) return;
+      const previousReplyScan = this.#lastInputReplyScan;
       this.#clientScanner?.observe(chunk);
       if (this.#closeInitiator === undefined && this.#clientScanner?.closeFrameSeen() === true) {
         this.#closeInitiator = "client";
       }
       this.#hooks.countForwardedBytes("to-backend", chunk.length);
-      this.#write(backendSocket, chunk, this.#client);
+      // #911: a reply completed in this chunk is acknowledged once its write drains.
+      const replyScan = this.#lastInputReplyScan;
+      this.#write(backendSocket, chunk, this.#client, replyScan === previousReplyScan ? undefined : replyScan);
       return;
     }
     if (this.#phase === "awaiting-response") {
@@ -4026,16 +4214,24 @@ class RelayConnection {
     this.#emit({ kind: "metadata-unavailable", scope: "connection", reason });
   }
 
-  #write(destination: net.Socket, chunk: Buffer, source: net.Socket): void {
+  #write(destination: net.Socket, chunk: Buffer, source: net.Socket, replyThrough?: number): void {
+    const toBackend = destination === this.#backendSocket;
     if (destination.destroyed || !destination.writable) {
       this.#forwardingIncomplete = true;
+      if (toBackend) this.#backendForwardingFailed = true;
       return;
     }
     // A successful `write()` is no drain receipt: only its callback is.
     this.#pendingForwardWrites += 1;
     const accepted = destination.write(chunk, (error) => {
       this.#pendingForwardWrites -= 1;
-      if (error) this.#forwardingIncomplete = true;
+      if (error) {
+        this.#forwardingIncomplete = true;
+        if (toBackend) this.#backendForwardingFailed = true;
+      } else if (toBackend && replyThrough !== undefined && !this.#closed && !this.#backendForwardingFailed) {
+        // #911: ordered completion acknowledges every reply scanned through here.
+        this.#emit({ kind: "input-responses-forwarded", replyThrough });
+      }
     });
     if (accepted) return;
     source.pause();
@@ -4048,6 +4244,7 @@ class RelayConnection {
     if (!this.#tapEnabled) return;
     if (event.kind === "metadata-unavailable") this.#metadataLoss = true;
     this.#sequence += 1;
+    if (event.kind === "input-response") this.#lastInputReplyScan = this.#sequence;
     // Frozen: a consumer cannot mutate a delivered projection.
     this.#hooks.deliver(Object.freeze({
       ...event,

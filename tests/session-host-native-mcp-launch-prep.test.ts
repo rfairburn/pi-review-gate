@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join, sep } from "node:path";
+import { basename, join, sep, win32 } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import { RUNTIME_ROLE_ENV } from "../src/session-host/launch";
@@ -14,6 +15,8 @@ import {
   type NativeCodexOwnedLaunchPlan,
 } from "../src/session-host/native-cli-launch";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_ARG } from "../src/session-host/native-claude-attach-route-carrier";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "../src/session-host/native-claude-attach-routing-store";
 import {
   NATIVE_MCP_ARTIFACT_ROOT_PREFIX,
   NATIVE_MCP_SERVER_NAME_PREFIX,
@@ -34,6 +37,12 @@ import {
 } from "../src/session-host/native-mcp-relay";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import {
+  WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX,
+  WINDOWS_LAUNCH_ARTIFACT_RELEASE_BLOCKER,
+  verifyWindowsLaunchArtifactProof,
+  type WindowsLaunchArtifactLease,
+} from "../src/session-host/native-windows-launch-artifact-lease";
 import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
 
 /**
@@ -552,6 +561,17 @@ function unavailable(outcome: NativeMcpLaunchOutcome | undefined, reason: string
   assert.equal(outcome.reason, reason);
 }
 
+/**
+ * The one-shot bootstrap file of an ordinary unmarked launch. Every lease this
+ * suite's existing cases prepare is unmarked, so it always has one; the marked
+ * (route-only) cases assert its ABSENCE instead.
+ */
+function bootstrapFileOf(lease: { readonly bootstrapFile?: string }): string {
+  const bootstrapFile = lease.bootstrapFile;
+  assert.ok(bootstrapFile !== undefined, "an unmarked launch must stage a bootstrap file");
+  return bootstrapFile;
+}
+
 function ownedPlanOf(descriptor: NativeCliLaunchDescriptor): NativeCodexOwnedLaunchPlan {
   assert.ok(descriptor.ownedCodex !== undefined, "an owned Codex plan is attached");
   return descriptor.ownedCodex!;
@@ -589,8 +609,8 @@ test("Claude preparation stages one private bootstrap and one single-server --mc
       if (WINDOWS) assertWindowsPrivate(join(root, name), "file");
       else assert.equal(stats.mode & 0o777, 0o600, `${name} is 0600`);
     }
-    assert.equal(outcome.lease.bootstrapFile, join(root, "native-mcp-bootstrap.json"));
-    assert.equal(readFileSync(outcome.lease.bootstrapFile, "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("claude")));
+    assert.equal(bootstrapFileOf(outcome.lease), join(root, "native-mcp-bootstrap.json"));
+    assert.equal(readFileSync(bootstrapFileOf(outcome.lease), "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("claude")));
     const configText = readFileSync(configFile, "utf8");
     assert.ok(!configText.includes(MCP_TOKEN));
     assert.deepEqual(JSON.parse(configText), {
@@ -598,13 +618,13 @@ test("Claude preparation stages one private bootstrap and one single-server --mc
         [HOST_SERVER_NAME]: {
           type: "stdio",
           command: process.execPath,
-          args: [relayEntry, "--bootstrap-file", outcome.lease.bootstrapFile],
+          args: [relayEntry, "--bootstrap-file", bootstrapFileOf(outcome.lease)],
           // Windows carries exactly the one trusted PSModulePath; POSIX carries no env.
           ...RELAY_ENV,
         },
       },
     });
-    assertNoToken({ ...outcome, lease: { root: outcome.lease.root, bootstrapFile: outcome.lease.bootstrapFile } }, "the outcome");
+    assertNoToken({ ...outcome, lease: { root: outcome.lease.root, bootstrapFile: bootstrapFileOf(outcome.lease) } }, "the outcome");
   } finally {
     const cleanup = await outcome.lease.cleanup();
     assert.deepEqual(cleanup.preserved, []);
@@ -615,17 +635,90 @@ test("Claude preparation stages one private bootstrap and one single-server --mc
   assert.equal(artifactRootCount(), before, "no artifact root is left behind");
 });
 
+/**
+ * #912: the store's own seed spelling, as a marked Windows launch's pointer.
+ * Nothing here opens it: the carrier validates the string, and the store's
+ * seed-bound reader in the child owns the file.
+ */
+const WINDOWS_ROUTE_SEED
+  = `C:\\Users\\op\\AppData\\Local\\pi-review-gate\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+const WINDOWS_ONLY = WINDOWS ? false : "a marked launch stages its configuration through the production Windows artifact policy";
+
+test("#912 a marked Claude MCP launch is staged route-only: the locator is its argv, and no credential file exists", { skip: WINDOWS_ONLY }, async () => {
+  const before = artifactRootCount();
+  const outcome = prepared(await prepareNativeMcpLaunch(input("claude", [], {
+    platform: "win32", claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+  })));
+  try {
+    const root = outcome.lease.root;
+    // The whole point of the route: this launch has no credential record of its
+    // own, so preparation writes no second one anywhere.
+    assert.equal(outcome.lease.bootstrapFile, undefined, "a marked launch stages no bootstrap file");
+    assert.deepEqual(readdirSync(root), ["claude-mcp-config.json"], "the generated definition is the only artifact");
+    const configFile = join(root, "claude-mcp-config.json");
+    assert.deepEqual(outcome.args, [`--mcp-config=${configFile}`]);
+    assert.deepEqual(JSON.parse(readFileSync(configFile, "utf8")), {
+      mcpServers: {
+        [HOST_SERVER_NAME]: {
+          type: "stdio",
+          command: process.execPath,
+          // No bootstrap-file pair at all: the closed locator is the only thing
+          // the provider hands this child, and the child reads its route from it.
+          args: [relayEntry, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_SEED],
+          ...RELAY_ENV,
+        },
+      },
+    });
+    assertNoToken(outcome, "the outcome");
+    assert.ok(!readFileSync(configFile, "utf8").includes(MCP_TOKEN), "no token enters the generated definition");
+  } finally {
+    const cleanup = await outcome.lease.cleanup();
+    assert.deepEqual(cleanup.preserved, []);
+    assert.deepEqual(cleanup.absent, [], "there was no bootstrap file to report consumed");
+  }
+  assert.equal(artifactRootCount(), before, "no artifact root is left behind");
+});
+
+test("#912 an unusable route locator declines the MCP lane closed, with nothing staged", async () => {
+  for (const overrides of [
+    // The route sibling instead of the seed.
+    { platform: "win32" as const, claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED.replace(".seed.json", ".json") },
+    // A locator Claude could rewrite: this lane's args pass through Claude's own
+    // `${…}` expansion, so a well-formed Windows seed that carries one is
+    // refused here even though the carrier itself accepts the path.
+    { platform: "win32" as const, claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED.replace("state", "state-${PRG_ROUTE_ROOT}") },
+    // A POSIX pointer on a POSIX launch: that provider child keeps the marker.
+    { platform: "linux" as const, claudeAttachRouteSeedPath: "/home/u/state/native-claude-attach-route/x.seed.json" },
+    // A pointer for a Codex launch: no hosted Claude child receives it.
+    { platform: "win32" as const, claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED, backend: "codex" as const },
+    { platform: "win32" as const, claudeAttachRouteSeedPath: "" },
+  ]) {
+    const { backend = "claude", ...rest } = overrides;
+    // "Nothing was staged" is measured on this preparation's own staging points,
+    // not on a count of the shared artifact parent: other test files run in
+    // parallel and create or remove roots there at any moment, which can move
+    // that count without this lane staging anything. The probe's liveness is
+    // proven by the staging tests that assert every stage in order.
+    const stages: NativeMcpStagingStage[] = [];
+    unavailable(await prepareNativeMcpLaunch(input(backend, [], {
+      ...rest,
+      stagingProbe: (stage) => { stages.push(stage); },
+    })), "attach-route-locator-unusable");
+    assert.deepEqual(stages, [], `${JSON.stringify(overrides)}: a refusal stages nothing`);
+  }
+});
+
 test("the staged bootstrap satisfies the landed relay reader contract, and its consumption is reported as absent at cleanup", async () => {
   // PRODUCTION Windows policy on both sides: the artifacts must be really
   // private, because the unseamed production relay reader is what proves so.
   for (const backend of ["claude", "codex"] as const) {
     const outcome = prepared(await prepareNativeMcpLaunch(input(backend, [])));
-    const read = readNativeMcpBootstrapFile(outcome.lease.bootstrapFile);
+    const read = readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease));
     assert.deepEqual(read, { ok: true, bootstrap: mcpBootstrapFor(backend) }, `${backend} bootstrap is accepted by the relay reader`);
     // Read once: a second read finds nothing.
-    assert.equal(readNativeMcpBootstrapFile(outcome.lease.bootstrapFile).ok, false);
+    assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)).ok, false);
     const cleanup = await outcome.lease.cleanup();
-    assert.deepEqual(cleanup.absent, [outcome.lease.bootstrapFile]);
+    assert.deepEqual(cleanup.absent, [bootstrapFileOf(outcome.lease)]);
     assert.deepEqual(cleanup.preserved, []);
     assert.ok(cleanup.removed.includes(outcome.lease.root));
   }
@@ -639,7 +732,7 @@ test("owned Codex preparation emits one -c mcp_servers override for the backend 
   try {
     assert.equal(outcome.route, "codex-owned-backend-config");
     assert.equal(outcome.placement, "codex-owned-backend");
-    const file = outcome.lease.bootstrapFile;
+    const file = bootstrapFileOf(outcome.lease);
     assert.deepEqual(outcome.args, [
       "-c",
       `mcp_servers.${HOST_SERVER_NAME}={command=${JSON.stringify(process.execPath)},args=[${JSON.stringify(relayEntry)},"--bootstrap-file",${JSON.stringify(file)}]${CODEX_ENV_SUFFIX}}`,
@@ -824,7 +917,7 @@ test("missing or relative relay entry points and unusable or unprotected artifac
     const viaLink = prepared(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: join(root, "link") })));
     try {
       assert.ok(viaLink.lease.root.startsWith(`${real}${sep}`));
-      assert.equal(readNativeMcpBootstrapFile(viaLink.lease.bootstrapFile).ok, true);
+      assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(viaLink.lease)).ok, true);
     } finally {
       await viaLink.lease.cleanup();
     }
@@ -861,7 +954,7 @@ test("cleanup removes only the exact inodes it created and preserves a replaced 
     const movedConfig = await replaceWithFresh(configFile, "{}\n", root);
     try {
       const first = await replaced.lease.cleanup();
-      assert.deepEqual(first.removed, [replaced.lease.bootstrapFile]);
+      assert.deepEqual(first.removed, [bootstrapFileOf(replaced.lease)]);
       assert.deepEqual([...first.preserved].sort(), [configFile, replaced.lease.root].sort());
       assert.equal(readFileSync(configFile, "utf8"), "{}\n", "the replacement survives");
     } finally {
@@ -874,7 +967,7 @@ test("cleanup removes only the exact inodes it created and preserves a replaced 
     const intruder = join(foreign.lease.root, "foreign.txt");
     await writeFile(intruder, "not ours\n");
     const second = await foreign.lease.cleanup();
-    assert.deepEqual(second.removed, [foreign.lease.bootstrapFile]);
+    assert.deepEqual(second.removed, [bootstrapFileOf(foreign.lease)]);
     assert.deepEqual(second.preserved, [foreign.lease.root]);
     assert.equal(readFileSync(intruder, "utf8"), "not ours\n", "the foreign entry survives");
   }, 0o700, acl);
@@ -1644,13 +1737,13 @@ test("an unlinked-then-recreated bootstrap is preserved, while a consumed bootst
       assert.equal(openDescriptors(), descriptorsBefore + 2);
     }
     // A replacement with a different identity at the bootstrap path (see replaceWithFresh).
-    const movedBootstrap = await replaceWithFresh(recreated.lease.bootstrapFile, "replacement\n", root);
+    const movedBootstrap = await replaceWithFresh(bootstrapFileOf(recreated.lease), "replacement\n", root);
     try {
       const first = await recreated.lease.cleanup();
       assert.deepEqual(first.removed, []);
       assert.deepEqual(first.absent, []);
-      assert.deepEqual([...first.preserved].sort(), [recreated.lease.bootstrapFile, recreated.lease.root].sort());
-      assert.equal(readFileSync(recreated.lease.bootstrapFile, "utf8"), "replacement\n", "the replacement survives");
+      assert.deepEqual([...first.preserved].sort(), [bootstrapFileOf(recreated.lease), recreated.lease.root].sort());
+      assert.equal(readFileSync(bootstrapFileOf(recreated.lease), "utf8"), "replacement\n", "the replacement survives");
       if (descriptorsBefore !== undefined) assert.equal(openDescriptors(), descriptorsBefore, "cleanup releases every pinned descriptor");
     } finally {
       await recreated.lease.cleanup();
@@ -1659,9 +1752,9 @@ test("an unlinked-then-recreated bootstrap is preserved, while a consumed bootst
     }
 
     const consumed = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, { artifactParent: root })));
-    await unlink(consumed.lease.bootstrapFile);
+    await unlink(bootstrapFileOf(consumed.lease));
     const second = await consumed.lease.cleanup();
-    assert.deepEqual(second.absent, [consumed.lease.bootstrapFile]);
+    assert.deepEqual(second.absent, [bootstrapFileOf(consumed.lease)]);
     assert.deepEqual(second.removed, [consumed.lease.root]);
     assert.deepEqual(second.preserved, []);
     assert.deepEqual(readdirSync(root).filter((name) => name.startsWith(NATIVE_MCP_ARTIFACT_ROOT_PREFIX)), []);
@@ -1686,13 +1779,13 @@ test("a cleanup lookup that fails for any reason but a missing entry preserves t
     await fixture(async (root) => {
       // The bootstrap lookup fails: the credential file survives and is preserved.
       const unreadable = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, { artifactParent: root })));
-      failing.add(unreadable.lease.bootstrapFile);
+      failing.add(bootstrapFileOf(unreadable.lease));
       const first = await unreadable.lease.cleanup();
       failing.clear();
       assert.deepEqual(first.absent, []);
       assert.deepEqual(first.removed, []);
-      assert.deepEqual([...first.preserved].sort(), [unreadable.lease.bootstrapFile, unreadable.lease.root].sort());
-      assert.equal(readFileSync(unreadable.lease.bootstrapFile, "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("codex")));
+      assert.deepEqual([...first.preserved].sort(), [bootstrapFileOf(unreadable.lease), unreadable.lease.root].sort());
+      assert.equal(readFileSync(bootstrapFileOf(unreadable.lease), "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("codex")));
       await rm(unreadable.lease.root, { recursive: true, force: true });
 
       // The root lookup fails too: nothing is reported absent and nothing is removed.
@@ -1703,14 +1796,14 @@ test("a cleanup lookup that fails for any reason but a missing entry preserves t
       assert.deepEqual(second.absent, []);
       assert.deepEqual(second.removed, []);
       assert.equal(second.preserved.length, 3);
-      assert.ok(lstatSync(unreadableRoot.lease.bootstrapFile).isFile(), "the bootstrap is still on disk");
+      assert.ok(lstatSync(bootstrapFileOf(unreadableRoot.lease)).isFile(), "the bootstrap is still on disk");
       await rm(unreadableRoot.lease.root, { recursive: true, force: true });
 
       // The genuinely consumed case still reports absent.
       const consumed = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, { artifactParent: root })));
-      await unlink(consumed.lease.bootstrapFile);
+      await unlink(bootstrapFileOf(consumed.lease));
       const third = await consumed.lease.cleanup();
-      assert.deepEqual(third.absent, [consumed.lease.bootstrapFile]);
+      assert.deepEqual(third.absent, [bootstrapFileOf(consumed.lease)]);
       assert.deepEqual(third.removed, [consumed.lease.root]);
     }, 0o700, acl);
   } finally {
@@ -1906,9 +1999,9 @@ test("#911: a staged startup catalog is private, canonical, launch-bound, tokenl
     assert.equal(readFileSync(catalogPath, "utf8"), text, "the first file is untouched");
 
     // The relay side: accepted beside the continuity bootstrap, which stays unconsumed.
-    assert.deepEqual(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap), { ok: true, tools: STARTUP_TOOLS });
-    assert.deepEqual(readNativeMcpBootstrapFile(outcome.lease.bootstrapFile), { ok: true, bootstrap });
-    assert.deepEqual(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap), { ok: true, tools: STARTUP_TOOLS }, "never consumed");
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS });
+    assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)), { ok: true, bootstrap });
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS }, "never consumed");
 
     const cleanup = await outcome.lease.cleanup();
     cleaned = true;
@@ -1941,7 +2034,7 @@ test("#911: a malformed, empty, duplicate, foreign-keyed, or oversized startup c
     try {
       assert.equal(outcome.lease.stageStartupCatalog!(tools as typeof STARTUP_TOOLS), "refused", label);
       assert.deepEqual(readdirSync(outcome.lease.root), ["native-mcp-bootstrap.json"], `${label}: nothing created`);
-      assert.equal(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap).ok, false);
+      assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false);
     } finally {
       await outcome.lease.cleanup();
     }
@@ -1960,8 +2053,8 @@ test("#911: a startup catalog staging failure at any point rolls back exactly th
     try {
       assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "failed", point);
       assert.deepEqual(readdirSync(outcome.lease.root), ["native-mcp-bootstrap.json"], `${point}: the catalog was rolled back`);
-      assert.equal(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap).ok, false, `${point}: no fallback`);
-      assert.deepEqual(readNativeMcpBootstrapFile(outcome.lease.bootstrapFile), { ok: true, bootstrap });
+      assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false, `${point}: no fallback`);
+      assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)), { ok: true, bootstrap });
       const cleanup = await outcome.lease.cleanup();
       cleaned = true;
       assert.ok(cleanup.removed.includes(catalogPath), `${point}: the rollback is reported as removed`);
@@ -1981,7 +2074,7 @@ test("#911: withdrawing the startup catalog removes a staged file at once, refus
     assert.equal(staged.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
     assert.equal(staged.lease.withdrawStartupCatalog!(), true);
     assert.deepEqual(readdirSync(staged.lease.root), ["native-mcp-bootstrap.json"], "the catalog is gone at once");
-    assert.equal(readNativeMcpStartupCatalogFile(staged.lease.bootstrapFile, bootstrap).ok, false, "a relay can no longer confirm it");
+    assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(staged.lease), bootstrap).ok, false, "a relay can no longer confirm it");
     assert.equal(staged.lease.withdrawStartupCatalog!(), true, "idempotent");
     const cleanup = await staged.lease.cleanup();
     assert.ok(cleanup.removed.includes(catalogPath));
@@ -2023,13 +2116,13 @@ test("#911: a withdrawal that cannot unlink the catalog name still invalidates t
     assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
     // A private launch directory the host can no longer write: still acceptable to the relay's walk.
     await chmod(outcome.lease.root, 0o500);
-    assert.deepEqual(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap), { ok: true, tools: STARTUP_TOOLS },
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS },
       "before withdrawal the read-only directory alone changes nothing");
     assert.equal(outcome.lease.withdrawStartupCatalog!(), false, "the name could not be removed");
     assert.equal(lstatSync(catalogPath).isFile(), true, "the catalog name remains");
     assert.equal(statSync(catalogPath).size, 0, "the exact staged inode was emptied through the lease's descriptor");
-    assert.equal(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap).ok, false, "the relay can no longer confirm it");
-    assert.deepEqual(readNativeMcpBootstrapFile(outcome.lease.bootstrapFile), { ok: true, bootstrap }, "the bootstrap is untouched");
+    assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false, "the relay can no longer confirm it");
+    assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)), { ok: true, bootstrap }, "the bootstrap is untouched");
   } finally {
     await chmod(outcome.lease.root, 0o700);
     const cleanup = await outcome.lease.cleanup();
@@ -2046,7 +2139,7 @@ test("#911: a withdrawal whose removal fails still empties the staged catalog, o
   let cleaned = false;
   try {
     assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
-    assert.deepEqual(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap), { ok: true, tools: STARTUP_TOOLS });
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS });
     // The catalog lookup fails only during the withdrawal, so its name cannot be removed.
     let withdrawn: boolean | undefined;
     await withFsFaults({ lstat: (path) => path === catalogPath }, async () => {
@@ -2055,7 +2148,7 @@ test("#911: a withdrawal whose removal fails still empties the staged catalog, o
     assert.equal(withdrawn, false, "the removal failed");
     assert.equal(lstatSync(catalogPath).isFile(), true, "the catalog name remains");
     assert.equal(statSync(catalogPath).size, 0, "the exact staged file was emptied");
-    assert.equal(readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, bootstrap).ok, false, "the relay refuses it");
+    assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false, "the relay refuses it");
     assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "refused", "nothing can be staged afterwards");
     const cleanup = await outcome.lease.cleanup();
     cleaned = true;
@@ -2092,4 +2185,349 @@ test("#911: late staging refuses a launch root that no longer names the lease's 
     const cleanup = await outcome.lease.cleanup();
     assert.deepEqual(cleanup.preserved, [], "the restored root cleans up fully");
   }
+});
+
+/**
+ * Explicit Windows protected launch-artifact mode: a marked hosted Claude
+ * launch whose one MCP configuration is staged through the existing opaque
+ * launch-artifact lease (lane `native-mcp-config`) instead of this module's
+ * owned temporary root.
+ *
+ * Synthetic like the rest of this file: no provider CLI, relay, broker, or
+ * authentication. The route seed is only a STRING (the carrier is shape-only
+ * and the child's reader owns the file), so it is never created.
+ *
+ * - Structural cases (every host): admission declines before any filesystem
+ *   effect. They prove the mode never falls back to the default staging (no
+ *   staging point fires) and that each decline happens before the entry-point
+ *   check (the entry points supplied there do not exist, so a later decline
+ *   would report `relay-entry-unavailable` instead).
+ * - Native NTFS cases (Windows only): the real lease and the real trusted DACL
+ *   helper under the suite's owned Windows tree, with state roots created
+ *   through the existing protected creator. Leases are released and the
+ *   fixture is removed by identity at teardown. The lease itself
+ *   deletes nothing, which is exactly what these cases assert; the fixture
+ *   teardown is what removes the retained entries.
+ */
+const stateDirectoryCreator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
+  createPrivateStateDirectory: (target: string) => { outcome: string; reason?: string };
+};
+
+const PROTECTED_NATIVE_SKIP = WINDOWS ? false : "native NTFS proof of the launch-artifact lease requires a Windows host";
+const PROTECTED_LANE = "native-mcp-config" as const;
+const PROTECTED_SEED_LEAF = "0123456789abcdef0123456789abcdef.seed.json";
+/** A well-formed exact state root for structural cases; never opened by them. */
+const PROTECTED_SYNTHETIC_ROOT = "C:\\Users\\op\\AppData\\Local\\pi-review-gate\\state";
+/** Entry points that do not exist: reaching the entry-point check would decline as `relay-entry-unavailable`. */
+const PROTECTED_MISSING_ENTRYPOINTS = {
+  nodeExecutable: "C:\\prg-absent-fixture\\node.exe",
+  relayEntry: "C:\\prg-absent-fixture\\native-mcp-relay.js",
+};
+/** A policy that must never be reached: the mode never consults a substituted policy. */
+const PROTECTED_UNREACHABLE_POLICY = new Proxy({}, {
+  get() {
+    throw new Error("the protected-artifact mode consulted a substituted permission policy");
+  },
+}) as PeerStatePermissionPolicy;
+
+function protectedSeedFor(stateRoot: string): string {
+  return win32.join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME, PROTECTED_SEED_LEAF);
+}
+
+/**
+ * A Windows-descriptor preparation with NO `artifactParent` and NO
+ * `permissions` seam (the protected mode refuses both), and a deterministic
+ * trusted host environment.
+ */
+function protectedInput(
+  backend: "claude" | "codex",
+  overrides: Partial<NativeMcpLaunchPreparationInput> = {},
+  args: readonly string[] = [],
+): NativeMcpLaunchPreparationInput {
+  return {
+    backend,
+    bootstrap: mcpBootstrapFor(backend),
+    platform: "win32",
+    scan: scanNativeArgPositions(backend, args, "synthetic-target"),
+    env: { PATH: "C:\\Windows\\System32" },
+    ownedCodexBackend: backend === "codex",
+    serverName: HOST_SERVER_NAME,
+    hostEnvironment: WINDOWS_HOST_ENVIRONMENT,
+    ...overrides,
+  };
+}
+
+function protectedUnavailable(outcome: NativeMcpLaunchOutcome, reason: string) {
+  assert.equal(outcome.mcp, "unavailable", `expected unavailable, got ${JSON.stringify(outcome)}`);
+  if (outcome.mcp !== "unavailable") throw new Error("unreachable");
+  assert.equal(outcome.reason, reason, JSON.stringify(outcome));
+  return outcome;
+}
+
+function protectedLocalAppData(): string {
+  const localAppData = process.env.LOCALAPPDATA;
+  if (typeof localAppData !== "string" || localAppData.length === 0) throw new Error("native lease fixtures need LOCALAPPDATA");
+  return localAppData;
+}
+
+test("the protected-artifact mode declines every launch it does not serve, before any filesystem effect and with no default staging", async () => {
+  const seed = protectedSeedFor(PROTECTED_SYNTHETIC_ROOT);
+  const root = PROTECTED_SYNTHETIC_ROOT;
+  const cases: { label: string; backend?: "claude" | "codex"; overrides: Partial<NativeMcpLaunchPreparationInput>; reason?: string }[] = [
+    { label: "POSIX descriptor", overrides: { platform: "linux", windowsProtectedArtifactStateRoot: root } },
+    { label: "Codex without a locator", backend: "codex", overrides: { windowsProtectedArtifactStateRoot: root } },
+    { label: "unmarked Claude launch", overrides: { windowsProtectedArtifactStateRoot: root } },
+    { label: "seed in another root", overrides: { windowsProtectedArtifactStateRoot: `${root}-other`, claudeAttachRouteSeedPath: seed } },
+    { label: "seed in a nested root", overrides: { windowsProtectedArtifactStateRoot: win32.dirname(root), claudeAttachRouteSeedPath: seed } },
+    { label: "lower-case drive", overrides: { windowsProtectedArtifactStateRoot: `c${root.slice(1)}`, claudeAttachRouteSeedPath: `c${seed.slice(1)}` } },
+    { label: "trailing separator", overrides: { windowsProtectedArtifactStateRoot: `${root}\\`, claudeAttachRouteSeedPath: seed } },
+    { label: "forward slashes", overrides: { windowsProtectedArtifactStateRoot: root.replaceAll("\\", "/"), claudeAttachRouteSeedPath: seed } },
+    { label: "non-string root", overrides: { windowsProtectedArtifactStateRoot: 7 as unknown as string, claudeAttachRouteSeedPath: seed } },
+    { label: "empty root", overrides: { windowsProtectedArtifactStateRoot: "", claudeAttachRouteSeedPath: seed } },
+    { label: "explicit artifact parent", overrides: { windowsProtectedArtifactStateRoot: root, claudeAttachRouteSeedPath: seed, artifactParent: "C:\\prg-absent-fixture" } },
+    { label: "substituted policy", overrides: { windowsProtectedArtifactStateRoot: root, claudeAttachRouteSeedPath: seed, permissions: PROTECTED_UNREACHABLE_POLICY } },
+    // The existing locator refusal keeps its precedence: Codex never carries a locator.
+    {
+      label: "Codex with a locator",
+      backend: "codex",
+      overrides: { windowsProtectedArtifactStateRoot: root, claudeAttachRouteSeedPath: seed },
+      reason: "attach-route-locator-unusable",
+    },
+  ];
+  if (!WINDOWS) {
+    // A complete, otherwise admissible request on a non-Windows host: the
+    // descriptor alone can never enable the mode.
+    cases.push({ label: "non-Windows host", overrides: { windowsProtectedArtifactStateRoot: root, claudeAttachRouteSeedPath: seed } });
+  }
+  for (const { label, backend = "claude", overrides, reason = "windows-protected-artifact-unusable" } of cases) {
+    const stages: NativeMcpStagingStage[] = [];
+    const outcome = protectedUnavailable(await prepareNativeMcpLaunch(protectedInput(backend, {
+      entrypoints: PROTECTED_MISSING_ENTRYPOINTS,
+      ...overrides,
+      stagingProbe: (stage) => { stages.push(stage); },
+    })), reason);
+    assert.deepEqual(stages, [], `${label}: nothing is staged, by either backend`);
+    assert.equal(outcome.rollback, undefined, label);
+    assert.equal(outcome.windowsProtectedArtifactFailure, undefined, label);
+  }
+});
+
+test("the protected-artifact opt-in is read once: an accessor that withdraws it after selection still declines, never falls through", async () => {
+  // A valid TypeScript getter: the root on the first read, nothing afterwards.
+  // Re-reading it would select the mode, fail admission (unmarked launch), and
+  // then skip the decline, reaching the default path (`relay-entry-unavailable`
+  // with these entry points). One snapshot must decide all three.
+  const stages: NativeMcpStagingStage[] = [];
+  const request = protectedInput("claude", {
+    entrypoints: PROTECTED_MISSING_ENTRYPOINTS,
+    stagingProbe: (stage) => { stages.push(stage); },
+  });
+  let reads = 0;
+  Object.defineProperty(request, "windowsProtectedArtifactStateRoot", {
+    enumerable: true,
+    get: () => (reads++ === 0 ? PROTECTED_SYNTHETIC_ROOT : undefined),
+  });
+  const outcome = protectedUnavailable(await prepareNativeMcpLaunch(request), "windows-protected-artifact-unusable");
+  assert.equal(reads, 1, "the opt-in is read exactly once");
+  assert.deepEqual(stages, [], "nothing is staged by the default backend");
+  assert.equal(outcome.rollback, undefined);
+});
+
+test("the protected-artifact mode keeps the normal admission: operator conflicts and missing entry points decline first", { skip: WINDOWS ? false : "admission reaches these checks only on a Windows host" }, async () => {
+  const stateRoot = win32.join(realpathSync.native(protectedLocalAppData()), `prg-absent-${randomUUID().slice(0, 8)}`);
+  const marked = { windowsProtectedArtifactStateRoot: stateRoot, claudeAttachRouteSeedPath: protectedSeedFor(stateRoot) };
+  for (const args of [["--strict-mcp-config"], ["--mcp-config"], ["--mcp-config", JSON.stringify({ mcpServers: { [HOST_SERVER_NAME]: {} } })]]) {
+    protectedUnavailable(await prepareNativeMcpLaunch(protectedInput("claude", { ...marked, entrypoints: PROTECTED_MISSING_ENTRYPOINTS }, args)), "operator-mcp-override");
+  }
+  protectedUnavailable(await prepareNativeMcpLaunch(protectedInput("claude", { ...marked, entrypoints: PROTECTED_MISSING_ENTRYPOINTS })), "relay-entry-unavailable");
+  // The strict bootstrap re-validation still refuses outright.
+  await assert.rejects(
+    prepareNativeMcpLaunch(protectedInput("claude", { ...marked, bootstrap: mcpBootstrapFor("codex") })),
+    /registered for codex/u,
+  );
+  assert.equal(existsSync(stateRoot), false, "nothing is ever created for a declined launch");
+});
+
+interface ProtectedLeaseFixture {
+  readonly tree: string;
+  /** A fresh private state root created through the existing protected creator. */
+  stateRoot(): string;
+  /** Release this lease at teardown too (idempotent), before the tree is removed. */
+  track(lease: WindowsLaunchArtifactLease | undefined): void;
+}
+
+/**
+ * One disposable directory under the suite's owned Windows tree. Teardown is
+ * registered BEFORE any protection is attempted, releases every tracked lease,
+ * and removes only that exact directory (by identity, never through a link).
+ */
+function protectedLeaseFixture(t: { after: (fn: () => void) => void }): ProtectedLeaseFixture {
+  assert.ok(windowsTree !== undefined, "the suite's owned Windows tree exists");
+  const tree = mkdtempSync(join(windowsTree.path, "prg-mcp-wla-"));
+  const identity = lstatSync(tree, { bigint: true });
+  const leases: WindowsLaunchArtifactLease[] = [];
+  t.after(() => {
+    for (const lease of leases) lease.release();
+    const current = lstatSync(tree, { bigint: true });
+    assert.ok(!current.isSymbolicLink() && current.isDirectory() && current.dev === identity.dev && current.ino === identity.ino);
+    rmSync(tree, { recursive: true, force: false });
+  });
+  requireWindowsPolicy().protectCreatedDirectory(tree);
+  return {
+    tree,
+    stateRoot() {
+      const path = join(tree, `root-${randomUUID().slice(0, 8)}`);
+      assert.equal(stateDirectoryCreator.createPrivateStateDirectory(path).outcome, "created-protected");
+      return path;
+    },
+    track(lease) {
+      if (lease !== undefined) leases.push(lease);
+    },
+  };
+}
+
+test("native: protected MCP refuses interpolated entrypoint paths before opening a lease", { skip: PROTECTED_NATIVE_SKIP }, async (t) => {
+  const fixture = protectedLeaseFixture(t);
+  const stateRoot = fixture.stateRoot();
+  // A real regular file whose literal name Claude would expand in `command` or
+  // `args`; it is never run.
+  const literal = join(fixture.tree, "${PRG_FIXTURE_ENTRYPOINT}");
+  writeFileSync(literal, "synthetic fixture");
+  for (const entrypoints of [
+    { nodeExecutable: literal, relayEntry },
+    { nodeExecutable: process.execPath, relayEntry: literal },
+  ]) {
+    protectedUnavailable(await prepareNativeMcpLaunch(protectedInput("claude", {
+      windowsProtectedArtifactStateRoot: stateRoot,
+      claudeAttachRouteSeedPath: protectedSeedFor(stateRoot),
+      entrypoints,
+    })), "relay-entry-unavailable");
+    assert.deepEqual(readdirSync(stateRoot), [], "the lease was never opened");
+  }
+});
+
+test("native: a marked Windows Claude launch stages exactly its config through the lease and issues the proof's single attached --mcp-config", { skip: PROTECTED_NATIVE_SKIP }, async (t) => {
+  const fixture = protectedLeaseFixture(t);
+  const stateRoot = fixture.stateRoot();
+  const seed = protectedSeedFor(stateRoot);
+  const stages: NativeMcpStagingStage[] = [];
+  const outcome = prepared(await prepareNativeMcpLaunch(protectedInput("claude", {
+    windowsProtectedArtifactStateRoot: stateRoot,
+    claudeAttachRouteSeedPath: seed,
+    stagingProbe: (stage) => { stages.push(stage); },
+  })));
+  const artifact = outcome.windowsProtectedArtifact;
+  assert.ok(artifact !== undefined, "the mode hands over the lease and its proof");
+  fixture.track(artifact.lease);
+  const { lease, proof } = artifact;
+  assert.ok(Object.isFrozen(artifact));
+  assert.equal(lease.lane, PROTECTED_LANE);
+  assert.ok(lease.leaseName.startsWith(WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX));
+  assert.deepEqual(stages, [], "the default owned-root staging never ran");
+
+  const leaseRoot = join(stateRoot, lease.leaseName);
+  const configFile = join(leaseRoot, "claude-mcp-config.json");
+  assert.equal(outcome.route, "claude-mcp-config");
+  assert.equal(outcome.placement, "claude-tui");
+  assert.equal(outcome.serverName, HOST_SERVER_NAME);
+  assert.deepEqual(outcome.args, [`--mcp-config=${configFile}`], "exactly one attached token");
+  assert.equal(outcome.lease.root, leaseRoot);
+  assert.equal(outcome.lease.bootstrapFile, undefined, "a route-only launch stages no bootstrap file");
+  assert.equal(outcome.lease.stageStartupCatalog, undefined);
+
+  // Exactly the lease directory under the root, and exactly the one config in it.
+  assert.deepEqual(readdirSync(stateRoot), [lease.leaseName]);
+  assert.deepEqual(readdirSync(leaseRoot), ["claude-mcp-config.json"]);
+  const text = readFileSync(configFile, "utf8");
+  assert.equal(text, `${JSON.stringify({
+    mcpServers: {
+      [HOST_SERVER_NAME]: {
+        type: "stdio",
+        command: process.execPath,
+        args: [relayEntry, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, seed],
+        env: { PSModulePath: WINDOWS_PS_MODULE_PATH },
+      },
+    },
+  })}\n`);
+  assert.ok(!text.includes(MCP_TOKEN), "no token enters the staged configuration");
+  assertNoToken({ ...outcome, lease: { root: outcome.lease.root } }, "the outcome");
+
+  // A real, opaque proof: no properties, verifies for exactly `args` against the
+  // handed-over lease, and nothing else.
+  assert.deepEqual(Object.keys(proof), []);
+  assert.deepEqual(verifyWindowsLaunchArtifactProof(proof, { lease, lane: PROTECTED_LANE, stateRoot, operand: [...outcome.args] }), { ok: true });
+  assert.deepEqual(
+    verifyWindowsLaunchArtifactProof(proof, { lease, lane: PROTECTED_LANE, stateRoot, operand: ["--mcp-config", configFile] }),
+    { ok: false, reason: "operand-mismatch" },
+  );
+  assert.deepEqual(
+    verifyWindowsLaunchArtifactProof(JSON.parse(JSON.stringify(proof)), { lease, lane: PROTECTED_LANE, stateRoot, operand: [...outcome.args] }),
+    { ok: false, reason: "unrecognized-proof" },
+  );
+
+  // Cleanup releases the lease and claims no deletion: everything is retained.
+  const cleanup = await outcome.lease.cleanup();
+  assert.deepEqual(cleanup, { removed: [], absent: [], preserved: [configFile, leaseRoot] });
+  assert.deepEqual(await outcome.lease.cleanup(), cleanup, "cleanup is idempotent");
+  const receipt = lease.release();
+  assert.equal(receipt.complete, false);
+  assert.equal(receipt.blocker, WINDOWS_LAUNCH_ARTIFACT_RELEASE_BLOCKER);
+  assert.deepEqual(receipt.removed, []);
+  assert.deepEqual(receipt.entries, [
+    { entry: "claude-mcp-config.json", kind: "file", state: "retained-intact" },
+    { entry: ".", kind: "directory", state: "retained-intact" },
+  ]);
+  assert.deepEqual(
+    verifyWindowsLaunchArtifactProof(proof, { lease, lane: PROTECTED_LANE, stateRoot, operand: [...outcome.args] }),
+    { ok: false, reason: "released" },
+    "release revokes the proof",
+  );
+  assert.equal(readFileSync(configFile, "utf8"), text, "nothing was deleted on release");
+});
+
+test("native: a config the lease refuses is released at once and explained by its refusal and redacted receipt", { skip: PROTECTED_NATIVE_SKIP }, async (t) => {
+  const fixture = protectedLeaseFixture(t);
+  const stateRoot = fixture.stateRoot();
+  // A trusted PSModulePath the relay definition would carry, but which the
+  // lease's secondary credential screen refuses (`token=` assignment shape).
+  const outcome = protectedUnavailable(await prepareNativeMcpLaunch(protectedInput("claude", {
+    windowsProtectedArtifactStateRoot: stateRoot,
+    claudeAttachRouteSeedPath: protectedSeedFor(stateRoot),
+    hostEnvironment: { PSModulePath: "C:\\Fixture\\token=modules" },
+  })), "artifact-staging-failed");
+  const failure = outcome.windowsProtectedArtifactFailure;
+  assert.ok(failure !== undefined && failure.receipt !== undefined, JSON.stringify(outcome));
+  assert.equal(failure.refusal, "secret-shaped-content");
+  const names = readdirSync(stateRoot);
+  assert.equal(names.length, 1, "only the lease directory exists");
+  const leaseName = names[0]!;
+  assert.equal(failure.receipt.leaseName, leaseName);
+  assert.equal(failure.receipt.complete, false);
+  assert.deepEqual(failure.receipt.removed, []);
+  assert.deepEqual(failure.receipt.entries, [{ entry: ".", kind: "directory", state: "retained-intact" }]);
+  assert.ok(!JSON.stringify(failure).includes(stateRoot), "the failure carries no absolute path");
+  assert.deepEqual(readdirSync(join(stateRoot, leaseName)), [], "no config was written");
+  assert.deepEqual(outcome.rollback, { removed: [], absent: [], preserved: [join(stateRoot, leaseName)] }, "the retained lease directory is reported");
+});
+
+test("native: an unprotected or absent state root declines with the lease refusal and no fallback anywhere", { skip: PROTECTED_NATIVE_SKIP }, async (t) => {
+  const fixture = protectedLeaseFixture(t);
+  const plain = join(fixture.tree, `plain-${randomUUID().slice(0, 8)}`);
+  // Inherits the tree's grants, but carries no protected private DACL of its own.
+  mkdirSync(plain);
+  const absent = join(fixture.tree, `absent-${randomUUID().slice(0, 8)}`);
+  const treeBefore = readdirSync(fixture.tree).sort();
+  for (const [stateRoot, refusal] of [[plain, "root-unprotected"], [absent, "root-unsafe-object"]] as const) {
+    const stages: NativeMcpStagingStage[] = [];
+    const outcome = protectedUnavailable(await prepareNativeMcpLaunch(protectedInput("claude", {
+      windowsProtectedArtifactStateRoot: stateRoot,
+      claudeAttachRouteSeedPath: protectedSeedFor(stateRoot),
+      stagingProbe: (stage) => { stages.push(stage); },
+    })), "artifact-path-unprotected");
+    assert.deepEqual(outcome.windowsProtectedArtifactFailure, { refusal }, stateRoot);
+    assert.equal(outcome.rollback, undefined, "nothing was created, so nothing is retained");
+    assert.deepEqual(stages, [], "the default owned-root staging never ran");
+  }
+  assert.deepEqual(readdirSync(plain), []);
+  assert.deepEqual(readdirSync(fixture.tree).sort(), treeBefore);
 });

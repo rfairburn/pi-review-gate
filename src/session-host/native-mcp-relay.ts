@@ -193,7 +193,8 @@ import { createConnection, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, win32 } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { EXECUTOR_TOOL_CATALOG_ENV, RUNTIME_ROLE_ENV } from "./launch";
-import { readNativeClaudeAttachRoute } from "./native-claude-attach-routing-store";
+import { resolveNativeClaudeAttachRouteCarrier } from "./native-claude-attach-route-carrier";
+import { readNativeClaudeAttachRoute, type NativeClaudeAttachRoute } from "./native-claude-attach-routing-store";
 import type { PeerStatePermissionPolicy } from "./network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
 import { peerStorageRefusalDetail } from "./network/peer-storage-diagnostics";
@@ -231,6 +232,56 @@ import {
 
 /** The only accepted argv shape is exactly this flag followed by one absolute path. */
 export const NATIVE_MCP_RELAY_BOOTSTRAP_FLAG = "--bootstrap-file";
+
+/**
+ * #912: the argv locator of a launch whose credentials live only in its private
+ * durable route. A hosted Windows provider fork does not hand this child the
+ * host's per-launch environment, so the pointer arrives in the argv the provider
+ * reproduces verbatim. Restated here for the same reason the flag above is: this
+ * one-shot child declares its own argv contract (a focused test pins the two
+ * spellings together).
+ */
+export const CLAUDE_ATTACH_ROUTE_ARG = "--claude-attach-route";
+
+/** The credential channel one relay invocation selects, or the closed refusal. */
+export type NativeMcpRelayCredentialArgv =
+  /** Not one of the two closed shapes: the relay answers `usage` and does nothing else. */
+  | { readonly kind: "usage" }
+  /** The channel this relay has always taken: a one-shot bootstrap file. */
+  | { readonly kind: "bootstrap"; readonly bootstrapFile: string }
+  /** #912: the channel of a launch marked for a durable route — the seed pointer only. */
+  | { readonly kind: "route"; readonly seedPath: string };
+
+/**
+ * The closed argv contract of this relay, read apart from the environment so it
+ * can be proven on its own: exactly one flag and exactly one operand, and never
+ * both credential channels in one invocation. The environment marker (#912) is
+ * the other half of the route channel and is checked against this by the caller,
+ * because two pointers for one launch is a conflict rather than a precedence.
+ */
+export function selectNativeMcpRelayCredentialArgv(argv: readonly string[]): NativeMcpRelayCredentialArgv {
+  // One flag, one NON-EMPTY operand. An empty operand is a missing operand: it
+  // names no file and no seed, and it must never reach either reader.
+  const operand = (flag: string): string | undefined => {
+    if (argv.length !== 2 || argv[0] !== flag || typeof argv[1] !== "string" || argv[1].length === 0) return undefined;
+    return argv[1];
+  };
+  const bootstrapFile = operand(NATIVE_MCP_RELAY_BOOTSTRAP_FLAG);
+  if (bootstrapFile !== undefined) {
+    // A route marker sitting in the bootstrap operand slot is not a bootstrap
+    // path — neither spelling can name a file. Refusing it here matters because
+    // the legacy environment route deliberately skips bootstrap-file
+    // validation: left as a filename, this ambiguous invocation would let that
+    // marker select a credential the host never staged for it.
+    if (bootstrapFile === CLAUDE_ATTACH_ROUTE_ARG || bootstrapFile.startsWith(`${CLAUDE_ATTACH_ROUTE_ARG}=`)) {
+      return { kind: "usage" };
+    }
+    return { kind: "bootstrap", bootstrapFile };
+  }
+  const seedPath = operand(CLAUDE_ATTACH_ROUTE_ARG);
+  if (seedPath !== undefined) return { kind: "route", seedPath };
+  return { kind: "usage" };
+}
 
 /**
  * Suffix of the fixed Windows consumption claim in each launch directory (see
@@ -301,6 +352,21 @@ export const NATIVE_MCP_RELAY_RECOVERY_SEND_WAIT_MS = 15_000;
  * process exits. A client that never reads cannot hold the relay alive.
  */
 export const NATIVE_MCP_RELAY_FLUSH_TIMEOUT_MS = 5000;
+
+/**
+ * #911/#912 Windows: the bound on one durable-route read when — and only when —
+ * the seed pointer arrived as the closed Windows argv locator on a Windows
+ * launch. A cold read there is one trusted native helper child (measured on the
+ * reviewed native fixture at about 1.25–1.28 s from a fresh Node process); this
+ * lane's own connect/ready ceilings ({@link NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS},
+ * {@link NATIVE_MCP_RELAY_READY_TIMEOUT_MS}) are unchanged. The value is
+ * `NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS`
+ * (./native-claude-attach-route-windows-relay-read), restated so this child's
+ * static dependency closure stays what it was; a focused test pins the two.
+ * Such reads are also single-flight: while one is in flight, a further startup,
+ * recovery, or discovery read shares it instead of starting another helper.
+ */
+export const NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS = 2_200;
 
 /** Fixed MCP serverInfo; it carries no host, row, or launch identity. */
 export const NATIVE_MCP_RELAY_SERVER_INFO = Object.freeze({ name: "pi-review-gate", version: "1" });
@@ -1788,8 +1854,137 @@ export interface NativeMcpRelayOptions {
   readonly permissions?: PeerStatePermissionPolicy;
   /** #911: continuity recovery timing seam; production passes nothing. */
   readonly recovery?: NativeMcpRecoveryTimings;
+  /**
+   * #912 seam for the durable attach route: the canonical storage reader
+   * (`readNativeClaudeAttachRoute`) for the exact seed path this launch was
+   * marked with. Wiring it is the host's decision; production uses the real
+   * reader, and with no route readable this relay delivers nothing at all.
+   */
+  readonly readClaudeAttachRoute?: (
+    seedPath: string,
+    context: NativeMcpClaudeAttachRouteReadContext,
+  ) => Promise<NativeClaudeAttachRoute | undefined>;
   /** Observes the started session and lane (the process entry uses it for signal handling). */
   readonly onStarted?: (session: NativeMcpStdioSession, lane: NativeMcpRelayLane) => void;
+}
+
+/**
+ * #911/#912: which closed channel named the seed pointer, and the
+ * whole-millisecond budget this one read must finish inside. `windows-argv` is
+ * set only for the closed argv locator on a Windows launch, after the carrier
+ * rule accepted it and no environment marker conflicted; the per-launch
+ * environment marker is always `environment` (budget `0`: the canonical store
+ * reader keeps its existing behavior).
+ */
+export interface NativeMcpClaudeAttachRouteReadContext {
+  readonly channel: "environment" | "windows-argv";
+  readonly deadlineMs: number;
+  /**
+   * `windows-argv` only: the same bound as ONE absolute deadline on the
+   * `performance.now()` clock, fixed before the reader is invoked (so a lazy
+   * import inside the reader counts against it). A result observed at or after
+   * it is refused.
+   */
+  readonly deadlineAtMs?: number;
+  /**
+   * `windows-argv` only: aborted when the relay shuts down. A reader must start
+   * nothing once it is aborted and terminate a helper it already started.
+   */
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * The production route reader: the bounded native Windows helper for the
+ * closed Windows argv locator, the canonical store reader for the environment
+ * marker. Neither ever falls back to the other.
+ */
+async function readNativeMcpRelayClaudeAttachRoute(
+  seedPath: string,
+  context: NativeMcpClaudeAttachRouteReadContext,
+): Promise<NativeClaudeAttachRoute | undefined> {
+  if (context.channel === "windows-argv") {
+    const { readNativeClaudeAttachRouteForWindowsRelay } = await import("./native-claude-attach-route-windows-relay-read");
+    return readNativeClaudeAttachRouteForWindowsRelay(seedPath, {
+      deadlineAtMs: context.deadlineAtMs ?? Number.NaN,
+      ...(context.signal === undefined ? {} : { signal: context.signal }),
+    });
+  }
+  return readNativeClaudeAttachRoute(seedPath);
+}
+
+/** Grace beyond a read's own deadline that shutdown waits for its settlement. */
+const WINDOWS_ARGV_ROUTE_READ_SHUTDOWN_GRACE_MS = 250;
+
+/** The Windows argv channel's route reads for one relay: bounded, single-flight, cancellable. */
+interface WindowsArgvRouteReads {
+  /** One bounded read, or the in-flight one's answer. `undefined` for any refusal, the bound, or a late result. */
+  read(): Promise<NativeClaudeAttachRoute | undefined>;
+  /**
+   * Shutdown: abort every read (a started helper is terminated by the reader)
+   * and wait for the in-flight read to settle, never longer than its own
+   * deadline plus {@link WINDOWS_ARGV_ROUTE_READ_SHUTDOWN_GRACE_MS}.
+   */
+  close(): Promise<void>;
+}
+
+/**
+ * The Windows argv channel's reads. Each read fixes ONE absolute deadline
+ * before invoking the reader and refuses a result observed at or after it.
+ * Every caller while a read is in flight shares that read's bounded answer
+ * instead of starting another helper, and the in-flight slot is released only
+ * when the underlying read itself settles — so a read that outlived its bound
+ * is never overlapped by a second one. After {@link WindowsArgvRouteReads.close}
+ * nothing starts. A throw, a rejection, the bound, or cancellation is `undefined`.
+ */
+function windowsArgvRouteReads(
+  readRoute: NonNullable<NativeMcpRelayOptions["readClaudeAttachRoute"]>,
+  seedPath: string,
+  budgetMs: number,
+): WindowsArgvRouteReads {
+  const cancel = new AbortController();
+  let inFlight: {
+    readonly bounded: Promise<NativeClaudeAttachRoute | undefined>;
+    readonly underlying: Promise<NativeClaudeAttachRoute | undefined>;
+    readonly deadlineAtMs: number;
+  } | undefined;
+  return {
+    read() {
+      if (cancel.signal.aborted) return Promise.resolve(undefined);
+      if (inFlight !== undefined) return inFlight.bounded;
+      const deadlineAtMs = performance.now() + budgetMs;
+      const underlying = (async () => readRoute(seedPath, {
+        channel: "windows-argv", deadlineMs: budgetMs, deadlineAtMs, signal: cancel.signal,
+      }))().catch(() => undefined);
+      let timer: NodeJS.Timeout | undefined;
+      const bounded = Promise.race([
+        underlying,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), budgetMs);
+          timer.unref?.();
+        }),
+      ]).then((route) => (cancel.signal.aborted || !(performance.now() < deadlineAtMs) ? undefined : route))
+        .finally(() => { if (timer !== undefined) clearTimeout(timer); });
+      const entry = { bounded, underlying, deadlineAtMs };
+      inFlight = entry;
+      void underlying.finally(() => { if (inFlight === entry) inFlight = undefined; });
+      return bounded;
+    },
+    async close() {
+      cancel.abort();
+      const entry = inFlight;
+      if (entry === undefined) return;
+      // Deliberately referenced: this wait is what keeps the relay from
+      // returning (and the CLI from exiting) before the helper's cleanup.
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        entry.underlying.then(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, entry.deadlineAtMs - performance.now()) + WINDOWS_ARGV_ROUTE_READ_SHUTDOWN_GRACE_MS);
+        }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+    },
+  };
 }
 
 /**
@@ -1809,14 +2004,50 @@ export interface NativeMcpRelayOptions {
  */
 export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Promise<NativeMcpRelayOutcome> {
   let routeTimer: NodeJS.Timeout | undefined;
+  let windowsArgvReads: WindowsArgvRouteReads | undefined;
   try {
     const env = options.env ?? process.env;
     if (hasNativeMcpWorkerRoleMarker(env)) return { status: "worker_role" };
     const argv = options.argv ?? process.argv.slice(2);
-    if (argv.length !== 2 || argv[0] !== NATIVE_MCP_RELAY_BOOTSTRAP_FLAG || typeof argv[1] !== "string") return { status: "usage" };
-    const routePath = env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
-    const read = routePath === undefined
-      ? readNativeMcpBootstrapFile(argv[1], { platform: options.platform, permissions: options.permissions }) : undefined;
+    // Two closed shapes, and only these: the bootstrap-file pair this relay has
+    // always taken, and (#912) the route-locator pair of a launch that has no
+    // credential record of its own. Anything else — a missing operand, a
+    // repeated flag, both credential channels at once, or an unrelated token — is
+    // the same closed `usage` refusal this relay has always answered with.
+    const credential = selectNativeMcpRelayCredentialArgv(argv);
+    if (credential.kind === "usage") return { status: "usage" };
+    const bootstrapFileArgument = credential.kind === "bootstrap" ? credential.bootstrapFile : undefined;
+    const routeArgument = credential.kind === "route" ? credential.seedPath : undefined;
+    const environmentRoutePath = env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
+    if (routeArgument !== undefined) {
+      // Two pointers for one launch is a conflict, never a precedence or a merge.
+      if (environmentRoutePath !== undefined) return { status: "usage" };
+      // The argv locator is the Windows fork's channel, so it is held to what
+      // that channel can carry — a Windows launch and the store's own seed
+      // spelling, by the same rule the host applied when it generated this
+      // command. A locator this rule refuses is not a credential channel at all:
+      // the relay answers its one closed refusal and reads nothing, rather than
+      // handing a plausible-looking path to the seed reader.
+      if (resolveNativeClaudeAttachRouteCarrier({
+        platform: options.platform ?? process.platform, attachRouteSeedPath: routeArgument,
+      }).carrier !== "ready") return { status: "usage" };
+    }
+    const routePath = routeArgument ?? environmentRoutePath;
+    const readRoute = options.readClaudeAttachRoute ?? readNativeMcpRelayClaudeAttachRoute;
+    // #911/#912: the closed Windows argv locator reads under its own bound and
+    // single-flight; the environment marker reads exactly as it always did.
+    windowsArgvReads = routePath !== undefined && routeArgument !== undefined
+      ? windowsArgvRouteReads(readRoute, routePath, NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS)
+      : undefined;
+    const argvReads = windowsArgvReads;
+    const readClaudeAttachRoute = routePath === undefined
+      ? async () => undefined
+      : argvReads !== undefined
+        ? () => argvReads.read()
+        : () => readRoute(routePath, { channel: "environment", deadlineMs: 0 });
+    const read = routePath === undefined && bootstrapFileArgument !== undefined
+      ? readNativeMcpBootstrapFile(bootstrapFileArgument, { platform: options.platform, permissions: options.permissions })
+      : undefined;
     if (read !== undefined && !read.ok) return { status: "bootstrap_invalid" };
     const bootstrap = read?.bootstrap;
     const openOptions: NativeMcpLaneOpenOptions = {
@@ -1842,7 +2073,7 @@ export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Pr
       // wait, bounded, for an authenticated connection and are never sent
       // before `ready`.
       const open = async (signal: AbortSignal): Promise<NativeMcpLaneOpenResult> => {
-        const fresh = routePath === undefined ? bootstrap : (await readNativeClaudeAttachRoute(routePath))?.mcpBootstrap;
+        const fresh = routePath === undefined ? bootstrap : (await readClaudeAttachRoute())?.mcpBootstrap;
         if (fresh === undefined || signal.aborted || (routePath !== undefined && fresh.backend !== "claude")) {
           return { ok: false, reason: "unreachable" };
         }
@@ -1856,16 +2087,16 @@ export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Pr
       // from the same private launch directory as its bootstrap; any refusal
       // (absent, malformed, foreign, or unprotected) just leaves no fallback.
       const startupCatalog = routePath === undefined && bootstrap !== undefined
-        && isNativeMcpCodexContinuityBootstrap(bootstrap)
-        ? readNativeMcpStartupCatalogFile(argv[1], bootstrap, { platform: options.platform, permissions: options.permissions })
+        && bootstrapFileArgument !== undefined && isNativeMcpCodexContinuityBootstrap(bootstrap)
+        ? readNativeMcpStartupCatalogFile(bootstrapFileArgument, bootstrap, { platform: options.platform, permissions: options.permissions })
         : undefined;
       // Before it answers, the catalog is re-read through the same proofs and must
       // still be exactly the one read at startup: the host withdraws the file
       // when it revokes this launch's lane.
       const startupTools = startupCatalog?.ok === true ? startupCatalog.tools : undefined;
       const confirmStartupCatalog = (): boolean => {
-        if (startupTools === undefined || bootstrap === undefined) return false;
-        const again = readNativeMcpStartupCatalogFile(argv[1]!, bootstrap, { platform: options.platform, permissions: options.permissions });
+        if (startupTools === undefined || bootstrap === undefined || bootstrapFileArgument === undefined) return false;
+        const again = readNativeMcpStartupCatalogFile(bootstrapFileArgument, bootstrap, { platform: options.platform, permissions: options.permissions });
         return again.ok && JSON.stringify(again.tools) === JSON.stringify(startupTools);
       };
       recovering = new NativeMcpRecoveringLane(undefined, open, { ...options.recovery,
@@ -1878,7 +2109,7 @@ export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Pr
         routeTimer = setInterval(() => {
           if (reading || !dynamic.dormant) return;
           reading = true;
-          void readNativeClaudeAttachRoute(routePath).then((route) => {
+          void readClaudeAttachRoute().then((route) => {
             if (route !== undefined && route.mcpBootstrap.generation !== attemptedGeneration) dynamic.wake();
           }, () => undefined).finally(() => { reading = false; });
         }, 2_000);
@@ -1924,6 +2155,11 @@ export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Pr
     return { status: "error" };
   } finally {
     if (routeTimer !== undefined) clearInterval(routeTimer);
+    // #911/#912: a Windows argv read still in flight at shutdown (stdin EOF,
+    // signal disposal, or any failure) is cancelled, and the relay does not
+    // return — so the CLI does not exit — until its helper is terminated or its
+    // bounded cleanup is over.
+    if (windowsArgvReads !== undefined) await windowsArgvReads.close();
   }
 }
 

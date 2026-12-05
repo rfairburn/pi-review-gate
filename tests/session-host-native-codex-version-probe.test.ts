@@ -438,6 +438,9 @@ test("#911: the launcher stages the Codex startup catalog before spawn, with del
       if (outcome?.mcp !== "prepared") throw new Error("unreachable");
       const names = readdirSync(outcome.lease.root);
       if (!names.includes(NATIVE_MCP_STARTUP_CATALOG_FILE_NAME)) return undefined;
+      // A startup catalog only exists beside an ordinary unmarked launch's
+      // bootstrap file; a route-only launch (#912) stages neither.
+      assert.ok(outcome.lease.bootstrapFile !== undefined, "a staged startup catalog requires a bootstrap file");
       const read = readNativeMcpStartupCatalogFile(outcome.lease.bootstrapFile, outcome.backend === "codex"
         ? continuity("codex").bootstrap : continuity("claude").bootstrap);
       assert.equal(read.ok, true, JSON.stringify(read));

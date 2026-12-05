@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { canonicalStableJson } from "../canonical-json";
 import { isValidClaudeInboxHookToken, isValidClaudeInboxSocketPath } from "./native-claude-inbox-delivery";
 import { isNativeConversationId } from "./native-conversation";
+import type { PeerStatePermissionPolicy } from "./network/peer-state-permission-policy";
 import {
   parseNativeHookBootstrap,
   type NativeHookBootstrap,
@@ -24,6 +25,10 @@ import {
   type NativeReviewBootstrap,
 } from "./native-review-hook-protocol";
 import { isValidRosterWorkspace } from "./roster-store";
+import {
+  isValidWindowsClaudeDaemonInboxEndpoint,
+  isValidWindowsClaudeDaemonInboxHookToken,
+} from "./native-windows-claude-daemon-inbox-announcement";
 
 /**
  * Owner-private rendezvous for ONE hosted Claude launch's attach route
@@ -104,10 +109,14 @@ import { isValidRosterWorkspace } from "./roster-store";
  * - Only platforms whose protection this module can verify are accepted. Linux
  *   (where the exact mode's group bits cap POSIX ACL effective rights) and macOS
  *   (where an extended-ACL listing must show no ACL entries at all) are verified.
- *   Windows and every other platform are refused outright with `unsupported-platform`
- *   and nothing is written: the repository's Windows DACL policy
- *   (`network/peer-state-windows-permissions`) is not consulted here, so this
- *   store makes no owner-private claim on that platform.
+ *   Windows is accepted ONLY when the caller explicitly opts in by supplying the
+ *   repository's platform permission policy
+ *   ({@link NativeClaudeAttachStorageOptions.windowsPermissions}); without it —
+ *   the production default, since no host, launcher, or relay passes it yet —
+ *   Windows is refused with `unsupported-platform` exactly as before. Every other
+ *   platform is refused outright, and nothing is written on a refusal. The
+ *   Windows rules are listed separately below; mode bits prove nothing there and
+ *   are never consulted.
  * - The state root and the store directory must each be a real, non-symlink
  *   directory this account owns with exactly mode `0700`, observed through a
  *   no-follow, non-blocking descriptor whose identity matches the pathname
@@ -122,6 +131,80 @@ import { isValidRosterWorkspace } from "./roster-store";
  *   hard-linked, group/world accessible, ACL-broadened, FIFO, directory, or
  *   replaced entry is refused, never followed and never adopted. On macOS an
  *   entry's ACL listing must also be bare.
+ *
+ * Windows storage (#912 foundation; explicit opt-in only, see above). Every
+ * proof is the existing reviewed Windows primitive, never mode bits or a repair:
+ * - Path spelling: the state root and every derived path must be a canonical
+ *   local drive path in the exact spelling Node and the DACL helper resolve alike
+ *   (`isCanonicalLocalNativeMcpPath`), and equal to its own native canonical
+ *   resolution, so an 8.3 alias, a case variant, or a junctioned or symlinked
+ *   component never names the store.
+ * - A separately protected state root is required: the whole chain from the
+ *   drive root down must pass the reviewed ancestry walk
+ *   (`proveWindowsNativeMcpAncestry`: each higher component replacement-protected,
+ *   the state root itself owner-controlled), and the state root must itself be a
+ *   private directory (`assertPrivateDirectory`: this account as owner, a
+ *   protected DACL granting only this account and the justified OS-privileged
+ *   SIDs, no reparse point). A broad parent such as a stock `Temp` that lets
+ *   another principal replace an entry refuses the state root, which is never
+ *   repaired, re-ACL'd, or re-owned.
+ * - The store directory, when absent, is created by the shared exclusive
+ *   state-directory creator, whose `CreateDirectoryW` installs the protected
+ *   private DACL at creation (no later pathname re-ACL); an existing one must
+ *   already prove private and is never repaired.
+ * - The ancestry proof is not only an entry check: every post-await safety
+ *   fence (before staging, before commit, before cleanup, and before a read
+ *   reports anything) re-runs the same walk, so an ancestor that loses
+ *   replacement protection mid-call refuses the call.
+ * - Each staging entry is created exclusively, then protected while still empty
+ *   (`protectCreatedFile`, which re-proves the private parent first), and the
+ *   protected object must still be this call's own descriptor's object, empty,
+ *   before any secret byte is written through that descriptor.
+ * - Every read requires a non-reparse, single-link regular file proven private
+ *   (`assertPrivateFile`) whose pathname and opened handle name the same object.
+ * - Identity is bound with the reviewed path-versus-handle rule
+ *   (`readSourceRootIdentity`): an NTFS path stat may omit the volume serial
+ *   (`dev` 0) that an opened handle reports, so the handle identity must be
+ *   complete, the file index must agree, a non-zero path volume must agree, and
+ *   a path volume of zero is accepted only when a second, independently opened
+ *   handle names exactly the same volume and file index. No identity is ever
+ *   coerced to match. Path stamps are compared only with path stamps and handle
+ *   stamps only with handle stamps.
+ * - A positive DACL proof is reused only within one call and only for the exact
+ *   object and change time it was taken for (an NTFS security-descriptor change
+ *   advances the change time), so a DACL edit between calls is always observed.
+ * - A Windows route never carries the POSIX Claude inbox announcement: that
+ *   endpoint rule is POSIX-shaped. It may instead carry the separate Windows
+ *   daemon inbox family ({@link NativeClaudeAttachWindowsDaemonInbox}, member
+ *   `windowsDaemonInbox`): the exact candidate a root `SessionStart` previously
+ *   announced for THIS provider UUID, under the established closed Windows
+ *   endpoint, token, and session grammars, stored with exactly the custody of
+ *   every other route field (the same private leaf, DACL, handle-identity,
+ *   integrity, and byte-identical encoding proofs). Only a Windows-opted-in
+ *   call writes or reads it; a POSIX write refuses it and a POSIX read refuses
+ *   a document carrying it, so POSIX documents are byte-for-byte unchanged. A
+ *   republish never inherits a stored candidate. The only way one is carried
+ *   across a rearm is the store operation
+ *   {@link rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox}, which takes
+ *   it solely from the exact protected prior route this very publication
+ *   replaces — read under the destination seed's own authority, bound to that
+ *   seed's secret, for the same workspace, slot, and provider UUID — and whose
+ *   existing commit fence refuses if that route changed after it was read. A
+ *   candidate is therefore never transferred between launches, never taken
+ *   from a caller's older snapshot, and withheld after any provider UUID change. The bounded relay projection
+ *   ({@link nativeClaudeAttachRouteFromVerifiedWindowsBytes}) validates it as
+ *   part of the strict document and never returns it.
+ * Trust boundary, stated honestly: as for the policy itself, LocalSystem,
+ * administrators, and processes already running as this account are trusted,
+ * and NTFS has no pathname-free create-in-directory primitive here, so the
+ * ancestry proof (no untrusted principal can replace a component) is what makes
+ * the identity fences meaningful. A stored Windows route is storage only: it is
+ * not evidence that a running Windows Claude job (whose background successor can
+ * be a separate native daemon process outside any held custody) is bridged,
+ * managed, or entitled to any callback, and nothing here authorizes one. A
+ * stored Windows daemon inbox candidate is likewise only a previously
+ * authenticated candidate: never a process, peer, callback, send-capability,
+ * or readiness proof, and no process id or ownership claim is persisted.
  *
  * Fail-closed rules (mirroring the roster, session-state, and native managed
  * association stores):
@@ -177,8 +260,9 @@ import { isValidRosterWorkspace } from "./roster-store";
  * Out of scope here by design: any relay, manager, main, or configuration wiring;
  * any claim that a job is managed or restorable; announcing a live host; cleanup
  * or garbage collection of retired launches; removal of a route or seed; any
- * Windows protection policy; and any use of the optional transcript path or
- * inbox beyond storing and returning them validated.
+ * Windows host activation, callback issuance or entitlement, or sender
+ * capability; and any use of the optional transcript path, inbox, or Windows
+ * daemon inbox candidate beyond storing and returning them validated.
  */
 
 /** Private subdirectory of the session-host state root holding this launch's records. */
@@ -211,12 +295,26 @@ const PRIVATE_FILE_MODE = 0o600n;
 const SEED_KEYS: readonly string[] = Object.freeze(["createdAt", "launchId", "secret", "version"]);
 const SEED_DOCUMENT_KEYS: readonly string[] = Object.freeze(["createdAt", "format", "launchId", "secret", "version"]);
 const INBOX_KEYS: readonly string[] = Object.freeze(["hookToken", "sessionId", "socketPath"]);
+/** The separate Windows daemon inbox family's exact keys (never the POSIX `socketPath`). */
+const WINDOWS_DAEMON_INBOX_KEYS: readonly string[] = Object.freeze(["endpoint", "hookToken", "sessionId"]);
+/** Canonical lowercase 8-4-4-4-12 spelling the Windows daemon announcement accepts. */
+const CANONICAL_LOWER_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Every route document key this store reads and writes, required and optional. */
 const ROUTE_CORE_KEYS: readonly string[] = Object.freeze([
   "format", "integritySha256", "launchId", "launchSecretSha256", "mcpBootstrap", "providerConversationId",
   "revision", "slotId", "statusBootstrap", "updatedAt", "version", "workspace",
 ]);
+/**
+ * The optional keys every lane reads. The Windows daemon inbox key is NOT here:
+ * it is admitted only by the Windows lane ({@link ROUTE_WINDOWS_OPTIONAL_KEYS}),
+ * so a POSIX read refuses it exactly as it refuses any unknown member.
+ */
 const ROUTE_OPTIONAL_KEYS: readonly string[] = Object.freeze(["inbox", "ownerConversationId", "reviewBootstrap", "transcriptPath"]);
+const WINDOWS_DAEMON_INBOX_KEY = "windowsDaemonInbox";
+const ROUTE_WINDOWS_OPTIONAL_KEYS: readonly string[] = Object.freeze([...ROUTE_OPTIONAL_KEYS, WINDOWS_DAEMON_INBOX_KEY]);
+
+/** Which document family a parse admits: the unchanged POSIX one, or the Windows one. */
+type RouteLane = "posix" | "windows";
 
 /**
  * The immutable per-launch authority, and the reference a launch inherits.
@@ -244,6 +342,37 @@ export interface NativeClaudeAttachSeed {
 export interface NativeClaudeAttachInbox {
   readonly sessionId: string;
   readonly socketPath: string;
+  readonly hookToken: string;
+}
+
+/**
+ * One launch's previously authenticated native Windows Claude daemon inbox
+ * rendezvous (#911/#912), a SEPARATE field and trust family from the POSIX
+ * {@link NativeClaudeAttachInbox}: a distinct member name, distinct keys, and the
+ * established closed Windows grammars of the daemon announcement lane
+ * (`native-windows-claude-daemon-inbox-announcement`) — the exact
+ * `\\.\pipe\LOCAL\<one segment>` endpoint, unchanged and unrepaired; the opaque
+ * bounded hook token; and a canonical lowercase `sessionId` that must be
+ * exactly the route's `providerConversationId`, so a candidate announced for an
+ * earlier conversation is refused instead of being re-labelled after a UUID
+ * change. Only a Windows-opted-in call may write or read it; the POSIX socket
+ * rules never apply to it, and it never satisfies them.
+ *
+ * What it is NOT: a stored candidate is only what an earlier root
+ * `SessionStart` positively announced and the host authenticated at that time.
+ * It is not evidence of a running process, a peer, a callback entitlement, a
+ * send capability, or readiness. A sender must still re-prove the endpoint's
+ * peer (kernel-mapped image, same process and incarnation, same-handle LOCAL
+ * peer) at its own write edge; this store persists no sender capability, no
+ * process id, and no ownership claim. `hookToken` is secret: it is never part
+ * of any reason, error, or log line, and the bounded Windows relay projection
+ * ({@link nativeClaudeAttachRouteFromVerifiedWindowsBytes}) validates but never
+ * returns it.
+ */
+export interface NativeClaudeAttachWindowsDaemonInbox {
+  readonly sessionId: string;
+  /** The exact announced `\\.\pipe\LOCAL\<segment>` address, never repaired. */
+  readonly endpoint: string;
   readonly hookToken: string;
 }
 
@@ -286,6 +415,12 @@ export interface NativeClaudeAttachRoute {
   readonly transcriptPath?: string;
   /** Present only when this launch announced a Claude inbox endpoint. */
   readonly inbox?: NativeClaudeAttachInbox;
+  /**
+   * Windows storage only: present only when the host supplied the exact
+   * previously authenticated daemon inbox candidate for THIS provider UUID.
+   * Never present together with {@link NativeClaudeAttachRoute.inbox}.
+   */
+  readonly windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox;
 }
 
 /** What the host supplies at (re)publication; every field is validated and copied. */
@@ -300,6 +435,16 @@ export interface NativeClaudeAttachRouteInput {
   readonly reviewBootstrap?: NativeReviewBootstrap;
   readonly transcriptPath?: string;
   readonly inbox?: NativeClaudeAttachInbox;
+  /**
+   * Windows storage only, and only for a FRESH candidate the host has just
+   * authenticated from a root `SessionStart` announcement for this provider
+   * UUID. Never copy a stored candidate here: a republish never inherits one
+   * (omit it and the new route carries none), and a stored candidate is carried
+   * across a rearm only by
+   * {@link rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox}, which
+   * takes it from the exact protected route it replaces.
+   */
+  readonly windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox;
 }
 
 /** The exact tuple an attaching caller already holds for its own launch. */
@@ -349,6 +494,15 @@ export type NativeClaudeAttachRouteWriteResult =
   }
   /** Publication did not commit; the previous committed route is intact. */
   | { readonly status: "failed"; readonly reason: "publication-failed" };
+
+/**
+ * The outcome of {@link rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox}.
+ * A publication additionally reports, as a fixed non-secret marker, whether the
+ * exact prior route's candidate was preserved; no candidate value is reported.
+ */
+export type NativeClaudeAttachRouteRearmResult =
+  | { readonly status: "published"; readonly revision: number; readonly windowsDaemonInbox: "preserved" | "absent" }
+  | Exclude<NativeClaudeAttachRouteWriteResult, { readonly status: "published" }>;
 
 export type NativeClaudeAttachRouteReadResult =
   | { readonly status: "absent" }
@@ -406,19 +560,71 @@ type PrivateRead =
   | { readonly status: "unavailable"; readonly reason: NativeClaudeAttachUnavailableReason };
 
 /**
+ * Explicit storage opt-ins. Production callers pass nothing today, which keeps
+ * every platform outside Linux and macOS refused.
+ */
+export interface NativeClaudeAttachStorageOptions {
+  /**
+   * The Windows opt-in: the repository's platform permission policy
+   * (`createPeerStatePermissionPolicy({ platform: "win32" })`, the trusted DACL
+   * helper) whose proofs establish owner-private storage on Windows. Absent, a
+   * Windows host answers `unsupported-platform` from every entry point and
+   * writes nothing. Ignored on Linux and macOS, whose proofs never consult it.
+   * Supplying it opts this one call into storage only; it activates no host,
+   * relay, launcher, inbox, or callback behavior.
+   */
+  readonly windowsPermissions?: PeerStatePermissionPolicy;
+}
+
+/**
  * Whether this platform's owner-private protection can be positively verified
- * here. Linux and macOS only: on Linux the exact mode's group bits cap POSIX ACL
- * effective rights, and on macOS an extended-ACL listing must come back bare.
- * Windows DACL protection is governed by a different policy module this store
- * does not consult, so it is refused rather than assumed — every entry point
- * answers `unsupported-platform` and writes nothing.
+ * here. Linux and macOS always: on Linux the exact mode's group bits cap POSIX
+ * ACL effective rights, and on macOS an extended-ACL listing must come back bare.
+ * Windows only with the explicit {@link NativeClaudeAttachStorageOptions.windowsPermissions}
+ * opt-in, whose DACL proofs replace the mode rules; without it Windows is
+ * refused rather than assumed — every entry point answers `unsupported-platform`
+ * and writes nothing. Every other platform is refused.
  */
 export type NativeClaudeAttachProtectionSupport = "verifiable" | "unverifiable";
 
 export function nativeClaudeAttachProtectionSupport(
   platform: NodeJS.Platform = process.platform,
+  storage: NativeClaudeAttachStorageOptions = {},
 ): NativeClaudeAttachProtectionSupport {
-  return platform === "linux" || platform === "darwin" ? "verifiable" : "unverifiable";
+  if (platform === "linux" || platform === "darwin") return "verifiable";
+  return platform === "win32" && isPermissionPolicy(storage?.windowsPermissions) ? "verifiable" : "unverifiable";
+}
+
+/** Protected storage does not prove exact creation ownership or a safe delete window. */
+export function nativeClaudeAttachWindowsPreSpawnRollbackSupport(): {
+  readonly status: "refused";
+  readonly reason: "unsupported-platform" | "rollback-proof-unavailable";
+} {
+  return { status: "refused", reason: process.platform === "win32" ? "rollback-proof-unavailable" : "unsupported-platform" };
+}
+
+/** Structural check of a supplied policy: every method this store calls must exist. */
+function isPermissionPolicy(value: unknown): value is PeerStatePermissionPolicy {
+  if (!isRecord(value)) return false;
+  return typeof value.assertOwnerControlledDirectory === "function"
+    && typeof value.assertPrivateDirectory === "function"
+    && typeof value.assertPrivateFile === "function"
+    && typeof value.protectCreatedDirectory === "function"
+    && typeof value.protectCreatedFile === "function";
+}
+
+/**
+ * The storage backend for one call: `undefined` selects the unchanged POSIX
+ * rules, a {@link WindowsAttachStorage} the Windows rules, and `"unsupported"`
+ * refuses before anything is touched.
+ */
+type StorageBackend = WindowsAttachStorage | undefined;
+
+function selectBackend(storage: NativeClaudeAttachStorageOptions | undefined): StorageBackend | "unsupported" {
+  if (process.platform === "linux" || process.platform === "darwin") return undefined;
+  const policy = isRecord(storage) ? storage.windowsPermissions : undefined;
+  if (process.platform === "win32" && isPermissionPolicy(policy)) return new WindowsAttachStorage(policy);
+  return "unsupported";
 }
 
 /** True only for one exact locally generated launch reference (strict lowercase hex). */
@@ -495,23 +701,20 @@ export function isNativeClaudeAttachRouteForSeed(
 export async function createNativeClaudeAttachSeed(
   stateRoot: string,
   hooks: NativeClaudeAttachPublicationHooks = {},
+  storage: NativeClaudeAttachStorageOptions = {},
 ): Promise<NativeClaudeAttachSeedCreateResult> {
-  if (nativeClaudeAttachProtectionSupport() === "unverifiable") {
-    return { status: "refused", reason: "unsupported-platform" };
-  }
-  const rootIdentity = verifiedDirectoryIdentity(stateRoot);
+  const win = selectBackend(storage);
+  if (win === "unsupported") return { status: "refused", reason: "unsupported-platform" };
+  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
   if (rootIdentity === undefined) return { status: "refused", reason: "invalid-state-root" };
-  if (!sameDirectoryNow(stateRoot, rootIdentity)) return { status: "refused", reason: "unsafe-path" };
+  if (!sameDirectoryNow(stateRoot, rootIdentity, win)) return { status: "refused", reason: "unsafe-path" };
   const directory = join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
-  try {
-    mkdirSync(directory, { mode: Number(PRIVATE_DIRECTORY_MODE) });
-  } catch (error) {
-    if (errorCode(error) !== "EEXIST") return { status: "failed", reason: "publication-failed" };
-  }
-  const directoryIdentity = verifiedDirectoryIdentity(directory);
+  const made = makeStoreDirectory(directory, win);
+  if (made !== "ok") return made === "failed" ? { status: "failed", reason: "publication-failed" } : { status: "refused", reason: "unsafe-path" };
+  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
   if (directoryIdentity === undefined) return { status: "refused", reason: "unsafe-path" };
-  const inOriginalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity)
-    && sameDirectoryNow(directory, directoryIdentity);
+  const inOriginalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity, win)
+    && sameDirectoryNow(directory, directoryIdentity, win);
   const seed: NativeClaudeAttachSeed = {
     version: NATIVE_CLAUDE_ATTACH_ROUTE_VERSION,
     launchId: randomBytes(NATIVE_CLAUDE_ATTACH_LAUNCH_ID_BYTES).toString("hex"),
@@ -524,7 +727,7 @@ export async function createNativeClaudeAttachSeed(
   }
   const path = nativeClaudeAttachSeedPath(stateRoot, seed.launchId);
   if (path === undefined) return { status: "refused", reason: "invalid-launch-id" };
-  const staged = await stage(body, path, inOriginalDirectories, hooks);
+  const staged = await stage(body, path, inOriginalDirectories, hooks, win);
   if (staged === undefined) return { status: "refused", reason: "unsafe-path" };
   if (staged === "failed") return { status: "failed", reason: "publication-failed" };
   try {
@@ -549,9 +752,11 @@ export async function createNativeClaudeAttachSeed(
     if (!staged.discard() || !inOriginalDirectories()) {
       return { status: "failed", reason: "publication-failed" };
     }
-    const uid = effectiveUid();
+    const uid = win === undefined ? effectiveUid() : undefined;
     const published = lstatSync(path, { bigint: true });
-    if (uid === undefined || !privateFileAuthority(published, uid)
+    // On Windows the staged stamp is a path stamp (see `descriptorStamp`), so
+    // this path stat is compared like with like.
+    if ((win === undefined ? uid === undefined || !privateFileAuthority(published, uid) : !windowsFileAuthority(published))
       || published.dev !== staged.stamp.dev || published.ino !== staged.stamp.ino
       || published.size !== staged.stamp.size || published.mtimeNs !== staged.stamp.mtimeNs) {
       return { status: "failed", reason: "publication-failed" };
@@ -561,7 +766,43 @@ export async function createNativeClaudeAttachSeed(
     return { status: "failed", reason: "publication-failed" };
   }
   await syncVerifiedDirectory(directory, directoryIdentity);
+  if (win !== undefined) {
+    // Linking and dropping the staging name legitimately moved the change time,
+    // so the staging proof says nothing about the final name's DACL. Prove the
+    // final name independently through the bounded private reader (its own
+    // DACL proof, identity binding, and directory fences), match it to the
+    // staged object and bytes, and recheck after the reader's awaited close. A
+    // refusal leaves the published name exactly as it is and returns no seed.
+    const confirmed = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_SEED_BYTES, {}, win);
+    if (confirmed.status !== "read"
+      || confirmed.identity.dev !== staged.stamp.dev || confirmed.identity.ino !== staged.stamp.ino
+      || !confirmed.bytes.equals(Buffer.from(body, "utf8"))
+      || !inOriginalDirectories() || !sameFileAtCommit(path, confirmed.identity)) {
+      return { status: "failed", reason: "publication-failed" };
+    }
+  }
   return { status: "created", seed };
+}
+
+/**
+ * Create the store directory when absent. POSIX: the unchanged `mkdir(0700)`.
+ * Windows: the repository's shared exclusive creator
+ * (`scripts/session-host-state-directory.cjs`), whose `CreateDirectoryW` installs
+ * the protected private DACL and this account as owner AT creation, so no
+ * pathname-based DACL write ever follows and no replacement that appears after
+ * the create can be re-ACL'd into looking private. An occupied name is never
+ * touched; on both platforms the caller then proves whatever the name holds
+ * before using it. A Windows creation the creator cannot verify is refused and
+ * left exactly as created.
+ */
+function makeStoreDirectory(directory: string, win: StorageBackend): "ok" | "failed" | "refused" {
+  if (win !== undefined) return win.createPrivateDirectory(directory);
+  try {
+    mkdirSync(directory, { mode: Number(PRIVATE_DIRECTORY_MODE) });
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST") return "failed";
+  }
+  return "ok";
 }
 
 /**
@@ -573,12 +814,12 @@ export async function readNativeClaudeAttachSeed(
   stateRoot: string,
   launchId: string,
   hooks: NativeClaudeAttachReadHooks = {},
+  storage: NativeClaudeAttachStorageOptions = {},
 ): Promise<NativeClaudeAttachSeedReadResult> {
-  if (nativeClaudeAttachProtectionSupport() === "unverifiable") {
-    return { status: "unavailable", reason: "unsupported-platform" };
-  }
+  const win = selectBackend(storage);
+  if (win === "unsupported") return { status: "unavailable", reason: "unsupported-platform" };
   if (!isNativeClaudeAttachLaunchId(launchId)) return { status: "unavailable", reason: "invalid-launch-id" };
-  const rootIdentity = verifiedDirectoryIdentity(stateRoot);
+  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
   if (rootIdentity === undefined) return { status: "unavailable", reason: "invalid-state-root" };
   const path = nativeClaudeAttachSeedPath(stateRoot, launchId);
   if (path === undefined) return { status: "unavailable", reason: "invalid-launch-id" };
@@ -587,24 +828,24 @@ export async function readNativeClaudeAttachSeed(
   // pathname and directory check, so a loosening that lands during that await is
   // otherwise never observed.
   const directory = dirname(path);
-  const directoryIdentity = verifiedDirectoryIdentity(directory);
+  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
   if (directoryIdentity === undefined) {
     // The same early distinction the route read makes, BEFORE the seed is opened:
     // a store directory that genuinely does not exist under an unchanged state
     // root is ordinary absence; a directory that exists but cannot be verified is
     // refused, and an entry that becomes private and loses that protection during
     // the read is never opened and never returned.
-    return sameDirectoryNow(stateRoot, rootIdentity) && sameFileAtCommit(directory, null)
+    return sameDirectoryNow(stateRoot, rootIdentity, win) && sameFileAtCommit(directory, null)
       ? { status: "absent" }
       : { status: "unavailable", reason: "unsafe-path" };
   }
-  const existing = await readSeedState(path, launchId, hooks);
+  const existing = await readSeedState(path, launchId, hooks, win);
   // Neither a value nor absence is reported from a root that stopped being the
   // verified one while the read was in progress.
-  if (!sameDirectoryNow(stateRoot, rootIdentity)) return { status: "unavailable", reason: "changed-while-reading" };
+  if (!sameDirectoryNow(stateRoot, rootIdentity, win)) return { status: "unavailable", reason: "changed-while-reading" };
   // The pinned store directory must still be exactly that directory after the
   // awaited descriptor close, on every path that could report a value.
-  if (!sameDirectoryNow(directory, directoryIdentity)) {
+  if (!sameDirectoryNow(directory, directoryIdentity, win)) {
     return { status: "unavailable", reason: "changed-while-reading" };
   }
   if (existing.status === "absent") return { status: "absent" };
@@ -629,21 +870,77 @@ export async function readNativeClaudeAttachSeed(
  * exact file stamps before returning anything. Anything else — missing seed,
  * missing or stale route, foreign or mismatched seed, replaced or unprotected
  * entry, malformed document — is `undefined`: no reason, no content, no throw,
- * and nothing outside these two exact paths is touched.
+ * and nothing outside these two exact paths is touched. A loaded Windows route's
+ * daemon inbox candidate is validated with the document but withheld from the
+ * returned relay projection.
  */
 export async function readNativeClaudeAttachRoute(
   seedPath: string,
   hooks: NativeClaudeAttachReadHooks = {},
+  storage: NativeClaudeAttachStorageOptions = {},
 ): Promise<NativeClaudeAttachRoute | undefined> {
-  if (nativeClaudeAttachProtectionSupport() === "unverifiable") return undefined;
+  if (selectBackend(storage) === "unsupported") return undefined;
   const expectedLaunchId = launchIdFromName(seedPath, SEED_BASENAME_PATTERN);
   if (expectedLaunchId === undefined) return undefined;
   // The inherited reference must be the store's own seed path, derived only from
   // that reference: no other spelling or location resolves anything.
   const stateRoot = dirname(dirname(seedPath));
   if (nativeClaudeAttachSeedPath(stateRoot, expectedLaunchId) !== seedPath) return undefined;
-  const result = await readNativeClaudeAttachRouteForLaunch(stateRoot, expectedLaunchId, hooks);
-  return result.status === "loaded" ? result.route : undefined;
+  const result = await readNativeClaudeAttachRouteForLaunch(stateRoot, expectedLaunchId, hooks, storage);
+  if (result.status !== "loaded") return undefined;
+  // The inherited relay projection never carries the private Windows daemon
+  // inbox candidate (only Windows routes can hold one, so POSIX results are
+  // unchanged); the host reads it through the typed launch read.
+  const { windowsDaemonInbox: _withheld, ...projection } = result.route;
+  return projection;
+}
+
+/**
+ * The store's own document validators for ONE pair of seed and route bytes the
+ * caller has already read under a separate storage proof (#912: the bounded
+ * Windows relay reader reads both through held native handles and proves their
+ * protection itself). Pure: no IO. The rules are exactly the seed-bound read's:
+ * bounded sizes, fatal UTF-8 with any BOM kept (so it is malformed), the seed
+ * and route documents byte-identical to this store's own encoding, both
+ * naming `launchId`, a route carrying no POSIX inbox (the Windows shape), and
+ * the route bound to that seed's secret. Anything else is `undefined`, with no
+ * reason and no content.
+ *
+ * A stored Windows daemon inbox candidate is part of the strict document: it
+ * must pass its own closed grammar, belong to the route's provider UUID, and
+ * be covered by the integrity digest and the byte-identical encoding check, so
+ * a tampered or malformed candidate refuses the whole route. It is then left
+ * OUT of the returned projection: this validator serves inherited child
+ * relays, which never read, carry, or log the daemon inbox.
+ */
+export function nativeClaudeAttachRouteFromVerifiedWindowsBytes(
+  launchId: string,
+  seedBytes: Uint8Array,
+  routeBytes: Uint8Array,
+): NativeClaudeAttachRoute | undefined {
+  if (!isNativeClaudeAttachLaunchId(launchId)) return undefined;
+  if (!(seedBytes instanceof Uint8Array) || !(routeBytes instanceof Uint8Array)) return undefined;
+  if (seedBytes.length > MAX_NATIVE_CLAUDE_ATTACH_SEED_BYTES || routeBytes.length > MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES) {
+    return undefined;
+  }
+  let seedText: string;
+  let routeText: string;
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    seedText = decoder.decode(seedBytes);
+    routeText = decoder.decode(routeBytes);
+  } catch {
+    return undefined;
+  }
+  const seed = parseSeedText(seedText);
+  if (seed === undefined || seed.launchId !== launchId) return undefined;
+  const route = parseRouteText(routeText, "windows");
+  if (typeof route === "string" || route.inbox !== undefined || route.launchId !== launchId) return undefined;
+  if (!isNativeClaudeAttachRouteForSeed(route, seed)) return undefined;
+  // The relay projection: everything the store validated except the private
+  // daemon inbox candidate, which stays with route custody and the host.
+  const { windowsDaemonInbox: _withheld, ...projection } = route;
+  return projection;
 }
 
 /**
@@ -659,30 +956,30 @@ export async function readNativeClaudeAttachRouteForLaunch(
   stateRoot: string,
   launchId: string,
   hooks: NativeClaudeAttachReadHooks = {},
+  storage: NativeClaudeAttachStorageOptions = {},
 ): Promise<NativeClaudeAttachRouteReadResult> {
-  if (nativeClaudeAttachProtectionSupport() === "unverifiable") {
-    return { status: "unavailable", reason: "unsupported-platform" };
-  }
+  const win = selectBackend(storage);
+  if (win === "unsupported") return { status: "unavailable", reason: "unsupported-platform" };
   if (!isNativeClaudeAttachLaunchId(launchId)) return { status: "unavailable", reason: "invalid-launch-id" };
-  const rootIdentity = verifiedDirectoryIdentity(stateRoot);
+  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
   if (rootIdentity === undefined) return { status: "unavailable", reason: "invalid-state-root" };
   const path = nativeClaudeAttachRoutePath(stateRoot, launchId);
   const seedPath = nativeClaudeAttachSeedPath(stateRoot, launchId);
   if (path === undefined || seedPath === undefined) return { status: "unavailable", reason: "invalid-launch-id" };
   const directory = dirname(path);
-  const directoryIdentity = verifiedDirectoryIdentity(directory);
+  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
   if (directoryIdentity === undefined) {
     // The store directory genuinely does not exist under a still-verified state
     // root: that is ordinary absence, not a refusal.
-    return sameDirectoryNow(stateRoot, rootIdentity) && sameFileAtCommit(directory, null)
+    return sameDirectoryNow(stateRoot, rootIdentity, win) && sameFileAtCommit(directory, null)
       ? { status: "absent" }
       : { status: "unavailable", reason: "unsafe-path" };
   }
-  const originalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity)
-    && sameDirectoryNow(directory, directoryIdentity);
+  const originalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity, win)
+    && sameDirectoryNow(directory, directoryIdentity, win);
   // The seed is read first and its stamp is held: a route is only ever returned
   // together with the exact authority it was published from.
-  const seed = await readSeedState(seedPath, launchId, hooks);
+  const seed = await readSeedState(seedPath, launchId, hooks, win);
   if (!originalDirectories()) return { status: "unavailable", reason: "changed-while-reading" };
   if (seed.status === "unavailable") return seed;
   if (seed.status === "absent") {
@@ -690,7 +987,7 @@ export async function readNativeClaudeAttachRouteForLaunch(
       ? { status: "absent" }
       : { status: "unavailable", reason: "seed-absent" };
   }
-  const existing = await readRouteState(path, launchId, hooks);
+  const existing = await readRouteState(path, launchId, hooks, win);
   if (!originalDirectories() || !sameFileAtCommit(seedPath, seed.value.identity)
     || (existing.status === "loaded" && !sameFileAtCommit(path, existing.value.identity))) {
     return { status: "unavailable", reason: "changed-while-reading" };
@@ -702,7 +999,10 @@ export async function readNativeClaudeAttachRouteForLaunch(
 }
 
 /**
- * Publish (or republish after a host rearm) the exact launch's route.
+ * Publish (or republish after a host rearm) the exact launch's route. A Windows
+ * daemon inbox candidate in `input` must be a fresh host-authenticated
+ * announcement; to carry a stored one across a rearm use
+ * {@link rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox}.
  *
  * The seed and the route input are validated and copied synchronously at call
  * time, so later caller mutation cannot change what is saved. Authority comes
@@ -718,18 +1018,94 @@ export function writeNativeClaudeAttachRoute(
   seed: NativeClaudeAttachSeed,
   input: NativeClaudeAttachRouteInput,
   hooks: NativeClaudeAttachPublicationHooks = {},
+  storage: NativeClaudeAttachStorageOptions = {},
 ): Promise<NativeClaudeAttachRouteWriteResult> {
-  if (nativeClaudeAttachProtectionSupport() === "unverifiable") {
+  const win = selectBackend(storage);
+  if (win === "unsupported") {
     return Promise.resolve({ status: "refused", reason: "unsupported-platform" });
   }
   const exactSeed = copySeed(seed);
   if (exactSeed === undefined) return Promise.resolve({ status: "refused", reason: "invalid-seed" });
   const route = copyRoute(input);
   if (route === undefined) return Promise.resolve({ status: "refused", reason: "invalid-route" });
-  const key = nativeClaudeAttachRoutePath(stateRoot, exactSeed.launchId) ?? "";
+  // The inbox endpoint rule is POSIX-shaped; Windows callback credential
+  // persistence is a separate concern, so a Windows route never carries one.
+  if (win !== undefined && route.inbox !== undefined) return Promise.resolve({ status: "refused", reason: "invalid-route" });
+  // The Windows daemon inbox is a separate Windows-only family: POSIX storage
+  // keeps its exact shape and never persists it.
+  if (win === undefined && route.windowsDaemonInbox !== undefined) {
+    return Promise.resolve({ status: "refused", reason: "invalid-route" });
+  }
+  return enqueueWrite(stateRoot, exactSeed, route, hooks, win, false).then((result): NativeClaudeAttachRouteWriteResult =>
+    (result.status === "published" ? { status: "published", revision: result.revision } : result));
+}
+
+/**
+ * Republish the exact launch's route for a host rearm (Windows storage only),
+ * preserving the previously authenticated Windows daemon inbox candidate ONLY
+ * from the exact protected prior route this publication replaces.
+ *
+ * Everything `writeNativeClaudeAttachRoute` proves still holds: the durable seed
+ * must be exactly `seed`, the prior route is read through the Windows private
+ * reader and must be bound to that seed's secret and launch, and the commit
+ * fence requires that the prior route still be exactly the validated object and
+ * bytes immediately before the atomic rename. The candidate is taken from that
+ * same validated prior route — never from the caller — and only when the prior
+ * route names exactly `input`'s workspace, roster slot, and provider UUID and
+ * the candidate was announced for that UUID. Otherwise the new route carries no
+ * candidate (`windowsDaemonInbox: "absent"`): another launch's candidate, a
+ * candidate replaced after the caller's own read, or the previous
+ * conversation's candidate after a provider UUID change is never published. A
+ * prior route that changes between that read and the commit refuses the
+ * publication. `input` must not carry a candidate itself: a fresh
+ * host-authenticated announcement goes through
+ * {@link writeNativeClaudeAttachRoute}, never through preservation.
+ *
+ * POSIX storage has no Windows daemon inbox lane, so every non-Windows call —
+ * and a Windows call without the explicit opt-in — is `unsupported-platform`
+ * and writes nothing. The preserved candidate remains only a previously
+ * authenticated candidate: never a process, peer, callback, or readiness proof.
+ */
+export function rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox(
+  stateRoot: string,
+  seed: NativeClaudeAttachSeed,
+  input: NativeClaudeAttachRouteInput,
+  hooks: NativeClaudeAttachPublicationHooks = {},
+  storage: NativeClaudeAttachStorageOptions = {},
+): Promise<NativeClaudeAttachRouteRearmResult> {
+  const win = selectBackend(storage);
+  if (win === "unsupported" || win === undefined) {
+    return Promise.resolve({ status: "refused", reason: "unsupported-platform" });
+  }
+  const exactSeed = copySeed(seed);
+  if (exactSeed === undefined) return Promise.resolve({ status: "refused", reason: "invalid-seed" });
+  const route = copyRoute(input);
+  if (route === undefined || route.inbox !== undefined || route.windowsDaemonInbox !== undefined) {
+    return Promise.resolve({ status: "refused", reason: "invalid-route" });
+  }
+  return enqueueWrite(stateRoot, exactSeed, route, hooks, win, true).then((result): NativeClaudeAttachRouteRearmResult =>
+    (result.status === "published"
+      ? { status: "published", revision: result.revision, windowsDaemonInbox: result.preserved ? "preserved" : "absent" }
+      : result));
+}
+
+type SerializedWriteResult =
+  | { readonly status: "published"; readonly revision: number; readonly preserved: boolean }
+  | Exclude<NativeClaudeAttachRouteWriteResult, { readonly status: "published" }>;
+
+/** Saves for one route file are serialized within this process in invocation order. */
+function enqueueWrite(
+  stateRoot: string,
+  seed: NativeClaudeAttachSeed,
+  route: NativeClaudeAttachRouteInput,
+  hooks: NativeClaudeAttachPublicationHooks,
+  win: StorageBackend,
+  preserveWindowsDaemonInbox: boolean,
+): Promise<SerializedWriteResult> {
+  const key = nativeClaudeAttachRoutePath(stateRoot, seed.launchId) ?? "";
   const previous = writeTails.get(key) ?? Promise.resolve();
-  const operation = previous.then(() => writeSerialized(stateRoot, exactSeed, route, hooks))
-    .catch((): NativeClaudeAttachRouteWriteResult => ({ status: "failed", reason: "publication-failed" }));
+  const operation = previous.then(() => writeSerialized(stateRoot, seed, route, hooks, win, preserveWindowsDaemonInbox))
+    .catch((): SerializedWriteResult => ({ status: "failed", reason: "publication-failed" }));
   const tail = operation.then(() => undefined);
   writeTails.set(key, tail);
   return operation.finally(() => {
@@ -747,8 +1123,10 @@ async function writeSerialized(
   seed: NativeClaudeAttachSeed,
   route: NativeClaudeAttachRouteInput,
   hooks: NativeClaudeAttachPublicationHooks,
-): Promise<NativeClaudeAttachRouteWriteResult> {
-  const rootIdentity = verifiedDirectoryIdentity(stateRoot);
+  win: StorageBackend,
+  preserveWindowsDaemonInbox: boolean,
+): Promise<SerializedWriteResult> {
+  const rootIdentity = verifiedStateRootIdentity(stateRoot, win);
   if (rootIdentity === undefined) return { status: "refused", reason: "invalid-state-root" };
   const path = nativeClaudeAttachRoutePath(stateRoot, seed.launchId);
   const seedPath = nativeClaudeAttachSeedPath(stateRoot, seed.launchId);
@@ -756,24 +1134,21 @@ async function writeSerialized(
   // Every path mutation (mkdir, exclusive create, unlink, rename) runs
   // synchronously right after a synchronous check that both directories are
   // still the verified ones, so no await can separate check and mutation.
-  if (!sameDirectoryNow(stateRoot, rootIdentity)) return { status: "refused", reason: "unsafe-path" };
+  if (!sameDirectoryNow(stateRoot, rootIdentity, win)) return { status: "refused", reason: "unsafe-path" };
   const directory = join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME);
-  try {
-    mkdirSync(directory, { mode: Number(PRIVATE_DIRECTORY_MODE) });
-  } catch (error) {
-    if (errorCode(error) !== "EEXIST") return { status: "failed", reason: "publication-failed" };
-  }
-  const directoryIdentity = verifiedDirectoryIdentity(directory);
+  const made = makeStoreDirectory(directory, win);
+  if (made !== "ok") return made === "failed" ? { status: "failed", reason: "publication-failed" } : { status: "refused", reason: "unsafe-path" };
+  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
   if (directoryIdentity === undefined) return { status: "refused", reason: "unsafe-path" };
-  const inOriginalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity)
-    && sameDirectoryNow(directory, directoryIdentity);
+  const inOriginalDirectories = (): boolean => sameDirectoryNow(stateRoot, rootIdentity, win)
+    && sameDirectoryNow(directory, directoryIdentity, win);
   // The durable seed is the publishing authority: it must exist and be exactly
   // this seed, so a route is never published from unproved input.
-  const durableSeed = await readSeedState(seedPath, seed.launchId, {});
+  const durableSeed = await readSeedState(seedPath, seed.launchId, {}, win);
   if (durableSeed.status === "absent") return { status: "refused", reason: "seed-absent" };
   if (durableSeed.status !== "loaded") return { status: "refused", reason: durableSeed.reason };
   if (!sameSeed(durableSeed.value.seed, seed)) return { status: "refused", reason: "seed-mismatch" };
-  const existing = await readRouteState(path, seed.launchId, {});
+  const existing = await readRouteState(path, seed.launchId, {}, win);
   if (existing.status === "unavailable") return { status: "refused", reason: existing.reason };
   // A committed route is replaceable only by the same launch authority.
   const secretDigest = sha256Hex(seed.secret);
@@ -783,16 +1158,37 @@ async function writeSerialized(
   const prior = existing.status === "loaded" ? existing.value.route.revision : 0;
   if (prior >= Number.MAX_SAFE_INTEGER) return { status: "refused", reason: "unsupported-version" };
   const revision = prior + 1;
+  // Preservation reads the candidate ONLY from the prior route validated just
+  // above: read through this call's private reader, at this launch's own path,
+  // naming this launch, and bound to this seed's secret. The commit fence below
+  // then requires that exact object and those exact bytes to still be in place
+  // at the rename, so a candidate replaced after this read refuses instead of
+  // being re-published. Any tuple or UUID difference withholds the candidate.
+  let published = route;
+  let preserved = false;
+  if (preserveWindowsDaemonInbox && win !== undefined && existing.status === "loaded") {
+    const priorRoute = existing.value.route;
+    const kept = priorRoute.windowsDaemonInbox;
+    if (kept !== undefined && priorRoute.launchId === seed.launchId && priorRoute.launchSecretSha256 === secretDigest
+      && priorRoute.workspace === route.workspace && priorRoute.slotId === route.slotId
+      && priorRoute.providerConversationId === route.providerConversationId
+      && kept.sessionId === route.providerConversationId) {
+      const candidate = copyRoute({ ...route, windowsDaemonInbox: { ...kept } });
+      if (candidate === undefined) return { status: "refused", reason: "invalid-route" };
+      published = candidate;
+      preserved = true;
+    }
+  }
   let body: string;
   try {
-    body = routeDocumentText(revision, seed.launchId, secretDigest, route, new Date().toISOString());
+    body = routeDocumentText(revision, seed.launchId, secretDigest, published, new Date().toISOString());
   } catch {
     return { status: "refused", reason: "malformed" };
   }
   if (Buffer.byteLength(body, "utf8") > MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES) {
     return { status: "refused", reason: "oversized" };
   }
-  const staged = await stage(body, path, inOriginalDirectories, hooks);
+  const staged = await stage(body, path, inOriginalDirectories, hooks, win);
   if (staged === undefined) return { status: "refused", reason: "unsafe-path" };
   if (staged === "failed") return { status: "failed", reason: "publication-failed" };
   try {
@@ -800,8 +1196,8 @@ async function writeSerialized(
       staged.remove();
       return { status: "refused", reason: "unsafe-path" };
     }
-    const seedStamp = await sameEntry(seedPath, durableSeed.value);
-    const targetStamp = existing.status === "absent" ? null : await sameEntry(path, existing.value);
+    const seedStamp = await sameEntry(seedPath, durableSeed.value, win);
+    const targetStamp = existing.status === "absent" ? null : await sameEntry(path, existing.value, win);
     // No await from here to the rename: the entries the comparisons examined
     // must still be exactly what every one of these paths names right now, and
     // the staging entry must still be the inode this call created.
@@ -819,7 +1215,7 @@ async function writeSerialized(
     return { status: "failed", reason: "publication-failed" };
   }
   await syncVerifiedDirectory(directory, directoryIdentity);
-  return { status: "published", revision };
+  return { status: "published", revision, preserved };
 }
 
 /**
@@ -834,6 +1230,7 @@ async function stage(
   path: string,
   inOriginalDirectories: () => boolean,
   hooks: NativeClaudeAttachPublicationHooks,
+  win: StorageBackend,
 ): Promise<Staged | "failed" | undefined> {
   const temporary = `${path}.tmp.${randomUUID()}`;
   let stamp: FileStamp | undefined;
@@ -869,10 +1266,37 @@ async function stage(
     try {
       // The identity is recorded from the exclusive-create descriptor itself, so
       // every later check is pinned to the inode this call actually created.
-      stamp = fileStamp(fstatSync(file, { bigint: true }));
-      // The mode is set through the descriptor, so no umask can widen it and no
-      // pathname swap can receive the correction.
-      fchmodSync(file, Number(PRIVATE_FILE_MODE));
+      stamp = win === undefined ? fileStamp(fstatSync(file, { bigint: true })) : win.descriptorStamp(temporary, file);
+      if (win === undefined) {
+        // The mode is set through the descriptor, so no umask can widen it and no
+        // pathname swap can receive the correction.
+        fchmodSync(file, Number(PRIVATE_FILE_MODE));
+      } else {
+        // Windows: mode bits prove nothing. The still-empty entry is given and
+        // proven a protected private DACL (the policy re-proves the private
+        // parent first), and the protected object must still be this
+        // descriptor's own object and still empty, BEFORE any byte is written.
+        const created = stamp;
+        if (created === undefined || !win.protectCreatedFile(temporary)) throw new Error("staging protection refused");
+        const protectedStamp = win.descriptorStamp(temporary, file);
+        if (protectedStamp === undefined || protectedStamp.dev !== created.dev || protectedStamp.ino !== created.ino
+          || protectedStamp.size !== 0n) {
+          throw new Error("staging changed during protection");
+        }
+        // The protection step's own verdict is not enough: a DACL edit after it
+        // leaves identity and emptiness unchanged. A fresh private-file proof is
+        // bound to this exact empty, descriptor-bound stamp (a DACL edit
+        // advances the change time), the original directories are rechecked, and
+        // the stamp must still be that one, all before any secret byte is written.
+        const observed = lstatSync(temporary, { bigint: true });
+        if (!sameStamp(fileStamp(observed), protectedStamp) || !win.privateFile(temporary, observed)
+          || !inOriginalDirectories()) {
+          throw new Error("staging is not provably private");
+        }
+        const settled = win.descriptorStamp(temporary, file);
+        if (settled === undefined || !sameStamp(settled, protectedStamp)) throw new Error("staging changed after its private proof");
+        stamp = settled;
+      }
       // Written and synced through the descriptor, never the pathname.
       await writeStaging(file, body, "utf8");
       await syncStaging(file);
@@ -883,8 +1307,11 @@ async function stage(
         // The settled stamp, still taken from that same descriptor. A partially
         // written file or a failed sync has already changed this call's own inode,
         // so the stamp is refreshed even on the failure paths: cleanup can then
-        // remove the file this call owns without adopting a replacement.
-        stamp = fileStamp(fstatSync(opened, { bigint: true }));
+        // remove the file this call owns without adopting a replacement. On
+        // Windows the stamp is the pathname's, bound to this descriptor, so it is
+        // only refreshed while the name still names this descriptor's object.
+        const settled = win === undefined ? fileStamp(fstatSync(opened, { bigint: true })) : win.descriptorStamp(temporary, opened);
+        if (settled !== undefined) stamp = settled;
       } catch {
         // An unusable descriptor proves nothing; cleanup then leaves the entry.
       } finally {
@@ -893,7 +1320,7 @@ async function stage(
     }
     await hooks.beforeCommit?.(temporary);
     const verified = stamp !== undefined && inOriginalDirectories()
-      ? await sameStaging(temporary, stamp, body)
+      ? await sameStaging(temporary, stamp, body, win)
       : undefined;
     if (verified === undefined) {
       remove();
@@ -944,8 +1371,10 @@ async function syncVerifiedDirectory(path: string, expected: FileIdentity): Prom
 }
 
 /** Stamp of this call's staging inode when it still holds exactly `body`. */
-async function sameStaging(temporary: string, created: FileStamp, body: string): Promise<FileStamp | undefined> {
-  const read = await readPrivateFile(temporary, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, {});
+async function sameStaging(
+  temporary: string, created: FileStamp, body: string, win: StorageBackend,
+): Promise<FileStamp | undefined> {
+  const read = await readPrivateFile(temporary, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, {}, win);
   return read.status === "read" && sameStamp(read.identity, created)
     && read.bytes.equals(Buffer.from(body, "utf8"))
     ? read.identity : undefined;
@@ -967,8 +1396,10 @@ function sameStamp(left: FileStamp, right: FileStamp): boolean {
 }
 
 /** Stamp of `path` when it still names the verified entry with the recorded bytes. */
-async function sameEntry(path: string, previous: { identity: FileStamp; bytes: Buffer }): Promise<FileStamp | undefined> {
-  const read = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, {});
+async function sameEntry(
+  path: string, previous: { identity: FileStamp; bytes: Buffer }, win: StorageBackend,
+): Promise<FileStamp | undefined> {
+  const read = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, {}, win);
   // The ORIGINAL full stamp, not merely the inode number: an inode can be reused
   // immediately after an unlink, and the same name can be rewritten with identical
   // bytes, so only the content stamps prove this is the entry that was validated.
@@ -977,8 +1408,8 @@ async function sameEntry(path: string, previous: { identity: FileStamp; bytes: B
     ? read.identity : undefined;
 }
 
-function sameDirectoryNow(path: string, expected: FileIdentity): boolean {
-  const current = verifiedDirectoryIdentity(path);
+function sameDirectoryNow(path: string, expected: FileIdentity, win: StorageBackend = undefined): boolean {
+  const current = verifiedDirectoryIdentity(path, win);
   return current !== undefined && current.dev === expected.dev && current.ino === expected.ino;
 }
 
@@ -997,9 +1428,11 @@ function sameFileAtCommit(path: string, expected: FileStamp | null): boolean {
  * no-follow, non-blocking descriptor whose identity, ownership, and mode match
  * the pathname lookup, and on macOS with a bare extended-ACL listing. Nothing is
  * ever repaired or modified here; a directory that cannot be proven private is
- * refused.
+ * refused. On Windows the backend's DACL proof replaces every mode rule
+ * ({@link WindowsAttachStorage.directoryIdentity}).
  */
-function verifiedDirectoryIdentity(path: unknown): FileIdentity | undefined {
+function verifiedDirectoryIdentity(path: unknown, win: StorageBackend = undefined): FileIdentity | undefined {
+  if (win !== undefined) return win.directoryIdentity(path);
   if (typeof path !== "string" || path === "" || !isAbsolute(path)) return undefined;
   if (nativeClaudeAttachProtectionSupport() === "unverifiable") return undefined;
   const uid = effectiveUid();
@@ -1039,6 +1472,25 @@ function verifiedDirectoryIdentity(path: unknown): FileIdentity | undefined {
   return directoryAclIsBare(path, named) ? { dev: named.dev, ino: named.ino } : undefined;
 }
 
+/**
+ * The state root carries the extra Windows requirement of a proven
+ * non-replaceable ancestry; on POSIX it is the unchanged directory proof.
+ */
+function verifiedStateRootIdentity(path: unknown, win: StorageBackend): FileIdentity | undefined {
+  return win === undefined ? verifiedDirectoryIdentity(path) : win.stateRootIdentity(path);
+}
+
+/**
+ * The Windows file-shape authority (the DACL is proven separately): an ordinary
+ * regular file, never a symlink, junction, or other reparse object as Node
+ * reports it, reachable under exactly one name. NTFS hard links share one
+ * descriptor, but a second name is still a second way to reach the bytes, so it
+ * is refused exactly as on POSIX.
+ */
+function windowsFileAuthority(stats: BigIntStats): boolean {
+  return stats.isFile() && !stats.isSymbolicLink() && stats.nlink === 1n;
+}
+
 /** The private-file authority every read and commit recheck depends on. */
 function privateFileAuthority(stats: BigIntStats, uid: bigint): boolean {
   if (stats.isSymbolicLink() || !stats.isFile()) return false;
@@ -1058,11 +1510,13 @@ function effectiveUid(): bigint | undefined {
   return typeof uid === "number" ? BigInt(uid) : undefined;
 }
 
-async function readSeedState(path: string, expectedLaunchId: string, hooks: NativeClaudeAttachReadHooks): Promise<SeedState> {
+async function readSeedState(
+  path: string, expectedLaunchId: string, hooks: NativeClaudeAttachReadHooks, win: StorageBackend,
+): Promise<SeedState> {
   // The selected file must be exactly this launch's seed entry, and the document
   // must carry that same reference.
   if (basename(path) !== `${expectedLaunchId}.seed.json`) return { status: "unavailable", reason: "unsafe-path" };
-  const read = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_SEED_BYTES, hooks);
+  const read = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_SEED_BYTES, hooks, win);
   if (read.status === "absent") return { status: "absent" };
   if (read.status === "unavailable") return { status: "unavailable", reason: read.reason };
   const seed = parseSeedText(read.text);
@@ -1072,13 +1526,19 @@ async function readSeedState(path: string, expectedLaunchId: string, hooks: Nati
   return { status: "loaded", value: { seed, identity: read.identity, bytes: read.bytes } };
 }
 
-async function readRouteState(path: string, expectedLaunchId: string, hooks: NativeClaudeAttachReadHooks): Promise<RouteState> {
+async function readRouteState(
+  path: string, expectedLaunchId: string, hooks: NativeClaudeAttachReadHooks, win: StorageBackend,
+): Promise<RouteState> {
   if (basename(path) !== `${expectedLaunchId}.json`) return { status: "unavailable", reason: "unsafe-path" };
-  const read = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, hooks);
+  const read = await readPrivateFile(path, MAX_NATIVE_CLAUDE_ATTACH_ROUTE_BYTES, hooks, win);
   if (read.status === "absent") return { status: "absent" };
   if (read.status === "unavailable") return { status: "unavailable", reason: read.reason };
-  const parsed = parseRouteText(read.text);
+  // The POSIX lane never admits the Windows daemon inbox member (an unknown key
+  // there, exactly as before), and the Windows lane never admits the
+  // POSIX-shaped inbox announcement.
+  const parsed = parseRouteText(read.text, win === undefined ? "posix" : "windows");
   if (typeof parsed === "string") return { status: "unavailable", reason: parsed };
+  if (win !== undefined && parsed.inbox !== undefined) return { status: "unavailable", reason: "malformed" };
   if (parsed.launchId !== expectedLaunchId) return { status: "unavailable", reason: "launch-mismatch" };
   return { status: "loaded", value: { route: parsed, identity: read.identity, bytes: read.bytes } };
 }
@@ -1096,16 +1556,34 @@ async function readRouteState(path: string, expectedLaunchId: string, hooks: Nat
  * still name that same object with the same stamps inside the same verified
  * directory: a route atomically replaced during the read is
  * `changed-while-reading`, never the previous generation's record.
+ *
+ * On Windows (`win` supplied) the same fences run with the Windows authority:
+ * a single-link non-reparse regular file whose DACL the policy proves private,
+ * on a native-canonical path, and every pathname-versus-handle comparison goes
+ * through the reviewed binding rule ({@link WindowsAttachStorage.boundIdentity})
+ * instead of a raw device comparison. Windows has no no-follow open, so the
+ * reparse refusal is the pre-open name check plus that binding: a link swapped in
+ * before the open yields a handle on a different file index and is refused. The
+ * returned Windows stamp is the post-read pathname stamp, so later commit fences
+ * compare path stamps with path stamps.
  */
-async function readPrivateFile(path: string, maxBytes: number, hooks: NativeClaudeAttachReadHooks): Promise<PrivateRead> {
+async function readPrivateFile(
+  path: string, maxBytes: number, hooks: NativeClaudeAttachReadHooks, win: StorageBackend = undefined,
+): Promise<PrivateRead> {
   if (typeof path !== "string" || path === "" || !isAbsolute(path)) {
     return { status: "unavailable", reason: "unsafe-path" };
   }
-  if (nativeClaudeAttachProtectionSupport() === "unverifiable") {
+  if (win === undefined && nativeClaudeAttachProtectionSupport() === "unverifiable") {
     return { status: "unavailable", reason: "unsupported-platform" };
   }
-  const uid = effectiveUid();
+  const uid = win === undefined ? effectiveUid() : 0n;
   if (uid === undefined) return { status: "unavailable", reason: "unsafe-path" };
+  const authority = (stats: BigIntStats): boolean => (win === undefined ? privateFileAuthority(stats, uid) : windowsFileAuthority(stats));
+  // Path stat versus handle stat of the same object: strict on POSIX, the
+  // reviewed binding rule on Windows (handle versus handle stays strict).
+  const sameObject = (named: BigIntStats, opened: BigIntStats): boolean => (win === undefined
+    ? named.dev === opened.dev && named.ino === opened.ino
+    : win.boundIdentity(path, named, opened) !== undefined);
   const directory = dirname(path);
   try {
     // A store directory that genuinely does not exist is ordinary absence. One
@@ -1116,7 +1594,7 @@ async function readPrivateFile(path: string, maxBytes: number, hooks: NativeClau
   } catch (error) {
     return errorCode(error) === "ENOENT" ? { status: "absent" } : { status: "unavailable", reason: "unreadable" };
   }
-  const directoryIdentity = verifiedDirectoryIdentity(directory);
+  const directoryIdentity = verifiedDirectoryIdentity(directory, win);
   if (directoryIdentity === undefined) return { status: "unavailable", reason: "unsafe-path" };
   let pre: BigIntStats;
   try {
@@ -1126,18 +1604,22 @@ async function readPrivateFile(path: string, maxBytes: number, hooks: NativeClau
     // Ordinary absence requires that the verified directory is still the one that
     // was checked; a directory that vanished or was swapped underneath is a
     // mid-read change, never an ordinary miss.
-    return sameDirectoryNow(directory, directoryIdentity)
+    return sameDirectoryNow(directory, directoryIdentity, win)
       ? { status: "absent" } : { status: "unavailable", reason: "changed-while-reading" };
   }
-  if (!privateFileAuthority(pre, uid)) return { status: "unavailable", reason: "unsafe-path" };
+  if (!authority(pre)) return { status: "unavailable", reason: "unsafe-path" };
   if (pre.size > BigInt(maxBytes)) return { status: "unavailable", reason: "oversized" };
   try {
     // No symlinked component anywhere in the selected path may name a different file.
-    if (await realpath(path) !== path) return { status: "unavailable", reason: "unsafe-path" };
+    if (win === undefined ? await realpath(path) !== path : !win.canonical(path)) {
+      return { status: "unavailable", reason: "unsafe-path" };
+    }
   } catch {
     return { status: "unavailable", reason: "unreadable" };
   }
-  if (!entryAclIsBare(path, pre)) return { status: "unavailable", reason: "unsafe-path" };
+  if (win === undefined ? !entryAclIsBare(path, pre) : !win.privateFile(path, pre)) {
+    return { status: "unavailable", reason: "unsafe-path" };
+  }
   let handle: FileHandle;
   try {
     handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
@@ -1146,7 +1628,7 @@ async function readPrivateFile(path: string, maxBytes: number, hooks: NativeClau
   }
   try {
     const opened = await handle.stat({ bigint: true });
-    if (!privateFileAuthority(opened, uid) || opened.dev !== pre.dev || opened.ino !== pre.ino
+    if (!authority(opened) || !sameObject(pre, opened)
       // The ACL observation is keyed by this ctime: an ACL change between the
       // inspection and the open must not be accepted.
       || opened.ctimeNs !== pre.ctimeNs) {
@@ -1167,16 +1649,16 @@ async function readPrivateFile(path: string, maxBytes: number, hooks: NativeClau
     // Post-read fences: the descriptor, the pathname, and the containing
     // directory must all still name exactly the object that was read.
     const after = await handle.stat({ bigint: true });
-    if (!privateFileAuthority(after, uid) || after.dev !== opened.dev || after.ino !== opened.ino
+    if (!authority(after) || after.dev !== opened.dev || after.ino !== opened.ino
       || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) {
       return { status: "unavailable", reason: "changed-while-reading" };
     }
     const named = await lstat(path, { bigint: true });
-    if (!privateFileAuthority(named, uid) || named.dev !== opened.dev || named.ino !== opened.ino
+    if (!authority(named) || !sameObject(named, opened)
       || named.size !== opened.size || named.mtimeNs !== opened.mtimeNs || named.ctimeNs !== opened.ctimeNs) {
       return { status: "unavailable", reason: "changed-while-reading" };
     }
-    if (!sameDirectoryNow(directory, directoryIdentity)) {
+    if (!sameDirectoryNow(directory, directoryIdentity, win)) {
       return { status: "unavailable", reason: "changed-while-reading" };
     }
     const bytes = Buffer.from(buffer.subarray(0, size));
@@ -1184,14 +1666,454 @@ async function readPrivateFile(path: string, maxBytes: number, hooks: NativeClau
     // the writer never emits), so a BOM-prefixed document parses as malformed
     // instead of silently decoding equal to the original.
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    // POSIX keeps the descriptor stamp; Windows returns the bound pathname
+    // stamp, the only kind its commit fences compare against.
+    const stamped = win === undefined ? opened : named;
     return {
       status: "read", text, bytes,
-      identity: { dev: opened.dev, ino: opened.ino, size: opened.size, mtimeNs: opened.mtimeNs, ctimeNs: opened.ctimeNs },
+      identity: { dev: stamped.dev, ino: stamped.ino, size: stamped.size, mtimeNs: stamped.mtimeNs, ctimeNs: stamped.ctimeNs },
     };
   } catch (error) {
     return error instanceof TypeError ? { status: "unavailable", reason: "malformed" } : { status: "unavailable", reason: "unreadable" };
   } finally {
     await handle.close().catch(() => undefined);
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Windows storage backend (explicit opt-in only). Every proof is an existing
+ * reviewed primitive: the platform permission policy (the trusted DACL helper),
+ * the Windows native MCP path-spelling and ancestry rules, and the source-root
+ * path-versus-handle identity rule. Nothing here repairs, re-ACLs, or re-owns an
+ * existing object; the only DACL writes are the policy's `protectCreated*` on an
+ * object this call has just created and that is still empty.
+ * ------------------------------------------------------------------------- */
+
+/** The reviewed Windows path primitives, shared with the native MCP lane. */
+type WindowsPathPrimitives = Pick<typeof import("./native-mcp-relay"), "isCanonicalLocalNativeMcpPath" | "proveWindowsNativeMcpAncestry">;
+
+let windowsPathPrimitives: WindowsPathPrimitives | null | undefined;
+
+/**
+ * Loaded lazily, only on the Windows opt-in path: the relay module statically
+ * imports this store, so a load-time import would create a cycle, and POSIX
+ * callers never need it. A missing or malformed module proves nothing and fails
+ * closed.
+ */
+function loadWindowsPathPrimitives(): WindowsPathPrimitives | undefined {
+  if (windowsPathPrimitives === undefined) {
+    let loaded: unknown;
+    try {
+      loaded = require("./native-mcp-relay");
+    } catch {
+      loaded = undefined;
+    }
+    windowsPathPrimitives = isRecord(loaded) && typeof loaded.isCanonicalLocalNativeMcpPath === "function"
+      && typeof loaded.proveWindowsNativeMcpAncestry === "function"
+      ? loaded as unknown as WindowsPathPrimitives : null;
+  }
+  return windowsPathPrimitives ?? undefined;
+}
+
+/** Pathname stamp of one ancestry component: identity and change time, or `undefined`. */
+function componentStamp(path: string): string | undefined {
+  try {
+    const stats = lstatSync(path, { bigint: true });
+    if (!stats.isDirectory() || stats.isSymbolicLink()) return undefined;
+    return `${stats.dev}:${stats.ino}:${stats.ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+let stateDirectoryCreator: ((target: string) => unknown) | null | undefined;
+
+/**
+ * The shared exclusive state-directory creator (the same module the macOS ACL
+ * helper is loaded from). Its outcome is reduced to the fixed outcome string; a
+ * missing or malformed module creates nothing and fails closed.
+ */
+function loadStateDirectoryCreator(): ((target: string) => unknown) | undefined {
+  if (stateDirectoryCreator === undefined) {
+    let loaded: unknown;
+    try {
+      loaded = require(resolve(__dirname, "../../../scripts/session-host-state-directory.cjs"));
+    } catch {
+      loaded = undefined;
+    }
+    const candidate = isRecord(loaded) ? loaded.createPrivateStateDirectory : undefined;
+    stateDirectoryCreator = typeof candidate === "function"
+      ? (target: string): unknown => {
+        const result = (candidate as (target: string) => unknown)(target);
+        return isRecord(result) ? result.outcome : undefined;
+      }
+      : null;
+  }
+  return stateDirectoryCreator ?? undefined;
+}
+
+/**
+ * One call's Windows proofs. A positive DACL proof is remembered only inside
+ * this instance (one exported call) and only for the exact pathname, object
+ * identity, and change time it was taken for; NTFS advances the change time on a
+ * security-descriptor change, so any DACL edit forces a fresh proof. Directory
+ * entries created by a concurrent publisher also advance a directory's change
+ * time, which at worst makes a fence refuse conservatively.
+ */
+class WindowsAttachStorage {
+  readonly #policy: PeerStatePermissionPolicy;
+  readonly #proofs = new Set<string>();
+  /** The state root whose ancestry every later fence re-proves. */
+  #stateRoot: string | undefined;
+  /** The complete handle identity the state root was first proven with. */
+  #stateRootPin: FileIdentity | undefined;
+
+  constructor(policy: PeerStatePermissionPolicy) {
+    this.#policy = policy;
+  }
+
+  /**
+   * The ancestry walk's policy: every verdict is the supplied policy's, and a
+   * positive verdict is reused within this call only for the exact component
+   * object and change time it was taken for (a DACL edit advances the change
+   * time, so it always forces a fresh verdict). This keeps re-running the
+   * reviewed walk at every fence affordable without weakening any component.
+   *
+   * Every component stamp an accepted verdict covered, fresh or reused, is
+   * recorded in `observed`, so the fence can recheck the whole accepted chain
+   * after its later private-directory proofs (see {@link directoryIdentity}).
+   */
+  #cachedAncestryPolicy(policy: PeerStatePermissionPolicy, observed: Map<string, string>): PeerStatePermissionPolicy {
+    // A verdict counts only when the component's identity AND change time are
+    // unchanged across it: the shared walk rechecks device and index alone, so
+    // an in-place DACL edit during the helper's run would otherwise pass this
+    // fence, and possibly the last one. A busy shared parent legitimately moves
+    // its change time when entries come and go, so one changed observation is
+    // retried once; a second is refused (fail closed).
+    const cached = (method: string, check: (path: string) => void) => (path: string): void => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const before = componentStamp(path);
+        if (before === undefined) break;
+        const key = `a|${method}|${path}|${before}`;
+        if (!this.#proofs.has(key)) {
+          check(path);
+          if (componentStamp(path) !== before) continue;
+          this.#proofs.add(key);
+        }
+        observed.set(path, before);
+        return;
+      }
+      throw new Error("ancestry component changed during its proof");
+    };
+    return {
+      assertOwnerControlledDirectory: cached("owner", (path) => policy.assertOwnerControlledDirectory(path)),
+      ...(typeof policy.assertReplacementProtectedAncestor === "function"
+        ? { assertReplacementProtectedAncestor: cached("ancestor", (path) => policy.assertReplacementProtectedAncestor!(path)) }
+        : {}),
+      assertPrivateDirectory: (path) => policy.assertPrivateDirectory(path),
+      assertPrivateFile: (path) => policy.assertPrivateFile(path),
+      protectCreatedDirectory: (path) => policy.protectCreatedDirectory(path),
+      protectCreatedFile: (path) => policy.protectCreatedFile(path),
+    };
+  }
+
+  /**
+   * The exact spelling Node and the DACL helper resolve alike (no UNC or device
+   * namespace, no trailing dot or space, no reserved device name), equal to its
+   * own native canonical resolution: an 8.3 alias, a case variant, or a path
+   * through a junction or symlink never names the store.
+   */
+  canonical(path: unknown): path is string {
+    const primitives = loadWindowsPathPrimitives();
+    if (primitives === undefined || !primitives.isCanonicalLocalNativeMcpPath(path, "win32")) return false;
+    try {
+      return realpathSync.native(path) === path;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The separately protected state root: the complete directory fence (see
+   * {@link directoryIdentity}) with the state root as its own target — the
+   * reviewed ancestry walk from the drive root down (each higher component
+   * replacement-protected, the state root itself owner-controlled, every
+   * component a non-reparse directory whose identity is stable across its
+   * proof), the private-directory proof for the state root, and the recheck of
+   * every accepted stamp after that proof. The state root's pathname and
+   * complete handle identity are remembered (pinned) only once that whole
+   * fence has proven it; every later fence refuses any other object there.
+   */
+  stateRootIdentity(path: unknown): FileIdentity | undefined {
+    if (!this.canonical(path)) return undefined;
+    if (this.#stateRoot !== undefined && this.#stateRoot !== path) return undefined;
+    const identity = this.#fencedIdentity(path, path);
+    if (identity !== undefined && this.#stateRootPin === undefined) {
+      this.#stateRoot = path;
+      this.#stateRootPin = identity;
+    }
+    return identity;
+  }
+
+  /**
+   * A private directory, behind the complete fence this call's state root
+   * requires: the reviewed ancestry walk for the state root, the state root's
+   * own private-directory proof, and the target's private-directory proof (the
+   * callers name the state root itself or its store directory). Every
+   * post-await safety fence goes through here, so an ancestor that lost
+   * replacement protection after the entry check refuses the fence. No
+   * directory is proven before this call has proven its state root.
+   */
+  directoryIdentity(path: unknown): FileIdentity | undefined {
+    const root = this.#stateRoot;
+    if (root === undefined || !this.canonical(path)) return undefined;
+    return this.#fencedIdentity(root, path);
+  }
+
+  /**
+   * One complete fence. Each step only proves its own object at the moment it
+   * runs, so a component accepted early (an ancestor, or the state root) could
+   * lose its protection while a later step runs without changing anything that
+   * later step looks at. The fence therefore records the stamp of every
+   * component it accepted — each ancestry verdict, fresh or reused (the state
+   * root's own owner-control stamp among them), and the target's private
+   * proof — requires the state root's private proof to have covered that same
+   * owner-control stamp, and rechecks the whole set only after the last proof,
+   * immediately before returning. Once the state root is pinned, its private
+   * proof must also name the pinned object, on every attempt. A
+   * changed stamp retries the whole fence once (a busy shared directory
+   * legitimately moves its change time); a second change refuses. A refused
+   * verdict is never retried. The caller's write, publication, or cleanup can
+   * thus only act on proofs that were all still current when the fence ended.
+   */
+  #fencedIdentity(root: string, path: string): FileIdentity | undefined {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const accepted = this.#ancestryProof(root);
+      if (accepted === undefined) return undefined;
+      const rootProof = this.#privateDirectoryProof(root);
+      if (rootProof === undefined) return undefined;
+      // Once pinned, the state root is that one object for the rest of the
+      // call: another private directory now at the same pathname is never this
+      // call's state root, whatever directory it contains. Not churn: refused.
+      const pinned = this.#stateRootPin;
+      if (pinned !== undefined && (rootProof.identity.dev !== pinned.dev || rootProof.identity.ino !== pinned.ino)) {
+        return undefined;
+      }
+      let identity = rootProof.identity;
+      if (path !== root) {
+        const targetProof = this.#privateDirectoryProof(path);
+        if (targetProof === undefined) return undefined;
+        accepted.set(path, targetProof.stamp);
+        identity = targetProof.identity;
+      }
+      // The walk's owner-control proof and the private proof must have covered
+      // the same state-root stamp; the walk's own stamp stays in the recheck set.
+      if (accepted.get(root) === rootProof.stamp
+        && [...accepted].every(([component, stamp]) => componentStamp(component) === stamp)) {
+        return identity;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * A private directory: canonical, a non-reparse directory whose pathname and
+   * opened handle are bound to one object, proven private by the policy
+   * (protected DACL, this account as owner, trusted principals only), and still
+   * the same object with the same change time after that proof. Returns the
+   * handle's complete volume serial and file index, and the pathname stamp the
+   * proof covered (in {@link componentStamp}'s form) for the fence's recheck.
+   */
+  #privateDirectoryProof(path: string): { readonly identity: FileIdentity; readonly stamp: string } | undefined {
+    const observed = this.#observeDirectory(path);
+    if (observed === undefined) return undefined;
+    const proof = { identity: observed.identity, stamp: observed.stamp };
+    const key = `d|${path}|${observed.identity.dev}:${observed.identity.ino}:${observed.ctimeNs}`;
+    if (this.#proofs.has(key)) return proof;
+    if (!this.#accepts(() => this.#policy.assertPrivateDirectory(path))) return undefined;
+    const after = this.#observeDirectory(path);
+    if (after === undefined || after.identity.dev !== observed.identity.dev || after.identity.ino !== observed.identity.ino
+      || after.ctimeNs !== observed.ctimeNs || after.stamp !== observed.stamp) {
+      return undefined;
+    }
+    this.#proofs.add(key);
+    return proof;
+  }
+
+  /**
+   * The reviewed path-versus-handle identity rule (see `readSourceRootIdentity`
+   * in `execution/wave-repository`): an NTFS path stat can omit the volume
+   * serial (`dev` 0) that an opened handle reports. The handle identity must be
+   * complete, the file index must agree, and a non-zero path volume must agree.
+   * A path volume of zero is accepted only when a second, independently opened
+   * handle on the same pathname reports exactly the first handle's volume and
+   * file index, which also catches a cross-volume retarget whose file index
+   * happens to coincide. Nothing is coerced: the returned identity is the
+   * handle's, and callers keep comparing path stamps only with path stamps.
+   */
+  boundIdentity(path: string, named: BigIntStats, opened: BigIntStats): FileIdentity | undefined {
+    if (opened.dev <= 0n || opened.ino <= 0n || named.ino !== opened.ino) return undefined;
+    if (named.dev === opened.dev) return { dev: opened.dev, ino: opened.ino };
+    if (named.dev !== 0n) return undefined;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY);
+      const again = fstatSync(fd, { bigint: true });
+      return again.dev === opened.dev && again.ino === opened.ino ? { dev: opened.dev, ino: opened.ino } : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // The second handle was only an identity witness.
+        }
+      }
+    }
+  }
+
+  /**
+   * The pathname stamp of the staging entry this call holds open as `fd`: the
+   * name must still be a single-link regular file bound to this descriptor's
+   * object with the same size and times. `undefined` when it is not.
+   */
+  descriptorStamp(path: string, fd: number): FileStamp | undefined {
+    let opened: BigIntStats;
+    let named: BigIntStats;
+    try {
+      opened = fstatSync(fd, { bigint: true });
+      named = lstatSync(path, { bigint: true });
+    } catch {
+      return undefined;
+    }
+    if (!opened.isFile() || !windowsFileAuthority(named) || named.size !== opened.size
+      || named.mtimeNs !== opened.mtimeNs || named.ctimeNs !== opened.ctimeNs) {
+      return undefined;
+    }
+    return this.boundIdentity(path, named, opened) === undefined ? undefined : fileStamp(named);
+  }
+
+  /**
+   * The policy's private-file proof for the entry observed as `pre` (owner,
+   * protected DACL, trusted principals only, non-reparse file in a non-reparse
+   * parent), confirmed to have been taken for that exact pathname stamp.
+   */
+  privateFile(path: string, pre: BigIntStats): boolean {
+    const key = `f|${path}|${pre.dev}:${pre.ino}:${pre.size}:${pre.mtimeNs}:${pre.ctimeNs}`;
+    if (this.#proofs.has(key)) return true;
+    if (!this.#accepts(() => this.#policy.assertPrivateFile(path))) return false;
+    let after: BigIntStats;
+    try {
+      after = lstatSync(path, { bigint: true });
+    } catch {
+      return false;
+    }
+    if (!windowsFileAuthority(after) || !sameStamp(fileStamp(after), fileStamp(pre))) return false;
+    this.#proofs.add(key);
+    return true;
+  }
+
+  /**
+   * Give and prove a private DACL on a staging file this call has just created
+   * exclusively, holds open, and has not written. The policy proves the private
+   * parent first and refuses any non-empty, reparse, or foreign object; a
+   * refusal leaves the object exactly as it is. The caller then binds the
+   * protected object to its own descriptor before writing anything.
+   */
+  protectCreatedFile(path: string): boolean {
+    return this.#accepts(() => this.#policy.protectCreatedFile(path));
+  }
+
+  /**
+   * Exclusive private creation of the store directory through the shared
+   * state-directory creator: `CreateDirectoryW` with a self-relative descriptor
+   * that makes this account the owner and installs a protected DACL granting
+   * only this account, LocalSystem, and the built-in Administrators alias, so
+   * the directory is never unprotected and no pathname-based DACL write follows.
+   * The parent must still be this call's proven state root immediately before.
+   * An occupied name is reported as existing and left untouched for the
+   * caller's private proof; a creation the creator could not verify, or no
+   * usable creator, refuses.
+   */
+  createPrivateDirectory(path: string): "ok" | "failed" | "refused" {
+    if (!this.canonical(dirname(path)) || this.#stateRoot !== dirname(path)) return "refused";
+    const create = loadStateDirectoryCreator();
+    if (create === undefined) return "refused";
+    let outcome: unknown;
+    try {
+      outcome = create(path);
+    } catch {
+      return "failed";
+    }
+    if (outcome === "existing" || outcome === "created-protected") return "ok";
+    return outcome === "failed" ? "failed" : "refused";
+  }
+
+  /**
+   * The reviewed walk over a fresh caching ancestry policy, and the component
+   * stamps its accepted verdicts covered; `undefined` when the walk did not
+   * prove the chain. Never throws.
+   */
+  #ancestryProof(stateRoot: string): Map<string, string> | undefined {
+    const primitives = loadWindowsPathPrimitives();
+    if (primitives === undefined) return undefined;
+    const observed = new Map<string, string>();
+    try {
+      return primitives.proveWindowsNativeMcpAncestry(stateRoot, this.#cachedAncestryPolicy(this.#policy, observed)) === "proven"
+        ? observed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #observeDirectory(path: string): { readonly identity: FileIdentity; readonly ctimeNs: bigint; readonly stamp: string } | undefined {
+    let named: BigIntStats;
+    try {
+      named = lstatSync(path, { bigint: true });
+    } catch {
+      return undefined;
+    }
+    // Node reports junctions and directory symlinks as symbolic links.
+    if (!named.isDirectory() || named.isSymbolicLink()) return undefined;
+    let identity: FileIdentity | undefined;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY);
+      const opened = fstatSync(fd, { bigint: true });
+      identity = opened.isDirectory() ? this.boundIdentity(path, named, opened) : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // The descriptor was only an identity fence.
+        }
+      }
+    }
+    if (identity === undefined) return undefined;
+    let after: BigIntStats;
+    try {
+      after = lstatSync(path, { bigint: true });
+    } catch {
+      return undefined;
+    }
+    if (!after.isDirectory() || after.isSymbolicLink() || after.dev !== named.dev || after.ino !== named.ino
+      || after.ctimeNs !== named.ctimeNs) {
+      return undefined;
+    }
+    return { identity, ctimeNs: named.ctimeNs, stamp: `${named.dev}:${named.ino}:${named.ctimeNs}` };
+  }
+
+  #accepts(check: () => void): boolean {
+    try {
+      check();
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -1394,6 +2316,9 @@ function routeUnsigned(
     ...(route.reviewBootstrap === undefined ? {} : { reviewBootstrap: route.reviewBootstrap }),
     ...(route.transcriptPath === undefined ? {} : { transcriptPath: route.transcriptPath }),
     ...(route.inbox === undefined ? {} : { inbox: route.inbox }),
+    // Absent on every POSIX route and every route without a candidate, so
+    // those documents and their integrity digests are byte-for-byte unchanged.
+    ...(route.windowsDaemonInbox === undefined ? {} : { [WINDOWS_DAEMON_INBOX_KEY]: route.windowsDaemonInbox }),
     updatedAt,
   };
 }
@@ -1412,7 +2337,7 @@ function routeUnsigned(
  */
 type ParseFailure = "malformed" | "unsupported-version" | "integrity-mismatch";
 
-function parseRouteText(text: string): NativeClaudeAttachRoute | ParseFailure {
+function parseRouteText(text: string, lane: RouteLane): NativeClaudeAttachRoute | ParseFailure {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -1421,7 +2346,7 @@ function parseRouteText(text: string): NativeClaudeAttachRoute | ParseFailure {
   }
   if (!isRecord(parsed) || parsed.format !== NATIVE_CLAUDE_ATTACH_ROUTE_FORMAT) return "malformed";
   if (parsed.version !== NATIVE_CLAUDE_ATTACH_ROUTE_VERSION) return "unsupported-version";
-  if (!hasRouteKeys(parsed)) return "malformed";
+  if (!hasRouteKeys(parsed, lane === "windows" ? ROUTE_WINDOWS_OPTIONAL_KEYS : ROUTE_OPTIONAL_KEYS)) return "malformed";
   if (!Number.isSafeInteger(parsed.revision) || (parsed.revision as number) <= 0) return "malformed";
   if (typeof parsed.launchId !== "string" || !isNativeClaudeAttachLaunchId(parsed.launchId)) return "malformed";
   if (typeof parsed.launchSecretSha256 !== "string" || !SHA256_PATTERN.test(parsed.launchSecretSha256)) {
@@ -1503,6 +2428,12 @@ function copyRoute(input: unknown): NativeClaudeAttachRouteInput | undefined {
   if (input.transcriptPath !== undefined && transcriptPath === undefined) return undefined;
   const inbox = copyInbox(input.inbox, target.providerConversationId);
   if (input.inbox !== undefined && inbox === undefined) return undefined;
+  const rawWindowsDaemonInbox = input[WINDOWS_DAEMON_INBOX_KEY];
+  const windowsDaemonInbox = copyWindowsDaemonInbox(rawWindowsDaemonInbox, target.providerConversationId);
+  if (rawWindowsDaemonInbox !== undefined && windowsDaemonInbox === undefined) return undefined;
+  // The two inbox families never coexist: one route names at most one
+  // platform's rendezvous, so neither can stand in for the other.
+  if (inbox !== undefined && windowsDaemonInbox !== undefined) return undefined;
   return {
     ...target,
     ...(ownerConversationId === undefined ? {} : { ownerConversationId }),
@@ -1511,6 +2442,7 @@ function copyRoute(input: unknown): NativeClaudeAttachRouteInput | undefined {
     ...(reviewBootstrap === undefined ? {} : { reviewBootstrap }),
     ...(transcriptPath === undefined ? {} : { transcriptPath }),
     ...(inbox === undefined ? {} : { inbox }),
+    ...(windowsDaemonInbox === undefined ? {} : { windowsDaemonInbox }),
   };
 }
 
@@ -1564,6 +2496,28 @@ function copyInbox(value: unknown, providerConversationId: string): NativeClaude
   return { sessionId, socketPath, hookToken };
 }
 
+/**
+ * Accept only a complete, exactly-shaped Windows daemon inbox candidate: the
+ * established closed Windows grammars (the exact `\\.\pipe\LOCAL\<segment>`
+ * endpoint, validated unchanged, and the bounded opaque hook token), plus a
+ * canonical lowercase `sessionId` that is this route's own
+ * `providerConversationId`. A POSIX socket path never passes, a half triple or
+ * an extra field is refused, and a candidate from any other conversation is
+ * refused rather than re-labelled. Nothing about a refusal is reported.
+ */
+function copyWindowsDaemonInbox(
+  value: unknown, providerConversationId: string,
+): NativeClaudeAttachWindowsDaemonInbox | undefined {
+  if (!isRecord(value) || !hasExactKeys(value, WINDOWS_DAEMON_INBOX_KEYS)) return undefined;
+  const { sessionId, endpoint, hookToken } = value;
+  if (typeof sessionId !== "string" || sessionId !== providerConversationId
+    || !CANONICAL_LOWER_UUID_PATTERN.test(sessionId)) return undefined;
+  if (!isValidWindowsClaudeDaemonInboxEndpoint(endpoint) || !isValidWindowsClaudeDaemonInboxHookToken(hookToken)) {
+    return undefined;
+  }
+  return { sessionId, endpoint, hookToken };
+}
+
 /** Read each seed field exactly once, validate, and return a detached copy. */
 function copySeed(value: unknown): NativeClaudeAttachSeed | undefined {
   if (!isRecord(value) || !hasExactKeys(value, SEED_KEYS)) return undefined;
@@ -1605,11 +2559,11 @@ function isTimestamp(value: string): boolean {
   return value.length > 0 && value.length <= MAX_TIMESTAMP_CHARS && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-/** Every core route key present, no unknown key, and at most the known optional keys. */
-function hasRouteKeys(value: Record<string, unknown>): boolean {
+/** Every core route key present, no unknown key, and at most the lane's known optional keys. */
+function hasRouteKeys(value: Record<string, unknown>, optional: readonly string[]): boolean {
   const own = Object.keys(value);
   if (own.length < ROUTE_CORE_KEYS.length) return false;
-  if (!own.every((key) => ROUTE_CORE_KEYS.includes(key) || ROUTE_OPTIONAL_KEYS.includes(key))) return false;
+  if (!own.every((key) => ROUTE_CORE_KEYS.includes(key) || optional.includes(key))) return false;
   return ROUTE_CORE_KEYS.every((key) => Object.hasOwn(value, key));
 }
 

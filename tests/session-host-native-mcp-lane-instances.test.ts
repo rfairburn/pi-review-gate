@@ -32,6 +32,11 @@ import {
 } from "../src/session-host/instances";
 import { createStatusBroker, type NativeMcpRegistration } from "../src/session-host/broker";
 import { createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
+import {
+  proveClaudeTranscriptWindowsIdentity,
+  readClaudeConversationContinuation,
+  type WindowsClaudeTranscriptIdentity,
+} from "../src/session-host/native-claude-continuation";
 import { createConnection, type Socket } from "node:net";
 import {
   decodeNativeMcpServerFrame,
@@ -448,8 +453,8 @@ async function withHarness(
 
 const settle = async (): Promise<void> => { await new Promise<void>((resolve) => setTimeout(resolve, 0)); };
 
-async function until(condition: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + 4000;
+async function until(condition: () => boolean, what: string, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (!condition()) {
     assert.ok(Date.now() < deadline, `timed out waiting for: ${what}`);
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
@@ -503,9 +508,38 @@ test("#911: Agents view continuation keeps one logical owner while an unrelated 
     const start = (sid: string, source: string): void => event(sid, { hook_event_name: "SessionStart", source });
     const pre = (sid: string, key: string): void => event(sid, { hook_event_name: "PreToolUse",
       tool_name: `mcp__${SERVER_NAME}__Echo`, tool_use_id: key });
+    // #911: on a native Windows host the lane captures the real transcript handle
+    // identity and reads continuations through it. The real prover and reader are only
+    // observed here (never replaced); a POSIX lane never calls them. Native mode is the
+    // lane's own behavior: a Windows lane starts its witness capture inside the startup
+    // dispatch, synchronously.
+    let captures = 0;
+    let pinned = 0;
+    const proofs: WindowsClaudeTranscriptIdentity[] = [];
+    const reads: Parameters<typeof readClaudeConversationContinuation>[0][] = [];
+    const pending = new Set<Promise<unknown>>();
+    const track = <T>(promise: Promise<T>): Promise<T> => {
+      pending.add(promise);
+      void promise.finally(() => pending.delete(promise)).catch(() => undefined);
+      return promise;
+    };
+    instancesTest.setClaudeWitnessListenerForTests((witness) => {
+      if (witness === "capture-started") captures += 1;
+      else pinned += 1;
+    });
+    instancesTest.setClaudeWindowsWitnessIoForTests({
+      prove: (query) => track(proveClaudeTranscriptWindowsIdentity(query).then((identity) => {
+        if (identity !== undefined) proofs.push(identity);
+        return identity;
+      })),
+      read: (query) => { reads.push(query); return track(readClaudeConversationContinuation(query)); },
+    });
     instancesTest.setNativeMcpClearClockForTests(() => now);
+    let native = false;
     try {
       start(UUID_B, "startup");
+      native = captures > 0;
+      if (native) await until(() => pinned > 0, "native predecessor identity pinned", 20_000);
       pre(UUID_B, "toolu_before_left");
       await callWith(source, "toolu_before_left");
       const original = harness.delegate.calls.at(-1)?.context.run;
@@ -528,8 +562,17 @@ test("#911: Agents view continuation keeps one logical owner while an unrelated 
       const fresh = callWith(source, "toolu_during_handoff");
       appendFileSync(paths.get(UUID_B)!, `${JSON.stringify({ type: "continued-in", sessionId: UUID_B,
         continuedInSessionId: UUID_D, timestamp: new Date().toISOString() })}\n`);
-      await until(() => harness.manager.readNativeConversationIdentity(id)?.conversationId === UUID_D, "continued conversation");
+      await until(() => harness.manager.readNativeConversationIdentity(id)?.conversationId === UUID_D, "continued conversation", 10_000);
       await fresh;
+      if (native) {
+        assert.ok(reads.length > 0, "the native lane read the continuation");
+        for (const query of reads) {
+          assert.deepEqual(query.expectWindowsIdentity, proofs[0], "every native read used the pinned handle identity");
+          assert.equal("expectIdentity" in query, false, "no numeric identity reaches the native reader");
+        }
+      } else {
+        assert.deepEqual([captures, reads.length], [0, 0], "a POSIX lane never consults the Windows witness");
+      }
       assert.equal(inFlightSignal?.aborted, false, "the original MCP connection did not cancel its admitted call");
       finish();
       await inFlight;
@@ -559,6 +602,11 @@ test("#911: Agents view continuation keeps one logical owner while an unrelated 
       harness.spawned[0]!.emitExit(0);
       assert.equal(source.releaseCount, 1, "a genuine host-owned process exit still closes this launch");
     } finally {
+      // Owned native helper calls settle before the fixture directory is removed.
+      harness.spawned[0]?.emitExit(0);
+      while (pending.size > 0) await Promise.allSettled([...pending]);
+      instancesTest.setClaudeWindowsWitnessIoForTests(undefined);
+      instancesTest.setClaudeWitnessListenerForTests(undefined);
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }
   }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
@@ -3321,4 +3369,609 @@ test("#911: revoking a Codex continuity lane withdraws its startup catalog once,
     extra: { nativeCodexCallback: true } as Partial<InstanceManagerOptions>,
     laneOwner: { ...deliveryOwner({ registrar, delegate }), codexContinuity: true as const },
   });
+});
+
+/* ------------------------------------------------------------------------- *
+ * #911: the Windows Claude pre-fork witness of a continuity lane             *
+ * ------------------------------------------------------------------------- */
+
+const WITNESS_IDENTITY = Object.freeze({ volumeSerial: "1234", fileId: "0123456789abcdef0123456789abcdef", creationTime: "133000000000000000" });
+/** Another file now at the bound transcript path (a replaced or recreated transcript). */
+const CHANGED_IDENTITY = Object.freeze({ volumeSerial: "1234", fileId: "fedcba9876543210fedcba9876543210", creationTime: "133000000000000001" });
+
+interface WitnessIo {
+  /** Proof attempts the lane started (the prover was called). */
+  proves: number;
+  /** Continuation reads the lane started. */
+  reads: number;
+  /** Witness events the manager reported. */
+  captureStarted: number;
+  pinned: number;
+  /** `fail`: the next proofs answer no identity; `hold`: they wait for `releaseProofs`. */
+  proofMode: "ok" | "fail" | "hold";
+  /** When set, the next continuation reads wait for `releaseReads`. */
+  holdReads: boolean;
+  /** Exact `from>to` continuation records the synthetic transcript carries. */
+  readonly continued: Set<string>;
+  /** The handle identity of the file now at the bound transcript path. */
+  fileIdentity: WindowsClaudeTranscriptIdentity;
+  /** Every continuation query the lane read, in order. */
+  readonly readQueries: Parameters<typeof readClaudeConversationContinuation>[0][];
+  /** Answer every held proof: with the witness identity (default) or with none. */
+  releaseProofs(result?: "ok" | "fail"): void;
+  releaseReads(): void;
+}
+
+/**
+ * Install a synthetic Windows witness prover and continuation reader (no
+ * PowerShell, no provider) and arm continuity lanes for `platform`; the returned
+ * cleanup restores every seam.
+ */
+function installWitnessIo(platform: NodeJS.Platform): { io: WitnessIo; cleanup(): void } {
+  const proofWaiters: ((result: "ok" | "fail") => void)[] = [];
+  const readWaiters: (() => void)[] = [];
+  const io: WitnessIo = {
+    proves: 0, reads: 0, captureStarted: 0, pinned: 0, proofMode: "ok", holdReads: false, continued: new Set(),
+    fileIdentity: WITNESS_IDENTITY, readQueries: [],
+    releaseProofs: (result = "ok") => { for (const release of proofWaiters.splice(0)) release(result); },
+    releaseReads: () => { for (const release of readWaiters.splice(0)) release(); },
+  };
+  instancesTest.setClaudeContinuityPlatformForTests(platform);
+  instancesTest.setClaudeWitnessListenerForTests((event) => {
+    if (event === "capture-started") io.captureStarted += 1;
+    else io.pinned += 1;
+  });
+  instancesTest.setClaudeWindowsWitnessIoForTests({
+    prove: async () => {
+      io.proves += 1;
+      if (io.proofMode === "fail") return undefined;
+      if (io.proofMode === "hold") {
+        const result = await new Promise<"ok" | "fail">((resolve) => { proofWaiters.push(resolve); });
+        return result === "ok" ? WITNESS_IDENTITY : undefined;
+      }
+      return WITNESS_IDENTITY;
+    },
+    read: async (query) => {
+      io.reads += 1;
+      io.readQueries.push({ ...query });
+      if (io.holdReads) await new Promise<void>((resolve) => { readWaiters.push(resolve); });
+      return query.expectWindowsIdentity !== undefined
+        && JSON.stringify(query.expectWindowsIdentity) === JSON.stringify(io.fileIdentity)
+        && io.continued.has(`${query.fromSessionId}>${query.toSessionId}`);
+    },
+  });
+  return {
+    io,
+    cleanup: () => {
+      io.releaseProofs("fail");
+      io.releaseReads();
+      instancesTest.setClaudeContinuityPlatformForTests(undefined);
+      instancesTest.setClaudeWitnessListenerForTests(undefined);
+      instancesTest.setClaudeWindowsWitnessIoForTests(undefined);
+    },
+  };
+}
+
+interface WindowsRow {
+  readonly id: string;
+  readonly io: WitnessIo;
+  /** Root hooks the synthetic observer actually received, in order. */
+  readonly seen: NativeHookEvent[];
+  /** When true, the observer silently deduplicates a root SessionStart of its bound session. */
+  dedupSameStart: boolean;
+  /** Whether the observer positively accepts a root PreToolUse of its bound session. */
+  acceptTool: boolean;
+  start(session: string, source: string, transcriptPath?: string | null): void;
+  pre(session: string, toolUseId: string): void;
+  stop(session: string): void;
+  lose(): void;
+  recover(session: string): void;
+  current(): string | undefined;
+}
+
+const pathOf = (harness: Harness, session: string): string => join(harness.root, `${session}.jsonl`);
+
+/**
+ * One Claude continuity row armed for the given platform, with a synthetic
+ * Windows witness prover and continuation reader (no PowerShell, no provider) and
+ * a synthetic observer that admits root starts like the real one.
+ */
+async function withWitnessRow(
+  label: string,
+  body: (harness: Harness, row: WindowsRow) => Promise<void>,
+  platform: NodeJS.Platform = "win32",
+): Promise<void> {
+  const { io, cleanup } = installWitnessIo(platform);
+  try {
+    await withHarness(label, async (harness) => {
+      const id = await createClaude(harness);
+      const observer = observerFor(harness, id);
+      const handlers = harness.hookHandlers.get(id);
+      assert.ok(handlers);
+      let bound: string | null = null;
+      const seen: NativeHookEvent[] = [];
+      const row: WindowsRow = {
+        id, io, seen, dedupSameStart: false, acceptTool: true,
+        start: (session, source, transcriptPath) => handlers.onEvent(hook({
+          hook_event_name: "SessionStart", session_id: session, cwd: harness.workspace, source,
+          ...(transcriptPath === null ? {} : { transcript_path: transcriptPath ?? pathOf(harness, session) }),
+        })),
+        pre: (session, toolUseId) => handlers.onEvent(preToolUse(session, toolUseId)),
+        stop: (session) => handlers.onEvent(hook({ hook_event_name: "Stop", session_id: session })),
+        lose: () => { bound = null; assert.equal(observer.identity(null), true); },
+        recover: (session) => { bound = session; assert.equal(observer.identity(session), true); },
+        current: () => harness.manager.readNativeConversationIdentity(id)?.conversationId,
+      };
+      observer.onHook = (event) => {
+        if (event.agent_id !== undefined) return;
+        seen.push(event);
+        if (event.hook_event_name === "SessionStart" && typeof event.session_id === "string" && event.cwd === harness.workspace) {
+          if (event.session_id === bound && row.dedupSameStart) return;
+          bound = event.session_id;
+          observer.identity(bound);
+        } else if (event.hook_event_name === "PreToolUse" && event.session_id === bound && row.acceptTool
+          && typeof event.tool_use_id === "string" && typeof event.tool_name === "string") {
+          observer.context.emitRootToolRequest?.(bound, event.tool_use_id, event.tool_name);
+        }
+      };
+      await body(harness, row);
+      io.releaseProofs("fail");
+      io.releaseReads();
+      for (const pty of harness.spawned) pty.emitExit(0);
+    }, { claudeContinuity: true });
+  } finally {
+    cleanup();
+  }
+}
+
+/** The proved startup with its pinned Windows witness. */
+async function pinnedStartup(row: WindowsRow): Promise<void> {
+  row.start(UUID_B, "startup");
+  assert.equal(row.current(), UUID_B);
+  await until(() => row.io.pinned === 1, "the startup witness pinned");
+}
+
+/** A fork the lane refused at once: no continuation was ever read for it. */
+async function assertForkRefused(row: WindowsRow, successor: string, what: string): Promise<void> {
+  const reads = row.io.reads;
+  row.io.continued.add(`${UUID_B}>${successor}`);
+  row.start(successor, "fork");
+  await settle();
+  assert.equal(row.io.reads, reads, `${what}: no continuation proof was attempted`);
+  assert.equal(row.current(), UUID_B, `${what}: the predecessor stays current`);
+}
+
+/** A fork the lane followed and promoted through the pinned witness. */
+async function assertForkPromoted(row: WindowsRow, successor: string, what: string): Promise<void> {
+  row.io.continued.add(`${UUID_B}>${successor}`);
+  row.start(successor, "fork");
+  await until(() => row.current() === successor, what);
+}
+
+for (const variant of [
+  { name: "a changed transcript path", path: (harness: Harness) => join(harness.root, "elsewhere", `${UUID_B}.jsonl`) },
+  { name: "an omitted transcript path", path: (): null => null },
+]) {
+  test(`#911 Windows: ${variant.name} on a same-UUID non-startup root ends the old witness even when deduplicated`, async () => {
+    await withWitnessRow("witness-path", async (harness, row) => {
+      await pinnedStartup(row);
+      row.dedupSameStart = true;
+      row.start(UUID_B, "compact", variant.path(harness));
+      assert.equal(row.seen.at(-1)?.source, "compact", "the observer saw and deduplicated the root");
+      await settle();
+      assert.equal(row.io.captureStarted, 1, "a deduplicated root establishes no replacement witness");
+      await assertForkRefused(row, UUID_D, "a fork after the invalidated witness");
+      // Only a positively admitted same-UUID root re-establishes the witness.
+      row.dedupSameStart = false;
+      row.start(UUID_B, "resume");
+      await until(() => row.io.pinned === 2, "the admitted root's replacement witness pinned");
+      await assertForkRefused(row, UUID_D, "the successor refused while unpinned, replayed after the fresh pin");
+      await assertForkPromoted(row, UUID_E, "a fresh successor follows the fresh witness");
+    });
+  });
+}
+
+for (const variant of [
+  { name: "an omitted", path: (): null => null },
+  { name: "a changed", path: (harness: Harness) => join(harness.root, "elsewhere", `${UUID_B}.jsonl`) },
+]) {
+  test(`#911 Windows: a screened same-UUID compact with ${variant.name} transcript after an ambiguous end invalidates the witness`, async () => {
+    await withWitnessRow("witness-path-after-end", async (harness, row) => {
+      await pinnedStartup(row);
+      harness.hookHandlers.get(row.id)!.onEvent(hook({ hook_event_name: "SessionEnd", session_id: UUID_B, reason: "other" }));
+      const observed = row.seen.length;
+      row.start(UUID_B, "compact", variant.path(harness));
+      assert.equal(row.seen.length, observed, "the ended scope still screens the compact hook");
+      assert.equal(row.current(), UUID_B, "the ambiguous end keeps the original scope's identity");
+      await assertForkRefused(row, UUID_D, `${variant.name} path ended the old witness despite screening`);
+    });
+  });
+}
+
+for (const variant of [
+  { name: "omits", path: (): null => null },
+  { name: "changes", path: (harness: Harness) => join(harness.root, "elsewhere", `${UUID_B}.jsonl`) },
+]) {
+  test(`#911 Windows: an uppercase same-UUID compact that ${variant.name} the transcript is screened yet ends the old witness; only the exact accepted resume re-pins`, async () => {
+    await withWitnessRow("witness-case-variant", async (harness, row) => {
+      await pinnedStartup(row);
+      const caseVariant = UUID_B.toUpperCase();
+      assert.notEqual(caseVariant, UUID_B, "the predecessor UUID has hex letters to fold");
+      const observed = row.seen.length;
+      row.start(caseVariant, "compact", variant.path(harness));
+      await settle();
+      assert.equal(row.seen.length, observed, "the case-variant compact is screened before the observer");
+      assert.equal(row.current(), UUID_B, "the case variant is never admitted as the conversation");
+      // The fold only invalidates: an admitted ordinary root hook adopts no witness.
+      row.pre(UUID_B, "toolu_no_repin");
+      await settle();
+      assert.deepEqual([row.io.captureStarted, row.io.pinned], [1, 1], "no replacement witness without an accepted root start");
+      await assertForkRefused(row, UUID_D, "the old successor after the case-variant invalidation");
+      // A case-only resume, with its own path or none, is never a different conversation.
+      const beforeResume = row.seen.length;
+      for (const path of [pathOf(harness, caseVariant), null]) {
+        row.start(caseVariant, "resume", path);
+        await settle();
+        assert.equal(row.seen.length, beforeResume, "the case-variant resume is screened before the observer");
+        assert.equal(row.current(), UUID_B, "a case-only resume never replaces the current identity");
+        assert.deepEqual([row.io.captureStarted, row.io.pinned], [1, 1], "a case-only resume starts no capture");
+      }
+      await assertForkRefused(row, UUID_C, "a fork after the case-only resume, still unpinned");
+      row.start(UUID_B, "resume");
+      await until(() => row.io.pinned === 2, "the exact accepted resume's replacement witness pinned");
+      await assertForkRefused(row, UUID_D, "the old successor replayed after the fresh pin");
+      await assertForkPromoted(row, UUID_E, "a fresh successor follows the exact resume's witness");
+    });
+  });
+}
+
+test("#911 Windows, real observer: a pathless accepted start binds nothing an observer-deduplicated duplicate could fill in", async () => {
+  const { io, cleanup } = installWitnessIo("win32");
+  try {
+    await withHarness("witness-real-pathless", async (harness) => {
+      const id = await createClaude(harness);
+      const handlers = harness.hookHandlers.get(id)!;
+      const current = (): string | undefined => harness.manager.readNativeConversationIdentity(id)?.conversationId;
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_B, cwd: harness.workspace, source: "startup" }));
+      assert.equal(current(), UUID_B, "the pathless startup was the accepted root start");
+      // A duplicate the real observer deduplicates, now naming a path, then an ordinary hook.
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_B, cwd: harness.workspace, source: "startup",
+        transcript_path: pathOf(harness, UUID_B) }));
+      handlers.onEvent(hook({ hook_event_name: "UserPromptSubmit", session_id: UUID_B, prompt_id: randomUUID() }));
+      await settle();
+      assert.deepEqual([io.captureStarted, io.proves], [0, 0], "the duplicate's path is never adopted or proved");
+      io.continued.add(`${UUID_B}>${UUID_D}`);
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_D, cwd: harness.workspace, source: "fork",
+        transcript_path: pathOf(harness, UUID_D) }));
+      await settle();
+      assert.equal(io.reads, 0, "with no bound predecessor transcript the candidate is refused");
+      assert.equal(current(), UUID_B);
+      harness.spawned[0]?.emitExit(0);
+    }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+  } finally {
+    cleanup();
+  }
+});
+
+test("#911 Windows: a fork whose pinned transcript path now holds another file is refused; every retry keeps the pinned identity", async () => {
+  let now = 1_000_000;
+  instancesTest.setNativeMcpClearClockForTests(() => now);
+  try {
+    await withWitnessRow("witness-changed-file", async (harness, row) => {
+      await pinnedStartup(row);
+      row.io.fileIdentity = CHANGED_IDENTITY; // The bound path is no longer the proved file.
+      row.io.continued.add(`${UUID_B}>${UUID_D}`);
+      row.start(UUID_D, "fork");
+      await until(() => row.io.reads >= 2, "a bounded retry of the pinned read");
+      now += 5_001; // Close the handoff window on the lane's clock.
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      const reads = row.io.reads;
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+      assert.equal(row.io.reads, reads, "the refused handoff stopped reading");
+      for (const query of row.io.readQueries) {
+        assert.deepEqual(query.expectWindowsIdentity, WITNESS_IDENTITY, "every retry names the pinned identity");
+        assert.equal("expectIdentity" in query, false, "no numeric identity on the Windows lane");
+        assert.deepEqual([query.transcriptPath, query.fromSessionId, query.toSessionId], [pathOf(harness, UUID_B), UUID_B, UUID_D]);
+      }
+      assert.equal(row.current(), UUID_B, "a changed file never advances the scope");
+      row.pre(UUID_D, "toolu_mismatch");
+      await assertRefused(callWith(sourceFor(harness, row.id), "toolu_mismatch"), "a mismatched candidate cannot act");
+      row.io.fileIdentity = WITNESS_IDENTITY;
+      await assertForkPromoted(row, UUID_E, "positive control: the unchanged pinned file proves a fresh fork");
+    });
+  } finally {
+    instancesTest.setNativeMcpClearClockForTests(undefined);
+  }
+});
+
+test("#911 Windows: a deduplicated same-UUID root naming the same transcript keeps the witness", async () => {
+  await withWitnessRow("witness-same-path", async (_harness, row) => {
+    await pinnedStartup(row);
+    row.dedupSameStart = true;
+    row.start(UUID_B, "compact");
+    await settle();
+    assert.equal(row.io.captureStarted, 1, "the deduplicated root neither dropped nor re-captured the witness");
+    await assertForkPromoted(row, UUID_D, "the unchanged witness still proves a fork");
+  });
+});
+
+test("#911 Windows: an identity loss clears pending forks; their deferred proofs never promote after recovery", async () => {
+  await withWitnessRow("witness-loss-fork", async (_harness, row) => {
+    await pinnedStartup(row);
+    row.start(UUID_D, "fork"); // No continuation record yet: the fork is pending.
+    await until(() => row.io.reads > 0, "the pending fork read its proof");
+    row.lose();
+    row.recover(UUID_B);
+    row.io.continued.add(`${UUID_B}>${UUID_D}`);
+    const reads = row.io.reads;
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+    assert.ok(row.io.reads <= reads + 1, "the cleared fork stopped reading");
+    assert.equal(row.current(), UUID_B, "a fork pending across the loss never becomes current");
+    await assertForkPromoted(row, UUID_E, "a fresh fork after recovery is followed");
+  });
+});
+
+test("#911 Windows: a proof answering across an identity loss and recovery is refused after the proof", async () => {
+  await withWitnessRow("witness-loss-read", async (_harness, row) => {
+    await pinnedStartup(row);
+    row.io.holdReads = true;
+    row.io.continued.add(`${UUID_B}>${UUID_D}`);
+    row.start(UUID_D, "fork");
+    await until(() => row.io.reads === 1, "the fork's proof is in flight");
+    row.lose();
+    row.recover(UUID_B);
+    row.io.holdReads = false;
+    row.io.releaseReads();
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    assert.equal(row.current(), UUID_B, "the predecessor changed during the proof, so it promotes nothing");
+    await assertForkPromoted(row, UUID_E, "positive control: a proof spanning no loss promotes");
+  });
+});
+
+test("#911 Windows: an in-flight witness capture completing after an identity loss and recovery pins nothing", async () => {
+  await withWitnessRow("witness-loss-capture", async (_harness, row) => {
+    row.io.proofMode = "hold";
+    row.start(UUID_B, "startup");
+    await until(() => row.io.proves === 1, "the startup capture is in flight");
+    row.lose();
+    row.recover(UUID_B);
+    row.io.proofMode = "ok";
+    row.io.releaseProofs();
+    await settle();
+    await settle();
+    assert.equal(row.io.pinned, 0, "the stale capture never pinned");
+    await assertForkRefused(row, UUID_D, "a fork while the witness is unpinned");
+    row.pre(UUID_B, "toolu_recapture");
+    await until(() => row.io.pinned === 1, "an admitted root dispatch re-captured the witness");
+    await assertForkPromoted(row, UUID_E, "a fresh successor follows the re-captured witness");
+  });
+});
+
+test("#911 Windows: a fork needs the exact live predecessor, and a same-UUID fork never takes the shortcut", async () => {
+  await withWitnessRow("witness-predecessor", async (_harness, row) => {
+    await pinnedStartup(row);
+    const before = row.seen.length;
+    row.start(UUID_B, "fork");
+    row.start(UUID_B.toUpperCase(), "fork");
+    await settle();
+    assert.equal(row.seen.length, before, "a same-UUID fork, in either hex case, never reached the observer");
+    assert.equal(row.io.reads, 0, "a case variant of the predecessor is refused at screening, never proved");
+    assert.equal(row.current(), UUID_B);
+    row.lose();
+    await assertForkRefused(row, UUID_D, "a fork while the predecessor's identity is lost");
+    row.recover(UUID_B);
+    await assertForkPromoted(row, UUID_D, "the same successor after recovery, with its predecessor live");
+  });
+});
+
+test("#911 Windows: only a positively admitted root dispatch retries the capture; a stale Stop never does", async () => {
+  await withWitnessRow("witness-retry", async (_harness, row) => {
+    row.io.proofMode = "fail";
+    row.start(UUID_B, "startup");
+    await until(() => row.io.captureStarted === 1 && row.io.proves === 1, "the startup capture ran");
+    await settle();
+    assert.equal(row.io.pinned, 0);
+    row.io.proofMode = "ok";
+    row.stop(UUID_B);
+    row.acceptTool = false;
+    row.pre(UUID_B, "toolu_refused");
+    await settle();
+    assert.equal(row.io.captureStarted, 1, "neither a stale Stop nor a refused tool hook re-armed the capture");
+    row.acceptTool = true;
+    row.pre(UUID_B, "toolu_admitted");
+    await until(() => row.io.pinned === 1, "the admitted root tool dispatch re-captured the witness");
+    assert.equal(row.io.captureStarted, 2);
+    await assertForkPromoted(row, UUID_E, "the re-captured witness proves a fresh fork");
+  });
+});
+
+test("#911 Windows: a successor seen while unpinned stays refused after a fresh pin; a fresh UUID is followed", async () => {
+  await withWitnessRow("witness-replay", async (_harness, row) => {
+    row.io.proofMode = "fail";
+    row.start(UUID_B, "startup");
+    await until(() => row.io.proves === 1, "the startup capture ran");
+    await settle();
+    await assertForkRefused(row, UUID_D, "a fork while unpinned");
+    row.io.proofMode = "ok";
+    row.pre(UUID_B, "toolu_pin");
+    await until(() => row.io.pinned === 1, "a fresh pin");
+    await assertForkRefused(row, UUID_D, "the same successor replayed after the fresh pin");
+    await assertForkRefused(row, UUID_D.toUpperCase(), "a case variant of the same successor after the fresh pin");
+    await assertForkPromoted(row, UUID_E, "a fresh successor UUID after the pin");
+  });
+});
+
+for (const { refusals, full } of [{ refusals: 63, full: false }, { refusals: 64, full: true }]) {
+  test(`#911 Windows: the non-evicting unpinned successor set after ${refusals} distinct refusals ${full ? "refuses every later fork" : "still follows a fresh one"}`, async () => {
+    await withWitnessRow("witness-bound", async (_harness, row) => {
+      row.io.proofMode = "fail";
+      row.start(UUID_B, "startup");
+      await until(() => row.io.proves === 1, "the startup capture ran");
+      await settle();
+      for (let index = 0; index < refusals; index += 1) await assertForkRefused(row, randomUUID(), `unpinned fork ${index}`);
+      row.io.proofMode = "ok";
+      row.pre(UUID_B, "toolu_pin");
+      await until(() => row.io.pinned === 1, "a fresh pin");
+      if (full) await assertForkRefused(row, UUID_E, "a fresh successor once the set holds its bound");
+      else await assertForkPromoted(row, UUID_E, "a fresh successor below the bound");
+    });
+  });
+}
+
+test("#911 Windows: a fork before any root binds never opens the first scope and stays refused after a pin", async () => {
+  await withWitnessRow("witness-first-fork", async (_harness, row) => {
+    row.io.continued.add(`${UUID_B}>${UUID_D}`);
+    row.start(UUID_D, "fork");
+    await settle();
+    assert.equal(row.current(), undefined, "an unbound lane never takes a fork as its first conversation");
+    assert.equal(row.seen.length, 0, "the observer never saw the unproved first root");
+    assert.equal(row.io.reads, 0);
+    await pinnedStartup(row);
+    await assertForkRefused(row, UUID_D, "the successor seen before any root, replayed after the pin");
+    await assertForkPromoted(row, UUID_E, "a fresh successor follows the pinned predecessor");
+  });
+});
+
+test("#911 Windows: a capture in flight when a fork arrives never pins; a later admitted capture serves only a fresh UUID", async () => {
+  await withWitnessRow("witness-fork-fence", async (_harness, row) => {
+    row.io.proofMode = "hold";
+    row.start(UUID_B, "startup");
+    await until(() => row.io.proves === 1, "the startup capture is in flight");
+    row.pre(UUID_B, "toolu_queued"); // A positively admitted retry, coalesced before the fork.
+    await assertForkRefused(row, UUID_D, "a fork arriving during the capture");
+    row.io.releaseProofs("ok");
+    await settle();
+    await settle();
+    assert.equal(row.io.pinned, 0, "the capture begun before the fork never pinned");
+    assert.equal(row.io.proves, 1, "the retry queued before the fork never ran after it");
+    await assertForkRefused(row, UUID_E, "a successor never seen before, after the stale capture");
+    row.io.proofMode = "ok";
+    row.pre(UUID_B, "toolu_recapture");
+    await until(() => row.io.pinned === 1, "a positively admitted dispatch captured again");
+    await assertForkRefused(row, UUID_D, "the successor that arrived during the stale capture");
+    await assertForkRefused(row, UUID_E, "the successor refused while unpinned");
+    await assertForkPromoted(row, UUID_C, "only a fresh UUID follows the new witness");
+  });
+});
+
+test("#911 Windows: a capture makes at most four proof attempts", async () => {
+  await withWitnessRow("witness-budget", async (_harness, row) => {
+    row.io.proofMode = "fail";
+    row.start(UUID_B, "startup");
+    await until(() => row.io.proves === 1, "the startup capture ran");
+    for (let index = 0; index < 6; index += 1) {
+      await settle();
+      row.pre(UUID_B, `toolu_budget_${index}`);
+      await settle();
+    }
+    assert.equal(row.io.proves, 4, "the native prover ran at most four times for an unreadable transcript");
+    assert.equal(row.io.captureStarted, 4);
+    assert.equal(row.io.pinned, 0);
+    await assertForkRefused(row, UUID_D, "a fork with no pinned witness after the budget");
+  });
+});
+
+test("#911 Windows: admitted dispatches during a running proof coalesce into one retry; unadmitted hooks queue nothing", async () => {
+  await withWitnessRow("witness-coalesce", async (_harness, row) => {
+    row.io.proofMode = "hold";
+    row.start(UUID_B, "startup");
+    await until(() => row.io.proves === 1, "the startup capture is in flight");
+    row.stop(UUID_B);
+    row.acceptTool = false;
+    row.pre(UUID_B, "toolu_unadmitted");
+    row.io.releaseProofs("fail");
+    await settle();
+    await settle();
+    assert.equal(row.io.proves, 1, "a stale Stop or refused tool hook during the proof queued no retry");
+    row.acceptTool = true;
+    row.pre(UUID_B, "toolu_first");
+    await until(() => row.io.proves === 2, "an admitted dispatch started the next attempt");
+    for (const key of ["toolu_a", "toolu_b", "toolu_c"]) row.pre(UUID_B, key);
+    await settle();
+    assert.equal(row.io.proves, 2, "admitted dispatches while a proof runs start no concurrent proof");
+    row.io.releaseProofs("fail");
+    await until(() => row.io.proves === 3, "the coalesced retry ran once");
+    row.io.releaseProofs("ok");
+    await until(() => row.io.pinned === 1, "the coalesced retry pinned the witness");
+    await settle();
+    assert.equal(row.io.proves, 3, "three admitted dispatches during one proof coalesced into one retry");
+    await assertForkPromoted(row, UUID_E, "the pinned witness proves a fresh fork");
+  });
+});
+
+test("#911 Windows: a valid proof answering after the handoff window promotes nothing and is not retried", async () => {
+  let now = 1_000_000;
+  instancesTest.setNativeMcpClearClockForTests(() => now);
+  try {
+    await withWitnessRow("witness-deadline", async (_harness, row) => {
+      await pinnedStartup(row);
+      row.io.holdReads = true;
+      row.io.continued.add(`${UUID_B}>${UUID_D}`);
+      row.start(UUID_D, "fork");
+      await until(() => row.io.reads === 1, "the fork's proof is in flight");
+      now += 5_001; // Past the five-second handoff window on the lane's clock.
+      row.io.holdReads = false;
+      row.io.releaseReads();
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      assert.equal(row.current(), UUID_B, "a late success never promotes");
+      assert.equal(row.io.reads, 1, "the expired handoff is never read again");
+      await assertForkPromoted(row, UUID_E, "positive control: a fork proved inside its own window promotes");
+    });
+  } finally {
+    instancesTest.setNativeMcpClearClockForTests(undefined);
+  }
+});
+
+test("#911 Windows, real observer: a same-UUID transcript rebind on an ordinary hook ends the witness and its in-flight proof", async () => {
+  const { io, cleanup } = installWitnessIo("win32");
+  try {
+    await withHarness("witness-real-rebound", async (harness) => {
+      const id = await createClaude(harness);
+      const handlers = harness.hookHandlers.get(id)!;
+      const tB = pathOf(harness, UUID_B);
+      const tB2 = join(harness.root, "b2.jsonl");
+      for (const file of [tB, tB2]) writeFileSync(file, "", "utf8");
+      const current = (): string | undefined => harness.manager.readNativeConversationIdentity(id)?.conversationId;
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_B, cwd: harness.workspace, source: "startup", transcript_path: tB }));
+      assert.equal(current(), UUID_B, "the real observer proved the startup");
+      await until(() => io.pinned === 1, "the startup witness pinned");
+      io.holdReads = true;
+      io.continued.add(`${UUID_B}>${UUID_D}`);
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_D, cwd: harness.workspace, source: "fork", transcript_path: pathOf(harness, UUID_D) }));
+      await until(() => io.reads === 1, "the fork's proof is in flight");
+      // A same-session root hook on another transcript: the real observer resets its scope.
+      handlers.onEvent(hook({ hook_event_name: "PreToolUse", session_id: UUID_B, cwd: harness.workspace,
+        tool_name: `mcp__${SERVER_NAME}__Echo`, tool_use_id: "toolu_on_b2", transcript_path: tB2 }));
+      io.holdReads = false;
+      io.releaseReads();
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      assert.equal(current(), UUID_B, "the proof in flight at the rebind never promotes");
+      assert.equal(io.captureStarted, 1, "the ordinary hook's path was never adopted or captured");
+      const reads = io.reads;
+      io.continued.add(`${UUID_B}>${UUID_E}`);
+      handlers.onEvent(hook({ hook_event_name: "SessionStart", session_id: UUID_E, cwd: harness.workspace, source: "fork", transcript_path: pathOf(harness, UUID_E) }));
+      await settle();
+      assert.equal(io.reads, reads, "with the old witness gone a fresh fork is refused without a read");
+      assert.equal(current(), UUID_B);
+      harness.spawned[0]?.emitExit(0);
+    }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+  } finally {
+    cleanup();
+  }
+});
+
+test("#911 POSIX: a continuity lane keeps its behavior and never consults the Windows witness", async () => {
+  await withWitnessRow("witness-posix", async (harness, row) => {
+    row.start(UUID_B, "startup");
+    assert.equal(row.current(), UUID_B);
+    const before = row.seen.length;
+    row.start(UUID_B, "fork");
+    assert.equal(row.seen.length, before + 1, "the same-UUID shortcut is unchanged off Windows");
+    row.dedupSameStart = true;
+    row.start(UUID_B, "compact", join(harness.root, "elsewhere", `${UUID_B}.jsonl`));
+    row.stop(UUID_B);
+    row.pre(UUID_B, "toolu_posix");
+    await settle();
+    assert.deepEqual([row.io.proves, row.io.reads, row.io.captureStarted, row.io.pinned], [0, 0, 0, 0]);
+  }, "linux");
 });

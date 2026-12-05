@@ -141,6 +141,13 @@
  * PowerShell 5.1) before wiring; the portable tests prove neither the
  * PowerShell script's behavior nor any live Claude build.
  *
+ * The exact-image contract itself — the binding declaration and the receipt
+ * shape — is reused by the #912 Windows daemon inventory resolver, which reads
+ * it through {@linkcode windowsExactImageRun} and
+ * {@linkcode decodeWindowsDirectVersionRunReceipt} rather than restating a
+ * second, looser one. That resolver composes no runner of its own and is not yet
+ * wired into any launch.
+ *
  * Accepted limitation (stated, not hidden): the check protects the exact local
  * executable and cwd/ancestor handles and matches the suspended child's native
  * image name to the protected file's NT path; it makes no claim of an
@@ -572,12 +579,17 @@ export function buildWindowsClaudeVersionEnvironment(source: unknown): Readonly<
   const reviewMarker = NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV.toUpperCase();
   const allowed = new Map(WINDOWS_CLAUDE_VERSION_ENV_PASSTHROUGH.map((name) => [name.toUpperCase(), name] as const));
   const picked = new Map<string, string>();
-  for (const [key, value] of Object.entries(source as Record<string, unknown>)) {
-    if (value === undefined) continue;
+  const values = source as Record<string, unknown>;
+  // Names are enumerated before any value is read: a credential or hook secret is
+  // never extracted merely to discover that its name is not on the allowlist, and
+  // the two refused markers are refused on their name alone.
+  for (const key of Object.keys(values)) {
     const upper = key.toUpperCase();
     if (upper === marker || upper === reviewMarker) return null;
     const canonical = allowed.get(upper);
     if (canonical === undefined) continue;
+    const value = values[key];
+    if (value === undefined) continue;
     if (typeof value !== "string" || LONE_SURROGATE.test(value)) return null;
     const previous = picked.get(canonical);
     if (previous !== undefined && previous !== value) return null;
@@ -767,8 +779,13 @@ const TEARDOWN_FACTS: ReadonlySet<string> = new Set(["witnessed-empty", "unprove
  * A frozen snapshot of a strictly shaped receipt, or `null` when its shape is
  * unknown or reading it throws. Every field is read exactly once, so the
  * validated values are the values used.
+ *
+ * Exported because the receipt is the shared exact-image contract: any other
+ * caller of a `WindowsExactImageVersionRunner` (the #912 Windows daemon
+ * inventory resolver) must validate a runner's answer with this same shape,
+ * never a looser copy of it.
  */
-function decodeReceipt(receipt: unknown): WindowsDirectVersionRunReceipt | null {
+export function decodeWindowsDirectVersionRunReceipt(receipt: unknown): WindowsDirectVersionRunReceipt | null {
   try {
     if (receipt === null || typeof receipt !== "object") return null;
     const value = receipt as Record<string, unknown>;
@@ -827,7 +844,7 @@ function receiptWithin(work: Promise<unknown>, at: number, now: () => number): P
         let decoded: WindowsDirectVersionRunReceipt | null = null;
         try {
           if (now() <= at) {
-            decoded = decodeReceipt(value);
+            decoded = decodeWindowsDirectVersionRunReceipt(value);
             // Receipt reads run synchronously and the timer cannot interrupt them:
             // a snapshot whose decoding finished past the bound is not trusted.
             if (decoded !== null && now() > at) decoded = null;
@@ -842,8 +859,13 @@ function receiptWithin(work: Promise<unknown>, at: number, now: () => number): P
   });
 }
 
-/** The runner's `run` function when it declares the exact-image binding; `null` otherwise. Read once. */
-function exactImageRun(runner: unknown): WindowsExactImageVersionRunner["run"] | null {
+/**
+ * The runner's `run` function when it declares the exact-image binding; `null`
+ * otherwise. Read once. Exported for the same reason as
+ * {@linkcode decodeWindowsDirectVersionRunReceipt}: the binding declaration is
+ * part of the exact-image contract, not a detail of this probe.
+ */
+export function windowsExactImageRun(runner: unknown): WindowsExactImageVersionRunner["run"] | null {
   try {
     if (runner === null || typeof runner !== "object") return null;
     const { binding, run } = runner as WindowsExactImageVersionRunner;
@@ -895,7 +917,7 @@ async function probe(request: WindowsClaudeVersionProbeRequest, state: { started
     return refusedBeforeStart("invalid-request");
   }
   // No exact-image, no-fallback runner: nothing may be started, so nothing is checked either.
-  const run = exactImageRun(deps.runner);
+  const run = windowsExactImageRun(deps.runner);
   if (run === null) return refusedBeforeStart("runner-unavailable");
 
   const filePath = file;

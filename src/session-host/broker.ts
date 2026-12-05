@@ -252,6 +252,7 @@ import {
   encodeNativeHookFrame,
   isValidNativeHookInstanceId,
   readNativeHookClaudeInboxAttachment,
+  readNativeHookWindowsClaudeDaemonAttachment,
   type ClaudeStatusLineObservation,
   type DecodedNativeHookFrame,
   type NativeHookAckFrame,
@@ -265,6 +266,10 @@ import {
   selectClaudeInboxAnnouncement,
   type ClaudeInboxAnnouncementCandidate,
 } from "./native-claude-inbox-announcement";
+import {
+  selectWindowsClaudeDaemonInboxAnnouncement,
+  type WindowsClaudeDaemonInboxAnnouncementCandidate,
+} from "./native-windows-claude-daemon-inbox-announcement";
 import {
   MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION,
   MAX_NATIVE_MCP_REQUEST_FRAME_BYTES,
@@ -463,6 +468,28 @@ export interface NativeHookSourceHandlers {
    * throwing consumer is contained.
    */
   onClaudeInboxAnnouncement?: (candidate: ClaudeInboxAnnouncementCandidate) => void;
+  /**
+   * #911/#912, optional trusted owner callback: the opaque native Windows
+   * Claude protected daemon inbox announcement candidate for one authenticated
+   * Claude root `SessionStart` whose relay attached a valid Windows daemon
+   * announcement. Providing this callback is the registration's explicit opt-in
+   * to that family: without it nothing in this lane changes, and a candidate of
+   * one family is never delivered to the other's callback. It is invoked only
+   * after this exact registration authenticated the frame, only for a `claude`
+   * source on a Windows host, only after `onEvent` already received the ordinary
+   * event, and never when the registration was released meanwhile. It is read and
+   * validated once at registration; replacing it on the handlers object later has
+   * no effect, and the candidate is selected from the authenticated frame, not
+   * from the event object `onEvent` received. The candidate never enters
+   * `onEvent`, status, results, or logs; only the owner's own
+   * `readWindowsClaudeDaemonInboxAnnouncement` reveals its values, and this
+   * callback grants no send capability, ownership, or approval. An absent,
+   * invalid, or oversized announcement simply yields no call, never a lost event.
+   * A throwing consumer is contained.
+   */
+  onWindowsClaudeDaemonInboxAnnouncement?: (
+    candidate: WindowsClaudeDaemonInboxAnnouncementCandidate,
+  ) => void;
 }
 
 /**
@@ -895,6 +922,15 @@ interface NativeHookSourceRecord {
    * later change to the caller's handlers object cannot redirect a candidate.
    */
   readonly claudeInboxAnnouncementOwner: ((candidate: ClaudeInboxAnnouncementCandidate) => void) | undefined;
+  /**
+   * #911/#912: the optional Windows daemon inbox announcement owner, read and
+   * validated exactly once at registration like the #682 owner beside it. It is
+   * the registration's only opt-in to that family, and delivery dispatches only
+   * to this stored function, so a later change to the caller's handlers object
+   * cannot redirect a candidate.
+   */
+  readonly windowsClaudeDaemonInboxAnnouncementOwner:
+    ((candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) => void) | undefined;
   /** Active one-shot deliveries counted until their acknowledgement closes. */
   activeDeliveries: number;
   activeStatusLineDeliveries: number;
@@ -1663,9 +1699,16 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     // Read once: the validated function is what the record keeps and dispatches to.
     const claudeInboxAnnouncementOwner: unknown = handlers.onClaudeInboxAnnouncement;
+    const windowsClaudeDaemonInboxAnnouncementOwner: unknown = handlers.onWindowsClaudeDaemonInboxAnnouncement;
     const claudeStatusLineOwner = handlers.onClaudeStatusLine;
     if (claudeInboxAnnouncementOwner !== undefined && typeof claudeInboxAnnouncementOwner !== "function") {
       throw new Error("pi-review-gate: the native hook source inbox announcement callback must be a function when provided");
+    }
+    if (windowsClaudeDaemonInboxAnnouncementOwner !== undefined
+      && typeof windowsClaudeDaemonInboxAnnouncementOwner !== "function") {
+      throw new Error(
+        "pi-review-gate: the native hook source Windows daemon inbox announcement callback must be a function when provided",
+      );
     }
     if (!isNativeCliBackend(backend)) {
       throw new Error("pi-review-gate: the native hook source backend must be claude or codex");
@@ -1697,6 +1740,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       ...(backend === "claude" && typeof claudeStatusLineOwner === "function" ? { claudeStatusLineOwner } : {}),
       claudeInboxAnnouncementOwner: claudeInboxAnnouncementOwner as
         | ((candidate: ClaudeInboxAnnouncementCandidate) => void)
+        | undefined,
+      windowsClaudeDaemonInboxAnnouncementOwner: windowsClaudeDaemonInboxAnnouncementOwner as
+        | ((candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) => void)
         | undefined,
       activeDeliveries: 0,
       activeStatusLineDeliveries: 0,
@@ -2918,6 +2964,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // Contained: a throwing consumer never crashes the native process or the broker.
     }
     if (decoded.kind === "event") this.#deliverClaudeInboxAnnouncement(record, decoded);
+    if (decoded.kind === "event") this.#deliverWindowsClaudeDaemonInboxAnnouncement(record, decoded);
     // The callback is never invoked twice on this connection. A release inside
     // the callback may already have destroyed the socket, in which case the ACK
     // is simply skipped.
@@ -2957,6 +3004,50 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // A `void`-typed callback may still be async. Observe its return value
       // without awaiting it so a rejection is discarded silently: it can neither
       // delay the ACK nor surface as an unhandled rejection or diagnostic.
+      const returned: unknown = deliverAnnouncement(candidate);
+      void Promise.resolve(returned).catch(() => undefined);
+    } catch {
+      // Contained: the ordinary event and fixed ACK are unaffected.
+    }
+  }
+
+  /**
+   * #911/#912: for one already-authenticated event frame, rebuilds the opaque
+   * Windows daemon inbox candidate from its shape-checked attachment with the
+   * Windows announcement helper's own selection (Claude backend of THIS
+   * registration, root `SessionStart`, canonical lowercase conversation id,
+   * a `win32` host, the proven `\\.\pipe\LOCAL\` endpoint grammar, and the
+   * bounded opaque hook token) and hands it to the owner callback stored at
+   * registration — that registration's only opt-in to this family. Selection
+   * reads the broker-owned authenticated `decoded.frame`, never the
+   * `decoded.event` object `onEvent` received and may have mutated, and it is a
+   * separate accessor and candidate type from #682: a frame carrying one
+   * attachment never produces the other family's candidate. Anything that does
+   * not validate, a non-Windows host, no stored owner, or a release during
+   * `onEvent` yields no call. Nothing is logged, retried, sent, or reported on
+   * any other path, and no ownership or send capability follows from a call.
+   */
+  #deliverWindowsClaudeDaemonInboxAnnouncement(
+    record: NativeHookSourceRecord,
+    decoded: Extract<DecodedNativeHookFrame, { kind: "event" }>,
+  ): void {
+    const deliverAnnouncement = record.windowsClaudeDaemonInboxAnnouncementOwner;
+    if (record.released || record.backend !== "claude" || typeof deliverAnnouncement !== "function") return;
+    let candidate: WindowsClaudeDaemonInboxAnnouncementCandidate | undefined;
+    try {
+      const attachment = readNativeHookWindowsClaudeDaemonAttachment(decoded);
+      if (attachment === undefined) return;
+      candidate = selectWindowsClaudeDaemonInboxAnnouncement(record.backend, decoded.frame, {
+        [CLAUDE_INBOX_SOCKET_ENV]: attachment.endpoint,
+        [CLAUDE_INBOX_TOKEN_ENV]: attachment.hook_token,
+      });
+    } catch {
+      return;
+    }
+    if (candidate === undefined) return;
+    try {
+      // A `void`-typed callback may still be async: a rejection is discarded
+      // silently so it can neither delay the ACK nor become a diagnostic.
       const returned: unknown = deliverAnnouncement(candidate);
       void Promise.resolve(returned).catch(() => undefined);
     } catch {

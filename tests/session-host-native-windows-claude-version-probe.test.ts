@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+
+// The #912 Windows daemon inventory cases are registered here so they run under
+// this suite's existing Windows coverage classification; see that module.
+import "./session-host-native-claude-daemon-inventory-cases";
 
 import { CLAUDE_INBOX_MIN_CLI_VERSION } from "../src/session-host/native-claude-inbox-delivery";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-hook-protocol";
@@ -920,14 +924,16 @@ test("composition: only the launcher and host composition use it, closed surface
     "WINDOWS_CLAUDE_VERSION_ROUTE",
     "buildWindowsClaudeVersionEnvironment",
     "classifyWindowsNativeExecutable",
+    "decodeWindowsDirectVersionRunReceipt",
     "probeWindowsClaudeInboxCompatibility",
     "probeWindowsClaudeVersion",
     "windowsClaudeTargetAncestors",
+    "windowsExactImageRun",
     "windowsImageOf",
   ]);
   assert.equal(WINDOWS_CLAUDE_VERSION_PROBE_TIMEOUT_MS, 5_000);
   assert.equal(WINDOWS_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES, 4 * 1024);
-  const text = readFileSync(MODULE_SOURCE_PATH, "utf8");
+  const text = readFileSync(MODULE_SOURCE_PATH, "utf8").replace(/\r\n/gu, "\n");
   assert.ok(text.includes("## Production composition"));
   assert.ok(text.includes("The runner was observed on real Windows (stock\n * PowerShell 5.1) before wiring"));
   assert.doesNotMatch(text, /INACTIVE|no product path/u);
@@ -942,16 +948,43 @@ test("composition: only the launcher and host composition use it, closed surface
   assert.doesNotMatch(code, /native-windows-claude-version-runner/u);
   // #682: the runner, the native CLI launcher, and the host composition import the
   // probe; only the host composition builds the runner. No other product path.
+  // #912 adds one declared consumer: the Windows daemon inventory foundation,
+  // which reuses this module's exact-image contract (the runner binding check and
+  // the receipt shape) instead of restating a second, looser one. It is not
+  // composed anywhere: nothing builds its runner, so it starts nothing.
+  const inventoryPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-daemon-inventory.ts");
+  assert.ok(existsSync(inventoryPath), "the declared #912 inventory consumer exists");
   const runnerPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-version-runner.ts");
   const launcherPath = join(PROJECT_ROOT, "src", "session-host", "native-cli-launch.ts");
   const compositionPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-host-composition.ts");
+  // #912 prerequisite: the inert held-context runner and its contract reuse this
+  // module's allowlist, path admission, and types; the runner also reuses the
+  // version runner's helper environment and spawn options. Neither composes the
+  // version runner, declares its binding, or is imported by any product module.
+  const heldContractPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-held-context-contract.ts");
+  const heldRunnerPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-held-context-runner.ts");
+  // #912: the inventory's neutral shape module (bounds, path admission, and
+  // configuration binding, moved unchanged) reuses the probe's allowlist builder.
+  const inventoryShapePath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-daemon-inventory-shape.ts");
+  assert.ok(existsSync(inventoryShapePath), "the declared #912 inventory shape module exists");
+  // #911/#912: the inert borrowed-inbox callback adapter freezes this module's
+  // allowlist plus the version runner's helper environment once at mint. It never
+  // composes the version runner or declares its binding, and no product module imports it.
+  const borrowedSenderPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-inbox-borrowed-sender.ts");
+  for (const path of [heldContractPath, heldRunnerPath, borrowedSenderPath]) {
+    assert.ok(existsSync(path), "the declared #912 held-context consumer exists");
+    const held = readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//gu, "");
+    assert.doesNotMatch(held, /createWindowsClaudeVersionRunner|exact-image-no-fallback|windowsExactImageRun/u,
+      "the held-context modules never compose, declare, or accept the version-only binding");
+  }
   for (const file of listTs(join(PROJECT_ROOT, "src"))) {
     if (file === MODULE_SOURCE_PATH || file === runnerPath) continue;
     const source = readFileSync(file, "utf8");
-    if (file !== launcherPath && file !== compositionPath) {
+    if (file !== launcherPath && file !== compositionPath && file !== inventoryPath && file !== heldContractPath && file !== heldRunnerPath
+      && file !== inventoryShapePath && file !== borrowedSenderPath) {
       assert.ok(!source.includes("native-windows-claude-version-probe"), `${file} must not import the probe`);
     }
-    if (file !== compositionPath) {
+    if (file !== compositionPath && file !== heldRunnerPath && file !== borrowedSenderPath) {
       assert.ok(!source.includes("native-windows-claude-version-runner"), `${file} must not import the runner`);
     }
   }

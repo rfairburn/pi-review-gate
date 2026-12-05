@@ -371,6 +371,9 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       // #682: the same version for this relay generation before any root is
       // bound; discovery metadata only, never a call or delivery proof.
       discoveryBackendVersion: () => this.#facts.discoveryBackendVersion(),
+      // #911: the same retained binder's server input fence for this relay
+      // generation's bound root; never published.
+      callbackServerInput: () => this.#facts.callbackServerInput(),
     });
     this.#abortSignal = signal;
 

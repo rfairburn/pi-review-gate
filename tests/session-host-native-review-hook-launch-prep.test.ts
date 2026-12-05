@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -9,6 +9,8 @@ import test, { type TestContext } from "node:test";
 import { normalizeConfig } from "../src/config";
 import { RUNTIME_ROLE_ENV } from "../src/session-host/launch";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_ARG } from "../src/session-host/native-claude-attach-route-carrier";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "../src/session-host/native-claude-attach-routing-store";
 import { createNativeCliLauncher, scanNativeArgPositions } from "../src/session-host/native-cli-launch";
 import { MAX_NATIVE_CLI_ARGS } from "../src/session-host/session-backend";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
@@ -38,13 +40,22 @@ import {
   type NativeReviewHookLaunchOutcome,
   type NativeReviewHookLaunchPreparationInput,
 } from "../src/session-host/native-review-hook-launch-prep";
+import { nativeReviewLaunchArtifactEnvelope } from "../src/session-host/native-review-hook-launch-prep";
+import {
+  WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX,
+  WINDOWS_LAUNCH_ARTIFACT_RELEASE_BLOCKER,
+  validateWindowsLaunchArtifactEnvelope,
+  verifyWindowsLaunchArtifactProof,
+} from "../src/session-host/native-windows-launch-artifact-lease";
 
 /**
  * Per-launch preparation of the BLOCKING native review hook (#736 slice 3b).
  * Everything here is synthetic: no provider CLI is ever executed, no provider
  * configuration, trust record, or credential is read or written, and no artifact
  * is created inside this repository — every fixture and every staged artifact
- * lives under the system temporary directory.
+ * lives under the system temporary directory, except the native Windows
+ * protected-staging cases, which own one uniquely named tree directly under
+ * LOCALAPPDATA (see `protectedReviewTree`).
  */
 
 const INSTANCE_ID = "3f2a1b90-7c6d-4e5f-8a9b-0c1d2e3f4a5b";
@@ -280,6 +291,92 @@ test("a Claude review launch stages one review-only plugin dir and adds exactly 
     assert.ok(!existsSync(root as string));
     assert.deepEqual(await outcome.lease.cleanup(), cleanup, "cleanup is idempotent");
   });
+});
+
+/**
+ * #912: the store's own seed spelling, used as a marked Windows launch's
+ * pointer. Nothing here opens it: the carrier validates the string, and the
+ * store's seed-bound reader in the child owns the file.
+ */
+const WINDOWS_ROUTE_SEED
+  = `C:\\Users\\op\\AppData\\Local\\pi-review-gate\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+
+test("#912 a marked Claude review launch carries the locator in every handler and stages no inline credential", async () => {
+  await fixture(async (_root, bin) => {
+    const relay = await relayEntryIn(bin);
+    const outcome = prepared(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+      platform: "win32",
+      entrypoints: { nodeExecutable: process.execPath, relayEntry: relay },
+      claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+    })));
+    const pluginRoot = outcome.args[1]!;
+    const events = (JSON.parse(readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")) as {
+      hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+    }).hooks;
+    for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
+      // The pointer joins the relay's own argv after the event name, so the
+      // provider hands it to the child it forks verbatim.
+      assert.deepEqual(events[event]![0]!.hooks[0]!.args,
+        [relay, event, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_SEED], event);
+    }
+    // The route is this launch's only credential source: no inline marker is
+    // serialized into the child environment, and no token appears anywhere.
+    assert.deepEqual(Object.keys(outcome.environment), [], "a marked review launch stages no inline bootstrap marker");
+    const text = `${JSON.stringify(outcome)}\n${readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")}`;
+    for (const secret of [TOKEN, INSTANCE_ID, GENERATION, SOCKET]) {
+      assert.ok(!text.includes(secret), `${secret} never enters a marked review launch`);
+    }
+    assert.deepEqual((await outcome.lease.cleanup()).preserved, []);
+  });
+});
+
+test("#912 an unusable review locator declines the lane closed, with nothing staged", async () => {
+  // A private temp namespace makes the census below this case's own, rather than
+  // a race with every other suite's staged roots.
+  await fixture(async (_root, bin) => {
+    const relay = await relayEntryIn(bin);
+    const entrypoints = { nodeExecutable: process.execPath, relayEntry: relay };
+    // The route sibling instead of the seed, a POSIX pointer on a POSIX launch,
+    // and an empty value: each declines the lane rather than emitting an unmarked
+    // handler whose only credential could be a previous host generation's.
+    const unusable: Array<{ platform?: NodeJS.Platform; claudeAttachRouteSeedPath: string }> = [
+      { claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED.replace(".seed.json", ".json") },
+      { platform: "darwin", claudeAttachRouteSeedPath: "/home/u/state/native-claude-attach-route/x.seed.json" },
+      { claudeAttachRouteSeedPath: "" },
+    ];
+    for (const overrides of unusable) {
+      const before = stagedRoots("prg-native-review-");
+      const outcome = unavailable(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+        platform: "win32", entrypoints, ...overrides,
+      })));
+      assert.equal(outcome.reason, "attach-route-locator-unusable", JSON.stringify(overrides));
+      assert.deepEqual(stagedRoots("prg-native-review-"), before ?? [], `${JSON.stringify(overrides)}: a refusal stages nothing`);
+    }
+    // A pointer for an owned Codex launch is refused too: this lane's Codex
+    // review shim is one host-stable file shared by launches, so a per-launch
+    // pointer in it would misattribute one launch's route to another.
+    const beforeCodex = stagedRoots("prg-native-review-");
+    const codex = unavailable(await prepareNativeReviewHookLaunch({
+      ...ownedCodexInput(await codexHookDir(_root), relay),
+      platform: "win32",
+      claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+    }));
+    assert.equal(codex.reason, "attach-route-locator-unusable");
+    assert.deepEqual(stagedRoots("prg-native-review-"), beforeCodex ?? [], "a refused Codex pointer stages nothing");
+    // With no locator, this lane is exactly what it was: one marker in the child
+    // environment and an argv that names only the relay and the event.
+    const ordinary = prepared(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+      platform: "win32", entrypoints,
+    })));
+    assert.ok(ordinary.environment[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV] !== undefined, "an unmarked launch keeps its marker");
+    const events = (JSON.parse(readFileSync(join(ordinary.args[1]!, "hooks", "hooks.json"), "utf8")) as {
+      hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+    }).hooks;
+    for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
+      assert.deepEqual(events[event]![0]!.hooks[0]!.args, [relay, event], "an unmarked handler argv gains nothing");
+    }
+    assert.deepEqual((await ordinary.lease.cleanup()).preserved, []);
+  }, { isolateTempNamespace: true });
 });
 
 test("staged review artifacts are private, and cleanup removes only its own inodes", {
@@ -1180,4 +1277,448 @@ test("a temp directory carrying a sandbox-style inheritable write grant still pr
     assert.deepEqual(readdirSync(namespace).filter((entry) => entry.startsWith("prg-native-review-")), [],
       "owned, nonrecursive cleanup removed the staged root");
   }, { isolateTempNamespace: true, tempNamespaceViaUserProfile: true });
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in Windows protected staging through the launch-artifact lease. The
+// structural cases run everywhere and stage nothing; the native cases run only
+// on a real Windows host, against a uniquely named private tree this test
+// creates directly under LOCALAPPDATA through the production protected creator,
+// and remove exactly that tree, by recorded identity. The review plugin's real
+// rendered bytes fit the review lane's closed schema with both held hooks'
+// fixed timeout intact (see the first case).
+// ---------------------------------------------------------------------------
+
+const PROTECTED_ROOT = "C:\\PrgSynthetic\\state";
+const PROTECTED_SEED = `${PROTECTED_ROOT}\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+const PROTECTED_ENTRYPOINTS = {
+  nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+  relayEntry: "C:\\prg\\dist\\src\\session-host\\native-review-hook-relay.js",
+};
+
+type ReviewHooksDocument = { hooks: Record<string, { hooks: Record<string, unknown>[] }[]> };
+
+test("protected staging: the real marked review plugin bytes fit the review lane's schema with both held timeouts intact", () => {
+  const routeArgv = [NATIVE_CLAUDE_ATTACH_ROUTE_ARG, PROTECTED_SEED];
+  const envelope = nativeReviewLaunchArtifactEnvelope(PROTECTED_ENTRYPOINTS, routeArgv);
+  assert.equal(envelope.kind, "claude-plugin");
+  if (envelope.kind !== "claude-plugin") throw new Error("unreachable");
+  assert.equal(envelope.name, "claude-review-plugin");
+  // The exact rendered bytes are admitted on the review lane, unmodified: the
+  // held Stop and UserPromptSubmit handlers keep the one fixed review timeout.
+  assert.deepEqual(validateWindowsLaunchArtifactEnvelope("native-review-hook", envelope), { ok: true, kind: "claude-plugin" });
+  const document = JSON.parse(envelope.hooks) as ReviewHooksDocument;
+  const timeouts = Object.fromEntries(Object.entries(document.hooks).map(([event, groups]) => [event, groups[0]!.hooks[0]!.timeout]));
+  assert.deepEqual(timeouts, {
+    Stop: NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
+    UserPromptSubmit: NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
+    PostToolUse: CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS,
+    PostToolUseFailure: CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS,
+  });
+  assert.equal(NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS, 3600, "the protocol constant itself is unchanged");
+  assert.ok(CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS <= 600, "the post-tool hooks already fit the generic ceiling");
+  for (const groups of Object.values(document.hooks)) {
+    assert.deepEqual((groups[0]!.hooks[0]!.args as string[]).slice(-2), routeArgv, "every handler stays marked");
+  }
+
+  /** The same real document with one edit applied, re-validated on a lane. */
+  const variant = (edit: (hooks: ReviewHooksDocument["hooks"]) => void, lane: unknown = "native-review-hook"): string => {
+    const copy = JSON.parse(envelope.hooks) as ReviewHooksDocument;
+    edit(copy.hooks);
+    const result = validateWindowsLaunchArtifactEnvelope(lane, { ...envelope, hooks: `${JSON.stringify(copy)}\n` });
+    return result.ok ? `ok:${result.kind}` : result.reason;
+  };
+  const handlerOf = (hooks: ReviewHooksDocument["hooks"], event: string): Record<string, unknown> => hooks[event]![0]!.hooks[0]!;
+  // Event swaps: the post-tool handlers carrying the hold refuse, and so does
+  // the held handler moved under any event that is not one of the two.
+  assert.equal(variant((hooks) => {
+    [hooks.Stop, hooks.PostToolUse] = [hooks.PostToolUse!, hooks.Stop!];
+  }), "content-invalid", "Stop and PostToolUse swapped");
+  assert.equal(variant((hooks) => {
+    [hooks.UserPromptSubmit, hooks.PostToolUseFailure] = [hooks.PostToolUseFailure!, hooks.UserPromptSubmit!];
+  }), "content-invalid", "UserPromptSubmit and PostToolUseFailure swapped");
+  for (const event of ["PostToolUse", "PostToolUseFailure"]) {
+    assert.equal(variant((hooks) => { handlerOf(hooks, event).timeout = NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS; }), "content-invalid", event);
+  }
+  for (const event of ["SubagentStop", "StopFailure", "SessionStart", "PreToolUse"]) {
+    assert.equal(variant((hooks) => { hooks[event] = hooks.Stop!; }), "content-invalid", `held handler under ${event}`);
+  }
+  // Swapping the two held events with each other stays admitted: both are held.
+  assert.equal(variant((hooks) => {
+    [hooks.Stop, hooks.UserPromptSubmit] = [hooks.UserPromptSubmit!, hooks.Stop!];
+  }), "ok:claude-plugin");
+  // Any other value above the generic ceiling refuses on the held events.
+  for (const event of NATIVE_REVIEW_HOOK_EVENTS) {
+    for (const timeout of [601, 3599, 3601]) {
+      assert.equal(variant((hooks) => { handlerOf(hooks, event).timeout = timeout; }), "content-invalid", `${event} ${timeout}`);
+    }
+  }
+  // Wrong lane: the observer lane admits the same plugin kind, but never the hold.
+  assert.equal(variant(() => undefined, "native-hook-observer"), "content-invalid");
+  assert.equal(variant(() => undefined, "native-mcp-config"), "kind-not-permitted");
+  assert.equal(variant(() => undefined, "native-review-hooks"), "lane-unknown");
+  // Arbitrary handlers outside the schema stay refused beside the hold.
+  assert.equal(variant((hooks) => { handlerOf(hooks, "Stop").env = { EXAMPLE: "y" }; }), "content-invalid");
+  assert.equal(variant((hooks) => { handlerOf(hooks, "Stop").type = "http"; }), "content-invalid");
+  assert.equal(variant((hooks) => { handlerOf(hooks, "UserPromptSubmit").onFailure = "block"; }), "content-invalid");
+  assert.equal(variant((hooks) => { (hooks.Stop![0] as Record<string, unknown>).matcher = "*"; }), "content-invalid");
+  assert.equal(variant((hooks) => { hooks.Notification = hooks.Stop!; }), "content-invalid");
+  assert.equal(variant((hooks) => {
+    hooks.Stop![0]!.hooks.push({ type: "prompt", prompt: "approve", timeout: NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS });
+  }), "content-invalid");
+});
+
+test("protected staging: the review envelope carries exactly the bytes the default route stages", async () => {
+  await fixture(async (_root, bin) => {
+    const relay = await relayEntryIn(bin);
+    const entrypoints = { nodeExecutable: process.execPath, relayEntry: relay };
+    const outcome = prepared(await prepareNativeReviewHookLaunch(preparationInput("claude", { entrypoints })));
+    assert.equal(outcome.windowsProtectedArtifact, undefined, "the default route holds no lease");
+    const envelope = nativeReviewLaunchArtifactEnvelope(entrypoints, []);
+    if (envelope.kind !== "claude-plugin") throw new Error("unreachable");
+    assert.equal(basename(outcome.args[1]!), envelope.name);
+    assert.equal(readFileSync(join(outcome.args[1]!, ".claude-plugin", "plugin.json"), "utf8"), envelope.manifest);
+    assert.equal(readFileSync(join(outcome.args[1]!, "hooks", "hooks.json"), "utf8"), envelope.hooks);
+    assert.deepEqual((await outcome.lease.cleanup()).preserved, []);
+  });
+});
+
+test("protected staging: a review request declines before any temp write, shim write, or lease", async (t) => {
+  await fixture(async (root, bin) => {
+    const relay = await relayEntryIn(bin);
+    const entrypoints = { nodeExecutable: process.execPath, relayEntry: relay };
+    const fs = require("node:fs") as typeof import("node:fs");
+    const rosterStore = require("../src/session-host/roster-store") as typeof import("../src/session-host/roster-store");
+    const leaseModule = require("../src/session-host/native-windows-launch-artifact-lease") as typeof import("../src/session-host/native-windows-launch-artifact-lease");
+    const createTemp = t.mock.method(fs, "mkdtempSync");
+    const createDirectory = t.mock.method(fs, "mkdirSync");
+    const createProtected = t.mock.method(rosterStore, "createSessionHostStateDirectory");
+    const openLease = t.mock.method(leaseModule, "openWindowsLaunchArtifactLease");
+    const assertNothingStaged = (what: string): void => {
+      assert.equal(createTemp.mock.callCount(), 0, `${what}: no temporary root`);
+      assert.equal(createDirectory.mock.callCount(), 0, `${what}: no directory`);
+      assert.equal(createProtected.mock.callCount(), 0, `${what}: no protected directory`);
+      assert.equal(openLease.mock.callCount(), 0, `${what}: no lease`);
+    };
+    try {
+      const cases: Array<{ name: string; input: Partial<NativeReviewHookLaunchPreparationInput> }> = [
+        { name: "POSIX descriptor", input: { platform: "darwin", windowsProtectedArtifactStateRoot: PROTECTED_ROOT } },
+        { name: "unmarked Windows launch", input: { platform: "win32", windowsProtectedArtifactStateRoot: PROTECTED_ROOT } },
+        {
+          name: "seed of another root",
+          input: {
+            platform: "win32",
+            windowsProtectedArtifactStateRoot: "C:\\PrgOther\\state",
+            claudeAttachRouteSeedPath: PROTECTED_SEED,
+          },
+        },
+      ];
+      for (const caseOf of cases) {
+        const outcome = unavailable(await prepareNativeReviewHookLaunch(preparationInput("claude", { entrypoints, ...caseOf.input })));
+        assert.equal(outcome.reason, "protected-artifact-unavailable", caseOf.name);
+        assert.equal(outcome.rollback, undefined, caseOf.name);
+        assertNothingStaged(caseOf.name);
+      }
+      // A request fully honored in shape: off Windows the host check declines it
+      // before any lease. On a real Windows host the rendered bytes now pass the
+      // schema and the real lease opener runs, so that case never targets this
+      // unowned synthetic path: it runs only inside the owned LOCALAPPDATA
+      // fixture (see the native refusal case below).
+      if (process.platform !== "win32") {
+        const shaped = unavailable(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+          entrypoints, platform: "win32", windowsProtectedArtifactStateRoot: PROTECTED_ROOT, claudeAttachRouteSeedPath: PROTECTED_SEED,
+        })));
+        assert.equal(shaped.reason, "protected-artifact-unavailable");
+        assert.equal(shaped.rollback, undefined);
+        assertNothingStaged("valid request shape off Windows");
+      }
+      // An opt-in a proxy conceals (every trap hides it) still declines: a proxy
+      // can never prove the option absent, so the default staging never runs.
+      const concealed = new Proxy(preparationInput("claude", {
+        entrypoints, platform: "win32", claudeAttachRouteSeedPath: PROTECTED_SEED, windowsProtectedArtifactStateRoot: PROTECTED_ROOT,
+      }), {
+        get: (target, key) => (key === "windowsProtectedArtifactStateRoot" ? undefined : Reflect.get(target, key)),
+        has: (target, key) => key !== "windowsProtectedArtifactStateRoot" && Reflect.has(target, key),
+        getOwnPropertyDescriptor: (target, key) =>
+          (key === "windowsProtectedArtifactStateRoot" ? undefined : Reflect.getOwnPropertyDescriptor(target, key)),
+      });
+      const hidden = unavailable(await prepareNativeReviewHookLaunch(concealed));
+      assert.equal(hidden.reason, "protected-artifact-unavailable");
+      assertNothingStaged("concealed opt-in");
+      // An ordinary input whose `env` getter erases the opt-in once read: the
+      // entry-time snapshot still sees the (unusable) root and declines.
+      const erasing = preparationInput("claude", {
+        entrypoints, platform: "win32", claudeAttachRouteSeedPath: PROTECTED_SEED, windowsProtectedArtifactStateRoot: "",
+      });
+      Object.defineProperty(erasing, "env", {
+        enumerable: true,
+        configurable: true,
+        get: () => {
+          Reflect.deleteProperty(erasing, "windowsProtectedArtifactStateRoot");
+          return {};
+        },
+      });
+      const erased = unavailable(await prepareNativeReviewHookLaunch(erasing));
+      assert.equal(erased.reason, "protected-artifact-unavailable");
+      assertNothingStaged("getter-erased opt-in");
+      // An own root and NO own seed, with an `env` getter that installs a proxy
+      // prototype supplying the matching seed after the entry-time snapshot. A
+      // late read would carry the request on to the lease, so the seed trap
+      // itself must never run.
+      let seedReads = 0;
+      const lateMark = preparationInput("claude", { entrypoints, platform: "win32", windowsProtectedArtifactStateRoot: PROTECTED_ROOT });
+      Object.defineProperty(lateMark, "env", {
+        enumerable: true,
+        configurable: true,
+        get: () => {
+          Object.setPrototypeOf(lateMark, new Proxy({}, {
+            get: (target, key) => {
+              if (key !== "claudeAttachRouteSeedPath") return Reflect.get(target, key);
+              seedReads += 1;
+              return PROTECTED_SEED;
+            },
+          }));
+          return {};
+        },
+      });
+      const late = unavailable(await prepareNativeReviewHookLaunch(lateMark));
+      assert.equal(late.reason, "protected-artifact-unavailable");
+      assert.equal(seedReads, 0, "the late proxy-prototype seed was never read");
+      assertNothingStaged("late proxy-prototype seed");
+      // An owned Codex request with the opt-in declines before the stable shim is written.
+      const directory = join(root, "codex-hook");
+      createDirectory.mock.restore();
+      await mkdir(directory);
+      const codex = unavailable(await prepareNativeReviewHookLaunch(preparationInput("codex", {
+        platform: "win32",
+        ownedCodexBackend: true,
+        scan: scanNativeArgPositions("codex", [], "codex"),
+        codexHookDirectory: directory,
+        windowsCommandQuoter: (token) => `"${token}"`,
+        entrypoints,
+        windowsProtectedArtifactStateRoot: PROTECTED_ROOT,
+      })));
+      assert.equal(codex.reason, "protected-artifact-unavailable");
+      assert.deepEqual(readdirSync(directory), [], "no shim was written");
+      assert.equal(openLease.mock.callCount(), 0);
+    } finally {
+      createTemp.mock.restore();
+      createDirectory.mock.restore();
+      createProtected.mock.restore();
+      openLease.mock.restore();
+    }
+  });
+});
+
+const NATIVE_PROTECTED_SKIP = process.platform === "win32" ? false : "the Windows launch-artifact lease requires a real Windows host";
+
+interface ProtectedReviewTree {
+  readonly tree: string;
+  readonly stateRoot: string;
+  readonly entrypoints: { readonly nodeExecutable: string; readonly relayEntry: string };
+  seedFor(stateRoot: string): string;
+}
+
+/**
+ * One disposable parent directly under LOCALAPPDATA, owned because
+ * `mkdtempSync` created it exclusively (a fresh unique name; an existing one
+ * fails), holding two synthetic entrypoint files and a protected `state`
+ * child: the lease's state root, made separately by the production protected
+ * creator and required to be `created-protected`. Teardown is registered
+ * before that child exists; it runs every registered lease cleanup first (the
+ * lease deletes nothing), then removes exactly the owned parent, only while
+ * its recorded identity still holds and never through a link. Nothing else
+ * under LOCALAPPDATA is read, swept, or touched.
+ */
+function protectedReviewTree(t: TestContext, cleanups: Array<() => Promise<unknown>>): ProtectedReviewTree {
+  const creator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
+    createPrivateStateDirectory: (target: string) => { outcome: string };
+  };
+  const localAppData = process.env.LOCALAPPDATA;
+  if (typeof localAppData !== "string" || localAppData.length === 0) throw new Error("native protected fixtures need LOCALAPPDATA");
+  const tree = mkdtempSync(join(realpathSync.native(localAppData), "prg-nrp-"));
+  const identity = lstatSync(tree, { bigint: true });
+  assert.ok(!identity.isSymbolicLink() && identity.isDirectory());
+  t.after(async () => {
+    for (const cleanup of cleanups) await cleanup();
+    const current = lstatSync(tree, { bigint: true });
+    assert.ok(!current.isSymbolicLink() && current.isDirectory() && current.dev === identity.dev && current.ino === identity.ino,
+      "the owned fixture parent is still the object this test created");
+    rmSync(tree, { recursive: true, force: false });
+    assert.equal(existsSync(tree), false, "the owned fixture parent is gone");
+  });
+  const stateRoot = join(tree, "state");
+  assert.equal(creator.createPrivateStateDirectory(stateRoot).outcome, "created-protected");
+  const nodeExecutable = join(tree, "node.exe");
+  const relayEntry = join(tree, "native-review-hook-relay.js");
+  writeFileSync(nodeExecutable, "x");
+  writeFileSync(relayEntry, "// never invoked\n");
+  return {
+    tree,
+    stateRoot,
+    entrypoints: { nodeExecutable, relayEntry },
+    seedFor: (root) => join(root, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME, "0123456789abcdef0123456789abcdef.seed.json"),
+  };
+}
+
+test("native: an honored review request stages the exact marked plugin under one lease proof, holds intact, and retains it honestly", { skip: NATIVE_PROTECTED_SKIP }, async (t) => {
+  const cleanups: Array<() => Promise<unknown>> = [];
+  const fixtureTree = protectedReviewTree(t, cleanups);
+  const { stateRoot, entrypoints } = fixtureTree;
+  const seed = fixtureTree.seedFor(stateRoot);
+  const fs = require("node:fs") as typeof import("node:fs");
+  const createTemp = t.mock.method(fs, "mkdtempSync");
+  try {
+    const outcome = prepared(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+      platform: "win32",
+      entrypoints,
+      claudeAttachRouteSeedPath: seed,
+      windowsProtectedArtifactStateRoot: stateRoot,
+    })));
+    cleanups.push(() => outcome.lease.cleanup());
+    assert.equal(createTemp.mock.callCount(), 0, "no temporary root on the protected route");
+    const held = outcome.windowsProtectedArtifact;
+    assert.ok(held !== undefined, "the prepared outcome holds the lease and its proof");
+    const leaseName = held.lease.leaseName;
+    assert.ok(leaseName.startsWith(WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX));
+    assert.equal(held.lease.lane, "native-review-hook");
+    assert.deepEqual(readdirSync(stateRoot), [leaseName], "the lease is the only thing created under the root");
+    const leaseRoot = join(stateRoot, leaseName);
+    const pluginRoot = join(leaseRoot, "claude-review-plugin");
+    assert.equal(outcome.route, "claude-plugin-dir");
+    assert.deepEqual(outcome.args, ["--plugin-dir", pluginRoot]);
+    assert.ok(Object.isFrozen(outcome.args), "the args are the proof's own frozen operand");
+    assert.equal(outcome.lease.root, leaseRoot);
+
+    // No inline credential: a marked launch carries no environment entry, and
+    // the token never reaches an argument or a staged byte.
+    assert.deepEqual(Object.keys(outcome.environment), []);
+    for (const value of [...outcome.args, JSON.stringify(outcome)]) assert.ok(!value.includes(TOKEN));
+
+    // The proof is opaque and binds exactly this lease, lane, root, and operand.
+    assert.deepEqual(Reflect.ownKeys(held.proof), []);
+    assert.ok(Object.isFrozen(held.proof));
+    const expectation = { lease: held.lease, lane: "native-review-hook" as const, stateRoot, operand: outcome.args };
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, expectation), { ok: true });
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(JSON.parse(JSON.stringify(held.proof)), expectation), { ok: false, reason: "unrecognized-proof" });
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, { ...expectation, lane: "native-hook-observer" }), { ok: false, reason: "lane-mismatch" });
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, { ...expectation, operand: ["--plugin-dir", leaseRoot] }), { ok: false, reason: "operand-mismatch" });
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, { ...expectation, operand: [`--plugin-dir=${pluginRoot}`] }), { ok: false, reason: "operand-mismatch" });
+    // Comparison failures do not poison the lease: the exact use still verifies.
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, expectation), { ok: true });
+
+    // Exactly the bytes the default route renders, marked in every handler,
+    // with both held review hooks at the protocol's unchanged fixed timeout.
+    const routeArgv = [NATIVE_CLAUDE_ATTACH_ROUTE_ARG, seed];
+    const envelope = nativeReviewLaunchArtifactEnvelope(entrypoints, routeArgv);
+    if (envelope.kind !== "claude-plugin") throw new Error("unreachable");
+    const manifestPath = join(pluginRoot, ".claude-plugin", "plugin.json");
+    const hooksPath = join(pluginRoot, "hooks", "hooks.json");
+    assert.deepEqual(readdirSync(pluginRoot).sort(), [".claude-plugin", "hooks"]);
+    assert.equal(readFileSync(manifestPath, "utf8"), envelope.manifest);
+    assert.equal(readFileSync(hooksPath, "utf8"), envelope.hooks);
+    const staged = JSON.parse(readFileSync(hooksPath, "utf8")) as ReviewHooksDocument;
+    assert.deepEqual(Object.keys(staged.hooks), ["Stop", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure"]);
+    for (const [event, groups] of Object.entries(staged.hooks)) {
+      const handler = groups[0]!.hooks[0]!;
+      assert.equal(handler.command, entrypoints.nodeExecutable, event);
+      assert.deepEqual(handler.args, [entrypoints.relayEntry, event, ...routeArgv], event);
+      assert.equal(handler.timeout, (NATIVE_REVIEW_HOOK_EVENTS as readonly string[]).includes(event)
+        ? NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS
+        : CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS, event);
+    }
+    assert.equal(staged.hooks.Stop![0]!.hooks[0]!.timeout, 3600);
+    assert.equal(staged.hooks.UserPromptSubmit![0]!.hooks[0]!.timeout, 3600);
+    for (const file of [manifestPath, hooksPath]) {
+      const text = readFileSync(file, "utf8");
+      for (const secret of [TOKEN, INSTANCE_ID, GENERATION, SOCKET]) assert.ok(!text.includes(secret), `${secret} never enters ${file}`);
+    }
+
+    // Cleanup releases the lease, deletes nothing, and says exactly that.
+    const cleanup = await outcome.lease.cleanup();
+    assert.deepEqual(cleanup.removed, []);
+    assert.deepEqual(cleanup.preserved, [
+      hooksPath,
+      manifestPath,
+      join(pluginRoot, "hooks"),
+      join(pluginRoot, ".claude-plugin"),
+      pluginRoot,
+      leaseRoot,
+    ]);
+    const receipt = cleanup.windowsProtectedArtifactReceipt;
+    assert.equal(receipt?.complete, false);
+    assert.equal(receipt?.blocker, WINDOWS_LAUNCH_ARTIFACT_RELEASE_BLOCKER);
+    assert.equal(receipt?.lane, "native-review-hook");
+    assert.ok(receipt?.entries.every((entry) => entry.state === "retained-intact"), "every retained entry is reported intact");
+    assert.ok(!JSON.stringify(receipt).includes(stateRoot), "the receipt carries no absolute path");
+    assert.ok(existsSync(hooksPath) && existsSync(manifestPath), "the retained files are still there, as reported");
+    assert.equal(await outcome.lease.cleanup(), cleanup, "cleanup is idempotent");
+    assert.deepEqual(verifyWindowsLaunchArtifactProof(held.proof, expectation), { ok: false, reason: "released" });
+  } finally {
+    createTemp.mock.restore();
+  }
+});
+
+test("native: a real protected review root refuses another root's seed and an unmarked launch without opening a lease", { skip: NATIVE_PROTECTED_SKIP }, async (t) => {
+  const cleanups: Array<() => Promise<unknown>> = [];
+  const fixtureTree = protectedReviewTree(t, cleanups);
+  const { stateRoot, entrypoints } = fixtureTree;
+  const leaseModule = require("../src/session-host/native-windows-launch-artifact-lease") as typeof import("../src/session-host/native-windows-launch-artifact-lease");
+  const openLease = t.mock.method(leaseModule, "openWindowsLaunchArtifactLease");
+  try {
+    for (const claudeAttachRouteSeedPath of [fixtureTree.seedFor(join(fixtureTree.tree, "other")), undefined]) {
+      const outcome = unavailable(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+        platform: "win32",
+        entrypoints,
+        ...(claudeAttachRouteSeedPath === undefined ? {} : { claudeAttachRouteSeedPath }),
+        windowsProtectedArtifactStateRoot: stateRoot,
+      })));
+      assert.equal(outcome.reason, "protected-artifact-unavailable");
+      assert.equal(outcome.rollback, undefined);
+    }
+    assert.equal(openLease.mock.callCount(), 0, "no lease was opened");
+    assert.deepEqual(readdirSync(stateRoot), [], "nothing was created under the root");
+  } finally {
+    openLease.mock.restore();
+  }
+});
+
+test("native: an honored-shape review request for a missing root inside the owned fixture reaches the lease, which refuses with nothing created", { skip: NATIVE_PROTECTED_SKIP }, async (t) => {
+  const cleanups: Array<() => Promise<unknown>> = [];
+  const fixtureTree = protectedReviewTree(t, cleanups);
+  const { tree, entrypoints } = fixtureTree;
+  // A never-created child of the owned parent: its own seed makes the request
+  // honored in shape, so the rendered bytes pass the schema and the REAL lease
+  // opener runs, against a path only this test owns.
+  const missingRoot = join(tree, "missing");
+  assert.equal(existsSync(missingRoot), false);
+  const treeBefore = readdirSync(tree).sort();
+  const fs = require("node:fs") as typeof import("node:fs");
+  const rosterStore = require("../src/session-host/roster-store") as typeof import("../src/session-host/roster-store");
+  const leaseModule = require("../src/session-host/native-windows-launch-artifact-lease") as typeof import("../src/session-host/native-windows-launch-artifact-lease");
+  const createTemp = t.mock.method(fs, "mkdtempSync");
+  const createProtected = t.mock.method(rosterStore, "createSessionHostStateDirectory");
+  const openLease = t.mock.method(leaseModule, "openWindowsLaunchArtifactLease");
+  try {
+    const outcome = unavailable(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+      platform: "win32",
+      entrypoints,
+      claudeAttachRouteSeedPath: fixtureTree.seedFor(missingRoot),
+      windowsProtectedArtifactStateRoot: missingRoot,
+    })));
+    assert.equal(outcome.reason, "protected-artifact-unavailable");
+    assert.equal(outcome.rollback, undefined, "no rollback: nothing was retained");
+    assert.equal(openLease.mock.callCount(), 1, "the real lease opener ran exactly once");
+    const opened = openLease.mock.calls[0]!.result as { ok: boolean; reason?: string; receipt?: unknown };
+    assert.equal(opened.ok, false, "the lease refuses the missing root");
+    assert.equal(opened.receipt, undefined, "and created nothing it would have to retain");
+    assert.equal(createProtected.mock.callCount(), 0, "no protected directory was created");
+    assert.equal(createTemp.mock.callCount(), 0, "no temporary root");
+    assert.equal(existsSync(missingRoot), false, "the missing root was never created");
+    assert.deepEqual(readdirSync(tree).sort(), treeBefore, "the owned fixture is unchanged");
+  } finally {
+    createTemp.mock.restore();
+    createProtected.mock.restore();
+    openLease.mock.restore();
+  }
 });

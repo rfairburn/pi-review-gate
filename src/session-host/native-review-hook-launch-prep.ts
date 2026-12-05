@@ -46,6 +46,29 @@
  * recursive delete or sweep of anything else ever happens. The staging
  * implementation is the observer lane's own namespace class, so the ownership,
  * identity, and cleanup rules are literally one implementation, not two.
+ *
+ * #912 Windows route carriage. A hosted Windows Claude Code fork does not hand
+ * its child the host's per-launch environment, so a launch marked for a durable
+ * attach route carries the route's private seed reference in the argv of the
+ * staged plugin's hook handler — see ./native-claude-attach-route-carrier for
+ * the rule, the validation, and the refusal semantics. Only the Claude plugin
+ * route can carry it: this lane's Codex shim is ONE host-stable file shared by
+ * every launch, so a per-launch reference written into it would hand the next
+ * launch's route to a still-live earlier one (and the owned backend, unlike a
+ * hosted provider child, inherits this host's environment anyway). A marked
+ * locator on a Codex review launch is therefore declined, never approximated.
+ *
+ * Opt-in Windows protected staging. The optional
+ * `windowsProtectedArtifactStateRoot` stages this lane's review plugin through
+ * the existing opaque Windows launch-artifact lease, with exactly the observer
+ * lane's acceptance rule and helper (./native-hook-launch-prep): a real
+ * Windows host, a Windows Claude descriptor, a marked seed locator that is
+ * exactly that state root's own store seed, and the Claude plugin route only.
+ * The plugin bytes are exactly the bytes the default route generates, and they
+ * are validated against the lease's closed schema before anything is opened.
+ * Anything that cannot be honored declines the lane with
+ * `protected-artifact-unavailable` before any temporary-directory write; there
+ * is no fallback. With no option nothing here changes.
  */
 
 import { randomUUID } from "node:crypto";
@@ -57,12 +80,23 @@ import {
   snapshotNativeEnvironment,
 } from "./launch";
 import {
+  nativeClaudeAttachRouteArgv,
+  resolveNativeClaudeAttachRouteCarrier,
+} from "./native-claude-attach-route-carrier";
+import {
   OwnedArtifactNamespace,
+  acceptWindowsProtectedArtifactRoot,
   posixQuotedToken,
+  readWindowsProtectedArtifactRequest,
+  readWindowsProtectedArtifactSeed,
+  stageWindowsProtectedLaunchArtifact,
   tomlBasicString,
+  windowsLaunchArtifactPluginEnvelope,
   type NativeHookArtifactCleanup,
   type NativeHookArtifactLease,
+  type NativeWindowsProtectedArtifact,
 } from "./native-hook-launch-prep";
+import type { WindowsLaunchArtifactEnvelope } from "./native-windows-launch-artifact-lease";
 import {
   CLAUDE_REVIEW_TOOL_EVENTS,
   CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS,
@@ -144,7 +178,25 @@ export type NativeReviewHookUnavailableReason =
    * status run — and with it this row's review registration — before spawning, so
    * a blocking review hook would have no live lane to answer it. Nothing is staged.
    */
-  | "observer-unavailable";
+  | "observer-unavailable"
+  /**
+   * This launch is marked for a durable Claude attach route, but this lane
+   * cannot carry its locator: the descriptor is not Windows, this is a Codex
+   * review launch (whose ONE stable shim is shared by every launch, so a
+   * per-launch route reference would hand one launch's route to another), or the
+   * supplied pointer is not exactly the store's own seed path. Nothing is
+   * staged, and the unmarked plugin this lane would otherwise stage is never
+   * emitted in its place: its only usable credential would be the previous host
+   * generation's bootstrap.
+   */
+  | "attach-route-locator-unusable"
+  /**
+   * Windows protected staging was explicitly requested but cannot be honored
+   * (the observer lane's rule: real Windows host, Windows Claude descriptor,
+   * exact own-root marked seed, plugin route, closed lease schema, and an
+   * issued and verified lease proof). Nothing is staged anywhere else instead.
+   */
+  | "protected-artifact-unavailable";
 
 /**
  * The caller's handle on the artifacts this preparation staged. Same ownership
@@ -170,6 +222,8 @@ export interface NativeReviewHookLaunchPrepared {
   /** The single fresh child-environment entry, keyed by this family's own marker name. */
   readonly environment: Readonly<Record<string, string>>;
   readonly lease: NativeReviewHookArtifactLease;
+  /** Present only when Windows protected staging was requested and honored. */
+  readonly windowsProtectedArtifact?: NativeWindowsProtectedArtifact;
 }
 
 /** Review hook deliberately not armed; the launch proceeds unchanged. */
@@ -177,6 +231,11 @@ export interface NativeReviewHookLaunchUnavailable {
   readonly review: "unavailable";
   readonly backend: NativeCliBackend;
   readonly reason: NativeReviewHookUnavailableReason;
+  /**
+   * Present only when a refused Windows protected staging attempt left entries
+   * behind (the lease deletes nothing): what remains, with the lease's receipt.
+   */
+  readonly rollback?: NativeHookArtifactCleanup;
 }
 
 export type NativeReviewHookLaunchOutcome =
@@ -193,6 +252,27 @@ export interface NativeReviewHookEntrypoints {
 export interface NativeReviewHookLaunchPreparationInput {
   /** Private host state parent for reusable hosted Claude launch configuration. */
   readonly claudeArtifactParent?: string;
+  /**
+   * #912: the EXACT path of this launch's private durable attach-route seed,
+   * supplied only for a hosted Claude launch the caller has marked for a durable
+   * route. Supplying it is the mark: the validated closed locator pair is then
+   * appended to the argv of every staged plugin handler, because a hosted Windows
+   * provider child does not inherit this host's per-launch environment marker
+   * (./native-claude-attach-route-carrier). Absent keeps every handler exactly as
+   * it was; a supplied locator this lane cannot carry declines the lane instead of
+   * staging a handler whose only usable credential would be a dead generation's.
+   */
+  readonly claudeAttachRouteSeedPath?: string;
+  /**
+   * Explicit opt-in: the exact canonical spelling of an existing, already
+   * protected host state root under which this launch's review plugin is staged
+   * through the Windows launch-artifact lease. Honored only under the observer
+   * lane's rule (own string data property, real Windows host, Windows Claude
+   * descriptor, `claudeAttachRouteSeedPath` exactly this root's own store seed);
+   * otherwise the lane declines with `protected-artifact-unavailable` before any
+   * temporary-directory write. Absent keeps every existing behavior unchanged.
+   */
+  readonly windowsProtectedArtifactStateRoot?: string;
   readonly backend: NativeCliBackend;
   /** Fresh bootstrap issued by the broker's native review registration for this launch. */
   readonly bootstrap: NativeReviewBootstrap;
@@ -324,6 +404,9 @@ function unavailable(
   return { review: "unavailable", backend, reason };
 }
 
+/** The empty child-environment overlay of a launch whose only credential source is its durable route. */
+const NO_ENVIRONMENT: Readonly<Record<string, string>> = Object.freeze({});
+
 /**
  * The compiled review relay entry sits beside this module in every shipped and
  * test layout, so its own directory is the only place it is looked for.
@@ -370,6 +453,7 @@ export function resolveNativeReviewHookEntrypoints(
  */
 export function nativeReviewHookEventMap(
   entrypoints: NativeReviewHookEntrypoints,
+  routeArgv: readonly string[] = [],
 ): Readonly<Record<string, readonly unknown[]>> {
   const map: Record<string, readonly unknown[]> = {};
   for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
@@ -379,7 +463,9 @@ export function nativeReviewHookEventMap(
       // The relay takes the provider event name as argv and cross-checks it
       // against the provider's own stdin document; a disagreement is a closed
       // failure there, never a guess.
-      args: [entrypoints.relayEntry, event],
+      // #912: the closed route locator follows the event, in the same exec form,
+      // so the provider hands it to the review relay verbatim.
+      args: [entrypoints.relayEntry, event, ...routeArgv],
       timeout: event === "PostToolUse" || event === "PostToolUseFailure"
         ? CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS
         : NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
@@ -405,16 +491,35 @@ const PLUGIN_DIR_NAME = "claude-review-plugin";
 function stageReviewPluginArtifacts(
   namespace: OwnedArtifactNamespace,
   entrypoints: NativeReviewHookEntrypoints,
+  routeArgv: readonly string[],
 ): string[] {
   const pluginRoot = namespace.makeDirectory(PLUGIN_DIR_NAME);
   namespace.makeDirectory(`${PLUGIN_DIR_NAME}/.claude-plugin`);
   namespace.makeDirectory(`${PLUGIN_DIR_NAME}/hooks`);
   namespace.writeFile(`${PLUGIN_DIR_NAME}/.claude-plugin/plugin.json`, nativeReviewPluginManifest());
-  namespace.writeFile(
-    `${PLUGIN_DIR_NAME}/hooks/hooks.json`,
-    `${JSON.stringify({ hooks: nativeReviewHookEventMap(entrypoints) })}\n`,
-  );
+  namespace.writeFile(`${PLUGIN_DIR_NAME}/hooks/hooks.json`, nativeReviewPluginHooks(entrypoints, routeArgv));
   return ["--plugin-dir", pluginRoot];
+}
+
+/** The ONE renderer of the plugin's `hooks/hooks.json` bytes, for both staging routes. */
+function nativeReviewPluginHooks(entrypoints: NativeReviewHookEntrypoints, routeArgv: readonly string[]): string {
+  return `${JSON.stringify({ hooks: nativeReviewHookEventMap(entrypoints, routeArgv) })}\n`;
+}
+
+/**
+ * The marked lease envelope of the review plugin: exactly the bytes the default
+ * route stages, under the same plugin directory name. Exported for focused
+ * structural tests.
+ */
+export function nativeReviewLaunchArtifactEnvelope(
+  entrypoints: NativeReviewHookEntrypoints,
+  routeArgv: readonly string[],
+): WindowsLaunchArtifactEnvelope {
+  return windowsLaunchArtifactPluginEnvelope(
+    PLUGIN_DIR_NAME,
+    nativeReviewPluginManifest(),
+    nativeReviewPluginHooks(entrypoints, routeArgv),
+  );
 }
 
 /**
@@ -435,6 +540,11 @@ function stageReviewPluginArtifacts(
 export async function prepareNativeReviewHookLaunch(
   input: NativeReviewHookLaunchPreparationInput,
 ): Promise<NativeReviewHookLaunchOutcome> {
+  // The Windows protected-staging opt-in is snapshotted FIRST, before any other
+  // caller field (a getter among them could otherwise erase it) is read. It is
+  // only acted on below, in the existing validation order.
+  const protectedRequest = readWindowsProtectedArtifactRequest(input);
+  const protectedSeed = readWindowsProtectedArtifactSeed(input, protectedRequest);
   const { backend, platform } = input;
   if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
     throw refuse(`the native review hook is prepared for macOS/Linux and Windows descriptors only; ${platform} is unsupported`);
@@ -466,6 +576,34 @@ export async function prepareNativeReviewHookLaunch(
   const roleProbe = snapshotNativeEnvironment(input.env ?? {}, platform);
   rejectAndStripInheritedHostCapabilities(roleProbe);
 
+  // #912: a launch marked for a durable Claude attach route carries that route's
+  // private seed reference in the argv of the staged plugin handler, not in the
+  // child environment a hosted Windows provider child does not inherit. Resolved
+  // before any filesystem effect. A Codex review launch is declined here rather
+  // than carried: this lane's shim is one host-stable file shared by every launch,
+  // so writing a per-launch reference into it would hand one launch's route to a
+  // different launch, and the owned backend inherits this host's environment
+  // anyway.
+  const carrier = resolveNativeClaudeAttachRouteCarrier({
+    platform,
+    // A protected request uses only its entry-time own seed; legacy calls keep
+    // the existing read, so their marked-argv diagnostics do not change.
+    attachRouteSeedPath: protectedRequest.requested ? protectedSeed : input.claudeAttachRouteSeedPath,
+  });
+  if (carrier.carrier === "refused" || (carrier.carrier === "ready" && backend === "codex")) {
+    return unavailable(backend, "attach-route-locator-unusable");
+  }
+  const routeArgv = nativeClaudeAttachRouteArgv(carrier);
+
+  // Explicit Windows protected staging, under the observer lane's own rule:
+  // decided before any filesystem effect (the Codex shim write included), and a
+  // request that cannot be honored declines the lane with no fallback.
+  // The request is the entry-time snapshot, never a fresh read.
+  const protectedStateRoot = acceptWindowsProtectedArtifactRoot(protectedRequest, platform, backend, carrier);
+  if (protectedRequest.requested && protectedStateRoot === undefined) {
+    return unavailable(backend, "protected-artifact-unavailable");
+  }
+
   let encodedBootstrap: string;
   try {
     encodedBootstrap = encodeNativeReviewBootstrapEnv(bootstrap);
@@ -478,12 +616,41 @@ export async function prepareNativeReviewHookLaunch(
 
   // The fresh marker is this family's own single entry; the secret never enters
   // provider command text or an artifact.
-  const environment: Readonly<Record<string, string>> = {
-    [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodedBootstrap,
-  };
+  // A launch MARKED for a durable route gets no inline marker at all: the
+  // route's review bootstrap is this lane's only credential source, so no token
+  // is serialized into a child environment the marked launch must not use.
+  const environment: Readonly<Record<string, string>> = carrier.carrier === "ready"
+    ? NO_ENVIRONMENT
+    : { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodedBootstrap };
 
   if (backend === "codex") {
     return prepareCodexReviewHook(input, entrypoints, environment);
+  }
+
+  if (protectedStateRoot !== undefined) {
+    // The same plugin bytes, staged only under one exact lease proof; the flags
+    // are the proof's own operand. Content the lease's closed schema does not
+    // admit is refused before the lease is even opened.
+    const staged = stageWindowsProtectedLaunchArtifact(
+      protectedStateRoot,
+      "native-review-hook",
+      nativeReviewLaunchArtifactEnvelope(entrypoints, routeArgv),
+    );
+    if (!staged.ok) {
+      return {
+        ...unavailable(backend, "protected-artifact-unavailable"),
+        ...(staged.rollback === undefined ? {} : { rollback: staged.rollback }),
+      };
+    }
+    return {
+      review: "prepared",
+      backend,
+      route: "claude-plugin-dir",
+      args: staged.args,
+      environment,
+      lease: staged.lease,
+      windowsProtectedArtifact: staged.artifact,
+    };
   }
 
   let namespace: OwnedArtifactNamespace | undefined;
@@ -494,7 +661,7 @@ export async function prepareNativeReviewHookLaunch(
     // below answers `unavailable`.
     namespace = OwnedArtifactNamespace.create("prg-native-review-", true,
       input.backend === "claude" && input.platform !== "win32" ? input.claudeArtifactParent : undefined);
-    const args = stageReviewPluginArtifacts(namespace, entrypoints);
+    const args = stageReviewPluginArtifacts(namespace, entrypoints, routeArgv);
     const staged = namespace;
     return {
       review: "prepared",

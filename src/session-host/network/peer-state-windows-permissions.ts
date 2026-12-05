@@ -290,6 +290,14 @@ export interface WindowsAclEvidence {
 	parentIsReparsePoint: boolean;
 }
 
+/**
+ * The descriptor-only part of {@link WindowsAclEvidence}: everything except the
+ * directory entry count. The bounded attach-route reader (#912) collects it
+ * from one held no-follow native handle without listing any directory; the
+ * entry count belongs to creation eligibility on the writer path only.
+ */
+export type WindowsAclDescriptorEvidence = Omit<WindowsAclEvidence, "entryCount">;
+
 /** Bounded child observation used at the trusted-helper seam. */
 export interface WindowsAclChildResult {
 	status: number | null;
@@ -593,8 +601,31 @@ function parseAce(value: unknown): WindowsAclAceEvidence | null {
 export function parseWindowsAclEvidence(value: unknown): WindowsAclEvidence | null {
 	if (typeof value !== "object" || value === null) return null;
 	const record = value as Record<string, unknown>;
-	if (!isBoolean(record.isDirectory) || !isBoolean(record.isReparsePoint)) return null;
 	if (record.entryCount !== -1 && !isNonNegativeInteger(record.entryCount)) return null;
+	const descriptor = parseWindowsAclDescriptorEvidence(value, true);
+	if (descriptor === null) return null;
+	// Same field order as always: the entry count follows the object type.
+	const { isDirectory, isReparsePoint, ...rest } = descriptor;
+	return { isDirectory, isReparsePoint, entryCount: record.entryCount as number, ...rest };
+}
+
+const DESCRIPTOR_EVIDENCE_KEYS: ReadonlySet<string> = new Set([
+	"isDirectory", "isReparsePoint", "fileLength", "ownerSid", "daclPresent", "daclProtected", "daclAceCount",
+	"daclAllowCount", "daclDenyCount", "daclOtherCount", "aces", "parentExists", "parentIsReparsePoint",
+]);
+
+/**
+ * Strict shape check for one descriptor-only evidence record (no entry count):
+ * the same field, SID, mask, and raw-count reconciliation rules as
+ * {@link parseWindowsAclEvidence}. Unless `allowEntryCount` is set (the full
+ * evidence parser), a record carrying any field outside the descriptor shape
+ * is refused.
+ */
+export function parseWindowsAclDescriptorEvidence(value: unknown, allowEntryCount = false): WindowsAclDescriptorEvidence | null {
+	if (typeof value !== "object" || value === null) return null;
+	const record = value as Record<string, unknown>;
+	if (!allowEntryCount && Object.keys(record).some((key) => !DESCRIPTOR_EVIDENCE_KEYS.has(key))) return null;
+	if (!isBoolean(record.isDirectory) || !isBoolean(record.isReparsePoint)) return null;
 	if (!isNonNegativeInteger(record.fileLength)) return null;
 	if (!isSid(record.ownerSid)) return null;
 	if (!isBoolean(record.daclPresent) || !isBoolean(record.daclProtected)) return null;
@@ -626,7 +657,6 @@ export function parseWindowsAclEvidence(value: unknown): WindowsAclEvidence | nu
 	return {
 		isDirectory: record.isDirectory,
 		isReparsePoint: record.isReparsePoint,
-		entryCount: record.entryCount as number,
 		fileLength: record.fileLength as number,
 		ownerSid: (record.ownerSid as string).toUpperCase(),
 		daclPresent: record.daclPresent,
@@ -689,7 +719,7 @@ function untrustedRightsPermissible(rights: number): boolean {
  * module cannot model, so their presence — or any count mismatch — is a
  * refusal rather than a silently omitted part of the proof.
  */
-function aclEnumerationIsComplete(evidence: WindowsAclEvidence): boolean {
+function aclEnumerationIsComplete(evidence: WindowsAclDescriptorEvidence): boolean {
 	// 0 = AccessAllowed and 1 = AccessDenied in a DACL; anything else is a type this
 	// module cannot model, so no allow-listed remainder can make the descriptor safe.
 	if (evidence.daclOtherCount !== 0) return false;
@@ -735,7 +765,7 @@ export function verifyOwnerControlledAclEvidence(evidence: WindowsAclEvidence, c
  * changes whether the descriptor passes.
  */
 export function classifyOwnerControlledAclEvidence(
-	evidence: WindowsAclEvidence,
+	evidence: WindowsAclDescriptorEvidence,
 	currentSid: string,
 ): PeerStorageReason | null {
 	if (!evidence.isDirectory || evidence.isReparsePoint) return "unsafe-object";
@@ -787,7 +817,7 @@ export function classifyOwnerControlledAclEvidence(
  * any deny entry refuses the descriptor rather than being reasoned about.
  */
 export function classifyReplacementProtectedAncestorAclEvidence(
-	evidence: WindowsAclEvidence,
+	evidence: WindowsAclDescriptorEvidence,
 	currentSid: string,
 ): PeerStorageReason | null {
 	if (!evidence.isDirectory || evidence.isReparsePoint) return "unsafe-object";
@@ -867,8 +897,24 @@ export function classifyPrivateAclEvidence(
 	currentSid: string,
 	kind: "dir" | "file",
 ): PeerStorageReason | null {
+	if (kind === "dir" && evidence.entryCount < 0) return "unsafe-object";
+	return classifyPrivateDescriptorEvidence(evidence, currentSid, kind);
+}
+
+/**
+ * The descriptor half of {@link classifyPrivateAclEvidence}, for evidence taken
+ * without a directory listing (#912 bounded attach-route reader): every rule of
+ * the private proof except the directory entry-count sanity check, in the same
+ * order. {@link classifyPrivateAclEvidence} is exactly the entry-count check
+ * followed by this, so the writer path's verdicts are unchanged.
+ */
+export function classifyPrivateDescriptorEvidence(
+	evidence: WindowsAclDescriptorEvidence,
+	currentSid: string,
+	kind: "dir" | "file",
+): PeerStorageReason | null {
 	if (kind === "dir") {
-		if (!evidence.isDirectory || evidence.entryCount < 0) return "unsafe-object";
+		if (!evidence.isDirectory) return "unsafe-object";
 	} else if (evidence.isDirectory || evidence.fileLength < 0) {
 		return "unsafe-object";
 	}

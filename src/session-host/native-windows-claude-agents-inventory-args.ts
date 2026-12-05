@@ -1,11 +1,8 @@
 /**
- * #912: the one frozen `agents --json --all` argv shared by the Windows daemon
- * inventory resolver and the held-context runner's closed contract.
- *
- * It lives in its own inert module so the contract can name the resolver's
- * argv and the resolver can consume the contract's receipt decoder without an
- * import cycle. It holds one literal and imports nothing; both modules
- * re-export this very frozen array, never a copy.
+ * #912: the one frozen `agents --json --all` argv of the ordinary Windows
+ * daemon inventory read. It holds one literal and imports nothing;
+ * ./native-windows-claude-daemon-inventory re-exports this very frozen array,
+ * never a copy.
  */
 
 /** The exact argv of the Windows inventory read. */

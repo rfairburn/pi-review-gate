@@ -58,10 +58,11 @@
  * deadline expiring while the reply is outstanding — the host still observes
  * that reply for its own revocation). Nothing is retried, queued, or rerouted.
  *
- * Windows borrowed (#911/#912, inert): an opaque capability over ONE trusted
- * host callback, the same branded shape and send API. This module never
- * imports the borrowed transport or its sender (no module cycle and no secret
- * here: the callback's owner keeps the pin, token, and helper environment).
+ * Windows borrowed (#911/#912): an opaque capability over ONE trusted host
+ * callback, the same branded shape and send API. The host mints it over the
+ * Node pipe-send callback of the exact authenticated announcement; this module
+ * never imports that callback's module (no module cycle and no secret here: the
+ * callback's owner keeps the endpoint and token).
  * Minting requires the host predicate's literal `true`. The send keeps the shared message, currency, and deadline checks, refuses
  * options whose reads throw and any signal that is not a native, non-proxy
  * `AbortSignal` before invoking the callback, hands the callback only a native

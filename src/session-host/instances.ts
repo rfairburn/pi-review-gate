@@ -14528,12 +14528,7 @@ export class InstanceManager {
 			const attachSlot = options.backend === "claude" && nativeMcp !== undefined && nativeHook !== undefined
 				&& this.#claudeAttachSlot !== undefined
 				? this.#claudeAttachSlot(record.id) : undefined;
-			// #911/#912 Windows: the exact request object this launch hands its provider,
-			// retained by reference ONLY so the fulfillment fence below can authenticate a
-			// genuine marked descriptor as this request's own. It is built in the same
-			// microtask, with the same keys in the same order, as before.
-			let providerRequest: NativeCliLaunchRequest | undefined;
-			const pendingProvider = Promise.resolve().then(() => launch(options.backend, providerRequest = {
+			const pendingProvider = Promise.resolve().then(() => launch(options.backend, {
 				workspace,
 				env: { ...this.#env },
 				...(options.targetId === undefined ? {} : { targetId: options.targetId }),
@@ -14575,17 +14570,10 @@ export class InstanceManager {
 						// lease adoption, validation, spawn, custody, owned backend, or saved-route
 						// association precedes it. Any refusal ends in the refusal path below,
 						// which retires this run's own registrations.
-						const fence = fenceUnsupportedWindowsMarkedDescriptor(descriptor, providerRequest);
-						if (fence.fence === "authentic") {
-							// Exactly the genuine descriptor answered for exactly this request: no
-							// child of it can exist, so its one pre-spawn abort was requested, and
-							// only the lane outcomes the launcher captured privately are adopted.
-							this.#adoptNativeHookLease(record, statusRun, fence.lanes);
-							return { kind: "unsupportedMarked" as const };
-						}
+						const fence = fenceUnsupportedWindowsMarkedDescriptor(descriptor);
 						if (fence.fence === "unauthenticated" || (fence.fence === "opaque" && this.#shutdownPlatform === "win32")) {
-							// A copied, forged, foreign, or (on Windows) marker-hiding answer: none of
-							// its lane properties is read or adopted, and nothing is aborted.
+							// A copied, forged, or (on Windows) marker-hiding answer: none of
+							// its lane properties is read or adopted.
 							return { kind: "unsupportedMarked" as const };
 						}
 						this.#adoptNativeHookLease(record, statusRun, descriptor);

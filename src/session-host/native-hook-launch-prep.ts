@@ -69,21 +69,6 @@
  * nothing else — no token, endpoint, or generation — and a marked launch whose
  * locator is refused declines this lane outright rather than staging the
  * unmarked command it would otherwise have staged.
- *
- * Opt-in Windows protected staging. The optional
- * `windowsProtectedArtifactStateRoot` asks for this launch's Claude artifact to
- * be staged through the existing opaque Windows launch-artifact lease
- * (./native-windows-launch-artifact-lease) instead of a fresh temporary root.
- * With no option nothing here changes. With one, it is honored only on a real
- * Windows host for a Windows Claude descriptor whose marked seed locator is
- * exactly this state root's own store seed, and only for a supported Claude
- * route; anything else — including any lease refusal — declines the lane
- * BEFORE any temporary-directory write and never falls back to the default
- * staging. The staged bytes are exactly the bytes the default route generates
- * (marked hooks and `statusLine`, no inline credential), the provider flags are
- * the lease proof's own operand, and the prepared outcome holds that lease and
- * proof. The lease deletes nothing on release, so cleanup reports every
- * retained entry as preserved, together with the lease's own redacted receipt.
  */
 
 import { randomUUID } from "node:crypto";
@@ -99,8 +84,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep, win32 as windowsPath } from "node:path";
-import { types as utilTypes } from "node:util";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { createSessionHostStateDirectory } from "./roster-store";
 import {
   rejectAndStripInheritedHostCapabilities,
@@ -118,21 +102,7 @@ import {
   nativeClaudeAttachRouteArgv,
   NATIVE_CLAUDE_ATTACH_ROUTE_ARG,
   resolveNativeClaudeAttachRouteCarrier,
-  type NativeClaudeAttachRouteCarrier,
 } from "./native-claude-attach-route-carrier";
-import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "./native-claude-attach-routing-store";
-import {
-  WINDOWS_LAUNCH_ARTIFACT_CLASSIFICATION,
-  WINDOWS_LAUNCH_ARTIFACT_MARKER,
-  isExactWindowsStateRootSpelling,
-  openWindowsLaunchArtifactLease,
-  validateWindowsLaunchArtifactEnvelope,
-  verifyWindowsLaunchArtifactProof,
-  type WindowsLaunchArtifactEnvelope,
-  type WindowsLaunchArtifactLease,
-  type WindowsLaunchArtifactProof,
-  type WindowsLaunchArtifactReleaseReceipt,
-} from "./native-windows-launch-artifact-lease";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 // Type-only: the launch adapter owns the one argv scanner, and this module only
 // reads the facts it already computed. There is no runtime import back.
@@ -206,16 +176,7 @@ export type NativeHookAcquisitionUnavailableReason =
    * place, because the only thing an unmarked command could authenticate with is
    * the previous host generation's bootstrap.
    */
-  | "attach-route-locator-unusable"
-  /**
-   * Windows protected staging was explicitly requested but cannot be honored:
-   * not a real Windows host with a Windows Claude descriptor, no marked seed
-   * locator that is exactly the requested state root's own store seed, a state
-   * root that is not an exact canonical spelling, an option that is not an own
-   * string data property, an unsupported route, content outside the lease's
-   * closed schema, or a lease refusal. Nothing is staged anywhere else instead.
-   */
-  | "protected-artifact-unavailable";
+  | "attach-route-locator-unusable";
 
 /** Exact kernel identity of one owned artifact entry, observed at creation. */
 interface OwnedIdentity {
@@ -231,27 +192,8 @@ interface OwnedEntry extends OwnedIdentity {
 /** What one lease cleanup actually did. Paths are this module's own artifacts. */
 export interface NativeHookArtifactCleanup {
   readonly removed: readonly string[];
-  /**
-   * Owned paths left in place because their identity or contents changed — or,
-   * for a Windows protected lease, every recorded entry the lease still
-   * retains, because its release deletes nothing.
-   */
+  /** Owned paths left in place because their identity or contents changed. */
   readonly preserved: readonly string[];
-  /**
-   * Windows protected staging only: the lease's own redacted release receipt
-   * (`complete: false` with its fixed blocker), exactly as the lease issued it.
-   */
-  readonly windowsProtectedArtifactReceipt?: WindowsLaunchArtifactReleaseReceipt;
-}
-
-/**
- * The held lease and its opaque proof for one Windows protected launch
- * artifact: exactly the objects the lease module issued. The prepared outcome's
- * `args` are that proof's own operand.
- */
-export interface NativeWindowsProtectedArtifact {
-  readonly lease: WindowsLaunchArtifactLease;
-  readonly proof: WindowsLaunchArtifactProof;
 }
 
 /**
@@ -289,8 +231,6 @@ export interface NativeHookLaunchPrepared {
   /** This particular settings artifact contains the Claude statusLine producer. */
   readonly claudeStatusLinePrepared?: true;
   readonly lease: NativeHookArtifactLease;
-  /** Present only when Windows protected staging was requested and honored. */
-  readonly windowsProtectedArtifact?: NativeWindowsProtectedArtifact;
 }
 
 /** Observation deliberately not armed; the launch proceeds unchanged. */
@@ -298,11 +238,6 @@ export interface NativeHookLaunchUnavailable {
   readonly observation: "unavailable";
   readonly backend: NativeCliBackend;
   readonly reason: NativeHookAcquisitionUnavailableReason;
-  /**
-   * Present only when a refused Windows protected staging attempt left entries
-   * behind (the lease deletes nothing): what remains, with the lease's receipt.
-   */
-  readonly rollback?: NativeHookArtifactCleanup;
 }
 
 export type NativeHookLaunchOutcome = NativeHookLaunchPrepared | NativeHookLaunchUnavailable;
@@ -335,17 +270,6 @@ export interface NativeHookLaunchPreparationInput {
    * generation's.
    */
   readonly claudeAttachRouteSeedPath?: string;
-  /**
-   * Explicit opt-in: the exact canonical spelling of an existing, already
-   * protected host state root under which this launch's Claude artifact is
-   * staged through the Windows launch-artifact lease. Honored only as an own
-   * string data property, on a real Windows host, for a Windows Claude
-   * descriptor whose `claudeAttachRouteSeedPath` is exactly this root's own
-   * store seed, on a supported route; otherwise the lane declines with
-   * `protected-artifact-unavailable` before any temporary-directory write.
-   * Absent keeps every existing behavior unchanged.
-   */
-  readonly windowsProtectedArtifactStateRoot?: string;
   /** The configured argv tokens the launch composes from. */
   readonly args: readonly string[];
   /**
@@ -829,8 +753,7 @@ type ClaudeObserverArtifact =
   | { readonly kind: "plugin"; readonly name: string; readonly manifest: string; readonly hooks: string };
 
 /**
- * The ONE renderer of the observer's Claude artifact bytes. The default
- * temporary staging and the Windows protected lease both stage exactly this.
+ * The ONE renderer of the observer's Claude artifact bytes.
  */
 function renderClaudeObserverArtifact(
   route: "claude-settings-file" | "claude-plugin-dir",
@@ -863,211 +786,6 @@ function renderClaudeObserverArtifact(
   };
 }
 
-/** The marked lease envelope of one rendered observer artifact. Exported for focused structural tests. */
-export function claudeObserverLaunchArtifactEnvelope(
-  route: "claude-settings-file" | "claude-plugin-dir",
-  entrypoints: NativeHookEntrypoints,
-  statusLineCommand: string | undefined,
-  routeArgv: readonly string[],
-): WindowsLaunchArtifactEnvelope {
-  const artifact = renderClaudeObserverArtifact(route, entrypoints, statusLineCommand, routeArgv);
-  return artifact.kind === "settings"
-    ? windowsLaunchArtifactFileEnvelope(artifact.name, artifact.text)
-    : windowsLaunchArtifactPluginEnvelope(artifact.name, artifact.manifest, artifact.hooks);
-}
-
-/** A marked `claude-settings` envelope around exactly these bytes. */
-function windowsLaunchArtifactFileEnvelope(name: string, text: string): WindowsLaunchArtifactEnvelope {
-  return {
-    marker: WINDOWS_LAUNCH_ARTIFACT_MARKER,
-    classification: WINDOWS_LAUNCH_ARTIFACT_CLASSIFICATION,
-    kind: "claude-settings",
-    name,
-    text,
-  };
-}
-
-/**
- * A marked `claude-plugin` envelope around exactly these bytes. Exported for
- * the sibling review lane, which stages its own plugin through the same lease.
- */
-export function windowsLaunchArtifactPluginEnvelope(name: string, manifest: string, hooks: string): WindowsLaunchArtifactEnvelope {
-  return {
-    marker: WINDOWS_LAUNCH_ARTIFACT_MARKER,
-    classification: WINDOWS_LAUNCH_ARTIFACT_CLASSIFICATION,
-    kind: "claude-plugin",
-    name,
-    manifest,
-    hooks,
-  };
-}
-
-/* ------------------------------------------------ Windows protected staging */
-
-const WINDOWS_PROTECTED_ARTIFACT_OPTION = "windowsProtectedArtifactStateRoot";
-
-/**
- * The explicit Windows protected-staging opt-in, read once from the caller's
- * input. `absent` keeps every existing behavior. Any other shape is a request:
- * honored only as an own string data property of an ordinary object; an
- * inherited, accessor, or non-string option is a request this lane refuses
- * (`stateRoot` undefined), never one it silently ignores. An input with a
- * proxy anywhere in its prototype chain cannot prove the option absent (a
- * trap could conceal it), so it is always a refused request.
- */
-export type WindowsProtectedArtifactRequest =
-  | { readonly requested: false }
-  | { readonly requested: true; readonly stateRoot: string | undefined };
-
-const UNHONORABLE_PROTECTED_REQUEST: WindowsProtectedArtifactRequest = Object.freeze({ requested: true, stateRoot: undefined });
-
-/**
- * Shared by the observer and review lanes. Exported for their focused tests.
- * No caller trap ever runs: a proxy is detected before any reflective call on
- * it, and only ordinary objects are inspected, through own property descriptors.
- */
-export function readWindowsProtectedArtifactRequest(input: object): WindowsProtectedArtifactRequest {
-  if (utilTypes.isProxy(input)) return UNHONORABLE_PROTECTED_REQUEST;
-  const descriptor = Object.getOwnPropertyDescriptor(input, WINDOWS_PROTECTED_ARTIFACT_OPTION);
-  // A proxy ancestor can neither establish absence nor supply a trusted launch
-  // field (such as the seed mark) beside an own option, so it is checked on
-  // every path; anything inherited is not the caller's own value.
-  for (let link: object | null = Object.getPrototypeOf(input) as object | null; link !== null;) {
-    if (utilTypes.isProxy(link)) return UNHONORABLE_PROTECTED_REQUEST;
-    if (descriptor === undefined && Object.getOwnPropertyDescriptor(link, WINDOWS_PROTECTED_ARTIFACT_OPTION) !== undefined) {
-      return UNHONORABLE_PROTECTED_REQUEST;
-    }
-    link = Object.getPrototypeOf(link) as object | null;
-  }
-  if (descriptor === undefined) return { requested: false };
-  if (!Object.hasOwn(descriptor, "value")) return UNHONORABLE_PROTECTED_REQUEST;
-  const value: unknown = descriptor.value;
-  if (value === undefined) return { requested: false };
-  return typeof value === "string" ? { requested: true, stateRoot: value } : UNHONORABLE_PROTECTED_REQUEST;
-}
-
-/**
- * The seed mark of a protected request, captured at entry right after the
- * request itself and before any other caller field (or getter) can change it:
- * only an own data property counts, and nothing inherited is ever consulted.
- * Undefined for a request that is absent or already unhonorable. Shared by the
- * observer and review lanes; legacy calls keep their existing seed read.
- */
-export function readWindowsProtectedArtifactSeed(input: object, request: WindowsProtectedArtifactRequest): unknown {
-  // A usable root snapshot already established that neither the input nor any
-  // object up its prototype chain is a proxy, so no trap runs here.
-  if (!request.requested || request.stateRoot === undefined) return undefined;
-  const seed = Object.getOwnPropertyDescriptor(input, "claudeAttachRouteSeedPath");
-  return seed !== undefined && Object.hasOwn(seed, "value") ? seed.value : undefined;
-}
-
-/**
- * The state root a protected request may stage under, or undefined when the
- * request cannot be honored. Pure apart from reading the host platform; it
- * performs no IO, so a refusal here precedes every filesystem effect.
- */
-export function acceptWindowsProtectedArtifactRoot(
-  request: WindowsProtectedArtifactRequest,
-  platform: NodeJS.Platform,
-  backend: NativeCliBackend,
-  carrier: NativeClaudeAttachRouteCarrier,
-): string | undefined {
-  if (!request.requested) return undefined;
-  const stateRoot = request.stateRoot;
-  if (stateRoot === undefined || platform !== "win32" || process.platform !== "win32" || backend !== "claude") return undefined;
-  if (carrier.carrier !== "ready" || !isExactWindowsStateRootSpelling(stateRoot)) return undefined;
-  // The marked seed must be exactly this root's own store seed
-  // (`<state root>\native-claude-attach-route\<launch>.seed.json`); the carrier
-  // already proved the seed's own canonical store spelling.
-  const storeDirectory = windowsPath.dirname(carrier.seedPath);
-  if (windowsPath.basename(storeDirectory) !== NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME) return undefined;
-  return windowsPath.dirname(storeDirectory) === stateRoot ? stateRoot : undefined;
-}
-
-/** The lease lanes this module and its review sibling stage through. */
-export type NativeHookProtectedArtifactLane = "native-hook-observer" | "native-review-hook";
-
-export type WindowsProtectedStageResult =
-  | {
-    readonly ok: true;
-    /** The proof's own operand, exactly as the lease issued it. */
-    readonly args: readonly string[];
-    readonly artifact: NativeWindowsProtectedArtifact;
-    readonly lease: NativeHookArtifactLease;
-  }
-  | { readonly ok: false; readonly rollback?: NativeHookArtifactCleanup };
-
-/**
- * The existing cleanup shape for one lease receipt. The lease deletes nothing,
- * so every entry that is not confirmed absent is reported as preserved, and the
- * receipt itself travels unchanged.
- */
-function protectedArtifactCleanup(stateRoot: string, receipt: WindowsLaunchArtifactReleaseReceipt): NativeHookArtifactCleanup {
-  const leaseRoot = windowsPath.join(stateRoot, receipt.leaseName);
-  const absolute = (entry: string): string => (entry === "." ? leaseRoot : windowsPath.join(leaseRoot, entry));
-  return Object.freeze({
-    removed: Object.freeze(receipt.removed.map(absolute)),
-    preserved: Object.freeze(receipt.entries.filter((entry) => entry.state !== "absent").map((entry) => absolute(entry.entry))),
-    windowsProtectedArtifactReceipt: receipt,
-  });
-}
-
-function refusedWithReceipt(stateRoot: string, receipt: WindowsLaunchArtifactReleaseReceipt | undefined): WindowsProtectedStageResult {
-  if (receipt === undefined) return { ok: false };
-  const rollback = protectedArtifactCleanup(stateRoot, receipt);
-  return rollback.preserved.length > 0 ? { ok: false, rollback } : { ok: false };
-}
-
-/**
- * Stage one marked artifact through one freshly opened Windows lease: validate
- * the envelope against the lane's closed schema BEFORE opening anything, open
- * the lease for the exact root, stage, and verify the issued proof against the
- * held lease and the exact operand that becomes the provider flags. Any refusal
- * releases the lease and reports what it retained; nothing falls back.
- */
-export function stageWindowsProtectedLaunchArtifact(
-  stateRoot: string,
-  lane: NativeHookProtectedArtifactLane,
-  envelope: WindowsLaunchArtifactEnvelope,
-): WindowsProtectedStageResult {
-  if (!validateWindowsLaunchArtifactEnvelope(lane, envelope).ok) return { ok: false };
-  let lease: WindowsLaunchArtifactLease | undefined;
-  try {
-    const opened = openWindowsLaunchArtifactLease({ stateRoot, lane });
-    if (!opened.ok) return refusedWithReceipt(stateRoot, opened.receipt);
-    const held = opened.lease;
-    lease = held;
-    const staged = held.stage(envelope);
-    if (!staged.ok) return refusedWithReceipt(stateRoot, held.release());
-    const operand = staged.operand;
-    const verified = verifyWindowsLaunchArtifactProof(staged.proof, { lease: held, lane, stateRoot, operand });
-    if (!verified.ok) return refusedWithReceipt(stateRoot, held.release());
-    let cleanup: NativeHookArtifactCleanup | undefined;
-    return {
-      ok: true,
-      args: operand,
-      artifact: Object.freeze({ lease: held, proof: staged.proof }),
-      lease: Object.freeze({
-        root: windowsPath.join(stateRoot, held.leaseName),
-        cleanup: async (): Promise<NativeHookArtifactCleanup> => {
-          cleanup ??= protectedArtifactCleanup(stateRoot, held.release());
-          return cleanup;
-        },
-      }),
-    };
-  } catch {
-    // Not expected: the lease answers with typed refusals. Release whatever it
-    // holds so its handles close, and still report what it retained.
-    let receipt: WindowsLaunchArtifactReleaseReceipt | undefined;
-    try {
-      receipt = lease?.release();
-    } catch {
-      receipt = undefined;
-    }
-    return refusedWithReceipt(stateRoot, receipt);
-  }
-}
-
 /**
  * Prepare one launch's native status hooks.
  *
@@ -1087,18 +805,10 @@ export function stageWindowsProtectedLaunchArtifact(
  *    refused means this lane declines.
  * 5. Artifacts are staged last, in a freshly owned private root, and a failure
  *    partway through rolls back exactly what this call created.
- * 6. An explicit Windows protected-staging request replaces step 5 only when it
- *    is honored (see the module notes); a request that cannot be honored
- *    declines the lane before any filesystem effect, with no fallback.
  */
 export async function prepareNativeHookLaunch(
   input: NativeHookLaunchPreparationInput,
 ): Promise<NativeHookLaunchOutcome> {
-  // The Windows protected-staging opt-in is snapshotted FIRST, before any other
-  // caller field (a getter among them could otherwise erase it) is read. It is
-  // only acted on below, in the existing validation order.
-  const protectedRequest = readWindowsProtectedArtifactRequest(input);
-  const protectedSeed = readWindowsProtectedArtifactSeed(input, protectedRequest);
   const { backend, platform } = input;
   if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
     throw refuse(`native status hooks are prepared for macOS/Linux and Windows descriptors only; ${platform} is unsupported`);
@@ -1127,23 +837,12 @@ export async function prepareNativeHookLaunch(
   // route exists to stop.
   const carrier = resolveNativeClaudeAttachRouteCarrier({
     platform,
-    // A protected request uses only its entry-time own seed; legacy calls keep
-    // the existing read, so their marked-argv diagnostics do not change.
-    attachRouteSeedPath: protectedRequest.requested ? protectedSeed : input.claudeAttachRouteSeedPath,
+    attachRouteSeedPath: input.claudeAttachRouteSeedPath,
   });
   if (carrier.carrier === "refused" || (carrier.carrier === "ready" && backend !== "claude")) {
     return unavailable(backend, "attach-route-locator-unusable");
   }
   const routeArgv = nativeClaudeAttachRouteArgv(carrier);
-
-  // Explicit Windows protected staging: decided here, before any filesystem
-  // effect, and a request that cannot be honored declines the lane instead of
-  // falling back to the default temporary staging. The request is the
-  // entry-time snapshot, never a fresh read.
-  const protectedStateRoot = acceptWindowsProtectedArtifactRoot(protectedRequest, platform, backend, carrier);
-  if (protectedRequest.requested && protectedStateRoot === undefined) {
-    return unavailable(backend, "protected-artifact-unavailable");
-  }
 
   const route = backend === "claude" && claudeSettingsAlreadyConfigured(input.scan)
     ? "claude-plugin-dir" : "claude-settings-file";
@@ -1207,31 +906,6 @@ export async function prepareNativeHookLaunch(
   // Claude's exec form (`command` plus `args`) is spawned directly by the
   // provider with no shell involved, so the two paths travel as data and no
   // platform quoting rule can distort them.
-  if (protectedStateRoot !== undefined) {
-    // The same rendered bytes, staged only under one exact lease proof. The
-    // provider flags are the proof's own operand, never a recomposed path.
-    const staged = stageWindowsProtectedLaunchArtifact(
-      protectedStateRoot,
-      "native-hook-observer",
-      claudeObserverLaunchArtifactEnvelope(route, entrypoints, statusLineCommand, routeArgv),
-    );
-    if (!staged.ok) {
-      return {
-        ...unavailable(backend, "protected-artifact-unavailable"),
-        ...(staged.rollback === undefined ? {} : { rollback: staged.rollback }),
-      };
-    }
-    return {
-      observation: "prepared",
-      backend,
-      route,
-      args: staged.args,
-      environment,
-      ...(statusLineCommand === undefined ? {} : { claudeStatusLinePrepared: true }),
-      lease: staged.lease,
-      windowsProtectedArtifact: staged.artifact,
-    };
-  }
   let namespace: OwnedArtifactNamespace | undefined;
   try {
     namespace = OwnedArtifactNamespace.create(undefined, false,

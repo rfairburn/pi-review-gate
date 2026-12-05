@@ -52,7 +52,8 @@
  * provider's announcement (the branded candidate, whose session it must match
  * exactly) and the provider's own access control of its local pipe. A host that
  * needs more than that proves the endpoint's peer before minting this callback;
- * the stricter proof-based paths are separate and unchanged.
+ * the stricter #682 custody path, whose supervisor proves the inbox peer, is
+ * separate and unchanged.
  *
  * ## Privacy
  *

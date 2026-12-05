@@ -311,55 +311,6 @@ jobs:
         # System32 Windows PowerShell 5.1 helper with its own hard deadline.
         timeout-minutes: 8
         run: node --test dist-test/tests/session-host-native-windows-claude-transcript-reader.test.js
-      - name: Native Windows Claude held-context exact-image runner
-        # #912 prerequisite: the inert held-context runner through the trusted
-        # System32 Windows PowerShell 5.1 against owned temporary fixtures only
-        # (a minimal PE32+ image and a copy of this Node); no Claude build,
-        # provider account, credential, or network.
-        timeout-minutes: 8
-        run: node --test dist-test/tests/session-host-native-windows-claude-held-context-runner.test.js
-      - name: Native Windows running-image identity proof
-        # #911/#912: an owned synthetic child and equivalent file copies;
-        # no signed-in provider, borrowed pipe, or callback write.
-        timeout-minutes: 10
-        run: node --test dist-test/tests/session-host-native-windows-image-mapping-proof.test.js
-      - name: Native Windows Claude hook-peer to daemon-endpoint kernel witness (inert)
-        # #911/#912: one accepted, host-owned protected LOCAL hook connection
-        # whose peer process is named only by the kernel, bounded ancestry walked
-        # over retained query-only handles, the shared class-44 image binding,
-        # and the class-92 same-boot kernel sequence gate. Owned synthetic
-        # PowerShell and Node fixture processes and private LOCAL pipes only; no
-        # provider, account, credential, daemon mutation, or product caller.
-        timeout-minutes: 12
-        run: node --test dist-test/tests/native-windows-claude-hook-daemon-witness.test.js
-      - name: Native Windows Claude held-context inventory observation
-        # #912: the explicit, authority-free held-context inventory observation
-        # through the real held-context runner and the trusted System32 Windows
-        # PowerShell 5.1, against an owned synthetic PE32+ fixture only; no
-        # Claude build, provider account, credential, or network.
-        timeout-minutes: 8
-        run: node --test dist-test/tests/session-host-native-windows-claude-held-context-inventory.test.js
-      - name: Native Windows Claude held attach coordinator (inert)
-        # #912: the real runner, route store, and bounded reader exercise an
-        # owned synthetic observation up to the private selector handoff; the
-        # refusal-only entry starts nothing, and the explicit internal bridge
-        # cases hand the issued grant to the private ConPTY adapter for one
-        # owned synthetic held client. Trusted System32 Windows PowerShell 5.1;
-        # no provider, credential, daemon, network, or product caller is used.
-        timeout-minutes: 10
-        run: node --test dist-test/tests/session-host-native-windows-claude-held-attach-coordinator.test.js
-      - name: Native Windows Claude held attach ConPTY (inert)
-        # #912: one issued grant from an owned synthetic observation drives the
-        # trusted System32 Windows PowerShell 5.1 helper, wrapper, inbox
-        # pseudoconsole, and one suspended synthetic held client; no Claude
-        # build, provider, credential, daemon, or network is used.
-        timeout-minutes: 10
-        run: node --test dist-test/tests/session-host-native-windows-claude-held-attach-conpty.test.js
-      - name: Native Windows borrowed Claude inbox one-write transport (inert)
-        # #911/#912: owned copied-Node pipe servers and synthetic values only;
-        # no signed-in provider, real inbox, credential, or product caller.
-        timeout-minutes: 10
-        run: node --test dist-test/tests/session-host-native-windows-claude-inbox-borrowed-transport.test.js
       - name: Managed Windows Claude inbox binding and local named-pipe delivery
         timeout-minutes: 5
         run: >-
@@ -371,22 +322,13 @@ jobs:
         # case owns its fixture; no provider or signed-in account is needed.
         timeout-minutes: 20
         run: node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
-      - name: Native Windows marked launcher genuine lease chain
-        # #912: the marked launcher's genuine hook, review, and MCP lease proofs
-        # and its initial route through the real serialized store, against
-        # owned protected NTFS fixtures and the real permission policy. The
-        # synthetic provider image is never executed; no provider, account,
-        # credential, or network is used. The file's portable cases run too.
-        timeout-minutes: 20
-        run: node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-cli-windows-attach-route-launch.test.js
-      - name: Bounded native Windows Claude private route reader
-        # Owned NTFS fixtures exercise cold reads and DACL refusal with no
-        # provider account. The route-store fixture setup also verifies DACLs.
-        timeout-minutes: 20
+      - name: Managed Windows Claude launch and saved-slot routing
+        # The ordinary fresh route and exact saved-slot Attach/Resume use
+        # synthetic launcher seams. No installed or signed-in provider is used.
+        timeout-minutes: 5
         run: >-
-          node --test --test-concurrency=1 --test-timeout=600000
-          dist-test/tests/session-host-native-claude-attach-route-windows-reader.test.js
-          dist-test/tests/session-host-native-claude-attach-route-windows-reader-windows-native.test.js
+          node --test --test-concurrency=1
+          dist-test/tests/session-host-native-cli-windows-attach-route-launch.test.js
           dist-test/tests/session-host-native-claude-attach-route-windows-daemon-inbox.test.js
       - name: Windows Claude relays read exact protected routes
         # Owned NTFS and local pipe fixtures, not a signed-in provider run.

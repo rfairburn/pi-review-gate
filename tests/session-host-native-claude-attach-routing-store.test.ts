@@ -25,7 +25,6 @@ import {
   readNativeClaudeAttachRouteForLaunch,
   readNativeClaudeAttachSeed,
   writeNativeClaudeAttachRoute,
-  writeNativeClaudeAttachRouteWithPublicationFence,
   type NativeClaudeAttachPublicationHooks,
   type NativeClaudeAttachRoute,
   type NativeClaudeAttachRouteInput,
@@ -281,22 +280,6 @@ test("POSIX storage never consults a supplied Windows policy and keeps its exact
     loaded.status === "loaded" ? loaded.route : undefined);
   assert.equal(statSync(routeFile(stateRoot, seed)).mode & 0o777, 0o600);
   assert.deepEqual(calls, [], "the Windows policy was never consulted");
-});
-
-test("the publication-fenced write is Windows-only: POSIX storage refuses it without consulting the fence or writing", async (t) => {
-  const stateRoot = makeStateRoot(t);
-  const seed = await createdSeed(stateRoot);
-  const calls: string[] = [];
-  let consulted = 0;
-  for (const options of [undefined, { windowsPermissions: untouchablePolicy(calls) }]) {
-    assert.deepEqual(await writeNativeClaudeAttachRouteWithPublicationFence(stateRoot, seed, routeInput(),
-      () => { consulted += 1; return true; }, {}, options), { status: "refused", reason: "unsupported-platform" });
-  }
-  assert.equal(consulted, 0, "the fence was never consulted");
-  assert.deepEqual(calls, [], "the Windows policy was never consulted");
-  assert.equal(existsSync(routeFile(stateRoot, seed)), false, "nothing was written");
-  // The ordinary POSIX publication is unchanged.
-  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput()), { status: "published", revision: 1 });
 });
 
 test("POSIX storage refuses the separate Windows daemon inbox family and keeps its documents unchanged", async (t) => {

@@ -1,20 +1,17 @@
 /**
- * #911/#912 focused synthetic tests: the bounded Windows attach-route reader
- * wired into the marked Claude relay entrypoints.
+ * #911/#912 focused synthetic tests: the marked Claude relay entrypoints and
+ * their Windows argv route-read deadlines.
  *
- * Portable: no PowerShell, provider, broker, filesystem route, or credential
- * is involved. The adaptor (`readNativeClaudeAttachRouteForWindowsRelay`) is
- * driven through its own seams with a fake helper child that is observed and
- * then refused; the three relays are driven through their exported runners with
- * injected route readers and fake dials. They pin:
+ * Portable: no provider, broker, filesystem route, or credential is involved.
+ * The three relays are driven through their exported runners with injected
+ * route readers and fake dials. (Each relay's production entrypoint reads a
+ * Windows argv seed through the direct local Node reader,
+ * ./native-claude-attach-route-windows-local-read; its exact and wrong-route
+ * cases live in the Windows-native companion suite.) They pin:
  *
  *   - only the closed Windows argv locator on a Windows launch selects the
  *     `windows-argv` channel and its bounded budget; the environment marker and
  *     the unmarked lane keep exactly what they had;
- *   - the adaptor rechecks the carrier grammar, the real platform, the trusted
- *     System32 PowerShell, and the allowlisted helper environment, and starts
- *     nothing otherwise; no provider secret or bootstrap reaches the helper's
- *     environment or argv;
  *   - a refused, missing, stale, or late route sends nothing and never falls
  *     back to the inline credential;
  *   - the observer hook's one absolute Windows deadline bounds route read,
@@ -26,24 +23,10 @@
  */
 
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import * as net from "node:net";
 import { PassThrough, Readable, Writable } from "node:stream";
-import test, { afterEach, mock } from "node:test";
+import test, { afterEach } from "node:test";
 
-import type { ChildProcess, SpawnOptions } from "node:child_process";
-
-import {
-  NATIVE_CLAUDE_ATTACH_WINDOWS_READ_MAX_DEADLINE_MS,
-  readNativeClaudeAttachRouteWindowsBounded,
-} from "../src/session-host/native-claude-attach-route-windows-reader";
-import {
-  NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS,
-  nativeClaudeAttachWindowsRelayHelperEnvironment,
-  nativeClaudeAttachWindowsRelayPowerShellPath,
-  readNativeClaudeAttachRouteForWindowsRelay,
-  type NativeClaudeAttachWindowsRelayReadSeams,
-} from "../src/session-host/native-claude-attach-route-windows-relay-read";
 import type { NativeClaudeAttachRoute as StoreRoute } from "../src/session-host/native-claude-attach-routing-store";
 import { NATIVE_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-hook-launch-prep";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
@@ -81,7 +64,6 @@ import {
 
 const OBSOLETE_GENERATION = "11111111-1111-4111-8111-111111111111";
 const FRESH_GENERATION = "22222222-2222-4222-8222-222222222222";
-const SECRET_CANARY = "sk-ant-fixture-not-a-real-credential";
 
 /** A seed spelled exactly as the Windows store derives it. */
 const SEED = `C:\\state\\native-claude-attach-route\\${"a".repeat(32)}.seed.json`;
@@ -147,107 +129,16 @@ class CapturingStdout extends Writable {
   }
 }
 
-/* --------------------------------------------------- adaptor: fake helper */
-
-interface ObservedSpawn {
-  readonly file: string;
-  readonly args: readonly string[];
-  readonly env: Record<string, string>;
-}
-
-/**
- * A fake helper child: it is observed (file, argv, environment), then closes
- * with a refusal code, so every read here is refused without PowerShell. A
- * `hang` helper never closes on its own; it closes only when killed.
- */
-function fakeHelper(hang = false): {
-  spawn: (file: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
-  seen: ObservedSpawn[];
-  kills: number[];
-} {
-  const seen: ObservedSpawn[] = [];
-  const kills: number[] = [];
-  const spawn = (file: string, args: readonly string[], options: SpawnOptions): ChildProcess => {
-    seen.push({ file, args: [...args], env: { ...(options.env as Record<string, string>) } });
-    const child = new EventEmitter() as EventEmitter & Record<string, unknown>;
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    const stdin = new Writable({ write: (_chunk, _encoding, done) => done() });
-    const close = (code: number | null, signal: string | null): void => {
-      stdout.end();
-      stderr.end();
-      setImmediate(() => child.emit("close", code, signal));
-    };
-    let closed = false;
-    stdin.on("finish", () => {
-      if (!hang && !closed) { closed = true; close(1, null); }
-    });
-    const kill = (): boolean => {
-      kills.push(performance.now());
-      if (!closed) { closed = true; close(null, "SIGTERM"); }
-      return true;
-    };
-    Object.assign(child, { stdin, stdout, stderr, kill, unref: () => undefined, pid: 4242 });
-    setImmediate(() => child.emit("spawn"));
-    return child as unknown as ChildProcess;
-  };
-  return { spawn, seen, kills };
-}
-
 /** Synchronously occupy the event loop for `ms`, so a timer due inside it cannot run first. */
 function blockEventLoop(ms: number): void {
   const until = performance.now() + ms;
   while (performance.now() < until) { /* deliberately busy */ }
 }
 
-const TRUSTED_POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-
-/** A relay child's own environment: system names, a profile, and every kind of value that must never travel. */
-function relayEnvironment(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  return {
-    SystemRoot: "C:\\Windows",
-    SystemDrive: "C:",
-    windir: "C:\\Windows",
-    TEMP: "C:\\Users\\op\\AppData\\Local\\Temp",
-    TMP: "C:\\Users\\op\\AppData\\Local\\Temp",
-    USERPROFILE: "C:\\Users\\op",
-    PATH: "C:\\evil;C:\\Windows\\System32",
-    USERNAME: "op",
-    ANTHROPIC_API_KEY: SECRET_CANARY,
-    CLAUDE_CODE_OAUTH_TOKEN: SECRET_CANARY,
-    [NATIVE_HOOK_BOOTSTRAP_ENV]: JSON.stringify(OBSOLETE),
-    [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: JSON.stringify(REVIEW_OBSOLETE),
-    [CLAUDE_ATTACH_ROUTE_ENV]: SEED,
-    ...extra,
-  };
-}
-
-function adaptorRead(
-  seedPath: string,
-  budgetMs: number,
-  seams: NativeClaudeAttachWindowsRelayReadSeams = {},
-  options: { readonly signal?: AbortSignal; readonly hang?: boolean } = {},
-) {
-  const helper = fakeHelper(options.hang);
-  const read = readNativeClaudeAttachRouteForWindowsRelay(seedPath, {
-    deadlineAtMs: (seams.now ?? (() => performance.now()))() + budgetMs,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  }, {
-    platform: "win32",
-    environment: relayEnvironment(),
-    probe: { spawn: helper.spawn },
-    ...seams,
-  });
-  return { read, seen: helper.seen, kills: helper.kills };
-}
-
-test("the relay read budget is one value everywhere, and inside the reader's own ceiling", () => {
-  assert.equal(CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS, NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS);
-  assert.equal(REVIEW_WINDOWS_ARGV_READ_TIMEOUT_MS, NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS);
-  assert.equal(NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS, NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS);
-  assert.ok(NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS <= NATIVE_CLAUDE_ATTACH_WINDOWS_READ_MAX_DEADLINE_MS);
-  // Measured cold relay-shaped read on the reviewed native fixture: ~1.25–1.28 s.
-  assert.ok(NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS >= 1_280 + 750, "margin over the measured cold read");
+test("the Windows argv route read budget is one value in all three relays", () => {
+  assert.equal(REVIEW_WINDOWS_ARGV_READ_TIMEOUT_MS, CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS);
+  assert.equal(NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS, CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS);
+  assert.equal(CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS, 2_200);
   // The POSIX / environment-marker budgets are unchanged.
   assert.equal(CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS, 250);
   assert.equal(REVIEW_ROUTE_READ_TIMEOUT_MS, 1_000);
@@ -263,162 +154,6 @@ test("the observer hook's one Windows argv deadline sits inside the unchanged pr
     `a full read still leaves stdin its own stage and room to connect and acknowledge (${afterRead} ms)`);
   assert.ok(afterRead < CLAUDE_HOOK_MARKED_STDIN_BUDGET_MS + CLAUDE_HOOK_MARKED_ACK_BUDGET_MS * 2,
     "the per-stage caps, not the stage sum, are what keep the attempt inside its deadline");
-});
-
-test("adaptor: the helper environment is the reviewed allowlist only, never a secret or bootstrap", () => {
-  const env = nativeClaudeAttachWindowsRelayHelperEnvironment(relayEnvironment());
-  assert.ok(env !== undefined);
-  assert.deepEqual(Object.keys(env).sort(), [
-    "HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "PATH", "SystemDrive", "SystemRoot", "TEMP", "TMP",
-    "USERDOMAIN", "USERNAME", "USERPROFILE", "windir",
-  ].sort());
-  assert.equal(env.PATH, "", "PATH is pinned empty, never inherited");
-  assert.equal(env.USERNAME, "", "libuv names are pinned empty");
-  assert.equal(env.USERPROFILE, "C:\\Users\\op");
-  const rendered = JSON.stringify(env);
-  for (const secret of [SECRET_CANARY, OBSOLETE.token, REVIEW_OBSOLETE.token, SEED]) {
-    assert.equal(rendered.includes(secret), false, "no secret, bootstrap, or route pointer is copied");
-  }
-  // No usable profile or system root: no environment, so no read.
-  assert.equal(nativeClaudeAttachWindowsRelayHelperEnvironment(relayEnvironment({ USERPROFILE: undefined })), undefined);
-  assert.equal(nativeClaudeAttachWindowsRelayHelperEnvironment(relayEnvironment({ USERPROFILE: "relative\\op" })), undefined);
-  assert.equal(nativeClaudeAttachWindowsRelayHelperEnvironment(relayEnvironment({ SystemRoot: undefined })), undefined);
-  assert.equal(nativeClaudeAttachWindowsRelayHelperEnvironment(relayEnvironment({ userprofile: "C:\\Users\\other" })), undefined,
-    "two case variants of the profile name are ambiguous");
-});
-
-test("adaptor: one trusted helper launch with the allowlisted environment and no secret in argv", async () => {
-  const { read, seen } = adaptorRead(SEED, NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS);
-  assert.equal(await read, undefined, "a refused helper is nothing, never a fallback");
-  assert.equal(seen.length, 1, "exactly one helper launch");
-  assert.equal(seen[0]!.file, TRUSTED_POWERSHELL);
-  assert.deepEqual(seen[0]!.env, { ...nativeClaudeAttachWindowsRelayHelperEnvironment(relayEnvironment()) });
-  const argv = seen[0]!.args.join(" ");
-  for (const secret of [SECRET_CANARY, OBSOLETE.token, REVIEW_OBSOLETE.token, SEED, "a".repeat(32)]) {
-    assert.equal(argv.includes(secret), false, "no secret, path, or launch reference reaches helper argv");
-  }
-});
-
-test("adaptor: the interpreter is derived from a canonical local system root, by string only", () => {
-  assert.equal(nativeClaudeAttachWindowsRelayPowerShellPath("C:\\Windows"), TRUSTED_POWERSHELL);
-  assert.equal(nativeClaudeAttachWindowsRelayPowerShellPath("D:\\OS\\Windows"), "D:\\OS\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-  for (const root of [
-    undefined, "", "C:\\", "C:", "Windows", "\\Windows", "C:/Windows", "C:\\Windows\\", "C:\\Win\\..\\Windows", "C:\\.\\Windows",
-    "C:\\Windows.", "C:\\Windows ", "\\\\server\\share\\Windows", "\\\\?\\C:\\Windows", "\\\\.\\C:\\Windows",
-    "C:\\Win:dows", "C:\\Win*dows", "C:\\Windows\u0000x", `C:\\${"x".repeat(300)}`,
-  ]) {
-    assert.equal(nativeClaudeAttachWindowsRelayPowerShellPath(root), undefined, JSON.stringify(root));
-  }
-});
-
-test("adaptor: an unusable system root reaches neither the filesystem nor a spawn", async (t) => {
-  // Every synchronous filesystem probe a resolver could use is observed for the
-  // duration of the reads; none may be called.
-  const probes = ["statSync", "lstatSync", "existsSync", "accessSync", "realpathSync", "openSync", "readdirSync"] as const;
-  // The real module object every compiled `node:fs` import resolves through.
-  const realFs = require("node:fs") as Record<(typeof probes)[number], (...args: unknown[]) => unknown>;
-  const spies = probes.map((name) => mock.method(realFs, name));
-  t.after(() => { for (const spy of spies) spy.mock.restore(); });
-  for (const root of ["\\\\server\\share\\Windows", "\\\\?\\C:\\Windows", "relative\\Windows", "C:/Windows", "C:\\Win\\..\\Windows", "C:\\Windows."]) {
-    const { read, seen } = adaptorRead(SEED, 2_200, { environment: relayEnvironment({ SystemRoot: root, windir: root }) });
-    assert.equal(await read, undefined, root);
-    assert.equal(seen.length, 0, `${root}: no helper starts`);
-  }
-  for (const [index, spy] of spies.entries()) assert.equal(spy.mock.callCount(), 0, `${probes[index]} was never called`);
-});
-
-test("adaptor: wrong platform, unusable environment, or a pointer the carrier refuses starts nothing", async () => {
-  const cases: Array<[string, ReturnType<typeof adaptorRead>]> = [
-    ["linux", adaptorRead(SEED, 2_200, { platform: "linux" })],
-    ["darwin", adaptorRead(SEED, 2_200, { platform: "darwin" })],
-    ["no environment", adaptorRead(SEED, 2_200, { environment: { SystemRoot: "C:\\Windows" } })],
-    ["route sibling", adaptorRead(SEED.replace(".seed.json", ".json"), 2_200)],
-    ["forward slashes", adaptorRead(SEED.replace(/\\/gu, "/"), 2_200)],
-    ["unc", adaptorRead(`\\\\server\\share\\native-claude-attach-route\\${"a".repeat(32)}.seed.json`, 2_200)],
-    ["device", adaptorRead(`\\\\?\\${SEED}`, 2_200)],
-    ["posix", adaptorRead(`/state/native-claude-attach-route/${"a".repeat(32)}.seed.json`, 2_200)],
-    ["dotdot", adaptorRead(`C:\\state\\x\\..\\native-claude-attach-route\\${"a".repeat(32)}.seed.json`, 2_200)],
-    ["uppercase reference", adaptorRead(SEED.replace("a".repeat(32), "A".repeat(32)), 2_200)],
-    ["no time left", adaptorRead(SEED, 0)],
-    ["deadline already passed", adaptorRead(SEED, -50)],
-    ["unusable deadline", adaptorRead(SEED, Number.NaN)],
-    ["already cancelled", adaptorRead(SEED, 2_200, {}, { signal: AbortSignal.abort() })],
-  ];
-  for (const [label, { read, seen }] of cases) {
-    assert.equal(await read, undefined, label);
-    assert.equal(seen.length, 0, `${label}: no helper starts`);
-  }
-});
-
-test("adaptor: a deadline spent before the spawn (a late lazy import) starts nothing", async () => {
-  // The caller's absolute deadline was fixed before the import; by the time
-  // the adaptor is about to invoke the helper, the clock has passed it.
-  let clock = 0;
-  const { read, seen } = adaptorRead(SEED, 100, { now: () => (clock += 120) });
-  assert.equal(await read, undefined);
-  assert.equal(seen.length, 0);
-});
-
-test("adaptor: expiry while the helper launch is being rendered starts nothing", async () => {
-  // The clock passes the deadline DURING helper preparation (the stall point
-  // is read while the launch is rendered), after every earlier budget check
-  // passed. A queued timer cannot stop a spawn that runs first, so the reader
-  // must refuse at the spawn boundary itself.
-  let clock = 0;
-  const helper = fakeHelper();
-  const result = await readNativeClaudeAttachRouteForWindowsRelay(SEED, { deadlineAtMs: 100 }, {
-    platform: "win32", environment: relayEnvironment(), now: () => clock,
-    probe: {
-      spawn: helper.spawn,
-      stall: { get at() { clock = 101; return "after-open" as const; }, ms: 1 },
-    },
-  });
-  assert.equal(result, undefined);
-  assert.equal(helper.seen.length, 0, "no helper was spawned after the deadline");
-});
-
-test("reader: the caller's absolute deadline caps the read, and a non-finite one is invalid", async () => {
-  const powershellPath = nativeClaudeAttachWindowsRelayPowerShellPath("C:\\Windows")!;
-  const helperEnvironment = nativeClaudeAttachWindowsRelayHelperEnvironment(relayEnvironment())!;
-  assert.ok(powershellPath !== undefined && helperEnvironment !== undefined);
-  const read = async (deadlineAtMs: number, clockAt: number) => {
-    const helper = fakeHelper();
-    const result = await readNativeClaudeAttachRouteWindowsBounded(
-      SEED,
-      { deadlineMs: 2_000, deadlineAtMs, powershellPath, helperEnvironment },
-      { platform: "win32", now: () => clockAt, spawn: helper.spawn },
-    );
-    return { result, spawned: helper.seen.length };
-  };
-  // Entry + 2,000 ms would allow the read, but the caller's absolute deadline
-  // is already inside the cleanup reserve: nothing starts.
-  assert.deepEqual(await read(1_010, 1_000), { result: { status: "refused", reason: "deadline" }, spawned: 0 });
-  assert.deepEqual(await read(900, 1_000), { result: { status: "refused", reason: "deadline" }, spawned: 0 });
-  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
-    assert.deepEqual(await read(bad, 1_000), { result: { status: "refused", reason: "invalid-request" }, spawned: 0 });
-  }
-  // A caller deadline with room left: the helper starts (and the fake refuses).
-  const roomy = await read(3_000, 1_000);
-  assert.equal(roomy.spawned, 1);
-});
-
-test("adaptor: a deadline far away is still capped at the reader's own ceiling", async () => {
-  const { read, seen } = adaptorRead(SEED, 60_000);
-  assert.equal(await read, undefined);
-  assert.equal(seen.length, 1, "the read is allowed; its budget is the reader's ceiling, not the caller's surplus");
-});
-
-test("adaptor: cancellation during the read terminates the exact owned helper and returns nothing", async () => {
-  const cancel = new AbortController();
-  const { read, seen, kills } = adaptorRead(SEED, 2_200, {}, { signal: cancel.signal, hang: true });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(seen.length, 1, "the helper started");
-  const abortedAt = performance.now();
-  cancel.abort();
-  assert.equal(await read, undefined);
-  assert.equal(kills.length >= 1, true, "the owned helper was killed");
-  assert.ok(kills[0]! - abortedAt < 50, "at once, not at the deadline");
-  assert.ok(performance.now() - abortedAt < 500, "the read settled on the helper's close");
 });
 
 /* ------------------------------------------------------- observer hook relay */

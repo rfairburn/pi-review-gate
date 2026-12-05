@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
@@ -906,6 +906,7 @@ test("PE: only 64-bit console executable images are recognized", async () => {
 function listTs(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === ".terraform") continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) out.push(...listTs(path));
     else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(path);
@@ -946,15 +947,9 @@ test("composition: only the launcher and host composition use it, closed surface
   assert.doesNotMatch(code, /child_process|\bspawn(?:Sync)?\(|shell:|powershell|cmd\.exe|python|process\.kill\(|execFile|execSync|(?<![.\w])exec\(/iu);
   // It never imports the runner, and has no default one.
   assert.doesNotMatch(code, /native-windows-claude-version-runner/u);
-  // #682: the runner, the native CLI launcher, and the host composition import the
-  // probe; only the host composition builds the runner. #911/#912 added the inert
-  // held-context, inventory-shape, and borrowed-sender consumers, and #916 added two
-  // narrow environment reusers: the legacy strict Windows relay route reader and the
-  // ConPTY launch identity witness, which freeze this module's environment allowlist
-  // (plus the version runner's helper-environment builder) into ONE bounded helper
-  // environment and never run a version probe. The consumer set below is closed and
-  // every import clause is pinned by its exact specifier list, so a new consumer —
-  // or one widened toward a version probe — fails here instead of joining silently.
+  // The launcher and the #682 host composition keep the probe and runner
+  // boundary. The standalone inventory command reuses only the probe's
+  // environment builder via its shape module.
   const PROBE_MODULE = "native-windows-claude-version-probe";
   const RUNNER_MODULE = "native-windows-claude-version-runner";
   const consumers: ReadonlyMap<string, ReadonlyArray<readonly [string, readonly string[]]>> = new Map([
@@ -965,23 +960,7 @@ test("composition: only the launcher and host composition use it, closed surface
     ["native-cli-launch.ts", [[PROBE_MODULE, ["probeWindowsClaudeInboxCompatibility", "type WindowsClaudeInboxCompatibilityResult", "type WindowsClaudeVersionProbe", "type WindowsExactImageVersionRunner", "type WindowsExecutableIdentityReader"]]]],
     // The host composition is the ONLY module that composes the version runner.
     ["native-windows-claude-host-composition.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment", "type WindowsExactImageVersionRunner", "windowsClaudeTargetAncestors"]], [RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment", "createWindowsClaudeVersionRunner", "type WindowsClaudeVersionRunnerSpawn"]]]],
-    // #912: the inventory foundation reuses this module's exact-image contract (the
-    // runner binding check and the receipt shape) instead of restating a second,
-    // looser one. Nothing composes its runner, so the held-context path starts nothing.
-    ["native-windows-claude-daemon-inventory.ts", [[PROBE_MODULE, ["WINDOWS_CLAUDE_VERSION_ARGS", "WINDOWS_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES", "classifyWindowsNativeExecutable", "decodeWindowsDirectVersionRunReceipt", "type WindowsDirectVersionRunBounds", "type WindowsDirectVersionRunKind", "type WindowsExactImageRunSpec", "type WindowsExactImageVersionRunner", "type WindowsExecutableIdentity", "type WindowsExpectedDirectory", "type WindowsFileFacts", "type WindowsFileHandle", "type WindowsProbeFileSystem", "windowsClaudeTargetAncestors", "windowsExactImageRun"]]]],
-    ["native-windows-claude-daemon-inventory-shape.ts", [[PROBE_MODULE, ["WINDOWS_CLAUDE_VERSION_PROBE_CLEANUP_MS", "buildWindowsClaudeVersionEnvironment"]]]],
-    ["native-windows-claude-held-context-contract.ts", [[PROBE_MODULE, ["WINDOWS_CLAUDE_VERSION_ARGS"]], [PROBE_MODULE, ["WindowsDirectVersionRunBounds", "WindowsDirectVersionRunKind", "WindowsExecutableIdentity", "WindowsExpectedDirectory", "WindowsExpectedImage"]]]],
-    ["native-windows-claude-held-context-runner.ts", [[PROBE_MODULE, ["WINDOWS_CLAUDE_VERSION_ENV_PASSTHROUGH", "WINDOWS_CLAUDE_VERSION_ENV_PINNED_EMPTY", "WINDOWS_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES", "WINDOWS_CLAUDE_VERSION_PROBE_TIMEOUT_MS", "buildWindowsClaudeVersionEnvironment", "type WindowsDirectVersionRunKind", "type WindowsExpectedDirectory", "windowsClaudeTargetAncestors"]], [RUNNER_MODULE, ["WINDOWS_CLAUDE_VERSION_RUNNER_SPAWN_OPTIONS", "buildWindowsClaudeVersionRunnerHelperEnvironment"]]]],
-    ["native-windows-claude-inbox-borrowed-sender.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment"]], [RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment"]]]],
-    // The inert held attach coordinator and the inert attach client reuse only the
-    // version runner's helper-environment builder; neither names the probe.
-    ["native-windows-claude-held-attach-coordinator.ts", [[RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment"]]]],
-    ["native-windows-claude-held-context-attach-client.ts", [[RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment"]]]],
-    // #916: the two narrow environment reusers. The frozen allowlist names are all
-    // they may take from the probe, and the helper-environment builder is all they
-    // may take from the version runner.
-    ["native-claude-attach-route-windows-relay-read.ts", [[PROBE_MODULE, ["WINDOWS_CLAUDE_VERSION_ENV_PASSTHROUGH", "buildWindowsClaudeVersionEnvironment"]], [RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment"]]]],
-    ["windows-conpty-launch-identity.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment"]], [RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment"]]]],
+    ["native-windows-claude-daemon-inventory-shape.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment"]]]],
   ]);
   const clauseKey = (entry: readonly [string, readonly string[]]): string => `${entry[0]}|${entry[1].join(",")}`;
   const pin = (clauses: ReadonlyArray<readonly [string, readonly string[]]>): Array<[string, string[]]> =>
@@ -995,31 +974,9 @@ test("composition: only the launcher and host composition use it, closed surface
     }
     return pin(found);
   };
-  const inventoryPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-daemon-inventory.ts");
-  assert.ok(existsSync(inventoryPath), "the declared #912 inventory consumer exists");
   const runnerPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-version-runner.ts");
   const launcherPath = join(PROJECT_ROOT, "src", "session-host", "native-cli-launch.ts");
   const compositionPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-host-composition.ts");
-  // #912 prerequisite: the inert held-context runner and its contract reuse this
-  // module's allowlist, path admission, and types; the runner also reuses the
-  // version runner's helper environment and spawn options. Neither composes the
-  // version runner, declares its binding, or is imported by any product module.
-  const heldContractPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-held-context-contract.ts");
-  const heldRunnerPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-held-context-runner.ts");
-  // #912: the inventory's neutral shape module (bounds, path admission, and
-  // configuration binding, moved unchanged) reuses the probe's allowlist builder.
-  const inventoryShapePath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-daemon-inventory-shape.ts");
-  assert.ok(existsSync(inventoryShapePath), "the declared #912 inventory shape module exists");
-  // #911/#912: the inert borrowed-inbox callback adapter freezes this module's
-  // allowlist plus the version runner's helper environment once at mint. It never
-  // composes the version runner or declares its binding, and no product module imports it.
-  const borrowedSenderPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-inbox-borrowed-sender.ts");
-  for (const path of [heldContractPath, heldRunnerPath, borrowedSenderPath]) {
-    assert.ok(existsSync(path), "the declared #912 held-context consumer exists");
-    const held = readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//gu, "");
-    assert.doesNotMatch(held, /createWindowsClaudeVersionRunner|exact-image-no-fallback|windowsExactImageRun/u,
-      "the held-context modules never compose, declare, or accept the version-only binding");
-  }
   const offenders: string[] = [];
   const users: string[] = [];
   const strip = (source: string): string => source.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
@@ -1062,16 +1019,6 @@ test("composition: only the launcher and host composition use it, closed surface
   assert.ok(importedClauses(readFileSync(runnerPath, "utf8")).some(([module]) => module === PROBE_MODULE),
     "the version runner remains the probe's exact-image implementation");
   assert.match(readFileSync(compositionPath, "utf8"), /createWindowsClaudeVersionRunner\(/u, "the host composition builds the version runner");
-  // The two #916 reusers build a bounded helper environment only: never the probe
-  // entry point, the version argv, the PE classifier, the run-receipt decoder, or
-  // the exact-image runner. So no legacy strict relay read, and no ordinary path
-  // that reaches it, can turn that reuse into a version probe.
-  for (const name of ["native-claude-attach-route-windows-relay-read.ts", "windows-conpty-launch-identity.ts"]) {
-    const reused = readFileSync(join(PROJECT_ROOT, "src", "session-host", name), "utf8")
-      .replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
-    assert.doesNotMatch(reused, /probeWindowsClaudeVersion|probeWindowsClaudeInboxCompatibility|WINDOWS_CLAUDE_VERSION_ARGS|WINDOWS_CLAUDE_VERSION_ROUTE|WINDOWS_CLAUDE_VERSION_PROBE_|classifyWindowsNativeExecutable|decodeWindowsDirectVersionRunReceipt|windowsExactImageRun|WindowsExactImageVersionRunner|createWindowsClaudeVersionRunner|exact-image-no-fallback/u,
-      `${name} builds a helper environment only: it never runs or accepts a version probe`);
-  }
   // And the ordinary launcher never imports the version runner at all, so the
   // exact-job read it composes has no version probe to run.
   assert.ok(!readFileSync(launcherPath, "utf8").includes(RUNNER_MODULE),

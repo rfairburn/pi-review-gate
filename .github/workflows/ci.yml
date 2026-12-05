@@ -280,12 +280,6 @@ jobs:
       - name: Protected peer state and native ACL storage (not terminal UI readiness)
         timeout-minutes: 8
         run: node --test --test-concurrency=1 --test-timeout=120000 dist-test/tests/session-host-peer-state-permissions-windows-native.test.js dist-test/tests/session-host-network-peer-state-default.test.js dist-test/tests/session-host-storage-protection-windows-native.test.js
-      - name: Launcher artifact lease (native NTFS and portable envelope)
-        # Node applies the CLI timeout to the whole test-file worker. The
-        # twelve serialized native cases took about five minutes locally;
-        # cap that worker at eight minutes, inside the existing step bound.
-        timeout-minutes: 12
-        run: node --test --test-concurrency=1 --test-timeout=480000 dist-test/tests/launch-artifact-lease-windows-native.test.js dist-test/tests/launch-artifact-lease-envelope.test.js
       - name: Launcher tests (helper pipeline + native .cmd cases)
         run: node --test dist-test/tests/launcher-cmd.test.js
       - name: Bounded cleanup-lock ownership regressions (native Windows)

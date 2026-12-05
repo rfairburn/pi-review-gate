@@ -45,7 +45,6 @@ import {
   type WindowsClaudeDaemonInboxPipeSendInput,
   type WindowsClaudeDaemonInboxPipeSendResult,
 } from "../src/session-host/native-windows-claude-daemon-inbox-pipe-send";
-import * as dormantTransport from "../src/session-host/native-windows-claude-inbox-borrowed-transport";
 import { sanitizeNativeHookProviderInput, type NativeHookEventMetadata } from "../src/session-host/native-hook-protocol";
 
 const SESSION = "0f6b3c9e-1d2a-4b5c-8d7e-9f0a1b2c3d4e";
@@ -451,8 +450,4 @@ test("a result never carries the token, the endpoint, or the message", { skip: S
     assert.ok(!rendered.includes(CONTENT), rendered);
   }
   assert.equal(server.accepts(), 0, "no connection was made");
-});
-
-test("the two Windows senders share the one fixed frame encoder", () => {
-  assert.equal(dormantTransport.encodeWindowsClaudeInboxBorrowedFrames, encodeWindowsClaudeInboxBorrowedFrames);
 });

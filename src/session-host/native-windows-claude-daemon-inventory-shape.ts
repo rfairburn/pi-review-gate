@@ -1,32 +1,17 @@
 /**
- * #912: the Windows daemon inventory's neutral shape — the two output and
- * cleanup bounds, local Windows directory path admission, and the
- * configuration binding (selection from validated environment names and each
- * leg's exact environment) — moved here unchanged from
- * ./native-windows-claude-daemon-inventory, which imports and re-exports every
- * one of them under its existing name.
- *
- * It is shared by that inventory module and by the held-context runner, so the
- * inventory can consult the runner's own reviewed-instance check without an
- * import cycle. It holds pure functions and constants only: no filesystem,
+ * #912: the Windows daemon inventory's neutral shape — the output bound, local
+ * Windows directory path admission, and the configuration binding (selection
+ * from validated environment names and the inventory environment) — which
+ * ./native-windows-claude-daemon-inventory imports and re-exports under the
+ * same names. It holds pure functions and constants only: no filesystem,
  * process, or runner access.
  */
 import { win32 } from "node:path";
 
-import {
-  WINDOWS_CLAUDE_VERSION_PROBE_CLEANUP_MS,
-  buildWindowsClaudeVersionEnvironment,
-} from "./native-windows-claude-version-probe";
+import { buildWindowsClaudeVersionEnvironment } from "./native-windows-claude-version-probe";
 
-
-/** Combined stdout+stderr byte cap for one inventory run (a full job list is a JSON array). */
+/** The output byte cap for one inventory run (a full job list is a JSON array). */
 export const WINDOWS_CLAUDE_DAEMON_INVENTORY_MAX_OUTPUT_BYTES = 1024 * 1024;
-
-/**
- * Teardown and exit-confirmation window added to a leg's own deadline,
- * identical to the reviewed version probe's.
- */
-export const WINDOWS_CLAUDE_DAEMON_INVENTORY_CLEANUP_MS = WINDOWS_CLAUDE_VERSION_PROBE_CLEANUP_MS;
 
 /* -------------------------------------------------- Windows path admission */
 
@@ -45,10 +30,8 @@ const SHORT_NAME_ALIAS = /~\d/u;
  * reserved device name, no 8.3 short-name alias, no control character, and no
  * unpaired surrogate.
  *
- * A reparse point (symlink, junction, or App Execution Alias) cannot be
- * recognized from a string, so it is refused by observation instead: every
- * ancestor must be observed without following as a directory, and the runner
- * must open it without following and require its reparse attribute to be clear.
+ * This is string admission only: it does not recognize or refuse a reparse
+ * point (symlink, junction, or App Execution Alias).
  */
 export function windowsClaudeDaemonDirectoryPath(value: unknown): string | null {
   if (typeof value !== "string" || value.length < 4 || value.length > MAX_WIN32_PATH_CHARS) return null;
@@ -71,16 +54,14 @@ export function windowsClaudeDaemonDirectoryPath(value: unknown): string | null 
 
 /**
  * The configuration the exact target will read, bound from validated
- * environment names only. `file` is the selected `.claude.json`; `others` are
- * the objects whose appearance or change across a read means the read was not
- * inert. Nothing here reads, opens, or copies a configuration file's contents.
+ * environment names only. `file` is the selected `.claude.json`. Nothing here
+ * reads, opens, or copies a configuration file's contents.
  */
 export interface WindowsClaudeDaemonConfigWatch {
   /** Which environment name the selection is bound to. */
   readonly basis: "config-dir" | "user-profile";
   readonly dir: string;
   readonly file: string;
-  readonly others: readonly string[];
 }
 
 /**
@@ -93,11 +74,6 @@ export interface WindowsClaudeDaemonConfigWatch {
  * variants of one name are refused rather than resolved by whichever entry
  * happened to come last. A present but malformed `CLAUDE_CONFIG_DIR` is a
  * refusal, never a fallback. `HOME` is never consulted on Windows.
- *
- * For the `user-profile` basis the watch also covers the profile's `.claude`
- * directory. That layout is what the POSIX read observed; on Windows it is only
- * an extra fail-closed change witness (a directory appearing there makes the
- * result `config-mutated`), never a claim about where Windows writes.
  */
 export function selectWindowsClaudeDaemonConfig(source: unknown): WindowsClaudeDaemonConfigWatch | null {
   if (source === null || typeof source !== "object" || Array.isArray(source)) return null;
@@ -110,7 +86,6 @@ export function selectWindowsClaudeDaemonConfig(source: unknown): WindowsClaudeD
       basis: "config-dir" as const,
       dir,
       file: `${dir}\\.claude.json`,
-      others: Object.freeze([dir, `${dir}\\backups`]),
     });
   }
   const profile = readWindowsEnvName(source as Record<string, unknown>, "USERPROFILE");
@@ -121,7 +96,6 @@ export function selectWindowsClaudeDaemonConfig(source: unknown): WindowsClaudeD
     basis: "user-profile" as const,
     dir,
     file: `${dir}\\.claude.json`,
-    others: Object.freeze([dir, `${dir}\\.claude`, `${dir}\\.claude\\backups`]),
   });
 }
 
@@ -146,22 +120,18 @@ function readWindowsEnvName(source: Record<string, unknown>, name: string): stri
 }
 
 /**
- * The exact environment for one leg. Both legs start from the reviewed probe
- * allowlist (host system locations only, every libuv-required name the probe
- * pins empty, and either hook family's bootstrap marker refused in any casing).
- * The build check needs no configuration, so it keeps that block unchanged; the
- * inventory read additionally carries exactly the one name its selected
- * configuration depends on. No other entry is ever added, and no value is ever
- * copied from a name outside the allowlist.
+ * The exact environment for the inventory read: the reviewed probe allowlist
+ * (host system locations only, every libuv-required name the probe pins empty,
+ * and either hook family's bootstrap marker refused in any casing) plus exactly
+ * the one name the selected configuration depends on. No other entry is ever
+ * added, and no value is ever copied from a name outside the allowlist.
  */
-export function buildWindowsClaudeDaemonLegEnvironment(
+export function buildWindowsClaudeDaemonInventoryEnvironment(
   source: unknown,
-  leg: "version" | "inventory",
   watch: WindowsClaudeDaemonConfigWatch,
 ): Readonly<Record<string, string>> | null {
   const base = buildWindowsClaudeVersionEnvironment(source);
   if (base === null) return null;
-  if (leg === "version") return base;
   return watch.basis === "config-dir"
     ? Object.freeze({ ...base, CLAUDE_CONFIG_DIR: watch.dir })
     : Object.freeze({ ...base, USERPROFILE: watch.dir });

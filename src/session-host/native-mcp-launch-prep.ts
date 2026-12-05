@@ -204,50 +204,6 @@
  * removes exactly the recorded entries through the recorded root, preserves
  * anything else, never deletes recursively, and reports the relay's
  * consumption of the bootstrap as `absent`.
- *
- * Windows protected launch artifact (explicit opt-in mode). A caller that
- * supplies `windowsProtectedArtifactStateRoot` selects a DIFFERENT staging
- * backend for exactly one shape of launch, and nothing else changes: the
- * existing opaque lease (./native-windows-launch-artifact-lease, lane
- * `native-mcp-config`) stages the one Claude configuration instead of this
- * module's owned temporary root. The mode is admitted only when ALL of these
- * hold, before any filesystem effect; otherwise the lane declines with
- * `windows-protected-artifact-unusable` and nothing is staged anywhere (no
- * silent fall back to the default staging, because an ignored opt-in would
- * leave a launch configured as though its artifact were protected):
- *
- * - the descriptor AND this host are Windows, and the backend is Claude;
- * - the launch is marked for a durable attach route (#912) with a locator the
- *   carrier accepts, so it is staged route-only (no bootstrap file at all);
- * - the state root is an exact canonical lease spelling and the locator names
- *   the store's own seed directory DIRECTLY inside that same root, compared
- *   byte for byte;
- * - neither the `artifactParent` nor the `permissions` test seam is supplied
- *   (the lease has no alternate parent and proves with the real policy only).
- *
- * The normal admission still runs first and unchanged: platform, backend,
- * strict bootstrap re-validation and canonical encoding, server-name grammar,
- * role rejection, operator `--mcp-config` conflicts, and the verified absolute
- * node/relay entry points. The staged text is exactly the definition this
- * module would otherwise write for a marked launch — one stdio server, the
- * relay entry plus the closed locator pair, and at most the one trusted
- * `PSModulePath` — wrapped in the lease's marked `nonsecret-configuration`
- * envelope. No bootstrap file, inline token, temporary directory,
- * `LOCALAPPDATA` fallback, or other file is ever written. The issued proof is
- * verified against the caller-visible lease (same lane, same root spelling)
- * before the outcome exists, and `args` is exactly the proof's single attached
- * `--mcp-config=<file>` token. The outcome carries the lease object and the
- * opaque proof themselves (`windowsProtectedArtifact`); no string stands in for
- * either.
- *
- * Release is honest about retention: the lease deletes nothing, so the
- * outcome's `cleanup` releases the lease (revoking the proof) and reports every
- * recorded entry as `preserved` (or `absent` when confirmed missing), never as
- * `removed`; the redacted receipt itself stays available from the idempotent
- * `lease.release()`. A lease that cannot be opened, staged, or bound to a
- * verified proof is released at once, and the decline carries the lease's
- * fixed refusal plus its redacted receipt (`windowsProtectedArtifactFailure`)
- * and, whenever anything was created, a rollback naming what stays on disk.
  */
 
 import {
@@ -268,7 +224,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { Buffer } from "node:buffer";
-import { dirname, isAbsolute, join, resolve as resolvePath, win32 as windowsPath } from "node:path";
+import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import {
   rejectAndStripInheritedHostCapabilities,
   snapshotNativeEnvironment,
@@ -285,20 +241,7 @@ import {
 import {
   nativeClaudeAttachRouteArgv,
   resolveNativeClaudeAttachRouteCarrier,
-  type NativeClaudeAttachRouteCarrier,
 } from "./native-claude-attach-route-carrier";
-import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "./native-claude-attach-routing-store";
-import {
-  WINDOWS_LAUNCH_ARTIFACT_CLASSIFICATION,
-  WINDOWS_LAUNCH_ARTIFACT_MARKER,
-  isExactWindowsStateRootSpelling,
-  openWindowsLaunchArtifactLease,
-  verifyWindowsLaunchArtifactProof,
-  type WindowsLaunchArtifactLease,
-  type WindowsLaunchArtifactProof,
-  type WindowsLaunchArtifactRefusal,
-  type WindowsLaunchArtifactReleaseReceipt,
-} from "./native-windows-launch-artifact-lease";
 import {
   NATIVE_MCP_BOOTSTRAP_FILE_NAME as BOOTSTRAP_FILE_NAME,
   NATIVE_MCP_RELAY_BOOTSTRAP_FLAG,
@@ -410,17 +353,7 @@ export type NativeMcpLaunchUnavailableReason =
    * emitted in its place: the relay's only credential would then be a bootstrap
    * whose host generation may already be dead.
    */
-  | "attach-route-locator-unusable"
-  /**
-   * The caller selected the explicit Windows protected launch-artifact mode
-   * (`windowsProtectedArtifactStateRoot`), but this launch is not one it serves:
-   * not a Windows descriptor on a Windows host, not Claude, not marked with a
-   * usable route locator, a state root that is not an exact lease spelling, a
-   * locator whose seed does not sit in that same root's store directory, or a
-   * test seam (`artifactParent`, `permissions`) the lease cannot honor. Nothing
-   * is staged, and the default staging is never used in its place.
-   */
-  | "windows-protected-artifact-unusable";
+  | "attach-route-locator-unusable";
 
 /** What one lease cleanup actually did. Paths are this module's own artifacts. */
 export interface NativeMcpArtifactCleanup {
@@ -429,9 +362,7 @@ export interface NativeMcpArtifactCleanup {
   readonly absent: readonly string[];
   /**
    * Owned paths left in place because their identity, ancestry, or contents
-   * changed — or, for the Windows protected launch-artifact mode, every entry
-   * the lease recorded, because that lease deletes nothing (it reports the
-   * fixed `held-identity-release-unavailable` blocker instead).
+   * changed.
    */
   readonly preserved: readonly string[];
 }
@@ -512,41 +443,11 @@ export interface NativeMcpLaunchPrepared {
   /** The supplied stable host server name both provider instructions use. */
   readonly serverName: string;
   /**
-   * The generated provider flags, in order. They carry no secret. In the
-   * Windows protected launch-artifact mode this is exactly the single attached
-   * `--mcp-config=<file>` token the lease's proof was issued and verified for.
+   * The generated provider flags, in order. They carry no secret.
    */
   readonly args: readonly string[];
-  /**
-   * The staged artifacts' handle. In the Windows protected launch-artifact mode
-   * `root` is the lease directory, there is no `bootstrapFile`, and `cleanup`
-   * releases the lease (revoking its proof) and reports what it retained: never
-   * `removed`, because that lease deletes nothing.
-   */
+  /** The staged artifacts' handle. */
   readonly lease: NativeMcpArtifactLease;
-  /**
-   * Present ONLY in the explicit Windows protected launch-artifact mode (see
-   * the module notes): the exact lease object that staged the configuration and
-   * the opaque proof it issued for `args`. Verify the proof against this same
-   * lease object (lane `native-mcp-config`, the supplied state root, `args`)
-   * immediately before handing `args` to the provider; it expires with the
-   * lease and is revoked by `lease.release()` or this outcome's `cleanup`.
-   */
-  readonly windowsProtectedArtifact?: {
-    readonly lease: WindowsLaunchArtifactLease;
-    readonly proof: WindowsLaunchArtifactProof;
-  };
-}
-
-/**
- * Why the Windows protected launch-artifact mode could not produce a bound
- * proof: the lease's own fixed refusal, and its redacted release receipt
- * (relative names only, never `complete`) whenever the lease created anything.
- * Carries no absolute path, SID, content, or credential.
- */
-export interface NativeMcpWindowsProtectedArtifactFailure {
-  readonly refusal: WindowsLaunchArtifactRefusal;
-  readonly receipt?: WindowsLaunchArtifactReleaseReceipt;
 }
 
 /** The relay instruction deliberately not prepared; the launch proceeds unchanged. */
@@ -559,17 +460,9 @@ export interface NativeMcpLaunchUnavailable {
    * not safely remove (an unreadable or unverifiable entry, possibly the
    * bootstrap). The owner must treat those paths as still on disk; the
    * registration that issued the bootstrap should be released. No credential
-   * value is ever carried here. In the Windows protected launch-artifact mode
-   * it lists every entry the released lease retained (that lease deletes
-   * nothing), so it is present whenever the lease created anything.
+   * value is ever carried here.
    */
   readonly rollback?: NativeMcpArtifactCleanup;
-  /**
-   * Present only when the explicit Windows protected launch-artifact mode was
-   * admitted but its lease could not be opened, staged, or bound to a verified
-   * proof. The lease is already released.
-   */
-  readonly windowsProtectedArtifactFailure?: NativeMcpWindowsProtectedArtifactFailure;
 }
 
 export type NativeMcpLaunchOutcome = NativeMcpLaunchPrepared | NativeMcpLaunchUnavailable;
@@ -598,17 +491,6 @@ export interface NativeMcpLaunchPreparationInput {
    * with a possibly dead generation's bootstrap.
    */
   readonly claudeAttachRouteSeedPath?: string;
-  /**
-   * Explicit opt-in to the Windows protected launch-artifact mode (see the
-   * module notes): the EXACT canonical spelling of the existing, already
-   * protected state root whose store holds `claudeAttachRouteSeedPath`. The
-   * configuration is then staged through the existing opaque lease
-   * (`native-mcp-config` lane) directly under this root, and nowhere else.
-   * Absent keeps every launch exactly as it was. Supplied on a launch the mode
-   * does not serve, it declines (`windows-protected-artifact-unusable`) rather
-   * than falling back to the default staging.
-   */
-  readonly windowsProtectedArtifactStateRoot?: string;
   /**
    * Real-option-position facts from the launch adapter's ONE argv scanner over
    * the configured argv. Conflict detection reads only these facts.
@@ -1480,18 +1362,6 @@ export async function prepareNativeMcpLaunch(
     || (carrier.carrier === "ready" && (backend === "codex" || carrier.seedPath.includes("${")))) {
     return unavailable(backend, "attach-route-locator-unusable");
   }
-  // The explicit Windows protected launch-artifact mode is admitted, or the lane
-  // declines, before any filesystem effect; it never falls back to the default
-  // staging below (see the module notes). The opt-in is read exactly ONCE: the
-  // same snapshot selects the mode, is admitted, and decides the decline, so no
-  // accessor can select the mode and then let a refused request fall through.
-  const requestedProtectedRoot: unknown = input.windowsProtectedArtifactStateRoot;
-  const protectedStateRoot = requestedProtectedRoot === undefined
-    ? undefined
-    : admittedWindowsProtectedStateRoot(input, requestedProtectedRoot, carrier);
-  if (requestedProtectedRoot !== undefined && protectedStateRoot === undefined) {
-    return unavailable(backend, "windows-protected-artifact-unusable");
-  }
   const routeArgv = nativeClaudeAttachRouteArgv(carrier);
   // Windows only, before any filesystem effect: the trusted host's one
   // `PSModulePath`, never the child environment or a configured overlay. The
@@ -1514,30 +1384,12 @@ export async function prepareNativeMcpLaunch(
   // Claude expands `${…}` expressions inside a stdio server's `command` and
   // `args` after reading the JSON, so the staged configuration BYTES would not
   // name the executable paths Claude actually resolves. A route-marked launch
-  // (protected or ordinary staging) has no inline fallback to the relay it
-  // stages, so an entry point spelling one is refused here, before any artifact
-  // or lease exists. An unmarked launch is unchanged.
-  if ((protectedStateRoot !== undefined || carrier.carrier === "ready")
+  // has no inline fallback to the relay it stages, so an entry point spelling
+  // one is refused here, before any artifact exists. An unmarked launch is
+  // unchanged.
+  if (carrier.carrier === "ready"
     && (entrypoints.nodeExecutable.includes("${") || entrypoints.relayEntry.includes("${"))) {
     return unavailable(backend, "relay-entry-unavailable");
-  }
-
-  if (protectedStateRoot !== undefined) {
-    // Same admission as every launch: the bootstrap must still encode
-    // canonically, although a route-only launch never writes it anywhere.
-    try {
-      encodeNativeMcpBootstrap(bootstrap);
-    } catch {
-      throw refuse("the native MCP bootstrap cannot be encoded canonically");
-    }
-    // Exactly the definition a marked launch stages by default: the relay entry
-    // and the closed locator pair, no bootstrap-file pair.
-    return prepareWindowsProtectedMcpConfig(
-      backend,
-      protectedStateRoot,
-      serverName,
-      claudeMcpConfigText(serverName, entrypoints, [entrypoints.relayEntry, ...routeArgv], relayEnvironment),
-    );
   }
 
   // Windows: the existing platform permission policy (trusted DACL helper) is
@@ -1719,138 +1571,6 @@ function startupCatalogStager(
     }
   };
   return { stageStartupCatalog, withdrawStartupCatalog };
-}
-
-/** The existing lease lane that stages a Claude MCP configuration. */
-const WINDOWS_PROTECTED_MCP_LANE = "native-mcp-config" as const;
-
-/**
- * The exact state root the explicit Windows protected launch-artifact mode may
- * stage under, or `undefined` when this launch is not one that mode serves
- * (see the module notes). Pure apart from reading the host platform: no
- * filesystem effect, and nothing is repaired or normalized. The root must be
- * the exact lease spelling, and the already validated route locator must name
- * the store's own seed directory directly inside that same spelling.
- */
-function admittedWindowsProtectedStateRoot(
-  input: NativeMcpLaunchPreparationInput,
-  /** The caller's single snapshot of `windowsProtectedArtifactStateRoot`; the input property is never re-read. */
-  stateRoot: unknown,
-  carrier: NativeClaudeAttachRouteCarrier,
-): string | undefined {
-  if (input.platform !== "win32" || process.platform !== "win32" || input.backend !== "claude") return undefined;
-  if (input.artifactParent !== undefined || input.permissions !== undefined) return undefined;
-  if (!isExactWindowsStateRootSpelling(stateRoot) || carrier.carrier !== "ready") return undefined;
-  const store = windowsPath.dirname(carrier.seedPath);
-  if (windowsPath.basename(store) !== NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME || windowsPath.dirname(store) !== stateRoot) return undefined;
-  return stateRoot;
-}
-
-/**
- * What a released Windows launch-artifact lease left, in this module's cleanup
- * shape: never `removed` (the lease deletes nothing), `absent` only for a name
- * the receipt confirmed missing, and every other recorded entry `preserved`.
- * An unreadable receipt preserves the whole lease directory.
- */
-function protectedLeaseCleanup(
-  leaseRoot: string,
-  receipt: WindowsLaunchArtifactReleaseReceipt | undefined,
-): NativeMcpArtifactCleanup {
-  if (receipt === undefined) return { removed: [], absent: [], preserved: [leaseRoot] };
-  const absent: string[] = [];
-  const preserved: string[] = [];
-  for (const entry of receipt.entries) {
-    const path = entry.entry === "." ? leaseRoot : windowsPath.join(leaseRoot, entry.entry);
-    (entry.state === "absent" ? absent : preserved).push(path);
-  }
-  return { removed: [], absent, preserved };
-}
-
-/** Release one lease; the receipt, or `undefined` if the release itself failed. */
-function releaseProtectedLease(lease: WindowsLaunchArtifactLease): WindowsLaunchArtifactReleaseReceipt | undefined {
-  try {
-    return lease.release();
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Stage the one Claude MCP configuration through the existing opaque lease and
- * bind it to a verified proof (see the module notes). Every failure releases
- * the lease at once and declines with the lease's refusal, its redacted
- * receipt, and a rollback naming everything it retained.
- */
-function prepareWindowsProtectedMcpConfig(
-  backend: NativeCliBackend,
-  stateRoot: string,
-  serverName: string,
-  text: string,
-): NativeMcpLaunchOutcome {
-  const lane = WINDOWS_PROTECTED_MCP_LANE;
-  const opened = openWindowsLaunchArtifactLease({ stateRoot, lane, platform: "win32" });
-  if (!opened.ok) {
-    // A refusal before the lease directory existed changed nothing.
-    if (opened.receipt === undefined) {
-      return { ...unavailable(backend, "artifact-path-unprotected"), windowsProtectedArtifactFailure: { refusal: opened.reason } };
-    }
-    return {
-      ...unavailable(backend, "artifact-staging-failed"),
-      rollback: protectedLeaseCleanup(windowsPath.join(stateRoot, opened.receipt.leaseName), opened.receipt),
-      windowsProtectedArtifactFailure: { refusal: opened.reason, receipt: opened.receipt },
-    };
-  }
-  const lease = opened.lease;
-  const leaseRoot = windowsPath.join(stateRoot, lease.leaseName);
-  const operand = [`${CLAUDE_MCP_CONFIG_OPTION}=${windowsPath.join(leaseRoot, CLAUDE_CONFIG_FILE_NAME)}`];
-  const fail = (refusal: WindowsLaunchArtifactRefusal): NativeMcpLaunchUnavailable => {
-    const receipt = releaseProtectedLease(lease);
-    return {
-      ...unavailable(backend, "artifact-staging-failed"),
-      rollback: protectedLeaseCleanup(leaseRoot, receipt),
-      windowsProtectedArtifactFailure: receipt === undefined ? { refusal } : { refusal, receipt },
-    };
-  };
-  let staged: ReturnType<WindowsLaunchArtifactLease["stage"]>;
-  try {
-    staged = lease.stage({
-      marker: WINDOWS_LAUNCH_ARTIFACT_MARKER,
-      classification: WINDOWS_LAUNCH_ARTIFACT_CLASSIFICATION,
-      kind: "claude-mcp-config",
-      name: CLAUDE_CONFIG_FILE_NAME,
-      text,
-    });
-  } catch {
-    return fail("changed");
-  }
-  if (!staged.ok) return fail(staged.reason);
-  // The issued operand must be exactly the one attached token for this lease's
-  // own file, and the proof must verify for it against the lease object this
-  // outcome hands over, before anything is returned.
-  if (staged.operand.length !== 1 || staged.operand[0] !== operand[0]) return fail("operand-mismatch");
-  let verified: ReturnType<typeof verifyWindowsLaunchArtifactProof>;
-  try {
-    verified = verifyWindowsLaunchArtifactProof(staged.proof, { lease, lane, stateRoot, operand: [...operand] });
-  } catch {
-    return fail("changed");
-  }
-  if (!verified.ok) return fail(verified.reason);
-  const proof = staged.proof;
-  let cleanup: NativeMcpArtifactCleanup | undefined;
-  return {
-    mcp: "prepared",
-    backend,
-    route: "claude-mcp-config",
-    placement: "claude-tui",
-    serverName,
-    args: [...staged.operand],
-    lease: {
-      root: leaseRoot,
-      // Releases the lease (revoking the proof); nothing is deleted.
-      cleanup: async () => (cleanup ??= protectedLeaseCleanup(leaseRoot, releaseProtectedLease(lease))),
-    },
-    windowsProtectedArtifact: Object.freeze({ lease, proof }),
-  };
 }
 
 /** Attach a rollback result only when it left something the caller must know about. */

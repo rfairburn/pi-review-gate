@@ -356,15 +356,15 @@ export const NATIVE_MCP_RELAY_FLUSH_TIMEOUT_MS = 5000;
 /**
  * #911/#912 Windows: the bound on one durable-route read when — and only when —
  * the seed pointer arrived as the closed Windows argv locator on a Windows
- * launch. A cold read there is one trusted native helper child (measured on the
- * reviewed native fixture at about 1.25–1.28 s from a fresh Node process); this
+ * launch. The value was sized for a cold native route read measured on the
+ * reviewed fixture at about 1.25–1.28 s from a fresh Node process; the
+ * production reader is the direct local Node reader
+ * (./native-claude-attach-route-windows-local-read). This
  * lane's own connect/ready ceilings ({@link NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS},
- * {@link NATIVE_MCP_RELAY_READY_TIMEOUT_MS}) are unchanged. The value is
- * `NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS`
- * (./native-claude-attach-route-windows-relay-read), restated so this child's
- * static dependency closure stays what it was; a focused test pins the two.
+ * {@link NATIVE_MCP_RELAY_READY_TIMEOUT_MS}) are unchanged. The observer,
+ * review, and MCP relays each restate this value; a focused test pins the three.
  * Such reads are also single-flight: while one is in flight, a further startup,
- * recovery, or discovery read shares it instead of starting another helper.
+ * recovery, or discovery read shares it instead of starting another read.
  */
 export const NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS = 2_200;
 
@@ -1888,7 +1888,7 @@ export interface NativeMcpClaudeAttachRouteReadContext {
   readonly deadlineAtMs?: number;
   /**
    * `windows-argv` only: aborted when the relay shuts down. A reader must start
-   * nothing once it is aborted and terminate a helper it already started.
+   * nothing once it is aborted and stop a read it already started.
    */
   readonly signal?: AbortSignal;
 }
@@ -1917,7 +1917,7 @@ interface WindowsArgvRouteReads {
   /** One bounded read, or the in-flight one's answer. `undefined` for any refusal, the bound, or a late result. */
   read(): Promise<NativeClaudeAttachRoute | undefined>;
   /**
-   * Shutdown: abort every read (a started helper is terminated by the reader)
+   * Shutdown: abort every read (a started read observes the abort)
    * and wait for the in-flight read to settle, never longer than its own
    * deadline plus {@link WINDOWS_ARGV_ROUTE_READ_SHUTDOWN_GRACE_MS}.
    */
@@ -1928,7 +1928,7 @@ interface WindowsArgvRouteReads {
  * The Windows argv channel's reads. Each read fixes ONE absolute deadline
  * before invoking the reader and refuses a result observed at or after it.
  * Every caller while a read is in flight shares that read's bounded answer
- * instead of starting another helper, and the in-flight slot is released only
+ * instead of starting another read, and the in-flight slot is released only
  * when the underlying read itself settles — so a read that outlived its bound
  * is never overlapped by a second one. After {@link WindowsArgvRouteReads.close}
  * nothing starts. A throw, a rejection, the bound, or cancellation is `undefined`.
@@ -1971,7 +1971,7 @@ function windowsArgvRouteReads(
       const entry = inFlight;
       if (entry === undefined) return;
       // Deliberately referenced: this wait is what keeps the relay from
-      // returning (and the CLI from exiting) before the helper's cleanup.
+      // returning (and the CLI from exiting) before the read's cleanup.
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([
         entry.underlying.then(() => undefined),
@@ -2154,7 +2154,7 @@ export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Pr
     if (routeTimer !== undefined) clearInterval(routeTimer);
     // #911/#912: a Windows argv read still in flight at shutdown (stdin EOF,
     // signal disposal, or any failure) is cancelled, and the relay does not
-    // return — so the CLI does not exit — until its helper is terminated or its
+    // return — so the CLI does not exit — until that read settles or its
     // bounded cleanup is over.
     if (windowsArgvReads !== undefined) await windowsArgvReads.close();
   }

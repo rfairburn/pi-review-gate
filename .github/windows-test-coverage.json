@@ -517,32 +517,6 @@
       "triage": "b",
       "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
     },
-    "tests/native-windows-claude-hook-daemon-witness.test.ts": {
-      "triage": "a",
-      "reason": "Native Windows kernel witness over one accepted, host-owned protected LOCAL hook connection: the peer PID comes only from `GetNamedPipeClientProcessId`, the chain walks kernel-reported creators with every handle retained, the nearest hop is proved by the shared class-44 image binding, the announced endpoint is named by `GetNamedPipeServerProcessId` on a FILE_READ_ATTRIBUTES-only handle, and ordering uses the class-92 same-boot kernel sequence. Every case runs against real fixture processes, so no Linux stand-in can cover it; no provider or callback authority.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "native: the kernel names the peer, binds the pinned image, proves the endpoint process, and orders the chain monotonically",
-        "native: a hook peer born after the witness helper refuses the kernel sequence bound",
-        "native: a peer that closed only its pipe while still running refuses `peer-gone`, never a live PID",
-        "native: a peer that queued bytes refuses `peer-data` and never reads them",
-        "native: a departed intermediate refuses closed",
-        "native: an image outside the chain refuses `hops` and never widens the walk",
-        "native: a byte-identical different image file refuses `image-fingerprint`",
-        "native: the nearest same-image hop that is not the pinned instance refuses `pin-mismatch`",
-        "native: an endpoint the fixture did not mint is never opened, whatever PID claims it",
-        "native: a distinct owned endpoint process refuses `daemon-object` even with the image bound",
-        "native: a departed endpoint refuses `daemon-open`",
-        "native: the endpoint's own handle reports gone once its server end closes while the server lives",
-        "native: cancellation kills the exact owned helper once and settlement is confirmed",
-        "native: no connection inside the budget refuses `accept` and settles"
-      ]
-    },
     "tests/native-windows-claude-hook-forwarder.test.ts": {
       "triage": "a",
       "reason": "Mostly portable fake sockets, plus one real local transport round trip per platform: a Unix-socket case that skips on win32 and a Windows-only named-pipe case. The named-pipe case is the only CI proof that the hook client stays connected after its record until the peer closes, which the supervisor's liveness guard requires (#805).",
@@ -943,23 +917,6 @@
       "reason": "Portable synthetic fixtures check Windows daemon rendezvous schema, exact seed and slot binding, and the inherited reader's credential-free projection.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
-    "tests/session-host-native-claude-attach-route-windows-reader-windows-native.test.ts": {
-      "triage": "a",
-      "reason": "Cold native Windows reads through the single verified handle helper use owned NTFS fixtures only. They verify exact private seed/route and rearm, refusal without writes, and bounded helper settlement.",
-      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
-      "nativeCases": [
-        "real Windows bounded reader: exact seeds A and B load within the deadline, rearm resolves the current generation, and cold timing is reported",
-        "real Windows bounded reader: missing, forged, prefix, hard-linked, junctioned, or broadened objects refuse without writes",
-        "real Windows bounded reader: sharing conflicts and an ancestor DACL change refuse",
-        "real Windows bounded reader: a stalled native helper refuses and settles",
-        "real Windows bounded reader: a protected daemon inbox candidate is verified with the route but never projected, and tamper refuses"
-      ]
-    },
-    "tests/session-host-native-claude-attach-route-windows-reader.test.ts": {
-      "triage": "b",
-      "reason": "Portable supervisor tests inject platform and fake helper processes to verify the one-launch, nonce-bound receipt and hard-deadline path.",
-      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
-    },
     "tests/session-host-native-claude-attach-route-windows-relay-windows-native.test.ts": {
       "triage": "a",
       "reason": "Native observer, review, and MCP relay entrypoints use marked routes under real Windows NTFS and named-pipe fixtures. No provider account is used.",
@@ -967,9 +924,7 @@
       "nativeCases": [
         "real Windows observer CLI: a cold argv-marked run authenticates from the current route only, and a rearmed route moves it",
         "real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back",
-        "real Windows observer relay: a stalled native helper ends the attempt inside the provider ceiling and dials nothing",
         "real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential",
-        "real Windows MCP relay process: stdin EOF while the native helper is stalled terminates it before exit and dials nothing",
         "real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing"
       ]
     },
@@ -1051,22 +1006,13 @@
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
     "tests/session-host-native-cli-windows-attach-route-launch.test.ts": {
-      "triage": "a",
-      "reason": "#912 Windows marked fresh-launch staging. Portable cases inject a \"win32\" launcher platform with recording version-probe, target-trust, attach-route store, and MCP preparation seams. The genuine cases need a real Windows host: real hook, review, and MCP lease proofs under the production verifier and permission policy, one composed chain and six through the real serialized store, against owned protected NTFS fixtures with a never-executed provider image.",
+      "triage": "b",
+      "reason": "Synthetic launcher and store seams check Windows managed fresh routes, exact saved-slot Attach and Resume, and refusals without fallback. Run on Windows as well as the Linux full suite.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
           "filter": "full"
         }
-      ],
-      "nativeCases": [
-        "genuine chain: the real marked lanes' lease proofs compose one descriptor; swapped, released, or expired genuine proofs refuse",
-        "genuine chain through the real serialized store: an allowing fence verifies all three lanes at each of the four edges and publishes the initial route",
-        "genuine chain through the real serialized store: revocation after queue entry is refused at the entry edge and commits no route",
-        "genuine chain through the real serialized store: revocation before staging is refused at the staging edge and commits no route",
-        "genuine chain through the real serialized store: revocation before commit is refused at the commit edge and commits no route",
-        "genuine chain through the real serialized store: revocation in a staging permission helper is refused at the body-write edge and commits no route",
-        "genuine chain through the real serialized store: an image replaced during the commit edge's proof pass is refused and commits no route"
       ]
     },
     "tests/session-host-native-cli-windows-delivery.test.ts": {
@@ -1161,7 +1107,7 @@
     },
     "tests/session-host-native-hook-launch-prep.test.ts": {
       "triage": "a",
-      "reason": "Native executable discovery, exact protected Claude observer lease, and Windows hook artifact cleanup, including junction replacement and preserved foreign entries. Only POSIX mode-bit assertions skip.",
+      "reason": "Native executable discovery and Windows hook artifact cleanup, including junction replacement and preserved foreign entries. POSIX mode-bit assertions skip.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1169,8 +1115,8 @@
         }
       ],
       "nativeCases": [
-        "native: an honored observer request stages only under one exact lease proof and retains it honestly",
-        "native: a real protected root with another root's seed refuses without opening a lease"
+        "cleanup removes only its own inodes and preserves a foreign or replaced entry",
+        "cleanup refuses to delete through a replaced root or a replaced intermediate directory"
       ]
     },
     "tests/session-host-native-images.test.ts": {
@@ -1236,7 +1182,7 @@
     },
     "tests/session-host-native-mcp-launch-prep.test.ts": {
       "triage": "a",
-      "reason": "Native staging, exact marked Claude lease proofs, private and unsafe DACL proofs, and representative protected-file rollback use the production Windows policy. The argv and injected-failure matrices run on native Windows without repeating identical DACL proofs. Only POSIX mode-bit cases skip.",
+      "reason": "Native MCP configuration staging, private and unsafe DACL proofs, and representative file rollback use the production Windows policy. The argv and injected-failure matrices run without repeating identical DACL proofs.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1244,10 +1190,9 @@
         }
       ],
       "nativeCases": [
-        "native: protected MCP refuses interpolated entrypoint paths before opening a lease",
-        "native: a marked Windows Claude launch stages exactly its config through the lease and issues the proof's single attached --mcp-config",
-        "native: a config the lease refuses is released at once and explained by its refusal and redacted receipt",
-        "native: an unprotected or absent state root declines with the lease refusal and no fallback anywhere"
+        "Claude preparation stages one private bootstrap and one single-server --mcp-config, with exact modes and no secret outside the bootstrap",
+        "Windows staging refuses missing entry points or an unprovable parent without staging",
+        "missing or relative relay entry points and unusable or unprotected artifact parents are declined with nothing left behind"
       ]
     },
     "tests/session-host-native-mcp-server-name.test.ts": {
@@ -1300,7 +1245,7 @@
     },
     "tests/session-host-native-review-hook-launch-prep.test.ts": {
       "triage": "a",
-      "reason": "Real Windows DACL and exact marked review lease cases preserve the plugin's existing held-hook timeouts; POSIX-mode cases skip on win32.",
+      "reason": "Real Windows DACL checks cover the staged review plugin, including a temp directory with a sandbox-style grant. POSIX-mode cases skip.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1309,10 +1254,7 @@
       ],
       "nativeCases": [
         "a staged Windows review root carries a real private DACL, not a synthesized mode bit",
-        "a temp directory carrying a sandbox-style inheritable write grant still prepares, directly in temp",
-        "native: an honored review request stages the exact marked plugin under one lease proof, holds intact, and retains it honestly",
-        "native: a real protected review root refuses another root's seed and an unmarked launch without opening a lease",
-        "native: an honored-shape review request for a missing root inside the owned fixture reaches the lease, which refuses with nothing created"
+        "a temp directory carrying a sandbox-style inheritable write grant still prepares, directly in temp"
       ]
     },
     "tests/session-host-native-review-hook.test.ts": {
@@ -1390,24 +1332,6 @@
       "triage": "b",
       "reason": "Injected platform, filesystem, runner and PowerShell resolver; the header states no live Windows claim."
     },
-    "tests/session-host-native-windows-claude-inbox-borrowed-transport.test.ts": {
-      "triage": "a",
-      "reason": "#911/#912 Windows slice: the native cases run the inert trusted System32 Windows PowerShell 5.1 borrowed-inbox helper against owned copied-Node pipe servers in a canonical temporary directory (one exact write to the held same-PID peer; revoked authority, sibling peer, wrong instance, byte-identical copy, same-path replacement, an expired grant, and a peer that exits after READY send zero bytes; a stalled peer is one unknown attempt with no replay); skip !== win32. No provider, account, credential, or real inbox. Portable launch, source, encoding, classifier and scripted-spawn cases also run here and in the Linux full suite.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "native: the pinned process serving its own LOCAL pipe receives the fixed frames exactly once",
-        "native: revoked authority, a sibling server, a wrong instance, and copied or replaced images send zero bytes",
-        "native: a stalled peer is one attempt with an unknown outcome and no replay",
-        "native: a grant that expires before the helper can use it is refused with zero bytes",
-        "native: a pinned process that exits after READY is refused at the write edge with no write",
-        "native: a grant cut short at EOF on a valid base64 boundary is refused with zero bytes"
-      ]
-    },
     "tests/session-host-native-windows-claude-transcript-reader.test.ts": {
       "triage": "a",
       "reason": "#911 Windows slice: the native cases run the trusted System32 Windows PowerShell 5.1 handle reader against synthetic transcripts in a canonical temporary directory (real junction, hard link, 128-bit identity replacement, open writer, exact window-start boundary, case-variant and lexical refusals, deadline kill, handle release); skip !== win32. Portable launch, classifier, framing and fake-spawn cases also run here and in the Linux full suite.",
@@ -1425,83 +1349,6 @@
         "native: an open writer refuses, and the proved handle admits no writer while it reads",
         "native: an invalid lexical or non-canonical path refuses",
         "native: an unavailable proof refuses without authority"
-      ]
-    },
-    "tests/session-host-native-windows-claude-held-attach-coordinator.test.ts": {
-      "triage": "a",
-      "reason": "#912: the native cases run the inert held attach coordinator up to the selector handoff with no fake seam: a genuine held-workspace observation through the real held-context runner and the trusted System32 Windows PowerShell 5.1 over an owned synthetic PE32+ fixture, the exact saved private route published by the route store and read by the bounded Windows reader under an owned private state root, the one-use selector commitment, and the reviewed launch renderer over the pinned context, then the closed selector-transport-unavailable refusal (nothing is dispatched; no Claude build, provider, credential, daemon, terminal, or network); wrong UUID, slot, route, generation, configuration, changed or aborting owner, stale observation, and spent freshness are refused. The explicit internal bridge cases run the same shared chain over the owned attach-mode synthetic fixture and hand the original issued grant to the real private held ConPTY adapter: the exact held client resumes inside the original five-second freshness and detaches exactly; an owner change, an asynchronous or rejected owner answer, or an abort after the bridge started and before the grant resumes nothing and settles; mismatch, spent window, replay, and duplicate or overlapping dispatch through either entry are refused before the adapter starts, with exactly two counted route reads per observation (no product caller, Claude build, provider, credential, daemon, or network); skip !== win32. Portable admission, bridge admission, platform-gate, and inertness cases also run here and in the Linux full suite.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "platform: only the host-resolved trusted System32 PowerShell is accepted",
-        "refusals before the mint: a hand-built observation, an aborted signal, or a changed owner",
-        "native: a genuine saved-slot observation passes every check and is refused at the selector handoff, never dispatched",
-        "native: the pinned context is never re-observed; a configuration changed after the observation still binds the observed identities",
-        "native: wrong UUID, slot, route, generation, or configuration, a changed or aborting owner, and stale or spent freshness are refused",
-        "native bridge: the exact saved route and the original issued grant resume the exact held client inside the original freshness, then detach exactly with no replay",
-        "native bridge: an owner change or an abort after the bridge started and before the grant resumes nothing and settles",
-        "native bridge: an exact mismatch, a spent startup window, or an owner change before the handoff is refused before the adapter starts, and the refusal-only entry is unchanged",
-        "native bridge: overlapping attempts on one observation through both entries cost exactly two route reads, and only one reaches the handoff"
-      ]
-    },
-    "tests/session-host-native-windows-claude-held-attach-conpty.test.ts": {
-      "triage": "a",
-      "reason": "#912: the native cases run the inert held attach ConPTY adapter end to end with no fake seam below the grant: a genuine held-workspace observation through the real held-context runner over an owned synthetic PE32+ attach-mode fixture, the exact saved private route published by the route store and read by the bounded Windows reader under an owned private state root, the one-use selector commitment's issued grant, and then the real trusted System32 Windows PowerShell 5.1 helper, wrapper, inbox pseudoconsole, and suspended held client (exact parameters, console, job, and held context checked natively before and at the resume edge; genuine VT, exact cwd and PWD, input, natural exit, and client-only detach with an unrelated sentinel surviving); veto, cancellation, an owner change queued at the native CLIENT report without an abort (a synchronous owner examined in the seal turn), a grant at the cutoff, a configuration changed after the observation, adapter mismatches, staleness, and replay resume nothing (no Claude build, provider, credential, daemon, or network); skip !== win32. Portable grammar, classifier, forged-grant, and inertness cases also run here and in the Linux full suite.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "native: the rendered helper, wrapper, bootstrap, and argv never carry the selector",
-        "native: exact held resume — suspended client params, genuine VT, CWD/PWD, input, natural exit, and no replay",
-        "native: detach terminates only the owned client; an unrelated sentinel survives",
-        "native: a client echoing its attach operand in fragments is stopped before any of it reaches the terminal",
-        "native: a veto, a cancellation, an expired grant at the native edge, and a changed configuration resume nothing",
-        "native: an owner change queued at the native CLIENT report without an abort is seen by a synchronous owner in the seal turn; nothing resumes",
-        "native: adapter mismatches and staleness consume the grant and start nothing"
-      ]
-    },
-    "tests/session-host-native-windows-claude-held-context-inventory.test.ts": {
-      "triage": "a",
-      "reason": "#912: the native case runs the explicit held-context inventory observation's production entry over the production native filesystem with the real held-context runner through the trusted System32 Windows PowerShell 5.1, against an owned temporary fixture whose executable is a hand-built PE32+ console image printing one fixed version line or one fixed synthetic row (no Claude build, provider, credential, or network), in both the image-parent and the held-workspace working-directory modes; skip !== win32. Portable fixture-entry receipt, admission, staleness, deadline, authority, and inertness cases also run here and in the Linux full suite.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "native: an exact held-context observation over owned synthetic fixtures through the real runner",
-        "native: a correctly labelled stub over valid native fixture paths is refused before invocation"
-      ]
-    },
-    "tests/session-host-native-windows-claude-held-context-runner.test.ts": {
-      "triage": "a",
-      "reason": "#912 prerequisite: the native cases run the inert held-context exact-image runner through the trusted System32 Windows PowerShell 5.1 against owned temporary fixtures (a minimal PE32+ console image and a copy of the running Node): held settlement for both legs, writer/rename/replacement refusal from inside the owned job, an in-place junction conversion of the held workspace refused (with an unheld positive control), real junctions, identity, fingerprint, and case-spelling mismatches, and the held-workspace mode (the owned Node child reports its actual cwd and PWD equal to the exact held workspace under missing and hostile caller PWD, with an image-parent positive control; a workspace alias or mismatched cwd/PWD starts no child); skip !== win32. Portable render, admission, record, contract, binding, abort, and inertness cases also run here and in the Linux full suite.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "native: held-context version and inventory legs hold exact paths through owned settlement",
-        "native: from inside the job, held objects refuse writers, rename, and replacement while readers still open",
-        "native: a held workspace stays non-empty, so in-place junction conversion fails while it is still listable",
-        "native: a junction in the workspace or configuration chain is refused before any child exists",
-        "native: identity, fingerprint, and spelling mismatches are refused before any child exists",
-        "native: held-workspace mode runs the owned child from the exact held workspace with PWD equal to it, whatever the caller's PWD",
-        "native: a workspace alias or a mismatched cwd or PWD is refused before any child exists",
-        "native: private attach command assembly consumes one exact short operand without emitting it",
-        "native: the attach client runs the exact held client on the caller's terminal and settles its client-only job",
-        "native: a pipe-captured launch, or a held image, configuration, or workspace that changed, starts no attach client",
-        "native: closing the owned terminal ends the attach client and its job while a separate synthetic process stays alive"
       ]
     },
     "tests/session-host-native-windows-claude-version-probe.test.ts": {
@@ -1552,20 +1399,6 @@
           "job": "session-host-alpha.yml#windows-acceptance",
           "filter": "full"
         }
-      ]
-    },
-    "tests/session-host-native-windows-image-mapping-proof.test.ts": {
-      "triage": "a",
-      "reason": "Native Windows kernel image-to-file identity checks against a disposable process, including a byte-identical copy and same-path replacement; no provider or callback authority.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "native: the exact running image is bound; byte-identical copies and same-path replacement are not",
-        "native: an unavailable environment or invalid pin refuses without spawning"
       ]
     },
     "tests/session-host-native-windows-main.test.ts": {
@@ -1717,30 +1550,6 @@
     "tests/session-host-stage-compile.test.ts": {
       "triage": "c",
       "reason": "POSIX-owned stage fixtures; Windows acceptance is parent-owned (L74)."
-    },
-    "tests/launch-artifact-lease-envelope.test.ts": {
-      "triage": "b",
-      "reason": "Portable synthetic envelope, exact name and opaque proof admission tests for the inert Windows artifact lease.",
-      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
-    },
-    "tests/launch-artifact-lease-windows-native.test.ts": {
-      "triage": "a",
-      "reason": "Inert launch artifact leases use separately protected LOCALAPPDATA fixtures to exercise full NTFS ancestry, exact identity and conservative retention with the production DACL policy and protected creator. Runs in its own bounded launcher step, apart from the native storage step.",
-      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }],
-      "nativeCases": [
-        "native: launch artifact lease stages and proves one settings artifact, then retains it",
-        "native: launch artifact lease proves a plugin directory with its nested dependencies",
-        "native: launch artifact MCP proof binds the single attached --mcp-config token",
-        "native: launch artifact proof cannot be forged, copied, substituted from another lease, or rebound",
-        "native: launch artifact staging re-proves the root before any side effect",
-        "native: launch artifact proof refuses modified bytes, and stays refused",
-        "native: launch artifact proof refuses a replaced file or a hard link and preserves foreign entries",
-        "native: launch artifact proof refuses a planted junction or foreign entry inside a plugin directory",
-        "native: launch artifact proof refuses a plugin child planted while a later descendant is observed",
-        "native: launch artifact proof refuses a widened file, lease, or state-root DACL",
-        "native: launch artifact lease refuses a junction, case-variant, or unprotected state root with no fallback",
-        "native: launch artifact lease expiry refuses staging and verification and retains what exists"
-      ]
     },
     "tests/session-host-storage-protection-windows-native.test.ts": {
       "triage": "a",

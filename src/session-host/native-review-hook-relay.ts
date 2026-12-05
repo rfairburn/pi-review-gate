@@ -78,9 +78,9 @@
  *
  * #911/#912 Windows argv route read: a pointer that arrived as the closed
  * Windows argv locator on a Windows launch (and only that pointer) is read by
- * the production entrypoint through the bounded native helper
- * (./native-claude-attach-route-windows-relay-read), with the trusted System32
- * PowerShell and the allowlisted helper environment, under
+ * the production entrypoint through the direct local Node reader
+ * (./native-claude-attach-route-windows-local-read), with no helper process and
+ * no environment or inline fallback, under
  * {@link CLAUDE_ATTACH_ROUTE_WINDOWS_ARGV_READ_TIMEOUT_MS}. A refused, stale, or
  * late read is the same `unconfigured` notice as every other unusable marked
  * route; the environment marker, the unmarked lane, and this lane's ceilings
@@ -170,14 +170,14 @@ export const CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS = 1000;
 /**
  * #911/#912 Windows: the bounded attempt one route read gets when — and only
  * when — the pointer arrived as the closed Windows argv locator on a Windows
- * launch. A cold read there is one trusted native helper child (measured on the
- * reviewed native fixture at about 1.25–1.28 s from a fresh Node process), so
- * {@link CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS} cannot carry it. This lane's own
+ * launch. The value was sized for a cold native route read measured on the
+ * reviewed fixture at about 1.25–1.28 s from a fresh Node process, which
+ * {@link CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS} cannot carry; the production
+ * entrypoint reads the exact seed through the direct local Node reader
+ * (./native-claude-attach-route-windows-local-read) inside it. This lane's own
  * ceiling (`NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS`, with the relay's backstop a
- * minute inside it) is unchanged and dwarfs it. The value is
- * `NATIVE_CLAUDE_ATTACH_WINDOWS_RELAY_READ_BUDGET_MS`
- * (./native-claude-attach-route-windows-relay-read), restated so this child's
- * static dependency closure stays what it was; a focused test pins the two. A
+ * minute inside it) is unchanged and dwarfs it. The observer, review, and MCP
+ * relays each restate this value; a focused test pins the three. A
  * Windows argv read is always bounded: a non-positive `routeMs` override does
  * not unbound it.
  */

@@ -12,8 +12,6 @@
  * {"type":"user","session_id","message":{"role":"user","content"}} as NDJSON.
  */
 import assert from "node:assert/strict";
-import type { ChildProcess } from "node:child_process";
-import { EventEmitter } from "node:events";
 import {
   type BigIntStats,
   chmodSync,
@@ -32,7 +30,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { Duplex, PassThrough } from "node:stream";
+import { Duplex } from "node:stream";
 import { inspect } from "node:util";
 import test, { after, afterEach } from "node:test";
 
@@ -52,27 +50,21 @@ import {
   type ClaudeInboxCapabilityInput,
   type ClaudeInboxSendCapability,
   type ClaudeInboxSendResult,
+  type ClaudeWindowsBorrowedInboxBudget,
+  type ClaudeWindowsBorrowedInboxCapabilityInput,
+  type ClaudeWindowsBorrowedInboxOutcome,
+  type ClaudeWindowsBorrowedInboxSend,
 } from "../src/session-host/native-claude-inbox-delivery";
 import { CLAUDE_INBOX_SOCKET_ENV, CLAUDE_INBOX_TOKEN_ENV, selectClaudeInboxAnnouncement } from "../src/session-host/native-claude-inbox-announcement";
 import { sanitizeNativeHookProviderInput, type NativeHookEventMetadata } from "../src/session-host/native-hook-protocol";
 import {
+  WINDOWS_CLAUDE_DAEMON_INBOX_PLATFORM,
   selectWindowsClaudeDaemonInboxAnnouncement,
   type WindowsClaudeDaemonInboxAnnouncementCandidate,
 } from "../src/session-host/native-windows-claude-daemon-inbox-announcement";
+import { createWindowsClaudeDaemonInboxPipeSend } from "../src/session-host/native-windows-claude-daemon-inbox-pipe-send";
 import { WINDOWS_CLAUDE_DAEMON_INVENTORY_MIN_CLI_VERSION } from "../src/session-host/native-windows-claude-daemon-inventory";
-import {
-  WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_BOOT_MAGIC,
-  WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_REFUSED_EXIT,
-  WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_UNKNOWN_EXIT,
-  encodeWindowsClaudeInboxBorrowedFrames,
-  type WindowsClaudeInboxBorrowedTransportSpawn,
-} from "../src/session-host/native-windows-claude-inbox-borrowed-transport";
-import {
-  WINDOWS_CLAUDE_INBOX_BORROWED_SENDER_OPT_IN,
-  mintWindowsClaudeInboxBorrowedSendCapability,
-  type WindowsClaudeInboxBorrowedSenderInput,
-  type WindowsClaudeInboxBorrowedSenderSeams,
-} from "../src/session-host/native-windows-claude-inbox-borrowed-sender";
+import { encodeWindowsClaudeInboxBorrowedFrames } from "../src/session-host/native-windows-claude-inbox-frames";
 
 // Mock transport tests run only where the sender supports the endpoint check.
 const posix = CLAUDE_INBOX_SUPPORTED_PLATFORMS.includes(process.platform);
@@ -92,7 +84,6 @@ afterEach(() => {
   setClaudeInboxConnectorForTests(undefined);
   setClaudeInboxLstatForTests(undefined);
   setClaudeInboxPlatformForTests(undefined);
-  borrowedSpawn = undefined;
 });
 
 interface MockInbox {
@@ -728,61 +719,73 @@ test("#682: capability construction admits 2.1.330 and newer stable versions onl
 /* ------------------------------------------------- #911/#912 Windows borrowed */
 
 /*
- * The borrowed capability through the existing opaque callback API, driven by a
- * scripted in-memory helper behind the borrowed transport's spawn seam. Synthetic
- * constants only: nothing is spawned, no PowerShell runs, no pipe, daemon, or
- * provider is contacted, and no credential is used.
- *
- * Provenance: these are the retained delivery tests of the earlier borrowed
- * capability design (minted inside this module), ported onto the inert callback
- * adapter (`mintWindowsClaudeInboxBorrowedSendCapability`) that mints the delivery
- * module's opaque capability, with the same observable send results, spawn,
- * write, kill, and host-predicate counts. Where the callback API differs, the
- * port is stated inline: the adapter takes `candidate` for `announcement`, builds
- * the frozen helper environment from a host-environment seam instead of taking a
- * `helperEnvironment` callback, and names its own mint refusals
- * (`invalid_candidate`, `invalid_powershell`, `invalid_environment`).
+ * The Windows borrowed capability as production mints it: directly over ONE
+ * trusted host send callback (`createClaudeWindowsBorrowedInboxSendCapability`).
+ * The instance manager hands it the Node pipe-send callback of the exact
+ * authenticated announcement; here a scripted in-memory callback stands in for
+ * it, so every delivery-module check (platform, message, options, currency,
+ * deadline, cancellation, outcome mapping, single invocation) is observed
+ * exactly. Nothing is spawned, no provider is contacted, and no credential is
+ * used. One composed case, on the platform the pipe transport serves, sends
+ * through the real pipe-send callback to an owned Node LOCAL pipe.
  */
-const BORROWED_TOKEN = "BORROWED-TOKEN-SECRET-911";
-const BORROWED_ENDPOINT = "\\\\.\\pipe\\LOCAL\\prg-synthetic-borrowed-911";
-const BORROWED_PS = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-const BORROWED_READY = "READY P=4242 C=134000000000000000 T=1234";
-const BORROWED_FRAME_BYTES = encodeWindowsClaudeInboxBorrowedFrames(SESSION_ID, BORROWED_TOKEN, MESSAGE)!.length;
-const BORROWED_TEXT_BYTES = Buffer.byteLength(MESSAGE, "utf8");
+const BORROWED_TOKEN = "fixture+hk/borrowed.token=911~1";
 const BORROWED_DEADLINE_MS = 10_000;
+const BORROWED_TEXT_BYTES = Buffer.byteLength(MESSAGE, "utf8");
+const BORROWED_SENT: ClaudeWindowsBorrowedInboxOutcome = Object.freeze({ disposition: "sent_unconfirmed", bytesWritten: BORROWED_TEXT_BYTES });
 
-/** The spawn seam the next minted borrowed capability uses (set by `borrowedHelper`). */
-let borrowedSpawn: WindowsClaudeInboxBorrowedTransportSpawn | undefined;
+interface BorrowedCall {
+  readonly text: string;
+  readonly budget: ClaudeWindowsBorrowedInboxBudget;
+}
 
-function borrowedPin(): Record<string, string> {
+interface BorrowedCallback {
+  readonly calls: BorrowedCall[];
+  readonly send: ClaudeWindowsBorrowedInboxSend;
+}
+
+/** A scripted host callback: records every invocation and answers from `answer`. */
+function borrowedCallback(
+  answer: (call: BorrowedCall) => Promise<ClaudeWindowsBorrowedInboxOutcome> = () => Promise.resolve(BORROWED_SENT),
+): BorrowedCallback {
+  const calls: BorrowedCall[] = [];
   return {
-    Pid: "4242",
-    CreatedTicks: "134000000000000000",
-    ImageFile: "C:\\Program Files\\Synthetic\\fixture.exe",
-    ImageDev: "4294967295",
-    ImageIno: "18446744073709551615",
-    ImageSize: "123456",
-    ImageMtimeNs: "1700000000123456700",
-    ImageCtimeNs: "1700000000123456800",
-    ImageBirthTicks: "133000000000000000",
-    SessionId: SESSION_ID,
-    Workspace: "C:\\Synthetic\\workspace",
-    Slot: "slot-911",
-    Currency: "7",
+    calls,
+    send: (text, budget) => {
+      const call: BorrowedCall = { text, budget };
+      calls.push(call);
+      return answer(call);
+    },
   };
 }
 
-/** A synthetic same-user host environment the adapter freezes its helper environment from. */
-function borrowedHostEnvironment(): Record<string, string> {
+type BorrowedInputFields = Partial<Record<keyof ClaudeWindowsBorrowedInboxCapabilityInput, unknown>>;
+
+function borrowedInput(send: unknown, extra: BorrowedInputFields = {}): ClaudeWindowsBorrowedInboxCapabilityInput {
   return {
-    SystemRoot: "C:\\Windows",
-    SystemDrive: "C:",
-    windir: "C:\\Windows",
-    TEMP: "C:\\Users\\fixture\\AppData\\Local\\Temp",
-    TMP: "C:\\Users\\fixture\\AppData\\Local\\Temp",
-    USERPROFILE: "C:\\Users\\fixture",
-    PATH: "C:\\Windows\\System32",
-  };
+    launchId: "launch-911",
+    sessionId: SESSION_ID,
+    claudeVersion: CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION,
+    isCurrent: () => true,
+    send,
+    ...extra,
+  } as ClaudeWindowsBorrowedInboxCapabilityInput;
+}
+
+/** Mint the direct borrowed capability and select the Windows send route. */
+function mintBorrowed(send: ClaudeWindowsBorrowedInboxSend, extra: BorrowedInputFields = {}): ClaudeInboxSendCapability {
+  setClaudeInboxPlatformForTests("win32");
+  const minted = createClaudeWindowsBorrowedInboxSendCapability(borrowedInput(send, extra));
+  assert.equal(minted.ok, true, JSON.stringify(minted));
+  return (minted as { ok: true; capability: ClaudeInboxSendCapability }).capability;
+}
+
+/** No token, endpoint, or message anywhere in a value or its rendering. */
+function assertNoBorrowedSecrets(value: unknown): void {
+  const text = `${JSON.stringify(value)} ${inspect(value, { depth: 10, showHidden: true })}`;
+  for (const secret of [BORROWED_TOKEN, "prg-cib-911", "SECRET-MESSAGE-682"]) {
+    assert.equal(text.includes(secret), false, `names ${secret}`);
+  }
 }
 
 function rootStart(sessionId: string): NativeHookEventMetadata {
@@ -791,486 +794,224 @@ function rootStart(sessionId: string): NativeHookEventMetadata {
   return (result as { ok: true; metadata: NativeHookEventMetadata }).metadata;
 }
 
-function borrowedAnnouncement(sessionId = SESSION_ID): WindowsClaudeDaemonInboxAnnouncementCandidate {
+function borrowedAnnouncement(endpoint: string, sessionId = SESSION_ID): WindowsClaudeDaemonInboxAnnouncementCandidate {
   const candidate = selectWindowsClaudeDaemonInboxAnnouncement(
     "claude",
     rootStart(sessionId),
-    { [CLAUDE_INBOX_SOCKET_ENV]: BORROWED_ENDPOINT, [CLAUDE_INBOX_TOKEN_ENV]: BORROWED_TOKEN },
+    { [CLAUDE_INBOX_SOCKET_ENV]: endpoint, [CLAUDE_INBOX_TOKEN_ENV]: BORROWED_TOKEN },
     "win32",
   );
   assert.ok(candidate);
   return candidate;
 }
 
-type BorrowedInputFields = Partial<Record<keyof WindowsClaudeInboxBorrowedSenderInput, unknown>>;
-
-function borrowedInput(extra: BorrowedInputFields = {}): WindowsClaudeInboxBorrowedSenderInput {
-  return {
-    optIn: WINDOWS_CLAUDE_INBOX_BORROWED_SENDER_OPT_IN,
-    launchId: "launch-911",
-    claudeVersion: CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION,
-    candidate: borrowedAnnouncement(),
-    pin: borrowedPin(),
-    isCurrent: () => true,
-    authorize: () => true,
-    powershellPath: BORROWED_PS,
-    ...extra,
-  } as WindowsClaudeInboxBorrowedSenderInput;
-}
-
-/** Mint through the adapter with the default transport cleanup (no `cleanupMs` seam). */
-function mintBorrowedResult(extra: BorrowedInputFields = {}, seams: Partial<WindowsClaudeInboxBorrowedSenderSeams> = {}) {
-  return mintWindowsClaudeInboxBorrowedSendCapability(borrowedInput(extra), {
-    environment: borrowedHostEnvironment(),
-    ...(borrowedSpawn === undefined ? {} : { spawn: borrowedSpawn }),
-    ...seams,
-  });
-}
-
-function mintBorrowed(extra: BorrowedInputFields = {}, seams: Partial<WindowsClaudeInboxBorrowedSenderSeams> = {}): ClaudeInboxSendCapability {
-  const minted = mintBorrowedResult(extra, seams);
-  assert.equal(minted.ok, true, JSON.stringify(minted));
-  return (minted as { ok: true; capability: ClaudeInboxSendCapability }).capability;
-}
-
-interface BorrowedEmit {
-  /** One record bound to the helper's own nonce. */
-  line(body: string): void;
-  /** Raw stdout bytes (for forged records). */
-  raw(text: string): void;
-  close(code: number | null): void;
-}
-
-interface BorrowedSeen {
-  spawns: number;
-  kills: number;
-  /** Whether the helper has closed (its exit and close events were emitted). */
-  exited: boolean;
-  writes: Buffer[];
-  args: string[][];
-  envs: unknown[];
-  closed: Promise<void>;
-}
-
-/**
- * A scripted borrowed helper: `afterFrame` runs once the startup frame and
- * endpoint line arrive, `afterGrant` once a later stdin write (the grant)
- * arrives. `kill` closes it, after `killDelayMs` when set (a slow exit, so the
- * transport's bounded cleanup is still running). The nonce is read from the
- * SHA-pinned source on its stdin, exactly where the real helper gets it.
- */
-function borrowedHelper(plan: {
-  afterFrame?: (emit: BorrowedEmit) => void;
-  afterGrant?: (emit: BorrowedEmit) => void;
-  killDelayMs?: number;
-}): BorrowedSeen {
-  let markClosed: () => void = () => undefined;
-  const seen: BorrowedSeen = {
-    spawns: 0,
-    kills: 0,
-    exited: false,
-    writes: [],
-    args: [],
-    envs: [],
-    closed: new Promise<void>((resolve) => { markClosed = resolve; }),
-  };
-  const spawn: WindowsClaudeInboxBorrowedTransportSpawn = (_file, args, options) => {
-    seen.spawns += 1;
-    seen.args.push([...args]);
-    seen.envs.push(options.env);
-    const child = new EventEmitter() as ChildProcess;
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let closed = false;
-    let nonce = "";
-    const closeWith = (code: number | null, signal: string | null): void => {
-      if (closed) return;
-      closed = true;
-      stdout.end();
-      setImmediate(() => setImmediate(() => {
-        seen.exited = true;
-        child.emit("exit", code, signal);
-        child.emit("close", code, signal);
-        markClosed();
-      }));
-    };
-    const emit: BorrowedEmit = {
-      line: (body) => { if (!closed) stdout.write(`${WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_BOOT_MAGIC}${nonce} ${body}\n`); },
-      raw: (text) => { if (!closed) stdout.write(text); },
-      close: (code) => closeWith(code, null),
-    };
-    const kill = (): boolean => {
-      seen.kills += 1;
-      if (plan.killDelayMs === undefined) closeWith(null, "SIGTERM");
-      else setTimeout(() => closeWith(null, "SIGTERM"), plan.killDelayMs);
-      return true;
-    };
-    Object.assign(child, { stdin, stdout, stderr, kill, unref: () => undefined });
-    stdin.on("data", (chunk: Buffer) => {
-      seen.writes.push(Buffer.from(chunk));
-      if (seen.writes.length === 1) {
-        nonce = /\$Nonce='([0-9a-f]{32})'/u.exec(chunk.toString("latin1"))?.[1] ?? "";
-        plan.afterFrame?.(emit);
-      } else {
-        plan.afterGrant?.(emit);
-      }
-    });
-    setImmediate(() => child.emit("spawn"));
-    return child;
-  };
-  setClaudeInboxPlatformForTests("win32");
-  borrowedSpawn = spawn;
-  return seen;
-}
-
-/** No token, endpoint, message, pin value, or helper path anywhere in a value or its rendering. */
-function assertNoBorrowedSecrets(value: unknown): void {
-  const text = `${JSON.stringify(value)} ${inspect(value, { depth: 10, showHidden: true })}`;
-  for (const secret of [BORROWED_TOKEN, "prg-synthetic-borrowed-911", "SECRET-MESSAGE-682", "4242", "134000000000000000", "slot-911", "Synthetic", "powershell"]) {
-    assert.equal(text.includes(secret), false, `names ${secret}`);
-  }
-}
-
-const sentBorrowed = (emit: BorrowedEmit): void => { emit.line(`SENT N=${BORROWED_FRAME_BYTES}`); emit.close(0); };
-
-test("#911/#912 borrowed: one authorized grant and an exact local write is sent_unconfirmed, then the capability never sends again", async () => {
-  const seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: sentBorrowed });
+test("#911/#912 borrowed: one send invokes the callback exactly once with a native dependent signal; an uncertain attempt is never replayed", async () => {
   let checks = 0;
-  const pin = borrowedPin();
-  const capability = mintBorrowed({ pin, isCurrent: () => { checks += 1; return true; } });
+  const callback = borrowedCallback();
+  const capability = mintBorrowed(callback.send, { isCurrent: () => { checks += 1; return true; } });
   assert.equal(checks, 1, "checked at minting");
-  // Snapshot at minting: a later change to the host's pin record is never read.
-  pin["Pid"] = "4243";
-  pin["SessionId"] = "00000000-0000-0000-0000-000000000000";
-  const result = await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS });
+  assert.equal(callback.calls.length, 0, "minting never invokes the callback");
+  const caller = new AbortController();
+  const before = performance.now();
+  const result = await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: caller.signal });
   assert.deepEqual(result, { disposition: "sent_unconfirmed", placement: "unconfirmed", launchId: "launch-911", bytesWritten: BORROWED_TEXT_BYTES });
   assert.equal(Object.isFrozen(result), true);
   assertNoBorrowedSecrets(result);
-  assert.equal(checks, 3, "rechecked before the spawn and at the authorization edge");
-  assert.equal(seen.spawns, 1);
-  assert.equal(seen.writes.length, 2, "the startup frame, then exactly one grant");
-  assert.equal(seen.kills, 0);
-  // The endpoint, token, and message travel only on the helper's private stdin, never argv or env.
-  const visible = `${JSON.stringify(seen.args)} ${JSON.stringify(seen.envs)}`;
-  for (const secret of [BORROWED_TOKEN, BORROWED_ENDPOINT, "prg-synthetic-borrowed-911", "SECRET-MESSAGE-682"]) assert.equal(visible.includes(secret), false, secret);
-  assert.equal(seen.writes[0]!.toString("latin1").includes(Buffer.from(BORROWED_TOKEN, "ascii").toString("base64")), false, "no credential before the grant");
-  assert.match(seen.writes[1]!.toString("latin1"), new RegExp(`^G \\d+ ${SESSION_ID} ${Buffer.from(BORROWED_TOKEN, "ascii").toString("base64")} `, "u"));
-  await seen.closed;
+  assert.equal(checks, 2, "rechecked once, immediately before the callback");
+  assert.equal(callback.calls.length, 1, "exactly one attempt");
+  const { text, budget } = callback.calls[0]!;
+  assert.equal(text, MESSAGE);
+  assert.equal(Object.isFrozen(budget), true);
+  assert.deepEqual(Reflect.ownKeys(budget).sort(), ["expiresAt", "signal"]);
+  assert.ok(budget.expiresAt >= before + BORROWED_DEADLINE_MS && budget.expiresAt <= performance.now() + BORROWED_DEADLINE_MS, "the absolute expiry is fixed at entry");
+  // The callback only ever sees a native dependent signal, never the caller's object.
+  assert.notEqual(budget.signal, caller.signal);
+  assert.equal(Object.getPrototypeOf(budget.signal), AbortSignal.prototype);
+  assert.equal(budget.signal.aborted, false);
+  caller.abort();
+  assert.equal(budget.signal.aborted, true, "the dependent signal follows the caller's");
 
-  // No replay: the same capability refuses every later attempt before anything is spawned.
+  // No replay: an uncertain attempt is reported once and never retried; a later send is one
+  // fresh attempt of its own with its own text, never a repeat of the earlier one.
+  const uncertain = borrowedCallback(() => Promise.resolve({ disposition: "unknown", reason: "disconnected" }));
+  const once = mintBorrowed(uncertain.send);
+  assert.deepEqual(await sendClaudeInboxMessage(once, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }),
+    { disposition: "unknown", reason: "disconnected", launchId: "launch-911" });
+  assert.equal(uncertain.calls.length, 1, "an uncertain attempt is never retried");
+  assert.deepEqual(await sendClaudeInboxMessage(once, "second message", { deadlineMs: BORROWED_DEADLINE_MS }),
+    { disposition: "unknown", reason: "disconnected", launchId: "launch-911" });
+  assert.deepEqual(uncertain.calls.map((call) => call.text), [MESSAGE, "second message"], "one invocation per send");
+});
+
+test("#911/#912 borrowed: a stale, throwing, or merely truthy host predicate refuses at minting and before the callback", async () => {
+  for (const [name, isCurrent] of [
+    ["stale", () => false],
+    ["throws", () => { throw new Error("revoked"); }],
+    ["truthy, not true", () => "yes"],
+  ] as const) {
+    const callback = borrowedCallback();
+    setClaudeInboxPlatformForTests("win32");
+    assert.deepEqual(createClaudeWindowsBorrowedInboxSendCapability(borrowedInput(callback.send, { isCurrent })), { ok: false, reason: "not_current" }, name);
+    // Current at minting, then the same predicate shape at send time: refused, the callback never runs.
+    let calls = 0;
+    const capability = mintBorrowed(callback.send, { isCurrent: () => (++calls === 1 ? true : isCurrent()) });
+    assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "not_current" }, name);
+    assert.equal(calls, 2, `${name}: checked at minting and before the callback`);
+    assert.equal(callback.calls.length, 0, `${name}: the callback never ran`);
+  }
+  // A row retired after minting stays refused on every later send.
+  let live = true;
+  const callback = borrowedCallback();
+  const capability = mintBorrowed(callback.send, { isCurrent: () => live });
+  live = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "not_current" });
   }
-  assert.equal(seen.spawns, 1);
-  assert.equal(checks, 3);
+  assert.equal(callback.calls.length, 0);
 });
 
-test("#911/#912 borrowed: a stale or declining host at the authorization edge ends the helper with refused and no grant", async () => {
-  const cases: Array<[string, (calls: number) => boolean, ClaudeInboxSendResult]> = [
-    ["stale at edge", (calls) => calls < 3, { disposition: "refused", reason: "not_current" }],
-    ["throws at edge", (calls) => { if (calls >= 3) throw new Error("revoked"); return true; }, { disposition: "refused", reason: "not_current" }],
-    ["truthy, not true", (calls) => (calls >= 3 ? ("yes" as unknown as boolean) : true), { disposition: "refused", reason: "not_current" }],
-  ];
-  for (const [name, current, expected] of cases) {
-    const seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: () => assert.fail(`${name}: no grant`) });
-    let calls = 0;
-    const capability = mintBorrowed({ isCurrent: () => current(++calls) });
-    assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), expected, name);
-    assert.equal(seen.writes.length, 1, `${name}: no grant was written`);
-    assert.equal(seen.kills, 1, `${name}: the exact helper was ended`);
-    await seen.closed;
-  }
-  // Stale before the spawn: nothing is spawned at all.
-  const seen = borrowedHelper({});
+test("#911/#912 borrowed: cancellation and the deadline refuse before the callback; afterwards they are unknown and a late outcome is never credited", async () => {
+  // Already cancelled: refused before the callback.
+  const aborted = new AbortController();
+  aborted.abort();
+  let callback = borrowedCallback();
+  let capability = mintBorrowed(callback.send);
+  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { signal: aborted.signal }), { disposition: "refused", reason: "cancelled" });
+  assert.equal(callback.calls.length, 0);
+
+  // Cancelled inside the host predicate's own check before the callback: refused, never invoked.
+  const atCheck = new AbortController();
   let calls = 0;
-  const capability = mintBorrowed({ isCurrent: () => ++calls < 2 });
-  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "not_current" });
-  assert.equal(seen.spawns, 0);
-});
-
-test("#911/#912 borrowed: cancellation before authorization is refused and closes the edge; after it, unknown, and a late write is never credited", async () => {
-  // Cancelled while the helper is still proving: refused at once, helper ended, no grant ever.
-  let controller = new AbortController();
-  let seen = borrowedHelper({ afterFrame: () => controller.abort(), afterGrant: () => assert.fail("no grant") });
-  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(), MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: controller.signal }),
+  callback = borrowedCallback();
+  capability = mintBorrowed(callback.send, { isCurrent: () => { if (++calls === 2) atCheck.abort(); return true; } });
+  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: atCheck.signal }),
     { disposition: "refused", reason: "cancelled" });
-  await seen.closed;
-  assert.equal(seen.kills, 1);
-  assert.equal(seen.writes.length, 1);
+  assert.equal(callback.calls.length, 0, "a cancellation inside the currency check never reaches the callback");
 
-  // Cancelled by the host predicate at the edge itself: refused, no grant.
-  controller = new AbortController();
-  seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: () => assert.fail("no grant") });
-  let calls = 0;
-  let edgeAuthorizations = 0;
-  const atEdge = mintBorrowed({
-    isCurrent: () => { if (++calls === 3) controller.abort(); return true; },
-    authorize: () => { edgeAuthorizations += 1; return true; },
-  });
-  assert.deepEqual(await sendClaudeInboxMessage(atEdge, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: controller.signal }),
-    { disposition: "refused", reason: "cancelled" });
-  await seen.closed;
-  assert.equal(seen.writes.length, 1);
-  assert.equal(seen.kills, 1, "the exact helper was ended once");
-  assert.equal(edgeAuthorizations, 0, "review: a cancellation inside the currency check never reaches the host's authorization");
+  // A deadline spent inside the host predicate: refused, never invoked.
+  calls = 0;
+  callback = borrowedCallback();
+  capability = mintBorrowed(callback.send, { isCurrent: () => { if (++calls === 2) spin(150); return true; } });
+  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: 100 }), { disposition: "refused", reason: "deadline_exceeded" });
+  assert.equal(callback.calls.length, 0);
 
-  // Already cancelled: refused before anything is spawned, and the capability is not consumed.
-  controller = new AbortController();
-  controller.abort();
-  seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: sentBorrowed });
-  const unused = mintBorrowed();
-  assert.deepEqual(await sendClaudeInboxMessage(unused, MESSAGE, { signal: controller.signal }), { disposition: "refused", reason: "cancelled" });
-  assert.equal(seen.spawns, 0);
+  // Cancelled while the callback runs, then it reports success: unknown, never credited.
+  const during = new AbortController();
+  callback = borrowedCallback(() => { during.abort(); return Promise.resolve(BORROWED_SENT); });
+  const cancelled = await sendClaudeInboxMessage(mintBorrowed(callback.send), MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: during.signal });
+  assert.deepEqual(cancelled, { disposition: "unknown", reason: "cancelled", launchId: "launch-911" });
+  assertNoBorrowedSecrets(cancelled);
+  assert.equal(callback.calls.length, 1);
+  // A callback that throws after cancellation may have started its attempt: unknown, not refused.
+  const thrown = new AbortController();
+  callback = borrowedCallback(() => { thrown.abort(); throw new Error("fault"); });
+  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(callback.send), MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: thrown.signal }),
+    { disposition: "unknown", reason: "cancelled", launchId: "launch-911" });
 
-  // Cancelled after the edge authorized: the caller's wait ends as unknown; the helper's later
-  // exact SENT is never credited, and nothing is retried.
-  controller = new AbortController();
-  let wroteLate = false;
-  seen = borrowedHelper({
-    afterFrame: (emit) => emit.line(BORROWED_READY),
-    afterGrant: (emit) => {
-      controller.abort();
-      setTimeout(() => { wroteLate = true; sentBorrowed(emit); }, 50);
-    },
-  });
-  const late = mintBorrowed();
-  const result = await sendClaudeInboxMessage(late, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: controller.signal });
-  assert.deepEqual(result, { disposition: "unknown", reason: "cancelled", launchId: "launch-911" });
-  assert.equal(wroteLate, false, "settled before the helper's record");
-  await seen.closed;
-  assert.equal(wroteLate, true);
-  assert.equal(seen.writes.length, 2, "exactly one grant");
-  assert.deepEqual(await sendClaudeInboxMessage(late, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "not_current" });
-  assert.equal(seen.spawns, 1, "never replayed");
-  assertNoBorrowedSecrets(result);
-});
-
-test("#911/#912 borrowed: the caller's absolute deadline bounds the helper; too short is refused, a stall after the grant is unknown", async () => {
-  // Too little time for the transport's write window plus its settle margin: a definite not-sent.
-  let seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: () => assert.fail("no grant") });
-  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(), MESSAGE, { deadlineMs: 1_000 }), { disposition: "refused", reason: "deadline_exceeded" });
-  await seen.closed;
-  assert.equal(seen.writes.length, 1, "no grant");
-
-  // A helper that never reaches READY: the caller's deadline ends it as refused, never unknown.
-  seen = borrowedHelper({});
-  let started = performance.now();
-  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(), MESSAGE, { deadlineMs: 300 }), { disposition: "refused", reason: "deadline_exceeded" });
-  assert.ok(performance.now() - started < 2_000);
-  await seen.closed;
-  assert.equal(seen.kills, 1);
-
-  // Granted, then the helper stalls: unknown at the caller's deadline, not later. The
-  // capability uses the DEFAULT 2000 ms transport cleanup, which is not deducted from the
-  // write budget, so a 3500 ms deadline still leaves a grant window.
-  seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: () => undefined });
-  started = performance.now();
-  const stalled = await sendClaudeInboxMessage(mintBorrowed(), MESSAGE, { deadlineMs: 3_500 });
-  const elapsed = performance.now() - started;
-  assert.deepEqual(stalled, { disposition: "unknown", reason: "deadline_exceeded", launchId: "launch-911" });
-  assert.ok(elapsed >= 3_400 && elapsed < 5_000, `bounded by the caller's deadline (${elapsed} ms)`);
-  // The grant's write expiry fits inside the caller's deadline with the transport's settle margin.
-  const grantExpiry = Number(/^G (\d+) /u.exec(seen.writes[1]!.toString("latin1"))![1]);
-  assert.ok(grantExpiry - 1234 <= 3_500 - 2_500, "the write window ends before the settle margin");
-  await seen.closed;
-  assert.equal(seen.kills, 1, "the transport's watchdog ended the exact helper");
-});
-
-test("#911/#912 borrowed: with the default cleanup the watchdog reports at the cutoff while the exact helper's cleanup continues; one grant, no late authority", async () => {
-  // Before a grant: the helper never reaches READY and exits slowly after the kill. The
-  // caller's result is the proven not-sent, reported before that helper has exited.
-  // (The delivery module's own expiry would answer `unknown`: `refused` is the watchdog's.)
-  let seen = borrowedHelper({ killDelayMs: 400 });
-  let started = performance.now();
-  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(), MESSAGE, { deadlineMs: 300 }), { disposition: "refused", reason: "deadline_exceeded" });
-  assert.ok(performance.now() - started < 2_000);
-  assert.equal(seen.kills, 1);
-  assert.equal(seen.exited, false, "the exact helper's cleanup is still running");
-  await seen.closed;
-  assert.equal(seen.writes.length, 1, "no grant");
-
-  // After a grant: the helper stalls, ignores the kill for a while, and emits an exact SENT
-  // meanwhile. The caller's result is unknown at the cutoff; the late record is never credited.
-  let authorizations = 0;
-  seen = borrowedHelper({
-    afterFrame: (emit) => emit.line(BORROWED_READY),
-    afterGrant: (emit) => { setTimeout(() => sentBorrowed(emit), 3_600); },
-    killDelayMs: 400,
-  });
-  const granted = mintBorrowed({ authorize: () => { authorizations += 1; return true; } });
-  started = performance.now();
-  const stalled = await sendClaudeInboxMessage(granted, MESSAGE, { deadlineMs: 3_500 });
-  const elapsed = performance.now() - started;
-  assert.deepEqual(stalled, { disposition: "unknown", reason: "deadline_exceeded", launchId: "launch-911" });
-  assert.ok(elapsed >= 3_400 && elapsed < 5_000, `bounded by the caller's deadline (${elapsed} ms)`);
-  assert.equal(seen.kills, 1, "the transport's watchdog had already ended the exact helper");
-  assert.equal(seen.exited, false, "the exact helper's cleanup is still running");
-  await seen.closed;
-  assert.equal(seen.kills, 1);
-  assert.equal(seen.writes.length, 2, "exactly one grant");
-  assert.equal(authorizations, 1, "the host authorized once, before the result");
-  assert.deepEqual(await sendClaudeInboxMessage(granted, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "not_current" });
-  assert.equal(seen.spawns, 1, "never replayed");
-  assert.equal(authorizations, 1, "no late authority");
-
-  // READY delayed past the last moment a grant still fits (deadline 3000 ms): no grant is
-  // dispatched, the refusal is a proven not-sent, and a second READY reaches no authority.
-  authorizations = 0;
-  seen = borrowedHelper({
-    afterFrame: (emit) => {
-      setTimeout(() => emit.line(BORROWED_READY), 600);
-      setTimeout(() => emit.line(BORROWED_READY), 700);
-    },
-    afterGrant: () => assert.fail("no grant past the cutoff"),
-    killDelayMs: 200,
-  });
-  const delayed = mintBorrowed({ authorize: () => { authorizations += 1; return true; } });
-  assert.deepEqual(await sendClaudeInboxMessage(delayed, MESSAGE, { deadlineMs: 3_000 }), { disposition: "refused", reason: "deadline_exceeded" });
-  await seen.closed;
-  assert.equal(seen.writes.length, 1, "no grant was dispatched");
-  assert.equal(seen.kills, 1);
-  assert.equal(authorizations, 0, "too little time: the edge never consulted the host");
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  assert.equal(authorizations, 0, "no late authority");
-  assert.deepEqual(await sendClaudeInboxMessage(delayed, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "not_current" });
-  assert.equal(seen.spawns, 1);
-
-  // Review: a slow currency check at the edge uses up the write window (deadline 3000 ms,
-  // 600 ms inside `isCurrent`): the host's authorization is never consulted, the refusal
-  // keeps its cause (deadline_exceeded, not not_current), and no grant is dispatched.
-  authorizations = 0;
-  let currencyCalls = 0;
-  seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: () => assert.fail("no grant after the window") });
-  const slowCheck = mintBorrowed({
-    isCurrent: () => {
-      currencyCalls += 1;
-      if (currencyCalls === 3) {
-        const until = performance.now() + 600;
-        while (performance.now() < until) { /* a slow host check */ }
-      }
-      return true;
-    },
-    authorize: () => { authorizations += 1; return true; },
-  });
-  assert.deepEqual(await sendClaudeInboxMessage(slowCheck, MESSAGE, { deadlineMs: 3_000 }), { disposition: "refused", reason: "deadline_exceeded" });
-  await seen.closed;
-  assert.equal(currencyCalls, 3, "mint, delivery, and the edge each checked currency once");
-  assert.equal(authorizations, 0, "the host's authorization was never consulted");
-  assert.equal(seen.writes.length, 1, "no grant was dispatched");
-  assert.equal(seen.kills, 1);
-});
-
-test("#911/#912 borrowed: definite not-sent records map to fixed refusals; uncertain and forged records are unknown or refused, never sent", async () => {
-  const run = async (plan: Parameters<typeof borrowedHelper>[0]): Promise<{ result: ClaudeInboxSendResult; seen: BorrowedSeen }> => {
-    const seen = borrowedHelper(plan);
-    const result = await sendClaudeInboxMessage(mintBorrowed(), MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS });
-    await seen.closed;
-    assertNoBorrowedSecrets(result);
-    return { result, seen };
-  };
-  const ready = (emit: BorrowedEmit): void => emit.line(BORROWED_READY);
-  const refusedRecord = (stage: string) => (emit: BorrowedEmit): void => {
-    emit.line(`REFUSED ${stage}`);
-    emit.close(WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_REFUSED_EXIT);
-  };
-  // Helper refusals before READY (no grant possible) and after the grant (exact post-grant stage).
-  assert.deepEqual((await run({ afterFrame: refusedRecord("pipe-open") })).result, { disposition: "refused", reason: "connect_failed" });
-  assert.deepEqual((await run({ afterFrame: refusedRecord("image-unbound") })).result, { disposition: "refused", reason: "endpoint_mismatch" });
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: refusedRecord("peer-mismatch") })).result, { disposition: "refused", reason: "endpoint_mismatch" });
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: refusedRecord("process-exited") })).result, { disposition: "refused", reason: "not_current" });
-  // Review: the fixed public reasons stay distinct — the pinned process or row changed or
-  // gone is not_current, a pipe or image that is not the pinned peer is endpoint_mismatch,
-  // an unprotected pipe handle is endpoint_unprotected, and a refused grant line is invalid_message.
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: refusedRecord("changed") })).result, { disposition: "refused", reason: "not_current" });
-  assert.deepEqual((await run({ afterFrame: refusedRecord("pipe-kind") })).result, { disposition: "refused", reason: "endpoint_mismatch" });
-  assert.deepEqual((await run({ afterFrame: refusedRecord("pipe-inherit") })).result, { disposition: "refused", reason: "endpoint_unprotected" });
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: refusedRecord("grant") })).result, { disposition: "refused", reason: "invalid_message" });
-  // Uncertain after the grant.
-  const unknownDisconnected = { disposition: "unknown", reason: "disconnected", launchId: "launch-911" };
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: (emit) => { emit.line("UNKNOWN io"); emit.close(WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_UNKNOWN_EXIT); } })).result, unknownDisconnected);
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: (emit) => { emit.line("UNKNOWN timeout"); emit.close(WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_UNKNOWN_EXIT); } })).result,
+  // A success observed at or after the expiry is never credited.
+  callback = borrowedCallback(() => { spin(150); return Promise.resolve(BORROWED_SENT); });
+  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(callback.send), MESSAGE, { deadlineMs: 100 }),
     { disposition: "unknown", reason: "deadline_exceeded", launchId: "launch-911" });
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: (emit) => emit.close(0) })).result, unknownDisconnected);
-  // Forged results: an inexact byte count, a SENT with the wrong exit, or a record with a foreign nonce.
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: (emit) => { emit.line(`SENT N=${BORROWED_FRAME_BYTES + 1}`); emit.close(0); } })).result, unknownDisconnected);
-  assert.deepEqual((await run({ afterFrame: ready, afterGrant: (emit) => { emit.line(`SENT N=${BORROWED_FRAME_BYTES}`); emit.close(1); } })).result, unknownDisconnected);
-  assert.deepEqual((await run({
-    afterFrame: ready,
-    afterGrant: (emit) => { emit.raw(`${WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_BOOT_MAGIC}${"f".repeat(32)} SENT N=${BORROWED_FRAME_BYTES}\n`); emit.close(0); },
-  })).result, unknownDisconnected);
-  // Forged READY records, and an early SENT before any grant, never reach the edge: refused, no grant.
-  for (const forged of [
-    (emit: BorrowedEmit) => emit.line("READY P=4243 C=134000000000000000 T=1"),
-    (emit: BorrowedEmit) => emit.line("READY P=4242 C=134000000000000001 T=1"),
-    (emit: BorrowedEmit) => emit.raw(`${WINDOWS_CLAUDE_INBOX_BORROWED_TRANSPORT_BOOT_MAGIC}${"f".repeat(32)} ${BORROWED_READY}\n`),
-    (emit: BorrowedEmit) => { emit.line(`SENT N=${BORROWED_FRAME_BYTES}`); emit.close(0); },
-  ]) {
-    const { result, seen } = await run({ afterFrame: forged, afterGrant: () => assert.fail("no grant") });
-    assert.equal(result.disposition, "refused");
-    assert.equal(seen.writes.length, 1);
+
+  // The caller's wait ends at the deadline even if the callback never settles; a late success
+  // is ignored and a late rejection is still observed (no unhandled rejection).
+  const expired = { disposition: "unknown", reason: "deadline_exceeded", launchId: "launch-911" };
+  const started = performance.now();
+  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(() => new Promise(() => undefined)), MESSAGE, { deadlineMs: 100 }), expired);
+  assert.ok(performance.now() - started < 5_000, "bounded by the caller's deadline");
+  let settle: ((outcome: ClaudeWindowsBorrowedInboxOutcome) => void) | undefined;
+  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(() => new Promise((resolve) => { settle = resolve; })), MESSAGE, { deadlineMs: 100 }), expired);
+  settle!(BORROWED_SENT);
+  let fail: ((error: unknown) => void) | undefined;
+  assert.deepEqual(await sendClaudeInboxMessage(mintBorrowed(() => new Promise((_resolve, reject) => { fail = reject; })), MESSAGE, { deadlineMs: 100 }), expired);
+  fail!(new Error("late"));
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("#911/#912 borrowed: the callback's closed outcomes map exactly; anything malformed, thrown, rejected, or hostile is unknown, never sent or refused", async () => {
+  const run = async (answer: () => Promise<ClaudeWindowsBorrowedInboxOutcome>): Promise<ClaudeInboxSendResult> => {
+    const callback = borrowedCallback(answer);
+    const result = await sendClaudeInboxMessage(mintBorrowed(callback.send), MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS });
+    assert.equal(callback.calls.length, 1, "exactly one invocation");
+    assertNoBorrowedSecrets(result);
+    return result;
+  };
+  // Proven not-sent refusals keep their fixed public reason; uncertain outcomes keep theirs.
+  for (const reason of ["connect_failed", "endpoint_unavailable", "endpoint_mismatch", "endpoint_unprotected", "not_current", "invalid_message", "message_too_large", "invalid_options", "cancelled", "deadline_exceeded"] as const) {
+    assert.deepEqual(await run(() => Promise.resolve({ disposition: "refused", reason })), { disposition: "refused", reason }, reason);
+  }
+  for (const reason of ["disconnected", "unexpected_reply", "deadline_exceeded", "cancelled"] as const) {
+    assert.deepEqual(await run(() => Promise.resolve({ disposition: "unknown", reason })), { disposition: "unknown", reason, launchId: "launch-911" }, reason);
+  }
+  const unknown = { disposition: "unknown", reason: "disconnected", launchId: "launch-911" };
+  const hostileThen = {};
+  Object.defineProperty(hostileThen, "then", { get: () => { throw new Error("boom"); } });
+  const hostilePromise = Promise.resolve(BORROWED_SENT);
+  Object.defineProperty(hostilePromise, "constructor", { get: () => { throw new Error("boom"); } });
+  const accessorOutcome = {};
+  Object.defineProperty(accessorOutcome, "disposition", { get: () => { throw new Error("boom"); } });
+  const accessorBytes = { disposition: "sent_unconfirmed" };
+  Object.defineProperty(accessorBytes, "bytesWritten", { get: () => { throw new Error("boom"); } });
+  for (const [name, answer] of [
+    ["throws", () => { throw new Error("boom"); }],
+    ["rejects", () => Promise.reject(new Error("boom"))],
+    ["null", () => Promise.resolve(null)],
+    ["string", () => Promise.resolve("sent_unconfirmed")],
+    ["made-up refusal", () => Promise.resolve({ disposition: "refused", reason: "made_up" })],
+    ["made-up unknown", () => Promise.resolve({ disposition: "unknown", reason: "made_up" })],
+    ["zero bytes", () => Promise.resolve({ disposition: "sent_unconfirmed", bytesWritten: 0 })],
+    ["negative bytes", () => Promise.resolve({ disposition: "sent_unconfirmed", bytesWritten: -1 })],
+    ["fractional bytes", () => Promise.resolve({ disposition: "sent_unconfirmed", bytesWritten: 1.5 })],
+    ["string bytes", () => Promise.resolve({ disposition: "sent_unconfirmed", bytesWritten: "9" })],
+    ["delivered", () => Promise.resolve({ disposition: "delivered" })],
+    ["hostile then", () => hostileThen],
+    ["hostile promise constructor", () => hostilePromise],
+    ["throwing disposition", () => Promise.resolve(accessorOutcome)],
+    ["throwing byte count", () => Promise.resolve(accessorBytes)],
+  ] as const) {
+    assert.deepEqual(await run(answer as unknown as () => Promise<ClaudeWindowsBorrowedInboxOutcome>), unknown, name);
   }
 });
 
-test("#911/#912 borrowed: minting refuses forged, inexact, unsupported, or stale inputs; a look-alike capability never sends", async () => {
-  const refusedWith = (extra: BorrowedInputFields, seams: Partial<WindowsClaudeInboxBorrowedSenderSeams> = {}): unknown => mintBorrowedResult(extra, seams);
+test("#911/#912 borrowed: minting refuses invalid scope, version, or inputs; a look-alike or another family never reaches the callback", async () => {
+  const callback = borrowedCallback();
+  const refusedWith = (extra: BorrowedInputFields): unknown => createClaudeWindowsBorrowedInboxSendCapability(borrowedInput(callback.send, extra));
+  // The borrowed floor is the verified daemon inventory floor, not the shared inbox floor.
   assert.equal(CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION, WINDOWS_CLAUDE_DAEMON_INVENTORY_MIN_CLI_VERSION);
-  for (const claudeVersion of ["2.1.336", "2.1.400", "3.0.0"]) assert.equal(mintBorrowedResult({ claudeVersion }).ok, true, claudeVersion);
-  for (const claudeVersion of ["2.1.335", "2.1.330", "2.1.336-beta", "v2.1.336", "", undefined]) {
-    assert.deepEqual(refusedWith({ claudeVersion }), { ok: false, reason: "unsupported_cli_version" }, String(claudeVersion));
+  for (const claudeVersion of ["2.1.336", "2.1.400", "2.2.0", "3.0.0"]) {
+    const minted = createClaudeWindowsBorrowedInboxSendCapability(borrowedInput(callback.send, { claudeVersion }));
+    assert.equal(minted.ok, true, claudeVersion);
+    assertNoBorrowedSecrets(minted);
   }
-  assert.deepEqual(refusedWith({ launchId: "" }), { ok: false, reason: "invalid_launch_id" });
-  // Port: the adapter takes the session from the pin; the delivery mint it calls refuses a
-  // non-canonical session itself.
-  assert.deepEqual(createClaudeWindowsBorrowedInboxSendCapability({
-    launchId: "launch-911",
-    sessionId: SESSION_ID.toUpperCase(),
-    claudeVersion: CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION,
-    isCurrent: () => true,
-    send: () => assert.fail("never invoked"),
-  }), { ok: false, reason: "invalid_session_id" });
-  assert.deepEqual(refusedWith({ isCurrent: undefined }), { ok: false, reason: "invalid_current_predicate" });
-  assert.deepEqual(refusedWith({ isCurrent: () => false }), { ok: false, reason: "not_current" });
-  assert.deepEqual(refusedWith({ isCurrent: () => { throw new Error("x"); } }), { ok: false, reason: "not_current" });
-  // Port: `invalid_helper` is the adapter's `invalid_powershell` (path) and `invalid_environment`
-  // (the frozen helper environment cannot be built from the host environment).
-  assert.deepEqual(refusedWith({ powershellPath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }), { ok: false, reason: "invalid_powershell" });
-  const { SystemRoot: _systemRoot, ...withoutSystemRoot } = borrowedHostEnvironment();
-  assert.deepEqual(refusedWith({}, { environment: withoutSystemRoot }), { ok: false, reason: "invalid_environment" });
-  // Forged announcement candidates (port: `invalid_announcement` is the adapter's
-  // `invalid_candidate`): a look-alike, a POSIX candidate, and one for another session.
-  const other = "1f6b3c9e-1d2a-4b5c-8d7e-9f0a1b2c3d4e";
-  const posixCandidate = selectClaudeInboxAnnouncement("claude", rootStart(SESSION_ID),
-    { [CLAUDE_INBOX_SOCKET_ENV]: "/synthetic/prg.sock", [CLAUDE_INBOX_TOKEN_ENV]: BORROWED_TOKEN }, "linux");
-  assert.ok(posixCandidate);
-  for (const candidate of [{}, Object.freeze(Object.create(null)), posixCandidate, borrowedAnnouncement(other), null]) {
-    assert.deepEqual(refusedWith({ candidate }), { ok: false, reason: "invalid_candidate" });
+  for (const claudeVersion of ["2.1.335", "2.1.330", CLAUDE_INBOX_MIN_CLI_VERSION, "2.1.336-beta", "2.1.336+build", "v2.1.336", "2.1.336 ", "", undefined, null, 2.2]) {
+    assert.deepEqual(refusedWith({ claudeVersion }), { ok: false, reason: "unsupported_cli_version" }, JSON.stringify(claudeVersion));
   }
-  // Inexact pins: a partial or extended record, an accessor, a binding-rule violation.
-  const accessor = borrowedPin() as Record<string, string>;
-  Object.defineProperty(accessor, "Pid", { get: () => "4242", enumerable: true });
-  for (const pin of [
-    { ...borrowedPin(), Extra: "1" },
-    (() => { const p: Record<string, string> = borrowedPin(); delete p["Currency"]; return p; })(),
-    accessor,
-    { ...borrowedPin(), ImageFile: "C:\\fixture.exe" },
-    { ...borrowedPin(), ImageMtimeNs: "1700000000123456701" },
-    "4242",
-  ]) {
-    assert.deepEqual(refusedWith({ pin }), { ok: false, reason: "invalid_pin" }, JSON.stringify(pin));
+  for (const launchId of ["", "-leading", "has space", "x".repeat(129), undefined, 7]) {
+    assert.deepEqual(refusedWith({ launchId }), { ok: false, reason: "invalid_launch_id" }, JSON.stringify(launchId));
   }
-  // Port: the pin is the session authority in the callback design, so a pin for another
-  // session than the selected announcement is refused as a mismatched candidate.
-  assert.deepEqual(refusedWith({ pin: { ...borrowedPin(), SessionId: other } }), { ok: false, reason: "invalid_candidate" });
-  // A hostile input object never throws through (port: the adapter's own first refusal is
-  // `invalid_opt_in`; the delivery mint it calls refuses `invalid_launch_id`).
+  // Only the exact canonical lowercase session the inbox was announced for.
+  for (const sessionId of [SESSION_ID.toUpperCase(), "latest", "", undefined, 7]) {
+    assert.deepEqual(refusedWith({ sessionId }), { ok: false, reason: "invalid_session_id" }, JSON.stringify(sessionId));
+  }
+  for (const fields of [{ isCurrent: undefined }, { isCurrent: true }, { send: undefined }, { send: {} }] as BorrowedInputFields[]) {
+    assert.deepEqual(refusedWith(fields), { ok: false, reason: "invalid_current_predicate" });
+  }
+  // A hostile or absent input object never throws through; each field is read once.
   const hostile = new Proxy({}, { get: () => { throw new Error("hostile"); } });
-  assert.deepEqual(mintWindowsClaudeInboxBorrowedSendCapability(hostile as WindowsClaudeInboxBorrowedSenderInput), { ok: false, reason: "invalid_opt_in" });
   assert.deepEqual(createClaudeWindowsBorrowedInboxSendCapability(hostile as never), { ok: false, reason: "invalid_launch_id" });
+  assert.deepEqual(createClaudeWindowsBorrowedInboxSendCapability(null as never), { ok: false, reason: "invalid_launch_id" });
+  const throwingSend = borrowedInput(callback.send);
+  Object.defineProperty(throwingSend, "send", { enumerable: true, get: () => { throw new Error("hostile"); } });
+  assert.deepEqual(createClaudeWindowsBorrowedInboxSendCapability(throwingSend), { ok: false, reason: "invalid_launch_id" });
+  let reads = 0;
+  const counted = borrowedInput(callback.send);
+  Object.defineProperty(counted, "isCurrent", { enumerable: true, get: () => { reads += 1; return () => true; } });
+  assert.equal(createClaudeWindowsBorrowedInboxSendCapability(counted).ok, true);
+  assert.equal(reads, 1, "the predicate field is read once");
+  assert.equal(callback.calls.length, 0, "no mint or refusal invoked the callback");
 
-  // A look-alike or a capability of another family is never dispatched to the borrowed route.
-  const seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: sentBorrowed });
-  const minted = mintBorrowed();
+  // A look-alike is refused by the brand check; another family keeps its own route.
+  const minted = mintBorrowed(callback.send);
   const lookAlike = Object.freeze(Object.create(Object.getPrototypeOf(minted) as object)) as ClaudeInboxSendCapability;
   assert.deepEqual(await sendClaudeInboxMessage(lookAlike, MESSAGE), { disposition: "refused", reason: "invalid_capability" });
   assert.deepEqual(await sendClaudeInboxMessage({} as ClaudeInboxSendCapability, MESSAGE), { disposition: "refused", reason: "invalid_capability" });
@@ -1285,47 +1026,150 @@ test("#911/#912 borrowed: minting refuses forged, inexact, unsupported, or stale
   assert.ok(custody.ok);
   assert.deepEqual(await sendClaudeInboxMessage(custody.capability, MESSAGE), { disposition: "refused", reason: "endpoint_unavailable" });
   assert.equal(commits, 1, "direct custody keeps its own commit route");
-  assert.equal(seen.spawns, 0, "neither reached the borrowed transport");
+  const posixCapability = createClaudeInboxSendCapability({
+    launchId: "launch-posix",
+    sessionId: SESSION_ID,
+    socketPath: "/synthetic/prg-inbox.sock",
+    endpoint: { dev: 1n, ino: 2n, uid: 0 },
+    hookToken: HOOK_TOKEN,
+    claudeVersion: CLAUDE_INBOX_MIN_CLI_VERSION,
+    isCurrent: () => true,
+  });
+  assert.ok(posixCapability.ok);
+  assert.deepEqual(await sendClaudeInboxMessage(posixCapability.capability, MESSAGE), { disposition: "refused", reason: "unsupported_platform" },
+    "the POSIX socket route never serves the Windows platform");
+  assert.equal(callback.calls.length, 0, "neither reached the borrowed callback");
 });
 
-test("#911/#912 borrowed: opaque and private; refused off Windows; pre-spawn refusals do not consume; inert in production", async () => {
-  const minted = mintBorrowed();
-  assert.deepEqual(Reflect.ownKeys(minted), []);
-  assert.equal(Object.isFrozen(minted), true);
-  assert.equal(JSON.stringify(minted), "\"[ClaudeInboxSendCapability]\"");
-  assert.equal(inspect(minted), "[ClaudeInboxSendCapability]");
-  assertNoBorrowedSecrets(minted);
-  assertNoBorrowedSecrets(mintBorrowedResult());
+test("#911/#912 borrowed: opaque and private; refused off Windows; message, option, and signal refusals never reach the callback", async () => {
+  const callback = borrowedCallback();
+  const capability = mintBorrowed(callback.send);
+  assert.deepEqual(Reflect.ownKeys(capability), []);
+  assert.equal(Object.isFrozen(capability), true);
+  assert.equal(JSON.stringify(capability), "\"[ClaudeInboxSendCapability]\"");
+  assert.equal(inspect(capability), "[ClaudeInboxSendCapability]");
 
-  // Off Windows: refused before anything is spawned.
-  const seen = borrowedHelper({ afterFrame: (emit) => emit.line(BORROWED_READY), afterGrant: sentBorrowed });
-  const capability = mintBorrowed();
-  setClaudeInboxPlatformForTests("linux");
-  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "unsupported_platform" });
-  setClaudeInboxPlatformForTests("win32");
-  // Local message and option refusals never spawn and never consume the single attempt.
-  for (const [text, options, reason] of [
-    ["", {}, "invalid_message"],
-    ["\ud800", {}, "invalid_message"],
-    ["x".repeat(CLAUDE_INBOX_MAX_TEXT_BYTES + 1), {}, "message_too_large"],
-    [MESSAGE, { deadlineMs: 10 }, "invalid_options"],
-    [MESSAGE, { signal: {} as AbortSignal }, "invalid_options"],
-  ] as const) {
-    assert.deepEqual(await sendClaudeInboxMessage(capability, text, options), { disposition: "refused", reason });
+  // Off Windows: refused before the callback.
+  for (const platform of ["linux", "darwin"] as const) {
+    setClaudeInboxPlatformForTests(platform);
+    assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "unsupported_platform" });
   }
-  assert.equal(seen.spawns, 0);
-  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }),
-    { disposition: "sent_unconfirmed", placement: "unconfirmed", launchId: "launch-911", bytesWritten: BORROWED_TEXT_BYTES });
-  await seen.closed;
-  assert.equal(seen.spawns, 1);
+  setClaudeInboxPlatformForTests("win32");
 
-  // Inert: no product source reaches the experimental helper adapter (and so its spawn seam).
+  // Local message refusals.
+  for (const [text, reason] of [
+    ["", "invalid_message"],
+    ["lone \ud800", "invalid_message"],
+    [7, "invalid_message"],
+    ["x".repeat(CLAUDE_INBOX_MAX_TEXT_BYTES + 1), "message_too_large"],
+    ["é".repeat(CLAUDE_INBOX_MAX_TEXT_BYTES / 2 + 1), "message_too_large"],
+  ] as const) {
+    assert.deepEqual(await sendClaudeInboxMessage(capability, text as string, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason }, JSON.stringify(text).slice(0, 40));
+  }
+
+  // Hostile options and forged signals: throwing reads, proxies, and non-native or copied signal state.
+  const throwingDeadline = {};
+  Object.defineProperty(throwingDeadline, "deadlineMs", { enumerable: true, get: () => { throw new Error("boom"); } });
+  const throwingSignal = {};
+  Object.defineProperty(throwingSignal, "signal", { enumerable: true, get: () => { throw new Error("boom"); } });
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  const real = new AbortController().signal;
+  const copied = Object.create(AbortSignal.prototype) as AbortSignal;
+  for (const key of Reflect.ownKeys(real)) Object.defineProperty(copied, key, Object.getOwnPropertyDescriptor(real, key)!);
+  for (const [index, options] of [
+    null,
+    7,
+    throwingDeadline,
+    throwingSignal,
+    new Proxy({}, { get: () => { throw new Error("boom"); } }),
+    revoked.proxy,
+    { deadlineMs: 10 },
+    { deadlineMs: 0 },
+    { deadlineMs: 30_001 },
+    { deadlineMs: 1.5 },
+    { deadlineMs: null },
+    { signal: {} },
+    { signal: { aborted: false } },
+    { signal: Object.create(AbortSignal.prototype) },
+    { signal: Object.create(new AbortController().signal) },
+    { signal: copied },
+    { signal: new Proxy(real, {}) },
+    { signal: new Proxy(real, { get: () => false }) },
+  ].entries()) {
+    assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, options as never), { disposition: "refused", reason: "invalid_options" }, `hostile options #${index}`);
+  }
+  // A genuine signal whose `aborted` is shadowed is read natively: still cancelled.
+  const shadowed = new AbortController();
+  shadowed.abort();
+  Object.defineProperty(shadowed.signal, "aborted", { value: false });
+  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: shadowed.signal }), { disposition: "refused", reason: "cancelled" });
+  assert.equal(callback.calls.length, 0, "no refusal invoked the callback");
+
+  assert.deepEqual(await sendClaudeInboxMessage(capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS, signal: real }),
+    { disposition: "sent_unconfirmed", placement: "unconfirmed", launchId: "launch-911", bytesWritten: BORROWED_TEXT_BYTES });
+  assert.equal(callback.calls.length, 1);
+});
+
+test("#911/#912 borrowed: the direct mint over the real pipe-send callback writes the fixed frames once to the announced LOCAL pipe", {
+  skip: process.platform === WINDOWS_CLAUDE_DAEMON_INBOX_PLATFORM ? false : "the Node pipe-send callback serves only the platform whose provider announces a LOCAL pipe",
+  timeout: 60_000,
+}, async () => {
+  const endpoint = `\\\\.\\pipe\\LOCAL\\prg-cib-911-${process.pid}`;
+  const chunks: Buffer[] = [];
+  const sockets: Socket[] = [];
+  let accepted = 0;
+  const server = createServer((socket) => {
+    accepted += 1;
+    sockets.push(socket);
+    socket.on("error", () => undefined);
+    socket.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(endpoint, () => resolve());
+  });
+  try {
+    let live = true;
+    const isCurrent = (): boolean => live;
+    // The instance manager's composition: one pipe-send callback per accepted announcement,
+    // minted into the borrowed capability for the same session and currency.
+    const send = createWindowsClaudeDaemonInboxPipeSend({ candidate: borrowedAnnouncement(endpoint), sessionId: SESSION_ID, isCurrent });
+    assert.ok(send.ok, send.ok ? "" : send.reason);
+    const created = createClaudeWindowsBorrowedInboxSendCapability({
+      launchId: "launch-911", sessionId: SESSION_ID, claudeVersion: CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION, isCurrent, send: send.send,
+    });
+    assert.ok(created.ok);
+    const frames = encodeWindowsClaudeInboxBorrowedFrames(SESSION_ID, BORROWED_TOKEN, MESSAGE)!;
+    const result = await sendClaudeInboxMessage(created.capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS });
+    assert.deepEqual(result, { disposition: "sent_unconfirmed", placement: "unconfirmed", launchId: "launch-911", bytesWritten: BORROWED_TEXT_BYTES });
+    assertNoBorrowedSecrets(result);
+    const until = performance.now() + 10_000;
+    while (Buffer.concat(chunks).length < frames.length && performance.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(Buffer.concat(chunks).equals(frames), "exactly the fixed two frames, once");
+    assert.equal(accepted, 1, "one connection for one send");
+
+    // Valid text whose fixed frame encoding exceeds a frame is refused with no connection.
+    const escaped = "\u0001".repeat(CLAUDE_INBOX_MAX_TEXT_BYTES);
+    assert.equal(encodeWindowsClaudeInboxBorrowedFrames(SESSION_ID, BORROWED_TOKEN, escaped), null);
+    assert.deepEqual(await sendClaudeInboxMessage(created.capability, escaped, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "message_too_large" });
+    // A retired row is refused before the callback with no connection.
+    live = false;
+    assert.deepEqual(await sendClaudeInboxMessage(created.capability, MESSAGE, { deadlineMs: BORROWED_DEADLINE_MS }), { disposition: "refused", reason: "not_current" });
+    assert.equal(accepted, 1, "no further connection");
+    assert.ok(Buffer.concat(chunks).equals(frames), "no further bytes");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("#911/#912 borrowed: inert in production except the instance manager's one direct mint over the ordinary pipe-send callback", () => {
   // The one product mint is the host's ordinary callback: the instance manager mints exactly
   // once, from the Node pipe-send callback of the exact authenticated Windows announcement, and
   // no other product source mints a borrowed capability at all.
   const root = join(__dirname, "..", "..", "src");
   const delivery = join(root, "session-host", "native-claude-inbox-delivery.ts");
-  const adapter = join(root, "session-host", "native-windows-claude-inbox-borrowed-sender.ts");
   const ordinaryCaller = join(root, "session-host", "instances.ts");
   const pipeSend = join(root, "session-host", "native-windows-claude-daemon-inbox-pipe-send.ts");
   const listTs = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -1335,7 +1179,7 @@ test("#911/#912 borrowed: opaque and private; refused off Windows; pre-spawn ref
   const count = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
   const pipeSendCallers: string[] = [];
   for (const file of listTs(root)) {
-    if (file === delivery || file === adapter) continue;
+    if (file === delivery) continue;
     const text = readFileSync(file, "utf8");
     if (file === ordinaryCaller) {
       assert.equal(count(text, "createClaudeWindowsBorrowedInboxSendCapability"), 2, "the instance manager imports the mint and calls it once");
@@ -1351,12 +1195,10 @@ test("#911/#912 borrowed: opaque and private; refused off Windows; pre-spawn ref
       assert.equal(text.includes("createClaudeWindowsBorrowedInboxSendCapability"), false, `${file} must not mint a borrowed capability`);
       if (file !== pipeSend && text.includes("native-windows-claude-daemon-inbox-pipe-send")) pipeSendCallers.push(file);
     }
-    assert.equal(text.includes("mintWindowsClaudeInboxBorrowedSendCapability"), false, `${file} must not mint through the adapter`);
-    assert.equal(text.includes("native-windows-claude-inbox-borrowed-sender"), false, `${file} must not import the adapter`);
   }
   assert.deepEqual(pipeSendCallers, [], "only the instance manager reaches the ordinary pipe-send callback");
   // The ordinary callback is ordinary Node socket I/O: it imports only delivery types (never the
-  // mint), and no helper process, borrowed transport, or custody script.
+  // mint), and no helper process or custody script.
   const pipeSendText = readFileSync(pipeSend, "utf8");
   const pipeSendImports = [...pipeSendText.matchAll(/^import (?:type )?\{?([\s\S]*?)\}? from "([^"]+)";\r?$/gmu)];
   assert.deepEqual(pipeSendImports.map((m) => m[2]).sort(), [
@@ -1371,5 +1213,11 @@ test("#911/#912 borrowed: opaque and private; refused off Windows; pre-spawn ref
   const deliveryImport = pipeSendImports.find((m) => m[2] === "./native-claude-inbox-delivery")![1]!;
   for (const name of deliveryImport.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "")) {
     assert.match(name, /^type \w+$/u, "the ordinary callback imports delivery types only, never a mint");
+  }
+  // No module cycle: the delivery module imports none of the Windows sender's dependencies.
+  const deliveryImports = [...readFileSync(delivery, "utf8").matchAll(/^import [\s\S]*? from "([^"]+)";\r?$/gmu)].map((m) => m[1]!);
+  assert.ok(deliveryImports.length > 0);
+  for (const dependency of deliveryImports) {
+    assert.ok(!/daemon-inbox|inbox-frames|custody-scripts|version-probe|version-runner|host-composition/u.test(dependency), dependency);
   }
 });

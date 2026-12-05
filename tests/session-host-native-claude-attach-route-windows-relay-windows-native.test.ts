@@ -1,12 +1,12 @@
 /**
- * Native Windows proofs for the bounded attach-route reader wired into the
- * marked Claude relay entrypoints (#911/#912).
+ * Native Windows proofs for the ordinary local attach-route reader wired into
+ * the marked Claude relay entrypoints (#911/#912).
  *
  * Every case runs the SHIPPED compiled entrypoints (or, for the MCP lane, the
  * exported runner with its production default reader) against real NTFS route
  * fixtures published by the route store's own writer under the production
- * policy, and reads them through the ordinary local reader. Cases explicitly
- * testing a stalled strict reader inject that helper. The only "broker" is a controlled
+ * policy, and reads them through the ordinary local reader
+ * (./native-claude-attach-route-windows-local-read). The only "broker" is a controlled
  * local named pipe owned by the test, which records what it is sent and
  * answers with a fixed acknowledgement or verdict: no live provider, account,
  * credential, or network is involved, and no host or launcher opt-in exists.
@@ -37,7 +37,6 @@ import {
   type NativeClaudeAttachSeed,
   type NativeClaudeAttachStorageOptions,
 } from "../src/session-host/native-claude-attach-routing-store";
-import { NATIVE_CLAUDE_ATTACH_WINDOWS_READ_STALL_MARKER } from "../src/session-host/native-claude-attach-route-windows-reader";
 import { CLAUDE_ATTACH_ROUTE_ARG, CLAUDE_ATTACH_ROUTE_ENV, CLAUDE_HOOK_PROVIDER_TIMEOUT_MS } from "../src/session-host/native-hook-relay";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-hook-protocol";
 import { proveWindowsNativeMcpAncestry, runNativeMcpRelay } from "../src/session-host/native-mcp-relay";
@@ -254,15 +253,6 @@ function childTracker(t: { after(fn: () => void): void }): Set<ChildProcess> {
   return children;
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function assertQuiet(run: ChildRun, secrets: readonly string[], label: string): void {
   assert.equal(run.code, 0, `${label}: exit ${run.code}`);
   assert.equal(run.stdout, "", `${label}: an observer never writes stdout`);
@@ -363,51 +353,6 @@ test("real Windows observer CLI: missing, invalid, conflicted, or stale-only rou
   assert.equal(obsolete.connections, 0, "no refused attempt fell back to the obsolete inline credential");
 });
 
-test("real Windows observer relay: a stalled native helper ends the attempt inside the provider ceiling and dials nothing", native, async (t) => {
-  const stateRoot = ownedStateRoot(t);
-  const children = childTracker(t);
-  const seed = await createdSeed(stateRoot);
-  const c = credentials();
-  await publish(stateRoot, seed, c, 1);
-  const current = await controlledBroker(t, c.pipe, ACK);
-  // The production relay runner and the production adaptor, with ONE test seam:
-  // the reader's own stall point, which only delays the real helper while it
-  // holds every handle. Its pid and stall marker are reported for the checks.
-  const script = [
-    "const relay = require(process.env.PRG_RELAY);",
-    "const adaptor = require(process.env.PRG_ADAPTOR);",
-    "const { spawn } = require('node:child_process');",
-    "const probe = { stall: { at: 'after-open', ms: 15000 }, spawn: (file, args, options) => {",
-    "  const child = spawn(file, [...args], options);",
-    "  process.stderr.write('HELPER ' + child.pid + '\\n');",
-    "  child.stderr.on('data', (chunk) => { if (String(chunk).includes(process.env.PRG_STALL)) process.stderr.write('STALLED\\n'); });",
-    "  return child; } };",
-    "void relay.runNativeHookRelay({",
-    "  readClaudeAttachRoute: (seedPath, context) => adaptor.readNativeClaudeAttachRouteForWindowsRelay(seedPath, { deadlineAtMs: context.deadlineAtMs }, { probe })",
-    "    .then((route) => route && { hook: route.statusBootstrap, generation: route.statusBootstrap.generation }),",
-    "}).then((outcome) => { process.stderr.write('OUTCOME ' + JSON.stringify(outcome) + '\\n'); process.exit(0); },",
-    "  () => { process.stderr.write('REJECTED\\n'); process.exit(0); });",
-  ].join("\n");
-  const run = await runChild(["-e", script, "relay-attempt", CLAUDE_ATTACH_ROUTE_ARG, seedFile(stateRoot, seed)], {
-    ...relayEnvironment(),
-    PRG_RELAY: compiled("native-hook-relay"),
-    PRG_ADAPTOR: compiled("native-claude-attach-route-windows-relay-read"),
-    PRG_STALL: NATIVE_CLAUDE_ATTACH_WINDOWS_READ_STALL_MARKER,
-  }, SESSION_START, children);
-  assert.equal(run.code, 0, run.stderr);
-  assert.match(run.stderr, /STALLED/u, "the real helper reached its stall point while holding the chain");
-  assert.match(run.stderr, /OUTCOME \{"status":"unconfigured"\}/u);
-  assert.equal(current.connections, 0, "a late route dispatches nothing");
-  assert.ok(run.wallMs < CLAUDE_HOOK_PROVIDER_TIMEOUT_MS, `stalled attempt process wall ${ms(run.wallMs)} inside the provider ceiling`);
-  for (const secret of [c.statusToken, SECRET_CANARY, seed.secret]) assert.equal(run.stderr.includes(secret), false);
-  const pid = Number(/HELPER (\d+)/u.exec(run.stderr)?.[1]);
-  assert.ok(Number.isSafeInteger(pid) && pid > 0);
-  const settleBy = performance.now() + 3_000;
-  while (alive(pid) && performance.now() < settleBy) await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(alive(pid), false, "the stalled helper was terminated");
-  t.diagnostic(`stalled observer attempt: process wall ${ms(run.wallMs)}`);
-});
-
 test("real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential", native, async (t) => {
   const stateRoot = ownedStateRoot(t);
   const children = childTracker(t);
@@ -435,89 +380,6 @@ test("real Windows review CLI: an argv-marked Stop authenticates from the curren
   assert.equal(refused.code, 0);
   assert.match(refused.stdout, /automatic review unavailable for this turn \(unconfigured\)/u);
   assert.equal(current.connections, 1, "the refused attempt dialed nothing");
-});
-
-test("real Windows MCP relay process: stdin EOF while the native helper is stalled terminates it before exit and dials nothing", native, async (t) => {
-  const stateRoot = ownedStateRoot(t);
-  const children = childTracker(t);
-  const seed = await createdSeed(stateRoot);
-  const c = credentials();
-  await publish(stateRoot, seed, c, 1);
-  const current = await controlledBroker(t, c.pipe, "hang-up");
-  // The production MCP runner, its Windows argv read wiring (deadline and
-  // shutdown signal), and the production adaptor, driven the way the CLI drives
-  // them (`runNativeMcpRelay(...)` then exit). The ONE test seam is the reader's
-  // stall point, which only delays the real helper while it holds every handle;
-  // the spawn wrapper only reports the helper's pid, stall, and close.
-  const script = [
-    "const relay = require(process.env.PRG_RELAY);",
-    "const adaptor = require(process.env.PRG_ADAPTOR);",
-    "const { spawn } = require('node:child_process');",
-    "const probe = { stall: { at: 'after-open', ms: 15000 }, spawn: (file, args, options) => {",
-    "  const child = spawn(file, [...args], options);",
-    "  process.stderr.write('HELPER ' + child.pid + '\\n');",
-    "  child.stderr.on('data', (chunk) => { if (String(chunk).includes(process.env.PRG_STALL)) process.stderr.write('STALLED\\n'); });",
-    "  child.once('close', () => process.stderr.write('HELPER-CLOSED\\n'));",
-    "  return child; } };",
-    "void relay.runNativeMcpRelay({",
-    "  readClaudeAttachRoute: (seedPath, context) => adaptor.readNativeClaudeAttachRouteForWindowsRelay(seedPath,",
-    "    { deadlineAtMs: context.deadlineAtMs, signal: context.signal }, { probe }),",
-    "  connect: () => { process.stderr.write('DIAL\\n'); throw new Error('no dial'); },",
-    "}).then((outcome) => { process.stderr.write('OUTCOME ' + JSON.stringify(outcome) + '\\n'); process.exit(0); },",
-    "  () => { process.stderr.write('REJECTED\\n'); process.exit(0); });",
-  ].join("\n");
-  const child = spawn(process.execPath, ["-e", script, "relay-attempt", CLAUDE_ATTACH_ROUTE_ARG, seedFile(stateRoot, seed)], {
-    cwd: process.cwd(),
-    env: {
-      ...relayEnvironment(),
-      PRG_RELAY: compiled("native-mcp-relay"),
-      PRG_ADAPTOR: compiled("native-claude-attach-route-windows-relay-read"),
-      PRG_STALL: NATIVE_CLAUDE_ATTACH_WINDOWS_READ_STALL_MARKER,
-    },
-    stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false,
-  });
-  children.add(child);
-  child.stdout.resume();
-  child.stdin.on("error", () => undefined);
-  let stderr = "";
-  let eofAt = Number.NaN;
-  // Watchdogs independent of the event under test. If the stall marker never
-  // arrives, stdin is closed anyway so the relay can clean up, but `eofAt`
-  // stays unset and the test still fails; a relay that does not exit after EOF
-  // is killed so the test reaches its assertions and fixture teardown.
-  const fallbackEof = setTimeout(() => child.stdin.end(), 5_000);
-  const forceClose = setTimeout(() => {
-    try { child.kill(); } catch { /* already gone */ }
-  }, 10_000);
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-    if (Number.isNaN(eofAt) && !child.stdin.writableEnded && stderr.includes("STALLED")) {
-      eofAt = performance.now();
-      child.stdin.end();
-    }
-  });
-  const code = await new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (exitCode) => { children.delete(child); resolve(exitCode); });
-  }).finally(() => {
-    clearTimeout(fallbackEof);
-    clearTimeout(forceClose);
-  });
-  const exitedAt = performance.now();
-  assert.ok(!Number.isNaN(eofAt), `the real helper reached its stall point: ${stderr}`);
-  assert.equal(code, 0, stderr);
-  assert.match(stderr, /OUTCOME \{"status":"ended","reason":"input_ended"/u);
-  assert.ok(stderr.indexOf("HELPER-CLOSED") !== -1 && stderr.indexOf("HELPER-CLOSED") < stderr.indexOf("OUTCOME"),
-    "the stalled helper closed before the relay returned and the process exited");
-  assert.equal(stderr.includes("DIAL"), false, "nothing was dialed");
-  assert.equal(current.connections, 0);
-  const pid = Number(/HELPER (\d+)/u.exec(stderr)?.[1]);
-  assert.ok(Number.isSafeInteger(pid) && pid > 0);
-  assert.equal(alive(pid), false, "no helper survives the relay");
-  assert.ok(exitedAt - eofAt < 1_500, `EOF to exit ${ms(exitedAt - eofAt)}: cancelled, not left to its deadline`);
-  for (const secret of [c.mcpToken, c.statusToken, SECRET_CANARY, seed.secret]) assert.equal(stderr.includes(secret), false);
-  t.diagnostic(`MCP EOF during a stalled helper: exit ${ms(exitedAt - eofAt)} after EOF`);
 });
 
 test("real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing", native, async (t) => {

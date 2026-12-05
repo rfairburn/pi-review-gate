@@ -58,10 +58,8 @@ dates.
   are occupied. It also verifies that bad credentials, invalid protocol, and
   a withdrawn catalog do not authorize a tool call.
 - **Native test fixtures (Refs #911, #912):** Keep mock Codex lanes alive for
-  their existing request deadlines, and give the complete NTFS lease test file
-  a separate bounded budget. The dormant hook witness checks the listener's
-  ACL entries rather than their text spelling, and the Darwin reproof test
-  checks its required path suffix even if parallel tests change an ancestor.
+  their existing request deadlines. The Darwin reproof fixture checks the
+  required path suffix even if parallel tests change an ancestor.
 - **Native Windows Claude (Refs #911, #912):** The real sidebar with Claude Code
   2.1.337 adopted the exact Agents-view successor, sent one callback to it and
   received one reply, reattached to the same daemon after restart, and left the
@@ -79,49 +77,10 @@ dates.
   Windows path can read the bound transcript on fork if it missed the initial
   file pin, but does not discard a pin that it already has. Linux and macOS are
   unchanged.
-- **Windows Claude held-context runner groundwork (Refs #912):** This adds a
-  separate native runner for exact inventory observations. The managed host
-  does not use it to restore Windows Claude sessions. It runs only `--version`
-  or `agents --json --all` on the exact
-  verified executable. From before the child starts until after its owned job
-  ends, it keeps open the executable, the workspace, one existing entry inside
-  the workspace, the configuration folders, and the existing `.claude.json`.
-  On NTFS, each held folder contains an entry the runner keeps open, so the
-  folder cannot become a junction while held. Other file systems, junctions,
-  and empty workspaces are refused. Nothing it holds can be deleted or
-  renamed while open, and the executable and `.claude.json` also cannot be
-  written. Workspace contents are not made read-only, and the runner never
-  reads the configuration file.
-  A new Windows CI step runs it on synthetic fixtures: a minimal executable
-  and a copy of Node. The tests check that runs settle, that writing
-  `.claude.json` and renaming held objects from inside the job fail, that
-  turning the held workspace into a junction fails while an unheld empty
-  folder can still be converted, and that junction, identity, and spelling
-  mismatches are refused before any child starts. A cancelled run, or a failing
-  caller clock, never produces a successful result. The existing version
-  check is unchanged. This does not show that Claude used that configuration,
-  and it does not enable managed Windows Claude attach.
-- **Windows Claude launch and callback groundwork (Refs #911, #912):** Add
-  protected route and artifact staging, an exact saved-slot selector commitment,
-  native fixture checks for joint image/artifact holds and client-only detach,
-  and a borrowed inbox transport that does not retry sends of uncertain outcome.
-  The Windows storage CI step keeps its original cap; separate lease tests
-  cover the added NTFS cases. These stricter fixtures are separate from the
-  ordinary managed Windows attach and callback path described above.
-- **Windows Claude private attach fixture (Refs #912):** A synthetic client
-  resumes inside the original five-second selector window using a one-use
-  native grant. The tests cover cancellation even if an earlier listener
-  suppresses its event, fragmented Unicode selector echoes that must not reach
-  the terminal, and detach that stops only the owned client. The managed host
-  still does not dispatch this attach path.
-- **Windows Claude saved-slot attach composition (Refs #912):** An internal,
-  test-only entry runs the existing saved-slot checks and passes the issued
-  one-use grant to the private attach adapter. Its native tests show the
-  synthetic client resuming inside the original five-second window and
-  detaching. An owner change or cancellation before the grant resumes nothing.
-  The owner check now runs in the same step that writes the grant, so an owner
-  change resumes nothing even without a cancellation. The existing entry still refuses, and the managed host still does not
-  dispatch this attach path.
+- **Windows Claude coverage (Refs #911, #912):** Test the ordinary fresh launch,
+  exact saved-slot Attach/Resume, protected route storage and relay reads, and
+  one-write callback transport. Unused suspended-launch, held-attach, and
+  pipe-peer witness prototypes and their dedicated fixtures do not ship.
 
 ## [0.1.0-dev.380]
 

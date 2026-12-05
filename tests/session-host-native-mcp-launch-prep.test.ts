@@ -708,6 +708,39 @@ test("#912 an unusable route locator declines the MCP lane closed, with nothing 
   }
 });
 
+test("#912 a route-marked ordinary launch refuses a relay entry point Claude would expand, before staging; an unmarked launch is unchanged", async () => {
+  // Never-executed stand-ins whose real absolute paths spell a literal `${…}`:
+  // Claude expands that inside a stdio server's command and args, so the staged
+  // definition would not name the relay it was prepared with.
+  const fixture = realpathSync(mkdtempSync(join(tmpdir(), "native-mcp-interpolated-entry-")));
+  try {
+    const interpolated = join(fixture, "entry-${PRG_RELAY_ROOT}");
+    mkdirSync(interpolated);
+    const node = join(interpolated, WINDOWS ? "node.exe" : "node");
+    const relay = join(interpolated, "native-mcp-relay.js");
+    writeFileSync(node, "never executed\n");
+    writeFileSync(relay, "// never executed\n");
+    for (const entrypoints of [
+      { nodeExecutable: node, relayEntry: relayEntry },
+      { nodeExecutable: process.execPath, relayEntry: relay },
+    ]) {
+      const stages: NativeMcpStagingStage[] = [];
+      unavailable(await prepareNativeMcpLaunch(input("claude", [], {
+        platform: "win32", claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED, entrypoints,
+        stagingProbe: (stage) => { stages.push(stage); },
+      })), "relay-entry-unavailable");
+      assert.deepEqual(stages, [], `${JSON.stringify(entrypoints)}: a refusal stages nothing`);
+    }
+    // Without a route locator the same entry point keeps the existing staging.
+    const unmarked = prepared(await prepareNativeMcpLaunch(input("claude", [], {
+      entrypoints: { nodeExecutable: process.execPath, relayEntry: relay },
+    })));
+    await unmarked.lease.cleanup();
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("the staged bootstrap satisfies the landed relay reader contract, and its consumption is reported as absent at cleanup", async () => {
   // PRODUCTION Windows policy on both sides: the artifacts must be really
   // private, because the unseamed production relay reader is what proves so.

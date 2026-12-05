@@ -1511,15 +1511,18 @@ export async function prepareNativeMcpLaunch(
   const entrypoints = resolveRelayEntrypoints(input.entrypoints);
   if (entrypoints === null) return unavailable(backend, "relay-entry-unavailable");
 
+  // Claude expands `${…}` expressions inside a stdio server's `command` and
+  // `args` after reading the JSON, so the staged configuration BYTES would not
+  // name the executable paths Claude actually resolves. A route-marked launch
+  // (protected or ordinary staging) has no inline fallback to the relay it
+  // stages, so an entry point spelling one is refused here, before any artifact
+  // or lease exists. An unmarked launch is unchanged.
+  if ((protectedStateRoot !== undefined || carrier.carrier === "ready")
+    && (entrypoints.nodeExecutable.includes("${") || entrypoints.relayEntry.includes("${"))) {
+    return unavailable(backend, "relay-entry-unavailable");
+  }
+
   if (protectedStateRoot !== undefined) {
-    // Claude expands `${…}` expressions inside a stdio server's `command` and
-    // `args` after reading the JSON, so the lease's proof of the configuration
-    // BYTES would not prove the executable paths Claude actually resolves. An
-    // entry point spelling one is refused here, before any lease exists; the
-    // default staging is unchanged.
-    if (entrypoints.nodeExecutable.includes("${") || entrypoints.relayEntry.includes("${")) {
-      return unavailable(backend, "relay-entry-unavailable");
-    }
     // Same admission as every launch: the bootstrap must still encode
     // canonically, although a route-only launch never writes it anywhere.
     try {

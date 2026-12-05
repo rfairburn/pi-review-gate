@@ -3597,3 +3597,372 @@ test("manager: off Windows a proxied ordinary descriptor keeps its unchanged pat
     }
   });
 });
+
+/* ------------------------------------------------------------------------------
+ * #911/#912 Windows: the FRESH managed route of a daemon-restore launcher
+ * (`NativeCliLauncherOptions.claudeDaemonRestore` on win32), carried by the
+ * ordinary owned launch. No marked staging lifecycle, no protected lease proofs:
+ * every lane is handed only the exact seed locator and keeps its ordinary staging.
+ * Portable: the platform is injected, the store and lanes are recording seams.
+ * ---------------------------------------------------------------------------- */
+
+/** What every lane of a fresh managed route is handed: the one locator, no protected root, no artifact parent. */
+const FRESH_LANE_INPUT: LaneInput = Object.freeze({ seedPath: SEED_PATH, artifactParent: undefined, protectedRoot: undefined });
+
+type FreshLaneAnswer = "prepared" | "unavailable" | "inline-env";
+
+/**
+ * Ordinary lanes standing in for the hook and review preparations: a lane handed
+ * a locator answers route-only (no environment) unless told to keep an inline
+ * marker; an unmarked lane keeps its inline synthetic marker.
+ */
+function freshPreparations(recorder: Recorder, options: {
+  statusLine?: boolean; hook?: FreshLaneAnswer; review?: FreshLaneAnswer; mcp?: McpAnswer;
+} = {}): Preparations {
+  return {
+    nativeHookPreparation: async (input) => {
+      recorder.hook.push(laneInput(input, input.claudeArtifactParent));
+      if (options.hook === "unavailable") {
+        return { observation: "unavailable", backend: input.backend, reason: "hook-entry-unavailable" } as unknown as NativeHookLaunchOutcome;
+      }
+      const routed = input.claudeAttachRouteSeedPath !== undefined && options.hook !== "inline-env";
+      return {
+        observation: "prepared",
+        backend: input.backend,
+        route: "claude-settings-file",
+        args: ["--settings", routed ? HOOK_SETTINGS : "hook-settings:inline"],
+        environment: routed ? {} : { [NATIVE_HOOK_BOOTSTRAP_ENV]: `inline-${STATUS_TOKEN}` },
+        ...(options.statusLine === true ? { claudeStatusLinePrepared: true as const } : {}),
+        lease: { root: HOOK_ROOT, cleanup: async () => { recorder.cleanups.hook += 1; return { removed: [], preserved: [] }; } },
+      } as unknown as NativeHookLaunchOutcome;
+    },
+    nativeReviewPreparation: async (input) => {
+      recorder.review.push(laneInput(input, input.claudeArtifactParent));
+      if (options.review === "unavailable") {
+        return { review: "unavailable", backend: input.backend, reason: "artifact-staging-failed" } as NativeReviewHookLaunchOutcome;
+      }
+      const routed = input.claudeAttachRouteSeedPath !== undefined && options.review !== "inline-env";
+      return {
+        review: "prepared",
+        backend: input.backend,
+        route: "claude-plugin-dir",
+        args: ["--plugin-dir", routed ? REVIEW_PLUGIN : "review-plugin:inline"],
+        environment: routed ? {} : { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: `inline-${REVIEW_TOKEN}` },
+        lease: { root: REVIEW_ROOT, cleanup: async () => { recorder.cleanups.review += 1; return { removed: [], preserved: [] }; } },
+      } as unknown as NativeReviewHookLaunchOutcome;
+    },
+    nativeMcpPreparation: mcpSeam(recorder, options.mcp),
+  };
+}
+
+/** A daemon-restore Windows launcher (no marked opt-in) over recording lanes and a recording store. */
+function freshLauncher(recorder: Recorder, store: NativeCliWindowsClaudeAttachRouteStore,
+  lanes: Parameters<typeof freshPreparations>[1] = {}, extra: Partial<NativeCliLauncherOptions> = {}) {
+  return createNativeCliLauncher(CONFIG, options({
+    ...freshPreparations(recorder, lanes),
+    windowsClaudeVersionProbe: echoingProbe().probe,
+    windowsClaudeAttachRouteStore: store,
+    claudeDaemonRestore: true,
+    ...extra,
+  }));
+}
+
+/** A fixed redacted fresh-route refusal: no path, slot, id, or credential. */
+function assertFreshRouteRefusal(error: unknown, reason: RegExp): true {
+  assert.ok(error instanceof Error);
+  assert.match(error.message, /managed Windows Claude attach route could not be established/u);
+  assert.match(error.message, reason);
+  for (const secret of [STATE_ROOT, SEED_PATH, SLOT, LAUNCH_ID, ...TOKENS]) {
+    assert.equal(error.message.includes(secret), false, "the refusal carries no path, slot, id, or credential");
+  }
+  return true;
+}
+
+test("fresh managed route: an eligible Windows launch is an ordinary owned descriptor whose lanes carry one locator and whose route is published first", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore();
+    const probe = echoingProbe();
+    const launcher = freshLauncher(recorder, store, { statusLine: true }, { windowsClaudeVersionProbe: probe.probe });
+    const request = markedRequest(bin, workspace);
+    const descriptor = await launcher("claude", request);
+    try {
+      // One seed, created with the Windows permission policy as its storage opt-in.
+      assert.equal(calls.seeds.length, 1);
+      assert.equal(calls.seeds[0]!.stateRoot, STATE_ROOT);
+      const policy = calls.seeds[0]!.storage.windowsPermissions as unknown as Record<string, unknown> | undefined;
+      for (const method of ["assertOwnerControlledDirectory", "assertPrivateDirectory", "assertPrivateFile", "protectCreatedDirectory", "protectCreatedFile"]) {
+        assert.equal(typeof policy?.[method], "function", `the storage opt-in is a usable permission policy (${method})`);
+      }
+      // Every enabled lane gets exactly the one locator and its ordinary staging.
+      for (const lane of [recorder.hook, recorder.review, recorder.mcp]) assert.deepEqual(lane, [FRESH_LANE_INPUT]);
+
+      // An ordinary owned descriptor: no marked staging lifecycle, unmarked to the manager's fence.
+      assert.equal(descriptor.windowsClaudeAttachRouteStaging, undefined);
+      assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(descriptor, request), { fence: "unmarked" });
+      assert.equal(descriptor.file, join(bin, "claude.exe"));
+      assert.equal(descriptor.commandLine, undefined, "the direct native image, no cmd.exe rendering");
+      for (const operand of ["--settings", HOOK_SETTINGS, "--plugin-dir", REVIEW_PLUGIN, `--mcp-config=${MCP_CONFIG}`]) {
+        assert.equal(descriptor.args.filter((arg) => arg === operand).length, 1, operand);
+      }
+      assertNoCredentialAnywhere(descriptor);
+      assert.equal(probe.calls.length, 0, "no version probe runs without an inbox compatibility request");
+
+      // The exact initial route, published once (unfenced) before the descriptor was returned.
+      assert.equal(calls.routes.length, 1);
+      const published = calls.routes[0]!;
+      assert.equal(published.stateRoot, STATE_ROOT);
+      assert.deepEqual(published.seed, SEED);
+      assert.equal(published.storage, calls.seeds[0]!.storage);
+      assert.equal(published.fence, undefined);
+      assert.equal(published.arity, 4);
+      const uuid = published.input.providerConversationId;
+      assert.ok(isNativeConversationId(uuid));
+      assert.deepEqual(published.input, {
+        providerConversationId: uuid,
+        statusBootstrap: { ...statusBootstrap(), claudeStatusLineOrdering: true },
+        mcpBootstrap: mcpBootstrap(),
+        reviewBootstrap: reviewBootstrap(),
+        workspace: descriptor.cwd,
+        slotId: SLOT,
+      });
+      assert.equal(descriptor.args.filter((arg) => arg === "--session-id").length, 1);
+      assert.equal(descriptor.args[descriptor.args.indexOf("--session-id") + 1], uuid);
+      assert.deepEqual(calls.aborts, [], "nothing is aborted or released through the store");
+
+      const route = descriptor.claudeAttachRouting!;
+      assert.equal(route.launchId, LAUNCH_ID);
+      assert.equal(route.conversationId, uuid);
+      assert.equal(route.attached, false);
+      assert.equal(route.reviewPrepared, true);
+      assert.equal(route.statusLinePrepared, true);
+      assert.equal(await route.refresh(uuid, new AbortController().signal), undefined, "no daemon status is claimed");
+
+      // The same launch, slot, and seed publish an adopted successor; an inbox is never written.
+      assert.equal(await route.publish(uuid, undefined, { socketPath: "C:\\x", hookToken: "y" }), false);
+      assert.equal(calls.routes.length, 1);
+      const successor = "66666666-6666-4666-8666-666666666666";
+      const transcript = String.raw`C:\Users\dev\.claude\projects\w\successor.jsonl`;
+      assert.equal(await route.publish(successor, transcript, undefined, uuid), true);
+      assert.equal(calls.routes.length, 2);
+      assert.deepEqual(calls.routes[1]!.seed, SEED);
+      assert.equal(calls.routes[1]!.stateRoot, STATE_ROOT);
+      assert.equal(calls.routes[1]!.arity, 4);
+      assert.deepEqual(calls.routes[1]!.input, {
+        ...published.input, providerConversationId: successor, transcriptPath: transcript, ownerConversationId: uuid,
+      });
+    } finally {
+      await releaseLeases(descriptor);
+    }
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "the caller's release reaches every ordinary lease");
+  });
+});
+
+test("fresh managed route: the shipped hook and review preparations stage the exact locator with no inline credential", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore();
+    const launcher = createNativeCliLauncher(CONFIG, options({
+      ...await realPreparations(recorder),
+      windowsClaudeVersionProbe: echoingProbe().probe,
+      windowsClaudeAttachRouteStore: store,
+      claudeDaemonRestore: true,
+    }));
+    const descriptor = await launcher("claude", markedRequest(bin, workspace));
+    try {
+      for (const lane of [recorder.hook, recorder.review, recorder.mcp]) assert.deepEqual(lane, [FRESH_LANE_INPUT]);
+      assert.equal(descriptor.nativeHook?.observation, "prepared");
+      assert.equal(descriptor.nativeReview?.review, "prepared");
+      assert.equal(recorder.texts.length, 2, "the real observer and review lanes each staged their ordinary artifact");
+      const escapedSeed = JSON.stringify(SEED_PATH).slice(1, -1);
+      for (const texts of recorder.texts) {
+        const all = texts.join("\n");
+        assert.ok(all.includes(NATIVE_CLAUDE_ATTACH_ROUTE_ARG) && all.includes(escapedSeed), "the staged command carries the exact locator");
+        for (const token of TOKENS) assert.equal(all.includes(token), false, "no bootstrap token is staged");
+      }
+      assertNoCredentialAnywhere(descriptor);
+      assert.equal(calls.routes.length, 1);
+      assert.equal(calls.routes[0]!.input.reviewBootstrap?.token, REVIEW_TOKEN, "the review credential lives only in the protected route");
+    } finally {
+      await releaseLeases(descriptor);
+    }
+    for (const root of recorder.roots) assert.equal(existsSync(root), false, "each ordinary staged root is released");
+  });
+});
+
+test("fresh managed route: a declined review lane leaves the launch routed without a review bootstrap", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore();
+    const descriptor = await freshLauncher(recorder, store, { review: "unavailable" })("claude", markedRequest(bin, workspace));
+    try {
+      assert.equal(descriptor.nativeReview?.review, "unavailable");
+      assert.equal(calls.routes.length, 1);
+      assert.equal("reviewBootstrap" in calls.routes[0]!.input, false);
+      assert.equal(calls.routes[0]!.input.statusBootstrap.claudeStatusLineOrdering, undefined, "no ordering bit without a staged statusLine");
+      assert.equal(descriptor.claudeAttachRouting?.reviewPrepared, undefined);
+      assert.equal(descriptor.claudeAttachRouting?.statusLinePrepared, undefined);
+      assert.ok(!descriptor.args.includes("--plugin-dir"));
+      assertNoCredentialAnywhere(descriptor);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+  });
+});
+
+test("fresh managed route: an inadequate request is refused before any seed or lane", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const { claudeContinuity: _continuity, ...withoutContinuity } = mcpBootstrap();
+    const cases: [Partial<NativeCliLaunchRequest>, RegExp][] = [
+      [{ nativeHook: undefined }, /status bootstrap is required/u],
+      [{ nativeMcp: undefined }, /MCP continuity bootstrap is required/u],
+      [{ nativeMcp: { bootstrap: withoutContinuity, serverName: SERVER_NAME } }, /MCP continuity bootstrap is required/u],
+      [{ nativeMcp: { bootstrap: mcpBootstrap({ generation: "33333333-3333-4333-8333-333333333333" }), serverName: SERVER_NAME } }, /one broker endpoint and generation/u],
+      [{ nativeReview: { bootstrap: reviewBootstrap({ socketPath: "/tmp/prg-other.sock" }) } }, /one broker endpoint and generation/u],
+      [{ claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: "" } }, /exact state root and roster slot/u],
+      [{ claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: "bad\nslot" } }, /exact state root and roster slot/u],
+      [{ claudeAttachRouting: null as unknown as NativeCliLaunchRequest["claudeAttachRouting"] }, /exact state root and roster slot/u],
+      [{ claudeAttachRouting: { stateRoot: "relative\\root", slotId: SLOT } }, /cannot carry an exact route locator/u],
+    ];
+    for (const [overrides, reason] of cases) {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      await assert.rejects(freshLauncher(recorder, store)("claude", markedRequest(bin, workspace, overrides)),
+        (error) => assertFreshRouteRefusal(error, reason), String(reason));
+      assert.deepEqual(calls, { seeds: [], routes: [], aborts: [] }, `${String(reason)}: no seed exists`);
+      assert.deepEqual([recorder.hook, recorder.review, recorder.mcp], [[], [], []], `${String(reason)}: no lane was staged`);
+    }
+    // A refused seed stages nothing either.
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore({ seed: "refused" });
+    await assert.rejects(freshLauncher(recorder, store)("claude", markedRequest(bin, workspace)),
+      (error) => assertFreshRouteRefusal(error, /private route seed could not be created/u));
+    assert.equal(calls.seeds.length, 1);
+    assert.deepEqual([calls.routes, calls.aborts], [[], []]);
+    assert.deepEqual([recorder.hook, recorder.review, recorder.mcp], [[], [], []]);
+  });
+});
+
+test("fresh managed route: a lane that is not route-only, or a refused publication, refuses with every lease released and nothing unrouted", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const cases: [Parameters<typeof freshPreparations>[1], "published" | "refused", RegExp, { hook: number; review: number; mcp: number }][] = [
+      [{ hook: "unavailable" }, "published", /status hooks could not be prepared/u, { hook: 0, review: 0, mcp: 1 }],
+      [{ hook: "inline-env" }, "published", /status hooks could not be prepared/u, { hook: 1, review: 1, mcp: 1 }],
+      [{ review: "inline-env" }, "published", /review lane could not be prepared/u, { hook: 1, review: 1, mcp: 1 }],
+      [{ mcp: "unavailable" }, "published", /MCP relay could not be prepared/u, { hook: 1, review: 1, mcp: 0 }],
+      [{ mcp: "inline-bootstrap" }, "published", /MCP relay could not be prepared/u, { hook: 1, review: 1, mcp: 1 }],
+      [{ mcp: "codex-placement" }, "published", /MCP relay could not be prepared/u, { hook: 1, review: 1, mcp: 1 }],
+      [{}, "refused", /initial route could not be published/u, { hook: 1, review: 1, mcp: 1 }],
+    ];
+    for (const [lanes, routeAnswer, reason, cleanups] of cases) {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore({ route: routeAnswer });
+      await assert.rejects(freshLauncher(recorder, store, lanes)("claude", markedRequest(bin, workspace)),
+        (error) => assertFreshRouteRefusal(error, reason), String(reason));
+      assert.equal(calls.seeds.length, 1);
+      assert.equal(calls.routes.length, routeAnswer === "refused" ? 1 : 0, `${String(reason)}: one publication at most, never retried`);
+      assert.deepEqual(calls.aborts, [], `${String(reason)}: the seed is retained by the store, never deleted here`);
+      assert.deepEqual(recorder.cleanups, cleanups, `${String(reason)}: every lease this launch was handed is released once`);
+    }
+  });
+});
+
+test("fresh managed route: wrappers, shims, resumes, saved launch ids, Codex, and the marked opt-in keep their own paths", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    // A configured wrapper and a cmd shim keep the unrouted ordinary launch (inline markers, no seed).
+    await writeFile(join(bin, "node.exe"), "MZ never invoked\n");
+    await writeFile(join(bin, "wrapper.js"), "// never invoked\n");
+    const wrapperConfig = normalizeConfig({
+      enabled: true,
+      externalAgents: { cw: { adapter: "claude-cli", command: join(bin, "node.exe"), args: [join(bin, "wrapper.js")], review: {} } },
+    });
+    const unrouted = async (config: typeof CONFIG, request: NativeCliLaunchRequest, label: string) => {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const descriptor = await createNativeCliLauncher(config, options({
+        ...freshPreparations(recorder), windowsClaudeVersionProbe: echoingProbe().probe,
+        windowsClaudeAttachRouteStore: store, claudeDaemonRestore: true,
+      }))("claude", request);
+      try {
+        assert.deepEqual(calls, { seeds: [], routes: [], aborts: [] }, `${label}: no seed or route`);
+        assert.equal(descriptor.claudeAttachRouting, undefined, `${label}: no hosted route`);
+        assert.ok(Object.keys(descriptor.env).includes(NATIVE_HOOK_BOOTSTRAP_ENV), `${label}: the unrouted launch keeps its inline observer marker`);
+        assert.ok(!descriptor.args.includes("--session-id"), `${label}: no fresh route UUID`);
+        for (const lane of [recorder.hook, recorder.mcp]) {
+          assert.deepEqual(lane.map((entry) => entry.seedPath), [undefined], `${label}: no lane is handed a locator`);
+        }
+        return descriptor;
+      } finally {
+        await releaseLeases(descriptor);
+      }
+    };
+    await unrouted(wrapperConfig, markedRequest(bin, workspace, { targetId: "external:cw" }), "a configured wrapper");
+    const resumed = await unrouted(CONFIG, markedRequest(bin, workspace, { targetId: "claude", resumeConversationId: "77777777-7777-4777-8777-777777777777" }), "a plain resume");
+    assert.equal(resumed.args[resumed.args.indexOf("--resume") + 1], "77777777-7777-4777-8777-777777777777");
+    await unrouted(CONFIG, markedRequest(bin, workspace, { claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: SLOT, launchId: LAUNCH_ID } }),
+      "a saved launch id (the later saved-slot rearm)");
+    // A cmd shim is never admitted either. Its cmd.exe rendering depends on this
+    // host's trusted Windows root, so only the route outcome is asserted here.
+    await writeFile(join(bin, "claude.cmd"), "@echo never invoked\r\n");
+    {
+      const recorder = newRecorder();
+      const { store, calls } = recordingStore();
+      const answer = await createNativeCliLauncher(CONFIG, options({
+        ...freshPreparations(recorder), windowsClaudeVersionProbe: echoingProbe().probe,
+        windowsClaudeAttachRouteStore: store, claudeDaemonRestore: true,
+      }))("claude", markedRequest(bin, workspace, { env: { ...LAUNCH_ENV(bin), PATHEXT: ".CMD" } })).catch((error: unknown) => error);
+      if (answer instanceof Error) {
+        assert.doesNotMatch(answer.message, /managed Windows Claude attach route/u, "a cmd shim is not refused as a route");
+      } else {
+        assert.equal((answer as NativeCliLaunchDescriptor).claudeAttachRouting, undefined, "a cmd shim: no hosted route");
+        await releaseLeases(answer as NativeCliLaunchDescriptor);
+      }
+      assert.deepEqual(calls, { seeds: [], routes: [], aborts: [] }, "a cmd shim: no seed or route");
+      assert.deepEqual([...recorder.hook, ...recorder.mcp].map((entry) => entry.seedPath), [undefined, undefined], "a cmd shim: no locator");
+    }
+
+    // Codex never stages a Claude route.
+    const codexStore = recordingStore();
+    await createNativeCliLauncher(CONFIG, options({ windowsClaudeAttachRouteStore: codexStore.store, claudeDaemonRestore: true }))(
+      "codex", { workspace, env: { PATH: bin, PATHEXT: ".EXE" }, claudeAttachRouting: { stateRoot: STATE_ROOT, slotId: SLOT } },
+    ).catch(() => undefined);
+    assert.deepEqual(codexStore.calls, { seeds: [], routes: [], aborts: [] });
+
+    // The separate marked opt-in still owns its strict contract when both are supplied.
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore();
+    const request = markedRequest(bin, workspace);
+    const marked = await markedLauncher(recorder, store, { claudeDaemonRestore: true })("claude", request);
+    try {
+      for (const lane of [recorder.hook, recorder.review, recorder.mcp]) assert.deepEqual(lane, [MARKED_LANE_INPUT]);
+      assert.equal(typeof marked.windowsClaudeAttachRouteStaging?.abort, "function");
+      assert.equal(calls.routes.length, 1);
+      assert.equal(typeof calls.routes[0]!.fence, "function");
+      assert.equal(calls.routes[0]!.arity, 5);
+      assert.equal(fenceUnsupportedWindowsMarkedDescriptor(marked, request).fence, "authentic");
+    } finally {
+      await releaseLeases(marked);
+    }
+  });
+});
+
+test("fresh managed route: an explicit inbox compatibility request keeps the existing Windows callback probe", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore();
+    const probe = echoingProbe();
+    const descriptor = await freshLauncher(recorder, store, {}, { windowsClaudeVersionProbe: probe.probe })(
+      "claude", markedRequest(bin, workspace, { claudeInboxCompatibility: true }));
+    try {
+      assert.equal(probe.calls.length, 1, "the ordinary Windows callback probe ran once");
+      assert.equal(probe.calls[0]!.target.file, descriptor.file);
+      assert.equal(probe.calls[0]!.target.rowId, ROW);
+      assert.equal(Object.keys(probe.calls[0]!.env).some((name) => /BOOTSTRAP|ATTACH_ROUTE/iu.test(name)), false);
+      assert.equal(descriptor.claudeInboxCompatibility?.compatibility, "verified");
+      assert.equal(calls.routes.length, 1);
+      assertNoCredentialAnywhere(descriptor);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+  });
+});

@@ -35,7 +35,7 @@
  */
 
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
@@ -44,11 +44,21 @@ import test, { mock, type TestContext } from "node:test";
 import { normalizeConfig } from "../src/config";
 import {
   createNativeCliLauncher,
+  fenceUnsupportedWindowsMarkedDescriptor,
   type NativeCliLaunchDescriptor,
   type NativeCliLaunchRequest,
   type NativeCliLauncherOptions,
   type NativeCliWindowsClaudeAttachRouteStore,
 } from "../src/session-host/native-cli-launch";
+import {
+  InstanceManager,
+  __test as instanceManagerTest,
+  type InstancePty,
+  type InstanceSpawnDescriptor,
+  type NativeCliLaunch as ManagerNativeCliLaunch,
+  type NativeWindowsClaudeCustodyManagerRequest,
+  type StatusRegistrar,
+} from "../src/session-host/instances";
 import {
   WINDOWS_LAUNCH_ARTIFACT_LEASE_PREFIX,
   verifyWindowsLaunchArtifactProof,
@@ -2971,6 +2981,619 @@ test("cleanup authority is bound to the verified lease: an unrelated cleanup cal
       assert.equal(cleaned, 1);
       assert.equal(calls.routes.length, 0);
       assert.equal(calls.aborts.length, 1);
+    }
+  });
+});
+
+/* ------------------------------------------------------------------------- *
+ * #911/#912: the unsupported marked descriptor fence                         *
+ *                                                                           *
+ * No host consumes a marked descriptor yet. These cases prove the closed     *
+ * fence the instance manager applies FIRST to every provider answer: a       *
+ * GENUINE marked descriptor (this launcher's own return, over the fixture    *
+ * lanes and the recording store) answered for the manager's exact request    *
+ * object is refused, its one pre-spawn abort is requested, and only the      *
+ * lane outcomes the launcher captured are adopted; a copy, a proxy, an       *
+ * accessor marker, or a reissued request is refused with no abort and none   *
+ * of its lane properties read; every unmarked descriptor passes untouched.   *
+ * No process, provider, or real store is involved.                           *
+ * ------------------------------------------------------------------------- */
+
+const MARKER = "windowsClaudeAttachRouteStaging";
+
+/**
+ * A proxy handler that hides the marker and counts every trap it is asked.
+ * The one exception is a `get` of `then`: an async provider's answer is probed
+ * for `then` by the language's own promise resolution before the manager ever
+ * receives it, so that probe is counted separately (`thenProbes`) and every
+ * other trap must stay at zero.
+ */
+function hidingHandler(counter: { traps: number; thenProbes?: number }): ProxyHandler<object> {
+  return {
+    has: (target, key) => { counter.traps += 1; return key === MARKER ? false : Reflect.has(target, key); },
+    get: (target, key, receiver) => {
+      if (key === "then") counter.thenProbes = (counter.thenProbes ?? 0) + 1;
+      else counter.traps += 1;
+      return key === MARKER ? undefined : Reflect.get(target, key, receiver);
+    },
+    getOwnPropertyDescriptor: (target, key) => {
+      counter.traps += 1;
+      return key === MARKER ? undefined : Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    ownKeys: (target) => { counter.traps += 1; return Reflect.ownKeys(target).filter((key) => key !== MARKER); },
+    getPrototypeOf: (target) => { counter.traps += 1; return Reflect.getPrototypeOf(target); },
+  };
+}
+
+test("the fence authenticates a genuine marked descriptor by identity and exact request object, aborting once", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls } = recordingStore();
+    const launcher = markedLauncher(recorder, store);
+    const request = markedRequest(bin, workspace);
+    const descriptor = await launcher("claude", request);
+    try {
+      const staging = descriptor.windowsClaudeAttachRouteStaging!;
+      // Mismatched requests never consume or use the brand: a structural copy, a
+      // proxy of the very request, another request, and no request at all.
+      for (const other of [{ ...request }, new Proxy(request, {}), markedRequest(bin, workspace), undefined, null]) {
+        assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(descriptor, other), { fence: "unauthenticated" });
+      }
+      // Copies and inheriting objects are unauthenticated; proxies (hiding or not,
+      // directly or on the prototype chain) are opaque, and their traps never run.
+      for (const forged of [{ ...descriptor }, Object.create(descriptor) as object]) {
+        assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(forged, request), { fence: "unauthenticated" });
+      }
+      const counter: { traps: number; thenProbes?: number } = { traps: 0 };
+      for (const opaque of [new Proxy(descriptor, {}), new Proxy(descriptor, hidingHandler(counter)),
+        Object.create(new Proxy(descriptor, hidingHandler(counter))) as object]) {
+        assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(opaque, request), { fence: "opaque" });
+      }
+      assert.equal(counter.traps, 0, "no proxy trap is ever consulted");
+      assert.equal(counter.thenProbes ?? 0, 0, "the fence itself never probes then");
+      await settle();
+      assert.equal(calls.aborts.length, 0, "no copy, proxy, or mismatched request ever reaches the store abort");
+      assert.equal(staging.commit(), true, "the forged attempts left the genuine lifecycle untouched");
+      assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(descriptor, request), { fence: "unauthenticated" },
+        "even the exact pair hands out no abort or leases once a child owns the route");
+      await settle();
+      assert.equal(calls.aborts.length, 0);
+      assert.equal(await staging.abort(), "committed", "and a committed descriptor answers committed");
+    } finally {
+      await releaseLeases(descriptor);
+    }
+
+    // The exact pair: authentic once, with the launcher's own lane outcomes, and
+    // exactly one store-owned abort of exactly this seed.
+    const second = newRecorder();
+    const exact = recordingStore();
+    const exactRequest = markedRequest(bin, workspace);
+    const genuine = await markedLauncher(second, exact.store)("claude", exactRequest);
+    const captured = { nativeHook: genuine.nativeHook, nativeMcp: genuine.nativeMcp, nativeReview: genuine.nativeReview };
+    try {
+      // Stripping the marker and replacing the lane properties on the genuine object
+      // changes nothing: identity decides, and the lanes come from the launcher.
+      delete (genuine as { windowsClaudeAttachRouteStaging?: unknown }).windowsClaudeAttachRouteStaging;
+      let laneReads = 0;
+      for (const lane of ["nativeHook", "nativeMcp", "nativeReview"]) {
+        Object.defineProperty(genuine, lane, { configurable: true, get: () => { laneReads += 1; throw new Error("synthetic lane getter"); } });
+      }
+      const answer = fenceUnsupportedWindowsMarkedDescriptor(genuine, exactRequest);
+      assert.equal(answer.fence, "authentic");
+      const lanes = (answer as unknown as { lanes: Record<string, unknown> }).lanes;
+      assert.ok(Object.isFrozen(lanes));
+      assert.equal(lanes.nativeHook, captured.nativeHook, "the captured hook outcome, not the descriptor's property");
+      assert.equal(lanes.nativeMcp, captured.nativeMcp);
+      assert.equal(lanes.nativeReview, captured.nativeReview);
+      assert.equal(laneReads, 0, "no lane getter of the answer is read");
+      assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(genuine, exactRequest), { fence: "unauthenticated" },
+        "a repeated fence refuses with no second abort and no lanes");
+      await waitUntil(() => exact.calls.aborts.length === 1, "the authenticated store abort");
+      await settle();
+      assert.equal(exact.calls.aborts.length, 1, "exactly one store abort, never repeated");
+      assert.deepEqual(exact.calls.aborts[0]!.seed, SEED);
+      assert.equal(await genuine.claudeAttachRouting!.publish(genuine.claudeAttachRouting!.conversationId), false,
+        "the refused descriptor's hosted route publishes nothing more");
+      assert.equal(exact.calls.routes.length, 1);
+      assert.deepEqual(second.cleanups, { hook: 0, review: 0, mcp: 0 }, "the fence never releases a lane lease itself");
+    } finally {
+      await releaseLeases(captured as NativeCliLaunchDescriptor);
+    }
+  });
+});
+
+test("the fence refuses an accessor or proxy marker without invoking it, and leaves every unmarked descriptor alone", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    let getterReads = 0;
+    let suppliedAborts = 0;
+    const supplied = { abort: async () => { suppliedAborts += 1; return "released" as const; }, commit: () => true };
+    const accessor = { file: "C:\\synthetic\\claude.exe", args: [], env: {}, cwd: workspace };
+    Object.defineProperty(accessor, MARKER, { enumerable: true, get: () => { getterReads += 1; return supplied; } });
+    assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(accessor, {}), { fence: "unauthenticated" });
+    const inherited = Object.create(accessor) as object;
+    assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(inherited, {}), { fence: "unauthenticated" });
+    assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor({
+      file: "C:\\synthetic\\claude.exe", args: [], env: {}, cwd: workspace, windowsClaudeAttachRouteStaging: undefined,
+    }, {}), { fence: "unauthenticated" }, "a present marker field refuses whatever its value");
+    const counter: { traps: number; thenProbes?: number } = { traps: 0 };
+    const throwingTrap = new Proxy({}, { has: () => { counter.traps += 1; throw new Error("synthetic has trap"); } });
+    assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(throwingTrap, {}), { fence: "opaque" });
+    assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(new Proxy({ file: "/usr/bin/claude" }, hidingHandler(counter)), {}),
+      { fence: "opaque" }, "even a proxy over an unmarked object is opaque: its traps are never consulted");
+    await settle();
+    assert.equal(getterReads, 0, "the marker getter is never invoked");
+    assert.equal(suppliedAborts, 0, "a supplied abort is never invoked");
+    assert.equal(counter.traps, 0, "no proxy trap is ever invoked");
+    assert.equal(counter.thenProbes ?? 0, 0, "the fence itself never probes then");
+
+    // Unmarked answers are untouched: non-objects, a POSIX-shaped descriptor, and the
+    // genuine unmarked descriptor of a launcher without the opt-in.
+    for (const value of [undefined, null, "descriptor", 7]) {
+      assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(value, {}), { fence: "unmarked" });
+    }
+    assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor({ file: "/usr/bin/claude", args: [], env: {}, cwd: "/tmp" }, {}), { fence: "unmarked" });
+    const recorder = newRecorder();
+    const request = markedRequest(bin, workspace);
+    const unmarked = await createNativeCliLauncher(CONFIG, options(markedPreparations(recorder)))("claude", request);
+    try {
+      assert.equal(unmarked.windowsClaudeAttachRouteStaging, undefined);
+      assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(unmarked, request), { fence: "unmarked" });
+    } finally {
+      await releaseLeases(unmarked);
+    }
+  });
+});
+
+/** Bounded wait for a condition reached through queued work. */
+async function waitUntil(check: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 4; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+/** One synthetic owned child; it records only that it was created and signaled. */
+class FencePty implements InstancePty {
+  static #nextPid = 912_000;
+  readonly pid = (FencePty.#nextPid += 1);
+  readonly cols: number;
+  readonly rows: number;
+  readonly kills: string[] = [];
+  readonly #exits: ((event: { exitCode: number; signal?: number }) => void)[] = [];
+  constructor(readonly descriptor: InstanceSpawnDescriptor) {
+    this.cols = descriptor.cols;
+    this.rows = descriptor.rows;
+  }
+  onData(): { dispose(): void } { return { dispose: () => undefined }; }
+  onExit(listener: (event: { exitCode: number; signal?: number }) => void): { dispose(): void } {
+    this.#exits.push(listener);
+    return { dispose: () => undefined };
+  }
+  on(): void { /* no read errors here */ }
+  removeListener(): void { /* no read errors here */ }
+  write(): void { /* unused */ }
+  resize(): void { /* unused */ }
+  kill(signal?: string): void {
+    this.kills.push(signal ?? "SIGHUP");
+    for (const listener of [...this.#exits]) listener({ exitCode: 0 });
+  }
+  pause(): void { /* unused */ }
+  resume(): void { /* unused */ }
+}
+
+type FenceMode = "ordinary" | "genuine" | "late" | "copy" | "reissued" | "accessor" | "genuine-lane-getters"
+  | "genuine-committed" | "foreign-lanes" | "lane-getters" | "proxy-hidden" | "proxy-prototype" | "proxy-ordinary";
+
+/**
+ * The REAL instance manager with every owned lane armed (status, MCP continuity,
+ * review), an attach slot, and a recording custody selection, over an injected
+ * provider that answers per launch with the mode queued for it. `genuine` and
+ * `late` return the marked launcher's own descriptor for the manager's exact
+ * request object; `late` holds it until `releaseLate()`. `ordinary` answers with
+ * a launcher WITHOUT the opt-in (the unchanged unmarked Windows descriptor), and
+ * keeps that descriptor so `foreign-lanes` can reuse its live lane outcomes.
+ *
+ * Portable adaptation, stated plainly: before calling the marked launcher the
+ * provider replaces the request's routing state root, IN PLACE on the manager's
+ * own request object, with the fixture's Windows-spelled root (the fixture lane
+ * leases live directly under it). The request object's identity is unchanged,
+ * which is all the fence authenticates.
+ */
+function fenceManagerHarness(root: string, bin: string, workspace: string,
+  storeAnswers: Parameters<typeof recordingStore>[0] = {}, platform: NodeJS.Platform = "win32") {
+  instanceManagerTest.setShutdownPlatform(platform);
+  const agentDir = join(root, "agent");
+  const packageRoot = join(root, "package");
+  mkdirSync(join(packageRoot, "dist", "src"), { recursive: true });
+  writeFileSync(join(packageRoot, "dist", "src", "index.js"), "// Synthetic fixture; never imported.\n", "utf8");
+  mkdirSync(agentDir, { recursive: true });
+  const piExecutable = join(bin, "mock-pi");
+  writeFileSync(piExecutable, "#!/usr/bin/env node\n", "utf8");
+
+  const recorder = newRecorder();
+  const ordinaryRecorder = newRecorder();
+  const { store, calls } = recordingStore(storeAnswers);
+  const marked = markedLauncher(recorder, store);
+  const ordinary = createNativeCliLauncher(CONFIG, options(markedPreparations(ordinaryRecorder)));
+  const modes: FenceMode[] = [];
+  const requests: NativeCliLaunchRequest[] = [];
+  const genuineDescriptors: NativeCliLaunchDescriptor[] = [];
+  const ordinaryDescriptors: NativeCliLaunchDescriptor[] = [];
+  const spawned: FencePty[] = [];
+  const selections: NativeWindowsClaudeCustodyManagerRequest[] = [];
+  const releases = new Map<string, number>();
+  const bump = (key: string): void => { releases.set(key, (releases.get(key) ?? 0) + 1); };
+  const counters = { accessorReads: 0, suppliedAborts: 0, laneReads: 0, traps: 0, thenProbes: 0 };
+  const suppliedStaging = (): object => ({ abort: async () => { counters.suppliedAborts += 1; return "released"; }, commit: () => true });
+  const countingLaneGetters = (answer: object): void => {
+    for (const lane of ["nativeHook", "nativeMcp", "nativeReview"]) {
+      Object.defineProperty(answer, lane, { configurable: true, enumerable: true, get: () => { counters.laneReads += 1; throw new Error("synthetic lane getter"); } });
+    }
+  };
+  let late: (() => void) | undefined;
+  const lateGate = new Promise<void>((resolve) => { late = resolve; });
+
+  const provider: ManagerNativeCliLaunch = async (backend, request) => {
+    requests.push(request as NativeCliLaunchRequest);
+    const mode = modes.shift() ?? "ordinary";
+    if (mode === "ordinary" || mode === "proxy-ordinary") {
+      const answer = await ordinary(backend, request as NativeCliLaunchRequest);
+      ordinaryDescriptors.push(answer);
+      return mode === "ordinary" ? answer : new Proxy(answer, {}) as NativeCliLaunchDescriptor;
+    }
+    if (mode === "accessor") {
+      const answer = await ordinary(backend, request as NativeCliLaunchRequest);
+      Object.defineProperty(answer, MARKER, { enumerable: true, get: () => { counters.accessorReads += 1; return suppliedStaging(); } });
+      return answer;
+    }
+    if (mode === "foreign-lanes") {
+      // Another live run's exact lane outcomes behind a marker this manager cannot authenticate.
+      const other = ordinaryDescriptors[0]!;
+      return { ...other, cwd: request.workspace, [MARKER]: suppliedStaging() } as unknown as NativeCliLaunchDescriptor;
+    }
+    if (mode === "lane-getters") {
+      const answer = { file: join(bin, "claude.exe"), args: [], env: {}, cwd: request.workspace, [MARKER]: suppliedStaging() };
+      countingLaneGetters(answer);
+      return answer as unknown as NativeCliLaunchDescriptor;
+    }
+    const routing = (request as NativeCliLaunchRequest).claudeAttachRouting;
+    assert.ok(routing !== undefined, "the manager's fresh Claude request carries its attach slot");
+    (request as { claudeAttachRouting?: unknown }).claudeAttachRouting = { ...routing, stateRoot: STATE_ROOT };
+    if (mode === "reissued") {
+      const descriptor = await marked(backend, { ...(request as NativeCliLaunchRequest) });
+      genuineDescriptors.push(descriptor);
+      return descriptor;
+    }
+    const descriptor = await marked(backend, request as NativeCliLaunchRequest);
+    genuineDescriptors.push(descriptor);
+    if (mode === "copy") return { ...descriptor };
+    if (mode === "proxy-hidden") return new Proxy(descriptor, hidingHandler(counters)) as NativeCliLaunchDescriptor;
+    if (mode === "proxy-prototype") return Object.create(new Proxy(descriptor, hidingHandler(counters))) as NativeCliLaunchDescriptor;
+    if (mode === "genuine-lane-getters") countingLaneGetters(descriptor);
+    // A prior handoff, simulated without any child: the staging lifecycle records
+    // that a child owns the route before the manager ever sees the answer.
+    if (mode === "genuine-committed") assert.equal(descriptor.windowsClaudeAttachRouteStaging!.commit(), true);
+    if (mode === "late") await lateGate;
+    return descriptor;
+  };
+
+  const manager = new InstanceManager({
+    packageRoot,
+    piExecutable,
+    statusRegistrar: { register: () => { throw new Error("a native row never registers a Pi status source"); } } as unknown as StatusRegistrar,
+    env: { PATH: bin, PATHEXT: ".EXE;.CMD", HOME: join(root, "home"), PI_CODING_AGENT_DIR: agentDir },
+    args: [],
+    nativeCliLaunch: provider,
+    ptyFactory: (descriptor) => {
+      const pty = new FencePty(descriptor);
+      spawned.push(pty);
+      return pty;
+    },
+    nativeHookRegistrar: {
+      registerNativeHookSource: (instanceId: string, backend: "claude" | "codex") => ({
+        bootstrap: statusBootstrap({ instanceId, backend }),
+        release: () => bump(`hook:${instanceId}`),
+      }),
+      registerNativeReviewSource: (instanceId: string, backend: "claude" | "codex") => ({
+        bootstrap: reviewBootstrap({ instanceId, backend }),
+        release: () => bump(`review:${instanceId}`),
+      }),
+    } as never,
+    nativeStatusObserverFactory: () => ({ acceptHook: () => undefined, acceptFailure: () => undefined, dispose: () => undefined }) as never,
+    nativeMcpLane: {
+      registrar: {
+        registerNativeMcpSource: (instanceId: string, backend: "claude" | "codex") => ({
+          bootstrap: mcpBootstrap({ instanceId, backend }),
+          release: () => bump(`mcp:${instanceId}`),
+          liveConnection: () => undefined,
+        }),
+      } as never,
+      serverName: SERVER_NAME,
+      delegate: { listTools: async () => [], callTool: async () => undefined } as never,
+      claudeContinuity: true,
+    },
+    nativeReviewLane: {
+      create: () => ({ onReviewRequest: async () => ({ action: "allow" }), noteToolActivity: () => undefined, dispose: async () => undefined }) as never,
+    },
+    claudeAttachSlot: (rowId) => `slot-${rowId}`,
+    nativeWindowsClaudeCustody: {
+      // Recorded and declined: an unrelated eligible row keeps its direct spawn.
+      select: (request) => { selections.push(request); return undefined; },
+      createAdapter: () => { throw new Error("no custody adapter is ever created here"); },
+    },
+  });
+  return {
+    manager, recorder, ordinaryRecorder, calls, modes, requests, genuineDescriptors, ordinaryDescriptors, spawned, selections, counters,
+    releasesOf: (id: string) => ({ hook: releases.get(`hook:${id}`) ?? 0, mcp: releases.get(`mcp:${id}`) ?? 0, review: releases.get(`review:${id}`) ?? 0 }),
+    lifecycleOf: (id: string) => manager.list().find((row) => row.id === id)?.lifecycle,
+    releaseLate: () => late?.(),
+    async dispose(): Promise<void> {
+      late?.();
+      try {
+        // A short owned stop of any live synthetic child first, then disposal.
+        await manager.shutdown({ graceMs: 10, killMs: 10 }).catch(() => undefined);
+        await manager.dispose();
+      } finally {
+        instanceManagerTest.setShutdownPlatform(undefined);
+      }
+    },
+  };
+}
+
+async function fenceManagerFixture(run: (root: string, bin: string, workspace: string) => Promise<void>): Promise<void> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "native-cli-marked-fence-")));
+  try {
+    const bin = join(root, "bin");
+    const workspace = join(root, "workspace");
+    await mkdir(bin, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+    await mkdir(join(root, "home"), { recursive: true });
+    await writeFile(join(bin, "claude.exe"), "MZ never invoked\n");
+    await chmod(join(bin, "claude.exe"), 0o755);
+    await run(root, bin, workspace);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("manager: a genuine marked descriptor is refused before any spawn, custody, or association, with one authenticated abort", async () => {
+  await fenceManagerFixture(async (root, bin, workspace) => {
+    // A store abort that has not answered yet must not hold the refusal.
+    let releaseAbort!: () => void;
+    const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve; });
+    const harness = fenceManagerHarness(root, bin, workspace, { duringAbort: () => abortGate });
+    try {
+      // An unrelated ordinary row first: the unchanged unmarked Windows direct spawn.
+      harness.modes.push("ordinary");
+      const otherId = await harness.manager.create({ workspace, backend: "claude" });
+      assert.equal(harness.spawned.length, 1, "the unmarked descriptor keeps its direct spawn");
+      assert.equal(harness.lifecycleOf(otherId), "alive");
+      const otherSelections = harness.selections.length;
+      assert.equal(otherSelections, process.platform === "win32" ? 1 : 0,
+        "an eligible unmarked Windows row still consults the custody selection (host-spelled targets only)");
+
+      harness.modes.push("genuine");
+      const id = await harness.manager.create({ workspace, backend: "claude" });
+      const request = harness.requests[1]!;
+      const [descriptor] = harness.genuineDescriptors;
+      assert.ok(descriptor?.windowsClaudeAttachRouteStaging !== undefined, "the provider answered a genuine marked descriptor");
+      assert.ok(request.nativeHook !== undefined && request.nativeMcp !== undefined && request.nativeReview !== undefined);
+      assert.equal(harness.lifecycleOf(id), "error", "a redacted pre-spawn refusal");
+      assert.equal(harness.spawned.length, 1, "no PTY of the marked launch was ever requested");
+      assert.equal(harness.selections.length, otherSelections, "custody is never consulted for it");
+      assert.equal(harness.calls.routes.length, 1, "only the launcher's initial publication: no association republication");
+
+      await waitUntil(() => harness.calls.aborts.length === 1, "the authenticated store abort");
+      assert.deepEqual(harness.calls.aborts[0]!.seed, SEED);
+      await waitUntil(() => harness.recorder.cleanups.hook === 1 && harness.recorder.cleanups.review === 1
+        && harness.recorder.cleanups.mcp === 1, "the captured lane leases' release");
+      assert.deepEqual(harness.releasesOf(id), { hook: 1, mcp: 1, review: 1 }, "exactly this run's three registrations retire");
+      assert.deepEqual(fenceUnsupportedWindowsMarkedDescriptor(descriptor, request), { fence: "unauthenticated" },
+        "a repeated fence still refuses, with no second abort");
+      releaseAbort();
+      await settle();
+      assert.equal(harness.calls.aborts.length, 1, "one abort, never retried");
+      assert.deepEqual(harness.recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "each lease released once");
+
+      // The unrelated row is untouched.
+      assert.deepEqual(harness.releasesOf(otherId), { hook: 0, mcp: 0, review: 0 });
+      assert.equal(harness.lifecycleOf(otherId), "alive");
+      assert.deepEqual(harness.spawned[0]!.kills, []);
+    } finally {
+      releaseAbort();
+      await harness.dispose();
+    }
+  });
+});
+
+test("manager: a genuine answer with throwing lane getters still aborts once and adopts only the launcher's captured leases", async () => {
+  await fenceManagerFixture(async (root, bin, workspace) => {
+    const harness = fenceManagerHarness(root, bin, workspace);
+    try {
+      harness.modes.push("genuine-lane-getters");
+      const id = await harness.manager.create({ workspace, backend: "claude" });
+      assert.equal(harness.lifecycleOf(id), "error");
+      await waitUntil(() => harness.calls.aborts.length === 1, "the authenticated store abort");
+      await waitUntil(() => harness.recorder.cleanups.hook === 1 && harness.recorder.cleanups.review === 1
+        && harness.recorder.cleanups.mcp === 1, "the captured lane leases' release");
+      await settle();
+      assert.equal(harness.counters.laneReads, 0, "no lane getter of the answer is ever read");
+      assert.equal(harness.calls.aborts.length, 1);
+      assert.equal(harness.spawned.length, 0);
+      assert.equal(harness.selections.length, 0);
+      assert.deepEqual(harness.releasesOf(id), { hook: 1, mcp: 1, review: 1 });
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+test("manager: a prior marked handoff is refused without an abort or releasing its leases", async () => {
+  await fenceManagerFixture(async (root, bin, workspace) => {
+    const harness = fenceManagerHarness(root, bin, workspace);
+    try {
+      harness.modes.push("genuine-committed");
+      const id = await harness.manager.create({ workspace, backend: "claude" });
+      await settle();
+      const [descriptor] = harness.genuineDescriptors;
+      assert.equal(harness.lifecycleOf(id), "error", "refused");
+      assert.equal(harness.spawned.length, 0, "never spawned");
+      assert.equal(harness.selections.length, 0, "custody is never consulted");
+      assert.equal(harness.calls.aborts.length, 0, "a committed attempt is never aborted");
+      assert.deepEqual(harness.recorder.cleanups, { hook: 0, review: 0, mcp: 0 }, "the handed-off leases stay untouched");
+      assert.deepEqual(harness.releasesOf(id), { hook: 1, mcp: 1, review: 1 }, "only the refused run's own registrations retire");
+      assert.equal(descriptor!.windowsClaudeAttachRouteStaging!.commit(), true, "the handoff stands");
+      assert.equal(await descriptor!.windowsClaudeAttachRouteStaging!.abort(), "committed");
+    } finally {
+      for (const descriptor of harness.genuineDescriptors) await releaseLeases(descriptor);
+      await harness.dispose();
+    }
+  });
+});
+
+test("manager: a genuine marked answer arriving after disposal or shutdown is fenced too, aborting once without delaying either", async () => {
+  await fenceManagerFixture(async (root, bin, workspace) => {
+    // Late after disposal. A confirmed Stop of a preparing CLAUDE row is unchanged:
+    // only an owned Codex preparation is cancellable, so a Claude row answers
+    // "unavailable" and keeps waiting. The store answers the late abort "retained".
+    {
+      const harness = fenceManagerHarness(root, bin, workspace, { abort: "retained" });
+      try {
+        harness.modes.push("late");
+        const creating = harness.manager.create({ workspace, backend: "claude" });
+        await waitUntil(() => harness.genuineDescriptors.length === 1, "the genuine descriptor to be produced and held");
+        const [row] = harness.manager.list();
+        assert.deepEqual(await harness.manager.stop(row!.id, { confirmed: true }), { status: "unavailable", forced: false },
+          "the existing preparing-Claude Stop answer is unchanged");
+        await harness.manager.dispose();
+        assert.equal(await creating, row!.id);
+        assert.equal(harness.manager.list()[0]!.lifecycle, "error");
+        assert.deepEqual(harness.releasesOf(row!.id), { hook: 1, mcp: 1, review: 1 });
+        assert.equal(harness.calls.aborts.length, 0, "disposal settled while the provider still held its answer");
+        harness.releaseLate();
+        await waitUntil(() => harness.calls.aborts.length === 1, "the late authenticated store abort");
+        await waitUntil(() => harness.recorder.cleanups.hook === 1 && harness.recorder.cleanups.review === 1
+          && harness.recorder.cleanups.mcp === 1, "the late lane leases' release");
+        await settle();
+        assert.equal(harness.calls.aborts.length, 1, "a retained answer is reported by the store and never retried");
+        assert.equal(harness.spawned.length, 0, "the late answer never spawns");
+        assert.equal(harness.selections.length, 0);
+        assert.equal(harness.calls.routes.length, 1);
+        assert.deepEqual(harness.releasesOf(row!.id), { hook: 1, mcp: 1, review: 1 }, "no second retirement");
+      } finally {
+        await harness.dispose();
+      }
+    }
+    // Late after shutdown, with a store abort that fails: contained, and shutdown never waits.
+    {
+      const harness = fenceManagerHarness(root, bin, workspace, { abort: "throw" });
+      try {
+        harness.modes.push("late");
+        const creating = harness.manager.create({ workspace, backend: "claude" });
+        await waitUntil(() => harness.genuineDescriptors.length === 1, "the genuine descriptor to be produced and held");
+        await harness.manager.shutdown({ graceMs: 10, killMs: 10 });
+        const id = await creating;
+        assert.equal(harness.calls.aborts.length, 0, "shutdown settled while the provider still held its answer");
+        harness.releaseLate();
+        await waitUntil(() => harness.calls.aborts.length === 1, "the late authenticated store abort");
+        await waitUntil(() => harness.recorder.cleanups.mcp === 1, "the late lane leases' release");
+        await settle();
+        assert.equal(harness.calls.aborts.length, 1, "a failed store abort is not retried");
+        assert.equal(harness.spawned.length, 0);
+        assert.deepEqual(harness.releasesOf(id), { hook: 1, mcp: 1, review: 1 });
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+});
+
+test("manager: unauthenticated marked answers are refused with no abort, no lane read or adoption, and no effect on another row", async () => {
+  await fenceManagerFixture(async (root, bin, workspace) => {
+    const harness = fenceManagerHarness(root, bin, workspace);
+    try {
+      harness.modes.push("ordinary");
+      const otherId = await harness.manager.create({ workspace, backend: "claude" });
+      assert.equal(harness.lifecycleOf(otherId), "alive");
+      const otherSelections = harness.selections.length;
+      const otherCleanups = { ...harness.ordinaryRecorder.cleanups };
+      for (const mode of ["copy", "reissued", "accessor", "foreign-lanes", "lane-getters"] as const) {
+        harness.modes.push(mode);
+        const id = await harness.manager.create({ workspace, backend: "claude" });
+        assert.equal(harness.lifecycleOf(id), "error", `${mode}: refused`);
+        assert.equal(harness.spawned.length, 1, `${mode}: never spawned`);
+        assert.deepEqual(harness.releasesOf(id), { hook: 1, mcp: 1, review: 1 }, `${mode}: only its own registrations retire`);
+      }
+      await settle();
+      assert.equal(harness.calls.aborts.length, 0, "no unauthenticated marker reaches the store abort");
+      assert.equal(harness.counters.accessorReads, 0, "the accessor marker is never read");
+      assert.equal(harness.counters.suppliedAborts, 0, "a supplied abort is never invoked");
+      assert.equal(harness.counters.laneReads, 0, "no lane getter of an unauthenticated answer is read");
+      assert.equal(harness.selections.length, otherSelections, "custody is never consulted for a refused answer");
+      assert.deepEqual(harness.ordinaryRecorder.cleanups, otherCleanups, "another run's reused leases are never released");
+      assert.deepEqual(harness.recorder.cleanups, { hook: 0, review: 0, mcp: 0 },
+        "the leases behind the copied and reissued answers were neither adopted nor released");
+      // The genuine descriptors behind the copy and the reissued request keep their own
+      // lifecycle and leases for their real owner: nothing here aborted or released them.
+      for (const descriptor of harness.genuineDescriptors) {
+        assert.equal(await descriptor.windowsClaudeAttachRouteStaging!.abort(), "released");
+        await releaseLeases(descriptor);
+      }
+      assert.equal(harness.calls.aborts.length, 2);
+      assert.deepEqual(harness.recorder.cleanups, { hook: 2, review: 2, mcp: 2 });
+      assert.deepEqual(harness.releasesOf(otherId), { hook: 0, mcp: 0, review: 0 });
+      assert.equal(harness.lifecycleOf(otherId), "alive");
+      assert.deepEqual(harness.spawned[0]!.kills, []);
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+test("manager: on Windows a proxy that hides the marker is refused without any trap, adoption, custody, spawn, or abort", async () => {
+  await fenceManagerFixture(async (root, bin, workspace) => {
+    const harness = fenceManagerHarness(root, bin, workspace);
+    try {
+      for (const mode of ["proxy-hidden", "proxy-prototype", "proxy-ordinary"] as const) {
+        harness.modes.push(mode);
+        const id = await harness.manager.create({ workspace, backend: "claude" });
+        assert.equal(harness.lifecycleOf(id), "error", `${mode}: refused`);
+        assert.deepEqual(harness.releasesOf(id), { hook: 1, mcp: 1, review: 1 }, `${mode}: only its own registrations retire`);
+      }
+      await settle();
+      assert.equal(harness.counters.traps, 0, "no proxy trap other than the promise machinery's then probe is ever consulted");
+      assert.equal(harness.spawned.length, 0, "no proxied answer is spawned");
+      assert.equal(harness.selections.length, 0, "custody is never consulted");
+      assert.equal(harness.calls.aborts.length, 0, "an opaque answer carries no abort authority");
+      assert.equal(harness.calls.routes.length, 2, "only the launcher's two initial publications: no route adoption");
+      assert.deepEqual(harness.recorder.cleanups, { hook: 0, review: 0, mcp: 0 }, "no lease behind a proxy is adopted");
+      for (const descriptor of harness.genuineDescriptors) {
+        assert.equal(await descriptor.windowsClaudeAttachRouteStaging!.abort(), "released", "the real owner keeps its lifecycle");
+        await releaseLeases(descriptor);
+      }
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+test("manager: off Windows a proxied ordinary descriptor keeps its unchanged path", async () => {
+  await fenceManagerFixture(async (root, bin, workspace) => {
+    const harness = fenceManagerHarness(root, bin, workspace, {}, "linux");
+    try {
+      harness.modes.push("proxy-ordinary");
+      const id = await harness.manager.create({ workspace, backend: "claude" });
+      assert.equal(harness.lifecycleOf(id), "alive", "the POSIX path is unchanged for an opaque answer");
+      assert.equal(harness.spawned.length, 1);
+      assert.equal(harness.spawned[0]!.descriptor.file, harness.ordinaryDescriptors[0]!.file);
+      assert.deepEqual(harness.releasesOf(id), { hook: 0, mcp: 0, review: 0 });
+    } finally {
+      await harness.dispose();
     }
   });
 });

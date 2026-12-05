@@ -89,6 +89,56 @@
  * takes an already-validated plan is module-private and refuses any plan this
  * module did not canonicalize, so the runner renders and classifies against
  * one exact canonical plan.
+ *
+ * ## Inbox ConPTY variant (directed feasibility only)
+ *
+ * `composeSuspendedFixtureConptyLaunch` / `runSuspendedFixtureConpty` are a
+ * second, closed mode of the SAME composition: the same canonical plan, the
+ * same sealed held prefix, the same known synthetic PE pin, the same funnel,
+ * job, admission, authenticated votes, owner decision, settlement, and final
+ * recheck. Its suffix is DERIVED from the detached suffix by a fixed list of
+ * exact edits, each of which must match exactly once (so the shared text is
+ * reused verbatim and the detached rendering never changes). Only the console
+ * edge differs:
+ *
+ * - Two private pipes and one SYSTEM pseudoconsole (`kernel32!CreatePseudoConsole`,
+ *   build 17763 or later), whose console-side pipe ends are closed (each
+ *   checked) immediately after the call. A pseudoconsole failure before the
+ *   create is the pre-create refusal `fixture-pty`.
+ * - `CreateProcessW` with the explicit canonical image path, the fixed
+ *   `"<image>" --version` command line, `bInheritHandles` FALSE,
+ *   `CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT`
+ *   (no `DETACHED_PROCESS`, no `CREATE_NO_WINDOW`), `STARTF_USESTDHANDLES`
+ *   with null standard handles, and an attribute list holding exactly the
+ *   owned job (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) and the HPCON
+ *   (`PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`); no handle list.
+ * - Distinct edges (`CREATE-PTY`, `RESUME-PTY`) and a `CLIENT ... CONSOLE=pty T=`
+ *   body, so no vote of one mode can authorize the other.
+ * - After the single resume: the exit (code 0) is awaited on the exact
+ *   process handle while the console output is pumped, the job is witnessed
+ *   empty with a lifetime total of exactly one, then the pseudoconsole is
+ *   closed on a background thread (an emitted thunk over `ClosePseudoConsole`)
+ *   WHILE the output keeps being read; the close must return and the output
+ *   reach EOF inside a bounded window. Only then is the transcript read: inert
+ *   escapes (SGR, cursor visibility, 7-bit OSC, keypad mode) are removed,
+ *   every other escape ends the printable run (text is never joined across a
+ *   possible cursor move), any escape, charset designation or shift, or C1
+ *   control left over is a failure, and the exact sentinel
+ *   text is required exactly once inside one run
+ *   (`CONSOLE ... SENTINEL=1 OUT=<sha256(sentinel text)>`, with at least the
+ *   sentinel's bytes and the close inside its window).
+ * - Every settlement closes the pseudoconsole the same way after the job is
+ *   witnessed empty; `SETTLED` gains `PTY=closed|failed|none SENTINEL=<n|x>`.
+ *   A failed console close, an unknown transcript (`SENTINEL=x`), or a failed
+ *   handle release is never settled (`uncertain`); a veto is accepted only
+ *   with `PTY=closed SENTINEL=0`.
+ * - The helper answers a DA1 query (`ESC [ c`) it observes with the fixed
+ *   reply `ESC [ ? 1 ; 2 c`, at most four times; nothing else is ever written
+ *   to the console input.
+ *
+ * Node additionally requires the helper's stamps to be ordered after the
+ * vote that caused them and not after their own receipt, and reports per-edge
+ * timings separately from the PowerShell load and held prefix (`heldMs`).
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -137,6 +187,18 @@ export const SUSPENDED_FIXTURE_UNCERTAIN_EXIT = WINDOWS_JOINT_LAUNCH_FENCE_FAIL_
 /** The two fixture edges. */
 export const SUSPENDED_FIXTURE_CREATE_EDGE = "CREATE";
 export const SUSPENDED_FIXTURE_RESUME_EDGE = "RESUME";
+/** The ConPTY variant's two edges (distinct, so no detached vote can authorize a pseudoconsole create or resume). */
+export const SUSPENDED_FIXTURE_CONPTY_CREATE_EDGE = "CREATE-PTY";
+export const SUSPENDED_FIXTURE_CONPTY_RESUME_EDGE = "RESUME-PTY";
+/** Fixed pseudoconsole size. */
+export const SUSPENDED_FIXTURE_CONPTY_ROWS = 30;
+export const SUSPENDED_FIXTURE_CONPTY_COLS = 120;
+/** Console output bound: more is never a sentinel proof. */
+export const SUSPENDED_FIXTURE_CONPTY_MAX_BYTES = 65_536;
+/** Bounded pseudoconsole close + drain-to-EOF window (inside the unchanged cleanup reserve). */
+export const SUSPENDED_FIXTURE_CONPTY_CLOSE_MS = 1_500;
+/** At most this many fixed DA1 replies. */
+export const SUSPENDED_FIXTURE_CONPTY_MAX_DA = 4;
 
 const KILL_RESERVE_MS = 400;
 const MAX_SOURCE_BYTES = 192 * 1024;
@@ -191,6 +253,23 @@ const STAGES_EXITED_BEFORE_CHECKED: readonly string[] = Object.freeze([
 ]);
 /** After the grant's CHECKED: only the checked release. */
 const STAGES_CHECKED: readonly string[] = Object.freeze(["unexpected", "release"]);
+
+/** Refusal stages only the ConPTY variant can name (kept apart so the detached vocabulary is unchanged). */
+export const SUSPENDED_FIXTURE_CONPTY_STAGES = Object.freeze(["fixture-pty", "fixture-console", "fixture-sentinel"] as const);
+const CONPTY_KNOWN_STAGES: readonly string[] = Object.freeze([...KNOWN_STAGES, ...SUSPENDED_FIXTURE_CONPTY_STAGES]);
+/** ConPTY: a closed `REFUSED` after the CREATE vote (the pseudoconsole, if made, proven closed to EOF first). */
+export const CONPTY_STAGES_PRE_CREATE_AFTER_VOTE: readonly string[] = Object.freeze([...STAGES_PRE_CREATE_AFTER_VOTE, "fixture-pty"]);
+/** ConPTY: a settled refusal after a create but before CLIENT (admission only; no child pipe end exists to close). */
+export const CONPTY_STAGES_CREATED_BEFORE_CLIENT: readonly string[] = Object.freeze(["unexpected", ...ADMISSION_STAGES]);
+/**
+ * ConPTY: after RESUMED, before EXITED (no stdout pipe). `fixture-job-settle` is absent: a job not proven empty with a
+ * lifetime total of one is never a settled refusal (the teardown re-proves the total and reports `JOB=unknown`).
+ */
+const CONPTY_STAGES_RESUMED_BEFORE_EXIT: readonly string[] = Object.freeze([
+  "unexpected", "fixture-exit-timeout", "fixture-exit-code",
+]);
+/** ConPTY: after EXITED, before CONSOLE (a failed close is never settled, so only the sentinel check can refuse here). */
+const CONPTY_STAGES_EXITED_BEFORE_CONSOLE: readonly string[] = Object.freeze(["unexpected", "fixture-sentinel"]);
 
 /* --------------------------------------------------------------- artifacts */
 
@@ -422,6 +501,199 @@ export function spliceSuspendedFixtureSource(baseSource: string, suffix: string)
   return `${prefix}\n${suffix}`;
 }
 
+/* ----------------------------------------------- ConPTY variant (derived) */
+
+/**
+ * The supported escapes that neither move the cursor nor change which glyphs printable bytes produce: SGR, cursor
+ * visibility, 7-bit OSC strings, keypad mode. An OSC payload is text only (no C0, DEL, or C1: a CAN or SUB cancels the
+ * string and U+009C may end it, so the bytes after it could print) and ends with exactly BEL or `ESC \`; any other OSC is
+ * not inert, and its ESC stays visible to {@link CONPTY_VT_UNKNOWN}. Charset designation (`ESC ( 0` selects DEC graphics)
+ * is NOT inert: it is left in place and makes the transcript unknown, as do the SO/SI shifts and every C1 control.
+ */
+const CONPTY_VT_INERT = String.raw`\x1b\[[0-9;:]*m|\x1b\[\?25[hl]|\x1b\][^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\)|\x1b[=>]`;
+/** Anything left after the one stripping pass that makes the transcript unknown: SO, SI, ESC, every C1 control. */
+const CONPTY_VT_UNKNOWN = String.raw`[\x0e\x0f\x1b\x80-\x9f]`;
+/** Every other recognised escape may move the cursor or change the screen: it ends the printable run. */
+const CONPTY_VT_BREAK = String.raw`\x1b\[[0-?]*[ -/]*[@-~]|\x1b[78DEHMc]`;
+/**
+ * The one stripping pass over the ORIGINAL transcript: the named inert branch (tried first, so an SGR or cursor
+ * visibility never becomes a break) is replaced by nothing, the boundary branch by a line feed. Replacement text is
+ * never scanned again, so removing an inert escape can never join bytes into a new escape; a malformed or unsupported
+ * sequence matches neither branch and its ESC stays for the unknown check.
+ */
+const CONPTY_VT_STRIP = `(?<i>${CONPTY_VT_INERT})|(?:${CONPTY_VT_BREAK})`;
+/** The evaluator applied to each {@link CONPTY_VT_STRIP} match (PowerShell; inert branch empty, boundary branch LF). */
+const CONPTY_VT_EVALUATOR = String.raw`[Text.RegularExpressions.MatchEvaluator]{param($vm)if($vm.Groups['i'].Success){''}else{[string][char]10}}`;
+
+/**
+ * Pseudoconsole helpers, inserted before `JxTeardown` so they are defined
+ * before the funnel can reach them. `JxPump` reads the console output without
+ * blocking (bounded; a DA1 query gets the one fixed reply, never while
+ * stopping or closing); `JxPtyDown` closes the pseudoconsole ONCE on a
+ * background thread while the main thread keeps pumping, and is `closed` only
+ * when the close returned and the output reached EOF inside the window and our
+ * pipe ends closed (each checked); an output end with a read still pending is
+ * never closed (that could block) but is reported as a failed release.
+ * `JxSentinel` reads only a closed, bounded transcript: in ONE pass over the
+ * original text ({@link CONPTY_VT_STRIP}) it removes the inert escapes
+ * ({@link CONPTY_VT_INERT}) in place and turns every other escape
+ * ({@link CONPTY_VT_BREAK}) into a line break so text on either side of a
+ * possible cursor move is never joined, and counts the exact sentinel text
+ * inside one printable run (`x` when an escape is left over or a garbled or
+ * split copy remains; a backspace right after the text voids it).
+ */
+const CONPTY_HELPERS = String.raw`function JxStream([IntPtr]$h,[bool]$w){$sh=[Microsoft.Win32.SafeHandles.SafeFileHandle]::new($h,$false);if($w){return [IO.FileStream]::new($sh,[IO.FileAccess]::Write,4096,$false)};[IO.FileStream]::new($sh,[IO.FileAccess]::Read,4096,$false)}
+function JxPump{$st=$JxS.PtySt;if($null -eq $st -or $st.Eof){return};for($g=0;$g -lt 64;$g++){
+if($null -eq $st.Task){$st.Task=$st.Fs.ReadAsync($st.Buf,0,$st.Buf.Length)}
+if(-not $st.Task.IsCompleted){break}
+$rt=$st.Task;$st.Task=$null
+if($rt.Status -ne 'RanToCompletion'){$st.Eof=$true;$st.Failed=$true;break}
+$n=$rt.Result;if($n -eq 0){if(-not ($st.Over -or $st.BadUtf8)){try{[void]$st.Dec.GetChars($st.Buf,0,0,$st.Chars,0,$true)}catch{$st.BadUtf8=$true}};$st.Eof=$true;break}
+$st.Bytes+=$n;if($st.Bytes -gt __PTY_MAX__){$st.Over=$true;continue}
+if($st.BadUtf8){continue};try{$c=$st.Dec.GetChars($st.Buf,0,$n,$st.Chars,0);[void]$st.Text.Append($st.Chars,0,$c)}catch{$st.BadUtf8=$true;continue}
+if($JxS.Stopping -or $JxS.Closing -or $null -eq $JxS.PtyIn){continue}
+$da=[regex]::Matches($st.Text.ToString(),'\x1b\[0?c').Count
+while($JxS.Da -lt $da -and $JxS.Da -lt __PTY_MAX_DA__){$JxS.Da++;try{$JxS.PtyIn.Write($JxDaReply,0,$JxDaReply.Length);$JxS.PtyIn.Flush()}catch{}}}}
+function JxExitWait([double]$end){while($true){JxPump;$w=$JX::WaitForSingleObject($JxS.P,0);if($w -eq 0){return $true};if($w -ne 258){return $false};$ms=JxLeft $end;if($ms -le 0){return $false};[void]$JX::WaitForSingleObject($JxS.P,[int][Math]::Min($ms,10))}}
+function JxPtyDown{if($JxS.PtyRes -cne ''){return $JxS.PtyRes};if(-not $JxS.PtyMade){$JxS.PtyRes='none';return 'none'}
+$JxS.Closing=$true;$st=$JxS.PtySt;$end=[Math]::Min((JfNowMs)+__PTY_CLOSE_MS__,$CutoffMs-1000.0);$ok=$null -ne $st;$joined=$true
+try{if($ok){
+if($JxS.Pc -ne $Z){$joined=$false;$th=[Threading.Thread]::new($JxClosePcStart);$th.IsBackground=$true;$tc=JfNowMs;$th.Start([object]$JxS.Pc);$JxS.Pc=$Z}
+while($true){JxPump;if(-not $joined -and $th.Join(0)){$joined=$true;$JxS.CloseMs=((JfNowMs)-$tc).ToString('0.0',$JxInv)};if($joined -and $st.Eof){break};if((JxLeft $end) -le 0){break};if(-not $st.Eof -and $null -ne $st.Task -and -not $st.Task.IsCompleted){try{[void]$st.Task.Wait([int][Math]::Min((JxLeft $end),10))}catch{}}elseif(-not $joined){[void]$th.Join([int][Math]::Min((JxLeft $end),10))}}}
+}catch{$ok=$false}
+if(-not $ok -or -not $joined -or -not $st.Eof -or $st.Failed -or (JfNowMs) -ge $end){$ok=$false}
+if($null -ne $JxS.PtyIn){try{$JxS.PtyIn.Dispose()}catch{$ok=$false};$JxS.PtyIn=$null}
+if($JxS.Qw -ne $Z){if(-not (JxClose $JxS.Qw)){$ok=$false};$JxS.Qw=$Z}
+if($null -ne $st -and $st.Eof){try{$st.Fs.Dispose()}catch{$ok=$false};if($JxS.Or -ne $Z -and -not (JxClose $JxS.Or)){$ok=$false}}elseif($JxS.Or -ne $Z){[void]$JxCh.Remove($JxS.Or);$script:CloseFailed=$true;$ok=$false}
+$JxS.Or=$Z;if($ok){$JxS.PtyRes='closed'}else{$JxS.PtyRes='failed'};$JxS.PtyRes}
+function JxSentinel{if($JxS.PtyRes -ceq 'none'){return '0'};$st=$JxS.PtySt;if($JxS.PtyRes -cne 'closed' -or $null -eq $st -or $st.Over -or $st.BadUtf8){return 'x'}
+$vis=[regex]::Replace($st.Text.ToString(),'${CONPTY_VT_STRIP}',${CONPTY_VT_EVALUATOR})
+if([regex]::IsMatch($vis,'${CONPTY_VT_UNKNOWN}')){return 'x'}
+$all=[regex]::Matches($vis,'prg-wjf-sentinel').Count;$hit=[regex]::Matches($vis,'(?<![0-9A-Za-z-])__SENTINEL_TEXT__(?![0-9A-Za-z\x08])').Count
+if($all -ne $hit -or $hit -gt 9){return 'x'};[string]$hit}`;
+
+/**
+ * The exact edits that turn the detached suffix into the ConPTY suffix, in
+ * order. Each `from` must occur exactly once in the text it is applied to
+ * (checked), so every other line of the detached suffix is reused verbatim.
+ */
+const CONPTY_EDITS: readonly (readonly [string, string])[] = Object.freeze<readonly (readonly [string, string])[]>([
+  // State: the pseudoconsole, its two pipes (ours: Qw input write, Or output read; console side: Qr, Ow), and the pump.
+  [String.raw`Pid='';Ct=''}`,
+    String.raw`Pid='';Ct='';Pc=$Z;Attr=$Z;Qr=$Z;Qw=$Z;Or=$Z;Ow=$Z;PtyMade=$false;PtySt=$null;PtyIn=$null;PtyRes='';Closing=$false;Da=0;CloseMs='';Tc=''}`],
+  // One routine deletes an initialized attribute list, exactly once, on every path (after the create attempt, and
+  // before any native memory is freed on a refusal); a failed delete is a failed release.
+  ["function JxFree{", String.raw`function JxDeleteAttr{if($null -ne $JxS -and $null -ne $JxS.Attr -and $JxS.Attr -ne $Z){$al=$JxS.Attr;$JxS.Attr=$Z;try{$JX::DeleteProcThreadAttributeList($al)}catch{$script:CloseFailed=$true}}}
+function JxFree{JxDeleteAttr;`],
+  ["function JxTeardown{", `${CONPTY_HELPERS}\nfunction JxTeardown{`],
+  // After a known create the job is `empty` only when it also had exactly one member over its lifetime (grant or veto).
+  [String.raw`if($JxS.Job -ne $Z){if($null -ne (JxEmpty $end)){$job='empty'}else{$job='unknown';$ok=$false}}`,
+    String.raw`if($JxS.Job -ne $Z){$jr=JxEmpty $end;if($null -ne $jr -and (-not $JxS.Created -or $jr.Total -eq 1)){$job='empty'}else{$job='unknown';$ok=$false}}`],
+  // Every settlement closes the pseudoconsole after the job is witnessed empty, before any owned handle is closed.
+  [String.raw`}catch{$ok=$false;$child='unknown';$job='unknown'}`,
+    String.raw`}catch{$ok=$false;$child='unknown';$job='unknown'}
+if((JxPtyDown) -ceq 'failed'){$ok=$false}`],
+  // A never-resumed child must have printed nothing; the receipt carries the console evidence.
+  [String.raw`if(-not $JxTd.Ok -or ($JxS.Maybe -and -not $JxS.Created) -or ($JxS.ResumeAttempted -and -not $JxS.Resumed)){$kind='uncertain'}`,
+    String.raw`if(-not $JxTd.Ok -or ($JxS.Maybe -and -not $JxS.Created) -or ($JxS.ResumeAttempted -and -not $JxS.Resumed)){$kind='uncertain'}
+$JxSeen=JxSentinel;if(-not $JxS.ResumeAttempted -and $JxSeen -cne '0'){$kind='uncertain'}`],
+  [String.raw`' CHECK='+$chk+' RELEASE='+$r+' CODE='+$script:Code)}catch{}`,
+    String.raw`' CHECK='+$chk+' RELEASE='+$r+' CODE='+$script:Code+' PTY='+$JxS.PtyRes+' SENTINEL='+$JxSeen)}catch{}`],
+  // Pre-create refusals: a pseudoconsole that cannot be proven closed to EOF is never a plain REFUSED.
+  [String.raw`if($JxS.Maybe -or $JxS.Created){JxSettle 'refused' $stage}`,
+    String.raw`if($JxS.Maybe -or $JxS.Created){JxSettle 'refused' $stage}
+if((JxPtyDown) -ceq 'failed'){$JxS.Maybe=$true;JxSettle 'uncertain' $stage}`],
+  // Interop: the inbox pseudoconsole pair, a background-thread close thunk, and the one fixed DA1 reply.
+  [String.raw`JfDef $JxTB 'ntdll.dll' 'NtQueryInformationThread' $TN @($TI,$TN,$TY,$TN,$TJ)
+$JX=$JxTB.CreateType()`,
+    String.raw`JfDef $JxTB 'ntdll.dll' 'NtQueryInformationThread' $TN @($TI,$TN,$TY,$TN,$TJ)
+JfDef $JxTB 'kernel32.dll' 'CreatePseudoConsole' $TN @($TN,$TI,$TI,$TN,$JxA)
+JfDef $JxTB 'kernel32.dll' 'ClosePseudoConsole' $JxV @($TI)
+$JX=$JxTB.CreateType()
+$JxDm=[Reflection.Emit.DynamicMethod]::new('JxClosePc',[void],[Type[]]@([object]));$JxIl=$JxDm.GetILGenerator();$JxIl.Emit([Reflection.Emit.OpCodes]::Ldarg_0);$JxIl.Emit([Reflection.Emit.OpCodes]::Unbox_Any,[IntPtr]);$JxIl.Emit([Reflection.Emit.OpCodes]::Call,$JX.GetMethod('ClosePseudoConsole'));$JxIl.Emit([Reflection.Emit.OpCodes]::Ret)
+$JxClosePcStart=[Threading.ParameterizedThreadStart]$JxDm.CreateDelegate([Threading.ParameterizedThreadStart]);$JxDaReply=[Text.Encoding]::ASCII.GetBytes([string][char]27+'[?1;2c')`],
+  // Attribute list: exactly the owned job and the HPCON (no handle list: nothing is inherited).
+  ["function JxAttr([IntPtr]$wr){", "function JxAttr([IntPtr]$pc){"],
+  // The initialized list is registered at once; every later failure leaves its deletion to `JxDeleteAttr`.
+  [String.raw`if(-not $JX::InitializeProcThreadAttributeList($al,2,0,$sz)){return $Z}`,
+    String.raw`if(-not $JX::InitializeProcThreadAttributeList($al,2,0,$sz)){return $Z};$JxS.Attr=$al`],
+  [String.raw`if(-not $JX::UpdateProcThreadAttribute($al,0,[IntPtr]0x2000D,$jl,[IntPtr]8,$Z,$Z)){$JX::DeleteProcThreadAttributeList($al);return $Z}`,
+    String.raw`if(-not $JX::UpdateProcThreadAttribute($al,0,[IntPtr]0x2000D,$jl,[IntPtr]8,$Z,$Z)){return $Z}`],
+  [String.raw`$hb=[Runtime.InteropServices.Marshal]::AllocHGlobal(8);$JxMem.Add($hb);[Runtime.InteropServices.Marshal]::WriteIntPtr($hb,0,$wr)
+if(-not $JX::UpdateProcThreadAttribute($al,0,[IntPtr]0x20002,$hb,[IntPtr]8,$Z,$Z)){$JX::DeleteProcThreadAttributeList($al);return $Z}`,
+    String.raw`if($pc -eq $Z -or -not $JX::UpdateProcThreadAttribute($al,0,[IntPtr]0x20016,$pc,[IntPtr]8,$Z,$Z)){return $Z}`],
+  // Pipes, the pseudoconsole (console-side ends closed and checked at once), the attribute list, STARTUPINFOEX with null std handles.
+  [String.raw`$JxPr=[IntPtr[]]::new(1);$JxPw=[IntPtr[]]::new(1);if(-not $JX::CreatePipe($JxPr,$JxPw,$Z,65536)){JfRefuse 'fixture-pipe'};$JxCh.Add($JxPr[0]);$JxCh.Add($JxPw[0]);$JxS.Rd=$JxPr[0];$JxS.Wr=$JxPw[0]
+if(-not $JX::SetHandleInformation($JxS.Wr,1,1)){JfRefuse 'fixture-pipe'}
+$JxAl=JxAttr $JxS.Wr;if($JxAl -eq $Z){JfRefuse 'fixture-attr'}
+$JxSi=[byte[]]::new(112);[BitConverter]::GetBytes([int]112).CopyTo($JxSi,0);[BitConverter]::GetBytes([int]0x100).CopyTo($JxSi,60);[BitConverter]::GetBytes($JxS.Wr.ToInt64()).CopyTo($JxSi,88);[BitConverter]::GetBytes($JxAl.ToInt64()).CopyTo($JxSi,104)`,
+    String.raw`if([Environment]::OSVersion.Version.Major -lt 10 -or [Environment]::OSVersion.Version.Build -lt 17763){JfRefuse 'fixture-pty'}
+$JxPr=[IntPtr[]]::new(1);$JxPw=[IntPtr[]]::new(1);if(-not $JX::CreatePipe($JxPr,$JxPw,$Z,0)){JfRefuse 'fixture-pipe'};$JxCh.Add($JxPr[0]);$JxCh.Add($JxPw[0]);$JxS.Qr=$JxPr[0];$JxS.Qw=$JxPw[0]
+$JxPr=[IntPtr[]]::new(1);$JxPw=[IntPtr[]]::new(1);if(-not $JX::CreatePipe($JxPr,$JxPw,$Z,65536)){JfRefuse 'fixture-pipe'};$JxCh.Add($JxPr[0]);$JxCh.Add($JxPw[0]);$JxS.Or=$JxPr[0];$JxS.Ow=$JxPw[0]
+$JxS.PtySt=@{Fs=(JxStream $JxS.Or $false);Buf=[byte[]]::new(4096);Chars=[char[]]::new(4100);Text=[Text.StringBuilder]::new();Task=$null;Eof=$false;Failed=$false;Over=$false;BadUtf8=$false;Bytes=0;Dec=[Text.UTF8Encoding]::new($false,$true).GetDecoder()};$JxS.PtyIn=JxStream $JxS.Qw $true
+$JxHpc=[IntPtr[]]::new(1);$JxS.PtyMade=$true;$JxHr=$JX::CreatePseudoConsole((__PTY_ROWS__ -shl 16) -bor __PTY_COLS__,$JxS.Qr,$JxS.Ow,0,$JxHpc);if($JxHr -eq 0){$JxS.Pc=$JxHpc[0]}
+$JxQc=JxClose $JxS.Qr;$JxS.Qr=$Z;$JxOc=JxClose $JxS.Ow;$JxS.Ow=$Z
+if($JxHr -ne 0 -or $JxS.Pc -eq $Z){$Code='{0:x8}' -f $JxHr;JfRefuse 'fixture-pty'};if(-not ($JxQc -and $JxOc)){JfRefuse 'fixture-pty'}
+$JxAl=JxAttr $JxS.Pc;if($JxAl -eq $Z){JfRefuse 'fixture-attr'}
+$JxSi=[byte[]]::new(112);[BitConverter]::GetBytes([int]112).CopyTo($JxSi,0);[BitConverter]::GetBytes([int]0x100).CopyTo($JxSi,60);[BitConverter]::GetBytes($JxAl.ToInt64()).CopyTo($JxSi,104)`],
+  // The create: no inheritance; CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT only.
+  [String.raw`$JxMade=$JX::CreateProcessW((JfW $JxImg),(JfW $JxCmd),$Z,$Z,$true,0x0008040C,$JxEnv,$null,$JxSi,$JxPi);$Code=JfErr`,
+    String.raw`$JxMade=$JX::CreateProcessW((JfW $JxImg),(JfW $JxCmd),$Z,$Z,$false,0x00080404,$JxEnv,$null,$JxSi,$JxPi);$Code=JfErr;$JxS.Tc=(JfNowMs).ToString('0.000',$JxInv)`],
+  // The attribute list is deleted through the one routine after the create attempt.
+  ["$JX::DeleteProcThreadAttributeList($JxAl)", "JxDeleteAttr"],
+  // No child-side pipe end exists to close after the create.
+  ["\n" + String.raw`if(-not (JxClose $JxS.Wr)){JfRefuse 'fixture-pipe'};$JxS.Wr=$Z`, ""],
+  [String.raw`$JxClient='CLIENT PID='+$JxS.Pid+' CT='+$JxS.Ct+' SUSPEND=1 JOB=1 TOTAL=1'`,
+    String.raw`$JxClient='CLIENT PID='+$JxS.Pid+' CT='+$JxS.Ct+' SUSPEND=1 JOB=1 TOTAL=1 CONSOLE=pty T='+$JxS.Tc`],
+  // After the resume: exit on the exact handle while pumping, one-member job, then close the console to EOF, then the sentinel.
+  [String.raw`$JxW=$JX::WaitForSingleObject($JxS.P,(JxLeft $JxExitEnd));if($JxW -ne 0){JfRefuse 'fixture-exit-timeout'}
+$JxEc=[int[]]::new(1);if(-not $JX::GetExitCodeProcess($JxS.P,$JxEc)){JfRefuse 'fixture-exit-code'};if($JxEc[0] -ne 0){$Code='{0:x8}' -f $JxEc[0];JfRefuse 'fixture-exit-code'}
+$JxOut=JxDrain;if($null -eq $JxOut){JfRefuse 'fixture-stdout'}
+$JxOsha=JfShaB $JxOut;if($JxOut.Length -ne __OUT_LEN__ -or $JxOsha -cne '__OUT_SHA__'){JfRefuse 'fixture-stdout'}
+$JxJ=JxEmpty $JxExitEnd;if($null -eq $JxJ){$Code='ffffffff';JfRefuse 'fixture-job-settle'};if($JxJ.Total -ne 1){$Code='{0:x8}' -f [int]$JxJ.Total;JfRefuse 'fixture-job-settle'}
+$JxS.Settled=$true
+JfLine ('EXITED CODE=0 BYTES='+$JxOut.Length+' OUT='+$JxOsha+' JOB=empty TOTAL=1')
+foreach($h in @($JxS.T,$JxS.P,$JxS.Rd,$JxS.Job)){if(-not (JxClose $h)){$JxS.T=$Z;$JxS.P=$Z;$JxS.Rd=$Z;$JxS.Job=$Z;JfRefuse 'fixture-child-close'}}
+$JxS.T=$Z;$JxS.P=$Z;$JxS.Rd=$Z;$JxS.Job=$Z;JxFree`,
+    String.raw`if(-not (JxExitWait $JxExitEnd)){JfRefuse 'fixture-exit-timeout'}
+$JxEc=[int[]]::new(1);if(-not $JX::GetExitCodeProcess($JxS.P,$JxEc)){JfRefuse 'fixture-exit-code'};if($JxEc[0] -ne 0){$Code='{0:x8}' -f $JxEc[0];JfRefuse 'fixture-exit-code'}
+$JxJ=JxEmpty $JxExitEnd;if($null -eq $JxJ){$Code='ffffffff';JfRefuse 'fixture-job-settle'};if($JxJ.Total -ne 1){$Code='{0:x8}' -f [int]$JxJ.Total;JfRefuse 'fixture-job-settle'}
+$JxS.Settled=$true
+JfLine ('EXITED CODE=0 JOB=empty TOTAL=1 T='+(JfNowMs).ToString('0.000',$JxInv))
+if((JxPtyDown) -cne 'closed'){JfRefuse 'fixture-console'}
+$JxSeen=JxSentinel;if($JxSeen -cne '1'){JfRefuse 'fixture-sentinel'}
+JfLine ('CONSOLE CLOSED=1 EOF=1 BYTES='+$JxS.PtySt.Bytes+' DA='+$JxS.Da+' SENTINEL=1 OUT='+(JfSha '__SENTINEL_TEXT__')+' CLOSEMS='+$JxS.CloseMs+' T='+(JfNowMs).ToString('0.000',$JxInv))
+foreach($h in @($JxS.T,$JxS.P,$JxS.Job)){if(-not (JxClose $h)){$JxS.T=$Z;$JxS.P=$Z;$JxS.Job=$Z;JfRefuse 'fixture-child-close'}}
+$JxS.T=$Z;$JxS.P=$Z;$JxS.Job=$Z;JxFree`],
+]);
+
+let conptySuffixTemplate: string | undefined;
+
+/**
+ * The ConPTY fixture suffix template, derived once from
+ * `SUSPENDED_FIXTURE_SUFFIX_TEMPLATE` by `CONPTY_EDITS` (each anchor exactly
+ * once, or this throws and nothing is rendered). Same syntax rules as the
+ * detached suffix (PowerShell 5.1, ASCII, no backticks or dollar-brace).
+ */
+export function suspendedFixtureConptySuffixTemplate(): string {
+  if (conptySuffixTemplate !== undefined) return conptySuffixTemplate;
+  let text = SUSPENDED_FIXTURE_SUFFIX_TEMPLATE;
+  for (const [from, to] of CONPTY_EDITS) {
+    if (occurrences(text, from) !== 1) throw new Error("conpty edit anchor");
+    text = text.split(from).join(to);
+  }
+  if (!/^[\t\n -~]+$/u.test(text) || text.includes("${") || text.includes("`")) throw new Error("conpty template");
+  conptySuffixTemplate = text;
+  return text;
+}
+
+/** The visible sentinel text the synthetic image prints for `--version` (its stdout without the newline). */
+function conptySentinelText(artifacts: SuspendedFixtureArtifacts): string {
+  const text = artifacts.stdout.toString("ascii");
+  if (!/^prg-wjf-sentinel [0-9a-f]{16}\n$/u.test(text)) throw new Error("sentinel");
+  return text.slice(0, -1);
+}
+
 /** One canonical fixture plan: the planner's own frozen plan plus the sentinel-derived artifacts it pins. */
 interface CanonicalSuspendedFixture {
   readonly plan: WindowsJointLaunchFencePlan;
@@ -476,6 +748,25 @@ export function composeSuspendedFixtureLaunch(
   return composeCanonicalSuspendedFixtureLaunch(powershellPath, canonicalizeSuspendedFixture(spec, sentinel), budgetMs, nonce, cutoffMs);
 }
 
+/**
+ * The ConPTY variant of `composeSuspendedFixtureLaunch` (pure; no spawn): the
+ * same canonical plan, sealed prefix, and pins, with the derived ConPTY
+ * suffix. The same refusals apply before anything is rendered.
+ */
+export function composeSuspendedFixtureConptyLaunch(
+  powershellPath: string,
+  spec: WindowsJointLaunchFenceSpec,
+  budgetMs: number,
+  nonce: string,
+  cutoffMs: number,
+  sentinel: string,
+): SuspendedFixtureLaunch {
+  return composeCanonicalSuspendedFixtureLaunch(powershellPath, canonicalizeSuspendedFixture(spec, sentinel), budgetMs, nonce, cutoffMs, "conpty");
+}
+
+/** The two closed console modes of the one composition. */
+type FixtureConsoleMode = "detached" | "conpty";
+
 /** Render from one already-canonicalized plan (module-private; refuses anything this module did not mint). */
 function composeCanonicalSuspendedFixtureLaunch(
   powershellPath: string,
@@ -483,6 +774,7 @@ function composeCanonicalSuspendedFixtureLaunch(
   budgetMs: number,
   nonce: string,
   cutoffMs: number,
+  mode: FixtureConsoleMode = "detached",
 ): SuspendedFixtureLaunch {
   if (!canonicalFixtures.has(canonical)) throw new Error("plan");
   const { plan, artifacts } = canonical;
@@ -500,16 +792,31 @@ function composeCanonicalSuspendedFixtureLaunch(
   if (occurrences(bootstrap, lengthPin(base.source.length)) !== 1 || occurrences(bootstrap, shaPin(baseSha)) !== 1) throw new Error("bootstrap pins");
   if (!bootstrap.endsWith("\n. $JfBlock")) throw new Error("bootstrap shape");
 
-  const suffix = render(SUSPENDED_FIXTURE_SUFFIX_TEMPLATE, {
-    CLEANUP_MS: String(SUSPENDED_FIXTURE_CLEANUP_MS),
-    TERM_CODE: String(SUSPENDED_FIXTURE_TERM_CODE),
-    IMG_LEN: String(artifacts.image.length),
-    IMG_SHA: artifacts.imageSha256,
-    OUT_LEN: String(artifacts.stdout.length),
-    OUT_SHA: artifacts.stdoutSha256,
-    CREATE_EDGE: SUSPENDED_FIXTURE_CREATE_EDGE,
-    RESUME_EDGE: SUSPENDED_FIXTURE_RESUME_EDGE,
-  });
+  const suffix = mode === "conpty"
+    ? render(suspendedFixtureConptySuffixTemplate(), {
+      CLEANUP_MS: String(SUSPENDED_FIXTURE_CLEANUP_MS),
+      TERM_CODE: String(SUSPENDED_FIXTURE_TERM_CODE),
+      IMG_LEN: String(artifacts.image.length),
+      IMG_SHA: artifacts.imageSha256,
+      CREATE_EDGE: SUSPENDED_FIXTURE_CONPTY_CREATE_EDGE,
+      RESUME_EDGE: SUSPENDED_FIXTURE_CONPTY_RESUME_EDGE,
+      SENTINEL_TEXT: conptySentinelText(artifacts),
+      PTY_ROWS: String(SUSPENDED_FIXTURE_CONPTY_ROWS),
+      PTY_COLS: String(SUSPENDED_FIXTURE_CONPTY_COLS),
+      PTY_MAX: String(SUSPENDED_FIXTURE_CONPTY_MAX_BYTES),
+      PTY_MAX_DA: String(SUSPENDED_FIXTURE_CONPTY_MAX_DA),
+      PTY_CLOSE_MS: String(SUSPENDED_FIXTURE_CONPTY_CLOSE_MS),
+    })
+    : render(SUSPENDED_FIXTURE_SUFFIX_TEMPLATE, {
+      CLEANUP_MS: String(SUSPENDED_FIXTURE_CLEANUP_MS),
+      TERM_CODE: String(SUSPENDED_FIXTURE_TERM_CODE),
+      IMG_LEN: String(artifacts.image.length),
+      IMG_SHA: artifacts.imageSha256,
+      OUT_LEN: String(artifacts.stdout.length),
+      OUT_SHA: artifacts.stdoutSha256,
+      CREATE_EDGE: SUSPENDED_FIXTURE_CREATE_EDGE,
+      RESUME_EDGE: SUSPENDED_FIXTURE_RESUME_EDGE,
+    });
   const source = spliceSuspendedFixtureSource(base.source, suffix);
   if (!/^[\t\n\r -~]+$/u.test(source) || source.length > MAX_SOURCE_BYTES) throw new Error("fixture source malformed");
   const sourceSha = createHash("sha256").update(source, "ascii").digest("hex");
@@ -598,6 +905,56 @@ export type SuspendedFixtureResult =
   }
   | { readonly status: "uncertain"; readonly why: string; readonly helper: "closed" | "unconfirmed" };
 
+/** The ConPTY positive's console evidence (diagnostic beyond the closed record checks). */
+export interface SuspendedFixtureConptyConsole {
+  /** Console output bytes read through EOF (bounded). */
+  readonly bytes: number;
+  /** Fixed DA1 replies the helper wrote (0..4). */
+  readonly daAnswered: number;
+  /** Background `ClosePseudoConsole` call duration. */
+  readonly closeMs: number;
+}
+
+/**
+ * Per-edge timings of one ConPTY run (diagnostic only, milliseconds, the
+ * shared QPC clock). `heldMs` is the loaded PowerShell plus the sealed held
+ * prefix, reported separately from the fixture edges.
+ */
+export interface SuspendedFixtureConptyTimings {
+  /** Entry to the HELD record (PowerShell load, bootstrap, every root-first open and check). */
+  readonly heldMs: number;
+  /** CREATE vote written to the helper's create stamp (job, pipes, pseudoconsole, full recheck, suspended create). */
+  readonly createMs: number;
+  /** CLIENT received to the decision vote written (admission record to sealed owner decision). */
+  readonly decideMs: number;
+  /** Grant only: decision vote written to the RESUMED stamp (recheck, re-admission, the single resume). */
+  readonly resumeMs?: number;
+  /** Grant only: RESUMED to EXITED stamps (synthetic run, exact exit, one-member job empty). */
+  readonly exitMs?: number;
+  /** Grant only: EXITED to CONSOLE stamps (bounded close with concurrent drain to EOF, VT strip). */
+  readonly consoleMs?: number;
+  /** Grant only: the `ClosePseudoConsole` call itself. */
+  readonly closeMs?: number;
+  /** Last fixture stamp (CONSOLE, or the decision vote for a veto) to the helper's close (recheck, release, exit). */
+  readonly settleMs: number;
+  readonly totalMs: number;
+}
+
+export type SuspendedFixtureConptyResult =
+  | {
+    readonly status: "exited";
+    readonly helper: "closed";
+    readonly client: SuspendedFixtureClient;
+    readonly exitCode: 0;
+    /** SHA-256 of the exact visible sentinel text proven exactly once in the stripped console transcript. */
+    readonly sentinelSha256: string;
+    readonly console: SuspendedFixtureConptyConsole;
+    readonly objects: readonly WindowsJointLaunchFenceHeldObject[];
+    readonly timings: SuspendedFixtureConptyTimings;
+  }
+  | { readonly status: "vetoed"; readonly helper: "closed"; readonly client: SuspendedFixtureClient; readonly timings: SuspendedFixtureConptyTimings }
+  | Exclude<SuspendedFixtureResult, { readonly status: "exited" } | { readonly status: "vetoed" }>;
+
 const SPAWN_OPTIONS = Object.freeze({ windowsHide: true as const, detached: false as const, shell: false as const });
 const RECORD_LINE = /^PRG-WJF1 ([0-9a-f]{32}) ([ -~]*)$/u;
 const BASE64 = "[A-Za-z0-9+/]*={0,2}";
@@ -610,6 +967,50 @@ const CLIENT_RECORD = /^CLIENT PID=([1-9][0-9]{0,9}) CT=([1-9][0-9]{0,19}) SUSPE
 const RESUMED_RECORD = /^RESUMED PID=([1-9][0-9]{0,9}) CT=([1-9][0-9]{0,19}) PREV=1 COUNT=1 T=([0-9]{1,15}\.[0-9]{3})$/u;
 const EXITED_RECORD = /^EXITED CODE=0 BYTES=([0-9]{1,5}) OUT=([0-9a-f]{64}) JOB=empty TOTAL=1$/u;
 const SETTLED_RECORD = /^SETTLED (vetoed|refused|uncertain) ([a-z][a-z-]{0,47}) RESUMED=([01]) COUNT=([0-9]) CHILD=(terminated|exited|unknown|none) JOB=(empty|unknown|none) CHECK=(ok|failed|skipped) RELEASE=(ok|failed) CODE=([0-9a-f]{8})$/u;
+/* ConPTY records (the same HELD/RESUMED/CHECKED/RELEASED/REFUSED records are shared). */
+const STAMP = "([0-9]{1,15}\\.[0-9]{3})";
+const CONPTY_CLIENT_RECORD = new RegExp(`^CLIENT PID=([1-9][0-9]{0,9}) CT=([1-9][0-9]{0,19}) SUSPEND=1 JOB=1 TOTAL=1 CONSOLE=pty T=${STAMP}$`, "u");
+const CONPTY_EXITED_RECORD = new RegExp(`^EXITED CODE=0 JOB=empty TOTAL=1 T=${STAMP}$`, "u");
+const CONPTY_CONSOLE_RECORD = new RegExp(
+  `^CONSOLE CLOSED=1 EOF=1 BYTES=([1-9][0-9]{0,4}) DA=([0-${SUSPENDED_FIXTURE_CONPTY_MAX_DA}]) SENTINEL=1 OUT=([0-9a-f]{64}) CLOSEMS=([0-9]{1,6}\\.[0-9]) T=${STAMP}$`, "u",
+);
+const CONPTY_SETTLED_RECORD = /^SETTLED (vetoed|refused|uncertain) ([a-z][a-z-]{0,47}) RESUMED=([01]) COUNT=([0-9]) CHILD=(terminated|exited|unknown|none) JOB=(empty|unknown|none) CHECK=(ok|failed|skipped) RELEASE=(ok|failed) CODE=([0-9a-f]{8}) PTY=(closed|failed|none) SENTINEL=([0-9x])$/u;
+/** A helper stamp is formatted to the microsecond; this absorbs only that rounding. */
+const STAMP_TOLERANCE_MS = 1;
+
+/** What differs between the two console modes on the Node side (everything else is one code path). */
+interface FixtureProfile {
+  readonly mode: FixtureConsoleMode;
+  readonly createEdge: string;
+  readonly resumeEdge: string;
+  readonly known: readonly string[];
+  readonly preCreateAfterVote: readonly string[];
+  readonly createdBeforeClient: readonly string[];
+  readonly resumedBeforeExit: readonly string[];
+  readonly settled: RegExp;
+}
+
+const DETACHED_PROFILE: FixtureProfile = Object.freeze({
+  mode: "detached",
+  createEdge: SUSPENDED_FIXTURE_CREATE_EDGE,
+  resumeEdge: SUSPENDED_FIXTURE_RESUME_EDGE,
+  known: KNOWN_STAGES,
+  preCreateAfterVote: STAGES_PRE_CREATE_AFTER_VOTE,
+  createdBeforeClient: STAGES_CREATED_BEFORE_CLIENT,
+  resumedBeforeExit: STAGES_RESUMED_BEFORE_EXIT,
+  settled: SETTLED_RECORD,
+});
+
+const CONPTY_PROFILE: FixtureProfile = Object.freeze({
+  mode: "conpty",
+  createEdge: SUSPENDED_FIXTURE_CONPTY_CREATE_EDGE,
+  resumeEdge: SUSPENDED_FIXTURE_CONPTY_RESUME_EDGE,
+  known: CONPTY_KNOWN_STAGES,
+  preCreateAfterVote: CONPTY_STAGES_PRE_CREATE_AFTER_VOTE,
+  createdBeforeClient: CONPTY_STAGES_CREATED_BEFORE_CLIENT,
+  resumedBeforeExit: CONPTY_STAGES_RESUMED_BEFORE_EXIT,
+  settled: CONPTY_SETTLED_RECORD,
+});
 
 function decodeJson(base64: string): unknown {
   const bytes = Buffer.from(base64, "base64");
@@ -782,8 +1183,36 @@ export function runSuspendedFixture(
   options: SuspendedFixtureOptions,
   probe: SuspendedFixtureProbe = {},
 ): Promise<SuspendedFixtureResult> {
+  return runFixture(DETACHED_PROFILE, spec, options, probe) as Promise<SuspendedFixtureResult>;
+}
+
+/**
+ * Run the inbox-ConPTY variant once (directed feasibility only). The same
+ * contract as `runSuspendedFixture` — never throws, never retries or replays a
+ * vote, resolves no later than the deadline fixed at entry, and after the
+ * CREATE vote only one closed exact result is anything but `uncertain` — with
+ * the console evidence added: `exited` requires the exact `CONSOLE` record
+ * (pseudoconsole closed, EOF, sentinel exactly once) before the final recheck,
+ * and every settled receipt requires `PTY=closed` (a veto also `SENTINEL=0`).
+ */
+export function runSuspendedFixtureConpty(
+  spec: WindowsJointLaunchFenceSpec,
+  options: SuspendedFixtureOptions,
+  probe: SuspendedFixtureProbe = {},
+): Promise<SuspendedFixtureConptyResult> {
+  return runFixture(CONPTY_PROFILE, spec, options, probe) as Promise<SuspendedFixtureConptyResult>;
+}
+
+function runFixture(
+  profile: FixtureProfile,
+  spec: WindowsJointLaunchFenceSpec,
+  options: SuspendedFixtureOptions,
+  probe: SuspendedFixtureProbe,
+): Promise<SuspendedFixtureResult | SuspendedFixtureConptyResult> {
+  const pty = profile.mode === "conpty";
   const now = probe.now ?? (() => performance.now());
   const startedAt = now();
+  const startedQpc = hrtimeMs();
   const early = (reason: SuspendedFixtureNotCreatedReason): Promise<SuspendedFixtureResult> =>
     Promise.resolve(Object.freeze({ status: "not-created", reason, helper: "not-started" }));
   if ((probe.platform ?? process.platform) !== "win32") return early("unsupported-platform");
@@ -805,6 +1234,8 @@ export function runSuspendedFixture(
   const killAt = deadlineAt - KILL_RESERVE_MS;
   const resumeEndNode = killAt - SUSPENDED_FIXTURE_CLEANUP_MS;
   let resumeEndQpc: number;
+  let sentinelSha = "";
+  let sentinelBytes = 0;
   const nonce = randomBytes(16).toString("hex");
   try {
     // One canonical plan (re-planned from the spec, image pinned to the known synthetic PE) for the sealed source AND every receipt.
@@ -820,7 +1251,12 @@ export function runSuspendedFixture(
     if (budgetMs <= SUSPENDED_FIXTURE_CLEANUP_MS) return early("deadline");
     const cutoffMs = hrtimeMs() + (killAt - now());
     resumeEndQpc = cutoffMs - SUSPENDED_FIXTURE_CLEANUP_MS;
-    launch = composeCanonicalSuspendedFixtureLaunch(host.powershellPath, canonical, budgetMs, nonce, cutoffMs);
+    launch = composeCanonicalSuspendedFixtureLaunch(host.powershellPath, canonical, budgetMs, nonce, cutoffMs, profile.mode);
+    if (pty) {
+      const text = conptySentinelText(canonical.artifacts);
+      sentinelSha = sha256(text);
+      sentinelBytes = Buffer.byteLength(text, "ascii");
+    }
   } catch {
     return early("invalid-request");
   }
@@ -834,7 +1270,7 @@ export function runSuspendedFixture(
     let stdoutFailed = false;
     let pending = "";
     let stdoutBytes = 0;
-    let expected: "HELD" | "CLIENT" | "RESUMED" | "EXITED" | "CHECKED" | "RELEASED" | "DONE" = "HELD";
+    let expected: "HELD" | "CLIENT" | "RESUMED" | "EXITED" | "CONSOLE" | "CHECKED" | "RELEASED" | "DONE" = "HELD";
     /** Set immediately BEFORE the CREATE vote is written: from then on a create may have happened. */
     let createSent = false;
     let decision: "grant" | "veto" | undefined;
@@ -848,12 +1284,37 @@ export function runSuspendedFixture(
     let exitedSeen = false;
     let checkedSeen = false;
     let releasedSeen = false;
-    let refusedRec: { stage: string; release: "ok" | "failed" } | undefined;
+    let refusedRec: { stage: string; release: "ok" | "failed"; kernelCode: string } | undefined;
     let settledRec: RegExpExecArray | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let deadlineTimer: NodeJS.Timeout | undefined;
+    /* ConPTY only: the console record, and the QPC stamps used for ordering checks and per-edge timings. */
+    let consoleSeen = false;
+    let consoleEvidence: SuspendedFixtureConptyConsole | undefined;
+    let heldQpc = 0;
+    let voteQpc = 0;
+    let clientQpc = 0;
+    let decisionQpc = 0;
+    let clientT = 0;
+    let resumedT = 0;
+    let exitedT = 0;
+    let consoleT = 0;
+    const tenth = (ms: number): number => Math.round(ms * 10) / 10;
+    const timings = (closedQpc: number): SuspendedFixtureConptyTimings => Object.freeze({
+      heldMs: tenth(heldQpc - startedQpc),
+      createMs: tenth(clientT - voteQpc),
+      decideMs: tenth(decisionQpc - clientQpc),
+      ...(consoleSeen && consoleEvidence !== undefined ? {
+        resumeMs: tenth(resumedT - decisionQpc),
+        exitMs: tenth(exitedT - resumedT),
+        consoleMs: tenth(consoleT - exitedT),
+        closeMs: consoleEvidence.closeMs,
+      } : {}),
+      settleMs: tenth(closedQpc - (consoleSeen ? consoleT : decisionQpc)),
+      totalMs: tenth(closedQpc - startedQpc),
+    });
 
-    const finish = (result: SuspendedFixtureResult): void => {
+    const finish = (result: SuspendedFixtureResult | SuspendedFixtureConptyResult): void => {
       if (settled) return;
       settled = true;
       if (killTimer !== undefined) clearTimeout(killTimer);
@@ -920,15 +1381,15 @@ export function runSuspendedFixture(
       const refusal = REFUSED_RECORD.exec(body);
       if (refusal !== null) {
         // Before the vote nothing can be created; after it, only stages the helper reaches before any child exists.
-        const phaseStages = createSent ? STAGES_PRE_CREATE_AFTER_VOTE : KNOWN_STAGES;
+        const phaseStages = createSent ? profile.preCreateAfterVote : profile.known;
         if (client !== undefined || !phaseStages.includes(refusal[1]!)) return breakWith("refused-phase");
-        refusedRec = { stage: refusal[1]!, release: refusal[2] as "ok" | "failed" };
+        refusedRec = { stage: refusal[1]!, release: refusal[2] as "ok" | "failed", kernelCode: refusal[3]! };
         expected = "DONE";
         return;
       }
-      const settle = SETTLED_RECORD.exec(body);
+      const settle = profile.settled.exec(body);
       if (settle !== null) {
-        if (!createSent || !KNOWN_STAGES.includes(settle[2]!)) return breakWith("settled-record");
+        if (!createSent || !profile.known.includes(settle[2]!)) return breakWith("settled-record");
         settledRec = settle;
         expected = "DONE";
         return;
@@ -950,14 +1411,22 @@ export function runSuspendedFixture(
           heldEv = match[3]!;
           held = Object.freeze([...objects]);
           expected = "CLIENT";
+          heldQpc = hrtimeMs();
+          voteQpc = heldQpc;
           createSent = true;
-          try { stdin.write(`${suspendedFixtureVote("AUTH", SUSPENDED_FIXTURE_CREATE_EDGE, nonce, heldBody)}\n`); } catch { /* the helper refuses on EOF or timeout */ }
+          try { stdin.write(`${suspendedFixtureVote("AUTH", profile.createEdge, nonce, heldBody)}\n`); } catch { /* the helper refuses on EOF or timeout */ }
           return;
         }
         case "CLIENT": {
           if (pending.length !== 0) return breakWith("client-buffered");
-          const match = CLIENT_RECORD.exec(body);
+          clientQpc = hrtimeMs();
+          const match = (pty ? CONPTY_CLIENT_RECORD : CLIENT_RECORD).exec(body);
           if (match === null) return breakWith("client-record");
+          if (pty) {
+            // The create stamp follows the CREATE vote that caused it and precedes this receipt.
+            clientT = Number(match[3]);
+            if (!(clientT >= voteQpc - STAMP_TOLERANCE_MS && clientT <= clientQpc + STAMP_TOLERANCE_MS)) return breakWith("client-time");
+          }
           client = Object.freeze({ pid: match[1]!, creation: match[2]! });
           expected = "DONE";
           let answer: unknown = false;
@@ -975,24 +1444,59 @@ export function runSuspendedFixture(
           decision = answer === true && now() < resumeEndNode ? "grant" : "veto";
           // A veto is accepted only with the helper's final held recheck (CHECKED) before its SETTLED record.
           expected = decision === "grant" ? "RESUMED" : "CHECKED";
+          decisionQpc = hrtimeMs();
           try {
-            stdin.write(`${suspendedFixtureVote(decision === "grant" ? "AUTH" : "VETO", SUSPENDED_FIXTURE_RESUME_EDGE, nonce, body)}\n`);
+            stdin.write(`${suspendedFixtureVote(decision === "grant" ? "AUTH" : "VETO", profile.resumeEdge, nonce, body)}\n`);
             stdin.end();
           } catch { /* the helper refuses on EOF or timeout */ }
           return;
         }
         case "RESUMED": {
+          const receivedQpc = hrtimeMs();
           const match = RESUMED_RECORD.exec(body);
           if (match === null || match[1] !== client!.pid || match[2] !== client!.creation) return breakWith("resumed-record");
           if (!(Number(match[3]) < resumeEndQpc)) return breakWith("resumed-late");
+          if (pty) {
+            resumedT = Number(match[3]);
+            if (!(resumedT >= decisionQpc - STAMP_TOLERANCE_MS && resumedT >= clientT && resumedT <= receivedQpc + STAMP_TOLERANCE_MS)) {
+              return breakWith("resumed-time");
+            }
+          }
           resumedSeen = true;
           expected = "EXITED";
           return;
         }
         case "EXITED": {
+          if (pty) {
+            const receivedQpc = hrtimeMs();
+            const ptyMatch = CONPTY_EXITED_RECORD.exec(body);
+            if (ptyMatch === null) return breakWith("exited-record");
+            exitedT = Number(ptyMatch[1]);
+            if (!(exitedT >= resumedT && exitedT <= receivedQpc + STAMP_TOLERANCE_MS)) return breakWith("exited-time");
+            exitedSeen = true;
+            expected = "CONSOLE";
+            return;
+          }
           const match = EXITED_RECORD.exec(body);
           if (match === null || Number(match[1]) !== artifacts.stdout.length || match[2] !== artifacts.stdoutSha256) return breakWith("exited-record");
           exitedSeen = true;
+          expected = "CHECKED";
+          return;
+        }
+        case "CONSOLE": {
+          // ConPTY only: the pseudoconsole closed, its output at EOF, and the exact sentinel text exactly once.
+          const receivedQpc = hrtimeMs();
+          const match = CONPTY_CONSOLE_RECORD.exec(body);
+          if (match === null || match[3] !== sentinelSha) return breakWith("console-record");
+          // The transcript holds at least the ASCII sentinel and stays bounded; the close returned inside its window.
+          const bytes = Number(match[1]);
+          if (!(bytes >= sentinelBytes && bytes <= SUSPENDED_FIXTURE_CONPTY_MAX_BYTES)) return breakWith("console-bytes");
+          const closeMs = Number(match[4]);
+          if (!(closeMs <= SUSPENDED_FIXTURE_CONPTY_CLOSE_MS)) return breakWith("console-close-ms");
+          consoleT = Number(match[5]);
+          if (!(consoleT >= exitedT && consoleT <= receivedQpc + STAMP_TOLERANCE_MS)) return breakWith("console-time");
+          consoleEvidence = Object.freeze({ bytes, daAnswered: Number(match[2]), closeMs });
+          consoleSeen = true;
           expected = "CHECKED";
           return;
         }
@@ -1053,6 +1557,7 @@ export function runSuspendedFixture(
       if (settled) return;
       closed = true;
       const closedAt = now();
+      const closedQpc = hrtimeMs();
       const inTime = Number.isFinite(closedAt) && closedAt < killAt;
       const clean = spawned && !stdoutFailed && stdout.readableEnded && pending === "" && signal === null && inTime;
       if (!createSent) {
@@ -1064,33 +1569,55 @@ export function runSuspendedFixture(
       }
       if (broken !== undefined) return finish(uncertain(broken, "closed"));
       if (!clean) return finish(uncertain(inTime ? "unclosed" : "deadline", "closed"));
-      if (code === 0 && decision === "grant" && resumedSeen && exitedSeen && checkedSeen && releasedSeen
+      if (code === 0 && decision === "grant" && resumedSeen && exitedSeen && checkedSeen && releasedSeen && (!pty || consoleSeen)
         && refusedRec === undefined && settledRec === undefined && held !== undefined && client !== undefined) {
-        return finish({ status: "exited", helper: "closed", client, exitCode: 0, stdoutSha256: artifacts.stdoutSha256, objects: held });
+        if (pty && consoleEvidence !== undefined) {
+          return finish({
+            status: "exited", helper: "closed", client, exitCode: 0, sentinelSha256: sentinelSha, console: consoleEvidence, objects: held,
+            timings: timings(closedQpc),
+          });
+        }
+        if (!pty) return finish({ status: "exited", helper: "closed", client, exitCode: 0, stdoutSha256: artifacts.stdoutSha256, objects: held });
       }
       if (refusedRec !== undefined && code === WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT && client === undefined) {
+        // ConPTY: after the CREATE-PTY vote, absence is claimed only with every owned handle released; the helper's
+        // stage and kernel code are kept as diagnostics.
+        if (pty && refusedRec.release !== "ok") {
+          return finish(uncertain(`refused-${refusedRec.stage}:${refusedRec.kernelCode}:release-failed`, "closed"));
+        }
         // One closed exact pre-create refusal (the helper proves the job empty after a failed create).
         return finish({ status: "not-created", reason: "helper-refused", helper: "closed", helperStage: refusedRec.stage, helperRelease: refusedRec.release });
       }
       if (settledRec !== undefined && client !== undefined) {
-        const [, kind, stage, resumed, count, childState, job, check, release, kernelCode] = settledRec;
-        // A veto is accepted only from `decide`, with the final held recheck proven (CHECKED record and CHECK=ok).
+        const [, kind, stage, resumed, count, childState, job, check, release, kernelCode, ptyState, sentinelSeen] = settledRec;
+        // A veto is accepted only from `decide`, with the final held recheck proven (CHECKED record and CHECK=ok);
+        // ConPTY additionally with the pseudoconsole closed to EOF and no sentinel ever printed.
         if (kind === "vetoed" && stage === "decide" && code === SUSPENDED_FIXTURE_VETOED_EXIT && decision === "veto" && !resumedSeen
           && checkedSeen && check === "ok" && resumed === "0" && count === "0" && childState === "terminated" && job === "empty"
-          && release === "ok") {
-          return finish({ status: "vetoed", helper: "closed", client });
+          && release === "ok" && (!pty || (ptyState === "closed" && sentinelSeen === "0"))) {
+          return finish(pty ? { status: "vetoed", helper: "closed", client, timings: timings(closedQpc) } : { status: "vetoed", helper: "closed", client });
         }
         // A settled refusal is validated against the observed milestones and the actual decision, not its own claims:
         // only a veto can report CHECK=failed, and once a veto emitted CHECKED only the exact veto receipt is accepted.
         let phaseStages: readonly string[] = [];
         if (decision === "grant" && check === "skipped") {
           phaseStages = !resumedSeen ? STAGES_GRANT_UNRESUMED
-            : checkedSeen ? STAGES_CHECKED : exitedSeen ? STAGES_EXITED_BEFORE_CHECKED : STAGES_RESUMED_BEFORE_EXIT;
+            : checkedSeen ? STAGES_CHECKED
+              : (pty ? consoleSeen : exitedSeen) ? STAGES_EXITED_BEFORE_CHECKED
+                : pty && exitedSeen ? CONPTY_STAGES_EXITED_BEFORE_CONSOLE : profile.resumedBeforeExit;
         } else if (decision === "veto" && !resumedSeen && !checkedSeen) {
           if (check === "failed") phaseStages = STAGES_VETO_RECHECK_FAILED;
           else if (check === "skipped") phaseStages = STAGES_CONTROL;
         }
-        if (kind === "refused" && code === SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT && job === "empty"
+        // ConPTY: every settled refusal has the pseudoconsole closed to EOF, every owned handle released, and a known
+        // transcript count (unknown console evidence or a failed close after a possible create stays uncertain);
+        // never resumed means nothing printed; after CONSOLE the sentinel was proven once; a sentinel refusal never
+        // claims the proven count.
+        const consoleSettled = !pty || (ptyState === "closed" && release === "ok" && sentinelSeen !== "x" && (
+          !resumedSeen ? sentinelSeen === "0"
+            : consoleSeen ? sentinelSeen === "1"
+              : stage !== "fixture-sentinel" || sentinelSeen !== "1"));
+        if (kind === "refused" && code === SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT && job === "empty" && consoleSettled
           && phaseStages.includes(stage!) && resumed === (resumedSeen ? "1" : "0") && count === resumed
           // `release` follows only a failed held-handle close; stdout and job settlement follow only an exact exit 0.
           && (stage !== "release" || release === "failed")
@@ -1102,19 +1629,20 @@ export function runSuspendedFixture(
             child: childState as "terminated" | "exited", helperRelease: release as "ok" | "failed", kernelCode: kernelCode!,
           });
         }
-        return finish(uncertain(`settled-${kind}`, "closed"));
+        return finish(uncertain(pty ? `settled-${kind}:${stage}:${kernelCode}` : `settled-${kind}`, "closed"));
       }
       if (settledRec !== undefined && client === undefined && decision === undefined) {
         // Created but refused at admission (or its pipe close) before any CLIENT: never resumed.
-        const [, kind, stage, resumed, count, childState, job, check, release, kernelCode] = settledRec;
-        if (kind === "refused" && code === SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT && STAGES_CREATED_BEFORE_CLIENT.includes(stage!)
-          && resumed === "0" && count === "0" && !resumedSeen && childState === "terminated" && job === "empty" && check === "skipped") {
+        const [, kind, stage, resumed, count, childState, job, check, release, kernelCode, ptyState, sentinelSeen] = settledRec;
+        if (kind === "refused" && code === SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT && profile.createdBeforeClient.includes(stage!)
+          && resumed === "0" && count === "0" && !resumedSeen && childState === "terminated" && job === "empty" && check === "skipped"
+          && (!pty || (ptyState === "closed" && sentinelSeen === "0" && release === "ok"))) {
           return finish({
             status: "refused-settled", helper: "closed", stage: stage!, resumed: false,
             child: "terminated", helperRelease: release as "ok" | "failed", kernelCode: kernelCode!,
           });
         }
-        return finish(uncertain(`settled-${kind}`, "closed"));
+        return finish(uncertain(pty ? `settled-${kind}:${stage}:${kernelCode}` : `settled-${kind}`, "closed"));
       }
       return finish(uncertain("no-closed-result", "closed"));
     });

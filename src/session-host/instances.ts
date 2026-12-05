@@ -165,6 +165,7 @@ import {
 	NATIVE_CLI_DEFAULT_TARGET_IDS,
 	NATIVE_CODEX_OWNED_PROFILE_UNSUPPORTED_CODE,
 	NativeClaudeDaemonRestoreError,
+	fenceUnsupportedWindowsMarkedDescriptor,
 	type NativeCliNativeMcpOption,
 	type NativeCodexOwnedLaunchPlan,
 	type NativeCodexOwnedTuiConnection,
@@ -14402,7 +14403,12 @@ export class InstanceManager {
 			const attachSlot = options.backend === "claude" && nativeMcp !== undefined && nativeHook !== undefined
 				&& this.#claudeAttachSlot !== undefined
 				? this.#claudeAttachSlot(record.id) : undefined;
-			const pendingProvider = Promise.resolve().then(() => launch(options.backend, {
+			// #911/#912 Windows: the exact request object this launch hands its provider,
+			// retained by reference ONLY so the fulfillment fence below can authenticate a
+			// genuine marked descriptor as this request's own. It is built in the same
+			// microtask, with the same keys in the same order, as before.
+			let providerRequest: NativeCliLaunchRequest | undefined;
+			const pendingProvider = Promise.resolve().then(() => launch(options.backend, providerRequest = {
 				workspace,
 				env: { ...this.#env },
 				...(options.targetId === undefined ? {} : { targetId: options.targetId }),
@@ -14436,6 +14442,27 @@ export class InstanceManager {
 						// preparation staged becomes this manager's ownership at once, so a late
 						// or discarded descriptor can never strand it. Nothing here waits for an
 						// unresolved provider — shutdown keeps its existing bound.
+						//
+						// #911/#912 Windows: this manager has no supported consumer for a marked
+						// Windows descriptor, so every fulfillment (a late one after a shutdown,
+						// disposal, or cancellation included) is classified FIRST, without running
+						// any of the answer's code and before any of its properties is read: no
+						// lease adoption, validation, spawn, custody, owned backend, or saved-route
+						// association precedes it. Any refusal ends in the refusal path below,
+						// which retires this run's own registrations.
+						const fence = fenceUnsupportedWindowsMarkedDescriptor(descriptor, providerRequest);
+						if (fence.fence === "authentic") {
+							// Exactly the genuine descriptor answered for exactly this request: no
+							// child of it can exist, so its one pre-spawn abort was requested, and
+							// only the lane outcomes the launcher captured privately are adopted.
+							this.#adoptNativeHookLease(record, statusRun, fence.lanes);
+							return { kind: "unsupportedMarked" as const };
+						}
+						if (fence.fence === "unauthenticated" || (fence.fence === "opaque" && this.#shutdownPlatform === "win32")) {
+							// A copied, forged, foreign, or (on Windows) marker-hiding answer: none of
+							// its lane properties is read or adopted, and nothing is aborted.
+							return { kind: "unsupportedMarked" as const };
+						}
 						this.#adoptNativeHookLease(record, statusRun, descriptor);
 						return { kind: "provided" as const, descriptor };
 					},
@@ -14457,6 +14484,10 @@ export class InstanceManager {
 				// the launch simply ends, so a provider fulfillment that arrives afterwards —
 				// or one that won this race by a microtask — creates no backend and no TUI.
 				throw new Error("session-host: the row was stopped before its native CLI child existed");
+			}
+			if (outcome.kind === "unsupportedMarked") {
+				// A fixed, redacted pre-spawn refusal: never an unmarked fallback.
+				throw new Error("session-host: the native CLI launch provider returned an unsupported marked Windows descriptor");
 			}
 			if (outcome.kind !== "provided") {
 				if (outcome.kind === "failed") daemonRestoreError = outcome.daemonRestoreError;

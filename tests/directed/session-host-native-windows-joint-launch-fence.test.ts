@@ -31,6 +31,16 @@
  * synthetic PE (`tests/native-windows-claude-synthetic-image.ts`) is ever
  * created; no real Claude executable, provider, or credential is involved.
  *
+ * The inbox-ConPTY variant cases (`conpty ...` portable, `native conpty fixture: ...`
+ * native) use the same helper's closed second mode: the same canonical plan,
+ * sealed prefix, synthetic PE pin, votes, and settlement, with the synthetic
+ * image created suspended on a SYSTEM pseudoconsole (job + HPCON attributes, no
+ * inheritance, no detached flags). The positive case proves the sentinel
+ * exactly once inside one printable run (never joined across a possible cursor
+ * move) after the console is closed to EOF; the veto case
+ * proves the never-resumed child terminated, the console closed to EOF, and no
+ * sentinel. The detached rendering is pinned to its reviewed template bytes.
+ *
  * Directed suite, run by its explicit path rather than the top-level CI glob.
  * Windows focused command (after `npm run build:test`):
  *   node scripts/test-scratch.cjs -- node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/directed/session-host-native-windows-joint-launch-fence.test.js
@@ -77,18 +87,33 @@ import {
 import { createPeerStatePermissionPolicy } from "../../src/session-host/network/peer-state-permissions";
 import { syntheticClaudeImage } from "../native-windows-claude-synthetic-image";
 import {
+  CONPTY_STAGES_CREATED_BEFORE_CLIENT,
+  CONPTY_STAGES_PRE_CREATE_AFTER_VOTE,
   SUSPENDED_FIXTURE_CLEANUP_MS,
+  SUSPENDED_FIXTURE_CONPTY_CLOSE_MS,
+  SUSPENDED_FIXTURE_CONPTY_COLS,
+  SUSPENDED_FIXTURE_CONPTY_MAX_BYTES,
+  SUSPENDED_FIXTURE_CONPTY_MAX_DA,
+  SUSPENDED_FIXTURE_CONPTY_ROWS,
+  SUSPENDED_FIXTURE_CONPTY_STAGES,
   SUSPENDED_FIXTURE_MAX_DEADLINE_MS,
   SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT,
   SUSPENDED_FIXTURE_STAGES,
   SUSPENDED_FIXTURE_SUFFIX_TEMPLATE,
+  SUSPENDED_FIXTURE_UNCERTAIN_EXIT,
   SUSPENDED_FIXTURE_VETOED_EXIT,
+  STAGES_CREATED_BEFORE_CLIENT,
+  STAGES_PRE_CREATE_AFTER_VOTE,
+  composeSuspendedFixtureConptyLaunch,
   composeSuspendedFixtureLaunch,
   observeGenuinePromiseRejection,
   runSuspendedFixture,
+  runSuspendedFixtureConpty,
   spliceSuspendedFixtureSource,
   suspendedFixtureArtifacts,
+  suspendedFixtureConptySuffixTemplate,
   suspendedFixtureVote,
+  type SuspendedFixtureConptyResult,
   type SuspendedFixtureLaunch,
   type SuspendedFixtureOptions,
   type SuspendedFixtureResult,
@@ -1139,6 +1164,8 @@ interface FixtureFakeContext {
   /** The native resume cutoff the fake reads back from the rendered source. */
   resumeEndQpc: number;
   count: number;
+  /** The CLIENT body the decision vote must be bound to (the profile's, set before `afterCreate`). */
+  client: string;
 }
 
 interface FixtureFakeStep {
@@ -1179,8 +1206,28 @@ function grantedTail(ctx: FixtureFakeContext, resumedAt = ctx.resumeEndQpc - 5_0
   ];
 }
 
+/** What the scripted fake says in each console mode (the detached defaults are the original fake's exact behaviour). */
+interface FixtureFakeProfile {
+  createEdge: string;
+  resumeEdge: string;
+  client: () => string;
+  /** The fake's own control refusal after CLIENT (decision EOF, mismatch, residual input). */
+  control: (stage: string) => string;
+  granted: (ctx: FixtureFakeContext) => string[];
+  vetoed: (ctx: FixtureFakeContext) => string[];
+}
+
+const DETACHED_FAKE: FixtureFakeProfile = {
+  createEdge: "CREATE",
+  resumeEdge: "RESUME",
+  client: () => FIXTURE_CLIENT,
+  control: (stage) => settledLine("refused", stage, 0, "terminated"),
+  granted: (ctx) => grantedTail(ctx),
+  vetoed: vetoedTail,
+};
+
 /** A scripted fake of the composed fixture helper; it never touches the filesystem or starts anything. */
-function fixtureFake(spec: WindowsJointLaunchFenceSpec, script: FixtureFakeScript = {}): FixtureFakeRun {
+function fixtureFake(spec: WindowsJointLaunchFenceSpec, script: FixtureFakeScript = {}, profile: FixtureFakeProfile = DETACHED_FAKE): FixtureFakeRun {
   const lines: string[] = [];
   let ended = false;
   let killed = false;
@@ -1203,7 +1250,7 @@ function fixtureFake(spec: WindowsJointLaunchFenceSpec, script: FixtureFakeScrip
     };
     (child as { kill: () => boolean }).kill = () => { killed = true; close(null, "SIGTERM"); return true; };
     (child as { unref: () => void }).unref = () => undefined;
-    const ctx: FixtureFakeContext = { nonce: "", heldBody: "", resumeEndQpc: 0, count };
+    const ctx: FixtureFakeContext = { nonce: "", heldBody: "", resumeEndQpc: 0, count, client: "" };
     const write = (bodies: string[]): void => {
       if (bodies.length > 0) stdout.write(bodies.map((body) => `PRG-WJF1 ${ctx.nonce} ${body}\n`).join(""));
     };
@@ -1235,18 +1282,19 @@ function fixtureFake(spec: WindowsJointLaunchFenceSpec, script: FixtureFakeScrip
         buffer = buffer.slice(newline + 1);
         lines.push(line);
         if (phase === "create") {
-          if (line !== suspendedFixtureVote("AUTH", "CREATE", ctx.nonce, ctx.heldBody)) {
+          if (line !== suspendedFixtureVote("AUTH", profile.createEdge, ctx.nonce, ctx.heldBody)) {
             write(["REFUSED auth-mismatch RELEASE=ok CODE=00000000"]);
             close(WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT, null);
             return;
           }
           phase = "decide";
-          step(script.afterCreate?.(ctx) ?? { lines: [FIXTURE_CLIENT] });
+          ctx.client = profile.client();
+          step(script.afterCreate?.(ctx) ?? { lines: [ctx.client] });
         } else if (phase === "decide" && decisionLine === undefined) {
           decisionLine = line;
         } else {
           phase = "done";
-          write([settledLine("refused", "fixture-residual", 0, "terminated")]);
+          write([profile.control("fixture-residual")]);
           close(SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT, null);
           return;
         }
@@ -1263,17 +1311,17 @@ function fixtureFake(spec: WindowsJointLaunchFenceSpec, script: FixtureFakeScrip
       }
       if (phase !== "decide") return;
       phase = "done";
-      const grant = suspendedFixtureVote("AUTH", "RESUME", ctx.nonce, FIXTURE_CLIENT);
-      const veto = suspendedFixtureVote("VETO", "RESUME", ctx.nonce, FIXTURE_CLIENT);
+      const grant = suspendedFixtureVote("AUTH", profile.resumeEdge, ctx.nonce, ctx.client);
+      const veto = suspendedFixtureVote("VETO", profile.resumeEdge, ctx.nonce, ctx.client);
       if (decisionLine !== grant && decisionLine !== veto) {
-        write([settledLine("refused", decisionLine === undefined ? "fixture-decide-eof" : "fixture-decide-mismatch", 0, "terminated")]);
+        write([profile.control(decisionLine === undefined ? "fixture-decide-eof" : "fixture-decide-mismatch")]);
         close(SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT, null);
         return;
       }
       const decision = decisionLine === grant ? "grant" : "veto";
       step(script.afterDecision?.(ctx, decision) ?? (decision === "grant"
-        ? { lines: grantedTail(ctx), exit: 0 }
-        : { lines: vetoedTail(ctx), exit: SUSPENDED_FIXTURE_VETOED_EXIT }));
+        ? { lines: profile.granted(ctx), exit: 0 }
+        : { lines: profile.vetoed(ctx), exit: SUSPENDED_FIXTURE_VETOED_EXIT }));
     });
     setImmediate(() => child.emit("spawn"));
     return child;
@@ -1426,6 +1474,47 @@ test("fixture composition: only a spec is re-planned canonically; structural pla
     const second = compose(spec, "fedcba9876543210");
     assert.ok(second.source.includes(`$st.Sha -ceq '${other.imageSha256}'`) && !second.source.includes(FIXTURE_ART.imageSha256));
   }
+});
+
+/** SHA-256 and length of the reviewed detached suffix template (f00f8ba), from its git blob: the ConPTY variant must not move it. */
+const DETACHED_SUFFIX_TEMPLATE_SHA256 = "ac28fed2d100e667157ad4238940e30f54b58bb3633cf16815d8dbf42f4b5c8c";
+const DETACHED_SUFFIX_TEMPLATE_LENGTH = 15_274;
+
+test("fixture composition: the detached suffix and its rendering stay pinned to the reviewed bytes; no ConPTY text reaches it", () => {
+  assert.equal(SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.length, DETACHED_SUFFIX_TEMPLATE_LENGTH);
+  assert.equal(createHash("sha256").update(SUSPENDED_FIXTURE_SUFFIX_TEMPLATE, "ascii").digest("hex"), DETACHED_SUFFIX_TEMPLATE_SHA256);
+  const spec = fixtureSpec();
+  const plan = planWindowsJointLaunchFence(spec)!;
+  const nonce = "d".repeat(32);
+  const base = buildWindowsJointLaunchFenceLaunch(PS_PATH, plan, 9_000, nonce, undefined, 123_456.5);
+  // The old rendering, re-derived independently: the pinned template with the old fixed values, spliced onto the unchanged production render.
+  const values: Record<string, string> = {
+    CLEANUP_MS: "4000",
+    TERM_CODE: String(WINDOWS_JOINT_LAUNCH_FENCE_FAIL_BASE + 32),
+    IMG_LEN: String(FIXTURE_ART.image.length),
+    IMG_SHA: FIXTURE_ART.imageSha256,
+    OUT_LEN: String(FIXTURE_ART.stdout.length),
+    OUT_SHA: FIXTURE_ART.stdoutSha256,
+    CREATE_EDGE: "CREATE",
+    RESUME_EDGE: "RESUME",
+  };
+  const oldSuffix = SUSPENDED_FIXTURE_SUFFIX_TEMPLATE.replace(/__([A-Z0-9_]+)__/gu, (match, key: string) => {
+    const value = values[key];
+    if (value === undefined) throw new Error(`unexpected placeholder ${match}`);
+    return value;
+  }).trim();
+  const launch = composeSuspendedFixtureLaunch(PS_PATH, spec, 9_000, nonce, 123_456.5, FIXTURE_SENTINEL);
+  assert.equal(launch.source, spliceSuspendedFixtureSource(base.source, oldSuffix), "byte-identical to the old detached rendering");
+  assert.equal(launch.baseSource, base.source);
+  const suffix = launch.source.slice(base.source.indexOf("\nJfAwait 'RECHECK' $Line\n"));
+  for (const text of ["CreatePseudoConsole", "ClosePseudoConsole", "0x20016", "CONSOLE", "PTY=", "CREATE-PTY", "RESUME-PTY", "JxPtyDown", "JxSentinel"]) {
+    assert.equal(suffix.includes(text), false, text);
+  }
+  // The ConPTY render of the same inputs differs only after the shared prefix.
+  const conpty = composeSuspendedFixtureConptyLaunch(PS_PATH, spec, 9_000, nonce, 123_456.5, FIXTURE_SENTINEL);
+  assert.notEqual(conpty.source, launch.source);
+  assert.equal(conpty.baseSource, launch.baseSource);
+  assert.deepEqual(composeSuspendedFixtureLaunch(PS_PATH, spec, 9_000, nonce, 123_456.5, FIXTURE_SENTINEL), launch, "rendering the ConPTY variant leaves the detached one unchanged");
 });
 
 test("fixture stages: every literal the suffix can refuse or settle with is in the closed vocabulary", () => {
@@ -1764,6 +1853,430 @@ test("fixture supervisor: one closed pre-create refusal after the vote is not-cr
   });
 });
 
+/* --------------------- test-only fixture, inbox-ConPTY variant: the same held set across one pseudoconsole create */
+
+const PTY_SENTINEL_TEXT = `prg-wjf-sentinel ${FIXTURE_SENTINEL}`;
+const PTY_SENTINEL_SHA = createHash("sha256").update(PTY_SENTINEL_TEXT, "ascii").digest("hex");
+/** A helper-style stamp on the shared QPC clock, taken when the fake emits the record. */
+const qpcStamp = (offsetMs = 0): string => (Number(process.hrtime.bigint()) / 1e6 + offsetMs).toFixed(3);
+
+function ptySettledLine(kind: string, stage: string, resumed: 0 | 1, child: string, job = "empty", check = "skipped", release = "ok", pty = "closed", sentinel = "0"): string {
+  return `${settledLine(kind, stage, resumed, child, job, check, release)} PTY=${pty} SENTINEL=${sentinel}`;
+}
+
+const ptyClient = (offsetMs = 0): string => `CLIENT PID=4321 CT=133000000000000000 SUSPEND=1 JOB=1 TOTAL=1 CONSOLE=pty T=${qpcStamp(offsetMs)}`;
+const ptyResumed = (offsetMs = 0): string => `RESUMED PID=4321 CT=133000000000000000 PREV=1 COUNT=1 T=${qpcStamp(offsetMs)}`;
+const ptyExited = (offsetMs = 0): string => `EXITED CODE=0 JOB=empty TOTAL=1 T=${qpcStamp(offsetMs)}`;
+const ptyConsole = (out = PTY_SENTINEL_SHA, bytes = 212, offsetMs = 0): string =>
+  `CONSOLE CLOSED=1 EOF=1 BYTES=${bytes} DA=1 SENTINEL=1 OUT=${out} CLOSEMS=12.5 T=${qpcStamp(offsetMs)}`;
+const ptyChecked = (ctx: FixtureFakeContext): string => ctx.heldBody.replace(/^HELD /u, "CHECKED ");
+
+/** The exact ConPTY grant tail; stamps are taken in emission order on the real clock. */
+function ptyGrantedTail(ctx: FixtureFakeContext): string[] {
+  return [ptyResumed(), ptyExited(), ptyConsole(), ptyChecked(ctx), `RELEASED N=${ctx.count}`];
+}
+
+const CONPTY_FAKE: FixtureFakeProfile = {
+  createEdge: "CREATE-PTY",
+  resumeEdge: "RESUME-PTY",
+  client: () => ptyClient(),
+  control: (stage) => ptySettledLine("refused", stage, 0, "terminated"),
+  granted: ptyGrantedTail,
+  vetoed: (ctx) => [ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "terminated", "empty", "ok")],
+};
+
+const ptyFake = (spec: WindowsJointLaunchFenceSpec, script: FixtureFakeScript = {}): FixtureFakeRun => fixtureFake(spec, script, CONPTY_FAKE);
+
+test("conpty composition: the same canonical plan and sealed prefix; one pseudoconsole create with only the job and HPCON attributes, no inheritance, no detached flags", () => {
+  const spec = fixtureSpec();
+  const plan = planWindowsJointLaunchFence(spec)!;
+  const nonce = "e".repeat(32);
+  const launch = composeSuspendedFixtureConptyLaunch(PS_PATH, spec, 9_000, nonce, 123_456.5, FIXTURE_SENTINEL);
+  const base = buildWindowsJointLaunchFenceLaunch(PS_PATH, plan, 9_000, nonce, undefined, 123_456.5);
+  assert.equal(launch.baseSource, base.source, "composed from the unchanged production render");
+  const boundary = "\nJfAwait 'RECHECK' $Line\n";
+  const prefix = base.source.slice(0, base.source.indexOf(boundary));
+  assert.ok(launch.source.startsWith(`${prefix}\n`), "the sealed held prefix is kept byte-for-byte");
+  assert.deepEqual(launch.args.slice(0, 4), base.args.slice(0, 4));
+  assert.equal(launch.file, base.file);
+  assert.equal(launch.cwd, base.cwd);
+  const sha = createHash("sha256").update(launch.source, "ascii").digest("hex");
+  const bootstrap = Buffer.from(launch.args[4]!, "base64").toString("utf16le");
+  assert.ok(bootstrap.includes(`if($BootLen -ne ${launch.source.length}){JfBootFail 55}`) && bootstrap.includes(`-cne '${sha}'){JfBootFail 57}`));
+  assert.deepEqual(launch.startupFrame, Buffer.concat([Buffer.from(`PRG-WJF1 ${String(launch.source.length).padStart(8, "0")}\n`, "ascii"), Buffer.from(launch.source, "ascii")]));
+  // The same pre-render refusals as the detached composer: caller plans, forged pins, wrong sizes, bad sentinels.
+  const compose = (input: unknown, sentinel: string = FIXTURE_SENTINEL): SuspendedFixtureLaunch =>
+    composeSuspendedFixtureConptyLaunch(PS_PATH, input as WindowsJointLaunchFenceSpec, 9_000, nonce, 123_456.5, sentinel);
+  assert.throws(() => compose(plan), /^Error: plan$/u);
+  assert.throws(() => compose({ ...spec, image: { ...spec.image, dev: "'+(evil)+'" } }), /^Error: plan$/u);
+  assert.throws(() => compose({ ...spec, image: { ...spec.image, size: String(FIXTURE_ART.image.length + 1) } }), /^Error: image size$/u);
+  assert.throws(() => compose(spec, "'+(evil)+'"), /sentinel/u);
+  assert.throws(() => compose(spec, FIXTURE_ART.image as never), /sentinel/u);
+  assert.deepEqual(compose(JSON.parse(JSON.stringify(spec))), launch, "deterministic from the spec alone");
+
+  const template = suspendedFixtureConptySuffixTemplate();
+  assert.equal(template, suspendedFixtureConptySuffixTemplate(), "derived once, deterministically");
+  assert.deepEqual(template.match(/\$(?:k|a|t|z)=/giu), null, "no suffix local shadows the prefix's interop types or zero handle");
+  assert.ok(/^[\t\n -~]+$/u.test(template) && !template.includes("${") && !template.includes("`"));
+  const suffix = launch.source.slice(prefix.length);
+  const count = (needle: string): number => suffix.split(needle).length - 1;
+  const order = (a: string, b: string): void => assert.ok(suffix.indexOf(a) >= 0 && suffix.indexOf(a) < suffix.indexOf(b), `${a} < ${b}`);
+  // Edges and records are mode-bound.
+  assert.equal(count("JfAwait 'CREATE-PTY' $Line"), 1);
+  assert.equal(suffix.includes("JfAwait 'CREATE' $Line"), false);
+  assert.ok(suffix.includes("$grant='AUTH RESUME-PTY '+(JfSha ('RESUME-PTY'+"));
+  assert.ok(suffix.includes("$JxClient='CLIENT PID='+$JxS.Pid+' CT='+$JxS.Ct+' SUSPEND=1 JOB=1 TOTAL=1 CONSOLE=pty T='+$JxS.Tc"));
+  // Exactly one create: explicit canonical image, fixed command line, bInheritHandles FALSE,
+  // CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT (no DETACHED_PROCESS, no CREATE_NO_WINDOW).
+  assert.equal(count("$JX::CreateProcessW("), 1);
+  assert.ok(suffix.includes("$JxMade=$JX::CreateProcessW((JfW $JxImg),(JfW $JxCmd),$Z,$Z,$false,0x00080404,$JxEnv,$null,$JxSi,$JxPi)"));
+  assert.equal(0x00080404 & 0x00000008, 0, "no DETACHED_PROCESS");
+  assert.equal(0x00080404 & 0x08000000, 0, "no CREATE_NO_WINDOW");
+  assert.equal(0x00080404, 0x00000004 | 0x00000400 | 0x00080000);
+  assert.ok(suffix.includes("$JxCmd='\"'+$JxImg+'\" --version'"));
+  // STARTF_USESTDHANDLES with null standard handles; the attribute list is exactly the job and the HPCON.
+  assert.ok(suffix.includes("[BitConverter]::GetBytes([int]0x100).CopyTo($JxSi,60);[BitConverter]::GetBytes($JxAl.ToInt64()).CopyTo($JxSi,104)"));
+  assert.equal(suffix.includes("CopyTo($JxSi,80)") || suffix.includes("CopyTo($JxSi,88)") || suffix.includes("CopyTo($JxSi,96)"), false, "no standard handle is passed");
+  assert.ok(suffix.includes("InitializeProcThreadAttributeList($al,2,0,$sz)"), "two attributes");
+  assert.ok(suffix.includes("[IntPtr]0x2000D,$jl,[IntPtr]8") && suffix.includes("[IntPtr]0x20016,$pc,[IntPtr]8"));
+  // The initialized list is registered at once and deleted by one routine on every path: after the create attempt,
+  // and before any native memory is freed on a refusal between JxAttr and the create.
+  assert.equal(count("$JX::DeleteProcThreadAttributeList("), 1);
+  assert.ok(suffix.includes("InitializeProcThreadAttributeList($al,2,0,$sz)){return $Z};$JxS.Attr=$al"));
+  assert.ok(suffix.includes("function JxDeleteAttr{if($null -ne $JxS -and $null -ne $JxS.Attr -and $JxS.Attr -ne $Z){$al=$JxS.Attr;$JxS.Attr=$Z;try{$JX::DeleteProcThreadAttributeList($al)}catch{$script:CloseFailed=$true}}}"));
+  assert.ok(suffix.includes("function JxFree{JxDeleteAttr;foreach"));
+  assert.ok(suffix.includes("\nJxDeleteAttr\nif(-not $JxMade)"));
+  assert.ok(suffix.includes("Pc=$Z;Attr=$Z;Qr=$Z"));
+  for (const absent of ["0x20002", "0x0008040C", "$JX::SetHandleInformation(", "JxAttr $JxS.Wr", "$JxS.Wr.ToInt64()", "JxClose $JxS.Wr", "$JxOut=JxDrain", "fixture-stdout"]) {
+    assert.equal(suffix.includes(absent), false, absent);
+  }
+  assert.ok(suffix.includes("[BitConverter]::ToUInt32($JxLimR,16) -eq 0x2000"), "KILL_ON_JOB_CLOSE read back");
+  // The inbox pseudoconsole: one create (build 17763+), console-side ends closed and checked, closed only on the background thunk.
+  assert.equal(count("$JX::CreatePseudoConsole("), 1);
+  assert.ok(suffix.includes(`$JX::CreatePseudoConsole((${SUSPENDED_FIXTURE_CONPTY_ROWS} -shl 16) -bor ${SUSPENDED_FIXTURE_CONPTY_COLS},$JxS.Qr,$JxS.Ow,0,$JxHpc)`));
+  assert.ok(suffix.includes("[Environment]::OSVersion.Version.Build -lt 17763){JfRefuse 'fixture-pty'}"));
+  assert.ok(suffix.includes("$JxQc=JxClose $JxS.Qr;$JxS.Qr=$Z;$JxOc=JxClose $JxS.Ow;$JxS.Ow=$Z"));
+  assert.ok(suffix.includes("if(-not ($JxQc -and $JxOc)){JfRefuse 'fixture-pty'}"));
+  assert.equal(count("ClosePseudoConsole"), 2, "one interop definition and one emitted thunk; never called on the main thread");
+  assert.equal(count("$JX::ClosePseudoConsole("), 0);
+  assert.ok(suffix.includes("$th.Start([object]$JxS.Pc);$JxS.Pc=$Z"));
+  // Order: pseudoconsole, attribute list, full recheck, maybe-created, create; the same grant chain; then exit, console, sentinel, recheck.
+  order("$JX::CreatePseudoConsole(", "$JxAl=JxAttr $JxS.Pc");
+  order("$JxAl=JxAttr $JxS.Pc", "$JxR1=JxRecheckAll");
+  assert.ok(suffix.includes("$JxR1=JxRecheckAll\nJfDeadline\nif((JfNowMs) -ge $JxRunEnd){JfRefuse 'fixture-create-deadline'}\n$JxS.Maybe=$true\n$JxMade=$JX::CreateProcessW("),
+    "the full recheck, the deadline, and maybe-created immediately precede the single create");
+  order("$JxDecision=JxDecide $JxClient", "$JxR2=JxRecheckAll");
+  order("$JxR2=JxRecheckAll", "$JxA2=JxAdmit");
+  order("$JxA2=JxAdmit", "$JX::ResumeThread($JxS.T)");
+  assert.equal(count("$JX::ResumeThread("), 1, "exactly one resume call site");
+  order("$JX::ResumeThread($JxS.T)", "if(-not (JxExitWait $JxExitEnd)){JfRefuse 'fixture-exit-timeout'}");
+  order("if(-not (JxExitWait $JxExitEnd))", "if($JxJ.Total -ne 1)");
+  order("if($JxJ.Total -ne 1)", "JfLine ('EXITED CODE=0 JOB=empty TOTAL=1 T='");
+  order("JfLine ('EXITED CODE=0 JOB=empty TOTAL=1 T='", "if((JxPtyDown) -cne 'closed'){JfRefuse 'fixture-console'}");
+  order("if((JxPtyDown) -cne 'closed'){JfRefuse 'fixture-console'}", "$JxSeen=JxSentinel;if($JxSeen -cne '1'){JfRefuse 'fixture-sentinel'}");
+  order("$JxSeen=JxSentinel;if($JxSeen -cne '1'){JfRefuse 'fixture-sentinel'}", "JfLine ('CONSOLE CLOSED=1 EOF=1 BYTES='");
+  order("JfLine ('CONSOLE CLOSED=1 EOF=1 BYTES='", "foreach($h in @($JxS.T,$JxS.P,$JxS.Job))");
+  order("foreach($h in @($JxS.T,$JxS.P,$JxS.Job))", "if($JxCh.Count -ne 0){JfRefuse 'fixture-child-close'}");
+  order("if($JxCh.Count -ne 0){JfRefuse 'fixture-child-close'}", "$JxR3=JxRecheckAll");
+  order("$JxR3=JxRecheckAll", "if(-not (JfRelease)){JfRefuse 'release'}");
+  // The close is concurrent with the drain, bounded, and requires the close to return AND EOF; a pending read end is never closed.
+  const down = suffix.slice(suffix.indexOf("function JxPtyDown{"), suffix.indexOf("function JxSentinel{"));
+  assert.ok(down.includes(`$end=[Math]::Min((JfNowMs)+${SUSPENDED_FIXTURE_CONPTY_CLOSE_MS},$CutoffMs-1000.0)`));
+  assert.ok(down.includes("while($true){JxPump;if(-not $joined -and $th.Join(0))"));
+  assert.ok(down.includes("if(-not $ok -or -not $joined -or -not $st.Eof -or $st.Failed -or (JfNowMs) -ge $end){$ok=$false}"));
+  assert.ok(down.includes("elseif($JxS.Or -ne $Z){[void]$JxCh.Remove($JxS.Or);$script:CloseFailed=$true;$ok=$false}"));
+  // Every settlement closes the console after the job is empty and before any owned handle; a failed close is never settled.
+  const teardown = suffix.slice(suffix.indexOf("function JxTeardown{"), suffix.indexOf("function JxSettle("));
+  // After a known create the teardown re-proves the one-member lifetime, not only an empty job.
+  assert.ok(teardown.includes("$jr=JxEmpty $end;if($null -ne $jr -and (-not $JxS.Created -or $jr.Total -eq 1)){$job='empty'}else{$job='unknown';$ok=$false}"));
+  assert.equal(teardown.includes("if($null -ne (JxEmpty $end)){$job='empty'}"), false);
+  const inTeardown = (a: string, b: string): void => assert.ok(teardown.indexOf(a) >= 0 && teardown.indexOf(a) < teardown.indexOf(b), `teardown: ${a} < ${b}`);
+  inTeardown("TerminateJobObject($JxS.Job,$JxTerm)", "JxEmpty $end");
+  inTeardown("JxEmpty $end", "if((JxPtyDown) -ceq 'failed'){$ok=$false}");
+  inTeardown("if((JxPtyDown) -ceq 'failed'){$ok=$false}", "foreach($h in @($JxCh.ToArray())){if(-not (JxClose $h)){$ok=$false}}");
+  assert.ok(suffix.includes("if($JxS.Maybe -or $JxS.Created){JxSettle 'refused' $stage}\nif((JxPtyDown) -ceq 'failed'){$JxS.Maybe=$true;JxSettle 'uncertain' $stage}"),
+    "a pre-create refusal with an unproven console close is uncertain, never REFUSED");
+  assert.ok(suffix.includes("$JxSeen=JxSentinel;if(-not $JxS.ResumeAttempted -and $JxSeen -cne '0'){$kind='uncertain'}"));
+  assert.ok(suffix.includes("' CODE='+$script:Code+' PTY='+$JxS.PtyRes+' SENTINEL='+$JxSeen)"));
+  // The only console input is the fixed DA1 reply, bounded, never while stopping or closing.
+  assert.equal(count("$JxS.PtyIn.Write("), 1);
+  assert.ok(suffix.includes("$JxS.PtyIn.Write($JxDaReply,0,$JxDaReply.Length)"));
+  assert.ok(suffix.includes("$JxDaReply=[Text.Encoding]::ASCII.GetBytes([string][char]27+'[?1;2c')"));
+  assert.ok(suffix.includes(`while($JxS.Da -lt $da -and $JxS.Da -lt ${SUSPENDED_FIXTURE_CONPTY_MAX_DA})`));
+  assert.ok(suffix.includes("if($JxS.Stopping -or $JxS.Closing -or $null -eq $JxS.PtyIn){continue}"));
+  // VT handling on the closed, bounded transcript: inert escapes removed, every other escape breaks the printable run;
+  // exact sentinel occurrence inside one run; any leftover escape is unprovable (behaviour: the conpty sentinel test).
+  assert.ok(suffix.includes(`if($st.Bytes -gt ${SUSPENDED_FIXTURE_CONPTY_MAX_BYTES}){$st.Over=$true;continue}`));
+  // Strict UTF-8: a malformed sequence, or a truncated one left in the decoder at EOF, makes the transcript unknown
+  // while the pipe keeps draining for cleanup (grant and veto alike).
+  assert.ok(suffix.includes("BadUtf8=$false;Bytes=0;Dec=[Text.UTF8Encoding]::new($false,$true).GetDecoder()"));
+  assert.equal(suffix.includes("[Text.UTF8Encoding]::new($false,$false)"), false);
+  assert.ok(suffix.includes("$st.Dec.GetChars($st.Buf,0,0,$st.Chars,0,$true)}catch{$st.BadUtf8=$true}};$st.Eof=$true"));
+  assert.ok(suffix.includes("if($st.BadUtf8){continue};try{$c=$st.Dec.GetChars($st.Buf,0,$n,$st.Chars,0);[void]$st.Text.Append($st.Chars,0,$c)}catch{$st.BadUtf8=$true;continue}"));
+  assert.ok(suffix.includes("if($JxS.PtyRes -cne 'closed' -or $null -eq $st -or $st.Over -or $st.BadUtf8){return 'x'}"));
+  // One stripping pass over the original transcript; the replacement text is never scanned again.
+  assert.equal(count("[regex]::Replace("), 1);
+  assert.ok(suffix.includes("$vis=[regex]::Replace($st.Text.ToString(),'"));
+  assert.ok(suffix.includes("',[Text.RegularExpressions.MatchEvaluator]{param($vm)if($vm.Groups['i'].Success){''}else{[string][char]10}})"));
+  assert.equal(suffix.includes("[regex]::Replace($vis"), false, "no second pass over replaced text");
+  assert.ok(suffix.includes(String.raw`if([regex]::IsMatch($vis,'[\x0e\x0f\x1b\x80-\x9f]')){return 'x'}`));
+  assert.ok(suffix.includes(`'(?<![0-9A-Za-z-])${PTY_SENTINEL_TEXT}(?![0-9A-Za-z\\x08])'`));
+  assert.ok(suffix.includes(`OUT='+(JfSha '${PTY_SENTINEL_TEXT}')+'`));
+  assert.ok(suffix.includes(`$st.F.S -ceq '${FIXTURE_ART.image.length}' -and $st.Sha -ceq '${FIXTURE_ART.imageSha256}'`));
+  // Nothing is reopened by path or PID; no other process, handle, write, or loader API.
+  assert.equal(launch.source.split("CreateFileW(").length - 1, 1);
+  for (const forbidden of [
+    "OpenProcess", "OpenThread", "DuplicateHandle", "ShellExecute", "WinExec", "Start-Process", "Invoke-Expression", "Add-Type",
+    "WriteFile", "DeleteFile", "MoveFile", "SetSecurityInfo", "SetFileInformationByHandle", "LoadLibrary", "-EncodedCommand", "conpty.dll", "OpenConsole",
+  ]) {
+    assert.equal(suffix.includes(forbidden), false, forbidden);
+  }
+});
+
+test("conpty sentinel: the shipped patterns count the exact text only inside one printable run; a cursor move, reposition, overwrite, or leftover escape never yields a proof", () => {
+  const launch = composeSuspendedFixtureConptyLaunch(PS_PATH, fixtureSpec(), 9_000, "e".repeat(32), 123_456.5, FIXTURE_SENTINEL);
+  // The one shipped pass: the combined pattern over the ORIGINAL transcript and its exact evaluator (inert branch `i`
+  // becomes empty, every other match a line feed).
+  const evaluator = "[Text.RegularExpressions.MatchEvaluator]{param($vm)if($vm.Groups['i'].Success){''}else{[string][char]10}}";
+  const stripAt = launch.source.indexOf("$vis=[regex]::Replace($st.Text.ToString(),'");
+  const stripEnd = launch.source.indexOf(`',${evaluator})\n`, stripAt);
+  assert.ok(stripAt >= 0 && stripEnd > stripAt, "the single stripping pass and its evaluator are in the composed source");
+  const strip = launch.source.slice(stripAt + "$vis=[regex]::Replace($st.Text.ToString(),'".length, stripEnd);
+  assert.equal(strip.includes("'"), false);
+  assert.equal(launch.source.split("[regex]::Replace(").length - 1, 1, "no second pass reparses replacement text");
+  const exact = /\$hit=\[regex\]::Matches\(\$vis,'([^']+)'\)\.Count/u.exec(launch.source)?.[1];
+  const unknown = /if\(\[regex\]::IsMatch\(\$vis,'([^']+)'\)\)\{return 'x'\}/u.exec(launch.source)?.[1];
+  assert.ok(exact !== undefined && unknown !== undefined, "the counting and unknown patterns are in the composed source");
+  assert.equal(strip, "(?<i>" + String.raw`\x1b\[[0-9;:]*m|\x1b\[\?25[hl]|\x1b\][^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\)|\x1b[=>]` + ")|(?:"
+    + String.raw`\x1b\[[0-?]*[ -/]*[@-~]|\x1b[78DEHMc]` + ")", "closed inert branch (text-only OSC payload, exact BEL or ESC \\ end), then the boundary branch");
+  assert.equal(exact, `(?<![0-9A-Za-z-])${PTY_SENTINEL_TEXT}(?![0-9A-Za-z\\x08])`);
+  assert.equal(unknown, String.raw`[\x0e\x0f\x1b\x80-\x9f]`);
+  assert.equal(strip.includes("\\x1b[()]"), false, "charset designation is never stripped as inert");
+  // JxSentinel's counting over the exact shipped patterns and evaluator (the .NET and ECMAScript syntax they use coincide:
+  // ordered alternation, leftmost match, one left-to-right pass whose replacements are never rescanned).
+  const count = (transcript: string): string => {
+    const vis = transcript.replace(new RegExp(strip, "g"), (...args: unknown[]) => {
+      const groups = args[args.length - 1] as Record<string, string | undefined>;
+      return groups.i !== undefined ? "" : "\n";
+    });
+    if (new RegExp(unknown!).test(vis)) return "x";
+    const all = vis.match(/prg-wjf-sentinel/g)?.length ?? 0;
+    const hit = vis.match(new RegExp(exact!, "g"))?.length ?? 0;
+    return all !== hit || hit > 9 ? "x" : String(hit);
+  };
+  const E = "\x1b";
+  const head = "prg-wjf-sentinel";
+  const nonce = FIXTURE_SENTINEL;
+  const cases: Array<[string, string, string]> = [
+    ["plain line", `${PTY_SENTINEL_TEXT}\r\n`, "1"],
+    ["conhost-style framing around the line", `${E}[?25l${E}[2J${E}[m${E}[H${E}]0;C:\\fixture.exe\x07${PTY_SENTINEL_TEXT}\r\n${E}[?25h`, "1"],
+    ["SGR inside the run", `prg-wjf-${E}[1msentinel ${nonce}${E}[0m\r\n`, "1"],
+    ["no output", "\r\n", "0"],
+    ["two copies", `${PTY_SENTINEL_TEXT}\r\n${PTY_SENTINEL_TEXT}\r\n`, "2"],
+    ["cursor forward between the prefix and the nonce", `${head} ${E}[1C${nonce}\r\n`, "x"],
+    ["cursor forward in place of the space", `${head}${E}[1C${nonce}\r\n`, "x"],
+    ["absolute reposition before the nonce", `${head} ${E}[1;18H${nonce}\r\n`, "x"],
+    ["cursor save and restore inside the nonce", `${head} ${nonce.slice(0, 4)}${E}7${nonce.slice(4)}\r\n`, "x"],
+    ["character erase inside the nonce", `${head} ${nonce.slice(0, 4)}${E}[1X${nonce.slice(4)}\r\n`, "x"],
+    ["screen switch between the prefix and the nonce", `${head} ${E}[?1049h${nonce}\r\n`, "x"],
+    ["carriage return inside the run", `${head} \r${nonce}\r\n`, "x"],
+    ["backspace right after the text", `${PTY_SENTINEL_TEXT}\x080\r\n`, "x"],
+    ["a longer token", `${PTY_SENTINEL_TEXT}0\r\n`, "x"],
+    ["unterminated OSC", `${E}]0;title${PTY_SENTINEL_TEXT}\r\n`, "x"],
+    ["8-bit CSI", `\x9b1C${PTY_SENTINEL_TEXT}\r\n`, "x"],
+    ["DEC graphics changes the sentinel glyphs", `${E}(0${PTY_SENTINEL_TEXT}${E}(B\r\n`, "x"],
+    ["G1 designation", `${E})0${PTY_SENTINEL_TEXT}\r\n`, "x"],
+    ["unsupported charset shift", `\x0e${PTY_SENTINEL_TEXT}\x0f\r\n`, "x"],
+    ["sentinel in an unsupported 8-bit OSC", `\x9d0;${PTY_SENTINEL_TEXT}\x9c`, "x"],
+    ["OSC ended by ESC backslash", `${E}]0;C:\\fixture.exe${E}\\${PTY_SENTINEL_TEXT}\r\n`, "1"],
+    ["OSC with non-ASCII title text", `${E}]0;C:\\fixtur\u00e9.exe\x07${PTY_SENTINEL_TEXT}\r\n`, "1"],
+    ["U+009C inside an OSC may end it before the sentinel", `${E}]0;t\x9c${PTY_SENTINEL_TEXT}\x07\r\n`, "x"],
+    ["U+009C inside an OSC (veto: never a zero)", `${E}]0;t\x9c${PTY_SENTINEL_TEXT}\x07`, "x"],
+    ["OSC cancelled by CAN prints the sentinel", `${E}]0;title\x18${PTY_SENTINEL_TEXT}\x07\r\n`, "x"],
+    ["OSC cancelled by SUB prints the sentinel", `${E}]0;title\x1a${PTY_SENTINEL_TEXT}${E}\\\r\n`, "x"],
+    ["C0 inside an otherwise empty OSC", `${E}]0;\r\n\x07\r\n`, "x"],
+    ["DEL inside an OSC", `${E}]0;t\x7f\x07${PTY_SENTINEL_TEXT}\r\n`, "x"],
+    ["embedded SGR in a malformed CSI never forms a cursor move", `${E}[1${E}[mC${PTY_SENTINEL_TEXT}\r\n`, "x"],
+    ["removing an SGR never joins a lone ESC into a CSI", `${E}${E}[m[1C${PTY_SENTINEL_TEXT}\r\n`, "x"],
+    ["removing an OSC never joins a lone ESC into a CSI", `${E}${E}]0;t\x07[1C${PTY_SENTINEL_TEXT}\r\n`, "x"],
+  ];
+  for (const [label, transcript, expected] of cases) assert.equal(count(transcript), expected, label);
+});
+
+test("conpty stages: every literal the derived suffix can refuse or settle with is in the closed ConPTY vocabulary; the detached vocabulary is unchanged", () => {
+  const template = suspendedFixtureConptySuffixTemplate();
+  const known = [...WINDOWS_JOINT_LAUNCH_FENCE_HELPER_STAGES, ...SUSPENDED_FIXTURE_STAGES, ...SUSPENDED_FIXTURE_CONPTY_STAGES] as readonly string[];
+  const literals = [
+    ...[...template.matchAll(/JfRefuse '([a-z-]+)'/gu)].map((match) => match[1]!),
+    ...[...template.matchAll(/JxSettle '[a-z]+' '([a-z-]+)'/gu)].map((match) => match[1]!),
+  ];
+  for (const literal of literals) assert.ok(known.includes(literal), literal);
+  for (const stage of SUSPENDED_FIXTURE_CONPTY_STAGES) {
+    assert.ok(literals.includes(stage), `${stage} is emitted`);
+    assert.equal((SUSPENDED_FIXTURE_STAGES as readonly string[]).includes(stage), false, `${stage} stays out of the detached vocabulary`);
+  }
+  assert.equal(literals.includes("fixture-stdout"), false, "no stdout pipe stage in the ConPTY suffix");
+  assert.deepEqual(CONPTY_STAGES_PRE_CREATE_AFTER_VOTE, [...STAGES_PRE_CREATE_AFTER_VOTE, "fixture-pty"]);
+  assert.equal(CONPTY_STAGES_CREATED_BEFORE_CLIENT.includes("fixture-pipe"), false);
+  assert.ok(STAGES_CREATED_BEFORE_CLIENT.includes("fixture-pipe"), "detached keeps its post-create pipe close stage");
+});
+
+test("conpty requests refuse before any spawn", async () => {
+  const spec = fixtureSpec();
+  const probe = { platform: "win32" as const, spawn: noSpawn(), helperHost: FAKE_HOST };
+  const notStarted = { status: "not-created", reason: "invalid-request", helper: "not-started" };
+  assert.deepEqual(await runSuspendedFixtureConpty(spec, fixtureOptions(), { ...probe, platform: "linux" }), { ...notStarted, reason: "unsupported-platform" });
+  assert.deepEqual(await runSuspendedFixtureConpty(spec, { ...fixtureOptions(), sentinel: "nope" }, probe), notStarted);
+  assert.deepEqual(await runSuspendedFixtureConpty(spec, { ...fixtureOptions(), deadlineMs: SUSPENDED_FIXTURE_MAX_DEADLINE_MS + 1 }, probe), notStarted);
+  assert.deepEqual(await runSuspendedFixtureConpty(portableSpec() as WindowsJointLaunchFenceSpec, fixtureOptions(), probe), notStarted);
+  assert.deepEqual(await runSuspendedFixtureConpty(spec, { ...fixtureOptions(), extra: 1 } as never, probe), notStarted);
+});
+
+test("conpty supervisor: classified hold, one CREATE-PTY vote, one synchronous grant over the admitted child, exact exit, closed console with the sentinel once, rechecked and released", async () => {
+  const spec = fixtureSpec();
+  const run = ptyFake(spec);
+  const views: SuspendedFixtureView[] = [];
+  const result = await runSuspendedFixtureConpty(spec, fixtureOptions((view) => { views.push(view); return true; }), fixtureProbe(run));
+  assert.equal(result.status, "exited", JSON.stringify(result));
+  if (result.status !== "exited") return;
+  assert.equal(views.length, 1);
+  assert.deepEqual(views[0]!.client, { pid: "4321", creation: "133000000000000000" });
+  assert.equal(run.lines.length, 2);
+  assert.match(run.lines[0]!, /^AUTH CREATE-PTY [0-9a-f]{64}$/u);
+  assert.match(run.lines[1]!, /^AUTH RESUME-PTY [0-9a-f]{64}$/u);
+  assert.equal(run.ended(), true);
+  assert.equal(result.sentinelSha256, PTY_SENTINEL_SHA);
+  assert.deepEqual(result.console, { bytes: 212, daAnswered: 1, closeMs: 12.5 });
+  assert.equal(result.objects.find((object) => object.role === "image")!.sha256, FIXTURE_ART.imageSha256);
+  for (const key of ["heldMs", "createMs", "decideMs", "resumeMs", "exitMs", "consoleMs", "closeMs", "settleMs", "totalMs"] as const) {
+    assert.equal(typeof result.timings[key], "number", key);
+  }
+  assert.ok(result.timings.createMs >= -1 && result.timings.exitMs! >= 0 && result.timings.consoleMs! >= 0);
+  // The detached runner never accepts the ConPTY transcript, and the ConPTY runner never accepts the detached one.
+  const crossDetached = await runSuspendedFixture(spec, fixtureOptions(), fixtureProbe(ptyFake(spec)));
+  assert.equal(crossDetached.status, "not-created", "a detached CREATE vote is refused by a CREATE-PTY helper before anything exists");
+  const crossConpty = await runSuspendedFixtureConpty(spec, fixtureOptions(), fixtureProbe(fixtureFake(spec)));
+  assert.equal(crossConpty.status, "not-created", "a CREATE-PTY vote is refused by a detached helper before anything exists");
+});
+
+test("conpty supervisor: a false, throwing, asynchronous, or late owner decision vetoes; only the exact closed-console, sentinel-free veto receipt is accepted", async () => {
+  const spec = fixtureSpec();
+  for (const decide of [() => false, () => { throw new Error("no"); }, () => Promise.resolve(true) as never, () => Promise.reject(new Error("rejected")) as never, () => 1 as never]) {
+    const run = ptyFake(spec);
+    const result = await runSuspendedFixtureConpty(spec, fixtureOptions(decide), fixtureProbe(run));
+    assert.equal(result.status, "vetoed", JSON.stringify(result));
+    if (result.status !== "vetoed") continue;
+    assert.deepEqual(result.client, { pid: "4321", creation: "133000000000000000" });
+    assert.equal(typeof result.timings.settleMs, "number");
+    assert.equal(result.timings.resumeMs, undefined, "no resume edge on a veto");
+    assert.match(run.lines[1]!, /^VETO RESUME-PTY [0-9a-f]{64}$/u);
+    assert.equal(run.lines.some((line) => line.startsWith("AUTH RESUME")), false);
+    assert.equal(run.ended(), true);
+  }
+  // A literal true after the resume cutoff is sealed as a veto.
+  const resumeEnd = 10_000 - 400 - SUSPENDED_FIXTURE_CLEANUP_MS;
+  let clock = 0;
+  const late = ptyFake(spec);
+  const lateResult = await runSuspendedFixtureConpty(spec, fixtureOptions(() => { clock = resumeEnd; return true; }), { ...fixtureProbe(late), now: () => clock });
+  assert.equal(lateResult.status, "vetoed", JSON.stringify(lateResult));
+  assert.match(late.lines[1]!, /^VETO RESUME-PTY [0-9a-f]{64}$/u);
+  // Veto receipts that do not prove the closed console, a sentinel-free transcript, and the exact settlement are uncertain.
+  const vetoCases: Array<[string, (ctx: FixtureFakeContext) => string[], number]> = [
+    ["console close failed", (ctx) => [ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "terminated", "empty", "ok", "ok", "failed", "x")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["console never made", (ctx) => [ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "terminated", "empty", "ok", "ok", "none")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["sentinel printed without a resume", (ctx) => [ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "terminated", "empty", "ok", "ok", "closed", "1")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["unstrippable transcript", (ctx) => [ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "terminated", "empty", "ok", "ok", "closed", "x")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["detached-format veto receipt", (ctx) => [ptyChecked(ctx), settledLine("vetoed", "decide", 0, "terminated", "empty", "ok")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["no CHECKED record", () => [ptySettledLine("vetoed", "decide", 0, "terminated", "empty", "ok")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["child not proven signalled", (ctx) => [ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "unknown", "empty", "ok")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["job not proven empty", (ctx) => [ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "terminated", "unknown", "ok")], SUSPENDED_FIXTURE_VETOED_EXIT],
+    ["uncertain settlement", (ctx) => [ptyChecked(ctx), ptySettledLine("uncertain", "decide", 0, "terminated", "empty", "ok", "ok", "failed", "x")], SUSPENDED_FIXTURE_UNCERTAIN_EXIT],
+    ["veto with a console record", (ctx) => [ptyConsole(), ptyChecked(ctx), ptySettledLine("vetoed", "decide", 0, "terminated", "empty", "ok")], SUSPENDED_FIXTURE_VETOED_EXIT],
+  ];
+  for (const [label, lines, exit] of vetoCases) {
+    const run = ptyFake(spec, { afterDecision: (ctx) => ({ lines: lines(ctx), exit }) });
+    const result = await runSuspendedFixtureConpty(spec, fixtureOptions(() => false), fixtureProbe(run));
+    assert.equal(result.status, "uncertain", `${label}: ${JSON.stringify(result)}`);
+  }
+});
+
+test("conpty supervisor: closed transcript contradictions after the CREATE-PTY vote are uncertain; only exact receipts are settled or not-created", async () => {
+  const spec = fixtureSpec();
+  const uncertainCases: Array<[string, FixtureFakeScript, boolean]> = [
+    ["detached CLIENT body", { afterCreate: () => ({ lines: [FIXTURE_CLIENT] }) }, true],
+    ["CLIENT stamped before the CREATE vote", { afterCreate: () => ({ lines: [ptyClient(-60_000)] }) }, true],
+    ["CLIENT stamped after its receipt", { afterCreate: () => ({ lines: [ptyClient(60_000)] }) }, true],
+    ["detached EXITED record", { afterDecision: (ctx) => ({ lines: [ptyResumed(), `EXITED CODE=0 BYTES=${FIXTURE_ART.stdout.length} OUT=${FIXTURE_ART.stdoutSha256} JOB=empty TOTAL=1`, ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["missing CONSOLE record", { afterDecision: (ctx) => ({ lines: ptyGrantedTail(ctx).filter((line) => !line.startsWith("CONSOLE")), exit: 0 }) }, true],
+    ["CONSOLE before EXITED", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyConsole(), ptyExited(), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["duplicated CONSOLE", { afterDecision: (ctx) => { const tail = ptyGrantedTail(ctx); return { lines: [...tail.slice(0, 3), tail[2]!, ...tail.slice(3)], exit: 0 }; } }, true],
+    ["wrong sentinel digest", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole("0".repeat(64)), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["console over the byte bound", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole(PTY_SENTINEL_SHA, SUSPENDED_FIXTURE_CONPTY_MAX_BYTES + 1), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["console too short to hold the sentinel", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole(PTY_SENTINEL_SHA, 1), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["console one byte short of the sentinel", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole(PTY_SENTINEL_SHA, PTY_SENTINEL_TEXT.length - 1), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["console close past its window", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole().replace("CLOSEMS=12.5", `CLOSEMS=${SUSPENDED_FIXTURE_CONPTY_CLOSE_MS}.1`), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["sentinel count other than one", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole().replace("SENTINEL=1", "SENTINEL=2"), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["console without EOF", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole().replace("EOF=1", "EOF=0"), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["too many DA1 replies", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole().replace("DA=1", `DA=${SUSPENDED_FIXTURE_CONPTY_MAX_DA + 1}`), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["RESUMED stamped before the decision vote", { afterDecision: (ctx) => ({ lines: [ptyResumed(-60_000), ptyExited(), ptyConsole(), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["EXITED stamped before RESUMED", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(-60_000), ptyConsole(), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["CONSOLE stamped after its receipt", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole(PTY_SENTINEL_SHA, 212, 60_000), ptyChecked(ctx), `RELEASED N=${ctx.count}`], exit: 0 }) }, true],
+    ["success records with a refusal exit", { afterDecision: (ctx) => ({ lines: ptyGrantedTail(ctx), exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["detached-format settled refusal", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), settledLine("refused", "fixture-sentinel", 1, "exited")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["settled refusal with a failed console close", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptySettledLine("refused", "fixture-sentinel", 1, "exited", "empty", "skipped", "ok", "failed", "x")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["sentinel refusal claiming the proven count", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptySettledLine("refused", "fixture-sentinel", 1, "exited", "empty", "skipped", "ok", "closed", "1")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["sentinel refusal before EXITED", { afterDecision: () => ({ lines: [ptyResumed(), ptySettledLine("refused", "fixture-sentinel", 1, "exited", "empty", "skipped", "ok", "closed", "0")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["console-close refusal settled", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptySettledLine("refused", "fixture-console", 1, "exited", "empty", "skipped", "ok", "closed", "1")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["stdout stage in the ConPTY mode", { afterDecision: () => ({ lines: [ptyResumed(), ptySettledLine("refused", "fixture-stdout", 1, "exited", "empty", "skipped", "ok", "closed", "1")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["post-CONSOLE refusal without the proven sentinel", { afterDecision: (ctx) => ({ lines: [ptyResumed(), ptyExited(), ptyConsole(), ptySettledLine("refused", "recheck-descriptor", 1, "exited", "empty", "skipped", "ok", "closed", "0")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["never-resumed refusal with a printed sentinel", { afterDecision: () => ({ lines: [ptySettledLine("refused", "fixture-resume-deadline", 0, "terminated", "empty", "skipped", "ok", "closed", "1")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["post-create pipe stage before CLIENT", { afterCreate: () => ({ lines: [ptySettledLine("refused", "fixture-pipe", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["admission refusal with an unproven console", { afterCreate: () => ({ lines: [ptySettledLine("refused", "fixture-client-not-suspended", 0, "terminated", "empty", "skipped", "ok", "failed", "x")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["uncertain pre-create console", { afterCreate: () => ({ lines: [ptySettledLine("uncertain", "fixture-attr", 0, "unknown", "empty", "skipped", "ok", "failed", "x")], exit: SUSPENDED_FIXTURE_UNCERTAIN_EXIT }) }, true],
+    ["pre-create stdout refusal", { afterCreate: () => ({ lines: ["REFUSED fixture-stdout RELEASE=ok CODE=00000000"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, true],
+    ["failed release after a possible create", { afterCreate: () => ({ lines: ["REFUSED fixture-create RELEASE=failed CODE=00000005"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, true],
+    ["failed release on a pseudoconsole refusal", { afterCreate: () => ({ lines: ["REFUSED fixture-pty RELEASE=failed CODE=80070057"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) }, true],
+    ["job-settle refusal with an empty but two-member lifetime", { afterDecision: () => ({ lines: [ptyResumed(), ptySettledLine("refused", "fixture-job-settle", 1, "exited", "empty", "skipped", "ok", "closed", "1").replace("CODE=00000000", "CODE=00000002")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["job-settle refusal with an unproven job", { afterDecision: () => ({ lines: [ptyResumed(), ptySettledLine("refused", "fixture-job-settle", 1, "exited", "empty", "skipped", "ok", "closed", "1").replace("CODE=00000000", "CODE=ffffffff")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    // Unknown console evidence or a failed handle close after a possible create is never a settled refusal.
+    ["unstrippable transcript after EXITED", { afterDecision: () => ({ lines: [ptyResumed(), ptyExited(), ptySettledLine("refused", "fixture-sentinel", 1, "exited", "empty", "skipped", "ok", "closed", "x")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["unstrippable transcript after an exit timeout", { afterDecision: () => ({ lines: [ptyResumed(), ptySettledLine("refused", "fixture-exit-timeout", 1, "terminated", "empty", "skipped", "ok", "closed", "x")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["failed child-handle close after CONSOLE", { afterDecision: () => ({ lines: [ptyResumed(), ptyExited(), ptyConsole(), ptySettledLine("refused", "fixture-child-close", 1, "exited", "empty", "skipped", "failed", "closed", "1")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["failed held release after the grant's CHECKED", { afterDecision: (ctx) => ({ lines: [...ptyGrantedTail(ctx).slice(0, 4), ptySettledLine("refused", "release", 1, "exited", "empty", "skipped", "failed", "closed", "1")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["failed release with a sentinel refusal", { afterDecision: () => ({ lines: [ptyResumed(), ptyExited(), ptySettledLine("refused", "fixture-sentinel", 1, "exited", "empty", "skipped", "failed", "closed", "0")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["failed release on a never-resumed refusal", { afterDecision: () => ({ lines: [ptySettledLine("refused", "fixture-resume-deadline", 0, "terminated", "empty", "skipped", "failed")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+    ["failed release on an admission refusal before CLIENT", { afterCreate: () => ({ lines: [ptySettledLine("refused", "fixture-client-not-suspended", 0, "terminated", "empty", "skipped", "failed")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true],
+  ];
+  for (const [label, script, grant] of uncertainCases) {
+    const run = ptyFake(spec, script);
+    const result = await runSuspendedFixtureConpty(spec, fixtureOptions(() => grant), fixtureProbe(run));
+    assert.equal(result.status, "uncertain", `${label}: ${JSON.stringify(result)}`);
+    assert.match(run.lines[0]!, /^AUTH CREATE-PTY /u, `${label}: the vote had been written`);
+  }
+  // Exact receipts at the milestone they belong to.
+  const refusedPty = ptyFake(spec, { afterCreate: () => ({ lines: ["REFUSED fixture-pty RELEASE=ok CODE=80070057"], exit: WINDOWS_JOINT_LAUNCH_FENCE_REFUSED_EXIT }) });
+  assert.deepEqual(await runSuspendedFixtureConpty(spec, fixtureOptions(), fixtureProbe(refusedPty)), {
+    status: "not-created", reason: "helper-refused", helper: "closed", helperStage: "fixture-pty", helperRelease: "ok",
+  });
+  const settled: Array<[string, FixtureFakeScript, boolean, Record<string, unknown>]> = [
+    ["sentinel refusal after EXITED", { afterDecision: () => ({ lines: [ptyResumed(), ptyExited(), ptySettledLine("refused", "fixture-sentinel", 1, "exited", "empty", "skipped", "ok", "closed", "0")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true,
+      { stage: "fixture-sentinel", resumed: true, child: "exited", helperRelease: "ok" }],
+    ["recheck failure after CONSOLE", { afterDecision: () => ({ lines: [ptyResumed(), ptyExited(), ptyConsole(), ptySettledLine("refused", "recheck-descriptor", 1, "exited", "empty", "skipped", "ok", "closed", "1")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true,
+      { stage: "recheck-descriptor", resumed: true, child: "exited", helperRelease: "ok" }],
+    ["exit timeout after the resume", { afterDecision: () => ({ lines: [ptyResumed(), ptySettledLine("refused", "fixture-exit-timeout", 1, "terminated", "empty", "skipped", "ok", "closed", "0")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true,
+      { stage: "fixture-exit-timeout", resumed: true, child: "terminated", helperRelease: "ok" }],
+    ["admission refusal before CLIENT", { afterCreate: () => ({ lines: [ptySettledLine("refused", "fixture-client-not-suspended", 0, "terminated")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, true,
+      { stage: "fixture-client-not-suspended", resumed: false, child: "terminated", helperRelease: "ok" }],
+    ["failed veto recheck", { afterDecision: () => ({ lines: [ptySettledLine("refused", "recheck-descriptor", 0, "terminated", "empty", "failed")], exit: SUSPENDED_FIXTURE_REFUSED_SETTLED_EXIT }) }, false,
+      { stage: "recheck-descriptor", resumed: false, child: "terminated", helperRelease: "ok" }],
+  ];
+  for (const [label, script, grant, expected] of settled) {
+    const run = ptyFake(spec, script);
+    const result: SuspendedFixtureConptyResult = await runSuspendedFixtureConpty(spec, fixtureOptions(() => grant), fixtureProbe(run));
+    assert.deepEqual(result, { status: "refused-settled", helper: "closed", kernelCode: "00000000", ...expected }, label);
+  }
+});
+
 test("native fixture: one held set across one suspended synthetic create and one resume: exact exit, owned sentinel stdout, settled job, rechecked and released", native, async (t) => {
   const sentinel = randomBytes(8).toString("hex");
   const artifacts = suspendedFixtureArtifacts(sentinel);
@@ -1824,5 +2337,97 @@ test("native fixture: a veto after the suspended create terminates the child wit
   assert.deepEqual(spawn.children[0]!.exit, { code: SUSPENDED_FIXTURE_VETOED_EXIT, signal: null });
   assert.match(spawn.children[0]!.writes.join(""), /VETO RESUME [0-9a-f]{64}\n/u);
   assert.equal(spawn.children[0]!.writes.join("").includes("AUTH RESUME"), false, "no resume vote was ever written");
+  assertReleased(fixture);
+});
+
+/* Native inbox-ConPTY variant. One trusted helper holds the exact image and all lane objects across a pseudoconsole
+ * create of the generated synthetic PE; only owned fixture paths are written or renamed (and those attempts must fail
+ * while held). These are feasibility receipts only: no managed readiness, no daemon or job survival, no real provider. */
+
+function conptyDiagnostic(result: SuspendedFixtureConptyResult, elapsedMs: number, exit: unknown): string {
+  const shown = result.status === "exited" ? { ...result, objects: result.objects.length } : result;
+  return `conpty fixture: ${JSON.stringify(shown)}; helper exit ${JSON.stringify(exit)}; ${elapsedMs.toFixed(0)} ms in total. `
+    + "Per-edge timings are separate from the PowerShell load and held prefix (heldMs) and from any serialized store fixture.";
+}
+
+test("native conpty fixture: one held set across one synthetic inbox-ConPTY suspended create and one resume: VT sentinel once, exit 0 on the exact handle, one-member job, console closed to EOF, rechecked and released", native, async (t) => {
+  const sentinel = randomBytes(8).toString("hex");
+  const artifacts = suspendedFixtureArtifacts(sentinel);
+  const sentinelText = `prg-wjf-sentinel ${sentinel}`;
+  const fixture = nativeFixture(t, "plugin", artifacts.image);
+  const spawn = observed();
+  const outcomes: Record<string, string> = {};
+  let view: SuspendedFixtureView | undefined;
+  const started = performance.now();
+  const result = await runSuspendedFixtureConpty(fixture.spec, {
+    deadlineMs: SUSPENDED_FIXTURE_MAX_DEADLINE_MS,
+    sentinel,
+    decide: (seen) => {
+      view = seen;
+      // The child exists suspended on the pseudoconsole; every held object is still held (owned fixture paths only).
+      outcomes["write image"] = attempt(() => closeSync(openSync(fixture.image, "r+")));
+      outcomes["write mcp"] = attempt(() => closeSync(openSync(fixture.mcp, "r+")));
+      outcomes["rename image dir"] = attempt(() => renameSync(fixture.imageDir, `${fixture.imageDir}-moved`));
+      outcomes["rename review"] = attempt(() => renameSync(fixture.review, `${fixture.review}-moved`));
+      return true;
+    },
+  }, { spawn: spawn.spawn });
+  const elapsed = performance.now() - started;
+  await spawn.closedPromise();
+  t.diagnostic(conptyDiagnostic(result, elapsed, spawn.children[0]?.exit));
+  t.diagnostic(`held attempts ${JSON.stringify(outcomes)}`);
+  assert.equal(result.status, "exited", JSON.stringify(result));
+  if (result.status !== "exited") return;
+  for (const [name, outcome] of Object.entries(outcomes)) assert.notEqual(outcome, "succeeded", name);
+  assert.ok(view !== undefined && view.client.pid === result.client.pid);
+  assert.equal(spawn.count(), 1, "one trusted helper process for the hold, the pseudoconsole create, and the resume");
+  assert.deepEqual(spawn.children[0]!.exit, { code: 0, signal: null });
+  assert.match(spawn.children[0]!.writes.join(""), /^AUTH CREATE-PTY [0-9a-f]{64}\nAUTH RESUME-PTY [0-9a-f]{64}\n$/u, "one create vote and one sealed resume vote");
+  assert.equal(result.sentinelSha256, createHash("sha256").update(sentinelText, "ascii").digest("hex"));
+  assert.ok(result.console.bytes >= sentinelText.length && result.console.bytes <= SUSPENDED_FIXTURE_CONPTY_MAX_BYTES, JSON.stringify(result.console));
+  assert.ok(result.console.daAnswered >= 0 && result.console.daAnswered <= SUSPENDED_FIXTURE_CONPTY_MAX_DA);
+  assert.ok(result.console.closeMs >= 0 && result.console.closeMs <= SUSPENDED_FIXTURE_CONPTY_CLOSE_MS);
+  assert.deepEqual(result.objects.map((object) => object.path), planWindowsJointLaunchFence(fixture.spec)!.entries.map((entry) => entry.path));
+  assert.equal(result.objects.find((object) => object.role === "image")!.sha256, artifacts.imageSha256);
+  for (const key of ["heldMs", "createMs", "decideMs", "resumeMs", "exitMs", "consoleMs", "settleMs", "totalMs"] as const) {
+    assert.ok(Number.isFinite(result.timings[key]) && result.timings[key]! >= 0, `${key}: ${result.timings[key]}`);
+  }
+  assert.ok(elapsed <= SUSPENDED_FIXTURE_MAX_DEADLINE_MS + 250, "the original 20 s cap holds");
+  assertReleased(fixture);
+});
+
+test("native conpty fixture: a veto after the suspended pseudoconsole create terminates the never-resumed child, closes the console to EOF with no sentinel, and releases the held set", native, async (t) => {
+  const sentinel = randomBytes(8).toString("hex");
+  const artifacts = suspendedFixtureArtifacts(sentinel);
+  const fixture = nativeFixture(t, "plugin", artifacts.image);
+  const spawn = observed();
+  let asked = 0;
+  const outcomes: Record<string, string> = {};
+  const started = performance.now();
+  const result = await runSuspendedFixtureConpty(fixture.spec, {
+    deadlineMs: SUSPENDED_FIXTURE_MAX_DEADLINE_MS,
+    sentinel,
+    decide: () => {
+      asked += 1;
+      outcomes["write image"] = attempt(() => closeSync(openSync(fixture.image, "r+")));
+      outcomes["rename review"] = attempt(() => renameSync(fixture.review, `${fixture.review}-moved`));
+      return false;
+    },
+  }, { spawn: spawn.spawn });
+  const elapsed = performance.now() - started;
+  await spawn.closedPromise();
+  t.diagnostic(conptyDiagnostic(result, elapsed, spawn.children[0]?.exit));
+  t.diagnostic(`held attempts ${JSON.stringify(outcomes)}`);
+  assert.equal(result.status, "vetoed", JSON.stringify(result));
+  if (result.status !== "vetoed") return;
+  assert.equal(asked, 1);
+  for (const [name, outcome] of Object.entries(outcomes)) assert.notEqual(outcome, "succeeded", name);
+  assert.equal(spawn.count(), 1);
+  assert.deepEqual(spawn.children[0]!.exit, { code: SUSPENDED_FIXTURE_VETOED_EXIT, signal: null });
+  assert.match(spawn.children[0]!.writes.join(""), /^AUTH CREATE-PTY [0-9a-f]{64}\nVETO RESUME-PTY [0-9a-f]{64}\n$/u);
+  assert.equal(spawn.children[0]!.writes.join("").includes("AUTH RESUME"), false, "no resume vote was ever written");
+  assert.equal(result.timings.resumeMs, undefined, "no resume edge");
+  assert.ok(Number.isFinite(result.timings.settleMs) && result.timings.settleMs >= 0);
+  assert.ok(elapsed <= SUSPENDED_FIXTURE_MAX_DEADLINE_MS + 250, "the original 20 s cap holds");
   assertReleased(fixture);
 });

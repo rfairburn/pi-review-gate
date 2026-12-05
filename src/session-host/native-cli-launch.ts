@@ -1096,10 +1096,141 @@ function refuseWindowsAttachRoute(reason: string): Error {
  * outcome is unconfirmed is NOT a pre-spawn state: the child may already own
  * the route, so `abort()` is not a safe rollback there. A confirmed child
  * calls for `commit()`.
+ *
+ * A host with no supported marked consumer (every host today, the session-host
+ * instance manager included) discharges the discard obligation only through
+ * {@link fenceUnsupportedWindowsMarkedDescriptor}, which classifies the answer
+ * before any use and requests this `abort()` only for the exact genuine
+ * descriptor of the exact request it sent.
  */
 export interface NativeCliWindowsClaudeAttachRouteStaging {
   abort(): Promise<"released" | "retained" | "committed">;
   commit(): boolean;
+}
+
+/** The descriptor field that marks a #912 Windows marked descriptor (looked up by name only, never through a getter or a proxy trap). */
+const WINDOWS_MARKED_DESCRIPTOR_FIELD = "windowsClaudeAttachRouteStaging";
+
+/**
+ * #912 Windows: the lane outcomes a genuine marked descriptor was composed
+ * with, captured by the launcher itself at return (frozen objects it built,
+ * each with its frozen handed-off lease), never read back from the descriptor.
+ */
+export interface NativeCliWindowsMarkedLaneOutcomes {
+  readonly nativeHook?: NativeHookLaunchOutcome;
+  readonly nativeMcp?: NativeMcpLaunchOutcome;
+  readonly nativeReview?: NativeReviewHookLaunchOutcome;
+}
+
+/**
+ * #912 Windows: the private brand of every descriptor the GENUINE marked
+ * launcher returned, keyed by that exact descriptor object and bound to the
+ * exact original request object it answered, the pre-spawn abort captured
+ * from its own staging lifecycle, and its captured lane outcomes (never a
+ * property read back from the descriptor). Only the marked return path below
+ * adds an entry; nothing else can, and nothing outside this module can read
+ * one.
+ */
+const genuineWindowsMarkedDescriptors = new WeakMap<object, {
+  readonly request: object;
+  readonly abort: () => Promise<"released" | "retained" | "committed">;
+  /** The launch attempt's private handoff state, read synchronously: true once `commit()` recorded that a child owns the route. */
+  readonly isCommitted: () => boolean;
+  readonly lanes: NativeCliWindowsMarkedLaneOutcomes;
+  /** Latched by the first authenticated fence: the brand stays (a later fence still refuses), nothing is handed out or requested again. */
+  requested: boolean;
+}>();
+
+/**
+ * The closed classification of one provider answer (see
+ * {@link fenceUnsupportedWindowsMarkedDescriptor}).
+ *
+ * - `unmarked`: no genuine brand, and no marker field anywhere on the object or
+ *   its prototype chain, established without running any foreign code.
+ * - `opaque`: no genuine brand, and marker presence cannot be established
+ *   without consulting a proxy (the object or one of its prototypes is one).
+ * - `unauthenticated`: a marker is present (or the genuine object is answered
+ *   for another request, was already fenced, or was already committed to a
+ *   child by its staging handoff), with no abort or cleanup authority.
+ * - `authentic`: exactly the genuine object, for exactly the request object it
+ *   answered, uncommitted and fenced for the first time. Its one pre-spawn abort has been
+ *   requested, and `lanes` are the launcher's own captured lane outcomes.
+ */
+export type NativeCliWindowsMarkedDescriptorFence =
+  | { readonly fence: "unmarked" }
+  | { readonly fence: "opaque" }
+  | { readonly fence: "unauthenticated" }
+  | { readonly fence: "authentic"; readonly lanes: NativeCliWindowsMarkedLaneOutcomes };
+
+const UNMARKED_FENCE: NativeCliWindowsMarkedDescriptorFence = Object.freeze({ fence: "unmarked" });
+const OPAQUE_FENCE: NativeCliWindowsMarkedDescriptorFence = Object.freeze({ fence: "opaque" });
+const UNAUTHENTICATED_FENCE: NativeCliWindowsMarkedDescriptorFence = Object.freeze({ fence: "unauthenticated" });
+
+/**
+ * #911/#912 Windows: the fence a host that has NO supported consumer for a
+ * marked Windows descriptor applies to every provider answer FIRST, before it
+ * reads anything from the answer: before lease adoption, its own validation,
+ * any spawn, custody, an owned backend, or a saved-route association.
+ *
+ * It never runs foreign code. The genuine brand is an identity lookup; the
+ * marker is then looked up as an own property on the object and each of its
+ * prototypes in turn (a property descriptor read, which invokes no getter on
+ * an ordinary or exotic non-proxy object), stopping as `opaque` at the first
+ * proxy met, whose traps are never consulted.
+ *
+ * The caller decides what an `opaque` answer means on its own platform: a
+ * Windows host must refuse it like `unauthenticated` (a proxy can hide a
+ * marker), while the ordinary POSIX path stays unchanged. `unmarked` keeps the
+ * existing path. Every other answer is a pre-spawn refusal: no process is ever
+ * started from it (not even unmarked).
+ *
+ * Calling this is the caller's confirmation that, on any refusal, NO child was
+ * or will be created from `descriptor`. On that confirmation, and only for the
+ * `authentic` answer, it has requested the genuine descriptor's one pre-spawn
+ * abort (the documented confirmed-never-created obligation of
+ * {@link NativeCliWindowsClaudeAttachRouteStaging}): once, through the abort
+ * captured at return, never retried, and its settlement contained so nothing
+ * waits on it. Only that answer carries lane outcomes, and they are the
+ * launcher's own captured ones: an unauthenticated or opaque answer's lane
+ * properties must not be read or adopted. A genuine descriptor whose staging
+ * handoff already committed (its launch attempt's private state, read
+ * synchronously) is `unauthenticated` too: a child may own its route and read
+ * its lane artifacts, so neither an abort nor its leases are handed out. A
+ * copied or structurally rebuilt
+ * descriptor, a genuine descriptor answered for a different or reissued
+ * request object, a proxy, or a marker supplied through an accessor gets no
+ * abort and no lanes; no supplied `abort`, `commit`, cleanup, or getter is
+ * ever invoked here. A copy that strips every marker cannot be told apart from
+ * an unmarked descriptor; only the genuine object's identity is recognized
+ * after its marker was removed.
+ */
+export function fenceUnsupportedWindowsMarkedDescriptor(descriptor: unknown, request: unknown): NativeCliWindowsMarkedDescriptorFence {
+  if (descriptor === null || (typeof descriptor !== "object" && typeof descriptor !== "function")) return UNMARKED_FENCE;
+  const genuine = genuineWindowsMarkedDescriptors.get(descriptor);
+  if (genuine !== undefined) {
+    if (genuine.requested || request === null || typeof request !== "object" || genuine.request !== request
+      || genuine.isCommitted()) {
+      return UNAUTHENTICATED_FENCE;
+    }
+    // One authenticated answer per genuine descriptor. The brand itself is kept,
+    // so the same object stays refused even after its marker is stripped.
+    genuine.requested = true;
+    try {
+      void genuine.abort().catch(() => undefined);
+    } catch {
+      // The captured abort never throws; a refusal stays a refusal regardless.
+    }
+    return Object.freeze({ fence: "authentic" as const, lanes: genuine.lanes });
+  }
+  try {
+    for (let current: object | null = descriptor; current !== null; current = Reflect.getPrototypeOf(current)) {
+      if (utilTypes.isProxy(current)) return OPAQUE_FENCE;
+      if (Reflect.getOwnPropertyDescriptor(current, WINDOWS_MARKED_DESCRIPTOR_FIELD) !== undefined) return UNAUTHENTICATED_FENCE;
+    }
+  } catch {
+    return UNAUTHENTICATED_FENCE;
+  }
+  return UNMARKED_FENCE;
 }
 
 /**
@@ -4584,7 +4715,8 @@ export function createNativeCliLauncher(
           throw refuseWindowsAttachRoute("the verified Claude image changed before the descriptor was returned");
         }
       }
-      return {
+      const staging = pendingWindowsRoute === undefined ? undefined : windowsAttachRouteStaging(attempt);
+      const descriptor: NativeCliLaunchDescriptor = {
         ...invocation,
         cwd,
         ...(nativeHook === undefined ? {} : { nativeHook }),
@@ -4593,9 +4725,28 @@ export function createNativeCliLauncher(
         ...(ownedCodex === undefined ? {} : { ownedCodex }),
         ...(claudeInboxCompatibility === undefined ? {} : { claudeInboxCompatibility }),
         ...(claudeHostedRoute === undefined ? {} : { claudeAttachRouting: claudeHostedRoute }),
-        ...(pendingWindowsRoute === undefined ? {} : { windowsClaudeAttachRouteStaging: windowsAttachRouteStaging(attempt) }),
+        ...(staging === undefined ? {} : { windowsClaudeAttachRouteStaging: staging }),
         ...(codexCallbackCompatibility === undefined ? {} : { codexCallbackCompatibility }),
       };
+      // #912 Windows: brand exactly this returned object with exactly the request
+      // object it answers, its own staging abort, and the frozen lane outcomes this
+      // launcher composed it with, from its own locals, never read back from the
+      // descriptor (see fenceUnsupportedWindowsMarkedDescriptor). Nothing can refuse
+      // past here.
+      if (staging !== undefined) {
+        genuineWindowsMarkedDescriptors.set(descriptor, Object.seal({
+          request,
+          abort: staging.abort,
+          isCommitted: (): boolean => attempt.committed,
+          lanes: Object.freeze({
+            ...(nativeHook === undefined ? {} : { nativeHook }),
+            ...(nativeMcp === undefined ? {} : { nativeMcp }),
+            ...(nativeReview === undefined ? {} : { nativeReview }),
+          }),
+          requested: false,
+        }));
+      }
+      return descriptor;
     } catch (error) {
       // #912 Windows: a marked attempt refused here (fingerprint mismatch, refused
       // or fenced publication, render or bound refusal) is cleaned up ONLY by the

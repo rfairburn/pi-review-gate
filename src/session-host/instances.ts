@@ -7980,7 +7980,12 @@ export class InstanceManager {
 		const run = record?.nativeStatusRun;
 		const lane = run?.mcpLane;
 		const state = lane?.claudeContinuity;
-		if (state === undefined) return this.nativeClaudeInboxSender(instanceId);
+		if (state === undefined) {
+			const sender = this.nativeClaudeInboxSender(instanceId);
+			// A Windows custody sender without a continuity binding still belongs
+			// to its exact provider session, not to a requested successor UUID.
+			return this.#shutdownPlatform !== "win32" || sender?.conversationId === conversationId ? sender : undefined;
+		}
 		const scope = lane?.scope;
 		if (record === undefined || run === undefined || lane === undefined || scope?.conversationId !== conversationId) return undefined;
 		const live = (): boolean => state.forks.size === 0 && state.end === undefined

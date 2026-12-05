@@ -808,6 +808,8 @@ test("one correlated bind and one callback attempt; the derived key crosses only
   const sender = await boundSender(h, id, SESSION_A);
   assert.ok(h.supervisor.commands().includes("BIND 1\n"));
   assert.equal(sender.isCurrent(), true);
+  assert.equal(h.manager.nativeManagedClaudeInboxSender(id, SESSION_A), sender, "the exact bound session can receive a managed callback");
+  assert.equal(h.manager.nativeManagedClaudeInboxSender(id, SESSION_B), undefined, "the original Windows sender cannot be used for an unbound successor UUID");
   const surface = inspect(sender, { showHidden: true, depth: Infinity }) + JSON.stringify(sender);
   assert.ok(!surface.includes(key) && !surface.includes(bootstrap.token) && !surface.includes(marker.pipe));
 

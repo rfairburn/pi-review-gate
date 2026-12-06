@@ -876,7 +876,8 @@
         "real Windows observer CLI: a cold argv-marked run authenticates from the current route only, and a rearmed route moves it",
         "real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back",
         "real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential",
-        "real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing"
+        "real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing",
+        "real Windows observer CLI: a protected route beneath a Modify-granting operator parent authenticates within the deadline"
       ]
     },
     "tests/session-host-native-claude-attach-route-windows-relay.test.ts": {
@@ -897,13 +898,11 @@
         "real Windows: production opt-in stays off and the store refuses without an explicit policy",
         "real Windows: pre-spawn rollback is unavailable and leaves protected records untouched",
         "real Windows: a separately protected state root publishes, reloads, and rearms seed and route",
-        "real Windows: a protected state root beneath an unprovable stock temporary directory is refused without writes",
-        "real Windows: an ancestor that loses replacement protection mid-call refuses staging, publication, and the read result",
-        "real Windows: an ancestor DACL change during a retried ancestry proof is refused, never reported as absence",
-        "real Windows: a higher ancestor invalidated during the pre-write store-directory proof stops staging before any byte",
         "real Windows: a replacement private state root is refused even when the original store directory keeps its identity",
         "real Windows: a seed whose final name loses its private DACL is never returned and never repaired",
-        "real Windows: an untrusted parent, an unprotected state root, a junction, or a non-canonical spelling is refused without writes",
+        "real Windows: a protected state root beneath an operator Modify parent works, while an unprotected state root, a junction, or a non-canonical spelling is refused",
+        "real Windows: a store directory loosened across its private proof stops the publication at that fence",
+        "real Windows: an artifact DACL operation named with another object's identity refuses and mutates nothing",
         "real Windows: DACL, representation, and junction changes after publication fail closed without writes",
         "real Windows: cross-seed mismatch, a forged seed, and a Windows inbox are refused without byte writes",
         "real Windows: a refused staging protection or a replaced staging entry never commits and leaves no secret",
@@ -1153,7 +1152,8 @@
       ],
       "nativeCases": [
         "Claude preparation stages one private bootstrap and one single-server --mcp-config, with exact modes and no secret outside the bootstrap",
-        "Windows staging refuses missing entry points or an unprovable parent without staging",
+        "Windows staging refuses missing entry points or an unusable parent without staging",
+        "a Windows artifact parent that grants Modify to other principals still stages, and no existing descriptor is rewritten",
         "missing or relative relay entry points and unusable or unprotected artifact parents are declined with nothing left behind"
       ]
     },
@@ -1444,6 +1444,11 @@
           "job": "ci.yml#windows-launcher",
           "filter": "full"
         }
+      ],
+      "nativeCases": [
+        "native: exact artifact permissions do not change a mismatched object or a Modify-granted parent",
+        "native: an exact private creation receipt only removes its own empty artifact",
+        "native: artifact cleanup and one-shot consumption use exact identities"
       ]
     },
     "tests/session-host-peer-state-permissions.test.ts": {

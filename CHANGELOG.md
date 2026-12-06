@@ -15,6 +15,16 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.382]
+
+### Fixed
+
+- **Windows native session storage (Refs #921):** A sandbox or group grant on
+  an operator-managed folder no longer blocks native MCP or Claude saved-slot
+  recovery. Review Gate still protects and validates its own credential
+  artifacts, never rewrites operator directory permissions, and leaves Network
+  identity and pairing unchanged.
+
 ## [0.1.0-dev.381]
 
 ### Fixed

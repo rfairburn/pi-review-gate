@@ -1306,10 +1306,12 @@ accepted against a live Claude session on a Mac. A Windows launch has the same
 eligibility, with the default target resolved to a native `claude.exe` (never a
 `.cmd` or `.bat` shim), and it also needs the sidebar row's managed Claude
 route: the row's exact slot and the protected route the host stores privately
-for that launch. The host first proves, from the file's and each parent
-folder's permissions, that no other account can change or replace that
-executable. It then checks the exact executable's version through the stock
-System32 Windows PowerShell 5.1, which must be present. A version check that
+for that launch. The host checks the executable file's own permissions and
+checks its version through the stock System32 Windows PowerShell 5.1, which
+must be present. It does not inspect the ACLs of operator-managed directories
+above the executable or credential artifacts. See the
+[Windows credential-storage boundary](security-model.md#windows-native-credential-storage)
+for the residual risk and unchanged Network protections. A version check that
 cannot confirm its own check process has ended refuses that launch attempt
 instead of starting Claude beside it. Claude then starts directly in the row's
 terminal; no helper process runs it or relays its callbacks. Callbacks start

@@ -1,8 +1,9 @@
 /**
- * #682/#911: the host-side Windows Claude helpers the managed launch still
+ * #682/#911/#921: the host-side Windows Claude helpers the managed launch still
  * uses — the trusted PowerShell resolver and path validator, the exact version
- * runner factory, the allowlisted PowerShell helper environment, target trust,
- * the launcher's Windows probe step, and the probe's launcher adapter. No
+ * runner factory, the allowlisted PowerShell helper environment, the exact
+ * executable's own target trust (no operator-ancestor ACL inspection), the
+ * launcher's Windows probe step, and the probe's launcher adapter. No
  * PowerShell launch or callback supervisor exists.
  *
  * Portable checks only: every process is a fake injected through a spawn seam,
@@ -336,14 +337,25 @@ test("a protected executable admits read/execute for untrusted principals and re
 
 interface FakeStat { kind: "dir" | "file" | "link"; ino: bigint }
 
+/** The exact executable and every component above it, as the removed walk saw them. */
+function trustPaths(): string[] {
+  return [...windowsClaudeTargetAncestors(FILE)!, FILE];
+}
+
+/**
+ * A recording trust fixture. Every ancestor is present as a plain directory, and
+ * the ancestor proof RECORDS ITS CALL AND THROWS: #921 removed the operator-
+ * ancestor ACL walk, so any call to it is a regression that cannot pass silently.
+ */
 function trustHarness(): {
   readonly stats: Map<string, FakeStat>;
   readonly calls: string[];
+  readonly observed: string[];
   readonly permissions: PeerStatePermissionPolicy;
   readonly lstat: (path: string) => BigIntStats;
 } {
   const stats = new Map<string, FakeStat>();
-  for (const [index, path] of [...windowsClaudeTargetAncestors(FILE)!, FILE].entries()) {
+  for (const [index, path] of trustPaths().entries()) {
     stats.set(path, { kind: path === FILE ? "file" : "dir", ino: BigInt(index + 1) });
   }
   const calls: string[] = [];
@@ -354,10 +366,15 @@ function trustHarness(): {
     protectCreatedDirectory: refuse,
     assertPrivateFile: refuse,
     protectCreatedFile: refuse,
-    assertReplacementProtectedAncestor: (path) => { calls.push(`ancestor ${path}`); },
+    assertReplacementProtectedAncestor: (path): never => {
+      calls.push(`ancestor ${path}`);
+      throw new Error("synthetic ancestor proof must never be consulted");
+    },
     assertProtectedExecutable: (path) => { calls.push(`file ${path}`); },
   };
+  const observed: string[] = [];
   const lstat = (path: string): BigIntStats => {
+    observed.push(path);
     const stat = stats.get(path);
     if (stat === undefined) throw Object.assign(new Error("synthetic ENOENT"), { code: "ENOENT" });
     return {
@@ -365,35 +382,55 @@ function trustHarness(): {
       isFile: () => stat.kind === "file", isDirectory: () => stat.kind === "dir", isSymbolicLink: () => stat.kind === "link",
     } as unknown as BigIntStats;
   };
-  return { stats, calls, permissions, lstat };
+  return { stats, calls, observed, permissions, lstat };
 }
 
-test("target trust proves every ancestor top-down and then the exact file, with the existing policy proofs only", () => {
+test("#921 target trust proves the exact executable's own permissions and nothing else", () => {
   const h = trustHarness();
   assert.equal(proveWindowsClaudeTargetTrust(FILE, { permissions: h.permissions, lstat: h.lstat }), true);
-  assert.deepEqual(h.calls, [
-    ...windowsClaudeTargetAncestors(FILE)!.map((path) => `ancestor ${path}`),
-    `file ${FILE}`,
-  ]);
+  assert.deepEqual(h.calls, [`file ${FILE}`], "only the executable's own proof runs; no ancestor proof is consulted");
+  assert.deepEqual(h.observed, [FILE, FILE], "only the executable is observed, before and after its proof");
+});
 
+test("#921 an unsafe, missing, or unclassifiable ancestor directory changes no admission decision", () => {
+  const admitted = (label: string, mutate: (t: ReturnType<typeof trustHarness>) => Parameters<typeof proveWindowsClaudeTargetTrust>[1]): void => {
+    const t = trustHarness();
+    assert.equal(proveWindowsClaudeTargetTrust(FILE, mutate(t)), true, label);
+    assert.deepEqual(t.calls, [`file ${FILE}`], `${label}: no ancestor ACL proof ran`);
+    assert.deepEqual(t.observed, [FILE, FILE], `${label}: no ancestor was observed at all`);
+  };
+  // The fixture's ancestor proof records and throws, so this is the direct
+  // statement that a parent's ACL is never inspected on this path.
+  admitted("an ancestor whose ACL proof would refuse", (t) => ({ lstat: t.lstat, permissions: t.permissions }));
+  admitted("a policy without any ancestor proof", (t) => ({
+    lstat: t.lstat,
+    permissions: { ...t.permissions, assertReplacementProtectedAncestor: undefined },
+  }));
+  admitted("a link or junction standing where an ancestor was", (t) => {
+    t.stats.set(DIR, { kind: "link", ino: 99n });
+    return { lstat: t.lstat, permissions: t.permissions };
+  });
+  admitted("a missing immediate parent", (t) => {
+    t.stats.delete(DIR);
+    return { lstat: t.lstat, permissions: t.permissions };
+  });
+  admitted("a missing drive root", (t) => {
+    t.stats.delete("C:\\");
+    return { lstat: t.lstat, permissions: t.permissions };
+  });
+});
+
+test("the exact executable's own proof still refuses links, replacements, shims, and unadmitted paths", () => {
   const refused = (label: string, mutate: (t: ReturnType<typeof trustHarness>) => Parameters<typeof proveWindowsClaudeTargetTrust>[1], file = FILE): void => {
     const t = trustHarness();
     assert.equal(proveWindowsClaudeTargetTrust(file, mutate(t)), false, label);
   };
-  refused("a policy refusal on an ancestor", (t) => ({
-    lstat: t.lstat,
-    permissions: { ...t.permissions, assertReplacementProtectedAncestor: (path) => { if (path === DIR) throw new Error("synthetic refusal"); } },
-  }));
   refused("a policy refusal on the file", (t) => ({
     lstat: t.lstat, permissions: { ...t.permissions, assertProtectedExecutable: () => { throw new Error("synthetic refusal"); } },
   }));
   refused("a policy without the executable proof", (t) => ({
     lstat: t.lstat, permissions: { ...t.permissions, assertProtectedExecutable: undefined },
   }));
-  refused("a policy without the ancestor proof", (t) => ({
-    lstat: t.lstat, permissions: { ...t.permissions, assertReplacementProtectedAncestor: undefined },
-  }));
-  refused("a linked ancestor", (t) => { t.stats.set(DIR, { kind: "link", ino: 99n }); return { lstat: t.lstat, permissions: t.permissions }; });
   refused("a linked target", (t) => { t.stats.set(FILE, { kind: "link", ino: 99n }); return { lstat: t.lstat, permissions: t.permissions }; });
   refused("a target replaced during its proof", (t) => ({
     lstat: t.lstat,

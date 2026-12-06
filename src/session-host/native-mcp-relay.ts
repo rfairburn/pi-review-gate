@@ -54,26 +54,19 @@
  * Windows reader proves it with the repository's EXISTING platform permission
  * policy ({@link createPeerStatePermissionPolicy}, the trusted DACL helper in
  * ./network/peer-state-windows-permissions) and nothing else: no new helper,
- * executable, configuration, or fallback; the policy's read-only ancestor
- * proof below reads the same descriptor evidence. Before the first file lookup the path must be a
- * canonical local (drive-letter, never UNC or device-namespace) absolute path,
- * and EVERY directory from the drive root down to the artifact parent above
- * the bootstrap's directory must be a real directory (never a symlink,
- * junction, or other reparse point) with an unchanged identity
- * ({@link proveWindowsNativeMcpAncestry}): the artifact parent itself passes
- * the existing `assertOwnerControlledDirectory` proof, and every higher,
- * already-existing component passes the policy's read-only
- * `assertReplacementProtectedAncestor` proof. The policy itself leaves
- * ancestry to its caller; this walk is what keeps the separate path-based
- * helper and filesystem lookups naming the same objects, because no untrusted
- * principal can remove, rename, or replace an existing entry anywhere along
- * that chain, nor add one to the artifact parent. The
- * bootstrap's own directory must then pass `assertPrivateDirectory` (the
- * same chain launch preparation established with `protectCreatedDirectory`);
- * and, after the same type, single-link, size, and identity checks as POSIX,
- * the file itself must pass `assertPrivateFile` before it is opened. Every
- * component, the drive root included, is proven: a chain the walk cannot prove
- * is refused, never assumed. A policy that cannot prove anything on this host (no
+ * executable, configuration, or fallback, and no proof of any kind is skipped.
+ * #921: what it proves is the artifact alone. Before the first file lookup the
+ * path must be a canonical local (drive-letter, never UNC or device-namespace)
+ * absolute path, and the bootstrap's own directory — the launch directory
+ * launch preparation created and proved private — must be a real directory
+ * (never a symlink, junction, or other reparse point) of unchanged identity
+ * that passes `assertPrivateDirectory`; after the same type, single-link, size,
+ * and identity checks as POSIX, the file itself must pass `assertPrivateFile`
+ * before it is opened. The directories ABOVE that launch directory are
+ * operator-managed (the system temporary directory and whatever is above it)
+ * and their access control is never read or classified: no ancestry walk, no
+ * owner-controlled or replacement-protected check, and no substitute for one.
+ * A policy that cannot prove anything on this host (no
  * trusted helper) is `platform_unverifiable`; any other refusal is
  * `parent_invalid` or `file_invalid`. Every refusal leaves the file in place
  * unread. Because Windows can defer removing a deleted name, the Windows
@@ -182,7 +175,6 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
-  linkSync,
   lstatSync,
   openSync,
   readSync,
@@ -408,10 +400,12 @@ export interface NativeMcpBootstrapFileOptions {
    */
   readonly platform?: NodeJS.Platform;
   /**
-   * Test seam for the Windows protection proof only. Production passes nothing
+   * Test seam for the Windows artifact protection proofs only (the launch
+   * directory and the artifact itself — never a directory above them).
+   * Production passes nothing
    * and the reader uses {@link createPeerStatePermissionPolicy} for the
    * selected platform (on Windows: the existing trusted DACL helper). Ignored
-   * on POSIX, whose proof is the ancestry walk and the owner/mode checks.
+   * on POSIX, whose proof is the protected-path walk and the owner/mode checks.
    */
   readonly permissions?: PeerStatePermissionPolicy;
   /**
@@ -454,7 +448,7 @@ export function readNativeMcpBootstrapFile(
 }
 
 type ProvenLaunchFile =
-  | { readonly ok: true; readonly before: BigIntStats }
+  | { readonly ok: true; readonly before: BigIntStats; readonly root?: NativeMcpObjectIdentity }
   | { readonly ok: false; readonly reason: NativeMcpBootstrapFileFailure };
 
 /**
@@ -498,6 +492,21 @@ function isSingleBoundedRegularFile(stats: BigIntStats, maxBytes: number = MAX_N
 }
 
 /**
+ * #921 (review F3): the Windows artifact stamp. An identity match alone binds a
+ * DACL proof to an object; it does not show that the object still holds the
+ * bytes and the state that were proven. Windows has no mode bits to re-read, so
+ * the reader also requires an unchanged size, link count, modification time, and
+ * change time — on the pathname after the proof and on the very descriptor used
+ * to read, before and after the bytes. POSIX never calls this: its mode and uid
+ * re-reads are its own stamp.
+ */
+function sameWindowsLaunchFileStamp(before: BigIntStats, current: BigIntStats, maxBytes: number): boolean {
+  return isSingleBoundedRegularFile(current, maxBytes) && sameIdentity(before, current)
+    && before.size === current.size && before.nlink === current.nlink
+    && before.mtimeNs === current.mtimeNs && before.ctimeNs === current.ctimeNs;
+}
+
+/**
  * True for a canonical local absolute path in this host's own path flavor:
  * absolute, already resolved, bounded, free of control characters, and — so a
  * Windows path can only name a local drive object — never a UNC (`\\server`)
@@ -538,6 +547,53 @@ function policyRefusal(check: () => void): "unsupported" | "refused" | undefined
 }
 
 /**
+ * #921 (review F1/F2): the identity Node itself observed for one artifact
+ * object, passed to every Windows artifact proof so the policy binds its native
+ * handle to THAT object and refuses before touching anything else. It is Node's
+ * own `lstat`/`fstat` pair — a volume serial and file id on Windows — never a
+ * path, a name, or anything derived from an ancestor.
+ */
+export interface NativeMcpObjectIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+/**
+ * The identity of an entry Node just observed — from `lstat`, `fstat`, or a
+ * recorded descriptor of the same object (the only identity a proof may be
+ * given). Nothing is resolved from a path here.
+ */
+export function nativeMcpObjectIdentity(stats: { readonly dev: bigint; readonly ino: bigint }): NativeMcpObjectIdentity {
+  return { dev: stats.dev, ino: stats.ino };
+}
+
+/**
+ * The identity-bound artifact proofs the native MCP consumer needs, declared
+ * structurally (read through one comparable cast, never declared as part of the
+ * shared interface here) so this lane compiles against a policy that already
+ * provides them and against one that does not. They are the ONLY directory and file
+ * proofs this lane makes: the policy's Network-lane `assertPrivateDirectory`
+ * and `assertPrivateFile` take a bare path and so cannot attest which object
+ * they described. A policy without them proves nothing here.
+ */
+interface WindowsArtifactPermissionProofs {
+  /** Proves a private DACL on exactly the directory `expected` denotes. */
+  assertPrivateArtifactDirectory?: (path: string, expected: NativeMcpObjectIdentity) => void;
+  /** Proves a private DACL on exactly the regular file `expected` denotes. */
+  assertPrivateArtifactFile?: (path: string, expected: NativeMcpObjectIdentity) => void;
+  /**
+   * Consumes exactly the file `file` inside the exact directory `root`, through
+   * the same exclusive claim this lane has always used (#921 review pass 5 F3):
+   * true only when the very object that was read is gone. It binds to those two
+   * identities rather than to whatever the names denote later, touches nothing
+   * outside the artifact, and grants no new access.
+   */
+  consumePrivateArtifactFile?: (
+    path: string, root: NativeMcpObjectIdentity, file: NativeMcpObjectIdentity,
+  ) => boolean;
+}
+
+/**
  * Proves, with the EXISTING platform permission policy only, that no
  * untrusted principal can replace any component of `directory`'s path:
  * walking from the drive root down to `directory` itself, each component must
@@ -545,6 +601,12 @@ function policyRefusal(check: () => void): "unsupported" | "refused" | undefined
  * its policy proof, and must still be the same directory after that proof.
  * Top-down order means each component is proved only after its parent proved
  * that its existing entries cannot be replaced.
+ *
+ * NOT the native MCP lane (#921): neither Windows launch preparation nor the
+ * Windows bootstrap/catalog reader calls this any more — operator-managed
+ * ancestry is not inspected there, and no replacement check exists. It remains
+ * only for the callers that still prove a state-object root of their own (see
+ * ./native-claude-attach-routing-store) and is not extended to anything new.
  *
  * Two rules, by role. `directory` itself — the immediate artifact parent, in
  * which a private root is created — must pass the unchanged
@@ -603,10 +665,17 @@ export function proveWindowsNativeMcpAncestry(
 /**
  * The Windows reader: the same file-level rules as POSIX, with owner-only
  * access proven by the existing platform permission policy instead of mode
- * bits. The chain is the one launch preparation established — a
- * non-replaceable owner-controlled ancestry down to the artifact parent, a
- * private bootstrap directory, a private bootstrap file — and every proof
- * runs before the file is opened.
+ * bits. The chain is the one launch preparation established — a private
+ * bootstrap directory, a private bootstrap file — and every proof
+ * runs before the file is opened. Directories above the bootstrap's own
+ * directory are operator-managed and are never inspected (#921).
+ *
+ * Every artifact proof is bound to the exact object: each call carries the
+ * identity Node observed for that entry (#921 review F2), so a proof can never
+ * describe some other object the same name happened to denote at that moment,
+ * and the read below is only entered with a descriptor that matches the
+ * identity that was proven. A policy without these identity-bound artifact
+ * proofs proves nothing here, and the answer is `platform_unverifiable`.
  */
 function readWindowsBootstrapFile(
   path: string,
@@ -622,33 +691,53 @@ function readWindowsBootstrapFile(
   const before = proven.before;
   return readAndConsumeBootstrap(path, before, (): boolean => {
     beforeClaim?.();
-    return consumeWindowsBootstrap(path, before);
-  });
+    return consumeWindowsBootstrap(path, before, proven.root, permissions);
+  }, true);
 }
 
 /**
  * The Windows proof chain shared by the bootstrap reader and (#911) the Codex
- * startup catalog reader, for an already canonical local path: the
- * non-replaceable owner-controlled ancestry down to the artifact parent, a
- * private launch directory, and a private, single-link, non-empty regular file
- * of at most `maxBytes`, every proof before the file is opened.
+ * startup catalog reader, for an already canonical local path: a private launch
+ * directory of unchanged identity, and a private, single-link, non-empty regular
+ * file of at most `maxBytes`, every proof before the file is opened. Nothing
+ * above the launch directory is inspected (#921): its access control is
+ * operator-managed, and the artifact's own private DACL is the whole proof.
  */
 function proveWindowsLaunchFile(path: string, maxBytes: number, permissions: PeerStatePermissionPolicy): ProvenLaunchFile {
   const parent = dirname(path);
-  const artifactParent = dirname(parent);
-  if (parent === path || artifactParent === parent) return { ok: false, reason: "parent_invalid" };
-  const ancestry = proveWindowsNativeMcpAncestry(artifactParent, permissions);
-  if (ancestry !== "proven") {
-    return { ok: false, reason: ancestry === "unsupported" ? "platform_unverifiable" : "parent_invalid" };
+  // Lexical depth only — no filesystem and no ACL lookup: the launch directory
+  // must itself sit inside a directory, so a bootstrap placed directly in a
+  // Windows drive root is refused here, before any policy dispatch
+  // (#921 review pass 5 F4).
+  if (parent === path || dirname(parent) === parent) return { ok: false, reason: "parent_invalid" };
+  const proofs = permissions as WindowsArtifactPermissionProofs;
+  // Both are policy METHODS, not standalone functions: the receiver is kept (the
+  // calls below use `.call(permissions, …)`), and a policy whose member lookup
+  // itself fails is the reader's existing closed answer, never an escaped
+  // exception.
+  let foundDirectory: WindowsArtifactPermissionProofs["assertPrivateArtifactDirectory"];
+  let foundFile: WindowsArtifactPermissionProofs["assertPrivateArtifactFile"];
+  try {
+    foundDirectory = proofs.assertPrivateArtifactDirectory;
+    foundFile = proofs.assertPrivateArtifactFile;
+  } catch {
+    return { ok: false, reason: "platform_unverifiable" };
   }
+  if (typeof foundDirectory !== "function" || typeof foundFile !== "function") {
+    return { ok: false, reason: "platform_unverifiable" };
+  }
+  // Narrowed const bindings, so the refusal wrappers below see functions.
+  const provePrivateDirectory = foundDirectory;
+  const provePrivateFile = foundFile;
   let parentBefore: BigIntStats;
+  let rootIdentity: NativeMcpObjectIdentity | undefined;
   try {
     parentBefore = lstatSync(parent, { bigint: true });
     if (parentBefore.isSymbolicLink() || !parentBefore.isDirectory()) return { ok: false, reason: "parent_invalid" };
   } catch {
     return { ok: false, reason: "parent_invalid" };
   }
-  const parentRefusal = policyRefusal(() => permissions.assertPrivateDirectory(parent));
+  const parentRefusal = policyRefusal(() => provePrivateDirectory.call(permissions, parent, nativeMcpObjectIdentity(parentBefore)));
   if (parentRefusal !== undefined) {
     return { ok: false, reason: parentRefusal === "unsupported" ? "platform_unverifiable" : "parent_invalid" };
   }
@@ -657,6 +746,7 @@ function proveWindowsLaunchFile(path: string, maxBytes: number, permissions: Pee
     if (parentAfter.isSymbolicLink() || !parentAfter.isDirectory() || !sameIdentity(parentBefore, parentAfter)) {
       return { ok: false, reason: "parent_invalid" };
     }
+    rootIdentity = nativeMcpObjectIdentity(parentAfter);
   } catch {
     return { ok: false, reason: "parent_invalid" };
   }
@@ -667,11 +757,19 @@ function proveWindowsLaunchFile(path: string, maxBytes: number, permissions: Pee
     return { ok: false, reason: "file_invalid" };
   }
   if (!isSingleBoundedRegularFile(before, maxBytes)) return { ok: false, reason: "file_invalid" };
-  const fileRefusal = policyRefusal(() => permissions.assertPrivateFile(path));
+  const fileRefusal = policyRefusal(() => provePrivateFile.call(permissions, path, nativeMcpObjectIdentity(before)));
   if (fileRefusal !== undefined) {
     return { ok: false, reason: fileRefusal === "unsupported" ? "platform_unverifiable" : "file_invalid" };
   }
-  return { ok: true, before };
+  // The proof attested the identity above; before the read opens the name it
+  // must still denote that same object with the same stamp (#921 review F3).
+  try {
+    const after = lstatSync(path, { bigint: true });
+    if (!sameWindowsLaunchFileStamp(before, after, maxBytes)) return { ok: false, reason: "file_invalid" };
+  } catch {
+    return { ok: false, reason: "file_invalid" };
+  }
+  return { ok: true, before, root: rootIdentity };
 }
 
 /**
@@ -687,32 +785,35 @@ function proveWindowsLaunchFile(path: string, maxBytes: number, permissions: Pee
  * claim; it returns true only when both names were removed while still naming
  * the inode that was read. An interrupted claim is left for lease cleanup,
  * which removes it only when it is still a link to the recorded bootstrap.
+ *
+ * #921 review pass 5 F3: on Windows the claim and both removals are the policy's
+ * own operation, bound to the identity of the proven launch directory and of the
+ * exact file that was read, so a replacement at either name cannot make the
+ * removal delete something else, and nothing outside the artifact is touched. A
+ * policy that does not expose it consumes nothing: the reader answers its closed
+ * failure and the record stays for the owner's lease.
  */
-function consumeWindowsBootstrap(path: string, before: BigIntStats): boolean {
-  const claim = windowsNativeMcpClaimPath(path);
+function consumeWindowsBootstrap(
+  path: string,
+  before: BigIntStats,
+  root: NativeMcpObjectIdentity | undefined,
+  permissions: PeerStatePermissionPolicy,
+): boolean {
+  if (root === undefined) return false;
+  const proofs = permissions as WindowsArtifactPermissionProofs;
+  let consumeFile: WindowsArtifactPermissionProofs["consumePrivateArtifactFile"];
   try {
-    linkSync(path, claim);
+    consumeFile = proofs.consumePrivateArtifactFile;
   } catch {
     return false;
   }
-  let removed = false;
+  if (typeof consumeFile !== "function") return false;
   try {
-    if (sameIdentity(before, lstatSync(claim, { bigint: true }))
-      && sameIdentity(before, lstatSync(path, { bigint: true }))) {
-      unlinkSync(path);
-      removed = true;
-    }
+    return consumeFile.call(permissions, path, root, nativeMcpObjectIdentity(before)) === true;
   } catch {
-    // No token is returned on a failed source removal.
-  }
-  try {
-    if (!sameIdentity(before, lstatSync(claim, { bigint: true }))) return false;
-    unlinkSync(claim);
-  } catch {
-    // The lease removes a still-present claim with the recorded identity.
+    // Any refusal is the same closed answer: nothing was consumed.
     return false;
   }
-  return removed;
 }
 
 /**
@@ -731,8 +832,9 @@ function readAndConsumeBootstrap(
   path: string,
   before: BigIntStats,
   consume?: () => boolean,
+  matchWindowsStamp = false,
 ): NativeMcpBootstrapFileResult {
-  const read = readProvenLaunchFileText(path, before, MAX_NATIVE_MCP_BOOTSTRAP_BYTES);
+  const read = readProvenLaunchFileText(path, before, MAX_NATIVE_MCP_BOOTSTRAP_BYTES, matchWindowsStamp);
   if (!read.ok) return read;
   const text = read.text;
   const bootstrap = decodeNativeMcpBootstrap(text);
@@ -774,6 +876,7 @@ function readProvenLaunchFileText(
   path: string,
   before: BigIntStats,
   maxBytes: number,
+  matchWindowsStamp = false,
 ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: NativeMcpBootstrapFileFailure } {
   let bytes: Buffer;
   let fd: number | undefined;
@@ -783,6 +886,9 @@ function readProvenLaunchFileText(
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || !sameIdentity(before, opened) || opened.size !== before.size) return { ok: false, reason: "file_invalid" };
+    // #921 review F3: on Windows the descriptor used for the read must match the
+    // stamp the proof was taken against, not just the identity and length.
+    if (matchWindowsStamp && !sameWindowsLaunchFileStamp(before, opened, maxBytes)) return { ok: false, reason: "file_invalid" };
     const buffer = Buffer.alloc(maxBytes + 1);
     let total = 0;
     for (;;) {
@@ -792,6 +898,10 @@ function readProvenLaunchFileText(
       if (total > maxBytes) return { ok: false, reason: "file_invalid" };
     }
     if (BigInt(total) !== before.size) return { ok: false, reason: "file_invalid" };
+    // A change while the bytes were being read is a change to what was proven.
+    if (matchWindowsStamp && !sameWindowsLaunchFileStamp(before, fstatSync(fd, { bigint: true }), maxBytes)) {
+      return { ok: false, reason: "file_invalid" };
+    }
     bytes = buffer.subarray(0, total);
   } catch {
     return { ok: false, reason: "read_failed" };
@@ -826,7 +936,7 @@ export type NativeMcpStartupCatalogFileResult =
  * bootstrap path that is not the launch directory's fixed bootstrap name; the
  * catalog path is only ever that same private directory's fixed catalog name,
  * never a path from argv or the record. The catalog then needs exactly the
- * bootstrap's protection proofs (the same ancestry walk, private directory,
+ * bootstrap's protection proofs (the same private directory,
  * private single-link regular file, no-follow identity-checked read) with its
  * own size bound, strict UTF-8, the canonical encoding, and the same Codex
  * `instanceId` and `generation` as the bootstrap (`mismatch` otherwise).
@@ -858,7 +968,7 @@ export function readNativeMcpStartupCatalogFile(
     proven = provePosixLaunchFile(path, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES, options.ancestryLstat);
   }
   if (!proven.ok) return proven;
-  const read = readProvenLaunchFileText(path, proven.before, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES);
+  const read = readProvenLaunchFileText(path, proven.before, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES, platform === "win32");
   if (!read.ok) return read;
   const catalog = decodeNativeMcpStartupCatalog(read.text);
   if (catalog === undefined) return { ok: false, reason: "record_invalid" };

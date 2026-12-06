@@ -25,6 +25,7 @@ import { performance } from "node:perf_hooks";
 
 import { MAX_NATIVE_SESSION_NAME_LENGTH, isValidNativeSessionId, isValidRenameName } from "./protocol";
 import { isNativeConversationId } from "./native-conversation";
+import { isBoundedText, isValidRosterWorkspace } from "./roster-validation";
 import {
   isNativeCliBackend,
   isNativeCliTargetId,
@@ -141,8 +142,7 @@ export const MAX_ROSTER_ENTRIES = 64;
 /** Upper bound for the whole published roster document. */
 export const MAX_ROSTER_FILE_BYTES = 64 * 1024;
 
-/** Upper bound for one remembered workspace path (UTF-16 code units). */
-export const MAX_ROSTER_WORKSPACE_CHARS = 4096;
+export { isValidRosterWorkspace, MAX_ROSTER_WORKSPACE_CHARS } from "./roster-validation";
 
 const MAX_SLOT_ID_CHARS = 128;
 const MAX_MESSAGE_CHARS = 400;
@@ -249,18 +249,6 @@ export interface StoredRoster {
   readonly entries: readonly StoredRosterEntry[];
   /** Remembered active slot; never a manager row id from another host run. */
   readonly activeSlotId?: string;
-}
-
-function isBoundedText(value: unknown, maxChars: number): value is string {
-  return typeof value === "string"
-    && value.length > 0
-    && value.length <= maxChars
-    && !/[\u0000-\u001f\u007f\u0080-\u009f\u2028\u2029]/.test(value);
-}
-
-/** A publishable remembered workspace: bounded, single-line, control-free. */
-export function isValidRosterWorkspace(value: unknown): value is string {
-  return isBoundedText(value, MAX_ROSTER_WORKSPACE_CHARS);
 }
 
 /**

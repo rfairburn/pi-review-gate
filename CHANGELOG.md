@@ -62,7 +62,8 @@ dates.
   before tearing down the relay fixture. The Darwin reproof fixture checks the
   required path suffix even if parallel tests change an ancestor. The native
   Windows route-store and relay fixtures check a disposable state root with
-  the real storage policy before selecting a test parent.
+  the real storage policy before selecting a test parent. The serialized
+  route-store suite gets a 15-minute file cap inside its existing CI step cap.
 - **Native Windows Claude (Refs #911, #912):** The real sidebar with Claude Code
   2.1.337 adopted the exact Agents-view successor, sent one callback to it and
   received one reply, reattached to the same daemon after restart, and left the
@@ -84,6 +85,9 @@ dates.
   exact saved-slot Attach/Resume, protected route storage and relay reads, and
   one-write callback transport. Unused suspended-launch, held-attach, and
   pipe-peer witness prototypes and their dedicated fixtures do not ship.
+- **Cold Claude relay startup (Refs #911):** Share workspace validation without
+  loading the host roster ownership probe in one-shot relays. The route and
+  roster validation rules and provider hook deadlines remain unchanged.
 
 ## [0.1.0-dev.380]
 

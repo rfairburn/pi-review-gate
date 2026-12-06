@@ -24,7 +24,7 @@ import {
   parseNativeReviewBootstrap,
   type NativeReviewBootstrap,
 } from "./native-review-hook-protocol";
-import { isValidRosterWorkspace } from "./roster-store";
+import { isValidRosterWorkspace } from "./roster-validation";
 import {
   isValidWindowsClaudeDaemonInboxEndpoint,
   isValidWindowsClaudeDaemonInboxHookToken,

@@ -320,8 +320,10 @@ jobs:
       - name: Native Windows Claude private route storage
         # #912: native NTFS proofs against the real permission policy. Each
         # case owns its fixture; no provider or signed-in account is needed.
+        # The CLI timeout applies to the whole file. Hosted Node 22 passed
+        # the first 15 cases but hit ten minutes during the final case.
         timeout-minutes: 20
-        run: node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
+        run: node --test --test-concurrency=1 --test-timeout=900000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
       - name: Managed Windows Claude launch and saved-slot routing
         # The ordinary fresh route and exact saved-slot Attach/Resume use
         # synthetic launcher seams. No installed or signed-in provider is used.

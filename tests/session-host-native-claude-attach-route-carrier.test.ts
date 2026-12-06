@@ -22,6 +22,7 @@
  * the runner.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import * as os from "node:os";
 import { join, win32 } from "node:path";
@@ -78,6 +79,19 @@ function refused(attachRouteSeedPath: unknown, reason: NativeClaudeAttachRouteCa
 function inStoreDirectory(tail: string): string {
   return `${SYNTHETIC_DRIVE}\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\${tail}`;
 }
+
+nodeTest("cold route readers do not load the host roster ownership probe", () => {
+  const carrier = require.resolve("../src/session-host/native-claude-attach-route-carrier");
+  const reader = require.resolve("../src/session-host/native-claude-attach-route-windows-local-read");
+  const roster = require.resolve("../src/session-host/roster-store");
+  execFileSync(process.execPath, ["-e", `
+    const assert = require('node:assert/strict');
+    const [carrier, reader, roster] = process.argv.slice(1);
+    require(carrier);
+    require(reader);
+    assert.equal(require.cache[roster], undefined, 'route imports must not start a roster host ownership probe');
+  `, carrier, reader, roster], { timeout: 15_000, windowsHide: true });
+});
 
 nodeTest("no option is ordinary: the carrier adds nothing", () => {
   const carrier = resolve(undefined);

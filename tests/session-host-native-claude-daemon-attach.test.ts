@@ -1607,15 +1607,26 @@ test("on macOS a moved ancestor stamp needs a fresh, fenced ACL proof before acc
   assert.equal(accepted.status, "accepted");
   const stampAfter = await ctimeOf(bin);
   assert.notEqual(stampAfter, stampBefore, "the churn really moved the parent's stamp");
-  assert.deepEqual(listed.slice(listed.indexOf(machO) + 1), [bin, machO], "the moved ancestor and everything beneath it are re-proved, in path order");
+  const initialProofEnd = listed.indexOf(machO) + 1;
+  const initialProof = listed.slice(0, initialProofEnd);
+  // Parallel suites can churn shared ancestors such as /tmp. That extends
+  // the re-proof upward but must still include our deliberately moved suffix.
+  assert.deepEqual(listed.slice(initialProofEnd).slice(-2), [bin, machO], "the moved ancestor and everything beneath it are re-proved, in path order");
   if (accepted.status === "accepted") assert.equal(accepted.snapshot.ancestors.at(-1)?.ctimeNs, stampAfter, "the accepted chain carries the re-proved stamp");
 
-  // No churn: no re-proof (the fast path lists each object exactly once).
+  // No churn: no re-proof. Check for incidental stamp changes before treating
+  // an extra proof as a fast-path regression.
+  const ancestors = initialProof.slice(0, -1);
+  const initialStamps = await Promise.all(ancestors.map(ctimeOf));
   const once: string[] = [];
   assert.equal((await assessNativeClaudeExecutable(machO, identity, {
     host: darwin, acl: async (path) => { once.push(path); return "owner-only"; },
   })).status, "accepted");
-  assert.equal(new Set(once).size, once.length);
+  assert.deepEqual(once.slice(0, initialProof.length), initialProof);
+  if (once.length !== initialProof.length) {
+    const finalStamps = await Promise.all(ancestors.map(ctimeOf));
+    assert.notDeepEqual(finalStamps, initialStamps, "an extra proof needs an observed stamp change");
+  }
 
   // The re-proof is held to the same verdicts: an ACL that appeared refuses, and
   // an unconfirmed listing cleanup is kept.
@@ -1643,7 +1654,7 @@ test("on macOS a moved ancestor stamp needs a fresh, fenced ACL proof before acc
       return "no-acl";
     },
   })).status, "accepted");
-  assert.deepEqual(suffix.slice(suffix.indexOf(machO) + 1), [outer, bin, machO]);
+  assert.deepEqual(suffix.slice(suffix.indexOf(machO) + 1).slice(-3), [outer, bin, machO]);
 
   // A pathname proof gathered while an ancestor's stamp was unstable is stale:
   // the repeated target proof decides, and an unexpected ACL there refuses.

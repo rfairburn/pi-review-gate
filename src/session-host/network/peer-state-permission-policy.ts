@@ -6,6 +6,20 @@
  * owns; they are not a repair API for pre-existing account files. Secret bytes
  * must not be written until protection succeeds.
  */
+export type WindowsPrivateArtifactIdentity = { readonly dev: bigint; readonly ino: bigint };
+/** Creation succeeded, but the caller did not receive a verified object to use. */
+export class WindowsArtifactCreatedButUnverifiedError extends Error {
+	constructor(readonly artifactPath: string) {
+		super("The created Windows artifact could not be verified or cleaned up.");
+	}
+}
+export interface WindowsPrivateArtifactDirectoryReceipt extends WindowsPrivateArtifactIdentity {
+	readonly path: string;
+	createPrivateFile(name: string): number;
+	removeFile(name: string, expected: WindowsPrivateArtifactIdentity): void;
+	removeEmpty(): void;
+}
+
 export interface PeerStatePermissionPolicy {
 	/** Real owner-controlled parent directory; public read access is permissible. */
 	assertOwnerControlledDirectory(path: string): void;
@@ -35,6 +49,13 @@ export interface PeerStatePermissionPolicy {
 	assertPrivateDirectory(path: string): void;
 	/** Establish and verify privacy on a positively owned new directory. */
 	protectCreatedDirectory(path: string): void;
+	/** Windows native artifacts only: apply or inspect the DACL on the exact opened object, never an operator parent. */
+	createPrivateArtifactDirectory?(prefix: string): WindowsPrivateArtifactDirectoryReceipt;
+	protectCreatedArtifactDirectory?(path: string, expected: WindowsPrivateArtifactIdentity): void;
+	protectCreatedArtifactFile?(path: string, expected: WindowsPrivateArtifactIdentity): void;
+	assertPrivateArtifactDirectory?(path: string, expected: WindowsPrivateArtifactIdentity): void;
+	assertPrivateArtifactFile?(path: string, expected: WindowsPrivateArtifactIdentity): void;
+	consumePrivateArtifactFile?(path: string, root: WindowsPrivateArtifactIdentity, file: WindowsPrivateArtifactIdentity): boolean;
 	/** Real private regular file, never a symlink/reparse or unsafe-permission file. */
 	assertPrivateFile(path: string): void;
 	/** Establish and verify privacy on a positively owned empty new file. */

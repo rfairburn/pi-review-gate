@@ -159,9 +159,11 @@
  * unavailable.
  *
  * Artifacts are freshly owned and private. The artifact parent (the system
- * temporary directory; on Windows, only when that default cannot be proven,
- * the trusted host's existing `LOCALAPPDATA` directory under the identical
- * proof) is canonicalized and proved acceptable BEFORE anything is created.
+ * temporary directory; on Windows, only when that default is unusable, the
+ * trusted host's existing `LOCALAPPDATA` directory under the same lexical
+ * rules) is canonicalized and proved acceptable BEFORE anything is created —
+ * lexically and by identity only: no existing directory's access control is
+ * read or classified anywhere in this module (#921).
  * The root is then a new `mkdtemp` directory and each file is
  * created exclusively without following links. Every entry is recorded from its
  * own descriptor the moment it exists — before any protection change or write —
@@ -171,22 +173,26 @@
  * - **POSIX**: the parent must pass the relay's own protected-path walk; the
  *   root is `0700`, and each file is set to `0600` on its own descriptor and
  *   re-read from that descriptor (this user's, exactly `0600`) before writing.
- * - **Windows**: protection uses the repository's EXISTING platform permission
- *   policy ({@link createPeerStatePermissionPolicy}, the trusted DACL helper)
- *   and nothing else — no new helper, executable, configuration, or
- *   protection fallback (the ancestor rule below is that policy's own read-only proof
- *   over the same descriptor evidence), and no change
- *   to any directory this module did not just create. Every directory from
- *   the drive root down to the canonical local parent must be a real
- *   (non-reparse) directory: the parent itself passing
- *   `assertOwnerControlledDirectory`, and each higher existing component the
- *   policy's read-only `assertReplacementProtectedAncestor`, so the path
- *   cannot be redirected by another principal; the created root is
- *   given and proven a private DACL by `protectCreatedDirectory`, and each
- *   created empty file by `protectCreatedFile`; the path must still name the
- *   recorded empty entry after each proof. Those are exactly the proofs the
- *   relay's Windows reader repeats before it opens the bootstrap. There is
- *   still no environment or argv carriage of the token.
+ * - **Windows** (#921): protection of what this module creates uses the
+ *   repository's EXISTING platform permission policy
+ *   ({@link createPeerStatePermissionPolicy}, the trusted DACL helper) and
+ *   nothing else — no new helper, executable, configuration, or protection
+ *   fallback — and no existing directory this module did not just create is
+ *   read, classified, or changed. The parent is accepted on its real identity
+ *   (a non-reparse directory, `realpath`-canonical, canonically spelled) and
+ *   NOTHING else: its DACL is operator-managed state — a temporary directory
+ *   may grant Modify to a sandbox-style group — and it is never inspected or
+ *   rewritten. The created root is given and proven a private DACL by the
+ *   policy's artifact-directory proof, which validates that exact newly
+ *   created empty object and no ancestor, and each created empty file by
+ *   `protectCreatedFile` (whose parent is that already-proven private root);
+ *   the path must still name the recorded empty entry after each proof. A
+ *   policy that cannot supply the artifact-directory proof proves nothing for
+ *   this lane, so the launch is declined before any filesystem effect — never
+ *   by falling back to a proof that reads an operator directory. Those are the
+ *   same direct artifact proofs the relay's Windows reader repeats before it
+ *   opens the bootstrap. There is still no environment or argv carriage of the
+ *   token.
  *
  * Descriptors and cleanup. On POSIX the descriptors stay open for the lease
  * lifetime, so no owned inode can be freed and reused by a replacement. On
@@ -224,12 +230,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { Buffer } from "node:buffer";
-import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import {
   rejectAndStripInheritedHostCapabilities,
   snapshotNativeEnvironment,
 } from "./launch";
 import type { PeerStatePermissionPolicy } from "./network/peer-state-permission-policy";
+import { WindowsArtifactCreatedButUnverifiedError } from "./network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
 import {
   encodeNativeMcpBootstrap,
@@ -248,8 +255,9 @@ import {
   NATIVE_MCP_STARTUP_CATALOG_FILE_NAME as STARTUP_CATALOG_FILE_NAME,
   isCanonicalLocalNativeMcpPath,
   isProtectedNativeMcpSocketPath,
-  proveWindowsNativeMcpAncestry,
+  nativeMcpObjectIdentity,
   windowsNativeMcpClaimPath,
+  type NativeMcpObjectIdentity,
   type NativeMcpPathStats,
 } from "./native-mcp-relay";
 import type { NativeMcpToolDescriptor } from "./native-mcp-stdio";
@@ -336,9 +344,9 @@ export type NativeMcpLaunchUnavailableReason =
   /** The Node host or the compiled relay entry is not an absolute regular file. */
   | "relay-entry-unavailable"
   /**
-   * The artifact root is not canonical or its ancestry is not protected the way
-   * the relay requires (on Windows: the existing policy could not prove the
-   * parent owner-controlled, including a host with no trusted helper).
+   * The artifact root is not canonical or is not a usable real directory, or
+   * (Windows) this host's policy cannot prove a private DACL on the artifact
+   * directory this lane would create — including a host with no trusted helper.
    */
   | "artifact-path-unprotected"
   /** An artifact could not be staged; `rollback` lists any path that could not safely be removed. */
@@ -522,10 +530,10 @@ export interface NativeMcpLaunchPreparationInput {
   readonly entrypoints?: NativeMcpEntrypoints;
   /**
    * Test seam only: the directory the owned root is created under (defaults to
-   * the system temporary directory; on Windows, when that cannot be proven, the
-   * trusted host's proven `LOCALAPPDATA`). The launch adapter never sets it,
-   * the same protected-ancestry rule applies to it, and an explicit value never
-   * falls back.
+   * the system temporary directory; on Windows, when that is unusable, the
+   * trusted host's `LOCALAPPDATA`). The launch adapter never sets it, the same
+   * canonical real-directory rules apply to it, and an explicit value never
+   * falls back. Its access control is never read.
    */
   readonly artifactParent?: string;
   /**
@@ -536,7 +544,7 @@ export interface NativeMcpLaunchPreparationInput {
   /**
    * Test seam only: the trusted host process environment the Windows relay's
    * one carried `PSModulePath` is read from, and (only when the default
-   * temporary parent cannot be proven) the default fallback's `LOCALAPPDATA`.
+   * temporary parent is unusable) the default fallback's `LOCALAPPDATA`.
    * Production passes nothing and the host's own `process.env` is used — the
    * environment the host's existing DACL helper itself runs with. Only those
    * names are read from it, and only on Windows; it is never the child
@@ -544,10 +552,14 @@ export interface NativeMcpLaunchPreparationInput {
    */
   readonly hostEnvironment?: NodeJS.ProcessEnv;
   /**
-   * Test seam only: the Windows protection proof. Production passes nothing
-   * and Windows uses {@link createPeerStatePermissionPolicy} (the existing
-   * trusted DACL helper); a test substitutes a policy of the same contract.
-   * Never consulted on POSIX.
+   * Test seam only: the Windows protection proof for the artifacts this module
+   * creates. Production passes nothing and Windows uses
+   * {@link createPeerStatePermissionPolicy} (the existing trusted DACL helper);
+   * a test substitutes a policy of the same contract. It must supply the
+   * identity-bound `protectCreatedArtifactDirectory` and
+   * `protectCreatedArtifactFile` proofs, or the launch is declined. Never
+   * consulted on POSIX, never consulted for a directory this module did not
+   * create, and never consulted about a directory above one it did.
    */
   readonly permissions?: PeerStatePermissionPolicy;
 }
@@ -821,6 +833,115 @@ class StagingRollbackError extends Error {
   }
 }
 
+/**
+ * #921: the Windows protection proofs this lane needs from the platform
+ * permission policy — a private DACL established on, and re-read from, the
+ * exact empty directory or file this module just created and pinned, with no
+ * inspection of any existing directory above it.
+ *
+ * Declared structurally here rather than consumed through the shared
+ * {@link PeerStatePermissionPolicy} surface because the native MCP lane must
+ * never reach the policy's `protectCreatedDirectory`: that Network-lane proof
+ * reads its parent's descriptor first, and an existing operator-managed parent
+ * (the temporary directory included) is exactly what this lane stopped
+ * classifying. A policy that does not supply BOTH proofs proves nothing for
+ * this lane; staging is then declined before any filesystem effect
+ * ({@link windowsArtifactProtection}), never by falling back to a proof
+ * that reads an operator directory.
+ *
+ * Both proofs are identity-bound (#921 review F1): each carries the exact
+ * object this module created — the identity Node read from its own descriptor —
+ * so the policy binds its native handle to that object and refuses before it
+ * touches anything else. A by-name DACL change could otherwise land on a
+ * different object the same path denoted a moment earlier, which is exactly the
+ * operator-directory modification this lane must never cause.
+ *
+ * The shape is declared structurally here and read through one comparable cast,
+ * so this lane compiles against a policy that already declares the members on
+ * the shared interface and against one that does not, without re-declaring any
+ * part of that shared interface.
+ */
+interface WindowsArtifactProofs {
+  /**
+   * Creates the artifact root exclusively, already private, and returns the
+   * identity read from the CREATION handle plus an identity-bound removal of
+   * that exact empty directory (#921 review F1). Neither the creation nor the
+   * removal inspects any directory above it.
+   */
+  createPrivateArtifactDirectory?: (prefix: string) => WindowsArtifactRootReceipt;
+  /** Establishes and verifies a private DACL on exactly the empty, newly created directory `expected` denotes. */
+  protectCreatedArtifactDirectory?: (path: string, expected: NativeMcpObjectIdentity) => void;
+  /** Establishes and verifies a private DACL on exactly the empty, newly created file `expected` denotes. */
+  protectCreatedArtifactFile?: (path: string, expected: NativeMcpObjectIdentity) => void;
+}
+
+/**
+ * What the Windows policy hands back for a root it created: the created path,
+ * the identity captured from its own creation handle, and the only removal this
+ * lease may use — an identity-bound removal of that exact empty object, never a
+ * pathname `rmdir` that could delete a replacement (#921 review F1).
+ */
+interface WindowsArtifactRootReceipt extends NativeMcpObjectIdentity {
+  readonly path: string;
+  /** Removes the exact empty directory this receipt was created for; refuses anything else. */
+  removeEmpty(): void;
+  /**
+   * Exclusively creates one private child of THIS exact root — relative to the
+   * native directory handle bound to the receipt identity — and returns a
+   * writable Node descriptor for the new object (#921 review pass 4 F1). A single
+   * filename only, and never a pathname open that a replaced root could redirect.
+   */
+  createPrivateFile(name: string): number;
+  /**
+   * Removes one child of THIS exact root by name, only while it is still the
+   * exact object `expected` denotes (#921 review pass 5 F3). Nothing outside the
+   * artifact is ever touched, and a name that denotes anything else is refused.
+   */
+  removeFile(name: string, expected: NativeMcpObjectIdentity): void;
+}
+
+/**
+ * The identity-bound artifact proofs of `permissions`, or `undefined` when that
+ * policy has either one missing — including one whose member lookup itself
+ * fails, which is the same closed "no proof" answer rather than an escaped
+ * exception. Never throws and touches no filesystem.
+ */
+function windowsArtifactProtection(
+  permissions: PeerStatePermissionPolicy,
+): {
+  readonly createRoot: (prefix: string) => WindowsArtifactRootReceipt;
+  readonly directory: (path: string, expected: NativeMcpObjectIdentity) => void;
+  readonly file: (path: string, expected: NativeMcpObjectIdentity) => void;
+} | undefined {
+  try {
+    const policy = permissions as WindowsArtifactProofs;
+    const createRoot = policy.createPrivateArtifactDirectory;
+    const directory = policy.protectCreatedArtifactDirectory;
+    const file = policy.protectCreatedArtifactFile;
+    if (typeof createRoot !== "function" || typeof directory !== "function" || typeof file !== "function") return undefined;
+    return {
+      createRoot: (prefix): WindowsArtifactRootReceipt => createRoot.call(permissions, prefix),
+      directory: (path, expected): void => directory.call(permissions, path, expected),
+      file: (path, expected): void => file.call(permissions, path, expected),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The identity-bound artifact proofs a Windows launch needs. */
+type WindowsArtifactProtection = NonNullable<ReturnType<typeof windowsArtifactProtection>>;
+
+/**
+ * The path the policy names when it created an object, could not verify it, and
+ * could not confirm its own identity-bound cleanup: that one path is reported, and
+ * nothing else — no parent listing, no prefix match, no guess, and never a removal
+ * of an object whose identity is unproven (#921 review pass 1 F2).
+ */
+function createdButUnverifiedPath(error: unknown): string | undefined {
+  return error instanceof WindowsArtifactCreatedButUnverifiedError ? error.artifactPath : undefined;
+}
+
 class OwnedMcpArtifacts {
   readonly root: string;
   readonly #rootEntry: OwnedEntry;
@@ -831,12 +952,28 @@ class OwnedMcpArtifacts {
   readonly #discarded: string[] = [];
   /** The Windows protection proof; `undefined` on POSIX. */
   readonly #windows: PeerStatePermissionPolicy | undefined;
+  /** The identity-bound proofs of the objects this lease creates. */
+  readonly #protection: WindowsArtifactProtection | undefined;
+  /** Removes the root this lease created: identity-bound on Windows, `rmdir` on POSIX. */
+  readonly #removeRoot: () => void;
+  /** The Windows root receipt whose handle every child creation is bound to; `undefined` on POSIX. */
+  readonly #windowsRoot: WindowsArtifactRootReceipt | undefined;
   #result: NativeMcpArtifactCleanup | undefined;
 
-  private constructor(root: string, rootEntry: OwnedEntry, windows: PeerStatePermissionPolicy | undefined) {
+  private constructor(
+    root: string,
+    rootEntry: OwnedEntry,
+    windows: PeerStatePermissionPolicy | undefined,
+    protection: WindowsArtifactProtection | undefined,
+    removeRoot: () => void,
+    windowsRoot: WindowsArtifactRootReceipt | undefined,
+  ) {
     this.root = root;
     this.#rootEntry = rootEntry;
     this.#windows = windows;
+    this.#protection = protection;
+    this.#removeRoot = removeRoot;
+    this.#windowsRoot = windowsRoot;
   }
 
   /**
@@ -844,17 +981,46 @@ class OwnedMcpArtifacts {
    * `mkdtemp` creates the directory (mode 0700 on POSIX itself); it is then
    * pinned by a no-follow directory descriptor before anything else can fail,
    * and only then made private: `fchmod 0700` on POSIX, the existing policy's
-   * `protectCreatedDirectory` on Windows (after which the path must still name
-   * the pinned directory). A created path that cannot be pinned as this user's
-   * real directory is removed with a plain (non-recursive) rmdir only when it
-   * is still the directory this call created.
+   * artifact-directory proof on Windows (after which the path must still name
+   * the pinned directory) — that proof covers this created directory alone, and
+   * no directory above it is read or changed. On Windows the root is created by
+   * the policy itself, which returns the identity taken from its creation handle
+   * and the only removal that may ever be used for it, so a replacement sitting
+   * at the pathname before this call ever looked at it can neither be protected
+   * nor deleted (#921 review F1). A created path that cannot be pinned as this
+   * user's real directory is removed only when it is still the directory this
+   * call created.
    */
   static create(
     canonicalParent: string,
     probe: (stage: NativeMcpStagingStage) => void,
     windows: PeerStatePermissionPolicy | undefined,
+    /** Required whenever `windows` is: the identity-bound artifact proofs. */
+    protection?: WindowsArtifactProtection,
   ): OwnedMcpArtifacts {
-    const created = mkdtempSync(join(canonicalParent, NATIVE_MCP_ARTIFACT_ROOT_PREFIX));
+    const prefix = join(canonicalParent, NATIVE_MCP_ARTIFACT_ROOT_PREFIX);
+    if (windows !== undefined && protection === undefined) {
+      throw new Error("the Windows policy supplies no identity-bound artifact proofs");
+    }
+    // Windows: the policy creates the root exclusively and privately and reports
+    // the identity it captured from the creation handle, together with the
+    // identity-bound removal of that exact object. POSIX keeps `mkdtempSync` and
+    // the unchanged post-pin proof.
+    let receipt: WindowsArtifactRootReceipt | undefined;
+    let created: string | undefined;
+    try {
+      receipt = protection === undefined ? undefined : protection.createRoot(prefix);
+      created = receipt === undefined ? mkdtempSync(prefix) : receipt.path;
+    } catch (error) {
+      // The policy names the object it created and kept when it could not verify
+      // it; that path alone is reported, and it is never removed — with no
+      // receipt there is no identity to bind a removal to, and nothing else in
+      // the parent is enumerated or guessed (#921 review pass 1 F2).
+      const kept = created === undefined ? createdButUnverifiedPath(error) : undefined;
+      if (kept === undefined) throw error;
+      throw new StagingRollbackError({ removed: [], absent: [], preserved: [kept] }, error);
+    }
+    const removeRoot = (): void => (receipt === undefined ? rmdirSync(created!) : receipt.removeEmpty());
     const uid = typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
     // Windows has no numeric owner: ownership is part of the policy's DACL
     // proof below, never inferred from `stats.uid`.
@@ -868,8 +1034,12 @@ class OwnedMcpArtifacts {
     let pinned = false;
     let rootRollback: NativeMcpArtifactCleanup | undefined;
     try {
+      if (windows !== undefined && typeof receipt?.createPrivateFile !== "function") {
+        throw new Error("the Windows receipt cannot create an identity-bound private child");
+      }
       createdStats = lstatSync(created, { bigint: true });
-      if (!createdStats.isDirectory() || createdStats.isSymbolicLink() || !ownedByThisUser(createdStats)) {
+      if (!createdStats.isDirectory() || createdStats.isSymbolicLink() || !ownedByThisUser(createdStats)
+        || (receipt !== undefined && (createdStats.dev !== receipt.dev || createdStats.ino !== receipt.ino))) {
         throw new Error("not an owned directory");
       }
       probe("root-before-open");
@@ -878,7 +1048,14 @@ class OwnedMcpArtifacts {
       if (!stats.isDirectory() || !ownedByThisUser(stats) || stats.dev !== createdStats.dev || stats.ino !== createdStats.ino) {
         throw new Error("artifact root changed before it could be pinned");
       }
-      const artifacts = new OwnedMcpArtifacts(created, { path: created, kind: "directory", dev: stats.dev, ino: stats.ino, fd }, windows);
+      const artifacts = new OwnedMcpArtifacts(
+        created,
+        { path: created, kind: "directory", dev: stats.dev, ino: stats.ino, fd },
+        windows,
+        protection,
+        removeRoot,
+        receipt,
+      );
       pinned = true;
       fd = undefined;
       try {
@@ -887,10 +1064,16 @@ class OwnedMcpArtifacts {
           // Explicit, not left to umask; through the pinned descriptor.
           fchmodSync(artifacts.#rootEntry.fd!, 0o700);
         } else {
-          // The existing policy: parent owner-controlled, then a private DACL
-          // installed on this empty created directory and re-read as proof.
-          // The path must still name the pinned directory afterwards.
-          windows.protectCreatedDirectory(created);
+          // The existing policy, artifact-only and identity-bound: a private
+          // DACL installed on the exact empty directory pinned above — the
+          // identity read from its own descriptor and matched to the creation
+          // receipt, never re-resolved from the name — and re-read as proof. The
+          // path must still name the pinned directory afterwards. Nothing above
+          // it is inspected or rewritten, so an operator-managed parent of any
+          // descriptor stages the same way, and a name that no longer denotes
+          // this object protects nothing (#921 review F1).
+          if (protection === undefined) throw new Error("the Windows policy supplies no identity-bound artifact proofs");
+          protection.directory(created, nativeMcpObjectIdentity(stats));
           if (!artifacts.#rootIntact()) throw new Error("artifact root changed during protection");
         }
         // The parent was canonical, so the created path must already be.
@@ -902,14 +1085,19 @@ class OwnedMcpArtifacts {
     } catch (error) {
       if (!pinned) {
         try {
-          // Non-recursive, and only the directory this call created: same
-          // owner and, once recorded, the same identity.
-          const current = lstatSync(created, { bigint: true });
-          if (createdStats !== undefined && current.isDirectory() && !current.isSymbolicLink() && ownedByThisUser(current)
-            && current.dev === createdStats.dev && current.ino === createdStats.ino) {
+          // Non-recursive, and only the directory this call created. On Windows
+          // the receipt's removal is bound to the creation-handle identity, so a
+          // replacement at the name is never deleted; POSIX re-checks the
+          // recorded owner and identity through the name it just created.
+          const mayRemove = receipt !== undefined || (() => {
+            const current = lstatSync(created, { bigint: true });
+            return createdStats !== undefined && current.isDirectory() && !current.isSymbolicLink()
+              && ownedByThisUser(current) && current.dev === createdStats.dev && current.ino === createdStats.ino;
+          })();
+          if (mayRemove) {
             closeQuietly(fd);
             fd = undefined;
-            rmdirSync(created);
+            removeRoot();
             rootRollback = { removed: [created], absent: [], preserved: [] };
           }
         } catch {
@@ -937,11 +1125,27 @@ class OwnedMcpArtifacts {
     stages: readonly [NativeMcpStagingStage, NativeMcpStagingStage, NativeMcpStagingStage],
   ): string {
     const path = join(this.root, name);
-    const fd = openSync(
-      path,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
+    // Windows creates every child through the root receipt's own handle, bound to
+    // the identity of the directory that was just proven: a name that no longer
+    // denotes that root cannot receive a file at all (#921 review pass 4 F1). A
+    // pathname check immediately before the open would not close that gap. POSIX
+    // keeps the unchanged exclusive, no-follow pathname open. A child the policy
+    // created but could not hand back is named by its error and reported, never
+    // removed (#921 review pass 1 F2).
+    let fd: number;
+    try {
+      fd = this.#windowsRoot === undefined
+        ? openSync(
+          path,
+          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+          0o600,
+        )
+        : this.#windowsRoot.createPrivateFile(name);
+    } catch (error) {
+      const kept = createdButUnverifiedPath(error);
+      if (kept !== undefined) this.#unverifiedFiles.push(kept);
+      throw error;
+    }
     let stats: BigIntStats;
     try {
       stats = fstatSync(fd, { bigint: true });
@@ -986,10 +1190,14 @@ class OwnedMcpArtifacts {
       }
       return;
     }
-    // The existing policy: parent private, then a private DACL installed on
-    // this empty created file and re-read as proof. A descriptor chmod proves
-    // nothing on Windows (and a write-only handle cannot change attributes).
-    this.#windows.protectCreatedFile(entry.path);
+    // The existing policy: a private DACL installed on the exact empty created
+    // file this lease holds open and re-read as proof (#921 review F1: the
+    // identity comes from this descriptor, so a replacement at the same name can
+    // never be the object that is protected). A descriptor chmod proves nothing
+    // on Windows (and a write-only handle cannot change attributes).
+    const protection = this.#protection;
+    if (protection === undefined) throw new Error("the Windows policy supplies no identity-bound artifact proof");
+    protection.file(entry.path, nativeMcpObjectIdentity(entry));
     const after = lstatSync(entry.path, { bigint: true });
     if (after.isSymbolicLink() || !after.isFile() || !sameIdentity(entry, after) || after.size !== 0n) {
       throw new Error("artifact file changed during protection");
@@ -1025,7 +1233,7 @@ class OwnedMcpArtifacts {
       if (!this.#rootIntact()) return false;
       const stats = lstatSync(path, { bigint: true });
       if (!stats.isFile() || stats.isSymbolicLink() || !sameIdentity(entry, stats)) return false;
-      unlinkSync(path);
+      if (!this.#removeChild({ path, dev: entry.dev, ino: entry.ino })) return false;
     } catch {
       return false;
     }
@@ -1080,9 +1288,10 @@ class OwnedMcpArtifacts {
           if (stats !== undefined) {
             if (!stats.isFile() || stats.isSymbolicLink() || !sameIdentity(bootstrap, stats)) {
               preserved.push(claim);
-            } else {
-              unlinkSync(claim);
+            } else if (this.#removeChild({ path: claim, dev: stats.dev, ino: stats.ino })) {
               removed.push(claim);
+            } else {
+              preserved.push(claim);
             }
           }
         } catch {
@@ -1123,8 +1332,11 @@ class OwnedMcpArtifacts {
               closeQuietly(entry.fd);
               entry.fd = undefined;
             }
-            unlinkSync(entry.path);
-            removed.push(entry.path);
+            if (this.#removeChild(entry)) {
+              removed.push(entry.path);
+            } else {
+              preserved.push(entry.path);
+            }
           } catch {
             preserved.push(entry.path);
           }
@@ -1149,7 +1361,7 @@ class OwnedMcpArtifacts {
             if (!this.#rootIntact()) throw new Error("artifact root changed before removal");
           }
           // Non-recursive: a root that now holds a foreign entry survives.
-          rmdirSync(this.root);
+          this.#removeRoot();
           removed.push(this.root);
         } catch {
           preserved.push(this.root);
@@ -1177,6 +1389,31 @@ class OwnedMcpArtifacts {
       const stats = lstatSync(this.root, { bigint: true, throwIfNoEntry: false });
       if (stats === undefined) return false;
       return stats.isDirectory() && !stats.isSymbolicLink() && sameIdentity(this.#rootEntry, stats);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Removes one recorded child of this root, and only that object. On Windows
+   * the removal is the root receipt's own operation, bound to the identity of
+   * the proven root and of the exact file inside it (#921 review pass 5 F3): a
+   * policy that does not expose it removes nothing, because a pathname unlink
+   * after the descriptor was closed could delete whatever that name denotes by
+   * then. POSIX keeps its unchanged identity-checked pathname unlink. Nothing
+   * here reaches outside the artifact this lease created.
+   */
+  #removeChild(entry: { readonly path: string; readonly dev: bigint; readonly ino: bigint }): boolean {
+    if (this.#windows === undefined) {
+      unlinkSync(entry.path);
+      return true;
+    }
+    const root = this.#windowsRoot;
+    const removeFile = root?.removeFile;
+    if (root === undefined || typeof removeFile !== "function") return false;
+    try {
+      removeFile.call(root, basename(entry.path), { dev: entry.dev, ino: entry.ino });
+      return true;
     } catch {
       return false;
     }
@@ -1229,19 +1466,18 @@ function protectedArtifactParent(parent: string): string | undefined {
 
 /**
  * Windows counterpart of {@link protectedArtifactParent}: canonicalizes the
- * parent and proves, BEFORE anything is created, that every directory from
- * the drive root down to it is a real directory (no symlink, junction, or
- * reparse point): the parent one the existing policy accepts as
- * owner-controlled, and each higher existing component one it proves
- * protected against replacement ({@link proveWindowsNativeMcpAncestry}, the
- * same walk the relay's reader repeats). `realpathSync` alone is only a
- * snapshot; that proven chain is what keeps the canonical path naming the same
- * directories across the later path-based protection, writes, and cleanup,
- * because no untrusted principal can remove, rename, or replace an existing
- * entry along it, nor add one to the parent. Nothing is changed on any
- * existing directory. Returns the canonical parent, or undefined.
+ * parent and proves, BEFORE anything is created, only what is provable about an
+ * operator-managed directory without reading its access control — it is a real
+ * directory (no symlink, junction, or other reparse point), `realpath`-canonical
+ * under this account, and spelled in the one unambiguous canonical local form
+ * both Node and the policy address identically. Its DACL, and the DACL of every
+ * directory above it, is operator-managed state and is never inspected,
+ * classified, or rewritten (#921): a temporary directory that grants Modify to
+ * other principals is a usable parent, and nothing here changes it. What is
+ * created inside it is private by its own descriptor, proven before any byte is
+ * written. Returns the canonical parent, or undefined.
  */
-function windowsArtifactParent(parent: string, permissions: PeerStatePermissionPolicy): string | undefined {
+function windowsArtifactParent(parent: string): string | undefined {
   if (typeof parent !== "string" || !isAbsolute(parent) || containsControlCharacter(parent)) return undefined;
   let canonical: string;
   try {
@@ -1253,7 +1489,7 @@ function windowsArtifactParent(parent: string, permissions: PeerStatePermissionP
   }
   const plannedBootstrap = join(canonical, `${NATIVE_MCP_ARTIFACT_ROOT_PREFIX}XXXXXX`, BOOTSTRAP_FILE_NAME);
   if (!isCanonicalLocalNativeMcpPath(canonical) || !isCanonicalLocalNativeMcpPath(plannedBootstrap)) return undefined;
-  return proveWindowsNativeMcpAncestry(canonical, permissions) === "proven" ? canonical : undefined;
+  return canonical;
 }
 
 /** The one host variable the Windows default artifact-parent fallback reads. */
@@ -1261,23 +1497,23 @@ const WINDOWS_LOCAL_APP_DATA_NAME = "LOCALAPPDATA";
 
 /**
  * The Windows DEFAULT artifact parent: the system temporary directory when
- * {@link windowsArtifactParent} proves it, otherwise the trusted host's own
- * existing `LOCALAPPDATA` directory under exactly the same proof. A default
- * `%LOCALAPPDATA%\Temp` may grant Modify to other principals (a sandbox users
- * group, for example), which the proof correctly refuses, while its parent
- * stays owner-controlled. `LOCALAPPDATA` is read only here, only from the
+ * {@link windowsArtifactParent} accepts it, otherwise the trusted host's own
+ * existing `LOCALAPPDATA` directory under exactly the same lexical and identity
+ * rules. Neither candidate's access control — nor any ancestor's — is read or
+ * classified: a default `%LOCALAPPDATA%\Temp` that grants Modify to other
+ * principals (a sandbox-style group) is an acceptable parent, and this module
+ * never changes it. `LOCALAPPDATA` is read only here, only from the
  * trusted host environment ({@link trustedWindowsHostValue}; never the child
  * environment or a configured overlay); it is never created, changed, or
- * persisted, and nothing is created in it unless the full ancestry proof
- * passes. An absent, empty, or ambiguous (conflicting case variants) value is
+ * persisted, and nothing is created in it unless it names a real canonical
+ * directory. An absent, empty, or ambiguous (conflicting case variants) value is
  * no candidate: `undefined`, the existing closed decline. An explicit
  * `artifactParent` never reaches this function.
  */
 function windowsDefaultArtifactParent(
   hostEnvironment: NodeJS.ProcessEnv,
-  permissions: PeerStatePermissionPolicy,
 ): string | undefined {
-  const temporary = windowsArtifactParent(tmpdir(), permissions);
+  const temporary = windowsArtifactParent(tmpdir());
   if (temporary !== undefined) return temporary;
   let localAppData: unknown;
   try {
@@ -1286,7 +1522,7 @@ function windowsDefaultArtifactParent(
     return undefined;
   }
   if (typeof localAppData !== "string" || localAppData.length === 0) return undefined;
-  return windowsArtifactParent(localAppData, permissions);
+  return windowsArtifactParent(localAppData);
 }
 
 /**
@@ -1307,9 +1543,10 @@ function windowsDefaultArtifactParent(
  *    plain operator Claude `--mcp-config` is joined, not declined. No
  *    provider-wide inventory is required.
  * 4. The entry points are checked and the canonical artifact parent is proved
- *    acceptable to the relay before anything is created (on Windows through
- *    the existing permission policy); every created entry is recorded from its
- *    own descriptor immediately, each file's protection is proven before any
+ *    acceptable to the relay before anything is created (on Windows: real,
+ *    canonical, canonically spelled — never by reading its access control);
+ *    every created entry is recorded from its
+ *    own descriptor immediately, each artifact's protection is proven before any
  *    byte is written, and a failure at any later step rolls back exactly what
  *    this call created.
  *
@@ -1393,16 +1630,23 @@ export async function prepareNativeMcpLaunch(
   }
 
   // Windows: the existing platform permission policy (trusted DACL helper) is
-  // the only protection proof; POSIX never consults it. Only the Windows
-  // default parent may fall back (to the host's proven LOCALAPPDATA); an
-  // explicit parent is proved as given or declined.
+  // the only protection proof, and it is asked only about the artifacts this
+  // module creates (#921); POSIX never consults it. Only the Windows
+  // default parent may fall back (to the host's LOCALAPPDATA); an
+  // explicit parent is accepted as given or declined.
   const windows = platform === "win32" ? (input.permissions ?? createPeerStatePermissionPolicy({ platform })) : undefined;
+  // Fail closed before any filesystem effect: a policy without the artifact-only
+  // proof could protect this root only by reading an existing operator-managed
+  // directory, which this lane no longer does. The lane declines; nothing is
+  // created and no fallback proof is attempted.
+  const protection = windows === undefined ? undefined : windowsArtifactProtection(windows);
+  if (windows !== undefined && protection === undefined) return unavailable(backend, "artifact-path-unprotected");
   const parent = windows === undefined
     ? protectedArtifactParent(input.artifactParent ?? tmpdir())
     : input.artifactParent !== undefined
-      ? windowsArtifactParent(input.artifactParent, windows)
+      ? windowsArtifactParent(input.artifactParent)
       // Always resolved on Windows; an empty stand-in could only decline.
-      : windowsDefaultArtifactParent(hostEnvironment ?? {}, windows);
+      : windowsDefaultArtifactParent(hostEnvironment ?? {});
   if (parent === undefined) return unavailable(backend, "artifact-path-unprotected");
 
   let encodedBootstrap: string;
@@ -1420,7 +1664,7 @@ export async function prepareNativeMcpLaunch(
   const routeOnlySeedPath = carrier.carrier === "ready" ? carrier.seedPath : undefined;
   let artifacts: OwnedMcpArtifacts | undefined;
   try {
-    artifacts = OwnedMcpArtifacts.create(parent, probe, windows);
+    artifacts = OwnedMcpArtifacts.create(parent, probe, windows, protection);
     let bootstrapFile: string | undefined;
     if (routeOnlySeedPath === undefined) {
       bootstrapFile = join(artifacts.root, BOOTSTRAP_FILE_NAME);

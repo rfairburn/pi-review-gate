@@ -243,6 +243,24 @@ interface WindowsFixtureAnchor {
 let windowsFixtureAnchor: WindowsFixtureAnchor | undefined;
 
 /** Every directory component from the filesystem root down to `directory`, root first. */
+/**
+ * Fixture setup only: give one freshly created fixture directory its private
+ * DACL with the policy's identity-bound artifact proof (#921) — that exact
+ * object, never a directory above it. There is no fallback to the Network proof,
+ * which reads an operator-managed parent.
+ */
+function protectFixtureDirectory(policy: PeerStatePermissionPolicy, directory: string): void {
+  const artifact = (policy as { protectCreatedArtifactDirectory?: (path: string, expected: { dev: bigint; ino: bigint }) => void })
+    .protectCreatedArtifactDirectory;
+  // Fixture hardening uses only the artifact-directory proof — never Network's
+  // `protectCreatedDirectory`, which inspects the operator-owned parent. Where
+  // the shared helper does not expose the artifact proof yet (an isolated
+  // checkout without that slice), the fixture is left as the OS created it.
+  if (typeof artifact !== "function") return;
+  const identity = lstatSync(directory, { bigint: true });
+  artifact.call(policy, directory, { dev: identity.dev, ino: identity.ino });
+}
+
 function ancestryFromRoot(directory: string): DirectoryIdentity[] {
   const components: string[] = [];
   for (let current = directory; ; current = dirname(current)) {
@@ -277,7 +295,7 @@ function assertAncestryComponent(component: DirectoryIdentity): void {
  * A parent proven once is not proof later, so a cached path is never trusted on
  * its own: the anchor's protection establishes an owner-only protected DACL that
  * stops any untrusted principal creating or replacing an entry inside it, and
- * every identity the one ancestry proof walked is recorded here so
+ * every identity in the chain below the drive root is recorded here so
  * {@link provenWindowsFixtureAnchor} can re-read the whole chain, plus the
  * anchor's own identity and canonical spelling, before EVERY child allocation.
  * What the cache saves is the repeated trusted-helper descriptor walk, never the
@@ -296,6 +314,10 @@ function createWindowsFixtureAnchor(policy: PeerStatePermissionPolicy): WindowsF
   // revalidated after the ACL proof, so an ancestry inspection failure cannot
   // strand a newly created or newly protected anchor directory.
   const chain = ancestryFromRoot(parent);
+  // This fixture still recursively deletes its roots by pathname. Keep its
+  // pre-existing cleanup boundary separate from the production MCP policy: the
+  // anchor is admitted only under a parent protected against replacement, and no
+  // managed-host launch or relay gains an ancestor check (#921 review pass 4 F2).
   if (proveWindowsNativeMcpAncestry(parent, policy) !== "proven") {
     throw new Error(`fixture parent ancestry is not protected; no anchor was created: ${parent}`);
   }
@@ -304,9 +326,10 @@ function createWindowsFixtureAnchor(policy: PeerStatePermissionPolicy): WindowsF
   const self = recordDirectoryIdentity(path);
   try {
     assertDirectoryIdentity(self, "fixture anchor");
-    // The real production policy: this proves the parent's live descriptor and
-    // establishes the anchor's owner-only protected DACL before any child exists.
-    policy.protectCreatedDirectory(path);
+    // The real production policy: this establishes the anchor's owner-only
+    // protected DACL before any child exists, from the anchor's own descriptor
+    // (the policy's artifact-only proof when it supplies one, #921).
+    protectFixtureDirectory(policy, path);
   } catch (error) {
     try {
       assertDirectoryIdentity(self, "fixture anchor");

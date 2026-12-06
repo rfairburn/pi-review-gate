@@ -7,21 +7,25 @@
  * "win32" })`, the trusted DACL helper) and real NTFS objects under a fresh
  * owned root that this test creates privately through the shared
  * state-directory creator (a protected DACL at `CreateDirectoryW` time) and
- * removes. Nothing outside that root is modified. Every case skips on other
- * platforms: a non-Windows run proves nothing about NTFS.
+ * removes. Nothing outside that root is modified. Every Windows DACL proof and
+ * the one protection step go through the policy's handle-bound artifact methods
+ * (`assertPrivateArtifactDirectory`, `assertPrivateArtifactFile`,
+ * `protectCreatedArtifactFile`), each named with the complete identity of an
+ * object a descriptor has open, so a case also names another object's identity to
+ * prove the helper refuses without mutating either descriptor. Every case skips
+ * on other platforms: a non-Windows run proves nothing about NTFS.
  *
- * Fixture parent. The store requires the whole chain from the drive root down
- * to the state root to pass the reviewed ancestry walk with every component's
- * identity and change time stable across each proof, so the owned root is
- * created beneath the first local parent where the unmodified store itself
- * proves a fresh protected probe root (created and removed by this test): the
- * host `LOCALAPPDATA`, else the runner's temporary directory. A temporary
- * directory the production DACL helper writes into on every call can pass the
- * walk alone yet never the store's fence. No candidate proving is a failure,
- * never a skip. Only the policy-seam cases (an observing or refusing staging
- * protection) override one method; every other verdict stays the policy's own.
- * A host whose stock temporary directory the store cannot prove is exercised as
- * its own negative case.
+ * Fixture parent. The store proves only the objects it owns — its state root,
+ * its store directory, and its entries — so the owned root is created beneath
+ * the first local parent where the unmodified store itself proves a fresh
+ * protected probe root (created and removed by this test): the host
+ * `LOCALAPPDATA`, else the runner's temporary directory. No candidate proving is
+ * a failure, never a skip. Only the policy-seam cases (an observing or refusing
+ * staging protection) override one method; every other verdict stays the
+ * policy's own. One case grants a broad modify right on a synthetic parent this
+ * test created (never on any real operator-managed directory) to prove that a
+ * privately protected state root beneath an operator-style parent works, while
+ * unsafe product artifacts under it still refuse.
  *
  * Windows acceptance job command:
  *   node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
@@ -56,10 +60,9 @@ import {
   type NativeClaudeAttachSeed,
   type NativeClaudeAttachStorageOptions,
 } from "../src/session-host/native-claude-attach-routing-store";
-import { proveWindowsNativeMcpAncestry } from "../src/session-host/native-mcp-relay";
-import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import type { PeerStatePermissionPolicy, WindowsPrivateArtifactIdentity } from "../src/session-host/network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
-import { inspectPeerStateAcl, verifyPrivateAclEvidence } from "../src/session-host/network/peer-state-windows-permissions";
+import { inspectPeerStateAcl, verifyPrivateAclEvidence, type WindowsAclEvidence } from "../src/session-host/network/peer-state-windows-permissions";
 
 const creator = require(join(process.cwd(), "scripts", "session-host-state-directory.cjs")) as {
   createPrivateStateDirectory: (target: string) => { outcome: string; reason?: string };
@@ -131,18 +134,14 @@ async function storeVerdictBeneath(parent: string): Promise<string> {
 /**
  * The first local parent beneath which the unmodified production store itself
  * proves a fresh protected state root: the host LOCALAPPDATA, else the runner's
- * temporary directory. The shared ancestry walk alone is not enough: the store's
- * fence also requires every component's identity AND change time to stay stable
- * across each proof, and the production DACL helper (Windows PowerShell)
- * writes into its inherited `%TEMP%` on every call, so a parent that is that
- * temporary directory moves under every proof and the store refuses it
- * (`invalid-state-root`) even where the walk alone proves it. The same-profile
- * LOCALAPPDATA is therefore tried first; either candidate is admitted only on
- * the store's own verdict. No candidate proving is a failure, never a skip.
+ * temporary directory. The store consults nothing above its own state root, so a
+ * candidate is admitted on the store's own verdict alone; LOCALAPPDATA is still
+ * tried first because the production DACL helper (Windows PowerShell) writes into
+ * its inherited `%TEMP%` on every call, and a quiet parent keeps each proof
+ * stable. No candidate proving is a failure, never a skip.
  */
 async function provenParent(): Promise<string> {
   if (verifiedParent !== undefined) return verifiedParent;
-  const real = production();
   parentSelection.length = 0;
   for (const [label, candidate] of [["LOCALAPPDATA", process.env.LOCALAPPDATA], ["temporary directory", tmpdir()]] as const) {
     if (typeof candidate !== "string" || candidate.length === 0) {
@@ -156,15 +155,8 @@ async function provenParent(): Promise<string> {
       parentSelection.push(`${label}: unresolvable`);
       continue;
     }
-    // The walk is a cheap precondition: no probe directory is created beneath a
-    // parent whose ancestry is already unprovable.
-    const ancestry = proveWindowsNativeMcpAncestry(canonical, real);
-    if (ancestry !== "proven") {
-      parentSelection.push(`${label}: ancestry ${ancestry}`);
-      continue;
-    }
     const verdict = await storeVerdictBeneath(canonical);
-    parentSelection.push(`${label}: ancestry proven, store ${verdict}`);
+    parentSelection.push(`${label}: store ${verdict}`);
     if (verdict === "absent") {
       verifiedParent = canonical;
       return canonical;
@@ -177,8 +169,8 @@ async function provenParent(): Promise<string> {
 const fixturePathsRequiringPreservation = new Set<string>();
 
 /** A fresh root created private at creation beneath `parent`, removed after the case. */
-async function ownedRoot(t: { after(fn: () => void): void }, explicitParent?: string): Promise<string> {
-  const parent = explicitParent ?? await provenParent();
+async function ownedRoot(t: { after(fn: () => void): void }): Promise<string> {
+  const parent = await provenParent();
   const root = join(parent, `prg-attach-win-${randomBytes(6).toString("hex")}`);
   assert.deepEqual(creator.createPrivateStateDirectory(root), { outcome: "created-protected" });
   t.after(() => {
@@ -216,18 +208,11 @@ function createFixtureDirectory(path: string): void {
 
 /**
  * The production policy with exactly one staging-protection seam replaced (an
- * observer or a refusal); every other method is the production verdict.
+ * observer or a refusal) on the handle-bound artifact method; every other method,
+ * including the other two artifact methods, stays the production verdict.
  */
-function stagingSeamPolicy(protectCreatedFile: (path: string) => void): PeerStatePermissionPolicy {
-  const real = production();
-  return {
-    assertOwnerControlledDirectory: (path) => real.assertOwnerControlledDirectory(path),
-    assertReplacementProtectedAncestor: (path) => real.assertReplacementProtectedAncestor!(path),
-    assertPrivateDirectory: (path) => real.assertPrivateDirectory(path),
-    assertPrivateFile: (path) => real.assertPrivateFile(path),
-    protectCreatedDirectory: (path) => real.protectCreatedDirectory(path),
-    protectCreatedFile,
-  };
+function stagingSeamPolicy(protectCreatedArtifactFile: (path: string, expected: WindowsPrivateArtifactIdentity) => void): PeerStatePermissionPolicy {
+  return { ...production(), protectCreatedArtifactFile };
 }
 
 function storage(policy: PeerStatePermissionPolicy): NativeClaudeAttachStorageOptions {
@@ -371,190 +356,6 @@ test("real Windows: a separately protected state root publishes, reloads, and re
   t.diagnostic(`verified fixture parent selection: ${parentSelection.join("; ")}`);
 });
 
-test("real Windows: a protected state root beneath an unprovable stock temporary directory is refused without writes", native, async (t) => {
-  const temporary = realpathSync.native(tmpdir());
-  const real = production();
-  const ancestry = proveWindowsNativeMcpAncestry(temporary, real);
-  if (ancestry === "proven" && await storeVerdictBeneath(temporary) === "absent") {
-    // Nothing to refuse here: the unmodified store proves a fresh protected
-    // root beneath this runner's temporary directory.
-    t.diagnostic("the store proves a protected root beneath the temporary directory on this host; no stock-Temp refusal to exercise");
-    return;
-  }
-  // Either the temporary ancestry lets another principal replace an entry (for
-  // example a stock Temp granting write and delete), or the walk alone proves it
-  // but the store's stamp-stable fence cannot (the DACL helper's own writes to
-  // its inherited `%TEMP%` move that directory's change time under every
-  // proof). Either way a state root beneath it is refused even though the root
-  // and the state root themselves are privately protected.
-  t.diagnostic(`temporary directory ancestry: ${ancestry}`);
-  const root = await ownedRoot(t, temporary);
-  const stateRoot = protectedDirectory(root);
-  assertPrivate(stateRoot, "dir");
-  const options = storage(real);
-  assert.deepEqual(await createNativeClaudeAttachSeed(stateRoot, {}, options), { status: "refused", reason: "invalid-state-root" });
-  assert.deepEqual(await readNativeClaudeAttachRouteForLaunch(stateRoot, "0123456789abcdef0123456789abcdef", {}, options),
-    { status: "unavailable", reason: "invalid-state-root" });
-  assert.deepEqual(entries(stateRoot), []);
-});
-
-test("real Windows: an ancestor that loses replacement protection mid-call refuses staging, publication, and the read result", native, async (t) => {
-  const root = await ownedRoot(t);
-  const options = storage(production());
-
-  // Read fence: the ancestor is broadened after the entry check, during the
-  // first bounded read, so the read reports nothing.
-  const readAncestor = join(root, "read-ancestor");
-  mkdirSync(readAncestor);
-  const readRoot = protectedDirectory(readAncestor);
-  const readSeed = await createdSeed(readRoot, options);
-  assert.deepEqual(await writeNativeClaudeAttachRoute(readRoot, readSeed, routeInput(), {}, options), { status: "published", revision: 1 });
-  let broadenedDuringRead = false;
-  const read = await readNativeClaudeAttachRouteForLaunch(readRoot, readSeed.launchId, {
-    afterRead: () => {
-      if (broadenedDuringRead) return;
-      broaden(readAncestor, "(OI)(CI)M");
-      broadenedDuringRead = true;
-    },
-  }, options);
-  assert.equal(broadenedDuringRead, true);
-  assert.deepEqual(read, { status: "unavailable", reason: "changed-while-reading" });
-
-  // Staging and publication fences: the ancestor is broadened after the entry
-  // check and the existing-state validation, before staging.
-  const writeAncestor = join(root, "write-ancestor");
-  mkdirSync(writeAncestor);
-  const writeRoot = protectedDirectory(writeAncestor);
-  const writeSeed = await createdSeed(writeRoot, options);
-  assert.deepEqual(await writeNativeClaudeAttachRoute(writeRoot, writeSeed, routeInput(), {}, options), { status: "published", revision: 1 });
-  const before = snapshot(storeDir(writeRoot));
-  let broadenedBeforeStaging = false;
-  const refused = await writeNativeClaudeAttachRoute(writeRoot, writeSeed, nextGeneration(), {
-    beforeStaging: () => {
-      broaden(writeAncestor, "(OI)(CI)M");
-      broadenedBeforeStaging = true;
-    },
-    beforeCommit: () => assert.fail("no staging entry may exist under a broadened ancestor"),
-  }, options);
-  assert.equal(broadenedBeforeStaging, true);
-  assert.deepEqual(refused, { status: "refused", reason: "unsafe-path" });
-  assert.deepEqual(snapshot(storeDir(writeRoot)), before, "neither staging nor publication happened");
-});
-
-test("real Windows: an ancestor DACL change during a retried ancestry proof is refused, never reported as absence", native, async (t) => {
-  const root = await ownedRoot(t);
-  const ancestor = join(root, "final-ancestor");
-  mkdirSync(ancestor);
-  const stateRoot = protectedDirectory(ancestor);
-  const real = production();
-  // Production verdicts throughout; two observers only. While the state root is
-  // proven private, an allowed read ACE (still replacement-protected) moves the
-  // ancestor's change time, so the state-root fence's recheck of every accepted
-  // stamp sees the change and retries the whole fence, whose ancestry walk must
-  // prove the ancestor afresh. That proof is the real one, and the ancestor is
-  // broadened to Modify before it returns, so the state root itself is refused.
-  let armed = false;
-  let broadened = false;
-  let checksAfterArming = 0;
-  const policy: PeerStatePermissionPolicy = {
-    assertOwnerControlledDirectory: (path) => real.assertOwnerControlledDirectory(path),
-    assertReplacementProtectedAncestor: (path) => {
-      real.assertReplacementProtectedAncestor!(path);
-      if (!armed || path !== ancestor) return;
-      checksAfterArming += 1;
-      if (!broadened) {
-        broaden(ancestor, "(OI)(CI)M");
-        broadened = true;
-      }
-    },
-    assertPrivateDirectory: (path) => {
-      real.assertPrivateDirectory(path);
-      if (path === stateRoot && !armed) {
-        broaden(ancestor, "R");
-        armed = true;
-      }
-    },
-    assertPrivateFile: (path) => real.assertPrivateFile(path),
-    protectCreatedDirectory: (path) => real.protectCreatedDirectory(path),
-    protectCreatedFile: (path) => real.protectCreatedFile(path),
-  };
-  const read = await readNativeClaudeAttachSeed(stateRoot, "0123456789abcdef0123456789abcdef", {}, storage(policy));
-  assert.equal(armed, true);
-  assert.equal(broadened, true, "the retried ancestry proof ran and the ancestor changed during it");
-  assert.equal(checksAfterArming, 1, "the changed verdict was not accepted; its retry was refused by the real proof");
-  assert.deepEqual(read, { status: "unavailable", reason: "invalid-state-root" });
-  assert.deepEqual(entries(stateRoot), [], "nothing was created");
-});
-
-test("real Windows: a higher ancestor invalidated during the pre-write store-directory proof stops staging before any byte", native, async (t) => {
-  const root = await ownedRoot(t);
-  const ancestor = join(root, "pre-write-ancestor");
-  mkdirSync(ancestor);
-  const stateRoot = protectedDirectory(ancestor);
-  const directory = storeDir(stateRoot);
-  const real = production();
-  const options = storage(real);
-  const seed = await createdSeed(stateRoot, options);
-  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), {}, options), { status: "published", revision: 1 });
-  const committed = routeFile(stateRoot, seed);
-  const committedBytes = readFileSync(committed);
-  const before = snapshot(directory);
-
-  // Production verdicts throughout; two observers only. The staging entry's own
-  // private-file proof arms the fixture, so the next store-directory proof is
-  // the one inside the fence immediately before the first byte is written. That
-  // proof is the real one and accepts; only after it does this test's own
-  // ancestor (above the state root, so its change moves no stamp the target
-  // proof looks at) lose replacement protection.
-  let armed = false;
-  let broadened = false;
-  let staging: string | undefined;
-  let reachedCommit = false;
-  const policy: PeerStatePermissionPolicy = {
-    assertOwnerControlledDirectory: (path) => real.assertOwnerControlledDirectory(path),
-    assertReplacementProtectedAncestor: (path) => real.assertReplacementProtectedAncestor!(path),
-    assertPrivateDirectory: (path) => {
-      real.assertPrivateDirectory(path);
-      if (armed && !broadened && path === directory) {
-        broaden(ancestor, "(OI)(CI)M");
-        broadened = true;
-      }
-    },
-    assertPrivateFile: (path) => {
-      real.assertPrivateFile(path);
-      if (!armed && basename(path).includes(".tmp.")) {
-        staging = path;
-        armed = true;
-      }
-    },
-    protectCreatedDirectory: (path) => real.protectCreatedDirectory(path),
-    protectCreatedFile: (path) => real.protectCreatedFile(path),
-  };
-  const refused = await writeNativeClaudeAttachRoute(stateRoot, seed, nextGeneration(), {
-    beforeCommit: () => {
-      reachedCommit = true;
-    },
-  }, storage(policy));
-  assert.equal(armed, true, "the staging entry was proven private");
-  assert.equal(broadened, true, "the pre-write store-directory proof ran and accepted before the ancestor changed");
-  assert.equal(reachedCommit, false, "staging stopped at the pre-write fence");
-  assert.deepEqual(refused, { status: "failed", reason: "publication-failed" });
-
-  // Cleanup is conservative: with the ancestry no longer provable the store
-  // cannot prove the staging name is still its own, so it leaves it — empty.
-  // The committed route is exactly the prior one.
-  assert.ok(staging !== undefined);
-  const residue = entries(directory).filter((name) => !before.some(([kept]) => kept === name));
-  assert.deepEqual(residue, [basename(staging)], "only this call's own staging entry remains");
-  const retained = join(directory, residue[0]!);
-  const stats = lstatSync(retained, { bigint: true });
-  assert.equal(stats.isFile() && !stats.isSymbolicLink(), true);
-  assert.equal(stats.size, 0n, "no secret byte was written to the staging entry");
-  unlinkSync(retained);
-  assert.deepEqual(readFileSync(committed), committedBytes, "the committed route is untouched");
-  assert.deepEqual(snapshot(directory), before, "only this call's own empty staging entry was settled");
-});
-
 test("real Windows: a replacement private state root is refused even when the original store directory keeps its identity", native, async (t) => {
   const root = await ownedRoot(t);
   const ancestor = join(root, "replacement-ancestor");
@@ -577,24 +378,15 @@ test("real Windows: a replacement private state root is refused even when the or
     (swapped ? afterSwap : beforeSwap).push(entry);
   };
   const policy: PeerStatePermissionPolicy = {
-    assertOwnerControlledDirectory: (path) => {
-      record(`owner:${path}`);
-      real.assertOwnerControlledDirectory(path);
-    },
-    assertReplacementProtectedAncestor: (path) => {
-      record(`ancestor:${path}`);
-      real.assertReplacementProtectedAncestor!(path);
-    },
-    assertPrivateDirectory: (path) => {
+    ...real,
+    assertPrivateArtifactDirectory: (path, expected) => {
       record(`dir:${path}`);
-      real.assertPrivateDirectory(path);
+      real.assertPrivateArtifactDirectory!(path, expected);
     },
-    assertPrivateFile: (path) => {
+    assertPrivateArtifactFile: (path, expected) => {
       record(`file:${path}`);
-      real.assertPrivateFile(path);
+      real.assertPrivateArtifactFile!(path, expected);
     },
-    protectCreatedDirectory: (path) => real.protectCreatedDirectory(path),
-    protectCreatedFile: (path) => real.protectCreatedFile(path),
   };
   // The read's synchronous prefix proves the state root and the store
   // directory; its first await then separates those proofs from the seed
@@ -630,10 +422,8 @@ test("real Windows: a seed whose final name loses its private DACL is never retu
   let finalChecks = 0;
   let finalPath: string | undefined;
   const policy: PeerStatePermissionPolicy = {
-    assertOwnerControlledDirectory: (path) => real.assertOwnerControlledDirectory(path),
-    assertReplacementProtectedAncestor: (path) => real.assertReplacementProtectedAncestor!(path),
-    assertPrivateDirectory: (path) => real.assertPrivateDirectory(path),
-    assertPrivateFile: (path) => {
+    ...real,
+    assertPrivateArtifactFile: (path, expected) => {
       if (path.endsWith(".seed.json")) {
         finalChecks += 1;
         if (finalPath === undefined) {
@@ -641,10 +431,8 @@ test("real Windows: a seed whose final name loses its private DACL is never retu
           broaden(path, "(R)");
         }
       }
-      real.assertPrivateFile(path);
+      real.assertPrivateArtifactFile!(path, expected);
     },
-    protectCreatedDirectory: (path) => real.protectCreatedDirectory(path),
-    protectCreatedFile: (path) => real.protectCreatedFile(path),
   };
   const created = await createNativeClaudeAttachSeed(stateRoot, {}, storage(policy));
   assert.deepEqual(created, { status: "failed", reason: "publication-failed" }, "no seed is returned");
@@ -661,25 +449,77 @@ test("real Windows: a seed whose final name loses its private DACL is never retu
     { status: "unavailable", reason: "unsafe-path" });
 });
 
-test("real Windows: an untrusted parent, an unprotected state root, a junction, or a non-canonical spelling is refused without writes", native, async (t) => {
+test("real Windows: a protected state root beneath an operator Modify parent works, while an unprotected state root, a junction, or a non-canonical spelling is refused", native, async (t) => {
   const root = await ownedRoot(t);
   const options = storage(production());
 
-  // A parent that becomes broad: the same state root is accepted while no other
-  // principal can replace it, and refused once one can, with nothing written.
-  const broad = join(root, "broad");
-  mkdirSync(broad);
-  const underBroad = protectedDirectory(broad);
-  const accepted = await createdSeed(underBroad, options);
-  const acceptedEntries = entries(storeDir(underBroad));
-  assert.deepEqual(acceptedEntries, [`${accepted.launchId}.seed.json`]);
-  broaden(broad, "(OI)(CI)M");
-  assert.deepEqual(await createNativeClaudeAttachSeed(underBroad, {}, options), { status: "refused", reason: "invalid-state-root" });
-  assert.deepEqual(await readNativeClaudeAttachSeed(underBroad, accepted.launchId, {}, options),
-    { status: "unavailable", reason: "invalid-state-root" });
-  assert.deepEqual(await writeNativeClaudeAttachRoute(underBroad, accepted, routeInput(), {}, options),
-    { status: "refused", reason: "invalid-state-root" });
-  assert.deepEqual(entries(storeDir(underBroad)), acceptedEntries);
+  // A synthetic sandbox-style operator parent: this test's own parent directory
+  // is granted modify rights for a broad principal, which is exactly the
+  // ancestor shape the store used to inspect and classify. The store consults
+  // nothing above its own state root, so a privately protected state root
+  // beneath that parent publishes, reloads, and rearms.
+  const operatorParent = join(root, "operator-parent");
+  mkdirSync(operatorParent);
+  broaden(operatorParent, "(OI)(CI)M");
+  const parentBefore = inspectPeerStateAcl(operatorParent);
+  assert.ok(parentBefore !== null, "the native helper observes this test's own parent");
+  assert.equal(verifyPrivateAclEvidence(parentBefore.evidence, parentBefore.currentSid, "dir"), false,
+    "the parent really is broad: this is the ancestor shape the store no longer classifies");
+  const underOperator = protectedDirectory(operatorParent);
+  const accepted = await createdSeed(underOperator, options);
+  assert.deepEqual(await writeNativeClaudeAttachRoute(underOperator, accepted, routeInput(), {}, options),
+    { status: "published", revision: 1 });
+  const loaded = await readNativeClaudeAttachRouteForLaunch(underOperator, accepted.launchId, {}, options);
+  assert.equal(loaded.status, "loaded");
+  assert.deepEqual(await readNativeClaudeAttachRoute(seedFile(underOperator, accepted), {}, options),
+    loaded.status === "loaded" ? loaded.route : undefined, "the inherited seed path resolves the same route");
+  assert.deepEqual(await writeNativeClaudeAttachRoute(underOperator, accepted, nextGeneration(), {}, options),
+    { status: "published", revision: 2 });
+
+  // Nothing was repaired or re-ACL'd: the parent is left exactly as this test
+  // broadened it (its descriptor; only its entry count legitimately changed), and
+  // every app-owned object still proves its own private DACL.
+  const parentAfter = inspectPeerStateAcl(operatorParent);
+  assert.ok(parentAfter !== null);
+  const descriptorOf = (evidence: WindowsAclEvidence): unknown => {
+    const { entryCount: _entries, ...descriptor } = evidence;
+    return descriptor;
+  };
+  assert.deepEqual(descriptorOf(parentAfter.evidence), descriptorOf(parentBefore.evidence),
+    "the store never touched the operator parent's DACL");
+  assertPrivate(underOperator, "dir");
+  assertPrivate(storeDir(underOperator), "dir");
+  assertPrivate(seedFile(underOperator, accepted), "file");
+  assertPrivate(routeFile(underOperator, accepted), "file");
+  assert.deepEqual(entries(storeDir(underOperator)), [`${accepted.launchId}.json`, `${accepted.launchId}.seed.json`].sort());
+
+  // Unsafe product artifacts under that same parent still refuse. First a second
+  // name for an otherwise private route (hard link): refused while it exists, and
+  // the route loads again once this test removes the link it made.
+  const route = routeFile(underOperator, accepted);
+  let before = snapshot(storeDir(underOperator));
+  const alias = join(root, "operator-route-alias.json");
+  linkSync(route, alias);
+  assert.deepEqual(await readNativeClaudeAttachRouteForLaunch(underOperator, accepted.launchId, {}, options),
+    { status: "unavailable", reason: "unsafe-path" });
+  unlinkSync(alias);
+  assert.equal((await readNativeClaudeAttachRouteForLaunch(underOperator, accepted.launchId, {}, options)).status, "loaded",
+    "removing the extra name leaves the route exactly as loadable as before");
+
+  // Then a broadened route DACL: never returned, never rewritten, never published
+  // over, and never repaired.
+  before = snapshot(storeDir(underOperator));
+  broaden(route, "(R)");
+  assert.deepEqual(await readNativeClaudeAttachRouteForLaunch(underOperator, accepted.launchId, {}, options),
+    { status: "unavailable", reason: "unsafe-path" });
+  assert.equal(await readNativeClaudeAttachRoute(seedFile(underOperator, accepted), {}, options), undefined);
+  assert.deepEqual(await writeNativeClaudeAttachRoute(underOperator, accepted, routeInput(), {}, options),
+    { status: "refused", reason: "unsafe-path" });
+  assert.deepEqual(snapshot(storeDir(underOperator)), before, "an unsafe artifact wrote nothing");
+  const broadenedRoute = inspectPeerStateAcl(route);
+  assert.ok(broadenedRoute !== null);
+  assert.equal(verifyPrivateAclEvidence(broadenedRoute.evidence, broadenedRoute.currentSid, "file"), false,
+    "the unsafe artifact was left broad, never re-ACL'd or repaired");
 
   // A state root that only inherits privacy (no protected DACL of its own).
   const inherited = join(root, "inherited");
@@ -697,6 +537,103 @@ test("real Windows: an untrusted parent, an unprotected state root, a junction, 
     assert.deepEqual(await createNativeClaudeAttachSeed(variant, {}, options), { status: "refused", reason: "invalid-state-root" }, variant);
   }
   assert.deepEqual(entries(stateRoot), [], "nothing was written through any alias");
+});
+
+test("real Windows: a store directory loosened across its private proof stops the publication at that fence", native, async (t) => {
+  const root = await ownedRoot(t);
+  const stateRoot = protectedDirectory(root);
+  const directory = storeDir(stateRoot);
+  const real = production();
+  const options = storage(real);
+  const seed = await createdSeed(stateRoot, options);
+  assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), {}, options), { status: "published", revision: 1 });
+  const committed = routeFile(stateRoot, seed);
+  const committedBytes = readFileSync(committed);
+  const before = snapshot(directory);
+
+  // Production verdicts throughout; one observer only. The store directory's DACL
+  // is loosened immediately after its own private verdict returns, inside the
+  // publication's pre-staging fence: that verdict may not be accepted, and the
+  // publication must stop before any staging entry is created under a directory
+  // another principal can now write into.
+  let broadened = false;
+  const policy: PeerStatePermissionPolicy = {
+    ...real,
+    assertPrivateArtifactDirectory: (path, expected) => {
+      real.assertPrivateArtifactDirectory!(path, expected);
+      if (path === directory && !broadened) {
+        broaden(directory, "(OI)(CI)(R)");
+        broadened = true;
+      }
+    },
+  };
+  let stagingAttempted = false;
+  const refused = await writeNativeClaudeAttachRoute(stateRoot, seed, nextGeneration(), {
+    beforeStaging: () => {
+      stagingAttempted = true;
+    },
+  }, storage(policy));
+
+  assert.equal(broadened, true, "the store directory lost its private DACL during the publication's fence");
+  assert.deepEqual(refused, { status: "refused", reason: "unsafe-path" });
+  assert.equal(stagingAttempted, false, "nothing was staged once the store directory lost its private DACL");
+  assert.deepEqual(snapshot(directory), before, "nothing was published");
+  assert.deepEqual(readFileSync(committed), committedBytes, "the committed route is untouched");
+  const loosened = inspectPeerStateAcl(directory);
+  assert.ok(loosened !== null);
+  assert.equal(verifyPrivateAclEvidence(loosened.evidence, loosened.currentSid, "dir"), false,
+    "the loosened store directory was left as found, never repaired");
+});
+
+test("real Windows: an artifact DACL operation named with another object's identity refuses and mutates nothing", native, async (t) => {
+  const root = await ownedRoot(t);
+  const stateRoot = protectedDirectory(root);
+  const real = production();
+  const observed = (path: string): unknown => {
+    const seen = inspectPeerStateAcl(path);
+    assert.ok(seen !== null, "the native helper observes this test's own object");
+    const { entryCount: _entries, ...descriptor } = seen.evidence;
+    return descriptor;
+  };
+  const created = (name: string): { path: string; identity: WindowsPrivateArtifactIdentity } => {
+    const path = join(stateRoot, name);
+    const fd = openSync(path, "wx");
+    try {
+      const { dev, ino } = fstatSync(fd, { bigint: true });
+      return { path, identity: { dev, ino } };
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  // Two of this test's own objects: a deliberately broad target, and one other
+  // object that really is private. The bound op must refuse when it is named with
+  // an identity that is not the object its own handle opened.
+  const target = created("artifact-target.bin");
+  const other = created("artifact-other.bin");
+  real.protectCreatedArtifactFile!(other.path, other.identity);
+  broaden(target.path, "(R)");
+  assert.equal(verifyPrivateAclEvidence(inspectPeerStateAcl(target.path)!.evidence,
+    inspectPeerStateAcl(target.path)!.currentSid, "file"), false, "the target starts broad");
+  const targetBefore = observed(target.path);
+  const otherBefore = observed(other.path);
+
+  // Protection named with the other object's identity must refuse, and neither
+  // descriptor may move: not the target the pathname names, and not the object
+  // whose identity was supplied.
+  assert.throws(() => real.protectCreatedArtifactFile!(target.path, other.identity));
+  assert.deepEqual(observed(target.path), targetBefore, "the target's DACL was not written");
+  assert.deepEqual(observed(other.path), otherBefore, "the object with the supplied identity was not written either");
+
+  // The inspection side is the same: a mismatched identity proves nothing.
+  assert.throws(() => real.assertPrivateArtifactFile!(target.path, other.identity));
+  assert.deepEqual(observed(target.path), targetBefore, "the inspection wrote nothing");
+  assert.deepEqual(observed(other.path), otherBefore, "and it touched no other object");
+
+  // The bound op still does its job when named with the exact identity.
+  const fresh = created("artifact-fresh.bin");
+  real.protectCreatedArtifactFile!(fresh.path, fresh.identity);
+  assertPrivate(fresh.path, "file");
 });
 
 test("real Windows: DACL, representation, and junction changes after publication fail closed without writes", native, async (t) => {
@@ -831,9 +768,9 @@ test("real Windows: a refused staging protection or a replaced staging entry nev
   // The production policy with an observing staging protection: every staging
   // entry must still be empty when its private DACL is set.
   const sizesAtProtection: number[] = [];
-  const options = storage(stagingSeamPolicy((path) => {
+  const options = storage(stagingSeamPolicy((path, expected) => {
     sizesAtProtection.push(statSync(path).size);
-    production().protectCreatedFile(path);
+    production().protectCreatedArtifactFile!(path, expected);
   }));
   const seed = await createdSeed(stateRoot, options);
   assert.deepEqual(await writeNativeClaudeAttachRoute(stateRoot, seed, routeInput(), {}, options), { status: "published", revision: 1 });
@@ -853,8 +790,8 @@ test("real Windows: a refused staging protection or a replaced staging entry nev
   // stop before writing any byte to it, and nothing is published.
   let broadenedAfterProtection = false;
   let stagedBytes: number | undefined;
-  const changed = stagingSeamPolicy((path) => {
-    production().protectCreatedFile(path);
+  const changed = stagingSeamPolicy((path, expected) => {
+    production().protectCreatedArtifactFile!(path, expected);
     broaden(path, "(R)");
     broadenedAfterProtection = true;
   });

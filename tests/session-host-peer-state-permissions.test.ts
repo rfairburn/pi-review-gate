@@ -27,6 +27,7 @@ import { tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { isPeerTransportError } from "../src/session-host/network/index";
+import { WindowsArtifactCreatedButUnverifiedError } from "../src/session-host/network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy, proveExtendedAcl } from "../src/session-host/network/peer-state-permissions";
 import { peerStorageRefusalDetail } from "../src/session-host/network/peer-storage-diagnostics";
 import {
@@ -165,23 +166,21 @@ test("import and construction are inert: no filesystem or process work happens",
 		"\tcp[name] = function guarded() { throw new Error('ambient-spawn:' + name); };",
 		"}",
 		`const m = require(${JSON.stringify(modulePath)});`,
-		"const posix = m.createPeerStatePermissionPolicy();",
+		"const posix = m.createPeerStatePermissionPolicy({ platform: 'linux' });",
 		"// Building the Windows policy must not resolve or launch the interpreter either.",
 		"const win32 = m.createPeerStatePermissionPolicy({ platform: 'win32' });",
-		"const keys = Object.keys(posix).sort().join(',');",
-		"const types = Object.values(posix).map((value) => typeof value).join(',');",
-		"const winKeys = Object.keys(win32).length;",
-		"process.stdout.write(keys + '|' + types + '|' + winKeys);",
+		"const describe = (policy) => Object.entries(policy).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([name, value]) => [name, typeof value]);",
+		"process.stdout.write(JSON.stringify([describe(posix), describe(win32)]));",
 	].join("\n");
 	const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 20_000 });
 	assert.equal(result.status, 0, `inert construction failed: ${result.stderr}`);
-	assert.equal(
-		result.stdout.trim(),
-		"assertOwnerControlledDirectory,assertPrivateDirectory,assertPrivateFile,protectCreatedDirectory,protectCreatedFile"
-			// The Windows policy adds only the optional read-only ancestor proof and the
-			// optional read-only protected-executable proof (#682).
-			+ "|function,function,function,function,function|7",
-	);
+	const posix = ["assertOwnerControlledDirectory", "assertPrivateDirectory", "assertPrivateFile", "protectCreatedDirectory", "protectCreatedFile"];
+	const windowsOnly = [
+		"assertPrivateArtifactDirectory", "assertPrivateArtifactFile", "assertProtectedExecutable", "assertReplacementProtectedAncestor",
+		"consumePrivateArtifactFile", "createPrivateArtifactDirectory", "protectCreatedArtifactDirectory", "protectCreatedArtifactFile",
+	];
+	const expected = [posix, [...posix, ...windowsOnly]].map((names) => names.sort().map((name) => [name, "function"]));
+	assert.deepEqual(JSON.parse(result.stdout), expected);
 });
 
 test("POSIX: owner-controlled parent accepts private or public-read modes and refuses broad ones", { skip: POSIX_SKIP }, (t) => {
@@ -1077,6 +1076,35 @@ test("Windows fixtures: an omitted, unsupported, or conditional raw ACE never co
 		stdout: JSON.stringify({ v: 1, ok: true, currentSid: CURRENT, evidence: { ...singleUnwrapped, daclAceCount: 2, daclAllowCount: 2 } }),
 	}));
 	assert.throws(() => inconsistent.policy.assertPrivateDirectory("/agent/peers"), (error) => isFixedFailure(error));
+});
+
+test("Windows native artifact protection checks only its new directory; Network still checks its parent", () => {
+	const directory = "C:\\operator\\new-artifact";
+	const { policy, calls } = windowsFixturePolicy((request) => {
+		if (request.op === "protect" && request.path === directory) {
+			return helperSuccess(request, evidence({ entryCount: 0 }));
+		}
+		return { status: 6, stdout: "" };
+	});
+	policy.protectCreatedArtifactDirectory!(directory, { dev: 7n, ino: 11n });
+	assert.deepEqual(calls.map((call) => [call.op, call.path]), [["protect", directory]]);
+	const wrong = windowsFixturePolicy(() => ({ status: 5, stdout: "" }));
+	assert.throws(() => wrong.policy.protectCreatedArtifactDirectory!(directory, { dev: 7n, ino: 12n }),
+		(error) => peerStorageRefusalDetail(error)?.reason === "changed");
+	assert.throws(() => policy.protectCreatedDirectory(directory), (error) => isFixedFailure(error));
+	assert.deepEqual(calls.map((call) => [call.op, call.path]), [["protect", directory], ["inspect", "C:\\operator"]]);
+});
+
+test("Windows native creation reports a confirmed leftover without granting cleanup authority", () => {
+	for (const [status, suffix] of [[null, ""], [0, "not JSON"]] as const) {
+		const { policy, calls } = windowsFixturePolicy(() => ({ status, stdout: `PRG_NATIVE_ARTIFACT_CREATED:${suffix}` }));
+		assert.throws(() => policy.createPrivateArtifactDirectory!("C:\\operator\\scratch-"), (error) =>
+			error instanceof WindowsArtifactCreatedButUnverifiedError && error.artifactPath === calls[0]?.path);
+		assert.deepEqual(calls.map((call) => call.op), ["create"], "no identity means no deletion attempt");
+	}
+	const { policy, calls } = windowsFixturePolicy(() => ({ status: 6, stdout: "" }));
+	assert.throws(() => policy.createPrivateArtifactDirectory!("C:\\operator\\scratch-"), (error) => isFixedFailure(error));
+	assert.deepEqual(calls.map((call) => call.op), ["create"]);
 });
 
 test("Windows fixtures: protection re-checks that the object is still the empty created object", () => {

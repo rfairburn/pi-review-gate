@@ -244,6 +244,21 @@ function untouchablePolicy(calls: string[]): PeerStatePermissionPolicy {
     assertPrivateFile: record("assertPrivateFile"),
     protectCreatedDirectory: record("protectCreatedDirectory"),
     protectCreatedFile: record("protectCreatedFile"),
+    assertPrivateArtifactDirectory: record("assertPrivateArtifactDirectory"),
+    assertPrivateArtifactFile: record("assertPrivateArtifactFile"),
+    protectCreatedArtifactFile: record("protectCreatedArtifactFile"),
+  };
+}
+
+/** A policy with only the legacy pathname methods and none of the bound ones. */
+function legacyOnlyPolicy(): PeerStatePermissionPolicy {
+  const noop = (): void => undefined;
+  return {
+    assertOwnerControlledDirectory: noop,
+    assertPrivateDirectory: noop,
+    assertPrivateFile: noop,
+    protectCreatedDirectory: noop,
+    protectCreatedFile: noop,
   };
 }
 
@@ -258,6 +273,10 @@ nodeTest("privacy is claimed only on platforms this store can verify", () => {
   const policy = untouchablePolicy([]);
   assert.equal(nativeClaudeAttachProtectionSupport("win32", { windowsPermissions: policy }), "verifiable");
   assert.equal(nativeClaudeAttachProtectionSupport("win32", { windowsPermissions: {} as PeerStatePermissionPolicy }), "unverifiable");
+  // A policy carrying only the legacy pathname methods is not an opt-in either:
+  // the Windows route store has no pathname-only fallback for its DACL proofs.
+  assert.equal(nativeClaudeAttachProtectionSupport("win32", { windowsPermissions: legacyOnlyPolicy() }), "unverifiable",
+    "a legacy-only policy must not opt the Windows route store in");
   for (const platform of ["freebsd", "openbsd", "netbsd", "sunos", "aix", "cygwin"] as NodeJS.Platform[]) {
     assert.equal(nativeClaudeAttachProtectionSupport(platform, { windowsPermissions: policy }), "unverifiable", platform);
   }

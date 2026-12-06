@@ -76,7 +76,6 @@ import {
   NATIVE_MCP_RELAY_BOOTSTRAP_FLAG,
   NATIVE_MCP_STARTUP_CATALOG_FILE_NAME,
   NativeMcpRecoveringLane,
-  proveWindowsNativeMcpAncestry,
   runNativeMcpRelay,
   windowsNativeMcpClaimPath,
   type NativeMcpRelayLane,
@@ -111,7 +110,7 @@ type Json = Record<string, any>;
 const IS_WINDOWS = process.platform === "win32";
 /** Whole-test budget: every production proof runs the fixed system PowerShell (15 s cap each). */
 const TEST_TIMEOUT_MS = 5 * 60_000;
-/** The relay walks the whole ancestry through the real helper before it may dial. */
+/** The relay runs the real helper's artifact proofs before it may dial. */
 const RELAY_STARTUP_DEADLINE_MS = 2 * 60_000;
 /** Bound for one MCP reply once the relay is serving, and for each owned exit. */
 const REPLY_DEADLINE_MS = 30_000;
@@ -329,17 +328,6 @@ class RelayChild {
 }
 
 // ---------------------------------------------------------------------------
-// Diagnostics: the production policy's verdict on every ancestry component.
-
-function ancestryOf(directory: string): string[] {
-  const out: string[] = [];
-  for (let current = directory; ; current = path.dirname(current)) {
-    out.push(current);
-    if (path.dirname(current) === current) break;
-  }
-  return out.reverse();
-}
-
 /** Fixed policy reason only: no helper output, SID, or ACL text. */
 function refusalReason(check: () => void): string | undefined {
   try {
@@ -351,16 +339,31 @@ function refusalReason(check: () => void): string | undefined {
 }
 
 /**
- * Each component from the drive root down, with the unchanged production
- * `assertOwnerControlledDirectory` verdict: `ok` or the policy's fixed reason.
- * A refused component here is product evidence (the staging and reader walk
- * apply exactly this rule), not a test prerequisite to skip around.
+ * What the policy hands back for a root it created, as this file uses it: the
+ * created path and the only removal that may be used for it (#921 pass 1 F3).
  */
-function ancestryDiagnostic(directory: string, policy: PeerStatePermissionPolicy): string {
-  const verdicts = ancestryOf(directory).map((component) =>
-    `${JSON.stringify(component)}=${refusalReason(() => policy.assertOwnerControlledDirectory(component)) ?? "ok"}`);
-  const refused = verdicts.some((verdict) => !verdict.endsWith("=ok"));
-  return `${refused ? "PRODUCT BLOCKER: the production ancestry rule refused" : "every component passed on re-check"}; ancestry verdicts: ${verdicts.join(", ")}`;
+interface FixtureRootReceipt {
+  readonly path: string;
+  removeFile(name: string, expected: { dev: bigint; ino: bigint }): void;
+  removeEmpty(): void;
+}
+
+/**
+ * Allocate one fixture root through the policy's own identity-bound creation
+ * (#921 pass 1 F3): the root comes back private, and the teardown removes that
+ * exact object through the receipt instead of trusting the name. A writable
+ * parent can no longer turn teardown into the deletion of an unrelated
+ * directory, and nothing above the artifact is read or changed — no ancestor
+ * ACL is consulted, and there is no fallback to the Network proof, which reads
+ * an operator-managed parent. Fixture setup only.
+ */
+function allocateFixtureRoot(policy: PeerStatePermissionPolicy, prefix: string): FixtureRootReceipt {
+  const create = (policy as { createPrivateArtifactDirectory?: (prefix: string) => FixtureRootReceipt })
+    .createPrivateArtifactDirectory;
+  if (typeof create !== "function") {
+    throw new Error("the Windows policy supplies no createPrivateArtifactDirectory for the fixture");
+  }
+  return create.call(policy, prefix);
 }
 
 /** The explicit, minimal child environment: what the policy's fixed system PowerShell needs, nothing else. */
@@ -371,10 +374,6 @@ function relayEnvironment(): NodeJS.ProcessEnv {
     if (typeof value === "string" && value.length > 0) env[name] = value;
   }
   return env;
-}
-
-function sameIdentity(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
 }
 
 // ---------------------------------------------------------------------------
@@ -388,31 +387,27 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
   const policy = createPeerStatePermissionPolicy({ platform: "win32" });
   const children: RelayChild[] = [];
   let fixture: string | undefined;
+  let fixtureReceipt: FixtureRootReceipt | undefined;
   let broker: NativeMcpStatusBroker | undefined;
   let registration: NativeMcpRegistration | undefined;
   let lease: NativeMcpArtifactLease | undefined;
   let leaseCleaned = false;
   let passed = false;
-  const ownedFiles: Array<{ file: string; identity: fs.BigIntStats }> = [];
+  // The decoy is this file's own object, and the receipt that created its
+  // directory is the only thing that removes it (#921 pass 2 F2).
+  const decoyName = "unprotected-bootstrap.json";
+  let ownedDecoy: fs.BigIntStats | undefined;
 
   try {
-    // Owned fixture parent. The runner's temporary root (long-name canonical
-    // spelling, so Node and the helper agree) must first pass the production
-    // ancestry walk from the drive root down — the same proof staging and the
-    // relay repeat — BEFORE anything is created beneath it, so the exclusive
-    // creation below cannot be redirected. A refusal here is product evidence
-    // (the refused component and fixed reason), never a skip. The fresh child
-    // keeps its exclusive-creation path (never re-resolved) and is then given
-    // and proven a private DACL by the same policy.
+    // Owned fixture parent: the runner's temporary root (long-name canonical
+    // spelling, so Node and the helper agree), used as given — #921 removed the
+    // ancestry walk, so no directory above the artifact is proved or even read.
+    // The fresh child keeps its exclusive-creation path (never re-resolved) and
+    // is then given and proven a private DACL by the same policy. A refusal
+    // here is product evidence (the fixed reason), never a skip.
     const base = fs.realpathSync.native(tmpdir());
-    if (proveWindowsNativeMcpAncestry(base, policy) !== "proven") {
-      assert.fail(`production Windows fixture ancestry could not be proven; ${ancestryDiagnostic(base, policy)}`);
-    }
-    fixture = fs.mkdtempSync(path.join(base, "prg-mcp-native-"));
-    const fixtureRefusal = refusalReason(() => policy.protectCreatedDirectory(fixture!));
-    if (fixtureRefusal !== undefined) {
-      assert.fail(`the production policy could not protect the owned fixture (${fixtureRefusal}); ${ancestryDiagnostic(base, policy)}`);
-    }
+    fixtureReceipt = allocateFixtureRoot(policy, path.join(base, "prg-mcp-native-"));
+    fixture = fixtureReceipt.path;
 
     // The existing broker on its real, freshly generated local named pipe.
     broker = await createStatusBroker();
@@ -436,8 +431,7 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
       artifactParent: fixture,
     });
     if (outcome.mcp !== "prepared") {
-      const detail = outcome.reason === "artifact-path-unprotected" ? `; ${ancestryDiagnostic(fixture, policy)}` : "";
-      assert.fail(`production Windows staging was declined (${outcome.reason}${outcome.rollback === undefined ? "" : ", rollback preserved entries"})${detail}`);
+      assert.fail(`production Windows staging was declined (${outcome.reason}${outcome.rollback === undefined ? "" : ", rollback preserved entries"})`);
     }
     lease = outcome.lease;
     const { root } = lease;
@@ -523,12 +517,22 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
 
     // An unprotected bootstrap: a valid record in an ordinary file whose DACL
     // the production policy cannot prove private (inherited, not protected).
-    // Its token is a fresh unregistered value, never the broker's.
-    const unprotected = path.join(root, "unprotected-bootstrap.json");
+    // Its token is a fresh unregistered value, never the broker's. It sits
+    // directly under the already-private fixture root, so it inherits that root's
+    // DACL and stays just as unprotected, and the receipt that made the directory
+    // is what later removes it (#921 pass 2 F2).
+    const unprotected = path.join(fixture, decoyName);
     const decoyToken = randomBytes(32).toString("hex");
     const decoy = encodeNativeMcpBootstrap({ ...registration.bootstrap, token: decoyToken });
-    fs.writeFileSync(unprotected, decoy, { flag: "wx" });
-    ownedFiles.push({ file: unprotected, identity: fs.lstatSync(unprotected, { bigint: true }) });
+    const decoyFd = fs.openSync(unprotected, "wx");
+    try {
+      // The identity comes from the descriptor that exclusively created the file,
+      // never from a later lookup of the name.
+      ownedDecoy = fs.fstatSync(decoyFd, { bigint: true });
+      fs.writeFileSync(decoyFd, decoy);
+    } finally {
+      fs.closeSync(decoyFd);
+    }
     const fileRefusal = refusalReason(() => policy.assertPrivateFile(unprotected));
     // Exactly the inherited-DACL verdict: an access, helper, or undiagnosed
     // failure never satisfies this negative case.
@@ -544,10 +548,8 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
     assert.equal(fs.existsSync(windowsNativeMcpClaimPath(unprotected)), false, "no claim was attempted");
     assert.equal(registration.liveConnection?.(), undefined);
     assert.equal(endpoint.calls.length, 1);
-    const owned = ownedFiles.at(-1)!;
-    assert.ok(sameIdentity(owned.identity, fs.lstatSync(owned.file, { bigint: true })));
-    fs.unlinkSync(owned.file);
-    ownedFiles.pop();
+    fixtureReceipt.removeFile(decoyName, ownedDecoy!);
+    ownedDecoy = undefined;
 
     // Owned lease cleanup: exactly the recorded entries, the consumed
     // bootstrap reported absent, nothing preserved.
@@ -586,10 +588,13 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
       errors.push(new Error(`the owned fixture and its contents were left in place for an unsettled relay tree: ${fixture}`));
     } else if (fixture !== undefined) {
       // Every child settled: remove exactly what this test owns, innermost first.
-      for (const { file, identity } of ownedFiles) {
+      if (ownedDecoy !== undefined) {
         try {
-          const stats = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-          if (stats !== undefined && sameIdentity(identity, stats)) fs.unlinkSync(file);
+          // Removal is bound to the recorded identity through the fixture receipt in
+          // teardown as well: no pathname unlink, so a replacement of the name
+          // cannot be deleted as though it were ours (#921 pass 2 F2).
+          fixtureReceipt!.removeFile(decoyName, ownedDecoy);
+          ownedDecoy = undefined;
         } catch (error) {
           errors.push(error);
         }
@@ -603,10 +608,12 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
         }
       }
       try {
-        // Nonrecursive: anything the lease deliberately preserved stays and is reported.
-        fs.rmdirSync(fixture);
+        // Identity-bound and nonrecursive: a replacement at the fixture name is
+        // left in place and reported, never deleted (#921 pass 1 F3). Anything a
+        // lease deliberately preserved keeps the root non-empty, so it stays too.
+        fixtureReceipt?.removeEmpty();
       } catch (error) {
-        errors.push(new Error(`the owned fixture could not be removed nonrecursively (${(error as NodeJS.ErrnoException).code ?? "unknown"}): ${fixture}`));
+        errors.push(new Error(`the owned fixture was left in place: the identity-bound removal refused (${(error as NodeJS.ErrnoException).code ?? String(error)}): ${fixture}`));
       }
     }
     if (errors.length > 0) {
@@ -626,8 +633,9 @@ test("real Windows: production ACL staging, the broker's named pipe, and a subpr
 // Codex continuity bootstrap and its startup catalog through the production
 // Windows DACL policy under an owned fixture. The relay runs in this process
 // through `runNativeMcpRelay` with NO protection seam, so it uses the
-// production Windows bootstrap and catalog readers (the full ancestry,
-// private-directory, and private-file proofs) and the production endpoint
+// production Windows bootstrap and catalog readers (the private-directory and
+// private-file proofs on the artifact itself; #921 removed the ancestry walk)
+// and the production endpoint
 // trust rule. It dials the existing broker's real authenticated local named
 // pipe. The only seams are the continuity recovery timings, and, where a
 // case says so, a `connect` that sends an already-trusted dial through a
@@ -842,6 +850,7 @@ function variantHello(bootstrap: NativeMcpBootstrap, overrides: { token?: string
 async function withNativeCodexFixture(body: (context: NativeCodexFixture) => Promise<void>): Promise<void> {
   const policy = createPeerStatePermissionPolicy({ platform: "win32" });
   let fixture: string | undefined;
+  let fixtureReceipt: FixtureRootReceipt | undefined;
   let broker: NativeMcpStatusBroker | undefined;
   const registrations: NativeMcpRegistration[] = [];
   const leases: Array<{ lease: NativeMcpArtifactLease; cleaned: boolean }> = [];
@@ -852,27 +861,19 @@ async function withNativeCodexFixture(body: (context: NativeCodexFixture) => Pro
   const servers: net.Server[] = [];
   let passed = false;
   try {
-    // The launch-prep suite's owned-fixture base: a host temporary directory
-    // may grant Modify to other principals (and is then correctly refused),
-    // so the base is the trusted host's LOCALAPPDATA. It must pass the
-    // unchanged production ancestry walk before anything is created beneath
-    // it. Only the uniquely named child created here then gets a private DACL
-    // from that same policy; nothing pre-existing is changed, and the child is
-    // removed nonrecursively at teardown. A refusal is product evidence,
-    // never a skip.
+    // The launch-prep suite's owned-fixture base: the trusted host's
+    // LOCALAPPDATA, used as given (#921: no directory above the artifact is
+    // proved or read). Only the uniquely named child created here then gets a
+    // private DACL from that same policy; nothing pre-existing is changed, and
+    // the child is removed nonrecursively at teardown. A refusal is product
+    // evidence, never a skip.
     const localAppData = process.env.LOCALAPPDATA;
     if (typeof localAppData !== "string" || localAppData.length === 0) {
       assert.fail("the #911 Windows fixtures need the host's LOCALAPPDATA");
     }
     const base = fs.realpathSync.native(localAppData);
-    if (proveWindowsNativeMcpAncestry(base, policy) !== "proven") {
-      assert.fail(`production Windows fixture ancestry could not be proven; ${ancestryDiagnostic(base, policy)}`);
-    }
-    fixture = fs.mkdtempSync(path.join(base, "prg-mcp-codex-"));
-    const fixtureRefusal = refusalReason(() => policy.protectCreatedDirectory(fixture!));
-    if (fixtureRefusal !== undefined) {
-      assert.fail(`the production policy could not protect the owned fixture (${fixtureRefusal}); ${ancestryDiagnostic(base, policy)}`);
-    }
+    fixtureReceipt = allocateFixtureRoot(policy, path.join(base, "prg-mcp-codex-"));
+    fixture = fixtureReceipt.path;
     broker = await createStatusBroker();
     assert.equal(isNativeMcpLocalPipeAddress(broker.socketPath), true, "the Windows broker owns a generated local named pipe");
     const ownedBroker = broker;
@@ -926,8 +927,7 @@ async function withNativeCodexFixture(body: (context: NativeCodexFixture) => Pro
           artifactParent: ownedFixture,
         });
         if (outcome.mcp !== "prepared") {
-          const detail = outcome.reason === "artifact-path-unprotected" ? `; ${ancestryDiagnostic(ownedFixture, policy)}` : "";
-          assert.fail(`production Windows Codex staging was declined (${outcome.reason}${outcome.rollback === undefined ? "" : ", rollback preserved entries"})${detail}`);
+          assert.fail(`production Windows Codex staging was declined (${outcome.reason}${outcome.rollback === undefined ? "" : ", rollback preserved entries"})`);
         }
         const lease = outcome.lease;
         leases.push({ lease, cleaned: false });
@@ -1113,10 +1113,11 @@ async function withNativeCodexFixture(body: (context: NativeCodexFixture) => Pro
         }
       }
       try {
-        // Nonrecursive: anything a lease deliberately preserved stays and is reported.
-        fs.rmdirSync(fixture);
+        // Identity-bound and nonrecursive: a replacement at the fixture name is
+        // left in place and reported, never deleted (#921 pass 1 F3).
+        fixtureReceipt?.removeEmpty();
       } catch (error) {
-        errors.push(new Error(`the owned fixture could not be removed nonrecursively (${(error as NodeJS.ErrnoException).code ?? "unknown"}): ${fixture}`));
+        errors.push(new Error(`the owned fixture was left in place: the identity-bound removal refused (${(error as NodeJS.ErrnoException).code ?? String(error)}): ${fixture}`));
       }
     }
     if (errors.length > 0) {

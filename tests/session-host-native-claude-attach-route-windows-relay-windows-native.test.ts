@@ -20,9 +20,9 @@
  *   node --test --test-concurrency=1 --test-timeout=600000 dist-test/tests/session-host-native-claude-attach-route-windows-relay-windows-native.test.js
  */
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,7 +42,7 @@ import {
 } from "../src/session-host/native-claude-attach-routing-store";
 import { CLAUDE_ATTACH_ROUTE_ARG, CLAUDE_ATTACH_ROUTE_ENV, CLAUDE_HOOK_PROVIDER_TIMEOUT_MS } from "../src/session-host/native-hook-relay";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-hook-protocol";
-import { proveWindowsNativeMcpAncestry, runNativeMcpRelay } from "../src/session-host/native-mcp-relay";
+import { runNativeMcpRelay } from "../src/session-host/native-mcp-relay";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 
@@ -113,10 +113,8 @@ async function storeVerdictBeneath(parent: string): Promise<string> {
 /**
  * The first local parent beneath which the unmodified store itself proves a
  * fresh protected state root: LOCALAPPDATA, else the temporary directory. The
- * ancestry walk alone is not enough: the store's fence also needs each
- * component's change time stable across every proof, and the production DACL
- * helper writes into its inherited `%TEMP%` on every call. No candidate
- * proving is a failure, never a skip.
+ * store consults nothing above its own state root, so a candidate is admitted on
+ * the store's own verdict alone. No candidate proving is a failure, never a skip.
  */
 async function provenParent(): Promise<string> {
   if (verifiedParent !== undefined) return verifiedParent;
@@ -127,11 +125,6 @@ async function provenParent(): Promise<string> {
     try {
       canonical = realpathSync.native(candidate);
     } catch {
-      continue;
-    }
-    const ancestry = proveWindowsNativeMcpAncestry(canonical, production());
-    if (ancestry !== "proven") {
-      tried.push(`${label}: ancestry ${ancestry}`);
       continue;
     }
     const verdict = await storeVerdictBeneath(canonical);
@@ -158,6 +151,52 @@ async function ownedStateRoot(t: { after(fn: () => void | Promise<void>): void; 
     assert.equal(existsSync(root), false, "the owned root was removed");
     t.diagnostic("owned fixture root removed");
   });
+  return stateRoot;
+}
+
+/** Grant a broad principal a right on one of this test's own objects. */
+function broaden(target: string, grant: string): void {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
+  if (!systemRoot) throw new Error("SystemRoot is unavailable on this Windows host");
+  execFileSync(join(systemRoot, "System32", "icacls.exe"), [target, "/grant", `*S-1-5-11:${grant}`],
+    { stdio: "ignore", timeout: 30_000, windowsHide: true });
+}
+
+/**
+ * A fresh private state root beneath this test's own Modify-granting operator
+ * parent (created and broadened by this test, never a real operator directory).
+ * Teardown is gated on what this test actually proved it created: recursive
+ * removal only after `created-protected`, nonrecursive removal of the known
+ * empty fixtures after a definite failure, and an ambiguous outcome (`existing`
+ * or `created-unverified`) leaves the subtree untouched.
+ */
+async function ownedStateRootBeneathModifyParent(t: { after(fn: () => void | Promise<void>): void; diagnostic(message: string): void }): Promise<string> {
+  const root = join(await provenParent(), `prg-attach-rl-${randomBytes(6).toString("hex")}`);
+  assert.deepEqual(creator.createPrivateStateDirectory(root), { outcome: "created-protected" });
+  const operatorParent = join(root, "operator-parent");
+  let operatorMade = false;
+  let cleanup: "empty-only" | "retain" | "recursive" = "empty-only";
+  t.after(() => {
+    if (cleanup === "retain") return;
+    if (cleanup === "recursive") {
+      rmSync(root, { recursive: true, force: true });
+    } else {
+      if (operatorMade) rmdirSync(operatorParent);
+      rmdirSync(root);
+    }
+    assert.equal(existsSync(root), false, "the owned root was removed");
+    t.diagnostic("owned fixture root removed");
+  });
+  mkdirSync(operatorParent);
+  operatorMade = true;
+  broaden(operatorParent, "(OI)(CI)M");
+  const stateRoot = join(operatorParent, "session-host");
+  cleanup = "retain";
+  const madeState = creator.createPrivateStateDirectory(stateRoot);
+  if (madeState.outcome === "failed") cleanup = "empty-only";
+  assert.equal(madeState.outcome, "created-protected",
+    `fixture state root ${madeState.outcome} (${madeState.reason ?? "?"}); no recursive cleanup of ${root}`);
+  cleanup = "recursive";
   return stateRoot;
 }
 
@@ -484,4 +523,29 @@ test("real Windows MCP relay: the production reader authenticates the hello from
   assert.equal((await refused).status, "ended");
   assert.deepEqual(refusedDials, [], "a missing route dials nothing");
   assert.equal(current.connections, 1);
+});
+
+test("real Windows observer CLI: a protected route beneath a Modify-granting operator parent authenticates within the deadline", native, async (t) => {
+  const stateRoot = await ownedStateRootBeneathModifyParent(t);
+  const children = childTracker(t);
+  const seed = await createdSeed(stateRoot);
+  const c = credentials();
+  await publish(stateRoot, seed, c, 1);
+  const current = await controlledBroker(t, c.pipe, ACK);
+  const run = await runChild(
+    [compiled("native-hook-relay"), CLAUDE_ATTACH_ROUTE_ARG, seedFile(stateRoot, seed)],
+    relayEnvironment(), SESSION_START, children,
+  );
+  assertQuiet(run, [c.statusToken, SECRET_CANARY, seed.secret], "operator-parent run");
+  assert.equal(current.lines.length, 1, "exactly one frame reached the current route's broker");
+  const frame = JSON.parse(current.lines[0]!) as Record<string, unknown>;
+  assert.equal(frame.token, c.statusToken, "authenticated with the route's own credential");
+  // The relay's read contract is unchanged here: the bounded argv reader proves
+  // the pair's path, size, identity, stamps, and document binding without
+  // attesting any DACL, and an operator-managed parent that grants Modify is not
+  // consulted. This is the deadline evidence that the existing reader still
+  // authenticates beneath such a parent inside Claude's provider ceiling.
+  assert.ok(run.wallMs < CLAUDE_HOOK_PROVIDER_TIMEOUT_MS,
+    `operator-parent wall ${ms(run.wallMs)} inside the provider ceiling`);
+  t.diagnostic(`operator-parent observer CLI (spawn to exit): ${ms(run.wallMs)}`);
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -640,10 +640,13 @@ test("#911 Windows, real reader: a startup whose proof never answered adopts the
     const start = (sid: string, source: string): void => event(sid, { hook_event_name: "SessionStart", source });
     const pre = (sid: string, key: string): void => event(sid, { hook_event_name: "PreToolUse",
       tool_name: `mcp__${SERVER_NAME}__Echo`, tool_use_id: key });
-    // #911: the REAL Windows prover and continuation reader, observed not replaced.
-    // The startup proof answers with no identity (the fresh transcript was not ready
-    // then, and no later admitted hook re-captures it), so the exact bounded read of
-    // the one bound transcript is what decides the continuation.
+    // #911: the real Windows prover and the exact bounded read of the one bound
+    // transcript decide the continuation. Verify the missing-record verdict before
+    // opening the fork so hosted runners need only one native read in the handoff.
+    const absent = process.platform === "win32" ? await readClaudeConversationContinuation({
+      transcriptPath: paths.get(UUID_B)!, fromSessionId: UUID_B, toSessionId: UUID_D, notBeforeMs: 0,
+    }) : undefined;
+    if (process.platform === "win32") assert.equal(absent, false, "the real reader refuses the empty predecessor transcript");
     let captures = 0;
     let pinned = 0;
     const reads: Parameters<typeof readClaudeConversationContinuation>[0][] = [];
@@ -663,6 +666,14 @@ test("#911 Windows, real reader: a startup whose proof never answered adopts the
       prove: (query) => track(proveClaudeTranscriptWindowsIdentity(query).then(() => undefined)),
       read: (query) => {
         reads.push(query);
+        if (reads.length === 1 && absent === false) {
+          // The same exact predecessor file is still empty. Use its verified
+          // negative result to exercise the retry ordering, not two cold helpers.
+          assert.deepEqual([query.transcriptPath, query.fromSessionId, query.toSessionId], [paths.get(UUID_B), UUID_B, UUID_D]);
+          assert.equal(statSync(query.transcriptPath).size, 0);
+          verdicts.push(absent);
+          return Promise.resolve(absent);
+        }
         return track(readClaudeConversationContinuation(query).then((proved) => {
           verdicts.push(proved);
           return proved;
@@ -679,10 +690,8 @@ test("#911 Windows, real reader: a startup whose proof never answered adopts the
       const current = (): string | undefined => harness.manager.readNativeConversationIdentity(id)?.conversationId;
       assert.equal(current(), UUID_B, "the predecessor is bound and current without any pin");
 
-      // The candidate arrives before Claude writes its lineage record: the exact read
-      // of the original transcript says no, and the predecessor stays current. Only the
-      // Windows wrapper records verdicts, so only that path waits for one; a POSIX lane
-      // keeps its existing continuation path untouched.
+      // The candidate arrives before Claude writes its lineage record. The
+      // predecessor stays current after the negative verdict; POSIX is unchanged.
       start(UUID_D, "fork");
       if (native) {
         await until(() => verdicts.length > 0 && verdicts[0] === false,
@@ -696,14 +705,13 @@ test("#911 Windows, real reader: a startup whose proof never answered adopts the
         sessionId: UUID_B, continuedInSessionId: UUID_D })}\n`);
       pre(UUID_D, "toolu_after_left");
       const fresh = callWith(source, "toolu_after_left");
-      await until(() => current() === UUID_D, "the late exact record is adopted", 10_000);
+      await Promise.all([until(() => current() === UUID_D, "the late exact record is adopted", 10_000), fresh]);
       assert.equal(current(), UUID_D, "the successor is now current");
-      await fresh;
       assert.equal(harness.delegate.calls.at(-1)?.context.conversationId, UUID_B,
         "the adopted continuation keeps the original logical conversation owner");
       if (native) {
         assert.ok(verdicts[0] === false && verdicts.some((proved) => proved === true),
-          "the unpinned lane read the transcript, refused before the record landed, then approved the late exact record");
+          "the unpinned lane refused before the record landed, then the real reader approved the late exact record");
         assert.equal(pinned, 0, "the startup proof never pinned a witness");
         for (const query of reads) {
           assert.equal("expectWindowsIdentity" in query, false, "the unpinned read names no handle identity");

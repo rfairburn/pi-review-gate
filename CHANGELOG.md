@@ -15,6 +15,15 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.383]
+
+### Fixed
+
+- **Windows Claude Watch discovery (Refs #805):** A native Claude lane with an
+  existing verified callback receipt can advertise `SubtasksWatch` during
+  startup on Windows, just as on other Claude platforms. No extra proof is
+  required; the existing call and callback delivery checks are unchanged.
+
 ## [0.1.0-dev.382]
 
 ### Fixed

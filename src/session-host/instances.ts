@@ -9496,13 +9496,7 @@ export class InstanceManager {
 		}
 		if (run.backend === "claude") {
 			const inbox = run.claudeInbox;
-			if (lane.requiresOwnedBackend || inbox === undefined || inbox.revoked || inbox.version === undefined) return false;
-			// #682 Windows: the receipt alone lists nothing. The removed PowerShell
-			// supervisor was the only Windows binding this metadata gate accepted, so
-			// it stays closed on Windows exactly as it already was for the managed
-			// route; that route's sender and calls are unaffected (metadata only).
-			if (this.#shutdownPlatform === "win32") return false;
-			return true;
+			return !lane.requiresOwnedBackend && inbox !== undefined && !inbox.revoked && inbox.version !== undefined;
 		}
 		return run.backend === "codex" && this.#nativeCodexCallback && lane.requiresOwnedBackend
 			&& (this.#codexCallbackVersions.get(run) !== undefined || this.#codexHandshakeVersion(run, lane) !== undefined

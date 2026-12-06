@@ -3222,7 +3222,10 @@ test("construction refuses catalogs that fit the transport separately but not to
 
 const toolNamesOf = (value: unknown): string[] => (value as { name: string }[]).map((tool) => tool.name);
 
-test("Claude pre-proof discovery appends the delivery catalog only for this run's kept lane and inbox receipt", async () => {
+test("Claude pre-proof discovery appends the delivery catalog only for this run's kept lane and inbox receipt", async (t) => {
+  // These fixtures model the POSIX inbox path without a Windows managed route.
+  instancesTest.setShutdownPlatform("linux");
+  t.after(() => instancesTest.setShutdownPlatform(undefined));
   const cases = [
     { label: "receipt", overrides: CLEARABLE, delivery: true, expected: true },
     { label: "unscoped-receipt", overrides: { claudeVersion: CLEAR_VERSION, extra: { nativeClaudeInbox: true } as Partial<InstanceManagerOptions> }, delivery: true, expected: true },
@@ -3257,7 +3260,37 @@ test("Claude pre-proof discovery appends the delivery catalog only for this run'
   }
 });
 
-test("a declined lane, a stop, or a retired run never advertises the delivery catalog", async () => {
+test("Windows Claude advertises SubtasksWatch with the existing delivery receipt, before an inbox announcement", async () => {
+  instancesTest.setShutdownPlatform("win32");
+  const { name, description, parameters: inputSchema } = sharedManagedToolDescriptor("watch");
+  try {
+    for (const verified of [true, false]) {
+      const registrar = new FakeMcpRegistrar();
+      const delegate = new FakeDelegate();
+      await withHarness(`windows-watch-${verified}`, async (harness) => {
+        const id = await createClaude(harness);
+        const source = registrar.sources.find((candidate) => candidate.instanceId === id)!;
+        assert.equal(harness.manager.nativeClaudeInboxSender(id), undefined);
+        assert.deepEqual(await toolNames(source), verified
+          ? ["SubtasksStart", "SubtasksInspect", "SubtasksWatch"]
+          : ["SubtasksStart", "SubtasksInspect"]);
+        await assertRefused(call(source, "SubtasksWatch", {}), "discovery does not authorize unbound calls");
+        assert.equal(delegate.calls.length, 0);
+      }, {
+        ...CLEARABLE,
+        claudeVersion: verified ? CLEAR_VERSION : undefined,
+        windowsManagedRoute: UUID_B,
+        laneOwner: deliveryOwner({ registrar, delegate }, [{ name, description, inputSchema }]),
+      });
+    }
+  } finally {
+    instancesTest.setShutdownPlatform(undefined);
+  }
+});
+
+test("a declined lane, a stop, or a retired run never advertises the delivery catalog", async (t) => {
+  instancesTest.setShutdownPlatform("linux");
+  t.after(() => instancesTest.setShutdownPlatform(undefined));
   for (const ending of ["declined", "stop", "invalidate"] as const) {
     const registrar = new FakeMcpRegistrar();
     const delegate = new FakeDelegate();
@@ -3287,7 +3320,9 @@ test("a declined lane, a stop, or a retired run never advertises the delivery ca
   }
 });
 
-test("a proved Claude /clear successor appends the delivery catalog for its receipt; calls still need their correlation", async () => {
+test("a proved Claude /clear successor appends the delivery catalog for its receipt; calls still need their correlation", async (t) => {
+  instancesTest.setShutdownPlatform("linux");
+  t.after(() => instancesTest.setShutdownPlatform(undefined));
   for (const delivery of [true, false]) {
     const registrar = new FakeMcpRegistrar();
     const delegate = new FakeDelegate();

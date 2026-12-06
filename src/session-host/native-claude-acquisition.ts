@@ -1248,9 +1248,10 @@ export class NativeClaudeAcquisitionController {
   /**
    * Consume one already-authenticated hook event for this owned run. Events for
    * another backend, and every event after disposal, are ignored without effect.
-   * `reconfirmRootStartIdentity` (#839, the Windows custody callback owner only)
-   * makes a proved root `SessionStart` of the conversation the owner already holds
-   * re-confirm it during this dispatch; every other owner keeps the deduplication.
+   * `reconfirmRootStartIdentity` (#839, a continuity lane's own provider
+   * conversation after its end or on resume) makes a proved root `SessionStart` of
+   * the conversation the owner already holds re-confirm it during this dispatch;
+   * every other owner keeps the deduplication.
    */
   acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity = false): void {
     this.#acceptHook(event, false, reconfirmRootStartIdentity);
@@ -1541,10 +1542,9 @@ export class NativeClaudeAcquisitionController {
           }
         }
       }
-      // #839: the Windows custody callback owner asks for a fresh verdict on a proved
-      // root start of the SAME conversation (auto-compaction's `source: "compact"`),
-      // so it can bind the new supervisor candidate this very hook produced. Every
-      // other owner keeps deduplicating an identity it already accepted.
+      // #839: a continuity owner may ask for a fresh verdict on a proved root start
+      // of the SAME conversation. Every other owner keeps deduplicating an identity
+      // it already accepted.
       this.#syncIdentity(reconfirmRootStartIdentity);
       this.#flushStatusLineTitle();
     } else if (isRoot
@@ -2100,8 +2100,8 @@ export class NativeClaudeAcquisitionController {
    * binding: the proved UUID, or an explicit `null` only when something this
    * controller previously reported is no longer current. A value the owner
    * already accepted is never sent twice, except that `reconfirm` (a proved root
-   * `SessionStart` of the same conversation on the Windows custody callback slot,
-   * #839) offers it once more, with no effect on the title ledger. An unproved
+   * `SessionStart` of the same conversation on a continuity lane, #839) offers it
+   * once more, with no effect on the title ledger. An unproved
    * binding that was never reported sends nothing.
    */
   #syncIdentity(reconfirm = false): void {

@@ -41,7 +41,6 @@ import {
   CLAUDE_WINDOWS_BORROWED_INBOX_MIN_CLI_VERSION,
   createClaudeInboxSendCapability,
   createClaudeWindowsBorrowedInboxSendCapability,
-  createClaudeWindowsCustodyInboxSendCapability,
   isClaudeInboxSupportedCliVersion,
   sendClaudeInboxMessage,
   setClaudeInboxConnectorForTests,
@@ -1015,17 +1014,6 @@ test("#911/#912 borrowed: minting refuses invalid scope, version, or inputs; a l
   const lookAlike = Object.freeze(Object.create(Object.getPrototypeOf(minted) as object)) as ClaudeInboxSendCapability;
   assert.deepEqual(await sendClaudeInboxMessage(lookAlike, MESSAGE), { disposition: "refused", reason: "invalid_capability" });
   assert.deepEqual(await sendClaudeInboxMessage({} as ClaudeInboxSendCapability, MESSAGE), { disposition: "refused", reason: "invalid_capability" });
-  let commits = 0;
-  const custody = createClaudeWindowsCustodyInboxSendCapability({
-    launchId: "launch-custody",
-    sessionId: SESSION_ID,
-    claudeVersion: CLAUDE_INBOX_MIN_CLI_VERSION,
-    isCurrent: () => true,
-    commit: () => { commits += 1; return { status: "not-sent", code: "lane-unavailable" } as never; },
-  });
-  assert.ok(custody.ok);
-  assert.deepEqual(await sendClaudeInboxMessage(custody.capability, MESSAGE), { disposition: "refused", reason: "endpoint_unavailable" });
-  assert.equal(commits, 1, "direct custody keeps its own commit route");
   const posixCapability = createClaudeInboxSendCapability({
     launchId: "launch-posix",
     sessionId: SESSION_ID,
@@ -1038,7 +1026,7 @@ test("#911/#912 borrowed: minting refuses invalid scope, version, or inputs; a l
   assert.ok(posixCapability.ok);
   assert.deepEqual(await sendClaudeInboxMessage(posixCapability.capability, MESSAGE), { disposition: "refused", reason: "unsupported_platform" },
     "the POSIX socket route never serves the Windows platform");
-  assert.equal(callback.calls.length, 0, "neither reached the borrowed callback");
+  assert.equal(callback.calls.length, 0, "no other family reached the borrowed callback");
 });
 
 test("#911/#912 borrowed: opaque and private; refused off Windows; message, option, and signal refusals never reach the callback", async () => {
@@ -1218,6 +1206,6 @@ test("#911/#912 borrowed: inert in production except the instance manager's one 
   const deliveryImports = [...readFileSync(delivery, "utf8").matchAll(/^import [\s\S]*? from "([^"]+)";\r?$/gmu)].map((m) => m[1]!);
   assert.ok(deliveryImports.length > 0);
   for (const dependency of deliveryImports) {
-    assert.ok(!/daemon-inbox|inbox-frames|custody-scripts|version-probe|version-runner|host-composition/u.test(dependency), dependency);
+    assert.ok(!/daemon-inbox|inbox-frames|custody|version-probe|version-runner|host-composition/u.test(dependency), dependency);
   }
 });

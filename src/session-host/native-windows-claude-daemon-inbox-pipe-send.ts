@@ -51,9 +51,9 @@
  * here inspects the process behind the pipe. It trusts the broker-authenticated
  * provider's announcement (the branded candidate, whose session it must match
  * exactly) and the provider's own access control of its local pipe. A host that
- * needs more than that proves the endpoint's peer before minting this callback;
- * the stricter #682 custody path, whose supervisor proves the inbox peer, is
- * separate and unchanged.
+ * needs more than that proves the endpoint's peer before minting this callback.
+ * This is the sole Windows Claude callback sender; no PowerShell supervisor or
+ * other peer-proving Windows sender exists.
  *
  * ## Privacy
  *

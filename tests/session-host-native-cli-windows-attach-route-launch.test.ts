@@ -16,7 +16,7 @@
  *
  * The last section covers the manager's pre-spawn fence: a provider answer that
  * still carries the retired legacy marked-descriptor field, or hides one behind
- * a proxy, is refused on Windows before any spawn, custody, or lane adoption,
+ * a proxy, is refused on Windows before any spawn or lane adoption,
  * without a single getter or proxy trap running. Every unmarked answer, and the
  * whole POSIX path, is untouched.
  */
@@ -46,7 +46,6 @@ import {
   type InstancePty,
   type InstanceSpawnDescriptor,
   type NativeCliLaunch as ManagerNativeCliLaunch,
-  type NativeWindowsClaudeCustodyManagerRequest,
   type StatusRegistrar,
 } from "../src/session-host/instances";
 import {
@@ -1423,8 +1422,8 @@ test("fresh managed route: republication preserves through the store's rearm and
  * marked answers are foreign, copied, or rebuilt provider answers. These cases
  * prove the closed fence the instance manager applies FIRST to every provider
  * answer: a legacy marker (own, inherited, or an accessor), or a proxy that
- * hides the marker, is refused on Windows before any spawn, custody, lane
- * adoption, or route association, and no getter or proxy trap ever runs. Every
+ * hides the marker, is refused on Windows before any spawn, lane adoption, or
+ * route association, and no getter or proxy trap ever runs. Every
  * unmarked answer — and the whole POSIX path — keeps its unchanged path.
  * No process, provider, or real store is involved.
  * ---------------------------------------------------------------------------- */
@@ -1542,7 +1541,7 @@ type FenceMode = "ordinary" | "proxy-ordinary" | "proxy-hidden" | "proxy-prototy
 
 /**
  * The REAL instance manager with every owned lane armed (status, MCP continuity,
- * review), an attach slot, and a recording custody selection, over an injected
+ * review) and an attach slot, over an injected
  * provider that answers per launch with the mode queued for it. `ordinary`
  * answers with the launcher's own unmarked Windows descriptor; the `proxy-*`
  * modes wrap that answer; the `legacy*` modes answer with a rebuilt object that
@@ -1577,7 +1576,6 @@ function fenceManagerHarness(root: string, bin: string, workspace: string, platf
   const entered = new Promise<void>((resolve) => { providerEntered = resolve; });
   const modes: FenceMode[] = [];
   const spawned: FencePty[] = [];
-  const selections: NativeWindowsClaudeCustodyManagerRequest[] = [];
   const releases = new Map<string, number>();
   const bump = (key: string): void => { releases.set(key, (releases.get(key) ?? 0) + 1); };
   const counters = { accessorReads: 0, suppliedAborts: 0, laneReads: 0, traps: 0, thenProbes: 0 };
@@ -1656,14 +1654,9 @@ function fenceManagerHarness(root: string, bin: string, workspace: string, platf
       create: () => ({ onReviewRequest: async () => ({ action: "allow" }), noteToolActivity: () => undefined, dispose: async () => undefined }) as never,
     },
     claudeAttachSlot: (rowId) => `slot-${rowId}`,
-    nativeWindowsClaudeCustody: {
-      // Recorded and declined: an unrelated eligible row keeps its direct spawn.
-      select: (request) => { selections.push(request); return undefined; },
-      createAdapter: () => { throw new Error("no custody adapter is ever created here"); },
-    },
   });
   return {
-    manager, recorder, modes, spawned, selections, counters, store, entered,
+    manager, recorder, modes, spawned, counters, store, entered,
     releaseGate: () => releaseGate?.(),
     releasesOf: (id: string) => ({ hook: releases.get(`hook:${id}`) ?? 0, mcp: releases.get(`mcp:${id}`) ?? 0, review: releases.get(`review:${id}`) ?? 0 }),
     lifecycleOf: (id: string) => manager.list().find((row) => row.id === id)?.lifecycle,
@@ -1694,7 +1687,7 @@ async function fenceManagerFixture(run: (root: string, bin: string, workspace: s
   }
 }
 
-test("manager: on Windows a legacy marker or a marker-hiding proxy is refused before any spawn, custody, or adoption, with no getter or trap", async () => {
+test("manager: on Windows a legacy marker or a marker-hiding proxy is refused before any spawn or adoption, with no getter or trap", async () => {
   await fenceManagerFixture(async (root, bin, workspace) => {
     const harness = fenceManagerHarness(root, bin, workspace);
     try {
@@ -1711,7 +1704,6 @@ test("manager: on Windows a legacy marker or a marker-hiding proxy is refused be
       assert.equal(harness.counters.suppliedAborts, 0, "a supplied look-alike abort is never invoked");
       assert.equal(harness.counters.laneReads, 0, "none of the answer's lane properties is read");
       assert.equal(harness.spawned.length, 0, "no refused answer is ever spawned");
-      assert.equal(harness.selections.length, 0, "custody is never consulted");
       assert.deepEqual(harness.recorder.cleanups, { hook: 0, review: 0, mcp: 0 }, "no lease behind a refused answer is adopted");
     } finally {
       await harness.dispose();
@@ -1770,7 +1762,6 @@ test("manager: a stop during a pending Windows managed launch takes the row, and
         && harness.recorder.cleanups.mcp === 1, "each staged lane lease released once");
       await settle();
       assert.equal(harness.spawned.length, 0, "a provider that answers after the cancellation spawns nothing");
-      assert.equal(harness.selections.length, 0, "custody is never consulted for an aborted creation");
       assert.deepEqual(harness.releasesOf(id), { hook: 1, mcp: 1, review: 1 }, "each owned registration retires exactly once");
       assert.deepEqual(harness.recorder.cleanups, { hook: 1, review: 1, mcp: 1 },
         "each lane lease this launch staged is released exactly once, and no lane is released twice");

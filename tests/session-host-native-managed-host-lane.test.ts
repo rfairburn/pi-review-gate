@@ -2061,20 +2061,17 @@ test("a Windows host arms the managed lane on its existing pair, opting Claude i
   assert.ok(input.sessionTools, "the same SessionHosts/SessionSpawn wiring as POSIX");
   assert.deepEqual(lane.preProofTools, nativeManagedHostLanePreProofTools(input.sessionTools.startup));
   assert.deepEqual(lane.preProofTools?.slice(0, MANAGED_COUNT), canonicalCatalog());
-  // #682: Windows opts Claude runs into the same lane-scoped inbox, served only
-  // by the callback-only held-child custody composition (consulted solely for a
-  // run already eligible on the manager's own facts); no sender exists before
-  // the authenticated root start binds the supervisor's candidate. Codex opts
+  // #682/#911: Windows opts Claude runs into the same lane-scoped inbox, served
+  // only by the managed route's announced daemon pipe; no PowerShell supervisor
+  // composition exists, and no sender exists before the route's authenticated
+  // root start and its exact daemon announcement. Codex opts
   // into its callback only through the owned backend's verified handshake proof,
   // separate from the Linux probe allowlist; the receipt-gated Watch metadata is
   // listed by the manager only for a run holding that current proof.
   assert.equal(options.nativeClaudeInbox, true, "the armed lane opts this host's Claude runs into their own inbox");
   assert.equal(options.nativeClaudeInboxRequiresMcpLane, true, "scoped to runs whose own managed MCP lane is kept");
-  const custody = options.nativeWindowsClaudeCustody;
-  assert.ok(custody, "the Windows host supplies the custody composition beside the armed lane");
-  assert.equal(custody.callbackOnly, true, "consulted only for a callback-eligible row");
-  assert.equal(typeof custody.select, "function");
-  assert.equal(custody.createAdapter, undefined, "the landed standalone adapter, unchanged");
+  assert.equal("nativeWindowsClaudeCustody" in options, false, "the Windows host supplies no PowerShell supervisor composition");
+  assert.equal(typeof options.claudeAttachSlot, "function", "the Windows host supplies the durable roster slot the managed route requires");
   const claudeInbox = input.claudeInbox;
   assert.ok(claudeInbox, "Main wires the run-bound Claude completion sink");
   const inboxManager = run.manager();
@@ -2082,7 +2079,7 @@ test("a Windows host arms the managed lane on its existing pair, opting Claude i
   const senderLookups: string[] = [];
   const realSender = inboxManager.nativeClaudeInboxSender.bind(inboxManager);
   inboxManager.nativeClaudeInboxSender = (rowId) => { senderLookups.push(rowId); return realSender(rowId); };
-  assert.equal(claudeInbox.senderFor("row-main", CONVERSATION), undefined, "no row and no bound custody callback: no sender");
+  assert.equal(claudeInbox.senderFor("row-main", CONVERSATION), undefined, "no row and no bound managed callback: no sender");
   assert.deepEqual(senderLookups, ["row-main"], "the lookup is the manager's own, by the runtime row id");
   assert.ok(options.ownedCodexBackendFactory, "the existing owned Codex backend factory is unchanged");
   assert.equal(options.nativeCodexCallback, true, "Windows Codex runs may prove their own callback sender");

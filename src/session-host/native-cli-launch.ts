@@ -1092,7 +1092,7 @@ function carriedWindowsClaudeAttachSeedPath(
  * relies on: production proves them replacement-protected against untrusted
  * principals with the existing DACL helper); and the probe's own admission
  * refuses anything but a drive-absolute direct `.exe` before its runner. A
- * `verified` result carries the exact probed image (`windowsImage`). The runner comes from `runnerFactory` (production: the reviewed
+ * `verified` result carries only the version. The runner comes from `runnerFactory` (production: the reviewed
  * exact-image runner over the trusted System32 PowerShell; a factory that
  * throws or answers `undefined` leaves no runner, so nothing is started).
  * `unsettled` is returned as such: the caller must not start a competing launch

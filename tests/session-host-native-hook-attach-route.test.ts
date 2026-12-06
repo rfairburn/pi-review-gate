@@ -1075,8 +1075,7 @@ test("#911 the #682 POSIX attachment keeps its own selection, and one frame neve
   }
 });
 
-test("#911 the announced inbox never surfaces in an outcome, and an argv-marked attempt never runs the direct custody branch", async () => {
-  const branchResults: unknown[] = [];
+test("#911 the announced inbox never surfaces in an outcome", async () => {
   const outcome = await runNativeHookRelay({
     env: { ...envWith(OBSOLETE, undefined), ...inboxEnv(DAEMON_ENDPOINT, DAEMON_TOKEN) },
     argv: argvLocator(WINDOWS_ROUTE_PATH),
@@ -1086,15 +1085,10 @@ test("#911 the announced inbox never surfaces in an outcome, and an argv-marked 
       throw new Error("fixture dial failure");
     },
     readClaudeAttachRoute: routeReader({ generation: FRESH_GENERATION, hook: FRESH }),
-    windowsClaudeHook: { platform: "win32", observe: (result) => { branchResults.push(result); } },
   });
   assert.deepEqual(outcome, { status: "unreachable", delivered: "event" });
   const rendered = JSON.stringify(outcome);
   for (const secret of [DAEMON_ENDPOINT, DAEMON_TOKEN, WINDOWS_ROUTE_PATH, ROUTE_PATH, FRESH_TOKEN, OBSOLETE_TOKEN]) {
     assert.equal(rendered.includes(secret), false, `outcome ${rendered} must not carry ${secret}`);
   }
-  // #911/#912 review: a Windows argv route credential is never handed to the
-  // separate direct-custody branch (its own budget sits outside the marked
-  // attempt's one deadline); unmarked attempts keep running it unchanged.
-  assert.equal(branchResults.length, 0, "the Windows direct custody sibling does not run for an argv-marked attempt");
 });

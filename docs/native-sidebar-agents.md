@@ -1304,26 +1304,30 @@ launch that fails any check gets no callbacks; its managed tools still work.
 macOS callback support is covered by synthetic tests only; it has not yet been
 accepted against a live Claude session on a Mac. A Windows launch has the same
 eligibility, with the default target resolved to a native `claude.exe` (never a
-`.cmd` or `.bat` shim). The host first proves, from the file's and each parent
+`.cmd` or `.bat` shim), and it also needs the sidebar row's managed Claude
+route: the row's exact slot and the protected route the host stores privately
+for that launch. The host first proves, from the file's and each parent
 folder's permissions, that no other account can change or replace that
 executable. It then checks the exact executable's version through the stock
-System32 Windows PowerShell 5.1, which must be present. Just before starting
-Claude under a held supervisor, the host confirms the executable is still the
-exact file whose version was checked, and confirms it again when Claude's
-authenticated session start matches that supervisor's own report for the same
-session. Callbacks start only after both checks pass; an update or replacement
-before either check gets no callbacks. Every send goes through that supervisor.
-A version check that cannot confirm its own check process has ended refuses that
-launch attempt instead of starting Claude beside it. A launch that fails any
-check before the supervisor is chosen starts normally without callbacks; its
-managed tools still work. Once the supervisor is chosen, a failure to start
-Claude under it ends that launch attempt rather than starting Claude a second
-time; a failed check at the session match leaves Claude running without
-callbacks. These checks assume a same-user trust boundary: they do not defend
-against another program running as the same Windows user. A live Windows probe
-with Claude Code 2.1.336 additionally verified one callback in the exact
-conversation started under the held supervisor. That probe did not verify a
-callback to an Agents-view continuation or a daemon after host restart. Codex
+System32 Windows PowerShell 5.1, which must be present. A version check that
+cannot confirm its own check process has ended refuses that launch attempt
+instead of starting Claude beside it. Claude then starts directly in the row's
+terminal; no helper process runs it or relays its callbacks. Callbacks start
+only after Claude's authenticated session start for the exact conversation
+announces its inbox pipe, and each callback is written once, directly to that
+pipe, with no replay. If an eligible launch's protected route cannot be
+prepared, that launch is refused instead of starting with weaker routing.
+A clean refusal from the executable permission or version check disables
+callbacks but does not prevent an otherwise eligible managed route from
+following a proved Agents-view continuation. A Windows row without the
+managed route gets no callbacks and cannot transfer its managed work to an
+Agents-view successor; its current conversation keeps its managed tools.
+These checks assume
+a same-user trust boundary: they do not identify the process behind the inbox
+pipe, and they do not defend against another program running as the same
+Windows user. A live Windows run with Claude Code 2.1.337 sent one callback to
+an Agents-view continuation and reattached to the same daemon after host
+restart. Codex
 proves its owned backend's version through a bounded `--version` probe on Linux, or through that
 backend's own handshake on macOS and Windows. Either way, the version must be a plain stable
 `major.minor.patch` at or above the minimum. Prerelease, build-tagged,

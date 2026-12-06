@@ -71,7 +71,7 @@ import { basename, isAbsolute } from "node:path";
 import { isNativeConversationId } from "./native-conversation";
 import { MAX_NATIVE_JSONL_WINDOW_BYTES, readNativeJsonlTail, type NativeJsonlFileIdentity } from "./native-jsonl-tail";
 import {
-  buildWindowsClaudeCustodySupervisorEnvironment,
+  buildWindowsClaudePowerShellHelperEnvironment,
   resolveWindowsClaudePowerShell,
 } from "./native-windows-claude-host-composition";
 import {
@@ -271,7 +271,7 @@ function hostWindowsTranscriptReader(): WindowsClaudeTranscriptReader | undefine
   try {
     return createWindowsClaudeTranscriptReader({
       powershellPath,
-      helperEnvironment: () => buildWindowsClaudeCustodySupervisorEnvironment(process.env, process.env.USERPROFILE),
+      helperEnvironment: () => buildWindowsClaudePowerShellHelperEnvironment(process.env, process.env.USERPROFILE),
     });
   } catch {
     return undefined;

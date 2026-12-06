@@ -31,10 +31,6 @@ import type { NativeClaudeAttachRoute as StoreRoute } from "../src/session-host/
 import { NATIVE_HOOK_TIMEOUT_SECONDS } from "../src/session-host/native-hook-launch-prep";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
 import {
-  WINDOWS_CLAUDE_HOOK_MARKER_ENV,
-  type WindowsClaudeHookRelayResult,
-} from "../src/session-host/native-windows-claude-hook-relay";
-import {
   CLAUDE_ATTACH_ROUTE_ARG,
   CLAUDE_ATTACH_ROUTE_ENV,
   CLAUDE_ATTACH_ROUTE_READ_TIMEOUT_MS,
@@ -404,47 +400,42 @@ test("hook: the Windows argv total budget can only be narrowed", async () => {
   assert.ok(narrowed[0]!.deadlineMs <= 400, JSON.stringify(narrowed[0]));
 });
 
-/* A Windows-shaped route bootstrap and the #682 per-run custody marker that matches it. */
-const CUSTODY_BOOTSTRAP: NativeHookBootstrap = {
+/* A Windows-shaped route bootstrap, and the retired #682 marker name a stale environment may still carry. */
+const LEGACY_BOOTSTRAP: NativeHookBootstrap = {
   version: 1, socketPath: "\\\\.\\pipe\\prg-st-00112233445566778899aabbccddeeff", generation: "abcdef33-3333-4333-8333-333333333333",
   instanceId: "22222222-2222-4222-8222-222222222222", backend: "claude", token: "0f1e2d3c".repeat(8),
 };
-const CUSTODY_MARKER = JSON.stringify({
+const LEGACY_MARKER_ENV = "PI_REVIEW_GATE_WINDOWS_CLAUDE_HOOK";
+const LEGACY_MARKER = JSON.stringify({
   pipe: "\\\\.\\pipe\\prg682-hook-0123456789abcdef0123456789abcdef", runId: "run-7.test:a_b",
-  instanceId: CUSTODY_BOOTSTRAP.instanceId, generation: CUSTODY_BOOTSTRAP.generation,
+  instanceId: LEGACY_BOOTSTRAP.instanceId, generation: LEGACY_BOOTSTRAP.generation,
 });
-const CUSTODY_SESSION_START = { hook_event_name: "SessionStart", session_id: "1111abcd-1111-4111-8111-11111111eeee", source: "startup" };
+const LEGACY_SESSION_START = { hook_event_name: "SessionStart", session_id: "1111abcd-1111-4111-8111-11111111eeee", source: "startup" };
 
-test("hook: a Windows argv route credential never reaches the direct-custody branch; unmarked custody is unchanged", async () => {
-  const custodyEnv = {
-    [WINDOWS_CLAUDE_HOOK_MARKER_ENV]: CUSTODY_MARKER,
+test("hook: the removed Windows supervisor channel is never dialed, with or without the argv route", async () => {
+  const legacyEnv = {
+    [LEGACY_MARKER_ENV]: LEGACY_MARKER,
     CLAUDE_CODE_MESSAGING_SOCKET: "\\\\.\\pipe\\LOCAL\\claude-inbox.seg_1",
     CLAUDE_CODE_MESSAGING_TOKEN: "inert+INBOX/token=_.~-0123456789",
   };
-  // Argv-marked root SessionStart whose route credential the custody marker
-  // would otherwise match: only the ordinary broker is dialed.
-  const marked: WindowsClaudeHookRelayResult[] = [];
+  // Argv-marked root SessionStart: only the ordinary broker is dialed.
   const outcome = await runNativeHookRelay({
-    env: { ...custodyEnv }, argv: [CLAUDE_ATTACH_ROUTE_ARG, SEED], platform: "win32",
-    stdin: input(CUSTODY_SESSION_START), connect: fakeConnect(ACK),
-    readClaudeAttachRoute: hookReader({ generation: CUSTODY_BOOTSTRAP.generation, hook: CUSTODY_BOOTSTRAP }, []),
-    windowsClaudeHook: { platform: "win32", budgetMs: 40, observe: (result) => marked.push(result) },
+    env: { ...legacyEnv }, argv: [CLAUDE_ATTACH_ROUTE_ARG, SEED], platform: "win32",
+    stdin: input(LEGACY_SESSION_START), connect: fakeConnect(ACK),
+    readClaudeAttachRoute: hookReader({ generation: LEGACY_BOOTSTRAP.generation, hook: LEGACY_BOOTSTRAP }, []),
   });
   assert.deepEqual(outcome, { status: "accepted", delivered: "event" });
-  assert.deepEqual(dialed, [CUSTODY_BOOTSTRAP.socketPath], "only the ordinary broker");
-  assert.deepEqual(marked, [], "the direct-custody branch did not run");
+  assert.deepEqual(dialed, [LEGACY_BOOTSTRAP.socketPath], "only the ordinary broker");
 
-  // The same marker beside the same credential, unmarked (inline): the branch
-  // still runs exactly as before and finds the marker eligible.
+  // The same stale marker beside an inline (unmarked) credential: still only the
+  // ordinary broker; no side pipe named by the marker is ever contacted.
   dialed.length = 0;
-  const unmarked: WindowsClaudeHookRelayResult[] = [];
-  await runNativeHookRelay({
-    env: { ...custodyEnv, [NATIVE_HOOK_BOOTSTRAP_ENV]: JSON.stringify(CUSTODY_BOOTSTRAP) }, argv: [], platform: "win32",
-    stdin: input(CUSTODY_SESSION_START), connect: fakeConnect(ACK),
-    windowsClaudeHook: { platform: "win32", budgetMs: 40, observe: (result) => unmarked.push(result) },
+  const inline = await runNativeHookRelay({
+    env: { ...legacyEnv, [NATIVE_HOOK_BOOTSTRAP_ENV]: JSON.stringify(LEGACY_BOOTSTRAP) }, argv: [], platform: "win32",
+    stdin: input(LEGACY_SESSION_START), connect: fakeConnect(ACK),
   });
-  assert.equal(unmarked.length, 1, "unmarked custody behavior is unchanged");
-  assert.notEqual((unmarked[0] as { disposition: string }).disposition, "ineligible", JSON.stringify(unmarked[0]));
+  assert.equal(inline.status, "accepted");
+  assert.deepEqual(dialed, [LEGACY_BOOTSTRAP.socketPath], "the retired marker opens no second channel");
 });
 
 /* --------------------------------------------------------- review hook relay */

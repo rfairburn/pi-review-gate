@@ -44,6 +44,24 @@ dates.
   authenticated host and run at most once. Watch is listed only with this
   launch's verified callback receipt. Claude is unchanged.
 
+### Removed
+
+- **Windows Claude PowerShell supervisor (Refs #911, #912):** Native Windows
+  Claude now has one callback and continuation path: the ordinary terminal
+  launch with the row's protected managed route, whose authenticated session
+  start announces the exact daemon inbox that the host writes to once per
+  callback. The earlier PowerShell launch and callback supervisor and its hook
+  channel, control protocol, scripts, and dedicated tests are removed. In the
+  stock host every eligible Windows Claude launch already took the managed
+  route. A Windows row without that route, such as one started by a custom
+  launcher or before its sidebar slot existed, still starts normally with its
+  managed tools for its current conversation, but gets no callbacks, and an
+  Agents-view continuation does not inherit its managed work. The trusted
+  executable and permission checks, the System32 Windows PowerShell 5.1
+  version check, and the continuation transcript reader are unchanged. The
+  Windows version receipt no longer carries the checked executable's identity;
+  the probe still checks it.
+
 ### Verification
 
 - **Native Windows Codex (Refs #911, #912):** Live Codex 0.173.0 kept the same

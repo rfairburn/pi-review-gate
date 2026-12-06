@@ -38,15 +38,10 @@
  * ordinary event is always still sent, and the outcome never mentions it.
  *
  * #682 Windows: the inbox values above are never packed into broker traffic
- * on Windows (that platform is outside the announcement's provable set).
- * Instead, for an eligible Windows Claude root `SessionStart` only, one
- * bounded sibling branch (./native-windows-claude-hook-relay) runs alongside
- * the unchanged broker exchange: it requires the per-run hook marker matching
- * this exact bootstrap, proves the supervisor on the marker's local hook pipe
- * through the existing proof-before-record client, and only then writes one
- * record. No active host issues that marker yet, so the branch is dormant. Its
- * closed result is separate and never reflected into the relay outcome; it has
- * no retry and ends inside the hook timeout.
+ * on Windows (that platform is outside the announcement's provable set). A
+ * Windows hook whose credentials came from the closed argv route locator may
+ * instead attach the daemon inbox announcement described below to the same
+ * ordinary frame; no other Windows side channel exists.
  *
  * #912 durable attach route: a Claude conversation that outlives its host — a
  * daemon background job still running when the host restarts — keeps the hook
@@ -78,10 +73,8 @@
  * connect, and acknowledgement keep their marked budgets capped at what remains.
  * A refused, stale, or late read delivers nothing, exactly like every other
  * marked route; a connect or acknowledgement observed after the deadline sends
- * or accepts nothing. Such an attempt never runs the #682 direct-custody
- * sibling branch (its own budget sits outside this deadline, and the route's
- * credential is not that branch's to use); its daemon announcement rides the
- * ordinary frame as described below. The environment marker, the unmarked
+ * or accepts nothing. Its daemon announcement rides the ordinary frame as
+ * described below. The environment marker, the unmarked
  * lane, and the provider ceiling are unchanged.
  *
  * #911/#912 Windows daemon announcement: when — and only when — this attempt's
@@ -92,10 +85,8 @@
  * `claude_windows_daemon_announcement` attachment of that same authenticated
  * frame, read back only through that module's opaque accessor. It is a second
  * optional attachment, never a second lane: the #682 POSIX attachment keeps its
- * own selection and precedence, the Windows direct custody sibling branch is
- * not run for such an attempt (it keeps running beside the exchange for every
- * other attempt exactly as before), and one frame carries at most one of
- * the two families. An absent or malformed announcement, an unmarked or
+ * own selection and precedence, and one frame carries at most one of the two
+ * families. An absent or malformed announcement, an unmarked or
  * environment-marked route, a non-Windows launch, a subagent, or a statusLine
  * run attaches nothing; an attachment that would push the frame past its
  * unchanged byte bound is dropped rather than the ordinary event, and the
@@ -140,12 +131,6 @@ import {
   readWindowsClaudeDaemonInboxAnnouncement,
   selectWindowsClaudeDaemonInboxAnnouncement,
 } from "./native-windows-claude-daemon-inbox-announcement";
-import {
-  relayWindowsClaudeRootSessionStart,
-  type WindowsClaudeHookRelayOptions,
-  type WindowsClaudeHookRelayResult,
-} from "./native-windows-claude-hook-relay";
-
 /** Upper bound for the provider's stdin document read, in milliseconds. */
 export const NATIVE_HOOK_STDIN_TIMEOUT_MS = 1500;
 /** Upper bound for establishing the local broker connection, in milliseconds. */
@@ -216,13 +201,6 @@ export interface NativeHookRelayOptions {
    * simply unusable and this relay delivers nothing at all.
    */
   readonly readClaudeAttachRoute?: ReadClaudeAttachRoute;
-  /**
-   * #682 test seams for the Windows sibling branch only. `observe` receives
-   * its separate closed result; nothing about it enters the relay outcome.
-   */
-  readonly windowsClaudeHook?: WindowsClaudeHookRelayOptions & {
-    readonly observe?: (result: WindowsClaudeHookRelayResult) => void;
-  };
 }
 
 /**
@@ -1064,25 +1042,6 @@ async function deliver(
 }
 
 /**
- * #682: the Windows sibling branch. Never rejects; its result goes only to the
- * optional test observer and is never merged into the broker relay outcome.
- */
-async function windowsClaudeHookBranch(
-  bootstrap: NativeHookBootstrap,
-  metadata: NativeHookEventMetadata,
-  env: NodeJS.ProcessEnv,
-  options: NativeHookRelayOptions,
-): Promise<void> {
-  try {
-    const { observe, ...branchOptions } = options.windowsClaudeHook ?? {};
-    const result = await relayWindowsClaudeRootSessionStart(bootstrap, metadata, env, branchOptions);
-    observe?.(result);
-  } catch {
-    // Separate outcome: a branch or observer failure never affects the ordinary relay.
-  }
-}
-
-/**
  * Runs one relay attempt. Exported for focused tests; the genuine process
  * entrypoint below is the only automatic invocation.
  */
@@ -1191,22 +1150,12 @@ export async function runNativeHookRelay(options: NativeHookRelayOptions = {}): 
       ? windowsDaemonAnnouncedEventFrame(frame, metadata, env, relayPlatform(options))
       : undefined;
     const attachment = announced ?? windowsDaemon;
-    // The ordinary broker exchange starts first and is unchanged; the Windows
-    // sibling branch only runs beside it and both settle before the hook exits.
-    // An attachment that cannot fit the unchanged frame bound is dropped by the
-    // same path that drops #682's, never the event it rode on.
-    const ordinary = attachment === undefined
-      ? deliver(bootstrap, frame, "event", undefined, stages)
-      : deliver(bootstrap, attachment, "event", undefined, stages, frame);
-    // A Windows argv-marked attempt never hands its route credential to the
-    // separate direct-custody branch: that branch has its own budget outside
-    // this attempt's one deadline, and the route-backed daemon announcement
-    // already rides the ordinary frame. Every other attempt runs it unchanged.
-    const [outcome] = await Promise.all([
-      ordinary,
-      resolved.windowsArgvRoute ? Promise.resolve() : windowsClaudeHookBranch(bootstrap, metadata, env, stages),
-    ]);
-    return outcome;
+    // The ordinary broker exchange is the only delivery. An attachment that
+    // cannot fit the unchanged frame bound is dropped by the same path that
+    // drops #682's, never the event it rode on.
+    return attachment === undefined
+      ? await deliver(bootstrap, frame, "event", undefined, stages)
+      : await deliver(bootstrap, attachment, "event", undefined, stages, frame);
   } catch {
     // No provider text, token, or path is ever included in an outcome.
     return { status: "error" };

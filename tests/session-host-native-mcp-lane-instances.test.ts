@@ -296,6 +296,12 @@ function makeHarness(label: string, overrides: {
   claudeContinuity?: true;
   /** When set, a launch that asks for the Codex callback receipt is answered `verified` with this version. */
   codexVersion?: string;
+  /**
+   * #911/#912: when set, the host supplies an exact roster slot and the Claude
+   * provider answers with the ordinary Windows protected managed route for this
+   * conversation, the only route that carries Windows successor continuity.
+   */
+  windowsManagedRoute?: string;
 } = {}): Harness {
   const root = realpathSync(mkdtempSync(join(tmpdir(), `prg-native-mcp-lane-${label}-`)));
   const packageRoot = join(root, "package");
@@ -355,6 +361,12 @@ function makeHarness(label: string, overrides: {
       ...(overrides.codexVersion !== undefined && request.codexCallbackCompatibility === true
         ? { codexCallbackCompatibility: Object.freeze({ compatibility: "verified", version: overrides.codexVersion }) }
         : {}),
+      ...(overrides.windowsManagedRoute !== undefined && backend === "claude" && request.claudeAttachRouting !== undefined
+        ? { claudeAttachRouting: {
+          launchId: "ab".repeat(16), conversationId: overrides.windowsManagedRoute, attached: false, windowsManaged: true as const,
+          refresh: async () => undefined, publish: async () => true,
+        } }
+        : {}),
     } as NativeCliLaunchDescriptor;
   };
   let provider: NativeCliLaunch = defaultProvider;
@@ -399,6 +411,7 @@ function makeHarness(label: string, overrides: {
         ...(overrides.claudeContinuity === true ? { claudeContinuity: true } : {}) } }
       : {}),
     ptyFactory: (descriptor) => ptyFactory(descriptor),
+    ...(overrides.windowsManagedRoute === undefined ? {} : { claudeAttachSlot: () => "exact-managed-slot" }),
     ...(overrides.owned === true
       ? {
         ownedCodexBackendFactory: (request) => {
@@ -609,7 +622,8 @@ test("#911: Agents view continuation keeps one logical owner while an unrelated 
       instancesTest.setClaudeWitnessListenerForTests(undefined);
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }
-  }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+  }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() },
+    ...(process.platform === "win32" ? { windowsManagedRoute: UUID_B } : {}) });
 });
 
 test("#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned", async () => {
@@ -711,7 +725,8 @@ test("#911 Windows, real reader: a startup whose proof never answered adopts the
       instancesTest.setClaudeWitnessListenerForTests(undefined);
       instancesTest.setNativeMcpClearClockForTests(undefined);
     }
-  }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+  }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() },
+    ...(process.platform === "win32" ? { windowsManagedRoute: UUID_B } : {}) });
 });
 
 test("an unwired manager arms nothing and its launch request is unchanged", async () => {
@@ -3586,12 +3601,14 @@ const pathOf = (harness: Harness, session: string): string => join(harness.root,
 /**
  * One Claude continuity row armed for the given platform, with a synthetic
  * Windows witness prover and continuation reader (no PowerShell, no provider) and
- * a synthetic observer that admits root starts like the real one.
+ * a synthetic observer that admits root starts like the real one. A Windows row
+ * carries the protected managed route for `UUID_B` unless `managed` is false.
  */
 async function withWitnessRow(
   label: string,
   body: (harness: Harness, row: WindowsRow) => Promise<void>,
   platform: NodeJS.Platform = "win32",
+  managed = true,
 ): Promise<void> {
   const { io, cleanup } = installWitnessIo(platform);
   try {
@@ -3631,7 +3648,7 @@ async function withWitnessRow(
       io.releaseProofs("fail");
       io.releaseReads();
       for (const pty of harness.spawned) pty.emitExit(0);
-    }, { claudeContinuity: true });
+    }, { claudeContinuity: true, ...(platform === "win32" && managed ? { windowsManagedRoute: UUID_B } : {}) });
   } finally {
     cleanup();
   }
@@ -3777,7 +3794,8 @@ test("#911 Windows, real observer: a pathless accepted start binds nothing an ob
       assert.equal(io.reads, 0, "with no bound predecessor transcript the candidate is refused");
       assert.equal(current(), UUID_B);
       harness.spawned[0]?.emitExit(0);
-    }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+    }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() },
+      windowsManagedRoute: UUID_B });
   } finally {
     cleanup();
   }
@@ -3917,6 +3935,37 @@ test("#911 Windows: an in-flight witness capture completing after an identity lo
   });
 });
 
+test("#911/#912 Windows: a row without the managed route never transfers its owner, even to an exactly recorded fork", async () => {
+  const now = 1_000_000;
+  instancesTest.setNativeMcpClearClockForTests(() => now);
+  try {
+  await withWitnessRow("witness-routeless", async (harness, row) => {
+    await pinnedStartup(row);
+    const source = sourceFor(harness, row.id);
+    row.pre(UUID_B, "toolu_before_fork", now);
+    await callWith(source, "toolu_before_fork");
+    assert.equal(harness.delegate.calls.at(-1)?.context.conversationId, UUID_B, "the current conversation keeps its tools");
+
+    // Every fact a managed row would promote on: the exact live predecessor, its
+    // pinned witness, and the provider-recorded continuation of this exact pair.
+    row.io.continued.add(`${UUID_B}>${UUID_D}`);
+    row.start(UUID_D, "fork");
+    await settle();
+    await settle();
+    assert.equal(row.io.reads, 0, "no continuation proof was ever started");
+    assert.equal(row.current(), UUID_B, "the predecessor stays current");
+    row.pre(UUID_D, "toolu_successor", now);
+    await assertRefused(callWith(source, "toolu_successor"), "the unrouted successor inherits no managed owner");
+    row.pre(UUID_B, "toolu_after_fork", now);
+    await callWith(source, "toolu_after_fork");
+    assert.equal(harness.delegate.calls.at(-1)?.context.conversationId, UUID_B, "the predecessor still owns its own work");
+    assert.equal(harness.delegate.calls.length, 2, "only the two current-conversation calls ran");
+  }, "win32", false);
+  } finally {
+    instancesTest.setNativeMcpClearClockForTests(undefined);
+  }
+});
+
 test("#911 Windows: a fork needs the exact live predecessor, and a same-UUID fork never takes the shortcut", async () => {
   await withWitnessRow("witness-predecessor", async (_harness, row) => {
     await pinnedStartup(row);
@@ -3986,19 +4035,29 @@ for (const { refusals, full } of [{ refusals: 63, full: false }, { refusals: 64,
   });
 }
 
-test("#911 Windows: a fork before any root binds never opens the first scope and stays refused after a pin", async () => {
-  await withWitnessRow("witness-first-fork", async (_harness, row) => {
-    row.io.continued.add(`${UUID_B}>${UUID_D}`);
-    row.start(UUID_D, "fork");
-    await settle();
-    assert.equal(row.current(), undefined, "an unbound lane never takes a fork as its first conversation");
-    assert.equal(row.seen.length, 0, "the observer never saw the unproved first root");
-    assert.equal(row.io.reads, 0);
-    await pinnedStartup(row);
-    await assertForkRefused(row, UUID_D, "the successor seen before any root, replayed after the pin");
-    await assertForkPromoted(row, UUID_E, "a fresh successor follows the pinned predecessor");
+for (const managed of [true, false]) {
+  test(`#911 Windows: a fork before any root binds never opens the first scope (${managed ? "managed route" : "no managed route"})`, async () => {
+    await withWitnessRow("witness-first-fork", async (_harness, row) => {
+      row.io.continued.add(`${UUID_B}>${UUID_D}`);
+      row.start(UUID_D, "fork");
+      await settle();
+      assert.equal(row.current(), undefined, "an unbound lane never takes a fork as its first conversation");
+      assert.equal(row.seen.length, 0, "the observer never saw the unproved first root");
+      assert.equal(row.io.reads, 0);
+      await pinnedStartup(row);
+      if (managed) {
+        // The managed route drops every pre-root hook naming another conversation
+        // before the continuity screen (its exact-conversation check), so after the
+        // pin a successor moves authority only on its own exact recorded proof.
+        await assertForkPromoted(row, UUID_E, "a fresh successor follows the pinned predecessor");
+      } else {
+        // Without the managed route no fork is ever followed, before or after a pin.
+        await assertForkRefused(row, UUID_D, "the successor seen before any root, replayed after the pin");
+        await assertForkRefused(row, UUID_E, "a fresh successor of a route-less row");
+      }
+    }, "win32", managed);
   });
-});
+}
 
 test("#911 Windows: a capture in flight when a fork arrives never pins, and the fork is decided only by the exact read", async () => {
   await withWitnessRow("witness-fork-fence", async (harness, row) => {
@@ -4241,7 +4300,8 @@ test("#911 Windows, real observer: a same-UUID transcript rebind on an ordinary 
       assert.equal(io.reads, reads, "with no bound transcript a fresh fork is refused without a read");
       assert.equal(current(), UUID_B);
       harness.spawned[0]?.emitExit(0);
-    }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() } });
+    }, { claudeContinuity: true, extra: { nativeStatusObserverFactory: createNativeStatusObserverFactory() },
+      windowsManagedRoute: UUID_B });
   } finally {
     cleanup();
   }

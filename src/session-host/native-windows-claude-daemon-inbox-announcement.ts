@@ -90,17 +90,11 @@ export function readWindowsClaudeDaemonInboxAnnouncement(
 
 /*
  * The `\\.\pipe\LOCAL\<one segment>` grammar, restated here as a private
- * matcher. The landed Windows inbox peer primitive owns the proven endpoint
- * grammar and is contract-governed as an inert module with no product caller,
- * so this announcement lane deliberately does NOT import it: importing it would
- * make an inert custody primitive reachable from the live broker. The accepted
- * shape is stated identically here — case-exact prefix, one bounded
- * `[A-Za-z0-9._-]` segment running to the true end of the string, the reserved
- * dot segments, and no normalization of any kind — and consolidating the two
- * into one shared owner is a deliberate follow-up for the integrator, not
- * something this lane may decide by itself. Like the peer primitive, this
- * matcher uses no RegExp (whose object or prototype a consumer could reconfigure)
- * and reads no exported mutable value.
+ * matcher, and the only Windows pipe-name grammar the live broker uses: a
+ * case-exact prefix, one bounded `[A-Za-z0-9._-]` segment running to the true
+ * end of the string, the reserved dot segments, and no normalization of any
+ * kind. The matcher uses no RegExp (whose object or prototype a consumer could
+ * reconfigure) and reads no exported mutable value.
  */
 const LOCAL_PIPE_PREFIX_CODES: readonly number[] = Object.freeze(
   // `\\.\pipe\LOCAL\` as UTF-16 code units.

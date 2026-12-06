@@ -289,13 +289,6 @@ jobs:
         # genuine-Claude leg keeps its double opt-in skip: neither opt-in is set.
         timeout-minutes: 8
         run: node --test dist-test/tests/session-host-windows-copier.test.js dist-test/tests/session-host-native-claude-windows-inbox-ownership-probe.test.js
-      - name: Native Claude hook forwarder named-pipe round trip
-        # Issue 805: the hook client must stay connected after its record until
-        # the supervisor closes the pipe, or the supervisor's liveness guard
-        # silently refuses the callback. The file's other cases use portable
-        # fakes and also run here; its Unix-socket case skips on Windows.
-        timeout-minutes: 5
-        run: node --test dist-test/tests/native-windows-claude-hook-forwarder.test.js
       - name: Claude transcript replacement regressions
         timeout-minutes: 5
         run: >-
@@ -311,12 +304,19 @@ jobs:
         # System32 Windows PowerShell 5.1 helper with its own hard deadline.
         timeout-minutes: 8
         run: node --test dist-test/tests/session-host-native-windows-claude-transcript-reader.test.js
+      - name: Windows Claude successor requires the managed route
+        # Exercise the real transcript-reader integration and the route-less refusal.
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=1
+          --test-name-pattern="^#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned$|^#911/#912 Windows: a row without the managed route never transfers its owner, even to an exactly recorded fork$"
+          dist-test/tests/session-host-native-mcp-lane-instances.test.js
       - name: Managed Windows Claude inbox binding and local named-pipe delivery
         timeout-minutes: 5
         run: >-
           node --test --test-concurrency=1
           dist-test/tests/claude-daemon-inbox-pipe-send.test.js
-          dist-test/tests/session-host-native-windows-claude-callback.test.js
+          dist-test/tests/session-host-native-windows-claude-managed-callback.test.js
       - name: Native Windows Claude private route storage
         # #912: native NTFS proofs against the real permission policy. Each
         # case owns its fixture; no provider or signed-in account is needed.

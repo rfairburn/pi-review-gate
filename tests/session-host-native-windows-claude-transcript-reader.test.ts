@@ -33,7 +33,7 @@ import {
   type ClaudeConversationContinuationQuery,
 } from "../src/session-host/native-claude-continuation";
 import {
-  buildWindowsClaudeCustodySupervisorEnvironment,
+  buildWindowsClaudePowerShellHelperEnvironment,
   resolveWindowsClaudePowerShell,
 } from "../src/session-host/native-windows-claude-host-composition";
 import {
@@ -352,7 +352,7 @@ function observedHostReader(): { reader: WindowsClaudeTranscriptReader; children
   const children: ChildProcess[] = [];
   const reader = createWindowsClaudeTranscriptReader({
     powershellPath,
-    helperEnvironment: () => buildWindowsClaudeCustodySupervisorEnvironment(process.env, process.env.USERPROFILE),
+    helperEnvironment: () => buildWindowsClaudePowerShellHelperEnvironment(process.env, process.env.USERPROFILE),
     spawn: (file, args, options) => {
       const child = nodeSpawn(file, [...args], options);
       children.push(child);
@@ -520,7 +520,7 @@ test("native: an unavailable proof refuses without authority", NATIVE_TIMEOUT, a
   const { children } = observedHostReader();
   const tooShort = createWindowsClaudeTranscriptReader({
     powershellPath,
-    helperEnvironment: () => buildWindowsClaudeCustodySupervisorEnvironment(process.env, process.env.USERPROFILE),
+    helperEnvironment: () => buildWindowsClaudePowerShellHelperEnvironment(process.env, process.env.USERPROFILE),
     timeoutMs: 1,
     spawn: (spawnFile, args, options) => {
       const child = nodeSpawn(spawnFile, [...args], options);

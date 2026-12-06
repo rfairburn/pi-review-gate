@@ -930,7 +930,6 @@ test("composition: only the launcher and host composition use it, closed surface
     "probeWindowsClaudeVersion",
     "windowsClaudeTargetAncestors",
     "windowsExactImageRun",
-    "windowsImageOf",
   ]);
   assert.equal(WINDOWS_CLAUDE_VERSION_PROBE_TIMEOUT_MS, 5_000);
   assert.equal(WINDOWS_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES, 4 * 1024);

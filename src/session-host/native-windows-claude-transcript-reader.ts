@@ -83,7 +83,7 @@ import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:c
 import { createHash, randomBytes } from "node:crypto";
 import { TextDecoder } from "node:util";
 
-import { validatePowerShellPath } from "./native-windows-claude-custody-scripts";
+import { validatePowerShellPath } from "./native-windows-claude-powershell-path";
 
 /* --------------------------------------------------------------- constants */
 
@@ -111,7 +111,7 @@ const BOOT_LENGTH_DIGITS = 8;
 const BOOT_HEADER_BYTES = WINDOWS_CLAUDE_TRANSCRIPT_READER_BOOT_MAGIC.length + BOOT_LENGTH_DIGITS + 1;
 const MAX_SOURCE_BYTES = 64 * 1024;
 const STARTUP_FRAME_MS = 10_000;
-/** Measured supervisor bound for `-EncodedCommand` command lines. */
+/** Measured Windows bound for `-EncodedCommand` command lines. */
 const MAX_COMMAND_LINE = 8_192;
 
 const NONCE_PATTERN = /^[0-9a-f]{32}$/u;

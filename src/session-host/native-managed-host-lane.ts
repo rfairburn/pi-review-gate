@@ -93,7 +93,12 @@
  * manager's sender for THAT runtime row is current and bound to the same
  * conversation. Anything else sends nothing: a successor run, another row, a
  * different conversation, or a revoked binding is never targeted instead, and
- * there is no PTY fallback. One send attempt per event, serialized per run and
+ * there is no PTY fallback. When the accessor also offers the OPTIONAL
+ * `waitForSender` and an event finds no current sender, the sink awaits it once,
+ * before any socket write, bounded by the run's own revocation, and then re-proves
+ * the same run, slot, and exact sender once: still nothing sends nothing, and an
+ * attempt that started is never waited for or retried. One send attempt per
+ * event, serialized per run and
  * cancelled by the run's own revocation signal; its result is never a delivery
  * claim (`sent_unconfirmed` is the best outcome), a refused or unknown attempt
  * is a sink failure (the canonical one-shot diagnostic, which reaches only an
@@ -198,6 +203,7 @@ import type {
   NativeMcpSourceRegistrar,
 } from "./instances";
 import { sendClaudeInboxMessage } from "./native-claude-inbox-delivery";
+import { readNativeManagedAssociations } from "./native-managed-association-store";
 import type {
   NativeManagedConversationOwnerOptions,
   NativeManagedConversationPiHost,
@@ -259,6 +265,8 @@ export interface NativeManagedHostLane {
    * they never carry an error message, path, prompt, or provider content.
    */
   drain(options?: { readonly signal?: AbortSignal }): Promise<NativeManagedOwnerCustodyDrainResult>;
+  /** Existing removed-slot owners must finish their last write before pruning. */
+  awaitRemovedSlotHandoffs?(retained: ReadonlySet<string>): Promise<void>;
 }
 
 export type NativeManagedHostLaneResult =
@@ -283,16 +291,29 @@ export interface NativeManagedHostLaneSessionToolFacts {
 /**
  * The OPTIONAL Claude inbox accessor for canonical completion delivery. It must
  * be the host manager's own `InstanceManager.nativeClaudeInboxSender`: trusted,
- * synchronous, side-effect free, and keyed by the RUNTIME row id. Undefined
- * means no sender for that row right now.
+ * synchronous, side-effect free, and keyed by the RUNTIME row id together with
+ * the hold's exact bound conversation (an accessor reading the row alone stays
+ * compatible). Undefined means no sender for that row and conversation right
+ * now; any sender returned is still re-proved for the exact conversation and
+ * currency.
  */
 export interface NativeManagedHostLaneClaudeInbox {
-  readonly senderFor: (rowId: string) => NativeClaudeInboxSender | undefined;
+  readonly senderFor: (rowId: string, conversationId: string) => NativeClaudeInboxSender | undefined;
   /**
    * OPTIONAL #822 diagnostic label for a missing sender (the manager's
    * `nativeClaudeInboxSenderLoss`). Never a fence; absent means unlabelled.
    */
   readonly lossFor?: (rowId: string) => NativeCallbackSenderLoss | undefined;
+  /**
+   * OPTIONAL trusted continuity handoff wait. Awaited at most once per event,
+   * only when that event finds no current sender and before any socket write;
+   * it should settle at once unless the row is in an actual trusted handoff for
+   * this exact conversation, stay bounded, and honour `signal` (the run's own
+   * revocation, which also releases the sink). It is never a fence: afterwards
+   * the run, slot, and exact sender are re-proved once, and a rejection sends
+   * nothing.
+   */
+  readonly waitForSender?: (rowId: string, conversationId: string, signal: AbortSignal) => Promise<void>;
 }
 
 /**
@@ -303,6 +324,7 @@ export interface NativeManagedHostLaneClaudeInbox {
  */
 export interface NativeManagedHostLaneCodexCallback {
   readonly senderFor: (rowId: string) => NativeCodexCallbackSender | undefined;
+  readonly waitForSender?: (rowId: string, conversationId: string, signal: AbortSignal) => Promise<void>;
   /**
    * OPTIONAL #822 diagnostic label for a missing sender (the manager's
    * `nativeCodexCallbackSenderLoss`). Never a fence; absent means unlabelled.
@@ -472,9 +494,13 @@ function bindSessionTools(value: unknown): NativeManagedHostLaneSessionTools | u
 function bindClaudeInbox(value: unknown): NativeManagedHostLaneClaudeInbox | undefined {
   try {
     if (typeof value !== "object" || value === null) return undefined;
-    const { senderFor, lossFor } = value as Partial<NativeManagedHostLaneClaudeInbox>;
+    const { senderFor, lossFor, waitForSender } = value as Partial<NativeManagedHostLaneClaudeInbox>;
     if (typeof senderFor !== "function") return undefined;
-    return Object.freeze({ senderFor, ...(typeof lossFor === "function" ? { lossFor } : {}) });
+    return Object.freeze({
+      senderFor,
+      ...(typeof lossFor === "function" ? { lossFor } : {}),
+      ...(typeof waitForSender === "function" ? { waitForSender } : {}),
+    });
   } catch {
     return undefined;
   }
@@ -484,9 +510,10 @@ function bindClaudeInbox(value: unknown): NativeManagedHostLaneClaudeInbox | und
 function bindCodexCallback(value: unknown): NativeManagedHostLaneCodexCallback | undefined {
   try {
     if (typeof value !== "object" || value === null) return undefined;
-    const { senderFor, lossFor } = value as Partial<NativeManagedHostLaneCodexCallback>;
+    const { senderFor, lossFor, waitForSender } = value as Partial<NativeManagedHostLaneCodexCallback>;
     if (typeof senderFor !== "function") return undefined;
-    return Object.freeze({ senderFor, ...(typeof lossFor === "function" ? { lossFor } : {}) });
+    return Object.freeze({ senderFor, ...(typeof lossFor === "function" ? { lossFor } : {}),
+      ...(typeof waitForSender === "function" ? { waitForSender } : {}) });
   } catch {
     return undefined;
   }
@@ -521,11 +548,39 @@ function runCurrent(run: NativeMcpLaneRunScope): boolean {
 /** The exact bound sender of one runtime row, or undefined. Fails closed. */
 function currentSender(inbox: NativeManagedHostLaneClaudeInbox, rowId: string, conversationId: string): NativeClaudeInboxSender | undefined {
   try {
-    const sender = inbox.senderFor(rowId);
+    const sender = inbox.senderFor(rowId, conversationId);
     if (typeof sender !== "object" || sender === null) return undefined;
     return sender.conversationId === conversationId && sender.isCurrent() === true ? sender : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Await the accessor's optional handoff wait once, released early by the run's
+ * own revocation so it never outlives the run. True only when the wait settled
+ * normally while the run was still live; a missing wait, a throw, a rejection,
+ * or revocation is false (nothing to re-read). Never throws.
+ */
+async function awaitHandoff(
+  wait: NonNullable<NativeManagedHostLaneClaudeInbox["waitForSender"]>,
+  rowId: string,
+  conversationId: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted) return false;
+  let onAbort: (() => void) | undefined;
+  try {
+    const aborted = new Promise<false>((resolve) => {
+      onAbort = () => resolve(false);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const waited = Promise.resolve(wait(rowId, conversationId, signal)).then(() => true, () => false);
+    return (await Promise.race([waited, aborted])) && !signal.aborted;
+  } catch {
+    return false;
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -923,7 +978,18 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         health.noteStale({ reason: "run-not-current" }, kind);
         throw new Error("session-host: the Claude run this event belongs to is no longer current; nothing was sent");
       }
-      const sender = currentSender(inbox, rowId, conversationId);
+      let sender = currentSender(inbox, rowId, conversationId);
+      if (sender === undefined && inbox.waitForSender !== undefined) {
+        // A trusted continuity handoff may be mid-flight: hold this event, before
+        // any write, for the accessor's bounded wait, then re-prove the exact
+        // run, slot, and sender ONCE. Nothing has been attempted yet.
+        const waited = await awaitHandoff(inbox.waitForSender, rowId, conversationId, run.signal);
+        if (!runCurrent(run) || slotOf(rowId) !== slotId) {
+          health.noteStale({ reason: "run-not-current" }, kind);
+          throw new Error("session-host: the Claude run this event belongs to is no longer current; nothing was sent");
+        }
+        if (waited) sender = currentSender(inbox, rowId, conversationId);
+      }
       if (sender === undefined) {
         health.noteUndelivered(loss(), kind, "absent");
         throw new Error("session-host: the Claude run has no current inbox sender for its conversation; nothing was sent");
@@ -987,7 +1053,13 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
         health.noteStale({ reason: "run-not-current" }, kind);
         throw new Error("session-host: the Codex run this event belongs to is no longer current; nothing was sent");
       }
-      const sender = currentCodexSender(callback, rowId, conversationId);
+      let sender = currentCodexSender(callback, rowId, conversationId);
+      if (sender === undefined && callback.waitForSender !== undefined) {
+        const waited = await awaitHandoff(callback.waitForSender, rowId, conversationId, run.signal);
+        if (waited && runCurrent(run) && slotOf(rowId) === slotId) {
+          sender = currentCodexSender(callback, rowId, conversationId);
+        }
+      }
       if (sender === undefined || (pinned !== undefined && sender !== pinned)) {
         health.noteUndelivered(sender === undefined ? loss() : { reason: "sender-replaced" }, kind, "absent");
         throw new Error("session-host: the Codex run has no current verified callback sender for its root thread; nothing was sent");
@@ -1163,6 +1235,17 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   };
 
   const managedDelegate: NativeMcpLaneDelegate = Object.freeze({
+    async restoreAttachedClaude(context: NativeMcpLaneContext): Promise<void> {
+      if (context.backend !== "claude" || !contextCurrent(context)) return;
+      const slotId = slotOf(context.rowId);
+      if (slotId === undefined) return;
+      const saved = await readNativeManagedAssociations(stateRoot, {
+        slotId, backend: "claude", conversationId: context.conversationId, workspace: context.workspace,
+      });
+      if (saved.status === "absent" || slotOf(context.rowId) !== slotId || !contextCurrent(context)) return;
+      const binding = holdFor(context);
+      if (binding !== undefined) await ready(binding.hold, context);
+    },
     async listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> {
       const binding = holdFor(context);
       if (binding === undefined || !await ready(binding.hold, context)) return [];
@@ -1198,6 +1281,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
     ? undefined
     : createNativeSessionToolDelegate({ resolveHost: sessionTools.resolveScope });
   const delegate: NativeMcpLaneDelegate = sessionDelegate === undefined ? managedDelegate : Object.freeze({
+    restoreAttachedClaude: managedDelegate.restoreAttachedClaude,
     async listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> {
       const [managed, session] = await Promise.all([managedDelegate.listTools(context), sessionDelegate.listTools(context)]);
       return [...managed, ...session];
@@ -1222,6 +1306,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   // #822: every proved call result (managed or session tool) carries the held
   // run's lost-sender notice, if any; the call itself is unchanged.
   const disclosingDelegate: NativeMcpLaneDelegate = Object.freeze({
+    restoreAttachedClaude: delegate.restoreAttachedClaude,
     // A proved listing checks for a loss too; the listing itself is unchanged.
     // (Its Watch check already armed the tracker through the live predicate.)
     async listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]> {
@@ -1251,6 +1336,7 @@ export function createNativeManagedHostLane(input: NativeManagedHostLaneInput): 
   });
   return {
     status: "armed",
-    host: Object.freeze({ lane, drain: (options?: { readonly signal?: AbortSignal }) => custody.drain(options) }),
+    host: Object.freeze({ lane, drain: (options?: { readonly signal?: AbortSignal }) => custody.drain(options),
+      awaitRemovedSlotHandoffs: custody.awaitRemovedSlotHandoffs }),
   };
 }

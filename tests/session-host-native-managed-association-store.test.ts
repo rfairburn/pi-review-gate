@@ -5,7 +5,7 @@ import {
   statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import test from "node:test";
 
 import type { ExecutionAssociationsSnapshot } from "../src/session-state";
@@ -14,6 +14,7 @@ import {
   NATIVE_MANAGED_ASSOCIATIONS_DIRNAME,
   isValidNativeManagedAssociationOwner,
   nativeManagedAssociationPath,
+  pruneNativeManagedAssociations,
   readNativeManagedAssociations,
   writeNativeManagedAssociations,
   type NativeManagedAssociationOwner,
@@ -804,4 +805,372 @@ test("concurrent saves for one owner are serialized in invocation order with mon
   assert.deepEqual(await readNativeManagedAssociations(stateRoot, owner()),
     { status: "loaded", revision: 3, associations: expectedLoaded("c") });
   assert.equal(storeEntries(stateRoot).length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Pruning documents of removed roster slots (#912)
+// ---------------------------------------------------------------------------
+
+const OTHER_CONVERSATION = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+const THIRD_CONVERSATION = "16fd2706-8baf-433b-82eb-8c7fada847da";
+
+/** Probe whether this scratch filesystem permits opening and fsyncing a directory. */
+function canSyncDirectory(dir: string): boolean {
+  try {
+    const fd = openSync(dir, "r");
+    try {
+      fsyncSync(fd);
+      return true;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function documentName(stateRoot: string, who: NativeManagedAssociationOwner): string {
+  const path = nativeManagedAssociationPath(stateRoot, who);
+  return path.slice(dirname(path).length + 1);
+}
+
+test("prune removes every conversation of a removed slot and keeps every conversation of retained slots", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  // Retained slot: the current conversation plus earlier ones (native /new or
+  // /resume), another backend and another workspace.
+  const retained = [
+    owner(),
+    owner({ conversationId: OTHER_CONVERSATION }),
+    owner({ conversationId: THIRD_CONVERSATION, backend: "codex" }),
+    owner({ workspace: POSIX ? "/work/other" : "C:\\work\\other" }),
+    owner({ slotId: "slot-kept-2" }),
+  ];
+  const orphans = [
+    owner({ slotId: "slot-gone" }),
+    owner({ slotId: "slot-gone", conversationId: OTHER_CONVERSATION }),
+    owner({ slotId: "slot-gone-2", backend: "codex" }),
+  ];
+  const retainedBytes = new Map<string, Buffer>();
+  for (const who of retained) {
+    const path = await seed(stateRoot, who);
+    retainedBytes.set(path, readFileSync(path));
+  }
+  for (const who of orphans) await seed(stateRoot, who);
+  const syncs: boolean[] = [];
+
+  const result = await pruneNativeManagedAssociations(stateRoot, ["slot-1", "slot-kept-2", "slot-never-saved"], undefined,
+    { afterDirectorySync: (synced) => syncs.push(synced) });
+
+  assert.deepEqual(result, { status: "completed", removed: 3, retained: 5, preserved: 0 });
+  for (const who of orphans) {
+    assert.equal(existsSync(nativeManagedAssociationPath(stateRoot, who)), false);
+    assert.deepEqual(await readNativeManagedAssociations(stateRoot, who), { status: "absent" });
+  }
+  for (const [path, bytes] of retainedBytes) assert.deepEqual(readFileSync(path), bytes);
+  for (const who of retained) assert.equal((await readNativeManagedAssociations(stateRoot, who)).status, "loaded");
+  assert.deepEqual(storeEntries(stateRoot), retained.map((who) => documentName(stateRoot, who)).sort());
+  // Directory fsync is best-effort: exactly one report, and a positive sync is
+  // required only where the scratch filesystem permits one.
+  assert.equal(syncs.length, 1);
+  assert.equal(typeof syncs[0], "boolean");
+  if (canSyncDirectory(join(stateRoot, NATIVE_MANAGED_ASSOCIATIONS_DIRNAME))) assert.equal(syncs[0], true);
+
+  // A second prune of the same snapshot is a no-op.
+  assert.deepEqual(await pruneNativeManagedAssociations(stateRoot, new Set(["slot-1", "slot-kept-2"])),
+    { status: "completed", removed: 0, retained: 5, preserved: 0 });
+  // Nothing new is published for a removed slot by pruning.
+  assert.equal(storeEntries(stateRoot).length, retained.length);
+});
+
+test("prune never touches non-document entries, malformed or foreign documents, or unsafe entries", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const gone = owner({ slotId: "slot-gone" });
+  const goneValid = await seed(stateRoot, gone, "v");
+  const validBytes = readFileSync(goneValid);
+  const dir = dirname(goneValid);
+  const preservedEntries = new Map<string, Buffer>();
+  const keep = (name: string, body: string | Buffer): void => {
+    const path = join(dir, name);
+    writeFileSync(path, body);
+    preservedEntries.set(path, readFileSync(path));
+  };
+
+  // Non-document names: staging leftovers, wrong case, wrong suffix, notes.
+  keep(`${documentName(stateRoot, gone)}.tmp.someone-else`, validBytes);
+  keep(documentName(stateRoot, owner({ slotId: "slot-gone-upper" })).toUpperCase().replace(".JSON", ".json"), validBytes);
+  keep(documentName(stateRoot, gone).replace(".json", ".bak"), validBytes);
+  keep("notes.txt", "keep me");
+
+  // Document-named but not a valid, digest-matching owned document.
+  const malformedOwner = owner({ slotId: "slot-gone", conversationId: OTHER_CONVERSATION });
+  const valid = JSON.parse(validBytes.toString("utf8")) as Record<string, any>;
+  keep(documentName(stateRoot, malformedOwner), "{not json");
+  const tamperedOwner = owner({ slotId: "slot-gone", conversationId: THIRD_CONVERSATION });
+  keep(documentName(stateRoot, tamperedOwner), JSON.stringify({ ...valid, revision: 42 }));
+  const futureOwner = owner({ slotId: "slot-gone-future" });
+  keep(documentName(stateRoot, futureOwner), JSON.stringify({ ...valid, version: 2 }));
+  keep(documentName(stateRoot, owner({ slotId: "slot-gone-big" })), Buffer.alloc(MAX_NATIVE_MANAGED_ASSOCIATIONS_BYTES + 1, 0x20));
+  // A valid orphan document copied under another owner's digest name is foreign.
+  const foreignName = documentName(stateRoot, owner({ slotId: "slot-gone-foreign" }));
+  keep(foreignName, validBytes);
+
+  // A directory with a document name.
+  const dirEntry = join(dir, documentName(stateRoot, owner({ slotId: "slot-gone-dir" })));
+  mkdirSync(dirEntry);
+  writeFileSync(join(dirEntry, "inner.json"), validBytes);
+
+  // A symlink with a document name pointing at a valid orphan document elsewhere.
+  let outsidePath = "";
+  let linkPath = "";
+  if (POSIX) {
+    const elsewhere = makeStateRoot(t);
+    const linked = owner({ slotId: "slot-gone-linked" });
+    outsidePath = await seed(elsewhere, linked, "l");
+    linkPath = nativeManagedAssociationPath(stateRoot, linked);
+    symlinkSync(outsidePath, linkPath);
+  }
+  const fifoPath = nativeManagedAssociationPath(stateRoot, owner({ slotId: "slot-gone-fifo" }));
+  const fifo = POSIX && spawnSync("mkfifo", [fifoPath]).status === 0;
+
+  const result = await pruneNativeManagedAssociations(stateRoot, ["slot-1"]);
+
+  const unsafeCount = 1 + (POSIX ? 1 : 0) + (fifo ? 1 : 0);
+  assert.deepEqual(result, { status: "completed", removed: 1, retained: 0, preserved: 5 + unsafeCount });
+  assert.equal(existsSync(goneValid), false);
+  for (const [path, bytes] of preservedEntries) assert.deepEqual(readFileSync(path), bytes, path);
+  assert.deepEqual(readFileSync(join(dirEntry, "inner.json")), validBytes);
+  if (POSIX) {
+    assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+    assert.equal(existsSync(outsidePath), true);
+  }
+  if (fifo) assert.equal(lstatSync(fifoPath).isFIFO(), true);
+});
+
+test("prune with stale or throwing authority removes nothing further", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const first = await seed(stateRoot, owner({ slotId: "slot-gone-a" }));
+  const second = await seed(stateRoot, owner({ slotId: "slot-gone-b" }));
+
+  // Stale before anything is examined.
+  assert.deepEqual(await pruneNativeManagedAssociations(stateRoot, [], () => false), { status: "stale", removed: 0 });
+  assert.deepEqual(await pruneNativeManagedAssociations(stateRoot, [], () => { throw new Error("boom"); }),
+    { status: "stale", removed: 0 });
+  assert.deepEqual(await pruneNativeManagedAssociations(stateRoot, [], (() => 1) as unknown as () => boolean),
+    { status: "stale", removed: 0 });
+  assert.equal(existsSync(first) && existsSync(second), true);
+
+  // The roster changes after the orphan was verified: the check immediately
+  // before the unlink refuses it, and no later orphan is touched.
+  let current = true;
+  const result = await pruneNativeManagedAssociations(stateRoot, [], () => current, {
+    beforeUnlink: () => { current = false; },
+  });
+  assert.deepEqual(result, { status: "stale", removed: 0 });
+  assert.equal(existsSync(first) && existsSync(second), true);
+
+  // Authority lost after the first removal stops before the second.
+  let removedPath = "";
+  // Current until the first removal has committed.
+  const partial = await pruneNativeManagedAssociations(stateRoot, [], () => removedPath === "" || existsSync(removedPath), {
+    beforeUnlink: (path) => {
+      if (removedPath === "") removedPath = path;
+    },
+  });
+  assert.deepEqual(partial, { status: "stale", removed: 1 });
+  assert.equal(existsSync(removedPath), false);
+  assert.equal([first, second].filter((path) => existsSync(path)).length, 1);
+});
+
+test("prune never deletes an orphan path that was replaced, rewritten or removed after verification", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const replacedOwner = owner({ slotId: "slot-gone-replaced" });
+  const replacedPath = await seed(stateRoot, replacedOwner, "a");
+  const replacement = readFileSync(replacedPath);
+  const rewrittenPath = await seed(stateRoot, owner({ slotId: "slot-gone-rewritten" }), "b");
+  const removedPath = await seed(stateRoot, owner({ slotId: "slot-gone-removed" }), "c");
+  const linkedOwner = owner({ slotId: "slot-gone-linked" });
+  const linkedPath = await seed(stateRoot, linkedOwner, "d");
+  const outside = join(dirname(stateRoot), "outside.json");
+  writeFileSync(outside, "outside");
+
+  const result = await pruneNativeManagedAssociations(stateRoot, [], undefined, {
+    beforeUnlink: (path) => {
+      if (path === replacedPath) {
+        // Same bytes, new inode. Windows cannot replace the pinned (open)
+        // destination, so the original is moved aside first there.
+        writeFileSync(`${path}.swap`, replacement);
+        if (!POSIX) renameSync(path, `${path}.original`);
+        renameSync(`${path}.swap`, path);
+      } else if (path === rewrittenPath) {
+        writeFileSync(path, "rewritten in place");
+      } else if (path === removedPath) {
+        if (POSIX) unlinkSync(path);
+        else renameSync(path, `${path}.removed`);
+      } else if (path === linkedPath && POSIX) {
+        unlinkSync(path);
+        symlinkSync(outside, path);
+      }
+    },
+  });
+
+  assert.deepEqual(result, { status: "completed", removed: POSIX ? 0 : 1, retained: 0, preserved: POSIX ? 3 : 2 });
+  assert.deepEqual(readFileSync(replacedPath), replacement);
+  assert.equal(readFileSync(rewrittenPath, "utf8"), "rewritten in place");
+  assert.equal(existsSync(removedPath), false);
+  if (POSIX) {
+    assert.equal(lstatSync(linkedPath).isSymbolicLink(), true);
+    assert.equal(readFileSync(outside, "utf8"), "outside");
+  }
+  // The raced same-bytes replacement is still a verifiable orphan, so a later
+  // prune of the same snapshot removes it; the rewritten bytes stay malformed.
+  const again = await pruneNativeManagedAssociations(stateRoot, []);
+  assert.deepEqual(again, { status: "completed", removed: 1, retained: 0, preserved: POSIX ? 2 : 1 });
+  assert.equal(existsSync(replacedPath), false);
+  assert.equal(readFileSync(rewrittenPath, "utf8"), "rewritten in place");
+});
+
+test("prune is serialized with an in-process publication of the same owner file", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const gone = owner({ slotId: "slot-gone" });
+  const path = await seed(stateRoot, gone, "a");
+
+  // A save already in flight publishes first. The prune never opens the old
+  // destination while that save is pending; it validates the newly committed
+  // document only after publication, and removes it as a verified orphan.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let reached!: () => void;
+  const atStaging = new Promise<void>((resolve) => { reached = resolve; });
+  const save = writeNativeManagedAssociations(stateRoot, gone, associations("b"), {
+    beforeStaging: async () => { reached(); await gate; },
+  });
+  await atStaging;
+  const prune = pruneNativeManagedAssociations(stateRoot, [], undefined, {
+    afterListing: () => { setImmediate(release); },
+    // A throw here would make the removal resolve as preserved.
+    beforeUnlink: () => { assert.equal(JSON.parse(readFileSync(path, "utf8")).revision, 2); },
+  });
+  assert.deepEqual(await save, { status: "published", revision: 2 });
+  assert.deepEqual(await prune, { status: "completed", removed: 1, retained: 0, preserved: 0 });
+  assert.deepEqual(await readNativeManagedAssociations(stateRoot, gone), { status: "absent" });
+  await seed(stateRoot, gone, "b");
+
+  // A save issued while the removal is underway queues behind it: the unlink
+  // completes first and the save then publishes a fresh document.
+  let later: Promise<unknown> | undefined;
+  const second = await pruneNativeManagedAssociations(stateRoot, [], undefined, {
+    beforeUnlink: () => { later = writeNativeManagedAssociations(stateRoot, gone, associations("c")); },
+  });
+  assert.deepEqual(second, { status: "completed", removed: 1, retained: 0, preserved: 0 });
+  assert.deepEqual(await later, { status: "published", revision: 1 });
+  assert.deepEqual(await readNativeManagedAssociations(stateRoot, gone),
+    { status: "loaded", revision: 1, associations: expectedLoaded("c") });
+});
+
+test("prune refuses invalid membership, untrusted roots and unsafe store directories without removing anything", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const path = await seed(stateRoot, owner({ slotId: "slot-gone" }));
+  const tooMany = Array.from({ length: 65 }, (_, index) => `slot-${index}`);
+  const invalidMembership: unknown[] = [undefined, null, "slot-1", 7, {}, [1], ["slot-1", undefined], tooMany,
+    { *[Symbol.iterator]() { yield "slot-1"; throw new Error("broken iterator"); } }];
+  for (const candidate of invalidMembership) {
+    assert.deepEqual(await pruneNativeManagedAssociations(stateRoot, candidate as Iterable<string>),
+      { status: "refused", reason: "invalid-retained-slots", removed: 0 });
+  }
+  for (const root of ["", "relative/root", join(stateRoot, "missing"), `${stateRoot}${sep}..${sep}session-host`, `${stateRoot}${sep}`]) {
+    assert.deepEqual(await pruneNativeManagedAssociations(root, []),
+      { status: "refused", reason: "invalid-state-root", removed: 0 });
+  }
+  assert.equal(existsSync(path), true);
+
+  // The membership is copied at call time.
+  const membership = ["slot-gone"];
+  const pending = pruneNativeManagedAssociations(stateRoot, membership);
+  membership.length = 0;
+  assert.deepEqual(await pending, { status: "completed", removed: 0, retained: 1, preserved: 0 });
+
+  // An absent store directory is a completed no-op that creates nothing.
+  const empty = makeStateRoot(t);
+  assert.deepEqual(await pruneNativeManagedAssociations(empty, []), { status: "completed", removed: 0, retained: 0, preserved: 0 });
+  assert.equal(existsSync(join(empty, NATIVE_MANAGED_ASSOCIATIONS_DIRNAME)), false);
+
+  if (!POSIX) return;
+  // A symlinked store directory is never followed.
+  const redirected = makeStateRoot(t);
+  const target = await seed(redirected, owner({ slotId: "slot-gone" }));
+  const linkedRoot = makeStateRoot(t);
+  symlinkSync(dirname(target), join(linkedRoot, NATIVE_MANAGED_ASSOCIATIONS_DIRNAME));
+  assert.deepEqual(await pruneNativeManagedAssociations(linkedRoot, []),
+    { status: "refused", reason: "unsafe-path", removed: 0 });
+  assert.equal(existsSync(target), true);
+});
+
+test("prune stops when the store directory is replaced and removes nothing from either copy", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const path = await seed(stateRoot, owner({ slotId: "slot-gone" }));
+  const dir = dirname(path);
+  const moved = `${dir}.moved`;
+  const result = await pruneNativeManagedAssociations(stateRoot, [], undefined, {
+    afterListing: () => {
+      renameSync(dir, moved);
+      mkdirSync(dir);
+      writeFileSync(path, readFileSync(join(moved, documentName(stateRoot, owner({ slotId: "slot-gone" })))));
+    },
+  });
+  assert.deepEqual(result, { status: "refused", reason: "changed-while-reading", removed: 0 });
+  assert.equal(existsSync(path), true);
+  assert.equal(existsSync(join(moved, documentName(stateRoot, owner({ slotId: "slot-gone" })))), true);
+});
+
+test("prune never deletes an entry replaced during the final authority check", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const path = await seed(stateRoot, owner({ slotId: "slot-gone" }));
+  const bytes = readFileSync(path);
+  const originalIno = statSync(path, { bigint: true }).ino;
+  // The authority callback itself replaces the entry (same bytes, new inode)
+  // synchronously and still answers true: the final path checks run after it.
+  let armed = false;
+  const result = await pruneNativeManagedAssociations(stateRoot, [], () => {
+    if (armed) {
+      armed = false;
+      writeFileSync(`${path}.swap`, bytes);
+      if (!POSIX) renameSync(path, `${path}.original`);
+      renameSync(`${path}.swap`, path);
+    }
+    return true;
+  }, { beforeUnlink: () => { armed = true; } });
+  assert.deepEqual(result, { status: "completed", removed: 0, retained: 0, preserved: 1 });
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.notEqual(statSync(path, { bigint: true }).ino, originalIno);
+});
+
+test("prune keeps the validated inode pinned, so an identical-byte replacement before the queued reread survives", async (t) => {
+  const stateRoot = makeStateRoot(t);
+  const path = await seed(stateRoot, owner({ slotId: "slot-gone" }));
+  const bytes = readFileSync(path);
+  const originalIno = statSync(path, { bigint: true }).ino;
+  let replacementIno: bigint | undefined;
+  // Removed and recreated with identical bytes between the initial validation
+  // and the reread. Without the pin a filesystem may hand the freed
+  // inode number straight to the replacement.
+  const result = await pruneNativeManagedAssociations(stateRoot, [], undefined, {
+    afterOrphanRead: (queued) => {
+      if (POSIX) unlinkSync(queued);
+      else renameSync(queued, `${queued}.original`);
+      writeFileSync(queued, bytes);
+      replacementIno = statSync(queued, { bigint: true }).ino;
+    },
+  });
+  assert.deepEqual(result, { status: "completed", removed: 0, retained: 0, preserved: 1 });
+  // The pinned original inode was still allocated, so the replacement could
+  // not reuse its number, and the replacement was left untouched.
+  assert.notEqual(replacementIno, originalIno);
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.equal(statSync(path, { bigint: true }).ino, replacementIno);
+
+  // The replacement is itself a valid orphan document: a later prune of the
+  // same snapshot verifies and removes it.
+  assert.deepEqual(await pruneNativeManagedAssociations(stateRoot, []),
+    { status: "completed", removed: 1, retained: 0, preserved: 0 });
+  assert.equal(existsSync(path), false);
 });

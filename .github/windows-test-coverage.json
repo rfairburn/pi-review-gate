@@ -224,6 +224,15 @@
       "triage": "c",
       "reason": "Symlink and chmod-race cases skip on win32 (L442, 705, 732, 809, 963)."
     },
+    "tests/claude-daemon-inbox-pipe-send.test.ts": {
+      "triage": "a",
+      "reason": "Windows Node LOCAL named-pipe delivery with synthetic messages; one write, closed failures, and no retries.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "one call writes the fixed two frames, once, to the announced pipe",
+        "a row retired between the connect and the write fence writes zero bytes"
+      ]
+    },
     "tests/claude-executor-interrupt.test.ts": {
       "triage": "c",
       "reason": "Cases needing proof of owned process-group shutdown skip on win32."
@@ -487,55 +496,6 @@
       "triage": "b",
       "reason": "Portable bounded tool-evidence projection and Pi display parity fixtures.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
-    },
-    "tests/native-windows-claude-custody-adapter.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-custody-control.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-custody-hook-channel.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-custody-protocol.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-custody-scripts.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-hook-forwarder.test.ts": {
-      "triage": "a",
-      "reason": "Mostly portable fake sockets, plus one real local transport round trip per platform: a Unix-socket case that skips on win32 and a Windows-only named-pipe case. The named-pipe case is the only CI proof that the hook client stays connected after its record until the peer closes, which the supervisor's liveness guard requires (#805).",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
-      "nativeCases": [
-        "native Windows: a real named-pipe round trip holds the client until the peer closes"
-      ]
-    },
-    "tests/native-windows-claude-hook-receiver.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-hook-relay.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-inbox-peer.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
-    },
-    "tests/native-windows-claude-inbox-write.test.ts": {
-      "triage": "b",
-      "reason": "Header: inactive/pure module with portable fakes (PassThrough or in-memory sockets, or rendered PowerShell inspected but never run)."
     },
     "tests/notification-steering.test.ts": {
       "triage": "c",
@@ -903,6 +863,64 @@
         "title: a file replaced or truncated behind an in-flight hydration read publishes nothing"
       ]
     },
+    "tests/session-host-native-claude-attach-route-windows-daemon-inbox.test.ts": {
+      "triage": "b",
+      "reason": "Portable synthetic fixtures check Windows daemon rendezvous schema, exact seed and slot binding, and the inherited reader's credential-free projection.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-native-claude-attach-route-windows-relay-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native observer, review, and MCP relay entrypoints use marked routes under real Windows NTFS and named-pipe fixtures. No provider account is used.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows observer CLI: a cold argv-marked run authenticates from the current route only, and a rearmed route moves it",
+        "real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back",
+        "real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential",
+        "real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing"
+      ]
+    },
+    "tests/session-host-native-claude-attach-route-windows-relay.test.ts": {
+      "triage": "b",
+      "reason": "Portable injected relay tests verify Windows-marked admission, shared deadline, no inline fallback, and caller cancellation without live providers.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
+    },
+    "tests/session-host-native-claude-attach-routing-store-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store fixtures exercise the real Windows permission policy, exact private storage, and fail-closed writes without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "real Windows: production opt-in stays off and the store refuses without an explicit policy",
+        "real Windows: pre-spawn rollback is unavailable and leaves protected records untouched",
+        "real Windows: a separately protected state root publishes, reloads, and rearms seed and route",
+        "real Windows: a protected state root beneath an unprovable stock temporary directory is refused without writes",
+        "real Windows: an ancestor that loses replacement protection mid-call refuses staging, publication, and the read result",
+        "real Windows: an ancestor DACL change during a retried ancestry proof is refused, never reported as absence",
+        "real Windows: a higher ancestor invalidated during the pre-write store-directory proof stops staging before any byte",
+        "real Windows: a replacement private state root is refused even when the original store directory keeps its identity",
+        "real Windows: a seed whose final name loses its private DACL is never returned and never repaired",
+        "real Windows: an untrusted parent, an unprotected state root, a junction, or a non-canonical spelling is refused without writes",
+        "real Windows: DACL, representation, and junction changes after publication fail closed without writes",
+        "real Windows: cross-seed mismatch, a forged seed, and a Windows inbox are refused without byte writes",
+        "real Windows: a refused staging protection or a replaced staging entry never commits and leaves no secret",
+        "real Windows: an exact daemon inbox candidate is restart-readable, kept across a same-UUID rearm, and withheld after a UUID change",
+        "real Windows: a preserving rearm takes the candidate only from the exact protected route it replaces",
+        "real Windows: malformed, POSIX-shaped, foreign, tampered, or unprotected daemon inbox candidates refuse without writes"
+      ]
+    },
+    "tests/session-host-native-claude-continuation.test.ts": {
+      "triage": "c",
+      "reason": "POSIX reader contract (one no-follow, nonblocking Node open and numeric dev/ino identity); every case skips on win32 by design. Native Windows reads go through the exact handle reader, covered by session-host-native-windows-claude-transcript-reader (alpha)."
+    },
+    "tests/session-host-native-claude-daemon-attach.test.ts": {
+      "triage": "c",
+      "reason": "Real daemon inventory launch and executable trust cases are POSIX-only. Portable selector cases use synthetic inventories and the Windows refusal uses an injected platform.",
+      "via": "tests/helpers/scratch-fixture-base.ts"
+    },
     "tests/session-host-native-claude-darwin-inbox-endpoint.test.ts": {
       "triage": "c",
       "reason": "Unix domain sockets and POSIX ownership; skips on win32."
@@ -937,6 +955,16 @@
       "triage": "c",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. The real PTY lane runs on darwin and linux only and skips on Windows.",
       "via": "tests/helpers/scratch-fixture-base.ts"
+    },
+    "tests/session-host-native-cli-windows-attach-route-launch.test.ts": {
+      "triage": "b",
+      "reason": "Synthetic launcher and store seams check Windows managed fresh routes, exact saved-slot Attach and Resume, and refusals without fallback. Run on Windows as well as the Linux full suite.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ]
     },
     "tests/session-host-native-cli-windows-delivery.test.ts": {
       "triage": "b",
@@ -1030,12 +1058,16 @@
     },
     "tests/session-host-native-hook-launch-prep.test.ts": {
       "triage": "a",
-      "reason": "Native executable discovery and Windows hook artifact cleanup, including junction replacement and preserved foreign entries. Only POSIX mode-bit assertions skip.",
+      "reason": "Native executable discovery and Windows hook artifact cleanup, including junction replacement and preserved foreign entries. POSIX mode-bit assertions skip.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
           "filter": "full"
         }
+      ],
+      "nativeCases": [
+        "cleanup removes only its own inodes and preserves a foreign or replaced entry",
+        "cleanup refuses to delete through a replaced root or a replaced intermediate directory"
       ]
     },
     "tests/session-host-native-images.test.ts": {
@@ -1089,6 +1121,17 @@
       "triage": "b",
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
     },
+    "tests/session-host-native-mcp-lane-instances.test.ts": {
+      "triage": "a",
+      "reason": "The unpinned continuation uses the real Windows transcript reader in an instance-level flow. The paired route-less case checks that the successor cannot inherit the managed owner.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": ["^#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned$|^#911/#912 Windows: a row without the managed route never transfers its owner, even to an exactly recorded fork$"]
+        }
+      ],
+      "nativeCases": ["#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned"]
+    },
     "tests/session-host-native-mcp-lane.test.ts": {
       "triage": "a",
       "reason": "Real named-pipe scripted broker on win32 (L1298, \\\\.\\pipe\\prg-st-*) and a cwd scratch root (L132); POSIX bootstrap cases skip.",
@@ -1101,12 +1144,17 @@
     },
     "tests/session-host-native-mcp-launch-prep.test.ts": {
       "triage": "a",
-      "reason": "Native staging, private and unsafe DACL proofs, and representative protected-file rollback use the production Windows policy. The argv and injected-failure matrices run on native Windows without repeating identical DACL proofs. Only POSIX mode-bit cases skip.",
+      "reason": "Native MCP configuration staging, private and unsafe DACL proofs, and representative file rollback use the production Windows policy. The argv and injected-failure matrices run without repeating identical DACL proofs.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
           "filter": "full"
         }
+      ],
+      "nativeCases": [
+        "Claude preparation stages one private bootstrap and one single-server --mcp-config, with exact modes and no secret outside the bootstrap",
+        "Windows staging refuses missing entry points or an unprovable parent without staging",
+        "missing or relative relay entry points and unusable or unprotected artifact parents are declined with nothing left behind"
       ]
     },
     "tests/session-host-native-mcp-server-name.test.ts": {
@@ -1125,7 +1173,7 @@
     },
     "tests/session-host-native-mcp-windows-relay.test.ts": {
       "triage": "a",
-      "reason": "Real broker-to-relay bootstrap on Windows: production protection (icacls/DACL), named-pipe transport, relay; skip !== win32.",
+      "reason": "Real broker-to-relay bootstrap on Windows: production protection (icacls/DACL), named-pipe transport, relay; skip !== win32. The #911 cases stage the Codex continuity startup catalog through the same policy and drive an in-process relay over the broker's named pipe: held first ready, all 16 slots at capacity, bad credentials, a first-open protocol violation, and a withdrawn catalog.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1159,7 +1207,7 @@
     },
     "tests/session-host-native-review-hook-launch-prep.test.ts": {
       "triage": "a",
-      "reason": "Real Windows DACL cases gated by WINDOWS_ACL_SKIP (L1121; cases at L1141, L1160); POSIX-mode cases skip on win32.",
+      "reason": "Real Windows DACL checks cover the staged review plugin, including a temp directory with a sandbox-style grant. POSIX-mode cases skip.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",
@@ -1232,17 +1280,34 @@
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. No platform gate of its own; the cases test a synthetic shared compile.",
       "via": "tests/helpers/scratch-fixture-base.ts"
     },
-    "tests/session-host-native-windows-claude-callback.test.ts": {
-      "triage": "b",
-      "reason": "Real InstanceManager and custody adapter with in-memory supervisor/PTY fakes; platform injected."
-    },
-    "tests/session-host-native-windows-claude-custody-instances.test.ts": {
-      "triage": "b",
-      "reason": "Real InstanceManager and custody adapter with in-memory supervisor/PTY fakes; platform injected."
-    },
     "tests/session-host-native-windows-claude-host-composition.test.ts": {
       "triage": "b",
       "reason": "Injected platform, filesystem, runner and PowerShell resolver; the header states no live Windows claim."
+    },
+    "tests/session-host-native-windows-claude-managed-callback.test.ts": {
+      "triage": "a",
+      "reason": "The ordinary managed daemon bind mints the native Windows sender, so that case runs only on win32. The non-managed refusal, inert leftover-option, and non-Windows cases use injected platforms with in-memory PTYs and also run in the Linux full suite.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": ["an ordinary Windows managed Claude row binds only the authenticated exact daemon announcement"]
+    },
+    "tests/session-host-native-windows-claude-transcript-reader.test.ts": {
+      "triage": "a",
+      "reason": "#911 Windows slice: the native cases run the trusted System32 Windows PowerShell 5.1 handle reader against synthetic transcripts in a canonical temporary directory (real junction, hard link, 128-bit identity replacement, open writer, exact window-start boundary, case-variant and lexical refusals, deadline kill, handle release); skip !== win32. Portable launch, classifier, framing and fake-spawn cases also run here and in the Linux full suite.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full"
+        }
+      ],
+      "nativeCases": [
+        "native: a canonical direct transcript admits the exact bounded continuation through the proved handle",
+        "native: the bounded window reads its boundary evidence through the same handle",
+        "native: a real junction ancestor refuses without authority",
+        "native: a file identity mismatch or a hard-link alias refuses",
+        "native: an open writer refuses, and the proved handle admits no writer while it reads",
+        "native: an invalid lexical or non-canonical path refuses",
+        "native: an unavailable proof refuses without authority"
+      ]
     },
     "tests/session-host-native-windows-claude-version-probe.test.ts": {
       "triage": "b",

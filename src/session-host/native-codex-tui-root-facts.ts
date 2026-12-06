@@ -48,7 +48,9 @@
  * initial candidate (for restore mode's mirrored fences see "Exact restored
  * root" below), a parented or ephemeral resume or fork, an inexact resume, or
  * work on a thread other than the current candidate/root. A later primary
- * selection re-arms instead (see "In-session successor root"). Positive native helper
+ * selection re-arms instead (see "In-session successor root"), and an opted-in
+ * stream close of a selected thread is recoverable instead (see "Same-root TUI
+ * reconnect recovery"). Positive native helper
  * traffic (the relay's own `native-helper` request-id classifier plus a
  * parentless/non-ephemeral start shape) is ignored and never withdraws an
  * ordinary root, because helpers are concurrent internals, not a selection.
@@ -219,7 +221,167 @@
  * until this source ingests ANY later metadata event (a later connection, a
  * stray event, or a loss), which drops it and republishes, so an identity-only
  * consumer can tell "nothing has happened since the generation closed" from
- * "something did".
+ * "something did". A recoverable close (see "Same-root TUI reconnect
+ * recovery") carries the same evidence, under the same rule, on its
+ * `reconnecting` snapshot instead of a withdrawal.
+ *
+ * ## Same-root TUI reconnect recovery (opt-in)
+ *
+ * Upstream Codex reconnects its TUI by opening a NEW connection with a fresh
+ * genuine `initialize` and then the native exact `thread/resume` of the thread
+ * it had selected. Its stream ending (`client-closed` or `backend-closed`) can
+ * precede, or never be followed by, a real child exit. A binder created with
+ * `reconnectRecovery: true` therefore treats exactly that close as RECOVERABLE
+ * when a named candidate (the whole candidate proof was known) or a bound root
+ * exists; absent the option every close withdraws exactly as described above.
+ *
+ * - The recoverable close publishes the distinct temporary phase
+ *   `reconnecting`. It names no thread, turn, tool, or input, and every
+ *   callback/version read is `null`: all live status, question, tool, turn,
+ *   activity, and stop evidence is discarded as for a withdrawal. Privately it
+ *   keeps ONLY the exact selected thread, whether it was bound, the selection
+ *   epoch, and whether a stop was outstanding (one pending epoch, no history).
+ *   `connectionId` names the closed generation until a new genuine initialize
+ *   is observed, then that pending generation. `closeReason` names the close
+ *   only until any later metadata event, exactly as for a withdrawal, so a
+ *   later owner `withdraw("generation-closed")` with nothing in between
+ *   publishes the same withdrawn shape a non-recovering binder would have.
+ * - Recovery requires a genuine initialize on a NEW connection, then that
+ *   connection's first non-helper thread selection being a `thread/resume`
+ *   whose request's own `params.threadId` and response `thread.id` both equal
+ *   the kept thread, parentless and non-ephemeral. The source then returns to
+ *   the phase it had (candidate or bound) on that same thread and selection,
+ *   under the new connection generation and its own backend version proof,
+ *   with no root turn, no tool, `asyncInput` `unknown` until a live terminal
+ *   of an own turn provably begun after the resume (the successor rule below),
+ *   activity `unknown`, and an outstanding stop (or, otherwise, `unknown` stop
+ *   knowledge for the unobserved gap) until own work requested after the
+ *   resume ("Corroborated idle continuity" below can recover activity and
+ *   input, and clears the gap's `unknown` stop only for an attested complete
+ *   close followed by an uninterrupted exact reconnect). Only own work whose REQUEST is ordered at or after the exact
+ *   resume belongs to the recovered selection: earlier or unordered work binds
+ *   nothing, publishes no turn or tool, and only makes activity unknown. Until
+ *   such work confirms a turn, every question on the thread stays provisional
+ *   (unknown, never pending), and a restored-bound root publishes a tool only
+ *   for that confirmed turn. A tool start naming no turn is never attributed
+ *   to the recovered selection, and a completion naming another turn never
+ *   completes a recovered candidate's private tool. While reconnecting, stop evidence naming another
+ *   thread is ignored (unattributable evidence still counts), and question
+ *   evidence other threads published on the closed generation is dropped,
+ *   while such evidence observed on the NEW authenticated generation before
+ *   the resume is kept for that generation's later same-connection selections.
+ *   Nothing from the closed generation is replayed.
+ * - Any other primary start, resume, or fork on the new connection withdraws
+ *   (`reconnect-thread-mismatch`), as do work before the exact resume, a
+ *   second connection, metadata loss, and any non-recoverable close reason
+ *   (including one of a connection that never initialized). Parented or
+ *   ephemeral starts and helper traffic stay ignored. This module checks the
+ *   exact id only; workspace and liveness admission stay with the owner, which
+ *   must `withdraw` on the real child exit or lease settlement.
+ * - A delayed event naming the most recently closed generation is ignored: it
+ *   can neither restore nor rebind anything. An event of any other unknown
+ *   generation withdraws as before. Reconnects are not counted; a pending
+ *   reconnect whose own new connection closes recoverably simply stays pending.
+ *   The successor re-arm bound applies per connection generation.
+ *
+ * ## Corroborated idle continuity (reconnect)
+ *
+ * An idle bound root whose TUI merely reconnected need not wait for a new
+ * operator prompt to read `Ready` again, but idleness alone never proves it:
+ * the closed gap is unobserved. Recovery of TURN and INPUT continuity — the
+ * idle/`Ready` DISPLAY, and nothing else — therefore needs ALL of:
+ *
+ * 1. at the recoverable close, the bound root's own positively known display
+ *    state: idle after exactly turn X's own live terminal (or X's terminal a
+ *    resume anchor already corroborated on that generation) with async input
+ *    `none`. X's id and the exact outcome O (`completed`, `interrupted`, or
+ *    `failed`) of the terminal that ESTABLISHED that idle state are carried
+ *    privately; a later conflicting terminal for X voids it (O is never
+ *    replaced by the newer outcome). It carries whatever the stop
+ *    knowledge: display evidence is deliberately separate from stop
+ *    evidence, which is carried on its own (an outstanding stop as `stopped`,
+ *    otherwise the gap's `unknown`) and never cleared by this proof. Any
+ *    other doubt (busy, unknown activity, a question) carries nothing;
+ * 2. the exact resume on the new generation reporting `threadStatus` `idle`;
+ * 3. that generation's `resume-anchor-turn` (the genuine TUI's own read of
+ *    the newest turn at that resume, from the item-free page only) naming
+ *    exactly X with status exactly O. The provider's turn history is
+ *    append-only, so work in the gap would have needed a turn newer than X,
+ *    and an outcome other than O is contrary evidence;
+ * 4. nothing contrary since the close: any lifecycle, interrupt, item,
+ *    question, reply, or ordinary-input evidence naming the root or no thread,
+ *    any non-helper own work or later selection, any server input request or
+ *    response, any non-idle or unreadable root (or unattributed)
+ *    `thread-status`, and any such delayed event of the closed generation
+ *    voids the carried proof for good, as do a withdrawal, a re-arm, and an
+ *    unrecognized resume status. The first anchor consumes it either way.
+ *
+ * Only then does the recovered root report activity `idle(X)` and end the
+ * reconnect's queue gap, so input is `none` again: the native async question
+ * queue is TUI-local and fed only by item frames on the TUI's own (tapped)
+ * connections, the anchored page loads no items, and any question since the
+ * close voided the proof. X's exact outcome O stays recorded, so a repeated
+ * reconnect carries the same O. For an `interrupted` or `failed` O this
+ * restores the display ONLY: the recorded `stopped` or `unknown` stop stays,
+ * so callbacks stay withheld until positively ordered own work, exactly as
+ * before the close. The recovered terminal is history, not
+ * a live queue boundary: a question this generation publishes for turn X is
+ * unconfirmed (provisional, so `unknown`, never `none`), an unreadable one is
+ * a gap (`unknown`), and a replay of X's old terminal stays fenced by the
+ * ended-turn record and the successor terminal rule.
+ *
+ * Stop knowledge is NOT recovered from provider reads: Codex offers no
+ * stop-state read, an interrupt the backend rejects on an idle thread leaves
+ * no turn-history trace, and a gap interrupt could travel on a channel this
+ * source never sees (a bearer-authenticated relay generation that never ran
+ * the genuine `initialize`, or a direct backend dial). The gap's `unknown`
+ * stop recorded at the resume position therefore stays until own work
+ * requested after the resume, EXCEPT for one positive continuity case, the
+ * ONLY path on which a reconnect may re-arm callback delivery (O must be
+ * `completed`; an interrupted or failed X never qualifies):
+ *
+ * 5. the closing generation's `generation-closed` carried the relay's
+ *    `clientMetadataComplete` attestation (tap observing throughout, no
+ *    metadata loss, orderly TUI EOF at a frame boundary, no unanswered
+ *    request either way) and its userStop at the close was positively `none`
+ *    (never the prior gap's `unknown`), so its whole client view proves no
+ *    stop up to the close;
+ * 6. no event at all arrived between that close and the next genuine
+ *    initialize: the relay admits one generation at a time and every relay
+ *    generation reports its close, so an intervening (possibly foreign)
+ *    generation is always visible, and it ends the candidate. A pending
+ *    generation closing before its exact resume ends it too, as does every
+ *    rule in 4. The owned backend's capability is private to its owner and
+ *    this relay; the extension itself never sends `turn/interrupt`;
+ * 7. that next same-thread generation's genuine initialize was answered with
+ *    the relay's `correlated` success (no client frame of any kind preceded
+ *    it on that connection, nothing reused its id) before its resume, and it
+ *    then satisfies 2–4 (idle exact resume, hence no live question or
+ *    approval flags, and the item-free anchor on X with nothing contrary).
+ *
+ * Only then is the gap's `unknown` stop (and only that one: an explicit stop,
+ * pre-resume stop evidence, or any later uncertainty stays) cleared to
+ * `none`. A fresh idle or history read alone never yields `none`, and nothing
+ * carries across a close the relay could not attest. That `none` covers only
+ * the re-proved history: the first fresh root question (readable or not),
+ * server approval or input request, or non-idle or unreadable root (or
+ * unattributed) status revokes it for good, so the gap's `unknown` returns at
+ * that event and also fences a callback write already under way, and so does
+ * a root (or unattributed) ordinary-input submission, which may be pending or
+ * rejected. Only positively ordered own work requested after the resume hands
+ * the root back to ordinary live knowledge. A close whose relay reports
+ * `forwardingIncomplete` (scanned bytes the peer may never have received:
+ * dropped, failed, or still undrained at teardown) carries no
+ * idle or empty-queue continuity at all, while its stop evidence still counts.
+ * An explicit root stop a pending generation observes before its resume is
+ * carried as `stopped` across that generation's close. Turn and input recovery
+ * (and so `Ready`) never depends on 5–7 or on stop knowledge, so a repeated
+ * reconnect still recovers them with the same exact outcome. A proof still
+ * waiting for its anchor when the new generation
+ * also closes recoverably carries forward without its no-stop candidate;
+ * nothing else is carried. Without the anchor (another TUI version, an
+ * unreadable or oversized page, an `excludeTurns: false` resume) recovery
+ * stays withheld exactly as before.
  *
  * ## Callback root facts (#682)
  *
@@ -274,6 +436,75 @@
  *   a stop. An evidence sequence that is not a safe non-negative integer is
  *   treated as never cleared. Missing evidence is never `none`.
  *
+ * ## Callback server input fence (#911)
+ *
+ * `callbackServerInput()` is a third owner-private read beside
+ * `callbackFacts()`, equally unpublished: it never changes `current()`,
+ * `asyncInput`, activity, display, or stop knowledge, and never wakes a
+ * watcher. It answers whether the provider is waiting on the operator through
+ * a server request (approval, elicitation, or tool user input) on the bound
+ * root, from THIS relay generation's own typed `input-request` and
+ * `input-response` metadata, which share the relay's synchronous per-
+ * generation order with every other fact here (unlike an observer RPC read,
+ * which travels on another socket). It is `null` whenever `callbackFacts()` is
+ * `null`, and otherwise pairs the same `threadId` and `runId` with:
+ *
+ * - `pending` while any open request of this generation names the root, or
+ *   names no readable thread (it may be the root's, so it counts against it);
+ * - `unknown` for good on this generation once its request/response balance
+ *   can no longer be proved: a duplicate open request id (one reply could not
+ *   prove both closed), a reply naming no open request or another method (an
+ *   unbalanced or foreign reply), an unreadable request id or method, more
+ *   open requests than the bound retains, or the relay's own payload-free
+ *   `input-uncertain` (an allowlisted request it could not key or retain, a
+ *   reused open id, an unattributable malformed reply, or a reply naming no
+ *   open backend request; the relay never projects those as `input-request`
+ *   or `input-response`, so this source could not otherwise see them);
+ * - `unknown` for good, for the root only, once a malformed reply named the
+ *   one open root request it matched (same typed id and method): that request
+ *   leaves the map, but its thread's closure stays unproved, and another
+ *   thread's malformed reply never fences this root;
+ * - `none` only otherwise.
+ *
+ * Requests are keyed by the relay id's text AND its JSON type: the number `7`
+ * and the string `"7"` are two requests, each closed only by its own reply.
+ * Retained state is a bounded map of open request keys to their closed method
+ * and readable thread (never a question, option, or answer), a bounded set of
+ * threads whose closure is unproved, a bounded set of threads answered on this
+ * generation, and sticky flags. Requests naming another readable thread are kept only so their own
+ * replies balance; they never fence this root. Attribution is evaluated at the
+ * read against the CURRENT root, so a request seen before the root (or an
+ * in-session successor, #839) was selected still counts once it names it. An
+ * open request closes ONLY on the TUI's own reply to that exact id and
+ * method (whether or not the reply carried an error), and only once that reply
+ * reached the backend: the relay projects the reply when it scans it
+ * (`forwardingPending`), and the request stays `pending` until the relay's
+ * `input-responses-forwarded` receipt (its backend-bound write completed
+ * without error) covers it. Ordinary input, own work, a terminal, an
+ * async-question reply, or an observer status never clears it.
+ *
+ * A recoverable close retires the closed generation's request ids with every
+ * other root fact (they never correlate a later generation's replies), but not
+ * the evidence that operator input may still be open: each thread a still-open
+ * request named is kept, callback-only, in the bounded set of unproved
+ * threads, and the read stays `unknown` for good while the current root is in
+ * that set. A request whose reply was scanned but never acknowledged as
+ * forwarded before the close is still unresolved and kept the same way; one
+ * whose reply was acknowledged is closed and carries nothing, whatever other
+ * bytes the close reports dropped (`forwardingIncomplete` still governs only
+ * display and stop continuity). A request naming no readable thread, an unprovable balance, or more
+ * threads than the bound retains instead make every root `unknown` for good.
+ * Nothing on a later generation clears that evidence: not the reconnect, not
+ * positively ordered own work (which still clears the gap's stop as before),
+ * and not a matched reply to a request of the new generation. Another thread's
+ * attributable evidence never fences this root, and a close whose requests were
+ * all matched carries nothing. Only a withdrawal (terminal for this source,
+ * whose lifetime is its owned backend) discards it. A close with a request
+ * still open never carries the attested no-stop candidate, but callback
+ * balance uncertainty alone (an unmatched or malformed reply, say) never vetoes
+ * an otherwise attested no-stop candidate: it is callback-only evidence and
+ * independent of user-stop knowledge.
+ *
  * ## Backend version proof (#682)
  *
  * `callbackBackendVersion()` is a second owner-private read beside
@@ -304,8 +535,11 @@ import type {
   NativeCodexCallbackRootFacts,
 } from "./native-codex-callback-composition";
 import {
+  NATIVE_CODEX_TUI_RELAY_INPUT_REQUEST_METHODS,
   NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS,
+  NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS,
   type NativeCodexTuiRelayGenerationCloseReason,
+  type NativeCodexTuiRelayInputRequestMethod,
   type NativeCodexTuiRelayMetadataEvent,
   type NativeCodexTuiRelayRootEdgeNotice,
   type NativeCodexTuiRelayToolCategory,
@@ -317,6 +551,7 @@ export type NativeCodexTuiRootWithdrawalReason =
   | "backend-not-empty"
   | "generation-closed"
   | "metadata-unavailable"
+  | "reconnect-thread-mismatch"
   | "restored-thread-mismatch"
   | "second-connection"
   | "second-primary-thread-start"
@@ -336,6 +571,7 @@ export type NativeCodexTuiRootPhase =
   | "connected"
   | "candidate"
   | "bound"
+  | "reconnecting"
   | "withdrawn";
 
 /**
@@ -383,9 +619,10 @@ export interface NativeCodexTuiRootFactsSnapshot {
   /** Present only after a permanent withdrawal. */
   readonly withdrawal?: NativeCodexTuiRootWithdrawalReason;
   /**
-   * Present only on a `generation-closed` withdrawal: the relay's own closed
-   * reason for this source's generation, and only until any later metadata
-   * event is ingested. Evidence of how the connection ended, never of intent.
+   * Present only on a `generation-closed` withdrawal or a `reconnecting` phase:
+   * the relay's own closed reason for this source's generation, and only until
+   * any later metadata event is ingested. Evidence of how the connection
+   * ended, never of intent.
    */
   readonly closeReason?: NativeCodexTuiRelayGenerationCloseReason;
 }
@@ -428,6 +665,30 @@ export interface NativeCodexTuiRootCallbackFactsReader {
    * without it proves nothing. Never blocks and never throws.
    */
   discoveryBackendVersion?(): NativeCodexBackendDiscoveryProof | null;
+  /**
+   * #911: the bound root's server operator-input state on the CURRENT relay
+   * generation (see "Callback server input fence"); `null` whenever
+   * `callbackFacts()` is. Optional: a reader without it proves nothing, so an
+   * owner must treat its absence as not `none`. Never blocks and never throws.
+   */
+  callbackServerInput?(): NativeCodexCallbackServerInputProof | null;
+}
+
+/**
+ * #911: closed server operator-input state of the bound root on one relay
+ * generation. Only `none` is a positive proof that nothing is waiting.
+ */
+export type NativeCodexTuiRootServerInput = "none" | "pending" | "unknown";
+
+/**
+ * #911: one owner-private read of {@linkcode NativeCodexTuiRootServerInput},
+ * paired with the exact `runId` and bound root `threadId` `callbackFacts()`
+ * named at that read.
+ */
+export interface NativeCodexCallbackServerInputProof {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly serverInput: NativeCodexTuiRootServerInput;
 }
 
 /**
@@ -469,6 +730,8 @@ export interface NativeCodexTuiRootFactsBinder extends NativeCodexTuiRootFactsSo
   callbackBackendVersion(): NativeCodexBackendVersionProof | null;
   /** #682: always present on the binder itself (see "Backend version proof"). */
   discoveryBackendVersion(): NativeCodexBackendDiscoveryProof | null;
+  /** #911: always present on the binder itself (see "Callback server input fence"). */
+  callbackServerInput(): NativeCodexCallbackServerInputProof | null;
   /** One-shot witness that the owned backend's pre-attach census was empty. */
   attestEmptyBackend(): void;
   /** Sticky withdrawal; later events can never rebind. Idempotent. */
@@ -490,6 +753,42 @@ type TurnTerminalEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly ki
 type TurnStartedEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "turn-started" }>;
 type TurnInterruptRequestEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "turn-interrupt-request" }>;
 type TurnLifecycleUnreadableEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "turn-lifecycle-unreadable" }>;
+type ResumeAnchorTurnEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "resume-anchor-turn" }>;
+type InputRequestEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-request" }>;
+type InputResponseEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-response" }>;
+type InputUncertainEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-uncertain" }>;
+type InputForwardedEvent = Extract<NativeCodexTuiRelayMetadataEvent, { readonly kind: "input-responses-forwarded" }>;
+
+/** #911: the relay's closed operator-input methods, re-checked so an injected event proves nothing. */
+const SERVER_INPUT_METHODS: ReadonlySet<string> = new Set<string>(NATIVE_CODEX_TUI_RELAY_INPUT_REQUEST_METHODS);
+
+/** #911: open server input requests retained per generation; the relay's own correlation bound. */
+const MAX_SERVER_INPUT_REQUESTS = NATIVE_CODEX_TUI_RELAY_MAX_PENDING_INPUT_REQUESTS;
+
+/**
+ * #911: one open server input request: its closed method and readable thread
+ * only, plus the relay sequence of the TUI's matched reply once it was scanned
+ * but not yet acknowledged as forwarded to the backend.
+ */
+interface OpenServerInputRequest {
+  readonly method: NativeCodexTuiRelayInputRequestMethod;
+  readonly threadId: string | undefined;
+  readonly replyAt?: number;
+}
+
+/**
+ * #911: one generation-local correlation key: the bounded relay id text
+ * together with its JSON type (the number `7` and the string `"7"` are
+ * different requests). An absent type is its own untyped key, so it never
+ * matches a typed one; an unreadable id or type is null.
+ */
+function serverInputRequestKey(requestId: unknown, requestIdType: unknown): string | null {
+  if (typeof requestId !== "string" || requestId.length === 0 || requestId.length > NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS) {
+    return null;
+  }
+  const prefix = requestIdType === undefined ? "?" : requestIdType === "number" ? "n" : requestIdType === "string" ? "s" : null;
+  return prefix === null ? null : `${prefix}:${requestId}`;
+}
 
 type TurnTerminalStatus = TurnTerminalEvent["status"];
 
@@ -503,6 +802,12 @@ function terminalKey(threadId: string, turnId: string): string {
  * infinity means none; positive infinity means evidence that can never be
  * ordered before own work.
  */
+function withoutNoStop(pending: PendingReconnect): PendingReconnect {
+  if (pending.noStop !== true) return pending;
+  const { noStop: _dropped, ...rest } = pending;
+  return Object.freeze(rest);
+}
+
 interface CallbackStopEvidence {
   stopped: number;
   unknown: number;
@@ -620,6 +925,40 @@ const RETIRED_TURN_FENCE = 8;
 const MAX_SUCCESSOR_REARMS = 64;
 const MAX_REVIEW_TURN_FENCES = 4096;
 
+/** The one pending same-root reconnect (see "Same-root TUI reconnect recovery"). */
+interface PendingReconnect {
+  readonly threadId: string;
+  readonly bound: boolean;
+  readonly stop: "stopped" | "unknown";
+  /**
+   * Present only while the closed bound root's LAST positively known DISPLAY
+   * state is still uncontradicted: idle after this exact turn's own live
+   * terminal, with no async question (see "Corroborated idle continuity").
+   * Display evidence only, never a fact by itself and never stop evidence:
+   * the stop level above is carried independently and is never cleared by it.
+   */
+  readonly idle?: CarriedIdleTurn;
+  /**
+   * Present only with a `completed` `idle`, when the closing generation's relay
+   * attested complete client metadata and its userStop was positively `none`
+   * (never the prior gap's `unknown`). The ONLY delivery-relevant candidate: a
+   * private candidate, never a fact, dropped by any event before the next
+   * genuine initialize, by any close before the exact resume, and with any
+   * voided idle continuity.
+   */
+  readonly noStop?: true;
+}
+
+/**
+ * The exact root turn whose own live terminal left the root idle, with that
+ * terminal's exact outcome. Idle/`Ready` display evidence only: an
+ * `interrupted` or `failed` outcome restores display and nothing else.
+ */
+interface CarriedIdleTurn {
+  readonly turnId: string;
+  readonly outcome: TurnTerminalStatus;
+}
+
 const EMPTY_SNAPSHOT: NativeCodexTuiRootFactsSnapshot = Object.freeze({ phase: "empty" as const });
 
 /** Construction options for {@linkcode createNativeCodexTuiRootFactsBinder}. */
@@ -631,6 +970,11 @@ export interface NativeCodexTuiRootFactsBinderOptions {
    */
   readonly resumeConversationId?: string;
   readonly reviewTurnProof?: boolean;
+  /**
+   * Opt-in same-root TUI reconnect recovery (see "Same-root TUI reconnect
+   * recovery"). Absent or false: every generation close withdraws for good.
+   */
+  readonly reconnectRecovery?: boolean;
 }
 
 /** The binder's own bounded closed id rule, matching the relay's id bound. */
@@ -652,7 +996,11 @@ export function createNativeCodexTuiRootFactsBinder(
   if (resumeConversationId !== undefined && !isBoundedId(resumeConversationId)) {
     throw new TypeError("native Codex TUI root facts resumeConversationId must be a bounded id");
   }
-  return new NativeCodexTuiRootFactsBinderImpl(resumeConversationId, options?.reviewTurnProof === true);
+  return new NativeCodexTuiRootFactsBinderImpl(
+    resumeConversationId,
+    options?.reviewTurnProof === true,
+    options?.reconnectRecovery === true,
+  );
 }
 
 class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder {
@@ -665,8 +1013,47 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #connectionId: string | undefined;
   #candidateThreadId: string | undefined;
   #rootThreadId: string | undefined;
-  /** #839: successor re-arms on this generation; the published selection epoch. */
+  /** #839: successor re-arms so far; the published selection epoch. */
   #selection = 0;
+  /** #839: successor re-arms on the CURRENT connection generation (bounded). */
+  #generationRearms = 0;
+  /** Opt-in same-root reconnect recovery. */
+  readonly #reconnectRecovery: boolean;
+  /**
+   * The ONE pending reconnect: the exact thread selected when the generation
+   * closed recoverably, whether it was bound, and the outstanding stop level.
+   */
+  #reconnect: PendingReconnect | undefined;
+  /** The most recently closed recoverable generation; its late events are ignored. */
+  #closedConnectionId: string | undefined;
+  /**
+   * The relay sequence of the exact resume that recovered the current
+   * selection, while it is current. Only own work REQUESTED at or after it
+   * belongs to the recovered selection, and until such work confirms a turn
+   * every question stays provisional.
+   */
+  #recoveredAt: number | undefined;
+  /**
+   * The carried idle turn and exact outcome awaiting this generation's
+   * resume-anchor read after an idle exact resume (see "Corroborated idle
+   * continuity"). Voided by any contrary or unattributable root evidence;
+   * consumed by the first anchor. `noStop` only ever rides a `completed` turn.
+   */
+  #reconnectProof: (CarriedIdleTurn & { readonly noStop?: true }) | undefined;
+  /**
+   * True while userStop `none` on this recovered generation rests on attested
+   * no-stop continuity alone (see "Corroborated idle continuity"). The first
+   * fresh question, approval, unreadable question, ordinary-input submission,
+   * or non-idle root status revokes it (the gap's doubt returns as `unknown`);
+   * positively ordered own work hands the root back to live knowledge.
+   */
+  #continuedNoStop = false;
+  /**
+   * This generation's backend answered its genuine initialize with a
+   * relay-`correlated` success and the connection carried no prelude. Only
+   * such a generation can take the attested no-stop candidate.
+   */
+  #cleanInitialize = false;
   #rootTurnId: string | undefined;
   #tool: NativeCodexTuiRootToolFact | undefined;
   #pendingTool: NativeCodexTuiRootToolFact | undefined;
@@ -740,6 +1127,15 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #activityEvidenceAt = Number.NEGATIVE_INFINITY;
   /** Callback facts only: recently ended (thread, turn) keys and their terminal status (bounded). */
   readonly #endedTurns = new Map<string, TurnTerminalStatus>();
+  /**
+   * Idle/`Ready` display evidence only: the exact (thread, turn) whose own
+   * live terminal moved activity from busy to idle, or whose terminal a resume
+   * anchor corroborated, with the outcome that ESTABLISHED that idle state.
+   * Kept apart from the replay cache above on purpose: a later conflicting
+   * terminal for the same turn voids it for good (it never adopts the newer
+   * outcome), while stop tracking and replay deduplication are unchanged.
+   */
+  #idleDisplay: (CarriedIdleTurn & { readonly threadId: string }) | undefined;
   // Review proof never relies on eviction from the callback history. A turn
   // proved once or observed terminal can never acquire a second fence.
   readonly #reviewTurnFences: Set<string> | undefined;
@@ -754,14 +1150,33 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   /** Callback facts only: request position of the latest own root work. */
   #ownWorkAfter = Number.NEGATIVE_INFINITY;
   /**
+   * #911 server input fence only: this generation's open server input requests
+   * by typed relay request id (bounded). Kept across an in-session successor re-arm
+   * (same generation) and discarded with the generation itself.
+   */
+  readonly #serverInputRequests = new Map<string, OpenServerInputRequest>();
+  /** #911: this generation's request/response balance can no longer be proved (sticky). */
+  #serverInputUnproved = false;
+  /**
+   * #911: threads whose operator input this owned backend can no longer prove
+   * closed (bounded): a request still open (including one whose reply was
+   * scanned but never acknowledged as forwarded) when an earlier generation
+   * closed, or a malformed reply to a matched request. Callback-only; it survives reconnects and in-session
+   * successors and ends with a withdrawal.
+   */
+  readonly #unprovedServerInputThreads = new Set<string>();
+  /** #911: input uncertainty no thread scope can hold (sticky until withdrawal). */
+  #serverInputUnprovedForGood = false;
+  /**
    * Backend version proof only (#682): `undefined` until this generation's
    * backend answered its genuine initialize; `null` when that answer proved no
    * stable version, or once a second answer was projected (sticky).
    */
   #backendVersion: string | null | undefined;
 
-  constructor(expectedThreadId: string | undefined, reviewTurnProof: boolean) {
+  constructor(expectedThreadId: string | undefined, reviewTurnProof: boolean, reconnectRecovery: boolean) {
     this.#expectedThreadId = expectedThreadId;
+    this.#reconnectRecovery = reconnectRecovery;
     this.#reviewTurnFences = reviewTurnProof ? new Set() : undefined;
   }
 
@@ -778,6 +1193,25 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const stop = this.#rootStop;
     const userStop = stop.stopped > after ? "stopped" as const : stop.unknown > after ? "unknown" as const : "none" as const;
     return Object.freeze({ threadId, runId, activity: this.#activity, userStop });
+  }
+
+  callbackServerInput(): NativeCodexCallbackServerInputProof | null {
+    const facts = this.callbackFacts();
+    if (facts === null) return null;
+    // #911: a closed generation's unresolved input fences its own threads (or,
+    // unattributable, every root) whatever this generation later observed.
+    let serverInput: NativeCodexTuiRootServerInput = this.#serverInputUnproved || this.#serverInputUnprovedForGood
+      || this.#unprovedServerInputThreads.has(facts.threadId) ? "unknown" : "none";
+    if (serverInput === "none") {
+      for (const request of this.#serverInputRequests.values()) {
+        // A request naming no readable thread may be the root's: it counts.
+        if (request.threadId === undefined || request.threadId === facts.threadId) {
+          serverInput = "pending";
+          break;
+        }
+      }
+    }
+    return Object.freeze({ threadId: facts.threadId, runId: facts.runId, serverInput });
   }
 
   reviewTurnSignal(threadId: string, turnId: string): AbortSignal | undefined {
@@ -844,7 +1278,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   }
 
   discoveryBackendVersion(): NativeCodexBackendDiscoveryProof | null {
-    if (this.#withdrawn !== undefined) return null;
+    if (this.#withdrawn !== undefined || this.#reconnect !== undefined) return null;
     const version = this.#backendVersion;
     const runId = this.#connectionId;
     if (typeof version !== "string" || runId === undefined) return null;
@@ -876,7 +1310,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (this.#withdrawn !== undefined) return;
     this.#withdrawn = reason;
     // A withdrawn source never carries stale root facts.
+    this.#reconnect = undefined;
     this.#discardRootFacts();
+    this.#discardServerInput();
+    this.#unprovedServerInputThreads.clear();
+    this.#serverInputUnprovedForGood = false;
     this.#unselectedQuestionThreads.clear();
     this.#backendVersion = null;
     this.#publish();
@@ -898,11 +1336,28 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#successorSelectionAt = sequence;
     if (queueUnproved) this.#successorGapAt = sequence;
     this.#selection += 1;
+    this.#generationRearms += 1;
     this.#candidateThreadId = threadId;
     this.#publish();
   }
 
   /** #839: remember (bounded) that an unselected thread published questions. */
+  /**
+   * While a reconnect is pending on its NEW authenticated generation (and only
+   * then), question evidence another thread publishes there is that
+   * generation's own evidence: kept in the same bounded set, so a later
+   * same-connection selection of that thread stays unproved exactly as it
+   * would on any connection. The kept thread's own evidence is covered by its
+   * recovered queue being unproved; a recoverable close clears the set, so
+   * nothing carries into a later generation.
+   */
+  #noteReconnectQuestion(threadId: string | undefined): void {
+    const pending = this.#reconnect;
+    if (pending === undefined || threadId === undefined || threadId === pending.threadId) return;
+    if (this.#connectionId === undefined || this.#connectionId === this.#closedConnectionId) return;
+    this.#noteUnselectedQuestion(threadId);
+  }
+
   #noteUnselectedQuestion(threadId: string): void {
     if (this.#unselectedQuestionThreads.has(threadId)) return;
     if (this.#unselectedQuestionThreads.size >= MAX_SUCCESSOR_REARMS) {
@@ -936,9 +1391,13 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     this.#activity = UNKNOWN_ACTIVITY;
     this.#activityEvidenceAt = Number.NEGATIVE_INFINITY;
     this.#endedTurns.clear();
+    this.#idleDisplay = undefined;
     this.#rootStop = noStopEvidence();
     this.#provisionalStop.clear();
     this.#ownWorkAfter = Number.NEGATIVE_INFINITY;
+    this.#recoveredAt = undefined;
+    this.#reconnectProof = undefined;
+    this.#continuedNoStop = false;
   }
 
   observe(event: NativeCodexTuiRelayMetadataEvent): void {
@@ -953,6 +1412,34 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     }
     this.#ingested += 1;
 
+    if (this.#closedConnectionId !== undefined && event.connectionId === this.#closedConnectionId) {
+      // A delayed event of the generation that closed recoverably: it proves
+      // nothing about the current or pending generation and is never applied.
+      // Like any later event it ends the close evidence. Root evidence the
+      // closed generation never settled before its close still contradicts
+      // the continuity carried from that close.
+      if (this.#threatensCarriedIdle(event)) this.#voidCarriedIdle();
+      this.#dropNoStopCandidate();
+      this.#dropCloseReason();
+      return;
+    }
+
+    if (this.#reconnect !== undefined && this.#connectionId === this.#closedConnectionId) {
+      // No new genuine connection yet. A connection that ended before ever
+      // running its genuine initialize proved and selected nothing; its
+      // recoverable close keeps the reconnect pending, any other withdraws.
+      // Any such intervening traffic (a foreign generation's bytes reach the
+      // backend unprojected) ends the no-stop candidate.
+      if (event.kind !== "genuine-tui-initialize" || event.humanApprovalRequired !== true) this.#dropNoStopCandidate();
+      if (event.kind === "generation-closed") {
+        this.#closeReason = undefined;
+        if (isRecoverableCloseReason(event.reason)) this.#publish();
+        else this.withdraw("generation-closed");
+        return;
+      }
+      if (event.kind !== "genuine-tui-initialize" || event.humanApprovalRequired !== true) this.#dropCloseReason();
+    }
+
     if (event.kind === "genuine-tui-initialize") {
       this.#observeInitialize(event);
       return;
@@ -966,7 +1453,19 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       return;
     }
 
+    // Carried idle continuity survives only while nothing on this generation
+    // could contradict it (see "Corroborated idle continuity").
+    if (this.#threatensCarriedIdle(event)) this.#voidCarriedIdle();
+    if (this.#continuedNoStop) this.#reviewContinuedNoStop(event);
+
     switch (event.kind) {
+      case "resume-anchor-turn":
+        this.#observeResumeAnchor(event);
+        return;
+      case "thread-status":
+        // Read only by the carried-continuity fence above; the RPC lane keeps
+        // authority over live status.
+        return;
       case "metadata-unavailable":
         // Both message and connection scope are a real coverage loss.
         this.withdraw("metadata-unavailable");
@@ -975,6 +1474,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         this.#observeBackendInitialize(event);
         return;
       case "generation-closed":
+        if (this.#beginReconnect(event.reason, event.clientMetadataComplete === true, event.forwardingIncomplete === true)) return;
         this.#closeReason = isGenerationCloseReason(event.reason) ? event.reason : undefined;
         this.withdraw("generation-closed");
         return;
@@ -1021,11 +1521,129 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         this.#syncReviewTurn();
         return;
       case "input-request":
+        // Never published: the RPC lane keeps its provider status display. Only
+        // the owner-private callback server input fence retains it (#911).
+        this.#observeServerInputRequest(event);
+        return;
       case "input-response":
-        // Deliberately unretained: legacy server-request input stays with the
-        // RPC lane's provider status; this source keeps no request map.
+        this.#observeServerInputResponse(event);
+        return;
+      case "input-responses-forwarded":
+        this.#observeServerInputForwarded(event);
+        return;
+      case "input-uncertain":
+        this.#observeServerInputUncertain(event);
         return;
     }
+  }
+
+  /**
+   * #911: one server input request of this generation (see "Callback server
+   * input fence"). An id or method this source cannot read, a duplicate open
+   * id, or more open requests than the bound retains make this generation's
+   * balance unprovable for good.
+   */
+  #observeServerInputRequest(event: InputRequestEvent): void {
+    const requestKey = serverInputRequestKey(event.requestId, event.requestIdType);
+    const method = event.method;
+    if (requestKey === null || typeof method !== "string" || !SERVER_INPUT_METHODS.has(method)
+      || this.#serverInputRequests.has(requestKey) || this.#serverInputRequests.size >= MAX_SERVER_INPUT_REQUESTS) {
+      this.#serverInputUnproved = true;
+      return;
+    }
+    const threadId = event.threadId;
+    this.#serverInputRequests.set(requestKey, Object.freeze({
+      method,
+      // An unreadable thread is kept as none, which counts against the root.
+      threadId: typeof threadId === "string" && threadId.length > 0 ? threadId : undefined,
+    }));
+  }
+
+  /**
+   * #911: the TUI's own reply to one server input request. Only a reply to an
+   * open request of the same typed id AND method closes it (an error reply is
+   * still the TUI's answer); any other reply is unbalanced or foreign and makes
+   * this generation's balance unprovable for good, as does a second reply to a
+   * request whose reply was already scanned. The relay projects a reply when it
+   * scans it, before its backend write completes (`forwardingPending`): that
+   * request stays open, marked with the reply's sequence, until an
+   * `input-responses-forwarded` receipt covers it.
+   */
+  #observeServerInputResponse(event: InputResponseEvent): void {
+    const requestKey = serverInputRequestKey(event.requestId, event.requestIdType);
+    const open = requestKey === null ? undefined : this.#serverInputRequests.get(requestKey);
+    if (requestKey === null || open === undefined || open.method !== event.method || open.replyAt !== undefined) {
+      this.#serverInputUnproved = true;
+      return;
+    }
+    if (event.forwardingPending === true) {
+      this.#serverInputRequests.set(requestKey, Object.freeze({ ...open, replyAt: evidenceSequence(event) }));
+    } else {
+      this.#serverInputRequests.delete(requestKey);
+    }
+  }
+
+  /**
+   * #911: the relay's receipt that every reply scanned at or before
+   * `replyThrough` reached the backend: each such scanned request closes. A
+   * receipt that is not an earlier sequence of this generation proves nothing.
+   */
+  #observeServerInputForwarded(event: InputForwardedEvent): void {
+    const through = event.replyThrough;
+    if (!Number.isSafeInteger(through) || through < 0 || through >= evidenceSequence(event)) return;
+    for (const [key, request] of this.#serverInputRequests) {
+      if (request.replyAt !== undefined && request.replyAt <= through) this.#serverInputRequests.delete(key);
+    }
+  }
+
+  /**
+   * #911: the relay could not account for some operator input exactly. Only a
+   * malformed reply naming the one open request of this generation it matched
+   * (same typed id and method) keeps that request's attribution: its thread
+   * stays unproved for good, and it never fences another root. Every other
+   * uncertainty leaves this generation's balance unprovable for good.
+   */
+  #observeServerInputUncertain(event: InputUncertainEvent): void {
+    if (event.reason === "reply-malformed") {
+      const requestKey = serverInputRequestKey(event.requestId, event.requestIdType);
+      const open = requestKey === null ? undefined : this.#serverInputRequests.get(requestKey);
+      if (requestKey !== null && open !== undefined && open.method === event.method && open.replyAt === undefined) {
+        this.#serverInputRequests.delete(requestKey);
+        this.#markServerInputThreadUnproved(open.threadId);
+        return;
+      }
+    }
+    this.#serverInputUnproved = true;
+  }
+
+  /** #911: one thread's input closure is unprovable for good; unattributable or overflow fences every root. */
+  #markServerInputThreadUnproved(threadId: string | undefined): void {
+    if (threadId === undefined || (!this.#unprovedServerInputThreads.has(threadId)
+      && this.#unprovedServerInputThreads.size >= MAX_SERVER_INPUT_REQUESTS)) {
+      this.#serverInputUnprovedForGood = true;
+    } else {
+      this.#unprovedServerInputThreads.add(threadId);
+    }
+  }
+
+  /** #911: a generation's request correlation ends with that generation. */
+  #discardServerInput(): void {
+    this.#serverInputRequests.clear();
+    this.#serverInputUnproved = false;
+  }
+
+  /**
+   * #911: a recoverable close loses correlation, not the evidence that input
+   * may remain open. Each still-unresolved request's thread is kept (bounded),
+   * including one whose reply was scanned but never acknowledged as forwarded;
+   * an unreadable thread, an unprovable balance, or overflow fences every root.
+   * A request whose reply was acknowledged is closed and carries nothing, even
+   * if the close later reports other dropped bytes.
+   */
+  #retireServerInputGeneration(): void {
+    if (this.#serverInputUnproved) this.#serverInputUnprovedForGood = true;
+    for (const { threadId } of this.#serverInputRequests.values()) this.#markServerInputThreadUnproved(threadId);
+    this.#discardServerInput();
   }
 
   /**
@@ -1041,6 +1659,8 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
 
   #privateRestoreQueueThread(): string | undefined {
     if (this.#expectedThreadId === undefined || !this.#attestedEmpty || this.#connectionId === undefined) return undefined;
+    // A pending reconnect attributes nothing before its exact resume.
+    if (this.#reconnect !== undefined) return undefined;
     return this.#expectedThreadId;
   }
 
@@ -1053,7 +1673,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    */
   #absorbUnprovableRestoreGap(threadId: string | undefined): void {
     const expected = this.#expectedThreadId;
-    if (expected === undefined || this.#queueThread() !== undefined) return;
+    if (expected === undefined || this.#reconnect !== undefined || this.#queueThread() !== undefined) return;
     if (threadId !== undefined && threadId !== expected) return;
     this.#gapUnattributedAt = this.#ingested;
   }
@@ -1079,7 +1699,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
    */
   #registerItem(itemId: string, item: QuestionItem): void {
     const current = this.#rootTurnId;
-    if (current === undefined || item.turnId === current) {
+    // A recovered selection has no confirmed turn yet: any turn's question may
+    // be a delayed copy from before the reconnect, so it is never pending proof
+    // until that exact turn is confirmed by own work requested after the resume.
+    if ((current === undefined && this.#recoveredAt === undefined) || item.turnId === current) {
       this.#questions.set(itemId, item);
       return;
     }
@@ -1112,6 +1735,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #observeAsyncQuestions(event: AsyncQuestionsEvent): void {
     const root = this.#queueThread();
     if (root === undefined) {
+      if (event.questionCount !== 0) this.#noteReconnectQuestion(event.threadId);
       this.#absorbUnprovableRestoreGap(event.threadId);
       return;
     }
@@ -1232,7 +1856,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #observeAsyncUnreadable(event: AsyncUnreadableEvent): void {
     const root = this.#queueThread();
     if (root === undefined) {
-      if (event.source === "questions") this.#absorbUnprovableRestoreGap(event.threadId);
+      if (event.source === "questions") {
+        this.#noteReconnectQuestion(event.threadId);
+        this.#absorbUnprovableRestoreGap(event.threadId);
+      }
       return;
     }
     if (event.threadId !== undefined && event.threadId !== root) {
@@ -1479,6 +2106,17 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // Re-checking the capability keeps a malformed injected event from
     // establishing a connection generation.
     if (event.humanApprovalRequired !== true) return;
+    if (this.#reconnect !== undefined && this.#connectionId === this.#closedConnectionId) {
+      // The reconnecting TUI's new generation. It proves nothing until its own
+      // exact resume of the kept thread; its backend answer is its own proof.
+      this.#closeReason = undefined;
+      this.#connectionId = event.connectionId;
+      this.#generationRearms = 0;
+      this.#backendVersion = undefined;
+      this.#cleanInitialize = false;
+      this.#publish();
+      return;
+    }
     if (this.#connectionId === undefined) {
       this.#connectionId = event.connectionId;
       this.#publish();
@@ -1499,8 +2137,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
   #observeBackendInitialize(event: BackendInitializeEvent): void {
     if (this.#backendVersion !== undefined) {
       this.#backendVersion = null;
+      this.#cleanInitialize = false;
       return;
     }
+    this.#cleanInitialize = event.correlated === true;
     const version = event.backendVersion;
     this.#backendVersion = typeof version === "string" && STABLE_VERSION.test(version) ? version : null;
   }
@@ -1509,6 +2149,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     // Helper traffic is labelled by its request id and is a concurrent
     // internal, never a root; it must not withdraw a healthy ordinary root.
     if (event.requestIdKind === "native-helper") return;
+
+    if (this.#reconnect !== undefined) {
+      this.#observeReconnectThreadCandidate(event, this.#reconnect);
+      return;
+    }
 
     if (this.#candidateThreadId !== undefined || this.#rootThreadId !== undefined) {
       this.#observeSuccessorThreadCandidate(event);
@@ -1553,11 +2198,310 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       this.withdraw("thread-selection-advanced");
       return;
     }
-    if (this.#selection >= MAX_SUCCESSOR_REARMS) {
+    if (this.#generationRearms >= MAX_SUCCESSOR_REARMS) {
       this.withdraw(primaryStart ? "second-primary-thread-start" : "thread-selection-advanced");
       return;
     }
     this.#rearm(event.threadId, evidenceSequence(event));
+  }
+
+  /**
+   * The pending reconnect's first non-helper selection on its new genuine
+   * connection. Only the exact parentless, non-ephemeral resume of the kept
+   * thread restores it; a parented or ephemeral start stays ignored child
+   * structure, and any other selection withdraws without rebinding.
+   */
+  #observeReconnectThreadCandidate(event: ThreadCandidateEvent, pending: PendingReconnect): void {
+    const childShape = event.parentThreadId !== undefined || event.ephemeral === true;
+    if (event.origin === "thread-start" && childShape) return;
+    if (
+      event.origin !== "thread-resume"
+      || childShape
+      || event.requestedThreadId !== pending.threadId
+      || event.threadId !== pending.threadId
+    ) {
+      this.withdraw("reconnect-thread-mismatch");
+      return;
+    }
+    const at = evidenceSequence(event);
+    this.#reconnect = undefined;
+    this.#candidateThreadId = pending.threadId;
+    if (pending.bound) this.#rootThreadId = pending.threadId;
+    // The thread has history and the closed gap was unobserved: its queue is
+    // unproved and only an own turn requested after this resume ends that
+    // (the #839 successor terminal rule, ordered on this generation).
+    this.#successorSelectionAt = at;
+    this.#successorGapAt = at;
+    this.#recoveredAt = at;
+    this.#settleProvisionalStop();
+    this.#addStop(this.#rootStop, pending.stop, at);
+    // Only an idle live-resume state can begin corroborating carried idle
+    // display continuity; the newest turn at this resume must still be read.
+    const idle = pending.idle;
+    if (pending.bound && idle !== undefined && event.threadStatus === "idle") {
+      // The no-stop candidate enters only a generation whose own genuine
+      // initialize was cleanly correlated (no prelude) before this resume, and
+      // only for a `completed` turn: an interrupted or failed one is display
+      // evidence alone.
+      const noStop = pending.noStop === true && idle.outcome === "completed"
+        && this.#cleanInitialize && typeof this.#backendVersion === "string";
+      this.#reconnectProof = Object.freeze({
+        turnId: idle.turnId, outcome: idle.outcome, ...(noStop ? { noStop: true as const } : {}),
+      });
+    }
+    this.#publish();
+  }
+
+  /**
+   * The closed bound root's last positively known idle DISPLAY continuity:
+   * idle after this exact turn's own live terminal (or a terminal a resume
+   * anchor already corroborated on this generation), with the exact outcome
+   * that established that idle state, never contradicted since, and an empty
+   * async queue. Stop evidence is not
+   * consulted: it is carried separately by the pending reconnect's stop level
+   * and only the attested `completed` no-stop candidate may ever clear any of
+   * it. An uncorroborated recovered proof that nothing has contradicted
+   * carries forward unchanged, outcome included.
+   */
+  #carriedIdleTurn(): CarriedIdleTurn | undefined {
+    const root = this.#rootThreadId;
+    if (root === undefined) return undefined;
+    const proof = this.#reconnectProof;
+    if (proof !== undefined) return Object.freeze({ turnId: proof.turnId, outcome: proof.outcome });
+    const activity = this.#activity;
+    if (activity.state !== "idle" || activity.lastTurnId === null) return undefined;
+    const display = this.#idleDisplay;
+    if (display === undefined || display.threadId !== root || display.turnId !== activity.lastTurnId) return undefined;
+    // Belt and braces: the replay cache must still name that same outcome.
+    if (this.#endedTurns.get(terminalKey(root, display.turnId)) !== display.outcome) return undefined;
+    if (this.#asyncInput() !== "none") return undefined;
+    return Object.freeze({ turnId: display.turnId, outcome: display.outcome });
+  }
+
+  /** The kept or recovered thread's carried continuity is still pending proof. */
+  #carriesIdle(): boolean {
+    return this.#reconnect?.idle !== undefined || this.#reconnectProof !== undefined;
+  }
+
+  /**
+   * Whether an event on the current generation could reflect root work,
+   * stop, question, or operator input the carried continuity does not cover.
+   * Evidence naming another thread does not; evidence naming no thread may be
+   * the root's, so it does.
+   */
+  #threatensCarriedIdle(event: NativeCodexTuiRelayMetadataEvent): boolean {
+    if (!this.#carriesIdle()) return false;
+    const kept = this.#reconnect?.threadId ?? this.#rootThreadId;
+    switch (event.kind) {
+      case "turn-started":
+      case "turn-terminal":
+      case "turn-interrupt-request":
+      case "turn-lifecycle-unreadable":
+      case "item-phase":
+      case "async-questions":
+      case "async-question-reply":
+      case "async-input-unreadable":
+        return event.threadId === undefined || event.threadId === kept;
+      case "ordinary-input":
+      case "turn-work-target":
+        return event.requestIdKind !== "native-helper";
+      case "input-request":
+      case "input-response":
+        return true;
+      case "thread-status":
+        // Only a positively idle status of another thread is harmless; a
+        // non-idle or unreadable root (or unattributed) status contradicts it.
+        return (event.threadId === undefined || event.threadId === kept) && event.status !== "idle";
+      case "thread-candidate":
+        // A recovered selection's exact resume is the only selection that
+        // keeps it; any later non-helper selection re-arms or withdraws.
+        return event.requestIdKind !== "native-helper" && this.#reconnect === undefined;
+      default:
+        return false;
+    }
+  }
+
+  #dropNoStopCandidate(): void {
+    const pending = this.#reconnect;
+    if (pending?.noStop === true) this.#reconnect = withoutNoStop(pending);
+  }
+
+  #voidCarriedIdle(): void {
+    this.#reconnectProof = undefined;
+    const pending = this.#reconnect;
+    if (pending?.idle !== undefined) {
+      this.#reconnect = Object.freeze({ threadId: pending.threadId, bound: pending.bound, stop: pending.stop });
+    }
+  }
+
+  /**
+   * The resume anchor's newest turn after an idle exact resume. Only the very
+   * turn whose own live terminal the closed generation observed, reported
+   * with EXACTLY that terminal's outcome (`completed`, `interrupted`, or
+   * `failed`), with nothing contrary since, proves TURN continuity: no turn
+   * ran in the gap. With the closed generation's positively empty question
+   * queue (the TUI's queue is fed only by frames on its own tapped
+   * connections, and any question since voided this proof) it also proves
+   * input `none`. That is idle/`Ready` DISPLAY evidence only. By itself it
+   * never proves the gap held no stop and never clears a recorded stop or
+   * uncertainty (see "Corroborated idle continuity"): only a `completed`
+   * proof carrying the attested no-stop candidate clears the gap's `unknown`
+   * stop recorded at the resume, and nothing else re-arms delivery.
+   */
+  #observeResumeAnchor(event: ResumeAnchorTurnEvent): void {
+    const proof = this.#reconnectProof;
+    if (proof === undefined) return;
+    this.#reconnectProof = undefined;
+    const root = this.#rootThreadId;
+    const recoveredAt = this.#recoveredAt;
+    if (root === undefined || recoveredAt === undefined || event.threadId !== root
+      || event.turnId !== proof.turnId || event.status !== proof.outcome) {
+      return;
+    }
+    // The exact recorded outcome is kept, so a repeated reconnect carries it
+    // again rather than a different (or completed) one.
+    this.#rememberEnded(terminalKey(root, proof.turnId), proof.outcome);
+    this.#idleDisplay = Object.freeze({ threadId: root, turnId: proof.turnId, outcome: proof.outcome });
+    this.#activity = Object.freeze({ state: "idle" as const, lastTurnId: proof.turnId });
+    this.#activityEvidenceAt = Math.max(this.#activityEvidenceAt, evidenceSequence(event));
+    this.#successorGapAt = undefined;
+    // Deliberately NOT a live queue-retirement fence: the recovered terminal is
+    // history, so a question this generation publishes for the same turn is
+    // still unconfirmed evidence (provisional, never none). Replay of the old
+    // terminal stays fenced by the ended-turn record and the successor rule.
+    // Display only, unless this is the attested, positively no-stop
+    // `completed` path: no other outcome touches stop knowledge.
+    if (proof.noStop === true && proof.outcome === "completed") this.#restoreContinuedNoStop(recoveredAt);
+    this.#publish();
+  }
+
+  /**
+   * Positive no-stop continuity (see "Corroborated idle continuity"): the
+   * closed generation's attested complete view ended with no stop, nothing
+   * intervened before this generation's genuine initialize, and this
+   * generation re-proved the same idle completed history with nothing
+   * contrary. Only the reconnect gap's own `unknown`, recorded at the resume,
+   * is cleared; any explicit stop or later uncertainty stays.
+   */
+  #restoreContinuedNoStop(recoveredAt: number): void {
+    const stop = this.#rootStop;
+    if (!this.#cleanInitialize || this.#backendVersion === null
+      || this.#provisionalStop.size !== 0 || stop.stopped !== Number.NEGATIVE_INFINITY
+      || stop.unknown !== recoveredAt) {
+      return;
+    }
+    stop.unknown = Number.NEGATIVE_INFINITY;
+    this.#continuedNoStop = true;
+  }
+
+  /**
+   * Attested no-stop continuity covers exactly the history it re-proved. Fresh
+   * root input (a question, an unreadable question, an ordinary-input
+   * submission, or a server approval or input request) or a non-idle or
+   * unreadable root (or unattributed) status revokes it for good: the gap's
+   * doubt returns as `unknown` at that event, which also fences a callback
+   * write already under way. Only positively ordered own work (see
+   * #trackOwnWork) ends the window; an accepted start then clears the doubt
+   * its own submission projected, never a later stop.
+   */
+  #reviewContinuedNoStop(event: NativeCodexTuiRelayMetadataEvent): void {
+    const root = this.#rootThreadId;
+    let revoke = false;
+    switch (event.kind) {
+      case "ordinary-input":
+        // A submission is not proof that new work began (it may be pending or
+        // rejected): it revokes the historical proof. Only positively ordered
+        // own work hands the root to live tracking (see #trackOwnWork).
+        revoke = event.requestIdKind !== "native-helper" && (event.threadId === undefined || event.threadId === root);
+        break;
+      case "async-questions":
+      case "async-input-unreadable":
+        revoke = event.threadId === undefined || event.threadId === root;
+        break;
+      case "input-request":
+      case "input-response":
+        revoke = true;
+        break;
+      case "thread-status":
+        revoke = (event.threadId === undefined || event.threadId === root) && event.status !== "idle";
+        break;
+      default:
+        return;
+    }
+    if (!revoke) return;
+    this.#continuedNoStop = false;
+    this.#addStop(this.#rootStop, "unknown", evidenceSequence(event));
+  }
+
+  /**
+   * A recoverable close of the current generation (see "Same-root TUI
+   * reconnect recovery"). Keeps only the exact selected thread; every other
+   * root and callback fact is discarded. False when the close withdraws.
+   */
+  #beginReconnect(reason: unknown, clientMetadataComplete: boolean, forwardingIncomplete: boolean): boolean {
+    if (!this.#reconnectRecovery || !isRecoverableCloseReason(reason)) return false;
+    // Scanned evidence the peer never received (a late terminal, say) is no
+    // basis for idle or empty-queue continuity; stop evidence still counts.
+    if (forwardingIncomplete) this.#voidCarriedIdle();
+    let pending = this.#reconnect;
+    if (pending !== undefined) {
+      // A pending generation that closes before re-proving continuity never
+      // passes the no-stop candidate on, and an explicit root stop it observed
+      // before its resume (the pending reconnect scopes such evidence to the
+      // root) is carried as a stop, never lost to the gap's `unknown`.
+      pending = withoutNoStop(pending);
+      this.#settleProvisionalStop();
+      if (pending.stop !== "stopped" && this.#rootStop.stopped > this.#ownWorkAfter) {
+        pending = Object.freeze({ ...pending, stop: "stopped" as const });
+      }
+    } else {
+      const threadId = this.#rootThreadId ?? this.#candidateThreadId;
+      if (threadId === undefined || !this.#attestedEmpty) return false;
+      // An outstanding stop stays a stop; otherwise the unobserved gap may
+      // hide one, so stop knowledge is unknown, never none.
+      this.#settleProvisionalStop();
+      const stop = this.#rootStop.stopped > this.#ownWorkAfter ? "stopped" as const : "unknown" as const;
+      // Idle display continuity carries with its exact outcome whatever the
+      // stop level; the stop level itself is carried just above, unchanged.
+      const idle = forwardingIncomplete ? undefined : this.#carriedIdleTurn();
+      // Only an explicit, positively observed `none` over an attested complete
+      // generation after a `completed` turn becomes a candidate; the prior
+      // gap's `unknown`, an interrupted turn, and a failed turn never do.
+      // #911: an attested close with a request still open is defensively never
+      // positive continuity. Sticky callback balance uncertainty is callback-
+      // only and independent of user-stop evidence, so it never vetoes it.
+      const noStop = idle !== undefined && idle.outcome === "completed" && clientMetadataComplete
+        && this.#reconnectProof === undefined && this.callbackFacts()?.userStop === "none"
+        && this.#serverInputRequests.size === 0;
+      pending = Object.freeze({
+        threadId,
+        bound: this.#rootThreadId !== undefined,
+        stop,
+        ...(idle === undefined ? {} : { idle }),
+        ...(noStop ? { noStop: true as const } : {}),
+      });
+    }
+    this.#discardRootFacts();
+    // #911: the closed generation's request ids belong to it alone, but its
+    // unresolved input stays callback-only uncertainty for the threads it named.
+    this.#retireServerInputGeneration();
+    // Question evidence other threads published on the closed generation is
+    // not evidence about any later selection.
+    this.#unselectedQuestionThreads.clear();
+    this.#unselectedQuestionOverflow = false;
+    this.#reconnect = pending;
+    this.#closedConnectionId = this.#connectionId;
+    this.#closeReason = reason;
+    this.#backendVersion = undefined;
+    this.#cleanInitialize = false;
+    this.#publish();
+    return true;
+  }
+
+  #dropCloseReason(): void {
+    if (this.#closeReason === undefined) return;
+    this.#closeReason = undefined;
+    this.#publish();
   }
 
   /**
@@ -1610,6 +2554,16 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       return;
     }
 
+    const recoveredAt = this.#recoveredAt;
+    if (recoveredAt !== undefined && !isRequestedAtOrAfter(event, recoveredAt)) {
+      // Work requested before the exact resume (or with no request order) was
+      // never validated for the recovered selection: it binds nothing,
+      // publishes no turn or tool, and proves no activity or own work.
+      this.#activity = UNKNOWN_ACTIVITY;
+      this.#activityEvidenceAt = Math.max(this.#activityEvidenceAt, evidenceSequence(event));
+      return;
+    }
+
     if (this.#rootThreadId === undefined) {
       if (!this.#attestedEmpty) {
         // The empty owned-backend witness is part of the fresh root proof.
@@ -1655,6 +2609,9 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     if (category === undefined) return;
 
     if (event.phase === "started") {
+      // A recovered thread has history: a tool start with no turn id cannot be
+      // attributed to its newly confirmed work, before or after binding.
+      if (this.#recoveredAt !== undefined && event.turnId === undefined) return;
       const turnId = event.turnId ?? this.#rootTurnId;
       const next: NativeCodexTuiRootToolFact = Object.freeze({
         itemId: event.itemId,
@@ -1666,7 +2623,11 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       // turn/start response projection. Retain ONE bounded provisional fact and
       // publish it only when a later work target confirms that exact turn. This
       // is current closed state, not a per-turn event history.
-      if (this.#rootTurnId !== undefined && event.turnId !== undefined && event.turnId !== this.#rootTurnId) {
+      // A restored-bound root (reconnect) has no confirmed turn yet: its tool
+      // waits for that exact own turn exactly like a next turn's early tool.
+      const restoredUnconfirmed = this.#rootThreadId !== undefined && this.#rootTurnId === undefined;
+      if (restoredUnconfirmed
+        || (this.#rootTurnId !== undefined && event.turnId !== undefined && event.turnId !== this.#rootTurnId)) {
         if (!sameTool(next, this.#pendingTool)) this.#pendingTool = next;
         return;
       }
@@ -1677,9 +2638,12 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     }
 
     const current = this.#tool;
-    const oldTurn = this.#rootTurnId !== undefined
+    // A recovered candidate has no root turn yet, but its private tool is
+    // scoped to an explicit turn: another turn's completion is not its own.
+    const toolTurn = this.#rootTurnId ?? (this.#recoveredAt === undefined ? undefined : current?.turnId);
+    const oldTurn = toolTurn !== undefined
       && event.turnId !== undefined
-      && event.turnId !== this.#rootTurnId;
+      && event.turnId !== toolTurn;
     // A completion is a rooted fact only for the current tool; a completion
     // whose start this source never retained is not reconstructed.
     if (current === undefined || current.itemId !== event.itemId || oldTurn) {
@@ -1744,6 +2708,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
     const thread = this.#queueThread();
     if (thread !== undefined) return threadId === undefined || threadId === thread ? this.#rootStop : undefined;
     if (threadId === undefined) return this.#rootStop;
+    // A pending reconnect already knows its exact thread: only that thread's
+    // (or unattributable) evidence can be its stop; another thread's is none of it.
+    const reconnecting = this.#reconnect;
+    if (reconnecting !== undefined) return threadId === reconnecting.threadId ? this.#rootStop : undefined;
     let scope = this.#provisionalStop.get(threadId);
     if (scope === undefined) {
       scope = noStopEvidence();
@@ -1788,6 +2756,8 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       && after >= 0
       && after < event.sequence;
     if (ordered) this.#ownWorkAfter = Math.max(previousOwnWork, after);
+    // Positively ordered own work hands the root back to live knowledge.
+    if (ordered && after > previousOwnWork) this.#continuedNoStop = false;
     if (this.#endedTurns.has(terminalKey(event.threadId, event.turnId))) return;
     const active = this.#activity;
     if (active.state === "busy" && active.turnId === event.turnId) return;
@@ -1825,6 +2795,10 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       // never "none". Activity already moved on this turn's first terminal.
       this.#addStop(scope, event.status === "interrupted" ? "stopped" : "unknown", at);
       this.#rememberEnded(key, event.status);
+      // The outcome that established idle display is contradicted: that turn
+      // no longer carries display continuity (stop tracking is unchanged).
+      const display = this.#idleDisplay;
+      if (display !== undefined && terminalKey(display.threadId, display.turnId) === key) this.#idleDisplay = undefined;
       return;
     }
     if (event.status === "interrupted") this.#addStop(scope, "stopped", at);
@@ -1833,6 +2807,7 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
       const active = this.#activity;
       if (active.state === "busy" && active.turnId === turnId) {
         this.#activity = Object.freeze({ state: "idle" as const, lastTurnId: turnId });
+        this.#idleDisplay = Object.freeze({ threadId: event.threadId, turnId, outcome: event.status });
       } else if (active.state !== "busy") {
         // A root turn this source never saw active has ended: activity was missed.
         this.#activity = UNKNOWN_ACTIVITY;
@@ -1886,6 +2861,16 @@ class NativeCodexTuiRootFactsBinderImpl implements NativeCodexTuiRootFactsBinder
         phase: "withdrawn" as const,
         ...(connectionId === undefined ? {} : { connectionId }),
         withdrawal: this.#withdrawn,
+        ...(closeReason === undefined ? {} : { closeReason }),
+      });
+    }
+    if (this.#reconnect !== undefined) {
+      // Temporary: no thread, turn, tool, or input is claimed while reconnecting.
+      const closeReason = this.#closeReason;
+      return Object.freeze({
+        phase: "reconnecting" as const,
+        ...(connectionId === undefined ? {} : { connectionId }),
+        ...(this.#selection === 0 ? {} : { selection: this.#selection }),
         ...(closeReason === undefined ? {} : { closeReason }),
       });
     }
@@ -1943,6 +2928,17 @@ const GENERATION_CLOSE_REASONS: ReadonlySet<string> = new Set<NativeCodexTuiRela
   "preflight-overflow",
   "relay-stopped",
 ]);
+
+/** Own work whose REQUEST is positively ordered at or after `at` on its generation. */
+function isRequestedAtOrAfter(event: TurnWorkTargetEvent, at: number): boolean {
+  const after = event.requestAfterSequence;
+  return typeof after === "number" && Number.isSafeInteger(after) && after >= at && after < event.sequence;
+}
+
+/** Stream-end reasons a pending TUI reconnect may follow; every other close is terminal. */
+function isRecoverableCloseReason(value: unknown): value is "client-closed" | "backend-closed" {
+  return value === "client-closed" || value === "backend-closed";
+}
 
 function isGenerationCloseReason(value: unknown): value is NativeCodexTuiRelayGenerationCloseReason {
   return typeof value === "string" && GENERATION_CLOSE_REASONS.has(value);

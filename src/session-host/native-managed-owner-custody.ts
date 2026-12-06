@@ -216,9 +216,12 @@ export interface NativeManagedOwnerCustody {
   acquire(options: Omit<NativeManagedConversationOwnerOptions, "stateRoot">): NativeManagedOwnerHold;
   /** Host shutdown: refuse new acquires, retire every holder, await every handoff. Never rejects. */
   drain(options?: { readonly signal?: AbortSignal }): Promise<NativeManagedOwnerCustodyDrainResult>;
+  /** Snapshot handoffs for removed owners before pruning their association files. */
+  awaitRemovedSlotHandoffs(retained: ReadonlySet<string>): Promise<void>;
 }
 
 interface Holder {
+  readonly slotId: string;
   /** Retire this holder (idempotent): close admissions, then hand off once prepared. */
   retire(): void;
   readonly handoff: Promise<NativeManagedOwnerHandoff>;
@@ -465,7 +468,7 @@ export function createNativeManagedOwnerCustody(options: NativeManagedOwnerCusto
       return "failed";
     });
 
-    const holder: Holder = { retire, handoff };
+    const holder: Holder = { slotId: rowId, retire, handoff };
     holders.add(holder);
     tails.set(key, handoff);
     void handoff.then(() => {
@@ -529,5 +532,8 @@ export function createNativeManagedOwnerCustody(options: NativeManagedOwnerCusto
     }
   };
 
-  return Object.freeze({ acquire, drain });
+  const awaitRemovedSlotHandoffs = async (retained: ReadonlySet<string>): Promise<void> => {
+    await Promise.all([...holders].filter((holder) => !retained.has(holder.slotId)).map((holder) => holder.handoff));
+  };
+  return Object.freeze({ acquire, drain, awaitRemovedSlotHandoffs });
 }

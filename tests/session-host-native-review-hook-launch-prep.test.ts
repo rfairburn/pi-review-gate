@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -9,6 +9,8 @@ import test, { type TestContext } from "node:test";
 import { normalizeConfig } from "../src/config";
 import { RUNTIME_ROLE_ENV } from "../src/session-host/launch";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_ARG } from "../src/session-host/native-claude-attach-route-carrier";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "../src/session-host/native-claude-attach-routing-store";
 import { createNativeCliLauncher, scanNativeArgPositions } from "../src/session-host/native-cli-launch";
 import { MAX_NATIVE_CLI_ARGS } from "../src/session-host/session-backend";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
@@ -280,6 +282,92 @@ test("a Claude review launch stages one review-only plugin dir and adds exactly 
     assert.ok(!existsSync(root as string));
     assert.deepEqual(await outcome.lease.cleanup(), cleanup, "cleanup is idempotent");
   });
+});
+
+/**
+ * #912: the store's own seed spelling, used as a marked Windows launch's
+ * pointer. Nothing here opens it: the carrier validates the string, and the
+ * store's seed-bound reader in the child owns the file.
+ */
+const WINDOWS_ROUTE_SEED
+  = `C:\\Users\\op\\AppData\\Local\\pi-review-gate\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+
+test("#912 a marked Claude review launch carries the locator in every handler and stages no inline credential", async () => {
+  await fixture(async (_root, bin) => {
+    const relay = await relayEntryIn(bin);
+    const outcome = prepared(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+      platform: "win32",
+      entrypoints: { nodeExecutable: process.execPath, relayEntry: relay },
+      claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+    })));
+    const pluginRoot = outcome.args[1]!;
+    const events = (JSON.parse(readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")) as {
+      hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+    }).hooks;
+    for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
+      // The pointer joins the relay's own argv after the event name, so the
+      // provider hands it to the child it forks verbatim.
+      assert.deepEqual(events[event]![0]!.hooks[0]!.args,
+        [relay, event, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_SEED], event);
+    }
+    // The route is this launch's only credential source: no inline marker is
+    // serialized into the child environment, and no token appears anywhere.
+    assert.deepEqual(Object.keys(outcome.environment), [], "a marked review launch stages no inline bootstrap marker");
+    const text = `${JSON.stringify(outcome)}\n${readFileSync(join(pluginRoot, "hooks", "hooks.json"), "utf8")}`;
+    for (const secret of [TOKEN, INSTANCE_ID, GENERATION, SOCKET]) {
+      assert.ok(!text.includes(secret), `${secret} never enters a marked review launch`);
+    }
+    assert.deepEqual((await outcome.lease.cleanup()).preserved, []);
+  });
+});
+
+test("#912 an unusable review locator declines the lane closed, with nothing staged", async () => {
+  // A private temp namespace makes the census below this case's own, rather than
+  // a race with every other suite's staged roots.
+  await fixture(async (_root, bin) => {
+    const relay = await relayEntryIn(bin);
+    const entrypoints = { nodeExecutable: process.execPath, relayEntry: relay };
+    // The route sibling instead of the seed, a POSIX pointer on a POSIX launch,
+    // and an empty value: each declines the lane rather than emitting an unmarked
+    // handler whose only credential could be a previous host generation's.
+    const unusable: Array<{ platform?: NodeJS.Platform; claudeAttachRouteSeedPath: string }> = [
+      { claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED.replace(".seed.json", ".json") },
+      { platform: "darwin", claudeAttachRouteSeedPath: "/home/u/state/native-claude-attach-route/x.seed.json" },
+      { claudeAttachRouteSeedPath: "" },
+    ];
+    for (const overrides of unusable) {
+      const before = stagedRoots("prg-native-review-");
+      const outcome = unavailable(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+        platform: "win32", entrypoints, ...overrides,
+      })));
+      assert.equal(outcome.reason, "attach-route-locator-unusable", JSON.stringify(overrides));
+      assert.deepEqual(stagedRoots("prg-native-review-"), before ?? [], `${JSON.stringify(overrides)}: a refusal stages nothing`);
+    }
+    // A pointer for an owned Codex launch is refused too: this lane's Codex
+    // review shim is one host-stable file shared by launches, so a per-launch
+    // pointer in it would misattribute one launch's route to another.
+    const beforeCodex = stagedRoots("prg-native-review-");
+    const codex = unavailable(await prepareNativeReviewHookLaunch({
+      ...ownedCodexInput(await codexHookDir(_root), relay),
+      platform: "win32",
+      claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+    }));
+    assert.equal(codex.reason, "attach-route-locator-unusable");
+    assert.deepEqual(stagedRoots("prg-native-review-"), beforeCodex ?? [], "a refused Codex pointer stages nothing");
+    // With no locator, this lane is exactly what it was: one marker in the child
+    // environment and an argv that names only the relay and the event.
+    const ordinary = prepared(await prepareNativeReviewHookLaunch(preparationInput("claude", {
+      platform: "win32", entrypoints,
+    })));
+    assert.ok(ordinary.environment[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV] !== undefined, "an unmarked launch keeps its marker");
+    const events = (JSON.parse(readFileSync(join(ordinary.args[1]!, "hooks", "hooks.json"), "utf8")) as {
+      hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+    }).hooks;
+    for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
+      assert.deepEqual(events[event]![0]!.hooks[0]!.args, [relay, event], "an unmarked handler argv gains nothing");
+    }
+    assert.deepEqual((await ordinary.lease.cleanup()).preserved, []);
+  }, { isolateTempNamespace: true });
 });
 
 test("staged review artifacts are private, and cleanup removes only its own inodes", {

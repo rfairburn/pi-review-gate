@@ -46,6 +46,17 @@
  * recursive delete or sweep of anything else ever happens. The staging
  * implementation is the observer lane's own namespace class, so the ownership,
  * identity, and cleanup rules are literally one implementation, not two.
+ *
+ * #912 Windows route carriage. A hosted Windows Claude Code fork does not hand
+ * its child the host's per-launch environment, so a launch marked for a durable
+ * attach route carries the route's private seed reference in the argv of the
+ * staged plugin's hook handler — see ./native-claude-attach-route-carrier for
+ * the rule, the validation, and the refusal semantics. Only the Claude plugin
+ * route can carry it: this lane's Codex shim is ONE host-stable file shared by
+ * every launch, so a per-launch reference written into it would hand the next
+ * launch's route to a still-live earlier one (and the owned backend, unlike a
+ * hosted provider child, inherits this host's environment anyway). A marked
+ * locator on a Codex review launch is therefore declined, never approximated.
  */
 
 import { randomUUID } from "node:crypto";
@@ -56,6 +67,10 @@ import {
   rejectAndStripInheritedHostCapabilities,
   snapshotNativeEnvironment,
 } from "./launch";
+import {
+  nativeClaudeAttachRouteArgv,
+  resolveNativeClaudeAttachRouteCarrier,
+} from "./native-claude-attach-route-carrier";
 import {
   OwnedArtifactNamespace,
   posixQuotedToken,
@@ -144,7 +159,18 @@ export type NativeReviewHookUnavailableReason =
    * status run — and with it this row's review registration — before spawning, so
    * a blocking review hook would have no live lane to answer it. Nothing is staged.
    */
-  | "observer-unavailable";
+  | "observer-unavailable"
+  /**
+   * This launch is marked for a durable Claude attach route, but this lane
+   * cannot carry its locator: the descriptor is not Windows, this is a Codex
+   * review launch (whose ONE stable shim is shared by every launch, so a
+   * per-launch route reference would hand one launch's route to another), or the
+   * supplied pointer is not exactly the store's own seed path. Nothing is
+   * staged, and the unmarked plugin this lane would otherwise stage is never
+   * emitted in its place: its only usable credential would be the previous host
+   * generation's bootstrap.
+   */
+  | "attach-route-locator-unusable";
 
 /**
  * The caller's handle on the artifacts this preparation staged. Same ownership
@@ -191,6 +217,19 @@ export interface NativeReviewHookEntrypoints {
 
 /** Input for one preparation. The caller owns every field; none is mutated. */
 export interface NativeReviewHookLaunchPreparationInput {
+  /** Private host state parent for reusable hosted Claude launch configuration. */
+  readonly claudeArtifactParent?: string;
+  /**
+   * #912: the EXACT path of this launch's private durable attach-route seed,
+   * supplied only for a hosted Claude launch the caller has marked for a durable
+   * route. Supplying it is the mark: the validated closed locator pair is then
+   * appended to the argv of every staged plugin handler, because a hosted Windows
+   * provider child does not inherit this host's per-launch environment marker
+   * (./native-claude-attach-route-carrier). Absent keeps every handler exactly as
+   * it was; a supplied locator this lane cannot carry declines the lane instead of
+   * staging a handler whose only usable credential would be a dead generation's.
+   */
+  readonly claudeAttachRouteSeedPath?: string;
   readonly backend: NativeCliBackend;
   /** Fresh bootstrap issued by the broker's native review registration for this launch. */
   readonly bootstrap: NativeReviewBootstrap;
@@ -322,6 +361,9 @@ function unavailable(
   return { review: "unavailable", backend, reason };
 }
 
+/** The empty child-environment overlay of a launch whose only credential source is its durable route. */
+const NO_ENVIRONMENT: Readonly<Record<string, string>> = Object.freeze({});
+
 /**
  * The compiled review relay entry sits beside this module in every shipped and
  * test layout, so its own directory is the only place it is looked for.
@@ -368,6 +410,7 @@ export function resolveNativeReviewHookEntrypoints(
  */
 export function nativeReviewHookEventMap(
   entrypoints: NativeReviewHookEntrypoints,
+  routeArgv: readonly string[] = [],
 ): Readonly<Record<string, readonly unknown[]>> {
   const map: Record<string, readonly unknown[]> = {};
   for (const event of [...NATIVE_REVIEW_HOOK_EVENTS, ...CLAUDE_REVIEW_TOOL_EVENTS]) {
@@ -377,7 +420,9 @@ export function nativeReviewHookEventMap(
       // The relay takes the provider event name as argv and cross-checks it
       // against the provider's own stdin document; a disagreement is a closed
       // failure there, never a guess.
-      args: [entrypoints.relayEntry, event],
+      // #912: the closed route locator follows the event, in the same exec form,
+      // so the provider hands it to the review relay verbatim.
+      args: [entrypoints.relayEntry, event, ...routeArgv],
       timeout: event === "PostToolUse" || event === "PostToolUseFailure"
         ? CLAUDE_REVIEW_TOOL_HOOK_TIMEOUT_SECONDS
         : NATIVE_REVIEW_HOOK_TIMEOUT_SECONDS,
@@ -403,16 +448,19 @@ const PLUGIN_DIR_NAME = "claude-review-plugin";
 function stageReviewPluginArtifacts(
   namespace: OwnedArtifactNamespace,
   entrypoints: NativeReviewHookEntrypoints,
+  routeArgv: readonly string[],
 ): string[] {
   const pluginRoot = namespace.makeDirectory(PLUGIN_DIR_NAME);
   namespace.makeDirectory(`${PLUGIN_DIR_NAME}/.claude-plugin`);
   namespace.makeDirectory(`${PLUGIN_DIR_NAME}/hooks`);
   namespace.writeFile(`${PLUGIN_DIR_NAME}/.claude-plugin/plugin.json`, nativeReviewPluginManifest());
-  namespace.writeFile(
-    `${PLUGIN_DIR_NAME}/hooks/hooks.json`,
-    `${JSON.stringify({ hooks: nativeReviewHookEventMap(entrypoints) })}\n`,
-  );
+  namespace.writeFile(`${PLUGIN_DIR_NAME}/hooks/hooks.json`, nativeReviewPluginHooks(entrypoints, routeArgv));
   return ["--plugin-dir", pluginRoot];
+}
+
+/** The ONE renderer of the plugin's `hooks/hooks.json` bytes. */
+function nativeReviewPluginHooks(entrypoints: NativeReviewHookEntrypoints, routeArgv: readonly string[]): string {
+  return `${JSON.stringify({ hooks: nativeReviewHookEventMap(entrypoints, routeArgv) })}\n`;
 }
 
 /**
@@ -464,6 +512,23 @@ export async function prepareNativeReviewHookLaunch(
   const roleProbe = snapshotNativeEnvironment(input.env ?? {}, platform);
   rejectAndStripInheritedHostCapabilities(roleProbe);
 
+  // #912: a launch marked for a durable Claude attach route carries that route's
+  // private seed reference in the argv of the staged plugin handler, not in the
+  // child environment a hosted Windows provider child does not inherit. Resolved
+  // before any filesystem effect. A Codex review launch is declined here rather
+  // than carried: this lane's shim is one host-stable file shared by every launch,
+  // so writing a per-launch reference into it would hand one launch's route to a
+  // different launch, and the owned backend inherits this host's environment
+  // anyway.
+  const carrier = resolveNativeClaudeAttachRouteCarrier({
+    platform,
+    attachRouteSeedPath: input.claudeAttachRouteSeedPath,
+  });
+  if (carrier.carrier === "refused" || (carrier.carrier === "ready" && backend === "codex")) {
+    return unavailable(backend, "attach-route-locator-unusable");
+  }
+  const routeArgv = nativeClaudeAttachRouteArgv(carrier);
+
   let encodedBootstrap: string;
   try {
     encodedBootstrap = encodeNativeReviewBootstrapEnv(bootstrap);
@@ -476,9 +541,12 @@ export async function prepareNativeReviewHookLaunch(
 
   // The fresh marker is this family's own single entry; the secret never enters
   // provider command text or an artifact.
-  const environment: Readonly<Record<string, string>> = {
-    [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodedBootstrap,
-  };
+  // A launch MARKED for a durable route gets no inline marker at all: the
+  // route's review bootstrap is this lane's only credential source, so no token
+  // is serialized into a child environment the marked launch must not use.
+  const environment: Readonly<Record<string, string>> = carrier.carrier === "ready"
+    ? NO_ENVIRONMENT
+    : { [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodedBootstrap };
 
   if (backend === "codex") {
     return prepareCodexReviewHook(input, entrypoints, environment);
@@ -490,8 +558,9 @@ export async function prepareNativeReviewHookLaunch(
     // permission proof); the observer lane keeps its own staging untouched. Only a
     // real creation failure throws, before any plugin file exists, and the catch
     // below answers `unavailable`.
-    namespace = OwnedArtifactNamespace.create("prg-native-review-", true);
-    const args = stageReviewPluginArtifacts(namespace, entrypoints);
+    namespace = OwnedArtifactNamespace.create("prg-native-review-", true,
+      input.backend === "claude" && input.platform !== "win32" ? input.claudeArtifactParent : undefined);
+    const args = stageReviewPluginArtifacts(namespace, entrypoints, routeArgv);
     const staged = namespace;
     return {
       review: "prepared",

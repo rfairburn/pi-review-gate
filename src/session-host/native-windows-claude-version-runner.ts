@@ -10,7 +10,7 @@
  * System32 Windows PowerShell 5.1 resolver for the native CLI launcher's
  * explicitly requested, otherwise eligible Windows Claude version probe; with
  * no trusted PowerShell no runner exists and nothing is started. It changes no
- * manager, custody, hook, inbox, callback, endpoint, settings, or other
+ * manager, hook, inbox, callback, endpoint, settings, or other
  * platform behavior. This exact script was observed on real Windows (stock
  * PowerShell 5.1, helper-only `USERPROFILE`) before wiring; the portable tests
  * below do not run it.
@@ -23,7 +23,7 @@
  * short fixed `-NoProfile` `-EncodedCommand` bootstrap. The
  * bootstrap refuses anything but FullLanguage, reads exactly one framed source
  * from its private stdin, pins its length and SHA-256 against values compiled
- * into the bootstrap, and dot-sources it (the reviewed custody-supervisor
+ * into the bootstrap, and dot-sources it (the reviewed private-stdin
  * framing). The source defines its kernel32 P/Invoke table IN MEMORY
  * (Reflection.Emit: no Add-Type, no compiler, no file, no ntdll, no installed
  * helper binary) and then, inside one monotonic window synchronized to the
@@ -117,7 +117,7 @@
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 
-import { validatePowerShellPath } from "./native-windows-claude-custody-scripts";
+import { validatePowerShellPath } from "./native-windows-claude-powershell-path";
 import {
   WINDOWS_CLAUDE_VERSION_ARGS,
   WINDOWS_CLAUDE_VERSION_PROBE_CLEANUP_MS,
@@ -163,7 +163,7 @@ const BOOT_HEADER_BYTES = WINDOWS_CLAUDE_VERSION_RUNNER_BOOT_MAGIC.length + BOOT
 const MAX_SOURCE_BYTES = 64 * 1024;
 /** Bootstrap written → startup frame read (runner-side). */
 const STARTUP_FRAME_MS = WINDOWS_CLAUDE_VERSION_PROBE_TIMEOUT_MS;
-/** Measured supervisor bound for `-EncodedCommand` command lines (see the custody renderer). */
+/** Measured Windows bound for `-EncodedCommand` command lines. */
 export const WINDOWS_CLAUDE_VERSION_RUNNER_MAX_COMMAND_LINE = 8_192;
 
 /** FILETIME of the Unix epoch, in 100 ns ticks. */

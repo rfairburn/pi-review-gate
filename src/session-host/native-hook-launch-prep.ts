@@ -55,6 +55,20 @@
  * inodes this call created. An entry it cannot identify as its own is
  * preserved, and the root is removed only when it is still empty — never a
  * recursive delete, never a sweep of anything else.
+ *
+ * #912 Windows route carriage. A hosted Windows Claude Code fork does not hand
+ * its child the host's per-launch environment (the provider reproduces the
+ * working directory and its own variables and drops the host's markers), so a
+ * launch marked for a durable attach route carries the route's private seed
+ * reference in the generated command's own argv instead — see
+ * ./native-claude-attach-route-carrier for the rule and the refusal semantics.
+ * The optional `claudeAttachRouteSeedPath` is that mark: with no option this
+ * module composes exactly what it always did, on every platform; with one, the
+ * validated closed pair is appended to the generated hook command's argv (both
+ * Claude routes) and to the Windows `statusLine` command. It carries a path and
+ * nothing else — no token, endpoint, or generation — and a marked launch whose
+ * locator is refused declines this lane outright rather than staging the
+ * unmarked command it would otherwise have staged.
  */
 
 import { randomUUID } from "node:crypto";
@@ -84,6 +98,11 @@ import {
   type NativeHookBootstrap,
   type NativeHookEventName,
 } from "./native-hook-protocol";
+import {
+  nativeClaudeAttachRouteArgv,
+  NATIVE_CLAUDE_ATTACH_ROUTE_ARG,
+  resolveNativeClaudeAttachRouteCarrier,
+} from "./native-claude-attach-route-carrier";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 // Type-only: the launch adapter owns the one argv scanner, and this module only
 // reads the facts it already computed. There is no runtime import back.
@@ -148,7 +167,16 @@ export type NativeHookAcquisitionUnavailableReason =
   /** The private artifact could not be staged (or was staged and then rolled back). */
   | "artifact-staging-failed"
   /** The bootstrap cannot be carried in the bounded child-environment marker. */
-  | "bootstrap-unusable";
+  | "bootstrap-unusable"
+  /**
+   * This launch is marked for a durable Claude attach route, but its route
+   * locator is not carriable: it is not a Windows descriptor, this is not a
+   * Claude launch, or the supplied pointer is not exactly the store's own seed
+   * path. Nothing is staged and no unmarked hook command is emitted in its
+   * place, because the only thing an unmarked command could authenticate with is
+   * the previous host generation's bootstrap.
+   */
+  | "attach-route-locator-unusable";
 
 /** Exact kernel identity of one owned artifact entry, observed at creation. */
 interface OwnedIdentity {
@@ -227,6 +255,21 @@ export interface NativeHookLaunchPreparationInput {
   readonly bootstrap: NativeHookBootstrap;
   readonly platform: NodeJS.Platform;
   readonly claudeStatusLine?: boolean;
+  /** Private host state parent for reusable hosted Claude launch configuration. */
+  readonly claudeArtifactParent?: string;
+  /**
+   * #912: the EXACT path of this launch's private durable attach-route seed,
+   * supplied only for a hosted Claude launch the caller has marked for a
+   * durable route. Supplying it is the mark: the validated closed locator pair
+   * is then appended to the argv of every generated Claude hook command and to
+   * the Windows `statusLine` command, because a hosted Windows provider child
+   * does not inherit this host's per-launch environment marker
+   * (./native-claude-attach-route-carrier). Absent keeps every command exactly
+   * as it was; a supplied locator that cannot be carried declines this lane
+   * instead of staging a command whose only usable credential would be a dead
+   * generation's.
+   */
+  readonly claudeAttachRouteSeedPath?: string;
   /** The configured argv tokens the launch composes from. */
   readonly args: readonly string[];
   /**
@@ -271,6 +314,9 @@ function unavailable(
 ): NativeHookLaunchUnavailable {
   return { observation: "unavailable", backend, reason };
 }
+
+/** The empty child-environment overlay of a launch whose only credential source is its durable route. */
+const NO_ENVIRONMENT: Readonly<Record<string, string>> = Object.freeze({});
 
 /**
  * The compiled relay entry sits beside this module in every shipped and test
@@ -322,21 +368,66 @@ export function posixQuotedToken(token: string): string {
  * a double-quoted suffix invokes Node directly in both command grammars. Keep
  * stdin on the native process; a PowerShell text pipeline can re-encode UTF-8.
  * No escaping, path lookup, or alternate shell invocation on refusal.
+ *
+ * #912: with a validated route seed path supplied, the closed locator pair is
+ * appended in the same literal form (one rule, one renderer, no second quoting
+ * authority) — and the locator is the caller's validated byte string, quoted and
+ * otherwise untouched, because the store's seed-bound reader resolves only that
+ * exact spelling. A marked route whose path cannot be rendered literally refuses
+ * the whole command, so a marked launch never gets an unmarked `statusLine` whose
+ * only credential would be a dead generation's; the caller leaves the
+ * `statusLine` unprepared exactly as it does for any other refused command.
  */
-export function renderWindowsClaudeStatusLineCommand(entrypoints: NativeHookEntrypoints): string | undefined {
-  const node = entrypoints.nodeExecutable.replace(/\\/gu, "/");
-  const relay = entrypoints.relayEntry.replace(/\\/gu, "/");
-  for (const path of [node, relay]) {
-    // Only drive-rooted paths. Check for a disallowed character anywhere in
-    // the suffix, including at end of input. In double quotes, ASCII apostrophe,
-    // ampersand and parentheses are literal in both shells; quote variants,
-    // expansion syntax, control characters and non-ASCII spaces are not admitted.
-    // Reject components that would require path normalization or Win32 trimming.
-    if (!/^[A-Za-z]:\//u.test(path) || path.slice(3).split("/").some((part) =>
-      part.length === 0 || /[^\p{L}\p{M}\p{N}_. &()'-]/u.test(part)
-      || part.endsWith(".") || part.endsWith(" "))) return undefined;
-  }
-  return `${node.slice(0, 3)}"${node.slice(3)}" "${relay}" ${CLAUDE_STATUS_LINE_RELAY_ARG}`;
+export function renderWindowsClaudeStatusLineCommand(
+  entrypoints: NativeHookEntrypoints,
+  attachRouteSeedPath?: string,
+): string | undefined {
+  const node = windowsClaudeLiteralPath(entrypoints.nodeExecutable);
+  const relay = windowsClaudeLiteralPath(entrypoints.relayEntry);
+  if (node === undefined || relay === undefined) return undefined;
+  const route = attachRouteSeedPath === undefined
+    ? undefined
+    : windowsClaudeQuotedPathToken(attachRouteSeedPath);
+  if (attachRouteSeedPath !== undefined && route === undefined) return undefined;
+  // The command position keeps its drive-prefixed quoted suffix; every argument
+  // position is one fully quoted path. One rule per position, shared by the relay
+  // and the route locator.
+  const command = `${node.slice(0, 3)}"${node.slice(3)}" "${relay}" ${CLAUDE_STATUS_LINE_RELAY_ARG}`;
+  return route === undefined ? command : `${command} ${NATIVE_CLAUDE_ATTACH_ROUTE_ARG} ${route}`;
+}
+
+/**
+ * One path as the literal suffix form a Windows `statusLine` token may use, or
+ * undefined when this command grammar cannot carry it literally. Only
+ * drive-rooted paths. Check for a disallowed character anywhere in the suffix,
+ * including at end of input. In double quotes, ASCII apostrophe, ampersand and
+ * parentheses are literal in both shells; quote variants, expansion syntax,
+ * control characters and non-ASCII spaces are not admitted. Reject components
+ * that would require path normalization or Win32 trimming.
+ */
+function windowsClaudeLiteralPath(candidate: string): string | undefined {
+  const path = candidate.replace(/\\/gu, "/");
+  if (!/^[A-Za-z]:\//u.test(path) || path.slice(3).split("/").some((part) =>
+    part.length === 0 || /[^\p{L}\p{M}\p{N}_. &()'-]/u.test(part)
+    || part.endsWith(".") || part.endsWith(" "))) return undefined;
+  return path;
+}
+
+/**
+ * One path as a double-quoted argument token of a Windows `statusLine` command,
+ * in its ORIGINAL spelling, or undefined when this command grammar cannot carry
+ * it literally. The same character and component rule as the command position
+ * decides (a separator is not a character inside a component), but nothing here
+ * rewrites the value: the route locator must reach the child byte for byte,
+ * because that is the only spelling the store's seed-bound reader resolves.
+ */
+function windowsClaudeQuotedPathToken(candidate: string): string | undefined {
+  if (!/^[A-Za-z]:[\\/]/u.test(candidate)) return undefined;
+  const components = candidate.split(/[\\/]/u);
+  if (components.slice(1).some((part) =>
+    part.length === 0 || /[^\p{L}\p{M}\p{N}_. &()'-]/u.test(part)
+    || part.endsWith(".") || part.endsWith(" "))) return undefined;
+  return `"${candidate}"`;
 }
 
 /** One TOML basic string, exactly as Codex's `-c` value parser expects it. */
@@ -384,11 +475,14 @@ function buildHookCommands(
 /** The closed hook-entry shape one provider accepts, in its own schema. */
 function claudeHookEventMap(
   entrypoints: NativeHookEntrypoints,
+  routeArgv: readonly string[],
 ): Record<string, readonly unknown[]> {
   const entry = {
     type: "command",
     command: entrypoints.nodeExecutable,
-    args: [entrypoints.relayEntry],
+    // The provider spawns this exec form with no shell, so the route locator
+    // travels as data like the relay path beside it.
+    args: [entrypoints.relayEntry, ...routeArgv],
     timeout: NATIVE_HOOK_TIMEOUT_SECONDS,
     onFailure: "continue",
   };
@@ -483,7 +577,7 @@ export class OwnedArtifactNamespace {
    * Only a real creation failure throws, which is the caller's existing
    * `unavailable` answer, reached before any plugin file is written.
    */
-  static create(prefix = "prg-native-hook-", preferPrivate = false): OwnedArtifactNamespace {
+  static create(prefix = "prg-native-hook-", preferPrivate = false, artifactParent = tmpdir()): OwnedArtifactNamespace {
     if (preferPrivate && process.platform === "win32") {
       const root = join(tmpdir(), `${prefix}${randomUUID()}`);
       const { outcome } = createSessionHostStateDirectory(root);
@@ -495,7 +589,7 @@ export class OwnedArtifactNamespace {
       namespace.#record(root, "directory");
       return namespace;
     }
-    const created = mkdtempSync(join(tmpdir(), prefix));
+    const created = mkdtempSync(join(artifactParent, prefix));
     // The mode is set explicitly, not left to the process umask.
     chmodSync(created, 0o700);
     // Canonicalize once so the paths handed to the provider are the paths the
@@ -633,40 +727,63 @@ function stageClaudeArtifacts(
   route: "claude-settings-file" | "claude-plugin-dir",
   entrypoints: NativeHookEntrypoints,
   statusLineCommand: string | undefined,
+  routeArgv: readonly string[],
 ): string[] {
-  const hooks = claudeHookEventMap(entrypoints);
+  const artifact = renderClaudeObserverArtifact(route, entrypoints, statusLineCommand, routeArgv);
+  if (artifact.kind === "settings") {
+    const settingsPath = namespace.writeFile(artifact.name, artifact.text);
+    return ["--settings", settingsPath];
+  }
+  const pluginRoot = namespace.makeDirectory(artifact.name);
+  namespace.makeDirectory(`${artifact.name}/.claude-plugin`);
+  namespace.makeDirectory(`${artifact.name}/hooks`);
+  namespace.writeFile(`${artifact.name}/.claude-plugin/plugin.json`, artifact.manifest);
+  namespace.writeFile(`${artifact.name}/hooks/hooks.json`, artifact.hooks);
+  return ["--plugin-dir", pluginRoot];
+}
+
+/** The settings file's own leaf name, on both staging routes. */
+const CLAUDE_SETTINGS_FILE_NAME = "claude-hook-settings.json";
+/** The observer plugin directory's own name, on both staging routes. */
+const CLAUDE_OBSERVER_PLUGIN_DIR_NAME = "claude-observer-plugin";
+
+/** One rendered Claude observer artifact: the exact bytes, independent of where they are staged. */
+type ClaudeObserverArtifact =
+  | { readonly kind: "settings"; readonly name: string; readonly text: string }
+  | { readonly kind: "plugin"; readonly name: string; readonly manifest: string; readonly hooks: string };
+
+/**
+ * The ONE renderer of the observer's Claude artifact bytes.
+ */
+function renderClaudeObserverArtifact(
+  route: "claude-settings-file" | "claude-plugin-dir",
+  entrypoints: NativeHookEntrypoints,
+  statusLineCommand: string | undefined,
+  routeArgv: readonly string[],
+): ClaudeObserverArtifact {
+  const hooks = claudeHookEventMap(entrypoints, routeArgv);
   if (route === "claude-settings-file") {
     // statusLine is a shell command, not the hooks' exec form. The ephemeral
     // settings may replace the effective status line, but do not edit any settings layer.
     const statusLine = statusLineCommand === undefined ? undefined : { type: "command", command: statusLineCommand };
-    const settingsPath = namespace.writeFile(
-      "claude-hook-settings.json",
-      `${JSON.stringify({ hooks, statusLine })}\n`,
-    );
-    return ["--settings", settingsPath];
+    return { kind: "settings", name: CLAUDE_SETTINGS_FILE_NAME, text: `${JSON.stringify({ hooks, statusLine })}\n` };
   }
   // The approved session-only fallback: a hooks-only plugin. The manifest is
   // optional for the provider but keeps the plugin name stable and the
   // validator quiet; every other component directory stays absent, so nothing
   // but these hooks is loaded.
-  const pluginRoot = namespace.makeDirectory("claude-observer-plugin");
-  namespace.makeDirectory("claude-observer-plugin/.claude-plugin");
-  namespace.makeDirectory("claude-observer-plugin/hooks");
-  namespace.writeFile(
-    "claude-observer-plugin/.claude-plugin/plugin.json",
-    `${JSON.stringify({
+  return {
+    kind: "plugin",
+    name: CLAUDE_OBSERVER_PLUGIN_DIR_NAME,
+    manifest: `${JSON.stringify({
       name: "pi-review-gate-native-observer",
       version: "1.0.0",
       description: "pi-review-gate read-only native session status hooks (no commands, agents, skills, or MCP servers)",
     })}\n`,
-  );
-  // A plugin hooks file carries the event map inside a top-level `hooks` key;
-  // the bare event map would fail to load.
-  namespace.writeFile(
-    "claude-observer-plugin/hooks/hooks.json",
-    `${JSON.stringify({ hooks })}\n`,
-  );
-  return ["--plugin-dir", pluginRoot];
+    // A plugin hooks file carries the event map inside a top-level `hooks` key;
+    // the bare event map would fail to load.
+    hooks: `${JSON.stringify({ hooks })}\n`,
+  };
 }
 
 /**
@@ -683,7 +800,10 @@ function stageClaudeArtifacts(
  * 3. Conflicts are decided from the launch adapter's scan facts, so an
  *    option-like operand and everything past a `--` terminator are data, never
  *    a conflict, and never moved.
- * 4. Artifacts are staged last, in a freshly owned private root, and a failure
+ * 4. A durable-route mark is honored or refused before any filesystem effect:
+ *    honored means the closed locator pair joins the generated command's argv,
+ *    refused means this lane declines.
+ * 5. Artifacts are staged last, in a freshly owned private root, and a failure
  *    partway through rolls back exactly what this call created.
  */
 export async function prepareNativeHookLaunch(
@@ -708,6 +828,22 @@ export async function prepareNativeHookLaunch(
   const roleProbe = snapshotNativeEnvironment(input.env ?? {}, platform);
   rejectAndStripInheritedHostCapabilities(roleProbe);
 
+  // #912: a launch marked for a durable Claude attach route carries that route's
+  // private seed reference in the argv of the command this host generates, not
+  // in the child environment a hosted Windows provider child does not inherit.
+  // Resolved before any filesystem effect, and a refusal declines the lane: the
+  // unmarked command this module would otherwise stage could only authenticate
+  // with the previous host generation's bootstrap, which is the traffic the
+  // route exists to stop.
+  const carrier = resolveNativeClaudeAttachRouteCarrier({
+    platform,
+    attachRouteSeedPath: input.claudeAttachRouteSeedPath,
+  });
+  if (carrier.carrier === "refused" || (carrier.carrier === "ready" && backend !== "claude")) {
+    return unavailable(backend, "attach-route-locator-unusable");
+  }
+  const routeArgv = nativeClaudeAttachRouteArgv(carrier);
+
   const route = backend === "claude" && claudeSettingsAlreadyConfigured(input.scan)
     ? "claude-plugin-dir" : "claude-settings-file";
   const entrypoints = resolveHookEntrypoints(input.entrypoints);
@@ -717,9 +853,13 @@ export async function prepareNativeHookLaunch(
   let statusLineCommand: string | undefined;
   if (entrypoints !== null && backend === "claude" && route === "claude-settings-file" && input.claudeStatusLine === true) {
     statusLineCommand = platform === "win32"
-      ? renderWindowsClaudeStatusLineCommand(entrypoints)
+      ? renderWindowsClaudeStatusLineCommand(entrypoints, carrier.carrier === "ready" ? carrier.seedPath : undefined)
       : [entrypoints.nodeExecutable, entrypoints.relayEntry, CLAUDE_STATUS_LINE_RELAY_ARG].map(posixQuotedToken).join(" ");
   }
+  // Every launch's bootstrap is encoded — and so strictly validated and bounded
+  // — before anything is staged, including a marked launch that never carries it:
+  // an unusable credential is refused here on every route rather than surfacing
+  // later as a launch that can only half-work.
   let encodedBootstrap: string;
   try {
     const { claudeStatusLineOrdering: _ordering, ...registration } = bootstrap;
@@ -732,7 +872,15 @@ export async function prepareNativeHookLaunch(
 
   // The fresh marker is the same single entry for both backends and both
   // Claude routes; the secret never enters provider command text or an artifact.
-  const environment: Readonly<Record<string, string>> = { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodedBootstrap };
+  // A launch MARKED for a durable route gets no inline marker at all: the route
+  // is its only credential source, so a token is never serialized into a child
+  // environment for a launch that must not authenticate with it. The staged
+  // `statusLine` ordering bit then travels only in the route's own status
+  // bootstrap, which the host publishes with this outcome's
+  // `claudeStatusLinePrepared` fact; nothing here re-derives it.
+  const environment: Readonly<Record<string, string>> = carrier.carrier === "ready"
+    ? NO_ENVIRONMENT
+    : { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodedBootstrap };
 
   if (backend === "codex") {
     if (codexHookOverrideConflict(input.scan)) {
@@ -760,9 +908,10 @@ export async function prepareNativeHookLaunch(
   // platform quoting rule can distort them.
   let namespace: OwnedArtifactNamespace | undefined;
   try {
-    namespace = OwnedArtifactNamespace.create();
+    namespace = OwnedArtifactNamespace.create(undefined, false,
+      input.backend === "claude" && input.platform !== "win32" ? input.claudeArtifactParent : undefined);
     // No second --settings and no statusLine in the hook plugin.
-    const args = stageClaudeArtifacts(namespace, route, entrypoints, statusLineCommand);
+    const args = stageClaudeArtifacts(namespace, route, entrypoints, statusLineCommand, routeArgv);
     const staged = namespace;
     return {
       observation: "prepared",

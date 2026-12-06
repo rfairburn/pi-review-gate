@@ -497,8 +497,12 @@ class FakeManager {
     if (identity === undefined) return false;
     const admitted = this.createOptions[Number(id.slice("row-".length)) - 1]?.nativeResumeConversationId;
     if (admitted !== undefined && !identity.proved && conversationId !== admitted) return false;
+    const firstProof = !identity.proved;
     identity.proved = true;
-    if (identity.conversationId === conversationId) return true;
+    if (identity.conversationId === conversationId) {
+      if (firstProof) this.onChange?.(id);
+      return true;
+    }
     identity.conversationId = conversationId;
     this.onChange?.(id);
     return true;
@@ -3179,6 +3183,50 @@ test("a resume refused before spawn or exited before proof is an unavailable rea
     assert.deepEqual(secondManager.createOptions.map((options) => options.nativeResumeConversationId), [CLAUDE_UUID, LATER_UUID]);
     assert.equal(await quit(second), 0);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#912 Retry reopens the exact saved Claude conversation without moving or deleting its slot", async () => {
+  const root = makeRoot("claude-restore-retry");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  mkdirSync(agentDir);
+  mkdirSync(workspace);
+  const entry: RosterEntry = { slotId: "retry-slot", workspace: realpathSync(workspace), backend: "claude",
+    nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
+  let shutdown: (() => Promise<number>) | undefined;
+  try {
+    writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [entry] });
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+    const manager = await readyWith(harness, (owner) => { owner.nextNativeLaunchRefused = true; });
+    shutdown = () => quit(harness);
+    assert.equal(harness.sidebar?.items.find((item) => item.id === "row-1")?.retryNativeRestore, true);
+    harness.terminal.emitInput(UP); // New -> Saved
+    harness.terminal.emitInput(UP); // Saved -> unavailable Claude
+    assert.equal(harness.sidebar?.selectedId, "row-1");
+    manager.nextNativeLaunchRefused = true;
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    await nextTurn();
+    assert.equal(manager.createCallCount, 2);
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry], "a refused Retry keeps the exact original slot");
+    assert.equal(harness.sidebar?.items.find((item) => item.id === "row-2")?.retryNativeRestore, true);
+    for (let i = 0; i < 6 && String(harness.sidebar?.selectedId) !== "row-2"; i += 1) harness.terminal.emitInput(UP);
+    assert.equal(harness.sidebar?.selectedId, "row-2");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    assert.equal(manager.createCallCount, 3);
+    assert.equal(manager.proveNativeConversation("row-3", CLAUDE_UUID), true);
+    await nextTurn();
+    assert.equal(harness.sidebar?.activeMainOwnerID, "row-3");
+    assert.deepEqual(manager.createOptions.map((option) => [option.nativeResumeConversationId, option.workspace]),
+      Array.from({ length: 3 }, () => [CLAUDE_UUID, realpathSync(workspace)]));
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry]);
+    assert.equal(await quit(harness), 0);
+    shutdown = undefined;
+  } finally {
+    await shutdown?.();
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import {
   createNativeCliLauncher,
+  NativeClaudeDaemonRestoreError,
   type NativeCliLaunchDescriptor,
   type NativeCliLaunchRequest,
   type NativeCodexOwnedLaunchPlan,
 } from "../src/session-host/native-cli-launch";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
+import type { NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME, nativeClaudeAttachRoutePath } from "../src/session-host/native-claude-attach-routing-store";
 import { RUNTIME_ROLE_ENV } from "../src/session-host/launch";
 
 /**
@@ -53,6 +56,20 @@ async function fixture(run: (root: string, bin: string, workspace: string) => Pr
 async function fakeExecutable(path: string): Promise<void> {
   await writeFile(path, "#!/bin/sh\necho never invoked\n");
   await chmod(path, 0o755);
+}
+
+/**
+ * #912 daemon-inventory eligibility reads the resolved image's head (never
+ * executing it), so a direct-target control needs a real host-native image: the
+ * running Node binary, linked under the provider's name and never executed. The
+ * eligibility cases also use the real POSIX attach-route store and hook/MCP
+ * artifacts, so they run on a Linux host only (Linux ELF rules are injected).
+ */
+const LINUX_HOST = process.platform === "linux";
+const linuxOnly = { skip: LINUX_HOST ? false : "needs a Linux host: host-native ELF fixture and the POSIX attach-route store" };
+
+async function nativeExecutable(path: string): Promise<void> {
+  await symlink(process.execPath, path);
 }
 
 function configWith(externalAgents: Record<string, unknown>): ReviewGateConfig {
@@ -102,6 +119,327 @@ async function refusal(promise: Promise<unknown>, pattern: RegExp): Promise<Erro
   }
   throw new Error(`expected a refusal matching ${String(pattern)}`);
 }
+
+test("#912 an existing exact Claude daemon job is not duplicated or offered a bare managed attachment", linuxOnly, async () => {
+  await fixture(async (_root, bin, workspace) => {
+    await nativeExecutable(join(bin, "claude"));
+    const launcher = createNativeCliLauncher(normalizeConfig({}), {
+      platform: "linux", claudeDaemonRestore: true,
+      claudeDaemonInventory: async (query) => query.sessionId === UUID ? {
+        outcome: "exact-live-job", sessionId: UUID, workspace, pid: 500,
+        selector: { kind: "short-id", value: "0f8e2a4c" }, providerStatus: "busy", providerState: "working",
+      } : { outcome: "no-matching-live-job", reason: "no-entry" },
+    });
+    await assert.rejects(launcher("claude", { workspace, env: { PATH: bin }, targetId: "claude", resumeConversationId: UUID }),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable");
+    const ordinary = await launcher("claude", { workspace, env: { PATH: bin }, targetId: "claude",
+      resumeConversationId: "ff8e2a4c-6b1d-4c3e-9a7f-5d2b8c1e4a60" });
+    assert.deepEqual(ordinary.args, ["--resume", "ff8e2a4c-6b1d-4c3e-9a7f-5d2b8c1e4a60"], "no matching job keeps exact native resume");
+  });
+});
+
+/**
+ * A managed Claude MCP continuity bootstrap on the status bootstrap's own broker
+ * endpoint and generation (a route never mixes them); real preparation stages
+ * it, and nothing ever connects.
+ */
+const MCP_SERVER_NAME = `pi_review_gate_${"d".repeat(32)}`;
+function continuityMcpBootstrap(): NativeMcpBootstrap {
+  const status = bootstrapFor("claude");
+  return {
+    version: 1, type: "native_mcp_bootstrap", socketPath: status.socketPath, generation: status.generation,
+    instanceId: "44444444-4444-4444-8444-444444444444", backend: "claude", token: "c".repeat(64), claudeContinuity: true,
+  };
+}
+
+/** Release every lease a descriptor owns, so the fixture leaves nothing staged. */
+async function releaseLeases(descriptor: NativeCliLaunchDescriptor): Promise<void> {
+  if (descriptor.nativeHook?.observation === "prepared") await descriptor.nativeHook.lease.cleanup();
+  if (descriptor.nativeMcp?.mcp === "prepared") await descriptor.nativeMcp.lease.cleanup();
+}
+
+/** One owner-private host state root, exactly as the attach-route store requires. */
+async function privateStateRoot(root: string): Promise<string> {
+  const stateRoot = join(root, "state");
+  await mkdir(stateRoot, { mode: 0o700 });
+  await chmod(stateRoot, 0o700);
+  return stateRoot;
+}
+
+/**
+ * Closed spies for the two probe seams: the daemon inventory answers as if the
+ * exact conversation were live (so a consulted inventory could never be
+ * mistaken for an ignored one), and the version runner answers like Claude.
+ */
+function probeSpies(workspace: string) {
+  const calls = { inventory: [] as string[], version: [] as string[] };
+  return {
+    calls,
+    claudeDaemonInventory: async (query: { file: string; sessionId: string }) => {
+      calls.inventory.push(query.file);
+      return {
+        outcome: "exact-live-job" as const, sessionId: query.sessionId, workspace, pid: 500,
+        selector: { kind: "short-id" as const, value: query.sessionId.slice(0, 8) }, providerStatus: "busy", providerState: "working",
+      };
+    },
+    claudeVersionCommandRunner: async (file: string) => {
+      calls.version.push(file);
+      return { kind: "completed" as const, stdout: "2.1.200 (Claude Code)\n" };
+    },
+  };
+}
+
+test("#912 a wrapped Claude target arms no attach route and runs no inventory or version probe; a direct target still arms", linuxOnly, async () => {
+  await fixture(async (root, bin, workspace) => {
+    await nativeExecutable(join(bin, "claude"));
+    await fakeExecutable(join(bin, "node"));
+    const stateRoot = await privateStateRoot(root);
+    const wrapped = ["wrapper.js", "--model", "opus"];
+    const config = configWith({ cw: { adapter: "claude-cli", command: join(bin, "node"), args: wrapped, review: {} } });
+    const spies = probeSpies(workspace);
+    const launcher = createNativeCliLauncher(config, {
+      platform: "linux", claudeDaemonRestore: true,
+      claudeDaemonInventory: spies.claudeDaemonInventory as never,
+      claudeVersionCommandRunner: spies.claudeVersionCommandRunner,
+    });
+    const request = (targetId: string): NativeCliLaunchRequest => ({
+      workspace, env: { PATH: bin }, targetId,
+      nativeHook: { bootstrap: bootstrapFor("claude") },
+      nativeMcp: { bootstrap: continuityMcpBootstrap(), serverName: MCP_SERVER_NAME },
+      claudeAttachRouting: { stateRoot, slotId: "slot-912" },
+      claudeInboxCompatibility: true,
+    });
+
+    const wrappedFresh = await launcher("claude", request("external:cw"));
+    try {
+      assert.equal(wrappedFresh.file, await realpath(join(bin, "node")), "the wrapper's own program is spawned");
+      assert.deepEqual(wrappedFresh.args.slice(0, wrapped.length), wrapped, "the wrapper prefix is unchanged");
+      assert.equal(wrappedFresh.nativeHook?.observation, "prepared", "the ordinary status hook is still armed");
+      assert.equal(wrappedFresh.nativeMcp?.mcp, "prepared", "the ordinary MCP relay is still armed");
+      assert.equal(wrappedFresh.claudeAttachRouting, undefined, "no durable attach route is armed");
+      assert.equal(wrappedFresh.env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE, undefined, "no route marker reaches the child");
+      assert.ok(!wrappedFresh.args.includes("--session-id"), "no route-owned session id is assigned");
+      assert.deepEqual(spies.calls, { inventory: [], version: [] }, "the wrapper's program is never inventoried or version-probed");
+      assert.deepEqual(await readdir(stateRoot), [], "nothing is written under the host state root");
+    } finally {
+      await releaseLeases(wrappedFresh);
+    }
+
+    // Positive control on the same launcher and request: the direct default
+    // target is the inventory's subject, so it arms its route and probes.
+    const direct = await launcher("claude", request("claude"));
+    try {
+      assert.equal(direct.claudeAttachRouting?.attached, false, "an eligible direct target arms its durable route");
+      assert.ok(direct.env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE?.startsWith(join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME)));
+      assert.equal(direct.args[direct.args.indexOf("--session-id") + 1], direct.claudeAttachRouting?.conversationId);
+      assert.deepEqual(spies.calls.version, [direct.file], "the direct executable alone is version-probed");
+      assert.deepEqual(spies.calls.inventory, [], "a fresh launch never consults the inventory");
+    } finally {
+      await releaseLeases(direct);
+    }
+  });
+});
+
+test("#912 a stopped exact Resume through the same wrapper ignores an unusable persisted launch id; a direct target fails closed", linuxOnly, async () => {
+  await fixture(async (root, bin, workspace) => {
+    await nativeExecutable(join(bin, "claude"));
+    await fakeExecutable(join(bin, "node"));
+    const stateRoot = await privateStateRoot(root);
+    // An opaque launch id persisted by an earlier launch: one without any stored
+    // route, and one whose stored route bytes are tampered.
+    const missingId = "e".repeat(32);
+    const tamperedId = "f".repeat(32);
+    await mkdir(join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME), { mode: 0o700 });
+    await writeFile(nativeClaudeAttachRoutePath(stateRoot, tamperedId)!, "{\"tampered\":true}\n", { mode: 0o600 });
+    const wrapped = ["wrapper.js", "--model", "opus"];
+    const config = configWith({
+      cw: { adapter: "claude-cli", command: join(bin, "node"), args: wrapped, review: {} },
+      op: { adapter: "claude-cli", command: join(bin, "claude"), args: ["--model", "opus"], review: {} },
+    });
+    const spies = probeSpies(workspace);
+    const launcher = createNativeCliLauncher(config, {
+      platform: "linux", claudeDaemonRestore: true,
+      claudeDaemonInventory: spies.claudeDaemonInventory as never,
+      claudeVersionCommandRunner: spies.claudeVersionCommandRunner,
+    });
+    const plain = createNativeCliLauncher(config, { platform: "linux" });
+    const base = { workspace, env: { PATH: bin }, resumeConversationId: UUID };
+
+    // The ordinary exact resume of the same wrapper, same args, env, and workspace.
+    const ordinary = await plain("claude", { ...base, targetId: "external:cw" });
+    assert.deepEqual(ordinary.args, [...wrapped, "--resume", UUID]);
+    for (const launchId of [missingId, tamperedId]) {
+      const resumed = await launcher("claude", { ...base, targetId: "external:cw",
+        claudeAttachRouting: { stateRoot, slotId: "slot-912", launchId } });
+      assert.equal(resumed.file, ordinary.file, "the same wrapper program");
+      assert.deepEqual(resumed.args, ordinary.args, "the same wrapper argv with the exact --resume, unchanged");
+      assert.equal(resumed.cwd, ordinary.cwd);
+      assert.deepEqual(resumed.env, ordinary.env, "the same child environment, with no route marker");
+      assert.equal(resumed.claudeAttachRouting, undefined);
+    }
+    // Fully armed (hook, continuity MCP, inbox request) the wrapper still resumes
+    // exactly, arms nothing, and the persisted id bars nothing.
+    const armed = await launcher("claude", { ...base, targetId: "external:cw",
+      nativeHook: { bootstrap: bootstrapFor("claude") },
+      nativeMcp: { bootstrap: continuityMcpBootstrap(), serverName: MCP_SERVER_NAME },
+      claudeAttachRouting: { stateRoot, slotId: "slot-912", launchId: missingId },
+      claudeInboxCompatibility: true });
+    try {
+      assert.deepEqual(armed.args.slice(0, wrapped.length), wrapped);
+      assert.deepEqual(armed.args.slice(-2), ["--resume", UUID], "exactly the one remembered conversation");
+      assert.ok(!armed.args.includes("--session-id"), "never a fresh or second conversation");
+      assert.ok(!armed.args.includes("attach"), "never a bare attach");
+      assert.equal(armed.claudeAttachRouting, undefined);
+      assert.equal(armed.env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE, undefined);
+    } finally {
+      await releaseLeases(armed);
+    }
+    assert.deepEqual(spies.calls, { inventory: [], version: [] }, "the wrapper's program is never inventoried or version-probed");
+    assert.deepEqual((await readdir(join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME))).sort(), [`${tamperedId}.json`],
+      "the persisted route state is neither read into a route nor rewritten");
+
+    // Negative guard: an eligible direct target with the same unusable or
+    // tampered durable route still fails closed, before any inventory.
+    for (const launchId of [missingId, tamperedId]) {
+      await assert.rejects(launcher("claude", { ...base, targetId: "external:op",
+        claudeAttachRouting: { stateRoot, slotId: "slot-912", launchId } }),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable");
+    }
+    assert.deepEqual(spies.calls.inventory, []);
+    // And without a persisted id, the direct target's inventory is consulted and
+    // its live job is never duplicated by an ordinary resume.
+    await assert.rejects(launcher("claude", { ...base, targetId: "external:op" }),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable");
+    assert.deepEqual(spies.calls.inventory, [await realpath(join(bin, "claude"))]);
+  });
+});
+
+/** Persist one opaque launch id with no stored route and one whose route bytes are tampered. */
+async function unusableLaunchIds(stateRoot: string): Promise<readonly string[]> {
+  const missingId = "e".repeat(32);
+  const tamperedId = "f".repeat(32);
+  await mkdir(join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME), { mode: 0o700 });
+  await writeFile(nativeClaudeAttachRoutePath(stateRoot, tamperedId)!, "{\"tampered\":true}\n", { mode: 0o600 });
+  return [missingId, tamperedId];
+}
+
+test("#912 a claude-named shell or JavaScript shim arms no route and resumes exactly despite an unusable launch id", linuxOnly, async () => {
+  await fixture(async (root, bin, workspace) => {
+    const stateRoot = await privateStateRoot(root);
+    const launchIds = await unusableLaunchIds(stateRoot);
+    // The POSIX shell shim is `bin/claude` itself; the JavaScript shim is the
+    // npm layout, a `claude` link to a `#!/usr/bin/env node` entry script.
+    const jsBin = join(root, "js-bin");
+    await mkdir(jsBin);
+    await fakeExecutable(join(bin, "claude"));
+    await writeFile(join(root, "cli.js"), "#!/usr/bin/env node\n// never invoked\n", { mode: 0o755 });
+    await symlink(join(root, "cli.js"), join(jsBin, "claude"));
+    for (const shimBin of [bin, jsBin]) {
+      const spies = probeSpies(workspace);
+      const launcher = createNativeCliLauncher(normalizeConfig({}), {
+        platform: "linux", claudeDaemonRestore: true, claudeDaemonInventory: spies.claudeDaemonInventory as never,
+        claudeVersionCommandRunner: spies.claudeVersionCommandRunner,
+      });
+      const plain = createNativeCliLauncher(normalizeConfig({}), { platform: "linux" });
+      const fresh = await launcher("claude", { workspace, env: { PATH: shimBin }, targetId: "claude",
+        nativeHook: { bootstrap: bootstrapFor("claude") },
+        nativeMcp: { bootstrap: continuityMcpBootstrap(), serverName: MCP_SERVER_NAME },
+        claudeAttachRouting: { stateRoot, slotId: "slot-912" },
+        claudeInboxCompatibility: true });
+      try {
+        assert.equal(fresh.nativeHook?.observation, "prepared", "the inbox gate reached its probe decision");
+        assert.deepEqual(fresh.claudeInboxCompatibility, { compatibility: "declined", reason: "version-unavailable" },
+          "the inbox request is declined without spawning the shim");
+        assert.equal(fresh.nativeMcp?.mcp, "prepared", "the ordinary MCP relay is still armed");
+        assert.equal(fresh.claudeAttachRouting, undefined, "a shim never arms a durable route");
+        assert.equal(fresh.env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE, undefined);
+        assert.ok(!fresh.args.includes("--session-id"));
+      } finally {
+        await releaseLeases(fresh);
+      }
+      const ordinary = await plain("claude", { workspace, env: { PATH: shimBin }, targetId: "claude", resumeConversationId: UUID });
+      assert.deepEqual(ordinary.args, ["--resume", UUID]);
+      for (const launchId of launchIds) {
+        const resumed = await launcher("claude", { workspace, env: { PATH: shimBin }, targetId: "claude", resumeConversationId: UUID,
+          claudeAttachRouting: { stateRoot, slotId: "slot-912", launchId } });
+        assert.equal(resumed.file, ordinary.file, "the same shim");
+        assert.deepEqual(resumed.args, ordinary.args, "exactly the ordinary --resume, never an attach or a fresh conversation");
+        assert.deepEqual(resumed.env, ordinary.env);
+        assert.equal(resumed.claudeAttachRouting, undefined);
+      }
+      assert.deepEqual(spies.calls, { inventory: [], version: [] }, "a shim is neither inventoried nor version-probed");
+    }
+    assert.deepEqual((await readdir(join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME))).sort(), [`${"f".repeat(32)}.json`],
+      "no route is published or rewritten");
+  });
+});
+
+test("#912 a no-prefix alias of the direct native Claude keeps route and inventory rules; an unrelated native program does not", linuxOnly, async () => {
+  await fixture(async (root, bin, workspace) => {
+    await nativeExecutable(join(bin, "claude"));
+    await symlink(join(bin, "claude"), join(bin, "work-claude"));
+    // A host-native program that is not what `claude` resolves to (the
+    // system shell's real image), configured without any program prefix.
+    await symlink(await realpath("/bin/sh"), join(bin, "other"));
+    const stateRoot = await privateStateRoot(root);
+    const launchIds = await unusableLaunchIds(stateRoot);
+    const config = configWith({
+      alias: { adapter: "claude-cli", command: join(bin, "work-claude"), args: ["--model", "opus"], review: {} },
+      other: { adapter: "claude-cli", command: join(bin, "other"), args: ["--model", "opus"], review: {} },
+    });
+    const spies = probeSpies(workspace);
+    const launcher = createNativeCliLauncher(config, {
+      platform: "linux", claudeDaemonRestore: true, claudeDaemonInventory: spies.claudeDaemonInventory as never,
+    });
+    const canonical = await realpath(process.execPath);
+    // The explicit alias selects Claude through its own link chain even though
+    // bare `claude` is not on PATH at all.
+    const armedRequest = (targetId: string): NativeCliLaunchRequest => ({
+      workspace, env: { PATH: workspace }, targetId,
+      nativeHook: { bootstrap: bootstrapFor("claude") },
+      nativeMcp: { bootstrap: continuityMcpBootstrap(), serverName: MCP_SERVER_NAME },
+      claudeAttachRouting: { stateRoot, slotId: "slot-912" },
+    });
+
+    const aliasFresh = await launcher("claude", armedRequest("external:alias"));
+    try {
+      assert.equal(aliasFresh.file, canonical);
+      assert.equal(aliasFresh.claudeAttachRouting?.attached, false, "the alias arms its durable route");
+      assert.ok(aliasFresh.env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE?.startsWith(join(stateRoot, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME)));
+    } finally {
+      await releaseLeases(aliasFresh);
+    }
+    const base = { workspace, env: { PATH: workspace }, resumeConversationId: UUID };
+    for (const launchId of launchIds) {
+      await assert.rejects(launcher("claude", { ...base, targetId: "external:alias",
+        claudeAttachRouting: { stateRoot, slotId: "slot-912", launchId } }),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable",
+      "a missing or tampered saved route on the alias still fails closed");
+    }
+    assert.deepEqual(spies.calls.inventory, []);
+    await assert.rejects(launcher("claude", { ...base, targetId: "external:alias" }),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "managed-route-unavailable",
+      "the alias's live job is never duplicated");
+    assert.deepEqual(spies.calls.inventory, [canonical], "the inventory receives the canonical executable");
+
+    // The unrelated native program: no route, no inventory, ordinary exact resume.
+    spies.calls.inventory.length = 0;
+    const otherFresh = await launcher("claude", armedRequest("external:other"));
+    try {
+      assert.equal(otherFresh.claudeAttachRouting, undefined);
+      assert.equal(otherFresh.env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE, undefined);
+    } finally {
+      await releaseLeases(otherFresh);
+    }
+    for (const launchId of launchIds) {
+      const resumed = await launcher("claude", { ...base, targetId: "external:other",
+        claudeAttachRouting: { stateRoot, slotId: "slot-912", launchId } });
+      assert.deepEqual(resumed.args, ["--model", "opus", "--resume", UUID]);
+      assert.equal(resumed.claudeAttachRouting, undefined);
+    }
+    assert.deepEqual(spies.calls.inventory, [], "an unrelated program is never inventoried with Claude's argv");
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Fresh launches are unchanged

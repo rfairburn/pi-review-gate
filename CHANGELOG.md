@@ -15,6 +15,99 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.381]
+
+### Fixed
+
+- **Hosted Claude in Agents view (Refs #911):** Pressing Left can move
+  a live conversation to a new Claude process and start new MCP relays. Review
+  Gate keeps the managed owner and its callback route across the continuation,
+  accepts replacement relays for the live launch, and does not replay calls of
+  uncertain outcome. A different conversation does not inherit that work.
+  Native Windows uses the same flow for the default direct Claude executable
+  with the managed lane active, and reads the protected route without a hook
+  helper process.
+- **Claude sidebar Resume and Retry (Refs #912):** Reopen the exact conversation
+  in its saved slot, including a live Claude job with a verifiable Review Gate
+  bridge on Linux, macOS, and native Windows. Closing the attached terminal
+  leaves the job running. The card uses
+  live provider status, and a failed restore keeps the slot available for Retry.
+- **Hosted Codex reconnect (Refs #911, #912):** Restore tools, status, and callback
+  access after the TUI proves it rejoined the same owned thread. Do not replay
+  anything of uncertain outcome. Callbacks stay blocked while that thread has a
+  provider approval pending. Reconnecting or starting another turn does not
+  clear an approval whose closure was not observed.
+- **Hosted Codex slow startup (Refs #911, #912):** When the host cannot answer
+  Codex's first tool listing in time, including when all broker connection
+  slots are temporarily full, the relay can answer from the launch's private
+  fixed tool list so Codex keeps the tool server. Calls still wait for the
+  authenticated host and run at most once. Watch is listed only with this
+  launch's verified callback receipt. Claude is unchanged.
+
+### Removed
+
+- **Windows Claude PowerShell supervisor (Refs #911, #912):** Native Windows
+  Claude now has one callback and continuation path: the ordinary terminal
+  launch with the row's protected managed route, whose authenticated session
+  start announces the exact daemon inbox that the host writes to once per
+  callback. The earlier PowerShell launch and callback supervisor and its hook
+  channel, control protocol, scripts, and dedicated tests are removed. In the
+  stock host every eligible Windows Claude launch already took the managed
+  route. A Windows row without that route, such as one started by a custom
+  launcher or before its sidebar slot existed, still starts normally with its
+  managed tools for its current conversation, but gets no callbacks, and an
+  Agents-view continuation does not inherit its managed work. The trusted
+  executable and permission checks, the System32 Windows PowerShell 5.1
+  version check, and the continuation transcript reader are unchanged. The
+  Windows version receipt no longer carries the checked executable's identity;
+  the probe still checks it.
+
+### Verification
+
+- **Native Windows Codex (Refs #911, #912):** Live Codex 0.173.0 kept the same
+  thread and MCP relay with the first broker response held and with all broker
+  slots occupied. In each case no call dispatched before readiness and one
+  authorized call dispatched afterward. A captured callback sender refused
+  delivery during a provider approval, before the approved tool call. A separate
+  live reconnect recovered the exact thread and workspace. This does not qualify
+  Windows Claude daemon bridging or macOS runtime behavior.
+- **Windows Codex MCP regressions (Refs #911):** Windows CI covers the protected
+  startup catalog while first readiness is delayed or all 16 named-pipe slots
+  are occupied. It also verifies that bad credentials, invalid protocol, and
+  a withdrawn catalog do not authorize a tool call.
+- **Native test fixtures (Refs #911, #912):** Keep mock Codex lanes alive for
+  their existing request deadlines, and wait for the last resume-anchor frame
+  before tearing down the relay fixture. The Darwin reproof fixture checks the
+  required path suffix even if parallel tests change an ancestor. The native
+  Windows route-store and relay fixtures check a disposable state root with
+  the real storage policy before selecting a test parent. The serialized
+  route-store suite gets a 15-minute file cap inside its existing CI step cap.
+- **Native Windows Claude (Refs #911, #912):** The real sidebar with Claude Code
+  2.1.337 adopted the exact Agents-view successor, sent one callback to it and
+  received one reply, reattached to the same daemon after restart, and left the
+  daemon alive on Quit. After a deliberate stop, Retry reopened the same UUID in
+  the same slot following an injected pre-launch refusal, without replay. This
+  qualifies the targeted flow, not the full suite or package smoke test.
+- **Windows Claude continuation transcript reader (Refs #911):** On native
+  Windows the Claude continuation check now reads the original transcript only
+  through one native file handle. That handle must be an ordinary local file at
+  exactly the requested path, with no junction, link, alias, or substitute name.
+  It is refused while another process has the file open for writing.
+  A new Windows CI step covers this with synthetic transcripts: the canonical
+  path is accepted, and junction, hard-link, replaced-file, open-writer,
+  non-canonical path, and unavailable-helper cases are refused. The managed
+  Windows path can read the bound transcript on fork if it missed the initial
+  file pin, but does not discard a pin that it already has. Linux and macOS are
+  unchanged.
+- **Windows Claude coverage (Refs #911, #912):** Test the ordinary fresh launch,
+  exact saved-slot Attach/Resume, protected route storage and relay reads, and
+  one-write callback transport. Unused suspended-launch, held-attach, and
+  pipe-peer witness prototypes and their dedicated fixtures do not ship.
+- **Cold Claude relay startup (Refs #911):** Share workspace validation without
+  loading the host roster ownership probe in one-shot relays. The route and
+  roster validation rules and provider hook deadlines remain unchanged. The
+  Windows rearm fixture keeps the system environment that Node needs to start.
+
 ## [0.1.0-dev.380]
 
 ### Compatibility

@@ -256,7 +256,11 @@ jobs:
           PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"
         run: node --test dist-test/tests/session-host-launcher-windows-acceptance.test.js
       - name: Real Windows native MCP broker-to-relay bootstrap acceptance
-        timeout-minutes: 8
+        # The original relay case plus the #911 Codex startup catalog and
+        # continuity capacity cases. Each case runs many production DACL
+        # proofs (one bounded system PowerShell helper each) and has its own
+        # 5-minute test timeout.
+        timeout-minutes: 15
         run: node --test dist-test/tests/session-host-native-mcp-windows-relay.test.js
       - name: Native automatic review lane (named-pipe relay, Codex shim, coordinator)
         # The opt-in review lane and private tool-evidence route for hosted
@@ -285,13 +289,6 @@ jobs:
         # genuine-Claude leg keeps its double opt-in skip: neither opt-in is set.
         timeout-minutes: 8
         run: node --test dist-test/tests/session-host-windows-copier.test.js dist-test/tests/session-host-native-claude-windows-inbox-ownership-probe.test.js
-      - name: Native Claude hook forwarder named-pipe round trip
-        # Issue 805: the hook client must stay connected after its record until
-        # the supervisor closes the pipe, or the supervisor's liveness guard
-        # silently refuses the callback. The file's other cases use portable
-        # fakes and also run here; its Unix-socket case skips on Windows.
-        timeout-minutes: 5
-        run: node --test dist-test/tests/native-windows-claude-hook-forwarder.test.js
       - name: Claude transcript replacement regressions
         timeout-minutes: 5
         run: >-
@@ -300,6 +297,48 @@ jobs:
           --test-name-pattern="^lost transcript settlement coverage withdraws an exact census a later census restores$"
           --test-name-pattern="^title: a file replaced or truncated behind an in-flight hydration read publishes nothing$"
           dist-test/tests/session-host-native-claude-acquisition.test.js
+      - name: Native Claude continuation transcript handle reader
+        # #911 Windows slice: the exact native-handle reader behind the Claude
+        # continuation witness, against synthetic transcripts only (no
+        # provider, account, or credential). Each native case runs the trusted
+        # System32 Windows PowerShell 5.1 helper with its own hard deadline.
+        timeout-minutes: 8
+        run: node --test dist-test/tests/session-host-native-windows-claude-transcript-reader.test.js
+      - name: Windows Claude successor requires the managed route
+        # Exercise the real transcript-reader integration and the route-less refusal.
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=1
+          --test-name-pattern="^#911 Windows, real reader: a startup whose proof never answered adopts the late exact record unpinned$|^#911/#912 Windows: a row without the managed route never transfers its owner, even to an exactly recorded fork$"
+          dist-test/tests/session-host-native-mcp-lane-instances.test.js
+      - name: Managed Windows Claude inbox binding and local named-pipe delivery
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=1
+          dist-test/tests/claude-daemon-inbox-pipe-send.test.js
+          dist-test/tests/session-host-native-windows-claude-managed-callback.test.js
+      - name: Native Windows Claude private route storage
+        # #912: native NTFS proofs against the real permission policy. Each
+        # case owns its fixture; no provider or signed-in account is needed.
+        # The CLI timeout applies to the whole file. Hosted Node 22 passed
+        # the first 15 cases but hit ten minutes during the final case.
+        timeout-minutes: 20
+        run: node --test --test-concurrency=1 --test-timeout=900000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
+      - name: Managed Windows Claude launch and saved-slot routing
+        # The ordinary fresh route and exact saved-slot Attach/Resume use
+        # synthetic launcher seams. No installed or signed-in provider is used.
+        timeout-minutes: 5
+        run: >-
+          node --test --test-concurrency=1
+          dist-test/tests/session-host-native-cli-windows-attach-route-launch.test.js
+          dist-test/tests/session-host-native-claude-attach-route-windows-daemon-inbox.test.js
+      - name: Windows Claude relays read exact protected routes
+        # Owned NTFS and local pipe fixtures, not a signed-in provider run.
+        timeout-minutes: 20
+        run: >-
+          node --test --test-concurrency=1 --test-timeout=300000
+          dist-test/tests/session-host-native-claude-attach-route-windows-relay.test.js
+          dist-test/tests/session-host-native-claude-attach-route-windows-relay-windows-native.test.js
       - name: Trusted PowerShell console-attachment probe (opt-in, fail-closed)
         # Real ConPTY plus trusted PowerShell console attachment; the opt-in
         # makes a missing prerequisite a hard failure instead of a skip.

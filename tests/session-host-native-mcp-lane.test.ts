@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import test, { afterEach } from "node:test";
+import test, { afterEach, type TestContext } from "node:test";
 
 import {
   __test as brokerTest,
@@ -34,17 +34,28 @@ import {
   encodeNativeMcpBootstrap,
   encodeNativeMcpClientFrame,
   encodeNativeMcpHello,
+  encodeNativeMcpStartupCatalog,
   type NativeMcpBootstrap,
 } from "../src/session-host/native-mcp-protocol";
+import type { NativeClaudeAttachRoute } from "../src/session-host/native-claude-attach-routing-store";
 import {
+  CLAUDE_ATTACH_ROUTE_ARG,
+  NATIVE_MCP_BOOTSTRAP_FILE_NAME,
   NATIVE_MCP_RELAY_BOOTSTRAP_FLAG,
+  NATIVE_MCP_STARTUP_CATALOG_FILE_NAME,
   flushNativeMcpOutput,
   isProtectedNativeMcpSocketPath,
   openNativeMcpBrokerLane,
   type NativeMcpPathStats,
   readNativeMcpBootstrapFile,
+  readNativeMcpStartupCatalogFile,
   runNativeMcpRelay,
+  selectNativeMcpRelayCredentialArgv,
   type NativeMcpBrokerLane,
+  type NativeMcpLaneOpenResult,
+  NativeMcpRecoveringLane,
+  type NativeMcpRecoveryTimings,
+  type NativeMcpRelayLane,
   type NativeMcpRelayOutcome,
 } from "../src/session-host/native-mcp-relay";
 import {
@@ -70,6 +81,10 @@ const INSTANCE_PI = "11111111-1111-4111-8111-111111111111";
 const WINDOWS_PIPE_ADDRESS = /^\\\\\.\\pipe\\prg-st-[0-9a-f]{32}$/;
 /** Cases that need a usable private bootstrap: the reader refuses every Windows bootstrap by design. */
 const posixBootstrap = { skip: process.platform === "win32" ? "Private bootstrap requires POSIX ownership checks" : false };
+// A marked launch's endpoint is this host's own broker endpoint, so the route
+// round trip runs where that endpoint is a Windows named pipe. The closed argv
+// rule and both refusal branches are proven portably, without a broker.
+const WINDOWS_ONLY = { skip: process.platform === "win32" ? false : "The route's broker endpoint is this host's own, and the marked launch names a Windows pipe" };
 
 // The worker root is longer than a Unix socket address allows. Keep every
 // socket inode under the root and express only the bind/connect address
@@ -1050,16 +1065,23 @@ class StdioClient {
 
 interface StartedRelay {
   outcome: Promise<NativeMcpRelayOutcome>;
-  started: Promise<{ session: NativeMcpStdioSession; lane: NativeMcpBrokerLane }>;
+  started: Promise<{ session: NativeMcpStdioSession; lane: NativeMcpRelayLane }>;
 }
 
-function startRelay(file: string, client: StdioClient, env: NodeJS.ProcessEnv = {}): StartedRelay {
-  const started = deferred<{ session: NativeMcpStdioSession; lane: NativeMcpBrokerLane }>();
+interface RelaySeams {
+  readonly connect?: (socketPath: string) => net.Socket;
+  readonly recovery?: NativeMcpRecoveryTimings;
+}
+
+function startRelay(file: string, client: StdioClient, env: NodeJS.ProcessEnv = {}, seams: RelaySeams = {}): StartedRelay {
+  const started = deferred<{ session: NativeMcpStdioSession; lane: NativeMcpRelayLane }>();
   const outcome = runNativeMcpRelay({
     argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, file],
     env,
     input: client.input,
     output: client.output,
+    connect: seams.connect,
+    recovery: seams.recovery,
     onStarted: (session, lane) => started.resolve({ session, lane }),
   });
   void outcome.then((value) => { if (value.status !== "ended") started.reject(new Error(value.status)); });
@@ -1212,6 +1234,166 @@ test("the relay fails closed on worker roles, bad argv, invalid or stale bootstr
   // The disposed broker's socket no longer exists: refused before any connect.
   assert.deepEqual(await run([NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, gone]), { status: "unprotected" });
   assert.equal(endpoint.calls.length + endpoint.listCalls.length, 0);
+});
+
+/**
+ * #912: a hosted Windows Claude launch carries its credential POINTER in the
+ * argv the provider reproduces verbatim, and it stages no bootstrap file at all.
+ * These cases pin both halves of that contract on the MCP lane: the closed argv
+ * rule (nothing else is accepted, and a marker that could name two things is
+ * refused rather than guessed), and the fact that the pointer really is a
+ * credential source — the relay authenticates from the route read it names.
+ */
+test("#912 the MCP lane takes exactly one closed credential channel, and a broken locator is usage", async () => {
+  const seed = `C:\\state\\native-claude-attach-route\\${"a".repeat(32)}.seed.json`;
+  const pair = [CLAUDE_ATTACH_ROUTE_ARG, seed];
+  const bootstrapPair = [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, "B:\\launch\\native-mcp-bootstrap.json"];
+
+  // The two accepted channels, read apart from the environment.
+  assert.deepEqual(selectNativeMcpRelayCredentialArgv(pair), { kind: "route", seedPath: seed });
+  assert.deepEqual(selectNativeMcpRelayCredentialArgv(bootstrapPair),
+    { kind: "bootstrap", bootstrapFile: "B:\\launch\\native-mcp-bootstrap.json" });
+  // Every other shape: a missing operand, a repeated or extra token, both
+  // channels in one invocation, an unrelated flag, or nothing at all.
+  for (const broken of [
+    [], [CLAUDE_ATTACH_ROUTE_ARG], [CLAUDE_ATTACH_ROUTE_ARG, seed, "extra"], [...pair, ...pair],
+    [...pair, ...bootstrapPair], [...bootstrapPair, ...pair], ["--claude-attach-routes", seed],
+    [CLAUDE_ATTACH_ROUTE_ARG, ""], [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG],
+    // A route marker shoved into the bootstrap operand slot names no file. Both
+    // spellings are refused where they appear, rather than carried onward as a
+    // plausible filename.
+    [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, CLAUDE_ATTACH_ROUTE_ARG],
+    [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, `${CLAUDE_ATTACH_ROUTE_ARG}=${seed}`],
+  ]) {
+    assert.deepEqual(selectNativeMcpRelayCredentialArgv(broken), { kind: "usage" }, JSON.stringify(broken));
+  }
+
+  // The relay answers the same closed refusal, and does it before any filesystem
+  // or broker effect: a marked launch with a broken pointer dials nothing.
+  const run = (argv: string[], env: NodeJS.ProcessEnv = {}, platform?: NodeJS.Platform): Promise<NativeMcpRelayOutcome> =>
+    runNativeMcpRelay({ argv, env, platform, input: new PassThrough(), output: new PassThrough() });
+  for (const broken of [[CLAUDE_ATTACH_ROUTE_ARG], [...pair, "extra"], [...pair, ...pair], [CLAUDE_ATTACH_ROUTE_ARG, ""]]) {
+    assert.deepEqual(await run(broken, {}, "win32"), { status: "usage" }, JSON.stringify(broken));
+  }
+  // The channel is Windows-only and carries the store's own seed spelling, so a
+  // pointer that could not have come from this host's Windows store is refused
+  // here rather than carried to the seed reader. The platform is an option, so
+  // both branches are proven on every runner.
+  assert.deepEqual(await run([CLAUDE_ATTACH_ROUTE_ARG, "C:\\Users\\op\\native-mcp-bootstrap.json"], {}, "win32"),
+    { status: "usage" }, "a Windows path that is not the store's seed is refused");
+  assert.deepEqual(await run([CLAUDE_ATTACH_ROUTE_ARG, "C:\\state\\native-claude-attach-route\\0123456789abcdef0123456789abcdef.json"], {}, "win32"),
+    { status: "usage" }, "the route sibling is refused");
+  assert.deepEqual(await run(pair, {}, "linux"), { status: "usage" }, "a POSIX launch is not this channel");
+  assert.deepEqual(await run([CLAUDE_ATTACH_ROUTE_ARG, "/home/u/state/native-claude-attach-route/0123456789abcdef0123456789abcdef.seed.json"], {}, "win32"),
+    { status: "usage" }, "a POSIX pointer is refused");
+  // Two pointers for one launch is a conflict, never a precedence or a merge. The
+  // bootstrap-file pair beside the environment marker stays the existing route
+  // mode (that launch has a bootstrap file by construction); only the argv
+  // locator duplicates the channel, because it names a route of its own.
+  assert.deepEqual(await run(pair, { PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE: seed }, "win32"), { status: "usage" });
+  // A misplaced marker is the same hazard in its sharpest form: the bootstrap
+  // lane's legacy environment route deliberately skips bootstrap-file
+  // validation, so a marker left standing as a filename would let this
+  // ambiguous invocation consume a route the host never staged for it. The
+  // invocation is refused, and no credential source is read at all.
+  for (const marker of [CLAUDE_ATTACH_ROUTE_ARG, `${CLAUDE_ATTACH_ROUTE_ARG}=${seed}`]) {
+    const input = new PassThrough();
+    input.end();
+    let reads = 0;
+    const result = await runNativeMcpRelay({
+      argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, marker],
+      env: { PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE: seed },
+      platform: "win32",
+      input,
+      output: new PassThrough(),
+      readClaudeAttachRoute: async () => { reads += 1; return undefined; },
+    });
+    assert.deepEqual(result, { status: "usage" }, JSON.stringify(marker));
+    assert.equal(reads, 0, "a misplaced marker must not select the environment route");
+  }
+});
+
+test("#912 a marked MCP launch authenticates from its route read and reads no credential file", WINDOWS_ONLY, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint);
+  const seed = `C:\\state\\native-claude-attach-route\\${"b".repeat(32)}.seed.json`;
+  const route: NativeClaudeAttachRoute = {
+    version: 1,
+    launchId: "b".repeat(32),
+    revision: 1,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    launchSecretSha256: "c".repeat(64),
+    workspace: "/work/project",
+    slotId: "slot-1",
+    providerConversationId: "0f8fad5b-d9cb-469f-a165-70867728950e",
+    ownerConversationId: "0f8fad5b-d9cb-469f-a165-70867728950e",
+    mcpBootstrap: registration.bootstrap,
+    statusBootstrap: {
+      version: 1, socketPath: registration.bootstrap.socketPath, generation: registration.bootstrap.generation,
+      instanceId: registration.bootstrap.instanceId, backend: "claude", token: "d".repeat(64),
+    },
+  };
+  const readAttempts: string[] = [];
+  const client = new StdioClient();
+  const outcome = runNativeMcpRelay({
+    argv: [CLAUDE_ATTACH_ROUTE_ARG, seed],
+    env: {},
+    platform: "win32",
+    input: client.input,
+    output: client.output,
+    readClaudeAttachRoute: async (seedPath) => {
+      readAttempts.push(seedPath);
+      return route;
+    },
+  });
+  void outcome.then((value) => { if (value.status !== "ended") throw new Error(value.status); });
+
+  const init = await client.initialize();
+  assert.equal(init.result.serverInfo.name, "pi-review-gate", "the route's own bootstrap authenticated the lane");
+  assert.deepEqual(readAttempts, [seed], "the locator is read exactly as the host wrote it");
+  client.send({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.deepEqual((await client.response(1)).result, { tools: TOOLS });
+  assert.equal(endpoint.listCalls.length, 1);
+
+  client.input.end();
+  await outcome;
+  registration.release();
+  await broker.dispose();
+});
+
+test("#912 a marked MCP launch whose route cannot be read dials nothing and forwards no tool call", WINDOWS_ONLY, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint);
+  const seed = `C:\\state\\native-claude-attach-route\\${"e".repeat(32)}.seed.json`;
+  const client = new StdioClient();
+  const outcome = runNativeMcpRelay({
+    argv: [CLAUDE_ATTACH_ROUTE_ARG, seed],
+    env: {},
+    platform: "win32",
+    input: client.input,
+    output: client.output,
+    // The store's own answer for a seed that is absent, expired, or unreadable.
+    readClaudeAttachRoute: async () => undefined,
+  });
+  void registration;
+  client.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "c", version: "1" } } });
+  client.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "SubtasksInspect", arguments: { id: "x" } } });
+  // The tool call is never answered: no credential, no lane, no forward.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(endpoint.calls.length + endpoint.listCalls.length, 0, "an unreadable route authenticates nothing");
+  // The stdio session answers `initialize` from its own descriptors; the tool
+  // call is what needs a broker, and it is never answered without a credential.
+  assert.equal(client.frames.some((frame) => frame.id === 1), false, "the relay answers no tool call it cannot authenticate");
+  client.input.end();
+  const settled = await Promise.race([
+    outcome.then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000)),
+  ]);
+  assert.ok(settled, "closing the client's stdin ends a relay that never authenticated");
+  await broker.dispose();
 });
 
 test("the socket-path walk trusts only paths no other local user can replace", () => {
@@ -1717,4 +1899,1573 @@ test("#682: the Claude tool-use key is Claude-only — a Codex relay never forwa
   await waitFor(() => raw.closed, "the Codex lane closes on the extra field");
   assert.equal(endpoint.calls.length, 0, "the endpoint is never reached");
   assert.equal(raw.response(1), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// #911: opted-in Claude continuity — repeat bootstrap reads, concurrent and
+// later relays, and broker-leg recovery without replay.
+
+const INSTANCE_C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+/** Short recovery timings so recovery is observable inside a focused test. */
+const FAST_RECOVERY: NativeMcpRecoveryTimings = { initialDelayMs: 20, maxDelayMs: 80, maxConsecutiveFailures: 4, sendWaitMs: 2000 };
+
+/** Records every broker socket a relay dials, so a test can sever one leg. */
+function recordingConnect(): { readonly connect: (address: string) => net.Socket; readonly opened: net.Socket[] } {
+  const opened: net.Socket[] = [];
+  return {
+    opened,
+    connect: (address) => {
+      const socket = net.createConnection({ path: address });
+      opened.push(socket);
+      sockets.add(socket);
+      return socket;
+    },
+  };
+}
+
+function continuityBootstrapSample(): NativeMcpBootstrap {
+  return {
+    version: 1,
+    type: "native_mcp_bootstrap",
+    socketPath: "/tmp/prg-st-x/s.sock",
+    generation: "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
+    instanceId: INSTANCE_A,
+    backend: "claude",
+    token: "a".repeat(64),
+  };
+}
+
+test("#911: the continuity field is canonical, last, Claude-only, and absent from every legacy record", () => {
+  const legacy = continuityBootstrapSample();
+  const legacyEncoded = encodeNativeMcpBootstrap(legacy);
+  assert.equal(legacyEncoded.includes("claudeContinuity"), false, "a legacy record keeps its exact bytes");
+  const continuity: NativeMcpBootstrap = { ...legacy, claudeContinuity: true };
+  const encoded = encodeNativeMcpBootstrap(continuity);
+  assert.equal(encoded, `${legacyEncoded.slice(0, -2)},"claudeContinuity":true}\n`, "the optional key is canonical and last");
+  assert.deepEqual(decodeNativeMcpBootstrap(encoded), continuity);
+  assert.equal(encodeNativeMcpHello(continuity), encodeNativeMcpHello(legacy), "the hello is unchanged");
+
+  const parsed = JSON.parse(encoded);
+  const { claudeContinuity: _flag, ...withoutFlag } = parsed;
+  const variants = [
+    JSON.stringify({ ...withoutFlag, claudeContinuity: false }) + "\n",
+    JSON.stringify({ ...withoutFlag, claudeContinuity: "true" }) + "\n",
+    JSON.stringify({ ...withoutFlag, claudeContinuity: 1 }) + "\n",
+    JSON.stringify({ ...withoutFlag, claudeContinuity: null }) + "\n",
+    JSON.stringify({ claudeContinuity: true, ...withoutFlag }) + "\n", // reordered
+    JSON.stringify({ ...withoutFlag, backend: "codex", claudeContinuity: true }) + "\n", // Codex never carries it
+  ];
+  for (const variant of variants) assert.equal(decodeNativeMcpBootstrap(variant), undefined, variant);
+  assert.throws(() => encodeNativeMcpBootstrap({ ...legacy, backend: "codex", claudeContinuity: true }), TypeError);
+});
+
+test("#911: continuity is an explicit Claude-only registration option; absence keeps the legacy bootstrap", async () => {
+  const broker = await makeBroker();
+  const legacy = broker.registerNativeMcpSource(INSTANCE_A, "claude", new RecordingEndpoint());
+  assert.equal("claudeContinuity" in legacy.bootstrap, false);
+  const codex = broker.registerNativeMcpSource(INSTANCE_B, "codex", new RecordingEndpoint(), {});
+  assert.equal("claudeContinuity" in codex.bootstrap, false);
+  assert.throws(() => broker.registerNativeMcpSource(INSTANCE_C, "codex", new RecordingEndpoint(), { claudeContinuity: true }),
+    /only for a claude source/);
+  for (const malformed of [{ claudeContinuity: false }, { claudeContinuity: "true" }, null, [], 1]) {
+    assert.throws(() => broker.registerNativeMcpSource(INSTANCE_C, "claude", new RecordingEndpoint(), malformed as never),
+      /options are malformed/, JSON.stringify(malformed));
+  }
+  assert.equal(laneCounts(broker).sources, 2, "a refused registration leaves no record");
+  const opted = broker.registerNativeMcpSource(INSTANCE_C, "claude", new RecordingEndpoint(), { claudeContinuity: true });
+  assert.equal(opted.bootstrap.claudeContinuity, true);
+  assert.deepEqual(decodeNativeMcpBootstrap(encodeNativeMcpBootstrap(opted.bootstrap)), opted.bootstrap);
+});
+
+test("#911: a continuity lane admits concurrent and later relays within its bound, evicts no live one, and release ends all", async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint, { claudeContinuity: true });
+  const { bootstrap } = registration;
+  const limit = brokerTest.nativeMcpClaudeContinuityConnectionLimit;
+  assert.ok(limit >= 3, "at least the three concurrent relays a real Agents view started");
+  assert.equal(registration.liveConnection?.(), undefined);
+
+  const first = await authenticate(bootstrap);
+  endpoint.hold = true;
+  first.request(1, "call", "SubtasksStart");
+  await waitFor(() => endpoint.calls.length === 1, "first call delivered");
+  const others: RawClient[] = [];
+  for (let index = 1; index < limit; index += 1) others.push(await authenticate(bootstrap));
+  assert.equal(laneCounts(broker).activeConnections, limit);
+  // At the bound only an EXACTLY authenticated hello learns the refusal is temporary.
+  const saturated = await rawConnect(broker.socketPath);
+  saturated.write(encodeNativeMcpHello(bootstrap));
+  await waitFor(() => saturated.closed, "a hello beyond the concurrent bound is closed");
+  assert.deepEqual(saturated.frames, [{ version: 1, type: "native_mcp_capacity" }], "one capacity frame, never ready");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { token: "c".repeat(64) }), "wrong token at the bound");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { generation: "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f" }), "stale generation at the bound");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { backend: "codex" }), "backend mismatch at the bound");
+  assert.equal(laneCounts(broker).activeConnections, limit, "a capacity refusal is never admitted");
+  assert.equal(first.closed, false, "the incumbent is never evicted");
+  assert.equal(endpoint.calls[0]!.signal.aborted, false, "nor is its in-flight work disturbed");
+  for (const other of others) assert.equal(other.closed, false);
+
+  // Each connection is its own correlation space; closing one is exact.
+  others[0]!.request(1, "call", "SubtasksInspect");
+  await waitFor(() => endpoint.calls.length === 2, "second connection's call delivered");
+  others[0]!.socket.destroy();
+  await waitFor(() => endpoint.calls[1]!.signal.aborted, "the closed connection's call is aborted");
+  assert.equal(endpoint.calls[0]!.signal.aborted, false, "another connection's call is untouched");
+  await waitFor(() => laneCounts(broker).activeConnections === limit - 1, "slot freed");
+
+  // No lifetime budget: far more later connections than the bound are admitted one at a time.
+  for (let cycle = 0; cycle < limit * 3; cycle += 1) {
+    const later = await authenticate(bootstrap);
+    later.request(1, "list");
+    await waitFor(() => later.response(1) !== undefined, `later connection ${cycle} answered`);
+    later.socket.destroy();
+    await waitFor(() => laneCounts(broker).activeConnections === limit - 1, `later connection ${cycle} closed`);
+  }
+  assert.equal(endpoint.listCalls.length, limit * 3);
+  assert.equal(typeof registration.liveConnection?.(), "object");
+
+  endpoint.held[0]!.resolve({ content: [{ type: "text", text: "done" }] });
+  await waitFor(() => first.response(1) !== undefined, "the incumbent's answer arrives on its own connection");
+  assert.deepEqual(first.response(1)!.result, { content: [{ type: "text", text: "done" }] });
+
+  // Free slots never weaken authentication.
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { token: "b".repeat(64) }), "wrong token");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { generation: "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f" }), "stale generation");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { backend: "codex" }), "backend mismatch");
+
+  registration.release();
+  await waitFor(() => first.closed && others.slice(1).every((other) => other.closed), "release closes every connection");
+  await expectRefused(broker.socketPath, encodeNativeMcpHello(bootstrap), "hello after release");
+  assert.equal(registration.liveConnection?.(), undefined);
+  assert.equal(laneCounts(broker).activeConnections, 0);
+  endpoint.held[1]!.resolve({ content: [{ type: "text", text: "late" }] });
+  await settle();
+  assert.equal(endpoint.calls.length, 2, "nothing replayed");
+});
+
+test("#911: concurrent and later relays share one continuity bootstrap; stale ones serve nothing and legacy stays one-shot", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint, { claudeContinuity: true });
+  const file = writeBootstrapFile(registration.bootstrap);
+  for (let read = 0; read < 3; read += 1) {
+    assert.deepEqual(readNativeMcpBootstrapFile(file), { ok: true, bootstrap: registration.bootstrap }, `repeat read ${read + 1}`);
+  }
+  assert.equal(fs.existsSync(file), true, "a continuity bootstrap is never consumed");
+
+  const clients = [new StdioClient(), new StdioClient(), new StdioClient()];
+  const relays = clients.map((client) => startRelay(file, client, {}, { recovery: FAST_RECOVERY }));
+  const started = await Promise.all(relays.map((relay) => relay.started));
+  for (const { lane } of started) assert.ok(lane instanceof NativeMcpRecoveringLane);
+  for (const [index, client] of clients.entries()) {
+    await client.initialize();
+    client.send({
+      jsonrpc: "2.0", id: "call", method: "tools/call",
+      params: { name: "SubtasksStart", arguments: {}, _meta: { "claudecode/toolUseId": `toolu_0${index}` } },
+    });
+    assert.deepEqual((await client.response("call")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+  }
+  assert.deepEqual(endpoint.calls.map((call) => call.toolUseId), ["toolu_00", "toolu_01", "toolu_02"]);
+  assert.equal(laneCounts(broker).activeConnections, 3);
+
+  // A later relay neither disturbs a call held on the first nor is refused.
+  endpoint.hold = true;
+  clients[0]!.send({ jsonrpc: "2.0", id: "held", method: "tools/call", params: { name: "SubtasksStart" } });
+  await waitFor(() => endpoint.calls.length === 4, "held call delivered");
+  const later = new StdioClient();
+  const laterRelay = startRelay(file, later, {}, { recovery: FAST_RECOVERY });
+  await laterRelay.started;
+  await later.initialize();
+  later.send({ jsonrpc: "2.0", id: "list", method: "tools/list" });
+  assert.deepEqual((await later.response("list")).result, { tools: TOOLS });
+  assert.equal(endpoint.calls[3]!.signal.aborted, false);
+  endpoint.held[0]!.resolve({ content: [{ type: "text", text: "held done" }] });
+  assert.deepEqual((await clients[0]!.response("held")).result, { content: [{ type: "text", text: "held done" }], isError: false });
+
+  for (const client of [...clients, later]) client.input.end();
+  for (const relay of [...relays, laterRelay]) {
+    assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  }
+  await waitFor(() => laneCounts(broker).activeConnections === 0, "every relay lane closed");
+  assert.equal(fs.existsSync(file), true, "the owner's cleanup, not a relay, removes the bootstrap");
+
+  // Released: the file is still private and readable, but the broker refuses
+  // every hello. That silent refusal is not a positive release indicator, so
+  // the relay keeps its stdio server alive, yet nothing ever reaches the owner.
+  registration.release();
+  const callsBefore = endpoint.calls.length;
+  const staleClient = new StdioClient();
+  const staleRelay = startRelay(file, staleClient, {}, { recovery: { ...FAST_RECOVERY, maxConsecutiveFailures: 2 } });
+  const { lane: staleLane } = await staleRelay.started;
+  await staleClient.initialize();
+  await waitFor(() => (staleLane as NativeMcpRecoveringLane).dormant, "the released relay's first burst is exhausted");
+  staleClient.send({ jsonrpc: "2.0", id: "stale", method: "tools/call", params: { name: "SubtasksStart" } });
+  assert.match((await staleClient.response("stale")).result.content[0].text, /not sent and nothing ran/);
+  assert.equal(endpoint.calls.length, callsBefore, "a released continuity bootstrap is stale");
+  staleClient.input.end();
+  assert.deepEqual(await staleRelay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+
+  // A legacy Claude bootstrap keeps its one-shot consumption.
+  const legacy = broker.registerNativeMcpSource(INSTANCE_B, "claude", new RecordingEndpoint());
+  const legacyFile = writeBootstrapFile(legacy.bootstrap);
+  assert.deepEqual(readNativeMcpBootstrapFile(legacyFile), { ok: true, bootstrap: legacy.bootstrap });
+  assert.equal(fs.existsSync(legacyFile), false);
+  assert.deepEqual(readNativeMcpBootstrapFile(legacyFile), { ok: false, reason: "file_invalid" });
+});
+
+test("#911: a lost broker leg is re-established; the possibly-sent call is never replayed and the next call succeeds", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint, { claudeContinuity: true });
+  const dial = recordingConnect();
+  const client = new StdioClient();
+  const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, { connect: dial.connect, recovery: FAST_RECOVERY });
+  const { lane } = await relay.started;
+  assert.ok(lane instanceof NativeMcpRecoveringLane);
+  await client.initialize();
+  await waitFor(() => lane.connected, "the first leg is authenticated");
+
+  endpoint.hold = true;
+  client.send({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "SubtasksStart", arguments: {}, _meta: { "claudecode/toolUseId": "toolu_01LOST" } },
+  });
+  await waitFor(() => endpoint.calls.length === 1, "delivered");
+  dial.opened[0]!.destroy();
+  const lost = await client.response(1);
+  assert.equal(lost.error.code, NATIVE_MCP_ERROR.internalError);
+  assert.match(lost.error.message, /not retried and its effects are unknown/);
+  await waitFor(() => endpoint.calls[0]!.signal.aborted, "the broker aborted the lost connection's work");
+  await waitFor(() => lane.recoveries === 1 && lane.connected, "a fresh connection under the same registration");
+  assert.equal(dial.opened.length, 2);
+
+  endpoint.hold = false;
+  client.send({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "SubtasksStart", arguments: {}, _meta: { "claudecode/toolUseId": "toolu_01NEXT" } },
+  });
+  assert.deepEqual((await client.response(2)).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+  assert.deepEqual(endpoint.calls.map((call) => call.toolUseId), ["toolu_01LOST", "toolu_01NEXT"], "the lost call was never replayed");
+  assert.equal(laneCounts(broker).activeConnections, 1, "the old connection is gone, not lingering");
+
+  endpoint.held[0]!.resolve({ content: [{ type: "text", text: "late" }] });
+  await settle();
+  assert.equal(client.frames.filter((frame) => frame.id === 1).length, 1, "a late owner result never reaches the client");
+
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  await waitFor(() => laneCounts(broker).activeConnections === 0, "lane closed with the session");
+});
+
+test("#911: stdio requests arriving while the leg is down await recovery, only for a bounded time", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint, { claudeContinuity: true });
+  const file = writeBootstrapFile(registration.bootstrap);
+
+  // Awaited: a request sent while disconnected is sent once on the replacement.
+  {
+    const dial = recordingConnect();
+    const client = new StdioClient();
+    const relay = startRelay(file, client, {}, { connect: dial.connect, recovery: { ...FAST_RECOVERY, initialDelayMs: 250 } });
+    const { lane } = await relay.started;
+    const recovering = lane as NativeMcpRecoveringLane;
+    await client.initialize();
+    await waitFor(() => recovering.connected, "the first leg is authenticated");
+    dial.opened[0]!.destroy();
+    await waitFor(() => !recovering.connected, "leg observed down");
+    client.send({ jsonrpc: "2.0", id: "list", method: "tools/list" });
+    client.send({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: "SubtasksStart" } });
+    await waitFor(() => recovering.pendingCount === 2, "both requests wait for the replacement");
+    assert.equal(endpoint.calls.length + endpoint.listCalls.length, 0, "nothing is sent while no connection is up");
+    assert.deepEqual((await client.response("list")).result, { tools: TOOLS });
+    assert.deepEqual((await client.response("call")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+    assert.equal(recovering.recoveries, 1);
+    assert.equal(endpoint.calls.length, 1);
+    assert.equal(endpoint.listCalls.length, 1);
+    client.input.end();
+    await relay.outcome;
+  }
+
+  // Bounded: when the replacement is not ready in time the request is "not sent".
+  {
+    const dial = recordingConnect();
+    const client = new StdioClient();
+    const relay = startRelay(file, client, {}, { connect: dial.connect, recovery: { ...FAST_RECOVERY, initialDelayMs: 600, sendWaitMs: 60 } });
+    const { lane } = await relay.started;
+    const recovering = lane as NativeMcpRecoveringLane;
+    await client.initialize();
+    await waitFor(() => recovering.connected, "the first leg is authenticated");
+    const before = endpoint.calls.length;
+    dial.opened[0]!.destroy();
+    await waitFor(() => !recovering.connected, "leg observed down");
+    client.send({ jsonrpc: "2.0", id: "late", method: "tools/call", params: { name: "SubtasksStart" } });
+    const notSent = await client.response("late");
+    assert.equal(notSent.result.isError, true);
+    assert.match(notSent.result.content[0].text, /not sent and nothing ran/);
+    assert.equal(endpoint.calls.length, before, "the timed-out request never reached the owner");
+    await waitFor(() => recovering.connected, "recovered afterwards");
+    client.send({ jsonrpc: "2.0", id: "fresh", method: "tools/call", params: { name: "SubtasksStart" } });
+    assert.deepEqual((await client.response("fresh")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+    assert.equal(endpoint.calls.length, before + 1, "only the fresh request ran");
+    client.input.end();
+    await relay.outcome;
+  }
+});
+
+test("#911: saturation past the failure budget never strands a live relay; a freed slot serves its next fresh call", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint, { claudeContinuity: true });
+  const limit = brokerTest.nativeMcpClaudeContinuityConnectionLimit;
+  // Recovery dials are held until the filler owns the freed slot, so the race
+  // below never depends on runner scheduling; later dials connect at once.
+  const opened: net.Socket[] = [];
+  const allowRecoveryDial = deferred<void>();
+  const client = new StdioClient();
+  const budget = 3;
+  const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, {
+    connect: (address) => {
+      const socket = new net.Socket();
+      const first = opened.length === 0;
+      opened.push(socket);
+      sockets.add(socket);
+      if (first) socket.connect({ path: address });
+      else void allowRecoveryDial.promise.then(() => { if (!socket.destroyed) socket.connect({ path: address }); });
+      return socket;
+    },
+    recovery: { initialDelayMs: 150, maxDelayMs: 150, maxConsecutiveFailures: budget, sendWaitMs: 60 },
+  });
+  const { lane } = await relay.started;
+  const recovering = lane as NativeMcpRecoveringLane;
+  await client.initialize();
+  await waitFor(() => recovering.connected, "the first leg is authenticated");
+  const incumbents: RawClient[] = [];
+  for (let index = 1; index < limit; index += 1) incumbents.push(await authenticate(registration.bootstrap));
+
+  // The relay loses its leg and another relay takes the freed slot before it returns.
+  opened[0]!.destroy();
+  await waitFor(() => laneCounts(broker).activeConnections === limit - 1, "the relay's slot freed");
+  const filler = await authenticate(registration.bootstrap);
+  incumbents.push(filler);
+  assert.equal(laneCounts(broker).activeConnections, limit);
+  allowRecoveryDial.resolve(undefined);
+
+  // Held saturated for twice the failure budget: each attempt is answered "capacity", never counted.
+  await waitFor(() => opened.length >= 1 + 2 * budget, "capacity-refused attempts past the budget", 6000);
+  assert.equal(recovering.isClosed, false, "a live registration's relay keeps recovering");
+  assert.equal(recovering.recoveries, 0);
+  // A request made while saturated waits only its own bounded time, and nothing runs.
+  client.send({ jsonrpc: "2.0", id: "saturated", method: "tools/call", params: { name: "SubtasksStart" } });
+  assert.match((await client.response("saturated")).result.content[0].text, /not sent and nothing ran/);
+  assert.equal(endpoint.calls.length, 0);
+  for (const incumbent of incumbents) assert.equal(incumbent.closed, false, "no incumbent is evicted");
+
+  // One slot frees: the original stdio session's next fresh call succeeds.
+  filler.socket.destroy();
+  await waitFor(() => recovering.connected, "recovered into the freed slot", 6000);
+  assert.equal(recovering.recoveries, 1);
+  client.send({ jsonrpc: "2.0", id: "fresh", method: "tools/call", params: { name: "SubtasksStart" } });
+  assert.deepEqual((await client.response("fresh")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+  assert.equal(endpoint.calls.length, 1, "only the fresh call ran; the saturated one was never replayed");
+  for (const incumbent of incumbents.slice(0, -1)) assert.equal(incumbent.closed, false);
+
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+});
+
+test("#911: a capacity frame is retryable only on a continuity open; on a legacy Claude or Codex open it is a protocol error", async () => {
+  const capacity = `{"version":1,"type":"native_mcp_capacity"}\n`;
+  const server = await scriptedServer((socket) => socket.once("data", () => socket.end(capacity)));
+  const base: NativeMcpBootstrap = { ...continuityBootstrapSample(), socketPath: server.address };
+  assert.deepEqual(await openNativeMcpBrokerLane({ ...base, claudeContinuity: true }), { ok: false, reason: "capacity" });
+  assert.deepEqual(await openNativeMcpBrokerLane(base), { ok: false, reason: "protocol" }, "legacy Claude");
+  assert.deepEqual(await openNativeMcpBrokerLane({ ...base, backend: "codex" }), { ok: false, reason: "protocol" }, "legacy Codex");
+  assert.deepEqual(await openNativeMcpBrokerLane({ ...base, backend: "codex", codexContinuity: true }), { ok: false, reason: "capacity" }, "Codex continuity");
+  await server.close();
+});
+
+test("#911: after release a recovery burst ends dormant, never terminal, with no follower attempts until a fresh request", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint, { claudeContinuity: true });
+  const dial = recordingConnect();
+  const client = new StdioClient();
+  const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, {
+    connect: dial.connect,
+    recovery: { initialDelayMs: 10, maxDelayMs: 20, maxConsecutiveFailures: 3, sendWaitMs: 2000 },
+  });
+  const { lane } = await relay.started;
+  const recovering = lane as NativeMcpRecoveringLane;
+  await client.initialize();
+  await waitFor(() => recovering.connected, "the first leg is authenticated");
+  registration.release();
+  await waitFor(() => recovering.dormant, "the recovery burst is exhausted");
+  assert.equal(lane.isClosed, false, "an ambiguous silent refusal is never terminal");
+  assert.equal(dial.opened.length, 1 + 3, "exactly the bounded refused attempts");
+  await settle(150);
+  assert.equal(dial.opened.length, 4, "no follower attempt while dormant");
+  client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "SubtasksStart" } });
+  assert.match((await client.response(1)).result.content[0].text, /not sent and nothing ran/);
+  assert.equal(dial.opened.length, 4 + 3, "the fresh request started exactly one more bounded burst");
+  assert.equal(recovering.dormant, true);
+  await settle(150);
+  assert.equal(dial.opened.length, 7, "and no follower attempt after it");
+  assert.equal(endpoint.calls.length, 0);
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  assert.equal(laneCounts(broker).activeConnections, 0);
+});
+
+test("#911: session end cancels a recovery attempt in progress and answers a waiting request as not sent", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint, { claudeContinuity: true });
+  const opened: net.Socket[] = [];
+  // The first dial reaches the broker; every later one stalls before connecting.
+  const connect = (address: string): net.Socket => {
+    const socket = opened.length === 0 ? net.createConnection({ path: address }) : new net.Socket();
+    opened.push(socket);
+    sockets.add(socket);
+    return socket;
+  };
+  const client = new StdioClient();
+  const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, { connect, recovery: { ...FAST_RECOVERY, initialDelayMs: 5 } });
+  const { lane } = await relay.started;
+  await client.initialize();
+  await waitFor(() => (lane as NativeMcpRecoveringLane).connected, "the first leg is authenticated");
+  opened[0]!.destroy();
+  await waitFor(() => opened.length === 2, "a recovery attempt is in progress");
+  let settledValue: unknown;
+  const waiting = (lane as NativeMcpRecoveringLane)
+    .callTool({ name: "SubtasksStart", arguments: {}, signal: new AbortController().signal })
+    .then((value) => { settledValue = value; });
+  await settle();
+  assert.equal(settledValue, undefined, "the request waits");
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  await waiting;
+  assert.match(JSON.stringify(settledValue), /not sent and nothing ran/);
+  assert.equal(opened[1]!.destroyed, true, "the in-progress attempt was abandoned");
+  await settle(100);
+  assert.equal(opened.length, 2, "no attempt after disposal");
+  assert.equal(endpoint.calls.length, 0);
+});
+
+test("#911: an untrusted endpoint is rechecked at the capped backoff without dormancy; only a first protocol failure is terminal", async () => {
+  const attempts: number[] = [];
+  const untrusted = new NativeMcpRecoveringLane(undefined, async () => {
+    attempts.push(Date.now());
+    return { ok: false, reason: "unprotected" };
+  }, { initialDelayMs: 10, maxDelayMs: 40, maxConsecutiveFailures: 2, sendWaitMs: 50 });
+  await waitFor(() => attempts.length >= 6, "rechecks continue past the failure budget");
+  assert.equal(untrusted.isClosed, false);
+  assert.equal(untrusted.dormant, false);
+  assert.equal(untrusted.startupFailure, undefined, "an untrusted first attempt is not a startup failure");
+  for (let index = 1; index < attempts.length; index += 1) {
+    assert.ok(attempts[index]! - attempts[index - 1]! >= 8, "rechecks are paced by the backoff, never a spin");
+  }
+  untrusted.close();
+  const seen = attempts.length;
+  await settle(150);
+  assert.equal(attempts.length, seen, "close cancels the recheck schedule");
+
+  let protocolAttempts = 0;
+  const violating = new NativeMcpRecoveringLane(undefined, async () => {
+    protocolAttempts += 1;
+    return { ok: false, reason: "protocol" };
+  }, { initialDelayMs: 10, maxDelayMs: 40 });
+  await violating.closed;
+  assert.equal(violating.startupFailure, "protocol");
+  await settle(60);
+  assert.equal(protocolAttempts, 1);
+});
+
+test("#911: a legacy Claude relay still never reconnects after losing its leg", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "claude", endpoint);
+  const dial = recordingConnect();
+  const client = new StdioClient();
+  const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, { connect: dial.connect, recovery: FAST_RECOVERY });
+  const { lane } = await relay.started;
+  assert.equal(lane instanceof NativeMcpRecoveringLane, false);
+  await client.initialize();
+  dial.opened[0]!.destroy();
+  await waitFor(() => lane.isClosed, "lane closed");
+  await settle(150);
+  assert.equal(dial.opened.length, 1, "no reconnect");
+  client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "SubtasksStart" } });
+  assert.match((await client.response(1)).result.content[0].text, /not sent and nothing ran/);
+  // And the broker still refuses any re-hello for the spent legacy registration.
+  await expectRefused(broker.socketPath, encodeNativeMcpHello(registration.bootstrap), "legacy re-hello");
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: true });
+  assert.equal(endpoint.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Codex continuity: an explicitly opted-in Codex registration gets the same
+// non-consuming bootstrap and broker-leg recovery, keeps its concurrent bound
+// and thread key, and has no lifetime admission budget. Dormant recovery
+// (both providers): an exhausted burst stops retrying but stays resumable.
+
+const THREAD_A = "019a0000-0000-7000-8000-00000000000a";
+const THREAD_B = "019a0000-0000-7000-8000-00000000000b";
+
+function codexCallFrame(seq: number, threadId: string): string {
+  return encodeNativeMcpClientFrame({ version: 1, type: "native_mcp_request", seq, op: "call", name: "SubtasksStart", arguments: {}, threadId });
+}
+
+test("Codex continuity: the field is canonical, last, Codex-only, and absent from every legacy record", () => {
+  const legacy: NativeMcpBootstrap = { ...continuityBootstrapSample(), backend: "codex" };
+  const legacyEncoded = encodeNativeMcpBootstrap(legacy);
+  assert.equal(legacyEncoded.includes("Continuity"), false, "a legacy Codex record keeps its exact bytes");
+  const continuity: NativeMcpBootstrap = { ...legacy, codexContinuity: true };
+  const encoded = encodeNativeMcpBootstrap(continuity);
+  assert.equal(encoded, `${legacyEncoded.slice(0, -2)},"codexContinuity":true}\n`, "the optional key is canonical and last");
+  assert.deepEqual(decodeNativeMcpBootstrap(encoded), continuity);
+  assert.equal(encodeNativeMcpHello(continuity), encodeNativeMcpHello(legacy), "the hello is unchanged");
+
+  const { codexContinuity: _flag, ...withoutFlag } = JSON.parse(encoded);
+  const variants = [
+    JSON.stringify({ ...withoutFlag, codexContinuity: false }) + "\n",
+    JSON.stringify({ ...withoutFlag, codexContinuity: "true" }) + "\n",
+    JSON.stringify({ ...withoutFlag, codexContinuity: null }) + "\n",
+    JSON.stringify({ codexContinuity: true, ...withoutFlag }) + "\n", // reordered
+    JSON.stringify({ ...withoutFlag, backend: "claude", codexContinuity: true }) + "\n", // Claude never carries it
+    JSON.stringify({ ...withoutFlag, claudeContinuity: true }) + "\n", // nor Codex the Claude field
+    JSON.stringify({ ...withoutFlag, codexContinuity: true, claudeContinuity: true }) + "\n",
+  ];
+  for (const variant of variants) assert.equal(decodeNativeMcpBootstrap(variant), undefined, variant);
+  assert.throws(() => encodeNativeMcpBootstrap({ ...legacy, backend: "claude", codexContinuity: true }), TypeError);
+});
+
+test("Codex continuity: an explicit Codex-only registration option; absence keeps the legacy bootstrap", async () => {
+  const broker = await makeBroker();
+  const legacy = broker.registerNativeMcpSource(INSTANCE_A, "codex", new RecordingEndpoint());
+  assert.equal("codexContinuity" in legacy.bootstrap, false);
+  assert.throws(() => broker.registerNativeMcpSource(INSTANCE_B, "claude", new RecordingEndpoint(), { codexContinuity: true }),
+    /only for a codex source/);
+  assert.throws(() => broker.registerNativeMcpSource(INSTANCE_B, "codex", new RecordingEndpoint(), { codexContinuity: true, claudeContinuity: true }),
+    /only for a claude source/);
+  for (const malformed of [{ codexContinuity: false }, { codexContinuity: "true" }, { codexContinuity: 1 }]) {
+    assert.throws(() => broker.registerNativeMcpSource(INSTANCE_B, "codex", new RecordingEndpoint(), malformed as never),
+      /options are malformed/, JSON.stringify(malformed));
+  }
+  assert.equal(laneCounts(broker).sources, 1, "a refused registration leaves no record");
+  const opted = broker.registerNativeMcpSource(INSTANCE_B, "codex", new RecordingEndpoint(), { codexContinuity: true });
+  assert.equal(opted.bootstrap.codexContinuity, true);
+  assert.equal("claudeContinuity" in opted.bootstrap, false);
+  assert.deepEqual(decodeNativeMcpBootstrap(encodeNativeMcpBootstrap(opted.bootstrap)), opted.bootstrap);
+});
+
+test("Codex continuity: the concurrent bound and thread key stay, no live relay is evicted, and there is no lifetime admission budget", async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint, { codexContinuity: true });
+  const { bootstrap } = registration;
+  const limit = brokerTest.nativeMcpCodexConnectionLimit;
+  const budget = brokerTest.nativeMcpCodexAdmissionLimit;
+
+  const first = await authenticate(bootstrap);
+  endpoint.hold = true;
+  first.write(codexCallFrame(1, THREAD_A));
+  await waitFor(() => endpoint.calls.length === 1, "first call delivered");
+  assert.equal(endpoint.calls[0]!.threadId, THREAD_A, "the thread matching key reaches the owner unchanged");
+  const others: RawClient[] = [];
+  for (let index = 1; index < limit; index += 1) others.push(await authenticate(bootstrap));
+  assert.equal(laneCounts(broker).activeConnections, limit);
+  const saturated = await rawConnect(broker.socketPath);
+  saturated.write(encodeNativeMcpHello(bootstrap));
+  await waitFor(() => saturated.closed, "a hello beyond the concurrent bound is closed");
+  assert.deepEqual(saturated.frames, [{ version: 1, type: "native_mcp_capacity" }], "one capacity frame, never ready");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { token: "c".repeat(64) }), "wrong token at the bound");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { generation: "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f" }), "stale generation at the bound");
+  await expectRefused(broker.socketPath, helloLine(bootstrap, { backend: "claude" }), "backend mismatch at the bound");
+  assert.equal(first.closed, false, "the incumbent is never evicted");
+  assert.equal(endpoint.calls[0]!.signal.aborted, false, "nor is its in-flight work disturbed");
+
+  // Far more sequential admissions than a legacy Codex lane's lifetime budget.
+  others[0]!.socket.destroy();
+  await waitFor(() => laneCounts(broker).activeConnections === limit - 1, "slot freed");
+  for (let cycle = 0; cycle <= budget; cycle += 1) {
+    const later = await authenticate(bootstrap);
+    later.socket.destroy();
+    await waitFor(() => laneCounts(broker).activeConnections === limit - 1, `later connection ${cycle} closed`);
+  }
+  endpoint.hold = false;
+  const last = await authenticate(bootstrap);
+  last.write(codexCallFrame(1, THREAD_B));
+  await waitFor(() => last.response(1) !== undefined, "a connection past the legacy budget is served");
+  assert.equal(endpoint.calls[1]!.threadId, THREAD_B);
+  assert.equal(first.closed, false);
+
+  registration.release();
+  await waitFor(() => first.closed && last.closed && others.slice(1).every((other) => other.closed), "release closes every connection");
+  await expectRefused(broker.socketPath, encodeNativeMcpHello(bootstrap), "hello after release");
+  assert.equal(laneCounts(broker).activeConnections, 0);
+  endpoint.held[0]!.resolve({ content: [{ type: "text", text: "late" }] });
+  await settle();
+  assert.equal(endpoint.calls.length, 2, "nothing replayed");
+});
+
+test("Codex legacy: a non-opted Codex lane keeps its silent concurrent bound and its lifetime admission budget", async () => {
+  const broker = await makeBroker();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", new RecordingEndpoint());
+  const { bootstrap } = registration;
+  const limit = brokerTest.nativeMcpCodexConnectionLimit;
+  const budget = brokerTest.nativeMcpCodexAdmissionLimit;
+  const open: RawClient[] = [];
+  for (let index = 0; index < limit; index += 1) open.push(await authenticate(bootstrap));
+  await expectRefused(broker.socketPath, encodeNativeMcpHello(bootstrap), "legacy Codex at its concurrent bound (no capacity frame)");
+  for (const client of open) client.socket.destroy();
+  await waitFor(() => laneCounts(broker).activeConnections === 0, "all closed");
+  for (let cycle = limit; cycle < budget; cycle += 1) {
+    const later = await authenticate(bootstrap);
+    later.socket.destroy();
+    await waitFor(() => laneCounts(broker).activeConnections === 0, `legacy connection ${cycle} closed`);
+  }
+  await expectRefused(broker.socketPath, encodeNativeMcpHello(bootstrap), "legacy Codex past its lifetime budget");
+  registration.release();
+});
+
+test("Codex continuity: relays reread one protected bootstrap, a lost leg recovers without replay, and only the thread key crosses", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint, { codexContinuity: true });
+  const file = writeBootstrapFile(registration.bootstrap);
+  for (let read = 0; read < 3; read += 1) {
+    assert.deepEqual(readNativeMcpBootstrapFile(file), { ok: true, bootstrap: registration.bootstrap }, `repeat read ${read + 1}`);
+  }
+  assert.equal(fs.existsSync(file), true, "a Codex continuity bootstrap is never consumed");
+  const codexCall = (client: StdioClient, id: string, threadId: string): void => client.send({
+    jsonrpc: "2.0", id, method: "tools/call",
+    params: { name: "SubtasksStart", arguments: {}, _meta: { threadId, sessionId: "s", "claudecode/toolUseId": "toolu_x" } },
+  });
+
+  // Two per-thread relays from the same configuration, concurrently.
+  const dial = recordingConnect();
+  const clientA = new StdioClient();
+  const clientB = new StdioClient();
+  const relayA = startRelay(file, clientA, {}, { connect: dial.connect, recovery: FAST_RECOVERY });
+  const relayB = startRelay(file, clientB, {}, { recovery: FAST_RECOVERY });
+  const { lane } = await relayA.started;
+  const { lane: laneB } = await relayB.started;
+  assert.ok(lane instanceof NativeMcpRecoveringLane);
+  assert.ok(laneB instanceof NativeMcpRecoveringLane);
+  await clientA.initialize();
+  await clientB.initialize();
+  codexCall(clientA, "a1", THREAD_A);
+  assert.deepEqual((await clientA.response("a1")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+  codexCall(clientB, "b1", THREAD_B);
+  assert.deepEqual((await clientB.response("b1")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+
+  // Relay A's leg dies with a call possibly sent: it is answered unknown, never re-sent.
+  endpoint.hold = true;
+  codexCall(clientA, "lost", THREAD_A);
+  await waitFor(() => endpoint.calls.length === 3, "lost call delivered");
+  dial.opened[0]!.destroy();
+  const lost = await clientA.response("lost");
+  assert.equal(lost.error.code, NATIVE_MCP_ERROR.internalError);
+  assert.match(lost.error.message, /not retried and its effects are unknown/);
+  await waitFor(() => lane.recoveries === 1 && lane.connected, "a fresh connection under the same registration");
+  assert.equal(laneB.recoveries, 0, "the other thread's relay is undisturbed");
+  endpoint.hold = false;
+  codexCall(clientA, "next", THREAD_A);
+  assert.deepEqual((await clientA.response("next")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+
+  // A replacement relay process rereads the same bootstrap after another exits.
+  clientB.input.end();
+  assert.deepEqual(await relayB.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  const clientC = new StdioClient();
+  const relayC = startRelay(file, clientC, {}, { recovery: FAST_RECOVERY });
+  await relayC.started;
+  await clientC.initialize();
+  codexCall(clientC, "c1", THREAD_B);
+  assert.deepEqual((await clientC.response("c1")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+
+  assert.deepEqual(endpoint.calls.map((call) => call.threadId), [THREAD_A, THREAD_B, THREAD_A, THREAD_A, THREAD_B], "the lost call was never replayed");
+  for (const call of endpoint.calls) assert.deepEqual(Object.keys(call).sort(), ["arguments", "name", "signal", "threadId"], "only the thread key crosses");
+  endpoint.held[0]!.resolve({ content: [{ type: "text", text: "late" }] });
+  await settle();
+  assert.equal(clientA.frames.filter((frame) => frame.id === "lost").length, 1, "a late owner result never reaches the client");
+
+  clientA.input.end();
+  clientC.input.end();
+  for (const relay of [relayA, relayC]) {
+    assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  }
+  await waitFor(() => laneCounts(broker).activeConnections === 0, "every relay lane closed");
+  assert.equal(fs.existsSync(file), true, "the owner's cleanup, not a relay, removes the bootstrap");
+});
+
+test("Codex legacy: a non-opted Codex relay still consumes its bootstrap once and never reconnects", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint);
+  const file = writeBootstrapFile(registration.bootstrap);
+  const dial = recordingConnect();
+  const client = new StdioClient();
+  const relay = startRelay(file, client, {}, { connect: dial.connect, recovery: FAST_RECOVERY });
+  const { lane } = await relay.started;
+  assert.equal(lane instanceof NativeMcpRecoveringLane, false);
+  assert.equal(fs.existsSync(file), false, "the legacy bootstrap is consumed");
+  await client.initialize();
+  dial.opened[0]!.destroy();
+  await waitFor(() => lane.isClosed, "lane closed");
+  await settle(150);
+  assert.equal(dial.opened.length, 1, "no reconnect");
+  client.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "SubtasksStart", _meta: { threadId: THREAD_A } } });
+  assert.match((await client.response(1)).result.content[0].text, /not sent and nothing ran/);
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: true });
+  assert.equal(endpoint.calls.length, 0);
+});
+
+/** Dials the broker, or (while `blocked`) a path nothing listens on, so a leg is unreachable on demand. */
+function blockableConnect(): { readonly connect: (address: string) => net.Socket; readonly opened: net.Socket[]; blocked: boolean } {
+  const unreachable = path.join(makeProtectedScratch(".prg-mcp-gone-"), "gone.sock");
+  const state = {
+    opened: [] as net.Socket[],
+    blocked: false,
+    connect: (address: string): net.Socket => {
+      const socket = net.createConnection({ path: state.blocked ? unreachable : address });
+      socket.on("error", () => undefined);
+      state.opened.push(socket);
+      sockets.add(socket);
+      return socket;
+    },
+  };
+  return state;
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  const optIn = backend === "claude" ? { claudeContinuity: true as const } : { codexContinuity: true as const };
+  const meta = (key: string): Json => backend === "claude" ? { "claudecode/toolUseId": `toolu_${key}` } : { threadId: THREAD_A };
+
+  test(`dormant recovery (${backend}): an exhausted burst stops retrying, keeps stdio alive, and a fresh request restarts one bounded burst without replay`, posixBootstrap, async () => {
+    const broker = await makeBroker();
+    const endpoint = new RecordingEndpoint();
+    const registration = broker.registerNativeMcpSource(INSTANCE_A, backend, endpoint, optIn);
+    const dial = blockableConnect();
+    const budget = 3;
+    const client = new StdioClient();
+    const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, {
+      connect: dial.connect,
+      recovery: { initialDelayMs: 20, maxDelayMs: 40, maxConsecutiveFailures: budget, sendWaitMs: 2000 },
+    });
+    const { lane } = await relay.started;
+    const recovering = lane as NativeMcpRecoveringLane;
+    assert.ok(recovering instanceof NativeMcpRecoveringLane);
+    await client.initialize();
+
+    // A call possibly sent on the leg that then dies, while the broker becomes unreachable.
+    endpoint.hold = true;
+    client.send({ jsonrpc: "2.0", id: "lost", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("lost") } });
+    await waitFor(() => endpoint.calls.length === 1, "delivered");
+    dial.blocked = true;
+    dial.opened[0]!.destroy();
+    assert.match((await client.response("lost")).error.message, /not retried and its effects are unknown/);
+    await waitFor(() => recovering.dormant, "the recovery burst is exhausted");
+    assert.equal(dial.opened.length, 1 + budget, "exactly one bounded burst");
+    assert.equal(recovering.isClosed, false, "exhaustion is not terminal");
+    await settle(200);
+    assert.equal(dial.opened.length, 1 + budget, "no background retry churn while dormant");
+
+    // A fresh request while still unreachable: one more bounded burst, then "not sent".
+    client.send({ jsonrpc: "2.0", id: "down", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("down") } });
+    assert.match((await client.response("down")).result.content[0].text, /not sent and nothing ran/);
+    assert.equal(dial.opened.length, 1 + 2 * budget);
+    assert.equal(recovering.dormant, true);
+    await settle(200);
+    assert.equal(dial.opened.length, 1 + 2 * budget, "dormant again, still no churn");
+
+    // Reachable again: the next fresh request restarts the burst and is sent once on the new leg.
+    dial.blocked = false;
+    endpoint.hold = false;
+    client.send({ jsonrpc: "2.0", id: "fresh", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("fresh") } });
+    assert.deepEqual((await client.response("fresh")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+    assert.equal(dial.opened.length, 1 + 2 * budget + 1, "the fresh burst's first attempt connected at once");
+    assert.equal(recovering.recoveries, 1);
+    assert.equal(recovering.dormant, false);
+    assert.equal(endpoint.calls.length, 2, "only the lost and the fresh call ever reached the owner");
+    if (backend === "claude") {
+      assert.deepEqual(endpoint.calls.map((call) => call.toolUseId), ["toolu_lost", "toolu_fresh"]);
+    } else {
+      assert.deepEqual(endpoint.calls.map((call) => call.threadId), [THREAD_A, THREAD_A]);
+    }
+    endpoint.held[0]!.resolve({ content: [{ type: "text", text: "late" }] });
+    await settle();
+    assert.equal(client.frames.filter((frame) => frame.id === "lost").length, 1, "a late owner result never reaches the client");
+
+    client.input.end();
+    assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+    await waitFor(() => laneCounts(broker).activeConnections === 0, "lane closed with the session");
+  });
+
+  test(`first-open failure (${backend}): a recoverable one keeps the opted-in stdio server alive; legacy and protocol failures still end it`, posixBootstrap, async () => {
+    const broker = await makeBroker();
+    const endpoint = new RecordingEndpoint();
+    const registration = broker.registerNativeMcpSource(INSTANCE_A, backend, endpoint, optIn);
+    const dial = blockableConnect();
+    dial.blocked = true;
+    const client = new StdioClient();
+    const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, {
+      connect: dial.connect,
+      recovery: { initialDelayMs: 20, maxDelayMs: 40, maxConsecutiveFailures: 2, sendWaitMs: 2000 },
+    });
+    const { lane } = await relay.started;
+    const recovering = lane as NativeMcpRecoveringLane;
+    assert.ok(recovering instanceof NativeMcpRecoveringLane, "the relay started with no active connection");
+    assert.equal(recovering.connected, false);
+    await client.initialize();
+    await waitFor(() => recovering.dormant, "the initial burst is exhausted");
+    assert.equal(dial.opened.length, 2, "the first open is the first attempt of the first bounded burst");
+    dial.blocked = false;
+    client.send({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("call") } });
+    assert.deepEqual((await client.response("call")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+    assert.equal(recovering.recoveries, 1);
+    assert.equal(endpoint.calls.length, 1);
+    client.input.end();
+    assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+
+    // A legacy bootstrap of the same family keeps its startup failure.
+    const legacy = broker.registerNativeMcpSource(INSTANCE_B, backend, new RecordingEndpoint());
+    dial.blocked = true;
+    assert.deepEqual(await runNativeMcpRelay({
+      argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, writeBootstrapFile(legacy.bootstrap)],
+      env: {}, input: new PassThrough(), output: new PassThrough(), connect: dial.connect,
+    }), { status: "unreachable" });
+
+    // A protocol violation on an opted-in first open still fails closed.
+    const server = await scriptedServer((socket) => socket.once("data", () => socket.end(`{"version":1,"type":"nope"}\n`)));
+    const scripted: NativeMcpBootstrap = { ...registration.bootstrap, socketPath: server.address };
+    assert.deepEqual(await runNativeMcpRelay({
+      argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, writeBootstrapFile(scripted)],
+      env: {}, input: new PassThrough(), output: new PassThrough(),
+    }), { status: "protocol" });
+    await server.close();
+  });
+}
+
+/** A proxy in front of the broker that forwards the relay's bytes at once but withholds the broker's until released. */
+async function holdingProxy(target: string): Promise<{ readonly address: string; readonly relayLines: () => Json[]; release(): void; close(): Promise<void> }> {
+  const address = path.join(makeProtectedScratch(".prg-mcp-proxy-"), "p.sock");
+  let relayText = "";
+  let released = false;
+  const held: Array<() => void> = [];
+  const peers = new Set<net.Socket>();
+  const server = net.createServer((downstream) => {
+    peers.add(downstream);
+    sockets.add(downstream);
+    downstream.on("error", () => undefined);
+    const upstream = net.createConnection({ path: target });
+    peers.add(upstream);
+    sockets.add(upstream);
+    upstream.on("error", () => undefined);
+    downstream.on("data", (chunk: Buffer) => { relayText += chunk.toString("utf8"); upstream.write(chunk); });
+    upstream.on("data", (chunk: Buffer) => {
+      if (released) downstream.write(chunk);
+      else held.push(() => downstream.write(chunk));
+    });
+    upstream.on("close", () => downstream.destroy());
+    downstream.on("close", () => upstream.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(address, resolve));
+  return {
+    address,
+    relayLines: () => relayText.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line)),
+    release: () => {
+      released = true;
+      for (const write of held.splice(0)) write();
+    },
+    close: () => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      for (const peer of peers) peer.destroy();
+    }),
+  };
+}
+
+for (const backend of ["claude", "codex"] as const) {
+  const optIn = backend === "claude" ? { claudeContinuity: true as const } : { codexContinuity: true as const };
+  const meta = (key: string): Json => backend === "claude" ? { "claudecode/toolUseId": `toolu_${key}` } : { threadId: THREAD_A };
+  const ran = { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false };
+
+  test(`absent socket leaf (${backend}): failed discovery recovers on the same stdio without another request; legacy still refuses`, posixBootstrap, async () => {
+    const broker = await makeBroker();
+    const endpoint = new RecordingEndpoint();
+    const registration = broker.registerNativeMcpSource(INSTANCE_A, backend, endpoint, optIn);
+    const socketPath = registration.bootstrap.socketPath;
+    const away = `${socketPath}.away`;
+    const file = writeBootstrapFile(registration.bootstrap);
+    fs.renameSync(socketPath, away);
+    try {
+      const dial = recordingConnect();
+      const client = new StdioClient();
+      const relay = startRelay(file, client, {}, {
+        connect: dial.connect,
+        recovery: { initialDelayMs: 20, maxDelayMs: 40, maxConsecutiveFailures: 3, sendWaitMs: 2000 },
+      });
+      const { lane } = await relay.started;
+      const recovering = lane as NativeMcpRecoveringLane;
+      assert.ok(recovering instanceof NativeMcpRecoveringLane, "the relay did not exit");
+      await client.initialize();
+      await waitFor(() => recovering.dormant, "the burst against the absent leaf is exhausted");
+      assert.equal(dial.opened.length, 0, "nothing is dialed while the socket leaf is absent");
+      assert.equal(recovering.isClosed, false);
+
+      client.send({ jsonrpc: "2.0", id: "initial-list", method: "tools/list" });
+      assert.equal((await client.response("initial-list")).error.code, NATIVE_MCP_ERROR.internalError);
+      assert.equal(dial.opened.length, 0, "discovery did not dial a missing socket");
+      fs.renameSync(away, socketPath);
+      await waitFor(() => client.frames.some((frame) => frame.method === "notifications/tools/list_changed"),
+        "broker recovery is announced without another client request");
+      assert.equal(endpoint.listCalls.length, 0, "the failed discovery was not replayed");
+      client.send({ jsonrpc: "2.0", id: "relist", method: "tools/list" });
+      assert.deepEqual((await client.response("relist")).result.tools.map((tool: Json) => tool.name),
+        TOOLS.map((tool) => tool.name));
+      client.send({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("call") } });
+      assert.deepEqual((await client.response("call")).result, ran);
+      assert.equal(dial.opened.length, 1, "dialed only once the full endpoint check passed");
+      assert.equal(endpoint.calls.length, 1);
+      client.input.end();
+      assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+
+      // A legacy bootstrap of the same family: an absent leaf is still `unprotected`, with no dial.
+      const legacy = broker.registerNativeMcpSource(INSTANCE_B, backend, new RecordingEndpoint());
+      fs.renameSync(socketPath, away);
+      const legacyDial = recordingConnect();
+      assert.deepEqual(await runNativeMcpRelay({
+        argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, writeBootstrapFile(legacy.bootstrap)],
+        env: {}, input: new PassThrough(), output: new PassThrough(), connect: legacyDial.connect,
+      }), { status: "unprotected" });
+      assert.equal(legacyDial.opened.length, 0);
+    } finally {
+      if (fs.existsSync(away)) fs.renameSync(away, socketPath);
+    }
+
+    // An untrusted parent still ends a legacy relay of the same family on its first attempt, with no dial.
+    const open = path.join(makeProtectedScratch(".prg-mcp-open-"), "shared");
+    fs.mkdirSync(open, { mode: 0o755 });
+    fs.chmodSync(open, 0o755);
+    const untrustedDial = recordingConnect();
+    const legacyUntrusted = broker.registerNativeMcpSource(INSTANCE_PI, backend, new RecordingEndpoint());
+    const untrusted: NativeMcpBootstrap = { ...legacyUntrusted.bootstrap, socketPath: path.join(open, "s.sock") };
+    assert.deepEqual(await runNativeMcpRelay({
+      argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, writeBootstrapFile(untrusted)],
+      env: {}, input: new PassThrough(), output: new PassThrough(), connect: untrustedDial.connect,
+    }), { status: "unprotected" });
+    assert.equal(untrustedDial.opened.length, 0);
+  });
+
+  test(`untrusted socket parent (${backend}): opted-in stdio survives with no dial, then recovers and announces rediscovery without a tool request`, posixBootstrap, async () => {
+    const broker = await makeBroker();
+    const endpoint = new RecordingEndpoint();
+    const registration = broker.registerNativeMcpSource(INSTANCE_A, backend, endpoint, optIn);
+    // The actual broker socket, whose own parent directory is made temporarily non-private (0755), so the trust check refuses it.
+    const transportDir = path.dirname(registration.bootstrap.socketPath);
+    const file = writeBootstrapFile(registration.bootstrap);
+    const dial = recordingConnect();
+    const client = new StdioClient();
+    const announcements = (): number => client.frames.filter((frame) => frame.method === "notifications/tools/list_changed").length;
+    const listNames = async (id: string): Promise<string[]> => {
+      client.send({ jsonrpc: "2.0", id, method: "tools/list" });
+      return (await client.response(id)).result.tools.map((tool: Json) => tool.name);
+    };
+    fs.chmodSync(transportDir, 0o755);
+    try {
+      const relay = startRelay(file, client, {}, {
+        connect: dial.connect,
+        recovery: { initialDelayMs: 10, maxDelayMs: 40, maxConsecutiveFailures: 2, sendWaitMs: 150 },
+      });
+      // The same stdio initializes at once and advertises rediscovery.
+      const init = await client.initialize();
+      assert.deepEqual(init.result.capabilities, { tools: { listChanged: true } });
+      const { lane } = await relay.started;
+      const recovering = lane as NativeMcpRecoveringLane;
+      assert.ok(recovering instanceof NativeMcpRecoveringLane, "an untrusted first attempt does not end the relay");
+
+      // Well past the failure budget at the capped delay: still rechecking, never dormant, nothing dialed.
+      await settle(300);
+      assert.equal(dial.opened.length, 0, "no dial (so no hello or token) while the path is untrusted");
+      assert.equal(recovering.isClosed, false);
+      assert.equal(recovering.startupFailure, undefined);
+      assert.equal(recovering.dormant, false, "an untrusted endpoint is rechecked like capacity, not counted toward the burst");
+      assert.equal(recovering.connected, false);
+
+      // A request meanwhile waits only its bound and is answered "not sent"; it is never replayed.
+      client.send({ jsonrpc: "2.0", id: "waiting", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("waiting") } });
+      assert.match((await client.response("waiting")).result.content[0].text, /not sent and nothing ran/);
+      assert.equal(dial.opened.length, 0);
+      assert.equal(announcements(), 0);
+
+      // Trust restored: recovery picks it up by itself and announces rediscovery.
+      fs.chmodSync(transportDir, 0o700);
+      await waitFor(() => announcements() === 1, "notifications/tools/list_changed after trust returns");
+      assert.equal(recovering.connected, true);
+      assert.equal(recovering.recoveries, 1);
+      assert.equal(dial.opened.length, 1, "dialed only once the endpoint check passed");
+      assert.equal(endpoint.calls.length + endpoint.listCalls.length, 0, "no tool request kicked recovery and nothing was replayed");
+      assert.deepEqual(await listNames("list"), TOOLS.map((tool) => tool.name));
+      assert.equal(endpoint.listCalls.length, 1);
+
+      // Trust lost again while the leg drops: the leg is not redialed until trust returns, then announced again.
+      fs.chmodSync(transportDir, 0o755);
+      dial.opened[0]!.destroy();
+      await waitFor(() => !recovering.connected, "the leg dropped");
+      await settle(300);
+      assert.equal(dial.opened.length, 1, "no redial while untrusted");
+      assert.equal(recovering.dormant, false);
+      fs.chmodSync(transportDir, 0o700);
+      await waitFor(() => announcements() === 2, "a second rediscovery announcement");
+      assert.equal(dial.opened.length, 2);
+      assert.deepEqual(await listNames("relist"), TOOLS.map((tool) => tool.name));
+      assert.equal(endpoint.calls.length, 0, "the waiting call never reached the owner");
+
+      client.input.end();
+      assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+    } finally {
+      if (fs.existsSync(transportDir)) fs.chmodSync(transportDir, 0o700);
+      if (!client.input.writableEnded) client.input.end();
+    }
+  });
+
+  test(`late first ready (${backend}): failed discovery is announced without a second dial`, posixBootstrap, async (t) => {
+    const broker = await makeBroker();
+    const endpoint = new RecordingEndpoint();
+    const registration = broker.registerNativeMcpSource(INSTANCE_A, backend, endpoint, optIn);
+    const proxy = await holdingProxy(registration.bootstrap.socketPath);
+    const client = new StdioClient();
+    t.after(() => {
+      client.input.destroy();
+      return proxy.close();
+    });
+    const dial = recordingConnect();
+    const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, {
+      connect: () => dial.connect(proxy.address),
+      recovery: { ...FAST_RECOVERY, sendWaitMs: 100 },
+    });
+    await client.initialize();
+    const { lane } = await relay.started;
+    assert.ok(lane instanceof NativeMcpRecoveringLane);
+    await waitFor(() => laneCounts(broker).activeConnections === 1, "first hello admitted, ready withheld");
+    assert.equal(lane.connected, false);
+    const announcements = () => client.frames.filter((frame) => frame.method === "notifications/tools/list_changed").length;
+    client.send({ jsonrpc: "2.0", id: "early-list", method: "tools/list" });
+    assert.equal((await client.response("early-list")).error.code, NATIVE_MCP_ERROR.internalError);
+    assert.equal(announcements(), 0, "the pending handshake has not announced rediscovery");
+
+    proxy.release();
+    await waitFor(() => announcements() === 1, "first ready announces rediscovery before another client request");
+    assert.equal(dial.opened.length, 1);
+    assert.equal(lane.recoveries, 0, "a delayed first connection is not a redial");
+    assert.equal(endpoint.listCalls.length, 0, "the failed list was not replayed");
+    client.send({ jsonrpc: "2.0", id: "relist", method: "tools/list" });
+    assert.deepEqual((await client.response("relist")).result.tools.map((tool: Json) => tool.name),
+      TOOLS.map((tool) => tool.name));
+    assert.equal(endpoint.listCalls.length, 1);
+    assert.equal(announcements(), 1);
+    client.input.end();
+    assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  });
+
+  test(`stalled ready (${backend}): opted-in stdio initializes while the broker withholds ready, and no tool request is sent before it`, posixBootstrap, async (t) => {
+    const broker = await makeBroker();
+    const endpoint = new RecordingEndpoint();
+    const registration = broker.registerNativeMcpSource(INSTANCE_A, backend, endpoint, optIn);
+    const proxy = await holdingProxy(registration.bootstrap.socketPath);
+    const client = new StdioClient();
+    // Teardown even when an assertion fails, so the listening proxy never outlives the test.
+    t.after(() => {
+      client.input.destroy();
+      return proxy.close();
+    });
+    const relay = startRelay(writeBootstrapFile(registration.bootstrap), client, {}, {
+      connect: () => {
+        const socket = net.createConnection({ path: proxy.address });
+        sockets.add(socket);
+        return socket;
+      },
+      recovery: { ...FAST_RECOVERY, sendWaitMs: 5000 },
+    });
+    // initialize first: its bounded response wait fails fast if stdio were gated on the broker's ready.
+    const initialized = await client.initialize();
+    assert.equal(typeof initialized.result, "object", "initialize completes without waiting for the broker's ready");
+    const { lane } = await relay.started;
+    const recovering = lane as NativeMcpRecoveringLane;
+    await waitFor(() => laneCounts(broker).activeConnections === 1, "the broker admitted the hello; its ready is withheld");
+    assert.equal(recovering.connected, false);
+
+    client.send({ jsonrpc: "2.0", id: "early", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("early") } });
+    await waitFor(() => recovering.pendingCount === 1, "the request waits for an authenticated connection");
+    await settle(100);
+    assert.equal(endpoint.calls.length, 0, "nothing reached the owner before ready");
+    assert.deepEqual(proxy.relayLines().map((line) => line.type), ["native_mcp_hello"], "only the hello crossed before ready");
+
+    proxy.release();
+    assert.deepEqual((await client.response("early")).result, ran, "sent once, after ready");
+    assert.equal(recovering.recoveries, 0, "the first attempt is not a recovery");
+    assert.equal(client.frames.some((frame) => frame.method === "notifications/tools/list_changed"), false,
+      "a successful first connection without failed discovery needs no notification");
+    client.send({ jsonrpc: "2.0", id: "fresh", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: meta("fresh") } });
+    assert.deepEqual((await client.response("fresh")).result, ran);
+    assert.equal(endpoint.calls.length, 2);
+    assert.deepEqual(proxy.relayLines().map((line) => line.type), ["native_mcp_hello", "native_mcp_request", "native_mcp_request"]);
+
+    client.input.end();
+    assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// #911: the Codex startup catalog across an unavailable first broker ready
+
+/** The host's fixed metadata-only startup catalog in these cases; deliberately not the broker's own TOOLS answer. */
+const STARTUP_TOOLS: NativeMcpToolDescriptor[] = [
+  { name: "SubtasksStart", description: "fixed start metadata", inputSchema: { type: "object", properties: { task: { type: "string" } } } },
+  { name: "SubtasksWatch", description: "fixed watch metadata", inputSchema: { type: "object" } },
+];
+
+function startupCatalogText(bootstrap: NativeMcpBootstrap, tools: NativeMcpToolDescriptor[] = STARTUP_TOOLS): string {
+  return encodeNativeMcpStartupCatalog({
+    version: 1, type: "native_mcp_startup_catalog", backend: "codex",
+    instanceId: bootstrap.instanceId, generation: bootstrap.generation, tools,
+  });
+}
+
+/** One private launch directory as launch preparation stages it: the fixed bootstrap name and, optionally, the catalog beside it. */
+function writeLaunchFiles(
+  bootstrap: NativeMcpBootstrap,
+  /** `null`: no catalog file (an explicit `undefined` would take the default). */
+  catalog: string | null = startupCatalogText(bootstrap),
+  bootstrapName = NATIVE_MCP_BOOTSTRAP_FILE_NAME,
+): { readonly bootstrapFile: string; readonly catalogFile: string } {
+  const directory = makeProtectedScratch(".prg-mcp-launch-");
+  const bootstrapFile = path.join(directory, bootstrapName);
+  const catalogFile = path.join(directory, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+  fs.writeFileSync(bootstrapFile, encodeNativeMcpBootstrap(bootstrap), { mode: 0o600, flag: "wx" });
+  if (catalog !== null) fs.writeFileSync(catalogFile, catalog, { mode: 0o600, flag: "wx" });
+  return { bootstrapFile, catalogFile };
+}
+
+const startupNames = (frame: Json): string[] => frame.result.tools.map((tool: Json) => tool.name);
+
+test("#911 Codex startup catalog: a held first ready keeps the same stdio session and authored metadata; exactly one call after ready, nothing replayed", posixBootstrap, async (t) => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint, { codexContinuity: true });
+  const { bootstrapFile, catalogFile } = writeLaunchFiles(registration.bootstrap);
+  const proxy = await holdingProxy(registration.bootstrap.socketPath);
+  const client = new StdioClient();
+  t.after(() => {
+    client.input.destroy();
+    return proxy.close();
+  });
+  const dial = recordingConnect();
+  const relay = startRelay(bootstrapFile, client, {}, {
+    connect: () => dial.connect(proxy.address),
+    recovery: { ...FAST_RECOVERY, sendWaitMs: 100 },
+  });
+  await client.initialize();
+  const { lane } = await relay.started;
+  assert.ok(lane instanceof NativeMcpRecoveringLane);
+  await waitFor(() => laneCounts(broker).activeConnections === 1, "the hello was admitted; its ready is withheld");
+
+  // The first startup listing cannot acquire the broker: the fixed metadata answers it instead of -32603.
+  client.send({ jsonrpc: "2.0", id: "startup-list", method: "tools/list" });
+  const startup = await client.response("startup-list");
+  assert.equal(startup.error, undefined, "no startup error that would make the client end this server");
+  assert.deepEqual(startup.result.tools, STARTUP_TOOLS, "exactly the launch's authored metadata");
+  assert.equal(lane.startupCatalogServed, true);
+  assert.equal(endpoint.listCalls.length, 0, "the owner was never reached");
+  assert.deepEqual(proxy.relayLines().map((line) => line.type), ["native_mcp_hello"], "no request crossed before ready");
+
+  // A call before ready still waits for the authenticated broker and is answered "not sent"; it is never replayed.
+  client.send({ jsonrpc: "2.0", id: "early-call", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: { threadId: THREAD_A } } });
+  assert.match((await client.response("early-call")).result.content[0].text, /not sent and nothing ran/);
+  assert.equal(endpoint.calls.length, 0);
+
+  // The late ready arrives on the SAME first connection: no second dial, rediscovery announced, nothing replayed.
+  proxy.release();
+  await waitFor(() => lane.connected, "the late ready was adopted");
+  await waitFor(() => client.frames.some((frame) => frame.method === "notifications/tools/list_changed"), "rediscovery announced");
+  assert.equal(dial.opened.length, 1, "the same relay leg; no redial");
+  assert.equal(lane.recoveries, 0);
+  assert.equal(endpoint.listCalls.length + endpoint.calls.length, 0, "neither the listing nor the early call was replayed");
+
+  // The client keeps its startup catalog and calls: exactly one call reaches the owner through the broker.
+  client.send({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: "SubtasksStart", arguments: { task: "x" }, _meta: { threadId: THREAD_A } } });
+  assert.deepEqual((await client.response("call")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+  assert.equal(endpoint.calls.length, 1);
+  assert.deepEqual(endpoint.calls[0]!.arguments, { task: "x" });
+  assert.equal(endpoint.calls[0]!.threadId, THREAD_A);
+  assert.deepEqual(proxy.relayLines().filter((line) => line.type === "native_mcp_request").map((line) => line.op), ["call"]);
+
+  // Any later listing is the ordinary live path: the broker's own answer, never the startup catalog.
+  client.send({ jsonrpc: "2.0", id: "relist", method: "tools/list" });
+  assert.deepEqual(startupNames(await client.response("relist")), TOOLS.map((tool) => tool.name));
+  assert.equal(endpoint.listCalls.length, 1);
+
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+  assert.equal(fs.existsSync(catalogFile), true, "the relay never consumes the catalog; the lease removes it");
+  assert.equal(fs.existsSync(bootstrapFile), true);
+});
+
+test("#911 Codex startup catalog: after an offline answer the relay keeps capped rechecks until a live lane, with no dial while untrusted", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint, { codexContinuity: true });
+  const { bootstrapFile } = writeLaunchFiles(registration.bootstrap);
+  const dial = blockableConnect();
+  dial.blocked = true;
+  const client = new StdioClient();
+  const relay = startRelay(bootstrapFile, client, {}, {
+    connect: dial.connect,
+    recovery: { initialDelayMs: 10, maxDelayMs: 40, maxConsecutiveFailures: 2, sendWaitMs: 2000 },
+  });
+  const { lane } = await relay.started;
+  const recovering = lane as NativeMcpRecoveringLane;
+  await client.initialize();
+  await waitFor(() => recovering.dormant, "the first burst is exhausted before discovery");
+
+  // The first listing restarts one burst, which also fails: the startup catalog answers, and rechecks continue.
+  client.send({ jsonrpc: "2.0", id: "startup-list", method: "tools/list" });
+  assert.deepEqual((await client.response("startup-list")).result.tools, STARTUP_TOOLS);
+  const attemptsAtAnswer = dial.opened.length;
+  await waitFor(() => dial.opened.length >= attemptsAtAnswer + 3, "capped rechecks keep running without a request");
+  assert.equal(recovering.dormant, false, "an offline answer is still failed discovery: never dormant");
+
+  dial.blocked = false;
+  await waitFor(() => client.frames.some((frame) => frame.method === "notifications/tools/list_changed"), "recovered by itself");
+  assert.equal(recovering.connected, true);
+  const settledDials = dial.opened.length;
+  await settle(150);
+  assert.equal(dial.opened.length, settledDials, "rechecks stop once a live lane exists");
+  client.send({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: "SubtasksStart", arguments: {}, _meta: { threadId: THREAD_A } } });
+  assert.deepEqual((await client.response("call")).result, { content: [{ type: "text", text: "ran SubtasksStart" }], isError: false });
+  assert.equal(endpoint.calls.length, 1);
+  assert.equal(endpoint.listCalls.length, 0, "the startup listing was never replayed");
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+});
+
+test("#911 Codex startup catalog: a reachable broker answers startup discovery itself, and a dispatched failure is never rewritten", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  let failNextList = true;
+  endpoint.listTools = async (request) => {
+    endpoint.listCalls.push(request);
+    if (failNextList) {
+      failNextList = false;
+      throw new Error("owner discovery failed");
+    }
+    return TOOLS;
+  };
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint, { codexContinuity: true });
+  const { bootstrapFile } = writeLaunchFiles(registration.bootstrap);
+  const client = new StdioClient();
+  const relay = startRelay(bootstrapFile, client, {}, { recovery: FAST_RECOVERY });
+  const { lane } = await relay.started;
+  await client.initialize();
+  await waitFor(() => (lane as NativeMcpRecoveringLane).connected, "the first ready arrived");
+  client.send({ jsonrpc: "2.0", id: "startup-list", method: "tools/list" });
+  assert.equal((await client.response("startup-list")).error.code, NATIVE_MCP_ERROR.internalError, "the owner's failure, as answered");
+  assert.equal((lane as NativeMcpRecoveringLane).startupCatalogServed, false);
+  client.send({ jsonrpc: "2.0", id: "list", method: "tools/list" });
+  assert.deepEqual(startupNames(await client.response("list")), TOOLS.map((tool) => tool.name), "the broker's own catalog");
+  assert.equal(endpoint.listCalls.length, 2, "each listing was sent once");
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+});
+
+test("#911 Codex startup catalog: the reader refuses wrong roles, paths, records, bindings, and protection before trusting anything", posixBootstrap, async () => {
+  const broker = await makeBroker();
+  const codex = broker.registerNativeMcpSource(INSTANCE_A, "codex", new RecordingEndpoint(), { codexContinuity: true }).bootstrap;
+  const legacyCodex = broker.registerNativeMcpSource(INSTANCE_B, "codex", new RecordingEndpoint()).bootstrap;
+  const claude = broker.registerNativeMcpSource(INSTANCE_C, "claude", new RecordingEndpoint(), { claudeContinuity: true }).bootstrap;
+
+  const good = writeLaunchFiles(codex);
+  assert.deepEqual(readNativeMcpStartupCatalogFile(good.bootstrapFile, codex), { ok: true, tools: STARTUP_TOOLS });
+
+  // Wrong role: only a Codex continuity bootstrap ever reads one.
+  assert.deepEqual(readNativeMcpStartupCatalogFile(good.bootstrapFile, legacyCodex), { ok: false, reason: "not_applicable" });
+  assert.deepEqual(readNativeMcpStartupCatalogFile(good.bootstrapFile, claude), { ok: false, reason: "not_applicable" });
+  // Wrong path: only the launch directory's fixed bootstrap name.
+  const renamed = writeLaunchFiles(codex, startupCatalogText(codex), "bootstrap.json");
+  assert.deepEqual(readNativeMcpStartupCatalogFile(renamed.bootstrapFile, codex), { ok: false, reason: "not_applicable" });
+  // Absent.
+  const absent = writeLaunchFiles(codex, null);
+  assert.deepEqual(readNativeMcpStartupCatalogFile(absent.bootstrapFile, codex), { ok: false, reason: "file_invalid" });
+  // Another launch's (or generation's) catalog.
+  const foreign = writeLaunchFiles(codex, startupCatalogText({ ...codex, generation: randomUUIDLike() }));
+  assert.deepEqual(readNativeMcpStartupCatalogFile(foreign.bootstrapFile, codex), { ok: false, reason: "mismatch" });
+  const otherRow = writeLaunchFiles(codex, startupCatalogText({ ...codex, instanceId: INSTANCE_B }));
+  assert.deepEqual(readNativeMcpStartupCatalogFile(otherRow.bootstrapFile, codex), { ok: false, reason: "mismatch" });
+  // Non-canonical, malformed, foreign-family, or empty records.
+  const canonical = startupCatalogText(codex);
+  for (const [label, text] of [
+    ["whitespace", canonical.replace("{", "{ ")],
+    ["no newline", canonical.slice(0, -1)],
+    ["bom", `\ufeff${canonical}`],
+    ["claude backend", canonical.replace('"backend":"codex"', '"backend":"claude"')],
+    ["empty tools", startupCatalogText(codex).replace(/"tools":\[.*\]/u, '"tools":[]')],
+    ["extra tool key", canonical.replace('"name":"SubtasksWatch"', '"name":"SubtasksWatch","annotations":{}')],
+    ["token-bearing", canonical.replace('"tools"', `"token":"${"a".repeat(64)}","tools"`)],
+  ] as const) {
+    const files = writeLaunchFiles(codex, text);
+    assert.deepEqual(readNativeMcpStartupCatalogFile(files.bootstrapFile, codex), { ok: false, reason: "record_invalid" }, label);
+  }
+  // Protection: a readable-by-others file, a symlink, and a hard-linked file.
+  const loose = writeLaunchFiles(codex);
+  fs.chmodSync(loose.catalogFile, 0o644);
+  assert.deepEqual(readNativeMcpStartupCatalogFile(loose.bootstrapFile, codex), { ok: false, reason: "file_invalid" });
+  const linked = writeLaunchFiles(codex, null);
+  fs.symlinkSync(good.catalogFile, linked.catalogFile);
+  assert.deepEqual(readNativeMcpStartupCatalogFile(linked.bootstrapFile, codex), { ok: false, reason: "file_invalid" });
+  const hard = writeLaunchFiles(codex, null);
+  fs.linkSync(good.catalogFile, hard.catalogFile);
+  assert.deepEqual(readNativeMcpStartupCatalogFile(hard.bootstrapFile, codex), { ok: false, reason: "file_invalid" });
+  fs.unlinkSync(hard.catalogFile);
+  // A launch directory others can enter: refused before the file is looked up.
+  const open = writeLaunchFiles(codex);
+  fs.chmodSync(path.dirname(open.catalogFile), 0o755);
+  assert.deepEqual(readNativeMcpStartupCatalogFile(open.bootstrapFile, codex), { ok: false, reason: "parent_invalid" });
+  fs.chmodSync(path.dirname(open.catalogFile), 0o700);
+  assert.equal(fs.readFileSync(good.catalogFile, "utf8"), canonical, "nothing was consumed or changed");
+});
+
+test("#911 Codex startup catalog: refused catalogs, Claude, and legacy relays keep the unchanged startup failure", posixBootstrap, async (t) => {
+  const broker = await makeBroker();
+  const proxies: Array<Awaited<ReturnType<typeof holdingProxy>>> = [];
+  const clients: StdioClient[] = [];
+  t.after(async () => {
+    for (const client of clients) client.input.destroy();
+    for (const proxy of proxies) await proxy.close();
+  });
+  const startupError = async (bootstrap: NativeMcpBootstrap, file: string): Promise<void> => {
+    const proxy = await holdingProxy(bootstrap.socketPath);
+    proxies.push(proxy);
+    const client = new StdioClient();
+    clients.push(client);
+    const relay = startRelay(file, client, {}, {
+      connect: () => recordingConnect().connect(proxy.address),
+      recovery: { ...FAST_RECOVERY, sendWaitMs: 80 },
+    });
+    await client.initialize();
+    const { lane } = await relay.started;
+    client.send({ jsonrpc: "2.0", id: "startup-list", method: "tools/list" });
+    assert.equal((await client.response("startup-list")).error.code, NATIVE_MCP_ERROR.internalError);
+    if (lane instanceof NativeMcpRecoveringLane) assert.equal(lane.startupCatalogServed, false);
+    client.input.end();
+    await relay.outcome;
+  };
+  const codex = broker.registerNativeMcpSource(INSTANCE_A, "codex", new RecordingEndpoint(), { codexContinuity: true }).bootstrap;
+  // A refused catalog: another generation's.
+  await startupError(codex, writeLaunchFiles(codex, startupCatalogText({ ...codex, generation: randomUUIDLike() })).bootstrapFile);
+  // No catalog at all.
+  await startupError(codex, writeLaunchFiles(codex, null).bootstrapFile);
+  // A Claude continuity relay beside a Codex-shaped catalog for its own ids: never read.
+  const claude = broker.registerNativeMcpSource(INSTANCE_B, "claude", new RecordingEndpoint(), { claudeContinuity: true }).bootstrap;
+  await startupError(claude, writeLaunchFiles(claude, startupCatalogText(claude)).bootstrapFile);
+
+  // A legacy Codex relay still ends on its failed first open, catalog or not.
+  const legacy = broker.registerNativeMcpSource(INSTANCE_C, "codex", new RecordingEndpoint()).bootstrap;
+  const legacyDial = blockableConnect();
+  legacyDial.blocked = true;
+  assert.deepEqual(await runNativeMcpRelay({
+    argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, writeLaunchFiles(legacy, startupCatalogText(legacy)).bootstrapFile],
+    env: {}, input: new PassThrough(), output: new PassThrough(), connect: legacyDial.connect,
+  }), { status: "unreachable" });
+
+  // A first-attempt protocol violation still ends a catalog-bearing Codex relay.
+  const server = await scriptedServer((socket) => socket.once("data", () => socket.end(`{"version":1,"type":"nope"}\n`)));
+  const scripted: NativeMcpBootstrap = { ...codex, socketPath: server.address };
+  assert.deepEqual(await runNativeMcpRelay({
+    argv: [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, writeLaunchFiles(scripted).bootstrapFile],
+    env: {}, input: new PassThrough(), output: new PassThrough(),
+  }), { status: "protocol" });
+  await server.close();
+});
+
+function keepMockRecoveryTestAlive(t: TestContext): void {
+  // Unlike the real relay, the in-memory lane has no stdio handle keeping the
+  // loop alive while it waits on its intentionally unref'ed request timer.
+  const keepAlive = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(keepAlive));
+}
+
+test("#911 Codex startup catalog: the lane falls back only for the first unsent listing — never a cancelled, busy, closed, or later one", { timeout: 5_000 }, async (t) => {
+  keepMockRecoveryTestAlive(t);
+  const pending = (): Promise<NativeMcpLaneOpenResult> => new Promise(() => undefined);
+  const timings: NativeMcpRecoveryTimings = { initialDelayMs: 10, maxDelayMs: 20, maxConsecutiveFailures: 2, sendWaitMs: 40 };
+  const startup = { startupCatalog: STARTUP_TOOLS };
+  const listOnce = (lane: NativeMcpRecoveringLane, signal = new AbortController().signal) => lane.listTools({ signal });
+
+  // Cancelled first listing: rejected; and the claim is spent, so a later one also fails.
+  const cancelled = new NativeMcpRecoveringLane(undefined, pending, timings, startup);
+  const controller = new AbortController();
+  const first = listOnce(cancelled, controller.signal);
+  controller.abort();
+  await assert.rejects(first);
+  await assert.rejects(listOnce(cancelled), "only the first listing may fall back");
+  assert.equal(cancelled.startupCatalogServed, false);
+  cancelled.close();
+
+  // Busy: the first listing finds the per-connection waiting bound full.
+  const busy = new NativeMcpRecoveringLane(undefined, pending, { ...timings, sendWaitMs: 5000 }, startup);
+  const waitingCalls = Array.from({ length: MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION }, () =>
+    busy.callTool({ name: "SubtasksStart", arguments: {}, signal: new AbortController().signal }));
+  await assert.rejects(listOnce(busy));
+  assert.equal(busy.startupCatalogServed, false);
+  busy.close();
+  for (const result of await Promise.all(waitingCalls)) assert.match(String((result as Json).content[0].text), /not sent and nothing ran/);
+
+  // A first-attempt protocol failure closes the lane: no fallback.
+  const protocol = new NativeMcpRecoveringLane(undefined, async () => ({ ok: false, reason: "protocol" }), timings, startup);
+  await waitFor(() => protocol.isClosed, "protocol closed the lane");
+  await assert.rejects(listOnce(protocol));
+  assert.equal(protocol.startupFailure, "protocol");
+  assert.equal(protocol.startupCatalogServed, false);
+
+  // Without a catalog the first unsent listing fails exactly as before.
+  const bare = new NativeMcpRecoveringLane(undefined, pending, timings);
+  await assert.rejects(listOnce(bare));
+  bare.close();
+
+  // The first unsent listing: fresh copies of the catalog, then the claim is spent; calls never use it.
+  const served = new NativeMcpRecoveringLane(undefined, pending, timings, startup);
+  const answer = await listOnce(served);
+  assert.deepEqual(answer, STARTUP_TOOLS);
+  (answer[0] as { name: string }).name = "Mutated";
+  assert.equal(served.startupCatalogServed, true);
+  await assert.rejects(listOnce(served), "a second listing takes the ordinary path");
+  const notSent = await served.callTool({ name: "SubtasksStart", arguments: {}, signal: new AbortController().signal });
+  assert.match(String((notSent as Json).content[0].text), /not sent and nothing ran/);
+  served.close();
+  assert.equal(STARTUP_TOOLS[0]!.name, "SubtasksStart", "the caller's catalog is untouched");
+});
+
+function randomUUIDLike(): string {
+  const hex = randomBytes(16).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+test("#911 Codex startup catalog: a registration released before its first ready never yields the offline catalog", posixBootstrap, async (t) => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint, { codexContinuity: true });
+  const { bootstrapFile } = writeLaunchFiles(registration.bootstrap);
+  const proxy = await holdingProxy(registration.bootstrap.socketPath);
+  const client = new StdioClient();
+  t.after(() => {
+    client.input.destroy();
+    return proxy.close();
+  });
+  const relay = startRelay(bootstrapFile, client, {}, {
+    connect: () => recordingConnect().connect(proxy.address),
+    recovery: { initialDelayMs: 10, maxDelayMs: 20, maxConsecutiveFailures: 3, sendWaitMs: 150 },
+  });
+  await client.initialize();
+  const { lane } = await relay.started;
+  assert.ok(lane instanceof NativeMcpRecoveringLane);
+  await waitFor(() => laneCounts(broker).activeConnections === 1, "the hello was admitted; its ready is withheld");
+  // Revocation releases the registration: the broker closes the held hello and refuses every later one.
+  registration.release();
+  await waitFor(() => laneCounts(broker).activeConnections === 0, "the held connection was closed by the release");
+  client.send({ jsonrpc: "2.0", id: "startup-list", method: "tools/list" });
+  assert.equal((await client.response("startup-list")).error.code, NATIVE_MCP_ERROR.internalError, "the refusal stands");
+  assert.equal(lane.startupCatalogServed, false);
+  assert.equal(endpoint.listCalls.length + endpoint.calls.length, 0);
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+});
+
+test("#911 Codex startup catalog: a catalog withdrawn after relay startup is re-verified away before it could answer", posixBootstrap, async (t) => {
+  const broker = await makeBroker();
+  const endpoint = new RecordingEndpoint();
+  const registration = broker.registerNativeMcpSource(INSTANCE_A, "codex", endpoint, { codexContinuity: true });
+  const { bootstrapFile, catalogFile } = writeLaunchFiles(registration.bootstrap);
+  const proxy = await holdingProxy(registration.bootstrap.socketPath);
+  const client = new StdioClient();
+  t.after(() => {
+    client.input.destroy();
+    return proxy.close();
+  });
+  const relay = startRelay(bootstrapFile, client, {}, {
+    connect: () => recordingConnect().connect(proxy.address),
+    recovery: { ...FAST_RECOVERY, sendWaitMs: 100 },
+  });
+  await client.initialize();
+  const { lane } = await relay.started;
+  assert.ok(lane instanceof NativeMcpRecoveringLane);
+  await waitFor(() => laneCounts(broker).activeConnections === 1, "held first ready");
+  // The host's withdrawal at revocation (the lease removes the file).
+  fs.unlinkSync(catalogFile);
+  client.send({ jsonrpc: "2.0", id: "startup-list", method: "tools/list" });
+  assert.equal((await client.response("startup-list")).error.code, NATIVE_MCP_ERROR.internalError);
+  assert.equal(lane.startupCatalogServed, false);
+  client.input.end();
+  assert.deepEqual(await relay.outcome, { status: "ended", reason: "input_ended", laneClosedFirst: false });
+});
+
+test("#911 Codex startup catalog: refusal, protocol failure and withdrawal suppress fallback; connection capacity does not", { timeout: 5_000 }, async (t) => {
+  keepMockRecoveryTestAlive(t);
+  const timings: NativeMcpRecoveryTimings = { initialDelayMs: 5, maxDelayMs: 10, maxConsecutiveFailures: 2, sendWaitMs: 60 };
+  const listOnce = (lane: NativeMcpRecoveringLane) => lane.listTools({ signal: new AbortController().signal });
+  const pending = new Promise<NativeMcpLaneOpenResult>(() => undefined);
+  /** Answers `first` once, then whatever `rest` gives (an endless pending handshake by default). */
+  const sequence = (first: NativeMcpLaneOpenResult, rest: () => Promise<NativeMcpLaneOpenResult> = () => pending) => {
+    let calls = 0;
+    return async (): Promise<NativeMcpLaneOpenResult> => (calls++ === 0 ? first : rest());
+  };
+
+  {
+    const reason = "refused" as const;
+    // Persistent: every attempt answers it, including through the listing's wait and any dormancy.
+    const persistent = new NativeMcpRecoveringLane(undefined, async () => ({ ok: false, reason }), timings, { startupCatalog: STARTUP_TOOLS });
+    await assert.rejects(listOnce(persistent), `persistent ${reason}`);
+    assert.equal(persistent.startupCatalogServed, false);
+    persistent.close();
+    // Once, then a held handshake: the earlier explicit answer still stands.
+    const once = new NativeMcpRecoveringLane(undefined, sequence({ ok: false, reason }), timings, { startupCatalog: STARTUP_TOOLS });
+    await settle(20);
+    await assert.rejects(listOnce(once), `${reason} then held`);
+    assert.equal(once.startupCatalogServed, false);
+    once.close();
+  }
+
+  // A protocol answer on a later attempt (not the first, so the lane stays open) also suppresses it.
+  const lateProtocol = new NativeMcpRecoveringLane(undefined,
+    sequence({ ok: false, reason: "unreachable" }, async () => ({ ok: false, reason: "protocol" })), timings, { startupCatalog: STARTUP_TOOLS });
+  await waitFor(() => lateProtocol.dormant, "the burst ended");
+  assert.equal(lateProtocol.isClosed, false);
+  await assert.rejects(listOnce(lateProtocol));
+  assert.equal(lateProtocol.startupCatalogServed, false);
+  lateProtocol.close();
+
+  // Temporary unavailability (including authenticated connection capacity) still serves it.
+  for (const reason of ["unreachable", "unprotected", "timeout", "capacity"] as const) {
+    const unavailable = new NativeMcpRecoveringLane(undefined, async () => ({ ok: false, reason }), timings, { startupCatalog: STARTUP_TOOLS });
+    assert.deepEqual(await listOnce(unavailable), STARTUP_TOOLS, reason);
+    unavailable.close();
+  }
+
+  // The launch must still confirm the catalog right before it answers.
+  for (const [label, confirm] of [["withdrawn", () => false], ["unreadable", () => { throw new Error("gone"); }]] as const) {
+    const unconfirmed = new NativeMcpRecoveringLane(undefined, () => pending, timings,
+      { startupCatalog: STARTUP_TOOLS, confirmStartupCatalog: confirm as () => boolean });
+    await assert.rejects(listOnce(unconfirmed), label);
+    assert.equal(unconfirmed.startupCatalogServed, false);
+    unconfirmed.close();
+  }
+  let confirmations = 0;
+  const confirmed = new NativeMcpRecoveringLane(undefined, () => pending, timings,
+    { startupCatalog: STARTUP_TOOLS, confirmStartupCatalog: () => { confirmations += 1; return true; } });
+  assert.deepEqual(await listOnce(confirmed), STARTUP_TOOLS);
+  assert.equal(confirmations, 1, "confirmed once, immediately before answering");
+  confirmed.close();
 });

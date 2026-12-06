@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync as appendFileSyncImpl, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import test from "node:test";
 
 import { piAgentDir } from "../src/config-path";
@@ -77,7 +77,7 @@ test("the store lives under the canonical Pi agent directory resolved from PI_CO
   assert.equal(hostOwnershipPath(agentDir), join(override, HOST_STATE_DIRNAME, HOST_OWNERSHIP_FILENAME));
   // The default (no override) is Pi's ordinary agent directory, never the cwd.
   const fallback = piAgentDir({ HOME: "/synthetic-home" }, { homeDir: "/synthetic-home", platform: "linux" });
-  assert.equal(fallback, join("/synthetic-home", ".pi", "agent"));
+  assert.equal(fallback, posix.join("/synthetic-home", ".pi", "agent"));
   assert.notEqual(rosterStorePath(fallback).startsWith(process.cwd()), true);
 });
 

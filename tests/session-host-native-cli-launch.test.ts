@@ -605,8 +605,14 @@ test("the adapter keeps no second Windows cmd detector or interpreter validator"
   const shared = readFileSync(resolve("src/cli-launch-preparation.ts"), "utf8");
   for (const text of [source, shared]) {
     assert.doesNotMatch(text, /isFullyQualifiedWindowsPath/u, "no duplicated fully-qualified-path detector");
-    assert.doesNotMatch(text, /win32Path|path\.win32|win32 as /u, "no Windows path handling of its own: the launcher owns it");
+    assert.doesNotMatch(text, /win32Path|path\.win32/u, "no ad hoc Windows path module of its own");
   }
+  assert.doesNotMatch(shared, /win32 as /u, "the shared preparation has no Windows path module: the launcher owns discovery");
+  // The adapter once composed Windows marked-lane lease metadata (a lease root
+  // and its artifact entries) with the Win32 path helpers. That marked lane is
+  // gone, so the adapter owns no Windows path module at all: a new one fails
+  // here rather than growing a second command- or interpreter-discovery path.
+  assert.doesNotMatch(source, /\bwin32 as /u, "the native adapter imports no Win32 path module of its own");
   assert.match(source, /from "\.\.\/cli-launch-preparation"/u, "the native adapter renders through the shared preparation");
   assert.doesNotMatch(source, /resolveTrustedWindowsCmd\(|commandLine: `\/d/u, "no batch rendering of its own");
   assert.match(shared, /helpers\.resolveTrustedWindowsCmd\(parentEnvironment\)/u, "the shipped launcher's trusted resolver is the authority");

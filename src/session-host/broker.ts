@@ -87,13 +87,31 @@
  * operations (tool name, arguments object, abort signal), never client
  * identity or metadata beyond one bounded matching key per call (a Claude
  * tool-use id, #682, or a Codex thread id, #839), and decides no ownership or
- * per-tool authority. A non-Codex registration admits exactly one
+ * per-tool authority. A legacy non-Codex registration admits exactly one
  * authenticated connection for its lifetime: no takeover while it is live and
  * no re-hello after it closes. A Codex registration (#839) admits a bounded
  * number of further connections, because the native Codex CLI runs one stdio
  * server process per loaded thread; none takes over another, and the owner
  * serves a Codex call only when the thread it names is the owner's bound root.
- * After
+ * A Claude registration the host explicitly opts into continuity (#911)
+ * likewise admits a bounded number of concurrent authenticated connections,
+ * with no lifetime admission budget: the native Claude CLI starts further
+ * stdio server processes from the same configuration (its Agents view), and
+ * the relay re-establishes a lost broker connection under the same
+ * registration. A new hello never evicts a live connection, each connection is
+ * its own correlation space (nothing is moved, replayed, or retried across
+ * connections), and release still closes every one and refuses every later
+ * hello; the trusted owner, not the broker, decides which conversation a call
+ * belongs to. Only an exactly authenticated hello of such a live registration
+ * that is at its bound is told so (one fixed capacity frame before the close),
+ * so its relay keeps retrying; release and every other refusal stay the same
+ * silent close, which the relay cannot tell apart, so its failed reconnect
+ * burst ends dormant (no background retry) rather than closing it. A Codex
+ * registration the host opts into continuity the same way keeps the Codex
+ * concurrent bound and the mandatory thread match, gives up only the Codex
+ * lifetime admission budget (closed connections free their slots, so a live
+ * thread's relay can keep recovering), and gets the same capacity frame at
+ * its bound; a non-opted Codex registration keeps both bounds. After
  * authentication the connection leaves the pre-auth pool and uses the
  * family's own frame bounds plus per-connection and broker-wide in-flight
  * bounds; an over-bound request is answered `busy` without reaching the
@@ -234,6 +252,7 @@ import {
   encodeNativeHookFrame,
   isValidNativeHookInstanceId,
   readNativeHookClaudeInboxAttachment,
+  readNativeHookWindowsClaudeDaemonAttachment,
   type ClaudeStatusLineObservation,
   type DecodedNativeHookFrame,
   type NativeHookAckFrame,
@@ -247,6 +266,10 @@ import {
   selectClaudeInboxAnnouncement,
   type ClaudeInboxAnnouncementCandidate,
 } from "./native-claude-inbox-announcement";
+import {
+  selectWindowsClaudeDaemonInboxAnnouncement,
+  type WindowsClaudeDaemonInboxAnnouncementCandidate,
+} from "./native-windows-claude-daemon-inbox-announcement";
 import {
   MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION,
   MAX_NATIVE_MCP_REQUEST_FRAME_BYTES,
@@ -445,6 +468,28 @@ export interface NativeHookSourceHandlers {
    * throwing consumer is contained.
    */
   onClaudeInboxAnnouncement?: (candidate: ClaudeInboxAnnouncementCandidate) => void;
+  /**
+   * #911/#912, optional trusted owner callback: the opaque native Windows
+   * Claude protected daemon inbox announcement candidate for one authenticated
+   * Claude root `SessionStart` whose relay attached a valid Windows daemon
+   * announcement. Providing this callback is the registration's explicit opt-in
+   * to that family: without it nothing in this lane changes, and a candidate of
+   * one family is never delivered to the other's callback. It is invoked only
+   * after this exact registration authenticated the frame, only for a `claude`
+   * source on a Windows host, only after `onEvent` already received the ordinary
+   * event, and never when the registration was released meanwhile. It is read and
+   * validated once at registration; replacing it on the handlers object later has
+   * no effect, and the candidate is selected from the authenticated frame, not
+   * from the event object `onEvent` received. The candidate never enters
+   * `onEvent`, status, results, or logs; only the owner's own
+   * `readWindowsClaudeDaemonInboxAnnouncement` reveals its values, and this
+   * callback grants no send capability, ownership, or approval. An absent,
+   * invalid, or oversized announcement simply yields no call, never a lost event.
+   * A throwing consumer is contained.
+   */
+  onWindowsClaudeDaemonInboxAnnouncement?: (
+    candidate: WindowsClaudeDaemonInboxAnnouncementCandidate,
+  ) => void;
 }
 
 /**
@@ -558,12 +603,13 @@ export interface NativeMcpRegistration {
    * #682: broker-owned evidence of this registration's ONE authenticated relay
    * connection. It answers an opaque frozen object unique to that connection
    * while it is authenticated and open, and `undefined` before the first
-   * hello, after the connection closed, and after release. Because a non-Codex
-   * registration admits exactly one authenticated connection for its whole
-   * lifetime and never re-admits, the same object at two moments proves the
-   * same live connection spanned both. A Codex registration admits several
-   * (#839), so on Codex this is only its newest open connection and is never
-   * continuity evidence. It carries no token or connection
+   * hello, after the connection closed, and after release. Because a legacy
+   * non-Codex registration admits exactly one authenticated connection for its
+   * whole lifetime and never re-admits, the same object at two moments proves
+   * the same live connection spanned both. A Codex registration (#839) and a
+   * Claude or Codex registration opted into continuity (#911) admit several, so there
+   * this is only the newest open connection and is never continuity evidence.
+   * It carries no token or connection
    * data. Optional so an existing registration shape stays valid; the broker
    * always supplies it, and an owner must treat its absence as no evidence.
    */
@@ -584,7 +630,35 @@ export interface NativeMcpStatusBroker extends NativeHookStatusBroker {
     instanceId: string,
     backend: NativeCliBackend,
     endpoint: NativeMcpToolEndpoint,
+    options?: NativeMcpSourceOptions,
   ): NativeMcpRegistration;
+}
+
+/**
+ * #911: optional native MCP registration options. Absent (or an empty object)
+ * keeps every existing behavior exactly.
+ */
+export interface NativeMcpSourceOptions {
+  /**
+   * Claude only (a Codex registration with it is refused): the bootstrap
+   * carries `claudeContinuity: true`, the relay reads it without consuming it
+   * and may re-establish a lost broker connection, and the broker admits up to
+   * a fixed number of concurrent authenticated connections for this one
+   * registration, never evicting a live one and with no lifetime admission
+   * budget. Release still closes every connection and refuses later hellos.
+   * The owner must not treat any one connection as conversation identity.
+   */
+  readonly claudeContinuity?: true;
+  /**
+   * Codex only (a Claude registration with it is refused): the bootstrap
+   * carries `codexContinuity: true`, the relay reads it without consuming it
+   * and may re-establish a lost broker connection, and the broker admits up to
+   * the Codex concurrent connection bound with no lifetime admission budget,
+   * never evicting a live connection. Every call still names its provider
+   * thread for the owner's root match. Release still closes every connection
+   * and refuses later hellos.
+   */
+  readonly codexContinuity?: true;
 }
 
 /**
@@ -724,6 +798,16 @@ const MAX_NATIVE_MCP_CODEX_CONNECTIONS = 16;
 const MAX_NATIVE_MCP_CODEX_ADMISSIONS = 256;
 
 /**
+ * #911: authenticated connections one Claude registration opted into
+ * continuity may hold open at once. A real Claude Code Agents view was seen
+ * running three stdio server processes from one configuration; this leaves
+ * headroom for more views and for a relay's replacement connection while its
+ * old one is still being torn down. There is deliberately no lifetime budget:
+ * a closed connection frees its slot, so a long session can keep recovering.
+ */
+const MAX_NATIVE_MCP_CLAUDE_CONTINUITY_CONNECTIONS = 8;
+
+/**
  * Unflushed response bytes one native MCP connection may hold. A relay that
  * stops reading is closed (aborting its in-flight work) instead of growing
  * broker memory without bound.
@@ -838,6 +922,15 @@ interface NativeHookSourceRecord {
    * later change to the caller's handlers object cannot redirect a candidate.
    */
   readonly claudeInboxAnnouncementOwner: ((candidate: ClaudeInboxAnnouncementCandidate) => void) | undefined;
+  /**
+   * #911/#912: the optional Windows daemon inbox announcement owner, read and
+   * validated exactly once at registration like the #682 owner beside it. It is
+   * the registration's only opt-in to that family, and delivery dispatches only
+   * to this stored function, so a later change to the caller's handlers object
+   * cannot redirect a candidate.
+   */
+  readonly windowsClaudeDaemonInboxAnnouncementOwner:
+    ((candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) => void) | undefined;
   /** Active one-shot deliveries counted until their acknowledgement closes. */
   activeDeliveries: number;
   activeStatusLineDeliveries: number;
@@ -849,15 +942,21 @@ interface NativeMcpSourceRecord {
   readonly backend: NativeCliBackend;
   readonly token: string;
   readonly endpoint: NativeMcpToolEndpoint;
+  /** #911: a Claude registration opted into concurrent, re-admitted connections. */
+  readonly claudeContinuity: boolean;
+  /** A Codex registration opted into continuity: no lifetime admission budget. */
+  readonly codexContinuity: boolean;
   released: boolean;
   /**
    * The one authenticated connection, while it is open. On a Codex registration
-   * (#839), the most recently admitted connection that is still open.
+   * (#839) or a Claude continuity registration (#911), the most recently
+   * admitted connection that is still open.
    */
   active: ConnectionState | undefined;
   /**
-   * True once an authenticated connection existed. A non-Codex lane is then
-   * never re-admitted; a Codex lane admits further connections up to its bounds.
+   * True once an authenticated connection existed. A legacy non-Codex lane is
+   * then never re-admitted; a Codex lane admits further connections up to its
+   * bounds, and a Claude continuity lane up to its concurrent bound.
    */
   spent: boolean;
   /** Every authenticated connection of this registration that is still open. */
@@ -1184,6 +1283,12 @@ export const __test = Object.freeze({
     nativeHookDeliveryLimitForTests = limit;
   },
   /** Focused native MCP broker-wide in-flight bound; absence keeps the production bound. */
+  /** #911: the fixed concurrent connection bound of a Claude continuity registration. */
+  nativeMcpClaudeContinuityConnectionLimit: MAX_NATIVE_MCP_CLAUDE_CONTINUITY_CONNECTIONS,
+  /** The fixed concurrent connection bound of every Codex registration. */
+  nativeMcpCodexConnectionLimit: MAX_NATIVE_MCP_CODEX_CONNECTIONS,
+  /** The lifetime admission budget of a Codex registration not opted into continuity. */
+  nativeMcpCodexAdmissionLimit: MAX_NATIVE_MCP_CODEX_ADMISSIONS,
   setNativeMcpInFlightLimitForTests(limit: number | undefined): void {
     nativeMcpInFlightLimitForTests = limit;
   },
@@ -1594,9 +1699,16 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     // Read once: the validated function is what the record keeps and dispatches to.
     const claudeInboxAnnouncementOwner: unknown = handlers.onClaudeInboxAnnouncement;
+    const windowsClaudeDaemonInboxAnnouncementOwner: unknown = handlers.onWindowsClaudeDaemonInboxAnnouncement;
     const claudeStatusLineOwner = handlers.onClaudeStatusLine;
     if (claudeInboxAnnouncementOwner !== undefined && typeof claudeInboxAnnouncementOwner !== "function") {
       throw new Error("pi-review-gate: the native hook source inbox announcement callback must be a function when provided");
+    }
+    if (windowsClaudeDaemonInboxAnnouncementOwner !== undefined
+      && typeof windowsClaudeDaemonInboxAnnouncementOwner !== "function") {
+      throw new Error(
+        "pi-review-gate: the native hook source Windows daemon inbox announcement callback must be a function when provided",
+      );
     }
     if (!isNativeCliBackend(backend)) {
       throw new Error("pi-review-gate: the native hook source backend must be claude or codex");
@@ -1629,6 +1741,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       claudeInboxAnnouncementOwner: claudeInboxAnnouncementOwner as
         | ((candidate: ClaudeInboxAnnouncementCandidate) => void)
         | undefined,
+      windowsClaudeDaemonInboxAnnouncementOwner: windowsClaudeDaemonInboxAnnouncementOwner as
+        | ((candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) => void)
+        | undefined,
       activeDeliveries: 0,
       activeStatusLineDeliveries: 0,
     };
@@ -1657,6 +1772,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     instanceId: string,
     backend: NativeCliBackend,
     endpoint: NativeMcpToolEndpoint,
+    options?: NativeMcpSourceOptions,
   ): NativeMcpRegistration {
     if (this.#disposed) {
       throw new Error("pi-review-gate: the session-host status broker is disposed; no further registrations are accepted");
@@ -1666,6 +1782,28 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     if (!isNativeCliBackend(backend)) {
       throw new Error("pi-review-gate: the native MCP source backend must be claude or codex");
+    }
+    // #911: read once; anything but absence or the literal `true` is refused,
+    // and each continuity option belongs to exactly one family.
+    const optionsValue: unknown = options;
+    const optionsRecord = optionsValue === undefined
+      ? {}
+      : typeof optionsValue === "object" && optionsValue !== null && !Array.isArray(optionsValue)
+        ? optionsValue as { readonly claudeContinuity?: unknown; readonly codexContinuity?: unknown }
+        : undefined;
+    const continuityValue: unknown = optionsRecord === undefined ? null : optionsRecord.claudeContinuity;
+    const codexContinuityValue: unknown = optionsRecord === undefined ? null : optionsRecord.codexContinuity;
+    if ((continuityValue !== undefined && continuityValue !== true)
+      || (codexContinuityValue !== undefined && codexContinuityValue !== true)) {
+      throw new Error("pi-review-gate: the native MCP source options are malformed");
+    }
+    const claudeContinuity = continuityValue === true;
+    if (claudeContinuity && backend !== "claude") {
+      throw new Error("pi-review-gate: native MCP continuity is available only for a claude source");
+    }
+    const codexContinuity = codexContinuityValue === true;
+    if (codexContinuity && backend !== "codex") {
+      throw new Error("pi-review-gate: native MCP Codex continuity is available only for a codex source");
     }
     const instanceIdValue: unknown = instanceId;
     if (!isValidNativeMcpInstanceId(instanceIdValue)) {
@@ -1689,6 +1827,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       backend,
       token: randomBytes(32).toString("hex"),
       endpoint,
+      claudeContinuity,
+      codexContinuity,
       released: false,
       active: undefined,
       spent: false,
@@ -1705,6 +1845,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         instanceId,
         backend,
         token: record.token,
+        ...(claudeContinuity ? { claudeContinuity: true as const } : {}),
+        ...(codexContinuity ? { codexContinuity: true as const } : {}),
       },
       release: () => this.#releaseNativeMcpSource(record),
       liveConnection: () => {
@@ -2822,6 +2964,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // Contained: a throwing consumer never crashes the native process or the broker.
     }
     if (decoded.kind === "event") this.#deliverClaudeInboxAnnouncement(record, decoded);
+    if (decoded.kind === "event") this.#deliverWindowsClaudeDaemonInboxAnnouncement(record, decoded);
     // The callback is never invoked twice on this connection. A release inside
     // the callback may already have destroyed the socket, in which case the ACK
     // is simply skipped.
@@ -2861,6 +3004,50 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // A `void`-typed callback may still be async. Observe its return value
       // without awaiting it so a rejection is discarded silently: it can neither
       // delay the ACK nor surface as an unhandled rejection or diagnostic.
+      const returned: unknown = deliverAnnouncement(candidate);
+      void Promise.resolve(returned).catch(() => undefined);
+    } catch {
+      // Contained: the ordinary event and fixed ACK are unaffected.
+    }
+  }
+
+  /**
+   * #911/#912: for one already-authenticated event frame, rebuilds the opaque
+   * Windows daemon inbox candidate from its shape-checked attachment with the
+   * Windows announcement helper's own selection (Claude backend of THIS
+   * registration, root `SessionStart`, canonical lowercase conversation id,
+   * a `win32` host, the proven `\\.\pipe\LOCAL\` endpoint grammar, and the
+   * bounded opaque hook token) and hands it to the owner callback stored at
+   * registration — that registration's only opt-in to this family. Selection
+   * reads the broker-owned authenticated `decoded.frame`, never the
+   * `decoded.event` object `onEvent` received and may have mutated, and it is a
+   * separate accessor and candidate type from #682: a frame carrying one
+   * attachment never produces the other family's candidate. Anything that does
+   * not validate, a non-Windows host, no stored owner, or a release during
+   * `onEvent` yields no call. Nothing is logged, retried, sent, or reported on
+   * any other path, and no ownership or send capability follows from a call.
+   */
+  #deliverWindowsClaudeDaemonInboxAnnouncement(
+    record: NativeHookSourceRecord,
+    decoded: Extract<DecodedNativeHookFrame, { kind: "event" }>,
+  ): void {
+    const deliverAnnouncement = record.windowsClaudeDaemonInboxAnnouncementOwner;
+    if (record.released || record.backend !== "claude" || typeof deliverAnnouncement !== "function") return;
+    let candidate: WindowsClaudeDaemonInboxAnnouncementCandidate | undefined;
+    try {
+      const attachment = readNativeHookWindowsClaudeDaemonAttachment(decoded);
+      if (attachment === undefined) return;
+      candidate = selectWindowsClaudeDaemonInboxAnnouncement(record.backend, decoded.frame, {
+        [CLAUDE_INBOX_SOCKET_ENV]: attachment.endpoint,
+        [CLAUDE_INBOX_TOKEN_ENV]: attachment.hook_token,
+      });
+    } catch {
+      return;
+    }
+    if (candidate === undefined) return;
+    try {
+      // A `void`-typed callback may still be async: a rejection is discarded
+      // silently so it can neither delay the ACK nor become a diagnostic.
       const returned: unknown = deliverAnnouncement(candidate);
       void Promise.resolve(returned).catch(() => undefined);
     } catch {
@@ -2964,9 +3151,11 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
 
   /**
    * Authenticates one native MCP hello. Every refusal (unknown, released,
-   * stale generation, wrong or cross-family token, backend mismatch, a
+   * stale generation, wrong or cross-family token, backend mismatch, a legacy
    * non-Codex lane already live or already spent, a Codex lane at its
-   * connection bounds, a Pi registration with the same id) is a
+   * connection bounds, a Claude or Codex continuity lane at its concurrent
+   * bound (an exactly authenticated hello there gets one capacity frame), a Pi
+   * registration with the same id) is a
    * silent close that touches no record and never reaches the endpoint. Only
    * success leaves the pre-auth pool, binds `conn.mcp`, and writes `ready`.
    */
@@ -3000,9 +3189,26 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // a Codex lane admits further authenticated connections, within fixed
       // bounds. None takes over another: each serves only calls naming the
       // owner's bound root thread, and the live connections are untouched.
-      if (record.connections.size >= MAX_NATIVE_MCP_CODEX_CONNECTIONS
+      if (record.codexContinuity) {
+        // An opted-in Codex lane keeps the concurrent bound (answered with the
+        // retryable capacity frame) but has no lifetime admission budget, so a
+        // live thread's relay can keep replacing a lost connection.
+        if (record.connections.size >= MAX_NATIVE_MCP_CODEX_CONNECTIONS) {
+          this.#refuseNativeMcpAtCapacity(conn);
+          return;
+        }
+      } else if (record.connections.size >= MAX_NATIVE_MCP_CODEX_CONNECTIONS
         || record.admissions >= MAX_NATIVE_MCP_CODEX_ADMISSIONS) {
         this.#destroyConnection(conn);
+        return;
+      }
+    } else if (record.claudeContinuity) {
+      // #911: an opted-in Claude lane admits further authenticated connections
+      // (another Agents-view relay, or a relay replacing its lost connection)
+      // up to a fixed concurrent bound. A connection at the bound is refused;
+      // the live ones are never evicted or disturbed.
+      if (record.connections.size >= MAX_NATIVE_MCP_CLAUDE_CONTINUITY_CONNECTIONS) {
+        this.#refuseNativeMcpAtCapacity(conn);
         return;
       }
     } else if (record.active !== undefined || record.spent) {
@@ -3033,6 +3239,24 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     record.connections.add(conn);
     record.admissions += 1;
     this.#writeNativeMcpFrame(conn, encodeNativeMcpServerFrame({ version: 1, type: "native_mcp_ready" }));
+  }
+
+  /**
+   * #911: refuses an EXACTLY authenticated hello of a live continuity
+   * registration (Claude, or opted-in Codex) that is only at its concurrent bound. The one fixed
+   * `native_mcp_capacity` frame tells the relay the refusal is temporary
+   * (revocation and every authentication failure stay silent closes), then the
+   * socket is ended. The connection is never admitted: it stays in the shared
+   * pre-auth pool under the existing pre-auth deadline until it closes, and any
+   * further byte on it is refused like any byte after a one-shot native frame.
+   */
+  #refuseNativeMcpAtCapacity(conn: ConnectionState): void {
+    conn.nativeHandled = true;
+    try {
+      conn.socket.end(Buffer.from(encodeNativeMcpServerFrame({ version: 1, type: "native_mcp_capacity" }), "utf8"));
+    } catch {
+      this.#destroyConnection(conn);
+    }
   }
 
   /** Bounded post-auth framing; overflow or invalid UTF-8 closes the lane. */
@@ -3538,7 +3762,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     mcp.inFlight.clear();
     mcp.record.connections.delete(conn);
     if (mcp.record.active === conn) {
-      // A Codex lane's newest remaining open connection, if any (#839).
+      // A Codex (#839) or Claude continuity (#911) lane's newest remaining
+      // open connection, if any.
       let newest: ConnectionState | undefined;
       for (const other of mcp.record.connections) newest = other;
       mcp.record.active = newest;

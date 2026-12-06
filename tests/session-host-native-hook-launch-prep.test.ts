@@ -20,6 +20,9 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import { createStatusBroker } from "../src/session-host/broker";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_ARG } from "../src/session-host/native-claude-attach-route-carrier";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "../src/session-host/native-claude-attach-routing-store";
+import { selectNativeHookRelayInvocation } from "../src/session-host/native-hook-relay";
 import {
   NATIVE_HOOK_BOOTSTRAP_ENV,
   encodeNativeHookBootstrapEnv,
@@ -44,6 +47,7 @@ import {
   type NativeHookLaunchPreparationInput,
 } from "../src/session-host/native-hook-launch-prep";
 import { resolveWindowsClaudePowerShell } from "../src/session-host/native-windows-claude-host-composition";
+import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 
 /**
  * Per-launch native status hook preparation (issue #277, launch-preparation
@@ -361,6 +365,161 @@ test("the Windows Claude renderer refuses nonliteral paths in either command pos
     assert.equal(renderWindowsClaudeStatusLineCommand({ nodeExecutable, relayEntry: path }), undefined,
       `refuses relay ${JSON.stringify(path)}`);
   }
+});
+
+/**
+ * #912: the store's own seed spelling, used as the marked launch's pointer. No
+ * case here opens it: the carrier validates the string and the child's reader
+ * owns the file, so a synthetic path is the honest fixture for both.
+ */
+const WINDOWS_ROUTE_SEED
+  = `C:\\Users\\op\\AppData\\Local\\pi-review-gate\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+
+test("the Windows Claude renderer appends the route locator byte for byte, and refuses what it cannot quote", () => {
+  const entrypoints = {
+    nodeExecutable: "C:\\Program Files\\Node (test) & tool.exe",
+    relayEntry: "d:/Claude's Cafe\u0301 日本語 ２/.host/native-hook-relay.js",
+  };
+  const unmarked = renderWindowsClaudeStatusLineCommand(entrypoints);
+  const marked = renderWindowsClaudeStatusLineCommand(entrypoints, WINDOWS_ROUTE_SEED);
+  assert.ok(unmarked !== undefined && marked !== undefined, "both render");
+  // An unmarked command is a literal prefix of the marked one: the two existing
+  // positions do not move, and nothing else is added.
+  assert.ok(marked.startsWith(`${unmarked} `), "the locator is appended, not woven in");
+  assert.equal(marked.endsWith(` ${NATIVE_CLAUDE_ATTACH_ROUTE_ARG} "${WINDOWS_ROUTE_SEED}"`), true,
+    "the pointer keeps the store's backslash spelling inside one quoted token");
+  // Split the rendered command the way a shell would, and hand the tail to the
+  // child's own parser: the pointer it recovers is the caller's exact string.
+  const tokens = (marked.match(/"[^"]*"|[^ "]+/gu) ?? []).map((token) => token.replace(/^"|"$/gu, ""));
+  const from = tokens.indexOf("--claude-status-line");
+  assert.ok(from >= 0, "the statusLine flag is still there");
+  assert.deepEqual(selectNativeHookRelayInvocation(tokens.slice(from)).route, { kind: "path", path: WINDOWS_ROUTE_SEED });
+  // A pointer this grammar cannot quote is refused outright. A marked launch
+  // never receives an unmarked `statusLine`, whose only credential could be a
+  // previous host generation's.
+  for (const unquotable of [
+    WINDOWS_ROUTE_SEED.replace("state", "state$home"), WINDOWS_ROUTE_SEED.replace("state", "state`x"),
+    WINDOWS_ROUTE_SEED.replace("state", "state\"x"), WINDOWS_ROUTE_SEED.replace("state", "state%x"),
+    WINDOWS_ROUTE_SEED.replace("state", "state;x"), WINDOWS_ROUTE_SEED.replace("state", "state|x"),
+  ]) {
+    assert.equal(renderWindowsClaudeStatusLineCommand(entrypoints, unquotable), undefined, JSON.stringify(unquotable));
+  }
+  // The same refusal applies to the two command positions, with or without a route.
+  assert.equal(renderWindowsClaudeStatusLineCommand({ nodeExecutable: "node.exe", relayEntry: "D:/r.js" }, WINDOWS_ROUTE_SEED), undefined);
+});
+
+test("#912 a marked Windows Claude launch carries the locator in every hook and stages no inline credential", async () => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node.exe");
+    const relay = join(bin, "native-hook-relay.js");
+    await writeFile(node, "x");
+    await writeFile(relay, "// never invoked\n");
+    const marked = {
+      platform: "win32" as const,
+      claudeStatusLine: true,
+      entrypoints: { nodeExecutable: node, relayEntry: relay },
+      claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+      bootstrap: { ...bootstrapFor("claude"), claudeStatusLineOrdering: true as const },
+    };
+    const settings = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], marked))));
+    const plugin = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", ["--settings", "/op/s.json"], marked))));
+    assert.equal(settings.route, "claude-settings-file");
+    assert.equal(plugin.route, "claude-plugin-dir");
+    for (const [outcome, file] of [
+      [settings, settings.args[1]!] as const,
+      [plugin, join(plugin.args[1]!, "hooks", "hooks.json")] as const,
+    ]) {
+      const staged = JSON.parse(readFileSync(file, "utf8")) as {
+        hooks: Record<string, { hooks: { type: string; command: string; args: string[] }[] }[]>;
+        statusLine?: { type: string; command: string };
+      };
+      for (const event of CLAUDE_NATIVE_HOOK_EVENTS) {
+        const entry = staged.hooks[event]![0]!.hooks[0]!;
+        // The pointer joins the relay's own argv as one pair, so the provider
+        // hands it to the child verbatim.
+        assert.deepEqual(entry.args, [relay, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_SEED], event);
+      }
+      // The Windows `statusLine` command only exists when this fixture's own
+      // paths are Windows paths: on a POSIX runner the staged artifacts are real,
+      // but the command grammar this renderer owns refuses POSIX spellings, and
+      // an unrenderable command is omitted rather than approximated. The locator
+      // in the exec-form hooks above is unaffected: it is argv data, not shell.
+      if (outcome === settings && process.platform === "win32") {
+        assert.equal(outcome.claudeStatusLinePrepared, true);
+        assert.equal(staged.statusLine?.command.endsWith(` ${NATIVE_CLAUDE_ATTACH_ROUTE_ARG} "${WINDOWS_ROUTE_SEED}"`), true,
+          "the generated statusLine carries the same pointer, unaltered");
+      } else {
+        assert.equal(outcome.claudeStatusLinePrepared, undefined, "no Windows statusLine for a plugin route or POSIX fixture paths");
+        assert.equal(staged.statusLine, undefined);
+      }
+      // The route is this launch's ONLY credential source: no inline marker is
+      // serialized into the child environment, and no token appears anywhere in
+      // the outcome or the staged artifact.
+      assert.deepEqual(Object.keys(outcome.environment), [], "a marked launch stages no inline bootstrap marker");
+      const text = `${JSON.stringify(outcome)}\n${readFileSync(file, "utf8")}`;
+      for (const secret of [TOKEN, INSTANCE_ID, GENERATION]) {
+        assert.ok(!text.includes(secret), `${secret} never enters a marked launch's command, environment, or artifact`);
+      }
+      await outcome.lease.cleanup();
+    }
+  });
+});
+
+test("#912 an unusable route locator declines the hook lane closed, with nothing staged", async (t) => {
+  await fixture(async (_root, bin, owned) => {
+    const node = join(bin, "node.exe");
+    const relay = join(bin, "native-hook-relay.js");
+    await writeFile(node, "x");
+    await writeFile(relay, "// never invoked\n");
+    const entrypoints = { nodeExecutable: node, relayEntry: relay };
+    // Every marked-but-uncarriable request declines the lane: the route sibling
+    // instead of the seed, a POSIX pointer on a POSIX launch (whose provider
+    // child already has the environment marker, so an ignored opt-in would look
+    // like a carried route), and a pointer for a Codex launch, where no hosted
+    // Claude child exists to receive it.
+    const unusable: Array<{ backend?: "claude" | "codex"; overrides: Partial<NativeHookLaunchPreparationInput> }> = [
+      { overrides: { claudeAttachRouteSeedPath: `C:\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.json` } },
+      { overrides: { platform: "darwin", claudeAttachRouteSeedPath: "/home/u/state/native-claude-attach-route/x.seed.json" } },
+      { backend: "codex", overrides: { claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED } },
+      { overrides: { claudeAttachRouteSeedPath: "\\\\server\\share\\native-claude-attach-route\\0123456789abcdef0123456789abcdef.seed.json" } },
+      { overrides: { claudeAttachRouteSeedPath: "" } },
+    ];
+    // "Nothing was staged" is measured on this lane's own one root-creation
+    // call, not on a count of the shared system temp directory: other test files
+    // run in parallel and create or remove `prg-native-hook-*` roots at any
+    // moment, which can move that count without this lane staging anything. The
+    // builtin `fs` exports object is what the product module's named import
+    // resolves through at call time, so the mock observes the real call site
+    // (`require`, not a namespace import, because `esModuleInterop` would hand
+    // this file a copy). The original implementation still runs.
+    const fs = require("node:fs") as typeof import("node:fs");
+    const createRoot = t.mock.method(fs, "mkdtempSync");
+    try {
+      for (const caseOf of unusable) {
+        const outcome = unavailable(await prepareNativeHookLaunch(preparationInput(caseOf.backend ?? "claude", [], {
+          platform: "win32", claudeStatusLine: true, entrypoints, ...caseOf.overrides,
+        })));
+        assert.equal(outcome.reason, "attach-route-locator-unusable", JSON.stringify(caseOf.overrides));
+        assert.equal(createRoot.mock.callCount(), 0, `${JSON.stringify(caseOf.overrides)}: a refusal stages nothing`);
+      }
+      const ordinary = prepared(owned.track(await prepareNativeHookLaunch(preparationInput("claude", [], {
+        platform: "win32", claudeStatusLine: true, entrypoints,
+      }))));
+      // The same preparation that DOES stage, counted by the same observation:
+      // without this the zero assertions above would pass for the wrong reason.
+      assert.ok(createRoot.mock.callCount() > 0, "an unmarked launch creates its root through the call this test watches");
+      assert.deepEqual(ordinary.environment[NATIVE_HOOK_BOOTSTRAP_ENV] !== undefined, true, "an unmarked launch keeps its marker");
+      const staged = JSON.parse(readFileSync(ordinary.args[1]!, "utf8")) as {
+        hooks: Record<string, { hooks: { args: string[] }[] }[]>;
+      };
+      for (const event of CLAUDE_NATIVE_HOOK_EVENTS) {
+        assert.deepEqual(staged.hooks[event]![0]!.hooks[0]!.args, [relay], "an unmarked hook argv gains nothing");
+      }
+      await ordinary.lease.cleanup();
+    } finally {
+      createRoot.mock.restore();
+    }
+  });
 });
 
 /** Run the staged candidate with UTF-8 statusLine JSON directly on the shell's stdin. */

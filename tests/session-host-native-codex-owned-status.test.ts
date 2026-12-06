@@ -978,6 +978,7 @@ async function startIdentityHarness(options: {
   readonly loadedIds: readonly string[];
   readonly resume?: string;
   readonly workspace?: string;
+  readonly reconnectRecovery?: boolean;
   /** Owner acceptance for each identity report; defaults to accepting. */
   readonly accept?: (conversationId: string | null) => boolean;
   /** Owner acceptance for each title report; defaults to accepting. */
@@ -991,9 +992,10 @@ async function startIdentityHarness(options: {
   });
   const port = await server.listenLoopback();
   // The composite configures the retained binder with the same B for a restore.
-  const facts = createNativeCodexTuiRootFactsBinder(
-    options.resume === undefined ? undefined : { resumeConversationId: options.resume },
-  );
+  const facts = createNativeCodexTuiRootFactsBinder({
+    ...(options.resume === undefined ? {} : { resumeConversationId: options.resume }),
+    ...(options.reconnectRecovery === true ? { reconnectRecovery: true } : {}),
+  });
   const observations: NativeStatusObservation[] = [];
   const identities: Array<string | null> = [];
   const titles: Array<{ readonly conversationId: string; readonly title: string | null }> = [];
@@ -1050,6 +1052,85 @@ function restoredCandidate(facts: NativeCodexTuiRootFactsBinder, threadId = REST
 function restoredThread(cwd: string, status = idleStatus): FakeThread {
   return { id: RESTORED, parentThreadId: null, status, sourceKind: "cli", cwd };
 }
+
+test("an exact Codex reconnect keeps the logical identity and reacquires live status twice, but a wrong root retires it", async () => {
+  const h = await startIdentityHarness({ threads: [restoredThread(WORKSPACE)], loadedIds: [RESTORED],
+    resume: RESTORED, workspace: WORKSPACE, reconnectRecovery: true });
+  try {
+    restoredCandidate(h.facts);
+    h.facts.observe(turnWorkTargetEvent(RESTORED, TURN_ONE));
+    h.deliverCap();
+    await until(() => h.identities.length === 1 && h.latest().busy === false, "the original Ready root");
+    let previous = CONNECTION;
+    for (const next of ["recovery-one", "recovery-two"]) {
+      const dials = h.dials();
+      h.facts.observe({ kind: "generation-closed", connectionId: previous, sequence: 10, reason: "client-closed" });
+      assert.equal(h.latest().busy, null);
+      assert.equal(h.latest().pendingInput, null);
+      assert.deepEqual(h.identities, [RESTORED]);
+      await until(() => h.server.connectionCount === 0, "the old observer's own socket closed");
+      h.facts.observe(initializeEvent(next));
+      assert.equal(h.dials(), dials, "initialize without exact resume grants no observation");
+      h.facts.observe(resumeEvent(RESTORED, { connectionId: next }));
+      await until(() => h.latest().busy === false && h.dials() === dials + 1, "the same thread's fresh census");
+      assert.deepEqual(h.identities, [RESTORED], "no owner-changing loss and reacquisition");
+      h.facts.observe({ kind: "turn-work-target", connectionId: next, sequence: 4, requestAfterSequence: 3,
+        requestIdKind: "native", threadId: RESTORED, turnId: next });
+      h.facts.observe({ kind: "turn-terminal", connectionId: next, sequence: 5, threadId: RESTORED,
+        turnId: next, status: "completed" });
+      await until(() => h.latest().pendingInput === false, "fresh input evidence");
+      previous = next;
+    }
+    h.facts.observe({ kind: "generation-closed", connectionId: previous, sequence: 10, reason: "backend-closed" });
+    h.facts.observe(initializeEvent("wrong-root"));
+    h.facts.observe(resumeEvent(FIRST, { connectionId: "wrong-root" }));
+    assert.deepEqual(h.identities, [RESTORED, null]);
+    assert.equal(h.latest().busy, null);
+    assert.equal(h.dials(), 3, "no read of the foreign thread");
+  } finally {
+    await h.close();
+  }
+});
+
+test("an idle exact Codex reconnect recovers Ready from the resume anchor alone, with no new prompt; a gap turn keeps input unknown", async () => {
+  for (const anchorTurn of [TURN_ONE, "turn-in-the-gap"]) {
+    const h = await startIdentityHarness({ threads: [restoredThread(WORKSPACE)], loadedIds: [RESTORED],
+      resume: RESTORED, workspace: WORKSPACE, reconnectRecovery: true });
+    try {
+      restoredCandidate(h.facts);
+      // The relay always orders own work by its request frame; without that
+      // order idleness is never proven and nothing would be carried.
+      h.facts.observe({ ...turnWorkTargetEvent(RESTORED, TURN_ONE), requestAfterSequence: 2 } as NativeCodexTuiRelayMetadataEvent);
+      h.facts.observe({ kind: "turn-terminal", connectionId: CONNECTION, sequence: 4, threadId: RESTORED,
+        turnId: TURN_ONE, status: "completed" });
+      h.deliverCap();
+      await until(() => h.latest().busy === false && h.latest().pendingInput === false, "the original Ready root");
+      const dials = h.dials();
+      h.facts.observe({ kind: "generation-closed", connectionId: CONNECTION, sequence: 10, reason: "client-closed" });
+      assert.equal(h.latest().pendingInput, null, "nothing is claimed while reconnecting");
+      const next = "recovered-idle";
+      h.facts.observe(initializeEvent(next));
+      h.facts.observe(resumeEvent(RESTORED, { connectionId: next, threadStatus: "idle" }));
+      await until(() => h.latest().busy === false && h.dials() === dials + 1, "the same thread's fresh census");
+      await settle(60);
+      assert.equal(h.latest().pendingInput, null, "an idle census alone is not Ready: the gap is unproved");
+      // The genuine TUI's own anchored turns read, as the relay projects it.
+      h.facts.observe({ kind: "resume-anchor-turn", connectionId: next, sequence: 3, threadId: RESTORED,
+        turnId: anchorTurn, status: "completed" });
+      if (anchorTurn === TURN_ONE) {
+        await until(() => h.latest().pendingInput === false, "Ready recovered without an operator prompt");
+        assert.equal(h.latest().busy, false);
+      } else {
+        await settle(80);
+        assert.equal(h.latest().pendingInput, null, "a turn newer than the carried one leaves input unknown");
+      }
+      assert.deepEqual(h.identities, [RESTORED]);
+      assert.equal(h.server.requests.some((request) => request.method === "turn/start"), false, "no turn is started for proof");
+    } finally {
+      await h.close();
+    }
+  }
+});
 
 async function censusLanded(h: IdentityHarness): Promise<void> {
   await until(

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join, sep } from "node:path";
+import { basename, join, sep, win32 } from "node:path";
 import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import { RUNTIME_ROLE_ENV } from "../src/session-host/launch";
@@ -14,6 +15,8 @@ import {
   type NativeCodexOwnedLaunchPlan,
 } from "../src/session-host/native-cli-launch";
 import { NATIVE_HOOK_BOOTSTRAP_ENV, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_ARG } from "../src/session-host/native-claude-attach-route-carrier";
+import { NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME } from "../src/session-host/native-claude-attach-routing-store";
 import {
   NATIVE_MCP_ARTIFACT_ROOT_PREFIX,
   NATIVE_MCP_SERVER_NAME_PREFIX,
@@ -24,9 +27,14 @@ import {
   type NativeMcpLaunchPreparationInput,
   type NativeMcpStagingStage,
 } from "../src/session-host/native-mcp-launch-prep";
-import { encodeNativeMcpBootstrap, type NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
+import { encodeNativeMcpBootstrap, encodeNativeMcpStartupCatalog, type NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
 import { peerStorageRefusalDetail } from "../src/session-host/network/peer-storage-diagnostics";
-import { proveWindowsNativeMcpAncestry, readNativeMcpBootstrapFile } from "../src/session-host/native-mcp-relay";
+import {
+  NATIVE_MCP_STARTUP_CATALOG_FILE_NAME,
+  proveWindowsNativeMcpAncestry,
+  readNativeMcpBootstrapFile,
+  readNativeMcpStartupCatalogFile,
+} from "../src/session-host/native-mcp-relay";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
@@ -547,6 +555,17 @@ function unavailable(outcome: NativeMcpLaunchOutcome | undefined, reason: string
   assert.equal(outcome.reason, reason);
 }
 
+/**
+ * The one-shot bootstrap file of an ordinary unmarked launch. Every lease this
+ * suite's existing cases prepare is unmarked, so it always has one; the marked
+ * (route-only) cases assert its ABSENCE instead.
+ */
+function bootstrapFileOf(lease: { readonly bootstrapFile?: string }): string {
+  const bootstrapFile = lease.bootstrapFile;
+  assert.ok(bootstrapFile !== undefined, "an unmarked launch must stage a bootstrap file");
+  return bootstrapFile;
+}
+
 function ownedPlanOf(descriptor: NativeCliLaunchDescriptor): NativeCodexOwnedLaunchPlan {
   assert.ok(descriptor.ownedCodex !== undefined, "an owned Codex plan is attached");
   return descriptor.ownedCodex!;
@@ -584,8 +603,8 @@ test("Claude preparation stages one private bootstrap and one single-server --mc
       if (WINDOWS) assertWindowsPrivate(join(root, name), "file");
       else assert.equal(stats.mode & 0o777, 0o600, `${name} is 0600`);
     }
-    assert.equal(outcome.lease.bootstrapFile, join(root, "native-mcp-bootstrap.json"));
-    assert.equal(readFileSync(outcome.lease.bootstrapFile, "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("claude")));
+    assert.equal(bootstrapFileOf(outcome.lease), join(root, "native-mcp-bootstrap.json"));
+    assert.equal(readFileSync(bootstrapFileOf(outcome.lease), "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("claude")));
     const configText = readFileSync(configFile, "utf8");
     assert.ok(!configText.includes(MCP_TOKEN));
     assert.deepEqual(JSON.parse(configText), {
@@ -593,13 +612,13 @@ test("Claude preparation stages one private bootstrap and one single-server --mc
         [HOST_SERVER_NAME]: {
           type: "stdio",
           command: process.execPath,
-          args: [relayEntry, "--bootstrap-file", outcome.lease.bootstrapFile],
+          args: [relayEntry, "--bootstrap-file", bootstrapFileOf(outcome.lease)],
           // Windows carries exactly the one trusted PSModulePath; POSIX carries no env.
           ...RELAY_ENV,
         },
       },
     });
-    assertNoToken({ ...outcome, lease: { root: outcome.lease.root, bootstrapFile: outcome.lease.bootstrapFile } }, "the outcome");
+    assertNoToken({ ...outcome, lease: { root: outcome.lease.root, bootstrapFile: bootstrapFileOf(outcome.lease) } }, "the outcome");
   } finally {
     const cleanup = await outcome.lease.cleanup();
     assert.deepEqual(cleanup.preserved, []);
@@ -610,17 +629,123 @@ test("Claude preparation stages one private bootstrap and one single-server --mc
   assert.equal(artifactRootCount(), before, "no artifact root is left behind");
 });
 
+/**
+ * #912: the store's own seed spelling, as a marked Windows launch's pointer.
+ * Nothing here opens it: the carrier validates the string, and the store's
+ * seed-bound reader in the child owns the file.
+ */
+const WINDOWS_ROUTE_SEED
+  = `C:\\Users\\op\\AppData\\Local\\pi-review-gate\\state\\${NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME}\\0123456789abcdef0123456789abcdef.seed.json`;
+const WINDOWS_ONLY = WINDOWS ? false : "a marked launch stages its configuration through the production Windows artifact policy";
+
+test("#912 a marked Claude MCP launch is staged route-only: the locator is its argv, and no credential file exists", { skip: WINDOWS_ONLY }, async () => {
+  const before = artifactRootCount();
+  const outcome = prepared(await prepareNativeMcpLaunch(input("claude", [], {
+    platform: "win32", claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED,
+  })));
+  try {
+    const root = outcome.lease.root;
+    // The whole point of the route: this launch has no credential record of its
+    // own, so preparation writes no second one anywhere.
+    assert.equal(outcome.lease.bootstrapFile, undefined, "a marked launch stages no bootstrap file");
+    assert.deepEqual(readdirSync(root), ["claude-mcp-config.json"], "the generated definition is the only artifact");
+    const configFile = join(root, "claude-mcp-config.json");
+    assert.deepEqual(outcome.args, [`--mcp-config=${configFile}`]);
+    assert.deepEqual(JSON.parse(readFileSync(configFile, "utf8")), {
+      mcpServers: {
+        [HOST_SERVER_NAME]: {
+          type: "stdio",
+          command: process.execPath,
+          // No bootstrap-file pair at all: the closed locator is the only thing
+          // the provider hands this child, and the child reads its route from it.
+          args: [relayEntry, NATIVE_CLAUDE_ATTACH_ROUTE_ARG, WINDOWS_ROUTE_SEED],
+          ...RELAY_ENV,
+        },
+      },
+    });
+    assertNoToken(outcome, "the outcome");
+    assert.ok(!readFileSync(configFile, "utf8").includes(MCP_TOKEN), "no token enters the generated definition");
+  } finally {
+    const cleanup = await outcome.lease.cleanup();
+    assert.deepEqual(cleanup.preserved, []);
+    assert.deepEqual(cleanup.absent, [], "there was no bootstrap file to report consumed");
+  }
+  assert.equal(artifactRootCount(), before, "no artifact root is left behind");
+});
+
+test("#912 an unusable route locator declines the MCP lane closed, with nothing staged", async () => {
+  for (const overrides of [
+    // The route sibling instead of the seed.
+    { platform: "win32" as const, claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED.replace(".seed.json", ".json") },
+    // A locator Claude could rewrite: this lane's args pass through Claude's own
+    // `${…}` expansion, so a well-formed Windows seed that carries one is
+    // refused here even though the carrier itself accepts the path.
+    { platform: "win32" as const, claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED.replace("state", "state-${PRG_ROUTE_ROOT}") },
+    // A POSIX pointer on a POSIX launch: that provider child keeps the marker.
+    { platform: "linux" as const, claudeAttachRouteSeedPath: "/home/u/state/native-claude-attach-route/x.seed.json" },
+    // A pointer for a Codex launch: no hosted Claude child receives it.
+    { platform: "win32" as const, claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED, backend: "codex" as const },
+    { platform: "win32" as const, claudeAttachRouteSeedPath: "" },
+  ]) {
+    const { backend = "claude", ...rest } = overrides;
+    // "Nothing was staged" is measured on this preparation's own staging points,
+    // not on a count of the shared artifact parent: other test files run in
+    // parallel and create or remove roots there at any moment, which can move
+    // that count without this lane staging anything. The probe's liveness is
+    // proven by the staging tests that assert every stage in order.
+    const stages: NativeMcpStagingStage[] = [];
+    unavailable(await prepareNativeMcpLaunch(input(backend, [], {
+      ...rest,
+      stagingProbe: (stage) => { stages.push(stage); },
+    })), "attach-route-locator-unusable");
+    assert.deepEqual(stages, [], `${JSON.stringify(overrides)}: a refusal stages nothing`);
+  }
+});
+
+test("#912 a route-marked ordinary launch refuses a relay entry point Claude would expand, before staging; an unmarked launch is unchanged", async () => {
+  // Never-executed stand-ins whose real absolute paths spell a literal `${…}`:
+  // Claude expands that inside a stdio server's command and args, so the staged
+  // definition would not name the relay it was prepared with.
+  const fixture = realpathSync(mkdtempSync(join(tmpdir(), "native-mcp-interpolated-entry-")));
+  try {
+    const interpolated = join(fixture, "entry-${PRG_RELAY_ROOT}");
+    mkdirSync(interpolated);
+    const node = join(interpolated, WINDOWS ? "node.exe" : "node");
+    const relay = join(interpolated, "native-mcp-relay.js");
+    writeFileSync(node, "never executed\n");
+    writeFileSync(relay, "// never executed\n");
+    for (const entrypoints of [
+      { nodeExecutable: node, relayEntry: relayEntry },
+      { nodeExecutable: process.execPath, relayEntry: relay },
+    ]) {
+      const stages: NativeMcpStagingStage[] = [];
+      unavailable(await prepareNativeMcpLaunch(input("claude", [], {
+        platform: "win32", claudeAttachRouteSeedPath: WINDOWS_ROUTE_SEED, entrypoints,
+        stagingProbe: (stage) => { stages.push(stage); },
+      })), "relay-entry-unavailable");
+      assert.deepEqual(stages, [], `${JSON.stringify(entrypoints)}: a refusal stages nothing`);
+    }
+    // Without a route locator the same entry point keeps the existing staging.
+    const unmarked = prepared(await prepareNativeMcpLaunch(input("claude", [], {
+      entrypoints: { nodeExecutable: process.execPath, relayEntry: relay },
+    })));
+    await unmarked.lease.cleanup();
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("the staged bootstrap satisfies the landed relay reader contract, and its consumption is reported as absent at cleanup", async () => {
   // PRODUCTION Windows policy on both sides: the artifacts must be really
   // private, because the unseamed production relay reader is what proves so.
   for (const backend of ["claude", "codex"] as const) {
     const outcome = prepared(await prepareNativeMcpLaunch(input(backend, [])));
-    const read = readNativeMcpBootstrapFile(outcome.lease.bootstrapFile);
+    const read = readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease));
     assert.deepEqual(read, { ok: true, bootstrap: mcpBootstrapFor(backend) }, `${backend} bootstrap is accepted by the relay reader`);
     // Read once: a second read finds nothing.
-    assert.equal(readNativeMcpBootstrapFile(outcome.lease.bootstrapFile).ok, false);
+    assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)).ok, false);
     const cleanup = await outcome.lease.cleanup();
-    assert.deepEqual(cleanup.absent, [outcome.lease.bootstrapFile]);
+    assert.deepEqual(cleanup.absent, [bootstrapFileOf(outcome.lease)]);
     assert.deepEqual(cleanup.preserved, []);
     assert.ok(cleanup.removed.includes(outcome.lease.root));
   }
@@ -634,7 +759,7 @@ test("owned Codex preparation emits one -c mcp_servers override for the backend 
   try {
     assert.equal(outcome.route, "codex-owned-backend-config");
     assert.equal(outcome.placement, "codex-owned-backend");
-    const file = outcome.lease.bootstrapFile;
+    const file = bootstrapFileOf(outcome.lease);
     assert.deepEqual(outcome.args, [
       "-c",
       `mcp_servers.${HOST_SERVER_NAME}={command=${JSON.stringify(process.execPath)},args=[${JSON.stringify(relayEntry)},"--bootstrap-file",${JSON.stringify(file)}]${CODEX_ENV_SUFFIX}}`,
@@ -819,7 +944,7 @@ test("missing or relative relay entry points and unusable or unprotected artifac
     const viaLink = prepared(await prepareNativeMcpLaunch(input("claude", [], { artifactParent: join(root, "link") })));
     try {
       assert.ok(viaLink.lease.root.startsWith(`${real}${sep}`));
-      assert.equal(readNativeMcpBootstrapFile(viaLink.lease.bootstrapFile).ok, true);
+      assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(viaLink.lease)).ok, true);
     } finally {
       await viaLink.lease.cleanup();
     }
@@ -856,7 +981,7 @@ test("cleanup removes only the exact inodes it created and preserves a replaced 
     const movedConfig = await replaceWithFresh(configFile, "{}\n", root);
     try {
       const first = await replaced.lease.cleanup();
-      assert.deepEqual(first.removed, [replaced.lease.bootstrapFile]);
+      assert.deepEqual(first.removed, [bootstrapFileOf(replaced.lease)]);
       assert.deepEqual([...first.preserved].sort(), [configFile, replaced.lease.root].sort());
       assert.equal(readFileSync(configFile, "utf8"), "{}\n", "the replacement survives");
     } finally {
@@ -869,7 +994,7 @@ test("cleanup removes only the exact inodes it created and preserves a replaced 
     const intruder = join(foreign.lease.root, "foreign.txt");
     await writeFile(intruder, "not ours\n");
     const second = await foreign.lease.cleanup();
-    assert.deepEqual(second.removed, [foreign.lease.bootstrapFile]);
+    assert.deepEqual(second.removed, [bootstrapFileOf(foreign.lease)]);
     assert.deepEqual(second.preserved, [foreign.lease.root]);
     assert.equal(readFileSync(intruder, "utf8"), "not ours\n", "the foreign entry survives");
   }, 0o700, acl);
@@ -1639,13 +1764,13 @@ test("an unlinked-then-recreated bootstrap is preserved, while a consumed bootst
       assert.equal(openDescriptors(), descriptorsBefore + 2);
     }
     // A replacement with a different identity at the bootstrap path (see replaceWithFresh).
-    const movedBootstrap = await replaceWithFresh(recreated.lease.bootstrapFile, "replacement\n", root);
+    const movedBootstrap = await replaceWithFresh(bootstrapFileOf(recreated.lease), "replacement\n", root);
     try {
       const first = await recreated.lease.cleanup();
       assert.deepEqual(first.removed, []);
       assert.deepEqual(first.absent, []);
-      assert.deepEqual([...first.preserved].sort(), [recreated.lease.bootstrapFile, recreated.lease.root].sort());
-      assert.equal(readFileSync(recreated.lease.bootstrapFile, "utf8"), "replacement\n", "the replacement survives");
+      assert.deepEqual([...first.preserved].sort(), [bootstrapFileOf(recreated.lease), recreated.lease.root].sort());
+      assert.equal(readFileSync(bootstrapFileOf(recreated.lease), "utf8"), "replacement\n", "the replacement survives");
       if (descriptorsBefore !== undefined) assert.equal(openDescriptors(), descriptorsBefore, "cleanup releases every pinned descriptor");
     } finally {
       await recreated.lease.cleanup();
@@ -1654,9 +1779,9 @@ test("an unlinked-then-recreated bootstrap is preserved, while a consumed bootst
     }
 
     const consumed = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, { artifactParent: root })));
-    await unlink(consumed.lease.bootstrapFile);
+    await unlink(bootstrapFileOf(consumed.lease));
     const second = await consumed.lease.cleanup();
-    assert.deepEqual(second.absent, [consumed.lease.bootstrapFile]);
+    assert.deepEqual(second.absent, [bootstrapFileOf(consumed.lease)]);
     assert.deepEqual(second.removed, [consumed.lease.root]);
     assert.deepEqual(second.preserved, []);
     assert.deepEqual(readdirSync(root).filter((name) => name.startsWith(NATIVE_MCP_ARTIFACT_ROOT_PREFIX)), []);
@@ -1681,13 +1806,13 @@ test("a cleanup lookup that fails for any reason but a missing entry preserves t
     await fixture(async (root) => {
       // The bootstrap lookup fails: the credential file survives and is preserved.
       const unreadable = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, { artifactParent: root })));
-      failing.add(unreadable.lease.bootstrapFile);
+      failing.add(bootstrapFileOf(unreadable.lease));
       const first = await unreadable.lease.cleanup();
       failing.clear();
       assert.deepEqual(first.absent, []);
       assert.deepEqual(first.removed, []);
-      assert.deepEqual([...first.preserved].sort(), [unreadable.lease.bootstrapFile, unreadable.lease.root].sort());
-      assert.equal(readFileSync(unreadable.lease.bootstrapFile, "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("codex")));
+      assert.deepEqual([...first.preserved].sort(), [bootstrapFileOf(unreadable.lease), unreadable.lease.root].sort());
+      assert.equal(readFileSync(bootstrapFileOf(unreadable.lease), "utf8"), encodeNativeMcpBootstrap(mcpBootstrapFor("codex")));
       await rm(unreadable.lease.root, { recursive: true, force: true });
 
       // The root lookup fails too: nothing is reported absent and nothing is removed.
@@ -1698,14 +1823,14 @@ test("a cleanup lookup that fails for any reason but a missing entry preserves t
       assert.deepEqual(second.absent, []);
       assert.deepEqual(second.removed, []);
       assert.equal(second.preserved.length, 3);
-      assert.ok(lstatSync(unreadableRoot.lease.bootstrapFile).isFile(), "the bootstrap is still on disk");
+      assert.ok(lstatSync(bootstrapFileOf(unreadableRoot.lease)).isFile(), "the bootstrap is still on disk");
       await rm(unreadableRoot.lease.root, { recursive: true, force: true });
 
       // The genuinely consumed case still reports absent.
       const consumed = prepared(await prepareNativeMcpLaunch(seamedInput("codex", [], acl, { artifactParent: root })));
-      await unlink(consumed.lease.bootstrapFile);
+      await unlink(bootstrapFileOf(consumed.lease));
       const third = await consumed.lease.cleanup();
-      assert.deepEqual(third.absent, [consumed.lease.bootstrapFile]);
+      assert.deepEqual(third.absent, [bootstrapFileOf(consumed.lease)]);
       assert.deepEqual(third.removed, [consumed.lease.root]);
     }, 0o700, acl);
   } finally {
@@ -1848,4 +1973,243 @@ test("an artifact whose identity could never be read is never removed: a replace
       assert.deepEqual(readdirSync(join(parent, entries[0]!)), [], "nothing was written into it");
     });
   }, 0o700, acl);
+});
+
+/* ------------------------------------------------------------------------- *
+ * #911: the Codex startup catalog staged through a continuity lease          *
+ * ------------------------------------------------------------------------- */
+
+const STARTUP_SKIP = WINDOWS ? "the Codex startup catalog is staged and read here through the POSIX proofs; no Windows host arms it" : false;
+const STARTUP_TOOLS = [
+  { name: "SubtasksStart", description: "Start work.", inputSchema: { type: "object", properties: { task: { type: "string" } } } },
+  { name: "SubtasksInspect", inputSchema: { type: "object" } },
+];
+
+function codexContinuityBootstrap(): NativeMcpBootstrap {
+  return { ...mcpBootstrapFor("codex"), codexContinuity: true };
+}
+
+test("#911: only a Codex continuity lease offers the startup catalog stager; Claude and legacy leases are unchanged", { skip: STARTUP_SKIP }, async () => {
+  const cases = [
+    { label: "legacy Codex", backend: "codex" as const, bootstrap: mcpBootstrapFor("codex"), offered: false },
+    { label: "Claude", backend: "claude" as const, bootstrap: mcpBootstrapFor("claude"), offered: false },
+    { label: "Claude continuity", backend: "claude" as const, bootstrap: { ...mcpBootstrapFor("claude"), claudeContinuity: true as const }, offered: false },
+    { label: "Codex continuity", backend: "codex" as const, bootstrap: codexContinuityBootstrap(), offered: true },
+  ];
+  for (const entry of cases) {
+    const outcome = prepared(await prepareNativeMcpLaunch(input(entry.backend, [], { bootstrap: entry.bootstrap })));
+    try {
+      assert.equal(typeof outcome.lease.stageStartupCatalog === "function", entry.offered, entry.label);
+      assert.equal(readdirSync(outcome.lease.root).includes(NATIVE_MCP_STARTUP_CATALOG_FILE_NAME), false, `${entry.label}: nothing staged by preparation`);
+    } finally {
+      await outcome.lease.cleanup();
+    }
+  }
+});
+
+test("#911: a staged startup catalog is private, canonical, launch-bound, tokenless, read by the relay reader, one-shot, and removed by cleanup", { skip: STARTUP_SKIP }, async () => {
+  const bootstrap = codexContinuityBootstrap();
+  const outcome = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  const catalogPath = join(outcome.lease.root, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+  let cleaned = false;
+  try {
+    assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
+    assert.deepEqual(readdirSync(outcome.lease.root).sort(), ["native-mcp-bootstrap.json", NATIVE_MCP_STARTUP_CATALOG_FILE_NAME].sort());
+    assert.equal(statSync(catalogPath).mode & 0o777, 0o600, "the catalog is private");
+    const text = readFileSync(catalogPath, "utf8");
+    assert.equal(text, encodeNativeMcpStartupCatalog({
+      version: 1, type: "native_mcp_startup_catalog", backend: "codex",
+      instanceId: bootstrap.instanceId, generation: bootstrap.generation, tools: STARTUP_TOOLS,
+    }), "exactly the canonical, launch-bound record");
+    assertNoToken(text, "the startup catalog");
+    assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "refused", "at most once");
+    assert.equal(readFileSync(catalogPath, "utf8"), text, "the first file is untouched");
+
+    // The relay side: accepted beside the continuity bootstrap, which stays unconsumed.
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS });
+    assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)), { ok: true, bootstrap });
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS }, "never consumed");
+
+    const cleanup = await outcome.lease.cleanup();
+    cleaned = true;
+    assert.ok(cleanup.removed.includes(catalogPath), "cleanup removes the catalog");
+    assert.ok(cleanup.removed.includes(outcome.lease.root));
+    assert.deepEqual(cleanup.preserved, []);
+  } finally {
+    if (!cleaned) await outcome.lease.cleanup();
+  }
+
+  // After cleanup nothing can be staged.
+  const late = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  await late.lease.cleanup();
+  assert.equal(late.lease.stageStartupCatalog!(STARTUP_TOOLS), "refused");
+  assert.equal(lstatSync(late.lease.root, { throwIfNoEntry: false }), undefined, "no root was recreated");
+});
+
+test("#911: a malformed, empty, duplicate, foreign-keyed, or oversized startup catalog is refused before any file exists", { skip: STARTUP_SKIP }, async () => {
+  const bootstrap = codexContinuityBootstrap();
+  const refusals: Array<[string, unknown]> = [
+    ["empty", []],
+    ["duplicate", [STARTUP_TOOLS[1], STARTUP_TOOLS[1]]],
+    ["extra key", [{ ...STARTUP_TOOLS[1], annotations: { readOnlyHint: true } }]],
+    ["non-object schema", [{ name: "X", inputSchema: { type: "string" } }]],
+    ["bad name", [{ name: "", inputSchema: { type: "object" } }]],
+    ["oversized", [{ name: "Big", description: "x".repeat(1024 * 1024), inputSchema: { type: "object" } }]],
+  ];
+  for (const [label, tools] of refusals) {
+    const outcome = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+    try {
+      assert.equal(outcome.lease.stageStartupCatalog!(tools as typeof STARTUP_TOOLS), "refused", label);
+      assert.deepEqual(readdirSync(outcome.lease.root), ["native-mcp-bootstrap.json"], `${label}: nothing created`);
+      assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false);
+    } finally {
+      await outcome.lease.cleanup();
+    }
+  }
+});
+
+test("#911: a startup catalog staging failure at any point rolls back exactly that file and leaves the bootstrap", { skip: STARTUP_SKIP }, async () => {
+  const bootstrap = codexContinuityBootstrap();
+  for (const point of ["catalog-opened", "catalog-protected", "catalog-written"] as NativeMcpStagingStage[]) {
+    const outcome = prepared(await prepareNativeMcpLaunch(input("codex", [], {
+      bootstrap,
+      stagingProbe: (stage) => { if (stage === point) throw new Error(`injected ${stage}`); },
+    })));
+    const catalogPath = join(outcome.lease.root, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+    let cleaned = false;
+    try {
+      assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "failed", point);
+      assert.deepEqual(readdirSync(outcome.lease.root), ["native-mcp-bootstrap.json"], `${point}: the catalog was rolled back`);
+      assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false, `${point}: no fallback`);
+      assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)), { ok: true, bootstrap });
+      const cleanup = await outcome.lease.cleanup();
+      cleaned = true;
+      assert.ok(cleanup.removed.includes(catalogPath), `${point}: the rollback is reported as removed`);
+      assert.ok(cleanup.removed.includes(outcome.lease.root));
+      assert.deepEqual(cleanup.preserved, []);
+    } finally {
+      if (!cleaned) await outcome.lease.cleanup();
+    }
+  }
+});
+
+test("#911: withdrawing the startup catalog removes a staged file at once, refuses later staging, and is offered only beside the stager", { skip: STARTUP_SKIP }, async () => {
+  const bootstrap = codexContinuityBootstrap();
+  const staged = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  const catalogPath = join(staged.lease.root, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+  try {
+    assert.equal(staged.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
+    assert.equal(staged.lease.withdrawStartupCatalog!(), true);
+    assert.deepEqual(readdirSync(staged.lease.root), ["native-mcp-bootstrap.json"], "the catalog is gone at once");
+    assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(staged.lease), bootstrap).ok, false, "a relay can no longer confirm it");
+    assert.equal(staged.lease.withdrawStartupCatalog!(), true, "idempotent");
+    const cleanup = await staged.lease.cleanup();
+    assert.ok(cleanup.removed.includes(catalogPath));
+    assert.deepEqual(cleanup.preserved, []);
+  } finally {
+    await staged.lease.cleanup();
+  }
+
+  // Withdrawn before staging: nothing can be staged afterwards.
+  const early = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  try {
+    assert.equal(early.lease.withdrawStartupCatalog!(), true);
+    assert.equal(early.lease.stageStartupCatalog!(STARTUP_TOOLS), "refused");
+    assert.deepEqual(readdirSync(early.lease.root), ["native-mcp-bootstrap.json"]);
+  } finally {
+    await early.lease.cleanup();
+  }
+
+  // Claude and legacy Codex leases have neither method.
+  for (const backend of ["claude", "codex"] as const) {
+    const outcome = prepared(await prepareNativeMcpLaunch(input(backend, [])));
+    try {
+      assert.equal(outcome.lease.withdrawStartupCatalog, undefined, backend);
+    } finally {
+      await outcome.lease.cleanup();
+    }
+  }
+});
+
+const NON_ROOT_POSIX = WINDOWS
+  ? "POSIX directory modes and descriptor truncation are the subject"
+  : typeof process.getuid === "function" && process.getuid() === 0 ? "root ignores the directory write bit" : false;
+
+test("#911: a withdrawal that cannot unlink the catalog name still invalidates the staged inode, so the relay refuses it", { skip: NON_ROOT_POSIX }, async () => {
+  const bootstrap = codexContinuityBootstrap();
+  const outcome = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  const catalogPath = join(outcome.lease.root, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+  try {
+    assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
+    // A private launch directory the host can no longer write: still acceptable to the relay's walk.
+    await chmod(outcome.lease.root, 0o500);
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS },
+      "before withdrawal the read-only directory alone changes nothing");
+    assert.equal(outcome.lease.withdrawStartupCatalog!(), false, "the name could not be removed");
+    assert.equal(lstatSync(catalogPath).isFile(), true, "the catalog name remains");
+    assert.equal(statSync(catalogPath).size, 0, "the exact staged inode was emptied through the lease's descriptor");
+    assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false, "the relay can no longer confirm it");
+    assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease)), { ok: true, bootstrap }, "the bootstrap is untouched");
+  } finally {
+    await chmod(outcome.lease.root, 0o700);
+    const cleanup = await outcome.lease.cleanup();
+    assert.ok(cleanup.removed.includes(catalogPath), "lease cleanup still removes the recorded catalog");
+    assert.deepEqual(cleanup.preserved, []);
+  }
+});
+
+test("#911: a withdrawal whose removal fails still empties the staged catalog, on Windows through its retained handle, so the relay refuses it", async () => {
+  // PRODUCTION Windows policy: the relay reader must prove the real catalog private before it refuses on content.
+  const bootstrap = codexContinuityBootstrap();
+  const outcome = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  const catalogPath = join(outcome.lease.root, NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+  let cleaned = false;
+  try {
+    assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "staged");
+    assert.deepEqual(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap), { ok: true, tools: STARTUP_TOOLS });
+    // The catalog lookup fails only during the withdrawal, so its name cannot be removed.
+    let withdrawn: boolean | undefined;
+    await withFsFaults({ lstat: (path) => path === catalogPath }, async () => {
+      withdrawn = outcome.lease.withdrawStartupCatalog!();
+    });
+    assert.equal(withdrawn, false, "the removal failed");
+    assert.equal(lstatSync(catalogPath).isFile(), true, "the catalog name remains");
+    assert.equal(statSync(catalogPath).size, 0, "the exact staged file was emptied");
+    assert.equal(readNativeMcpStartupCatalogFile(bootstrapFileOf(outcome.lease), bootstrap).ok, false, "the relay refuses it");
+    assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "refused", "nothing can be staged afterwards");
+    const cleanup = await outcome.lease.cleanup();
+    cleaned = true;
+    assert.ok(cleanup.removed.includes(catalogPath), "lease cleanup removes the emptied catalog");
+    assert.ok(cleanup.removed.includes(outcome.lease.root));
+    assert.deepEqual(cleanup.preserved, []);
+  } finally {
+    if (!cleaned) await outcome.lease.cleanup();
+  }
+});
+
+test("#911: late staging refuses a launch root that no longer names the lease's own directory and leaves the replacement untouched", { skip: STARTUP_SKIP }, async () => {
+  const bootstrap = codexContinuityBootstrap();
+  const outcome = prepared(await prepareNativeMcpLaunch(input("codex", [], { bootstrap })));
+  const root = outcome.lease.root;
+  const aside = `${root}.aside`;
+  renameSync(root, aside);
+  let restored = false;
+  try {
+    // A private replacement at the same path: it passes the protected-path walk.
+    await mkdir(root, { mode: 0o700 });
+    await chmod(root, 0o700);
+    assert.equal(outcome.lease.stageStartupCatalog!(STARTUP_TOOLS), "refused");
+    assert.deepEqual(readdirSync(root), [], "nothing was written into the replacement");
+    rmdirSync(root);
+    renameSync(aside, root);
+    restored = true;
+    assert.deepEqual(readdirSync(root), ["native-mcp-bootstrap.json"], "the lease's own root is unchanged");
+  } finally {
+    if (!restored) {
+      try { rmdirSync(root); } catch { /* already gone */ }
+      renameSync(aside, root);
+    }
+    const cleanup = await outcome.lease.cleanup();
+    assert.deepEqual(cleanup.preserved, [], "the restored root cleans up fully");
+  }
 });

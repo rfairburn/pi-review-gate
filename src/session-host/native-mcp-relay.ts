@@ -39,6 +39,17 @@
  * for its owner's cleanup. None of this protects against other processes
  * running as the same user.
  *
+ * Continuity (#911). A record carrying `claudeContinuity: true` (only ever a
+ * Claude registration the host opted in) or `codexContinuity: true` (only
+ * ever a Codex registration the host opted in) passes every check above but
+ * is NOT consumed: after the read the path must still name the same
+ * single-link regular file, and it is then left in place, so a further stdio
+ * server process the native CLI starts from the same configuration (Claude's
+ * Agents view, or Codex's one server per loaded thread) or a replacement relay
+ * can authenticate too. The file stays owned by launch preparation's lease,
+ * whose identity-checked cleanup removes it. Every other record keeps the
+ * one-shot consumption, Windows claim included.
+ *
  * Windows. Owner-only access cannot be read from Node's mode bits, so the
  * Windows reader proves it with the repository's EXISTING platform permission
  * policy ({@link createPeerStatePermissionPolicy}, the trusted DACL helper in
@@ -82,8 +93,9 @@
  * own.
  *
  * Transport truthfulness. The relay connects once with a bounded connect and
- * ready deadline and never reconnects. Each MCP request is sent at most once
- * and never retried. The results distinguish:
+ * ready deadline and, except on a continuity lane (below), never
+ * reconnects. Each MCP request is sent at most once and never retried. The
+ * results distinguish:
  *
  * - not sent (lane closed, request unencodable, or broker `busy`): a fixed
  *   tool error saying nothing ran;
@@ -100,10 +112,73 @@
  * its input ends. Startup failures and abnormal stdio closures (anything but
  * a clean input end or intentional disposal) write one closed code to stderr
  * and exit nonzero; nothing else is ever written to stderr.
+ *
+ * Continuity recovery (#911; Claude, and Codex opted in the same way). On a
+ * continuity bootstrap the relay's endpoint is a
+ * {@link NativeMcpRecoveringLane}: when it has no broker connection it opens a
+ * fresh one under the same registration in a bounded burst (one attempt at a
+ * time, exponential backoff, a bounded number of consecutive failures, and the
+ * same endpoint-trust check before every hello). A request that may have been
+ * sent on the closed connection stays an unknown outcome and is never re-sent;
+ * a request that arrives while no connection is up waits a bounded time for
+ * the replacement and is then sent once on it, or answered "not sent". A
+ * released registration, a gone broker, and a transient fault all refuse a
+ * hello silently, so the transport cannot positively tell release apart: an
+ * exhausted burst normally leaves the lane dormant (no timer, no background
+ * attempt) but open, and the next fresh request starts one new bounded burst.
+ * If `tools/list` failed while disconnected, the relay keeps rechecking at
+ * the capped delay: a client without a catalog may send no more requests
+ * until it receives the relay's rediscovery notification. The failed listing
+ * itself is never replayed.
+ * A live registration that is only at its connection bound answers `capacity`,
+ * and recovery keeps retrying (at the capped delay) instead of counting that
+ * toward the burst. An endpoint that currently fails the trust check
+ * (`unprotected`: a socket path another local user could replace, or on
+ * Windows anything but the broker's local pipe) is scheduled the same way:
+ * nothing is dialed and no credential is sent, but the check is re-run at the
+ * capped backoff, so a path whose protection is restored is picked up again
+ * without a tool request. Only the end of stdio closes the lane for good. The
+ * first open of a continuity relay does not gate stdio: the relay serves MCP
+ * at once (so `initialize` never waits on the broker) while that open runs as
+ * the recovering lane's first attempt, through the same single open seam
+ * every recovery attempt uses; tool requests wait, bounded, for an authenticated connection and
+ * are never sent before `ready`. A first open that fails recoverably
+ * (unreachable, refused, timeout, capacity, an untrusted endpoint that was
+ * never dialed, or a POSIX socket leaf that is absent under a verified private
+ * parent) leaves the relay serving and recovering. Only a protocol violation
+ * on the first attempt ends a continuity relay; a legacy relay still ends on
+ * any failed open, `unprotected` included. A continuity relay advertises
+ * `tools.listChanged` and, once a connection after the first attempt is
+ * established, sends `notifications/tools/list_changed` (only after the
+ * client's `initialized`, as the stdio adapter enforces) so the client
+ * rediscovers tools on its own; nothing is replayed.
+ *
+ * Codex startup catalog (#911). A native Codex client ends an MCP server
+ * whose startup `tools/list` fails, and may never relist. A Codex continuity
+ * relay therefore also reads, once at startup, the launch's optional private
+ * startup catalog: only the fixed name in the bootstrap's own launch
+ * directory, under exactly the bootstrap's protection proofs, canonical and
+ * bounded, and bound to the bootstrap's Codex `instanceId` and `generation`
+ * ({@link readNativeMcpStartupCatalogFile}). It is never consumed. When the
+ * relay's FIRST `tools/list` cannot acquire any broker connection before its
+ * bounded wait ends (nothing sent) and no connection was ever established,
+ * that one listing is answered with the catalog's fixed metadata instead of an
+ * error while the broker is unavailable, at connection capacity, or holding
+ * its first ready. Once any attempt before the first connection saw `refused`
+ * (a released or stale registration) or `protocol`, the failure
+ * stands; and right before answering, the relay re-reads the catalog through
+ * the same proofs and requires the identical content (the host withdraws the
+ * file when it revokes the lane). Everything else is unchanged: cancelled,
+ * `busy`, and later listings,
+ * a first-attempt protocol failure (which still ends the relay), every
+ * dispatched answer, and every call, which still waits for an authenticated
+ * connection and is sent at most once. Capped rechecks continue until a live
+ * connection is adopted. Claude and legacy relays never read a catalog.
  */
 
 import { Buffer } from "node:buffer";
 import {
+  accessSync,
   closeSync,
   constants as fsConstants,
   fstatSync,
@@ -115,9 +190,11 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createConnection, type Socket } from "node:net";
-import { dirname, isAbsolute, join, resolve as resolvePath, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, win32 } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { EXECUTOR_TOOL_CATALOG_ENV, RUNTIME_ROLE_ENV } from "./launch";
+import { resolveNativeClaudeAttachRouteCarrier } from "./native-claude-attach-route-carrier";
+import { readNativeClaudeAttachRoute, type NativeClaudeAttachRoute } from "./native-claude-attach-routing-store";
 import type { PeerStatePermissionPolicy } from "./network/peer-state-permission-policy";
 import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
 import { peerStorageRefusalDetail } from "./network/peer-storage-diagnostics";
@@ -127,11 +204,15 @@ import {
   MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION,
   MAX_NATIVE_MCP_REQUEST_FRAME_BYTES,
   MAX_NATIVE_MCP_RESPONSE_FRAME_BYTES,
+  MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES,
   NativeMcpFrameReader,
   decodeNativeMcpBootstrap,
   decodeNativeMcpServerFrame,
+  decodeNativeMcpStartupCatalog,
   encodeNativeMcpClientFrame,
   encodeNativeMcpHello,
+  isNativeMcpCodexContinuityBootstrap,
+  isNativeMcpContinuityBootstrap,
   isNativeMcpLocalPipeAddress,
   type NativeMcpBootstrap,
   type NativeMcpRequestFrame,
@@ -151,6 +232,56 @@ import {
 
 /** The only accepted argv shape is exactly this flag followed by one absolute path. */
 export const NATIVE_MCP_RELAY_BOOTSTRAP_FLAG = "--bootstrap-file";
+
+/**
+ * #912: the argv locator of a launch whose credentials live only in its private
+ * durable route. A hosted Windows provider fork does not hand this child the
+ * host's per-launch environment, so the pointer arrives in the argv the provider
+ * reproduces verbatim. Restated here for the same reason the flag above is: this
+ * one-shot child declares its own argv contract (a focused test pins the two
+ * spellings together).
+ */
+export const CLAUDE_ATTACH_ROUTE_ARG = "--claude-attach-route";
+
+/** The credential channel one relay invocation selects, or the closed refusal. */
+export type NativeMcpRelayCredentialArgv =
+  /** Not one of the two closed shapes: the relay answers `usage` and does nothing else. */
+  | { readonly kind: "usage" }
+  /** The channel this relay has always taken: a one-shot bootstrap file. */
+  | { readonly kind: "bootstrap"; readonly bootstrapFile: string }
+  /** #912: the channel of a launch marked for a durable route — the seed pointer only. */
+  | { readonly kind: "route"; readonly seedPath: string };
+
+/**
+ * The closed argv contract of this relay, read apart from the environment so it
+ * can be proven on its own: exactly one flag and exactly one operand, and never
+ * both credential channels in one invocation. The environment marker (#912) is
+ * the other half of the route channel and is checked against this by the caller,
+ * because two pointers for one launch is a conflict rather than a precedence.
+ */
+export function selectNativeMcpRelayCredentialArgv(argv: readonly string[]): NativeMcpRelayCredentialArgv {
+  // One flag, one NON-EMPTY operand. An empty operand is a missing operand: it
+  // names no file and no seed, and it must never reach either reader.
+  const operand = (flag: string): string | undefined => {
+    if (argv.length !== 2 || argv[0] !== flag || typeof argv[1] !== "string" || argv[1].length === 0) return undefined;
+    return argv[1];
+  };
+  const bootstrapFile = operand(NATIVE_MCP_RELAY_BOOTSTRAP_FLAG);
+  if (bootstrapFile !== undefined) {
+    // A route marker sitting in the bootstrap operand slot is not a bootstrap
+    // path — neither spelling can name a file. Refusing it here matters because
+    // the legacy environment route deliberately skips bootstrap-file
+    // validation: left as a filename, this ambiguous invocation would let that
+    // marker select a credential the host never staged for it.
+    if (bootstrapFile === CLAUDE_ATTACH_ROUTE_ARG || bootstrapFile.startsWith(`${CLAUDE_ATTACH_ROUTE_ARG}=`)) {
+      return { kind: "usage" };
+    }
+    return { kind: "bootstrap", bootstrapFile };
+  }
+  const seedPath = operand(CLAUDE_ATTACH_ROUTE_ARG);
+  if (seedPath !== undefined) return { kind: "route", seedPath };
+  return { kind: "usage" };
+}
 
 /**
  * Suffix of the fixed Windows consumption claim in each launch directory (see
@@ -188,11 +319,54 @@ export const NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS = 120_000;
 /** Upper bound for the broker's `ready` after the hello; long for the same reason (#836). */
 export const NATIVE_MCP_RELAY_READY_TIMEOUT_MS = 120_000;
 
+/** #911: delay before a continuity lane's first re-establishment attempt. */
+export const NATIVE_MCP_RELAY_RECOVERY_INITIAL_DELAY_MS = 250;
+
+/** #911: largest delay between a continuity lane's re-establishment attempts. */
+export const NATIVE_MCP_RELAY_RECOVERY_MAX_DELAY_MS = 5000;
+
+/**
+ * #911: consecutive failed re-establishment attempts after which a continuity
+ * lane's recovery burst ends and the lane normally goes dormant until a fresh
+ * request. A failed catalog request while disconnected instead keeps a capped
+ * recheck scheduled. A released registration and a gone broker both refuse
+ * silently, so exhaustion is never treated as terminal.
+ */
+export const NATIVE_MCP_RELAY_RECOVERY_MAX_CONSECUTIVE_FAILURES = 8;
+
+/**
+ * #911: how long a continuity connection must have stayed up for its loss to
+ * restart the backoff; a broker that keeps accepting and then dropping the
+ * connection is retried no faster than the maximum delay.
+ */
+export const NATIVE_MCP_RELAY_RECOVERY_STABLE_MS = 10_000;
+
+/**
+ * #911: longest a not-yet-sent request waits for a continuity lane's
+ * replacement connection before it is answered "not sent".
+ */
+export const NATIVE_MCP_RELAY_RECOVERY_SEND_WAIT_MS = 15_000;
+
 /**
  * Upper bound for flushing output already accepted by stdout before the
  * process exits. A client that never reads cannot hold the relay alive.
  */
 export const NATIVE_MCP_RELAY_FLUSH_TIMEOUT_MS = 5000;
+
+/**
+ * #911/#912 Windows: the bound on one durable-route read when — and only when —
+ * the seed pointer arrived as the closed Windows argv locator on a Windows
+ * launch. The value was sized for a cold native route read measured on the
+ * reviewed fixture at about 1.25–1.28 s from a fresh Node process; the
+ * production reader is the direct local Node reader
+ * (./native-claude-attach-route-windows-local-read). This
+ * lane's own connect/ready ceilings ({@link NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS},
+ * {@link NATIVE_MCP_RELAY_READY_TIMEOUT_MS}) are unchanged. The observer,
+ * review, and MCP relays each restate this value; a focused test pins the three.
+ * Such reads are also single-flight: while one is in flight, a further startup,
+ * recovery, or discovery read shares it instead of starting another read.
+ */
+export const NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS = 2_200;
 
 /** Fixed MCP serverInfo; it carries no host, row, or launch identity. */
 export const NATIVE_MCP_RELAY_SERVER_INFO = Object.freeze({ name: "pi-review-gate", version: "1" });
@@ -261,7 +435,8 @@ function privateOwned(stats: BigIntStats, uid: bigint | undefined): boolean {
 }
 
 /**
- * Reads, validates, and consumes one private per-launch bootstrap file. Never
+ * Reads, validates, and consumes one private per-launch bootstrap file (a
+ * continuity record, #911, is read without being consumed). Never
  * throws; every failure is a closed reason that carries no file content.
  */
 export function readNativeMcpBootstrapFile(
@@ -273,12 +448,31 @@ export function readNativeMcpBootstrapFile(
     return readWindowsBootstrapFile(path, options.permissions ?? createPeerStatePermissionPolicy({ platform }), options.beforeWindowsClaim);
   }
   if (!isBoundedAbsoluteBootstrapPath(path)) return { ok: false, reason: "path_invalid" };
+  const proven = provePosixLaunchFile(path, MAX_NATIVE_MCP_BOOTSTRAP_BYTES, options.ancestryLstat);
+  if (!proven.ok) return proven;
+  return readAndConsumeBootstrap(path, proven.before);
+}
+
+type ProvenLaunchFile =
+  | { readonly ok: true; readonly before: BigIntStats }
+  | { readonly ok: false; readonly reason: NativeMcpBootstrapFileFailure };
+
+/**
+ * The POSIX proof shared by the bootstrap reader and (#911) the Codex startup
+ * catalog reader, for an already bounded absolute path: before the first file
+ * lookup, every directory component must be a real, root/self-owned directory
+ * that no other local user can replace, ending in a private parent, so the
+ * separate lstat/open lookups that follow all name the same file; the file
+ * must then be a private, single-link, non-empty regular file of at most
+ * `maxBytes`.
+ */
+function provePosixLaunchFile(
+  path: string,
+  maxBytes: number,
+  ancestryLstat: ((path: string) => NativeMcpPathStats) | undefined,
+): ProvenLaunchFile {
   const uid = currentUid();
-  // Before the first file lookup: every directory component must be a real,
-  // root/self-owned directory that no other local user can replace, ending in
-  // a private parent. Only then do the separate lstat/open/unlink lookups
-  // below all name the same file.
-  if (uid === undefined || !isProtectedNativeMcpPath(path, { uid, lstat: options.ancestryLstat })) {
+  if (uid === undefined || !isProtectedNativeMcpPath(path, { uid, lstat: ancestryLstat })) {
     return { ok: false, reason: "parent_invalid" };
   }
   let before: BigIntStats;
@@ -287,10 +481,10 @@ export function readNativeMcpBootstrapFile(
   } catch {
     return { ok: false, reason: "file_invalid" };
   }
-  if (!isSingleBoundedRegularFile(before) || !privateOwned(before, uid)) {
+  if (!isSingleBoundedRegularFile(before, maxBytes) || !privateOwned(before, uid)) {
     return { ok: false, reason: "file_invalid" };
   }
-  return readAndConsumeBootstrap(path, before);
+  return { ok: true, before };
 }
 
 function isBoundedAbsoluteBootstrapPath(path: unknown): path is string {
@@ -298,9 +492,9 @@ function isBoundedAbsoluteBootstrapPath(path: unknown): path is string {
     && Buffer.byteLength(path, "utf8") <= MAX_BOOTSTRAP_PATH_BYTES;
 }
 
-/** Regular (never a symlink, FIFO, or device), single-link, non-empty, and bounded. */
-function isSingleBoundedRegularFile(stats: BigIntStats): boolean {
-  return stats.isFile() && stats.nlink === 1n && stats.size >= 1n && stats.size <= BigInt(MAX_NATIVE_MCP_BOOTSTRAP_BYTES);
+/** Regular (never a symlink, FIFO, or device), single-link, non-empty, and bounded (by default, the bootstrap bound). */
+function isSingleBoundedRegularFile(stats: BigIntStats, maxBytes: number = MAX_NATIVE_MCP_BOOTSTRAP_BYTES): boolean {
+  return stats.isFile() && stats.nlink === 1n && stats.size >= 1n && stats.size <= BigInt(maxBytes);
 }
 
 /**
@@ -423,6 +617,23 @@ function readWindowsBootstrapFile(
   if (!isCanonicalLocalNativeMcpPath(path) || path.toLowerCase().endsWith(WINDOWS_NATIVE_MCP_CLAIM_SUFFIX)) {
     return { ok: false, reason: "path_invalid" };
   }
+  const proven = proveWindowsLaunchFile(path, MAX_NATIVE_MCP_BOOTSTRAP_BYTES, permissions);
+  if (!proven.ok) return proven;
+  const before = proven.before;
+  return readAndConsumeBootstrap(path, before, (): boolean => {
+    beforeClaim?.();
+    return consumeWindowsBootstrap(path, before);
+  });
+}
+
+/**
+ * The Windows proof chain shared by the bootstrap reader and (#911) the Codex
+ * startup catalog reader, for an already canonical local path: the
+ * non-replaceable owner-controlled ancestry down to the artifact parent, a
+ * private launch directory, and a private, single-link, non-empty regular file
+ * of at most `maxBytes`, every proof before the file is opened.
+ */
+function proveWindowsLaunchFile(path: string, maxBytes: number, permissions: PeerStatePermissionPolicy): ProvenLaunchFile {
   const parent = dirname(path);
   const artifactParent = dirname(parent);
   if (parent === path || artifactParent === parent) return { ok: false, reason: "parent_invalid" };
@@ -455,15 +666,12 @@ function readWindowsBootstrapFile(
   } catch {
     return { ok: false, reason: "file_invalid" };
   }
-  if (!isSingleBoundedRegularFile(before)) return { ok: false, reason: "file_invalid" };
+  if (!isSingleBoundedRegularFile(before, maxBytes)) return { ok: false, reason: "file_invalid" };
   const fileRefusal = policyRefusal(() => permissions.assertPrivateFile(path));
   if (fileRefusal !== undefined) {
     return { ok: false, reason: fileRefusal === "unsupported" ? "platform_unverifiable" : "file_invalid" };
   }
-  return readAndConsumeBootstrap(path, before, (): boolean => {
-    beforeClaim?.();
-    return consumeWindowsBootstrap(path, before);
-  });
+  return { ok: true, before };
 }
 
 /**
@@ -515,13 +723,58 @@ function consumeWindowsBootstrap(path: string, before: BigIntStats): boolean {
  * descriptor is closed before the unlink, so no handle of this reader is ever
  * open across the consumption (Windows defers deleting an open file). POSIX
  * consumes with an identity-checked unlink; the Windows reader passes
- * `consume`, its exclusive claim ({@link consumeWindowsBootstrap}).
+ * `consume`, its exclusive claim ({@link consumeWindowsBootstrap}). A Claude
+ * or Codex continuity record (#911) is never consumed: only its identity is
+ * re-checked.
  */
 function readAndConsumeBootstrap(
   path: string,
   before: BigIntStats,
   consume?: () => boolean,
 ): NativeMcpBootstrapFileResult {
+  const read = readProvenLaunchFileText(path, before, MAX_NATIVE_MCP_BOOTSTRAP_BYTES);
+  if (!read.ok) return read;
+  const text = read.text;
+  const bootstrap = decodeNativeMcpBootstrap(text);
+  if (!bootstrap) return { ok: false, reason: "record_invalid" };
+  if (isNativeMcpContinuityBootstrap(bootstrap)) {
+    // #911: an opted-in Claude or Codex record is read, never consumed, on every
+    // platform. The path must still name the very single-link regular file
+    // that was proven and read; the owner's lease removes it at cleanup.
+    try {
+      const after = lstatSync(path, { bigint: true });
+      if (!sameIdentity(before, after) || !isSingleBoundedRegularFile(after) || after.size !== before.size) {
+        return { ok: false, reason: "file_invalid" };
+      }
+    } catch {
+      return { ok: false, reason: "file_invalid" };
+    }
+    return { ok: true, bootstrap };
+  }
+  if (consume !== undefined) return consume() ? { ok: true, bootstrap } : { ok: false, reason: "consume_failed" };
+  // Read once: remove exactly the inode that was read, or fail closed.
+  try {
+    const after = lstatSync(path, { bigint: true });
+    if (!sameIdentity(before, after)) return { ok: false, reason: "consume_failed" };
+    unlinkSync(path);
+  } catch {
+    return { ok: false, reason: "consume_failed" };
+  }
+  return { ok: true, bootstrap };
+}
+
+/**
+ * The shared read step, entered only after every protection proof for `path`
+ * passed against the entry observed as `before`: open without following
+ * links (and without blocking), require the same identity and size, read at
+ * most `maxBytes`, close the descriptor, and decode strict UTF-8 (a leading
+ * BOM is kept, so a canonical comparison refuses it).
+ */
+function readProvenLaunchFileText(
+  path: string,
+  before: BigIntStats,
+  maxBytes: number,
+): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: NativeMcpBootstrapFileFailure } {
   let bytes: Buffer;
   let fd: number | undefined;
   try {
@@ -530,13 +783,13 @@ function readAndConsumeBootstrap(
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || !sameIdentity(before, opened) || opened.size !== before.size) return { ok: false, reason: "file_invalid" };
-    const buffer = Buffer.alloc(MAX_NATIVE_MCP_BOOTSTRAP_BYTES + 1);
+    const buffer = Buffer.alloc(maxBytes + 1);
     let total = 0;
     for (;;) {
       const read = readSync(fd, buffer, total, buffer.length - total, null);
       if (read === 0) break;
       total += read;
-      if (total > MAX_NATIVE_MCP_BOOTSTRAP_BYTES) return { ok: false, reason: "file_invalid" };
+      if (total > maxBytes) return { ok: false, reason: "file_invalid" };
     }
     if (BigInt(total) !== before.size) return { ok: false, reason: "file_invalid" };
     bytes = buffer.subarray(0, total);
@@ -551,25 +804,84 @@ function readAndConsumeBootstrap(
       }
     }
   }
-  let text: string;
   try {
-    // Keep a leading BOM so the canonical comparison refuses it.
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return { ok: true, text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
   } catch {
     return { ok: false, reason: "record_invalid" };
   }
-  const bootstrap = decodeNativeMcpBootstrap(text);
-  if (!bootstrap) return { ok: false, reason: "record_invalid" };
-  if (consume !== undefined) return consume() ? { ok: true, bootstrap } : { ok: false, reason: "consume_failed" };
-  // Read once: remove exactly the inode that was read, or fail closed.
-  try {
-    const after = lstatSync(path, { bigint: true });
-    if (!sameIdentity(before, after)) return { ok: false, reason: "consume_failed" };
-    unlinkSync(path);
-  } catch {
-    return { ok: false, reason: "consume_failed" };
+}
+
+/** #911: the fixed startup catalog file name launch preparation may stage beside a Codex continuity bootstrap. */
+export const NATIVE_MCP_STARTUP_CATALOG_FILE_NAME = "native-mcp-startup-catalog.json";
+
+export type NativeMcpStartupCatalogFileResult =
+  | { readonly ok: true; readonly tools: readonly NativeMcpToolDescriptor[] }
+  | { readonly ok: false; readonly reason: NativeMcpBootstrapFileFailure | "not_applicable" | "mismatch" };
+
+/**
+ * #911: reads the Codex startup catalog staged beside an already validated
+ * Codex continuity bootstrap. Never throws and never consumes or changes the
+ * file (the launch lease removes it). Refused before any file access, as
+ * `not_applicable`: every other bootstrap (Claude, legacy Codex), and a
+ * bootstrap path that is not the launch directory's fixed bootstrap name; the
+ * catalog path is only ever that same private directory's fixed catalog name,
+ * never a path from argv or the record. The catalog then needs exactly the
+ * bootstrap's protection proofs (the same ancestry walk, private directory,
+ * private single-link regular file, no-follow identity-checked read) with its
+ * own size bound, strict UTF-8, the canonical encoding, and the same Codex
+ * `instanceId` and `generation` as the bootstrap (`mismatch` otherwise).
+ * After decoding, the name must still identify the same unchanged file (same
+ * identity, size, and ctime; on POSIX still writable), so a catalog the host
+ * unlinked or emptied while it was being read is refused. An
+ * absent catalog is `file_invalid`, exactly like any other unusable file:
+ * there is no startup fallback then.
+ */
+export function readNativeMcpStartupCatalogFile(
+  bootstrapPath: string,
+  bootstrap: NativeMcpBootstrap,
+  options: NativeMcpBootstrapFileOptions = {},
+): NativeMcpStartupCatalogFileResult {
+  const platform = options.platform ?? process.platform;
+  if (!isNativeMcpCodexContinuityBootstrap(bootstrap)) return { ok: false, reason: "not_applicable" };
+  const pathFlavor = platform === "win32" ? win32 : { basename, dirname, join };
+  if (typeof bootstrapPath !== "string" || pathFlavor.basename(bootstrapPath) !== NATIVE_MCP_BOOTSTRAP_FILE_NAME) {
+    return { ok: false, reason: "not_applicable" };
   }
-  return { ok: true, bootstrap };
+  const path = pathFlavor.join(pathFlavor.dirname(bootstrapPath), NATIVE_MCP_STARTUP_CATALOG_FILE_NAME);
+  let proven: ProvenLaunchFile;
+  if (platform === "win32") {
+    if (!isCanonicalLocalNativeMcpPath(path, platform)) return { ok: false, reason: "path_invalid" };
+    proven = proveWindowsLaunchFile(path, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES,
+      options.permissions ?? createPeerStatePermissionPolicy({ platform }));
+  } else {
+    if (!isBoundedAbsoluteBootstrapPath(path)) return { ok: false, reason: "path_invalid" };
+    proven = provePosixLaunchFile(path, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES, options.ancestryLstat);
+  }
+  if (!proven.ok) return proven;
+  const read = readProvenLaunchFileText(path, proven.before, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES);
+  if (!read.ok) return read;
+  const catalog = decodeNativeMcpStartupCatalog(read.text);
+  if (catalog === undefined) return { ok: false, reason: "record_invalid" };
+  if (catalog.backend !== bootstrap.backend || catalog.instanceId !== bootstrap.instanceId
+    || catalog.generation !== bootstrap.generation) {
+    return { ok: false, reason: "mismatch" };
+  }
+  // After decoding, the name must still identify the very file that was read,
+  // unchanged (an open descriptor stays readable after the host unlinks or
+  // empties the file at withdrawal), and on POSIX it must still be writable
+  // storage of ours.
+  try {
+    if (platform !== "win32") accessSync(path, fsConstants.W_OK);
+    const current = lstatSync(path, { bigint: true });
+    if (!sameIdentity(proven.before, current)
+      || !isSingleBoundedRegularFile(current, MAX_NATIVE_MCP_STARTUP_CATALOG_BYTES)
+      || current.size !== proven.before.size || current.ctimeNs !== proven.before.ctimeNs) {
+      return { ok: false, reason: "file_invalid" };
+    }
+  } catch {
+    return { ok: false, reason: "file_invalid" };
+  }
+  return { ok: true, tools: catalog.tools.map((tool) => ({ ...tool })) };
 }
 
 /** True when any casing of a delegated worker-role marker is present, whatever its value. */
@@ -594,7 +906,7 @@ class NativeMcpLaneOutcomeUnknown extends Error {}
  * connection, strictly increasing request seqs, at most one send per
  * request, and no reconnect.
  */
-export class NativeMcpBrokerLane implements NativeMcpToolEndpoint {
+export class NativeMcpBrokerLane implements NativeMcpRelayLane {
   /** Settles once when the lane closes for any reason. */
   readonly closed: Promise<void>;
   readonly #socket: Socket;
@@ -773,8 +1085,11 @@ export class NativeMcpBrokerLane implements NativeMcpToolEndpoint {
 /**
  * `unprotected`: the POSIX socket path could be replaced by another local
  * user, so the hello (which carries the bearer token) was never sent.
+ * `capacity` (#911, Claude or Codex continuity bootstraps only): the broker
+ * authenticated the hello but its registration is at its concurrent bound, a
+ * temporary refusal; on any other bootstrap that frame is a `protocol` error.
  */
-export type NativeMcpLaneOpenFailure = "unprotected" | "unreachable" | "refused" | "timeout" | "protocol";
+export type NativeMcpLaneOpenFailure = "unprotected" | "unreachable" | "refused" | "timeout" | "protocol" | "capacity";
 
 /** The stat fields the socket-path walk reads; injectable for focused tests. */
 export interface NativeMcpPathStats {
@@ -809,7 +1124,21 @@ export interface NativeMcpSocketPathCheckOptions {
  * Root and this user are trusted by construction. Never throws.
  */
 export function isProtectedNativeMcpSocketPath(socketPath: string, options: NativeMcpSocketPathCheckOptions = {}): boolean {
-  return isProtectedNativeMcpPath(socketPath, options, (leaf, uid) => leaf.isSocket() && leaf.uid === uid);
+  return nativeMcpSocketPathTrust(socketPath, options) === "protected";
+}
+
+/**
+ * #911: the POSIX socket-path check with one extra distinction: `absent` means
+ * every directory passed the full {@link isProtectedNativeMcpSocketPath} walk
+ * (the socket's own directory is private to this user) and only the socket
+ * leaf does not exist (`ENOENT`). Nothing may be dialed then either; only a
+ * continuity relay treats it as temporary unavailability. Never throws.
+ */
+export function nativeMcpSocketPathTrust(
+  socketPath: string,
+  options: NativeMcpSocketPathCheckOptions = {},
+): "protected" | "absent" | "unprotected" {
+  return nativeMcpPathTrust(socketPath, options, (leaf, uid) => leaf.isSocket() && leaf.uid === uid);
 }
 
 /**
@@ -822,9 +1151,18 @@ function isProtectedNativeMcpPath(
   options: NativeMcpSocketPathCheckOptions,
   checkLeaf?: (leaf: NativeMcpPathStats, uid: bigint) => boolean,
 ): boolean {
+  return nativeMcpPathTrust(filePath, options, checkLeaf) === "protected";
+}
+
+/** The walk itself; `absent` only when every directory passed and the leaf lstat failed with ENOENT. */
+function nativeMcpPathTrust(
+  filePath: string,
+  options: NativeMcpSocketPathCheckOptions,
+  checkLeaf?: (leaf: NativeMcpPathStats, uid: bigint) => boolean,
+): "protected" | "absent" | "unprotected" {
   const uid = options.uid ?? currentUid();
   const lstat = options.lstat ?? ((path: string): NativeMcpPathStats => lstatSync(path, { bigint: true }));
-  if (uid === undefined || typeof filePath !== "string" || !isAbsolute(filePath) || resolvePath(filePath) !== filePath) return false;
+  if (uid === undefined || typeof filePath !== "string" || !isAbsolute(filePath) || resolvePath(filePath) !== filePath) return "unprotected";
   const directories: string[] = [];
   for (let dir = dirname(filePath); ; dir = dirname(dir)) {
     directories.push(dir);
@@ -836,15 +1174,26 @@ function isProtectedNativeMcpPath(
     let shielded = false;
     for (const dir of directories) {
       const stats = lstat(dir);
-      if (!stats.isDirectory() || (stats.uid !== 0n && stats.uid !== uid)) return false;
-      if (!shielded && parent && (parent.mode & 0o022n) !== 0n && (parent.mode & 0o1000n) === 0n) return false;
+      if (!stats.isDirectory() || (stats.uid !== 0n && stats.uid !== uid)) return "unprotected";
+      if (!shielded && parent && (parent.mode & 0o022n) !== 0n && (parent.mode & 0o1000n) === 0n) return "unprotected";
       if (stats.uid === uid && (stats.mode & 0o077n) === 0n) shielded = true;
       parent = stats;
     }
-    if (!parent || parent.uid !== uid || (parent.mode & 0o077n) !== 0n) return false;
-    return checkLeaf === undefined || checkLeaf(lstat(filePath), uid);
+    if (!parent || parent.uid !== uid || (parent.mode & 0o077n) !== 0n) return "unprotected";
   } catch {
-    return false;
+    return "unprotected";
+  }
+  if (checkLeaf === undefined) return "protected";
+  let leaf: NativeMcpPathStats;
+  try {
+    leaf = lstat(filePath);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "absent" : "unprotected";
+  }
+  try {
+    return checkLeaf(leaf, uid) ? "protected" : "unprotected";
+  } catch {
+    return "unprotected";
   }
 }
 
@@ -854,6 +1203,11 @@ export interface NativeMcpLaneOpenOptions {
   readonly readyMs?: number;
   /** Endpoint-trust rule selection; defaults to the running platform. */
   readonly platform?: NodeJS.Platform;
+  /**
+   * #911: abandons the attempt (destroying its socket) when aborted; the
+   * caller that aborts discards the outcome. Absent for every legacy open.
+   */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -868,6 +1222,23 @@ export function isExpectedNativeMcpBrokerEndpoint(socketPath: string, platform: 
 }
 
 /**
+ * #911: the endpoint decision for one bootstrap. `trusted`: the hello may be
+ * sent. `absent` (POSIX continuity bootstraps only): the socket leaf is
+ * missing under a fully verified private parent, so nothing is dialed now but
+ * a later attempt may succeed. `untrusted`: everything else, including an
+ * absent leaf for any legacy bootstrap, exactly as before. Never throws.
+ */
+export function nativeMcpBrokerEndpointTrust(
+  bootstrap: NativeMcpBootstrap,
+  platform: NodeJS.Platform = process.platform,
+): "trusted" | "absent" | "untrusted" {
+  if (platform === "win32") return isNativeMcpLocalPipeAddress(bootstrap.socketPath) ? "trusted" : "untrusted";
+  const trust = nativeMcpSocketPathTrust(bootstrap.socketPath);
+  if (trust === "protected") return "trusted";
+  return trust === "absent" && isNativeMcpContinuityBootstrap(bootstrap) ? "absent" : "untrusted";
+}
+
+/**
  * Opens and authenticates one lane: connect (bounded), send the hello, and
  * wait (bounded) for exactly one `ready` with no trailing bytes. A broker
  * refusal is a silent close, reported only as `refused`.
@@ -875,20 +1246,24 @@ export function isExpectedNativeMcpBrokerEndpoint(socketPath: string, platform: 
 export function openNativeMcpBrokerLane(
   bootstrap: NativeMcpBootstrap,
   options: NativeMcpLaneOpenOptions = {},
-): Promise<{ readonly ok: true; readonly lane: NativeMcpBrokerLane } | { readonly ok: false; readonly reason: NativeMcpLaneOpenFailure }> {
+): Promise<NativeMcpLaneOpenResult> {
   // The hello carries the bearer token in its first write, before any broker
   // reply could prove anything: on POSIX, never connect to a path another
   // local user could have replaced; on Windows, never dial anything but the
-  // existing broker's generated local named pipe.
-  if (!isExpectedNativeMcpBrokerEndpoint(bootstrap.socketPath, options.platform ?? process.platform)) {
-    return Promise.resolve({ ok: false, reason: "unprotected" });
-  }
+  // existing broker's generated local named pipe. A continuity bootstrap's
+  // absent socket leaf under a verified private parent is temporary
+  // unavailability (#911): reported `unreachable`, still with nothing dialed.
+  const trust = nativeMcpBrokerEndpointTrust(bootstrap, options.platform ?? process.platform);
+  if (trust === "absent") return Promise.resolve({ ok: false, reason: "unreachable" });
+  if (trust !== "trusted") return Promise.resolve({ ok: false, reason: "unprotected" });
   let hello: string;
   try {
     hello = encodeNativeMcpHello(bootstrap);
   } catch {
     return Promise.resolve({ ok: false, reason: "protocol" });
   }
+  const signal = options.signal;
+  if (signal?.aborted) return Promise.resolve({ ok: false, reason: "unreachable" });
   let socket: Socket;
   try {
     socket = options.connect?.(bootstrap.socketPath) ?? createConnection({ path: bootstrap.socketPath });
@@ -907,6 +1282,7 @@ export function openNativeMcpBrokerLane(
       socket.removeListener("error", onError);
       socket.removeListener("close", onClose);
       socket.removeListener("connect", onConnect);
+      signal?.removeEventListener("abort", onAbort);
     };
     const fail = (reason: NativeMcpLaneOpenFailure): void => {
       if (settled) return;
@@ -942,6 +1318,10 @@ export function openNativeMcpBrokerLane(
         return;
       }
       const frame = decodeNativeMcpServerFrame(text);
+      if (frame?.type === "native_mcp_capacity" && isNativeMcpContinuityBootstrap(bootstrap)) {
+        fail("capacity");
+        return;
+      }
       if (!frame || frame.type !== "native_mcp_ready") {
         fail("protocol");
         return;
@@ -952,6 +1332,7 @@ export function openNativeMcpBrokerLane(
     };
     const onError = (): void => fail(connected ? "refused" : "unreachable");
     const onClose = (): void => fail(connected ? "refused" : "unreachable");
+    const onAbort = (): void => fail("unreachable");
     const onConnect = (): void => {
       if (settled) return;
       connected = true;
@@ -973,9 +1354,478 @@ export function openNativeMcpBrokerLane(
     socket.on("error", onError);
     socket.on("close", onClose);
     socket.once("connect", onConnect);
+    signal?.addEventListener("abort", onAbort, { once: true });
     timer = setTimeout(() => fail("unreachable"), options.connectMs ?? NATIVE_MCP_RELAY_CONNECT_TIMEOUT_MS);
     timer.unref?.();
   });
+}
+
+/** The relay's broker-backed endpoint as the relay entry observes it. */
+export interface NativeMcpRelayLane extends NativeMcpToolEndpoint {
+  /** Settles once when the lane closes for good. */
+  readonly closed: Promise<void>;
+  readonly isClosed: boolean;
+  /** Requests not yet answered (on a continuity lane, waiting ones included). */
+  readonly pendingCount: number;
+  close(): void;
+}
+
+/** #911: the outcome of one broker connection attempt, as {@link openNativeMcpBrokerLane} returns it. */
+export type NativeMcpLaneOpenResult =
+  | { readonly ok: true; readonly lane: NativeMcpBrokerLane }
+  | { readonly ok: false; readonly reason: NativeMcpLaneOpenFailure };
+
+/** #911: continuity recovery timing; every field defaults to the exported constant. Test seam. */
+export interface NativeMcpRecoveryTimings {
+  readonly initialDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly maxConsecutiveFailures?: number;
+  readonly stableMs?: number;
+  readonly sendWaitMs?: number;
+  /** Refresh provider discovery after reconnecting or after a failed initial listing. */
+  readonly onRecovered?: () => void;
+}
+
+/**
+ * #911: the optional startup state of a recovering lane; production supplies
+ * it only for a Codex continuity relay whose launch staged a valid startup
+ * catalog ({@link readNativeMcpStartupCatalogFile}). Test seam otherwise.
+ */
+export interface NativeMcpRecoveringLaneStartup {
+  /**
+   * Metadata-only descriptors answered, once, in place of the failure of the
+   * lane's FIRST `tools/list` when that listing could not acquire any broker
+   * connection before its wait ended (so nothing was sent) and no connection
+   * was ever established. Never answered for a cancelled request, a closed
+   * lane (a first-attempt protocol failure included), a `busy` refusal, any
+   * later or concurrent listing, or any listing after a connection existed,
+   * and never after any attempt before the first connection observed an
+   * explicit broker outcome: `refused` (a released or stale registration
+   * closes the hello silently) or `protocol`.
+   */
+  readonly startupCatalog?: readonly NativeMcpToolDescriptor[];
+  /**
+   * Re-verifies, immediately before the catalog would answer, that the
+   * launch still offers it (production: the protected launch file still
+   * exists, passes every proof again, and holds the same catalog; the host
+   * withdraws it when it revokes the lane). `false` or a throw: no fallback.
+   */
+  readonly confirmStartupCatalog?: () => boolean;
+}
+
+interface RecoveryWaiter {
+  readonly settle: (lane: NativeMcpBrokerLane | undefined) => void;
+}
+
+/**
+ * #911: the endpoint of a continuity relay (Claude, or opted-in Codex). It
+ * serves through at most one {@link NativeMcpBrokerLane} at a time and, when
+ * it has none (that connection closed, or the relay's first open failed
+ * recoverably), opens a fresh one under the same registration with `open`
+ * (which re-applies the endpoint-trust check and the same bounded handshake):
+ *
+ * - recovery runs in bounded bursts of exactly one attempt at a time; delays
+ *   grow from `initialDelayMs` up to `maxDelayMs`, and restart only after a
+ *   connection that stayed up for `stableMs`;
+ * - after `maxConsecutiveFailures` failed attempts the ordinary burst ends and
+ *   the lane goes dormant: no timer or attempt remains, waiting requests are
+ *   answered "not sent", but the lane is NOT closed. A released registration,
+ *   a gone broker, and a transient fault all refuse silently, so exhaustion is
+ *   ambiguous and never terminal. The next fresh request (list or call) starts
+ *   exactly one new burst, its first attempt at once, and waits for it as
+ *   below. If discovery failed while disconnected, the relay rechecks at
+ *   `maxDelayMs` instead of waiting for another request. Once connected, it
+ *   asks the client to relist via a notification; it never replays the request;
+ * - a `capacity` answer proves the registration is live and only saturated,
+ *   so it clears the failure count and recovery keeps trying at the capped
+ *   delay until a slot frees or the lane is closed;
+ * - a request already handed to a connection that then closed is that
+ *   connection's unknown outcome (the inner lane's "lost") and is never sent
+ *   again; the replacement connection starts its own correlation space;
+ * - a request that arrives while no connection is up waits at most
+ *   `sendWaitMs` (and only while its signal is not aborted and the lane is not
+ *   closed) and is then sent once on the replacement, or answered "not sent";
+ *   waiting requests share the per-connection in-flight bound;
+ * - an `unprotected` answer (the endpoint failed the trust check, so nothing
+ *   was dialed and no credential was sent) is retried exactly like
+ *   `capacity`: at the capped backoff, never counted toward the burst, so a
+ *   path whose protection is only temporarily lost is rechecked until it is
+ *   trusted again or the lane is closed; every attempt re-applies the check
+ *   before any dial;
+ * - constructed without a connection, the lane makes its first attempt at
+ *   once; if that very first attempt fails with `protocol` (the endpoint
+ *   speaks something else) the lane closes and records
+ *   {@link NativeMcpRecoveringLane.startupFailure}, so the relay ends exactly
+ *   as a failed first open always did;
+ * - otherwise only `close()` (session end, signal disposal) ends the lane for good: it
+ *   cancels the timer and any attempt in progress, answers every waiting
+ *   request "not sent", closes the current connection, and closes any
+ *   connection that completes afterwards;
+ * - (#911, Codex startup catalog only) when the lane's first `tools/list`
+ *   cannot acquire a connection before its bounded wait ends, and none was
+ *   ever established, it is answered with the launch's fixed metadata-only
+ *   startup catalog instead of an error, so the native client keeps this
+ *   stdio session — unless an attempt before the first connection saw
+ *   `refused` or `protocol`, or the launch no longer confirms the
+ *   catalog. Nothing was sent, nothing is replayed, and that failed
+ *   discovery keeps the capped rechecks running (and the rediscovery
+ *   notification armed) exactly as a failed one does. Calls are unaffected:
+ *   each still waits for an authenticated connection and is sent at most once.
+ */
+export class NativeMcpRecoveringLane implements NativeMcpRelayLane {
+  readonly closed: Promise<void>;
+  readonly #open: (signal: AbortSignal) => Promise<NativeMcpLaneOpenResult>;
+  readonly #initialDelayMs: number;
+  readonly #maxDelayMs: number;
+  readonly #maxConsecutiveFailures: number;
+  readonly #stableMs: number;
+  readonly #sendWaitMs: number;
+  readonly #onRecovered?: () => void;
+  readonly #waiters = new Set<RecoveryWaiter>();
+  #lane: NativeMcpBrokerLane | undefined;
+  #laneSince = 0;
+  #attempt: AbortController | undefined;
+  #timer: NodeJS.Timeout | undefined;
+  #failures = 0;
+  #delayLevel = 0;
+  #recoveries = 0;
+  /** Attempts made so far; a connection handed to the constructor counts as the first. */
+  #attempts = 0;
+  #startupFailure: NativeMcpLaneOpenFailure | undefined;
+  #dormant = false;
+  /** A disconnected client whose catalog request failed may not send another request. */
+  #rediscoveryNeeded = false;
+  #closedFlag = false;
+  #resolveClosed!: () => void;
+  /** #911: the private fixed startup catalog copy, or absent (no startup fallback). */
+  readonly #startupCatalog: readonly NativeMcpToolDescriptor[] | undefined;
+  /** #911: the first listing has been seen; no later listing may use the startup catalog. */
+  #startupListingClaimed = false;
+  /** #911: some connection was adopted and served; the startup catalog never answers afterwards. */
+  #everConnected = false;
+  #startupCatalogServed = false;
+  /** #911: an attempt before the first connection saw `refused` or `protocol`. */
+  #startupFallbackRefused = false;
+  readonly #confirmStartupCatalog: (() => boolean) | undefined;
+
+  constructor(
+    initial: NativeMcpBrokerLane | undefined,
+    open: (signal: AbortSignal) => Promise<NativeMcpLaneOpenResult>,
+    timings: NativeMcpRecoveryTimings = {},
+    startup: NativeMcpRecoveringLaneStartup = {},
+  ) {
+    const catalog = startup.startupCatalog;
+    this.#startupCatalog = Array.isArray(catalog) && catalog.length > 0
+      ? Object.freeze(structuredClone(catalog) as NativeMcpToolDescriptor[])
+      : undefined;
+    this.#confirmStartupCatalog = typeof startup.confirmStartupCatalog === "function" ? startup.confirmStartupCatalog : undefined;
+    this.#open = open;
+    this.#initialDelayMs = boundedTiming(timings.initialDelayMs, NATIVE_MCP_RELAY_RECOVERY_INITIAL_DELAY_MS);
+    this.#maxDelayMs = Math.max(this.#initialDelayMs, boundedTiming(timings.maxDelayMs, NATIVE_MCP_RELAY_RECOVERY_MAX_DELAY_MS));
+    this.#maxConsecutiveFailures = Math.max(1, boundedTiming(timings.maxConsecutiveFailures, NATIVE_MCP_RELAY_RECOVERY_MAX_CONSECUTIVE_FAILURES));
+    this.#stableMs = boundedTiming(timings.stableMs, NATIVE_MCP_RELAY_RECOVERY_STABLE_MS);
+    this.#sendWaitMs = boundedTiming(timings.sendWaitMs, NATIVE_MCP_RELAY_RECOVERY_SEND_WAIT_MS);
+    this.#onRecovered = timings.onRecovered;
+    this.closed = new Promise((resolve) => { this.#resolveClosed = resolve; });
+    // With no initial connection the first attempt starts at once; it is the
+    // first step of the first bounded burst.
+    if (initial !== undefined) {
+      this.#attempts = 1;
+      this.#adopt(initial);
+    } else {
+      void this.#attemptOpen();
+    }
+  }
+
+  get isClosed(): boolean {
+    return this.#closedFlag;
+  }
+
+  get pendingCount(): number {
+    return this.#waiters.size + (this.#lane?.pendingCount ?? 0);
+  }
+
+  /**
+   * `protocol` when the lane's very first attempt failed that way and closed
+   * the lane; otherwise undefined (an untrusted endpoint is retried, never a
+   * startup failure here).
+   */
+  get startupFailure(): NativeMcpLaneOpenFailure | undefined {
+    return this.#startupFailure;
+  }
+
+  /**
+   * Connections established by any attempt after the first (focused-test
+   * observation only); a successful first attempt is not a recovery.
+   */
+  get recoveries(): number {
+    return this.#recoveries;
+  }
+
+  /**
+   * True after a recovery burst was exhausted and before a fresh request (or
+   * close) ends the dormancy: no timer or attempt is outstanding.
+   */
+  get dormant(): boolean {
+    return this.#dormant;
+  }
+
+  /** #911: true once the startup catalog answered the first listing (focused-test observation only). */
+  get startupCatalogServed(): boolean {
+    return this.#startupCatalogServed;
+  }
+
+  /** Trusted discovery of a different host generation makes a dormant route worth dialing again. */
+  wake(): void { this.#resume(); }
+
+  /** True while a live broker connection is serving requests. */
+  get connected(): boolean {
+    return this.#lane !== undefined && !this.#lane.isClosed;
+  }
+
+  close(): void {
+    if (this.#closedFlag) return;
+    this.#closedFlag = true;
+    if (this.#timer) clearTimeout(this.#timer);
+    this.#timer = undefined;
+    const attempt = this.#attempt;
+    this.#attempt = undefined;
+    attempt?.abort();
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const waiter of waiters) waiter.settle(undefined);
+    const lane = this.#lane;
+    this.#lane = undefined;
+    lane?.close();
+    this.#resolveClosed();
+  }
+
+  async listTools(request: NativeMcpListToolsRequest): Promise<readonly NativeMcpToolDescriptor[]> {
+    // #911: only the very first listing, before any connection was ever
+    // established, may fall back to the launch's startup catalog.
+    const startupListing = this.#startupCatalog !== undefined && !this.#startupListingClaimed && !this.#everConnected;
+    this.#startupListingClaimed = true;
+    try {
+      const acquired = await this.#acquire(request.signal);
+      if (acquired.kind !== "lane") {
+        // Only an acquisition that ended unsent because no connection came up in
+        // time (or the burst went dormant): never a cancelled request, a closed
+        // lane (a first-attempt protocol failure included), or `busy`.
+        if (startupListing && acquired.kind === "closed" && !this.#closedFlag && !request.signal.aborted) {
+          const live = this.#current();
+          // A connection adopted after the wait ended: the listing, never sent,
+          // goes to it once, like any listing.
+          if (live !== undefined) return await live.listTools(request);
+          // Authenticated connection capacity is temporary, not authority to
+          // call a tool. An observed refusal or protocol answer, or a launch
+          // that no longer offers the catalog, keeps the discovery failure.
+          if (!this.#startupFallbackRefused && this.#startupCatalogStillOffered()) return this.#serveStartupCatalog();
+        }
+        throw new NativeMcpLaneOutcomeUnknown("tool list unavailable");
+      }
+      return await acquired.lane.listTools(request);
+    } catch (error) {
+      this.#noteFailedDiscovery();
+      throw error;
+    }
+  }
+
+  /**
+   * #911: the startup answer. Its discovery still counts as failed while
+   * disconnected, so capped rechecks keep running until a live connection is
+   * adopted, which then announces rediscovery; nothing is ever replayed.
+   */
+  #serveStartupCatalog(): NativeMcpToolDescriptor[] {
+    this.#noteFailedDiscovery();
+    this.#startupCatalogServed = true;
+    return structuredClone(this.#startupCatalog) as NativeMcpToolDescriptor[];
+  }
+
+  #startupCatalogStillOffered(): boolean {
+    if (this.#confirmStartupCatalog === undefined) return true;
+    try {
+      return this.#confirmStartupCatalog() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  #noteFailedDiscovery(): void {
+    if (!this.#closedFlag && this.#current() === undefined) {
+      this.#rediscoveryNeeded = true;
+      if (this.#dormant) {
+        this.#dormant = false;
+        this.#schedule(this.#maxDelayMs);
+      }
+    }
+  }
+
+  async callTool(request: NativeMcpCallToolRequest): Promise<NativeMcpCallToolResult | undefined> {
+    const acquired = await this.#acquire(request.signal);
+    if (acquired.kind !== "lane") {
+      return { content: [{ type: "text", text: acquired.kind === "busy" ? NOT_SENT_BUSY : NOT_SENT_CLOSED }], isError: true };
+    }
+    // Sent at most once, on this one connection; a loss there is its unknown outcome.
+    return acquired.lane.callTool(request);
+  }
+
+  #current(): NativeMcpBrokerLane | undefined {
+    const lane = this.#lane;
+    if (lane !== undefined && lane.isClosed) this.#onLaneClosed(lane);
+    return this.#lane;
+  }
+
+  #acquire(signal: AbortSignal): Promise<
+    { readonly kind: "lane"; readonly lane: NativeMcpBrokerLane } | { readonly kind: "busy" | "closed" }
+  > {
+    if (this.#closedFlag || signal.aborted) return Promise.resolve({ kind: "closed" });
+    const lane = this.#current();
+    if (lane !== undefined) return Promise.resolve({ kind: "lane", lane });
+    if (this.#closedFlag) return Promise.resolve({ kind: "closed" });
+    if (this.#waiters.size >= MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION) return Promise.resolve({ kind: "busy" });
+    const resume = this.#dormant;
+    const acquired = new Promise<
+      { readonly kind: "lane"; readonly lane: NativeMcpBrokerLane } | { readonly kind: "busy" | "closed" }
+    >((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      let done = false;
+      const waiter: RecoveryWaiter = {
+        settle: (next) => {
+          if (done) return;
+          done = true;
+          this.#waiters.delete(waiter);
+          if (timer) clearTimeout(timer);
+          timer = undefined;
+          signal.removeEventListener("abort", onAbort);
+          resolve(next === undefined || next.isClosed ? { kind: "closed" } : { kind: "lane", lane: next });
+        },
+      };
+      const onAbort = (): void => waiter.settle(undefined);
+      this.#waiters.add(waiter);
+      signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => waiter.settle(undefined), this.#sendWaitMs);
+      timer.unref?.();
+    });
+    // A fresh request on a dormant lane starts one new bounded burst; its
+    // waiter is registered first, so the burst's connection serves it.
+    if (resume) this.#resume();
+    return acquired;
+  }
+
+  #resume(): void {
+    if (this.#closedFlag || !this.#dormant) return;
+    this.#dormant = false;
+    this.#failures = 0;
+    this.#delayLevel = 0;
+    void this.#attemptOpen();
+  }
+
+  /**
+   * Ends an exhausted burst without closing the lane: nothing is scheduled,
+   * and every waiting request is answered "not sent" (none was ever sent).
+   */
+  #goDormant(): void {
+    this.#dormant = true;
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const waiter of waiters) waiter.settle(undefined);
+  }
+
+  #adopt(lane: NativeMcpBrokerLane): void {
+    this.#lane = lane;
+    this.#laneSince = Date.now();
+    this.#failures = 0;
+    this.#dormant = false;
+    void lane.closed.then(() => this.#onLaneClosed(lane));
+    if (lane.isClosed) {
+      this.#onLaneClosed(lane);
+      return;
+    }
+    this.#rediscoveryNeeded = false;
+    this.#everConnected = true;
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const waiter of waiters) waiter.settle(lane);
+  }
+
+  #onLaneClosed(lane: NativeMcpBrokerLane): void {
+    if (this.#lane !== lane) return;
+    this.#lane = undefined;
+    if (this.#closedFlag) return;
+    if (Date.now() - this.#laneSince >= this.#stableMs) this.#delayLevel = 0;
+    this.#schedule();
+  }
+
+  #schedule(delayOverride?: number): void {
+    if (this.#closedFlag || this.#timer !== undefined || this.#attempt !== undefined) return;
+    const delay = delayOverride ?? Math.min(this.#maxDelayMs, this.#initialDelayMs * 2 ** Math.min(this.#delayLevel, 30));
+    this.#delayLevel += 1;
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      void this.#attemptOpen();
+    }, delay);
+    this.#timer.unref?.();
+  }
+
+  async #attemptOpen(): Promise<void> {
+    if (this.#closedFlag || this.#attempt !== undefined) return;
+    const controller = new AbortController();
+    this.#attempt = controller;
+    this.#attempts += 1;
+    const attemptIndex = this.#attempts;
+    let result: NativeMcpLaneOpenResult;
+    try {
+      result = await this.#open(controller.signal);
+    } catch {
+      result = { ok: false, reason: "unreachable" };
+    }
+    if (this.#attempt === controller) this.#attempt = undefined;
+    if (this.#closedFlag || controller.signal.aborted) {
+      if (result.ok) result.lane.close();
+      return;
+    }
+    if (result.ok) {
+      // Adoption clears the failed discovery marker. A delayed first ready
+      // can recover that listing just as a replacement connection can.
+      const announceRediscovery = attemptIndex > 1 || this.#rediscoveryNeeded;
+      if (attemptIndex > 1) this.#recoveries += 1;
+      this.#adopt(result.lane);
+      if (announceRediscovery && !result.lane.isClosed) {
+        try { this.#onRecovered?.(); } catch { /* Discovery is advisory. */ }
+      }
+      return;
+    }
+    if (!this.#everConnected && (result.reason === "refused" || result.reason === "protocol")) {
+      // #911: a refusal or protocol failure before any connection: the startup
+      // catalog may no longer answer, whatever the later wait or burst does.
+      this.#startupFallbackRefused = true;
+    }
+    if (attemptIndex === 1 && result.reason === "protocol") {
+      this.#startupFailure = result.reason;
+      this.close();
+      return;
+    }
+    if (result.reason === "capacity" || result.reason === "unprotected") {
+      // Live but saturated, or an endpoint that is untrusted right now (never
+      // dialed, no credential sent): retryable at the capped backoff, never a
+      // step toward giving up. Every attempt re-applies the trust check before
+      // any dial. Waiting requests keep their own deadlines; nothing is replayed.
+      this.#failures = 0;
+      this.#schedule();
+      return;
+    }
+    this.#failures += 1;
+    if (this.#failures >= this.#maxConsecutiveFailures) {
+      if (this.#rediscoveryNeeded) this.#schedule(this.#maxDelayMs);
+      else this.#goDormant();
+      return;
+    }
+    this.#schedule();
+  }
+}
+
+function boundedTiming(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
 }
 
 export type NativeMcpRelayStartupFailure =
@@ -1002,53 +1852,311 @@ export interface NativeMcpRelayOptions {
   readonly platform?: NodeJS.Platform;
   /** Test seam for the Windows bootstrap protection proof; production passes nothing. */
   readonly permissions?: PeerStatePermissionPolicy;
+  /** #911: continuity recovery timing seam; production passes nothing. */
+  readonly recovery?: NativeMcpRecoveryTimings;
+  /**
+   * #912 seam for the durable attach route: the canonical storage reader
+   * (`readNativeClaudeAttachRoute`) for the exact seed path this launch was
+   * marked with. Wiring it is the host's decision; production uses the real
+   * reader, and with no route readable this relay delivers nothing at all.
+   */
+  readonly readClaudeAttachRoute?: (
+    seedPath: string,
+    context: NativeMcpClaudeAttachRouteReadContext,
+  ) => Promise<NativeClaudeAttachRoute | undefined>;
   /** Observes the started session and lane (the process entry uses it for signal handling). */
-  readonly onStarted?: (session: NativeMcpStdioSession, lane: NativeMcpBrokerLane) => void;
+  readonly onStarted?: (session: NativeMcpStdioSession, lane: NativeMcpRelayLane) => void;
+}
+
+/**
+ * #911/#912: which closed channel named the seed pointer, and the
+ * whole-millisecond budget this one read must finish inside. `windows-argv` is
+ * set only for the closed argv locator on a Windows launch, after the carrier
+ * rule accepted it and no environment marker conflicted; the per-launch
+ * environment marker is always `environment` (budget `0`: the canonical store
+ * reader keeps its existing behavior).
+ */
+export interface NativeMcpClaudeAttachRouteReadContext {
+  readonly channel: "environment" | "windows-argv";
+  readonly deadlineMs: number;
+  /**
+   * `windows-argv` only: the same bound as ONE absolute deadline on the
+   * `performance.now()` clock, fixed before the reader is invoked (so a lazy
+   * import inside the reader counts against it). A result observed at or after
+   * it is refused.
+   */
+  readonly deadlineAtMs?: number;
+  /**
+   * `windows-argv` only: aborted when the relay shuts down. A reader must start
+   * nothing once it is aborted and stop a read it already started.
+   */
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * The production route reader: a bounded local Windows read for the
+ * closed Windows argv locator, the canonical store reader for the environment
+ * marker. Neither ever falls back to the other.
+ */
+async function readNativeMcpRelayClaudeAttachRoute(
+  seedPath: string,
+  context: NativeMcpClaudeAttachRouteReadContext,
+): Promise<NativeClaudeAttachRoute | undefined> {
+  if (context.channel === "windows-argv") {
+    const { readLocalWindowsClaudeAttachRoute } = await import("./native-claude-attach-route-windows-local-read");
+    return readLocalWindowsClaudeAttachRoute(seedPath, context.deadlineAtMs ?? Number.NaN, context.signal);
+  }
+  return readNativeClaudeAttachRoute(seedPath);
+}
+
+/** Grace beyond a read's own deadline that shutdown waits for its settlement. */
+const WINDOWS_ARGV_ROUTE_READ_SHUTDOWN_GRACE_MS = 250;
+
+/** The Windows argv channel's route reads for one relay: bounded, single-flight, cancellable. */
+interface WindowsArgvRouteReads {
+  /** One bounded read, or the in-flight one's answer. `undefined` for any refusal, the bound, or a late result. */
+  read(): Promise<NativeClaudeAttachRoute | undefined>;
+  /**
+   * Shutdown: abort every read (a started read observes the abort)
+   * and wait for the in-flight read to settle, never longer than its own
+   * deadline plus {@link WINDOWS_ARGV_ROUTE_READ_SHUTDOWN_GRACE_MS}.
+   */
+  close(): Promise<void>;
+}
+
+/**
+ * The Windows argv channel's reads. Each read fixes ONE absolute deadline
+ * before invoking the reader and refuses a result observed at or after it.
+ * Every caller while a read is in flight shares that read's bounded answer
+ * instead of starting another read, and the in-flight slot is released only
+ * when the underlying read itself settles — so a read that outlived its bound
+ * is never overlapped by a second one. After {@link WindowsArgvRouteReads.close}
+ * nothing starts. A throw, a rejection, the bound, or cancellation is `undefined`.
+ */
+function windowsArgvRouteReads(
+  readRoute: NonNullable<NativeMcpRelayOptions["readClaudeAttachRoute"]>,
+  seedPath: string,
+  budgetMs: number,
+): WindowsArgvRouteReads {
+  const cancel = new AbortController();
+  let inFlight: {
+    readonly bounded: Promise<NativeClaudeAttachRoute | undefined>;
+    readonly underlying: Promise<NativeClaudeAttachRoute | undefined>;
+    readonly deadlineAtMs: number;
+  } | undefined;
+  return {
+    read() {
+      if (cancel.signal.aborted) return Promise.resolve(undefined);
+      if (inFlight !== undefined) return inFlight.bounded;
+      const deadlineAtMs = performance.now() + budgetMs;
+      const underlying = (async () => readRoute(seedPath, {
+        channel: "windows-argv", deadlineMs: budgetMs, deadlineAtMs, signal: cancel.signal,
+      }))().catch(() => undefined);
+      let timer: NodeJS.Timeout | undefined;
+      const bounded = Promise.race([
+        underlying,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), budgetMs);
+          timer.unref?.();
+        }),
+      ]).then((route) => (cancel.signal.aborted || !(performance.now() < deadlineAtMs) ? undefined : route))
+        .finally(() => { if (timer !== undefined) clearTimeout(timer); });
+      const entry = { bounded, underlying, deadlineAtMs };
+      inFlight = entry;
+      void underlying.finally(() => { if (inFlight === entry) inFlight = undefined; });
+      return bounded;
+    },
+    async close() {
+      cancel.abort();
+      const entry = inFlight;
+      if (entry === undefined) return;
+      // Deliberately referenced: this wait is what keeps the relay from
+      // returning (and the CLI from exiting) before the read's cleanup.
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        entry.underlying.then(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, entry.deadlineAtMs - performance.now()) + WINDOWS_ARGV_ROUTE_READ_SHUTDOWN_GRACE_MS);
+        }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+    },
+  };
 }
 
 /**
  * Runs one relay: refuse worker roles, read the bootstrap once, open the lane,
  * then serve MCP stdio until the input ends or the session closes. The lane
- * is closed when the session ends.
+ * is closed when the session ends. On a Claude or Codex continuity bootstrap
+ * (#911) the lane is a {@link NativeMcpRecoveringLane} and stdio starts at
+ * once, while the first open runs as the lane's first attempt through the
+ * same single `open(signal)` seam every recovery attempt uses; a recoverable
+ * failure, an untrusted endpoint (nothing dialed) included, keeps the relay
+ * serving and rechecking, while a protocol violation on that first attempt
+ * ends it with `protocol`. Ordinary exhaustion makes the lane dormant, but
+ * failed discovery while disconnected keeps capped rechecks scheduled. The
+ * lane otherwise closes only with the session. Every continuity relay
+ * advertises `tools.listChanged` and announces a recovered connection with
+ * `notifications/tools/list_changed`.
  */
 export async function runNativeMcpRelay(options: NativeMcpRelayOptions = {}): Promise<NativeMcpRelayOutcome> {
+  let routeTimer: NodeJS.Timeout | undefined;
+  let windowsArgvReads: WindowsArgvRouteReads | undefined;
   try {
-    if (hasNativeMcpWorkerRoleMarker(options.env ?? process.env)) return { status: "worker_role" };
+    const env = options.env ?? process.env;
+    if (hasNativeMcpWorkerRoleMarker(env)) return { status: "worker_role" };
     const argv = options.argv ?? process.argv.slice(2);
-    if (argv.length !== 2 || argv[0] !== NATIVE_MCP_RELAY_BOOTSTRAP_FLAG || typeof argv[1] !== "string") return { status: "usage" };
-    const read = readNativeMcpBootstrapFile(argv[1], { platform: options.platform, permissions: options.permissions });
-    if (!read.ok) return { status: "bootstrap_invalid" };
-    const opened = await openNativeMcpBrokerLane(read.bootstrap, {
+    // Two closed shapes, and only these: the bootstrap-file pair this relay has
+    // always taken, and (#912) the route-locator pair of a launch that has no
+    // credential record of its own. Anything else — a missing operand, a
+    // repeated flag, both credential channels at once, or an unrelated token — is
+    // the same closed `usage` refusal this relay has always answered with.
+    const credential = selectNativeMcpRelayCredentialArgv(argv);
+    if (credential.kind === "usage") return { status: "usage" };
+    const bootstrapFileArgument = credential.kind === "bootstrap" ? credential.bootstrapFile : undefined;
+    const routeArgument = credential.kind === "route" ? credential.seedPath : undefined;
+    const environmentRoutePath = env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
+    if (routeArgument !== undefined) {
+      // Two pointers for one launch is a conflict, never a precedence or a merge.
+      if (environmentRoutePath !== undefined) return { status: "usage" };
+      // The argv locator is the Windows fork's channel, so it is held to what
+      // that channel can carry — a Windows launch and the store's own seed
+      // spelling, by the same rule the host applied when it generated this
+      // command. A locator this rule refuses is not a credential channel at all:
+      // the relay answers its one closed refusal and reads nothing, rather than
+      // handing a plausible-looking path to the seed reader.
+      if (resolveNativeClaudeAttachRouteCarrier({
+        platform: options.platform ?? process.platform, attachRouteSeedPath: routeArgument,
+      }).carrier !== "ready") return { status: "usage" };
+    }
+    const routePath = routeArgument ?? environmentRoutePath;
+    const readRoute = options.readClaudeAttachRoute ?? readNativeMcpRelayClaudeAttachRoute;
+    // #911/#912: the closed Windows argv locator reads under its own bound and
+    // single-flight; the environment marker reads exactly as it always did.
+    windowsArgvReads = routePath !== undefined && routeArgument !== undefined
+      ? windowsArgvRouteReads(readRoute, routePath, NATIVE_MCP_RELAY_WINDOWS_ARGV_ROUTE_READ_MS)
+      : undefined;
+    const argvReads = windowsArgvReads;
+    const readClaudeAttachRoute = routePath === undefined
+      ? async () => undefined
+      : argvReads !== undefined
+        ? () => argvReads.read()
+        : () => readRoute(routePath, { channel: "environment", deadlineMs: 0 });
+    const read = routePath === undefined && bootstrapFileArgument !== undefined
+      ? readNativeMcpBootstrapFile(bootstrapFileArgument, { platform: options.platform, permissions: options.permissions })
+      : undefined;
+    if (read !== undefined && !read.ok) return { status: "bootstrap_invalid" };
+    const bootstrap = read?.bootstrap;
+    const openOptions: NativeMcpLaneOpenOptions = {
       platform: options.platform,
       connect: options.connect,
       connectMs: options.timeouts?.connectMs,
       readyMs: options.timeouts?.readyMs,
-    });
-    if (!opened.ok) return { status: opened.reason };
-    const lane = opened.lane;
+    };
+    // #911: only an opted-in Claude or Codex bootstrap recovers its broker
+    // connection; every other lane is the single connection it always was.
+    let lane: NativeMcpRelayLane;
+    let recovering: NativeMcpRecoveringLane | undefined;
+    let session: NativeMcpStdioSession;
+    let attemptedGeneration: string | undefined;
+    if (routePath !== undefined || (bootstrap !== undefined && isNativeMcpContinuityBootstrap(bootstrap))) {
+      // Stdio starts now (a native client's MCP server that misses its
+      // startup deadline stays failed for the session). `open` is the ONE
+      // seam for the startup attempt and every recovery attempt: each call
+      // re-applies the endpoint-trust check (the hello is never sent to an
+      // untrusted endpoint) and the bounded handshake. An untrusted endpoint
+      // is rechecked at the capped backoff; only a first attempt that finds
+      // the broker speaking something else ends the relay. Tool requests
+      // wait, bounded, for an authenticated connection and are never sent
+      // before `ready`.
+      const open = async (signal: AbortSignal): Promise<NativeMcpLaneOpenResult> => {
+        const fresh = routePath === undefined ? bootstrap : (await readClaudeAttachRoute())?.mcpBootstrap;
+        if (fresh === undefined || signal.aborted || (routePath !== undefined && fresh.backend !== "claude")) {
+          return { ok: false, reason: "unreachable" };
+        }
+        attemptedGeneration = fresh.generation;
+        return openNativeMcpBrokerLane(fresh, { ...openOptions, signal });
+      };
+      // Any re-established connection may front a different broker
+      // generation, so every continuity lane asks the client to rediscover;
+      // the stdio adapter sends it only after `initialized`.
+      // #911: only a Codex continuity relay reads its launch's startup catalog,
+      // from the same private launch directory as its bootstrap; any refusal
+      // (absent, malformed, foreign, or unprotected) just leaves no fallback.
+      const startupCatalog = routePath === undefined && bootstrap !== undefined
+        && bootstrapFileArgument !== undefined && isNativeMcpCodexContinuityBootstrap(bootstrap)
+        ? readNativeMcpStartupCatalogFile(bootstrapFileArgument, bootstrap, { platform: options.platform, permissions: options.permissions })
+        : undefined;
+      // Before it answers, the catalog is re-read through the same proofs and must
+      // still be exactly the one read at startup: the host withdraws the file
+      // when it revokes this launch's lane.
+      const startupTools = startupCatalog?.ok === true ? startupCatalog.tools : undefined;
+      const confirmStartupCatalog = (): boolean => {
+        if (startupTools === undefined || bootstrap === undefined || bootstrapFileArgument === undefined) return false;
+        const again = readNativeMcpStartupCatalogFile(bootstrapFileArgument, bootstrap, { platform: options.platform, permissions: options.permissions });
+        return again.ok && JSON.stringify(again.tools) === JSON.stringify(startupTools);
+      };
+      recovering = new NativeMcpRecoveringLane(undefined, open, { ...options.recovery,
+        onRecovered: () => { session?.notifyToolsChanged(); } },
+      startupTools === undefined ? {} : { startupCatalog: startupTools, confirmStartupCatalog });
+      lane = recovering;
+      if (routePath !== undefined) {
+        const dynamic = recovering;
+        let reading = false;
+        routeTimer = setInterval(() => {
+          if (reading || !dynamic.dormant) return;
+          reading = true;
+          void readClaudeAttachRoute().then((route) => {
+            if (route !== undefined && route.mcpBootstrap.generation !== attemptedGeneration) dynamic.wake();
+          }, () => undefined).finally(() => { reading = false; });
+        }, 2_000);
+        routeTimer.unref?.();
+      }
+    } else {
+      if (bootstrap === undefined) return { status: "bootstrap_invalid" };
+      const opened = await openNativeMcpBrokerLane(bootstrap, openOptions);
+      if (!opened.ok) return { status: opened.reason };
+      lane = opened.lane;
+    }
     let laneClosedFirst = false;
     let sessionClosed = false;
-    void lane.closed.then(() => { if (!sessionClosed) laneClosedFirst = true; });
-    let session: NativeMcpStdioSession;
     try {
       session = new NativeMcpStdioSession({
         input: options.input ?? process.stdin,
         output: options.output ?? process.stdout,
         endpoint: lane,
         serverInfo: { ...NATIVE_MCP_RELAY_SERVER_INFO },
+        ...(recovering === undefined ? {} : { toolsListChanged: true }),
         limits: { maxInFlightRequests: MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION },
       });
     } catch {
       lane.close();
       return { status: "error" };
     }
+    const started = session;
+    void lane.closed.then(() => {
+      if (sessionClosed) return;
+      laneClosedFirst = true;
+      // A continuity lane closes on its own only for a first-attempt protocol
+      // failure; the relay then ends as a failed first open always did.
+      if (recovering?.startupFailure !== undefined) started.dispose();
+    });
     options.onStarted?.(session, lane);
     const reason = await session.closed;
     sessionClosed = true;
     lane.close();
+    const startupFailure = recovering?.startupFailure;
+    if (startupFailure !== undefined) return { status: startupFailure };
     return { status: "ended", reason, laneClosedFirst };
   } catch {
     return { status: "error" };
+  } finally {
+    if (routeTimer !== undefined) clearInterval(routeTimer);
+    // #911/#912: a Windows argv read still in flight at shutdown (stdin EOF,
+    // signal disposal, or any failure) is cancelled, and the relay does not
+    // return — so the CLI does not exit — until that read settles or its
+    // bounded cleanup is over.
+    if (windowsArgvReads !== undefined) await windowsArgvReads.close();
   }
 }
 

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+
+// The #912 Windows daemon inventory cases are registered here so they run under
+// this suite's existing Windows coverage classification; see that module.
+import "./session-host-native-claude-daemon-inventory-cases";
 
 import { CLAUDE_INBOX_MIN_CLI_VERSION } from "../src/session-host/native-claude-inbox-delivery";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "../src/session-host/native-hook-protocol";
@@ -902,6 +906,7 @@ test("PE: only 64-bit console executable images are recognized", async () => {
 function listTs(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === ".terraform") continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) out.push(...listTs(path));
     else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(path);
@@ -920,14 +925,15 @@ test("composition: only the launcher and host composition use it, closed surface
     "WINDOWS_CLAUDE_VERSION_ROUTE",
     "buildWindowsClaudeVersionEnvironment",
     "classifyWindowsNativeExecutable",
+    "decodeWindowsDirectVersionRunReceipt",
     "probeWindowsClaudeInboxCompatibility",
     "probeWindowsClaudeVersion",
     "windowsClaudeTargetAncestors",
-    "windowsImageOf",
+    "windowsExactImageRun",
   ]);
   assert.equal(WINDOWS_CLAUDE_VERSION_PROBE_TIMEOUT_MS, 5_000);
   assert.equal(WINDOWS_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES, 4 * 1024);
-  const text = readFileSync(MODULE_SOURCE_PATH, "utf8");
+  const text = readFileSync(MODULE_SOURCE_PATH, "utf8").replace(/\r\n/gu, "\n");
   assert.ok(text.includes("## Production composition"));
   assert.ok(text.includes("The runner was observed on real Windows (stock\n * PowerShell 5.1) before wiring"));
   assert.doesNotMatch(text, /INACTIVE|no product path/u);
@@ -940,19 +946,80 @@ test("composition: only the launcher and host composition use it, closed surface
   assert.doesNotMatch(code, /child_process|\bspawn(?:Sync)?\(|shell:|powershell|cmd\.exe|python|process\.kill\(|execFile|execSync|(?<![.\w])exec\(/iu);
   // It never imports the runner, and has no default one.
   assert.doesNotMatch(code, /native-windows-claude-version-runner/u);
-  // #682: the runner, the native CLI launcher, and the host composition import the
-  // probe; only the host composition builds the runner. No other product path.
+  // The launcher and the #682 host composition keep the probe and runner
+  // boundary. The standalone inventory command reuses only the probe's
+  // environment builder via its shape module.
+  const PROBE_MODULE = "native-windows-claude-version-probe";
+  const RUNNER_MODULE = "native-windows-claude-version-runner";
+  const consumers: ReadonlyMap<string, ReadonlyArray<readonly [string, readonly string[]]>> = new Map([
+    // The ordinary launcher: the compatibility probe entry point and its seams. It
+    // never imports the version runner, so the ordinary exact-job read it composes
+    // (./native-windows-claude-daemon-inventory's `readWindowsClaudeAgentJob`) starts
+    // its one bounded inventory command and no version probe.
+    ["native-cli-launch.ts", [[PROBE_MODULE, ["probeWindowsClaudeInboxCompatibility", "type WindowsClaudeInboxCompatibilityResult", "type WindowsClaudeVersionProbe", "type WindowsExactImageVersionRunner", "type WindowsExecutableIdentityReader"]]]],
+    // The host composition is the ONLY module that composes the version runner.
+    ["native-windows-claude-host-composition.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment", "type WindowsExactImageVersionRunner", "windowsClaudeTargetAncestors"]], [RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment", "createWindowsClaudeVersionRunner", "type WindowsClaudeVersionRunnerSpawn"]]]],
+    ["native-windows-claude-daemon-inventory-shape.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment"]]]],
+  ]);
+  const clauseKey = (entry: readonly [string, readonly string[]]): string => `${entry[0]}|${entry[1].join(",")}`;
+  const pin = (clauses: ReadonlyArray<readonly [string, readonly string[]]>): Array<[string, string[]]> =>
+    clauses.map((entry) => [entry[0], [...entry[1]].sort()] as [string, string[]]).sort((left, right) => clauseKey(left) < clauseKey(right) ? -1 : 1);
+  const importedClauses = (source: string): Array<[string, string[]]> => {
+    const found: Array<[string, string[]]> = [];
+    for (const match of source.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*"([^"]+)"/gu)) {
+      const imported = match[2].replace(/^\.\//u, "");
+      if (imported !== PROBE_MODULE && imported !== RUNNER_MODULE) continue;
+      found.push([imported, match[1].split(",").map((name) => name.trim()).filter((name) => name.length > 0).sort()]);
+    }
+    return pin(found);
+  };
   const runnerPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-version-runner.ts");
   const launcherPath = join(PROJECT_ROOT, "src", "session-host", "native-cli-launch.ts");
   const compositionPath = join(PROJECT_ROOT, "src", "session-host", "native-windows-claude-host-composition.ts");
+  const offenders: string[] = [];
+  const users: string[] = [];
+  const strip = (source: string): string => source.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/^\s*\/\/.*$/gmu, "");
+  const refCount = (code: string, module: string): number =>
+    [...code.matchAll(/native-windows-claude-version-(?:probe|runner)/gu)].filter((match) => match[0] === module).length;
+  // The boundary is by EXACT PATH: only the canonical probe and the canonical
+  // version runner are exempt, and the pinned allowlist applies only to the exact
+  // src/session-host file of a consumer entry. A same-named file anywhere else in
+  // src — or a nested file under src/session-host — is an unapproved consumer.
+  const sessionHostDir = join(PROJECT_ROOT, "src", "session-host");
   for (const file of listTs(join(PROJECT_ROOT, "src"))) {
     if (file === MODULE_SOURCE_PATH || file === runnerPath) continue;
-    const source = readFileSync(file, "utf8");
-    if (file !== launcherPath && file !== compositionPath) {
-      assert.ok(!source.includes("native-windows-claude-version-probe"), `${file} must not import the probe`);
+    const name = basename(file);
+    // Comment stripping keeps a commented-out import from counting as a load, and
+    // keeps the reference count below about real module loads only.
+    const code = strip(readFileSync(file, "utf8"));
+    const clauses = importedClauses(code);
+    const pinned = file === join(sessionHostDir, name) ? consumers.get(name) : undefined;
+    if (pinned === undefined) {
+      // Naming either module at all — in an import, a namespace import, a
+      // re-export, a `require`, or a dynamic `import` — stays confined to the
+      // closed consumer set of exact src/session-host files.
+      if (refCount(code, PROBE_MODULE) > 0 || refCount(code, RUNNER_MODULE) > 0) offenders.push(`${file} loads the probe or the version runner`);
+      continue;
     }
-    if (file !== compositionPath) {
-      assert.ok(!source.includes("native-windows-claude-version-runner"), `${file} must not import the runner`);
+    assert.deepEqual(clauses, pin(pinned), `${name} may import only its pinned specifiers`);
+    // Applied to the approved consumers too: every extra mention of either module
+    // name — a namespace import, a re-export, a `require("./…")`, or a dynamic
+    // `import("./…")` — raises its reference count above its pinned clause count.
+    for (const module of [PROBE_MODULE, RUNNER_MODULE]) {
+      assert.equal(refCount(code, module), clauses.filter((clause) => clause[0] === module).length,
+        `${name} loads ${module} outside its pinned import clauses`);
     }
+    users.push(name);
   }
+  assert.deepEqual(offenders, []);
+  assert.deepEqual(users.sort(), [...consumers.keys()].sort(), "the closed consumer set is exactly the declared one");
+  // The version runner stays the probe's exact-image implementation, and the host
+  // composition stays the one module that builds it.
+  assert.ok(importedClauses(readFileSync(runnerPath, "utf8")).some(([module]) => module === PROBE_MODULE),
+    "the version runner remains the probe's exact-image implementation");
+  assert.match(readFileSync(compositionPath, "utf8"), /createWindowsClaudeVersionRunner\(/u, "the host composition builds the version runner");
+  // And the ordinary launcher never imports the version runner at all, so the
+  // exact-job read it composes has no version probe to run.
+  assert.ok(!readFileSync(launcherPath, "utf8").includes(RUNNER_MODULE),
+    "the ordinary launcher never composes the version runner");
 });

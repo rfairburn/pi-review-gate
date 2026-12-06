@@ -1,12 +1,20 @@
 import { Buffer } from "node:buffer";
 import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
-import { spawnSync as nodeSpawnSync, type ChildProcess, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
+import { spawnSync as nodeSpawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { lstat as lstatAsync, realpath as realpathAsync } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { IPty } from "@lydell/node-pty";
+import {
+	proveClaudeTranscriptWindowsIdentity,
+	readClaudeConversationContinuation,
+	type WindowsClaudeTranscriptIdentity,
+} from "./native-claude-continuation";
+import { observeClaudeAttachmentStatus, type ClaudeAttachmentForegroundStatus } from "./native-claude-attachment-status";
+import type { NativeClaudeAttachWindowsDaemonInbox } from "./native-claude-attach-routing-store";
 
 import { NativeAgentRegistry, PreparedProfile, ProfilePreparer, resolveWorkspaceDirectory } from "./profiles";
 import {
@@ -88,32 +96,6 @@ import {
 	ownedConptyReaderRecord,
 	type OwnedConptyReaderSettlement,
 } from "./windows-conpty-reader";
-import {
-	createNativeWindowsClaudeCustodyAdapter,
-	type NativeWindowsClaudeCustodyAdapter,
-	type NativeWindowsClaudeCustodyAdapterOptions,
-	type NativeWindowsClaudeCustodyControlAdapter,
-	type NativeWindowsClaudeCustodyLaunchResult,
-	type NativeWindowsClaudeCustodyStopResult,
-	type NativeWindowsClaudeCustodyWrapperHandle,
-} from "./native-windows-claude-custody-adapter";
-import type {
-	NativeWindowsClaudeCustodyHookCandidate,
-	NativeWindowsClaudeCustodyRun,
-	NativeWindowsClaudeCustodySendOutcome,
-} from "./native-windows-claude-custody-protocol";
-import {
-	WINDOWS_CLAUDE_CUSTODY_HOOK_SERVE_BUDGET_MS,
-	WINDOWS_CLAUDE_CUSTODY_TARGET_PATTERN,
-	type WindowsClaudeCustodySupervisorLaunch,
-	type WindowsClaudeCustodyWrapperLaunch,
-} from "./native-windows-claude-custody-scripts";
-import {
-	WINDOWS_CLAUDE_HOOK_MARKER_ENV,
-	WINDOWS_CLAUDE_HOOK_RELAY_BUDGET_MS,
-	deriveWindowsClaudeHookProofKey,
-	parseWindowsClaudeHookMarker,
-} from "./native-windows-claude-hook-relay";
 import type {
 	NativeHookRegistration,
 	NativeHookSourceHandlers,
@@ -153,10 +135,12 @@ import type {
 	NativeReviewHookLaunchOutcome,
 } from "./native-review-hook-launch-prep";
 import { isClaudeReadOnlyTool, isCodexReadOnlyItemCategory } from "./native-review-tool-classifier";
-import { createSessionHostStateDirectory, ensureHostStateDir } from "./roster-store";
+import { createSessionHostStateDirectory, ensureHostStateDir, sessionHostStateDir } from "./roster-store";
 import {
 	NATIVE_CLI_DEFAULT_TARGET_IDS,
 	NATIVE_CODEX_OWNED_PROFILE_UNSUPPORTED_CODE,
+	NativeClaudeDaemonRestoreError,
+	fenceUnsupportedWindowsMarkedDescriptor,
 	type NativeCliNativeMcpOption,
 	type NativeCodexOwnedLaunchPlan,
 	type NativeCodexOwnedTuiConnection,
@@ -173,14 +157,23 @@ import {
 	claudeInboxEndpointRule,
 	createClaudeDarwinInboxSendCapability,
 	createClaudeInboxSendCapability,
-	createClaudeWindowsCustodyInboxSendCapability,
+	createClaudeWindowsBorrowedInboxSendCapability,
 	isClaudeInboxSupportedCliVersion,
 	proveClaudeInboxDarwinEndpoint,
 	type ClaudeInboxEndpointIdentity,
 	type ClaudeInboxSendCapability,
 } from "./native-claude-inbox-delivery";
-import { readClaudeInboxAnnouncement, type ClaudeInboxAnnouncementCandidate } from "./native-claude-inbox-announcement";
-import type { NativeClaudeInboxCompatibilityOutcome, NativeClaudeWindowsImage } from "./native-claude-version-probe";
+import {
+	CLAUDE_INBOX_SOCKET_ENV, CLAUDE_INBOX_TOKEN_ENV, readClaudeInboxAnnouncement, selectClaudeInboxAnnouncement,
+	type ClaudeInboxAnnouncementCandidate,
+} from "./native-claude-inbox-announcement";
+import {
+	readWindowsClaudeDaemonInboxAnnouncement,
+	selectWindowsClaudeDaemonInboxAnnouncement,
+	type WindowsClaudeDaemonInboxAnnouncementCandidate,
+} from "./native-windows-claude-daemon-inbox-announcement";
+import { createWindowsClaudeDaemonInboxPipeSend } from "./native-windows-claude-daemon-inbox-pipe-send";
+import type { NativeClaudeInboxCompatibilityOutcome } from "./native-claude-version-probe";
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
 import type { NativeSessionToolScope } from "./native-session-tool-delegate";
 import type { SessionHostSpawnCapability } from "./spawn-capability";
@@ -1021,6 +1014,7 @@ export interface NativeInstanceView {
 	readonly exitCode?: number;
 	/** Bounded single-line public failure text; set only on `error` rows. */
 	readonly error?: string;
+	readonly claudeRestoreProblem?: NativeClaudeDaemonRestoreError["reason"];
 }
 
 export interface CreateInstanceOptions {
@@ -1078,6 +1072,8 @@ export interface CreateInstanceOptions {
 	 * posted.
 	 */
 	nativeResumeConversationId?: string;
+	/** A saved Claude route reference, supplied only by the owning roster. */
+	claudeAttachLaunchId?: string;
 	/**
 	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
 	 * makes this row's own launch preparation ensure its workspace exists with one
@@ -1167,6 +1163,7 @@ export interface NativeCliLaunchRequest {
 	 * fresh launch, exactly as before.
 	 */
 	readonly resumeConversationId?: string;
+	readonly claudeAttachRouting?: { readonly stateRoot: string; readonly slotId: string; readonly launchId?: string };
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
 	 * instruction that points at this manager's owned staged prompt file, plus the
@@ -1219,6 +1216,7 @@ export interface NativeCliInitialPrompt {
  * arrive.
  */
 export interface NativeCliLaunchDescriptor extends NativeLaunchDescriptor {
+	readonly claudeAttachRouting?: NativeClaudeHostedRoute;
 	readonly nativeHook?: NativeHookLaunchOutcome;
 	/**
 	 * Present only when the request armed the native MCP relay. `prepared` transfers
@@ -1254,6 +1252,25 @@ export interface NativeCliLaunchDescriptor extends NativeLaunchDescriptor {
 	 * launch is unaffected either way.
 	 */
 	readonly claudeInboxCompatibility?: NativeClaudeInboxCompatibilityOutcome;
+}
+
+/** The local launch adapter's exact private route; never a view or peer fact. */
+export interface NativeClaudeHostedRoute {
+	readonly launchId: string;
+	readonly conversationId: string;
+	readonly ownerConversationId?: string;
+	readonly attached: boolean;
+	readonly reviewPrepared?: true;
+	readonly statusLinePrepared?: true;
+	readonly transcriptPath?: string;
+	readonly inbox?: { readonly socketPath: string; readonly hookToken: string };
+	/** Ordinary Windows managed route: the sole Windows Claude callback and continuity route. */
+	readonly windowsManaged?: true;
+	readonly windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox;
+	readonly refresh: (conversationId: string, signal: AbortSignal) => Promise<"idle" | "busy" | "waiting" | undefined>;
+	readonly publish: (conversationId: string, transcriptPath?: string,
+		inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string,
+		windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox) => Promise<boolean>;
 }
 
 /**
@@ -1403,6 +1420,7 @@ export interface NativeMcpSourceRegistrar {
 		instanceId: string,
 		backend: NativeCliBackend,
 		endpoint: NativeMcpToolEndpoint,
+		options?: { readonly claudeContinuity?: true; readonly codexContinuity?: true },
 	): NativeMcpRegistration;
 }
 
@@ -1553,6 +1571,8 @@ export interface NativeMcpLaneToolCall {
  * for a name it does not expose.
  */
 export interface NativeMcpLaneDelegate {
+	/** Resume a proved attached Claude owner's saved work without inventing a tool call. */
+	restoreAttachedClaude?(context: NativeMcpLaneContext): Promise<void>;
 	listTools(context: NativeMcpLaneContext): Promise<readonly NativeMcpToolDescriptor[]>;
 	callTool(context: NativeMcpLaneContext, call: NativeMcpLaneToolCall): Promise<NativeMcpCallToolResult | undefined>;
 	/**
@@ -1574,6 +1594,9 @@ export interface NativeMcpLaneDelegate {
 export interface NativeMcpLaneOwner {
 	/** The broker registrar; structurally `NativeMcpStatusBroker.registerNativeMcpSource`. */
 	readonly registrar: NativeMcpSourceRegistrar;
+	/** Keep hosted Claude transport separate from its authenticated conversation scope. */
+	readonly claudeContinuity?: true;
+	readonly codexContinuity?: true;
 	/**
 	 * The trusted owning host's stable, persisted MCP server name. This manager
 	 * neither generates nor stores it; it only validates it once at construction and
@@ -1681,9 +1704,10 @@ export interface NativeStatusObserver {
 	readonly support?: NativeStatusSupportMap;
 	/**
 	 * One authenticated, sanitized hook event for this run's own backend.
-	 * `reconfirmRootStartIdentity` is set only for a root `SessionStart` on the
-	 * exact Windows custody callback slot (#839): a proved start of the conversation
-	 * the owner already holds then re-confirms it during this dispatch.
+	 * `reconfirmRootStartIdentity` is set only for a root `SessionStart` of a
+	 * continuity lane's own provider conversation after its end or on resume
+	 * (#839): a proved start of the conversation the owner already holds then
+	 * re-confirms it during this dispatch.
 	 */
 	acceptHook(event: NativeHookEvent, reconfirmRootStartIdentity?: boolean): void;
 	/** One closed failure report from this run's own authenticated relay. */
@@ -1735,6 +1759,18 @@ export interface NativeStatusObserver {
 		connectionId: string,
 		selection: number,
 	): NativeCodexLiveNameProof | undefined;
+	/**
+	 * The current exact binding's positive workspace match from the observer's own
+	 * fresh root read, for this relay connection generation and selection only.
+	 */
+	readOwnedCodexWorkspaceProof?(
+		source: NativeOwnedCodexBackendObservationSource,
+		threadId: string,
+		connectionId: string,
+		selection: number,
+		/** The idle callback route: also require positive provider idle and no pending input. */
+		requireIdle: boolean,
+	): boolean;
 	/** Retire this observer. Idempotent; it never signals or waits on the child. */
 	dispose(): void;
 }
@@ -1886,82 +1922,9 @@ export interface NativeClaudeInboxSender {
 	readonly isCurrent: () => boolean;
 }
 
-/**
- * #682: the trusted, already-validated facts of ONE candidate native Windows
- * Claude custody row, handed to the injected selection BEFORE any custody
- * effect. It is owner-private: the exact row id, the direct `.exe` target the
- * provider composed, its argv, and this row's canonical workspace. It carries
- * no environment, token, or provider configuration; the manager forwards only
- * what it would have spawned itself.
- */
-export interface NativeWindowsClaudeCustodyManagerRequest {
-	readonly rowId: string;
-	readonly backend: "claude";
-	/** The validated absolute direct `.exe` launch target, verbatim. */
-	readonly target: string;
-	readonly args: readonly string[];
-	/** This row's canonical workspace, which is also the child's cwd. */
-	readonly workspace: string;
-}
-
-/**
- * #682: the selection's answer for one candidate row. Supplying this is the
- * `select` seam's way of admitting custody; returning `undefined` declines in
- * advance, before any supervisor or wrapper exists, and the row keeps the
- * unchanged direct launch exactly as if this composition were absent.
- */
-export interface NativeWindowsClaudeCustodyManagerSelection {
-	/** Already-trusted absolute System32 Windows PowerShell 5.1 path. */
-	readonly powershellPath: string;
-	/** The host's one synchronous supervisor spawn call for this admitted row. */
-	readonly spawnSupervisor: (launch: WindowsClaudeCustodySupervisorLaunch) => ChildProcess;
-}
-
-/**
- * #682: the OPTIONAL native Windows Claude custody composition. The production
- * Windows host supplies it with `callbackOnly: true` (see
- * ./native-windows-claude-host-composition), so custody is composed only for a
- * row whose protected callback channel is already eligible; every other host,
- * and every other row, keeps its unchanged launch.
- *
- * It composes the already-landed standalone custody
- * adapter into ONE native Claude row without changing the manager's default
- * runtime, provider eligibility, platform coverage, or any other branch. The
- * manager consults {@linkcode NativeWindowsClaudeCustodyManagerComposition.select}
- * only for a row that is ALREADY eligible on its own facts — a Windows host
- * (the existing platform seam), the `claude` backend, an absolute direct `.exe`
- * target with no Windows command line, and no owned Codex plan — and only after
- * that row's descriptor is validated, BEFORE any custody effect. A selection
- * that declines, throws, or answers an unusable shape is a decline: the row
- * takes the unchanged direct spawn and nothing custody-related is created.
- *
- * Once a selection admits custody there is deliberately NO direct-PTY fallback:
- * the adapter's one single-use launch and idempotent stop own that wrapper.
- */
-export interface NativeWindowsClaudeCustodyManagerComposition {
-	/** Synchronous, side-effect-free admission decision for one eligible row. */
-	readonly select: (
-		request: NativeWindowsClaudeCustodyManagerRequest,
-	) => NativeWindowsClaudeCustodyManagerSelection | undefined;
-	/**
-	 * The adapter factory. Absent uses the landed standalone adapter unchanged;
-	 * supplying one replaces the lifecycle implementation only (the manager still
-	 * supplies the original descriptor facts, the exact run, the pinned predicate
-	 * and signal, and its own synchronous wrapper port).
-	 */
-	readonly createAdapter?: (options: NativeWindowsClaudeCustodyAdapterOptions) => NativeWindowsClaudeCustodyAdapter;
-	/**
-	 * When exactly `true`, the selection is consulted ONLY for a row whose
-	 * protected hook callback channel is eligible on the manager's own facts
-	 * (see `#windowsClaudeCallbackPlan`), and that eligibility is re-proved after
-	 * the selection: an ineligible row is declined before any custody effect and
-	 * keeps the unchanged direct spawn (with ordinary non-callback tool access).
-	 * Absent or false keeps the original rule: every eligible row may be selected.
-	 */
-	readonly callbackOnly?: boolean;
-}
-
 export interface InstanceManagerOptions {
+	/** Map a runtime row to its one existing local durable slot, when available. */
+	readonly claudeAttachSlot?: (rowId: string) => string | undefined;
 	/** Already-built gate package root (owning dist/src/index.js). */
 	packageRoot: string;
 	/** Pi executable (already resolved and version-probed by resolveNativePi). */
@@ -2221,22 +2184,6 @@ export interface InstanceManagerOptions {
 	 * same candidate-window append (Watch parity only), with its sender unchanged.
 	 */
 	nativeCodexCallbackHandshakeVersion?: boolean;
-	/**
-	 * #682: OPTIONAL native Windows Claude custody composition. Only the
-	 * production Windows host with an armed managed lane supplies it, in its
-	 * `callbackOnly` form; every other host passes nothing and keeps its runtime.
-	 *
-	 * When present it can compose the landed standalone custody adapter into one
-	 * native Claude row, and only for a row that is ALREADY eligible on its own
-	 * facts: this host's platform (the existing Windows seam), the `claude`
-	 * backend, an absolute direct `.exe` target with no Windows command line, and
-	 * no owned Codex plan. The injected
-	 * {@linkcode NativeWindowsClaudeCustodyManagerComposition.select} is consulted
-	 * before any custody effect and may decline, in which case that row keeps the
-	 * unchanged direct spawn. Admission is one-way: once a selection admits
-	 * custody, no direct PTY fallback exists for that row.
-	 */
-	nativeWindowsClaudeCustody?: NativeWindowsClaudeCustodyManagerComposition;
 }
 
 /**
@@ -2259,7 +2206,13 @@ export interface NativeCodexCallbackSender {
 	 * Synchronous, side-effect-free re-proof of the same record, run, lane, live PTY
 	 * incarnation, bound conversation, exact ready owned backend (not stopping or
 	 * ended, root facts not withdrawn), receipt, and callback facts naming the same
-	 * root thread. False for good once any of them falls.
+	 * root thread. False for good once any of them falls. #911: also false while
+	 * that relay generation cannot prove the root has no open server operator-input
+	 * request (approval, elicitation, or tool user input); that one fence lifts
+	 * again only on the TUI's own matched reply on the same relay generation (input
+	 * a closed generation left unresolved keeps the root fenced until the owned
+	 * backend ends), and it is re-proved at every transport write edge, so a sender
+	 * captured earlier writes nothing meanwhile.
 	 */
 	readonly isCurrent: () => boolean;
 	/**
@@ -2272,6 +2225,28 @@ export interface NativeCodexCallbackSender {
 		readonly text: string;
 		readonly signal?: AbortSignal;
 	}) => Promise<NativeCodexManagedDeliveryResult>;
+}
+
+/**
+ * #911: whether the exact relay generation behind `facts` positively proves no
+ * server operator-input request (approval, elicitation, or tool user input) is
+ * open or unprovable on the bound root. A reader without the read, a throw, a
+ * proof for another root or generation, `pending`, and `unknown` are all false:
+ * absence never grants authority, and no observer status is consulted.
+ */
+function codexServerInputClear(
+	reader: NativeCodexTuiRootCallbackFactsReader,
+	facts: { readonly threadId: string; readonly runId: string },
+): boolean {
+	try {
+		if (typeof reader.callbackServerInput !== "function") return false;
+		const proof: unknown = reader.callbackServerInput();
+		if (proof === null || typeof proof !== "object") return false;
+		const { threadId, runId, serverInput } = proof as { threadId?: unknown; runId?: unknown; serverInput?: unknown };
+		return serverInput === "none" && threadId === facts.threadId && runId === facts.runId;
+	} catch {
+		return false;
+	}
 }
 
 export interface ShutdownOptions {
@@ -2327,6 +2302,10 @@ interface ManagedInstance {
 	 * created with. Immutable for the row; owner-private.
 	 */
 	nativeResumeConversationId?: string;
+	claudeAttachLaunchId?: string;
+	claudeAttachRouting?: NativeClaudeHostedRoute;
+	claudeAttachMcpProved?: true;
+	claudeDaemonForeground?: ClaudeAttachmentForegroundStatus;
 	/**
 	 * Native CLI rows only: the last exact provider conversation UUID this host may
 	 * durably remember for the row — the admitted resume intent until proof, then the
@@ -2401,6 +2380,7 @@ interface ManagedInstance {
 	activity: string[];
 	exitCode?: number;
 	error?: string;
+	claudeRestoreProblem?: NativeClaudeDaemonRestoreError["reason"];
 	profile?: PreparedProfile;
 	profileReleased: boolean;
 	/**
@@ -2561,16 +2541,6 @@ interface ManagedInstance {
 	 * identity never depends on a row id alone.
 	 */
 	nativeCodexBackendGeneration?: number;
-	/**
-	 * #682: the ONE Windows Claude custody slot of this row's current
-	 * provider child, published synchronously before the adapter's launch is
-	 * started and retained until that adapter's own stop PROVES closure. It is
-	 * ownership of a supervisor/wrapper pair, not a second observation: the row's
-	 * `hasLiveProcess`, removability, stop ladder, and remaining-id truth all
-	 * consult it while it is present, and its absence is the only "nothing left"
-	 * answer for it.
-	 */
-	nativeWindowsClaudeCustody?: OwnedNativeWindowsClaudeCustody;
 	/**
 	 * True from the instant a native CLI row exists until its launch settles, i.e. while
 	 * no process of this launch can have been created yet. It is what makes that window
@@ -2813,6 +2783,7 @@ interface OwnedNativeReviewDirectory {
  * before.
  */
 interface OwnedNativeMcpLane {
+	readonly claudeContinuity?: ClaudeMcpContinuity;
 	/** The row's canonical workspace when the lane was armed; re-proved on every call. */
 	readonly workspace: string;
 	/** Aborted once at revocation. */
@@ -2820,11 +2791,17 @@ interface OwnedNativeMcpLane {
 	/** The broker registration of THIS launch, until revocation. */
 	registration?: NativeMcpRegistration;
 	/**
+	 * #911: withdraws this launch's staged Codex startup catalog (the adopted
+	 * lease's `withdrawStartupCatalog`), called once at revocation.
+	 */
+	withdrawStartupCatalog?: () => void;
+	/**
 	 * True for a Codex lane: its relay and conversation live in the run's OWNED
 	 * app-server backend, so a live TUI alone proves nothing and the exact ready
 	 * backend that was current at binding must still be running.
 	 */
 	readonly requiresOwnedBackend: boolean;
+	readonly codexContinuity?: true;
 	/** The exact owned backend captured when the lane bound; re-proved on every call. */
 	ownedBackend?: OwnedNativeCodexBackendResource;
 	/**
@@ -2905,7 +2882,73 @@ interface OwnedNativeMcpLaneScope {
 	 * root this scope serves. A scope without one is never followed to a successor.
 	 */
 	readonly codexSelection?: number;
+	readonly codexInitialConnection?: string;
 	ended: boolean;
+}
+
+interface ClaudeMcpContinuity {
+	/** The actual Claude UUID can change on Agents view continuation; the owner scope does not. */
+	providerId?: string;
+	transcript?: {
+		readonly path: string;
+		readonly since: number;
+		readonly identity?: { readonly dev: number; readonly ino: number };
+		/** #911 Windows only: the pinned pre-fork witness, the transcript's proved handle identity. */
+		readonly windowsIdentity?: WindowsClaudeTranscriptIdentity;
+	};
+	readonly armedAt: number;
+	readonly forks: Map<string, ClaudeMcpFork>;
+	readonly spent: Map<string, number>;
+	readonly logicalIds: Map<string, string>;
+	promoting?: ClaudeMcpFork;
+	/** A real conversation end stops admission; transport stays available for a new start. */
+	end?: { readonly reason?: string; readonly relayAt?: number };
+	startRelayAt?: number;
+	lastAttachInbox?: { readonly sessionId: string; readonly socketPath: string; readonly hookToken: string };
+	monitoringDaemon?: true;
+	/**
+	 * #911 Windows only, fixed when the lane is armed: the bookkeeping of the optional
+	 * pinned pre-fork transcript witness — its captures, the identity and fork epochs a
+	 * continuation read must span, and the successors refused while nothing was bound.
+	 * The witness, its captures, and pending forks are invalidated by every identity or
+	 * transcript change the lane sees. POSIX continuity never sets it and keeps its
+	 * behavior unchanged.
+	 */
+	readonly windows?: ClaudeMcpWindowsWitness;
+}
+
+/** #911: the Windows-only pre-fork witness bookkeeping of one continuity lane. */
+interface ClaudeMcpWindowsWitness {
+	/**
+	 * The current witness capture: its bounded attempt budget, whether one proof is
+	 * running, and the fork epoch of a positively admitted dispatch that asked for
+	 * another attempt meanwhile. Replaced or cleared to invalidate it.
+	 */
+	capture?: { attempts: number; running: boolean; againEpoch?: number };
+	/** Bumped on every observed live identity loss; a fork proof must span none. */
+	identityEpoch: number;
+	/**
+	 * Bumped by every fork candidate the lane sees: a capture (or a queued retry)
+	 * begun before a fork arrived is never a pre-fork proof.
+	 */
+	forkEpoch: number;
+	/** The dispatch-local root observer verdict of the hook being dispatched now. */
+	dispatch?: { readonly sessionId: unknown; acceptedConversationId?: string };
+	/**
+	 * Successor UUIDs refused as forks before this lane had a bound predecessor and
+	 * its transcript (or after that witness was genuinely invalidated). Never evicted:
+	 * a replay of one after a fresh pin is still refused, and once it holds its bound
+	 * every later fork is refused.
+	 */
+	readonly unpinnedSeen: Set<string>;
+}
+
+interface ClaudeMcpFork {
+	readonly event: NativeHookEvent;
+	readonly held: NativeHookEvent[];
+	checked?: Promise<void>;
+	announcement?: ClaudeInboxAnnouncementCandidate;
+	windowsAnnouncement?: WindowsClaudeDaemonInboxAnnouncementCandidate;
 }
 
 /** The one-use correlation ledger of a post-clear successor scope (#682). */
@@ -3000,12 +3043,6 @@ interface OwnedNativeClaudeInbox {
 	/** The exact supported CLI version from this launch's own `verified` receipt. */
 	version?: string;
 	/**
-	 * #682 Windows only: the exact image (file and fingerprint) that same receipt
-	 * verified. The custody callback channel is composed, and a sender minted,
-	 * only while the launched target is still exactly this image.
-	 */
-	windowsImage?: NativeClaudeWindowsImage;
-	/**
 	 * The root `SessionStart` this run's current observer accepted in the SAME
 	 * authenticated dispatch that may carry an announcement. Every routed event or
 	 * failure replaces or clears it, and an announcement consumes it.
@@ -3021,12 +3058,6 @@ interface OwnedNativeClaudeInbox {
 	dispatch?: ClaudeInboxStartDispatch;
 	/** The current binding attempt or bound sender, if any. */
 	binding?: OwnedNativeClaudeInboxBinding;
-	/**
-	 * #839 Windows custody only: a proved root start still waiting for a matching
-	 * fresh supervisor credit. It never touches `binding` until that credit exists,
-	 * so a start whose candidate never arrives cannot revoke a working sender.
-	 */
-	windowsCallbackAttempt?: OwnedNativeClaudeInboxBinding;
 	revoked: boolean;
 	/**
 	 * #822: why and when this slot last ended a binding, for the lost-sender
@@ -3046,12 +3077,7 @@ type ClaudeInboxDropReason =
 	| "endpoint-unavailable"
 	| "sender-create-failed"
 	| "revoked"
-	| "bind-failed"
-	| "send-not-sent-custody"
-	| "send-not-sent-peer"
-	| "send-not-sent-stale"
-	| "send-unknown"
-	| "rebind";
+	| "bind-failed";
 
 interface ClaudeInboxStartDispatch {
 	acceptedConversationId?: string;
@@ -3061,8 +3087,6 @@ interface PendingClaudeInboxRootStart {
 	readonly sessionId: string;
 	readonly cwd: string;
 	readonly generation: number;
-	/** Local monotonic receipt time of that authenticated root hook (#682 Windows correlation). */
-	readonly receivedAt: number;
 }
 
 interface OwnedNativeClaudeInboxBinding {
@@ -3073,21 +3097,6 @@ interface OwnedNativeClaudeInboxBinding {
 	sender?: NativeClaudeInboxSender;
 	/** True once dropped; never false again. */
 	dropped: boolean;
-	/**
-	 * #682 Windows custody binding only (absent on every Linux/macOS binding): the
-	 * extra synchronous fence of the exact custody slot and, once bound, of the
-	 * supervisor's exact live binding. Part of this binding's currency.
-	 */
-	readonly custodyCurrent?: () => boolean;
-	/**
-	 * #822 Windows custody binding only: which part of {@linkcode custodyCurrent}
-	 * fails right now, as a diagnostic label; undefined while it holds. Never a fence.
-	 */
-	readonly custodyLoss?: () => string | undefined;
-	/** #682 Windows custody binding only: ends its in-flight correlation/bind wait. */
-	readonly controller?: AbortController;
-	/** #682 Windows custody binding only: revokes the supervisor-side authority, once. */
-	onDrop?: () => void;
 }
 
 /**
@@ -3196,181 +3205,6 @@ interface OwnedCodexNameScopeWitness {
 }
 
 /**
- * #682: the manager's ownership record of ONE native Windows Claude custody
- * composition for one row (the Windows Claude custody slice).
- *
- * The slot's own object identity is the authority: every fence re-reads
- * `record.nativeWindowsClaudeCustody === slot`, and the slot carries the exact
- * run the adapter was pinned with, this row's private child incarnation, and
- * the one cancellation controller handed to the adapter. It is published on the
- * record synchronously BEFORE the adapter's launch is started, so a stop, an
- * early PTY exit, a detach, or manager shutdown/disposal can always reach the
- * same single custody owner.
- *
- * Ownership ends only when the adapter's own idempotent stop reports a closed
- * outcome — a complete settlement witness, or `no-child-possible` with every
- * actually spawned handle observed closed — and this row's exact PTY (when one
- * was published) has exited and any required owned ConPTY reader positively
- * settled. Anything less stays retained here, even after the PTY exited and
- * even when no PTY was ever published.
- */
-interface OwnedNativeWindowsClaudeCustody {
-	readonly rowId: string;
-	readonly run: NativeWindowsClaudeCustodyRun;
-	/**
-	 * The installed adapter, or absent when the injected factory threw. A factory
-	 * failure is a one-way CLOSED admission: both spawn ports stay closed for good
-	 * (they require `launchStarted`), so nothing that factory may have attempted can
-	 * exist and no direct fallback is taken.
-	 */
-	adapter?: NativeWindowsClaudeCustodyAdapter;
-	/** The one cancellation signal handed to the adapter; aborted on the slot stop. */
-	readonly controller: AbortController;
-	/** This row's private child incarnation, minted at admission. */
-	readonly incarnation: Buffer;
-	/** The original terminal environment and cwd every wrapper spawn must retain. */
-	readonly env: NodeJS.ProcessEnv;
-	readonly cwd: string;
-	/** The validated absolute direct `.exe` target the wrapper starts (#682 image re-check). */
-	readonly target: string;
-	/** The one manager view of the adapter's single-flight stop, and its result. */
-	stopPromise?: Promise<boolean>;
-	stopResult?: NativeWindowsClaudeCustodyStopResult;
-	/** True once the same-turn PTY wiring failed after the exact handle existed. */
-	wiringFailed?: boolean;
-	/** True from the start of the adapter's one launch until its result is observed. */
-	launchStarted?: boolean;
-	/** Manager-owned spawn facts, used to validate the adapter's stop claims. */
-	supervisorSpawnRequested?: boolean;
-	wrapperSpawnRequested?: boolean;
-	/**
-	 * The supervisor PID of the adapter's POSITIVE launch receipt, remembered the
-	 * instant that receipt exists (before the manager's publication race). It can
-	 * never later be contradicted by `no-child-possible`, and any witness must name
-	 * this exact supervisor.
-	 */
-	establishedSupervisorPid?: number;
-	/**
-	 * #682: present only when this admission composed the protected hook callback
-	 * channel (see `#windowsClaudeCallbackPlan`). It names the exact status run and
-	 * Claude inbox slot it serves; it holds no key or token.
-	 */
-	readonly callback?: OwnedNativeWindowsClaudeCallback;
-}
-
-/**
- * #682: the manager's record of ONE custody slot's callback channel. It is
- * correlation state only: the exact run and inbox slot whose authenticated root
- * `SessionStart` may be paired with this supervisor's candidates, and the highest
- * candidate sequence ever spent, so no candidate is bound twice.
- */
-interface OwnedNativeWindowsClaudeCallback {
-	readonly statusRun: OwnedNativeStatusRun;
-	readonly inbox: OwnedNativeClaudeInbox;
-	/** Highest supervisor candidate sequence ever taken for a bind; never reused. */
-	spentSequence: number;
-	/**
-	 * #839: the one rebind entitlement, as the session it is pinned to. Only a sender
-	 * minted from a hook-paired bind (an authenticated root `SessionStart` plus its
-	 * candidate) creates it; a rebound sender keeps the one it was repaired under.
-	 * Every root start, conversation change or end, and revocation clears it.
-	 * Correlation state only: no endpoint, no token, never published.
-	 */
-	rebindSessionId?: string;
-	/** #839: REOFFER rebinds started on this run, in total and per conversation. */
-	rebindsStarted?: number;
-	rebindsBySession?: Map<string, number>;
-	/** #839: when the last REOFFER rebind started (`performance.now()`). */
-	lastRebindAt?: number;
-	/**
-	 * #839: root starts this slot accepted, counted. A rebind records it when it
-	 * starts, and any later root start supersedes the rebind until its sender
-	 * is published, including while its BIND is already written.
-	 */
-	rootStarts?: number;
-	/**
-	 * The ONE authenticated root `SessionStart` the observer received while this
-	 * slot's run was still starting (before positive child establishment), when the
-	 * manager could not yet accept its identity. It is finished only by the observer's
-	 * own readiness re-offer at activation, inside the correlation window; any later
-	 * root boundary, a relay failure, expiry, or retirement ends it.
-	 */
-	deferredStart?: PendingClaudeInboxRootStart;
-}
-
-/**
- * #682: bound of the wait between ONE accepted root `SessionStart` and its matching
- * supervisor candidate (either may arrive first). Both come from the SAME hook
- * process: its Windows relay branch is bounded by the relay budget and the
- * supervisor serves one hook turn within its own serve budget, so a candidate that
- * has not been credited by then cannot belong to this start.
- */
-const WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS = WINDOWS_CLAUDE_HOOK_RELAY_BUDGET_MS + WINDOWS_CLAUDE_CUSTODY_HOOK_SERVE_BUDGET_MS;
-
-/** #682: re-read interval of the transport's synchronous candidate observation inside that wait. */
-const WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS = 20;
-
-/**
- * #839: bounds of the REOFFER repair of a dropped Windows sender. A run starts at
- * most this many rebinds per conversation and in total, each at least one
- * correlation window after the previous one. Past them the row waits for the next
- * root `SessionStart`, as before.
- */
-const WINDOWS_CLAUDE_REBINDS_PER_SESSION = 2;
-const WINDOWS_CLAUDE_REBINDS_PER_RUN = 4;
-const WINDOWS_CLAUDE_REBIND_SPACING_MS = WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
-
-/** Abortable bounded wait used only by the callback correlation. */
-function windowsCallbackPause(ms: number, signal: AbortSignal): Promise<void> {
-	return new Promise<void>((resolve) => {
-		if (signal.aborted) {
-			resolve();
-			return;
-		}
-		const done = (): void => {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", done);
-			resolve();
-		};
-		const timer = setTimeout(done, Math.max(1, ms));
-		signal.addEventListener("abort", done, { once: true });
-	});
-}
-
-/**
- * #682: whether one dispatched callback attempt's closed outcome definitively ends
- * the binding that sent it: the supervisor could not re-prove custody or the peer,
- * the binding was stale, or the write was uncertain/unsettled or the transport
- * failed. `sent-unconfirmed`, the writer's own not-sent timeout (`limit`), and an
- * unclassified supervisor refusal keep it. (The Windows sender never hands the
- * transport a reply-cancellation signal, so `cancelled` does not arise from it.)
- */
-function windowsCallbackOutcomeRevokes(outcome: NativeWindowsClaudeCustodySendOutcome): boolean {
-	if (outcome.status === "not-sent") return outcome.code === "custody" || outcome.code === "peer" || outcome.code === "stale";
-	return outcome.status === "unknown" && outcome.code !== "cancelled";
-}
-
-/**
- * #839: the revoking outcomes a REOFFER may repair: the inbox server was not proved
- * to be the child at write time (`peer`), or the write itself was uncertain. Every
- * other revoking outcome stays terminal: `custody` (the child or job proof failed),
- * `stale` (a newer candidate exists, and its own wait is the repair), and an
- * unsettled write, transport failure, or timeout (the lane is not safe to reuse).
- */
-function windowsCallbackOutcomeRepairable(outcome: NativeWindowsClaudeCustodySendOutcome): boolean {
-	return (outcome.status === "not-sent" && outcome.code === "peer")
-		|| (outcome.status === "unknown" && outcome.code === "write-uncertain");
-}
-
-/** #822: the diagnostic label of a revoking send outcome (see {@linkcode windowsCallbackOutcomeRevokes}). */
-function windowsCallbackOutcomeDropReason(outcome: NativeWindowsClaudeCustodySendOutcome): ClaudeInboxDropReason {
-	if (outcome.status === "not-sent") {
-		return outcome.code === "custody" ? "send-not-sent-custody" : outcome.code === "peer" ? "send-not-sent-peer" : "send-not-sent-stale";
-	}
-	return "send-unknown";
-}
-
-/**
  * #682 Windows callback rule: an authenticated hook `cwd` names the row's canonical
  * workspace only when it is an absolute path that RESOLVES to it — the same rule
  * launch admission applies to the child's cwd. No case fold, no relative path; an
@@ -3383,65 +3217,6 @@ function nativeCwdResolvesToWorkspace(cwd: unknown, workspace: string): boolean 
 		return false;
 	}
 }
-
-/** A synchronous host fence: only an exact `true` holds; a throw never does. */
-function nativeWindowsCallbackFenceHolds(fence: () => boolean): boolean {
-	try {
-		return fence() === true;
-	} catch {
-		return false;
-	}
-}
-
-/** True only for the control adapter surface (the landed adapter in control mode). */
-function isNativeWindowsClaudeCustodyControlAdapter(
-	adapter: NativeWindowsClaudeCustodyAdapter | undefined,
-): adapter is NativeWindowsClaudeCustodyControlAdapter {
-	const candidate = adapter as Partial<NativeWindowsClaudeCustodyControlAdapter> | undefined;
-	return typeof candidate?.observeHookCandidate === "function"
-		&& typeof candidate.bindHookCandidate === "function"
-		&& typeof candidate.dropHookCandidate === "function"
-		&& typeof candidate.observeHookBinding === "function"
-		&& typeof candidate.observeHookCandidateCredit === "function"
-		&& typeof candidate.commitHookSend === "function";
-}
-
-/** Every case spelling of the Windows hook marker name (Windows names are case-insensitive). */
-function withoutWindowsClaudeHookMarker(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const out: NodeJS.ProcessEnv = { ...env };
-	const wanted = WINDOWS_CLAUDE_HOOK_MARKER_ENV.toUpperCase();
-	for (const name of Object.keys(out)) {
-		if (name.toUpperCase() === wanted) delete out[name];
-	}
-	return out;
-}
-
-/**
- * True only while this row owns custody the adapter has not PROVEN closed. A
- * pending supervisor-only custody (no PTY yet) is owned work too, exactly like a
- * live PTY or an unsettled owned Codex backend.
- */
-function ownsUnsettledNativeWindowsClaudeCustody(record: ManagedInstance): boolean {
-	return record.nativeWindowsClaudeCustody !== undefined;
-}
-
-/**
- * The manager's own closed stop proof for a custody admission whose adapter
- * factory threw before arming either spawn port. Both ports require
- * `launchStarted`, which that slot never reached, so no supervisor and no wrapper
- * can exist — and no adapter `stop()` exists to ask.
- */
-const CLOSED_NATIVE_WINDOWS_CLAUDE_CUSTODY_STOP: NativeWindowsClaudeCustodyStopResult = Object.freeze({
-	status: "no-child-possible",
-	witness: null,
-	supervisorSpawned: false,
-	supervisorClosed: false,
-	wrapperSpawned: false,
-	wrapperExited: false,
-	childEstablished: false,
-	confirmMayHaveBeenWritten: false,
-	settleAttempted: false,
-});
 
 /**
  * Reads the native hook preparation outcome a launch provider attached to its own
@@ -3565,6 +3340,13 @@ export const NATIVE_MCP_CLEAR_MAX_CONVERSATIONS = 64;
  */
 export const NATIVE_MCP_REVISIT_QUARANTINE_MS = NATIVE_HOOK_TIMEOUT_SECONDS * 1000 + 10_000;
 
+const CLAUDE_MCP_HANDOFF_MS = 5_000;
+const CLAUDE_MCP_MAX_PENDING_FORKS = 4;
+/** #911: the bound of the Windows set of successor UUIDs refused while nothing was bound. */
+const CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS = 64;
+/** #911: the bounded number of Windows witness proof attempts per capture. */
+const CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS = 4;
+const CLAUDE_MCP_MAX_HOOK_AGE_MS = 30_000;
 
 /** The lane's clock: the machine-wide monotonic clock its relays stamp with. */
 function nativeMcpClearNow(): number {
@@ -3586,56 +3368,6 @@ function readClaudeInboxCompatibilityVersion(value: unknown): string | undefined
 	}
 	const version = outcome.version;
 	return typeof version === "string" && isClaudeInboxSupportedCliVersion(version) ? version : undefined;
-}
-
-const WINDOWS_CLAUDE_IMAGE_FIELDS = ["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const;
-
-/**
- * #682 Windows: the exact image a `verified` receipt names, or `undefined` when
- * absent or malformed (an absolute file and five unsigned decimal fingerprint
- * fields, a positive change time included).
- */
-function readWindowsClaudeImage(value: unknown): NativeClaudeWindowsImage | undefined {
-	if (!isPlainRecord(value)) return undefined;
-	const outcome = (value as { readonly claudeInboxCompatibility?: unknown }).claudeInboxCompatibility;
-	if (!isPlainRecord(outcome) || outcome.compatibility !== "verified") return undefined;
-	const image = (outcome as { readonly windowsImage?: unknown }).windowsImage;
-	if (!isPlainRecord(image)) return undefined;
-	const record = image as Record<string, unknown>;
-	if (typeof record.file !== "string" || record.file.length === 0) return undefined;
-	for (const field of WINDOWS_CLAUDE_IMAGE_FIELDS) {
-		const entry = record[field];
-		if (typeof entry !== "string" || !/^(?:0|[1-9][0-9]{0,39})$/u.test(entry)) return undefined;
-	}
-	if (record.ctimeNs === "0") return undefined;
-	return Object.freeze({
-		file: record.file,
-		dev: record.dev as string,
-		ino: record.ino as string,
-		size: record.size as string,
-		mtimeNs: record.mtimeNs as string,
-		ctimeNs: record.ctimeNs as string,
-	});
-}
-
-/**
- * #682 Windows: whether `file` is, right now, exactly the receipt's verified
- * image: the same canonical file, still a regular file observed without
- * following links, with an identical fingerprint. An in-place change or a
- * replacement (including an ordinary update) since the probe never matches.
- * Synchronous; never throws.
- */
-function windowsClaudeImageCurrent(image: NativeClaudeWindowsImage | undefined, file: string): boolean {
-	if (image === undefined || image.file !== file) return false;
-	try {
-		const observed = (windowsClaudeImageLstatForTests ?? ((path: string) => lstatSync(path, { bigint: true })))(file);
-		return !observed.isSymbolicLink() && observed.isFile()
-			&& observed.dev.toString(10) === image.dev && observed.ino.toString(10) === image.ino
-			&& observed.size.toString(10) === image.size && observed.mtimeNs.toString(10) === image.mtimeNs
-			&& observed.ctimeNs.toString(10) === image.ctimeNs;
-	} catch {
-		return false;
-	}
 }
 
 /**
@@ -3858,6 +3590,14 @@ function nativeMcpCodexRootWithdrawn(resource: OwnedNativeCodexBackendResource):
 	}
 }
 
+function nativeMcpCodexRootReconnecting(resource: OwnedNativeCodexBackendResource | undefined): boolean {
+	try {
+		return resource?.observationSource?.tuiRootFacts?.current().phase === "reconnecting";
+	} catch {
+		return false;
+	}
+}
+
 /**
  * #839: the owned TUI relay's CURRENT named candidate or bound root thread with its
  * in-session selection epoch, or `undefined` when it names none (empty, connected,
@@ -3865,7 +3605,7 @@ function nativeMcpCodexRootWithdrawn(resource: OwnedNativeCodexBackendResource):
  */
 function nativeCodexRootSelection(
 	resource: OwnedNativeCodexBackendResource,
-): { readonly threadId: string; readonly selection: number } | undefined {
+): { readonly threadId: string; readonly selection: number; readonly connectionId?: string } | undefined {
 	try {
 		const snapshot = resource.observationSource?.tuiRootFacts?.current();
 		if (snapshot === undefined || snapshot === null || typeof snapshot !== "object") return undefined;
@@ -3878,7 +3618,7 @@ function nativeCodexRootSelection(
 			|| typeof selection !== "number" || !Number.isSafeInteger(selection) || selection < 0) {
 			return undefined;
 		}
-		return { threadId, selection };
+		return { threadId, selection, ...(snapshot.connectionId === undefined ? {} : { connectionId: snapshot.connectionId }) };
 	} catch {
 		return undefined;
 	}
@@ -4008,8 +3748,27 @@ type ClaudeInboxBindEventForTests = "started" | "bound" | "dropped";
 let claudeInboxBindListenerForTests: ((event: ClaudeInboxBindEventForTests) => void) | undefined;
 /** #682 test seam: the monotonic clock of post-clear MCP correlations. */
 let nativeMcpClearClockForTests: (() => number) | undefined;
-/** #682 test seam: the no-follow `lstat` of the Windows Claude image check. */
-let windowsClaudeImageLstatForTests: ((path: string) => BigIntStats) | undefined;
+/** #911 test seam: the platform a Claude continuity lane is armed for (default: the host's). */
+let claudeContinuityPlatformForTests: NodeJS.Platform | undefined;
+/**
+ * #911 test seam: the Windows pre-fork witness prover and continuation reader
+ * (default: the native Windows transcript identity proof and continuation read).
+ */
+interface ClaudeWindowsWitnessIoForTests {
+	readonly prove: typeof proveClaudeTranscriptWindowsIdentity;
+	readonly read: typeof readClaudeConversationContinuation;
+}
+let claudeWindowsWitnessIoForTests: ClaudeWindowsWitnessIoForTests | undefined;
+/** #911 test seam: observes Windows pre-fork witness captures; carries no path or row data. */
+type ClaudeWitnessEventForTests = "capture-started" | "pinned";
+let claudeWitnessListenerForTests: ((event: ClaudeWitnessEventForTests) => void) | undefined;
+function noteClaudeWitnessForTests(event: ClaudeWitnessEventForTests): void {
+	try {
+		claudeWitnessListenerForTests?.(event);
+	} catch {
+		// A test listener can never affect the witness.
+	}
+}
 function noteClaudeInboxBindForTests(event: ClaudeInboxBindEventForTests): void {
 	try {
 		claudeInboxBindListenerForTests?.(event);
@@ -4025,8 +3784,14 @@ export const __test = Object.freeze({
 	setNativeMcpClearClockForTests(now: (() => number) | undefined): void {
 		nativeMcpClearClockForTests = now;
 	},
-	setWindowsClaudeImageLstatForTests(observe: ((path: string) => BigIntStats) | undefined): void {
-		windowsClaudeImageLstatForTests = observe;
+	setClaudeContinuityPlatformForTests(platform: NodeJS.Platform | undefined): void {
+		claudeContinuityPlatformForTests = platform;
+	},
+	setClaudeWindowsWitnessIoForTests(io: ClaudeWindowsWitnessIoForTests | undefined): void {
+		claudeWindowsWitnessIoForTests = io === undefined ? undefined : Object.freeze({ ...io });
+	},
+	setClaudeWitnessListenerForTests(listener: ((event: ClaudeWitnessEventForTests) => void) | undefined): void {
+		claudeWitnessListenerForTests = listener;
 	},
 	setShutdownPlatform(platform: NodeJS.Platform | undefined): void {
 		shutdownPlatformForTests = platform;
@@ -4816,6 +4581,7 @@ export class InstanceManager {
 	readonly #getSidebarTitleColumns?: () => number;
 	readonly #ptyFactory: PtyFactory;
 	readonly #nativeCliLaunch?: NativeCliLaunch;
+	readonly #claudeAttachSlot?: (rowId: string) => string | undefined;
 	/** The OPTIONAL owner-side native hook registrar, or absent for every existing host. */
 	readonly #nativeHookRegistrar?: NativeHookSourceRegistrar;
 	/** The OPTIONAL owner-side per-run status observer factory, paired with the registrar. */
@@ -4857,8 +4623,6 @@ export class InstanceManager {
 	readonly #codexCallbackVersions = new WeakMap<OwnedNativeStatusRun, string>();
 	/** #682 (Codex callback): the off-by-default handshake-version candidate seam. */
 	readonly #nativeCodexCallbackHandshakeVersion: boolean;
-	/** #682: the OPTIONAL Windows Claude custody composition (the production Windows host's callback-only form, or absent). */
-	readonly #nativeWindowsClaudeCustody?: NativeWindowsClaudeCustodyManagerComposition;
 	/**
 	 * #682 (Codex callback): runs whose receipt was declined only for the platform,
 	 * beside a kept owned lane and an owned plan. Membership authorizes nothing by
@@ -4965,6 +4729,7 @@ export class InstanceManager {
 			throw new Error("session-host: nativeCliLaunch must be a function or absent");
 		}
 		this.#nativeCliLaunch = options.nativeCliLaunch;
+		this.#claudeAttachSlot = options.claudeAttachSlot;
 		// The optional native status source is ONE feature with two halves: a
 		// registrar with no reader, or a reader with no source, is a wiring mistake
 		// that would either stage private artifacts for nothing or leave a hosted row
@@ -5097,23 +4862,6 @@ export class InstanceManager {
 			throw new Error("session-host: nativeCodexCallbackHandshakeVersion requires nativeCodexCallback");
 		}
 		this.#nativeCodexCallbackHandshakeVersion = codexHandshakeVersion === true;
-		// #682: the optional custody composition. It registers nothing, activates nothing, and
-		// is consulted for ONE kind of row only; a half-wired composition is a construction
-		// error instead of a silent no-op that looks configured.
-		const custodyComposition: unknown = options.nativeWindowsClaudeCustody;
-		if (custodyComposition !== undefined) {
-			const candidate = custodyComposition as Partial<NativeWindowsClaudeCustodyManagerComposition> | null;
-			if (typeof candidate !== "object" || candidate === null || typeof candidate.select !== "function") {
-				throw new Error("session-host: nativeWindowsClaudeCustody must provide select()");
-			}
-			if (candidate.createAdapter !== undefined && typeof candidate.createAdapter !== "function") {
-				throw new Error("session-host: nativeWindowsClaudeCustody.createAdapter must be a function or absent");
-			}
-			if (candidate.callbackOnly !== undefined && typeof candidate.callbackOnly !== "boolean") {
-				throw new Error("session-host: nativeWindowsClaudeCustody.callbackOnly must be a boolean or absent");
-			}
-			this.#nativeWindowsClaudeCustody = candidate as NativeWindowsClaudeCustodyManagerComposition;
-		}
 		this.#shutdownPlatform = shutdownPlatformForTests ?? process.platform;
 		// #682: subscribed last, so a constructor that refused its options never
 		// leaves a live subscription behind. A transition only redraws the exact
@@ -5148,8 +4896,7 @@ export class InstanceManager {
 				// One component's exit never makes this row "gone": the row stays live while
 				// either its TUI handle or its owned backend remains unsettled.
 				hasLiveProcess: Boolean((record.pty && !record.ptyExited)
-					|| ownsUnsettledCodexBackend(record)
-					|| ownsUnsettledNativeWindowsClaudeCustody(record)),
+					|| ownsUnsettledCodexBackend(record)),
 				busy: record.busy,
 				pendingInput: record.pendingInput,
 				inputSurface: record.inputSurface,
@@ -5162,6 +4909,7 @@ export class InstanceManager {
 					? {}
 					: { statusSupport: record.nativeStatusSupport }),
 				...(record.callbackDelivery === undefined ? {} : { callbackDelivery: record.callbackDelivery }),
+				...(record.claudeRestoreProblem === undefined ? {} : { claudeRestoreProblem: record.claudeRestoreProblem }),
 			};
 			if (record.exitCode !== undefined) {
 				view.exitCode = record.exitCode;
@@ -5231,12 +4979,6 @@ export class InstanceManager {
 		if (ownsUnsettledCodexBackend(record)) {
 			return false;
 		}
-		// A custody slot is a second owned process pair. Its own stop proof — never this
-		// PTY exit alone — is what may release the row's custody, so an unsettled slot
-		// keeps the row retained here exactly as an unsettled backend does.
-		if (ownsUnsettledNativeWindowsClaudeCustody(record)) {
-			return false;
-		}
 		this.#detachRow(record);
 		return true;
 	}
@@ -5273,12 +5015,6 @@ export class InstanceManager {
 		// No TUI was ever created, but an owned backend child of this very launch may
 		// still be live: an unsettled one keeps this row, exactly as an unsettled PTY does.
 		if (ownsUnsettledCodexBackend(record)) {
-			return false;
-		}
-		// The same is true of a pending custody slot: a supervisor-only row owns real
-		// work even though it never published a TUI, so it is removable only after its
-		// own stop proof released that slot.
-		if (ownsUnsettledNativeWindowsClaudeCustody(record)) {
 			return false;
 		}
 		// No child was ever created. Require positively completed cleanup of the
@@ -5342,26 +5078,7 @@ export class InstanceManager {
 		// — its operator's stop retires the backend and finishes the pending launch — and it
 		// is never reported as "exited" while either of its two processes is unsettled.
 		const ownsBackendWork = ownsUnsettledCodexBackend(record);
-		// A custody row is owned work even before any TUI exists: a supervisor-only
-		// launch (or one whose wrapper has not been published yet) is still this
-		// manager's own process pair, and its one adapter stop is the only way it ends.
-		const ownsCustodyWork = ownsUnsettledNativeWindowsClaudeCustody(record);
 		if (!record.pty && !ownsBackendWork) {
-			if (ownsCustodyWork) {
-				// A confirmed Stop closes admission first, retires this run's observation
-				// path, and then drives the SAME single custody stop the launch races; an
-				// unconfirmed Stop has no session facts to prove an idle child.
-				if (options?.confirmed !== true) return { status: "confirmation-required", forced: false };
-				record.stopAdmissionClosed = true;
-				this.#closeStartupInput(record, true);
-				this.#retireNativeStatusRun(record.nativeStatusRun);
-				this.#cancelNativeLaunch(record);
-				await this.#gracefulStop(record, DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_SHUTDOWN_KILL_MS);
-				return {
-					status: ownsUnsettledNativeWindowsClaudeCustody(record) ? "unconfirmed" : "exited",
-					forced: ownedForceEscalationAttempted(record),
-				};
-			}
 			// The third shape of owned work is a launch that has produced NOTHING yet: its
 			// provider is still preparing, so there is no PTY and no backend to retire. For
 			// an owned-capable Codex row that window is still this manager's own row and
@@ -5381,11 +5098,10 @@ export class InstanceManager {
 			return { status: "unavailable", forced: ownedForceEscalationAttempted(record) };
 		}
 		const outcome = (): StopInstanceResult => ({
-			status: (!record.pty || record.ptyExited) && !ownsUnsettledCodexBackend(record)
-				&& !ownsUnsettledNativeWindowsClaudeCustody(record) ? "exited" : "unconfirmed",
+			status: (!record.pty || record.ptyExited) && !ownsUnsettledCodexBackend(record) ? "exited" : "unconfirmed",
 			forced: ownedForceEscalationAttempted(record),
 		});
-		if (record.ptyExited && !ownsBackendWork && !ownsCustodyWork) return outcome();
+		if (record.ptyExited && !ownsBackendWork) return outcome();
 		if (record.stopPromise) { await record.stopPromise; return outcome(); }
 		let alreadyRequested = false;
 		if (options?.confirmed !== true) {
@@ -5433,10 +5149,6 @@ export class InstanceManager {
 		} else {
 			// Explicit confirmation starts this exact row's terminal stop path.
 			record.stopAdmissionClosed = true;
-			// A custody launch that is still publishing (a provisional wrapper exists) must
-			// stop waiting now, exactly as the supervisor-only branch does: the slot stop
-			// below still owns the cleanup, but this Stop must not hold the create open.
-			if (ownsCustodyWork) this.#cancelNativeLaunch(record);
 			this.#closeStartupInput(record, true);
 		}
 		await this.#gracefulStop(record, DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_SHUTDOWN_KILL_MS, alreadyRequested);
@@ -5533,6 +5245,11 @@ export class InstanceManager {
 				throw new Error("session-host: the native conversation resume id must be an exact provider conversation id");
 			}
 		}
+		const claudeAttachLaunchId = options.claudeAttachLaunchId;
+		if (claudeAttachLaunchId !== undefined && (backend !== "claude" || nativeResumeConversationId === undefined
+			|| !/^[0-9a-f]{32}$/u.test(claudeAttachLaunchId))) {
+			throw new Error("session-host: an exact Claude attach route requires a saved Claude conversation");
+		}
 		// Synchronous known-owned duplicate fence and reservation BEFORE any
 		// await: concurrent deliberate opens of the same saved conversation
 		// cannot both spawn, including pending creations of siblings.
@@ -5557,6 +5274,7 @@ export class InstanceManager {
 						: { nativeResumeConversationId, nativeConversationId: nativeResumeConversationId }),
 					nativeConversationConfirmed: false,
 					nativeConversationLive: false,
+					...(claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId }),
 				}
 				: {}),
 			busy: null,
@@ -6692,8 +6410,8 @@ export class InstanceManager {
 			return nativeStatusRejected("malformed-observation");
 		}
 		const snapshot = read.snapshot;
-		record.busy = snapshot.busy;
-		record.pendingInput = snapshot.pendingInput;
+		record.busy = snapshot.busy ?? record.claudeDaemonForeground?.busy ?? null;
+		record.pendingInput = snapshot.pendingInput ?? record.claudeDaemonForeground?.pendingInput ?? null;
 		record.activeTasks = snapshot.activeTasks;
 		record.activeShells = snapshot.activeShells;
 		record.activity = boundedActivity(snapshot.activity);
@@ -6848,6 +6566,10 @@ export class InstanceManager {
 					: {
 						onClaudeInboxAnnouncement: (candidate: ClaudeInboxAnnouncementCandidate) =>
 							this.#acceptClaudeInboxAnnouncement(record, run, inbox, candidate),
+						...(this.#shutdownPlatform !== "win32" ? {} : {
+							onWindowsClaudeDaemonInboxAnnouncement: (candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) =>
+								this.#acceptWindowsClaudeDaemonInbox(record, run, inbox, candidate, true),
+						}),
 					}),
 			});
 		} catch {
@@ -7013,12 +6735,19 @@ export class InstanceManager {
 		// scope ends here at once, and only the exact successor start may open a fresh
 		// scope on the same transport (see #beforeNativeMcpClaudeHook).
 		const lane = run.mcpLane;
-		if (lane !== undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {
+		const continuity = lane?.claudeContinuity;
+		if (continuity !== undefined && continuity.providerId === undefined && record.claudeAttachRouting !== undefined
+			&& event.session_id !== record.claudeAttachRouting.conversationId) return;
+		if (lane !== undefined && continuity !== undefined
+			&& !this.#screenClaudeMcpHook(record, run, lane, continuity, event)) {
+			return;
+		}
+		if (lane !== undefined && continuity === undefined && this.#nativeMcpStaleRevisitEnd(record, run, lane, event)) {
 			// #839: the earlier activation's own end, delivered after the row returned to
 			// its conversation: neither the lane nor the observer may act on it.
 			return;
 		}
-		const clearPhase = lane !== undefined && event.backend === "claude"
+		const clearPhase = lane !== undefined && continuity === undefined && event.backend === "claude"
 			? this.#beforeNativeMcpClaudeHook(record, run, lane, event)
 			: undefined;
 		// A root PreToolUse a successor scope could correlate: the observer's positive
@@ -7038,24 +6767,11 @@ export class InstanceManager {
 		let dispatch: ClaudeInboxStartDispatch | undefined;
 		if (inbox !== undefined) {
 			const root = event.backend === "claude" && event.agent_id === undefined;
-			if (root && event.hook_event_name === "SessionEnd") {
-				if (inbox.windowsCallbackAttempt !== undefined && event.session_id === inbox.windowsCallbackAttempt.sessionId) {
-					this.#cancelWindowsClaudeCallbackAttempt(inbox);
-				}
+			if (root && event.hook_event_name === "SessionEnd"
+				&& (continuity === undefined || lane?.scope?.ended === true)) {
 				if (inbox.binding !== undefined && event.session_id === inbox.binding.sessionId) {
 					this.#dropClaudeInboxBinding(inbox, "session-end");
 				}
-				this.#endWindowsClaudeRebindEntitlement(inbox, (sessionId) => sessionId === event.session_id);
-			}
-			// #682: a later root SessionStart supersedes a Windows callback start deferred
-			// to readiness (a new one may replace it below); a root SessionEnd closes only
-			// its OWN session, exactly as it does for a pending or established binding.
-			const callback = record.nativeWindowsClaudeCustody?.callback;
-			if (callback?.inbox === inbox && root
-				&& (event.hook_event_name === "SessionStart"
-					|| (event.hook_event_name === "SessionEnd" && callback.deferredStart !== undefined
-						&& event.session_id === callback.deferredStart.sessionId))) {
-				callback.deferredStart = undefined;
 			}
 			if (!inbox.revoked && root && event.hook_event_name === "SessionStart"
 				&& typeof event.session_id === "string" && typeof event.cwd === "string") {
@@ -7063,7 +6779,6 @@ export class InstanceManager {
 					sessionId: event.session_id,
 					cwd: event.cwd,
 					generation: record.nativeStatusObserverGeneration,
-					receivedAt: performance.now(),
 				});
 				dispatch = {};
 				inbox.dispatch = dispatch;
@@ -7076,14 +6791,23 @@ export class InstanceManager {
 		// provider is allowed to do — and a throwing coordinator can no more disturb the row
 		// than a throwing observer can.
 		this.#noteNativeReviewToolActivity(run, event);
-		// #839: only the exact Windows custody callback slot asks for a same-conversation
-		// re-confirmation. Its compaction hook hands the supervisor a new candidate that
-		// ends the old binding, so the host must bind that candidate. Every other owner
+		// #839: a continuity lane asks for a same-conversation re-confirmation only for
+		// its own provider conversation after an end or on resume. Every other owner
 		// keeps the observer's deduplication, so a POSIX sender is never dropped by a
 		// same-conversation announcement whose endpoint is not yet proved.
-		const windowsCallback = record.nativeWindowsClaudeCustody?.callback;
-		const reconfirmRootStartIdentity = rootStart !== undefined && windowsCallback !== undefined
-			&& windowsCallback.statusRun === run && windowsCallback.inbox === inbox;
+		const reconfirmRootStartIdentity = rootStart !== undefined && continuity !== undefined
+			&& rootStart.sessionId === continuity.providerId
+			&& (continuity.end !== undefined || event.source === "resume");
+		// #911 Windows: this dispatch's own root observer verdict. Only an identity the
+		// observer positively emitted, and this manager accepted, for this root hook's
+		// session during this exact dispatch (or its positive root tool verdict) may
+		// establish or re-capture the pre-fork witness; a silent or stale hook never can.
+		const windows = continuity?.windows;
+		const outerWindowsDispatch = windows?.dispatch;
+		const windowsDispatch: ClaudeMcpWindowsWitness["dispatch"] = windows !== undefined && event.agent_id === undefined
+			? { sessionId: event.session_id }
+			: undefined;
+		if (windows !== undefined) windows.dispatch = windowsDispatch;
 		try {
 			observer.acceptHook(event, reconfirmRootStartIdentity);
 		} catch {
@@ -7092,6 +6816,9 @@ export class InstanceManager {
 			this.#retireNativeStatusObserver(record, run);
 			return;
 		} finally {
+			if (windows !== undefined && windows.dispatch === windowsDispatch) {
+				windows.dispatch = outerWindowsDispatch;
+			}
 			if (inbox !== undefined && dispatch !== undefined && inbox.dispatch === dispatch) {
 				inbox.dispatch = undefined;
 			}
@@ -7108,6 +6835,67 @@ export class InstanceManager {
 		if (lane !== undefined && event.backend === "claude") {
 			this.#noteNativeMcpClearCorrelationEvent(record, run, lane, event, toolDispatch);
 		}
+		const rootAdmitted = windowsDispatch !== undefined && typeof event.session_id === "string"
+			&& (windowsDispatch.acceptedConversationId === event.session_id
+				|| (toolDispatch?.accepted === true && toolDispatch.sessionId === event.session_id));
+		if (lane !== undefined && continuity !== undefined && event.hook_event_name === "SessionStart" && event.agent_id === undefined
+			&& event.session_id === continuity.providerId && record.nativeConversationLive === true
+			&& nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) {
+			const stamp = event.relayStartedAtMs;
+			if (stamp !== undefined && Number.isSafeInteger(stamp) && stamp >= 0 && stamp <= nativeMcpClearNow()) {
+					if (event.source !== "compact") continuity.startRelayAt = Math.max(continuity.startRelayAt ?? 0, stamp);
+			}
+			if (windows !== undefined) {
+				if (typeof event.transcript_path === "string" && rootAdmitted) {
+					const path = event.transcript_path;
+					if (continuity.transcript === undefined || event.source === "resume") {
+						const previous = continuity.transcript;
+						const since = event.source === "startup" ? continuity.armedAt : Date.now();
+						windows.capture = undefined;
+						// #911 Windows: a resume of the same live conversation on the same transcript
+						// path is the same file in the same logical scope, so its pinned pre-fork witness
+						// carries over: a fork arriving before any recapture is still refused a
+						// replacement file the original proof would reject. The fresh object still
+						// fences every read that began against the old binding, and the fresh floor
+						// refuses the earlier activation's record. A changed or omitted path was
+						// already invalidated by the screen, so nothing stale is ever carried across a
+						// rebind, and an unpinned lane stays unpinned for the capture to fill in.
+						continuity.transcript = previous?.path === path && previous.windowsIdentity !== undefined
+							? { path, since, windowsIdentity: previous.windowsIdentity }
+							: { path, since };
+					}
+					const bound = continuity.transcript;
+					if (bound.path === path && bound.windowsIdentity === undefined) {
+						void this.#captureClaudeMcpWindowsWitness(record, run, lane, continuity, windows, bound);
+					}
+				}
+			} else if (typeof event.transcript_path === "string") {
+				const path = event.transcript_path;
+				const previous = continuity.transcript;
+				if (previous === undefined || event.source === "resume") {
+					continuity.transcript = { path, since: event.source === "startup" ? continuity.armedAt : Date.now() };
+				}
+				const bound = continuity.transcript;
+				if (bound?.path === path && bound.identity === undefined) {
+					void this.#pinClaudeMcpTranscript(continuity, bound);
+				}
+			}
+			this.#publishNativeClaudeRoute(record, run);
+		}
+		if (lane !== undefined && continuity !== undefined && windows !== undefined && rootAdmitted
+			&& event.hook_event_name !== "SessionStart" && event.hook_event_name !== "SessionEnd"
+			&& event.session_id === continuity.providerId
+			&& (event.cwd === undefined || nativeCwdResolvesToWorkspace(event.cwd, lane.workspace))) {
+			// #911 Windows: an ordinary root hook re-captures an unpinned witness only on
+			// this dispatch's own positive root observer verdict, for the bound transcript
+			// (never adopting another path); a stale `Stop` or any other hook the observer
+			// did not positively admit re-arms nothing. The capture re-proves the exact
+			// run, scope, live predecessor, and transcript itself.
+			const bound = continuity.transcript;
+			if (bound !== undefined && (event.transcript_path === undefined || event.transcript_path === bound.path)) {
+				void this.#captureClaudeMcpWindowsWitness(record, run, lane, continuity, windows, bound);
+			}
+		}
 		// Only a root SessionStart whose identity the CURRENT observer positively
 		// emitted, and this manager accepted, DURING this exact dispatch may replace
 		// the binding and back the announcement the broker hands over next. A silent
@@ -7116,27 +6904,8 @@ export class InstanceManager {
 		if (rootStart !== undefined && inbox !== undefined && dispatch?.acceptedConversationId === rootStart.sessionId
 			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
 			inbox.pendingRootStart = rootStart;
-			// #682: on a Windows custody row with the callback channel, the same accepted
-			// root start is paired with that supervisor's candidate instead of a broker
-			// announcement (there is none on that platform). #839: the established sender
-			// is kept until that candidate's fresh credit replaces it; a different
-			// conversation already dropped it when its identity was accepted.
-			const callback = record.nativeWindowsClaudeCustody?.callback;
-			if (callback?.inbox === inbox && callback.statusRun === run) {
-				this.#beginWindowsClaudeCallback(record, run, inbox);
-			} else {
+			if (continuity === undefined) {
 				this.#dropClaudeInboxBinding(inbox, "root-start-unpaired");
-			}
-		} else if (rootStart !== undefined && inbox !== undefined && !run.activated
-			&& !inbox.revoked && run.claudeInbox === inbox && run.observer === observer && !run.retired) {
-			// #682: the starting Windows callback slot's run cannot accept an identity
-			// before positive child establishment. Keep this ONE root start (only on
-			// that exact starting slot) for the observer's own readiness re-offer.
-			const slot = record.nativeWindowsClaudeCustody;
-			const callback = slot?.callback;
-			if (slot !== undefined && callback?.inbox === inbox && callback.statusRun === run
-				&& this.#nativeWindowsClaudeCustodyCurrent(record, slot)) {
-				callback.deferredStart = rootStart;
 			}
 		}
 	}
@@ -7150,9 +6919,6 @@ export class InstanceManager {
 		if (run.claudeInbox !== undefined) {
 			// A failure is never a root SessionStart: nothing it carries backs an announcement.
 			run.claudeInbox.pendingRootStart = undefined;
-			// #682: a lost delivery leaves a deferred Windows callback start's ordering unproved.
-			const callback = record.nativeWindowsClaudeCustody?.callback;
-			if (callback?.inbox === run.claudeInbox) callback.deferredStart = undefined;
 		}
 		if (run.retired || record.nativeStatusRun !== run || this.#records.get(record.id) !== record) {
 			return;
@@ -7259,11 +7025,15 @@ export class InstanceManager {
 			// An observed identity loss ends this run's MCP lane for good (#682), except
 			// the observer's own withdrawal inside an accepted `/clear` end dispatch.
 			this.#noteNativeMcpConversationLoss(record, run);
-			// And it ends this run's current Claude inbox binding (#682), and any
-			// Windows candidate wait (#839).
-			this.#cancelWindowsClaudeCallbackAttempt(run.claudeInbox);
-			this.#dropClaudeInboxBinding(run.claudeInbox, "conversation-lost");
-			this.#endWindowsClaudeRebindEntitlement(run.claudeInbox, () => true);
+			// And it ends this run's current Claude inbox binding (#682).
+			const continuity = run.mcpLane?.claudeContinuity;
+			if (continuity === undefined) {
+				this.#dropClaudeInboxBinding(run.claudeInbox, "conversation-lost");
+			} else if (continuity.end === undefined) {
+				// The restart identity survives an observation gap, even though new
+				// tool admission waits for fresh authenticated evidence.
+				return true;
+			}
 			if (record.nativeConversationId === undefined) {
 				return true;
 			}
@@ -7287,6 +7057,7 @@ export class InstanceManager {
 			&& !this.#nativeCodexExactResumeSuccessorIdentity(record, run, conversationId)) {
 			return false;
 		}
+		const firstProof = record.nativeConversationConfirmed !== true;
 		record.nativeConversationConfirmed = true;
 		record.nativeConversationLive = true;
 		// The MCP lane binds once to this run's first accepted proof and is revoked by
@@ -7297,17 +7068,20 @@ export class InstanceManager {
 		// A Claude inbox binding belongs to exactly one conversation (#682), and an
 		// accepted identity during a root SessionStart dispatch is that event's verdict.
 		const inbox = run.claudeInbox;
-		if (inbox?.windowsCallbackAttempt !== undefined && inbox.windowsCallbackAttempt.sessionId !== conversationId) {
-			this.#cancelWindowsClaudeCallbackAttempt(inbox);
-		}
 		if (inbox?.binding !== undefined && inbox.binding.sessionId !== conversationId) {
 			this.#dropClaudeInboxBinding(inbox, "conversation-changed");
 		}
-		this.#endWindowsClaudeRebindEntitlement(inbox, (sessionId) => sessionId !== conversationId);
 		if (inbox?.dispatch !== undefined) {
 			inbox.dispatch.acceptedConversationId = conversationId;
 		}
+		// #911 Windows: the same accepted identity is the current root dispatch's
+		// positive verdict for its pre-fork witness, and only inside that dispatch.
+		const windowsDispatch = run.mcpLane?.claudeContinuity?.windows?.dispatch;
+		if (windowsDispatch !== undefined && windowsDispatch.sessionId === conversationId) {
+			windowsDispatch.acceptedConversationId = conversationId;
+		}
 		if (record.nativeConversationId === conversationId) {
+			if (firstProof && record.claudeAttachRouting?.attached !== true) this.#safeChanged(record.id);
 			return true;
 		}
 		// A genuine rebind to another conversation: whatever title the previous one
@@ -7622,6 +7396,7 @@ export class InstanceManager {
 	readNativeConversationIdentity(instanceId: string): {
 		readonly targetId: string;
 		readonly conversationId?: string;
+		readonly claudeAttachLaunchId?: string;
 	} | undefined {
 		const record = this.#records.get(instanceId);
 		if (record === undefined || !isNativeCliBackend(record.backend) || record.nativeCliTarget === undefined) {
@@ -7630,6 +7405,7 @@ export class InstanceManager {
 		return Object.freeze({
 			targetId: record.nativeCliTarget,
 			...(record.nativeConversationId === undefined ? {} : { conversationId: record.nativeConversationId }),
+			...(record.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: record.claudeAttachLaunchId }),
 		});
 	}
 
@@ -7644,7 +7420,8 @@ export class InstanceManager {
 	 */
 	hasProvedNativeConversation(instanceId: string): boolean {
 		const record = this.#records.get(instanceId);
-		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true;
+		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true
+			&& (record.claudeAttachRouting?.attached !== true || record.claudeAttachMcpProved === true);
 	}
 
 	/** Owner-only SessionSpawn outcome evidence: settlement cannot undo a possible native thread creation. */
@@ -7672,6 +7449,56 @@ export class InstanceManager {
 			return undefined;
 		}
 		return sender;
+	}
+
+	readonly #claudeManagedSenders = new WeakMap<NativeClaudeInboxSender, NativeClaudeInboxSender>();
+
+	/** Resolve a callback for its logical owner, never for the visible Claude pane. */
+	nativeManagedClaudeInboxSender(instanceId: string, conversationId: string): NativeClaudeInboxSender | undefined {
+		const record = this.#records.get(instanceId);
+		const run = record?.nativeStatusRun;
+		const lane = run?.mcpLane;
+		const state = lane?.claudeContinuity;
+		if (state === undefined) {
+			const sender = this.nativeClaudeInboxSender(instanceId);
+			// A Windows sender without a continuity binding still belongs to its
+			// exact provider session, not to a requested successor UUID.
+			return this.#shutdownPlatform !== "win32" || sender?.conversationId === conversationId ? sender : undefined;
+		}
+		const scope = lane?.scope;
+		if (record === undefined || run === undefined || lane === undefined || scope?.conversationId !== conversationId) return undefined;
+		const live = (): boolean => state.forks.size === 0 && state.end === undefined
+			&& this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope);
+		if (!live()) return undefined;
+		const sender = this.nativeClaudeInboxSender(instanceId);
+		if (sender === undefined || sender.conversationId !== state.providerId) return undefined;
+		if (sender.conversationId === conversationId) return sender;
+		const cached = this.#claudeManagedSenders.get(sender);
+		if (cached !== undefined) return cached;
+		const alias: NativeClaudeInboxSender = Object.freeze({
+			...sender, conversationId, isCurrent: () => live() && sender.conversationId === state.providerId && sender.isCurrent(),
+		});
+		this.#claudeManagedSenders.set(sender, alias);
+		return alias;
+	}
+
+	/** Wait only for a temporarily uncertain Claude route, before any delivery attempt. */
+	async waitForManagedClaudeInboxSender(instanceId: string, conversationId: string, signal: AbortSignal): Promise<void> {
+		const record = this.#records.get(instanceId);
+		const run = record?.nativeStatusRun;
+		const lane = run?.mcpLane;
+		const state = lane?.claudeContinuity;
+		const scope = lane?.scope;
+		if (record === undefined || run === undefined || lane === undefined || state === undefined
+			|| scope?.conversationId !== conversationId || run.claudeInbox?.version === undefined) return;
+		const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
+		const inbox = run.claudeInbox;
+		while (!signal.aborted && performance.now() < deadline && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)
+			&& (state.forks.size > 0 || state.end !== undefined
+				|| (inbox.binding !== undefined && inbox.binding.sender === undefined))) {
+			if (this.nativeManagedClaudeInboxSender(instanceId, conversationId) !== undefined) return;
+			await delay(25, undefined, { signal, ref: false }).catch(() => undefined);
+		}
 	}
 
 	/**
@@ -7738,15 +7565,6 @@ export class InstanceManager {
 		if (binding.sender === undefined) return { reason: "binding-pending" };
 		if (record.nativeConversationLive !== true) return { reason: "conversation-not-live" };
 		if (record.nativeConversationId !== binding.sessionId) return { reason: "conversation-changed" };
-		if (binding.custodyCurrent !== undefined && !nativeWindowsCallbackFenceHolds(binding.custodyCurrent)) {
-			let label: string | undefined;
-			try {
-				label = binding.custodyLoss?.();
-			} catch {
-				label = undefined;
-			}
-			return { reason: label ?? "custody-fence" };
-		}
 		return undefined;
 	}
 
@@ -7955,29 +7773,12 @@ export class InstanceManager {
 		// manager contributes to it — that it owns this spawn. A source without the
 		// hook, and a source that refuses because it already observed work, change
 		// nothing, and a throw here can never disturb the live run.
-		// #682: a Windows callback slot's root start that arrived while this run was
-		// still starting is finished ONLY by the observer's own readiness re-offer
-		// during this exact call, recorded through the same per-dispatch verdict.
-		const callback = record.nativeWindowsClaudeCustody?.callback;
-		const deferred = callback?.statusRun === run && callback.inbox === run.claudeInbox ? callback.deferredStart : undefined;
-		if (callback !== undefined) callback.deferredStart = undefined;
-		const inbox = run.claudeInbox;
-		const readiness: ClaudeInboxStartDispatch | undefined = deferred !== undefined && inbox !== undefined && !inbox.revoked
-			? {}
-			: undefined;
-		if (inbox !== undefined && readiness !== undefined) inbox.dispatch = readiness;
 		try {
-			run.observer?.observeOwnedStartup?.();
+			// A new attach client tells us nothing about the already-running job's
+			// foreground state or its background membership.
+			if (record.claudeAttachRouting?.attached !== true) run.observer?.observeOwnedStartup?.();
 		} catch {
 			// An observer's own baseline claim is contained: the run stays live.
-		} finally {
-			if (inbox !== undefined && readiness !== undefined && inbox.dispatch === readiness) inbox.dispatch = undefined;
-		}
-		if (deferred !== undefined && inbox !== undefined && readiness?.acceptedConversationId === deferred.sessionId
-			&& performance.now() < deferred.receivedAt + WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS
-			&& !inbox.revoked && run.claudeInbox === inbox && !run.retired && record.nativeStatusRun === run) {
-			inbox.pendingRootStart = deferred;
-			this.#beginWindowsClaudeCallback(record, run, inbox);
 		}
 	}
 
@@ -8040,6 +7841,22 @@ export class InstanceManager {
 		if (mcp !== undefined && mcp.mcp === "prepared" && run.mcpLease === undefined) {
 			run.mcpLease = mcp.lease;
 			adopted = true;
+			// #911: a revoked lane must not leave a startup catalog a relay could still
+			// answer from; one revoked before this adoption withdraws it at once.
+			const lease = mcp.lease;
+			const withdraw: unknown = (lease as { withdrawStartupCatalog?: unknown }).withdrawStartupCatalog;
+			const lane = run.mcpLane;
+			if (typeof withdraw === "function" && lane !== undefined) {
+				const once = (): void => {
+					try {
+						(withdraw as () => unknown).call(lease);
+					} catch {
+						// The lease keeps the file for its own cleanup to report.
+					}
+				};
+				if (lane.revoked) once();
+				else lane.withdrawStartupCatalog = once;
+			}
 		}
 		// The review lane's staged files (#736) are adopted by the same decision, and for
 		// the same reason: only what THIS launch asked the provider to stage is ours to
@@ -8847,6 +8664,11 @@ export class InstanceManager {
 			return undefined;
 		}
 		const lane: OwnedNativeMcpLane = {
+			...(backend === "claude" && owner.claudeContinuity === true ? {
+				claudeContinuity: { armedAt: Date.now(), forks: new Map(), spent: new Map(), logicalIds: new Map(),
+					...((claudeContinuityPlatformForTests ?? process.platform) === "win32"
+						? { windows: { identityEpoch: 0, forkEpoch: 0, unpinnedSeen: new Set<string>() } } : {}) },
+			} : {}),
 			workspace,
 			controller: new AbortController(),
 			revoked: false,
@@ -8855,6 +8677,7 @@ export class InstanceManager {
 			conversationEndedAt: new Map(),
 			spentToolUseIds: new Set(),
 			requiresOwnedBackend: backend === "codex",
+			...(backend === "codex" && owner.codexContinuity === true ? { codexContinuity: true as const } : {}),
 		};
 		const delegate = owner.delegate;
 		const endpoint: NativeMcpToolEndpoint = {
@@ -8881,7 +8704,9 @@ export class InstanceManager {
 		};
 		let registration: NativeMcpRegistration;
 		try {
-			registration = owner.registrar.registerNativeMcpSource(record.id, backend, endpoint);
+			registration = owner.registrar.registerNativeMcpSource(record.id, backend, endpoint,
+				lane.claudeContinuity !== undefined ? { claudeContinuity: true }
+					: backend === "codex" && owner.codexContinuity === true ? { codexContinuity: true } : undefined);
 		} catch {
 			return undefined;
 		}
@@ -8903,7 +8728,20 @@ export class InstanceManager {
 		}
 		lane.registration = registration;
 		run.mcpLane = lane;
-		return { bootstrap, serverName: owner.serverName };
+		// #911: a Codex continuity launch may stage the fixed pre-proof catalog for the
+		// relay's startup listing. Fresh copies only, metadata only: the delivery copy
+		// rides only where this host has Codex callbacks on, and the launcher still
+		// adds it only beside that launch's own verified callback receipt.
+		const baseline = this.#nativeMcpPreProofTools;
+		const delivery = this.#nativeCodexCallback ? this.#nativeMcpDeliveryTools : undefined;
+		const startupCatalog = backend === "codex" && lane.codexContinuity === true && bootstrap.codexContinuity === true
+			&& baseline !== undefined
+			? {
+				baseline: structuredClone(baseline) as NativeMcpToolDescriptor[],
+				...(delivery === undefined ? {} : { delivery: structuredClone(delivery) as NativeMcpToolDescriptor[] }),
+			}
+			: undefined;
+		return { bootstrap, serverName: owner.serverName, ...(startupCatalog === undefined ? {} : { startupCatalog }) };
 	}
 
 	/**
@@ -8923,6 +8761,370 @@ export class InstanceManager {
 		}
 	}
 
+	/** Claude's Agents view can start an unrelated helper and a real continuation
+	 * side by side. Only the current UUID, an ordinary replacement, or the exact
+	 * provider-recorded continuation may affect this owned run. */
+	#screenClaudeMcpHook(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+		state: ClaudeMcpContinuity,
+		event: NativeHookEvent,
+	): boolean {
+		if (lane.revoked || event.backend !== "claude" || event.agent_id !== undefined) return true;
+		const sessionId = event.session_id;
+		if (event.hook_event_name === "SessionStart") {
+			if (!isNativeConversationId(sessionId) || !nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)) return false;
+			const windows = state.windows;
+			if (state.promoting?.event === event) return true;
+			if (windows !== undefined && event.source === "fork") {
+				// #911 Windows: every fork candidate is screened before the unbound and
+				// same-UUID shortcuts, and fences any capture begun before it. A fork never
+				// opens a first scope without a proved predecessor, never names the current
+				// UUID, and needs the exact live predecessor with that predecessor's own bound
+				// root transcript. A pinned pre-fork witness is used whenever the lane has one;
+				// a startup whose proof never answered (the fresh transcript file was not ready
+				// yet, and no later admitted hook re-captured it) is not refused on that account
+				// alone: the same exact bounded native read of that one bound path then answers
+				// with no expected file identity, and only its verdict moves any authority.
+				// A successor refused while nothing was bound (or after the witness was
+				// genuinely invalidated) is remembered for the lane's lifetime, so a replay
+				// after a fresh pin is still refused; once the non-evicting set holds its
+				// bound, every later fork is refused.
+				// The vetoes compare lowercase UUID keys (the validator and the native reader
+				// accept either hex case); the live-predecessor check and the proof keep the
+				// exact provider strings.
+				windows.forkEpoch += 1;
+				// #911/#912 Windows: Agents-view successor continuity is a privilege of the
+				// protected managed route alone. A row without it keeps its ordinary launch
+				// and its current conversation's tools (and /clear or /resume still give a
+				// fresh owner below), but a fork never starts a continuation proof, so the
+				// predecessor's logical owner can never transfer.
+				if (record.claudeAttachRouting?.windowsManaged !== true) return false;
+				const successorKey = sessionId.toLowerCase();
+				if (successorKey === state.providerId?.toLowerCase()) return false;
+				if (windows.unpinnedSeen.has(successorKey)
+					|| windows.unpinnedSeen.size >= CLAUDE_MCP_MAX_UNPINNED_SEEN_FORKS) return false;
+				if (state.providerId === undefined || state.transcript === undefined) {
+					windows.unpinnedSeen.add(successorKey);
+					return false;
+				}
+				// #911 Windows: an accepted ordinary `SessionEnd` keeps this UUID and its
+				// logical owner for a later recovery, but `state.end` already makes that owner
+				// unavailable for MCP calls, so it can never start a new follow. Only an
+				// admitted root that clears the end makes a follow eligible again.
+				if (state.end !== undefined || record.nativeConversationLive !== true
+					|| record.nativeConversationId !== state.providerId) return false;
+			}
+			if (state.providerId === undefined) return true;
+			if (windows !== undefined && sessionId.toLowerCase() === state.providerId.toLowerCase()) {
+				if (event.source !== "startup"
+					&& state.transcript !== undefined && state.transcript.path !== event.transcript_path) {
+					// #911 Windows: a validated same-UUID non-startup root, in either hex case,
+					// naming another transcript, or none, ends the old pre-fork witness here,
+					// before the exact-UUID and end-state returns, so even a root this screen or
+					// the observer then drops leaves no obsolete witness usable. Only a
+					// positively admitted dispatch may establish a new witness.
+					this.#invalidateClaudeMcpWindowsWitness(state, windows);
+				}
+				// #911 Windows: the case fold is deny-only. A case-only spelling of the
+				// current UUID is never the current conversation and never a different one:
+				// it reaches neither the observer nor the replacement branch below.
+				if (sessionId !== state.providerId) return false;
+			}
+			if (sessionId === state.providerId) {
+				return state.end === undefined || event.source === "resume" || event.source === "startup";
+			}
+			if (event.source === "fork") {
+				const transcript = state.transcript;
+				const scope = lane.scope;
+				const stamp = event.relayStartedAtMs;
+				if (stamp !== undefined && (stamp < Math.max(state.startRelayAt ?? 0,
+					nativeMcpClearNow() - CLAUDE_MCP_MAX_HOOK_AGE_MS) || stamp > nativeMcpClearNow())) return false;
+				if (transcript !== undefined && scope !== undefined && !scope.ended
+					&& state.forks.size < CLAUDE_MCP_MAX_PENDING_FORKS && !state.forks.has(sessionId)) {
+				const fork: ClaudeMcpFork = { event: Object.freeze({ ...event }), held: [] };
+					state.forks.set(sessionId, fork);
+				fork.checked = this.#followClaudeMcpContinuation(record, run, lane, scope, state, state.providerId, sessionId, transcript, fork);
+				}
+				return false;
+			}
+			// /clear and /resume create a new logical owner; they never inherit the
+			// predecessor's work. A resume/clear whose end hook was lost still recovers.
+			return event.source === "resume" || event.source === "clear";
+		}
+		if (state.providerId === undefined) return true;
+		if (sessionId !== state.providerId) {
+			const fork = typeof sessionId === "string" ? state.forks.get(sessionId) : undefined;
+			if (fork !== undefined && fork.held.length < 2 * NATIVE_MCP_CLEAR_MAX_PENDING_CORRELATIONS) {
+				// Claude waits for the hook ACK, not for its transcript append. Keep
+				// this small set until the exact candidate is accepted or discarded.
+				fork.held.push(Object.freeze({ ...event }));
+			}
+			return false;
+		}
+		if (event.hook_event_name === "SessionEnd") {
+			const stamp = event.relayStartedAtMs;
+			if (stamp !== undefined && state.startRelayAt !== undefined && stamp < state.startRelayAt) return false;
+			state.end = { reason: event.reason, relayAt: stamp };
+			if (state.windows !== undefined) {
+				// #911 Windows: an end that keeps this owner for a later recovery still ends
+				// every pending continuation follow and its witness capture now, so a verdict
+				// answering after the end (or after the recovery) can transfer nothing. The
+				// bound transcript path and any pinned witness stay for that recovery.
+				state.windows.capture = undefined;
+				state.forks.clear();
+			}
+			this.#retireClaudeMcpKeys(lane);
+			if (event.reason === "clear" || event.reason === "resume" || event.reason === "logout"
+				|| event.reason === "prompt_input_exit") {
+				this.#endNativeMcpLaneScope(lane, lane.scope);
+			}
+			return true;
+		}
+		// An ambiguous end can race a provider restart. Keep the owner, but do not
+		// let a delayed turn or tool hook reopen it in place of a fresh root start.
+		return state.end === undefined;
+	}
+
+	async #followClaudeMcpContinuation(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+		scope: OwnedNativeMcpLaneScope,
+		state: ClaudeMcpContinuity,
+		fromSessionId: string,
+		toSessionId: string,
+		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
+		fork: ClaudeMcpFork,
+	): Promise<void> {
+		// #911 Windows: the exact live predecessor, with no identity loss in between,
+		// before the proof is read and again after it answers. A pinned witness stays
+		// current only while this exact transcript object is still the bound one, so a
+		// re-pin, a rebind, or an invalidation ends the follow.
+		const windows = state.windows;
+		const identityEpoch = windows?.identityEpoch;
+		const current = (): boolean => this.#nativeMcpLaneRunFencesHold(record, run, lane)
+			&& lane.scope === scope && !scope.ended && state.providerId === fromSessionId
+			&& state.transcript === transcript && state.forks.get(toSessionId) === fork
+			&& (windows === undefined || (windows.identityEpoch === identityEpoch
+				&& record.nativeConversationLive === true && record.nativeConversationId === fromSessionId));
+		try {
+			const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
+			// #911 Windows: the same handoff window on the lane's own clock, checked before
+			// each read and again after it answers; a success arriving late proves nothing.
+			const windowsDeadline = nativeMcpClearNow() + CLAUDE_MCP_HANDOFF_MS;
+			const inWindow = (): boolean => windows === undefined || nativeMcpClearNow() <= windowsDeadline;
+			let retryMs = 25;
+			while (current() && performance.now() < deadline && inWindow()) {
+				const proved = windows !== undefined
+					// #911 Windows: the same exact bounded native read of the one bound transcript,
+					// through the pinned witness when the lane has one, else with no expected file
+					// identity. Never a numeric identity, and never the successor's own transcript.
+					? await this.#readClaudeMcpWindowsWitness(transcript, fromSessionId, toSessionId,
+						deadline, scope.controller.signal)
+					: await readClaudeConversationContinuation({ transcriptPath: transcript.path, fromSessionId, toSessionId,
+						notBeforeMs: transcript.since, ...(transcript.identity === undefined ? {} : { expectIdentity: transcript.identity }) });
+				if (proved) {
+					if (!current()) return;
+					if (windows !== undefined && (performance.now() >= deadline || !inWindow())) return;
+					state.promoting = fork;
+					try {
+						this.#routeNativeHookEvent(record, run, fork.event);
+						if (state.providerId === toSessionId && fork.announcement !== undefined && run.claudeInbox !== undefined) {
+							this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, fork.announcement);
+						}
+						if (state.providerId === toSessionId && fork.windowsAnnouncement !== undefined && run.claudeInbox !== undefined) {
+							this.#acceptWindowsClaudeDaemonInbox(record, run, run.claudeInbox, fork.windowsAnnouncement, true);
+						}
+						if (state.providerId === toSessionId) {
+							for (const event of fork.held) this.#routeNativeHookEvent(record, run, event);
+							if (record.claudeAttachRouting !== undefined) this.#observeNativeClaudeDaemon(record, run, record.claudeAttachRouting);
+						}
+					} finally {
+						state.promoting = undefined;
+					}
+					return;
+				}
+				await delay(Math.min(retryMs, Math.max(0, deadline - performance.now())), undefined,
+					{ signal: scope.controller.signal, ref: false });
+				retryMs = Math.min(retryMs * 2, 250);
+			}
+		} catch {
+			// A cancelled or unreadable witness cannot move authority. It also cannot
+			// invalidate the original session or spend its transport registration.
+		} finally {
+			if (state.forks.get(toSessionId) === fork) state.forks.delete(toSessionId);
+		}
+	}
+
+	#bindClaudeMcpContinuity(lane: OwnedNativeMcpLane, state: ClaudeMcpContinuity, conversationId: string): void {
+		const scope = lane.scope;
+		if (scope !== undefined && !scope.ended && state.providerId === conversationId) {
+			state.end = undefined;
+			return;
+		}
+		this.#retireClaudeMcpKeys(lane);
+		const continued = scope !== undefined && !scope.ended && state.promoting?.event.session_id === conversationId;
+		if (continued) {
+			state.logicalIds.set(conversationId, scope.conversationId);
+		} else {
+			this.#endNativeMcpLaneScope(lane, scope);
+			lane.scope = { conversationId: state.logicalIds.get(conversationId) ?? conversationId,
+				controller: new AbortController(), ended: false, successor: { pending: new Map() } };
+		}
+		state.providerId = conversationId;
+		state.transcript = undefined;
+		if (state.windows !== undefined) state.windows.capture = undefined;
+		state.forks.clear();
+		state.startRelayAt = undefined;
+		state.end = undefined;
+		lane.everBound = true;
+	}
+
+	#publishNativeClaudeRoute(record: ManagedInstance, run: OwnedNativeStatusRun,
+		announced?: ReturnType<typeof readClaudeInboxAnnouncement>, windowsInbox?: NativeClaudeAttachWindowsDaemonInbox): void {
+		const routing = record.claudeAttachRouting;
+		const state = run.mcpLane?.claudeContinuity;
+		const current = state?.providerId;
+		if (routing === undefined || state === undefined || current === undefined || run.retired
+			|| record.nativeStatusRun !== run || !record.nativeConversationLive) return;
+		if (announced?.sessionId === current) state.lastAttachInbox = announced;
+		if (state.lastAttachInbox?.sessionId !== current) state.lastAttachInbox = undefined;
+		const known = state.lastAttachInbox;
+		const inbox = known === undefined ? undefined : { socketPath: known.socketPath, hookToken: known.hookToken };
+		const owner = run.mcpLane?.scope?.conversationId;
+		const publication = windowsInbox?.sessionId === current && routing.windowsManaged === true
+			? routing.publish(current, state.transcript?.path, inbox, owner, windowsInbox)
+			: routing.publish(current, state.transcript?.path, inbox, owner);
+		void publication.then((saved) => {
+			if (saved && record.claudeAttachRouting === routing && state.providerId === current && !run.retired
+				&& this.#records.get(record.id) === record) {
+				record.claudeAttachLaunchId = routing.launchId;
+				this.#safeChanged(record.id);
+			}
+		}, () => undefined);
+	}
+
+	async #pinClaudeMcpTranscript(state: ClaudeMcpContinuity, transcript: NonNullable<ClaudeMcpContinuity["transcript"]>): Promise<void> {
+		try {
+			const stat = await lstatAsync(transcript.path);
+			if (stat.isFile() && state.transcript === transcript && state.forks.size === 0) {
+				state.transcript = { ...transcript, identity: { dev: stat.dev, ino: stat.ino } };
+			}
+		} catch {
+			// A fresh Claude conversation can start before its transcript exists.
+		}
+	}
+
+	/**
+	 * #911 Windows: capture the pre-fork witness (the bound transcript's proved
+	 * handle identity) under the exact run, scope, live predecessor, and transcript,
+	 * re-proved before the proof starts and when it answers. At most
+	 * {@linkcode CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS} proofs run per capture, one at a
+	 * time: a positively admitted dispatch arriving while one runs coalesces into one
+	 * further attempt, which never runs if a fork arrived after it was asked for. A
+	 * completion pins only while it is still the current capture and no fork arrived
+	 * since it began; an identity loss, a witness change, or a rebind meanwhile leaves
+	 * it without effect, even after the identity recovers.
+	 */
+	async #captureClaudeMcpWindowsWitness(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		lane: OwnedNativeMcpLane,
+		state: ClaudeMcpContinuity,
+		windows: ClaudeMcpWindowsWitness,
+		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
+	): Promise<void> {
+		const providerId = state.providerId;
+		const scope = lane.scope;
+		if (providerId === undefined || scope === undefined || transcript.windowsIdentity !== undefined) return;
+		const current = (): boolean => this.#nativeMcpLaneRunFencesHold(record, run, lane)
+			&& lane.scope === scope && !scope.ended && state.end === undefined && state.forks.size === 0
+			&& state.transcript === transcript && state.providerId === providerId
+			&& record.nativeConversationLive === true && record.nativeConversationId === providerId;
+		if (!current()) return;
+		const capture = windows.capture ??= { attempts: 0, running: false };
+		if (capture.running) {
+			capture.againEpoch = windows.forkEpoch;
+			return;
+		}
+		if (capture.attempts >= CLAUDE_MCP_WINDOWS_CAPTURE_ATTEMPTS) return;
+		capture.attempts += 1;
+		capture.running = true;
+		capture.againEpoch = undefined;
+		const epoch = windows.forkEpoch;
+		noteClaudeWitnessForTests("capture-started");
+		try {
+			const identity = await (claudeWindowsWitnessIoForTests?.prove ?? proveClaudeTranscriptWindowsIdentity)({
+				transcriptPath: transcript.path, fromSessionId: providerId });
+			if (identity !== undefined && windows.capture === capture && windows.forkEpoch === epoch && current()) {
+				state.transcript = { ...transcript, windowsIdentity: identity };
+				windows.capture = undefined;
+				noteClaudeWitnessForTests("pinned");
+			}
+		} catch {
+			// Unpinned until a later positively admitted root dispatch captures it again.
+		} finally {
+			capture.running = false;
+			if (windows.capture === capture && capture.againEpoch === windows.forkEpoch) {
+				void this.#captureClaudeMcpWindowsWitness(record, run, lane, state, windows, transcript);
+			}
+		}
+	}
+
+	/**
+	 * #911 Windows: one continuation read of the ONE transcript this lane bound from
+	 * its own authenticated root, raced against the remaining handoff deadline (the
+	 * native helper's own timeout is longer) and the scope's cancellation. A late or
+	 * cancelled read proves nothing. The query is always built here, from the exact
+	 * transcript object the fork was screened against: while that object holds a pinned
+	 * pre-fork witness every read (and every retry) presents exactly that witness, and
+	 * a lane that never pinned reads the same exact bounded window with no expected
+	 * file identity — the read itself opens and verifies the exact file on one handle.
+	 * A pinned read is therefore never retried unpinned, and no read ever carries the
+	 * POSIX numeric identity a Windows handle cannot map onto.
+	 */
+	async #readClaudeMcpWindowsWitness(
+		transcript: NonNullable<ClaudeMcpContinuity["transcript"]>,
+		fromSessionId: string,
+		toSessionId: string,
+		deadline: number,
+		signal: AbortSignal,
+	): Promise<boolean> {
+		if (signal.aborted) return false;
+		const query: Parameters<typeof readClaudeConversationContinuation>[0] = Object.freeze({
+			transcriptPath: transcript.path, fromSessionId, toSessionId, notBeforeMs: transcript.since,
+			...(transcript.windowsIdentity === undefined
+				? {} : { expectWindowsIdentity: transcript.windowsIdentity }),
+		});
+		const stop = new AbortController();
+		const onAbort = (): void => stop.abort();
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			const read = (claudeWindowsWitnessIoForTests?.read ?? readClaudeConversationContinuation)(query);
+			return await Promise.race([read, delay(Math.max(0, deadline - performance.now()), false,
+				{ signal: stop.signal, ref: false })]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+			stop.abort();
+		}
+	}
+
+	/** #911 Windows: end the pre-fork witness, its capture, and every fork relying on it. */
+	#invalidateClaudeMcpWindowsWitness(state: ClaudeMcpContinuity, windows: ClaudeMcpWindowsWitness): void {
+		state.transcript = undefined;
+		windows.capture = undefined;
+		state.forks.clear();
+	}
+
+	#retireClaudeMcpKeys(lane: OwnedNativeMcpLane): void {
+		const pending = lane.scope?.successor?.pending;
+		if (pending === undefined) return;
+		for (const id of pending.keys()) this.#spendNativeMcpClearCorrelation(lane, id);
+		pending.clear();
+	}
+
 	/**
 	 * Bind this run's lane to its first accepted conversation proof, once; any later
 	 * accepted proof of a DIFFERENT conversation revokes it. The exceptions are the
@@ -8938,6 +9140,11 @@ export class InstanceManager {
 	#noteNativeMcpConversation(record: ManagedInstance, run: OwnedNativeStatusRun, conversationId: string): void {
 		const lane = run.mcpLane;
 		if (lane === undefined || lane.revoked) {
+			return;
+		}
+		if (lane.claudeContinuity !== undefined) {
+			if (lane.claudeContinuity.providerId !== conversationId) record.claudeDaemonForeground = undefined;
+			this.#bindClaudeMcpContinuity(lane, lane.claudeContinuity, conversationId);
 			return;
 		}
 		const clear = lane.clear;
@@ -8993,6 +9200,7 @@ export class InstanceManager {
 					conversationId,
 					controller: new AbortController(),
 					codexSelection: current.selection,
+					codexInitialConnection: current.connectionId,
 					ended: false,
 				};
 				lane.retiredConversations.add(conversationId);
@@ -9030,7 +9238,7 @@ export class InstanceManager {
 				ended: false,
 				...(correlateFirstResume ? { successor: { pending: new Map() } } : {}),
 				...(selected !== undefined && selected.threadId === conversationId
-					? { codexSelection: selected.selection }
+					? { codexSelection: selected.selection, codexInitialConnection: selected.connectionId }
 					: {}),
 			};
 			lane.everBound = true;
@@ -9052,6 +9260,20 @@ export class InstanceManager {
 	 */
 	#noteNativeMcpConversationLoss(record: ManagedInstance, run: OwnedNativeStatusRun): void {
 		const lane = run.mcpLane;
+		if (lane?.claudeContinuity !== undefined) {
+			// No current observation is not a session death. Refuse new calls until the
+			// observer recovers; the authenticated launch and its managed owner stay alive.
+			this.#retireClaudeMcpKeys(lane);
+			const windows = lane.claudeContinuity.windows;
+			if (windows !== undefined) {
+				// #911 Windows: no pending fork or in-flight witness capture survives the
+				// loss; their late completions cannot become current after recovery.
+				windows.identityEpoch += 1;
+				windows.capture = undefined;
+				lane.claudeContinuity.forks.clear();
+			}
+			return;
+		}
 		const clear = lane?.clear;
 		if (clear !== undefined && clear.endDispatch && !clear.endAccepted) {
 			clear.endAccepted = true;
@@ -9192,12 +9414,19 @@ export class InstanceManager {
 			return undefined;
 		}
 		const scope = lane.scope;
+		const continuity = lane.claudeContinuity;
 		if (lane.clear !== undefined || scope === undefined || scope.ended
-			|| record.nativeConversationLive !== true || record.nativeConversationId !== scope.conversationId) {
+			|| continuity?.end !== undefined || record.nativeConversationLive !== true
+			|| record.nativeConversationId !== (continuity?.providerId ?? scope.conversationId)) {
 			return undefined;
 		}
 		if (scope.connection !== undefined && this.#nativeMcpLiveConnection(lane) !== scope.connection) {
 			return undefined;
+		}
+		if (lane.codexContinuity === true && lane.ownedBackend !== undefined) {
+			const current = nativeCodexRootSelection(lane.ownedBackend);
+			if (current?.connectionId === undefined || current.threadId !== scope.conversationId
+				|| current.selection !== scope.codexSelection) return undefined;
 		}
 		return scope;
 	}
@@ -9219,8 +9448,10 @@ export class InstanceManager {
 		signal: AbortSignal | undefined,
 	): NativeMcpToolDescriptor[] | undefined {
 		const catalog = this.#nativeMcpPreProofTools;
+		const reconnecting = lane.codexContinuity === true && nativeMcpCodexRootReconnecting(lane.ownedBackend)
+			&& this.#nativeMcpLaneRunFencesHold(record, run, lane);
 		if (catalog === undefined || signal?.aborted === true
-			|| (lane.everBound && !this.#nativeMcpCodexSuccessorPending(record, run, lane))
+			|| (lane.everBound && lane.claudeContinuity === undefined && !reconnecting && !this.#nativeMcpCodexSuccessorPending(record, run, lane))
 			|| lane.revoked || run.mcpLane !== lane || run.retired || record.nativeStatusRun !== run
 			|| this.#disposed || this.#stopping || this.#records.get(record.id) !== record
 			|| record.stopAdmissionClosed || record.ptyExited
@@ -9266,15 +9497,11 @@ export class InstanceManager {
 		if (run.backend === "claude") {
 			const inbox = run.claudeInbox;
 			if (lane.requiresOwnedBackend || inbox === undefined || inbox.revoked || inbox.version === undefined) return false;
-			// #682 Windows: the receipt alone lists nothing. Watch metadata appears only
-			// while this run's custody-bound sender is current (after the authenticated
-			// root start bound the supervisor's candidate), never before.
-			if (this.#shutdownPlatform === "win32") {
-				const binding = inbox.binding;
-				const sender = binding?.sender;
-				return binding !== undefined && binding.custodyCurrent !== undefined && sender !== undefined
-					&& nativeWindowsCallbackFenceHolds(sender.isCurrent);
-			}
+			// #682 Windows: the receipt alone lists nothing. The removed PowerShell
+			// supervisor was the only Windows binding this metadata gate accepted, so
+			// it stays closed on Windows exactly as it already was for the managed
+			// route; that route's sender and calls are unaffected (metadata only).
+			if (this.#shutdownPlatform === "win32") return false;
 			return true;
 		}
 		return run.backend === "codex" && this.#nativeCodexCallback && lane.requiresOwnedBackend
@@ -9603,8 +9830,24 @@ export class InstanceManager {
 		signal: AbortSignal | undefined,
 		invoke: (context: NativeMcpLaneContext) => Promise<T>,
 		call?: { readonly name: unknown; readonly toolUseId: unknown; readonly threadId?: unknown },
+		restoreAttachedClaude = false,
 	): Promise<T> {
+		const state = lane.claudeContinuity;
+		if (state !== undefined && isValidNativeMcpToolUseId(call?.toolUseId)) {
+			const fork = [...state.forks.values()].find((candidate) => candidate.held.some((edge) =>
+				edge.hook_event_name === "PreToolUse" && edge.tool_use_id === call.toolUseId));
+			if (fork?.checked !== undefined && signal?.aborted !== true) {
+				let cancel: (() => void) | undefined;
+				const cancelled = new Promise<void>((resolve) => {
+					cancel = resolve;
+					signal?.addEventListener("abort", cancel, { once: true });
+				});
+				try { await Promise.race([fork.checked, cancelled]); }
+				finally { if (cancel !== undefined) signal?.removeEventListener("abort", cancel); }
+			}
+		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
+		if (state !== undefined && signal?.aborted === true) throw new Error("session-host: the native MCP lane request was cancelled");
 		// Every tool-use key a Claude call presents before any successor scope (before
 		// the first proof, in the first conversation, or in the gap of any pending
 		// clear) is reserved as a VETO for
@@ -9619,7 +9862,12 @@ export class InstanceManager {
 		if (scope === undefined) {
 			throw new Error("session-host: the native MCP lane has no current proved conversation");
 		}
+		if (restoreAttachedClaude && (record.claudeAttachRouting?.attached !== true || run.backend !== "claude"
+			|| !record.claudeAttachMcpProved || this.#nativeMcpLiveConnection(lane) === undefined || call !== undefined)) {
+			throw new Error("session-host: no verified Claude attachment to recover");
+		}
 		if (scope.successor !== undefined
+			&& !restoreAttachedClaude
 			&& (call === undefined || !this.#consumeNativeMcpClearCorrelation(lane, scope.successor, call))) {
 			// A successor never reaches the delegate without its exact correlation; its
 			// discovery is served metadata-only before this point.
@@ -9633,13 +9881,17 @@ export class InstanceManager {
 			throw new Error("session-host: the native MCP lane refused a Codex call that does not name its bound root thread");
 		}
 		const conversationId = scope.conversationId;
+		const codexResource = lane.codexContinuity === true ? lane.ownedBackend : undefined;
+		const codexConnection = codexResource === undefined ? undefined : nativeCodexRootSelection(codexResource)?.connectionId;
 		// The request, the lane's transport, and this exact conversation scope: any of
 		// them ending ends the call.
 		const combined = AbortSignal.any(signal instanceof AbortSignal
 			? [signal, lane.controller.signal, scope.controller.signal]
 			: [lane.controller.signal, scope.controller.signal]);
 		const isCurrent = (): boolean =>
-			!combined.aborted && this.#nativeMcpLaneCurrentScope(record, run, lane) === scope;
+			!combined.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)
+			&& (codexResource === undefined || (codexConnection !== undefined
+				&& nativeCodexRootSelection(codexResource)?.connectionId === codexConnection));
 		const runScope = this.#nativeMcpLaneRunScope(record, run, lane, scope);
 		const context: NativeMcpLaneContext = Object.freeze({
 			rowId: record.id,
@@ -9733,10 +9985,20 @@ export class InstanceManager {
 		const runScope: NativeMcpLaneRunScope = Object.freeze({
 			signal,
 			isCurrent: (): boolean =>
-				!signal.aborted && this.#nativeMcpLaneCurrentScope(record, run, lane) === scope,
+				!signal.aborted && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope),
 		});
 		scope.runScope = runScope;
 		return runScope;
+	}
+
+	#nativeMcpOwnerScopeCurrent(
+		record: ManagedInstance, run: OwnedNativeStatusRun, lane: OwnedNativeMcpLane, scope: OwnedNativeMcpLaneScope,
+	): boolean {
+		// A Claude owner outlives individual transports and transient observation
+		// gaps. A new call still has to prove its current provider scope separately.
+		return lane.claudeContinuity === undefined && lane.codexContinuity !== true
+			? this.#nativeMcpLaneCurrentScope(record, run, lane) === scope
+			: lane.scope === scope && !scope.ended && this.#nativeMcpLaneRunFencesHold(record, run, lane);
 	}
 
 	/**
@@ -9898,13 +10160,7 @@ export class InstanceManager {
 			// A `/clear` successor is always a conversation this lane never served; a
 			// `/resume` may return to one it served before.
 			&& (successorSource === "resume" || !lane.retiredConversations.has(sessionId))
-			// #682: the exact Windows callback run applies ONLY its resolution rule (an
-			// exact spelling that no longer resolves to the canonical workspace is
-			// refused, as callback correlation refuses it); every other run keeps the
-			// exact comparison.
-			&& (record.nativeWindowsClaudeCustody?.callback?.statusRun === run
-				? nativeCwdResolvesToWorkspace(event.cwd, lane.workspace)
-				: event.cwd === lane.workspace);
+			&& event.cwd === lane.workspace;
 		const clear = lane.clear;
 		if (clear !== undefined) {
 			// The ended conversation is never its own successor: a root SessionStart
@@ -10058,9 +10314,17 @@ export class InstanceManager {
 		if (lane === undefined || run.backend !== "claude") {
 			return;
 		}
+		// #911 Windows: the old transcript's pre-fork witness, its capture, and every
+		// pending continuation read on it end here. Nothing is adopted from the hook
+		// that triggered the rebind; only a positively admitted root start sets a new one.
+		const continuity = lane.claudeContinuity;
+		if (continuity?.windows !== undefined && continuity.providerId === conversationId) {
+			this.#invalidateClaudeMcpWindowsWitness(continuity, continuity.windows);
+		}
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		const successor = scope?.successor;
-		if (scope === undefined || successor === undefined || scope.conversationId !== conversationId) {
+		if (scope === undefined || successor === undefined
+			|| (lane.claudeContinuity?.providerId ?? scope.conversationId) !== conversationId) {
 			return;
 		}
 		const unconsumed = [...successor.pending.keys()];
@@ -10105,6 +10369,8 @@ export class InstanceManager {
 	): void {
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		const successor = scope?.successor;
+		const continuity = lane.claudeContinuity;
+		const providerId = continuity?.providerId ?? scope?.conversationId;
 		// A root tool edge for this server in any conversation this lane served OTHER
 		// than the current successor — the first conversation included — reserves its
 		// key as a veto for the lane's lifetime (#682). It never creates a correlation
@@ -10119,14 +10385,14 @@ export class InstanceManager {
 				|| event.hook_event_name === "PostToolUseFailure")
 			&& typeof event.session_id === "string"
 			&& (lane.retiredConversations.has(event.session_id) || (unbound && event.hook_event_name === "PreToolUse"))
-			&& (successor === undefined || event.session_id !== scope?.conversationId)
+			&& (successor === undefined || event.session_id !== providerId)
 			&& isValidNativeMcpToolUseId(seenId) && this.#nativeMcpClearToolName(event.tool_name) !== undefined) {
 			successor?.pending.delete(seenId);
 			this.#spendNativeMcpClearCorrelation(lane, seenId, lane.scope?.successor !== undefined || lane.clear !== undefined);
 			return;
 		}
 		if (scope === undefined || successor === undefined
-			|| event.agent_id !== undefined || event.session_id !== scope.conversationId) {
+			|| event.agent_id !== undefined || event.session_id !== providerId) {
 			return;
 		}
 		switch (event.hook_event_name) {
@@ -10136,12 +10402,15 @@ export class InstanceManager {
 				if (toolName === undefined || !isValidNativeMcpToolUseId(toolUseId)) {
 					return;
 				}
-				if (lane.spentToolUseIds.has(toolUseId) || successor.pending.has(toolUseId)) {
+				if (this.#nativeMcpKeySpent(lane, toolUseId) || successor.pending.has(toolUseId)) {
 					successor.pending.delete(toolUseId);
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
 					return;
 				}
 				const relayStarted = event.relayStartedAtMs;
+				if (continuity !== undefined && (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
+					|| relayStarted > nativeMcpClearNow() || relayStarted < Math.max(continuity.startRelayAt ?? 0,
+						nativeMcpClearNow() - CLAUDE_MCP_MAX_HOOK_AGE_MS))) return;
 				if (successor.quarantineUntil !== undefined
 					&& (relayStarted === undefined || !Number.isSafeInteger(relayStarted)
 						|| relayStarted < successor.quarantineUntil || relayStarted > nativeMcpClearNow())) {
@@ -10153,7 +10422,7 @@ export class InstanceManager {
 					return;
 				}
 				if (dispatch === undefined || !dispatch.accepted || dispatch.toolUseId !== toolUseId
-					|| dispatch.sessionId !== scope.conversationId || dispatch.toolName !== event.tool_name) {
+					|| dispatch.sessionId !== providerId || dispatch.toolName !== event.tool_name) {
 					// No positive acceptance (for example a stale-prompt edge): never recorded,
 					// and its id is spent, so a later copy of it is a replay, not a request.
 					this.#spendNativeMcpClearCorrelation(lane, toolUseId);
@@ -10242,6 +10511,12 @@ export class InstanceManager {
 		if (!isValidNativeMcpToolUseId(toolUseId)) {
 			return false;
 		}
+		const continuity = lane.claudeContinuity;
+		if (continuity !== undefined && (this.#nativeMcpKeySpent(lane, toolUseId)
+			|| continuity.spent.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS)) {
+			successor.pending.delete(toolUseId);
+			return false;
+		}
 		const entry = successor.pending.get(toolUseId);
 		if (entry === undefined) {
 			// A refused key is spent, so the same request can never become admissible
@@ -10261,12 +10536,35 @@ export class InstanceManager {
 	 * (`revokeOnFull` false) ordinary calls keep working, and recovery is refused.
 	 */
 	#spendNativeMcpClearCorrelation(lane: OwnedNativeMcpLane, toolUseId: string, revokeOnFull = true): void {
+		const continuity = lane.claudeContinuity;
+		if (continuity !== undefined) {
+			this.#expireClaudeMcpKeys(continuity);
+			if (!continuity.spent.has(toolUseId) && continuity.spent.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
+				continuity.spent.set(toolUseId, nativeMcpClearNow() + NATIVE_MCP_CLEAR_CORRELATION_TTL_MS + CLAUDE_MCP_MAX_HOOK_AGE_MS);
+			}
+			return;
+		}
 		if (lane.spentToolUseIds.size < NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
 			lane.spentToolUseIds.add(toolUseId);
 		}
 		if (revokeOnFull && lane.spentToolUseIds.size >= NATIVE_MCP_CLEAR_MAX_SPENT_CORRELATIONS) {
 			this.#revokeNativeMcpLane(lane);
 		}
+	}
+
+	#expireClaudeMcpKeys(continuity: ClaudeMcpContinuity): void {
+		const now = nativeMcpClearNow();
+		for (const [id, expiresAt] of continuity.spent) {
+			if (expiresAt > now) break;
+			continuity.spent.delete(id);
+		}
+	}
+
+	#nativeMcpKeySpent(lane: OwnedNativeMcpLane, id: string): boolean {
+		const continuity = lane.claudeContinuity;
+		if (continuity === undefined) return lane.spentToolUseIds.has(id);
+		this.#expireClaudeMcpKeys(continuity);
+		return continuity.spent.has(id);
 	}
 
 	/* --------------------------------------------------------------------- *
@@ -10301,9 +10599,6 @@ export class InstanceManager {
 			return;
 		}
 		inbox.version = version;
-		// #682: on Windows the receipt's verified image is kept beside it (absent on
-		// every other platform); the custody callback channel requires it.
-		if (this.#shutdownPlatform === "win32") inbox.windowsImage = readWindowsClaudeImage(descriptor);
 	}
 
 	/**
@@ -10344,11 +10639,15 @@ export class InstanceManager {
 		inbox: OwnedNativeClaudeInbox,
 		binding: OwnedNativeClaudeInboxBinding,
 	): boolean {
+		const lane = run.mcpLane;
+		const state = lane?.claudeContinuity;
+		const live = state === undefined
+			? record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
+			: lane?.scope !== undefined && !lane.scope.ended && state.providerId === binding.sessionId
+				&& state.end === undefined && state.forks.size === 0;
 		return !binding.dropped && inbox.binding === binding
 			&& this.#claudeInboxRunCurrent(record, run, inbox)
-			&& record.nativeConversationLive === true
-			&& record.nativeConversationId === binding.sessionId
-			&& (binding.custodyCurrent === undefined || nativeWindowsCallbackFenceHolds(binding.custodyCurrent));
+			&& live;
 	}
 
 	/**
@@ -10369,17 +10668,25 @@ export class InstanceManager {
 	): void {
 		const pending = inbox.pendingRootStart;
 		inbox.pendingRootStart = undefined;
+		const announced = readClaudeInboxAnnouncement(candidate);
+		const fork = announced === undefined ? undefined : run.mcpLane?.claudeContinuity?.forks.get(announced.sessionId);
+		if (pending === undefined && fork !== undefined && this.#claudeInboxRunCurrent(record, run, inbox)) {
+			// This is the candidate from the held root start, not a binding. Only the
+			// original transcript's exact continuation can bring it back here.
+			fork.announcement ??= candidate;
+			return;
+		}
 		if (pending === undefined || !this.#claudeInboxRunCurrent(record, run, inbox)
 			|| pending.generation !== record.nativeStatusObserverGeneration) {
 			return;
 		}
-		const announced = readClaudeInboxAnnouncement(candidate);
 		if (announced === undefined || announced.sessionId !== pending.sessionId || pending.cwd !== inbox.workspace) {
 			return;
 		}
 		if (record.nativeConversationLive !== true || record.nativeConversationId !== announced.sessionId) {
 			return;
 		}
+		this.#publishNativeClaudeRoute(record, run, announced);
 		this.#dropClaudeInboxBinding(inbox, "replaced");
 		const binding: OwnedNativeClaudeInboxBinding = {
 			sessionId: announced.sessionId,
@@ -10389,6 +10696,50 @@ export class InstanceManager {
 		inbox.binding = binding;
 		noteClaudeInboxBindForTests("started");
 		void this.#bindClaudeInbox(record, run, inbox, binding, candidate);
+	}
+
+	/** The broker delivers this after the same authenticated root hook. */
+	#acceptWindowsClaudeDaemonInbox(
+		record: ManagedInstance,
+		run: OwnedNativeStatusRun,
+		inbox: OwnedNativeClaudeInbox,
+		candidate: WindowsClaudeDaemonInboxAnnouncementCandidate,
+		persist: boolean,
+	): void {
+		if (record.claudeAttachRouting?.windowsManaged !== true) return;
+		const announced = readWindowsClaudeDaemonInboxAnnouncement(candidate);
+		const version = inbox.version;
+		if (announced === undefined || version === undefined || !this.#claudeInboxRunCurrent(record, run, inbox)) return;
+		const pending = inbox.pendingRootStart;
+		if (pending?.sessionId !== announced.sessionId) {
+			const fork = run.mcpLane?.claudeContinuity?.forks.get(announced.sessionId);
+			if (fork !== undefined) fork.windowsAnnouncement ??= candidate;
+			return;
+		}
+		if (pending.cwd !== inbox.workspace || pending.generation !== record.nativeStatusObserverGeneration
+			|| record.nativeConversationLive !== true || record.nativeConversationId !== announced.sessionId) return;
+		inbox.pendingRootStart = undefined;
+		this.#dropClaudeInboxBinding(inbox, "replaced");
+		const binding: OwnedNativeClaudeInboxBinding = {
+			sessionId: announced.sessionId,
+			launchId: `claude-inbox-${randomBytes(12).toString("hex")}`,
+			dropped: false,
+		};
+		inbox.binding = binding;
+		const isCurrent = (): boolean => record.nativeConversationLive === true
+			&& record.nativeConversationId === binding.sessionId
+			&& this.#claudeInboxBindingCurrent(record, run, inbox, binding);
+		const send = createWindowsClaudeDaemonInboxPipeSend({ candidate, sessionId: binding.sessionId, isCurrent });
+		const created = send.ok ? createClaudeWindowsBorrowedInboxSendCapability({
+			launchId: binding.launchId, sessionId: binding.sessionId, claudeVersion: version, isCurrent, send: send.send,
+		}) : undefined;
+		if (!created?.ok) {
+			this.#dropClaudeInboxBinding(inbox, "sender-create-failed");
+			return;
+		}
+		binding.sender = Object.freeze({ conversationId: binding.sessionId, capability: created.capability, isCurrent });
+		if (persist) this.#publishNativeClaudeRoute(record, run, undefined, announced);
+		this.#safeChanged(record.id);
 	}
 
 	/**
@@ -10507,35 +10858,6 @@ export class InstanceManager {
 		binding.dropped = true;
 		inbox.binding = undefined;
 		inbox.lastDrop = { reason, at: Date.now() };
-		// #682 Windows custody binding only: end its wait and revoke the supervisor's
-		// local authority immediately (absent on every other binding).
-		const onDrop = binding.onDrop;
-		binding.onDrop = undefined;
-		try {
-			binding.controller?.abort();
-			onDrop?.();
-		} catch {
-			// Revocation is local first; a faulting port cannot restore anything.
-		}
-	}
-
-	/**
-	 * #839: end only a Windows candidate wait, never the established sender. The
-	 * attempt wrote nothing the supervisor holds (no BIND before its credit), so
-	 * there is nothing to revoke there.
-	 */
-	#cancelWindowsClaudeCallbackAttempt(inbox: OwnedNativeClaudeInbox | undefined): void {
-		const attempt = inbox?.windowsCallbackAttempt;
-		if (inbox === undefined || attempt === undefined) {
-			return;
-		}
-		inbox.windowsCallbackAttempt = undefined;
-		attempt.dropped = true;
-		try {
-			attempt.controller?.abort();
-		} catch {
-			// Cancellation is local; a faulting listener cannot restore the attempt.
-		}
 	}
 
 	/** Revoke one slot, once and terminally: no pending proof, no binding, no rebinding. */
@@ -10546,22 +10868,7 @@ export class InstanceManager {
 		inbox.revoked = true;
 		inbox.pendingRootStart = undefined;
 		inbox.dispatch = undefined;
-		this.#cancelWindowsClaudeCallbackAttempt(inbox);
 		this.#dropClaudeInboxBinding(inbox, "revoked");
-		this.#endWindowsClaudeRebindEntitlement(inbox, () => true);
-	}
-
-	/**
-	 * #839: clear the Windows rebind entitlement held for this inbox's callback when
-	 * `ends` says the conversation it is pinned to has ended or changed.
-	 */
-	#endWindowsClaudeRebindEntitlement(inbox: OwnedNativeClaudeInbox | undefined, ends: (sessionId: string) => boolean): void {
-		if (inbox === undefined) return;
-		for (const record of this.#records.values()) {
-			const callback = record.nativeWindowsClaudeCustody?.callback;
-			if (callback?.inbox !== inbox || callback.rebindSessionId === undefined) continue;
-			if (ends(callback.rebindSessionId)) callback.rebindSessionId = undefined;
-		}
 	}
 
 	/**
@@ -10576,6 +10883,9 @@ export class InstanceManager {
 		}
 		lane.revoked = true;
 		lane.clear = undefined;
+		const withdrawStartupCatalog = lane.withdrawStartupCatalog;
+		lane.withdrawStartupCatalog = undefined;
+		withdrawStartupCatalog?.();
 		// The current conversation scope ends with its transport: its calls and its
 		// exact-run object are aborted for good.
 		this.#endNativeMcpLaneScope(lane, lane.scope);
@@ -10713,10 +11023,9 @@ export class InstanceManager {
 			// unsettled record preserves the files until that backend's own settlement.
 			return;
 		}
-		if (ownsUnsettledNativeWindowsClaudeCustody(record)) {
-			// A custody slot is the same kind of second owner: the wrapper may have exited
-			// while its supervisor/job proof has not settled. Staged files stay until that
-			// proof (and any required reader confirmation) releases the slot.
+		if (record.claudeAttachRouting !== undefined && record.pty !== undefined
+			&& (run.mcpLane?.claudeContinuity?.monitoringDaemon === true || (run.mcpLane?.claudeContinuity?.forks.size ?? 0) > 0)) {
+			// The background job can outlive this client and still read the launch files.
 			return;
 		}
 		run.artifactsReleased = true;
@@ -10796,7 +11105,6 @@ export class InstanceManager {
 		if (owned === undefined || owned.released) return;
 		if (!owned.abandoned && (record.pty === undefined || !record.ptyExited)) return;
 		if (ownsUnsettledCodexBackend(record)) return;
-		if (ownsUnsettledNativeWindowsClaudeCustody(record)) return;
 		owned.released = true;
 		const settlement = owned.readerSettlement;
 		const cleanup = (): void => {
@@ -10965,6 +11273,7 @@ export class InstanceManager {
 			const request: RelayedOwnedCodexBackendLaunchRequest = {
 				identity,
 				plan,
+				...(run?.mcpLane?.codexContinuity === true ? { reconnectRecovery: true as const } : {}),
 				...(rootToolEvidence === undefined ? {} : { rootToolEvidence }),
 				signal: controller.signal,
 				workspace: record.workspace,
@@ -11190,12 +11499,37 @@ export class InstanceManager {
 				return false;
 			}
 			if (handshake !== undefined
-				&& this.#codexHandshakeVersion(run, lane, handshake.runId)?.version !== handshake.version) {
+				&& this.#codexHandshakeVersion(run, lane, lane.codexContinuity === true ? undefined : handshake.runId)?.version !== handshake.version) {
 				return false;
 			}
 			const facts = readFacts();
-			return facts !== null && facts.threadId === conversationId
-				&& (handshake === undefined || facts.runId === handshake.runId);
+			if (facts === null || facts.threadId !== conversationId) return false;
+			// #911: an operator approval, elicitation, or tool input the provider is
+			// still waiting on for this exact root (or whose closure this relay
+			// generation cannot prove) admits no callback socket, dispatch, or write.
+			// Only the TUI's own matched reply on the same relay generation re-arms
+			// (a reconnect never closes earlier input); this blocks without touching
+			// activity, display, or stop knowledge, and is re-proved at every write edge.
+			if (!codexServerInputClear(reader, facts)) return false;
+			if (lane.codexContinuity === true) {
+				const selected = nativeCodexRootSelection(resource);
+				if (selected?.connectionId !== facts.runId || facts.userStop !== "none"
+					|| (facts.activity?.state !== "busy" && facts.activity?.state !== "idle")) {
+					return false;
+				}
+				// A recovered relay generation re-proves the workspace with its OWN
+				// fresh root read: the retained conversation identity and the fresh
+				// relay run id alone never re-arm a write. Its idle route also needs
+				// that observer's current positive provider idle with no pending
+				// input: the TUI's relay facts and the observer's read travel on
+				// different sockets with no shared order.
+				if (selected.connectionId !== scope.codexInitialConnection
+					&& !this.#codexRecoveredWorkspaceProved(run, resource, conversationId, facts.runId,
+						selected.selection, facts.activity.state === "idle")) {
+					return false;
+				}
+			}
+			return handshake === undefined || lane.codexContinuity === true || facts.runId === handshake.runId;
 		};
 		if (!isCurrent()) return undefined;
 		const identity = resource.identity;
@@ -11237,6 +11571,52 @@ export class InstanceManager {
 		});
 		this.#codexCallbackSenders.set(scope, sender);
 		return sender;
+	}
+
+	/**
+	 * Whether this run's own status observer positively matched the row's
+	 * workspace for exactly this recovered relay generation and selection, with
+	 * its live proof current (and, for the idle route, positive provider idle and
+	 * no pending input). A throw, an absent observer, or an observer without the
+	 * proof is no proof.
+	 */
+	#codexRecoveredWorkspaceProved(
+		run: OwnedNativeStatusRun,
+		resource: OwnedNativeCodexBackendResource,
+		threadId: string,
+		connectionId: string,
+		selection: number,
+		requireIdle: boolean,
+	): boolean {
+		const observer = run.observer;
+		const source = resource.observationSource;
+		if (observer === undefined || source === undefined || typeof observer.readOwnedCodexWorkspaceProof !== "function") {
+			return false;
+		}
+		try {
+			return observer.readOwnedCodexWorkspaceProof(source, threadId, connectionId, selection, requireIdle) === true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Wait before the first write only, for this exact Codex owner's recovery. */
+	async waitForManagedCodexCallbackSender(instanceId: string, conversationId: string, signal: AbortSignal): Promise<void> {
+		const record = this.#records.get(instanceId);
+		const run = record?.nativeStatusRun;
+		const lane = run?.mcpLane;
+		const scope = lane?.scope;
+		const resource = lane?.ownedBackend;
+		if (record === undefined || run === undefined || lane?.codexContinuity !== true
+			|| scope?.conversationId !== conversationId || resource === undefined) return;
+		const current = nativeCodexRootSelection(resource);
+		if (!nativeMcpCodexRootReconnecting(resource) && (current?.threadId !== conversationId
+			|| current.connectionId === scope.codexInitialConnection)) return;
+		const deadline = performance.now() + CLAUDE_MCP_HANDOFF_MS;
+		while (!signal.aborted && performance.now() < deadline && this.#nativeMcpOwnerScopeCurrent(record, run, lane, scope)) {
+			if (this.nativeCodexCallbackSender(instanceId) !== undefined) return;
+			await delay(25, undefined, { signal, ref: false }).catch(() => undefined);
+		}
 	}
 
 	/**
@@ -11284,6 +11664,7 @@ export class InstanceManager {
 		}
 		if (facts === null) return { reason: "facts-unavailable" };
 		if (facts.threadId !== scope.conversationId) return { reason: "facts-thread-mismatch" };
+		if (!codexServerInputClear(reader, facts)) return { reason: "server-input-pending" };
 		const existing = this.#codexCallbackSenders.get(scope);
 		if (existing === undefined) {
 			return this.#codexCallbackVersions.get(run) === undefined ? { reason: "version-unverified" } : undefined;
@@ -11827,11 +12208,6 @@ export class InstanceManager {
 			if (ownsUnsettledCodexBackend(record)) {
 				return true;
 			}
-			// An unsettled custody slot is the same truth: the row owns a supervisor and
-			// possibly a wrapper even when no PTY was ever published or has already exited.
-			if (ownsUnsettledNativeWindowsClaudeCustody(record)) {
-				return true;
-			}
 		}
 		return false;
 	}
@@ -11854,8 +12230,7 @@ export class InstanceManager {
 				// settled still owns that process, whether or not its TUI ever existed.
 				remainingIds: [...this.#records.values()]
 					.filter((record) => (record.pty && !record.ptyExited)
-						|| ownsUnsettledCodexBackend(record)
-						|| ownsUnsettledNativeWindowsClaudeCustody(record))
+						|| ownsUnsettledCodexBackend(record))
 					.map((record) => record.id),
 			};
 		}
@@ -11869,16 +12244,6 @@ export class InstanceManager {
 		this.#publishShutdownNotice();
 		// A stopping manager admits no startup input again, in any row.
 		for (const record of this.#records.values()) this.#closeStartupInput(record, false);
-		// #682: cap the exact live custody reader's #666 confirmation deadline BEFORE the
-		// early custody stop is queued. That stop's deferred cancellation can report the
-		// wrapper exit synchronously, which anchors the reader's own deadline; this
-		// shutdown's grace+kill window must already be the outer cap. Shortening-only:
-		// an exited wrapper keeps its earlier natural deadline.
-		this.#capLiveNativeCustodyReaderDeadlines(Date.now() + graceMs + killMs);
-		// #682: an unsettled custody slot is stopped through its ONE idempotent slot stop
-		// now, so a launch still waiting inside a bounded handshake step is aborted
-		// instead of holding this ladder (and the in-flight creates below) open.
-		for (const record of this.#records.values()) void this.#stopNativeWindowsClaudeCustody(record)?.catch(() => false);
 		// Late async creates settle or abort here; none can spawn after stop.
 		await Promise.allSettled([...this.#inflightCreates]);
 		return this.#stopOwnedProcesses(graceMs, killMs);
@@ -11914,11 +12279,6 @@ export class InstanceManager {
 		// Same abort as shutdown(): disposal never waits on an unresolved provider.
 		this.#publishShutdownNotice();
 		for (const record of this.#records.values()) this.#closeStartupInput(record, false);
-		// #682: the same early reader cap as shutdown, using this disposal's own defaults,
-		// applied BEFORE the custody stop can report a synchronous exit from its abort.
-		this.#capLiveNativeCustodyReaderDeadlines(Date.now() + DEFAULT_SHUTDOWN_GRACE_MS + DEFAULT_SHUTDOWN_KILL_MS);
-		// #682: disposal reaches the same single custody stop as shutdown does.
-		for (const record of this.#records.values()) void this.#stopNativeWindowsClaudeCustody(record)?.catch(() => false);
 		await Promise.allSettled([...this.#inflightCreates]);
 		try {
 			await this.#stopOwnedProcesses(DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_SHUTDOWN_KILL_MS);
@@ -11953,9 +12313,6 @@ export class InstanceManager {
 			this.#disposeDataListener(record);
 			if ((record.pty && !record.ptyExited) || ownsUnsettledCodexBackend(record)) {
 				// Preserve existing teardown for a live PTY or an unsettled Codex backend.
-				// An EXITED custody wrapper's frozen surface is not part of the job or
-				// reader proof: it is disposed here while the slot, reader fences, and
-				// artifact-release gates remain exactly as they are.
 				continue;
 			}
 			this.#releaseRegistration(record);
@@ -12108,8 +12465,7 @@ export class InstanceManager {
 	}
 
 	/**
-	 * The ONE native CLI PTY wiring (issue 277), shared byte for byte by the direct
-	 * launch and by the custody composition's synchronous wrapper port:
+	 * The ONE native CLI PTY wiring (issue 277) of the direct launch:
 	 * record the exact handle, register this run's owned reader for the #666
 	 * release, attach the exit listener before anything else can report an exit,
 	 * build the terminal surface from that same handle, and subscribe the
@@ -12167,9 +12523,8 @@ export class InstanceManager {
 
 	/**
 	 * Everything after the ONE exit subscription: the synchronous-exit handling, the
-	 * terminal surface, and the read-error/data listeners. Shared by the direct
-	 * launch (after its own raw subscription) and by the custody wrapper port (after
-	 * the manager's listener joins the shared receipt).
+	 * terminal surface, and the read-error/data listeners, run by the direct launch
+	 * after its own raw subscription.
 	 */
 	#wireNativeCliPtySurface(
 		record: ManagedInstance,
@@ -12214,1175 +12569,6 @@ export class InstanceManager {
 		return true;
 	}
 
-	/* ------------------------------------- #682 Windows custody composition */
-
-	/**
-	 * Decide whether THIS already-validated launch may enter the injected custody
-	 * composition, and — when it may — publish the ONE custody slot and this row's
-	 * private child incarnation in the same synchronous stretch, before any spawn.
-	 *
-	 * Eligibility is decided from this manager's own facts only: the injected
-	 * composition exists, this host is Windows (the existing platform seam), the
-	 * row's backend is `claude`, the descriptor is an absolute direct `.exe` with no
-	 * Windows command line, this launch carries no owned Codex plan, and (for a
-	 * `callbackOnly` composition) its callback channel is eligible. No selector
-	 * is consulted for any other row, so every existing branch — Pi, Codex, owned
-	 * Codex, batch/target-with-command-line, and every POSIX host — is untouched.
-	 *
-	 * A selection that declines, throws, or answers an unusable shape is a decline:
-	 * no slot, no adapter, no effect, and the unchanged direct spawn. Once custody is
-	 * admitted there is deliberately no direct fallback.
-	 */
-	#admitNativeWindowsClaudeCustody(
-		record: ManagedInstance,
-		backend: NativeCliBackend,
-		launchTarget: NativeLaunchDescriptor,
-		workspace: string,
-		hasOwnedCodexPlan: boolean,
-		statusRun: OwnedNativeStatusRun | undefined,
-		providerDescriptor: unknown,
-	): OwnedNativeWindowsClaudeCustody | undefined {
-		const composition = this.#nativeWindowsClaudeCustody;
-		if (composition === undefined) return undefined;
-		if (backend !== "claude") return undefined;
-		if (this.#shutdownPlatform !== "win32") return undefined;
-		if (hasOwnedCodexPlan || record.nativeCodexBackend !== undefined) return undefined;
-		if (launchTarget.commandLine !== undefined) return undefined;
-		if (!WINDOWS_CLAUDE_CUSTODY_TARGET_PATTERN.test(launchTarget.file)) return undefined;
-		// #682: a callback-only composition is never consulted for a row whose callback
-		// channel is ineligible on this manager's own facts: that row keeps the
-		// unchanged direct spawn. (The plan has no effect beyond minting fresh
-		// identifiers; this one is discarded and the eligibility is re-proved below,
-		// after the selection's foreign code.)
-		const callbackOnly = composition.callbackOnly === true;
-		if (callbackOnly && this.#windowsClaudeCallbackPlan(record, statusRun, providerDescriptor, launchTarget.file) === undefined) {
-			return undefined;
-		}
-
-		let selected: NativeWindowsClaudeCustodyManagerSelection | undefined;
-		try {
-			selected = composition.select(Object.freeze({
-				rowId: record.id,
-				backend: "claude" as const,
-				target: launchTarget.file,
-				args: Object.freeze([...launchTarget.args]),
-				workspace,
-			}));
-		} catch {
-			selected = undefined;
-		}
-		if (selected === undefined) return undefined;
-		if (typeof selected !== "object" || selected === null
-			|| typeof selected.powershellPath !== "string"
-			|| typeof selected.spawnSupervisor !== "function") {
-			// Nothing was admitted and nothing was created: the row keeps the unchanged
-			// direct spawn, exactly as a decline does.
-			return undefined;
-		}
-
-		// The selection just ran foreign synchronous code, so admission is re-proved
-		// BEFORE a slot, adapter, or port exists: a selection that started shutdown or
-		// disposal and then returned an admission can no longer install anything.
-		if (this.#stopping || this.#disposed || record.stopAdmissionClosed
-			|| this.#records.get(record.id) !== record) {
-			return undefined;
-		}
-
-		// #682: the protected hook callback channel is composed ONLY for a run that is
-		// already eligible on its own existing facts; anything else is the unchanged
-		// default custody (and, on this platform, ordinary non-callback tool access).
-		const callbackPlan = this.#windowsClaudeCallbackPlan(record, statusRun, providerDescriptor, launchTarget.file);
-		if (callbackPlan === undefined) {
-			// A callback-only composition admits nothing without the channel: nothing was
-			// created yet, so this is a clean decline into the unchanged direct spawn
-			// (whose Windows path revokes the inbox slot).
-			if (callbackOnly) return undefined;
-			this.#revokeClaudeInbox(statusRun?.claudeInbox);
-		}
-		const run: NativeWindowsClaudeCustodyRun = Object.freeze({ runId: callbackPlan?.runId ?? record.id, generation: 1 });
-		const controller = new AbortController();
-		const incarnation = randomBytes(NATIVE_CLI_INCARNATION_BYTES);
-		const args = Object.freeze([...launchTarget.args]);
-		// The identifiers-only marker reaches the exact wrapper (and so its Claude child
-		// and that child's hook processes) and nothing else. Every inherited case
-		// spelling of it is removed from EVERY custody wrapper; only an admitted
-		// callback plan adds its own fresh value.
-		const inheritedFree = withoutWindowsClaudeHookMarker(nativeCliChildEnv(launchTarget.env));
-		const env = callbackPlan === undefined
-			? inheritedFree
-			: { ...inheritedFree, [WINDOWS_CLAUDE_HOOK_MARKER_ENV]: callbackPlan.marker };
-		const slot: OwnedNativeWindowsClaudeCustody = {
-			rowId: record.id,
-			run,
-			controller,
-			incarnation,
-			env,
-			cwd: launchTarget.cwd,
-			target: launchTarget.file,
-			...(callbackPlan === undefined
-				? {}
-				: { callback: { statusRun: callbackPlan.statusRun, inbox: callbackPlan.inbox, spentSequence: 0 } }),
-		};
-		// The exact owner slot, this row's private child incarnation, and the one
-		// cancellation controller are published BEFORE the adapter factory runs or any
-		// launch is started, so every fence/stop/exit can reach them synchronously.
-		record.nativeWindowsClaudeCustody = slot;
-		record.nativeCliIncarnation = incarnation;
-		try {
-			const factory = composition.createAdapter ?? createNativeWindowsClaudeCustodyAdapter;
-			slot.adapter = factory({
-				powershellPath: selected.powershellPath,
-				target: launchTarget.file,
-				args: [...args],
-				run,
-				// The pinned predicate of THIS slot: row identity, slot identity, the exact
-				// incarnation, no stop/detach/shutdown/dispose, no early PTY exit, and no
-				// broken same-turn wiring.
-				isRunCurrent: () => this.#nativeWindowsClaudeCustodyCurrent(record, slot),
-				signal: controller.signal,
-				// BOTH spawn ports stay closed until the exact adapter is installed AND its
-				// one launch is being started. A factory that calls them before returning
-				// (or keeps them) can therefore create nothing, and a factory that throws
-				// after calling one is an admitted, closed failure — never a decline.
-				spawnSupervisor: (launch) => this.#spawnNativeWindowsClaudeCustodySupervisor(record, slot, launch, selected),
-				spawnWrapper: (launch) => this.#spawnNativeWindowsClaudeCustodyWrapper(record, slot, launch, statusRun),
-				// #682: the derived per-run key is handed ONCE, here, to the adapter's private
-				// startup and is never stored on the slot, the row, or anywhere else.
-				...(callbackPlan === undefined
-					? {}
-					: { hookChannel: { pipe: callbackPlan.pipe, key: callbackPlan.key, control: true } }),
-			});
-		} catch {
-			// The selection already admitted custody. There is deliberately NO fallback:
-			// the slot (and row) stays owned and takes the closed construction-failure
-			// path, which proves "nothing can exist" from the manager's own closed ports.
-			slot.adapter = undefined;
-		}
-		return slot;
-	}
-
-	/**
-	 * #682: decide whether THIS admitted custody row composes the protected hook
-	 * callback channel, from facts this manager already holds for the run, and mint
-	 * that channel's fresh identity. ALL of: this run's status source is live with its
-	 * own Claude hook bootstrap for this exact row; the provider explicitly reported
-	 * the root status hook `prepared` for Claude through an existing Claude route
-	 * (`claude-settings-file` or `claude-plugin-dir`); this run's managed native MCP
-	 * lane was kept; and
-	 * its Claude inbox slot holds this launch's own `verified` supported version
-	 * receipt, whose verified image is still exactly the target this wrapper will
-	 * start (same file and fingerprint). Anything else answers `undefined` (the
-	 * unchanged default custody).
-	 *
-	 * The fresh private pipe and custody run id belong to this one owner. The per-run
-	 * key is derived with the exact shared helper from the bootstrap token, and the
-	 * marker carries identifiers only (pipe, run id, and the bootstrap's own instance
-	 * id and generation), checked by the exact shared parser. Nothing here is stored
-	 * beyond the returned plan, which the admission consumes immediately.
-	 */
-	#windowsClaudeCallbackPlan(
-		record: ManagedInstance,
-		statusRun: OwnedNativeStatusRun | undefined,
-		providerDescriptor: unknown,
-		targetFile: string,
-	): {
-		readonly statusRun: OwnedNativeStatusRun;
-		readonly inbox: OwnedNativeClaudeInbox;
-		readonly runId: string;
-		readonly pipe: string;
-		readonly key: string;
-		readonly marker: string;
-	} | undefined {
-		try {
-			const bootstrap = statusRun?.bootstrap;
-			const inbox = statusRun?.claudeInbox;
-			const lane = statusRun?.mcpLane;
-			if (statusRun === undefined || statusRun.retired || record.nativeStatusRun !== statusRun
-				|| statusRun.backend !== "claude" || bootstrap === undefined
-				|| bootstrap.backend !== "claude" || bootstrap.instanceId !== record.id
-				|| inbox === undefined || inbox.revoked || inbox.version === undefined
-				|| lane === undefined || lane.revoked || lane.requiresOwnedBackend) {
-				return undefined;
-			}
-			// The prepared root status hook must be THIS launch's Claude hook through one of
-			// the existing Claude routes — never a prepared Codex hook or any other route.
-			const hook = readNativeHookLaunchOutcome(providerDescriptor);
-			if (hook?.observation !== "prepared" || hook.backend !== "claude"
-				|| (hook.route !== "claude-settings-file" && hook.route !== "claude-plugin-dir")) {
-				return undefined;
-			}
-			// The receipt's version belongs to the image it verified: the exact target
-			// this wrapper will start must still be that image, or there is no channel.
-			if (!windowsClaudeImageCurrent(inbox.windowsImage, targetFile)) {
-				return undefined;
-			}
-			const pipe = `prg682-hook-${randomBytes(16).toString("hex")}`;
-			const pipePath = `\\\\.\\pipe\\${pipe}`;
-			const runId = `wcc-${randomBytes(16).toString("hex")}`;
-			const marker = JSON.stringify({ pipe: pipePath, runId, instanceId: bootstrap.instanceId, generation: bootstrap.generation });
-			const parsed = parseWindowsClaudeHookMarker(marker);
-			const key = deriveWindowsClaudeHookProofKey({
-				token: bootstrap.token,
-				instanceId: bootstrap.instanceId,
-				generation: bootstrap.generation,
-				runId,
-				pipe: pipePath,
-			});
-			if (parsed === undefined || parsed.pipe !== pipePath || parsed.runId !== runId || key === undefined) {
-				return undefined;
-			}
-			return { statusRun, inbox, runId, pipe, key, marker };
-		} catch {
-			return undefined;
-		}
-	}
-
-	/**
-	 * #682: pair ONE authenticated root `SessionStart` this run's current observer
-	 * accepted (recorded as the inbox slot's pending root start by the ordinary
-	 * dispatch) with this custody row's supervisor candidate for the same session.
-	 * The pending start is consumed here; its `cwd` must be an absolute path that
-	 * resolves to the row's canonical workspace and its session the run's live
-	 * accepted conversation. The bounded correlation then waits, as a staged attempt
-	 * (#839), for a fresh credit before it replaces an established sender: the
-	 * ordinary hook and the supervisor's candidate travel independently, so a start
-	 * whose candidate never arrives cannot revoke a working same-session sender.
-	 * Nothing binds from a candidate alone.
-	 */
-	#beginWindowsClaudeCallback(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		inbox: OwnedNativeClaudeInbox,
-	): void {
-		const slot = record.nativeWindowsClaudeCustody;
-		const callback = slot?.callback;
-		const pending = inbox.pendingRootStart;
-		if (slot === undefined || callback === undefined || callback.inbox !== inbox || callback.statusRun !== run
-			|| pending === undefined) {
-			return;
-		}
-		inbox.pendingRootStart = undefined;
-		// A newer root start supersedes any earlier candidate wait, and any rebind
-		// authority (#839): its own bind mints a fresh entitlement.
-		this.#cancelWindowsClaudeCallbackAttempt(inbox);
-		callback.rebindSessionId = undefined;
-		callback.rootStarts = (callback.rootStarts ?? 0) + 1;
-		// The authenticated CWD must be an absolute path that RESOLVES to the row's
-		// canonical workspace — the same rule launch admission applies to the child's
-		// cwd — never a raw-spelling comparison, a relative path, or a case fold.
-		if (!nativeCwdResolvesToWorkspace(pending.cwd, inbox.workspace)) return;
-		if (!this.#claudeInboxRunCurrent(record, run, inbox) || !this.#nativeWindowsClaudeCustodyCurrent(record, slot)
-			|| pending.generation !== record.nativeStatusObserverGeneration
-			|| record.nativeConversationLive !== true || record.nativeConversationId !== pending.sessionId) {
-			return;
-		}
-		const adapter = slot.adapter;
-		if (!isNativeWindowsClaudeCustodyControlAdapter(adapter)) {
-			return;
-		}
-		// An established sender, or an unfinished BIND, stays in place: a newer start
-		// only stages its own attempt (#839), which waits for that BIND to settle.
-		const staged = this.#stageWindowsClaudeCallback(record, slot, callback, adapter, inbox, pending.sessionId);
-		void this.#bindWindowsClaudeCallback(
-			record, run, inbox, slot, callback, adapter, staged.binding, pending.receivedAt, staged.noteBound, { origin: "hook" },
-		);
-	}
-
-	/**
-	 * Stage one Windows callback attempt for `sessionId` in the slot's single attempt
-	 * place. A hook start and a REOFFER rebind (#839) share it, so a newer root start
-	 * always supersedes a rebind.
-	 */
-	#stageWindowsClaudeCallback(
-		record: ManagedInstance,
-		slot: OwnedNativeWindowsClaudeCustody,
-		callback: OwnedNativeWindowsClaudeCallback,
-		adapter: NativeWindowsClaudeCustodyControlAdapter,
-		inbox: OwnedNativeClaudeInbox,
-		sessionId: string,
-	): { readonly binding: OwnedNativeClaudeInboxBinding; readonly noteBound: (sequence: number) => void } {
-		let boundSequence: number | undefined;
-		const binding: OwnedNativeClaudeInboxBinding = {
-			sessionId,
-			launchId: `claude-inbox-${randomBytes(12).toString("hex")}`,
-			dropped: false,
-			controller: new AbortController(),
-			// Before the bind: the exact custody slot. After it: ALSO the supervisor's own
-			// live binding for exactly that sequence and session, so a newer candidate, a
-			// DROP, a STALE/UNKNOWN reply, a settle, or any poison ends it at once.
-			custodyCurrent: () => {
-				if (!this.#nativeWindowsClaudeCustodyCurrent(record, slot) || slot.callback !== callback) return false;
-				if (boundSequence === undefined) return true;
-				const observed = adapter.observeHookBinding(slot.run);
-				return observed.status === "bound" && observed.binding.sequence === boundSequence
-					&& observed.binding.sessionId === binding.sessionId;
-			},
-			// #822: the same checks, labelled; a diagnostic only, never consulted as a fence.
-			custodyLoss: () => {
-				if (!this.#nativeWindowsClaudeCustodyCurrent(record, slot)) return "custody-not-current";
-				if (slot.callback !== callback) return "custody-callback-replaced";
-				if (boundSequence === undefined) return undefined;
-				const observed = adapter.observeHookBinding(slot.run);
-				if (observed.status === "none") return "supervisor-binding-ended";
-				if (observed.status === "refused") return `supervisor-refused-${observed.code}`;
-				if (observed.binding.sequence !== boundSequence) return "supervisor-sequence-moved";
-				return observed.binding.sessionId === binding.sessionId ? undefined : "supervisor-session-moved";
-			},
-		};
-		inbox.windowsCallbackAttempt = binding;
-		noteClaudeInboxBindForTests("started");
-		return {
-			binding,
-			noteBound: (sequence) => {
-				boundSequence = sequence;
-			},
-		};
-	}
-
-	/**
-	 * #682: the bounded correlation and the one exact bind of a Windows custody
-	 * binding. It re-reads the supervisor's LATEST credited candidate until it names
-	 * this binding's session with a never-spent sequence (it may already be there:
-	 * either arrival order works), within {@linkcode WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS}
-	 * and only while every fence holds. That sequence is spent before the one `BIND`;
-	 * only the exact `SUP_BIND <seq> OK` for it mints the sender, whose commit port
-	 * re-proves the same binding at every send. Every other ending drops the binding
-	 * (revoking any supervisor-side authority); nothing is retried.
-	 */
-	async #bindWindowsClaudeCallback(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		inbox: OwnedNativeClaudeInbox,
-		slot: OwnedNativeWindowsClaudeCustody,
-		callback: OwnedNativeWindowsClaudeCallback,
-		adapter: NativeWindowsClaudeCustodyControlAdapter,
-		binding: OwnedNativeClaudeInboxBinding,
-		rootAt: number,
-		noteBound: (sequence: number) => void,
-		mode:
-			| { readonly origin: "hook" }
-			| { readonly origin: "rebind"; readonly sequence: number; readonly fence: () => boolean },
-	): Promise<void> {
-		const origin = mode.origin;
-		const isBindingCurrent = (): boolean => this.#claudeInboxBindingCurrent(record, run, inbox, binding);
-		const signal = binding.controller!.signal;
-		// #839: a rebind also stays fenced by its preconditions, including that no
-		// newer root start was accepted, until its sender is published. Once the
-		// attempt is promoted, a root start no longer cancels it, so a late BIND OK
-		// must find this fence false.
-		const fence = mode.origin === "rebind" ? mode.fence : (): boolean => true;
-		// #839: while staged, the attempt is current on the run, custody, and live
-		// conversation fences alone; once promoted it is held to the binding fences.
-		const isCurrent = (): boolean => (inbox.windowsCallbackAttempt === binding
-			? !binding.dropped && !signal.aborted && this.#claudeInboxRunCurrent(record, run, inbox)
-				&& this.#nativeWindowsClaudeCustodyCurrent(record, slot) && slot.callback === callback
-				&& record.nativeConversationLive === true && record.nativeConversationId === binding.sessionId
-			: isBindingCurrent()) && fence();
-		const drop = (): void => {
-			// A staged attempt ends alone: the established sender is never touched by it.
-			if (inbox.windowsCallbackAttempt === binding) this.#cancelWindowsClaudeCallbackAttempt(inbox);
-			else if (inbox.binding === binding) this.#dropClaudeInboxBinding(inbox, "bind-failed");
-			else binding.dropped = true;
-			noteClaudeInboxBindForTests("dropped");
-		};
-		try {
-			// The window is anchored at the root hook's own receipt and applies in both
-			// arrival orders: the candidate must have been credited within it on either
-			// side, and no BIND is written once it has passed.
-			const deadline = rootAt + WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
-			// #839: a rebind anchors at its REOFFER and binds only a candidate credited
-			// after it, never one that was already waiting.
-			const earliestCredit = origin === "rebind" ? rootAt : rootAt - WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
-			const inWindow = (): boolean => performance.now() < deadline;
-			let candidate: NativeWindowsClaudeCustodyHookCandidate | undefined;
-			let result: Awaited<ReturnType<NativeWindowsClaudeCustodyControlAdapter["bindHookCandidate"]>> | undefined;
-			for (;;) {
-				if (!isCurrent()) return drop();
-				if (!inWindow()) return drop();
-				// #839: a newer proof alone never aborts an already-credited BIND. The
-				// control lane could not write a second BIND before that reply drains
-				// anyway; once it settles, this attempt looks for a fresh credit within
-				// its own deadline.
-				const active = inbox.binding;
-				if (inbox.windowsCallbackAttempt === binding && active !== undefined && active.sender === undefined
-					&& !active.dropped) {
-					await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
-					continue;
-				}
-				const observed = adapter.observeHookCandidateCredit(slot.run);
-				if (observed.status === "refused") return drop();
-				// #839: provenance. A root start binds only a hook's own candidate, never a
-				// re-announcement. A rebind binds only the exact candidate its REOFFER
-				// announced. That candidate was credited before the reply, so anything else
-				// means a newer candidate already superseded it.
-				const provenance = observed.status === "candidate" && (mode.origin === "rebind"
-					? observed.origin === "reoffer" && observed.candidate.sequence === mode.sequence
-					: observed.origin === "hook");
-				if (mode.origin === "rebind" && !provenance) return drop();
-				if (observed.status === "candidate" && provenance && observed.candidate.sequence > callback.spentSequence
-					&& observed.candidate.sessionId === binding.sessionId
-					&& observed.creditedAt >= earliestCredit && observed.creditedAt < deadline) {
-					// #839: a fresh matching credit exists, and the supervisor already ended
-					// its previous binding when it took this candidate: only now does the
-					// staged attempt replace the established sender.
-					if (inbox.windowsCallbackAttempt === binding) {
-						inbox.windowsCallbackAttempt = undefined;
-						this.#dropClaudeInboxBinding(inbox, "replaced");
-						inbox.binding = binding;
-					}
-					const attempt = observed.candidate;
-					const attemptSequence = attempt.sequence;
-					// From here a drop also revokes whatever the supervisor may bind for it.
-					// #839: a rebind's cleanup has ONE owner, its REOFFER, until its sender is
-					// published. A DROP issued while this BIND still owns the lane would be
-					// refused as busy and lost.
-					if (origin === "hook") {
-						binding.onDrop = () => {
-							void adapter.dropHookCandidate(slot.run, attemptSequence).catch(() => undefined);
-						};
-					}
-					// The fence is read synchronously right before the BIND write: expiry too.
-					// #839: a rebind's cancellation ends it through that fence alone. A written
-					// BIND's reply is still observed, so cleanup follows it once the lane is
-					// free. The transport's control deadline bounds that wait.
-					result = await adapter.bindHookCandidate(slot.run, attempt, {
-						isBindingCurrent: () => inWindow() && isCurrent(),
-						signal: origin === "hook" ? signal : undefined,
-					});
-					// Another command (for example the previous binding's DROP across a
-					// `/clear`) is still unanswered: nothing was written, so keep waiting
-					// inside the same bounded window for the lane — or a newer candidate.
-					if (result.status === "refused" && result.code === "control-busy" && performance.now() < deadline) {
-						binding.onDrop = undefined;
-						await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
-						continue;
-					}
-					candidate = attempt;
-					break;
-				}
-				await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
-			}
-			const sequence = candidate.sequence;
-			// Spent once any bind outcome other than "busy" exists: never bound twice.
-			callback.spentSequence = Math.max(callback.spentSequence, sequence);
-			if (result.status !== "bound" || result.binding.sequence !== sequence
-				|| result.binding.sessionId !== binding.sessionId || !isCurrent()) {
-				// Whatever was written may still have bound on the supervisor (a cancelled
-				// bind's exact reply drains and applies): revoke exactly that sequence once
-				// the reply has settled. A refusal wrote nothing, so there is nothing to revoke.
-				binding.onDrop = undefined;
-				drop();
-				// A rebind's REOFFER owner drops this exact sequence once nothing was published.
-				if (origin === "hook" && result.status !== "refused") {
-					void adapter.dropHookCandidate(slot.run, sequence).catch(() => undefined);
-				}
-				return;
-			}
-			noteBound(sequence);
-			if (!isCurrent()) return drop();
-			// The running child was started by pathname after the probe: a replacement
-			// (or in-place change) of the verified image since then never inherits its
-			// receipt. The drop revokes exactly this bound sequence on the supervisor.
-			if (!windowsClaudeImageCurrent(inbox.windowsImage, slot.target)) return drop();
-			const version = inbox.version;
-			const senderCurrent = isBindingCurrent;
-			const created = version === undefined
-				? undefined
-				: createClaudeWindowsCustodyInboxSendCapability({
-					launchId: binding.launchId,
-					sessionId: binding.sessionId,
-					claudeVersion: version,
-					isCurrent: senderCurrent,
-					commit: (payload, writeBudget) => {
-						// The caller's deadline and cancellation are a PRE-WRITE budget only: no
-						// signal is handed to the transport, so it keeps observing the exact reply
-						// of a written frame even after the caller stopped waiting.
-						const committed = adapter.commitHookSend(slot.run, payload, {
-							binding: Object.freeze({ sequence, sessionId: binding.sessionId }),
-							isBindingCurrent: senderCurrent,
-							writeBudget,
-						});
-						if (committed.status === "dispatched") {
-							// Attached before the sender sees the outcome, and observing the ACTUAL
-							// reply even when the caller already stopped waiting: a definitive failure
-							// of THIS binding (custody or peer proof failed, stale, or an uncertain or
-							// unsettled write) revokes exactly this binding — never a successor —
-							// through its existing DROP path.
-							void committed.outcome.then((outcome) => {
-								if (!windowsCallbackOutcomeRevokes(outcome) || inbox.binding !== binding) return;
-								// #839: a repairable failure asks the supervisor to re-prove and re-offer
-								// this exact binding instead of discarding it. Anything else, or a
-								// repair whose preconditions do not hold, revokes it as before.
-								if (windowsCallbackOutcomeRepairable(outcome)
-									&& this.#rebindWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, binding, sequence)) {
-									return;
-								}
-								this.#dropClaudeInboxBinding(inbox, windowsCallbackOutcomeDropReason(outcome));
-							}, () => undefined);
-						}
-						return committed;
-					},
-				});
-			if (created === undefined || !created.ok || !isCurrent()) return drop();
-			// #839: once published, a rebound sender is revoked like any other: its
-			// drop revokes exactly this bound sequence.
-			if (origin === "rebind") {
-				binding.onDrop = () => {
-					void adapter.dropHookCandidate(slot.run, sequence).catch(() => undefined);
-				};
-			}
-			binding.sender = Object.freeze({
-				conversationId: binding.sessionId,
-				capability: created.capability,
-				isCurrent: senderCurrent,
-			});
-			// #839: only a hook-paired bind mints the rebind entitlement. A rebound
-			// sender keeps the one it was repaired under.
-			if (origin === "hook") callback.rebindSessionId = binding.sessionId;
-			noteClaudeInboxBindForTests("bound");
-		} catch {
-			drop();
-		}
-	}
-
-	/**
-	 * #839: repair ONE established Windows sender that a repairable send outcome
-	 * ended, without a new root `SessionStart`. Every precondition is read
-	 * synchronously here. When any fails it returns false, and the caller revokes the
-	 * binding as before. Otherwise the sender ends locally WITHOUT its `DROP` (which
-	 * would discard the copy the supervisor re-offers), a rebind attempt takes the
-	 * slot's single attempt place, and `REOFFER <sequence>` asks the supervisor to
-	 * re-prove the live child and its inbox server and re-announce the same session.
-	 */
-	#rebindWindowsClaudeCallback(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		inbox: OwnedNativeClaudeInbox,
-		slot: OwnedNativeWindowsClaudeCustody,
-		callback: OwnedNativeWindowsClaudeCallback,
-		adapter: NativeWindowsClaudeCustodyControlAdapter,
-		binding: OwnedNativeClaudeInboxBinding,
-		sequence: number,
-	): boolean {
-		try {
-			const sessionId = binding.sessionId;
-			// The same live conversation, run, custody slot, verified image, and the
-			// entitlement a hook-paired bind minted for exactly this session.
-			// No root start accepted since this rebind began: it supersedes the rebind
-			// through REOFFER, BIND, and up to sender publication.
-			const rootStarts = callback.rootStarts ?? 0;
-			const preconditions = (): boolean => this.#claudeInboxRunCurrent(record, run, inbox)
-				&& this.#nativeWindowsClaudeCustodyCurrent(record, slot) && slot.callback === callback
-				&& record.nativeConversationLive === true && record.nativeConversationId === sessionId
-				&& windowsClaudeImageCurrent(inbox.windowsImage, slot.target)
-				&& callback.rebindSessionId === sessionId && (callback.rootStarts ?? 0) === rootStarts;
-			const now = performance.now();
-			const sessionCount = callback.rebindsBySession?.get(sessionId) ?? 0;
-			if (typeof adapter.reofferHookCandidate !== "function" || inbox.binding !== binding || binding.sender === undefined
-				|| binding.dropped || inbox.windowsCallbackAttempt !== undefined || !preconditions()
-				|| sessionCount >= WINDOWS_CLAUDE_REBINDS_PER_SESSION
-				|| (callback.rebindsStarted ?? 0) >= WINDOWS_CLAUDE_REBINDS_PER_RUN
-				|| (callback.lastRebindAt !== undefined && now - callback.lastRebindAt < WINDOWS_CLAUDE_REBIND_SPACING_MS)) {
-				return false;
-			}
-			callback.rebindsStarted = (callback.rebindsStarted ?? 0) + 1;
-			(callback.rebindsBySession ??= new Map()).set(sessionId, sessionCount + 1);
-			callback.lastRebindAt = now;
-			// REOFFER itself revokes the supervisor's write authority for this sequence.
-			// Every ending that does not rebind DROPs it after all.
-			binding.onDrop = undefined;
-			this.#dropClaudeInboxBinding(inbox, "rebind");
-			const staged = this.#stageWindowsClaudeCallback(record, slot, callback, adapter, inbox, sessionId);
-			void this.#reofferWindowsClaudeCallback(record, run, inbox, slot, callback, adapter, staged, sequence, preconditions);
-			return true;
-		} catch {
-			return false;
-		}
-	}
-
-	/**
-	 * #839: the one `REOFFER` of a rebind attempt, then the normal bind of the
-	 * re-announced candidate. A busy lane is waited out within one correlation
-	 * window. `STALE`, any refusal or failure, a superseding root start, or any
-	 * precondition turning false ends the attempt. Only a candidate credited after
-	 * the REOFFER write, for the same live conversation, can then bind.
-	 *
-	 * This function is the attempt's ONE cleanup owner until a sender is
-	 * published. Cancellation ends the attempt through its fence. A written
-	 * REOFFER's (or BIND's) reply is still observed, within the transport's
-	 * control deadline, so the cleanup DROP is written only once the lane is
-	 * free. It names the old sequence when nothing was re-announced, or the exact
-	 * announced one when that never published a sender.
-	 */
-	async #reofferWindowsClaudeCallback(
-		record: ManagedInstance,
-		run: OwnedNativeStatusRun,
-		inbox: OwnedNativeClaudeInbox,
-		slot: OwnedNativeWindowsClaudeCustody,
-		callback: OwnedNativeWindowsClaudeCallback,
-		adapter: NativeWindowsClaudeCustodyControlAdapter,
-		staged: { readonly binding: OwnedNativeClaudeInboxBinding; readonly noteBound: (sequence: number) => void },
-		sequence: number,
-		preconditions: () => boolean,
-	): Promise<void> {
-		const attempt = staged.binding;
-		const signal = attempt.controller!.signal;
-		const current = (): boolean => inbox.windowsCallbackAttempt === attempt && !attempt.dropped && !signal.aborted
-			&& preconditions();
-		let rebinding = false;
-		let cleanupSequence = sequence;
-		try {
-			const deadline = performance.now() + WINDOWS_CLAUDE_CALLBACK_CORRELATION_MS;
-			for (;;) {
-				if (!current() || performance.now() >= deadline) return;
-				// Read before the call: the transport writes synchronously once its gates
-				// pass, so any candidate credited at or after this instant followed the write.
-				const issuedAt = performance.now();
-				const result = await adapter.reofferHookCandidate(slot.run, sequence, { isBindingCurrent: current });
-				if (result.status === "refused" && result.code === "control-busy") {
-					await windowsCallbackPause(WINDOWS_CLAUDE_CALLBACK_CANDIDATE_POLL_MS, signal);
-					continue;
-				}
-				if (result.status !== "reoffered") return;
-				// The supervisor already moved its binding to this re-announcement.
-				cleanupSequence = result.candidate.sequence;
-				if (!current()) return;
-				rebinding = true;
-				// Only the exact candidate this REOFFER announced, and only while no newer
-				// root start (or any other precondition change) has superseded the repair.
-				await this.#bindWindowsClaudeCallback(
-					record, run, inbox, slot, callback, adapter, attempt, issuedAt, staged.noteBound,
-					{ origin: "rebind", sequence: result.candidate.sequence, fence: preconditions },
-				);
-				return;
-			}
-		} catch {
-			// Ends below, like any other failure.
-		} finally {
-			if (!rebinding) {
-				if (inbox.windowsCallbackAttempt === attempt) this.#cancelWindowsClaudeCallbackAttempt(inbox);
-				attempt.dropped = true;
-				noteClaudeInboxBindForTests("dropped");
-			}
-			if (attempt.sender === undefined) {
-				void adapter.dropHookCandidate(slot.run, cleanupSequence).catch(() => undefined);
-			}
-		}
-	}
-
-	/**
-	 * The pinned currency of ONE custody slot, re-read at every adapter fence and
-	 * immediately around every manager-side custody effect. It is synchronous,
-	 * side-effect free, and false for good on anything that makes this row's custody
-	 * no longer this manager's own: a detached/replaced row, a stale slot, a replaced
-	 * incarnation, a closed admission or stop, manager shutdown/disposal, an early
-	 * PTY exit, an error row, and a broken same-turn wiring.
-	 */
-	#nativeWindowsClaudeCustodyCurrent(record: ManagedInstance, slot: OwnedNativeWindowsClaudeCustody): boolean {
-		try {
-			return this.#records.get(record.id) === record
-				&& record.nativeWindowsClaudeCustody === slot
-				&& record.nativeCliIncarnation === slot.incarnation
-				&& slot.stopPromise === undefined
-				&& slot.wiringFailed !== true
-				&& !record.stopAdmissionClosed
-				&& !record.ptyExited
-				&& record.lifecycle !== "error"
-				&& !this.#stopping
-				&& !this.#disposed;
-		} catch {
-			return false;
-		}
-	}
-
-	/**
-	 * True only inside this slot's bounded, one-time asynchronous LAUNCH window —
-	 * from the moment its launch is started until that launch's result (or failure)
-	 * is observed. BOTH spawn ports require it and each also refuses a second
-	 * request, so a factory that has not yet returned its adapter, one that kept the
-	 * options and calls them later, and any duplicate or post-launch call can never
-	 * create or replace a supervisor or wrapper. A factory that throws after calling
-	 * a port is therefore a closed, admitted construction failure, not a reason to
-	 * fall back to a direct spawn.
-	 */
-	#nativeWindowsClaudeCustodyArmed(record: ManagedInstance, slot: OwnedNativeWindowsClaudeCustody): boolean {
-		return slot.adapter !== undefined
-			&& slot.launchStarted === true
-			&& this.#nativeWindowsClaudeCustodyCurrent(record, slot);
-	}
-
-	/** The manager's ONE gated supervisor spawn port for an admitted custody row. */
-	#spawnNativeWindowsClaudeCustodySupervisor(
-		record: ManagedInstance,
-		slot: OwnedNativeWindowsClaudeCustody,
-		launch: WindowsClaudeCustodySupervisorLaunch,
-		selected: NativeWindowsClaudeCustodyManagerSelection,
-	): ChildProcess {
-		if (slot.supervisorSpawnRequested === true || !this.#nativeWindowsClaudeCustodyArmed(record, slot)) {
-			// Refused BEFORE any spawn, including a REPEAT of the same request: a first
-			// spawn that threw may still have created a process. The adapter records this
-			// closed and its one stop remains the only owner; there is never a fallback.
-			throw new Error("session-host: the admitted custody row is not armed for a supervisor spawn");
-		}
-		// Recorded BEFORE the host's call, so even a throwing spawn leaves the manager's
-		// own fact that a supervisor may exist; stop-result claims are checked on it.
-		slot.supervisorSpawnRequested = true;
-		return selected.spawnSupervisor(launch);
-	}
-
-	/**
-	 * The manager's ONE synchronous wrapper spawn port for an admitted custody row.
-	 *
-	 * The wrapper renderer's exact file/argv are applied verbatim through the
-	 * existing PTY factory, with this row's original terminal facts — the same child
-	 * environment (host capability tokens removed), the same cwd, and the same
-	 * canonical geometry — and no Windows command line. The exact handle is
-	 * published and wired in THIS same synchronous turn, before the adapter can
-	 * observe anything, so a throw later in the stretch can never lose custody of a
-	 * child that already exists.
-	 *
-	 * The returned handle is NOT the raw PTY: it shares ONE genuine exit receipt
-	 * between the manager and the adapter (late subscribers are replayed), so a
-	 * one-shot exit during wiring can never be missed by one side and seen by the
-	 * other. There is exactly one raw `onExit` subscription and one `kill` path.
-	 */
-	#spawnNativeWindowsClaudeCustodyWrapper(
-		record: ManagedInstance,
-		slot: OwnedNativeWindowsClaudeCustody,
-		launch: WindowsClaudeCustodyWrapperLaunch,
-		statusRun: OwnedNativeStatusRun | undefined,
-	): NativeWindowsClaudeCustodyWrapperHandle {
-		if (slot.wrapperSpawnRequested === true || !this.#nativeWindowsClaudeCustodyArmed(record, slot)) {
-			// Refused BEFORE any spawn, including a REPEAT of the same request: a second
-			// handle could never be owned, and a first factory call that threw may still
-			// have created one. The adapter records this as an uncertain wrapper spawn and
-			// its one stop stays the only owner; there is no direct fallback.
-			throw new Error("session-host: the admitted custody row is not armed for a wrapper spawn");
-		}
-		slot.wrapperSpawnRequested = true;
-		const pty = this.#ptyFactory({
-			file: launch.file,
-			args: [...launch.args],
-			env: { ...slot.env },
-			cwd: slot.cwd,
-			cols: record.cols,
-			rows: record.rows,
-		});
-		// Ownership of the exact handle exists before any subscription or callback.
-		record.pty = pty;
-
-		// ONE receipt source for this exact handle. The manager subscribes first (right
-		// below), then the adapter; a one-shot exit that lands during either call is
-		// recorded and replayed synchronously to every later subscriber.
-		type ExitEvent = { exitCode: number; signal?: number };
-		const listeners = new Set<(event: ExitEvent) => void>();
-		let received: ExitEvent | undefined;
-		let rawSubscribed = false;
-		let rawFailed = false;
-		const deliver = (event: ExitEvent): void => {
-			if (received !== undefined) return;
-			received = event;
-			const current = [...listeners];
-			listeners.clear();
-			for (const listener of current) {
-				try {
-					listener(event);
-				} catch {
-					// A peer observer can never break this exact exit receipt.
-				}
-			}
-		};
-		const handle = {
-			get pid(): number {
-				return pty.pid;
-			},
-			onExit: (listener: (event: ExitEvent) => void): { dispose(): void } => {
-				if (received !== undefined) {
-					listener(received);
-					return { dispose: (): void => undefined };
-				}
-				if (rawFailed) {
-					throw new Error("session-host: the custody wrapper exit surface is unavailable");
-				}
-				listeners.add(listener);
-				if (!rawSubscribed) {
-					// Exactly one raw subscription for the lifetime of this exact handle: it is
-					// never torn down and re-created, so no exit can fall between receipts.
-					rawSubscribed = true;
-					try {
-						pty.onExit((event) => deliver(event));
-					} catch {
-						// No raw receipt exists, so neither observer may claim one. The manager
-						// marks the wiring broken and the adapter refuses the handle as
-						// unobservable; both retain custody rather than pretend closure.
-						rawFailed = true;
-						listeners.delete(listener);
-						throw new Error("session-host: the custody wrapper exit surface is unavailable");
-					}
-				}
-				return { dispose: (): void => { listeners.delete(listener); } };
-			},
-			kill: (): void => {
-				// The facade is the single signal path. Record the force attempt at its exact
-				// handle boundary BEFORE calling the Windows PTY API; a natural exit or a
-				// witnessed settlement never reaches here and is never reported as force.
-				if (received !== undefined) return;
-				record.sigkillSent = true;
-				pty.kill();
-			},
-		} satisfies NativeWindowsClaudeCustodyWrapperHandle;
-
-		// Reader adoption, the manager's own exit listener, and the rest of the
-		// same-turn wiring. The manager's listener is inside the one shared receipt
-		// before the adapter can subscribe, so a synchronous exit is delivered first.
-		this.#adoptOwnedConptyReader(record, pty, statusRun);
-		try {
-			record.exitDisposable = handle.onExit((event) => this.#onPtyExit(record, event));
-		} catch {
-			slot.wiringFailed = true;
-		}
-		try {
-			this.#wireNativeCliPtySurface(record, pty, false);
-		} catch {
-			// The handle is recorded on the row by the wiring's first step and stays this
-			// manager's custody. `wiringFailed` makes every later fence refuse, which
-			// routes the adapter's one stop instead of leaving an unwired child behind.
-			slot.wiringFailed = true;
-		}
-		return handle;
-	}
-
-	/**
-	 * The one admitted-custody launch. The row stays `starting` until the adapter
-	 * positively establishes the child AND this exact slot is still current; only
-	 * then does this run's observation source bind. Every other outcome is a closed
-	 * failure that routes the adapter's single stop: no direct spawn and no fallback
-	 * ever follows admission.
-	 */
-	async #launchNativeCliCustody(
-		record: ManagedInstance,
-		slot: OwnedNativeWindowsClaudeCustody,
-		statusRun: OwnedNativeStatusRun | undefined,
-	): Promise<void> {
-		if (slot.adapter === undefined) {
-			// A valid selection whose factory threw. Both spawn ports were closed for the
-			// entire window that factory could reach them (they require `launchStarted`,
-			// which is set only below), so no supervisor or wrapper can exist. This is a
-			// closed admitted failure, never a decline and never a direct spawn.
-			this.#failNativeWindowsClaudeCustody(record, statusRun);
-			const stopping = this.#stopNativeWindowsClaudeCustody(record) ?? Promise.resolve(true);
-			await this.#awaitNativeWindowsClaudeCustodyOutcome(
-				stopping,
-				DEFAULT_SHUTDOWN_GRACE_MS + DEFAULT_SHUTDOWN_KILL_MS,
-			);
-			return;
-		}
-		// The factory also runs foreign synchronous code. If IT closed admission (or
-		// otherwise invalidated this exact slot), the installed slot takes the one stop
-		// path now and adapter.launch() is never called: canceled admissions run no
-		// injected lifecycle code.
-		if (!this.#nativeWindowsClaudeCustodyCurrent(record, slot)) {
-			this.#failNativeWindowsClaudeCustody(record, statusRun);
-			void this.#stopNativeWindowsClaudeCustody(record)?.catch(() => false);
-			return;
-		}
-		// Arm and start the one launch in this same synchronous stretch. Before this,
-		// both ports refused; after it, they still require the exact current slot.
-		slot.launchStarted = true;
-		const adapter = slot.adapter;
-		const launchPromise: Promise<NativeWindowsClaudeCustodyLaunchResult> = (async () => {
-			try {
-				const result = await adapter.launch();
-				// Pin the POSITIVE receipt the moment it exists, before the manager's
-				// publication race can observe anything. A later stop receipt can never
-				// contradict it by claiming no child, and a witness must name this exact
-				// supervisor.
-				if (result.status === "launched") slot.establishedSupervisorPid = result.supervisorPid;
-				return result;
-			} catch {
-				// The adapter's result is closed-code only; a faulting implementation is
-				// still a closed failed launch, never a fallback.
-				return Object.freeze({ status: "failed" as const, code: "unexpected" as const });
-			} finally {
-				// The launch window is over in either direction: both spawn ports disarm,
-				// so no late or duplicate call can create or replace a handle.
-				slot.launchStarted = false;
-			}
-		})();
-		const window = await this.#awaitNativeWindowsClaudeCustodyLaunch(record, launchPromise);
-		if (window.interrupted) {
-			// Manager shutdown/disposal or a confirmed row Stop ends this publication
-			// wait. The slot, its one stop operation, and any child it owns are kept
-			// exactly as they are; the abandoned launch may settle later but can never
-			// publish (`#nativeWindowsClaudeCustodyCurrent` is already false).
-			this.#failNativeWindowsClaudeCustody(record, statusRun);
-			void this.#stopNativeWindowsClaudeCustody(record)?.catch(() => false);
-			void launchPromise.catch(() => undefined);
-			return;
-		}
-		if (window.result.status === "launched"
-			&& record.pty !== undefined
-			&& this.#nativeWindowsClaudeCustodyCurrent(record, slot)) {
-			if (!record.ptyExited) {
-				if (record.lifecycle === "starting") record.lifecycle = "alive";
-				this.#activateNativeStatusRun(record, statusRun);
-			}
-			this.#safeChanged(record.id);
-			return;
-		}
-		// Closed failure (or a success this row's own fences invalidated: an early PTY
-		// exit, stop, detach, shutdown, or broken same-turn wiring).
-		this.#failNativeWindowsClaudeCustody(record, statusRun);
-		const stopping = this.#stopNativeWindowsClaudeCustody(record);
-		if (stopping !== undefined) {
-			await this.#awaitNativeWindowsClaudeCustodyLaunchStop(record, stopping);
-		}
-	}
-
-	/**
-	 * One admitted custody FAILURE's shared bookkeeping. It never releases the slot:
-	 * only the adapter's own proven stop may do that.
-	 */
-	#failNativeWindowsClaudeCustody(
-		record: ManagedInstance,
-		statusRun: OwnedNativeStatusRun | undefined,
-	): void {
-		this.#retireNativeStatusRun(statusRun);
-		if (record.ptyExited) {
-			// The exact PTY already exited: its own exit handler owns the terminal row and
-			// its staged-file release. Custody remains until proven.
-			return;
-		}
-		if (record.pty !== undefined) {
-			// A wrapper child of this launch exists, so its staged files stay until its own
-			// exit (and any required reader settlement) releases them.
-			record.error = publicInstanceError("ptySetup");
-		} else {
-			// No wrapper was ever published, so no child can read what was staged, and this
-			// native row owns no registration/profile admission to keep.
-			this.#abandonNativeStatusLaunch(record, statusRun);
-			this.#abandonNativeInitialPrompt(record);
-			this.#releaseRegistration(record);
-			this.#releaseProfile(record);
-			record.error = publicInstanceError("launchPreparation");
-		}
-		record.lifecycle = "error";
-		this.#safeChanged(record.id);
-	}
-
-	/**
-	 * Wait for the adapter's one launch result, but let manager shutdown/disposal or a
-	 * confirmed row Stop end this publication wait immediately. Custody itself is not
-	 * dropped: the slot and its single stop keep owning whatever exists.
-	 */
-	async #awaitNativeWindowsClaudeCustodyLaunch(
-		record: ManagedInstance,
-		launchPromise: Promise<NativeWindowsClaudeCustodyLaunchResult>,
-	): Promise<{ readonly interrupted: true } | { readonly interrupted: false; readonly result: NativeWindowsClaudeCustodyLaunchResult }> {
-		const raced = await Promise.race([
-			launchPromise.then((result) => ({ kind: "result" as const, result })),
-			this.#awaitShutdownNotice().then(() => ({ kind: "interrupted" as const })),
-			this.#awaitNativeLaunchCancellation(record).then(() => ({ kind: "interrupted" as const })),
-		]);
-		return raced.kind === "result"
-			? { interrupted: false, result: raced.result }
-			: { interrupted: true };
-	}
-
-	/**
-	 * Bounded observation of the failed launch's single stop, also yielded to manager
-	 * shutdown/disposal and to this row's own confirmed Stop, so a supervisor that
-	 * withholds `close` cannot hold a create past the manager's cancellation.
-	 */
-	async #awaitNativeWindowsClaudeCustodyLaunchStop(record: ManagedInstance, stopping: Promise<boolean>): Promise<void> {
-		let timer: NodeJS.Timeout | undefined;
-		try {
-			await Promise.race([
-				stopping.then(() => undefined, () => undefined),
-				this.#awaitShutdownNotice(),
-				this.#awaitNativeLaunchCancellation(record),
-				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, Math.max(1, DEFAULT_SHUTDOWN_GRACE_MS + DEFAULT_SHUTDOWN_KILL_MS));
-				}),
-			]);
-		} finally {
-			if (timer !== undefined) clearTimeout(timer);
-		}
-	}
-
-	/**
-	 * The ONE manager view of a custody slot's stop. It is single-flight and
-	 * idempotent: every caller — a row Stop, shutdown, disposal, an early PTY exit,
-	 * a failed launch, or a later retry — observes the same operation, and the
-	 * adapter's own stop remains the only signal path for this row.
-	 */
-	#stopNativeWindowsClaudeCustody(record: ManagedInstance): Promise<boolean> | undefined {
-		const slot = record.nativeWindowsClaudeCustody;
-		if (slot === undefined) return undefined;
-		if (slot.stopPromise === undefined) {
-			// Publish the single-flight promise BEFORE aborting: an abort can synchronously
-			// reach caller code that re-enters a stop path, and every one of those calls
-			// must join this operation instead of starting a second.
-			slot.stopPromise = Promise.resolve().then(async (): Promise<boolean> => {
-				// Dispatch the cancellation HERE, after the synchronous wrapper port has
-				// returned its exact handle. Abort listeners run synchronously, so doing
-				// this before publication would let an injected adapter react before it
-				// has received the PTY it must own.
-				try {
-					slot.controller.abort();
-				} catch {
-					// Continue to the adapter's one stop even if abort dispatch fails.
-				}
-				if (slot.adapter === undefined) {
-					// Only a closed construction failure can leave this state: both spawn
-					// ports required `launchStarted`, which was never set, so nothing exists.
-					slot.stopResult = CLOSED_NATIVE_WINDOWS_CLAUDE_CUSTODY_STOP;
-					return await this.#settleNativeWindowsClaudeCustody(record, slot);
-				}
-				let result: NativeWindowsClaudeCustodyStopResult;
-				try {
-					result = await slot.adapter.stop();
-				} catch {
-					// A throwing stop proves nothing: the slot stays retained.
-					return false;
-				}
-				slot.stopResult = result;
-				return await this.#settleNativeWindowsClaudeCustody(record, slot);
-			});
-		}
-		return slot.stopPromise;
-	}
-
-	/**
-	 * Whether this adapter's stop result is a COMPLETE, self-consistent proof that
-	 * this manager may release custody. The status tag alone is never enough: a
-	 * witnessed stop must carry a positive empty-job witness and confirmed closure
-	 * of every spawned handle, `no-child-possible` must be exactly that shape, and
-	 * every claimed spawn must agree with this manager's own spawn facts and exact
-	 * published PTY.
-	 */
-	#nativeWindowsClaudeCustodyStopProven(
-		record: ManagedInstance,
-		slot: OwnedNativeWindowsClaudeCustody,
-		result: NativeWindowsClaudeCustodyStopResult,
-	): boolean {
-		const hasPublishedPty = record.pty !== undefined;
-		// A wrapper can only exist through this manager's port, and that port always
-		// publishes the exact PTY, so the claim AND the manager's own handle must agree.
-		if (result.wrapperSpawned !== hasPublishedPty) return false;
-		// Every manager-owned spawn request must be acknowledged. (A claim beyond a
-		// recorded request is only conservative: it says more exists, never less.)
-		if (slot.wrapperSpawnRequested === true && result.wrapperSpawned !== true) return false;
-		if (slot.supervisorSpawnRequested === true && result.supervisorSpawned !== true) return false;
-		if (result.supervisorSpawned && !result.supervisorClosed) return false;
-		if (result.wrapperSpawned && !result.wrapperExited) return false;
-		if (hasPublishedPty && !record.ptyExited) return false;
-		if (result.status === "witnessed-empty") {
-			const witness = result.witness;
-			if (witness === null
-				|| witness.jobActive !== 0
-				|| witness.jobListed !== 0
-				|| witness.exitCode !== 0
-				|| !Number.isSafeInteger(witness.supervisorPid)
-				|| witness.supervisorPid <= 0
-				|| (slot.establishedSupervisorPid !== undefined
-					&& witness.supervisorPid !== slot.establishedSupervisorPid)) {
-				return false;
-			}
-			return result.childEstablished === true
-				&& result.settleAttempted === true
-				&& result.supervisorSpawned === true
-				&& result.wrapperSpawned === true;
-		}
-		if (result.status === "no-child-possible") {
-			return result.witness === null
-				// An adapter that already reported a POSITIVE launch can never later prove
-				// that no child was possible: the manager remembers that exact receipt.
-				&& slot.establishedSupervisorPid === undefined
-				&& result.childEstablished === false
-				&& result.confirmMayHaveBeenWritten === false
-				&& result.settleAttempted === false;
-		}
-		return false;
-	}
-
-	/**
-	 * Accept a custody slot's ownership as ended ONLY on a complete stop proof, this
-	 * row's exact PTY exit when one was published, and positive settlement of any
-	 * required #666 owned reader. Anything else keeps the slot (and the row) retained;
-	 * a PTY exit alone never releases custody, and no numeric PID is ever used here.
-	 * The terminal `exited` lifecycle is published here — never by the PTY exit while
-	 * custody is still unproven.
-	 */
-	async #settleNativeWindowsClaudeCustody(
-		record: ManagedInstance,
-		slot: OwnedNativeWindowsClaudeCustody,
-	): Promise<boolean> {
-		if (record.nativeWindowsClaudeCustody !== slot) return false;
-		const result = slot.stopResult;
-		if (result === undefined || !this.#nativeWindowsClaudeCustodyStopProven(record, slot, result)) return false;
-		const settlement = record.pty === undefined ? undefined : ownedConptyReaderRecord(record.pty)?.settlement;
-		if (settlement !== undefined) {
-			let confirmed = false;
-			try {
-				confirmed = await settlement.confirmSettlement();
-			} catch {
-				confirmed = false;
-			}
-			if (!confirmed) return false;
-		}
-		if (record.nativeWindowsClaudeCustody !== slot) return false;
-		record.nativeWindowsClaudeCustody = undefined;
-		// Ownership just ended: the exact PTY already exited (required above), so this
-		// is the moment this row may truthfully publish its terminal lifecycle, and
-		// staged private files preserved while custody was unsettled get their one
-		// settlement-based release attempt.
-		if (record.ptyExited && (record.lifecycle === "starting" || record.lifecycle === "alive")) {
-			record.lifecycle = "exited";
-		}
-		this.#releaseNativeStatusArtifacts(record, record.nativeStatusRun);
-		this.#releaseNativeInitialPrompt(record);
-		this.#safeChanged(record.id);
-		return true;
-	}
-
-	/**
-	 * Apply the absolute #666 confirmation deadline for every LIVE custody wrapper
-	 * BEFORE its early custody stop is queued (shutdown or disposal).
-	 *
-	 * The stop's deferred cancellation can synchronously report the wrapper's exit,
-	 * and that exact exit anchors the owned reader's own confirmation deadline. The
-	 * observing stop budget must therefore already be the outer cap, or a reader that
-	 * finishes late could outlive the shutdown/disposal that is waiting on it.
-	 * `limitConfirmationDeadline` is shortening-only, so an already-exited wrapper
-	 * keeps its earlier natural (exit-anchored) deadline and this call can never
-	 * extend one.
-	 */
-	#capLiveNativeCustodyReaderDeadlines(deadlineMs: number): void {
-		for (const record of this.#records.values()) {
-			if (record.nativeWindowsClaudeCustody === undefined) continue;
-			const pty = record.pty;
-			if (pty === undefined || record.ptyExited) continue;
-			ownedConptyReaderRecord(pty)?.settlement.limitConfirmationDeadline(deadlineMs);
-		}
-	}
-
-	/** Bounded observation of one custody stop outcome; a timeout is never proof. */
-	async #awaitNativeWindowsClaudeCustodyOutcome(promise: Promise<boolean>, ms: number): Promise<boolean> {
-		if (!(ms > 0)) return false;
-		let timer: NodeJS.Timeout | undefined;
-		try {
-			return await Promise.race([
-				promise.catch(() => false),
-				new Promise<boolean>((resolve) => {
-					timer = setTimeout(() => resolve(false), Math.max(1, ms));
-				}),
-			]);
-		} finally {
-			if (timer !== undefined) clearTimeout(timer);
-		}
-	}
-
 	/**
 	 * Launch one native CLI row (issue 277 core slice): an ordinary interactive
 	 * provider child running in this row's explicitly selected workspace.
@@ -13417,6 +12603,7 @@ export class InstanceManager {
 		let ownedBackend: OwnedNativeCodexBackendResource | undefined;
 		const namedStartupTitle = options.backend === "codex" ? options.initialRequest?.title : undefined;
 		const preparationError = namedStartupTitle === undefined ? "launchPreparation" : "codexNamedStartup";
+		let daemonRestoreError: NativeClaudeDaemonRestoreError["reason"] | undefined;
 		try {
 			// 1. The selected workspace is the only setup fact this row needs: an
 			// existing absolute directory, canonicalized. No provider configuration,
@@ -13503,6 +12690,9 @@ export class InstanceManager {
 				&& !statusRun.claudeInbox.revoked
 				&& statusRun.bootstrap !== undefined
 				&& (!claudeInboxRequiresMcpLane || nativeMcp !== undefined);
+			const attachSlot = options.backend === "claude" && nativeMcp !== undefined && nativeHook !== undefined
+				&& this.#claudeAttachSlot !== undefined
+				? this.#claudeAttachSlot(record.id) : undefined;
 			const pendingProvider = Promise.resolve().then(() => launch(options.backend, {
 				workspace,
 				env: { ...this.#env },
@@ -13513,6 +12703,8 @@ export class InstanceManager {
 				...(record.nativeResumeConversationId === undefined
 					? {}
 					: { resumeConversationId: record.nativeResumeConversationId }),
+				...(attachSlot === undefined ? {} : { claudeAttachRouting: { stateRoot: sessionHostStateDir(record.agentDir),
+					slotId: attachSlot, ...(record.claudeAttachLaunchId === undefined ? {} : { launchId: record.claudeAttachLaunchId }) } }),
 				...(initialPrompt === undefined ? {} : { initialPrompt }),
 				...(claudeInboxCompatibility ? { claudeInboxCompatibility: true } : {}),
 				...(claudeInboxCompatibility && claudeInboxRequiresMcpLane
@@ -13535,10 +12727,25 @@ export class InstanceManager {
 						// preparation staged becomes this manager's ownership at once, so a late
 						// or discarded descriptor can never strand it. Nothing here waits for an
 						// unresolved provider — shutdown keeps its existing bound.
+						//
+						// #911/#912 Windows: this manager has no supported consumer for a marked
+						// Windows descriptor, so every fulfillment (a late one after a shutdown,
+						// disposal, or cancellation included) is classified FIRST, without running
+						// any of the answer's code and before any of its properties is read: no
+						// lease adoption, validation, spawn, owned backend, or saved-route
+						// association precedes it. Any refusal ends in the refusal path below,
+						// which retires this run's own registrations.
+						const fence = fenceUnsupportedWindowsMarkedDescriptor(descriptor);
+						if (fence.fence === "unauthenticated" || (fence.fence === "opaque" && this.#shutdownPlatform === "win32")) {
+							// A copied, forged, or (on Windows) marker-hiding answer: none of
+							// its lane properties is read or adopted.
+							return { kind: "unsupportedMarked" as const };
+						}
 						this.#adoptNativeHookLease(record, statusRun, descriptor);
 						return { kind: "provided" as const, descriptor };
 					},
-					(error: unknown) => ({ kind: "failed" as const, refusedOwnedProfile: isOwnedCodexProfileRefusal(error) }),
+					(error: unknown) => ({ kind: "failed" as const, refusedOwnedProfile: isOwnedCodexProfileRefusal(error),
+						daemonRestoreError: error instanceof NativeClaudeDaemonRestoreError ? error.reason : undefined }),
 				),
 				this.#awaitShutdownNotice().then(() => ({ kind: "aborted" as const })),
 				this.#awaitNativeLaunchCancellation(record).then(() => ({ kind: "cancelled" as const })),
@@ -13556,7 +12763,12 @@ export class InstanceManager {
 				// or one that won this race by a microtask — creates no backend and no TUI.
 				throw new Error("session-host: the row was stopped before its native CLI child existed");
 			}
+			if (outcome.kind === "unsupportedMarked") {
+				// A fixed, redacted pre-spawn refusal: never an unmarked fallback.
+				throw new Error("session-host: the native CLI launch provider returned an unsupported marked Windows descriptor");
+			}
 			if (outcome.kind !== "provided") {
+				if (outcome.kind === "failed") daemonRestoreError = outcome.daemonRestoreError;
 				// The typed owned-profile refusal is mapped HERE, to one fixed existing row
 				// error and nothing else: the provider's exception object, its message, the
 				// configured profile spelling, its path, and its arguments never reach the row,
@@ -13569,16 +12781,34 @@ export class InstanceManager {
 						: "session-host: the native CLI launch provider did not produce a descriptor");
 			}
 			const descriptor = validatedNativeCliDescriptor(outcome.descriptor, workspace);
+			const claudeRoute = outcome.descriptor.claudeAttachRouting;
+			if (options.backend === "claude" && claudeRoute !== undefined && attachSlot !== undefined) {
+				if (!isNativeConversationId(claudeRoute.conversationId) || !/^[0-9a-f]{32}$/u.test(claudeRoute.launchId)
+					|| (record.nativeResumeConversationId !== undefined && record.nativeResumeConversationId !== claudeRoute.conversationId)
+					|| (claudeRoute.attached && (record.claudeAttachLaunchId !== claudeRoute.launchId || statusRun?.mcpLane?.claudeContinuity === undefined))) {
+					throw new Error("session-host: Claude daemon route does not match the admitted exact conversation");
+				}
+				record.claudeAttachRouting = claudeRoute;
+				if (claudeRoute.ownerConversationId !== undefined) {
+					statusRun?.mcpLane?.claudeContinuity?.logicalIds.set(claudeRoute.conversationId, claudeRoute.ownerConversationId);
+				}
+			}
 			// What the provider made of the bootstrap it was handed, for the OBSERVATION
 			// SOURCE only. The spawn descriptor above is unaffected either way, and the
 			// staged files this fulfillment carried were already adopted above.
-			this.#applyNativeHookOutcome(statusRun, outcome.descriptor);
-			// #736: what the provider made of the review bootstrap it was handed. An
-			// explicit refusal (or a descriptor silent about a lane this manager armed)
-			// drops ONLY this run's review lane; the status run, the MCP lane, the inbox,
-			// and the spawn descriptor above are all untouched either way.
-			this.#applyNativeReviewOutcome(record, statusRun, outcome.descriptor);
-			this.#applyNativeMcpOutcome(statusRun, outcome.descriptor);
+			if (record.claudeAttachRouting?.attached !== true) {
+				this.#applyNativeHookOutcome(statusRun, outcome.descriptor);
+				// #736: an explicit refusal or an absent outcome drops only the review lane.
+				this.#applyNativeReviewOutcome(record, statusRun, outcome.descriptor);
+				this.#applyNativeMcpOutcome(statusRun, outcome.descriptor);
+			} else if (statusRun !== undefined) {
+				// The exact existing job still owns its original configuration; the
+				// verified route re-arms the same lanes without staging attach argv flags.
+				if (record.claudeAttachRouting.statusLinePrepared === true) statusRun.claudeStatusLinePrepared = true;
+				if (record.claudeAttachRouting.reviewPrepared === true && statusRun.reviewRequested && statusRun.reviewLane !== undefined) {
+					statusRun.reviewLane.claudeEvidencePrepared = true;
+				}
+			}
 			this.#applyClaudeInboxOutcome(statusRun, outcome.descriptor);
 			this.#applyCodexCallbackOutcome(statusRun, outcome.descriptor);
 
@@ -13662,29 +12892,17 @@ export class InstanceManager {
 				const launchTarget = ownedPlan === undefined || ownedConnection === undefined
 					? descriptor
 					: validatedNativeCliDescriptor(ownedPlan.renderTui(ownedConnection), workspace);
-				// #682: the custody composition is consulted HERE — after the
-				// descriptor is validated, before any spawn of either variant — and only for
-				// a row that is eligible on this host's own facts. A decline returns
-				// undefined and the unchanged direct spawn below runs exactly as it always
-				// did; an admitted row has no direct fallback of any kind.
-				const custody = this.#admitNativeWindowsClaudeCustody(
-					record, options.backend, launchTarget, workspace, ownedPlan !== undefined, statusRun, outcome.descriptor,
-				);
-				if (custody !== undefined) {
-					await this.#launchNativeCliCustody(record, custody, statusRun);
-					return;
-				}
-				// #682: on Windows a Claude callback exists only through the custody callback
-				// channel. A row that takes the direct spawn keeps ordinary non-callback tool
-				// access: its inbox slot is revoked, so no sender or Watch can be offered.
-				if (this.#shutdownPlatform === "win32") {
+				// #911/#912: native Windows Claude has ONE callback path, the managed
+				// route this launch's provider published (an ordinary ConPTY child whose
+				// authenticated hook announces the exact daemon pipe). Every other Windows
+				// row keeps the ordinary direct spawn with no inbox transport, so its
+				// verified receipt never becomes a sender.
+				const windowsManaged = this.#shutdownPlatform === "win32" && record.claudeAttachRouting?.windowsManaged === true;
+				if (this.#shutdownPlatform === "win32" && !windowsManaged) {
 					this.#revokeClaudeInbox(statusRun?.claudeInbox);
 				}
-				// #682: the injected selection runs synchronously but is foreign code, so it
-				// can reenter this manager (for example a decline that calls shutdown()). The
-				// pre-spawn fence is therefore re-proved HERE, after that callback and
-				// immediately before either variant can spawn; a shutdown/disposal or closed
-				// admission discovered now still creates nothing.
+				// The pre-spawn fence is re-proved immediately before the spawn; a
+				// shutdown/disposal or closed admission discovered now creates nothing.
 				if (namedStartupTitle !== undefined && (ownedBackend === undefined || ownedBackend.retired
 					|| ownedBackend.settled || record.nativeCodexBackend !== ownedBackend || ownedCodexBackendKnownEnded(ownedBackend))) {
 					throw new Error("session-host: the owned Codex backend closed before named TUI spawn");
@@ -13702,12 +12920,7 @@ export class InstanceManager {
 					file: launchTarget.file,
 					args: launchTarget.args,
 					...(launchTarget.commandLine === undefined ? {} : { commandLine: launchTarget.commandLine }),
-					// #682: a direct Windows Claude spawn never forwards an inherited case
-					// spelling of the reserved callback marker (only the admitted custody
-					// callback path issues one).
-					env: this.#shutdownPlatform === "win32" && options.backend === "claude"
-						? withoutWindowsClaudeHookMarker(nativeCliChildEnv(launchTarget.env))
-						: nativeCliChildEnv(launchTarget.env),
+					env: nativeCliChildEnv(launchTarget.env),
 					cwd: launchTarget.cwd,
 					cols: record.cols,
 					rows: record.rows,
@@ -13720,25 +12933,6 @@ export class InstanceManager {
 				// backend created by it gets its exact owned termination requested now, and its
 				// record stays until that backend's own settlement proves it gone.
 				this.#retireOwnedCodexBackend(ownedBackend);
-				// #682: an admitted custody row never takes the DIRECT failure path below.
-				// Its slot stop is the only owner of the supervisor/wrapper pair, so an
-				// unexpected fault here still routes that one stop and retains any custody it
-				// could not prove closed — it never starts a second signal path or releases
-				// staged files as though no child could exist.
-				if (record.nativeWindowsClaudeCustody !== undefined) {
-					this.#retireNativeStatusRun(statusRun);
-					if (!record.ptyExited) {
-						if (record.pty === undefined) {
-							this.#releaseRegistration(record);
-							this.#releaseProfile(record);
-						}
-						record.error = publicInstanceError(record.pty === undefined ? "launchPreparation" : "ptySetup");
-						record.lifecycle = "error";
-					}
-					this.#safeChanged(record.id);
-					void this.#stopNativeWindowsClaudeCustody(record)?.catch(() => false);
-					return;
-				}
 				if (pty) {
 					// A child of this launch exists, so its staged files stay: the owned stop
 					// below reaches the real exit, and that exit is what releases them.
@@ -13794,6 +12988,10 @@ export class InstanceManager {
 			// to the exact live handle and incarnation now, in the same synchronous stretch
 			// as the spawn, so no observation can ever land on a row this run is not it.
 			this.#activateNativeStatusRun(record, statusRun, ownedBackend);
+			const hostedClaude = record.claudeAttachRouting;
+			if (statusRun !== undefined && hostedClaude?.attached === true && statusRun.activated && !statusRun.retired) {
+				this.#activateNativeClaudeAttachment(record, statusRun, hostedClaude);
+			}
 			if (this.#records.get(record.id) === record) {
 				this.#safeChanged(record.id);
 			}
@@ -13811,6 +13009,7 @@ export class InstanceManager {
 			this.#retireOwnedCodexBackend(ownedBackend);
 			this.#abandonNativeStatusLaunch(record, statusRun);
 			this.#abandonNativeInitialPrompt(record);
+			record.claudeRestoreProblem = daemonRestoreError;
 			record.error = publicInstanceError(preparationError);
 			record.lifecycle = "error";
 			this.#releaseRegistration(record);
@@ -13822,6 +13021,75 @@ export class InstanceManager {
 			// those rows are answered by the process truth they actually hold.
 			record.nativeCliLaunchPending = false;
 		}
+	}
+
+	#activateNativeClaudeAttachment(record: ManagedInstance, run: OwnedNativeStatusRun, route: NativeClaudeHostedRoute): void {
+		const lane = run.mcpLane;
+		const state = lane?.claudeContinuity;
+		if (lane === undefined || state === undefined || !run.activated || run.retired) return;
+		// The exact inventoried daemon job and its authenticated persisted route
+		// supply the restore boundary; attaching does not fire a fresh Claude hook.
+		this.#routeNativeHookEvent(record, run, {
+			backend: "claude", hook_event_name: "SessionStart", source: "resume", session_id: route.conversationId,
+			cwd: record.workspace, transcript_path: route.transcriptPath, relayStartedAtMs: nativeMcpClearNow(),
+		});
+		if (route.inbox !== undefined && run.claudeInbox !== undefined) {
+			const candidate = selectClaudeInboxAnnouncement("claude", {
+				hook_event_name: "SessionStart", session_id: route.conversationId,
+			}, { [CLAUDE_INBOX_SOCKET_ENV]: route.inbox.socketPath, [CLAUDE_INBOX_TOKEN_ENV]: route.inbox.hookToken });
+			if (candidate !== undefined) this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, candidate);
+		}
+		if (route.windowsManaged === true && route.windowsDaemonInbox?.sessionId === route.conversationId && run.claudeInbox !== undefined) {
+			// The selected live job and protected rearmed slot agree on this exact
+			// session; use its previously authenticated candidate without republishing it.
+			const inbox = route.windowsDaemonInbox;
+			const candidate = selectWindowsClaudeDaemonInboxAnnouncement("claude", {
+				hook_event_name: "SessionStart", session_id: inbox.sessionId,
+			}, { [CLAUDE_INBOX_SOCKET_ENV]: inbox.endpoint, [CLAUDE_INBOX_TOKEN_ENV]: inbox.hookToken }, this.#shutdownPlatform);
+			if (candidate !== undefined) this.#acceptWindowsClaudeDaemonInbox(record, run, run.claudeInbox, candidate, false);
+		}
+		this.#observeNativeClaudeDaemon(record, run, route);
+	}
+
+	#observeNativeClaudeDaemon(record: ManagedInstance, run: OwnedNativeStatusRun, route: NativeClaudeHostedRoute): void {
+		const lane = run.mcpLane;
+		const state = lane?.claudeContinuity;
+		if (lane === undefined || state === undefined || state.monitoringDaemon || !run.activated || run.retired) return;
+		state.monitoringDaemon = true;
+		void observeClaudeAttachmentStatus({
+			signal: lane.controller.signal,
+			read: async (signal) => {
+				const id = state.providerId;
+				if (id === undefined || state.end !== undefined || !this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
+					return { state: "unavailable" };
+				}
+				if (route.attached && this.#nativeMcpLiveConnection(lane) === undefined) return { state: "unavailable" };
+				const next = await route.refresh(id, signal);
+				if (route.attached && (signal.aborted || this.#nativeMcpLiveConnection(lane) === undefined)) {
+					return { state: "unavailable" };
+				}
+				return { state: state.providerId === id && state.end === undefined ? next ?? "unavailable" : "unavailable" };
+			},
+			onStatus: (status) => {
+				if (!this.#nativeMcpLaneRunFencesHold(record, run, lane)) return;
+				const previous = record.claudeDaemonForeground;
+				record.claudeDaemonForeground = status;
+				if (route.attached && status.busy !== null && record.claudeAttachMcpProved !== true) {
+					record.claudeAttachMcpProved = true;
+					const delegate = this.#nativeMcpLane?.delegate;
+					const restore = delegate?.restoreAttachedClaude;
+					if (restore !== undefined) {
+						void this.#dispatchNativeMcpLane(record, run, lane, lane.controller.signal,
+							(context) => restore.call(delegate, context), undefined, true).catch(() => undefined);
+					}
+				}
+				if (record.busy === null || record.busy === previous?.busy || (route.attached && status.busy !== null)) record.busy = status.busy;
+				if (record.pendingInput === null || record.pendingInput === previous?.pendingInput || (route.attached && status.pendingInput !== null)) {
+					record.pendingInput = status.pendingInput;
+				}
+				this.#safeChanged(record.id);
+			},
+		}).catch(() => undefined);
 	}
 
 	/**
@@ -14233,13 +13501,7 @@ export class InstanceManager {
 			record.exitCode = event.exitCode;
 		}
 		if (record.lifecycle === "starting" || record.lifecycle === "alive") {
-			// #682: an admitted custody row does NOT publish a terminal lifecycle on its
-			// PTY exit alone. Existing consumers read `exited` as positive stop evidence
-			// (removal routing, `stopped-retained` reports), so the row keeps its
-			// non-exited lifecycle until the slot's own proof also confirms custody closed.
-			if (record.nativeWindowsClaudeCustody === undefined) {
-				record.lifecycle = "exited";
-			}
+			record.lifecycle = "exited";
 		}
 		// A known exit is the only condition (besides a failed spawn before
 		// any child exists) under which the admission — and the saved-session
@@ -14256,21 +13518,6 @@ export class InstanceManager {
 		this.#releaseNativeInitialPrompt(record);
 		record.savedReservation = undefined;
 		this.#resolveExitWaiters(record);
-		// #682: an exiting PTY never releases an admitted custody slot by itself. This
-		// exact handle's exit is one receipt; the row's custody ends only when the
-		// adapter's one stop proves closure (and any required #666 reader settled). The
-		// stop is requested here idempotently, and a stop that already proved closure
-		// before this exit was observed gets its one settlement retry now.
-		const custodySlot = record.nativeWindowsClaudeCustody;
-		if (custodySlot !== undefined) {
-			const stopping = this.#stopNativeWindowsClaudeCustody(record);
-			if (stopping !== undefined) {
-				void stopping.catch(() => false);
-				if (custodySlot.stopResult !== undefined) {
-					void this.#settleNativeWindowsClaudeCustody(record, custodySlot).catch(() => false);
-				}
-			}
-		}
 		this.#safeChanged(record.id);
 		// Flush the queued child bytes so the retained last frame is the
 		// complete final one before the row freezes.
@@ -14652,28 +13899,13 @@ export class InstanceManager {
 	 */
 	#gracefulStop(record: ManagedInstance, graceMs: number, killMs: number, alreadyRequested = false): Promise<boolean> {
 		const pty = record.pty;
-		// #682: the row's ONE custody stop starts here, synchronously, so every ladder
-		// below observes the same single operation and no second signal path exists.
-		const custodyStop = this.#stopNativeWindowsClaudeCustody(record);
 		const hasPty = pty !== undefined && !record.ptyExited;
 		const backend = record.nativeCodexBackend;
 		const hasBackend = backend !== undefined && !backend.settled;
-		if (!hasPty && !hasBackend && custodyStop === undefined) {
+		if (!hasPty && !hasBackend) {
 			return Promise.resolve(true);
 		}
 		if (record.stopPromise) {
-			if (custodyStop !== undefined) {
-				// This caller found an existing ladder (typically an operator Stop with the
-				// default ten-second budget). It must not inherit that caller's timeout: it
-				// observes the SAME single custody stop, under its own shorter budget. The
-				// proof already requires the exact wrapper exit and reader settlement, so a
-				// shorter observer simply stops waiting sooner.
-				const deadline = Date.now() + graceMs + killMs;
-				if (hasPty && pty !== undefined) {
-					ownedConptyReaderRecord(pty)?.settlement.limitConfirmationDeadline(deadline);
-				}
-				return this.#awaitNativeWindowsClaudeCustodyOutcome(custodyStop, deadline - Date.now());
-			}
 			return record.stopPromise;
 		}
 		if (hasPty && pty !== undefined) {
@@ -14697,10 +13929,6 @@ export class InstanceManager {
 		// That request then gets its own settlement window INSIDE this same stop budget,
 		// observed in parallel with the PTY ladder below so it never lengthens the stop.
 		const backendSettled = this.#awaitOwnedCodexBackendSettled(backend, graceMs + killMs);
-		// ONE deadline for the whole custody side of this ladder: the wrapper exit, the
-		// adapter's proof, and its #666 reader confirmation are all observed inside the
-		// same stop budget, with no fresh wait afterwards.
-		const custodyDeadlineMs = custodyStop === undefined ? undefined : Date.now() + graceMs + killMs;
 		const stopPromise = this.#runOwnedStop(
 			record,
 			hasPty ? pty : undefined,
@@ -14708,8 +13936,6 @@ export class InstanceManager {
 			killMs,
 			alreadyRequested,
 			backendSettled,
-			custodyStop,
-			custodyDeadlineMs,
 		);
 		record.stopPromise = stopPromise;
 		return stopPromise;
@@ -14728,8 +13954,6 @@ export class InstanceManager {
 		killMs: number,
 		alreadyRequested: boolean,
 		backendSettled: Promise<boolean>,
-		custodyStop: Promise<boolean> | undefined,
-		custodyDeadlineMs: number | undefined,
 	): Promise<boolean> {
 		const ptySettled = pty === undefined
 			? true
@@ -14739,21 +13963,8 @@ export class InstanceManager {
 				graceMs,
 				killMs,
 				alreadyRequested,
-				custodyStop !== undefined,
-				custodyDeadlineMs,
 			);
-		// The custody proof is the adapter's own, never this PTY's exit. It was started
-		// alongside the PTY ladder and is observed against the SAME deadline, so a slow
-		// or withheld supervisor cannot extend this stop; an outcome that does not
-		// arrive in time is reported unconfirmed while the slot stays retained for its
-		// own later proof.
-		const custodySettled = custodyStop === undefined
-			? true
-			: await this.#awaitNativeWindowsClaudeCustodyOutcome(
-				custodyStop,
-				custodyDeadlineMs === undefined ? graceMs + killMs : custodyDeadlineMs - Date.now(),
-			);
-		return ptySettled && await backendSettled && custodySettled;
+		return ptySettled && await backendSettled;
 	}
 
 	/**
@@ -14792,21 +14003,7 @@ export class InstanceManager {
 		graceMs: number,
 		killMs: number,
 		alreadyRequested = false,
-		custody = false,
-		custodyDeadlineMs?: number,
 	): Promise<boolean> {
-		if (custody) {
-			// An admitted custody row has exactly ONE signal path: the adapter stop that
-			// #gracefulStop already requested. Nothing here may call pty.kill() (in any
-			// form) or treat this handle as if it were the target: this is only a bounded
-			// wait for the wrapper's own exit receipt, whose settlement is decided by the
-			// adapter's proof (and the required #666 reader confirmation) in the caller.
-			const remaining = custodyDeadlineMs === undefined
-				? graceMs + killMs
-				: Math.max(0, custodyDeadlineMs - Date.now());
-			const wrapperExit = remaining <= 0 ? record.ptyExited : await this.#waitForExit(record, remaining);
-			return wrapperExit || record.ptyExited;
-		}
 		// Register the actual-exit waiter before making any public request: a
 		// synchronous PTY exit inside shutdown() must win over its acknowledgement.
 		const graceExit = this.#waitForExit(record, graceMs);
@@ -14900,8 +14097,7 @@ export class InstanceManager {
 	async #stopOwnedProcesses(graceMs: number, killMs: number): Promise<ShutdownResult> {
 		const ownsWork = (record: ManagedInstance): boolean =>
 			(record.pty !== undefined && !record.ptyExited)
-			|| ownsUnsettledCodexBackend(record)
-			|| ownsUnsettledNativeWindowsClaudeCustody(record);
+			|| ownsUnsettledCodexBackend(record);
 		const targets = [...this.#records.values()].filter(ownsWork);
 		const outcomes = await Promise.all(targets.map(async (record) => {
 			await this.#gracefulStop(record, graceMs, killMs);

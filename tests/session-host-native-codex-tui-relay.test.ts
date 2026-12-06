@@ -28,6 +28,7 @@ import net from "node:net";
 import test from "node:test";
 import type { OwnedCodexBackendReady, OwnedCodexTuiConnection } from "../src/session-host/native-codex-backend";
 import {
+  NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS,
   NativeCodexTuiRelayError,
   readNativeCodexBackendUserAgentVersion,
   startNativeCodexTuiRelay,
@@ -170,6 +171,8 @@ interface UpstreamOptions {
   readonly extraAfterResponse?: Buffer;
   /** Delay the handshake response so client traffic arrives pre-upgrade. */
   readonly respondDelayMs?: number;
+  /** Keep the backend's writable side open after the relay's EOF (no automatic FIN). */
+  readonly allowHalfOpen?: boolean;
 }
 
 class FakeUpstream {
@@ -181,7 +184,7 @@ class FakeUpstream {
 
   constructor(options: UpstreamOptions = {}) {
     this.#options = options;
-    this.server = net.createServer((socket) => {
+    this.server = net.createServer({ allowHalfOpen: options.allowHalfOpen === true }, (socket) => {
       const connection: UpstreamConnection = { socket, received: Buffer.alloc(0), headBytes: -1, ended: false };
       this.connections.push(connection);
       socket.on("end", () => {
@@ -293,8 +296,8 @@ class FakeTui {
     });
   }
 
-  static async connect(port: number): Promise<FakeTui> {
-    const socket = net.connect({ host: "127.0.0.1", port });
+  static async connect(port: number, allowHalfOpen = false): Promise<FakeTui> {
+    const socket = net.connect({ host: "127.0.0.1", port, allowHalfOpen });
     await once(socket, "connect");
     return new FakeTui(socket);
   }
@@ -875,6 +878,7 @@ test("server approvals are observed with no relay reply until the TUI answers", 
     tui.write(jsonFrame({ id: "n-currentTime/read", result: { epochMilliseconds: 1 } }, { maskKey: Buffer.from([6, 6, 6, 6]) }));
     await sleep(40);
     assert.equal(eventsOfKind(harness.events, "input-response").length, 2, "non-input replies are never correlated");
+    assert.equal(eventsOfKind(harness.events, "input-uncertain").length, 0, "#911: a matched non-input reply is harmless");
     assertNoSentinels(JSON.stringify(harness.events));
     tui.destroy();
   } finally {
@@ -1617,11 +1621,58 @@ test("an orderly backend EOF with a stalled TUI forwards the whole queued tail",
     );
     await until(() => closedGeneration(harness.events) !== undefined, "generation closed after the drain");
     assert.deepEqual(closedGeneration(harness.events), { reason: "backend-closed" });
+    // Control: an orderly drain delivered everything it forwarded.
+    assert.equal(Object.hasOwn(eventsOfKind(harness.events, "generation-closed")[0]!, "forwardingIncomplete"), false);
     await until(() => harness.lease.status().openSockets === 0, "every relay socket closed");
     assert.equal(harness.lease.status().openSockets, 0);
     tui.destroy();
   } finally {
     await harness.teardown();
+  }
+});
+
+test("a reset while a forwarded write is still buffered marks the close forwarding-incomplete; an orderly drain and a fully flushed reset do not", async () => {
+  const closeEvent = (events: readonly NativeCodexTuiRelayMetadataEvent[]) => eventsOfKind(events, "generation-closed")[0];
+
+  // Stalled TUI: the backend's bytes are scanned and handed to write(), but
+  // still buffered when the TUI resets.
+  const stalled = await startHarness();
+  try {
+    const { tui } = await connectTui(stalled, 0);
+    const connection = await stalled.upstream.waitForConnection(0);
+    // The relay's teardown with unread backend bytes resets the fake backend.
+    connection.socket.on("error", () => undefined);
+    tui.socket.on("error", () => undefined);
+    tui.socket.pause();
+    connection.socket.write(queuedTailPayload());
+    await sleep(120);
+    tui.socket.resetAndDestroy();
+    await until(() => closeEvent(stalled.events) !== undefined, "generation closed after the reset");
+    const closed = closeEvent(stalled.events);
+    assert.ok(closed?.kind === "generation-closed");
+    assert.equal(closed.forwardingIncomplete, true, "an undrained write may never arrive");
+    assert.equal(Object.hasOwn(closed, "clientMetadataComplete"), false);
+  } finally {
+    await stalled.teardown();
+  }
+
+  // Control: a fully flushed reset.
+  const flushed = await startHarness();
+  try {
+    const { tui } = await connectTui(flushed, 0);
+    const connection = await flushed.upstream.waitForConnection(0);
+    connection.socket.on("error", () => undefined);
+    tui.socket.on("error", () => undefined);
+    const before = tui.received.length;
+    const bytes = Buffer.from("small, fully delivered", "utf8");
+    connection.socket.write(bytes);
+    await tui.waitForReceived(before + bytes.length);
+    await sleep(60);
+    tui.socket.resetAndDestroy();
+    await until(() => closeEvent(flushed.events) !== undefined, "generation closed after the reset");
+    assert.equal(Object.hasOwn(closeEvent(flushed.events)!, "forwardingIncomplete"), false);
+  } finally {
+    await flushed.teardown();
   }
 });
 
@@ -2062,8 +2113,9 @@ test("a work target carries its request frame's position, so a delayed reply ord
     const ordinaryB = seqOf("ordinary-input", 0);
     const stop = seqOf("turn-interrupt-request");
     assert.equal(typeof targetB.requestAfterSequence, "number");
-    // B's request precedes its own ordinary-input projection, its live start, and the stop.
-    assert.ok((targetB.requestAfterSequence ?? Number.POSITIVE_INFINITY) < ordinaryB);
+    // B's request order includes its own ordinary-input projection, but no later
+    // frame: its live start and the stop are both ordered after it.
+    assert.equal(targetB.requestAfterSequence, ordinaryB);
     assert.ok((targetB.requestAfterSequence ?? Number.POSITIVE_INFINITY) < seqOf("turn-started"));
     assert.ok((targetB.requestAfterSequence ?? Number.POSITIVE_INFINITY) < stop, "a delayed reply orders before the stop");
     assert.ok(targetB.sequence > stop, "even though the reply itself arrived after it");
@@ -2110,6 +2162,8 @@ test("the backend's own reply to the genuine initialize projects only its stable
     assert.deepEqual({ ...backend }, {
       kind: "backend-initialize",
       backendVersion: "0.171.0",
+      // A clean, prelude-free genuine initialize with a well-formed success.
+      correlated: true,
       connectionId: initialize?.connectionId,
       sequence: (initialize?.sequence ?? 0) + 1,
     });
@@ -2647,5 +2701,852 @@ test("#682 ordering: the genuine initialize reply is ingested by the root facts 
   } finally {
     net.Socket.prototype.write = originalWrite;
     await harness.teardown();
+  }
+});
+
+test("an exact resume projects its closed status, and only the TUI's own list from that resume's cursor names the anchor turn", async () => {
+  const harness = await startHarness();
+  try {
+    const { tui } = await connectTui(harness, 0);
+    let mask = 10;
+    const request = async (message: Record<string, unknown>): Promise<void> => {
+      mask += 1;
+      await tuiRequest(tui, harness.upstream, jsonFrame(message, { maskKey: Buffer.from([mask, 2, 3, 4]) }));
+    };
+    const respond = (message: Record<string, unknown>): void => {
+      harness.upstream.send(jsonFrame(message));
+    };
+    const thread = "019a0000-0000-7000-8000-0000000000aa";
+    // The 0.171 reconnect shape observed on a real host: an `excludeTurns`
+    // resume, then the TUI's own desc page from the resume's backwards cursor.
+    const cursor = `{"requestedThreadId":"${thread}","rolloutOrdinal":2,"includeAnchor":true,"scope":{"kind":"turns"}}`;
+    await request({ id: "init", method: "initialize", params: { clientInfo: { name: "codex-tui" }, capabilities: { requiredHumanApproval: true } } });
+    await request({ id: 5, method: "thread/resume", params: { threadId: thread, excludeTurns: true, initialTurnsPage: null } });
+    respond({ id: 5, result: { thread: { id: thread, ephemeral: false, status: { type: "idle" }, turns: [] }, turnsBackwardsCursor: cursor } });
+    await until(() => eventsOfKind(harness.events, "thread-candidate").length === 1, "resume candidate");
+    // Lists that are not that exact anchored read project nothing.
+    await request({ id: "asc", method: "thread/turns/list", params: { threadId: thread, limit: 5, sortDirection: "asc", cursor } });
+    respond({ id: "asc", result: { data: [{ id: "turn-asc", status: "completed", items: [] }] } });
+    await request({ id: "temporary-structured-1", method: "thread/turns/list", params: { threadId: thread, sortDirection: "desc", cursor } });
+    respond({ id: "temporary-structured-1", result: { data: [{ id: "turn-helper", status: "completed", items: [] }] } });
+    await request({ id: "other-cursor", method: "thread/turns/list", params: { threadId: thread, sortDirection: "desc", cursor: `${cursor} ` } });
+    respond({ id: "other-cursor", result: { data: [{ id: "turn-other", status: "completed", items: [] }] } });
+    // The anchored read: its FIRST turn only, id and closed status only.
+    await request({ id: 6, method: "thread/turns/list", params: { threadId: thread, limit: 5, sortDirection: "desc", cursor, itemsView: "notLoaded" } });
+    respond({ id: 6, result: { data: [
+      { id: "turn-newest", status: "completed", items: [], itemsView: "notLoaded", error: { message: ERROR_MESSAGE_SENTINEL } },
+      { id: "turn-older", status: "interrupted", items: [] },
+    ], nextCursor: null } });
+    await until(() => eventsOfKind(harness.events, "resume-anchor-turn").length === 1, "anchor turn");
+    // The anchor was consumed: the same request again names nothing.
+    await request({ id: 7, method: "thread/turns/list", params: { threadId: thread, limit: 5, sortDirection: "desc", cursor } });
+    respond({ id: 7, result: { data: [{ id: "turn-again", status: "completed", items: [] }] } });
+    // A resume of another thread, or one without a cursor, anchors nothing.
+    await request({ id: 8, method: "thread/resume", params: { threadId: "019a-asked" } });
+    respond({ id: 8, result: { thread: { id: "019a-other", status: { type: "active", activeFlags: [] } }, turnsBackwardsCursor: cursor } });
+    await request({ id: 9, method: "thread/turns/list", params: { threadId: "019a-other", sortDirection: "desc", cursor } });
+    respond({ id: 9, result: { data: [{ id: "turn-mismatch", status: "completed", items: [] }] } });
+    await request({ id: 10, method: "thread/resume", params: { threadId: thread } });
+    respond({ id: 10, result: { thread: { id: thread, status: { type: "mystery" } } } });
+    await request({ id: 11, method: "thread/turns/list", params: { threadId: thread, sortDirection: "desc", cursor } });
+    respond({ id: 11, result: { data: [{ id: "turn-stale-cursor", status: "completed", items: [] }] } });
+    await until(() => eventsOfKind(harness.events, "thread-candidate").length === 3, "three candidates");
+    await sleep(40);
+
+    const strip = (event: NativeCodexTuiRelayMetadataEvent) => {
+      const { connectionId: _connection, sequence: _sequence, ...rest } = event;
+      return rest;
+    };
+    assert.deepEqual(eventsOfKind(harness.events, "resume-anchor-turn").map(strip), [
+      { kind: "resume-anchor-turn", threadId: thread, turnId: "turn-newest", status: "completed" },
+    ]);
+    assert.deepEqual(eventsOfKind(harness.events, "thread-candidate").map((event) =>
+      event.kind === "thread-candidate" ? [event.threadId, event.threadStatus] : null), [
+      [thread, "idle"],
+      ["019a-other", "active"],
+      [thread, undefined],
+    ]);
+    const serialized = JSON.stringify(harness.events);
+    assertNoSentinels(serialized);
+    assert.equal(serialized.includes("rolloutOrdinal"), false, "the cursor itself never crosses the projection");
+    tui.destroy();
+  } finally {
+    await harness.teardown();
+  }
+});
+
+test("a live thread/status/changed projects the thread and closed status type only; an unreadable status projects none", async () => {
+  const harness = await startHarness();
+  try {
+    const { tui } = await connectTui(harness, 0);
+    await tuiRequest(tui, harness.upstream, jsonFrame(
+      { id: "init", method: "initialize", params: { clientInfo: { name: "codex-tui" }, capabilities: { requiredHumanApproval: true } } },
+      { maskKey: Buffer.from([9, 8, 7, 6]) },
+    ));
+    const notify = (params: unknown): void => {
+      harness.upstream.send(jsonFrame({ method: "thread/status/changed", params }));
+    };
+    notify({ threadId: "019a-root", status: { type: "active", activeFlags: ["waitingOnUserInput"] } });
+    notify({ threadId: "019a-root", status: { type: "idle" } });
+    notify({ threadId: "019a-root", status: { type: "mystery" } });
+    notify({ status: { type: "active", activeFlags: [] } });
+    notify({ threadId: "019a-root", status: { type: "systemError", message: ERROR_MESSAGE_SENTINEL } });
+    await until(() => eventsOfKind(harness.events, "thread-status").length === 5, "five status projections");
+    const strip = (event: NativeCodexTuiRelayMetadataEvent) => {
+      const { connectionId: _connection, sequence: _sequence, ...rest } = event;
+      return rest;
+    };
+    assert.deepEqual(eventsOfKind(harness.events, "thread-status").map(strip), [
+      { kind: "thread-status", threadId: "019a-root", status: "active" },
+      { kind: "thread-status", threadId: "019a-root", status: "idle" },
+      { kind: "thread-status", threadId: "019a-root" },
+      { kind: "thread-status", status: "active" },
+      { kind: "thread-status", threadId: "019a-root", status: "systemError" },
+    ]);
+    assertNoSentinels(JSON.stringify(harness.events));
+    tui.destroy();
+  } finally {
+    await harness.teardown();
+  }
+});
+
+test("only the item-free resume and notLoaded page shape can name the resume anchor turn", async () => {
+  const thread = "019a0000-0000-7000-8000-0000000000bb";
+  const cursor = `{"requestedThreadId":"${thread}","rolloutOrdinal":3}`;
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly resumeTurns: unknown;
+    readonly itemsView: unknown;
+    readonly items: readonly unknown[];
+    readonly older?: unknown;
+    /** An older-cursor list is left outstanding and its id reused by the anchored list. */
+    readonly sharedId?: boolean;
+    /** The anchored request's own `jsonrpc` value, when not "2.0". */
+    readonly requestJsonrpc?: string;
+    readonly anchored: boolean;
+  }> = [
+    { name: "item-free shape", resumeTurns: [], itemsView: "notLoaded", items: [], anchored: true },
+    { name: "resume carried turns", resumeTurns: [{ id: "turn-new", status: "completed", items: [] }], itemsView: "notLoaded", items: [], anchored: false },
+    { name: "resume turns unreadable", resumeTurns: undefined, itemsView: "notLoaded", items: [], anchored: false },
+    { name: "summary page requested", resumeTurns: [], itemsView: "summary", items: [], anchored: false },
+    { name: "items view omitted", resumeTurns: [], itemsView: undefined, items: [], anchored: false },
+    { name: "first turn carries an item", resumeTurns: [], itemsView: "notLoaded", items: [{ type: "agentMessage", id: "ask-1" }], anchored: false },
+    { name: "older turn carries an item", resumeTurns: [], itemsView: "notLoaded", items: [], older: { id: "turn-old", status: "completed", items: [{ type: "userMessage", id: "u1" }] }, anchored: false },
+    { name: "older turn items unreadable", resumeTurns: [], itemsView: "notLoaded", items: [], older: { id: "turn-old", status: "completed" }, anchored: false },
+    { name: "anchored list reuses an outstanding list id", resumeTurns: [], itemsView: "notLoaded", items: [], sharedId: true, anchored: false },
+    { name: "malformed anchored request", resumeTurns: [], itemsView: "notLoaded", items: [], requestJsonrpc: "1.0", anchored: false },
+  ];
+  for (const entry of cases) {
+    const harness = await startHarness();
+    try {
+      const { tui } = await connectTui(harness, 0);
+      let mask = 30;
+      const request = async (message: Record<string, unknown>): Promise<void> => {
+        mask += 1;
+        await tuiRequest(tui, harness.upstream, jsonFrame(message, { maskKey: Buffer.from([mask, 1, 2, 3]) }));
+      };
+      // The relay scans each backend chunk, projecting synchronously, before it
+      // forwards that chunk unchanged, and it originates nothing toward the TUI.
+      // So the TUI holding every backend byte sent so far proves the relay read
+      // and scanned all of them. A fixed sleep proved neither: when teardown won
+      // that race, the relay closed its backend socket with the final response
+      // still unread, the kernel reset the fake backend (an unhandled
+      // `read ECONNRESET`), and a not-anchored verdict passed without the
+      // response ever being scanned.
+      const forwardedFloor = tui.received.length;
+      let backendBytes = 0;
+      const respond = (message: Record<string, unknown>): void => {
+        const frame = jsonFrame(message);
+        backendBytes += frame.length;
+        harness.upstream.send(frame);
+      };
+      await request({ id: "init", method: "initialize", params: { clientInfo: { name: "codex-tui" }, capabilities: { requiredHumanApproval: true } } });
+      await request({ id: 5, method: "thread/resume", params: { threadId: thread, excludeTurns: true } });
+      respond({ id: 5, result: {
+        thread: { id: thread, status: { type: "idle" }, ...(entry.resumeTurns === undefined ? {} : { turns: entry.resumeTurns }) },
+        turnsBackwardsCursor: cursor,
+      } });
+      await until(() => eventsOfKind(harness.events, "thread-candidate").length === 1, `${entry.name}: resume`);
+      if (entry.sharedId === true) {
+        // An unanchored read from an older cursor, still outstanding.
+        await request({ id: 6, method: "thread/turns/list", params: {
+          threadId: thread, limit: 5, sortDirection: "desc", cursor: "older-cursor", itemsView: "notLoaded",
+        } });
+      }
+      await request({
+        ...(entry.requestJsonrpc === undefined ? {} : { jsonrpc: entry.requestJsonrpc }),
+        id: 6, method: "thread/turns/list", params: {
+          threadId: thread, limit: 5, sortDirection: "desc", cursor, ...(entry.itemsView === undefined ? {} : { itemsView: entry.itemsView }),
+        },
+      });
+      if (entry.sharedId === true) {
+        // The OLDER list's otherwise valid item-free page answers first.
+        respond({ id: 6, result: { data: [
+          { id: "turn-older-page", status: "completed", items: [] },
+        ], nextCursor: "even-older" } });
+      }
+      respond({ id: 6, result: { data: [
+        { id: "turn-newest", status: "completed", items: entry.items },
+        ...(entry.older === undefined ? [] : [entry.older]),
+      ], nextCursor: null } });
+      await tui.waitForReceived(forwardedFloor + backendBytes);
+      if (entry.anchored) await until(() => eventsOfKind(harness.events, "resume-anchor-turn").length === 1, `${entry.name}: anchor`);
+      assert.equal(eventsOfKind(harness.events, "resume-anchor-turn").length, entry.anchored ? 1 : 0, entry.name);
+      tui.destroy();
+    } finally {
+      await harness.teardown();
+    }
+  }
+});
+
+/* ------------------------------------------------- close completeness (#reconnect) */
+
+interface CloseScenarioContext {
+  readonly harness: Harness;
+  readonly tui: FakeTui;
+  readonly upstream: FakeUpstream;
+}
+
+const CLOSE_MASK = Buffer.from([5, 6, 7, 8]);
+
+/** Send one masked client frame and wait for the fake upstream to have it. */
+async function clientSends(ctx: CloseScenarioContext, value: unknown): Promise<void> {
+  await tuiRequest(ctx.tui, ctx.upstream, jsonFrame(value, { maskKey: CLOSE_MASK }));
+}
+
+/** Send one backend frame and wait for the TUI to have it (it was scanned before forwarding). */
+async function backendSends(ctx: CloseScenarioContext, frame: Buffer): Promise<void> {
+  const before = ctx.tui.received.length;
+  ctx.upstream.send(frame);
+  await ctx.tui.waitForReceived(before + frame.length);
+}
+
+/** The genuine initialize, answered. */
+async function genuineAnswered(ctx: CloseScenarioContext): Promise<void> {
+  await clientSends(ctx, GENUINE_INITIALIZE("init-c"));
+  await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: "init-c", result: { userAgent: "codex-tui/0.171.0 (Linux; x86_64)" } }));
+}
+
+async function closeScenario(
+  setup: (ctx: CloseScenarioContext) => Promise<void>,
+  close: (ctx: CloseScenarioContext) => Promise<void> | void,
+  options: { readonly upstreamHalfOpen?: boolean; readonly tuiHalfOpen?: boolean } = {},
+): Promise<NativeCodexTuiRelayMetadataEvent> {
+  const harness = await startHarness({ upstream: { allowHalfOpen: options.upstreamHalfOpen === true } });
+  try {
+    const readiness = await harness.ready();
+    const tui = await FakeTui.connect(readiness.port, options.tuiHalfOpen === true);
+    await tui.handshake();
+    await harness.upstream.waitForConnection(0);
+    const ctx: CloseScenarioContext = { harness, tui, upstream: harness.upstream };
+    await setup(ctx);
+    await close(ctx);
+    await until(() => eventsOfKind(harness.events, "generation-closed").length === 1, "generation closed");
+    tui.destroy();
+    const closed = eventsOfKind(harness.events, "generation-closed")[0];
+    assert.ok(closed?.kind === "generation-closed");
+    return closed;
+  } finally {
+    await harness.teardown();
+  }
+}
+
+const tuiEof = (ctx: CloseScenarioContext): void => {
+  ctx.tui.socket.end();
+};
+
+test("generation-closed attests complete client metadata only for an orderly, fully answered TUI end at a frame boundary", async () => {
+  // A plain orderly TUI EOF after every request in both directions was answered.
+  const plain = await closeScenario(async (ctx) => {
+    await genuineAnswered(ctx);
+    await clientSends(ctx, { jsonrpc: "2.0", id: 2, method: "thread/start", params: {} });
+    await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: 2, result: { thread: { id: "019a-root" } } }));
+    await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: "srv-1", method: "item/tool/requestUserInput", params: {} }));
+    await clientSends(ctx, { jsonrpc: "2.0", id: "srv-1", result: {} });
+    await clientSends(ctx, { jsonrpc: "2.0", method: "initialized" });
+  }, tuiEof);
+  assert.equal(plain.kind === "generation-closed" && plain.clientMetadataComplete, true);
+  assert.deepEqual(Object.keys(plain).sort(), ["clientMetadataComplete", "connectionId", "kind", "reason", "sequence"]);
+
+  // The TUI's own clean WebSocket close: its Close frame first, then the backend
+  // answers with its Close frame and (as RFC 6455 asks of a server) ends TCP first.
+  const clean = await closeScenario(genuineAnswered, async (ctx) => {
+    await tuiRequest(ctx.tui, ctx.upstream, buildFrame(0x08, Buffer.from([0x03, 0xe8]), { maskKey: CLOSE_MASK }));
+    await backendSends(ctx, buildFrame(0x08, Buffer.from([0x03, 0xe8])));
+    ctx.upstream.connections[0]!.socket.end();
+  });
+  assert.equal(clean.kind === "generation-closed" && clean.clientMetadataComplete, true);
+});
+
+test("generation-closed never attests an unanswered request, an error or backend-initiated end, a partial frame, a metadata loss, or a non-genuine stream", async () => {
+  const cases: ReadonlyArray<readonly [string, (ctx: CloseScenarioContext) => Promise<void>, (ctx: CloseScenarioContext) => Promise<void> | void]> = [
+    ["an unanswered client request", async (ctx) => {
+      await genuineAnswered(ctx);
+      await clientSends(ctx, { jsonrpc: "2.0", id: 3, method: "thread/unsubscribe", params: {} });
+    }, tuiEof],
+    ["an unanswered server request", async (ctx) => {
+      await genuineAnswered(ctx);
+      await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: "srv-2", method: "item/commandExecution/requestApproval", params: {} }));
+    }, tuiEof],
+    ["a reused request id", async (ctx) => {
+      await genuineAnswered(ctx);
+      await clientSends(ctx, { jsonrpc: "2.0", id: 4, method: "thread/start", params: {} });
+      await clientSends(ctx, { jsonrpc: "2.0", id: 4, method: "thread/start", params: {} });
+      await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: 4, result: { thread: { id: "019a-root" } } }));
+    }, tuiEof],
+    ["the genuine initialize never answered", async (ctx) => {
+      await clientSends(ctx, GENUINE_INITIALIZE("init-x"));
+    }, tuiEof],
+    ["a TUI reset", genuineAnswered, (ctx) => {
+      ctx.tui.socket.resetAndDestroy();
+    }],
+    ["a TUI Close frame followed by a reset", genuineAnswered, async (ctx) => {
+      await tuiRequest(ctx.tui, ctx.upstream, buildFrame(0x08, Buffer.from([0x03, 0xe8]), { maskKey: CLOSE_MASK }));
+      ctx.tui.socket.resetAndDestroy();
+    }],
+    ["a backend-initiated EOF", genuineAnswered, (ctx) => {
+      ctx.upstream.connections[0]!.socket.end();
+    }],
+    ["a backend Close frame first", genuineAnswered, async (ctx) => {
+      await backendSends(ctx, buildFrame(0x08, Buffer.from([0x03, 0xe9])));
+      await tuiRequest(ctx.tui, ctx.upstream, buildFrame(0x08, Buffer.from([0x03, 0xe9]), { maskKey: CLOSE_MASK }));
+      ctx.tui.socket.end();
+    }],
+    ["a partial client frame at the end", genuineAnswered, async (ctx) => {
+      const frame = jsonFrame({ jsonrpc: "2.0", method: "initialized" }, { maskKey: CLOSE_MASK });
+      await tuiRequest(ctx.tui, ctx.upstream, frame.subarray(0, frame.length - 3));
+      ctx.tui.socket.end();
+    }],
+    ["an unfinished fragmented message", genuineAnswered, async (ctx) => {
+      await tuiRequest(ctx.tui, ctx.upstream, buildFrame(0x01, Buffer.from("{\"jsonrpc\":", "utf8"), { fin: false, maskKey: CLOSE_MASK }));
+      ctx.tui.socket.end();
+    }],
+    ["an unreadable client message", async (ctx) => {
+      await genuineAnswered(ctx);
+      await tuiRequest(ctx.tui, ctx.upstream, buildFrame(0x01, Buffer.from("{not json", "utf8"), { maskKey: CLOSE_MASK }));
+    }, tuiEof],
+    ["a non-genuine stream", async (ctx) => {
+      await clientSends(ctx, { jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "other" } } });
+      await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: 1, result: {} }));
+    }, tuiEof],
+    ["a request before the genuine initialize", async (ctx) => {
+      await clientSends(ctx, { jsonrpc: "2.0", id: 0, method: "thread/list", params: {} });
+      await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: 0, result: {} }));
+      await genuineAnswered(ctx);
+    }, tuiEof],
+  ];
+  for (const [label, setup, close] of cases) {
+    const closed = await closeScenario(setup, close);
+    assert.ok(closed.kind === "generation-closed", label);
+    assert.equal(closed.clientMetadataComplete, undefined, label);
+    assert.equal(Object.hasOwn(closed, "clientMetadataComplete"), false, label);
+  }
+});
+
+test("generation-closed waits briefly for the peer's own orderly EOF: attested when it arrives in time and nothing new is pending, never otherwise", async () => {
+  // The backend keeps its side open after the TUI's EOF, then closes in time.
+  const delayed = await closeScenario(genuineAnswered, async (ctx) => {
+    ctx.tui.socket.end();
+    await sleep(120);
+    ctx.upstream.connections[0]!.socket.end();
+  }, { upstreamHalfOpen: true });
+  assert.equal(delayed.kind === "generation-closed" && delayed.clientMetadataComplete, true);
+
+  // The peer never closes within the bound: early teardown, no attestation.
+  const never = await closeScenario(genuineAnswered, tuiEof, { upstreamHalfOpen: true });
+  assert.equal(Object.hasOwn(never, "clientMetadataComplete"), false);
+
+  // A late terminal after the TUI's side already ended is scanned, but the TUI
+  // never received it: the close is not attested and reports the dropped bytes.
+  let lateTerminalEvents: readonly NativeCodexTuiRelayMetadataEvent[] = [];
+  const lateTerminal = await closeScenario(genuineAnswered, async (ctx) => {
+    ctx.tui.socket.end();
+    await ctx.tui.waitForClose();
+    const before = ctx.harness.events.length;
+    ctx.upstream.send(jsonFrame({ jsonrpc: "2.0", method: "turn/completed", params: {
+      threadId: "019a-root", turn: { id: "019a-turn-late", status: "completed", items: [] },
+    } }));
+    await until(() => eventsOfKind(ctx.harness.events, "turn-terminal").length === 1, "late terminal scanned");
+    lateTerminalEvents = ctx.harness.events.slice(before);
+    ctx.upstream.connections[0]!.socket.end();
+  }, { upstreamHalfOpen: true });
+  assert.equal(lateTerminalEvents.some((event) => event.kind === "turn-terminal"), true, "the late notification was scanned");
+  assert.equal(Object.hasOwn(lateTerminal, "clientMetadataComplete"), false);
+  assert.equal(lateTerminal.kind === "generation-closed" && lateTerminal.forwardingIncomplete, true);
+  assert.equal(Object.hasOwn(delayed, "forwardingIncomplete"), false, "a clean late close dropped nothing");
+
+  // Metadata the peer sends before its own EOF is still read: an unanswered
+  // server request there forbids the attestation.
+  const lateRequest = await closeScenario(genuineAnswered, async (ctx) => {
+    ctx.tui.socket.end();
+    await sleep(60);
+    ctx.upstream.send(jsonFrame({ jsonrpc: "2.0", id: "late", method: "item/tool/requestUserInput", params: {} }));
+    await sleep(60);
+    ctx.upstream.connections[0]!.socket.end();
+  }, { upstreamHalfOpen: true });
+  assert.equal(Object.hasOwn(lateRequest, "clientMetadataComplete"), false);
+});
+
+test("a backend EOF before the TUI's Close frame makes the backend the close initiator: no attestation", async () => {
+  const closed = await closeScenario(genuineAnswered, async (ctx) => {
+    ctx.upstream.connections[0]!.socket.end();
+    await sleep(60);
+    // The TUI's Close frame still reaches the relay (its socket stays half-open).
+    ctx.tui.write(buildFrame(0x08, Buffer.from([0x03, 0xe8]), { maskKey: CLOSE_MASK }));
+    await sleep(60);
+    ctx.tui.socket.end();
+  }, { tuiHalfOpen: true });
+  assert.equal(Object.hasOwn(closed, "clientMetadataComplete"), false);
+});
+
+test("backend-initialize is correlated only for a prelude-free genuine initialize answered with a well-formed success", async () => {
+  const initializeEvent = async (
+    prelude: (ctx: CloseScenarioContext) => Promise<void>,
+    reply: Record<string, unknown>,
+  ): Promise<NativeCodexTuiRelayMetadataEvent | undefined> => {
+    const harness = await startHarness();
+    try {
+      const { tui } = await connectTui(harness, 0);
+      const ctx: CloseScenarioContext = { harness, tui, upstream: harness.upstream };
+      await prelude(ctx);
+      await clientSends(ctx, GENUINE_INITIALIZE("init-k"));
+      await backendSends(ctx, jsonFrame({ jsonrpc: "2.0", id: "init-k", ...reply }));
+      await until(() => eventsOfKind(harness.events, "backend-initialize").length >= 1, "backend initialize");
+      tui.destroy();
+      return eventsOfKind(harness.events, "backend-initialize")[0];
+    } finally {
+      await harness.teardown();
+    }
+  };
+  const success = { result: { userAgent: "codex-tui/0.171.0 (Linux; x86_64)" } };
+  const clean = await initializeEvent(async () => undefined, success);
+  assert.ok(clean?.kind === "backend-initialize");
+  assert.equal(clean.correlated, true);
+  assert.equal(clean.backendVersion, "0.171.0");
+  // A version this host cannot read does not by itself un-correlate the answer.
+  const unversioned = await initializeEvent(async () => undefined, { result: { userAgent: "unreadable" } });
+  assert.ok(unversioned?.kind === "backend-initialize" && unversioned.correlated === true);
+
+  const negatives: ReadonlyArray<readonly [string, (ctx: CloseScenarioContext) => Promise<void>, Record<string, unknown>]> = [
+    ["a prelude notification", async (ctx) => clientSends(ctx, { jsonrpc: "2.0", method: "initialized" }), success],
+    ["a prelude request", async (ctx) => clientSends(ctx, { jsonrpc: "2.0", id: 0, method: "thread/list", params: {} }), success],
+    ["a prelude reply", async (ctx) => clientSends(ctx, { jsonrpc: "2.0", id: "srv-0", result: {} }), success],
+    ["prelude unreadable bytes", async (ctx) => {
+      await tuiRequest(ctx.tui, ctx.upstream, buildFrame(0x01, Buffer.from("{nope", "utf8"), { maskKey: CLOSE_MASK }));
+    }, success],
+    ["an error answer", async () => undefined, { error: { code: -1, message: "no" } }],
+  ];
+  for (const [label, prelude, reply] of negatives) {
+    const event = await initializeEvent(prelude, reply);
+    assert.ok(event?.kind === "backend-initialize", label);
+    assert.equal(Object.hasOwn(event, "correlated"), false, label);
+  }
+});
+
+/**
+ * #911: wait for the relay's receipt that the `index`-th projected reply (0-based)
+ * reached the backend: an `input-responses-forwarded` covering its scan.
+ */
+async function replyForwarded(harness: Harness, index: number): Promise<void> {
+  await until(() => {
+    const reply = eventsOfKind(harness.events, "input-response")[index];
+    return reply !== undefined && eventsOfKind(harness.events, "input-responses-forwarded")
+      .some((event) => event.kind === "input-responses-forwarded" && event.replyThrough >= reply.sequence);
+  }, `reply ${index} forwarded`);
+}
+
+test("#911: through the real relay, an exact-root MCP elicitation fences the binder's callback server input until the genuine TUI's own reply; another thread's approval never does", async () => {
+  const root = "019a-thread-911";
+  const binder = createNativeCodexTuiRootFactsBinder();
+  binder.attestEmptyBackend();
+  // The binder's state as each reply is scanned, before its backend write completes.
+  const atScan: Array<string | undefined> = [];
+  const harness = await startHarness({ onMetadata: (event) => {
+    binder.observe(event);
+    if (event.kind === "input-response") {
+      assert.equal(event.forwardingPending, true, "a scanned reply is never yet forwarded");
+      atScan.push(binder.callbackServerInput()?.serverInput);
+    }
+  } });
+  try {
+    const { tui } = await connectTui(harness, 0);
+    await tuiRequest(tui, harness.upstream, jsonFrame({
+      jsonrpc: "2.0", id: "init-911", method: "initialize",
+      params: { clientInfo: { name: "codex-tui", version: "0.173.0" }, capabilities: { requiredHumanApproval: true } },
+    }, { maskKey: Buffer.from([1, 9, 1, 1]) }));
+    await tuiRequest(tui, harness.upstream, jsonFrame({
+      jsonrpc: "2.0", id: "th-911", method: "thread/start", params: { cwd: CWD_SENTINEL, ephemeral: false },
+    }, { maskKey: Buffer.from([2, 9, 1, 1]) }));
+    harness.upstream.send(jsonFrame({ jsonrpc: "2.0", id: "th-911", result: { thread: { id: root, ephemeral: false } } }));
+    await tuiRequest(tui, harness.upstream, jsonFrame({
+      jsonrpc: "2.0", id: "tu-911", method: "turn/start", params: { threadId: root, input: [{ type: "text", text: PROMPT_SENTINEL }] },
+    }, { maskKey: Buffer.from([3, 9, 1, 1]) }));
+    harness.upstream.send(jsonFrame({ jsonrpc: "2.0", id: "tu-911", result: { turn: { id: "019a-turn-911", status: "inProgress" } } }));
+    await until(() => binder.current().phase === "bound", "bound root");
+    const runId = binder.callbackFacts()?.runId;
+    assert.equal(typeof runId, "string");
+    assert.deepEqual(binder.callbackFacts(), { threadId: root, runId, activity: { state: "busy", turnId: "019a-turn-911" }, userStop: "none" });
+    assert.deepEqual(binder.callbackServerInput(), { threadId: root, runId, serverInput: "none" });
+
+    // Another thread's approval is never the root's.
+    harness.upstream.send(jsonFrame({
+      id: 40, method: "item/commandExecution/requestApproval", params: { threadId: "019a-thread-child", command: ["/bin/sh", "-c", COMMAND_SENTINEL] },
+    }));
+    await until(() => eventsOfKind(harness.events, "input-request").length === 1, "child approval");
+    assert.equal(binder.callbackServerInput()?.serverInput, "none");
+
+    // The exact root asks the operator through an MCP elicitation (the observed shape).
+    harness.upstream.send(jsonFrame({
+      id: 41, method: "mcpServer/elicitation/request",
+      params: { threadId: root, turnId: "019a-turn-911", serverName: "pi-review-gate", message: OPTION_SENTINEL },
+    }));
+    await until(() => eventsOfKind(harness.events, "input-request").length === 2, "root elicitation");
+    assert.deepEqual(binder.callbackServerInput(), { threadId: root, runId, serverInput: "pending" });
+    assert.deepEqual(binder.callbackFacts()?.activity, { state: "busy", turnId: "019a-turn-911" }, "activity stays factual");
+
+    // Answering the child's approval does not answer the root's elicitation.
+    tui.write(jsonFrame({ id: 40, result: { decision: ANSWER_SENTINEL } }, { maskKey: Buffer.from([4, 0, 4, 0]) }));
+    await until(() => eventsOfKind(harness.events, "input-response").length === 1, "child reply");
+    assert.equal(binder.callbackServerInput()?.serverInput, "pending");
+
+    // Only the genuine TUI's own reply to that exact request closes it, and
+    // only once the relay's write of it to the backend completed.
+    tui.write(jsonFrame({ id: 41, result: { action: "accept", content: { answer: ANSWER_SENTINEL } } }, { maskKey: Buffer.from([4, 1, 4, 1]) }));
+    await until(() => eventsOfKind(harness.events, "input-response").length === 2, "root reply");
+    assert.deepEqual(atScan, ["pending", "pending"], "still pending in the scan handler");
+    await replyForwarded(harness, 1);
+    assert.deepEqual(binder.callbackServerInput(), { threadId: root, runId, serverInput: "none" }, "closed on the receipt");
+    assertNoSentinels(JSON.stringify(harness.events));
+    tui.destroy();
+  } finally {
+    await harness.teardown();
+  }
+});
+
+/* ------------------------------------------- #911 operator-input uncertainty */
+
+const ROOT_911 = "019a-thread-911b";
+const TURN_911 = "019a-turn-911b";
+
+/**
+ * A relay harness whose metadata feeds a real root-facts binder, with a TUI
+ * connected and the fresh root bound by its own first turn. Returns the
+ * relay generation id and a reader of the binder's server input state.
+ */
+async function bound911(): Promise<{
+  readonly harness: Harness;
+  readonly tui: FakeTui;
+  readonly binder: ReturnType<typeof createNativeCodexTuiRootFactsBinder>;
+  readonly runId: string;
+  readonly serverInput: () => string | undefined;
+  readonly mask: () => Buffer;
+}> {
+  const binder = createNativeCodexTuiRootFactsBinder();
+  binder.attestEmptyBackend();
+  const harness = await startHarness({ onMetadata: (event) => binder.observe(event) });
+  let next = 20;
+  const mask = (): Buffer => Buffer.from([9, 1, 1, (next += 1) & 0xff]);
+  const { tui } = await connectTui(harness, 0);
+  await tuiRequest(tui, harness.upstream, jsonFrame({
+    jsonrpc: "2.0", id: "init-911b", method: "initialize",
+    params: { clientInfo: { name: "codex-tui", version: "0.173.0" }, capabilities: { requiredHumanApproval: true } },
+  }, { maskKey: mask() }));
+  await tuiRequest(tui, harness.upstream, jsonFrame({
+    jsonrpc: "2.0", id: "th-911b", method: "thread/start", params: { cwd: CWD_SENTINEL, ephemeral: false },
+  }, { maskKey: mask() }));
+  harness.upstream.send(jsonFrame({ jsonrpc: "2.0", id: "th-911b", result: { thread: { id: ROOT_911, ephemeral: false } } }));
+  await tuiRequest(tui, harness.upstream, jsonFrame({
+    jsonrpc: "2.0", id: "tu-911b", method: "turn/start", params: { threadId: ROOT_911, input: [{ type: "text", text: PROMPT_SENTINEL }] },
+  }, { maskKey: mask() }));
+  harness.upstream.send(jsonFrame({ jsonrpc: "2.0", id: "tu-911b", result: { turn: { id: TURN_911, status: "inProgress" } } }));
+  await until(() => binder.current().phase === "bound", "bound root");
+  const runId = binder.callbackFacts()?.runId;
+  assert.equal(typeof runId, "string");
+  assert.equal(binder.callbackServerInput()?.serverInput, "none");
+  return { harness, tui, binder, runId: runId!, serverInput: () => binder.callbackServerInput()?.serverInput, mask };
+}
+
+function uncertainReasons(harness: Harness): string[] {
+  return eventsOfKind(harness.events, "input-uncertain").map((event) => event.kind === "input-uncertain" ? event.reason : "");
+}
+
+test("#911: an exact-root elicitation whose id the relay cannot key is forwarded with payload-free uncertainty that keeps the binder's callback fenced", async () => {
+  const flow = await bound911();
+  try {
+    const overlong = `elicit-${"x".repeat(NATIVE_CODEX_TUI_RELAY_MAX_ID_CHARS)}`;
+    const before = flow.harness.upstream.postHead(0).length;
+    flow.harness.upstream.send(jsonFrame({
+      id: overlong, method: "mcpServer/elicitation/request",
+      params: { threadId: ROOT_911, turnId: TURN_911, serverName: "pi-review-gate", message: OPTION_SENTINEL },
+    }));
+    await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 1, "uncertainty");
+    assert.deepEqual(uncertainReasons(flow.harness), ["request-uncorrelated"]);
+    assert.equal(eventsOfKind(flow.harness.events, "input-request").length, 0, "never projected as a correlatable request");
+    assert.deepEqual(flow.binder.callbackServerInput(), { threadId: ROOT_911, runId: flow.runId, serverInput: "unknown" });
+    assert.deepEqual(flow.binder.callbackFacts()?.activity, { state: "busy", turnId: TURN_911 }, "activity stays factual");
+    assert.equal(flow.binder.current().phase, "bound", "the published root is unchanged");
+    // Forwarding is unaffected, and the relay itself answers nothing.
+    await sleep(60);
+    assert.equal(flow.harness.upstream.postHead(0).length, before);
+    // The TUI's reply to that id cannot be correlated either; the fence stays.
+    flow.tui.write(jsonFrame({ id: overlong, result: { action: "accept" } }, { maskKey: flow.mask() }));
+    await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 2, "reply uncertainty");
+    assert.deepEqual(uncertainReasons(flow.harness), ["request-uncorrelated", "reply-unmatched"]);
+    assert.equal(flow.serverInput(), "unknown");
+    assertNoSentinels(JSON.stringify(flow.harness.events));
+    flow.tui.destroy();
+  } finally {
+    await flow.harness.teardown();
+  }
+});
+
+test("#911: a malformed TUI reply to an open exact-root elicitation never projects a response or re-arms the fence", async () => {
+  const shapes: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+    ["neither result nor error", {}],
+    ["both result and error", { result: { action: "accept" }, error: { code: 1, message: ERROR_MESSAGE_SENTINEL } }],
+    ["foreign jsonrpc version", { jsonrpc: "1.0", result: { action: "accept" } }],
+    ["null error", { error: null }],
+    ["empty error object", { error: {} }],
+    ["error with a non-integer code", { error: { code: "1", message: ERROR_MESSAGE_SENTINEL } }],
+    ["method beside a result", { method: null, result: { action: "accept" } }],
+  ];
+  for (const [label, shape] of shapes) {
+    const flow = await bound911();
+    try {
+      flow.harness.upstream.send(jsonFrame({
+        id: 41, method: "mcpServer/elicitation/request",
+        params: { threadId: ROOT_911, turnId: TURN_911, serverName: "pi-review-gate", message: OPTION_SENTINEL },
+      }));
+      await until(() => eventsOfKind(flow.harness.events, "input-request").length === 1, `${label}: request`);
+      assert.equal(flow.serverInput(), "pending", label);
+      flow.tui.write(jsonFrame({ id: 41, ...shape }, { maskKey: flow.mask() }));
+      await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 1, `${label}: uncertainty`);
+      assert.deepEqual(uncertainReasons(flow.harness), ["reply-malformed"], label);
+      assert.equal(eventsOfKind(flow.harness.events, "input-response").length, 0, `${label}: no response projected`);
+      assert.equal(flow.serverInput(), "unknown", `${label}: never re-armed`);
+      // A later well-formed reply to the same id is now unmatched, not a closure.
+      flow.tui.write(jsonFrame({ id: 41, result: { action: "accept" } }, { maskKey: flow.mask() }));
+      await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 2, `${label}: retry`);
+      assert.equal(eventsOfKind(flow.harness.events, "input-response").length, 0, label);
+      assert.equal(flow.serverInput(), "unknown", label);
+      assertNoSentinels(JSON.stringify(flow.harness.events));
+      flow.tui.destroy();
+    } finally {
+      await flow.harness.teardown();
+    }
+  }
+});
+
+test("#911: unbalanced, duplicate, and ambiguous replies or requests surface as uncertainty; matched non-operator replies stay harmless", async () => {
+  // A reply naming no request the relay saw open.
+  const unmatched = await bound911();
+  try {
+    unmatched.tui.write(jsonFrame({ id: 99, result: { decision: ANSWER_SENTINEL } }, { maskKey: unmatched.mask() }));
+    await until(() => eventsOfKind(unmatched.harness.events, "input-uncertain").length === 1, "unmatched");
+    assert.deepEqual(uncertainReasons(unmatched.harness), ["reply-unmatched"]);
+    assert.equal(eventsOfKind(unmatched.harness.events, "input-response").length, 0);
+    assert.equal(unmatched.serverInput(), "unknown");
+    unmatched.tui.destroy();
+  } finally {
+    await unmatched.harness.teardown();
+  }
+
+  // A matched approval closes it; a second reply to the same id is unbalanced.
+  const duplicate = await bound911();
+  try {
+    duplicate.harness.upstream.send(jsonFrame({
+      id: 7, method: "item/commandExecution/requestApproval", params: { threadId: ROOT_911, command: ["/bin/sh", "-c", COMMAND_SENTINEL] },
+    }));
+    await until(() => eventsOfKind(duplicate.harness.events, "input-request").length === 1, "approval");
+    assert.equal(duplicate.serverInput(), "pending");
+    duplicate.tui.write(jsonFrame({ id: 7, result: { decision: ANSWER_SENTINEL } }, { maskKey: duplicate.mask() }));
+    await until(() => eventsOfKind(duplicate.harness.events, "input-response").length === 1, "matched reply");
+    await replyForwarded(duplicate.harness, 0);
+    assert.equal(duplicate.serverInput(), "none", "a well-formed matched reply closes it once forwarded");
+    duplicate.tui.write(jsonFrame({ id: 7, result: { decision: ANSWER_SENTINEL } }, { maskKey: duplicate.mask() }));
+    await until(() => eventsOfKind(duplicate.harness.events, "input-uncertain").length === 1, "second reply");
+    assert.deepEqual(uncertainReasons(duplicate.harness), ["reply-unmatched"]);
+    assert.equal(eventsOfKind(duplicate.harness.events, "input-response").length, 1);
+    assert.equal(duplicate.serverInput(), "unknown");
+    duplicate.tui.destroy();
+  } finally {
+    await duplicate.harness.teardown();
+  }
+
+  // Non-operator requests and their matched replies never touch the fence, but an
+  // operator request reusing an open non-operator id is ambiguous.
+  const other = await bound911();
+  try {
+    other.harness.upstream.send(jsonFrame({ id: "n-1", method: "currentTime/read", params: { threadId: ROOT_911 } }));
+    other.harness.upstream.send(jsonFrame({ id: "n-2", method: "item/tool/call", params: { threadId: ROOT_911 } }));
+    await sleep(40);
+    other.tui.write(jsonFrame({ id: "n-1", result: { epochMilliseconds: 1 } }, { maskKey: other.mask() }));
+    await sleep(40);
+    assert.deepEqual(uncertainReasons(other.harness), [], "a matched non-operator reply is harmless");
+    assert.equal(other.serverInput(), "none");
+    other.harness.upstream.send(jsonFrame({
+      id: "n-2", method: "mcpServer/elicitation/request", params: { threadId: ROOT_911, serverName: "pi-review-gate", message: OPTION_SENTINEL },
+    }));
+    await until(() => eventsOfKind(other.harness.events, "input-uncertain").length === 1, "ambiguous");
+    assert.deepEqual(uncertainReasons(other.harness), ["request-ambiguous"]);
+    assert.equal(eventsOfKind(other.harness.events, "input-request").length, 0);
+    assert.equal(other.serverInput(), "unknown");
+    assertNoSentinels(JSON.stringify(other.harness.events));
+    other.tui.destroy();
+  } finally {
+    await other.harness.teardown();
+  }
+});
+
+test("#911: an exact-root elicitation reusing an answered request id is never admitted, so a late duplicate of the old reply cannot close it", async () => {
+  const flow = await bound911();
+  try {
+    // An ordinary backend request is answered by the TUI: harmless.
+    flow.harness.upstream.send(jsonFrame({ id: 7, method: "currentTime/read", params: { threadId: ROOT_911 } }));
+    await sleep(40);
+    flow.tui.write(jsonFrame({ id: 7, result: { epochMilliseconds: 1 } }, { maskKey: flow.mask() }));
+    await sleep(40);
+    assert.deepEqual(uncertainReasons(flow.harness), []);
+    assert.equal(flow.serverInput(), "none");
+    // The backend reuses id 7 for an exact-root elicitation: no freshness proof.
+    flow.harness.upstream.send(jsonFrame({
+      id: 7, method: "mcpServer/elicitation/request",
+      params: { threadId: ROOT_911, turnId: TURN_911, serverName: "pi-review-gate", message: OPTION_SENTINEL },
+    }));
+    await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 1, "reused id");
+    assert.deepEqual(uncertainReasons(flow.harness), ["request-ambiguous"]);
+    assert.equal(eventsOfKind(flow.harness.events, "input-request").length, 0);
+    assert.equal(flow.serverInput(), "unknown");
+    // A late duplicate of the OLD reply never becomes the elicitation's answer.
+    flow.tui.write(jsonFrame({ id: 7, result: { epochMilliseconds: 1 } }, { maskKey: flow.mask() }));
+    await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 2, "late duplicate");
+    assert.deepEqual(uncertainReasons(flow.harness), ["request-ambiguous", "reply-unmatched"]);
+    assert.equal(eventsOfKind(flow.harness.events, "input-response").length, 0, "no response is projected");
+    assert.equal(flow.serverInput(), "unknown");
+    assertNoSentinels(JSON.stringify(flow.harness.events));
+    flow.tui.destroy();
+  } finally {
+    await flow.harness.teardown();
+  }
+
+  // An operator id answered once is equally never fresh again.
+  const again = await bound911();
+  try {
+    const approval = { id: 8, method: "item/fileChange/requestApproval", params: { threadId: ROOT_911 } };
+    again.harness.upstream.send(jsonFrame(approval));
+    await until(() => eventsOfKind(again.harness.events, "input-request").length === 1, "approval");
+    // A genuine JSON-RPC error is still the TUI's answer.
+    again.tui.write(jsonFrame({ id: 8, error: { code: -32000, message: ERROR_MESSAGE_SENTINEL } }, { maskKey: again.mask() }));
+    await until(() => eventsOfKind(again.harness.events, "input-response").length === 1, "error reply");
+    await replyForwarded(again.harness, 0);
+    assert.equal(again.serverInput(), "none", "a well-formed error reply closes it once forwarded");
+    again.harness.upstream.send(jsonFrame(approval));
+    await until(() => eventsOfKind(again.harness.events, "input-uncertain").length === 1, "reused operator id");
+    assert.deepEqual(uncertainReasons(again.harness), ["request-ambiguous"]);
+    assert.equal(eventsOfKind(again.harness.events, "input-request").length, 1);
+    assert.equal(again.serverInput(), "unknown");
+    again.tui.destroy();
+  } finally {
+    await again.harness.teardown();
+  }
+});
+
+test("#911: once the generation's request id history is full, ordinary requests still flow but an unseen operator request has no freshness proof", async () => {
+  const flow = await bound911();
+  try {
+    const ordinary = 4096;
+    for (let index = 0; index < ordinary; index += 1) {
+      flow.harness.upstream.send(jsonFrame({ id: `o-${index}`, method: "currentTime/read", params: {} }));
+    }
+    flow.harness.upstream.send(jsonFrame({ id: "o-last", method: "currentTime/read", params: {} }));
+    flow.harness.upstream.send(jsonFrame({
+      id: "fresh-elicit", method: "mcpServer/elicitation/request",
+      params: { threadId: ROOT_911, serverName: "pi-review-gate", message: OPTION_SENTINEL },
+    }));
+    await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 1, "history full", 15_000);
+    assert.deepEqual(uncertainReasons(flow.harness), ["request-uncorrelated"]);
+    assert.equal(eventsOfKind(flow.harness.events, "input-request").length, 0);
+    assert.equal(flow.serverInput(), "unknown");
+    assert.equal(flow.binder.current().phase, "bound", "ordinary traffic never withdrew the root");
+    flow.tui.destroy();
+  } finally {
+    await flow.harness.teardown();
+  }
+});
+
+test("#911: through the real relay, a numeric and a string backend id with the same text are two operator requests; each closes only on its own reply", async () => {
+  const flow = await bound911();
+  try {
+    // Concurrent approvals on other threads, answered in either order.
+    flow.harness.upstream.send(jsonFrame({ id: 7, method: "item/commandExecution/requestApproval", params: { threadId: "019a-thread-child" } }));
+    flow.harness.upstream.send(jsonFrame({ id: "7", method: "item/fileChange/requestApproval", params: { threadId: "019a-thread-helper" } }));
+    await until(() => eventsOfKind(flow.harness.events, "input-request").length === 2, "both approvals");
+    assert.deepEqual(eventsOfKind(flow.harness.events, "input-request").map((event) => event.kind === "input-request"
+      ? { requestId: event.requestId, requestIdType: event.requestIdType, threadId: event.threadId } : null), [
+      { requestId: "7", requestIdType: "number", threadId: "019a-thread-child" },
+      { requestId: "7", requestIdType: "string", threadId: "019a-thread-helper" },
+    ]);
+    flow.tui.write(jsonFrame({ id: "7", result: { decision: ANSWER_SENTINEL } }, { maskKey: flow.mask() }));
+    flow.tui.write(jsonFrame({ id: 7, result: { decision: ANSWER_SENTINEL } }, { maskKey: flow.mask() }));
+    await until(() => eventsOfKind(flow.harness.events, "input-response").length === 2, "both replies");
+    assert.deepEqual(eventsOfKind(flow.harness.events, "input-response").map((event) => event.kind === "input-response"
+      ? { requestId: event.requestId, requestIdType: event.requestIdType } : null), [
+      { requestId: "7", requestIdType: "string" },
+      { requestId: "7", requestIdType: "number" },
+    ]);
+    assert.deepEqual(uncertainReasons(flow.harness), [], "neither is a duplicate of the other");
+    await replyForwarded(flow.harness, 1);
+    assert.deepEqual(flow.binder.callbackServerInput(), { threadId: ROOT_911, runId: flow.runId, serverInput: "none" });
+
+    // A root request under numeric 8 is not closed by the string "8" reply of another thread.
+    flow.harness.upstream.send(jsonFrame({ id: 8, method: "mcpServer/elicitation/request", params: { threadId: ROOT_911, message: OPTION_SENTINEL } }));
+    flow.harness.upstream.send(jsonFrame({ id: "8", method: "item/commandExecution/requestApproval", params: { threadId: "019a-thread-child" } }));
+    await until(() => eventsOfKind(flow.harness.events, "input-request").length === 4, "root and child requests");
+    flow.tui.write(jsonFrame({ id: "8", result: { decision: ANSWER_SENTINEL } }, { maskKey: flow.mask() }));
+    await until(() => eventsOfKind(flow.harness.events, "input-response").length === 3, "child reply");
+    assert.equal(flow.serverInput(), "pending");
+    flow.tui.write(jsonFrame({ id: 8, result: { action: "accept" } }, { maskKey: flow.mask() }));
+    await until(() => eventsOfKind(flow.harness.events, "input-response").length === 4, "root reply");
+    await replyForwarded(flow.harness, 3);
+    assert.equal(flow.serverInput(), "none");
+    assert.deepEqual(flow.binder.callbackFacts(), { threadId: ROOT_911, runId: flow.runId, activity: { state: "busy", turnId: TURN_911 }, userStop: "none" });
+    assertNoSentinels(JSON.stringify(flow.harness.events));
+    flow.tui.destroy();
+  } finally {
+    await flow.harness.teardown();
+  }
+});
+
+test("#911: through the real relay, a malformed reply to another thread's matched request keeps its correlation and never fences the root", async () => {
+  const flow = await bound911();
+  try {
+    flow.harness.upstream.send(jsonFrame({
+      id: 41, method: "item/commandExecution/requestApproval", params: { threadId: "019a-thread-child", command: ["/bin/sh", "-c", COMMAND_SENTINEL] },
+    }));
+    await until(() => eventsOfKind(flow.harness.events, "input-request").length === 1, "child approval");
+    flow.tui.write(jsonFrame({ id: 41, error: null }, { maskKey: flow.mask() }));
+    await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 1, "malformed reply");
+    const uncertain = eventsOfKind(flow.harness.events, "input-uncertain")[0];
+    assert.ok(uncertain?.kind === "input-uncertain");
+    assert.deepEqual(
+      { reason: uncertain.reason, requestId: uncertain.requestId, requestIdType: uncertain.requestIdType, method: uncertain.method },
+      { reason: "reply-malformed", requestId: "41", requestIdType: "number", method: "item/commandExecution/requestApproval" },
+    );
+    assert.equal(Object.hasOwn(uncertain, "threadId"), false, "the projection names no thread");
+    assert.equal(eventsOfKind(flow.harness.events, "input-response").length, 0);
+    assert.deepEqual(flow.binder.callbackServerInput(), { threadId: ROOT_911, runId: flow.runId, serverInput: "none" },
+      "another thread's unproved closure never fences the root");
+    assert.deepEqual(flow.binder.callbackFacts(), { threadId: ROOT_911, runId: flow.runId, activity: { state: "busy", turnId: TURN_911 }, userStop: "none" });
+
+    // The same malformed reply to a root request fences the root.
+    flow.harness.upstream.send(jsonFrame({ id: 42, method: "mcpServer/elicitation/request", params: { threadId: ROOT_911, message: OPTION_SENTINEL } }));
+    await until(() => eventsOfKind(flow.harness.events, "input-request").length === 2, "root elicitation");
+    flow.tui.write(jsonFrame({ id: 42, error: null }, { maskKey: flow.mask() }));
+    await until(() => eventsOfKind(flow.harness.events, "input-uncertain").length === 2, "root malformed reply");
+    assert.equal(flow.serverInput(), "unknown");
+    assertNoSentinels(JSON.stringify(flow.harness.events));
+    flow.tui.destroy();
+  } finally {
+    await flow.harness.teardown();
   }
 });

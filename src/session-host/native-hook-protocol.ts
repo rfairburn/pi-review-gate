@@ -50,17 +50,35 @@
  *   transcript path or filename, and never used to discover anything. An
  *   unusable value is omitted (unproven), not guessed, and a Codex frame never
  *   carries it to a callback.
- * - `claude_inbox_announcement` (#682) is the one relay-to-broker attachment that
- *   is not provider stdin metadata: the inbox socket path and hook token the
- *   relay selected from its own environment for a Claude root `SessionStart`
- *   via ./native-claude-inbox-announcement. It rides only inside the existing
- *   authenticated frame and its unchanged byte bound (the relay drops it rather
- *   than the event when it does not fit). The decoder stores it only when it has
+ * - `claude_inbox_announcement` (#682) is one of the two relay-to-broker
+ *   attachments that are not provider stdin metadata (the
+ *   `claude_windows_daemon_announcement` sibling below is the other): the inbox
+ *   socket path and hook token the relay selected from its own environment for a
+ *   Claude root `SessionStart` via ./native-claude-inbox-announcement. It rides
+ *   only inside the existing authenticated frame and its unchanged byte bound
+ *   (the relay drops it rather than the event when it does not fit). The decoder
+ *   stores it only when it has
  *   the closed shape (a malformed one is ignored, never costing the ordinary
  *   event) and keeps it out of the rebuilt frame and the callback event; the
  *   broker revalidates it with that helper only after authentication. This
  *   module deliberately does not import the helper, so the launcher's minimal
  *   dependency closure is unchanged.
+ * - `claude_windows_daemon_announcement` (#911/#912) is the Windows-daemon-only
+ *   sibling of that attachment and a deliberately SEPARATE type: the announced
+ *   Windows inbox is the named pipe the Claude daemon serves, not a POSIX
+ *   socket, and the host's proof rule for it differs. Like #682 it is selected
+ *   by the relay from its own hook ENVIRONMENT for a Claude root `SessionStart`
+ *   (./native-windows-claude-daemon-inbox-announcement), rides only inside the
+ *   existing authenticated frame and its unchanged byte bound, is stored by the
+ *   decoder only when it has the closed shape (a malformed one is ignored, never
+ *   costing the ordinary event), is kept out of the rebuilt frame and the
+ *   callback event, and is revalidated by the broker — with that helper's own
+ *   Windows grammars, not these checks — only after authentication, for a
+ *   registration that explicitly opted in. One frame can never satisfy the wrong
+ *   family: the two attachments are separate fields read through separate
+ *   accessors, and each family's endpoint grammar refuses the other's value.
+ *   Nothing here imports that helper either, so this module's dependency closure
+ *   stays as narrow as the launcher needs.
  * - Normal success/failure emits no stdout, no permission/control JSON, and no
  *   diagnostics. A provider hook observer never authorizes, denies, or blocks a
  *   native operation.
@@ -498,6 +516,38 @@ export interface NativeHookAnnouncedEventFrame extends NativeHookEventFrame {
   claude_inbox_announcement: NativeHookClaudeInboxAttachment;
 }
 
+/**
+ * #911/#912: optional relay-to-broker attachment carrying the native Windows
+ * Claude protected daemon inbox the relay selected from its own hook
+ * ENVIRONMENT (never stdin) for a Claude root `SessionStart`: the exact
+ * `\\.\pipe\LOCAL\<segment>` address the daemon serves and the provider hook
+ * token. As with #682 the session id is never repeated — the broker binds the
+ * attachment to the same frame's own `session_id`. It is never part of
+ * {@link NativeHookEvent} or the rebuilt frame, and it is a separate type from
+ * {@link NativeHookClaudeInboxAttachment} on purpose: the endpoint grammar, the
+ * platform, and the host's proof rule differ, so one attachment must never be
+ * readable as the other family's. The decoder keeps a well-formed attachment in
+ * a module-private WeakMap keyed by the decoded result, so no serialization,
+ * inspection, or property walk of decoded values can reveal it, and only the
+ * broker reads it through {@link readNativeHookWindowsClaudeDaemonAttachment}
+ * after authentication.
+ */
+export interface NativeHookWindowsClaudeDaemonAttachment {
+  readonly endpoint: string;
+  readonly hook_token: string;
+}
+
+/**
+ * Event wire frame with the optional Windows daemon inbox attachment. Only the
+ * relay builds it, only for a Claude root `SessionStart` whose environment
+ * carried a valid announcement, and only when the whole frame still fits the
+ * unchanged {@link MAX_NATIVE_HOOK_FRAME_BYTES} bound; otherwise the relay sends
+ * the ordinary frame without it.
+ */
+export interface NativeHookWindowsClaudeDaemonAnnouncedEventFrame extends NativeHookEventFrame {
+  claude_windows_daemon_announcement: NativeHookWindowsClaudeDaemonAttachment;
+}
+
 /** Display-only Claude statusLine metadata. Neither field attests root identity. */
 export interface ClaudeStatusLineMetadata {
   readonly session_id: string;
@@ -518,13 +568,13 @@ export interface ClaudeStatusLineFrame extends ClaudeStatusLineObservation {
   token: string;
 }
 
-export type NativeHookFrame = NativeHookEventFrame | NativeHookAnnouncedEventFrame | NativeHookFailureFrame
-  | ClaudeStatusLineFrame;
+export type NativeHookFrame = NativeHookEventFrame | NativeHookAnnouncedEventFrame
+  | NativeHookWindowsClaudeDaemonAnnouncedEventFrame | NativeHookFailureFrame | ClaudeStatusLineFrame;
 
 export type DecodedNativeHookFrame =
   | {
     readonly kind: "event";
-    /** Rebuilt auth/metadata frame; never carries the inbox attachment. */
+    /** Rebuilt auth/metadata frame; never carries either inbox attachment. */
     readonly frame: NativeHookEventFrame;
     /** Sanitized callback value with all auth fields removed. */
     readonly event: NativeHookEvent;
@@ -622,6 +672,8 @@ const BACKGROUND_MEMBER_KEYS: ReadonlySet<string> = new Set(["id", "kind"]);
 const BACKGROUND_STARTED_KEYS: ReadonlySet<string> = new Set(["id", "kind"]);
 const CLAUDE_INBOX_ATTACHMENT_FIELD = "claude_inbox_announcement";
 const CLAUDE_INBOX_ATTACHMENT_KEYS: ReadonlySet<string> = new Set(["socket_path", "hook_token"]);
+const WINDOWS_CLAUDE_DAEMON_ATTACHMENT_FIELD = "claude_windows_daemon_announcement";
+const WINDOWS_CLAUDE_DAEMON_ATTACHMENT_KEYS: ReadonlySet<string> = new Set(["endpoint", "hook_token"]);
 const EVENT_FRAME_KEYS: ReadonlySet<string> = new Set([
   "version",
   "type",
@@ -633,6 +685,7 @@ const EVENT_FRAME_KEYS: ReadonlySet<string> = new Set([
   ...METADATA_KEYS,
   "relayStartedAtMs",
   CLAUDE_INBOX_ATTACHMENT_FIELD,
+  WINDOWS_CLAUDE_DAEMON_ATTACHMENT_FIELD,
 ]);
 const FAILURE_FRAME_KEYS: ReadonlySet<string> = new Set([
   "version",
@@ -1149,6 +1202,33 @@ export function readNativeHookClaudeInboxAttachment(
   return typeof decoded === "object" && decoded !== null ? decodedClaudeInboxAttachments.get(decoded) : undefined;
 }
 
+function parseWindowsClaudeDaemonAttachment(value: unknown): NativeHookWindowsClaudeDaemonAttachment | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, WINDOWS_CLAUDE_DAEMON_ATTACHMENT_KEYS)) return undefined;
+  const { endpoint, hook_token: hookToken } = value;
+  if (typeof endpoint !== "string" || typeof hookToken !== "string") return undefined;
+  return { endpoint, hook_token: hookToken };
+}
+
+/** Decoded results that carried a well-formed Windows daemon attachment; never enumerable. */
+const decodedWindowsClaudeDaemonAttachments = new WeakMap<object, NativeHookWindowsClaudeDaemonAttachment>();
+
+/**
+ * #911/#912, broker-only: the well-formed (closed-shape-checked, NOT
+ * value-validated) Windows daemon inbox attachment of one decoded event, or
+ * `undefined`. Call it only after the decoded frame authenticated against its
+ * registration, and pass the values straight to the Windows announcement
+ * helper's own selection; nothing else may read or retain them. It is a
+ * separate WeakMap from the #682 accessor on purpose: a frame carrying one
+ * attachment never yields the other family's values.
+ */
+export function readNativeHookWindowsClaudeDaemonAttachment(
+  decoded: DecodedNativeHookFrame,
+): NativeHookWindowsClaudeDaemonAttachment | undefined {
+  return typeof decoded === "object" && decoded !== null
+    ? decodedWindowsClaudeDaemonAttachments.get(decoded)
+    : undefined;
+}
+
 function parseEventFrame(value: Record<string, unknown>): NativeHookEventFrame | undefined {
   if (!hasOnlyKeys(value, EVENT_FRAME_KEYS)) return undefined;
   if (value.version !== NATIVE_HOOK_PROTOCOL_VERSION || value.type !== "native_hook_event") return undefined;
@@ -1387,6 +1467,14 @@ export function decodeNativeHookFrame(line: string): DecodedNativeHookFrame | un
       ? parseClaudeInboxAttachment(parsed[CLAUDE_INBOX_ATTACHMENT_FIELD])
       : undefined;
     if (attachment !== undefined) decodedClaudeInboxAttachments.set(decoded, Object.freeze(attachment));
+    // The Windows sibling is independent and equally optional: a malformed one
+    // is ignored, and neither attachment ever enters the frame or the event.
+    const windowsDaemonAttachment = Object.prototype.hasOwnProperty.call(parsed, WINDOWS_CLAUDE_DAEMON_ATTACHMENT_FIELD)
+      ? parseWindowsClaudeDaemonAttachment(parsed[WINDOWS_CLAUDE_DAEMON_ATTACHMENT_FIELD])
+      : undefined;
+    if (windowsDaemonAttachment !== undefined) {
+      decodedWindowsClaudeDaemonAttachments.set(decoded, Object.freeze(windowsDaemonAttachment));
+    }
     return decoded;
   }
   if (parsed.type === "native_hook_failure") {

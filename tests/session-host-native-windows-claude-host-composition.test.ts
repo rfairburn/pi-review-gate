@@ -1,9 +1,9 @@
 /**
- * #682: the production composition of the reviewed Windows Claude managed
- * callback lane — the trusted PowerShell resolver, the exact version runner
- * factory, the callback-only custody composition's allowlisted direct
- * supervisor spawn, the launcher's Windows probe step, and the probe's
- * launcher adapter.
+ * #682/#911: the host-side Windows Claude helpers the managed launch still
+ * uses — the trusted PowerShell resolver and path validator, the exact version
+ * runner factory, the allowlisted PowerShell helper environment, target trust,
+ * the launcher's Windows probe step, and the probe's launcher adapter. No
+ * PowerShell launch or callback supervisor exists.
  *
  * Portable checks only: every process is a fake injected through a spawn seam,
  * every probe is a recording seam, and no PowerShell, Claude, provider, pipe,
@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { lstatSync, type BigIntStats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,17 +41,12 @@ import type { NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol
 import { NATIVE_MCP_SERVER_NAME_PREFIX } from "../src/session-host/native-mcp-server-name";
 import {
   WINDOWS_CLAUDE_CALLBACK_PLATFORM,
-  buildWindowsClaudeCustodySupervisorEnvironment,
-  createWindowsClaudeCallbackCustodyComposition,
+  buildWindowsClaudePowerShellHelperEnvironment,
   createWindowsClaudeVersionRunnerForHost,
   proveWindowsClaudeTargetTrust,
   resolveWindowsClaudePowerShell,
 } from "../src/session-host/native-windows-claude-host-composition";
-import {
-  WINDOWS_CLAUDE_CUSTODY_SUPERVISOR_SPAWN_OPTIONS,
-  buildWindowsClaudeCustodySupervisorLaunch,
-  type WindowsClaudeCustodySupervisorLaunch,
-} from "../src/session-host/native-windows-claude-custody-scripts";
+import { validatePowerShellPath } from "../src/session-host/native-windows-claude-powershell-path";
 import {
   WINDOWS_CLAUDE_VERSION_PROBE_CLEANUP_MS,
   WINDOWS_CLAUDE_VERSION_PROBE_MAX_OUTPUT_BYTES,
@@ -59,7 +54,6 @@ import {
   buildWindowsClaudeVersionEnvironment,
   probeWindowsClaudeInboxCompatibility,
   windowsClaudeTargetAncestors,
-  windowsImageOf,
   type WindowsClaudeVersionOutcome,
   type WindowsClaudeVersionProbe,
   type WindowsClaudeVersionProbeRequest,
@@ -168,110 +162,31 @@ test("the host version runner is the reviewed exact-image runner over the truste
     "the allowlist plus the helper-only same-user USERPROFILE");
 });
 
-/* ------------------------------------------------ custody composition */
+/* ------------------------------------------------- helper environment */
 
-function supervisorLaunch(overrides: Partial<Parameters<typeof buildWindowsClaudeCustodySupervisorLaunch>[0]> = {}): WindowsClaudeCustodySupervisorLaunch {
-  return buildWindowsClaudeCustodySupervisorLaunch({
-    powershellPath: POWERSHELL,
-    ctlPipe: `prg682-ctl-${"a".repeat(32)}`,
-    ctlNonce: "b".repeat(32),
-    hookPipe: `prg682-hook-${"c".repeat(32)}`,
-    hookControl: true,
-    ...overrides,
-  });
-}
+test("the PowerShell path validator accepts only the trusted canonical System32 shape", () => {
+  const rejects = (fn: () => unknown): void => { assert.throws(fn); };
+  assert.equal(validatePowerShellPath(POWERSHELL), POWERSHELL);
+  assert.equal(validatePowerShellPath(String.raw`D:\Windows\System32\WindowsPowerShell\v1.0\POWERSHELL.EXE`),
+    String.raw`D:\Windows\System32\WindowsPowerShell\v1.0\POWERSHELL.EXE`);
+  rejects(() => validatePowerShellPath(String.raw`C:\Temp\powershell.exe`));
+  rejects(() => validatePowerShellPath("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"));
+  rejects(() => validatePowerShellPath(PWSH));
+  rejects(() => validatePowerShellPath(`${POWERSHELL}\u0000`));
+  rejects(() => validatePowerShellPath(`${POWERSHELL}\uD800`));
+  rejects(() => validatePowerShellPath(42 as unknown as string));
+});
 
-test("the supervisor environment is the allowlist plus the same-user helper USERPROFILE, or nothing", () => {
-  const env = buildWindowsClaudeCustodySupervisorEnvironment(HOST_ENV, PROFILE);
+test("the PowerShell helper environment is the allowlist plus the same-user helper USERPROFILE, or nothing", () => {
+  const env = buildWindowsClaudePowerShellHelperEnvironment(HOST_ENV, PROFILE);
   assert.deepEqual(env, { ...buildWindowsClaudeVersionEnvironment(HOST_ENV)!, USERPROFILE: PROFILE });
   assert.equal((env as Record<string, string> | undefined)?.PATH, "", "no host PATH");
   assert.ok(!JSON.stringify(env).includes("synthetic-"), "no provider or credential value");
-  assert.equal(buildWindowsClaudeCustodySupervisorEnvironment(HOST_ENV, undefined), undefined);
-  assert.equal(buildWindowsClaudeCustodySupervisorEnvironment(HOST_ENV, "relative\\profile"), undefined);
-  assert.equal(buildWindowsClaudeCustodySupervisorEnvironment({ ...HOST_ENV, SystemRoot: undefined }, PROFILE), undefined);
-  assert.equal(buildWindowsClaudeCustodySupervisorEnvironment({ ...HOST_ENV, Pi_Review_Gate_Native_Hook_Bootstrap: "{}" }, PROFILE), undefined,
+  assert.equal(buildWindowsClaudePowerShellHelperEnvironment(HOST_ENV, undefined), undefined);
+  assert.equal(buildWindowsClaudePowerShellHelperEnvironment(HOST_ENV, "relative\\profile"), undefined);
+  assert.equal(buildWindowsClaudePowerShellHelperEnvironment({ ...HOST_ENV, SystemRoot: undefined }, PROFILE), undefined);
+  assert.equal(buildWindowsClaudePowerShellHelperEnvironment({ ...HOST_ENV, Pi_Review_Gate_Native_Hook_Bootstrap: "{}" }, PROFILE), undefined,
     "a host carrying a hook bootstrap marker in any casing composes nothing");
-});
-
-test("the callback-only composition's one supervisor spawn is exactly the reviewed direct spawn, with no fallback", () => {
-  const spawns: Array<{ file: string; args: readonly string[]; options: SpawnOptions }> = [];
-  const child = new FakeChild() as unknown as ChildProcess;
-  const composition = createWindowsClaudeCallbackCustodyComposition({
-    resolvePowerShell: () => POWERSHELL,
-    hostEnvironment: () => HOST_ENV,
-    spawn: (file, args, options) => {
-      spawns.push({ file, args: [...args], options });
-      return child;
-    },
-  });
-  assert.equal(composition.callbackOnly, true);
-  assert.equal(composition.createAdapter, undefined, "the landed standalone adapter");
-  assert.ok(Object.isFrozen(composition));
-  const request = Object.freeze({ rowId: ROW, backend: "claude" as const, target: FILE, args: Object.freeze([]), workspace: DIR });
-  const selected = composition.select(request);
-  assert.ok(selected);
-  assert.equal(selected.powershellPath, POWERSHELL);
-
-  const launch = supervisorLaunch();
-  assert.equal(selected.spawnSupervisor(launch), child, "the exact spawned handle is returned");
-  assert.equal(spawns.length, 1);
-  assert.equal(spawns[0]!.file, POWERSHELL);
-  assert.deepEqual(spawns[0]!.args, launch.args, "the renderer's exact argv");
-  assert.deepEqual(spawns[0]!.options, {
-    stdio: [...WINDOWS_CLAUDE_CUSTODY_SUPERVISOR_SPAWN_OPTIONS.stdio],
-    windowsHide: true,
-    detached: false,
-    shell: false,
-    env: { ...buildWindowsClaudeVersionEnvironment(HOST_ENV)!, USERPROFILE: PROFILE },
-  });
-
-  // Anything other than the reviewed launch is refused BEFORE any spawn.
-  const refusals: Array<[string, WindowsClaudeCustodySupervisorLaunch]> = [
-    ["another PowerShell file", { ...launch, file: String.raw`C:\Other\System32\WindowsPowerShell\v1.0\powershell.exe` }],
-    ["a shell spawn", { ...launch, spawnOptions: { ...launch.spawnOptions, shell: true } as never }],
-    ["a detached spawn", { ...launch, spawnOptions: { ...launch.spawnOptions, detached: true } as never }],
-    ["inherited stdio", { ...launch, spawnOptions: { ...launch.spawnOptions, stdio: ["inherit", "pipe", "pipe"] } as never }],
-    ["an extra spawn option", { ...launch, spawnOptions: { ...launch.spawnOptions, cwd: "C:\\" } as never }],
-    ["a non-string argument", { ...launch, args: [...launch.args, 7] as never }],
-  ];
-  for (const [label, refused] of refusals) {
-    assert.throws(() => selected.spawnSupervisor(refused), /not the reviewed direct spawn/, label);
-  }
-  assert.equal(spawns.length, 1, "no refused launch reached the spawn seam");
-});
-
-test("the callback-only composition declines before any effect without trusted PowerShell or a usable host environment", () => {
-  let spawns = 0;
-  const spawn = (): ChildProcess => { spawns += 1; return new FakeChild() as unknown as ChildProcess; };
-  const request = Object.freeze({ rowId: ROW, backend: "claude" as const, target: FILE, args: Object.freeze([]), workspace: DIR });
-  const declines: Array<[string, Parameters<typeof createWindowsClaudeCallbackCustodyComposition>[0]]> = [
-    ["no PowerShell", { resolvePowerShell: () => null, hostEnvironment: () => HOST_ENV, spawn }],
-    ["PowerShell 7", { resolvePowerShell: () => PWSH, hostEnvironment: () => HOST_ENV, spawn }],
-    ["a throwing resolver", { resolvePowerShell: () => { throw new Error("synthetic"); }, hostEnvironment: () => HOST_ENV, spawn }],
-    ["no USERPROFILE", { resolvePowerShell: () => POWERSHELL, hostEnvironment: () => ({ ...HOST_ENV, USERPROFILE: undefined }), spawn }],
-    ["no SystemRoot", { resolvePowerShell: () => POWERSHELL, hostEnvironment: () => ({ ...HOST_ENV, SystemRoot: undefined }), spawn }],
-    ["a throwing environment", { resolvePowerShell: () => POWERSHELL, hostEnvironment: () => { throw new Error("synthetic"); }, spawn }],
-  ];
-  for (const [label, options] of declines) {
-    assert.equal(createWindowsClaudeCallbackCustodyComposition(options).select(request), undefined, label);
-  }
-
-  // The exact wrapper render is preflighted: argv custody cannot carry is declined
-  // before any process starts (the row keeps the ordinary direct launch).
-  const composition = createWindowsClaudeCallbackCustodyComposition({
-    resolvePowerShell: () => POWERSHELL, hostEnvironment: () => HOST_ENV, spawn,
-  });
-  assert.ok(composition.select({ ...request, args: ["--name", "a title with spaces & \"quotes\""] }), "a renderable argv is admitted");
-  const unrenderable: Array<[string, readonly string[]]> = [
-    ["an unpaired surrogate in a title", ["--name=title\uD800"]],
-    ["a control character", ["--name=a\u0007b"]],
-    ["a command line beyond the renderer's bound", ["x".repeat(20_000)]],
-  ];
-  for (const [label, args] of unrenderable) {
-    assert.equal(composition.select({ ...request, args: Object.freeze([...args]) }), undefined, label);
-  }
-  assert.equal(composition.select({ ...request, target: String.raw`C:\Program Files\Claude\claude.cmd` }), undefined, "a non-.exe target");
-  assert.equal(spawns, 0);
 });
 
 /* ------------------------------------------------------- probe adapter */
@@ -296,21 +211,15 @@ const RUNNER: WindowsExactImageVersionRunner = Object.freeze({
   run: async () => Object.freeze({ exactChild: "not-created" as const }),
 });
 
-const VERIFIED_IMAGE = windowsImageOf(FILE, IDENTITY);
-
-test("the probe adapter probes the exact file, its own fingerprint, the row, and the supplied runner; only exact supported evidence verifies, with its image", async () => {
+test("the probe adapter probes the exact file, its own fingerprint, the row, and the supplied runner; only exact supported evidence verifies, carrying the version only", async () => {
   const { probe, calls } = recordingProbe(evidence(SUPPORTED));
   const identities: string[] = [];
   const outcome = await probeWindowsClaudeInboxCompatibility({
     file: FILE, rowId: ROW, env: HOST_ENV, runner: RUNNER, probe,
     identity: async (file) => { identities.push(file); return IDENTITY; },
   });
-  assert.deepEqual(outcome, { compatibility: "verified", version: SUPPORTED, windowsImage: VERIFIED_IMAGE });
-  assert.deepEqual(VERIFIED_IMAGE, {
-    file: FILE, dev: "3221225473", ino: String(0x0001_0000_0000_2345n), size: "8192",
-    mtimeNs: "1700000000123456700", ctimeNs: "1700000100000000000",
-  }, "a JSON-safe decimal fingerprint of the probed image");
-  assert.equal(JSON.parse(JSON.stringify(outcome)).windowsImage.ino, VERIFIED_IMAGE.ino);
+  assert.deepEqual(outcome, { compatibility: "verified", version: SUPPORTED });
+  assert.equal("windowsImage" in outcome, false, "the image identity is checked here and never carried in the receipt");
   assert.ok(Object.isFrozen(outcome));
   assert.deepEqual(identities, [FILE]);
   assert.equal(calls.length, 1);
@@ -525,7 +434,7 @@ test("the launcher's Windows step declines a shim or an untrusted target before 
   const verified = await composeWindowsClaudeInboxCompatibility({
     file: FILE, rowId: ROW, env: HOST_ENV, runnerFactory: factory, targetTrust, probe, identity: async () => IDENTITY,
   });
-  assert.deepEqual(verified, { compatibility: "verified", version: SUPPORTED, windowsImage: VERIFIED_IMAGE });
+  assert.deepEqual(verified, { compatibility: "verified", version: SUPPORTED });
   assert.deepEqual(trusted, [FILE], "the exact file's trust is proved first");
   assert.equal(factoryCalls, 1, "one runner per eligible probe");
   assert.equal(calls.length, 1);
@@ -624,7 +533,7 @@ async function launcherFixture(run: (bin: string, workspace: string) => Promise<
 
 const LAUNCH_ENV = (bin: string): NodeJS.ProcessEnv => ({ PATH: bin, PATHEXT: ".EXE;.CMD" });
 
-test("an eligible Windows launch probes the exact direct file and returns its direct descriptor with the verified image", async () => {
+test("an eligible Windows launch probes the exact direct file and returns its direct descriptor with the verified version receipt", async () => {
   await launcherFixture(async (bin, workspace) => {
     const { cleanups, hookPreparation, mcpPreparation } = controlledPreparation();
     const { probe, calls } = echoingProbe("version");
@@ -643,18 +552,11 @@ test("an eligible Windows launch probes the exact direct file and returns its di
       claudeInboxCompatibility: true, claudeInboxRequiresNativeMcp: true,
     });
     const file = join(bin, "claude.exe");
-    const stats = lstatSync(file, { bigint: true });
     assert.equal(descriptor.file, file, "the direct native file itself");
     assert.equal(descriptor.commandLine, undefined, "no cmd.exe rendering");
     assert.deepEqual(descriptor.args, ["--settings", "C:\\synthetic\\hook-settings.json", "--mcp-config", "C:\\synthetic\\mcp.json"]);
-    assert.deepEqual(descriptor.claudeInboxCompatibility, {
-      compatibility: "verified",
-      version: SUPPORTED,
-      windowsImage: {
-        file, dev: stats.dev.toString(), ino: stats.ino.toString(), size: stats.size.toString(),
-        mtimeNs: stats.mtimeNs.toString(), ctimeNs: stats.ctimeNs.toString(),
-      },
-    });
+    assert.deepEqual(descriptor.claudeInboxCompatibility, { compatibility: "verified", version: SUPPORTED },
+      "the descriptor receipt names the verified version only");
     assert.deepEqual(trusted, [file], "the exact descriptor file's trust was proved");
     assert.equal(factoryCalls, 1);
     assert.equal(calls.length, 1);

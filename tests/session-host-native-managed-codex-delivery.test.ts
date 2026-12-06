@@ -58,6 +58,7 @@ import type {
   NativeCodexBackendDiscoveryProof,
   NativeCodexBackendVersionProof,
   NativeCodexTuiRootFactsSnapshot,
+  NativeCodexTuiRootServerInput,
 } from "../src/session-host/native-codex-tui-root-facts";
 import type { NativeCodexOwnedLaunchPlan, NativeCodexOwnedTuiConnection } from "../src/session-host/native-cli-launch";
 import {
@@ -65,6 +66,7 @@ import {
   type NativeManagedConversationOwnerOptions,
 } from "../src/session-host/native-managed-conversation-owner";
 import { createNativeManagedHostLane, type NativeManagedHostLaneInput } from "../src/session-host/native-managed-host-lane";
+import { createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
 import type { NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import {
   DEFAULT_NATIVE_MCP_STDIO_LIMITS,
@@ -211,14 +213,41 @@ interface AppServer {
   /** Server-side sockets still open. */
   openSockets(): number;
   methods(): string[];
+  /** The newest turn a resume-anchored `thread/turns/list` page reports first. */
+  anchorTurn: { readonly id: string; readonly status: string; readonly items?: readonly Frame[] } | undefined;
+  /** Push one backend notification to every open connection. */
+  notify(method: string, params: Frame): void;
+  /** Request methods this server records but never answers. */
+  readonly unanswered: Set<string>;
+  /** Request methods this server answers with an error. */
+  readonly rejected: Set<string>;
+  /** Push one backend notification to the genuine TUI's connections only. */
+  notifyTui(method: string, params: Frame): void;
+  /** The provider cwd a `thread/read` reports for the thread (the row's workspace by default). */
+  threadCwd: string;
+  /** The provider status a `thread/read` reports for the thread (idle by default). */
+  threadStatus: Frame;
+  /** When set, every `thread/read` answer waits for this promise. */
+  threadReadGate: Promise<void> | undefined;
+  /** Read-only status observer frames (census reads and their handshake), kept out of `frames`. */
+  readonly observerFrames: Frame[];
   close(): Promise<void>;
 }
+
+/** The read-only status observer's closed census methods. */
+const OBSERVER_CENSUS: ReadonlySet<string> = new Set(["thread/read", "thread/loaded/list", "thread/list", "thread/backgroundTerminals/list"]);
+
+/** The opaque backwards cursor the synthetic resume hands out (never parsed by the host). */
+const RESUME_CURSOR = '{"rolloutOrdinal":1,"includeAnchor":true,"scope":{"kind":"turns"}}';
 
 /** One bearer-checked loopback app-server; its close is deferred the moment it listens. */
 async function startAppServer(scratch: Scratch): Promise<AppServer> {
   const server = http.createServer((_req, res) => { res.writeHead(404).end(); });
   const wss = new WebSocketServer({ noServer: true });
   const sockets = new Set<WebSocket>();
+  /** Each connection's role: the genuine TUI, the read-only status observer, or another RPC client. */
+  const roles = new Map<WebSocket, "tui" | "observer" | "rpc">();
+  const socketFrames = new Map<WebSocket, Frame[]>();
   const app: AppServer = {
     port: 0,
     frames: [],
@@ -228,6 +257,23 @@ async function startAppServer(scratch: Scratch): Promise<AppServer> {
     initializeGate: undefined,
     openSockets: () => sockets.size,
     methods: () => app.frames.filter((frame) => frame.id !== undefined).map((frame) => String(frame.method)),
+    anchorTurn: undefined,
+    unanswered: new Set<string>(),
+    rejected: new Set<string>(),
+    threadCwd: scratch.workspace,
+    threadStatus: { type: "idle" },
+    threadReadGate: undefined,
+    observerFrames: [],
+    notifyTui: (method, params) => {
+      for (const [socket, role] of roles) {
+        if (role === "tui" && socket.readyState === socket.OPEN) socket.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+      }
+    },
+    notify: (method, params) => {
+      for (const socket of sockets) {
+        if (socket.readyState === socket.OPEN) socket.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+      }
+    },
     close: async () => {
       for (const socket of sockets) socket.terminate();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
@@ -236,6 +282,7 @@ async function startAppServer(scratch: Scratch): Promise<AppServer> {
   };
   const answer = (frame: Frame): Frame => {
     const params = (frame.params ?? {}) as Frame;
+    if (app.rejected.has(String(frame.method))) return { error: { code: -32000, message: "rejected" } };
     switch (frame.method) {
       case "initialize":
         // Only the genuine TUI's own handshake is answered with a full Codex
@@ -251,8 +298,26 @@ async function startAppServer(scratch: Scratch): Promise<AppServer> {
         return { result: { thread: { id: THREAD_A } } };
       case "turn/start":
         return { result: { turn: { id: TURN_BUSY, status: "inProgress" } } };
+      case "thread/resume":
+        // The 0.171 `excludeTurns` reconnect shape: live status, no turns, and
+        // the backwards cursor the TUI's own next list starts from.
+        return { result: { thread: { id: params.threadId, ephemeral: false, status: { type: "idle" }, turns: [] },
+          turnsBackwardsCursor: RESUME_CURSOR } };
+      case "thread/turns/list":
+        return { result: { data: app.anchorTurn === undefined ? [] : [{ items: [], itemsView: "notLoaded", ...app.anchorTurn }],
+          nextCursor: null } };
       case "turn/steer":
         return { result: { turnId: params.expectedTurnId } };
+      case "turn/interrupt":
+        return { result: {} };
+      // The read-only status observer's census (its root read carries the cwd).
+      case "thread/read":
+        return { result: { thread: { id: params.threadId, status: app.threadStatus, cwd: app.threadCwd, name: null } } };
+      case "thread/loaded/list":
+        return { result: { data: [THREAD_A], nextCursor: null } };
+      case "thread/list":
+      case "thread/backgroundTerminals/list":
+        return { result: { data: [], nextCursor: null } };
       case "thread/queue/add":
         return { result: { queuedSubmission: { id: "queued-row-1", input: params.input, clientUserMessageId: params.clientUserMessageId } } };
       case "thread/queue/start":
@@ -274,14 +339,36 @@ async function startAppServer(scratch: Scratch): Promise<AppServer> {
     wss.handleUpgrade(req, socket as net.Socket, head, (client) => {
       sockets.add(client);
       client.on("close", () => sockets.delete(client));
+      client.on("close", () => roles.delete(client));
       client.on("message", (data) => {
         const frame = JSON.parse(data.toString()) as Frame;
-        app.frames.push(frame);
-        if (frame.id === undefined) return;
+        if (frame.method === "initialize") {
+          const name = ((frame.params as Frame | undefined)?.clientInfo as Frame | undefined)?.name;
+          roles.set(client, name === "codex-tui" ? "tui" : "rpc");
+        }
+        if (OBSERVER_CENSUS.has(String(frame.method)) && roles.get(client) === "rpc") {
+          // A census read marks this connection as the status observer: its
+          // earlier handshake frame moves out of the callback-visible record.
+          roles.set(client, "observer");
+          for (const earlier of socketFrames.get(client) ?? []) {
+            const index = app.frames.indexOf(earlier);
+            if (index >= 0) app.frames.splice(index, 1);
+            app.observerFrames.push(earlier);
+          }
+        }
+        if (roles.get(client) === "observer") app.observerFrames.push(frame);
+        else {
+          app.frames.push(frame);
+          const own = socketFrames.get(client) ?? [];
+          own.push(frame);
+          socketFrames.set(client, own);
+        }
+        if (frame.id === undefined || app.unanswered.has(String(frame.method))) return;
         const reply = (): void => {
           if (client.readyState === client.OPEN) client.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, ...answer(frame) }));
         };
         if (frame.method === "initialize" && app.initializeGate !== undefined) void app.initializeGate.then(reply);
+        else if (frame.method === "thread/read" && app.threadReadGate !== undefined) void app.threadReadGate.then(reply);
         else reply();
       });
     });
@@ -309,6 +396,13 @@ class FakeOwnedLease {
   /** #682 candidate seam: the root-free (pre-bind) handshake proof this lease's reader answers. */
   discoveryVersion: NativeCodexBackendDiscoveryProof | null = null;
   discoveryVersionReads = 0;
+  /**
+   * #911: the server input state this lease's reader pairs with `facts` (the
+   * real binder's shape). `serverInputProof`, when set, is answered verbatim
+   * instead, so absent, foreign, or malformed proofs can be driven.
+   */
+  serverInput: NativeCodexTuiRootServerInput = "none";
+  serverInputProof?: () => unknown;
   snapshot: NativeCodexTuiRootFactsSnapshot = Object.freeze({ phase: "bound" as const, rootThreadId: THREAD_A });
   stopRequested = false;
   #settled = false;
@@ -357,6 +451,11 @@ class FakeOwnedLease {
           this.discoveryVersionReads += 1;
           return this.discoveryVersion;
         },
+        callbackServerInput: () => {
+          if (this.serverInputProof !== undefined) return this.serverInputProof();
+          const facts = this.facts;
+          return facts === null ? null : { threadId: facts.threadId, runId: facts.runId, serverInput: this.serverInput };
+        },
       },
     } as unknown as OwnedCodexBackendReady);
   }
@@ -399,7 +498,12 @@ class SyntheticPty implements InstancePty {
 }
 
 class SyntheticObserver implements NativeStatusObserver {
+  /** `thread|connection|selection` bindings the test marked workspace-proved. */
+  readonly workspaceProofs = new Set<string>();
   constructor(readonly context: NativeStatusObserverContext) {}
+  readOwnedCodexWorkspaceProof(_source: unknown, threadId: string, connectionId: string, selection: number, _requireIdle?: boolean): boolean {
+    return this.workspaceProofs.has(`${threadId}|${connectionId}|${selection}`);
+  }
   acceptHook(): void {}
   acceptFailure(): void {}
   dispose(): void {}
@@ -447,6 +551,8 @@ interface Harness {
   createCodex(thread: string | undefined): Promise<{ id: string; lease: FakeOwnedLease }>;
   /** Prove `thread` for an existing row through its own status observer. */
   prove(id: string, thread: string): boolean;
+  /** Mark one exact binding workspace-proved on a synthetic observer. */
+  proveWorkspace(id: string, thread: string, connectionId: string, selection?: number): void;
   /** Drop the host's roster binding of a row, so its owner hold resolves no slot. */
   unbindSlot(id: string): void;
   createClaude(): Promise<string>;
@@ -454,7 +560,13 @@ interface Harness {
 
 async function realHarness(
   scratch: Scratch,
-  options: { readonly handshakeVersion?: boolean; readonly realRelay?: boolean } = {},
+  options: {
+    readonly handshakeVersion?: boolean;
+    readonly realRelay?: boolean;
+    readonly codexContinuity?: true;
+    /** Use the production owned-status observer (its own workspace-validating root reads). */
+    readonly realObserver?: true;
+  } = {},
 ): Promise<Harness> {
   const packageRoot = join(scratch.root, "package");
   mkdirSync(join(packageRoot, "dist", "src", "session-host"), { recursive: true });
@@ -469,6 +581,8 @@ async function realHarness(
   const app = await startAppServer(scratch);
   const endpoints = new Map<string, NativeMcpToolEndpoint>();
   const observers = new Map<string, NativeStatusObserverContext>();
+  const synthetic = new Map<string, SyntheticObserver>();
+  const realObservers = createNativeStatusObserverFactory({ ownedCodexBackend: true });
   const slots = new Map<string, string>();
   const leases: FakeOwnedLease[] = [];
   const ptys: SyntheticPty[] = [];
@@ -509,7 +623,12 @@ async function realHarness(
     settings: { env: {}, agentDir: scratch.agentDir },
     pi: { executable: PI_FILE, version: "9.9.9", launchArgs: ["--offline"] },
     // The production accessor, exactly as Main passes it.
-    codexCallback: { senderFor: (rowId) => manager?.nativeCodexCallbackSender(rowId) },
+    codexCallback: {
+      senderFor: (rowId) => manager?.nativeCodexCallbackSender(rowId),
+      ...(options.codexContinuity === true ? { waitForSender: async (rowId: string, conversationId: string, signal: AbortSignal) => {
+        await manager?.waitForManagedCodexCallbackSender(rowId, conversationId, signal);
+      } } : {}),
+    },
     testHooks: {
       ceiling: CEILING,
       createOwner: (options) => {
@@ -615,11 +734,15 @@ async function realHarness(
     },
     nativeStatusObserverFactory: (context) => {
       observers.set(context.rowId, context);
-      return new SyntheticObserver(context);
+      if (options.realObserver === true) return realObservers(context);
+      const observer = new SyntheticObserver(context);
+      synthetic.set(context.rowId, observer);
+      return observer;
     },
     // The armed lane unchanged, except that proved discoveries are counted.
     nativeMcpLane: {
       ...armed.host.lane,
+      ...(options.codexContinuity === true ? { codexContinuity: true as const } : {}),
       delegate: {
         listTools: async (context) => {
           delegateLists.count += 1;
@@ -685,6 +808,9 @@ async function realHarness(
       return { id, lease };
     },
     prove: (id, thread) => observers.get(id)?.emitConversationIdentity?.(thread) === true,
+    proveWorkspace: (id, thread, connectionId, selection = 0) => {
+      synthetic.get(id)!.workspaceProofs.add(`${thread}|${connectionId}|${selection}`);
+    },
     unbindSlot: (id) => { slots.delete(id); },
     createClaude: async () => {
       const id = await owned.create({ workspace: scratch.workspace, backend: "claude" } as CreateInstanceOptions);
@@ -784,6 +910,492 @@ test("end to end: a busy root receives the canonical completion as one expected-
   assert.equal(harness.ptys.reduce((sum, pty) => sum + pty.writes, 0), 0, "no PTY write");
   await waitFor(() => harness.app.openSockets() === 0, 4000);
   assert.ok(!harness.app.methods().includes("turn/start"));
+});
+
+test("an unsent Codex completion waits for the same root across TUI recovery and is sent only once", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const h = await realHarness(scratch, { codexContinuity: true });
+  const row = await h.createCodex(undefined);
+  row.lease.snapshot = { phase: "bound", connectionId: RELAY_GENERATION, rootThreadId: THREAD_A };
+  row.lease.facts = busy();
+  assert.equal(h.prove(row.id, THREAD_A), true);
+  const sender = h.manager.nativeCodexCallbackSender(row.id);
+  assert.ok(sender);
+  const task = await startTask(h, row.id, "codex reconnect completion");
+  const endpoint = h.endpoints.get(row.id)!;
+  row.lease.snapshot = { phase: "reconnecting", connectionId: RELAY_GENERATION, closeReason: "client-closed" };
+  row.lease.facts = null;
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
+  await assert.rejects(endpoint.callTool({ name: "SubtasksInspect", arguments: { taskId: task.taskId },
+    threadId: THREAD_A, signal: request().signal }), /no current proved conversation/u);
+  writeFileSync(scratch.release, "go\n");
+  await waitFor(() => h.sinkCalls.length === 1, 20_000);
+  assert.equal(h.app.upgrades, 0, "no write was attempted during the observation gap");
+  const next = "relay-after-recovery";
+  row.lease.snapshot = { phase: "bound", connectionId: next, rootThreadId: THREAD_A };
+  row.lease.facts = { threadId: THREAD_A, runId: next, activity: { state: "unknown" }, userStop: "unknown" };
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined, "exact resume alone does not re-prove activity or stop state");
+  assert.equal(h.app.upgrades, 0);
+  row.lease.facts = { ...busy(), runId: next };
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined,
+    "the recovered generation's own fresh workspace read has not validated it yet");
+  assert.equal(h.app.upgrades, 0);
+  h.proveWorkspace(row.id, THREAD_A, next);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), sender, "the same logical sender re-arms under fresh proof");
+  await waitFor(() => h.sinkCalls[0]?.outcome === "sent", 8000);
+  assert.deepEqual(h.app.methods(), ["initialize", "turn/steer"]);
+  assert.deepEqual(h.sinkCalls, [{ kind: "completion", outcome: "sent" }]);
+  row.lease.snapshot = { phase: "withdrawn", withdrawal: "reconnect-thread-mismatch" };
+  assert.equal(sender.isCurrent(), false);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
+});
+
+/**
+ * The genuine TUI's exact idle reconnect through the REAL composite and relay:
+ * the first generation ran turn TURN_BUSY to its live terminal (`completed`
+ * unless `terminalStatus` says otherwise), optionally sent `beforeClose`
+ * traffic, and ended (`closeFirst`, by default its own clean WebSocket close)
+ * while a completion was pending; `betweenGenerations` may run in the gap; the
+ * new generation resumes the same thread (`excludeTurns`), optionally sees
+ * `beforeAnchor` traffic, and the TUI's own desc page from the resume cursor
+ * names TURN_BUSY again, with `anchorStatus` (by default the live terminal's
+ * own status).
+ */
+interface IdleReconnectOptions {
+  readonly terminalStatus?: string;
+  /** The status the TUI's own anchored page reports for TURN_BUSY. */
+  readonly anchorStatus?: string;
+  readonly beforeClose?: (app: AppServer, tui: WebSocket) => Promise<void>;
+  readonly closeFirst?: (tui: WebSocket) => void;
+  readonly betweenGenerations?: (ready: OwnedCodexBackendReady, token: string, app: AppServer) => Promise<void>;
+  /** Raw frames the second TUI connection sends BEFORE its genuine initialize. */
+  readonly beforeInitialize?: (tui: WebSocket) => Promise<void>;
+  readonly beforeAnchor?: (app: AppServer, tui: WebSocket) => Promise<void>;
+}
+
+async function idleReconnectFlow(scratch: Scratch, options: IdleReconnectOptions = {}) {
+  const h = await realHarness(scratch, { codexContinuity: true, realRelay: true, realObserver: true });
+  const row = await h.createCodex(undefined);
+  const ready = await row.lease.relayed!.readiness;
+  const reader = ready.tuiRootCallbackFacts!;
+  const facts = ready.tuiRootFacts!;
+  const first = await genuineTui(scratch, ready, row.lease.token);
+  await first.rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
+  await first.rpc(2, "thread/start", {});
+  await first.rpc(3, "turn/start", { threadId: THREAD_A, input: [] });
+  await options.beforeClose?.(h.app, first.tui);
+  h.app.notifyTui("turn/completed", {
+    threadId: THREAD_A, turn: { id: TURN_BUSY, status: options.terminalStatus ?? "completed", items: [] },
+  });
+  await waitFor(() => reader.callbackFacts()?.activity.state === "idle", 4000);
+  // The production owned-status observer proves the selected root with its
+  // own workspace-validated root read.
+  await waitFor(() => h.manager.hasProvedNativeConversation(row.id), 8000);
+  const sender = h.manager.nativeCodexCallbackSender(row.id);
+  const task = await startTask(h, row.id, "codex idle reconnect completion");
+  const closed = once(first.tui, "close", { signal: AbortSignal.timeout(4000) });
+  if (options.closeFirst === undefined) first.tui.close();
+  else options.closeFirst(first.tui);
+  await closed;
+  await waitFor(() => reader.callbackFacts() === null, 4000);
+  assert.ok(sender === undefined || !sender.isCurrent());
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined, "nothing is current while reconnecting");
+  // The completion lands during the gap and waits for the same root once.
+  writeFileSync(scratch.release, "go\n");
+  await waitFor(() => h.sinkCalls.length === 1, 20_000);
+  assert.equal(task.state, "landed");
+  await options.betweenGenerations?.(ready, row.lease.token, h.app);
+  h.app.anchorTurn = { id: TURN_BUSY, status: options.anchorStatus ?? options.terminalStatus ?? "completed" };
+  const second = await genuineTui(scratch, ready, row.lease.token);
+  await options.beforeInitialize?.(second.tui);
+  await second.rpc(1, "initialize", GENUINE_TUI_INITIALIZE);
+  await second.rpc(5, "thread/resume", { threadId: THREAD_A, excludeTurns: true, initialTurnsPage: null });
+  await options.beforeAnchor?.(h.app, second.tui);
+  await second.rpc(6, "thread/turns/list", { threadId: THREAD_A, limit: 5, sortDirection: "desc", cursor: RESUME_CURSOR, itemsView: "notLoaded" });
+  return { h, row, reader, facts, sender, second };
+}
+
+const TUI_RECONNECT_TRAFFIC = Object.freeze([
+  "initialize", "thread/start", "turn/start",
+  "initialize", "thread/resume", "thread/turns/list",
+]);
+const IDLE_QUEUE_CALLBACK = Object.freeze(["initialize", "thread/queue/add", "thread/queue/start"]);
+
+test("an exact idle TUI reconnect after an attested complete close re-proves no stop and delivers the pending completion exactly once through the idle queue, with no prompt", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const { h, row, reader, facts, sender } = await idleReconnectFlow(scratch);
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 12_000);
+  assert.deepEqual(h.sinkCalls, [{ kind: "completion", outcome: "sent" }], "one completion, one attempt");
+  assert.equal(facts.current().asyncInput, "none");
+  assert.deepEqual(reader.callbackFacts()?.activity, { state: "idle", lastTurnId: TURN_BUSY });
+  assert.equal(reader.callbackFacts()?.userStop, "none");
+  assert.ok(sender);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), sender, "the same logical sender re-armed under fresh proof");
+  // The TUI's own traffic, then exactly one idle-queue callback on the owned
+  // backend: no prompt, no turn/start used as proof, no steer, no replay.
+  await settle(450);
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC, ...IDLE_QUEUE_CALLBACK]);
+  assert.ok(observerReads(h.app) >= 2, "the real observer read the root on both generations");
+  for (const frame of h.app.frames.filter((entry) => String(entry.method).startsWith("thread/queue/"))) {
+    assert.equal((frame.params as { threadId: string }).threadId, THREAD_A);
+  }
+  assert.equal(h.ptys.reduce((sum, pty) => sum + pty.writes, 0), 0, "no PTY write");
+  assert.deepEqual(h.sinkCalls, [{ kind: "completion", outcome: "sent" }], "never replayed");
+});
+
+/** The negative reconnects: Ready may recover, but nothing is ever delivered. */
+async function assertReconnectStaysUnsent(
+  flow: Awaited<ReturnType<typeof idleReconnectFlow>>,
+  expectedTraffic: readonly string[],
+  expectedStop: "unknown" | "stopped",
+): Promise<void> {
+  const { h, row, reader } = flow;
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 12_000);
+  assert.equal(reader.callbackFacts()?.userStop, expectedStop);
+  assert.match(String(h.sinkCalls[0]?.outcome), /no current verified callback sender/u);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
+  await settle();
+  assert.deepEqual(h.app.methods(), [...expectedTraffic], "no callback RPC, prompt, or replay");
+  assert.equal(h.ptys.reduce((sum, pty) => sum + pty.writes, 0), 0, "no PTY write");
+}
+
+test("an exact idle TUI reconnect after a close with an unanswered request recovers Ready but keeps the gap stop unknown and the completion unsent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const flow = await idleReconnectFlow(scratch, {
+    beforeClose: async (app, tui) => {
+      app.unanswered.add("thread/unsubscribe");
+      tui.send(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "thread/unsubscribe", params: { threadId: THREAD_A } }));
+      await waitFor(() => app.methods().includes("thread/unsubscribe"), 4000);
+    },
+  });
+  await waitFor(() => flow.facts.current().asyncInput === "none", 4000);
+  assert.deepEqual(flow.reader.callbackFacts()?.activity, { state: "idle", lastTurnId: TURN_BUSY }, "Ready never depends on the stop proof");
+  await assertReconnectStaysUnsent(flow, [
+    "initialize", "thread/start", "turn/start", "thread/unsubscribe",
+    "initialize", "thread/resume", "thread/turns/list",
+  ], "unknown");
+});
+
+test("an exact idle TUI reconnect after an errored (reset) close recovers Ready but keeps the gap stop unknown and the completion unsent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const flow = await idleReconnectFlow(scratch, {
+    closeFirst: (tui) => {
+      (tui as unknown as { _socket: net.Socket })._socket.resetAndDestroy();
+    },
+  });
+  await waitFor(() => flow.facts.current().asyncInput === "none", 4000);
+  assert.deepEqual(flow.reader.callbackFacts()?.activity, { state: "idle", lastTurnId: TURN_BUSY });
+  await assertReconnectStaysUnsent(flow, TUI_RECONNECT_TRAFFIC, "unknown");
+});
+
+test("an intervening relay generation between an attested close and the exact idle reconnect keeps the gap stop unknown and the completion unsent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const flow = await idleReconnectFlow(scratch, {
+    betweenGenerations: async (ready, token) => {
+      // Authenticated, but never the genuine TUI: its bytes would reach the
+      // backend unprojected, so the attested continuity cannot cover it.
+      const foreign = new WebSocket(`${ready.createTuiConnection().endpoint}/rpc`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      scratch.defer(() => foreign.terminate());
+      await once(foreign, "open", { signal: AbortSignal.timeout(4000) });
+      const closed = once(foreign, "close", { signal: AbortSignal.timeout(4000) });
+      foreign.close();
+      await closed;
+      await settle();
+    },
+  });
+  await waitFor(() => flow.facts.current().asyncInput === "none", 4000);
+  assert.deepEqual(flow.reader.callbackFacts()?.activity, { state: "idle", lastTurnId: TURN_BUSY });
+  await assertReconnectStaysUnsent(flow, TUI_RECONNECT_TRAFFIC, "unknown");
+});
+
+/** The genuine TUI's own interrupt of TURN_BUSY on the first generation, answered before the close. */
+async function interruptBeforeClose(_app: AppServer, tui: WebSocket): Promise<void> {
+  const reply = once(tui, "message", { signal: AbortSignal.timeout(4000) });
+  tui.send(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "turn/interrupt", params: { threadId: THREAD_A, turnId: TURN_BUSY } }));
+  await reply;
+}
+
+/** The manager's published row foreground. */
+function rowForeground(h: Awaited<ReturnType<typeof realHarness>>, id: string): { busy: boolean | null; pendingInput: boolean | null } {
+  const view = h.manager.list().find((entry) => entry.id === id);
+  assert.ok(view, "the row is still listed");
+  return { busy: view.busy, pendingInput: view.pendingInput };
+}
+
+test("an interrupted terminal whose anchor reports another outcome carries no continuity: the reconnect stays unproved and the completion unsent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const flow = await idleReconnectFlow(scratch, {
+    terminalStatus: "interrupted",
+    anchorStatus: "completed",
+    beforeClose: interruptBeforeClose,
+  });
+  await waitFor(() => flow.facts.current().phase === "bound", 4000);
+  assert.deepEqual(flow.reader.callbackFacts()?.activity, { state: "unknown" }, "an outcome mismatch is no idle continuity");
+  assert.equal(flow.facts.current().asyncInput, "unknown");
+  await assertReconnectStaysUnsent(flow, [
+    "initialize", "thread/start", "turn/start", "turn/interrupt",
+    "initialize", "thread/resume", "thread/turns/list",
+  ], "stopped");
+  assert.notEqual(rowForeground(flow.h, flow.row.id).pendingInput, false, "no Ready display without the exact outcome");
+});
+
+for (const [outcome, stop, beforeClose, firstTraffic] of [
+  ["interrupted", "stopped", interruptBeforeClose, ["initialize", "thread/start", "turn/start", "turn/interrupt"]],
+  ["failed", "unknown", undefined, ["initialize", "thread/start", "turn/start"]],
+] as const) {
+  test(`an exact idle TUI reconnect after ${outcome === "failed" ? "a" : "an"} ${outcome} terminal with the matching anchor restores the idle Ready display with no prompt, while the ${stop} stop stays and no callback is written`, linuxOnly, async (t) => {
+    const scratch = ownedScratch(t);
+    await initGitRepo(scratch.workspace);
+    writeLandingSettings(scratch);
+    const flow = await idleReconnectFlow(scratch, {
+      terminalStatus: outcome,
+      ...(beforeClose === undefined ? {} : { beforeClose }),
+    });
+    const { h, row, reader, facts } = flow;
+    await waitFor(() => facts.current().asyncInput === "none", 4000);
+    assert.equal(facts.current().phase, "bound");
+    assert.equal(facts.current().rootThreadId, THREAD_A, "the same owned thread");
+    assert.deepEqual(reader.callbackFacts()?.activity, { state: "idle", lastTurnId: TURN_BUSY });
+    assert.equal(reader.callbackFacts()?.userStop, stop, "the display proof never clears the recorded stop");
+    // The real observer's own workspace-validated census on the new generation
+    // and the recovered empty queue together publish the genuine Ready display.
+    await waitFor(() => {
+      const foreground = rowForeground(h, row.id);
+      return foreground.busy === false && foreground.pendingInput === false;
+    }, 8000);
+    assert.deepEqual(rowForeground(h, row.id), { busy: false, pendingInput: false });
+    await assertReconnectStaysUnsent(flow, [...firstTraffic, "initialize", "thread/resume", "thread/turns/list"], stop);
+    assert.equal(reader.callbackFacts()?.userStop, stop, "still not cleared after the delivery attempt settled");
+    assert.deepEqual(h.sinkCalls.length, 1, "one attempt only, never replayed");
+  });
+}
+
+/** A test-held promise and its release. */
+function gate(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+/** The observer's root reads so far (one per census, each generation re-reads). */
+const observerReads = (app: AppServer): number => app.observerFrames.filter((frame) => frame.method === "thread/read").length;
+
+test("a recovered generation's callback waits for the real observer's own fresh workspace read: nothing is written while it is held, exactly one delivery after it matches", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const held = gate();
+  let readsBefore = 0;
+  const flow = await idleReconnectFlow(scratch, {
+    betweenGenerations: async (_ready, _token, app) => {
+      readsBefore = observerReads(app);
+      app.threadReadGate = held.promise;
+    },
+  });
+  const { h, row, reader } = flow;
+  // The new generation's own read is outstanding: the anchor re-proved
+  // continuity, but the workspace of this generation is not yet proved.
+  await waitFor(() => observerReads(h.app) > readsBefore, 4000);
+  assert.deepEqual(reader.callbackFacts(), { threadId: THREAD_A, runId: reader.callbackFacts()!.runId, activity: { state: "idle", lastTurnId: TURN_BUSY }, userStop: "none" });
+  await settle(800);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined, "no sender before this generation's workspace read");
+  assert.equal(h.sinkCalls[0]?.outcome, undefined, "the one attempt is still waiting");
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC], "zero callback writes while the read is held");
+  held.resolve();
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 8000);
+  await settle(450);
+  assert.deepEqual(h.sinkCalls, [{ kind: "completion", outcome: "sent" }]);
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC, ...IDLE_QUEUE_CALLBACK], "exactly one delivery after the match");
+});
+
+test("a recovered generation whose own fresh workspace read names another cwd never receives the callback", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const elsewhere = join(scratch.root, "elsewhere");
+  mkdirSync(elsewhere);
+  const flow = await idleReconnectFlow(scratch, {
+    betweenGenerations: async (_ready, _token, app) => {
+      app.threadCwd = elsewhere;
+    },
+  });
+  const { h, row, reader } = flow;
+  assert.equal(reader.callbackFacts()?.userStop, "none", "the relay facts alone would have allowed it");
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 12_000);
+  assert.match(String(h.sinkCalls[0]?.outcome), /no current verified callback sender/u);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
+  await settle();
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC], "zero callback writes after the mismatch");
+});
+
+test("a recovered generation whose own fresh, workspace-matched read reports an approval wait never receives the idle callback, even though the TUI's anchor is accepted", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  let readsBefore = 0;
+  const flow = await idleReconnectFlow(scratch, {
+    betweenGenerations: async (_ready, _token, app) => {
+      readsBefore = observerReads(app);
+      // The right cwd, but the provider's own status is an open, blocked turn;
+      // the TUI has not been told yet.
+      app.threadStatus = { type: "active", activeFlags: ["waitingOnApproval"] };
+    },
+  });
+  const { h, row, reader, facts } = flow;
+  await waitFor(() => observerReads(h.app) > readsBefore, 4000);
+  assert.equal(facts.current().asyncInput, "none", "the TUI's anchor was accepted");
+  assert.deepEqual(reader.callbackFacts()?.activity, { state: "idle", lastTurnId: TURN_BUSY });
+  assert.equal(reader.callbackFacts()?.userStop, "none", "the relay facts alone would have allowed it");
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 12_000);
+  assert.match(String(h.sinkCalls[0]?.outcome), /no current verified callback sender/u);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
+  await settle();
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC], "no callback mutation was sent");
+});
+
+for (const [label, contrary] of [
+  ["a same-turn question", (app: AppServer) => app.notifyTui("item/completed", {
+    threadId: THREAD_A, turnId: TURN_BUSY,
+    item: { type: "agentMessage", id: "ask-after-anchor", text: "", delivery: "async",
+      questions: [{ id: "q1", header: "Choice", question: "Pick one?", options: [] }] },
+  })],
+  ["an active waiting status", (app: AppServer) => app.notifyTui("thread/status/changed", {
+    threadId: THREAD_A, status: { type: "active", activeFlags: ["waitingOnApproval"] },
+  })],
+] as const) {
+  test(`${label} after the anchor, while the callback transport is paused before its write, revokes the reconnect-derived proof at the write edge`, linuxOnly, async (t) => {
+    const scratch = ownedScratch(t);
+    await initGitRepo(scratch.workspace);
+    writeLandingSettings(scratch);
+    const read = gate();
+    const handshake = gate();
+    let readsBefore = 0;
+    const { h, reader } = await idleReconnectFlow(scratch, {
+      betweenGenerations: async (_ready, _token, app) => {
+        readsBefore = observerReads(app);
+        app.threadReadGate = read.promise;
+      },
+    });
+    await waitFor(() => observerReads(h.app) > readsBefore, 4000);
+    assert.equal(reader.callbackFacts()?.userStop, "none");
+    // The next initialize is the callback transport's own: hold its answer.
+    h.app.initializeGate = handshake.promise;
+    read.resolve();
+    await waitFor(() => h.app.methods().filter((method) => method === "initialize").length === 3, 8000);
+    contrary(h.app);
+    await waitFor(() => reader.callbackFacts()?.userStop === "unknown", 4000);
+    handshake.resolve();
+    await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 8000);
+    await settle(450);
+    assert.notEqual(h.sinkCalls[0]?.outcome, "sent");
+    assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC, "initialize"], "no callback mutation RPC was written");
+  });
+}
+
+test("an ordinary turn/start the backend rejects, sent while the callback transport is paused before its write, revokes the reconnect-derived proof at the write edge", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const read = gate();
+  const handshake = gate();
+  let readsBefore = 0;
+  const { h, reader, second } = await idleReconnectFlow(scratch, {
+    betweenGenerations: async (_ready, _token, app) => {
+      readsBefore = observerReads(app);
+      app.threadReadGate = read.promise;
+    },
+  });
+  await waitFor(() => observerReads(h.app) > readsBefore, 4000);
+  assert.equal(reader.callbackFacts()?.userStop, "none");
+  h.app.initializeGate = handshake.promise;
+  read.resolve();
+  await waitFor(() => h.app.methods().filter((method) => method === "initialize").length === 3, 8000);
+  // A prompt that never becomes work: the submission alone revokes the proof.
+  h.app.rejected.add("turn/start");
+  const rejected = once(second.tui, "message", { signal: AbortSignal.timeout(4000) });
+  second.tui.send(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "turn/start", params: {
+    threadId: THREAD_A, input: [{ type: "text", text: "next prompt", text_elements: [] }],
+  } }));
+  const [reply] = await rejected;
+  assert.ok((JSON.parse(String(reply)) as Frame).error, "the backend rejected the start");
+  await waitFor(() => reader.callbackFacts()?.userStop === "unknown", 4000);
+  handshake.resolve();
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 8000);
+  await settle(450);
+  assert.notEqual(h.sinkCalls[0]?.outcome, "sent");
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC, "initialize", "turn/start"],
+    "no queue or steer write after the rejected prompt");
+});
+
+test("pre-initialize traffic on the reconnecting connection itself keeps the gap stop unknown and the completion unsent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const flow = await idleReconnectFlow(scratch, {
+    beforeInitialize: async (tui) => {
+      // Unprojected by the tap (it precedes the genuine initialize), yet it
+      // reaches the backend: the connection's initialize is not correlated.
+      tui.send(JSON.stringify({ jsonrpc: "2.0", method: "initialized" }));
+      await settle(50);
+    },
+  });
+  await waitFor(() => flow.facts.current().asyncInput === "none", 4000);
+  assert.deepEqual(flow.reader.callbackFacts()?.activity, { state: "idle", lastTurnId: TURN_BUSY }, "Ready still recovers");
+  await assertReconnectStaysUnsent(flow, TUI_RECONNECT_TRAFFIC, "unknown");
+});
+
+test("a matching completed anchor turn whose page carries a question item proves no empty input queue", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const { h, row, reader, facts } = await idleReconnectFlow(scratch, { beforeAnchor: async (app) => {
+    app.anchorTurn = { id: TURN_BUSY, status: "completed", items: [{
+      type: "agentMessage", id: "ask-in-history", text: "", delivery: "async",
+      questions: [{ id: "q1", header: "Choice", question: "Pick one?", options: [] }],
+    }] };
+  } });
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 12_000);
+  assert.equal(facts.current().asyncInput, "unknown", "a page that loaded items is not the item-free proof");
+  assert.deepEqual(reader.callbackFacts()?.activity, { state: "unknown" });
+  assert.equal(reader.callbackFacts()?.userStop, "unknown");
+  assert.match(String(h.sinkCalls[0]?.outcome), /no current verified callback sender/u);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC]);
+});
+
+test("a contrary root status between the idle resume and the matching anchor reply keeps everything unknown and unsent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const { h, row, reader, facts } = await idleReconnectFlow(scratch, { beforeAnchor: async (app, tui) => {
+    // The relay forwards the notification to the TUI; it is consumed here so
+    // the next reply read is the list's.
+    const pushed = once(tui, "message", { signal: AbortSignal.timeout(4000) });
+    app.notifyTui("thread/status/changed", { threadId: THREAD_A, status: { type: "active", activeFlags: ["waitingOnUserInput"] } });
+    const [data] = await pushed;
+    assert.equal((JSON.parse(String(data)) as Frame).method, "thread/status/changed");
+  } });
+  await waitFor(() => h.sinkCalls[0]?.outcome !== undefined, 12_000);
+  assert.equal(facts.current().asyncInput, "unknown");
+  assert.deepEqual(reader.callbackFacts()?.activity, { state: "unknown" });
+  assert.equal(reader.callbackFacts()?.userStop, "unknown");
+  assert.match(String(h.sinkCalls[0]?.outcome), /no current verified callback sender/u);
+  assert.equal(h.manager.nativeCodexCallbackSender(row.id), undefined);
+  assert.deepEqual(h.app.methods(), [...TUI_RECONNECT_TRAFFIC]);
 });
 
 test("end to end: an idle root receives the completion through the atomic idle queue only", linuxOnly, async (t) => {
@@ -947,6 +1559,123 @@ test("end to end: a withdrawn root revokes the run; nothing is sent and no socke
     customType: "pi-review-subtask-watch", content: "watch", executions: [], delivery: { deliverAs: "steer" as const, triggerTurn: true },
   }) as unknown as ManagedNativeEvent)), /no longer current; nothing was sent/);
   assert.equal(harness.app.upgrades, 0);
+});
+
+test("#911: a pending or unproved server operator-input request on the exact root opens no socket and dispatches nothing, even through a captured sender; only its matched closure re-arms, and nothing is replayed", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const harness = await realHarness(scratch);
+  const a = await harness.createCodex(THREAD_A);
+  a.lease.facts = busy();
+  const task = await startTask(harness, a.id, "codex approval pending");
+  const sink = harness.owners.created[0]!.nativeEventSink!;
+  const sender = harness.manager.nativeCodexCallbackSender(a.id);
+  assert.ok(sender, "an ordinary busy root has its sender");
+
+  // The provider is waiting on the operator (an MCP elicitation, a command or
+  // file approval): the busy activity and the no-stop proof are unchanged.
+  a.lease.serverInput = "pending";
+  assert.equal(sender.isCurrent(), false, "the captured sender is fenced");
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined, "and none is minted");
+  assert.deepEqual(harness.manager.nativeCodexCallbackSenderLoss(a.id), { reason: "server-input-pending" }, "#822: the loss is labelled");
+  const direct = await sender.deliver({ clientUserMessageId: "direct-pending", text: "steer while approval waits" });
+  assert.deepEqual(direct, { route: "precheck-declined", reason: "not-current", delivery: "not-delivered" });
+  a.lease.facts = idle();
+  const directIdle = await sender.deliver({ clientUserMessageId: "direct-pending-idle", text: "queue while approval waits" });
+  assert.equal(directIdle.delivery, "not-delivered", "the idle route is fenced the same way");
+  a.lease.facts = busy();
+
+  writeFileSync(scratch.release, "go\n");
+  await waitFor(() => task.state === "landed", 20_000);
+  await waitFor(() => harness.sinkCalls.some((call) => call.outcome !== undefined), 8000);
+  await settle(200);
+  assert.equal(task.state, "landed", "a fenced delivery never changes the worker outcome");
+  assert.equal(harness.sinkCalls.length, 1, "one attempt, never retried");
+  assert.match(harness.sinkCalls[0]!.outcome ?? "", /no current verified callback sender/);
+
+  // An unbalanced or foreign reply leaves the closure unproved: still fenced.
+  a.lease.serverInput = "unknown";
+  assert.equal(sender.isCurrent(), false);
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined);
+  const event: ManagedNativeEvent = Object.freeze({
+    customType: "pi-review-subtask-event", kind: "completion", executionId: "exec", taskId: task.taskId, state: "landed",
+    content: "later completion", diagnostic: undefined, delivery: { deliverAs: "steer" as const, triggerTurn: true },
+  });
+  await assert.rejects(Promise.resolve(sink(event)), /no current verified callback sender/);
+  assert.equal(harness.app.upgrades, 0, "no callback socket was ever opened while input was pending or unproved");
+
+  // The TUI's own matched reply closes it: the same scoped sender re-arms, and
+  // only a NEW event is sent, once. The fenced completion is never replayed.
+  a.lease.serverInput = "none";
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), sender, "the same lane scope's sender re-arms");
+  assert.equal(harness.manager.nativeCodexCallbackSenderLoss(a.id), undefined);
+  await sink(event);
+  await settle(200);
+  assert.equal(harness.app.upgrades, 1, "exactly one connection, for the new event only");
+  assert.deepEqual(harness.app.methods(), ["initialize", "turn/steer"]);
+  const steers = harness.app.frames.filter((frame) => frame.method === "turn/steer");
+  assert.equal(steers.length, 1);
+  assert.equal((steers[0]!.params as { input: Array<{ text: string }> }).input[0]!.text, "later completion");
+  await waitFor(() => harness.app.openSockets() === 0, 4000);
+});
+
+test("#911: a server operator-input request that opens while the callback transport handshakes is fenced at the write edge; nothing is written or resent", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const harness = await realHarness(scratch);
+  const a = await harness.createCodex(THREAD_A);
+  a.lease.facts = busy();
+  let open: () => void = () => undefined;
+  harness.app.initializeGate = new Promise<void>((resolve) => { open = resolve; });
+  const task = await startTask(harness, a.id, "codex approval race");
+  writeFileSync(scratch.release, "go\n");
+  await waitFor(() => task.state === "landed", 20_000);
+  await waitFor(() => harness.app.methods().includes("initialize"), 8000);
+  // The root asks the operator for approval while `initialize` is unanswered.
+  a.lease.serverInput = "pending";
+  open();
+  await waitFor(() => harness.sinkCalls.some((call) => call.outcome !== undefined), 8000);
+  assert.match(harness.sinkCalls[0]!.outcome ?? "", /not delivered/);
+  assert.deepEqual(harness.app.methods(), ["initialize"], "no callback frame was written");
+  // Resolution re-arms the sender, but the declined attempt is never resent.
+  a.lease.serverInput = "none";
+  assert.ok(harness.manager.nativeCodexCallbackSender(a.id));
+  await settle(200);
+  assert.deepEqual(harness.app.methods(), ["initialize"], "nothing replays the fenced attempt");
+  assert.equal(harness.sinkCalls.length, 1);
+  await waitFor(() => harness.app.openSockets() === 0, 4000);
+});
+
+test("#911: a missing, throwing, foreign, or malformed server input proof never grants a sender or a socket", linuxOnly, async (t) => {
+  const scratch = ownedScratch(t);
+  await initGitRepo(scratch.workspace);
+  writeLandingSettings(scratch);
+  const harness = await realHarness(scratch);
+  const a = await harness.createCodex(THREAD_A);
+  a.lease.facts = busy();
+  const sender = harness.manager.nativeCodexCallbackSender(a.id);
+  assert.ok(sender);
+  const cases: ReadonlyArray<readonly [string, () => unknown]> = [
+    ["absent (undefined)", () => undefined],
+    ["null", () => null],
+    ["throwing", () => { throw new Error("reader boom"); }],
+    ["another generation", () => ({ threadId: THREAD_A, runId: "another-generation", serverInput: "none" })],
+    ["another thread", () => ({ threadId: THREAD_B, runId: RELAY_GENERATION, serverInput: "none" })],
+    ["an unknown state", () => ({ threadId: THREAD_A, runId: RELAY_GENERATION, serverInput: "inactive" })],
+    ["no state", () => ({ threadId: THREAD_A, runId: RELAY_GENERATION })],
+  ];
+  for (const [label, proof] of cases) {
+    a.lease.serverInputProof = proof;
+    assert.equal(sender.isCurrent(), false, label);
+    assert.equal(harness.manager.nativeCodexCallbackSender(a.id), undefined, label);
+    const direct = await sender.deliver({ clientUserMessageId: `direct-${label.replace(/[^a-z]/g, "-")}`, text: "late" });
+    assert.equal(direct.delivery, "not-delivered", label);
+  }
+  assert.equal(harness.app.upgrades, 0, "no socket for any unproved state");
+  a.lease.serverInputProof = undefined;
+  assert.equal(harness.manager.nativeCodexCallbackSender(a.id), sender, "the real proof re-arms the same sender");
 });
 
 test("an unverified or unsupported receipt authorizes no sender; Claude launches ask for nothing", linuxOnly, async (t) => {

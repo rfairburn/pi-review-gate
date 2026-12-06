@@ -163,6 +163,8 @@ import { isValidRenameName, MAX_SESSION_SPAWN_TITLE_BYTES } from "./protocol";
 
 /** The manager-private addition to the existing launch request. */
 export type RelayedOwnedCodexBackendLaunchRequest = OwnedCodexBackendLaunchRequest & {
+  /** Keep the same owned conversation through an exact TUI reconnect. */
+  readonly reconnectRecovery?: true;
   /** Exact SessionSpawn title; never combined with a saved resume intent. */
   readonly namedStartupTitle?: string;
   /** Owner-private uncertainty, set before preparation and cleared only on proof that no start was sent. */
@@ -267,6 +269,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
   readonly #identity: OwnedCodexBackendLaunchIdentity;
   readonly #backend: OwnedCodexBackendLease;
   readonly #options: RelayedOwnedCodexBackendOptions;
+  readonly #reconnectRecovery: boolean;
   // Named startup installs its exact-initial-resume binder before anything can
   // observe these facts. Ordinary and saved launches keep their original binder.
   #facts: NativeCodexTuiRootFactsBinder;
@@ -324,6 +327,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       generation: identity.generation,
     });
     this.#options = options;
+    this.#reconnectRecovery = request.reconnectRecovery === true;
     // Only an admissible restore configures the binder with B. A fresh launch
     // keeps the exact fresh-only binder; a refused restore never reaches a TUI.
     this.#namedStartup = readNamedStartupRequest(request);
@@ -332,7 +336,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
     const reviewTurnProof = rootToolEvidence !== undefined;
     let facts: NativeCodexTuiRootFactsBinder;
     try {
-      facts = createNativeCodexTuiRootFactsBinder({ reviewTurnProof,
+      facts = createNativeCodexTuiRootFactsBinder({ reviewTurnProof, reconnectRecovery: this.#reconnectRecovery,
         ...(restore?.status === "admissible" ? { resumeConversationId: restore.expectation.conversationId } : {}),
       });
     } catch {
@@ -367,6 +371,9 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       // #682: the same version for this relay generation before any root is
       // bound; discovery metadata only, never a call or delivery proof.
       discoveryBackendVersion: () => this.#facts.discoveryBackendVersion(),
+      // #911: the same retained binder's server input fence for this relay
+      // generation's bound root; never published.
+      callbackServerInput: () => this.#facts.callbackServerInput(),
     });
     this.#abortSignal = signal;
 
@@ -554,6 +561,7 @@ class RelayedOwnedCodexBackendLease implements OwnedCodexBackendLease {
       // genuine TUI's own correlated resume can propose this candidate.
       this.#facts = createNativeCodexTuiRootFactsBinder({
         reviewTurnProof: this.#rootEvidence !== undefined,
+        reconnectRecovery: this.#reconnectRecovery,
         resumeConversationId: namedStartupConversationId,
       });
       this.#facts.attestEmptyBackend();

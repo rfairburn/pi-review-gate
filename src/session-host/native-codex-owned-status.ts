@@ -368,6 +368,7 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
 
   #switched = false;
   #withdrawn = false;
+  #reconnecting = false;
   #retired = false;
   #disposed = false;
   /** This consumer's own publish epoch, bumped by every retirement. */
@@ -420,6 +421,35 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
       || threadId !== this.#boundRootThreadId || threadId !== this.#acceptedIdentity
       || connectionId !== this.#boundConnectionId || selection !== this.#boundSelection) return undefined;
     return this.#rpc?.liveNameProof;
+  }
+
+  /**
+   * Whether the CURRENT observer's own root read positively matched the row's
+   * workspace for exactly this adopted binding: this source, root, accepted
+   * identity, relay connection generation, and selection, with no reconnect,
+   * withdrawal, or contradiction since, and while the observer still holds its
+   * live proof from a loaded, workspace-matched root read on its CURRENT RPC
+   * connection (a dropped read-only connection withdraws it). A recovered
+   * generation has no such proof until its own fresh read validates it; a row
+   * without a workspace never has one. With `requireIdle` (the idle callback
+   * route) the provider must also positively report the root idle with no
+   * open turn (an approval or input wait is an open turn) and no pending
+   * input of any kind.
+   */
+  readOwnedCodexWorkspaceProof(
+    source: NativeOwnedCodexBackendObservationSource,
+    threadId: string,
+    connectionId: string,
+    selection: number,
+    requireIdle: boolean,
+  ): boolean {
+    const rpc = this.#rpc;
+    return !this.#disposed && !this.#retired && !this.#withdrawn && !this.#reconnecting
+      && source === this.#source && rpc !== undefined && rpc.liveNameProof !== undefined
+      && typeof threadId === "string" && threadId === this.#boundRootThreadId
+      && threadId === this.#validatedRootId && threadId === this.#acceptedIdentity
+      && connectionId === this.#boundConnectionId && selection === this.#boundSelection
+      && (requireIdle !== true || (rpc.rootTurnActive === false && rpc.snapshot.pendingInput === false));
   }
 
   /* ------------------------------------------------------------- hook lane */
@@ -535,6 +565,19 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
         && this.#isOwnConnectionStreamEnd(snapshot, this.#boundConnectionId));
       return;
     }
+    if (snapshot.phase === "reconnecting") {
+      if (this.#reconnecting || this.#boundRootThreadId === undefined) return;
+      this.#reconnecting = true;
+      this.#epoch += 1;
+      this.#closeRpc();
+      this.#validatedRootId = undefined;
+      this.#currentTool = undefined;
+      this.#lastReportedToolItemId = undefined;
+      // Keep only the logical identity. All prior status and live RPC proof
+      // belongs to the closed connection, and must be read afresh.
+      this.#publish(ownedUnknownObservation());
+      return;
+    }
 
     let threadId: string | undefined;
     let bound: boolean;
@@ -566,6 +609,19 @@ class OwnedNativeCodexStatusConsumer implements NativeStatusObserver {
       && snapshot.selection >= 0
       ? snapshot.selection
       : 0;
+    if (this.#reconnecting) {
+      if (connectionId === this.#boundConnectionId || threadId !== this.#boundRootThreadId
+        || selection !== this.#boundSelection || (this.#rootBound && !bound)) {
+        this.#withdraw();
+        return;
+      }
+      this.#reconnecting = false;
+      this.#rootBound = bound;
+      const tool = bound ? snapshot.tool : undefined;
+      this.#reportRootToolStart(threadId, tool);
+      this.#startRpc(threadId, connectionId, tool, snapshot.asyncInput ?? "unknown");
+      return;
+    }
     if (this.#rpc !== undefined && connectionId === this.#boundConnectionId && selection > this.#boundSelection) {
       // #839: the genuine TUI's own in-session successor on the adopted
       // connection. The previous thread's observer and identity end here; the

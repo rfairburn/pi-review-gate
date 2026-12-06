@@ -13,9 +13,9 @@
  * {@linkcode probeWindowsClaudeInboxCompatibility}, only for an explicitly
  * requested, otherwise eligible Windows default Claude launch (the prepared
  * root hook and managed MCP lane, a direct `.exe`); it registers nothing and
- * changes no manager, custody, hook, inbox, auth, settings, or other platform
+ * changes no manager, hook, inbox, auth, settings, or other platform
  * behavior. The Linux probe and its `/usr/bin/python3` trampoline, the Darwin
- * probe, and the Windows custody PowerShell supervisor are not used here. The
+ * probe, and every other PowerShell helper are not used here. The
  * module itself never spawns anything: it has no process API import, never runs a
  * shell, PowerShell, `cmd.exe`, a PATH search, an installer, a compiler, or a
  * new binary, and it changes no policy.
@@ -107,7 +107,7 @@
  * directory (the executable's own parent, part of the rechecked ancestor chain),
  * and an environment built from an allowlist (see
  * {@linkcode buildWindowsClaudeVersionEnvironment}); no provider, credential,
- * hook, custody, bootstrap, or other marker value can reach it, and a request
+ * hook, bootstrap, or other marker value can reach it, and a request
  * whose source environment carries the native hook bootstrap marker in any
  * casing is refused outright. Around that one effect the ancestor chain, target
  * fingerprint, fallback-name absence, and row currency are rechecked immediately
@@ -141,6 +141,13 @@
  * PowerShell 5.1) before wiring; the portable tests prove neither the
  * PowerShell script's behavior nor any live Claude build.
  *
+ * The exact-image contract itself — the binding declaration and the receipt
+ * shape — is reused by the #912 Windows daemon inventory resolver, which reads
+ * it through {@linkcode windowsExactImageRun} and
+ * {@linkcode decodeWindowsDirectVersionRunReceipt} rather than restating a
+ * second, looser one. That resolver composes no runner of its own and is not yet
+ * wired into any launch.
+ *
  * Accepted limitation (stated, not hidden): the check protects the exact local
  * executable and cwd/ancestor handles and matches the suspended child's native
  * image name to the protected file's NT path; it makes no claim of an
@@ -162,7 +169,6 @@ import {
   CLAUDE_VERSION_PROBE_TIMEOUT_MS,
   declineClaudeInboxCompatibility,
   type NativeClaudeInboxCompatibilityOutcome,
-  type NativeClaudeWindowsImage,
 } from "./native-claude-version-probe";
 import { parseStableCliVersion } from "./native-cli-version-floor";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "./native-hook-protocol";
@@ -561,7 +567,7 @@ function boundedOverride(value: number | undefined, ceiling: number): number | n
  * names are copied (under their canonical spelling); every
  * {@linkcode WINDOWS_CLAUDE_VERSION_ENV_PINNED_EMPTY} name, and any passthrough
  * name other than `SystemRoot` that is absent, is set to `""`. Nothing else —
- * no provider, credential, hook, custody, or bootstrap value — is ever copied.
+ * no provider, credential, hook, or bootstrap value — is ever copied.
  */
 export function buildWindowsClaudeVersionEnvironment(source: unknown): Readonly<Record<string, string>> | null {
   if (source === null || typeof source !== "object" || Array.isArray(source)) return null;
@@ -572,12 +578,17 @@ export function buildWindowsClaudeVersionEnvironment(source: unknown): Readonly<
   const reviewMarker = NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV.toUpperCase();
   const allowed = new Map(WINDOWS_CLAUDE_VERSION_ENV_PASSTHROUGH.map((name) => [name.toUpperCase(), name] as const));
   const picked = new Map<string, string>();
-  for (const [key, value] of Object.entries(source as Record<string, unknown>)) {
-    if (value === undefined) continue;
+  const values = source as Record<string, unknown>;
+  // Names are enumerated before any value is read: a credential or hook secret is
+  // never extracted merely to discover that its name is not on the allowlist, and
+  // the two refused markers are refused on their name alone.
+  for (const key of Object.keys(values)) {
     const upper = key.toUpperCase();
     if (upper === marker || upper === reviewMarker) return null;
     const canonical = allowed.get(upper);
     if (canonical === undefined) continue;
+    const value = values[key];
+    if (value === undefined) continue;
     if (typeof value !== "string" || LONE_SURROGATE.test(value)) return null;
     const previous = picked.get(canonical);
     if (previous !== undefined && previous !== value) return null;
@@ -767,8 +778,13 @@ const TEARDOWN_FACTS: ReadonlySet<string> = new Set(["witnessed-empty", "unprove
  * A frozen snapshot of a strictly shaped receipt, or `null` when its shape is
  * unknown or reading it throws. Every field is read exactly once, so the
  * validated values are the values used.
+ *
+ * Exported because the receipt is the shared exact-image contract: any other
+ * caller of a `WindowsExactImageVersionRunner` (the #912 Windows daemon
+ * inventory resolver) must validate a runner's answer with this same shape,
+ * never a looser copy of it.
  */
-function decodeReceipt(receipt: unknown): WindowsDirectVersionRunReceipt | null {
+export function decodeWindowsDirectVersionRunReceipt(receipt: unknown): WindowsDirectVersionRunReceipt | null {
   try {
     if (receipt === null || typeof receipt !== "object") return null;
     const value = receipt as Record<string, unknown>;
@@ -827,7 +843,7 @@ function receiptWithin(work: Promise<unknown>, at: number, now: () => number): P
         let decoded: WindowsDirectVersionRunReceipt | null = null;
         try {
           if (now() <= at) {
-            decoded = decodeReceipt(value);
+            decoded = decodeWindowsDirectVersionRunReceipt(value);
             // Receipt reads run synchronously and the timer cannot interrupt them:
             // a snapshot whose decoding finished past the bound is not trusted.
             if (decoded !== null && now() > at) decoded = null;
@@ -842,8 +858,13 @@ function receiptWithin(work: Promise<unknown>, at: number, now: () => number): P
   });
 }
 
-/** The runner's `run` function when it declares the exact-image binding; `null` otherwise. Read once. */
-function exactImageRun(runner: unknown): WindowsExactImageVersionRunner["run"] | null {
+/**
+ * The runner's `run` function when it declares the exact-image binding; `null`
+ * otherwise. Read once. Exported for the same reason as
+ * {@linkcode decodeWindowsDirectVersionRunReceipt}: the binding declaration is
+ * part of the exact-image contract, not a detail of this probe.
+ */
+export function windowsExactImageRun(runner: unknown): WindowsExactImageVersionRunner["run"] | null {
   try {
     if (runner === null || typeof runner !== "object") return null;
     const { binding, run } = runner as WindowsExactImageVersionRunner;
@@ -895,7 +916,7 @@ async function probe(request: WindowsClaudeVersionProbeRequest, state: { started
     return refusedBeforeStart("invalid-request");
   }
   // No exact-image, no-fallback runner: nothing may be started, so nothing is checked either.
-  const run = exactImageRun(deps.runner);
+  const run = windowsExactImageRun(deps.runner);
   if (run === null) return refusedBeforeStart("runner-unavailable");
 
   const filePath = file;
@@ -1115,18 +1136,6 @@ function sameWindowsIdentity(a: WindowsExecutableIdentity, b: WindowsExecutableI
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
-/** The JSON-safe receipt form of one verified image. */
-export function windowsImageOf(file: string, identity: WindowsExecutableIdentity): NativeClaudeWindowsImage {
-  return Object.freeze({
-    file,
-    dev: identity.dev.toString(10),
-    ino: identity.ino.toString(10),
-    size: identity.size.toString(10),
-    mtimeNs: identity.mtimeNs.toString(10),
-    ctimeNs: identity.ctimeNs.toString(10),
-  });
-}
-
 /**
  * #682: launcher adapter for ONE already-resolved, already-verified direct
  * native Claude `.exe` (the exact canonical `file` the descriptor spawns). It
@@ -1134,9 +1143,9 @@ export function windowsImageOf(file: string, identity: WindowsExecutableIdentity
  * {@linkcode probeWindowsClaudeVersion} for that file and fingerprint only,
  * with the caller's exact-image runner (absent: `runner-unavailable`, nothing
  * started), and maps the result onto the shared compatibility outcome. Only
- * exact evidence of a stable supported version for that same file is
- * `verified`, and it carries that exact image (file and fingerprint) as
- * `windowsImage`; `version-unrecognized` and `version-unsupported` keep their
+ * exact evidence of a stable supported version for that same file and
+ * fingerprint is `verified` (version only: the image identity is checked here,
+ * never carried); `version-unrecognized` and `version-unsupported` keep their
  * meaning; every other clean refusal is `version-unavailable`. An `unsettled`
  * probe — or a probe seam that throws or answers malformed, whose effect
  * cannot be excluded — is `unsettled`. There is no fallback to another
@@ -1189,9 +1198,7 @@ export async function probeWindowsClaudeInboxCompatibility(input: {
       return declineClaudeInboxCompatibility("version-unrecognized");
     }
     if (!isClaudeInboxSupportedCliVersion(version)) return declineClaudeInboxCompatibility("version-unsupported");
-    // The receipt carries the verified image, so the owner can refuse callbacks
-    // for any other image the wrapper might later start by the same pathname.
-    return Object.freeze({ compatibility: "verified", version, windowsImage: windowsImageOf(input.file, verified) });
+    return Object.freeze({ compatibility: "verified", version });
   }
   if (outcome.evidence === "refused") {
     if (outcome.reason === "version-unrecognized") return declineClaudeInboxCompatibility("version-unrecognized");

@@ -66,6 +66,16 @@ import type {
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
 import { withPeerStorageDiagnostic, type PeerStorageReason } from "../src/session-host/network/peer-storage-diagnostics";
 
+/**
+ * The one-shot bootstrap file of an ordinary unmarked launch. Every lease these
+ * cases prepare is unmarked, so it always has one; a marked (route-only) launch
+ * (#912) stages no credential record at all and asserts its ABSENCE instead.
+ */
+function bootstrapFileOf(lease: { readonly bootstrapFile?: string }): string {
+  assert.ok(lease.bootstrapFile !== undefined, "an unmarked launch must stage a bootstrap file");
+  return lease.bootstrapFile;
+}
+
 type Json = Record<string, any>;
 
 const HOST_SERVER_NAME = `${NATIVE_MCP_SERVER_NAME_PREFIX}${"0123456789abcdef".repeat(2)}`;
@@ -313,7 +323,8 @@ test("Windows staging proves the existing policy's protection before any capabil
     },
   })));
   try {
-    const { root, bootstrapFile } = outcome.lease;
+    const { root } = outcome.lease;
+    const bootstrapFile = bootstrapFileOf(outcome.lease);
     assert.equal(bootstrapFile, bootstrapPath);
     assert.equal(path.dirname(root), parent);
     const configFile = path.join(root, "claude-mcp-config.json");
@@ -453,12 +464,12 @@ test("POSIX staging and reading never consult a supplied Windows policy and keep
   assert.equal(fs.statSync(outcome.lease.root).mode & 0o777, 0o700);
   const descriptorsHeld = openDescriptors();
   // The POSIX reader ignores the policy seam, consumes once, and leaves cleanup an absent bootstrap.
-  const read = readNativeMcpBootstrapFile(outcome.lease.bootstrapFile, { platform: "linux", permissions: untouchablePolicy });
+  const read = readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease), { platform: "linux", permissions: untouchablePolicy });
   assert.equal(read.ok, true, JSON.stringify(read));
-  assert.deepEqual(readNativeMcpBootstrapFile(outcome.lease.bootstrapFile, { platform: "linux", permissions: untouchablePolicy }),
+  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(outcome.lease), { platform: "linux", permissions: untouchablePolicy }),
     { ok: false, reason: "file_invalid" });
   const cleanup = await outcome.lease.cleanup();
-  assert.deepEqual(cleanup.absent, [outcome.lease.bootstrapFile]);
+  assert.deepEqual(cleanup.absent, [bootstrapFileOf(outcome.lease)]);
   assert.deepEqual(cleanup.preserved, []);
   const after = openDescriptors();
   if (descriptorsHeld !== undefined && after !== undefined) assert.equal(after, descriptorsHeld - 3, "POSIX pinned the root and both files until cleanup");
@@ -470,7 +481,8 @@ test("POSIX staging and reading never consult a supplied Windows policy and keep
 test("the Windows reader repeats the staged proof chain before opening, then consumes exactly once", simulated, async () => {
   const parent = makeScratch();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
-  const { root, bootstrapFile } = outcome.lease;
+  const { root } = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
   const reader = new RecordingWindowsPolicy();
   const first = readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: reader });
   assert.deepEqual(first, { ok: true, bootstrap: bootstrapFor("codex") });
@@ -491,7 +503,8 @@ test("the Windows reader repeats the staged proof chain before opening, then con
 test("the Windows reader refuses before opening and leaves the bootstrap for owned cleanup", simulated, async () => {
   const parent = makeScratch();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
-  const { root, bootstrapFile } = outcome.lease;
+  const { root } = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
   const expected = fs.readFileSync(bootstrapFile, "utf8");
   const refusing = (method: PolicyMethod, reason: PeerStorageReason | "plain"): RecordingWindowsPolicy => {
     const policy = new RecordingWindowsPolicy();
@@ -551,7 +564,8 @@ test("higher ancestors need only the read-only replacement proof; the artifact p
   };
   const staging = osManagedAncestors();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, staging)));
-  const { root, bootstrapFile } = outcome.lease;
+  const { root } = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
   assert.deepEqual(staging.steps(), [
     ...ancestrySteps(parent),
     ["protectCreatedDirectory", root],
@@ -598,7 +612,8 @@ test("higher ancestors need only the read-only replacement proof; the artifact p
 test("a policy whose ancestor-proof lookup throws is a closed refusal, never an escaped exception", simulated, async () => {
   const parent = makeScratch();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
-  const { bootstrapFile } = outcome.lease;
+  const preparedLease = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
   const expected = fs.readFileSync(bootstrapFile, "utf8");
   const unsupported = (): never => { throw withPeerStorageDiagnostic(new Error("lookup"), "protection-unsupported"); };
   // The optional ancestor method's getter throws; and a strict-only policy
@@ -647,7 +662,8 @@ test("a replaceable, redirected, or swapped ancestor above the checked directori
 
   // Reading: a staged bootstrap, then the same kinds of ancestor faults.
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
-  const { root, bootstrapFile } = outcome.lease;
+  const { root } = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
   const expected = fs.readFileSync(bootstrapFile, "utf8");
   const intact = (label: string): void => assert.equal(fs.readFileSync(bootstrapFile, "utf8"), expected, `${label}: not consumed`);
 
@@ -704,7 +720,8 @@ test("the Windows reader consumes through one exclusive claim: concurrent reader
   // the other, already past its read, finds the bootstrap consumed.
   {
     const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
-    const { bootstrapFile } = outcome.lease;
+    const preparedLease = outcome.lease;
+    const bootstrapFile = bootstrapFileOf(outcome.lease);
     let first: ReturnType<typeof readNativeMcpBootstrapFile> | undefined;
     const second = readNativeMcpBootstrapFile(bootstrapFile, win32({
       beforeWindowsClaim: () => { first = readNativeMcpBootstrapFile(bootstrapFile, win32()); },
@@ -722,7 +739,8 @@ test("the Windows reader consumes through one exclusive claim: concurrent reader
   // lease cleanup removes that claim because it is a link to the bootstrap.
   {
     const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
-    const { root, bootstrapFile } = outcome.lease;
+    const { root } = outcome.lease;
+    const bootstrapFile = bootstrapFileOf(outcome.lease);
     const claim = `${bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`;
     const expected = fs.readFileSync(bootstrapFile, "utf8");
     const result = readNativeMcpBootstrapFile(bootstrapFile, win32({ beforeWindowsClaim: () => fs.linkSync(bootstrapFile, claim) }));
@@ -737,10 +755,50 @@ test("the Windows reader consumes through one exclusive claim: concurrent reader
   assert.deepEqual(fs.readdirSync(parent), []);
 });
 
+test("#911: a Windows Claude continuity bootstrap is re-read without any claim or consumption, and the lease removes it", simulated, async () => {
+  const parent = makeScratch();
+  const continuity: NativeMcpBootstrap = { ...bootstrapFor("claude"), claudeContinuity: true };
+  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy(), { bootstrap: continuity })));
+  const { root } = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
+  assert.equal(fs.readFileSync(bootstrapFile, "utf8"), encodeNativeMcpBootstrap(continuity), "the canonical continuity record is staged");
+  let claimHookRuns = 0;
+  for (let read = 0; read < 3; read += 1) {
+    const reader = new RecordingWindowsPolicy();
+    const result = readNativeMcpBootstrapFile(bootstrapFile, {
+      platform: "win32",
+      permissions: reader,
+      beforeWindowsClaim: () => { claimHookRuns += 1; },
+    });
+    assert.deepEqual(result, { ok: true, bootstrap: continuity }, `read ${read + 1}`);
+    // The full proof chain still runs before every open.
+    assert.deepEqual(reader.steps(), [
+      ...ancestrySteps(parent),
+      ["assertPrivateDirectory", root],
+      ["assertPrivateFile", bootstrapFile],
+    ]);
+  }
+  assert.equal(claimHookRuns, 0, "a continuity record never enters the exclusive claim");
+  assert.equal(fs.existsSync(`${bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`), false);
+  assert.equal(fs.statSync(bootstrapFile).nlink, 1);
+  // A legacy Claude record staged beside it keeps its one-shot claim consumption.
+  const legacy = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
+  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFileOf(legacy.lease), { platform: "win32", permissions: new RecordingWindowsPolicy() }),
+    { ok: true, bootstrap: bootstrapFor("claude") });
+  assert.equal(fs.existsSync(bootstrapFileOf(legacy.lease)), false);
+  await legacy.lease.cleanup();
+  const cleanup = await outcome.lease.cleanup();
+  assert.deepEqual(cleanup.preserved, []);
+  assert.deepEqual(cleanup.absent, []);
+  assert.ok(cleanup.removed.includes(bootstrapFile), "owner-scoped cleanup removes the still-present continuity bootstrap");
+  assert.deepEqual(fs.readdirSync(parent), []);
+});
+
 test("an alternate bootstrap filename contends for the same Windows claim slot", simulated, async () => {
   const parent = makeScratch();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
-  const { root, bootstrapFile } = outcome.lease;
+  const { root } = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
   const alternate = path.join(root, "NATIVE~1.JSO");
   const claim = windowsNativeMcpClaimPath(bootstrapFile);
   assert.equal(claim, `${bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`, "the fixed slot is the canonical name's claim");
@@ -775,7 +833,8 @@ test("an alternate bootstrap filename contends for the same Windows claim slot",
 test("an occupied claim name is refused without consuming, and lease cleanup never removes the unrelated entry", simulated, async () => {
   const parent = makeScratch();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
-  const { root, bootstrapFile } = outcome.lease;
+  const { root } = outcome.lease;
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
   const claim = `${bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`;
   const expected = fs.readFileSync(bootstrapFile, "utf8");
   fs.writeFileSync(claim, "unrelated\n", { mode: 0o600 });
@@ -800,7 +859,8 @@ test("lease cleanup removes an interrupted claim only while it is still a link t
   // Interrupted after the claim, before removing the bootstrap.
   {
     const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
-    const { root, bootstrapFile } = outcome.lease;
+    const { root } = outcome.lease;
+    const bootstrapFile = bootstrapFileOf(outcome.lease);
     const claim = `${bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`;
     fs.linkSync(bootstrapFile, claim);
     assert.deepEqual(await outcome.lease.cleanup(), { removed: [claim, bootstrapFile, root], absent: [], preserved: [] });
@@ -808,7 +868,8 @@ test("lease cleanup removes an interrupted claim only while it is still a link t
   // Interrupted after removing the bootstrap, before removing the claim.
   {
     const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
-    const { root, bootstrapFile } = outcome.lease;
+    const { root } = outcome.lease;
+    const bootstrapFile = bootstrapFileOf(outcome.lease);
     const claim = `${bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`;
     fs.linkSync(bootstrapFile, claim);
     fs.unlinkSync(bootstrapFile);
@@ -1033,8 +1094,8 @@ test("bridge: a Windows-staged bootstrap reaches the real broker only through th
   client.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "SubtasksInspect", arguments: { id: "t" } } });
   assert.deepEqual((await client.response(2)).result, { content: [{ type: "text", text: "ran SubtasksInspect" }], isError: false });
   assert.deepEqual(dialed, [PIPE], "exactly the issued local pipe, once");
-  assert.equal(fs.existsSync(outcome.lease.bootstrapFile), false, "consumed before connecting");
-  assert.equal(fs.existsSync(`${outcome.lease.bootstrapFile}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`), false, "no claim left behind");
+  assert.equal(fs.existsSync(bootstrapFileOf(outcome.lease)), false, "consumed before connecting");
+  assert.equal(fs.existsSync(`${bootstrapFileOf(outcome.lease)}${WINDOWS_NATIVE_MCP_CLAIM_SUFFIX}`), false, "no claim left behind");
   client.input.end();
   assert.deepEqual(await run, { status: "ended", reason: "input_ended", laneClosedFirst: false });
   assert.equal(JSON.stringify(client.frames).includes(TOKEN), false);
@@ -1047,7 +1108,7 @@ test("bridge: a Windows-staged bootstrap reaches the real broker only through th
   assert.equal(endpoint.calls.length, 1);
 
   const cleanup = await outcome.lease.cleanup();
-  assert.deepEqual(cleanup.absent, [outcome.lease.bootstrapFile]);
+  assert.deepEqual(cleanup.absent, [bootstrapFileOf(outcome.lease)]);
   assert.deepEqual(cleanup.preserved, []);
   assert.deepEqual(fs.readdirSync(parent), []);
 });
@@ -1145,7 +1206,7 @@ test("a Windows relay definition carries exactly the trusted host PSModulePath i
       const expectedSteps: Array<[PolicyMethod, string]> = [
         ...ancestrySteps(parent),
         ["protectCreatedDirectory", root],
-        ["protectCreatedFile", outcome.lease.bootstrapFile],
+        ["protectCreatedFile", bootstrapFileOf(outcome.lease)],
         ...(backend === "claude" ? [["protectCreatedFile", path.join(root, "claude-mcp-config.json")] as [PolicyMethod, string]] : []),
       ];
       assert.deepEqual(policy.steps(), expectedSteps);
@@ -1154,7 +1215,7 @@ test("a Windows relay definition carries exactly the trusted host PSModulePath i
         assert.deepEqual(Object.keys(server), ["type", "command", "args", "env"]);
         assert.equal(server.type, "stdio");
         assert.deepEqual(server.env, { PSModulePath: MODULE_PATH }, "exactly one entry, byte-exact");
-        assert.deepEqual(claudeRelayArgv(outcome), [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, outcome.lease.bootstrapFile]);
+        assert.deepEqual(claudeRelayArgv(outcome), [NATIVE_MCP_RELAY_BOOTSTRAP_FLAG, bootstrapFileOf(outcome.lease)]);
       } else {
         const { base, env } = codexEnv(outcome);
         assert.deepEqual(env, { PSModulePath: MODULE_PATH }, "exactly one inline entry, byte-exact");
@@ -1199,7 +1260,7 @@ test("absent or untransportable host PSModulePath leaves both Windows definition
         ...(child === undefined ? {} : { env: child }),
       })));
       try {
-        const file = outcome.lease.bootstrapFile;
+        const file = bootstrapFileOf(outcome.lease);
         const relayEntry = path.join(__dirname, "..", "src", "session-host", "native-mcp-relay.js");
         if (backend === "claude") {
           assert.deepEqual(claudeServer(outcome), {
@@ -1340,7 +1401,8 @@ test("a Windows default parent whose Temp is too broad stages privately under th
       env: { PATH: "/usr/bin", LOCALAPPDATA: decoy },
     }))));
     try {
-      const { root, bootstrapFile } = outcome.lease;
+      const { root } = outcome.lease;
+      const bootstrapFile = bootstrapFileOf(outcome.lease);
       assert.equal(path.dirname(root), localAppData, "the per-launch root sits directly in LOCALAPPDATA");
       const created: Array<[PolicyMethod, string]> = [
         ["protectCreatedDirectory", root],
@@ -1474,7 +1536,7 @@ test("a Windows default parent whose Temp is proven keeps using Temp and never r
     assert.deepEqual(policy.steps(), [
       ...ancestrySteps(temporary),
       ["protectCreatedDirectory", outcome.lease.root],
-      ["protectCreatedFile", outcome.lease.bootstrapFile],
+      ["protectCreatedFile", bootstrapFileOf(outcome.lease)],
     ]);
     assert.deepEqual(fs.readdirSync(localAppData), []);
   } finally {

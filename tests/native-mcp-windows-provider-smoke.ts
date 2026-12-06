@@ -758,6 +758,16 @@ function samePath(left: string, right: string): boolean {
 }
 
 /**
+ * This harness prepares ordinary unmarked launches, which always stage a
+ * one-shot bootstrap file. A lease without one is a route-only launch (#912),
+ * which this provider smoke does not exercise.
+ */
+function bootstrapFileOf(lease: { readonly bootstrapFile?: string }): string {
+  if (lease.bootstrapFile === undefined) throw new Error("this harness prepares unmarked launches, which always stage a bootstrap file");
+  return lease.bootstrapFile;
+}
+
+/**
  * The exact production relay definition: this Node host, the ordered argv
  * [compiled relay entry, bootstrap flag, this lease's bootstrap file], and the
  * environment production preparation carries (exactly the host's own
@@ -1008,7 +1018,7 @@ export async function runNativeMcpProviderSmoke(options: ProviderSmokeOptions, d
       const servers = isRecord(parsed) && isRecord(parsed.mcpServers) ? parsed.mcpServers : {};
       const server = servers[serverName];
       if (Object.keys(servers).length !== 1 || !isRecord(server) || server.type !== "stdio") throw new Error("the generated Claude definition is not exactly one stdio server");
-      const definition = relayDefinitionProblem(server.command, server.args, server.env, lease.bootstrapFile);
+      const definition = relayDefinitionProblem(server.command, server.args, server.env, bootstrapFileOf(lease));
       if (definition !== undefined) throw new Error(`the generated Claude relay definition differs from production preparation: ${definition}`);
       definitionEnvKeys = isRecord(server.env) ? Object.keys(server.env) : [];
     }
@@ -1026,7 +1036,7 @@ export async function runNativeMcpProviderSmoke(options: ProviderSmokeOptions, d
     assertActive();
     child = new ProviderChild(bin, args, env, scratch.workspace, token);
     if (cli === "claude") await runClaude(child, serverName, probeName, deadline, report, sink);
-    else await runCodex(child, { serverName, userConfig: join(scratch.cliHome, "config.toml"), sinkBase: `${sink.url}/v1`, bootstrapFile: lease.bootstrapFile }, scratch.workspace, deadline, report, assertActive);
+    else await runCodex(child, { serverName, userConfig: join(scratch.cliHome, "config.toml"), sinkBase: `${sink.url}/v1`, bootstrapFile: bootstrapFileOf(lease) }, scratch.workspace, deadline, report, assertActive);
     if (child.tainted) report.problems.push("provider output carried the bootstrap token and was withheld");
     // A run that only completed after the deadline is not accepted.
     if (!aborted()) assertActive();
@@ -1047,8 +1057,8 @@ export async function runNativeMcpProviderSmoke(options: ProviderSmokeOptions, d
       if (!settlement.settled) report.problems.push(`provider settlement unconfirmed: ${settlement.detail}; keep the VM offline and discard it`);
     }
     if (lease) {
-      report.relay.bootstrapConsumed = !existsSync(lease.bootstrapFile);
-      if (IS_WINDOWS) report.relay.claimLeft = existsSync(windowsNativeMcpClaimPath(lease.bootstrapFile));
+      report.relay.bootstrapConsumed = !existsSync(bootstrapFileOf(lease));
+      if (IS_WINDOWS) report.relay.claimLeft = existsSync(windowsNativeMcpClaimPath(bootstrapFileOf(lease)));
       const live = registration?.liveConnection;
       const closed = await waitForPromiseBounded((async () => {
         while (live?.() !== undefined) await sleep(50);

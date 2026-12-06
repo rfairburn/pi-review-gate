@@ -17,10 +17,19 @@
  * not-applicable claim; and a seam of a replaced, exited, stopping, removed, or
  * disposed run accepts nothing. The Pi status path, the conservative ownership
  * counts, and the explicit native stop confirmation are shown unchanged.
+ *
+ * The final section adds one test-local, test-owned real status broker (local
+ * socket or named pipe) so that the exact status, MCP, and review registrations
+ * a fresh native launch armed can be probed with their retained bootstrap bytes
+ * after a throwing synthetic spawn. It remains fixture-only: no provider, no
+ * route file, no marker, and no host activation are involved.
  */
 
 import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -33,8 +42,33 @@ import {
   type InstanceStatusRegistration,
   type InstanceStatusUpdate,
   type NativeCliLaunch,
+  type NativeCliLaunchDescriptor,
+  type NativeCliLaunchRequest,
+  type NativeMcpLaneDelegate,
+  type NativeReviewCoordinatorHandle,
+  type NativeStatusObserver,
+  type NativeStatusObserverContext,
   type StatusRegistrar,
 } from "../src/session-host/instances";
+import { createStatusBroker, type NativeHookSourceHandlers } from "../src/session-host/broker";
+import {
+  decodeNativeHookAck,
+  encodeNativeHookFrame,
+  type NativeHookBootstrap,
+  type NativeHookEvent,
+} from "../src/session-host/native-hook-protocol";
+import {
+  decodeNativeMcpServerFrame,
+  encodeNativeMcpHello,
+  type NativeMcpBootstrap,
+} from "../src/session-host/native-mcp-protocol";
+import {
+  decodeNativeReviewServerFrame,
+  encodeNativeReviewRequestFrame,
+  type NativeReviewBootstrap,
+  type NativeReviewRequest,
+  type NativeReviewVerdict,
+} from "../src/session-host/native-review-hook-protocol";
 import {
   NATIVE_STATUS_CATEGORIES,
   NATIVE_STATUS_NOT_APPLICABLE_TEXT,
@@ -655,6 +689,550 @@ test("the Pi status path is unchanged and never gains an applicability field", a
     assert.equal(harness.manager.nativeStatusCapture(piId), undefined);
   } finally {
     await harness.manager.dispose();
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------------- *
+ * Uncertain fresh-spawn revocation with retained route credentials
+ * ------------------------------------------------------------------------- */
+
+// FIXTURE-ONLY SCOPE. The status broker below is a real local broker this test
+// creates and disposes; every other party is synthetic: the launch provider, the
+// hosted-route fixture it hands back (shaped like `NativeClaudeHostedRoute`, whose
+// `publish` only records), the observer, the MCP delegate, the review coordinator,
+// and the PTY factory. No route file, marker, format, or host activation exists here.
+//
+// A spawn that THROWS is an UNKNOWN child outcome. Nothing below asserts whether a
+// provider child exists, reads staged-artifact cleanup, or reads any retry policy;
+// it never replays anything either. What it proves is the existing live
+// authorization chain only: the exact status, MCP, and review registrations armed
+// before the spawn are released in the same synchronous turn as the throw, the run
+// never activates, and the retained bootstrap bytes (old token, old generation)
+// authenticate nothing afterwards — on the same broker, or on a fresh broker that
+// registered the same instance id — while an unrelated live row keeps all three.
+
+const REVOCATION_MCP_SERVER_NAME = `pi_review_gate_${"c3".repeat(16)}`;
+
+/** The retained route credentials of one launch: exactly what its request carried. */
+interface RetainedRoute {
+  readonly launchId: string;
+  readonly conversationId: string;
+  readonly hook: NativeHookBootstrap;
+  readonly mcp: NativeMcpBootstrap;
+  readonly review: NativeReviewBootstrap;
+}
+
+interface RevocationLaunch {
+  readonly request: NativeCliLaunchRequest;
+  readonly route: { readonly launchId: string; readonly conversationId: string } | undefined;
+  readonly publishes: string[];
+}
+
+/** A synthetic observer that, like the Claude observer, offers a root SessionStart's identity. */
+class RevocationObserver implements NativeStatusObserver {
+  readonly hooks: NativeHookEvent[] = [];
+  readonly identityVerdicts: boolean[] = [];
+  disposeCount = 0;
+  constructor(readonly context: NativeStatusObserverContext) {}
+  acceptHook(event: NativeHookEvent): void {
+    this.hooks.push(event);
+    if (event.hook_event_name === "SessionStart" && event.agent_id === undefined && typeof event.session_id === "string") {
+      const emit = this.context.emitConversationIdentity;
+      this.identityVerdicts.push(emit === undefined ? false : emit(event.session_id));
+    }
+  }
+  acceptFailure(): void { /* unused */ }
+  dispose(): void { this.disposeCount += 1; }
+}
+
+class RevocationReviewHandle implements NativeReviewCoordinatorHandle {
+  readonly requests: NativeReviewRequest[] = [];
+  disposeCount = 0;
+  async onReviewRequest(request: NativeReviewRequest): Promise<NativeReviewVerdict> {
+    this.requests.push(request);
+    return { action: "allow" };
+  }
+  noteToolActivity(): void { /* unused */ }
+  async dispose(): Promise<void> { this.disposeCount += 1; }
+}
+
+class RevocationDelegate implements NativeMcpLaneDelegate {
+  calls = 0;
+  async listTools(): Promise<readonly { name: string; inputSchema: Record<string, unknown> }[]> {
+    this.calls += 1;
+    return [];
+  }
+  async callTool(): Promise<undefined> {
+    this.calls += 1;
+    return undefined;
+  }
+}
+
+type RevocationFamily = "hook" | "mcp" | "review";
+
+interface RevocationHarness {
+  readonly root: string;
+  readonly workspace: string;
+  readonly manager: InstanceManager;
+  readonly broker: Awaited<ReturnType<typeof createStatusBroker>>;
+  readonly launches: RevocationLaunch[];
+  readonly observers: Map<string, RevocationObserver>;
+  readonly reviewHandles: Map<string, RevocationReviewHandle>;
+  readonly hookHandlers: Map<string, NativeHookSourceHandlers>;
+  readonly delegate: RevocationDelegate;
+  readonly spawned: SpyPty[];
+  releasesOf(id: string): Record<RevocationFamily, number>;
+  brokerSources(): { readonly mcp: number; readonly review: number };
+  /** Hold the next provider call open until `releaseProvider()`. */
+  gateProvider(): void;
+  releaseProvider(): void;
+  readonly heldProviderCalls: number;
+  setPtyFactory(next: (descriptor: InstanceSpawnDescriptor) => InstancePty): void;
+}
+
+async function makeRevocationHarness(label: string): Promise<RevocationHarness> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `prg-native-status-${label}-`)));
+  const packageRoot = join(root, "package");
+  mkdirSync(join(packageRoot, "dist", "src", "session-host"), { recursive: true });
+  writeFileSync(join(packageRoot, "dist", "src", "index.js"), "// Synthetic fixture; never executed.\n", "utf8");
+  writeFileSync(join(packageRoot, "dist", "src", "session-host", "reporter.js"), "// Synthetic fixture.\n", "utf8");
+  writeFileSync(join(packageRoot, "dist", "src", "session-host", "bootstrap-preload.js"), "// Synthetic fixture.\n", "utf8");
+  const piExecutable = join(root, "bin", "mock-pi");
+  mkdirSync(join(piExecutable, ".."), { recursive: true });
+  writeFileSync(piExecutable, "#!/usr/bin/env node\n// Synthetic inert fixture.\n", "utf8");
+  chmodSync(piExecutable, 0o755);
+  const home = join(root, "home");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "workspace");
+  for (const dir of [home, agentDir, workspace]) mkdirSync(dir, { recursive: true });
+
+  const broker = await createStatusBroker();
+  const launches: RevocationLaunch[] = [];
+  const observers = new Map<string, RevocationObserver>();
+  const reviewHandles = new Map<string, RevocationReviewHandle>();
+  const hookHandlers = new Map<string, NativeHookSourceHandlers>();
+  const delegate = new RevocationDelegate();
+  const spawned: SpyPty[] = [];
+  const releases = new Map<string, number>();
+  const bump = (family: RevocationFamily, id: string): void => {
+    releases.set(`${family}:${id}`, (releases.get(`${family}:${id}`) ?? 0) + 1);
+  };
+  let gateNext = false;
+  const held: (() => void)[] = [];
+  let ptyFactory = (descriptor: InstanceSpawnDescriptor): InstancePty => {
+    const pty = new SpyPty(descriptor);
+    spawned.push(pty);
+    return pty;
+  };
+
+  const provider: NativeCliLaunch = (backend, request) => {
+    const route = request.claudeAttachRouting === undefined
+      ? undefined
+      : { launchId: randomBytes(16).toString("hex"), conversationId: randomUUID() };
+    const launch: RevocationLaunch = { request, route, publishes: [] };
+    launches.push(launch);
+    const descriptor = {
+      file: `/synthetic/bin/${backend}`,
+      args: ["--interactive"],
+      env: { PATH: "/synthetic/bin", HOME: home },
+      cwd: request.workspace,
+      ...(request.nativeMcp === undefined ? {} : {
+        nativeMcp: {
+          mcp: "prepared", backend, route: "claude-mcp-config-file", placement: "claude-tui",
+          serverName: request.nativeMcp.serverName, args: [],
+          lease: { root: "/synthetic/mcp-root", cleanup: () => Promise.resolve({ removed: true }) },
+        },
+      }),
+      ...(request.nativeReview === undefined ? {} : {
+        nativeReview: {
+          review: "prepared", backend, route: "claude-plugin-dir", args: ["--plugin-dir", "/synthetic/plugin"], environment: {},
+          lease: { root: "/synthetic/review-root", cleanup: () => Promise.resolve({ removed: [], preserved: [] }) },
+        },
+      }),
+      ...(route === undefined ? {} : {
+        claudeAttachRouting: {
+          launchId: route.launchId,
+          conversationId: route.conversationId,
+          attached: false,
+          refresh: async () => undefined,
+          publish: async (conversationId: string) => {
+            launch.publishes.push(conversationId);
+            return true;
+          },
+        },
+      }),
+    } as unknown as NativeCliLaunchDescriptor;
+    if (!gateNext) return descriptor;
+    gateNext = false;
+    return new Promise<NativeCliLaunchDescriptor>((resolve) => { held.push(() => resolve(descriptor)); });
+  };
+
+  const manager = new InstanceManager({
+    packageRoot,
+    piExecutable,
+    statusRegistrar: new RecordingRegistrar(),
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, PI_CODING_AGENT_DIR: agentDir },
+    args: [],
+    nativeCliLaunch: provider,
+    // The real broker's own families, passed through with only a release counter
+    // around each exact registration so its single release is observable.
+    nativeHookRegistrar: {
+      registerNativeHookSource: (instanceId, backend, handlers) => {
+        hookHandlers.set(instanceId, handlers);
+        const registration = broker.registerNativeHookSource(instanceId, backend, handlers);
+        return { bootstrap: registration.bootstrap, release: () => { bump("hook", instanceId); registration.release(); } };
+      },
+      registerNativeReviewSource: (instanceId, backend, handlers) => {
+        const registration = broker.registerNativeReviewSource(instanceId, backend, handlers);
+        return { bootstrap: registration.bootstrap, release: () => { bump("review", instanceId); registration.release(); } };
+      },
+    },
+    nativeStatusObserverFactory: (context) => {
+      const observer = new RevocationObserver(context);
+      observers.set(context.rowId, observer);
+      return observer;
+    },
+    nativeMcpLane: {
+      registrar: {
+        registerNativeMcpSource: (instanceId, backend, endpoint, options) => {
+          const registration = broker.registerNativeMcpSource(instanceId, backend, endpoint, options);
+          return {
+            bootstrap: registration.bootstrap,
+            release: () => { bump("mcp", instanceId); registration.release(); },
+            liveConnection: () => registration.liveConnection?.(),
+          };
+        },
+      },
+      serverName: REVOCATION_MCP_SERVER_NAME,
+      delegate,
+      claudeContinuity: true,
+    },
+    nativeReviewLane: {
+      create: (input) => {
+        const handle = new RevocationReviewHandle();
+        reviewHandles.set(input.rowId, handle);
+        return handle;
+      },
+    },
+    claudeAttachSlot: (rowId) => `slot-${rowId}`,
+    ptyFactory: (descriptor) => ptyFactory(descriptor),
+  });
+  return {
+    root,
+    workspace,
+    manager,
+    broker,
+    launches,
+    observers,
+    reviewHandles,
+    hookHandlers,
+    delegate,
+    spawned,
+    releasesOf: (id) => ({
+      hook: releases.get(`hook:${id}`) ?? 0,
+      mcp: releases.get(`mcp:${id}`) ?? 0,
+      review: releases.get(`review:${id}`) ?? 0,
+    }),
+    brokerSources: () => ({
+      mcp: (broker as unknown as { __nativeMcpLaneCountsForTests(): { sources: number } }).__nativeMcpLaneCountsForTests().sources,
+      review: (broker as unknown as { __nativeReviewLaneCountsForTests(): { sources: number } }).__nativeReviewLaneCountsForTests().sources,
+    }),
+    gateProvider: () => { gateNext = true; },
+    releaseProvider: () => { held.shift()?.(); },
+    get heldProviderCalls() { return held.length; },
+    setPtyFactory: (next) => { ptyFactory = next; },
+  };
+}
+
+function retainedRouteOf(launch: RevocationLaunch): RetainedRoute {
+  const { request, route } = launch;
+  assert.ok(route !== undefined, "the fresh launch carries a hosted-route fixture");
+  assert.ok(request.nativeHook !== undefined && request.nativeMcp !== undefined && request.nativeReview !== undefined,
+    "status, MCP, and review were all armed before the provider ran");
+  return {
+    launchId: route.launchId,
+    conversationId: route.conversationId,
+    hook: request.nativeHook.bootstrap,
+    mcp: request.nativeMcp.bootstrap,
+    review: request.nativeReview.bootstrap,
+  };
+}
+
+interface LineExchange {
+  /** The first complete line the broker answered, if any. */
+  readonly line: string | undefined;
+  /** Whether the connection closed before any line arrived. */
+  readonly closed: boolean;
+}
+
+/** One raw client exchange with a test-owned broker: write one line, read at most one line. */
+async function exchangeLine(socketPath: string, line: string, timeoutMs = 3000): Promise<LineExchange> {
+  const socket = createConnection(socketPath);
+  socket.on("error", () => undefined);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("close", () => reject(new Error("test helper: connection closed before connect")));
+    });
+    return await new Promise<LineExchange>((resolve) => {
+      let buffered = "";
+      let settled = false;
+      const finish = (result: LineExchange): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => finish({ line: undefined, closed: false }), timeoutMs);
+      socket.on("data", (chunk: Buffer) => {
+        buffered += chunk.toString("utf8");
+        const newline = buffered.indexOf("\n");
+        if (newline !== -1) finish({ line: buffered.slice(0, newline), closed: false });
+      });
+      socket.once("close", () => finish({ line: undefined, closed: true }));
+      socket.write(line);
+    });
+  } finally {
+    socket.destroy();
+  }
+}
+
+type ProbeVerdict = "accepted" | "refused" | "unexpected";
+
+/**
+ * Present every retained credential of one route to one broker endpoint: a root
+ * SessionStart on the status family, a hello on the MCP family, and a Stop request
+ * on the review family. Refusal is the broker's silent close with no answer line.
+ */
+async function probeRoute(
+  socketPath: string,
+  route: RetainedRoute,
+  cwd: string,
+): Promise<Record<RevocationFamily, ProbeVerdict>> {
+  const verdict = (exchange: LineExchange, accepted: (line: string) => boolean): ProbeVerdict =>
+    exchange.line === undefined
+      ? (exchange.closed ? "refused" : "unexpected")
+      : (accepted(exchange.line) ? "accepted" : "unexpected");
+  const hook = await exchangeLine(socketPath, encodeNativeHookFrame({
+    version: 1,
+    type: "native_hook_event",
+    instanceId: route.hook.instanceId,
+    generation: route.hook.generation,
+    backend: route.hook.backend,
+    token: route.hook.token,
+    hook_event_name: "SessionStart",
+    session_id: route.conversationId,
+    cwd,
+    source: "startup",
+  }));
+  const mcp = await exchangeLine(socketPath, encodeNativeMcpHello(route.mcp));
+  const review = await exchangeLine(socketPath, encodeNativeReviewRequestFrame({
+    version: 1,
+    type: "native_review_request",
+    instanceId: route.review.instanceId,
+    generation: route.review.generation,
+    backend: route.review.backend,
+    token: route.review.token,
+    event: "Stop",
+    sessionId: route.conversationId,
+  }));
+  return {
+    hook: verdict(hook, (line) => decodeNativeHookAck(line)?.accepted === true),
+    mcp: verdict(mcp, (line) => decodeNativeMcpServerFrame(line)?.type === "native_mcp_ready"),
+    review: verdict(review, (line) => decodeNativeReviewServerFrame(line) !== undefined),
+  };
+}
+
+async function untilTrue(condition: () => boolean, what: string, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for: ${what}`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+const REFUSED_EVERYWHERE: Record<RevocationFamily, ProbeVerdict> = Object.freeze({ hook: "refused", mcp: "refused", review: "refused" });
+const ACCEPTED_EVERYWHERE: Record<RevocationFamily, ProbeVerdict> = Object.freeze({ hook: "accepted", mcp: "accepted", review: "accepted" });
+
+test("a throwing fresh spawn retires its exact armed status, MCP, and review registrations; late SessionStart and retained route bootstraps are refused", async () => {
+  const harness = await makeRevocationHarness("uncertain-spawn");
+  const freshBrokers: Awaited<ReturnType<typeof createStatusBroker>>[] = [];
+  try {
+    // An unrelated row of the same manager and broker, live with all three families.
+    const healthyId = await harness.manager.create({ workspace: harness.workspace, backend: "claude" });
+    await settle();
+    assert.equal(harness.manager.list().find((row) => row.id === healthyId)?.lifecycle, "alive");
+    const healthyLaunch = harness.launches[0]!;
+    const healthyRoute = retainedRouteOf(healthyLaunch);
+
+    // The fresh launch under test: its provider is held so a legitimate authenticated
+    // SessionStart can arrive while no PTY has been requested yet.
+    harness.gateProvider();
+    const created = harness.manager.create({ workspace: harness.workspace, backend: "claude" });
+    await untilTrue(() => harness.heldProviderCalls === 1, "the fresh launch's provider to be invoked");
+    const failedLaunch = harness.launches[1]!;
+    const failedRoute = retainedRouteOf(failedLaunch);
+    const failedId = failedRoute.hook.instanceId;
+    assert.notEqual(failedId, healthyId);
+    // The three bootstraps are this exact row's, from one broker endpoint and generation.
+    for (const bootstrap of [failedRoute.hook, failedRoute.mcp, failedRoute.review]) {
+      assert.equal(bootstrap.instanceId, failedId);
+      assert.equal(bootstrap.backend, "claude");
+      assert.equal(bootstrap.socketPath, harness.broker.socketPath);
+      assert.equal(bootstrap.generation, harness.broker.generation);
+    }
+    assert.equal(failedRoute.mcp.claudeContinuity, true, "the hosted-route MCP lane is the continuity family");
+    assert.ok(failedLaunch.request.claudeAttachRouting !== undefined, "the fresh request carried a route slot");
+    assert.equal(failedLaunch.request.claudeAttachRouting.launchId, undefined, "a fresh launch names no saved launch id");
+    const retainedBytes = JSON.stringify(failedRoute);
+    const retained = JSON.parse(retainedBytes) as RetainedRoute;
+    assert.deepEqual(harness.releasesOf(failedId), { hook: 0, mcp: 0, review: 0 });
+    assert.deepEqual(harness.brokerSources(), { mcp: 2, review: 2 });
+    const observer = harness.observers.get(failedId);
+    assert.ok(observer !== undefined);
+
+    // Before any PTY: the live registration authenticates (that is its purpose), the
+    // event reaches the run's observer directly, and its identity claim is refused
+    // because this run never activated. No conversation, publish, or launch id.
+    const early = await exchangeLine(failedRoute.hook.socketPath, encodeNativeHookFrame({
+      version: 1, type: "native_hook_event",
+      instanceId: retained.hook.instanceId, generation: retained.hook.generation,
+      backend: retained.hook.backend, token: retained.hook.token,
+      hook_event_name: "SessionStart", session_id: retained.conversationId, cwd: harness.workspace, source: "startup",
+    }));
+    assert.equal(early.line === undefined ? undefined : decodeNativeHookAck(early.line)?.accepted, true,
+      "the pre-spawn authenticated SessionStart is acknowledged by the live registration");
+    await untilTrue(() => observer.hooks.length === 1, "the pre-spawn SessionStart to reach the observer");
+    assert.deepEqual(observer.identityVerdicts, [false], "an unactivated run accepts no conversation identity");
+    assert.equal(harness.manager.readNativeConversationIdentity(failedId)?.conversationId, undefined);
+    assert.equal(harness.manager.hasProvedNativeConversation(failedId), false);
+
+    // The spawn: registrations are still exactly armed when the factory runs; a
+    // synchronous in-spawn delivery is offered; then the factory throws. A microtask
+    // queued inside the factory runs only after the manager's synchronous handling of
+    // that throw, so it observes what that same turn retired, and it then offers a
+    // late delivery as if the broker had admitted it just before the release.
+    let atSpawn: { releases: Record<RevocationFamily, number>; sources: { mcp: number; review: number } } | undefined;
+    let afterThrowTurn: {
+      releases: Record<RevocationFamily, number>;
+      sources: { mcp: number; review: number };
+      hooksBeforeLate: number;
+      hooksAfterLate: number;
+    } | undefined;
+    const lateEvent = (): NativeHookEvent => ({
+      backend: "claude", hook_event_name: "SessionStart", session_id: retained.conversationId,
+      cwd: harness.workspace, source: "startup",
+    });
+    let spawnAttempts = 0;
+    harness.setPtyFactory(() => {
+      spawnAttempts += 1;
+      atSpawn = { releases: harness.releasesOf(failedId), sources: harness.brokerSources() };
+      harness.hookHandlers.get(failedId)!.onEvent(lateEvent());
+      queueMicrotask(() => {
+        const hooksBeforeLate = observer.hooks.length;
+        const snapshot = { releases: harness.releasesOf(failedId), sources: harness.brokerSources() };
+        harness.hookHandlers.get(failedId)!.onEvent(lateEvent());
+        afterThrowTurn = { ...snapshot, hooksBeforeLate, hooksAfterLate: observer.hooks.length };
+      });
+      throw new Error("synthetic spawn failure: the child outcome is unknown");
+    });
+    harness.releaseProvider();
+    await created;
+    await settle();
+
+    assert.equal(spawnAttempts, 1, "the factory was asked exactly once; nothing was retried");
+    assert.deepEqual(atSpawn?.releases, { hook: 0, mcp: 0, review: 0 }, "all three registrations were armed at the spawn");
+    assert.deepEqual(atSpawn?.sources, { mcp: 2, review: 2 });
+    assert.deepEqual(observer.identityVerdicts, [false, false], "the in-spawn delivery claimed no identity either");
+    assert.ok(afterThrowTurn !== undefined);
+    assert.deepEqual(afterThrowTurn.releases, { hook: 1, mcp: 1, review: 1 },
+      "the throw's own synchronous turn released the exact three registrations");
+    assert.deepEqual(afterThrowTurn.sources, { mcp: 1, review: 1 }, "only the unrelated row's sources remain");
+    assert.equal(afterThrowTurn.hooksAfterLate, afterThrowTurn.hooksBeforeLate, "a late dispatch never reaches the retired run");
+
+    // The failed fresh row: retired, never activated, nothing proved or associated.
+    assert.equal(harness.manager.list().find((row) => row.id === failedId)?.lifecycle, "error");
+    assert.deepEqual(harness.releasesOf(failedId), { hook: 1, mcp: 1, review: 1 }, "each release happened exactly once");
+    assert.equal(observer.disposeCount, 1);
+    await untilTrue(() => harness.reviewHandles.get(failedId)?.disposeCount === 1, "the failed run's review coordinator disposal");
+    assert.equal(harness.manager.nativeStatusCapture(failedId), undefined);
+    const failedIdentity = harness.manager.readNativeConversationIdentity(failedId);
+    assert.equal(failedIdentity?.conversationId, undefined, "no conversation is saved for the failed fresh row");
+    assert.equal(failedIdentity?.claudeAttachLaunchId, undefined, "no reusable launch id is associated");
+    assert.equal(harness.manager.hasProvedNativeConversation(failedId), false);
+    assert.deepEqual(failedLaunch.publishes, [], "the hosted route was never published");
+
+    // The retained exact bytes, after the synchronous release, on the same broker.
+    assert.deepEqual(await probeRoute(harness.broker.socketPath, retained, harness.workspace), REFUSED_EVERYWHERE);
+    assert.equal(observer.hooks.length, afterThrowTurn.hooksAfterLate, "no refused probe reached the observer");
+    assert.equal(harness.reviewHandles.get(failedId)!.requests.length, 0, "no review was requested of the failed run");
+    assert.equal(harness.delegate.calls, 0, "no MCP request reached the delegate");
+    assert.deepEqual(harness.brokerSources(), { mcp: 1, review: 1 });
+
+    // A fresh broker generation that registered the SAME instance id in all three
+    // families: the retained bytes (old generation, old tokens) still authenticate
+    // nothing, while that broker's own fresh bootstraps do (the probe's positive control).
+    const fresh = await createStatusBroker();
+    freshBrokers.push(fresh);
+    assert.notEqual(fresh.generation, retained.hook.generation);
+    const freshCalls = { hook: 0, mcp: 0, review: 0 };
+    const freshHook = fresh.registerNativeHookSource(failedId, "claude", {
+      onEvent: () => { freshCalls.hook += 1; },
+      onFailure: () => undefined,
+    });
+    const freshMcp = fresh.registerNativeMcpSource(failedId, "claude", {
+      listTools: async () => { freshCalls.mcp += 1; return []; },
+      callTool: async () => { freshCalls.mcp += 1; return { content: [] }; },
+    }, { claudeContinuity: true });
+    const freshReview = fresh.registerNativeReviewSource(failedId, "claude", {
+      onReviewRequest: async () => { freshCalls.review += 1; return { action: "allow" }; },
+    });
+    assert.deepEqual(await probeRoute(fresh.socketPath, retained, harness.workspace), REFUSED_EVERYWHERE,
+      "a same-id registration on a new generation never adopts retained credentials");
+    assert.deepEqual(freshCalls, { hook: 0, mcp: 0, review: 0 });
+    const freshRoute: RetainedRoute = {
+      launchId: retained.launchId,
+      conversationId: retained.conversationId,
+      hook: freshHook.bootstrap,
+      mcp: freshMcp.bootstrap,
+      review: freshReview.bootstrap,
+    };
+    assert.deepEqual(await probeRoute(fresh.socketPath, freshRoute, harness.workspace), ACCEPTED_EVERYWHERE);
+    await untilTrue(() => freshCalls.hook === 1 && freshCalls.review === 1, "the fresh broker's own deliveries");
+    freshHook.release();
+    freshMcp.release();
+    freshReview.release();
+    // Nothing on the fresh broker touched the manager's failed row.
+    assert.equal(observer.hooks.length, afterThrowTurn.hooksAfterLate);
+    assert.equal(harness.manager.readNativeConversationIdentity(failedId)?.conversationId, undefined);
+
+    // The unrelated live row kept every exact registration through all of the above,
+    // and its own SessionStart still proves and publishes — the path the failed row lacked.
+    assert.deepEqual(harness.releasesOf(healthyId), { hook: 0, mcp: 0, review: 0 });
+    const healthyObserver = harness.observers.get(healthyId)!;
+    assert.equal(healthyObserver.disposeCount, 0);
+    assert.equal(harness.reviewHandles.get(healthyId)!.disposeCount, 0);
+    assert.deepEqual(await probeRoute(harness.broker.socketPath, healthyRoute, harness.workspace), ACCEPTED_EVERYWHERE);
+    await untilTrue(() => healthyObserver.identityVerdicts.length === 1, "the unrelated row's SessionStart");
+    assert.deepEqual(healthyObserver.identityVerdicts, [true]);
+    await untilTrue(() => harness.reviewHandles.get(healthyId)!.requests.length === 1, "the unrelated row's review");
+    await untilTrue(() => healthyLaunch.publishes.length === 1, "the unrelated row's route publication");
+    assert.deepEqual(healthyLaunch.publishes, [healthyRoute.conversationId]);
+    await untilTrue(() => harness.manager.readNativeConversationIdentity(healthyId)?.claudeAttachLaunchId === healthyRoute.launchId,
+      "the unrelated row's launch association");
+    assert.equal(harness.manager.readNativeConversationIdentity(healthyId)?.conversationId, healthyRoute.conversationId);
+
+    // The retained bytes the test held were never rewritten by anything above, and the
+    // failed row still has no saved association.
+    assert.equal(JSON.stringify(retainedRouteOf(failedLaunch)), retainedBytes);
+    assert.equal(JSON.stringify(retained), retainedBytes);
+    assert.deepEqual(failedLaunch.publishes, []);
+    assert.equal(harness.manager.readNativeConversationIdentity(failedId)?.claudeAttachLaunchId, undefined);
+  } finally {
+    await harness.manager.dispose();
+    for (const fresh of freshBrokers) await fresh.dispose();
+    await harness.broker.dispose();
     rmSync(harness.root, { recursive: true, force: true });
   }
 });

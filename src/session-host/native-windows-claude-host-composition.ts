@@ -32,14 +32,22 @@
  *   marker, or a missing or malformed value, yields no environment.
  * - **Target trust.** {@linkcode proveWindowsClaudeTargetTrust} is the caller's
  *   prior verification the version probe relies on (it re-proves no ownership
- *   or ACL itself): with the existing trusted DACL helper policy only, every
- *   ancestor of the exact canonical `claude.exe` (drive root first) must be a
- *   real directory no untrusted principal can rewrite or replace entries in,
- *   and the file itself one no untrusted principal can modify, replace, or
- *   re-permission — the Windows counterpart of the macOS trusted-path rule.
- *   It proves a same-user trust boundary, not publisher provenance: no code
- *   signature is checked (as on Linux and macOS). Anything unprovable refuses,
- *   and the launch then proceeds without callback.
+ *   or ACL itself): with the existing trusted DACL helper policy only, the exact
+ *   canonical `claude.exe` must be a real regular file (never a link or
+ *   junction) that no untrusted principal can modify, replace, or re-permission,
+ *   and must still be that same object afterwards. Admission no longer walks the
+ *   path or reads any ancestor's ACL: the security descriptors of
+ *   operator-managed ancestor directories are never read and the principals
+ *   holding rights on them are never classified or excepted, exactly as the
+ *   documented Windows native artifact policy states
+ *   (docs/security-model.md, "Windows native credential storage"). A sandbox or
+ *   installer grant on a launch-artifact parent is therefore not by itself a
+ *   reason to refuse. The accepted residual risk is stated there too: a
+ *   principal that can replace or redirect an ancestor directory can redirect
+ *   access to the executable. It proves a same-user trust boundary over the
+ *   file itself, not publisher provenance: no code signature is checked (as on
+ *   Linux and macOS). Anything unprovable refuses, and the launch then proceeds
+ *   without callback.
  *
  * ## Trust boundary (accepted, stated)
  *
@@ -134,15 +142,28 @@ function sameObject(a: BigIntStats, b: BigIntStats): boolean {
 }
 
 /**
- * #682: prove, with the EXISTING Windows permission policy only, that no
- * untrusted principal can replace the exact canonical Claude executable `file`
- * or any component of its path (see the module header). Top-down from the
- * drive root: each ancestor must be a real directory (never a link or
- * junction) that passes `assertReplacementProtectedAncestor` and is still the
- * same object afterwards; then the file must be a real regular file that
- * passes `assertProtectedExecutable` and is still the same object. A policy
- * lacking either proof proves nothing. Only an admitted drive-absolute direct
- * `.exe` path is considered. Never throws.
+ * #682/#921: prove, with the EXISTING Windows permission policy only, that no
+ * untrusted principal can modify, replace, or re-permission the exact canonical
+ * Claude executable `file` itself (see the module header). The file must be a
+ * real regular file (never a link or junction) that passes
+ * `assertProtectedExecutable` and is still the same object afterwards. A policy
+ * lacking that proof proves nothing.
+ *
+ * #921 removed the operator-ancestor half of this proof: this function walks no
+ * path component above the executable, stats none of them, and never consults
+ * `assertReplacementProtectedAncestor`, so no ancestor descriptor is read and no
+ * ancestor principal is classified. The only path handling left here is the
+ * admitted-pathname shape gate (`windowsClaudeTargetAncestors` answers `null`
+ * for anything but a normalized drive-absolute direct `.exe`), which is pure
+ * pathname validation on `file` itself.
+ *
+ * Stated precisely, because the boundary is narrow: while the file's own proof
+ * runs, the shared DACL helper records the IMMEDIATE parent's existence and
+ * reparse-point attribute in the evidence it returns about the file, and that
+ * descriptor is never read (the executable classifier does not use the field).
+ * The separate version probe's ancestor identity chain (lstat device/index/
+ * birthtime, ./native-windows-claude-version-probe) is unchanged and is not an
+ * ACL check. Never throws.
  */
 export function proveWindowsClaudeTargetTrust(
   file: string,
@@ -152,24 +173,18 @@ export function proveWindowsClaudeTargetTrust(
   } = {},
 ): boolean {
   try {
-    const ancestors = windowsClaudeTargetAncestors(file);
-    if (ancestors === null) return false;
+    // Pathname admission only: a normalized drive-absolute direct `.exe`. This
+    // reads no directory and proves nothing about one.
+    if (windowsClaudeTargetAncestors(file) === null) return false;
     const permissions = options.permissions ?? createPeerStatePermissionPolicy({ platform: "win32" });
     const observe = options.lstat ?? ((path: string): BigIntStats => lstatSync(path, { bigint: true }));
-    const ancestorProof = permissions.assertReplacementProtectedAncestor;
     const fileProof = permissions.assertProtectedExecutable;
-    if (typeof ancestorProof !== "function" || typeof fileProof !== "function") return false;
-    for (const component of [...ancestors, file]) {
-      const isFile = component === file;
-      const before = observe(component);
-      if (before.isSymbolicLink() || (isFile ? !before.isFile() : !before.isDirectory())) return false;
-      if (isFile) fileProof.call(permissions, component);
-      else ancestorProof.call(permissions, component);
-      const after = observe(component);
-      if (after.isSymbolicLink() || (isFile ? !after.isFile() : !after.isDirectory()) || !sameObject(before, after)) {
-        return false;
-      }
-    }
+    if (typeof fileProof !== "function") return false;
+    const before = observe(file);
+    if (before.isSymbolicLink() || !before.isFile()) return false;
+    fileProof.call(permissions, file);
+    const after = observe(file);
+    if (after.isSymbolicLink() || !after.isFile() || !sameObject(before, after)) return false;
     return true;
   } catch {
     return false;

@@ -66,10 +66,13 @@
  *   containing directory, which is availability, not disclosure.
  */
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, lstatSync, openSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, win32 } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { peerError } from "./protocol";
-import type { PeerStatePermissionPolicy } from "./peer-state-permission-policy";
+import { WindowsArtifactCreatedButUnverifiedError, type PeerStatePermissionPolicy, type WindowsPrivateArtifactIdentity } from "./peer-state-permission-policy";
+import { WINDOWS_NATIVE_ARTIFACT_ACL_SCRIPT } from "./windows-native-artifact-acl-script";
 import {
 	withPeerStorageDiagnostic,
 	type PeerStorageReason,
@@ -511,6 +514,15 @@ try {
 
 /** Base64 UTF-16LE form of the fixed script; computed once, with no IO. */
 const ACL_HELPER_ENCODED_COMMAND = Buffer.from(ACL_HELPER_SCRIPT, "utf16le").toString("base64");
+// Compress only the fixed helper, not the request. UTF-16/base64 of the full
+// script would exceed CreateProcessW's command-line bound; stdin stays JSON.
+const NATIVE_ARTIFACT_ACL_SCRIPT_DATA = deflateRawSync(WINDOWS_NATIVE_ARTIFACT_ACL_SCRIPT).toString("base64");
+const NATIVE_ARTIFACT_ACL_ENCODED_COMMAND = Buffer.from(
+	`$b=[Convert]::FromBase64String('${NATIVE_ARTIFACT_ACL_SCRIPT_DATA}');` +
+	`$m=[IO.MemoryStream]::new($b);$z=[IO.Compression.DeflateStream]::new($m,[IO.Compression.CompressionMode]::Decompress);` +
+	`$r=[IO.StreamReader]::new($z);try{$s=$r.ReadToEnd()}finally{$r.Dispose()};` +
+	`& ([scriptblock]::Create($s))`, "utf16le",
+).toString("base64");
 
 /** The production bounded helper child (shared with the remediation helper). */
 export const productionWindowsAclExecutor: WindowsAclExecutor = (file, args, options) => {
@@ -671,7 +683,9 @@ export function parseWindowsAclDescriptorEvidence(value: unknown, allowEntryCoun
 	};
 }
 
-function parseHelperResponse(stdout: string): { evidence: WindowsAclEvidence; currentSid: string } | null {
+type AclHelperResult = { evidence: WindowsAclEvidence; currentSid: string; identity?: unknown };
+
+function parseHelperResponse(stdout: string): AclHelperResult | null {
 	if (stdout.length === 0 || stdout.length > ACL_HELPER_MAX_OUTPUT_BYTES) return null;
 	let parsed: unknown;
 	try {
@@ -685,7 +699,7 @@ function parseHelperResponse(stdout: string): { evidence: WindowsAclEvidence; cu
 	if (!isSid(record.currentSid)) return null;
 	const currentSid = (record.currentSid as string).toUpperCase();
 	const evidence = parseWindowsAclEvidence(record.evidence);
-	return evidence === null ? null : { evidence, currentSid };
+	return evidence === null ? null : { evidence, currentSid, identity: record.identity };
 }
 
 /** Rights test: `FullControl`/`GENERIC_ALL` subsumes the required mask. */
@@ -997,8 +1011,47 @@ function runAclHelper(
 
 /** One helper round trip with a fixed refusal class; never a raw native diagnostic. */
 type AclHelperOutcome =
-	| { readonly ok: true; readonly evidence: WindowsAclEvidence; readonly currentSid: string }
-	| { readonly ok: false; readonly reason: PeerStorageReason };
+	| ({ readonly ok: true } & AclHelperResult)
+	| AclHelperFailure;
+type AclHelperFailure = { readonly ok: false; readonly reason: PeerStorageReason; readonly created?: true };
+const ARTIFACT_CREATED_PREFIX = "PRG_NATIVE_ARTIFACT_CREATED:";
+
+type WireArtifactIdentity = { dev: string; ino: string };
+type AclHelperRequest = {
+	op: "inspect" | "protect" | "create" | "remove" | "create-child" | "remove-file" | "consume-file";
+	path: string;
+	kind?: "dir" | "file";
+	artifact?: WireArtifactIdentity;
+	file?: WireArtifactIdentity;
+	name?: string;
+};
+
+function encodeArtifactIdentity(expected: WindowsPrivateArtifactIdentity): WireArtifactIdentity {
+	if (typeof expected?.dev !== "bigint" || expected.dev <= 0n || typeof expected.ino !== "bigint" || expected.ino <= 0n) {
+		refuseWindows("changed");
+	}
+	return { dev: String(expected.dev), ino: String(expected.ino) };
+}
+
+function isArtifactLeaf(name: string): boolean {
+	return typeof name === "string" && name.length > 0 && name.length <= 255
+		&& !/[\x00-\x1f<>:"/\\|?*]/u.test(name) && !name.endsWith(".") && !name.endsWith(" ");
+}
+
+function matchesNativeArtifactIdentity(identity: unknown, stat: WindowsPrivateArtifactIdentity): boolean {
+	const native = identity as { ino?: unknown; volume?: unknown; wideVolume?: unknown } | undefined;
+	return stat.dev > 0n && stat.ino > 0n && native?.ino === String(stat.ino)
+		&& (native.volume === String(stat.dev) || native.wideVolume === String(stat.dev));
+}
+
+/** A fallback receipt for cleanup only, in the native helper's own identity units. */
+function nativeArtifactCleanupIdentity(identity: unknown): WireArtifactIdentity | undefined {
+	const native = identity as { ino?: unknown; volume?: unknown; wideVolume?: unknown } | undefined;
+	const positive = (value: unknown): value is string => typeof value === "string" && /^[1-9][0-9]{0,19}$/u.test(value);
+	if (!positive(native?.ino)) return undefined;
+	const volume = positive(native.volume) ? native.volume : native.wideVolume;
+	return positive(volume) ? { dev: volume, ino: native.ino } : undefined;
+}
 
 /**
  * The fixed helper exit classes: 4 means the object disappeared (the caller had
@@ -1016,10 +1069,19 @@ function refusalForHelperStatus(status: number | null): PeerStorageReason {
 }
 
 function runAclHelperDetailed(
-	request: { op: "inspect" | "protect"; path: string; kind?: "dir" | "file" },
+	request: AclHelperRequest,
 	probe: WindowsPeerStatePermissionProbe,
 ): AclHelperOutcome {
-	const unsupported: AclHelperOutcome = { ok: false, reason: "protection-unsupported" };
+	const child = runAclHelperChild(request, probe);
+	if (!child.ok) return child;
+	const parsed = parseHelperResponse(child.stdout);
+	return parsed === null ? { ok: false, reason: "protection-unsupported", created: child.created } : { ok: true, ...parsed };
+}
+
+function runAclHelperChild(request: AclHelperRequest, probe: WindowsPeerStatePermissionProbe):
+	| { readonly ok: true; readonly stdout: string; readonly created?: true }
+	| AclHelperFailure {
+	const unsupported = { ok: false, reason: "protection-unsupported" } as const;
 	if (typeof request.path !== "string" || request.path.length === 0) return { ok: false, reason: "unsafe-object" };
 	if (request.path.length > ACL_HELPER_MAX_PATH_LENGTH || !isWindowsAbsolutePath(request.path)) {
 		return { ok: false, reason: "unsafe-object" };
@@ -1031,7 +1093,8 @@ function runAclHelperDetailed(
 	try {
 		const child = (probe.execute ?? productionWindowsAclExecutor)(
 			executable,
-			["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", ACL_HELPER_ENCODED_COMMAND],
+			["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+				request.artifact === undefined && request.op !== "create" ? ACL_HELPER_ENCODED_COMMAND : NATIVE_ARTIFACT_ACL_ENCODED_COMMAND],
 			{
 				input,
 				timeoutMs: ACL_HELPER_TIMEOUT_MS,
@@ -1043,9 +1106,11 @@ function runAclHelperDetailed(
 			},
 		);
 		if (child === null || typeof child !== "object") return unsupported;
-		if (child.status !== 0) return { ok: false, reason: refusalForHelperStatus(child.status) };
-		const parsed = parseHelperResponse(child.stdout);
-		return parsed === null ? unsupported : { ok: true, evidence: parsed.evidence, currentSid: parsed.currentSid };
+		const created = (request.op === "create" || request.op === "create-child")
+			&& typeof child.stdout === "string" && child.stdout.startsWith(ARTIFACT_CREATED_PREFIX)
+			? true as const : undefined;
+		if (child.status !== 0) return { ok: false, reason: refusalForHelperStatus(child.status), created };
+		return { ok: true, stdout: created ? child.stdout.slice(ARTIFACT_CREATED_PREFIX.length) : child.stdout, created };
 	} catch {
 		// No spawn, no output, or an interpreter error: fixed refusal only.
 		return unsupported;
@@ -1109,8 +1174,84 @@ export function createWindowsPeerStatePermissions(
 		if (reason !== null) refuseWindows(reason);
 		if (!verifyCreatedObjectEligibility(observed.evidence, kind)) refuseWindows("changed");
 	};
+	const exactArtifact = (op: "inspect" | "protect", path: string, kind: "dir" | "file", expected: WindowsPrivateArtifactIdentity): void => {
+		const observed = runAclHelperDetailed({ op, path, kind, artifact: encodeArtifactIdentity(expected) }, probe);
+		if (!observed.ok) refuseWindows(observed.reason);
+		const reason = classifyPrivateDescriptorEvidence(observed.evidence, observed.currentSid, kind);
+		if (reason !== null) refuseWindows(reason);
+		if (op === "protect" && !verifyCreatedObjectEligibility(observed.evidence, kind)) refuseWindows("changed");
+	};
+	const refuseCreated = (path: string, cleanup: AclHelperRequest | undefined, reason: PeerStorageReason): never => {
+		if (cleanup !== undefined && runAclHelperChild(cleanup, probe).ok) refuseWindows(reason);
+		throw new WindowsArtifactCreatedButUnverifiedError(path);
+	};
 
 	return {
+		createPrivateArtifactDirectory(prefix) {
+			const path = `${prefix}${randomUUID()}`;
+			const observed = runAclHelperDetailed({ op: "create", path, kind: "dir" }, probe);
+			if (!observed.ok) {
+				if (observed.created) return refuseCreated(path, undefined, observed.reason);
+				refuseWindows(observed.reason);
+			}
+			const cleanupIdentity = nativeArtifactCleanupIdentity(observed.identity);
+			const cleanup: AclHelperRequest | undefined = cleanupIdentity === undefined ? undefined
+				: { op: "remove", path, kind: "dir", artifact: cleanupIdentity };
+			const reason = classifyPrivateDescriptorEvidence(observed.evidence, observed.currentSid, "dir");
+			if (reason !== null) return refuseCreated(path, cleanup, reason);
+			let receipt: WindowsPrivateArtifactIdentity | undefined;
+			try {
+				const stat = lstatSync(path, { bigint: true });
+				if (stat.isDirectory() && !stat.isSymbolicLink() && matchesNativeArtifactIdentity(observed.identity, stat)) {
+					receipt = { dev: stat.dev, ino: stat.ino };
+				}
+			} catch { /* Never mutate an unverified replacement. */ }
+			if (receipt === undefined) return refuseCreated(path, cleanup, "changed");
+			const artifact = encodeArtifactIdentity(receipt);
+			return Object.freeze({ path, ...receipt, createPrivateFile(name: string) {
+				if (!/^[a-z][a-z0-9-]{0,79}\.json$/u.test(name) || !name.endsWith(".json")) refuseWindows("unsafe-object");
+				const created = runAclHelperDetailed({ op: "create-child", path, kind: "dir", artifact, name }, probe);
+				const childPath = win32.join(path, name);
+				if (!created.ok) {
+					if (created.created) return refuseCreated(childPath, undefined, created.reason);
+					refuseWindows(created.reason);
+				}
+				const childIdentity = nativeArtifactCleanupIdentity(created.identity);
+				const childCleanup: AclHelperRequest | undefined = childIdentity === undefined ? undefined
+					: { op: "remove-file", path, kind: "dir", artifact, name, file: childIdentity };
+				const refusal = classifyPrivateDescriptorEvidence(created.evidence, created.currentSid, "file");
+				if (refusal !== null) return refuseCreated(childPath, childCleanup, refusal);
+				let fd: number | undefined;
+				try {
+					const entry = lstatSync(childPath, { bigint: true });
+					if (!entry.isFile() || entry.nlink !== 1n || entry.size !== 0n || !matchesNativeArtifactIdentity(created.identity, entry)) {
+						refuseWindows("changed");
+					}
+					// Reopen for Node without create, truncate, or a write. The caller
+					// gets the descriptor only after matching the native creation receipt.
+					fd = openSync(childPath, "r+");
+					const stat = fstatSync(fd, { bigint: true });
+					if (!stat.isFile() || stat.nlink !== 1n || stat.size !== 0n || stat.dev !== entry.dev || stat.ino !== entry.ino) {
+						refuseWindows("changed");
+					}
+					const opened = fd;
+					fd = undefined;
+					return opened;
+				} catch {
+					if (fd !== undefined) {
+						try { closeSync(fd); } catch { return refuseCreated(childPath, undefined, "changed"); }
+					}
+					return refuseCreated(childPath, childCleanup, "changed");
+				}
+			}, removeFile(name: string, expected: WindowsPrivateArtifactIdentity) {
+				if (!isArtifactLeaf(name)) refuseWindows("unsafe-object");
+				const removed = runAclHelperChild({ op: "remove-file", path, kind: "dir", artifact, name, file: encodeArtifactIdentity(expected) }, probe);
+				if (!removed.ok) refuseWindows(removed.reason);
+			}, removeEmpty() {
+				const removed = runAclHelperChild({ op: "remove", path, kind: "dir", artifact }, probe);
+				if (!removed.ok) refuseWindows(removed.reason);
+			} });
+		},
 		assertOwnerControlledDirectory(path) {
 			assertFromEvidence(path, classifyOwnerControlledAclEvidence);
 		},
@@ -1134,6 +1275,28 @@ export function createWindowsPeerStatePermissions(
 			const parent = parentPath(path);
 			assertFromEvidence(parent, classifyOwnerControlledAclEvidence, "parent");
 			protect(path, "dir");
+		},
+		protectCreatedArtifactDirectory(path, expected) {
+			exactArtifact("protect", path, "dir", expected);
+		},
+		protectCreatedArtifactFile(path, expected) {
+			exactArtifact("protect", path, "file", expected);
+		},
+		assertPrivateArtifactDirectory(path, expected) {
+			exactArtifact("inspect", path, "dir", expected);
+		},
+		assertPrivateArtifactFile(path, expected) {
+			exactArtifact("inspect", path, "file", expected);
+		},
+		consumePrivateArtifactFile(path, root, file) {
+			const name = win32.basename(path);
+			if (!isArtifactLeaf(name)) return false;
+			try {
+				return runAclHelperChild({ op: "consume-file", path: win32.dirname(path), kind: "dir", name,
+					artifact: encodeArtifactIdentity(root), file: encodeArtifactIdentity(file) }, probe).ok;
+			} catch {
+				return false;
+			}
 		},
 		protectCreatedFile(path) {
 			const parent = parentPath(path);

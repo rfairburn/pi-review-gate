@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
+import { constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, sep, win32 } from "node:path";
@@ -36,7 +36,9 @@ import {
   readNativeMcpStartupCatalogFile,
 } from "../src/session-host/native-mcp-relay";
 import { createPeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permissions";
+import { inspectPeerStateAcl, type WindowsAclAceEvidence } from "../src/session-host/network/peer-state-windows-permissions";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
+import { WindowsArtifactCreatedButUnverifiedError } from "../src/session-host/network/peer-state-permission-policy";
 import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
 
 /**
@@ -71,10 +73,15 @@ import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
  *     the unseamed production relay reader, junction parent included);
  *   - "the launcher arms Claude and owned Codex with the same host name ..."
  *     (the real launcher through real staging for both providers);
- *   - "Windows staging refuses missing entry points or an unprovable parent
- *     ..." and "a Windows launch whose artifact parent cannot be proven ..."
- *     (the real policy refusing a missing or unprovable parent, and an existing
- *     owned parent whose real DACL it refuses as unsafe);
+ *   - "Windows staging refuses missing entry points or an unusable parent
+ *     ..." and "a Windows launch whose artifact parent is not a usable
+ *     directory ..."
+ *     (a missing or non-directory parent, and a missing entry point), and
+ *   - "a Windows artifact parent that grants Modify to other principals still
+ *     stages ..." (#921: a real sandbox-style Modify grant above and on the
+ *     artifact parent, which the production policy itself refuses as unsafe,
+ *     stages a private root the unseamed reader consumes, with no existing
+ *     descriptor rewritten);
  *   - and the single `config-protected` point of the rollback matrix, which is
  *     the one rollback that must remove a just-protected file whose handle is
  *     still open next to an already-written private bootstrap under a real
@@ -165,24 +172,50 @@ const WINDOWS_HOST_ENVIRONMENT: NodeJS.ProcessEnv = { PSModulePath: WINDOWS_PS_M
 const windowsPolicy = WINDOWS ? createPeerStatePermissionPolicy({ platform: "win32" }) : undefined;
 
 /**
- * Windows staging needs a parent the production ancestry rule proves. A host
- * temporary directory may grant Modify to other principals (and is then
- * correctly refused), so this file owns one uniquely named disposable tree
- * directly under the trusted host's LOCALAPPDATA. Only directories this file
- * creates there receive a private DACL, through the existing policy; nothing
- * pre-existing is changed, and the exact tree (by identity) is removed after
- * the file. An unprovable base fails the file instead of skipping it.
+ * Windows staging owns one uniquely named disposable tree directly under the
+ * trusted host's LOCALAPPDATA, so no case depends on what the host's temporary
+ * directory's own descriptor happens to grant. Only directories this file creates
+ * there receive a private DACL, through the existing policy; nothing pre-existing
+ * is changed, and the exact tree (by identity) is removed after the file. Because
+ * that teardown removes a pathname recursively, the base is admitted only while it
+ * is protected against replacement — a fixture-only cleanup boundary, not a
+ * production rule: staging and consumption still classify nothing above the
+ * artifact, and the Modify-grant case still grants access below this base
+ * (#921 review pass 4 F1). An unusable base fails the file instead of skipping it.
  */
 let windowsTree: { path: string; dev: bigint; ino: bigint } | undefined;
 /** The default `artifactParent` every Windows preparation in this file uses. */
 let windowsDefaultParent: string | undefined;
+
+/**
+ * The skip condition of the sandbox-grant case below (#921 review pass 1 F1):
+ * only the platform itself skips it. A Windows checkout whose platform policy
+ * does not supply the identity-bound artifact proofs must FAIL this acceptance
+ * case rather than skip it — real positive Windows staging is exactly what the
+ * case proves, and the only alternative proof would read an operator-managed
+ * directory, which this product surface no longer performs.
+ */
+const WINDOWS_SANDBOX_GRANT_SKIP = !WINDOWS
+  ? "an unmapped-principal Modify grant and its DACL proof are Windows-only"
+  : false;
 
 function requireWindowsPolicy() {
   if (windowsPolicy === undefined) throw new Error("the Windows permission policy exists only on Windows");
   return windowsPolicy;
 }
 
-type PolicyMethod = keyof PeerStatePermissionPolicy;
+// The identity-bound artifact proofs (#921) are named here structurally: the
+// recording stand-in implements them whether or not this checkout's shared
+// policy interface has gained them yet.
+type PolicyMethod = keyof PeerStatePermissionPolicy
+  | "createPrivateArtifactDirectory"
+  | "protectCreatedArtifactDirectory"
+  | "protectCreatedArtifactFile"
+  | "assertPrivateArtifactDirectory"
+  | "assertPrivateArtifactFile";
+
+/** The exact object a proof is bound to — Node's own dev/ino pair. */
+type ArtifactIdentity = { readonly dev: bigint; readonly ino: bigint };
 
 /**
  * The one substitution the cases below make on Windows: a recording stand-in for
@@ -239,6 +272,105 @@ class SyntheticWindowsPolicy implements PeerStatePermissionPolicy {
 
   protectCreatedDirectory(path: string): void {
     this.#observe("protectCreatedDirectory", path, "dir", { owned: true, empty: true });
+  }
+
+  /**
+   * #921 review F1: the creation half of the Windows root contract, modelled on
+   * the real helper's shape — the identity is taken from the created object
+   * before this returns, and `removeEmpty` is bound to it, so a replacement at
+   * the same name is never deleted and a used object never is either.
+   */
+  createPrivateArtifactDirectory(prefix: string): {
+    readonly path: string; readonly dev: bigint; readonly ino: bigint; removeEmpty(): void; createPrivateFile(name: string): number;
+    removeFile(name: string, expected: ArtifactIdentity): void;
+  } {
+    const path = mkdtempSync(prefix);
+    // The policy names the object it created when it cannot verify it (#921 pass 1
+    // F2), so this stand-in carries the same fact: the created path, nothing else.
+    let identity: ReturnType<typeof lstatSync>;
+    try {
+      identity = lstatSync(path, { bigint: true });
+    } catch {
+      throw new WindowsArtifactCreatedButUnverifiedError(path);
+    }
+    const receipt: {
+      path: string; dev: bigint; ino: bigint; removeEmpty(): void; createPrivateFile(name: string): number;
+      removeFile(name: string, expected: ArtifactIdentity): void;
+    } = {
+      path,
+      dev: identity.dev,
+      ino: identity.ino,
+      removeEmpty: (): void => {
+        const current = lstatSync(path, { bigint: true });
+        if (current.dev !== receipt.dev || current.ino !== receipt.ino) {
+          throw this.#refusal("createPrivateArtifactDirectory", path, "the name no longer denotes the created directory");
+        }
+        if (readdirSync(path).length !== 0) {
+          throw this.#refusal("createPrivateArtifactDirectory", path, "the created directory is not empty");
+        }
+        rmdirSync(path);
+      },
+      // #921 review pass 4 F1: children are created against this exact root, so
+      // a root replaced at its name can never receive one.
+      createPrivateFile: (name: string): number => {
+        const current = lstatSync(path, { bigint: true });
+        if (current.dev !== receipt.dev || current.ino !== receipt.ino) {
+          throw this.#refusal("createPrivateArtifactDirectory", path, "the name no longer denotes the created directory");
+        }
+        const child = join(path, name);
+        try {
+          return openSync(child, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+        } catch (error) {
+          // A child this call created but could not hand back is named, never
+          // guessed (#921 pass 1 F2).
+          if (existsSync(child)) throw new WindowsArtifactCreatedButUnverifiedError(child);
+          throw error;
+        }
+      },
+      // #921 review pass 5 F3: removal is bound to this root and to the exact
+      // child, so a replacement at the name is refused, never deleted.
+      removeFile: (name: string, expected: ArtifactIdentity): void => {
+        const currentRoot = lstatSync(path, { bigint: true });
+        if (currentRoot.dev !== receipt.dev || currentRoot.ino !== receipt.ino) {
+          throw this.#refusal("createPrivateArtifactDirectory", path, "the name no longer denotes the created directory");
+        }
+        const child = join(path, name);
+        const current = lstatSync(child, { bigint: true });
+        if (current.dev !== expected.dev || current.ino !== expected.ino) {
+          throw this.#refusal("createPrivateArtifactDirectory", child, "the name no longer denotes the created file");
+        }
+        unlinkSync(child);
+      },
+    };
+    return receipt;
+  }
+
+  /**
+   * #921 (review F1): the identity-bound proofs the native MCP lane asks for.
+   * Recorded and checked like the protects above (this file's owned, empty, just
+   * created object) and bound to the exact object the caller names by identity;
+   * like the real ones, they read no directory above it.
+   */
+  protectCreatedArtifactDirectory(path: string, expected: ArtifactIdentity): void {
+    this.#boundTo("protectCreatedArtifactDirectory", path, expected);
+    this.#observe("protectCreatedArtifactDirectory", path, "dir", { owned: true, empty: true });
+  }
+
+  protectCreatedArtifactFile(path: string, expected: ArtifactIdentity): void {
+    this.#boundTo("protectCreatedArtifactFile", path, expected);
+    this.#observe("protectCreatedArtifactFile", path, "file", { owned: true, empty: true });
+  }
+
+  #boundTo(method: PolicyMethod, path: string, expected: ArtifactIdentity): void {
+    let stats: ReturnType<typeof lstatSync>;
+    try {
+      stats = lstatSync(path, { bigint: true });
+    } catch {
+      throw this.#refusal(method, path, "it is not an object this process can observe");
+    }
+    if (stats.dev !== expected.dev || stats.ino !== expected.ino) {
+      throw this.#refusal(method, path, "it no longer denotes the object the caller holds a descriptor to");
+    }
   }
 
   protectCreatedFile(path: string): void {
@@ -305,6 +437,32 @@ function syntheticWindowsPolicy(label: string): SyntheticWindowsPolicy {
 }
 
 /**
+ * Fixture setup only: give one freshly created fixture directory its private
+ * DACL with the policy's artifact-only proof when it has one (#921), and
+ * otherwise with the Network proof, so no case here depends on what the
+ * descriptor of a directory above this file's tree happens to grant.
+ */
+/**
+ * Fixture setup only: give one freshly created fixture directory its private
+ * DACL with the policy's identity-bound artifact proof (#921) — the exact object
+ * this file just created, never a directory above it. There is no fallback to
+ * the Network proof, because that proof reads an operator-managed parent, which
+ * neither this product surface nor its fixtures consult.
+ */
+function protectFixture(policy: PeerStatePermissionPolicy, directory: string): void {
+  const artifact = (policy as { protectCreatedArtifactDirectory?: (path: string, expected: ArtifactIdentity) => void })
+    .protectCreatedArtifactDirectory;
+  // Fixture hardening uses only the artifact-directory proof. It never calls
+  // Network's `protectCreatedDirectory`, which inspects the operator-owned
+  // parent; where the shared helper does not expose the artifact proof yet (an
+  // isolated checkout without that slice), the fixture is simply left as the OS
+  // created it, and the artifact-level gates are what decide the case.
+  if (typeof artifact !== "function") return;
+  const identity = lstatSync(directory, { bigint: true });
+  artifact.call(policy, directory, { dev: identity.dev, ino: identity.ino });
+}
+
+/**
  * Create a directory and, on Windows, give it (and only it) a private DACL
  * through the existing policy — unless the case runs on the synthetic policy and
  * claims no DACL evidence anywhere, in which case this stays an ordinary 0700
@@ -313,7 +471,7 @@ function syntheticWindowsPolicy(label: string): SyntheticWindowsPolicy {
  */
 async function protectedDirectory(path: string, syntheticAcl?: SyntheticWindowsPolicy): Promise<string> {
   await mkdir(path, { mode: 0o700 });
-  if (WINDOWS && syntheticAcl === undefined) requireWindowsPolicy().protectCreatedDirectory(path);
+  if (WINDOWS && syntheticAcl === undefined) protectFixture(requireWindowsPolicy(), path);
   return path;
 }
 
@@ -325,14 +483,14 @@ test.before(async () => {
   const localAppData = process.env.LOCALAPPDATA;
   if (typeof localAppData !== "string" || localAppData.length === 0) throw new Error("native Windows staging fixtures need LOCALAPPDATA");
   const base = realpathSync.native(localAppData);
-  // Proven BEFORE anything is created beneath it, by the production walk.
-  assert.equal(proveWindowsNativeMcpAncestry(base, policy), "proven", `the fixture base ${base} must pass the production ancestry rule`);
+  // This guard protects the test harness's recursive pathname teardown only.
+  assert.equal(proveWindowsNativeMcpAncestry(base, policy), "proven",
+    `refusing recursive fixture cleanup under an unprotected base: ${base}`);
   const tree = mkdtempSync(join(base, "prg-mcp-launch-prep-"));
   const identity = lstatSync(tree, { bigint: true });
   windowsTree = { path: tree, dev: identity.dev, ino: identity.ino };
-  policy.protectCreatedDirectory(tree);
+  protectFixture(policy, tree);
   windowsDefaultParent = await protectedDirectory(join(tree, "default-parent"));
-  assert.equal(proveWindowsNativeMcpAncestry(windowsDefaultParent, policy), "proven");
 });
 
 test.after(async () => {
@@ -380,7 +538,7 @@ async function fixture(
   try {
     const root = await realpath(allocatedRoot);
     if (WINDOWS) {
-      if (syntheticAcl === undefined) requireWindowsPolicy().protectCreatedDirectory(root);
+      if (syntheticAcl === undefined) protectFixture(requireWindowsPolicy(), root);
     } else await chmod(root, mode);
     const bin = join(root, "bin");
     await mkdir(bin, { recursive: true });
@@ -824,13 +982,13 @@ test("operator MCP flags in real option position decline instead of overriding; 
   }
 });
 
-test("Windows staging refuses missing entry points or an unprovable parent without staging", async () => {
+test("Windows staging refuses missing entry points or an unusable parent without staging", async () => {
   // PRODUCTION Windows policy: these are the native refusals — a missing entry
-  // point, an unprovable parent, and an existing owned parent whose real DACL the
-  // policy refuses as unsafe — staging nothing, on the real policy.
+  // point and a parent that is not a usable real directory — staging nothing, on
+  // the real policy. What a parent's own descriptor GRANTS is no longer among
+  // them (#921; the counterpart positive case follows).
   // Off Windows, Windows paths are not this host's absolute paths and the
-  // default trusted DACL helper cannot run, so the parent is unprovable; the
-  // unsafe-DACL variant needs a real NTFS descriptor, and the POSIX counterpart
+  // default trusted DACL helper cannot run; the POSIX counterpart
   // (a group/other-writable existing parent) runs in its own case below.
   await fixture(async (root) => {
     const before = artifactRootCount();
@@ -852,46 +1010,201 @@ test("Windows staging refuses missing entry points or an unprovable parent witho
       })), "artifact-path-unprotected");
       assert.deepEqual(seen, [], "no staging point was ever reached");
     }
-    // The unsafe-ACL counterpart of the POSIX group/other-writable parent case:
-    // an EXISTING, uniquely named directory this case created under the owned
-    // tree, whose REAL DACL the production policy can only refuse. The one ACL
-    // change is a write-attributes ACE for the untrusted BUILTIN\Users alias on
-    // this exact owned directory — no read, write-data, delete, or ACL authority
-    // is granted to anyone — and the exact directory is removed here (the whole
-    // owned tree goes with it in `test.after` regardless). Nothing pre-existing
-    // is touched, and no fallback to the real LOCALAPPDATA is possible.
-    if (WINDOWS) {
-      const unsafeParent = join(root, "unsafe-acl-parent");
-      await mkdir(unsafeParent, { mode: 0o700 });
-      // A fixed system binary, resolved from the inherited system root like the
-      // policy's own helper is; only its exit status is consulted, never output.
-      const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "";
-      const grant = spawnSync(join(systemRoot, "System32", "icacls.exe"), [unsafeParent, "/grant", "*S-1-5-32-545:(OI)(CI)(WA)"], {
-        encoding: "utf8", windowsHide: true, timeout: 30_000,
-      });
-      assert.equal(grant.status, 0, "the unsafe ACE was installed on this case's own disposable parent");
-      // The production policy itself refuses this descriptor, for the fixed reason.
-      let refusal: string | undefined;
-      try {
-        requireWindowsPolicy().assertOwnerControlledDirectory(unsafeParent);
-      } catch (error) {
-        refusal = peerStorageRefusalDetail(error)?.reason;
-      }
-      assert.equal(refusal, "unsafe-permissions", "the real policy refuses this parent's real DACL");
-      for (const backend of ["claude", "codex"] as const) {
-        const unsafeSeen: NativeMcpStagingStage[] = [];
-        unavailable(await prepareNativeMcpLaunch(input(backend, [], {
-          artifactParent: unsafeParent,
-          stagingProbe: (stage) => { unsafeSeen.push(stage); },
-        })), "artifact-path-unprotected");
-        assert.deepEqual(unsafeSeen, [], `${backend} reached no staging point under the unsafe parent`);
-      }
-      assert.deepEqual(readdirSync(unsafeParent), [], "the refused parent holds no staged entry");
-      await rm(unsafeParent, { recursive: true, force: true });
-    }
     assert.deepEqual(readdirSync(root).sort(), entriesBefore);
     assert.ok(filesUnder(root).every((file) => !file.text.includes(MCP_TOKEN)));
     assert.equal(artifactRootCount(), before);
+  });
+});
+
+/** Runs the fixed system ACL editor on one path; only its status and stdout are used. */
+function icacls(path: string, ...arguments_: string[]): { status: number | null; stdout: string } {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "";
+  const ran = spawnSync(join(systemRoot, "System32", "icacls.exe"), [path, ...arguments_], {
+    encoding: "utf8", windowsHide: true, timeout: 30_000,
+  });
+  return { status: ran.status, stdout: ran.stdout ?? "" };
+}
+
+/**
+ * One ACL snapshot used as before/after evidence. A failed query carries no
+ * evidence, so it fails here rather than comparing two empty strings.
+ */
+function aclSnapshot(directory: string, label: string): string {
+  const snapshot = icacls(directory);
+  assert.equal(snapshot.status, 0, `the ACL snapshot of the ${label} failed: ${snapshot.stdout}`);
+  return snapshot.stdout;
+}
+
+/** The standard Modify access mask Windows writes for an `(M)` grant. */
+const WINDOWS_MODIFY_RIGHTS = 0x1301bf;
+/** `OBJECT_INHERIT_ACE` and `CONTAINER_INHERIT_ACE`. */
+const OBJECT_INHERIT_ACE = 0x01;
+const CONTAINER_INHERIT_ACE = 0x02;
+
+/**
+ * A freshly generated SID that names no account on this host: a machine-relative
+ * principal with random authority components, so no run can collide with a real
+ * account and no principal name resolves for it. The grant is then purely an ACE
+ * on a descriptor — which is exactly what the product must be indifferent to
+ * (#921 review pass 5).
+ */
+function freshUnmappedTestSid(): string {
+  const hex = randomUUID().replaceAll("-", "");
+  const authority = [0, 1, 2].map((index) => 100_000_000 + (Number.parseInt(hex.slice(index * 10, index * 10 + 8), 16) % 900_000_000));
+  const rid = 1000 + (Number.parseInt(hex.slice(30, 34), 16) % 900);
+  return `S-1-5-21-${authority[0]}-${authority[1]}-${authority[2]}-${rid}`;
+}
+
+/**
+ * Ask Windows to translate the generated SID to an `NTAccount` and report which of
+ * the three outcomes happened: `"unmapped"` only when the lookup itself refused the
+ * SID (`IdentityNotMappedException`, its own exit code), `"resolved"` when an
+ * account was found, and `"error"` for anything else — including a SID the parser
+ * rejected, an interpreter failure, or a missing shell. An unrelated failure can
+ * therefore never be read as proof that the principal is unmapped. The digits come
+ * from {@link freshUnmappedTestSid}, so nothing here is operator- or path-derived
+ * (#921 review pass 1, non-blocking observation).
+ */
+function sidNamesNoAccount(sid: string): "unmapped" | "resolved" | "error" {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "";
+  const ran = spawnSync(
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+      `$s = New-Object System.Security.Principal.SecurityIdentifier('${sid}'); `
+      + "try { $null = $s.Translate([System.Security.Principal.NTAccount]); exit 0 } "
+      + "catch [System.Security.Principal.IdentityNotMappedException] { exit 2 } "
+      + "catch { exit 3 }"],
+    { encoding: "utf8", windowsHide: true, timeout: 60_000 },
+  );
+  if (ran.status === 0) return "resolved";
+  return ran.status === 2 ? "unmapped" : "error";
+}
+
+/**
+ * Install a real inheritable Modify ACE for `sid` on `directory` — on a directory
+ * this case owns. `icacls` cannot do this: it maps every principal before applying
+ * a grant and fails an unmapped SID with `ERROR_NONE_MAPPED`. The `Get-Acl` and
+ * `Set-Acl` cmdlets cannot do it here either: this host's Windows PowerShell cannot
+ * load `Microsoft.PowerShell.Security` (its type data conflicts with the PowerShell
+ * 7 module directories on `PSModulePath`). So the fixture uses the security-
+ * descriptor API directly, which reads the existing DACL, adds one rule, and writes
+ * it back — and which takes the SID as given. Both values cross the process
+ * boundary in the child's environment, never inside the script text
+ * (#921 review pass 5).
+ */
+function installInheritableModifyAce(directory: string, sid: string): { status: number | null; output: string } {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "";
+  const ran = spawnSync(
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+      "$ErrorActionPreference = 'Stop'; "
+      + "$acl = [System.IO.Directory]::GetAccessControl($env:PRG_ACL_TARGET); "
+      + "$sid = New-Object System.Security.Principal.SecurityIdentifier($env:PRG_ACL_SID); "
+      + "$inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor "
+      + "[System.Security.AccessControl.InheritanceFlags]::ObjectInherit; "
+      + "$rule = New-Object System.Security.AccessControl.FileSystemAccessRule("
+      + "$sid, [System.Security.AccessControl.FileSystemRights]::Modify, $inherit, "
+      + "[System.Security.AccessControl.PropagationFlags]::None, "
+      + "[System.Security.AccessControl.AccessControlType]::Allow); "
+      + "$acl.AddAccessRule($rule); [System.IO.Directory]::SetAccessControl($env:PRG_ACL_TARGET, $acl)"],
+    { encoding: "utf8", windowsHide: true, timeout: 60_000, env: { ...process.env, PRG_ACL_TARGET: directory, PRG_ACL_SID: sid } },
+  );
+  return { status: ran.status, output: `${ran.stdout ?? ""}${ran.stderr ?? ""}` };
+}
+
+/** One descriptor ACE proven to be the fixture's Modify grant, explicit or inherited. */
+function assertModifyAce(ace: WindowsAclAceEvidence | undefined, label: string, inherited: boolean): void {
+  assert.ok(ace !== undefined, `${label}: an ACE for the fresh test SID is present`);
+  assert.equal(ace.aceType, "allow", `${label}: the ACE grants access`);
+  assert.equal(ace.rights & WINDOWS_MODIFY_RIGHTS, WINDOWS_MODIFY_RIGHTS, `${label}: the ACE carries Modify rights`);
+  assert.equal(
+    ace.inherit & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE),
+    OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+    `${label}: the grant is inheritable by child objects and containers`,
+  );
+  assert.equal(ace.inherited, inherited, `${label}: ${inherited ? "is the inherited copy" : "is the explicit grant"}`);
+}
+
+test("a Windows artifact parent that grants Modify to other principals still stages, and no existing descriptor is rewritten", {
+  skip: WINDOWS_SANDBOX_GRANT_SKIP,
+}, async () => {
+  // #921, on the real policy and a real NTFS descriptor. The fixture is the
+  // sandbox-shaped grant the old ancestry rule refused: an INHERITABLE Modify
+  // ACE for a freshly generated SID that names no account on this host, on a
+  // uniquely named directory this case created under the owned tree. Its child —
+  // the artifact parent — inherits that ACE, so an unnameable principal holds
+  // Modify both ABOVE and directly ON the artifact parent, exactly like a
+  // `%LOCALAPPDATA%\Temp` a sandbox group was given Modify on. Nothing
+  // pre-existing is touched, the grant is on this case's own directory, and the
+  // whole owned tree goes with `test.after`.
+  //
+  // What must hold: the production policy still refuses both descriptors (so
+  // the grant is real and would have blocked this before #921); the product
+  // never asks — it stages a root whose OWN descriptor is private, writes the
+  // credential only after that proof, and the unseamed production reader reads
+  // and consumes the bootstrap; and the two existing descriptors are
+  // byte-identical before and after, because this product surface neither
+  // repairs nor rewrites an operator directory.
+  await fixture(async (root) => {
+    const ancestor = join(root, "sandbox-ancestor");
+    await mkdir(ancestor, { mode: 0o700 });
+    const parent = join(ancestor, "artifact-parent");
+    await mkdir(parent, { mode: 0o700 });
+    const testSid = freshUnmappedTestSid();
+    // Only a genuine "no mapping" proves the point; a probe that could not run is a
+    // fixture failure, never silent acceptance of the grant's premise.
+    assert.equal(sidNamesNoAccount(testSid), "unmapped",
+      `the fixture SID ${testSid} must name no account on this host`);
+    const grant = installInheritableModifyAce(ancestor, testSid);
+    assert.equal(grant.status, 0, `the Modify grant was installed on this case's own ancestor: ${grant.output}`);
+    for (const [label, directory] of [["ancestor", ancestor], ["parent", parent]] as const) {
+      // The refusal this lane no longer performs, proven with the real policy.
+      let refusal: string | undefined;
+      try {
+        requireWindowsPolicy().assertOwnerControlledDirectory(directory);
+      } catch (error) {
+        refusal = peerStorageRefusalDetail(error)?.reason;
+      }
+      assert.equal(refusal, "unsafe-permissions", `the real policy refuses the ${label}'s real DACL`);
+    }
+    // The grant is real, and it is real in both places, proven with the product's
+    // own read-only descriptor observation rather than `icacls` text: the ancestor
+    // carries the explicit inheritable Modify ACE for the fresh SID, and the
+    // artifact parent carries the copy Windows produced by inheritance
+    // (#921 review pass 5).
+    const ancestorAcl = inspectPeerStateAcl(ancestor);
+    const parentAcl = inspectPeerStateAcl(parent);
+    assert.notEqual(ancestorAcl, null, "the granted ancestor's real descriptor is observable");
+    assert.notEqual(parentAcl, null, "the granted artifact parent's real descriptor is observable");
+    const onAncestor = ancestorAcl!.evidence.aces.filter((ace) => ace.sid === testSid);
+    const onParent = parentAcl!.evidence.aces.filter((ace) => ace.sid === testSid);
+    assert.equal(onAncestor.length, 1, "the granted ancestor carries exactly one ACE for the fresh test SID");
+    assert.equal(onParent.length, 1, "the granted artifact parent carries exactly one ACE for the fresh test SID");
+    assertModifyAce(onAncestor[0], "the granted ancestor", false);
+    assertModifyAce(onParent[0], "the granted artifact parent", true);
+    const descriptorsBefore = [aclSnapshot(ancestor, "granted ancestor"), aclSnapshot(parent, "granted artifact parent")];
+
+    for (const backend of ["claude", "codex"] as const) {
+      const staged = prepared(await prepareNativeMcpLaunch(input(backend, [], { artifactParent: parent })));
+      try {
+        const bootstrapFile = bootstrapFileOf(staged.lease);
+        // The created artifact is private by its OWN descriptor.
+        assertWindowsPrivate(staged.lease.root, "dir");
+        assertWindowsPrivate(bootstrapFile, "file");
+        // The consumer repeats only those direct proofs: the real reader, no
+        // seam, reads and consumes this bootstrap under the granted ancestry.
+        const read = readNativeMcpBootstrapFile(bootstrapFile);
+        assert.equal(read.ok, true, `the production reader consumed the record: ${JSON.stringify(read)}`);
+        if (read.ok) assert.deepEqual(read.bootstrap, mcpBootstrapFor(backend));
+        assert.equal(readNativeMcpBootstrapFile(bootstrapFile).ok, false, "the one-shot record is gone");
+      } finally {
+        await staged.lease.cleanup();
+      }
+    }
+    assert.deepEqual(readdirSync(parent), [], "the granted parent holds no staged entry");
+    assert.deepEqual([aclSnapshot(ancestor, "granted ancestor"), aclSnapshot(parent, "granted artifact parent")], descriptorsBefore,
+      "no existing directory's descriptor was read into a decision or rewritten");
+    assert.ok(filesUnder(root).every((file) => !file.text.includes(MCP_TOKEN)), "no credential byte was left behind");
   });
 });
 
@@ -1430,19 +1743,19 @@ test("a malformed or cross-backend MCP option is refused before environment, dis
   });
 });
 
-test("a Windows launch whose artifact parent cannot be proven keeps its descriptor unchanged and stages nothing", async () => {
-  // PRODUCTION Windows policy: the real policy refuses the exact missing parent,
-  // so the descriptor really is unchanged because nothing could be staged.
+test("a Windows launch whose artifact parent is not a usable directory stages nothing and changes nothing", async () => {
+  // The parent cannot be canonicalized, so nothing is staged and the fixture's
+  // descriptors are unchanged because no write ever happened.
   await fixture(async (root, bin) => {
     const exe = await fakeExecutable(join(bin, WINDOWS ? "claude" : "claude.exe"));
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     const before = artifactRootCount();
     const entriesBefore = readdirSync(root).sort();
-    // Off Windows the default trusted DACL helper cannot prove anything. On
-    // native Windows the real preparation runs against an exact missing parent
-    // inside the owned fixture, so the real policy refuses it and nothing can
-    // fall back to the real LOCALAPPDATA.
+    // Off Windows the default trusted DACL helper cannot run at all. On native
+    // Windows the real preparation runs against an exact missing parent inside
+    // the owned fixture, which cannot be canonicalized, so nothing can fall back
+    // to the real LOCALAPPDATA (#921: no parent descriptor is consulted).
     const launcher = createNativeCliLauncher(configWith({
       op: { adapter: "claude-cli", command: exe, args: ["--model", "opus"], review: {} },
     }), {
@@ -1722,9 +2035,9 @@ test("a failure at any staging point rolls back every created entry, and an unpr
       // `seen` and its mode bits, and never consults a Windows policy at all.
       if (WINDOWS) {
         assert.deepEqual(acl.stepsUnder(outcome.lease.root), [
-          ["protectCreatedDirectory", outcome.lease.root],
-          ["protectCreatedFile", join(outcome.lease.root, "native-mcp-bootstrap.json")],
-          ["protectCreatedFile", join(outcome.lease.root, "claude-mcp-config.json")],
+          ["protectCreatedArtifactDirectory", outcome.lease.root],
+          ["protectCreatedArtifactFile", join(outcome.lease.root, "native-mcp-bootstrap.json")],
+          ["protectCreatedArtifactFile", join(outcome.lease.root, "claude-mcp-config.json")],
         ]);
       }
     } finally {
@@ -1969,8 +2282,39 @@ test("an artifact whose identity could never be read is never removed: a replace
       assert.equal(outcome.reason, "artifact-staging-failed");
       const entries = readdirSync(parent);
       assert.equal(entries.length, 1, "the unverified root was left in place");
+      // The policy created that root, so a root it kept must still be reported:
+      // the staging rollback contract names every entry it could not verify
+      // (#921 pass 1 F2). Nothing may be claimed removed, and nothing is written.
       assert.deepEqual(outcome.rollback, { removed: [], absent: [], preserved: [join(parent, entries[0]!)] });
       assert.deepEqual(readdirSync(join(parent, entries[0]!)), [], "nothing was written into it");
+    });
+  }, 0o700, acl);
+
+  // The same contract for a child: the policy created the file, but Node could
+  // not reopen it for identity, so the lane removes nothing through the name and
+  // reports the created path instead (#921 pass 1 F2).
+  await fixture(async (root) => {
+    const parent = await protectedDirectory(join(root, "parent"), acl);
+    let createdFd: number | undefined;
+    let refused = false;
+    await withFsFaults({
+      afterOpen: (path, fd) => { if (basename(path) === "native-mcp-bootstrap.json") createdFd = fd; },
+      fstat: (fd) => {
+        if (createdFd === undefined || fd !== createdFd) return;
+        refused = true;
+        throw Object.assign(new Error("EIO: i/o error, fstat"), { code: "EIO" });
+      },
+    }, async () => {
+      const outcome = await prepareNativeMcpLaunch(seamedInput("claude", [], acl, { artifactParent: parent }));
+      assert.equal(outcome.mcp, "unavailable");
+      if (outcome.mcp !== "unavailable") throw new Error("unreachable");
+      assert.equal(outcome.reason, "artifact-staging-failed");
+      assert.equal(refused, true, "the created child could not be reopened for identity");
+      const stagedRoot = join(parent, readdirSync(parent)[0]!);
+      const bootstrap = join(stagedRoot, "native-mcp-bootstrap.json");
+      assert.deepEqual([...(outcome.rollback?.preserved ?? [])].sort(), [bootstrap, stagedRoot].sort(),
+        "the created child and its root are both reported, never silently deleted");
+      assert.equal(readFileSync(bootstrap, "utf8"), "", "the child is left exactly as it was created");
     });
   }, 0o700, acl);
 });

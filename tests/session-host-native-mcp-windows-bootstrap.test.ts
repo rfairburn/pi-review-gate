@@ -52,6 +52,7 @@ import {
   isProtectedNativeMcpSocketPath,
   openNativeMcpBrokerLane,
   readNativeMcpBootstrapFile,
+  NATIVE_MCP_BOOTSTRAP_FILE_NAME,
   runNativeMcpRelay,
   windowsNativeMcpClaimPath,
   type NativeMcpRelayOutcome,
@@ -64,7 +65,7 @@ import type {
   NativeMcpToolEndpoint,
 } from "../src/session-host/native-mcp-stdio";
 import type { PeerStatePermissionPolicy } from "../src/session-host/network/peer-state-permission-policy";
-import { withPeerStorageDiagnostic, type PeerStorageReason } from "../src/session-host/network/peer-storage-diagnostics";
+import { peerStorageRefusalDetail, withPeerStorageDiagnostic, type PeerStorageReason } from "../src/session-host/network/peer-storage-diagnostics";
 
 /**
  * The one-shot bootstrap file of an ordinary unmarked launch. Every lease these
@@ -136,17 +137,55 @@ function openDescriptors(): number | undefined {
 // object the caller just created, fixed diagnostics on refusal — and records
 // every proof with what the object looked like at that moment.
 
-type PolicyMethod = keyof PeerStatePermissionPolicy;
+// The four identity-bound artifact proofs (#921 review F1/F2) are named here
+// structurally: this stand-in implements them whether or not this checkout's
+// shared policy interface has gained them yet.
+type PolicyMethod = keyof PeerStatePermissionPolicy
+  | "protectCreatedArtifactDirectory"
+  | "protectCreatedArtifactFile"
+  | "assertPrivateArtifactDirectory"
+  | "assertPrivateArtifactFile";
 
-/** The two ancestry rules: higher existing components, then the immediate artifact parent. */
+/** The exact object a proof is bound to — Node's own dev/ino pair. */
+type ArtifactIdentity = { readonly dev: bigint; readonly ino: bigint };
+
+/**
+ * What #921 review F1 requires of the Windows root creation: the created path,
+ * the identity taken from the creation handle, and an identity-bound removal of
+ * that exact empty object. The real implementation lives in the shared native
+ * helper; this stand-in models its contract on the real filesystem.
+ */
+interface ArtifactRootReceipt extends ArtifactIdentity {
+  readonly path: string;
+  removeEmpty(): void;
+  /** #921 pass 4 F1: exclusively creates one private child of THIS exact root. */
+  createPrivateFile(name: string): number;
+  /** #921 pass 5 F3: removes one child of THIS exact root, and only the exact object. */
+  removeFile(name: string, expected: ArtifactIdentity): void;
+}
+
+/**
+ * The two rules the native MCP lane NO LONGER consults (#921): the read-only
+ * ancestor proof and the owner-controlled proof of an existing directory. They
+ * stay here so the cases below can prove the product never asks for them.
+ */
 const ANCESTOR = "assertReplacementProtectedAncestor" satisfies PolicyMethod;
 const ARTIFACT_PARENT = "assertOwnerControlledDirectory" satisfies PolicyMethod;
+/** The one directory proof this lane makes: the empty root it just created. */
+const ARTIFACT_ROOT = "protectCreatedArtifactDirectory" satisfies PolicyMethod;
+/** The one file proof this lane makes: each empty file it just created. */
+const ARTIFACT_FILE = "protectCreatedArtifactFile" satisfies PolicyMethod;
+/** The consumer's proofs, each bound to the exact artifact object. */
+const PRIVATE_DIR = "assertPrivateArtifactDirectory" satisfies PolicyMethod;
+const PRIVATE_FILE = "assertPrivateArtifactFile" satisfies PolicyMethod;
 
 interface PolicyCall {
   readonly method: PolicyMethod;
   readonly path: string;
   /** Byte length for a file, entry count for a directory, at the proof. */
   readonly observed: number;
+  /** The object the caller bound an identity-bound proof to, if any. */
+  readonly expected?: ArtifactIdentity;
 }
 
 class RecordingWindowsPolicy implements PeerStatePermissionPolicy {
@@ -157,6 +196,62 @@ class RecordingWindowsPolicy implements PeerStatePermissionPolicy {
   afterProtect: (method: PolicyMethod, target: string) => void = () => undefined;
   /** Runs after a successful ancestry proof, before it returns (ancestor-swap simulation). */
   afterAssert: (target: string) => void = () => undefined;
+  /** Runs after the creation identity is captured and before the caller ever looks at the name. */
+  afterCreate: (path: string) => void = () => undefined;
+  /** Every root this policy created, with the identity it captured from the creation handle. */
+  readonly creations: ArtifactRootReceipt[] = [];
+
+  /**
+   * #921 review F1: the creation half of the Windows root contract. The identity
+   * is taken before this returns, and `removeEmpty` is bound to it — a different
+   * object at the same name is never removed, and a used object is never removed.
+   */
+  createPrivateArtifactDirectory(prefix: string): ArtifactRootReceipt {
+    const directory = fs.mkdtempSync(prefix);
+    const identity = fs.lstatSync(directory, { bigint: true });
+    const receipt: ArtifactRootReceipt = {
+      path: directory,
+      dev: identity.dev,
+      ino: identity.ino,
+      removeEmpty: (): void => {
+        const current = fs.lstatSync(directory, { bigint: true });
+        if (current.dev !== receipt.dev || current.ino !== receipt.ino) {
+          throw withPeerStorageDiagnostic(new Error("refused"), "changed");
+        }
+        if (entryCount(directory) !== 0) throw withPeerStorageDiagnostic(new Error("refused"), "changed");
+        fs.rmdirSync(directory);
+      },
+      // The child is created relative to the receipt's own root, after that root
+      // is re-checked against the creation identity: a replacement at the name
+      // can never receive a file here (#921 review pass 4 F1).
+      createPrivateFile: (name: string): number => {
+        const current = fs.lstatSync(directory, { bigint: true });
+        if (current.dev !== receipt.dev || current.ino !== receipt.ino) {
+          throw withPeerStorageDiagnostic(new Error("refused"), "changed");
+        }
+        return fs.openSync(path.join(directory, name), fs.constants.O_WRONLY | fs.constants.O_CREAT
+          | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+      },
+      // #921 review pass 5 F3: the removal is bound to this root and to the exact
+      // child identity, so a replacement at the name is refused rather than
+      // deleted, and nothing outside the artifact is ever reached.
+      removeFile: (name: string, expected: ArtifactIdentity): void => {
+        const currentRoot = fs.lstatSync(directory, { bigint: true });
+        if (currentRoot.dev !== receipt.dev || currentRoot.ino !== receipt.ino) {
+          throw withPeerStorageDiagnostic(new Error("refused"), "changed");
+        }
+        const child = path.join(directory, name);
+        const current = fs.lstatSync(child, { bigint: true });
+        if (current.dev !== expected.dev || current.ino !== expected.ino) {
+          throw withPeerStorageDiagnostic(new Error("refused"), "changed");
+        }
+        fs.unlinkSync(child);
+      },
+    };
+    this.creations.push(receipt);
+    this.afterCreate(directory);
+    return receipt;
+  }
 
   assertReplacementProtectedAncestor(target: string): void {
     this.#prove(ANCESTOR, target, "dir");
@@ -178,6 +273,74 @@ class RecordingWindowsPolicy implements PeerStatePermissionPolicy {
     this.afterProtect("protectCreatedDirectory", target);
   }
 
+  /**
+   * #921 (review F1): the artifact-only proofs the native MCP lane asks for.
+   * Like the real helper each binds to the exact object the caller names by
+   * identity, and refuses BEFORE touching anything when the path denotes
+   * something else; the Network `protectCreatedDirectory`/`protectCreatedFile`
+   * above are not this lane's path.
+   */
+  protectCreatedArtifactDirectory(target: string, expected: ArtifactIdentity): void {
+    this.#prove(ARTIFACT_ROOT, target, "dir", true, expected);
+    this.afterProtect(ARTIFACT_ROOT, target);
+  }
+
+  protectCreatedArtifactFile(target: string, expected: ArtifactIdentity): void {
+    this.#prove(ARTIFACT_FILE, target, "file", true, expected);
+    this.afterProtect(ARTIFACT_FILE, target);
+  }
+
+  /** #921 (review F2): the consumer's proofs, bound to the exact object too. */
+  assertPrivateArtifactDirectory(target: string, expected: ArtifactIdentity): void {
+    this.#prove(PRIVATE_DIR, target, "dir", false, expected);
+  }
+
+  assertPrivateArtifactFile(target: string, expected: ArtifactIdentity): void {
+    this.#prove(PRIVATE_FILE, target, "file", false, expected);
+  }
+
+  /** #921 pass 5 F3: every consumption this policy was asked to perform. */
+  readonly consumptions: string[] = [];
+
+  /**
+   * The stand-in for the shared helper's exclusive consumption: the same claim
+   * sequence the lane has always used, now bound to the exact proven root and the
+   * exact file identity, so a replacement at either name cannot redirect the
+   * removal. It touches only those two artifact names.
+   */
+  consumePrivateArtifactFile(target: string, root: ArtifactIdentity, file: ArtifactIdentity): boolean {
+    this.consumptions.push(target);
+    const isTheFile = (stats: { dev: bigint; ino: bigint }): boolean => stats.dev === file.dev && stats.ino === file.ino;
+    try {
+      const currentRoot = fs.lstatSync(path.dirname(target), { bigint: true });
+      if (currentRoot.dev !== root.dev || currentRoot.ino !== root.ino) return false;
+    } catch {
+      return false;
+    }
+    const claim = windowsNativeMcpClaimPath(target);
+    try {
+      fs.linkSync(target, claim);
+    } catch {
+      return false;
+    }
+    let removed = false;
+    try {
+      if (isTheFile(fs.lstatSync(claim, { bigint: true })) && isTheFile(fs.lstatSync(target, { bigint: true }))) {
+        fs.unlinkSync(target);
+        removed = true;
+      }
+    } catch {
+      // A failed source removal still leaves the claim to be released below.
+    }
+    try {
+      if (!isTheFile(fs.lstatSync(claim, { bigint: true }))) return false;
+      fs.unlinkSync(claim);
+    } catch {
+      return false;
+    }
+    return removed;
+  }
+
   assertPrivateFile(target: string): void {
     this.#prove("assertPrivateFile", target, "file");
   }
@@ -196,16 +359,32 @@ class RecordingWindowsPolicy implements PeerStatePermissionPolicy {
     return this.calls.map((call) => [call.method, call.path]);
   }
 
-  #prove(method: PolicyMethod, target: string, kind: "dir" | "file", mustBeEmpty = false): void {
+  #prove(
+    method: PolicyMethod,
+    target: string,
+    kind: "dir" | "file",
+    mustBeEmpty = false,
+    expected?: ArtifactIdentity,
+  ): void {
     let observed: number;
     try {
       const stats = fs.lstatSync(target);
       if (stats.isSymbolicLink() || (kind === "dir" ? !stats.isDirectory() : !stats.isFile())) throw new Error("kind");
+      // Identity-bound: the object the name denotes now must be the object the
+      // caller proved it holds a descriptor to. Checked first, so a mismatch is
+      // a refusal that changed nothing anywhere.
+      if (expected !== undefined) {
+        const exact = fs.lstatSync(target, { bigint: true });
+        if (exact.dev !== expected.dev || exact.ino !== expected.ino) {
+          throw withPeerStorageDiagnostic(new Error("refused"), "changed");
+        }
+      }
       observed = kind === "dir" ? entryCount(target) : stats.size;
-    } catch {
+    } catch (error) {
+      if (peerStorageRefusalDetail(error) !== undefined) throw error;
       throw withPeerStorageDiagnostic(new Error("refused"), "unsafe-object");
     }
-    this.calls.push({ method, path: target, observed });
+    this.calls.push({ method, path: target, observed, ...(expected === undefined ? {} : { expected }) });
     if (mustBeEmpty && observed !== 0) throw withPeerStorageDiagnostic(new Error("refused"), "changed");
     const reason = this.refuse(method, target);
     if (reason === "plain") throw new Error("refused without a diagnostic");
@@ -233,12 +412,14 @@ function ancestryOf(directory: string): string[] {
 }
 
 /**
- * The ancestry walk's `[method, path]` steps for `directory`: the read-only
- * replacement proof for every higher component, then the unchanged
- * owner-controlled proof for `directory` itself.
+ * The `[method, path]` steps an ancestry walk WOULD have made for `directory`.
+ * Since #921 the native MCP lane makes none of them, so this is empty: every
+ * expected call sequence below is written as `[...ancestrySteps(x), ...artifact]`
+ * and reads as the artifact proofs alone, while the cases that assert the
+ * absence of any ancestry proof compare against the rules above directly.
  */
-function ancestrySteps(directory: string): Array<[PolicyMethod, string]> {
-  return ancestryOf(directory).map((component) => [component === directory ? ARTIFACT_PARENT : ANCESTOR, component]);
+function ancestrySteps(_directory: string): Array<[PolicyMethod, string]> {
+  return [];
 }
 
 /** A policy that fails the test if it is ever consulted (POSIX regression). */
@@ -328,15 +509,18 @@ test("Windows staging proves the existing policy's protection before any capabil
     assert.equal(bootstrapFile, bootstrapPath);
     assert.equal(path.dirname(root), parent);
     const configFile = path.join(root, "claude-mcp-config.json");
-    // Exactly the existing policy's methods, in protection order: the whole
-    // ancestry from the filesystem root down to the parent first, then each
-    // empty object this call had just created — and no other path.
+    // Exactly the existing policy's methods, in protection order: each empty
+    // object this call had just created, proved on its own descriptor — and no
+    // other path. #921: no directory above them is ever named.
     const ancestry = ancestrySteps(parent);
+    assert.deepEqual(ancestry, [], "no ancestry proof is part of staging");
+    assert.deepEqual(policy.methods().filter((method) => method === ANCESTOR || method === ARTIFACT_PARENT), [],
+      "neither ancestor rule is consulted");
     assert.deepEqual(policy.steps(), [
       ...ancestry,
-      ["protectCreatedDirectory", root],
-      ["protectCreatedFile", bootstrapFile],
-      ["protectCreatedFile", configFile],
+      [ARTIFACT_ROOT, root],
+      [ARTIFACT_FILE, bootstrapFile],
+      [ARTIFACT_FILE, configFile],
     ]);
     assert.deepEqual(policy.calls.slice(ancestry.length).map((call) => call.observed), [0, 0, 0], "each protected while empty");
     // The bootstrap stays empty until its protection is proven.
@@ -367,15 +551,14 @@ test("Windows staging proves the existing policy's protection before any capabil
 
 test("a Windows policy refusal at any proof stages no capability byte and rolls back exactly what was created", simulated, async () => {
   const cases: Array<{ method: PolicyMethod; nth?: number; expect: string; reason?: PeerStorageReason | "plain" }> = [
-    { method: ANCESTOR, expect: "artifact-path-unprotected", reason: "unsafe-permissions" },
-    { method: ANCESTOR, expect: "artifact-path-unprotected", reason: "protection-unsupported" },
-    { method: ARTIFACT_PARENT, expect: "artifact-path-unprotected", reason: "unsafe-permissions" },
-    { method: ARTIFACT_PARENT, expect: "artifact-path-unprotected", reason: "protection-unsupported" },
-    { method: "protectCreatedDirectory", expect: "artifact-staging-failed", reason: "unsafe-permissions" },
-    { method: "protectCreatedDirectory", expect: "artifact-staging-failed", reason: "plain" },
-    { method: "protectCreatedFile", nth: 1, expect: "artifact-staging-failed", reason: "foreign-owner" },
+    // Every proof this lane actually makes. #921 removed the two ancestry
+    // proofs, so no refusal of an existing directory is reachable from here.
+    { method: ARTIFACT_ROOT, expect: "artifact-staging-failed", reason: "unsafe-permissions" },
+    { method: ARTIFACT_ROOT, expect: "artifact-staging-failed", reason: "protection-unsupported" },
+    { method: ARTIFACT_ROOT, expect: "artifact-staging-failed", reason: "plain" },
+    { method: ARTIFACT_FILE, nth: 1, expect: "artifact-staging-failed", reason: "foreign-owner" },
     // The config's refusal comes after the bootstrap was written: it must go too.
-    { method: "protectCreatedFile", nth: 2, expect: "artifact-staging-failed", reason: "unsafe-permissions" },
+    { method: ARTIFACT_FILE, nth: 2, expect: "artifact-staging-failed", reason: "unsafe-permissions" },
   ];
   for (const { method, nth = 1, expect, reason } of cases) {
     const parent = makeScratch();
@@ -388,8 +571,9 @@ test("a Windows policy refusal at any proof stages no capability byte and rolls 
     assert.deepEqual(fs.readdirSync(parent), [], `${method}#${nth}: nothing survives`);
     const after = openDescriptors();
     if (before !== undefined && after !== undefined) assert.equal(after, before, `${method}#${nth}: no descriptor leaked`);
-    if (method === ANCESTOR) assert.deepEqual(policy.methods(), [ANCESTOR], `${method}: the walk stopped at the root; nothing was created`);
-    if (method === ARTIFACT_PARENT) assert.deepEqual(policy.steps(), ancestrySteps(parent), `${method}: nothing was created`);
+    if (method === ARTIFACT_ROOT) {
+      assert.deepEqual(policy.methods(), [ARTIFACT_ROOT], `${method}: the created root is the first thing asked about`);
+    }
   }
 
   // A staging-point failure before the bootstrap's protection: still empty, rolled back.
@@ -408,7 +592,7 @@ test("Windows staging refuses an object swapped during protection and preserves 
   const policy = new RecordingWindowsPolicy();
   const kept = path.join(makeScratch(), "original");
   policy.afterProtect = (method, target) => {
-    if (method !== "protectCreatedFile") return;
+    if (method !== ARTIFACT_FILE) return;
     // Keep the original inode alive elsewhere, so the replacement can never
     // reuse its identity, then put a foreign empty file at the same name.
     fs.renameSync(target, kept);
@@ -438,9 +622,7 @@ test("Windows staging declines a non-canonical, relative, or non-directory artif
   // A symlinked parent is canonicalized first: the proof and the root use the real directory.
   const policy = new RecordingWindowsPolicy();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", scratch, policy, { artifactParent: linked })));
-  const realAncestry = ancestrySteps(fs.realpathSync(linked));
-  assert.deepEqual(policy.steps().slice(0, realAncestry.length), realAncestry);
-  assert.deepEqual(policy.methods().slice(realAncestry.length), ["protectCreatedDirectory", "protectCreatedFile"]);
+  assert.deepEqual(policy.methods(), [ARTIFACT_ROOT, ARTIFACT_FILE]);
   assert.equal(policy.calls.some((call) => call.path.startsWith(linked)), false, "the symlink path is never proved or used");
   assert.equal(path.dirname(outcome.lease.root), fs.realpathSync(linked));
   await outcome.lease.cleanup();
@@ -488,9 +670,11 @@ test("the Windows reader repeats the staged proof chain before opening, then con
   assert.deepEqual(first, { ok: true, bootstrap: bootstrapFor("codex") });
   assert.deepEqual(reader.steps(), [
     ...ancestrySteps(parent),
-    ["assertPrivateDirectory", root],
-    ["assertPrivateFile", bootstrapFile],
+    [PRIVATE_DIR, root],
+    [PRIVATE_FILE, bootstrapFile],
   ]);
+  assert.equal(reader.calls.some((call) => call.path === parent || !call.path.startsWith(root)), false,
+    "#921: the reader names nothing outside the artifact itself");
   assert.equal(reader.calls.at(-1)!.observed, Buffer.byteLength(encodeNativeMcpBootstrap(bootstrapFor("codex"))));
   assert.equal(fs.existsSync(bootstrapFile), false, "consumed");
   // Single use: a second reader (or a racing relay) never gets the token.
@@ -512,21 +696,27 @@ test("the Windows reader refuses before opening and leaves the bootstrap for own
     return policy;
   };
   const cases: Array<[RecordingWindowsPolicy, string]> = [
-    [refusing(ARTIFACT_PARENT, "unsafe-permissions"), "parent_invalid"],
-    [refusing(ANCESTOR, "unsafe-permissions"), "parent_invalid"],
-    [refusing(ANCESTOR, "foreign-owner"), "parent_invalid"],
-    [refusing("assertPrivateDirectory", "foreign-owner"), "parent_invalid"],
-    [refusing("assertPrivateDirectory", "plain"), "parent_invalid"],
-    [refusing("assertPrivateFile", "unsafe-permissions"), "file_invalid"],
+    [refusing(PRIVATE_DIR, "foreign-owner"), "parent_invalid"],
+    [refusing(PRIVATE_DIR, "plain"), "parent_invalid"],
+    [refusing(PRIVATE_FILE, "unsafe-permissions"), "file_invalid"],
     // No trusted helper on this host: nothing can be proven.
-    [refusing(ARTIFACT_PARENT, "protection-unsupported"), "platform_unverifiable"],
-    [refusing(ANCESTOR, "protection-unsupported"), "platform_unverifiable"],
-    [refusing("assertPrivateFile", "protection-unsupported"), "platform_unverifiable"],
+    [refusing(PRIVATE_FILE, "protection-unsupported"), "platform_unverifiable"],
   ];
   for (const [policy, reason] of cases) {
     assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: policy }), { ok: false, reason });
     assert.equal(fs.readFileSync(bootstrapFile, "utf8"), expected, `${reason}: left in place, unread`);
   }
+
+  // #921 review F2: a policy whose assertion lookup itself fails is the reader's
+  // closed answer, never an escaped exception.
+  const throwingGetter = new RecordingWindowsPolicy();
+  Object.defineProperty(throwingGetter, PRIVATE_DIR, {
+    get: (): never => { throw withPeerStorageDiagnostic(new Error("lookup"), "protection-unsupported"); },
+    configurable: true,
+  });
+  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: throwingGetter }),
+    { ok: false, reason: "platform_unverifiable" }, "a failing lookup is a closed refusal");
+  assert.equal(fs.readFileSync(bootstrapFile, "utf8"), expected, "left in place, unread");
 
   // Paths that are not canonical local absolute paths are refused before any proof.
   for (const candidate of ["relative/native-mcp-bootstrap.json", `${root}/../${path.basename(root)}/native-mcp-bootstrap.json`, `${bootstrapFile}\u0007`, ""]) {
@@ -552,163 +742,389 @@ test("the Windows reader refuses before opening and leaves the bootstrap for own
   assert.deepEqual(fs.readdirSync(parent), []);
 });
 
-test("higher ancestors need only the read-only replacement proof; the artifact parent keeps the owner-controlled rule", simulated, async () => {
+test("#921: nothing above the artifact is consulted - an unsafe or unprovable ancestor still stages and still reads", simulated, async () => {
   const parent = makeScratch();
-  // Hosted Windows: the drive root (TrustedInstaller-owned) and the profiles
-  // directory (SYSTEM-owned) grant this account no write authority, so the
-  // owner-controlled rule refuses every component above the artifact parent.
-  const osManagedAncestors = (): RecordingWindowsPolicy => {
+  // A policy that refuses BOTH rules the removed ancestry walk used, for every
+  // path it is ever given: the drive root, the profiles directory, the artifact
+  // parent. That is a sandbox-shaped host - a temporary directory some group was
+  // granted Modify on - and it is exactly the descriptor set the old walk
+  // refused. The lane must not ask, so that refusal is unreachable.
+  const hostileAncestors = (): RecordingWindowsPolicy => {
     const policy = new RecordingWindowsPolicy();
-    policy.refuse = (method, target) => (method === ARTIFACT_PARENT && target !== parent ? "unsafe-permissions" : undefined);
+    policy.refuse = (method) => (method === ANCESTOR || method === ARTIFACT_PARENT ? "unsafe-permissions" : undefined);
     return policy;
   };
-  const staging = osManagedAncestors();
+  const staging = hostileAncestors();
   const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, staging)));
   const { root } = outcome.lease;
   const bootstrapFile = bootstrapFileOf(outcome.lease);
   assert.deepEqual(staging.steps(), [
-    ...ancestrySteps(parent),
-    ["protectCreatedDirectory", root],
-    ["protectCreatedFile", bootstrapFile],
-  ], "higher components get the replacement proof, the parent alone the owner-controlled proof");
-  const reader = osManagedAncestors();
-  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: reader }), { ok: true, bootstrap: bootstrapFor("codex") });
+    [ARTIFACT_ROOT, root],
+    [ARTIFACT_FILE, bootstrapFile],
+  ], "only the freshly created artifacts are asked about, in protection order");
+
+  const reader = hostileAncestors();
+  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: reader }),
+    { ok: true, bootstrap: bootstrapFor("codex") }, "the consumer reads what the producer staged");
   assert.deepEqual(reader.steps(), [
-    ...ancestrySteps(parent),
-    ["assertPrivateDirectory", root],
-    ["assertPrivateFile", bootstrapFile],
-  ], "the private root and file proofs are unchanged");
+    [PRIVATE_DIR, root],
+    [PRIVATE_FILE, bootstrapFile],
+  ], "the reader names the artifact alone");
+
+  // The artifact's OWN proofs still block: removing the ancestry rules removed
+  // no artifact protection.
+  const refusedRoot = new RecordingWindowsPolicy();
+  refusedRoot.refuse = (method) => (method === ARTIFACT_ROOT ? "unsafe-permissions" : undefined);
+  unavailable(await prepareNativeMcpLaunch(windowsInput("codex", parent, refusedRoot)), "artifact-staging-failed");
+  assert.deepEqual(fs.readdirSync(parent), [path.basename(root)], "the refused launch staged nothing beside the first root");
+
+  const refusedPrivateDirectory = new RecordingWindowsPolicy();
+  refusedPrivateDirectory.refuse = (method) => (method === PRIVATE_DIR ? "unsafe-permissions" : undefined);
+  const staged = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
+  const stagedBootstrap = bootstrapFileOf(staged.lease);
+  assert.deepEqual(readNativeMcpBootstrapFile(stagedBootstrap, { platform: "win32", permissions: refusedPrivateDirectory }),
+    { ok: false, reason: "parent_invalid" }, "an unprovable launch directory is still refused, unread");
+  assert.equal(fs.existsSync(stagedBootstrap), true, "the refused record was never consumed");
+
   assert.deepEqual(await outcome.lease.cleanup(), { removed: [root], absent: [bootstrapFile], preserved: [] });
+  // The refused record is still there, so cleanup reports it as removed, not absent.
+  assert.deepEqual(await staged.lease.cleanup(), { removed: [stagedBootstrap, staged.lease.root], absent: [], preserved: [] });
+  assert.deepEqual(fs.readdirSync(parent), [], "owned cleanup still removes exactly what was created");
+});
 
-  // The artifact parent never falls back to the weaker ancestor rule.
-  const weakParent = new RecordingWindowsPolicy();
-  weakParent.refuse = (method, target) => (method === ARTIFACT_PARENT && target === parent ? "unsafe-permissions" : undefined);
-  unavailable(await prepareNativeMcpLaunch(windowsInput("codex", parent, weakParent)), "artifact-path-unprotected");
-  assert.equal(weakParent.calls.some((call) => call.method === ANCESTOR && call.path === parent), false);
-  assert.deepEqual(fs.readdirSync(parent), [], "nothing was created");
+/** True when any file under `directory` (recursively) carries the launch token. */
+function carriesToken(directory: string): boolean {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const path_ = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (carriesToken(path_)) return true;
+    } else if (entry.isFile() && fs.readFileSync(path_, "utf8").includes(TOKEN)) return true;
+  }
+  return false;
+}
 
-  // A policy without the optional ancestor proof keeps the stricter
-  // owner-controlled rule on every component, so it cannot accept those
-  // OS-managed ancestors.
-  const strictOnly = (recorder: RecordingWindowsPolicy): PeerStatePermissionPolicy => ({
+test("#921 review F1/F2: every Windows artifact proof is bound to the exact object, never to the name", simulated, async () => {
+  // Positive: each proof carries the identity Node read from the caller's own
+  // descriptor, so the policy can bind its native handle to that object.
+  const stagedParent = makeScratch();
+  const producer = new RecordingWindowsPolicy();
+  const staged = prepared(await prepareNativeMcpLaunch(windowsInput("claude", stagedParent, producer)));
+  const stagedBootstrap = bootstrapFileOf(staged.lease);
+  const rootIdentity = fs.lstatSync(staged.lease.root, { bigint: true });
+  const fileIdentity = fs.lstatSync(stagedBootstrap, { bigint: true });
+  assert.deepEqual(producer.calls.find((call) => call.method === ARTIFACT_ROOT)?.expected,
+    { dev: rootIdentity.dev, ino: rootIdentity.ino }, "the root proof names the pinned directory's identity");
+  assert.deepEqual(producer.calls.find((call) => call.method === ARTIFACT_FILE)?.expected,
+    { dev: fileIdentity.dev, ino: fileIdentity.ino }, "the file proof names the created file's identity");
+  const reader = new RecordingWindowsPolicy();
+  assert.equal(readNativeMcpBootstrapFile(stagedBootstrap, { platform: "win32", permissions: reader }).ok, true);
+  assert.deepEqual(reader.calls.find((call) => call.method === PRIVATE_FILE)?.expected,
+    { dev: fileIdentity.dev, ino: fileIdentity.ino }, "the consumer proved the very file it read");
+  assert.deepEqual(await staged.lease.cleanup(), {
+    removed: [path.join(staged.lease.root, "claude-mcp-config.json"), staged.lease.root], absent: [stagedBootstrap], preserved: [],
+  });
+
+  // Producer, directory: an operator-writable parent replaces the freshly pinned
+  // name with a DIFFERENT empty directory before protection. The proof refuses
+  // on identity, so the unrelated directory's DACL is never touched.
+  const directoryParent = makeScratch();
+  const directoryPolicy = new RecordingWindowsPolicy();
+  let decoy: string | undefined;
+  unavailable(await prepareNativeMcpLaunch(windowsInput("claude", directoryParent, directoryPolicy, {
+    stagingProbe: (stage) => {
+      if (stage !== "root-created") return;
+      const [name] = fs.readdirSync(directoryParent);
+      const created = path.join(directoryParent, name!);
+      fs.renameSync(created, path.join(directoryParent, "swapped-aside"));
+      decoy = path.join(directoryParent, name!);
+      fs.mkdirSync(decoy, { mode: 0o700 });
+    },
+  })), "artifact-staging-failed");
+  assert.equal(directoryPolicy.calls.some((call) => call.method === ARTIFACT_ROOT), false,
+    "the mismatched directory was never protected");
+  assert.equal(directoryPolicy.calls.some((call) => call.method === ARTIFACT_FILE), false, "nothing was written");
+  assert.equal(fs.existsSync(decoy!), true, "the unrelated directory is left exactly where it was");
+  assert.deepEqual(fs.readdirSync(decoy!), [], "and it stayed empty");
+  assert.equal(carriesToken(directoryParent), false, "no capability byte was written anywhere");
+
+  // Producer, file: the same redirect against the just-created bootstrap.
+  const fileParent = makeScratch();
+  const filePolicy = new RecordingWindowsPolicy();
+  unavailable(await prepareNativeMcpLaunch(windowsInput("claude", fileParent, filePolicy, {
+    stagingProbe: (stage) => {
+      if (stage !== "bootstrap-opened") return;
+      const [name] = fs.readdirSync(fileParent);
+      const bootstrap = path.join(fileParent, name!, "native-mcp-bootstrap.json");
+      fs.renameSync(bootstrap, path.join(fileParent, name!, "swapped-aside.json"));
+      fs.writeFileSync(bootstrap, "", { mode: 0o600 });
+    },
+  })), "artifact-staging-failed");
+  assert.equal(filePolicy.calls.some((call) => call.method === ARTIFACT_FILE), false,
+    "the replacement file was never protected");
+  assert.equal(carriesToken(fileParent), false, "and no capability byte was ever written");
+
+  // Consumer: the name is redirected to another file while the proof resolves,
+  // so the proof describes an object other than the one being read. It refuses,
+  // and the real record is neither read nor consumed.
+  const consumerParent = makeScratch();
+  const consumerStaged = prepared(await prepareNativeMcpLaunch(windowsInput("codex", consumerParent, new RecordingWindowsPolicy())));
+  const consumerBootstrap = bootstrapFileOf(consumerStaged.lease);
+  const expectedBytes = fs.readFileSync(consumerBootstrap, "utf8");
+  const kept = path.join(makeScratch(), "kept-bootstrap.json");
+  const swapping = new RecordingWindowsPolicy();
+  const proveFile = swapping.assertPrivateArtifactFile.bind(swapping);
+  swapping.assertPrivateArtifactFile = (target: string, identity: ArtifactIdentity): void => {
+    fs.renameSync(target, kept);
+    fs.writeFileSync(target, expectedBytes, { mode: 0o600 });
+    proveFile(target, identity);
+  };
+  assert.deepEqual(readNativeMcpBootstrapFile(consumerBootstrap, { platform: "win32", permissions: swapping }),
+    { ok: false, reason: "file_invalid" }, "a proof taken for a different object is refused");
+  assert.equal(swapping.calls.some((call) => call.method === PRIVATE_FILE), false, "the mismatch refused before any change");
+  assert.equal(fs.readFileSync(kept, "utf8"), expectedBytes, "the real record is untouched and unconsumed");
+  const consumerCleanup = await consumerStaged.lease.cleanup();
+  assert.ok(consumerCleanup.preserved.length > 0 || consumerCleanup.removed.length > 0, "the lease still reports its own entries");
+});
+
+test("#921 review F1: a root replaced before the caller's first lookup is neither protected nor removed", simulated, async () => {
+  const parent = makeScratch();
+  const policy = new RecordingWindowsPolicy();
+  let created: string | undefined;
+  // The window the pathname-only flow could not close: between the creation
+  // handle's identity capture and the caller's FIRST lstat, an operator-writable
+  // parent moves the real root aside and leaves a different empty directory at
+  // the name. No parent ACL is consulted anywhere in this case.
+  policy.afterCreate = (path) => {
+    created = path;
+    fs.renameSync(path, `${path}.real`);
+    fs.mkdirSync(path, { mode: 0o700 });
+  };
+  const outcome = unavailable(await prepareNativeMcpLaunch(windowsInput("claude", parent, policy)), "artifact-staging-failed");
+  assert.ok(created !== undefined, "the policy created the root");
+  assert.equal(policy.creations.length, 1, "exactly one root was created");
+  assert.deepEqual(policy.calls, [], "nothing was proved: the name never denoted the created object");
+  assert.equal(fs.existsSync(created), true, "the replacement directory is still there");
+  assert.deepEqual(fs.readdirSync(created!), [], "and nothing was written into it");
+  assert.equal(fs.existsSync(`${created}.real`), true, "the real root survives too: the receipt removes only its own object");
+  assert.deepEqual([...(outcome.rollback?.preserved ?? [])], [created], "the unremovable name is reported, never deleted");
+});
+
+test("#921 pass 5 F3: Windows consumption is the policy's identity-bound operation, and it is never guessed", simulated, async () => {
+  const parent = makeScratch();
+  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
+  const expected = fs.readFileSync(bootstrapFile, "utf8");
+
+  // No helper: nothing is consumed, and no claim is attempted through the name.
+  const withoutHelper = new RecordingWindowsPolicy();
+  Object.defineProperty(withoutHelper, "consumePrivateArtifactFile", { value: undefined, configurable: true });
+  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: withoutHelper }),
+    { ok: false, reason: "consume_failed" });
+  assert.equal(fs.readFileSync(bootstrapFile, "utf8"), expected, "the record is untouched");
+  assert.equal(fs.existsSync(windowsNativeMcpClaimPath(bootstrapFile)), false, "no pathname claim was made");
+  assert.deepEqual(withoutHelper.consumptions, []);
+
+  // A helper whose lookup fails is the same closed answer.
+  const throwingHelper = new RecordingWindowsPolicy();
+  Object.defineProperty(throwingHelper, "consumePrivateArtifactFile", {
+    get: (): never => { throw withPeerStorageDiagnostic(new Error("lookup"), "protection-unsupported"); },
+    configurable: true,
+  });
+  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: throwingHelper }),
+    { ok: false, reason: "consume_failed" });
+  assert.equal(fs.readFileSync(bootstrapFile, "utf8"), expected, "still untouched");
+
+  // With the helper, the same record is consumed exactly once.
+  const consumer = new RecordingWindowsPolicy();
+  assert.equal(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: consumer }).ok, true);
+  assert.deepEqual(consumer.consumptions, [bootstrapFile], "consumption went through the policy");
+  assert.equal(fs.existsSync(bootstrapFile), false, "consumed");
+  assert.equal(fs.existsSync(windowsNativeMcpClaimPath(bootstrapFile)), false, "and its claim released");
+  assert.deepEqual(await outcome.lease.cleanup(), { removed: [outcome.lease.root], absent: [bootstrapFile], preserved: [] });
+});
+
+test("#921 pass 5 F3: Windows cleanup removes only the objects it created, through the receipt", simulated, async () => {
+  const parent = makeScratch();
+  const policy = new RecordingWindowsPolicy();
+  let swapped = false;
+  // The replacement appears inside the removal itself: cleanup reaches the receipt
+  // with the original identity, and only then does the name come to denote a
+  // foreign object. The original is renamed aside rather than unlinked, so its
+  // identity stays allocated and cannot be reused by the replacement
+  // (#921 review pass 2 F3).
+  const create = policy.createPrivateArtifactDirectory.bind(policy);
+  policy.createPrivateArtifactDirectory = (prefix: string): ArtifactRootReceipt => {
+    const receipt = create(prefix);
+    const remove = receipt.removeFile.bind(receipt);
+    receipt.removeFile = (name, expected) => {
+      if (name === "claude-mcp-config.json") {
+        const target = path.join(receipt.path, name);
+        fs.renameSync(target, path.join(parent, "original-config.json"));
+        fs.writeFileSync(target, "someone elses definition\n", { mode: 0o600, flag: "wx" });
+        swapped = true;
+      }
+      remove(name, expected);
+    };
+    return receipt;
+  };
+  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, policy)));
+  const configFile = path.join(outcome.lease.root, "claude-mcp-config.json");
+  const cleanup = await outcome.lease.cleanup();
+  assert.equal(swapped, true, "cleanup reached the receipt with the original identity");
+  assert.deepEqual(cleanup.preserved, [configFile, outcome.lease.root],
+    "the foreign object and the root that still holds it are both preserved");
+  assert.equal(fs.readFileSync(configFile, "utf8"), "someone elses definition\n", "and it is untouched");
+  assert.equal(fs.existsSync(outcome.lease.root), true, "a non-empty root survives a non-recursive removal");
+  fs.unlinkSync(configFile);
+});
+
+test("#921 pass 5 F3: a receipt without identity-bound removal removes nothing at all", simulated, async () => {
+  const parent = makeScratch();
+  const policy = new RecordingWindowsPolicy();
+  const create = policy.createPrivateArtifactDirectory.bind(policy);
+  policy.createPrivateArtifactDirectory = (prefix: string): ArtifactRootReceipt => {
+    const receipt = create(prefix);
+    Object.defineProperty(receipt, "removeFile", { value: undefined, configurable: true });
+    return receipt;
+  };
+  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, policy)));
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
+  const cleanup = await outcome.lease.cleanup();
+  assert.deepEqual(cleanup.removed, [], "nothing was removed by pathname");
+  assert.deepEqual(cleanup.preserved, [bootstrapFile, outcome.lease.root], "everything is reported instead");
+  assert.equal(fs.existsSync(bootstrapFile), true, "the record survives");
+  fs.unlinkSync(bootstrapFile);
+  fs.rmdirSync(outcome.lease.root);
+});
+
+test("#921 pass 5 F4: a bootstrap directly in the filesystem root is refused lexically, before any policy dispatch", simulated, () => {
+  // The depth guard is lexical: no filesystem call and no ACL lookup runs first.
+  const atTheRoot = process.platform === "win32" ? `C:\\${NATIVE_MCP_BOOTSTRAP_FILE_NAME}` : `/${NATIVE_MCP_BOOTSTRAP_FILE_NAME}`;
+  const policy = new RecordingWindowsPolicy();
+  assert.deepEqual(readNativeMcpBootstrapFile(atTheRoot, { platform: "win32", permissions: policy }),
+    { ok: false, reason: "parent_invalid" }, "a launch directory with no parent of its own is refused");
+  assert.deepEqual(policy.calls, [], "nothing reached the artifact proofs");
+
+  // The same reader still dispatches for a launch directory nested deeper.
+  const launchDirectory = path.join(makeScratch(), "launch");
+  fs.mkdirSync(launchDirectory, { mode: 0o700 });
+  const deeper = new RecordingWindowsPolicy();
+  assert.deepEqual(readNativeMcpBootstrapFile(path.join(launchDirectory, NATIVE_MCP_BOOTSTRAP_FILE_NAME),
+    { platform: "win32", permissions: deeper }), { ok: false, reason: "file_invalid" });
+  assert.equal(deeper.calls.some((call) => call.method === PRIVATE_DIR), true,
+    "the nested launch directory still reaches the artifact proofs");
+});
+
+test("#921 pass 5 F1: a root replaced after the first file is written creates no child in the replacement", simulated, async () => {
+  const parent = makeScratch();
+  const policy = new RecordingWindowsPolicy();
+  const root = () => policy.creations[0]?.path;
+  let swapped = false;
+  // The swap happens at the `bootstrap-written` staging probe: the first file is
+  // fully created, proven, written, and closed, so the producer is genuinely on
+  // its way to the SECOND child when the root name is replaced. Swapping inside
+  // the first file's DACL callback instead fails that file's own post-proof check
+  // and never reaches child creation, which would let an unsafe pathname open
+  // pass this case (#921 review pass 5 F1).
+  const outcome = unavailable(await prepareNativeMcpLaunch(windowsInput("claude", parent, policy, {
+    stagingProbe: (stage) => {
+      if (stage !== "bootstrap-written" || swapped) return;
+      swapped = true;
+      const created = root();
+      assert.ok(created !== undefined, "the root exists before the swap");
+      fs.renameSync(created, `${created}.real`);
+      fs.mkdirSync(created, { mode: 0o700 });
+    },
+  })), "artifact-staging-failed");
+  const replaced = root();
+  assert.ok(swapped && replaced !== undefined, "the swap ran after the first file was written");
+  assert.deepEqual(fs.readdirSync(replaced!), [],
+    "the replacement received no child: with a pathname open the second file would appear here");
+  assert.deepEqual(fs.readdirSync(`${replaced}.real`), [NATIVE_MCP_BOOTSTRAP_FILE_NAME],
+    "the real root holds only the file staged before the swap");
+  assert.equal(fs.existsSync(path.join(replaced, "claude-mcp-config.json")), false,
+    "the second staged file exists nowhere under the replaced name");
+  assert.equal(fs.existsSync(replaced), true, "the replacement was never removed");
+  assert.equal(fs.existsSync(`${replaced}.real`), true, "the real root was never removed through the name either");
+  assert.equal((outcome.rollback?.removed ?? []).some((entry) => entry.startsWith(replaced!)), false,
+    "nothing under the replaced name was reported as removed");
+});
+
+test("#921 review F3: a Windows record rewritten during its proof is refused and left unconsumed", simulated, async () => {
+  const parent = makeScratch();
+  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
+  const bootstrapFile = bootstrapFileOf(outcome.lease);
+  const expected = fs.readFileSync(bootstrapFile, "utf8");
+  // The stamp change is set, not hoped for: a known baseline mtime is moved to a
+  // second known value, so the case never depends on two operations landing in
+  // different filesystem clock ticks (#921 review pass 4 F2).
+  const initialTime = new Date("2000-01-01T00:00:00Z");
+  const changedTime = new Date("2000-01-02T00:00:00Z");
+  fs.utimesSync(bootstrapFile, initialTime, initialTime);
+  const rewriting = new RecordingWindowsPolicy();
+  const proveFile = rewriting.assertPrivateArtifactFile.bind(rewriting);
+  rewriting.assertPrivateArtifactFile = (target: string, identity: ArtifactIdentity): void => {
+    proveFile(target, identity);
+    // The same object, the same length, the same bytes: an in-place write that
+    // moves only the stamp. Identity alone cannot see it; the stamp check can.
+    const fd = fs.openSync(target, "r+");
+    try {
+      fs.writeSync(fd, Buffer.from(expected, "utf8"), 0, expected.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.utimesSync(target, changedTime, changedTime);
+  };
+  const before = fs.lstatSync(bootstrapFile, { bigint: true });
+  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: rewriting }),
+    { ok: false, reason: "file_invalid" }, "the proven stamp no longer matches, so nothing is read");
+  assert.equal(fs.existsSync(bootstrapFile), true, "the record was not consumed");
+  const after = fs.lstatSync(bootstrapFile, { bigint: true });
+  assert.notEqual(after.mtimeNs, before.mtimeNs, "the fixture changed the proven stamp");
+  assert.ok(before.dev === after.dev && before.ino === after.ino && before.size === after.size,
+    "the refusal came from the stamp, not from identity or length");
+  // An untouched record still reads and is consumed exactly once.
+  assert.equal(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: new RecordingWindowsPolicy() }).ok, true);
+  assert.deepEqual(await outcome.lease.cleanup(), { removed: [outcome.lease.root], absent: [bootstrapFile], preserved: [] });
+});
+
+test("#921: a Windows policy without the identity-bound artifact proofs declines the lane - never the Network parent proof", simulated, async () => {
+  // The Network proofs (`protectCreatedDirectory`, `protectCreatedFile`) resolve
+  // an existing operator directory first, so they are not a fallback here: a
+  // policy that cannot install and re-read a private DACL on THIS created object,
+  // bound to its identity, proves nothing for this lane, which declines before
+  // any filesystem effect. A policy whose member lookup itself fails is the same
+  // closed answer, never an escaped exception. The consumer's own proofs are the
+  // artifact's, so it is unaffected by the missing protects.
+  const recorder = new RecordingWindowsPolicy();
+  const withoutArtifactProof: PeerStatePermissionPolicy
+    & Pick<RecordingWindowsPolicy, typeof PRIVATE_DIR | typeof PRIVATE_FILE | "consumePrivateArtifactFile"> = {
     assertOwnerControlledDirectory: (target) => recorder.assertOwnerControlledDirectory(target),
     assertPrivateDirectory: (target) => recorder.assertPrivateDirectory(target),
     protectCreatedDirectory: (target) => recorder.protectCreatedDirectory(target),
     assertPrivateFile: (target) => recorder.assertPrivateFile(target),
     protectCreatedFile: (target) => recorder.protectCreatedFile(target),
-  });
-  const strictRefusing = osManagedAncestors();
-  unavailable(await prepareNativeMcpLaunch(windowsInput("codex", parent, strictOnly(strictRefusing))), "artifact-path-unprotected");
-  assert.deepEqual(strictRefusing.steps(), [[ARTIFACT_PARENT, ancestryOf(parent)[0]!]]);
-  assert.deepEqual(fs.readdirSync(parent), []);
-  const strictAccepting = new RecordingWindowsPolicy();
-  const fallback = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, strictOnly(strictAccepting))));
-  assert.deepEqual(strictAccepting.steps().slice(0, ancestryOf(parent).length),
-    ancestryOf(parent).map((component): [PolicyMethod, string] => [ARTIFACT_PARENT, component]));
-  await fallback.lease.cleanup();
-  assert.deepEqual(fs.readdirSync(parent), []);
-});
-
-test("a policy whose ancestor-proof lookup throws is a closed refusal, never an escaped exception", simulated, async () => {
-  const parent = makeScratch();
-  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("claude", parent, new RecordingWindowsPolicy())));
-  const preparedLease = outcome.lease;
-  const bootstrapFile = bootstrapFileOf(outcome.lease);
-  const expected = fs.readFileSync(bootstrapFile, "utf8");
-  const unsupported = (): never => { throw withPeerStorageDiagnostic(new Error("lookup"), "protection-unsupported"); };
-  // The optional ancestor method's getter throws; and a strict-only policy
-  // (no ancestor method) whose owner-controlled getter throws.
-  const throwingAncestor = (): PeerStatePermissionPolicy => {
-    const recorder = new RecordingWindowsPolicy();
-    return Object.defineProperty(recorder, ANCESTOR, { get: unsupported, configurable: true });
+    assertPrivateArtifactDirectory: (target, expected) => recorder.assertPrivateArtifactDirectory(target, expected),
+    assertPrivateArtifactFile: (target, expected) => recorder.assertPrivateArtifactFile(target, expected),
+    consumePrivateArtifactFile: (target, root, file) => recorder.consumePrivateArtifactFile(target, root, file),
   };
-  const throwingStrictOnly = (): PeerStatePermissionPolicy => {
-    const recorder = new RecordingWindowsPolicy();
-    return {
-      get assertOwnerControlledDirectory(): PeerStatePermissionPolicy["assertOwnerControlledDirectory"] { return unsupported(); },
-      assertPrivateDirectory: (target) => recorder.assertPrivateDirectory(target),
-      protectCreatedDirectory: (target) => recorder.protectCreatedDirectory(target),
-      assertPrivateFile: (target) => recorder.assertPrivateFile(target),
-      protectCreatedFile: (target) => recorder.protectCreatedFile(target),
-    };
-  };
-  for (const [label, make] of [["ancestor getter", throwingAncestor], ["strict-only getter", throwingStrictOnly]] as const) {
-    assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: make() }),
-      { ok: false, reason: "platform_unverifiable" }, label);
-    assert.equal(fs.readFileSync(bootstrapFile, "utf8"), expected, `${label}: left in place, unread`);
-    const other = makeScratch();
-    unavailable(await prepareNativeMcpLaunch(windowsInput("codex", other, make())), "artifact-path-unprotected");
-    assert.deepEqual(fs.readdirSync(other), [], `${label}: nothing was staged`);
+  const throwingLookup: PeerStatePermissionPolicy =
+    Object.defineProperty({ ...withoutArtifactProof }, "protectCreatedArtifactDirectory", {
+      get: (): never => { throw withPeerStorageDiagnostic(new Error("lookup"), "protection-unsupported"); },
+      configurable: true,
+    });
+  for (const [label, policy] of [["absent proof", withoutArtifactProof], ["throwing lookup", throwingLookup]] as const) {
+    const parent = makeScratch();
+    unavailable(await prepareNativeMcpLaunch(windowsInput("claude", parent, policy)), "artifact-path-unprotected");
+    assert.deepEqual(fs.readdirSync(parent), [], `${label}: nothing was created`);
+    // The consumer is unaffected: it never needed a protect, only the two proofs.
+    const readable = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, recorder)));
+    assert.equal(readNativeMcpBootstrapFile(bootstrapFileOf(readable.lease), { platform: "win32", permissions: policy }).ok, true,
+      `${label}: the consumer's proofs are the artifact's own`);
+    await readable.lease.cleanup();
   }
-  const cleanup = await outcome.lease.cleanup();
-  assert.deepEqual(cleanup.preserved, []);
-  assert.deepEqual(fs.readdirSync(parent), []);
-});
-
-test("a replaceable, redirected, or swapped ancestor above the checked directories blocks staging and consumption", simulated, async () => {
-  // Staging: an ancestor ABOVE the artifact parent that the existing policy
-  // cannot prove protected against replacement stops everything before any creation.
-  const parent = makeScratch();
-  const above = path.dirname(parent);
-  const staging = new RecordingWindowsPolicy();
-  staging.refuse = (method, target) => (method === ANCESTOR && target === above ? "unsafe-permissions" : undefined);
-  unavailable(await prepareNativeMcpLaunch(windowsInput("claude", parent, staging)), "artifact-path-unprotected");
-  assert.deepEqual(fs.readdirSync(parent), [], "nothing was created, so no capability byte was written");
-  assert.equal(staging.methods().includes("protectCreatedDirectory"), false);
-  // No trusted helper for some ancestor: the same decline.
-  staging.refuse = (method, target) => (method === ANCESTOR && target === ancestryOf(parent)[0] ? "protection-unsupported" : undefined);
-  unavailable(await prepareNativeMcpLaunch(windowsInput("codex", parent, staging)), "artifact-path-unprotected");
-  assert.deepEqual(fs.readdirSync(parent), []);
-
-  // Reading: a staged bootstrap, then the same kinds of ancestor faults.
-  const outcome = prepared(await prepareNativeMcpLaunch(windowsInput("codex", parent, new RecordingWindowsPolicy())));
-  const { root } = outcome.lease;
-  const bootstrapFile = bootstrapFileOf(outcome.lease);
-  const expected = fs.readFileSync(bootstrapFile, "utf8");
-  const intact = (label: string): void => assert.equal(fs.readFileSync(bootstrapFile, "utf8"), expected, `${label}: not consumed`);
-
-  const replaceable = new RecordingWindowsPolicy();
-  replaceable.refuse = (method, target) => (method === ANCESTOR && target === above ? "unsafe-permissions" : undefined);
-  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: replaceable }), { ok: false, reason: "parent_invalid" });
-  assert.equal(replaceable.methods().includes("assertPrivateFile"), false, "the file was never proved or opened");
-  intact("replaceable ancestor");
-
-  const unsupported = new RecordingWindowsPolicy();
-  unsupported.refuse = (method, target) => (method === ANCESTOR && target === above ? "protection-unsupported" : undefined);
-  assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: unsupported }), { ok: false, reason: "platform_unverifiable" });
-  intact("unprovable ancestor");
-
-  // A symlink (the portable stand-in for a junction) ABOVE the checked
-  // directories: the path string is canonical, but the walk never follows it.
-  const links = makeScratch();
-  const via = path.join(links, "via");
-  fs.symlinkSync(above, via);
-  const redirected = path.join(via, path.basename(parent), path.basename(root), path.basename(bootstrapFile));
-  assert.equal(isCanonicalLocalNativeMcpPath(redirected), true, "string canonicalization alone cannot see the link");
-  const viaPolicy = new RecordingWindowsPolicy();
-  assert.deepEqual(readNativeMcpBootstrapFile(redirected, { platform: "win32", permissions: viaPolicy }), { ok: false, reason: "parent_invalid" });
-  assert.equal(viaPolicy.calls.some((call) => call.path.startsWith(via)), false, "the helper is never pointed through the link");
-  intact("redirected ancestor");
-
-  // An ancestor swapped while it is being proved: identity changed, refused.
-  const moved = `${parent}.moved`;
-  const swapping = new RecordingWindowsPolicy();
-  swapping.afterAssert = (target) => {
-    if (target !== parent) return;
-    fs.renameSync(parent, moved);
-    fs.mkdirSync(parent, { mode: 0o700 });
-  };
-  try {
-    assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: swapping }), { ok: false, reason: "parent_invalid" });
-    assert.equal(fs.readFileSync(path.join(moved, path.basename(root), path.basename(bootstrapFile)), "utf8"), expected, "swapped: not consumed");
-  } finally {
-    fs.rmdirSync(parent);
-    fs.renameSync(moved, parent);
-  }
-
-  // The unchanged chain still reads once, and owned cleanup stays exact.
-  assert.equal(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: new RecordingWindowsPolicy() }).ok, true);
-  assert.deepEqual(await outcome.lease.cleanup(), { removed: [root], absent: [bootstrapFile], preserved: [] });
+  assert.equal(recorder.calls.some((call) => call.method === "protectCreatedDirectory"), false,
+    "the Network proof was never used as a substitute");
 });
 
 test("the Windows reader consumes through one exclusive claim: concurrent readers never both get the token", simulated, async () => {
@@ -774,8 +1190,8 @@ test("#911: a Windows Claude continuity bootstrap is re-read without any claim o
     // The full proof chain still runs before every open.
     assert.deepEqual(reader.steps(), [
       ...ancestrySteps(parent),
-      ["assertPrivateDirectory", root],
-      ["assertPrivateFile", bootstrapFile],
+      [PRIVATE_DIR, root],
+      [PRIVATE_FILE, bootstrapFile],
     ]);
   }
   assert.equal(claimHookRuns, 0, "a continuity record never enters the exclusive claim");
@@ -1205,9 +1621,9 @@ test("a Windows relay definition carries exactly the trusted host PSModulePath i
       const root = outcome.lease.root;
       const expectedSteps: Array<[PolicyMethod, string]> = [
         ...ancestrySteps(parent),
-        ["protectCreatedDirectory", root],
-        ["protectCreatedFile", bootstrapFileOf(outcome.lease)],
-        ...(backend === "claude" ? [["protectCreatedFile", path.join(root, "claude-mcp-config.json")] as [PolicyMethod, string]] : []),
+        [ARTIFACT_ROOT, root],
+        [ARTIFACT_FILE, bootstrapFileOf(outcome.lease)],
+        ...(backend === "claude" ? [[ARTIFACT_FILE, path.join(root, "claude-mcp-config.json")] as [PolicyMethod, string]] : []),
       ];
       assert.deepEqual(policy.steps(), expectedSteps);
       if (backend === "claude") {
@@ -1352,14 +1768,6 @@ function defaultTemporary(): string {
   return fs.realpathSync(tmpdir());
 }
 
-/** A policy whose only refusal is the default temporary directory's owner-controlled proof. */
-function broadTemporaryPolicy(): RecordingWindowsPolicy {
-  const temporary = defaultTemporary();
-  const policy = new RecordingWindowsPolicy();
-  policy.refuse = (method, target) => (method === ARTIFACT_PARENT && target === temporary ? "unsafe-permissions" : undefined);
-  return policy;
-}
-
 /** The temporary-directory variables `os.tmpdir()` reads on this (POSIX) runner. */
 const TEMPORARY_VARIABLES = ["TMPDIR", "TEMP", "TMP"] as const;
 
@@ -1382,17 +1790,20 @@ async function withDefaultTemporary<T>(temporary: string, body: () => Promise<T>
   }
 }
 
-test("a Windows default parent whose Temp is too broad stages privately under the separately proven host LOCALAPPDATA", simulated, async () => {
+test("a Windows default parent is used whatever its descriptor grants, and its LOCALAPPDATA neighbour is never consulted", simulated, async () => {
   for (const backend of ["claude", "codex"] as const) {
-    // The reported layout: the broad default Temp is a child of the
-    // owner-controlled LOCALAPPDATA, both inside this test's own scratch.
+    // The reported layout: the default Temp is a child of the host's own
+    // LOCALAPPDATA, both inside this test's own scratch.
     const localAppData = makeScratch("prg-mcp-lad-");
     const temporary = path.join(localAppData, "Temp");
     fs.mkdirSync(temporary, { mode: 0o700 });
     const decoy = makeScratch("prg-mcp-lad-decoy-");
-    // Another principal's Modify grant fails every proof of Temp, whichever rule asks.
+    // #921: a policy that would refuse every EXISTING directory it is ever
+    // asked about — a Temp another principal holds Modify on, and LOCALAPPDATA
+    // above it. It is never asked, so the default Temp is used and the
+    // LOCALAPPDATA fallback never fires.
     const policy = new RecordingWindowsPolicy();
-    policy.refuse = (_method, target) => (target === temporary ? "unsafe-permissions" : undefined);
+    policy.refuse = (_method, target) => (target === temporary || target === localAppData ? "unsafe-permissions" : undefined);
     const before = openDescriptors();
     const outcome = prepared(await withDefaultTemporary(temporary, async () => prepareNativeMcpLaunch(windowsInput(backend, "", policy, {
       artifactParent: undefined,
@@ -1403,15 +1814,13 @@ test("a Windows default parent whose Temp is too broad stages privately under th
     try {
       const { root } = outcome.lease;
       const bootstrapFile = bootstrapFileOf(outcome.lease);
-      assert.equal(path.dirname(root), localAppData, "the per-launch root sits directly in LOCALAPPDATA");
+      assert.equal(path.dirname(root), temporary, "the default temporary directory is used whatever it grants");
       const created: Array<[PolicyMethod, string]> = [
-        ["protectCreatedDirectory", root],
-        ["protectCreatedFile", bootstrapFile],
-        ...(backend === "claude" ? [["protectCreatedFile", path.join(root, "claude-mcp-config.json")] as [PolicyMethod, string]] : []),
+        [ARTIFACT_ROOT, root],
+        [ARTIFACT_FILE, bootstrapFile],
+        ...(backend === "claude" ? [[ARTIFACT_FILE, path.join(root, "claude-mcp-config.json")] as [PolicyMethod, string]] : []),
       ];
-      // The refused Temp walk, then the identical full proof for LOCALAPPDATA,
-      // and only then the unchanged private protection of each created object.
-      assert.deepEqual(policy.steps(), [...ancestrySteps(temporary), ...ancestrySteps(localAppData), ...created]);
+      assert.deepEqual(policy.steps(), created, "only the created artifacts are proved; no existing directory is ever named");
       const protections = policy.calls.slice(-created.length);
       assert.deepEqual(protections.map((call) => call.observed), created.map(() => 0), "each protected while empty");
       assert.equal(fs.readFileSync(bootstrapFile, "utf8"), encodeNativeMcpBootstrap(bootstrapFor(backend)));
@@ -1424,71 +1833,89 @@ test("a Windows default parent whose Temp is too broad stages privately under th
       }
       assertNothingElseCarried(outcome, root);
       assert.deepEqual(fs.readdirSync(decoy), [], "the child environment's LOCALAPPDATA is never used");
-      // The relay's Windows reader accepts the fallback location through its own repeated chain.
+      // The relay's Windows reader accepts the default location on the artifact's
+      // own proofs alone.
       const reader = new RecordingWindowsPolicy();
       assert.deepEqual(readNativeMcpBootstrapFile(bootstrapFile, { platform: "win32", permissions: reader }),
         { ok: true, bootstrap: bootstrapFor(backend) });
-      assert.deepEqual(reader.steps(), [...ancestrySteps(localAppData), ["assertPrivateDirectory", root], ["assertPrivateFile", bootstrapFile]]);
+      assert.deepEqual(reader.steps(), [[PRIVATE_DIR, root], [PRIVATE_FILE, bootstrapFile]]);
     } finally {
       const cleanup = await outcome.lease.cleanup();
       assert.deepEqual(cleanup.preserved, [], "cleanup is unchanged: owned entries only");
     }
     assert.deepEqual(fs.readdirSync(localAppData), ["Temp"], "owned, nonrecursive cleanup removed every staged entry");
-    assert.deepEqual(fs.readdirSync(temporary), [], "nothing was ever written to the refused Temp");
+    assert.deepEqual(fs.readdirSync(temporary), [], "nothing was ever left in the granted Temp");
     const settled = openDescriptors();
     if (before !== undefined && settled !== undefined) assert.equal(settled, before, "no descriptor leaked");
   }
 });
 
-test("the LOCALAPPDATA fallback is default-only and fail-closed: explicit parents, unsafe or unavailable candidates, and POSIX never fall back", simulated, async () => {
-  const temporary = defaultTemporary();
-
-  // An explicit bad parent refuses as before; a valid LOCALAPPDATA is never consulted.
+test("the LOCALAPPDATA fallback is default-only and fail-closed: explicit parents, an unusable Temp, and POSIX never fall back", simulated, async () => {
+  // An explicit unusable parent refuses as before; a valid LOCALAPPDATA is never consulted.
   {
-    const explicit = makeScratch("prg-mcp-explicit-");
+    const explicit = path.join(makeScratch("prg-mcp-explicit-"), "missing");
     const localAppData = makeScratch("prg-mcp-lad-");
     const policy = new RecordingWindowsPolicy();
-    policy.refuse = (method, target) => (method === ARTIFACT_PARENT && target === explicit ? "unsafe-permissions" : undefined);
     unavailable(await prepareNativeMcpLaunch(windowsInput("claude", explicit, policy, {
       hostEnvironment: { LOCALAPPDATA: localAppData },
     })), "artifact-path-unprotected");
-    assert.deepEqual(policy.steps(), ancestrySteps(explicit), "the explicit parent's walk only");
-    assert.deepEqual(fs.readdirSync(explicit), []);
+    assert.deepEqual(policy.steps(), [], "an unusable explicit parent is declined before any proof");
     assert.deepEqual(fs.readdirSync(localAppData), [], "no fallback write");
-    // An explicit parent that cannot even be canonicalized does not fall back either.
-    const unusable = new RecordingWindowsPolicy();
-    unavailable(await prepareNativeMcpLaunch(windowsInput("codex", path.join(explicit, "missing"), unusable, {
+    // An explicit parent that is a real directory is accepted whatever it grants
+    // (#921), and still never falls back.
+    const granted = makeScratch("prg-mcp-granted-");
+    const grantedPolicy = new RecordingWindowsPolicy();
+    // Only a proof about the granted parent itself is refused; the created
+    // artifacts are protected normally, so this proves the parent's descriptor
+    // is never what staging asks about.
+    grantedPolicy.refuse = (_method, target) => (target === granted ? "unsafe-permissions" : undefined);
+    const accepted = prepared(await prepareNativeMcpLaunch(windowsInput("codex", granted, grantedPolicy, {
       hostEnvironment: { LOCALAPPDATA: localAppData },
-    })), "artifact-path-unprotected");
-    assert.deepEqual(unusable.calls, []);
-    assert.deepEqual(fs.readdirSync(localAppData), []);
+    })));
+    assert.equal(path.dirname(accepted.lease.root), granted, "the explicit parent is used as given");
+    assert.equal(grantedPolicy.calls.some((call) => call.path === granted), false, "its descriptor is never asked about");
+    await accepted.lease.cleanup();
+    assert.deepEqual(fs.readdirSync(localAppData), [], "still no fallback write");
   }
 
-  // Both candidates unsafe: each walk stops at its refusal and nothing is created anywhere.
-  for (const refuseAt of ["owner-controlled", "replacement"] as const) {
-    for (const backend of ["claude", "codex"] as const) {
-      const localAppData = makeScratch("prg-mcp-lad-");
-      const policy = new RecordingWindowsPolicy();
-      policy.refuse = (method, target) => {
-        if (method === ARTIFACT_PARENT && target === temporary) return "unsafe-permissions";
-        if (refuseAt === "owner-controlled" && method === ARTIFACT_PARENT && target === localAppData) return "unsafe-permissions";
-        if (refuseAt === "replacement" && method === ANCESTOR && target === path.dirname(localAppData)) return "unsafe-permissions";
-        return undefined;
-      };
-      unavailable(await prepareNativeMcpLaunch(windowsInput(backend, "", policy, {
-        artifactParent: undefined,
-        hostEnvironment: { LOCALAPPDATA: localAppData },
-      })), "artifact-path-unprotected");
-      const localWalk = refuseAt === "owner-controlled"
-        ? ancestrySteps(localAppData)
-        : ancestrySteps(localAppData).slice(0, -1);
-      assert.deepEqual(policy.steps(), [...ancestrySteps(temporary), ...localWalk], `${refuseAt}: proofs only, in order`);
-      assert.equal(policy.methods().some((method) => method.startsWith("protectCreated")), false, `${refuseAt}: nothing created`);
-      assert.deepEqual(fs.readdirSync(localAppData), [], `${refuseAt}: no write`);
+  // An unusable default Temp (the only fallback trigger left: a descriptor grant
+  // is not one) falls back to the trusted host's LOCALAPPDATA, created under
+  // that directory's own artifact proofs and nothing else.
+  for (const backend of ["claude", "codex"] as const) {
+    const localAppData = makeScratch("prg-mcp-lad-");
+    const missing = path.join(makeScratch("prg-mcp-tmp-"), "gone");
+    const policy = new RecordingWindowsPolicy();
+    const outcome = prepared(await withDefaultTemporary(missing, async () => prepareNativeMcpLaunch(windowsInput(backend, "", policy, {
+      artifactParent: undefined,
+      hostEnvironment: { LOCALAPPDATA: localAppData, PSModulePath: MODULE_PATH },
+    }))));
+    try {
+      const { root } = outcome.lease;
+      const bootstrapFile = bootstrapFileOf(outcome.lease);
+      assert.equal(path.dirname(root), localAppData, "the per-launch root sits directly in LOCALAPPDATA");
+      const created: Array<[PolicyMethod, string]> = [
+        [ARTIFACT_ROOT, root],
+        [ARTIFACT_FILE, bootstrapFile],
+        ...(backend === "claude" ? [[ARTIFACT_FILE, path.join(root, "claude-mcp-config.json")] as [PolicyMethod, string]] : []),
+      ];
+      assert.deepEqual(policy.steps(), created, `${backend}: the created artifacts alone`);
+      assert.equal(policy.calls.some((call) => call.path === localAppData || call.path === missing), false,
+        `${backend}: neither candidate directory is itself proved`);
+      // Neither record was consumed here, so cleanup removes the bootstrap for
+      // both backends and reports nothing absent.
+      assert.deepEqual(await outcome.lease.cleanup(), {
+        removed: [...(backend === "claude" ? [path.join(root, "claude-mcp-config.json")] : []), bootstrapFile, root],
+        absent: [], preserved: [],
+      });
+    } finally {
+      await outcome.lease.cleanup();
     }
+    assert.deepEqual(fs.readdirSync(localAppData), [], `${backend}: nothing was left in the fallback`);
   }
 
-  // No valid trusted LOCALAPPDATA: the existing closed decline, never an escaped exception.
+  // No valid trusted LOCALAPPDATA while the default Temp is unusable: the
+  // existing closed decline, never an escaped exception, and nothing written.
+  const temporary = defaultTemporary();
   const scratch = makeScratch();
   const file = path.join(scratch, "file");
   fs.writeFileSync(file, "x");
@@ -1504,21 +1931,26 @@ test("the LOCALAPPDATA fallback is default-only and fail-closed: explicit parent
     { label: "child-only", host: {}, child: { PATH: "/usr/bin", LOCALAPPDATA: scratch } },
   ];
   for (const { label, host, child } of unavailableHosts) {
-    const policy = broadTemporaryPolicy();
-    unavailable(await prepareNativeMcpLaunch(windowsInput("claude", "", policy, {
+    const policy = new RecordingWindowsPolicy();
+    const gone = path.join(makeScratch("prg-mcp-tmp-"), "gone");
+    const outcome = unavailable(await withDefaultTemporary(gone, async () => prepareNativeMcpLaunch(windowsInput("claude", "", policy, {
       artifactParent: undefined,
       hostEnvironment: host,
       ...(child === undefined ? {} : { env: child }),
-    })), "artifact-path-unprotected");
-    assert.deepEqual(policy.steps(), ancestrySteps(temporary), `${label}: only the refused Temp walk`);
+    }))), "artifact-path-unprotected");
+    assert.equal(outcome.rollback, undefined, `${label}: nothing to report`);
+    assert.deepEqual(policy.steps(), [], `${label}: no proof was made for either candidate`);
     assert.deepEqual(fs.readdirSync(scratch), ["file"], `${label}: nothing written`);
   }
+  assert.equal(defaultTemporary(), temporary, "the temporary override was restored");
 });
 
-test("a Windows default parent whose Temp is proven keeps using Temp and never reads LOCALAPPDATA", simulated, async () => {
+test("a Windows default parent whose Temp is usable keeps using Temp and never reads LOCALAPPDATA", simulated, async () => {
   const temporary = defaultTemporary();
   const localAppData = makeScratch("prg-mcp-lad-");
   const policy = new RecordingWindowsPolicy();
+  // A Temp another principal holds Modify on is no reason to look elsewhere.
+  policy.refuse = (_method, target) => (target === temporary ? "unsafe-permissions" : undefined);
   // Every read of the host's LOCALAPPDATA value is counted (only matching names are ever read).
   let localAppDataReads = 0;
   const hostEnvironment: NodeJS.ProcessEnv = {};
@@ -1531,12 +1963,11 @@ test("a Windows default parent whose Temp is proven keeps using Temp and never r
     hostEnvironment,
   })));
   try {
-    assert.equal(localAppDataReads, 0, "LOCALAPPDATA is read only after Temp fails its proof");
+    assert.equal(localAppDataReads, 0, "LOCALAPPDATA is read only when the default Temp is unusable");
     assert.equal(path.dirname(outcome.lease.root), temporary);
     assert.deepEqual(policy.steps(), [
-      ...ancestrySteps(temporary),
-      ["protectCreatedDirectory", outcome.lease.root],
-      ["protectCreatedFile", bootstrapFileOf(outcome.lease)],
+      [ARTIFACT_ROOT, outcome.lease.root],
+      [ARTIFACT_FILE, bootstrapFileOf(outcome.lease)],
     ]);
     assert.deepEqual(fs.readdirSync(localAppData), []);
   } finally {

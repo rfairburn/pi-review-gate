@@ -139,29 +139,43 @@ import {
  *   (`isCanonicalLocalNativeMcpPath`), and equal to its own native canonical
  *   resolution, so an 8.3 alias, a case variant, or a junctioned or symlinked
  *   component never names the store.
- * - A separately protected state root is required: the whole chain from the
- *   drive root down must pass the reviewed ancestry walk
- *   (`proveWindowsNativeMcpAncestry`: each higher component replacement-protected,
- *   the state root itself owner-controlled), and the state root must itself be a
- *   private directory (`assertPrivateDirectory`: this account as owner, a
+ * - A separately protected state root is required: the state root itself must be
+ *   a private directory (`assertPrivateArtifactDirectory`: this account as owner, a
  *   protected DACL granting only this account and the justified OS-privileged
- *   SIDs, no reparse point). A broad parent such as a stock `Temp` that lets
- *   another principal replace an entry refuses the state root, which is never
- *   repaired, re-ACL'd, or re-owned.
+ *   SIDs, no reparse point), bound to one opened-handle identity that does not
+ *   change across that proof, and named to the policy as that handle's complete
+ *   volume serial and file index so the helper inspects the DACL of the object
+ *   this store verified rather than whatever the pathname names at that moment.
+ *   Directories ABOVE the state root are
+ *   operator-managed and are never consulted here: this store reads no ACL of a
+ *   higher component, classifies no SID, and requires no ancestry proof, so a
+ *   state root beneath a parent that grants an operator group modify rights
+ *   qualifies on its own private DACL. A state root that is not itself private is
+ *   refused, never repaired, re-ACL'd, or re-owned.
  * - The store directory, when absent, is created by the shared exclusive
  *   state-directory creator, whose `CreateDirectoryW` installs the protected
  *   private DACL at creation (no later pathname re-ACL); an existing one must
  *   already prove private and is never repaired.
- * - The ancestry proof is not only an entry check: every post-await safety
+ * - Every Windows DACL inspection and the one DACL write name an exact object
+ *   identity (`WindowsPrivateArtifactIdentity`) taken from a descriptor this call
+ *   holds, and the shared helper performs Get/SetAccessControl through its own
+ *   no-follow handle, refusing an identity mismatch before any mutation. No
+ *   pathname-only fallback is offered, and a policy without these three bound
+ *   methods is not an opt-in at all.
+ * - The state-root proof is not only an entry check: every post-await safety
  *   fence (before staging, before commit, before cleanup, and before a read
- *   reports anything) re-runs the same walk, so an ancestor that loses
- *   replacement protection mid-call refuses the call.
+ *   reports anything) re-proves this call's pinned state root and its target
+ *   directory private, so a root or store directory that loses its private DACL
+ *   mid-call refuses the call.
  * - Each staging entry is created exclusively, then protected while still empty
- *   (`protectCreatedFile`, which re-proves the private parent first), and the
+ *   (`protectCreatedArtifactFile`, named by the exclusive-create descriptor's own
+ *   identity, with the private directories fenced by `inOriginalDirectories()`
+ *   immediately before), and the
  *   protected object must still be this call's own descriptor's object, empty,
  *   before any secret byte is written through that descriptor.
  * - Every read requires a non-reparse, single-link regular file proven private
- *   (`assertPrivateFile`) whose pathname and opened handle name the same object.
+ *   (`assertPrivateArtifactFile`, named by the identity of the very handle the
+ *   read uses) whose pathname and opened handle name the same object.
  * - Identity is bound with the reviewed path-versus-handle rule
  *   (`readSourceRootIdentity`): an NTFS path stat may omit the volume serial
  *   (`dev` 0) that an opened handle reports, so the handle identity must be
@@ -196,9 +210,13 @@ import {
  *   part of the strict document and never returns it.
  * Trust boundary, stated honestly: as for the policy itself, LocalSystem,
  * administrators, and processes already running as this account are trusted,
- * and NTFS has no pathname-free create-in-directory primitive here, so the
- * ancestry proof (no untrusted principal can replace a component) is what makes
- * the identity fences meaningful. A stored Windows route is storage only: it is
+ * and NTFS has no pathname-free create-in-directory primitive here, so these
+ * fences protect against exactly the principals the app-owned objects' own DACLs
+ * exclude. Nothing above the state root is inspected, so the store claims no
+ * protection from an operator who already holds replace rights on a higher
+ * directory: such a principal can plant another directory at the state root's
+ * path, and the pinned-identity fence refuses that swap for the remainder of the
+ * call rather than reading through it. A stored Windows route is storage only: it is
  * not evidence that a running Windows Claude job (whose background successor can
  * be a separate native daemon process outside any held custody) is bridged,
  * managed, or entitled to any callback, and nothing here authorizes one. A
@@ -649,14 +667,23 @@ export function nativeClaudeAttachWindowsPreSpawnRollbackSupport(): {
   return { status: "refused", reason: process.platform === "win32" ? "rollback-proof-unavailable" : "unsupported-platform" };
 }
 
+/**
+ * The Windows route opt-in is accepted only by a policy that can bind a DACL
+ * operation to the exact app-owned object this store verified: every proof and
+ * the one protection step names the complete descriptor-derived volume serial and
+ * file index, and the helper performs Get/SetAccessControl through its own
+ * no-follow handle. There is no pathname-only fallback, and no legacy method
+ * stands in for these three.
+ */
+type AttachArtifactPolicy = Required<Pick<PeerStatePermissionPolicy,
+  "assertPrivateArtifactDirectory" | "assertPrivateArtifactFile" | "protectCreatedArtifactFile">>;
+
 /** Structural check of a supplied policy: every method this store calls must exist. */
-function isPermissionPolicy(value: unknown): value is PeerStatePermissionPolicy {
+function isPermissionPolicy(value: unknown): value is AttachArtifactPolicy {
   if (!isRecord(value)) return false;
-  return typeof value.assertOwnerControlledDirectory === "function"
-    && typeof value.assertPrivateDirectory === "function"
-    && typeof value.assertPrivateFile === "function"
-    && typeof value.protectCreatedDirectory === "function"
-    && typeof value.protectCreatedFile === "function";
+  return typeof value.assertPrivateArtifactDirectory === "function"
+    && typeof value.assertPrivateArtifactFile === "function"
+    && typeof value.protectCreatedArtifactFile === "function";
 }
 
 /**
@@ -1382,13 +1409,16 @@ async function stage(
         // pathname swap can receive the correction.
         fchmodSync(file, Number(PRIVATE_FILE_MODE));
       } else {
-        // Windows: mode bits prove nothing. The still-empty entry is given and
-        // proven a protected private DACL (the policy re-proves the private
-        // parent first), and the protected object must still be this
-        // descriptor's own object and still empty, BEFORE any byte is written.
+        // Recheck the original private directories before protecting the empty
+        // staging object. The policy binds the DACL operation to this descriptor's
+        // object identity — never a pathname reopen — and no byte is written until
+        // that exact object is proven private and still this descriptor's own.
         trace.step = "staging-protection";
         const created = stamp;
-        if (created === undefined || !win.protectCreatedFile(temporary)) throw new Error("staging protection refused");
+        if (created === undefined || !inOriginalDirectories()
+          || !win.protectCreatedFile(temporary, fstatSync(file, { bigint: true }))) {
+          throw new Error("staging protection refused");
+        }
         const protectedStamp = win.descriptorStamp(temporary, file);
         if (protectedStamp === undefined || protectedStamp.dev !== created.dev || protectedStamp.ino !== created.ino
           || protectedStamp.size !== 0n) {
@@ -1401,7 +1431,8 @@ async function stage(
         // the stamp must still be that one, all before any secret byte is written.
         trace.step = "staging-private-proof";
         const observed = lstatSync(temporary, { bigint: true });
-        if (!sameStamp(fileStamp(observed), protectedStamp) || !win.privateFile(temporary, observed)
+        if (!sameStamp(fileStamp(observed), protectedStamp)
+          || !win.privateFile(temporary, observed, fstatSync(file, { bigint: true }))
           || !inOriginalDirectories()) {
           throw new Error("staging is not provably private");
         }
@@ -1603,8 +1634,9 @@ function verifiedDirectoryIdentity(path: unknown, win: StorageBackend = undefine
 }
 
 /**
- * The state root carries the extra Windows requirement of a proven
- * non-replaceable ancestry; on POSIX it is the unchanged directory proof.
+ * The state root carries the extra Windows requirement of its own private
+ * directory proof (nothing above it is consulted); on POSIX it is the unchanged
+ * directory proof.
  */
 function verifiedStateRootIdentity(path: unknown, win: StorageBackend): FileIdentity | undefined {
   return win === undefined ? verifiedDirectoryIdentity(path) : win.stateRootIdentity(path);
@@ -1688,14 +1720,17 @@ async function readRouteState(
  * `changed-while-reading`, never the previous generation's record.
  *
  * On Windows (`win` supplied) the same fences run with the Windows authority:
- * a single-link non-reparse regular file whose DACL the policy proves private,
- * on a native-canonical path, and every pathname-versus-handle comparison goes
- * through the reviewed binding rule ({@link WindowsAttachStorage.boundIdentity})
- * instead of a raw device comparison. Windows has no no-follow open, so the
- * reparse refusal is the pre-open name check plus that binding: a link swapped in
- * before the open yields a handle on a different file index and is refused. The
- * returned Windows stamp is the post-read pathname stamp, so later commit fences
- * compare path stamps with path stamps.
+ * a single-link non-reparse regular file whose DACL the policy proves through the
+ * very handle this read uses — the proof names that handle's complete volume
+ * serial and file index, so the helper cannot inspect some other object the
+ * pathname happens to name — on a native-canonical path, with every
+ * pathname-versus-handle comparison going through the reviewed binding rule
+ * ({@link WindowsAttachStorage.boundIdentity}) instead of a raw device
+ * comparison. Windows has no no-follow open, so the reparse refusal is the
+ * pre-open name check plus that binding: a link swapped in before the open yields
+ * a handle on a different file index and is refused. The returned Windows stamp
+ * is the post-read pathname stamp, so later commit fences compare path stamps
+ * with path stamps.
  */
 async function readPrivateFile(
   path: string, maxBytes: number, hooks: NativeClaudeAttachReadHooks, win: StorageBackend = undefined,
@@ -1747,7 +1782,7 @@ async function readPrivateFile(
   } catch {
     return { status: "unavailable", reason: "unreadable" };
   }
-  if (win === undefined ? !entryAclIsBare(path, pre) : !win.privateFile(path, pre)) {
+  if (win === undefined && !entryAclIsBare(path, pre)) {
     return { status: "unavailable", reason: "unsafe-path" };
   }
   let handle: FileHandle;
@@ -1758,10 +1793,8 @@ async function readPrivateFile(
   }
   try {
     const opened = await handle.stat({ bigint: true });
-    if (!authority(opened) || !sameObject(pre, opened)
-      // The ACL observation is keyed by this ctime: an ACL change between the
-      // inspection and the open must not be accepted.
-      || opened.ctimeNs !== pre.ctimeNs) {
+    if (!authority(opened) || opened.ctimeNs !== pre.ctimeNs
+      || (win === undefined ? !sameObject(pre, opened) : !win.privateFile(path, pre, opened))) {
       return { status: "unavailable", reason: "unsafe-path" };
     }
     if (opened.size > BigInt(maxBytes)) return { status: "unavailable", reason: "oversized" };
@@ -1813,14 +1846,15 @@ async function readPrivateFile(
 /* ------------------------------------------------------------------------- *
  * Windows storage backend (explicit opt-in only). Every proof is an existing
  * reviewed primitive: the platform permission policy (the trusted DACL helper),
- * the Windows native MCP path-spelling and ancestry rules, and the source-root
+ * the Windows native MCP path-spelling rule, and the source-root
  * path-versus-handle identity rule. Nothing here repairs, re-ACLs, or re-owns an
- * existing object; the only DACL writes are the policy's `protectCreated*` on an
- * object this call has just created and that is still empty.
+ * existing object; the only DACL write is the policy's `protectCreatedArtifactFile`
+ * on an object this call has just created, still empty, and named by that
+ * descriptor's own identity.
  * ------------------------------------------------------------------------- */
 
-/** The reviewed Windows path primitives, shared with the native MCP lane. */
-type WindowsPathPrimitives = Pick<typeof import("./native-mcp-relay"), "isCanonicalLocalNativeMcpPath" | "proveWindowsNativeMcpAncestry">;
+/** The reviewed Windows path primitive, shared with the native MCP lane. */
+type WindowsPathPrimitives = Pick<typeof import("./native-mcp-relay"), "isCanonicalLocalNativeMcpPath">;
 
 let windowsPathPrimitives: WindowsPathPrimitives | null | undefined;
 
@@ -1839,21 +1873,9 @@ function loadWindowsPathPrimitives(): WindowsPathPrimitives | undefined {
       loaded = undefined;
     }
     windowsPathPrimitives = isRecord(loaded) && typeof loaded.isCanonicalLocalNativeMcpPath === "function"
-      && typeof loaded.proveWindowsNativeMcpAncestry === "function"
       ? loaded as unknown as WindowsPathPrimitives : null;
   }
   return windowsPathPrimitives ?? undefined;
-}
-
-/** Pathname stamp of one ancestry component: identity and change time, or `undefined`. */
-function componentStamp(path: string): string | undefined {
-  try {
-    const stats = lstatSync(path, { bigint: true });
-    if (!stats.isDirectory() || stats.isSymbolicLink()) return undefined;
-    return `${stats.dev}:${stats.ino}:${stats.ctimeNs}`;
-  } catch {
-    return undefined;
-  }
 }
 
 let stateDirectoryCreator: ((target: string) => unknown) | null | undefined;
@@ -1890,61 +1912,24 @@ function loadStateDirectoryCreator(): ((target: string) => unknown) | undefined 
  * entries created by a concurrent publisher also advance a directory's change
  * time, which at worst makes a fence refuse conservatively.
  */
+/**
+ * One accepted private-directory observation: the complete handle identity of the
+ * proven directory together with the change time that proof was bound to. An NTFS
+ * security-descriptor change advances the change time, so this pair is exactly
+ * what a later recheck compares.
+ */
+type DirectoryProof = { readonly identity: FileIdentity; readonly ctimeNs: bigint };
+
 class WindowsAttachStorage {
-  readonly #policy: PeerStatePermissionPolicy;
+  readonly #policy: AttachArtifactPolicy;
   readonly #proofs = new Set<string>();
-  /** The state root whose ancestry every later fence re-proves. */
+  /** The state root whose private proof every later fence re-runs. */
   #stateRoot: string | undefined;
   /** The complete handle identity the state root was first proven with. */
   #stateRootPin: FileIdentity | undefined;
 
-  constructor(policy: PeerStatePermissionPolicy) {
+  constructor(policy: AttachArtifactPolicy) {
     this.#policy = policy;
-  }
-
-  /**
-   * The ancestry walk's policy: every verdict is the supplied policy's, and a
-   * positive verdict is reused within this call only for the exact component
-   * object and change time it was taken for (a DACL edit advances the change
-   * time, so it always forces a fresh verdict). This keeps re-running the
-   * reviewed walk at every fence affordable without weakening any component.
-   *
-   * Every component stamp an accepted verdict covered, fresh or reused, is
-   * recorded in `observed`, so the fence can recheck the whole accepted chain
-   * after its later private-directory proofs (see {@link directoryIdentity}).
-   */
-  #cachedAncestryPolicy(policy: PeerStatePermissionPolicy, observed: Map<string, string>): PeerStatePermissionPolicy {
-    // A verdict counts only when the component's identity AND change time are
-    // unchanged across it: the shared walk rechecks device and index alone, so
-    // an in-place DACL edit during the helper's run would otherwise pass this
-    // fence, and possibly the last one. A busy shared parent legitimately moves
-    // its change time when entries come and go, so one changed observation is
-    // retried once; a second is refused (fail closed).
-    const cached = (method: string, check: (path: string) => void) => (path: string): void => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const before = componentStamp(path);
-        if (before === undefined) break;
-        const key = `a|${method}|${path}|${before}`;
-        if (!this.#proofs.has(key)) {
-          check(path);
-          if (componentStamp(path) !== before) continue;
-          this.#proofs.add(key);
-        }
-        observed.set(path, before);
-        return;
-      }
-      throw new Error("ancestry component changed during its proof");
-    };
-    return {
-      assertOwnerControlledDirectory: cached("owner", (path) => policy.assertOwnerControlledDirectory(path)),
-      ...(typeof policy.assertReplacementProtectedAncestor === "function"
-        ? { assertReplacementProtectedAncestor: cached("ancestor", (path) => policy.assertReplacementProtectedAncestor!(path)) }
-        : {}),
-      assertPrivateDirectory: (path) => policy.assertPrivateDirectory(path),
-      assertPrivateFile: (path) => policy.assertPrivateFile(path),
-      protectCreatedDirectory: (path) => policy.protectCreatedDirectory(path),
-      protectCreatedFile: (path) => policy.protectCreatedFile(path),
-    };
   }
 
   /**
@@ -1966,13 +1951,12 @@ class WindowsAttachStorage {
   /**
    * The separately protected state root: the complete directory fence (see
    * {@link directoryIdentity}) with the state root as its own target — the
-   * reviewed ancestry walk from the drive root down (each higher component
-   * replacement-protected, the state root itself owner-controlled, every
-   * component a non-reparse directory whose identity is stable across its
-   * proof), the private-directory proof for the state root, and the recheck of
-   * every accepted stamp after that proof. The state root's pathname and
-   * complete handle identity are remembered (pinned) only once that whole
-   * fence has proven it; every later fence refuses any other object there.
+   * private-directory proof for the state root itself (a non-reparse directory
+   * whose pathname and opened handle are bound to one object whose identity and
+   * change time do not move across that proof). Nothing above the state root is
+   * consulted. The state root's pathname and complete handle identity are
+   * remembered (pinned) only once that proof has accepted it; every later fence
+   * refuses any other object there.
    */
   stateRootIdentity(path: unknown): FileIdentity | undefined {
     if (!this.canonical(path)) return undefined;
@@ -1986,13 +1970,12 @@ class WindowsAttachStorage {
   }
 
   /**
-   * A private directory, behind the complete fence this call's state root
-   * requires: the reviewed ancestry walk for the state root, the state root's
-   * own private-directory proof, and the target's private-directory proof (the
-   * callers name the state root itself or its store directory). Every
-   * post-await safety fence goes through here, so an ancestor that lost
-   * replacement protection after the entry check refuses the fence. No
-   * directory is proven before this call has proven its state root.
+   * A private directory, behind the fence this call's state root requires: the
+   * state root's own private-directory proof and the target's private-directory
+   * proof (the callers name the state root itself or its store directory). Every
+   * post-await safety fence goes through here, so a state root or store
+   * directory that lost its private DACL after the entry check refuses the
+   * fence. No directory is proven before this call has proven its state root.
    */
   directoryIdentity(path: unknown): FileIdentity | undefined {
     const root = this.#stateRoot;
@@ -2001,49 +1984,38 @@ class WindowsAttachStorage {
   }
 
 /**
- * One complete fence. Each step only proves its own object at the moment it
-   * runs, so a component accepted early (an ancestor, or the state root) could
-   * lose its protection while a later step runs without changing anything that
-   * later step looks at. The fence therefore records the stamp of every
-   * component it accepted — each ancestry verdict, fresh or reused (the state
-   * root's own owner-control stamp among them), and the target's private
-   * proof — requires the state root's private proof to have covered that same
-   * owner-control stamp, and rechecks the whole set only after the last proof,
-   * immediately before returning. Once the state root is pinned, its private
-   * proof must also name the pinned object, on every attempt. A
-   * changed stamp retries the whole fence once (a busy shared directory
-   * legitimately moves its change time); a second change refuses. A refused
-   * verdict is never retried. The caller's write, publication, or cleanup can
-   * thus only act on proofs that were all still current when the fence ended.
+ * One complete fence: this call's state root proven private, the pinned identity
+   * honored, and the target proven private — with BOTH app-owned directories still
+ * matching the exact observation their accepted proofs were bound to before the
+ * fence returns. Each private-directory proof binds its own object across the
+ * policy call, and the closing rechecks mean neither the state root nor the store
+ * directory may be replaced or have its DACL broadened (which advances its change
+ * time) while the other was proven or while the state root was rechecked.
+ * Once the state root is pinned, its proof must name the pinned object on every
+ * fence: another private directory that appears at the same pathname later in the
+ * call is refused, not adopted. No directory above the state root is read or
+ * classified. The caller's write, publication, or cleanup can thus only act on
+ * proofs that were all still current when the fence ended.
    */
   #fencedIdentity(root: string, path: string): FileIdentity | undefined {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const accepted = this.#ancestryProof(root);
-      if (accepted === undefined) return undefined;
-      const rootProof = this.#privateDirectoryProof(root);
-      if (rootProof === undefined) return undefined;
-      // Once pinned, the state root is that one object for the rest of the
-      // call: another private directory now at the same pathname is never this
-      // call's state root, whatever directory it contains. Not churn: refused.
-      const pinned = this.#stateRootPin;
-      if (pinned !== undefined && (rootProof.identity.dev !== pinned.dev || rootProof.identity.ino !== pinned.ino)) {
-        return undefined;
-      }
-      let identity = rootProof.identity;
-      if (path !== root) {
-        const targetProof = this.#privateDirectoryProof(path);
-        if (targetProof === undefined) return undefined;
-        accepted.set(path, targetProof.stamp);
-        identity = targetProof.identity;
-      }
-      // The walk's owner-control proof and the private proof must have covered
-      // the same state-root stamp; the walk's own stamp stays in the recheck set.
-      if (accepted.get(root) === rootProof.stamp
-        && [...accepted].every(([component, stamp]) => componentStamp(component) === stamp)) {
-        return identity;
-      }
+    const rootProof = this.#privateDirectoryProof(root);
+    if (rootProof === undefined) return undefined;
+    // Once pinned, the state root is that one object for the rest of the
+    // call: another private directory now at the same pathname is never this
+    // call's state root, whatever directory it contains. Not churn: refused.
+    const pinned = this.#stateRootPin;
+    if (pinned !== undefined && (rootProof.identity.dev !== pinned.dev || rootProof.identity.ino !== pinned.ino)) {
+      return undefined;
     }
-    return undefined;
+    if (path === root) return this.#stillProven(root, rootProof) ? rootProof.identity : undefined;
+    const targetProof = this.#privateDirectoryProof(path);
+    if (targetProof === undefined) return undefined;
+    // Neither app-owned directory may have been replaced or loosened — a DACL
+    // edit advances the change time — while the other was proven: the fence
+    // returns only what both proofs are still bound to.
+    return this.#stillProven(root, rootProof) && this.#stillProven(path, targetProof)
+      ? targetProof.identity
+      : undefined;
   }
 
   /**
@@ -2051,23 +2023,31 @@ class WindowsAttachStorage {
    * opened handle are bound to one object, proven private by the policy
    * (protected DACL, this account as owner, trusted principals only), and still
    * the same object with the same change time after that proof. Returns the
-   * handle's complete volume serial and file index, and the pathname stamp the
-   * proof covered (in {@link componentStamp}'s form) for the fence's recheck.
+   * complete observation the accepted proof is bound to — the handle's volume
+   * serial and file index with that change time — so the fence can recheck it
+   * after its remaining proofs.
    */
-  #privateDirectoryProof(path: string): { readonly identity: FileIdentity; readonly stamp: string } | undefined {
+  #privateDirectoryProof(path: string): DirectoryProof | undefined {
+    const key = ({ identity, ctimeNs }: DirectoryProof): string => `d|${path}|${identity.dev}:${identity.ino}:${ctimeNs}`;
+    // The proof runs while this observation's own directory handle is still open,
+    // and the policy names the identity that handle reported: the helper inspects
+    // the DACL of that object, never of whatever the pathname names later.
+    const observed = this.#observeDirectory(path, (proof) => this.#proofs.has(key(proof))
+      || this.#accepts(() => this.#policy.assertPrivateArtifactDirectory(path, proof.identity)));
+    if (observed !== undefined) this.#proofs.add(key(observed));
+    return observed;
+  }
+
+  /**
+   * The directory still matches the exact observation an accepted private proof
+   * was bound to: the same object and the same change time, so a replacement or a
+   * DACL broadening (which advances the change time) that landed after that proof
+   * is observed here instead of accepted. Never re-runs the policy.
+   */
+  #stillProven(path: string, proved: DirectoryProof): boolean {
     const observed = this.#observeDirectory(path);
-    if (observed === undefined) return undefined;
-    const proof = { identity: observed.identity, stamp: observed.stamp };
-    const key = `d|${path}|${observed.identity.dev}:${observed.identity.ino}:${observed.ctimeNs}`;
-    if (this.#proofs.has(key)) return proof;
-    if (!this.#accepts(() => this.#policy.assertPrivateDirectory(path))) return undefined;
-    const after = this.#observeDirectory(path);
-    if (after === undefined || after.identity.dev !== observed.identity.dev || after.identity.ino !== observed.identity.ino
-      || after.ctimeNs !== observed.ctimeNs || after.stamp !== observed.stamp) {
-      return undefined;
-    }
-    this.#proofs.add(key);
-    return proof;
+    return observed !== undefined && observed.identity.dev === proved.identity.dev
+      && observed.identity.ino === proved.identity.ino && observed.ctimeNs === proved.ctimeNs;
   }
 
   /**
@@ -2125,14 +2105,20 @@ class WindowsAttachStorage {
   }
 
   /**
-   * The policy's private-file proof for the entry observed as `pre` (owner,
-   * protected DACL, trusted principals only, non-reparse file in a non-reparse
-   * parent), confirmed to have been taken for that exact pathname stamp.
+   * Prove the exact opened file private, with the pathname still bound to that
+   * file and its stamp still current after the DACL inspection. Both the pathname
+   * observation and the read or creation descriptor must agree on the file shape
+   * and the complete identity, and the policy inspects the DACL of that identity
+   * — never of whatever the pathname happens to name at inspection time.
    */
-  privateFile(path: string, pre: BigIntStats): boolean {
-    const key = `f|${path}|${pre.dev}:${pre.ino}:${pre.size}:${pre.mtimeNs}:${pre.ctimeNs}`;
+  privateFile(path: string, pre: BigIntStats, opened: BigIntStats): boolean {
+    if (!windowsFileAuthority(pre) || !windowsFileAuthority(opened) || pre.size !== opened.size
+      || pre.mtimeNs !== opened.mtimeNs || pre.ctimeNs !== opened.ctimeNs) return false;
+    const identity = this.boundIdentity(path, pre, opened);
+    if (identity === undefined) return false;
+    const key = `f|${path}|${identity.dev}:${identity.ino}:${pre.size}:${pre.mtimeNs}:${pre.ctimeNs}`;
     if (this.#proofs.has(key)) return true;
-    if (!this.#accepts(() => this.#policy.assertPrivateFile(path))) return false;
+    if (!this.#accepts(() => this.#policy.assertPrivateArtifactFile(path, identity))) return false;
     let after: BigIntStats;
     try {
       after = lstatSync(path, { bigint: true });
@@ -2145,14 +2131,13 @@ class WindowsAttachStorage {
   }
 
   /**
-   * Give and prove a private DACL on a staging file this call has just created
-   * exclusively, holds open, and has not written. The policy proves the private
-   * parent first and refuses any non-empty, reparse, or foreign object; a
-   * refusal leaves the object exactly as it is. The caller then binds the
-   * protected object to its own descriptor before writing anything.
+   * Protect only the empty staging object identified by this call's exclusive
+   * creation descriptor. The caller separately fences the private directories.
    */
-  protectCreatedFile(path: string): boolean {
-    return this.#accepts(() => this.#policy.protectCreatedFile(path));
+  protectCreatedFile(path: string, opened: BigIntStats): boolean {
+    const { dev, ino, size } = opened;
+    return windowsFileAuthority(opened) && size === 0n && dev > 0n && ino > 0n
+      && this.#accepts(() => this.#policy.protectCreatedArtifactFile(path, { dev, ino }));
   }
 
   /**
@@ -2180,24 +2165,7 @@ class WindowsAttachStorage {
     return outcome === "failed" ? "failed" : "refused";
   }
 
-  /**
-   * The reviewed walk over a fresh caching ancestry policy, and the component
-   * stamps its accepted verdicts covered; `undefined` when the walk did not
-   * prove the chain. Never throws.
-   */
-  #ancestryProof(stateRoot: string): Map<string, string> | undefined {
-    const primitives = loadWindowsPathPrimitives();
-    if (primitives === undefined) return undefined;
-    const observed = new Map<string, string>();
-    try {
-      return primitives.proveWindowsNativeMcpAncestry(stateRoot, this.#cachedAncestryPolicy(this.#policy, observed)) === "proven"
-        ? observed : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  #observeDirectory(path: string): { readonly identity: FileIdentity; readonly ctimeNs: bigint; readonly stamp: string } | undefined {
+  #observeDirectory(path: string, prove?: (proof: DirectoryProof) => boolean): DirectoryProof | undefined {
     let named: BigIntStats;
     try {
       named = lstatSync(path, { bigint: true });
@@ -2212,6 +2180,10 @@ class WindowsAttachStorage {
       fd = openSync(path, fsConstants.O_RDONLY);
       const opened = fstatSync(fd, { bigint: true });
       identity = opened.isDirectory() ? this.boundIdentity(path, named, opened) : undefined;
+      // The proof runs on this descriptor: the identity it names is the identity
+      // of the object whose handle is open, and a false verdict abandons the
+      // observation before anything else is done with it.
+      if (identity === undefined || (prove !== undefined && !prove({ identity, ctimeNs: named.ctimeNs }))) return undefined;
     } catch {
       return undefined;
     } finally {
@@ -2234,7 +2206,7 @@ class WindowsAttachStorage {
       || after.ctimeNs !== named.ctimeNs) {
       return undefined;
     }
-    return { identity, ctimeNs: named.ctimeNs, stamp: `${named.dev}:${named.ino}:${named.ctimeNs}` };
+    return { identity, ctimeNs: named.ctimeNs };
   }
 
   #accepts(check: () => void): boolean {

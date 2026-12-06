@@ -34,12 +34,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	closeSync,
+	fstatSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
+	realpathSync,
+	renameSync,
+	rmdirSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -953,6 +961,106 @@ function reportSecurityRightEvidence(
 		emitDiagnostic(t, "as-evidence", [{ available: false }], []);
 	}
 }
+
+test("native: exact artifact permissions do not change a mismatched object or a Modify-granted parent", { skip: SKIP }, (t) => {
+	const root = realpathSync.native(ownedRoot(t));
+	grantForTest(root, AUTHENTICATED_USERS, "(OI)(CI)(M)");
+	const originalParent = realAcl(root);
+	const artifact = join(root, "artifact");
+	const unrelated = join(root, "unrelated");
+	mkdirSync(artifact);
+	mkdirSync(unrelated);
+	const originalUnrelated = realAcl(unrelated);
+	const policy = createPeerStatePermissionPolicy({ platform: "win32" });
+	const dirFd = openSync(artifact, "r");
+	let fileFd: number | undefined;
+	try {
+		const identity = fstatSync(dirFd, { bigint: true });
+		assert.throws(() => policy.protectCreatedArtifactDirectory!(unrelated, identity), isPeerTransportError);
+		assert.deepEqual(realAcl(unrelated), originalUnrelated);
+		policy.protectCreatedArtifactDirectory!(artifact, identity);
+		policy.assertPrivateArtifactDirectory!(artifact, identity);
+		const file = join(artifact, "credential");
+		fileFd = openSync(file, "wx");
+		const fileIdentity = fstatSync(fileFd, { bigint: true });
+		policy.protectCreatedArtifactFile!(file, fileIdentity);
+		writeSync(fileFd, "synthetic credential");
+		policy.assertPrivateArtifactFile!(file, fileIdentity);
+		assert.throws(() => policy.assertPrivateArtifactFile!(file, identity), isPeerTransportError);
+		grantForTest(artifact, AUTHENTICATED_USERS, "(RX)");
+		const occupied = realAcl(artifact);
+		assert.throws(() => policy.protectCreatedArtifactDirectory!(artifact, identity), isPeerTransportError);
+		assert.deepEqual(realAcl(artifact), occupied, "an occupied artifact directory must not be re-ACL'd");
+		assert.deepEqual(realAcl(root).evidence.aces, originalParent.evidence.aces);
+	} finally {
+		if (fileFd !== undefined) closeSync(fileFd);
+		closeSync(dirFd);
+	}
+});
+
+test("native: an exact private creation receipt only removes its own empty artifact", { skip: SKIP }, (t) => {
+	const root = realpathSync.native(ownedRoot(t));
+	grantForTest(root, AUTHENTICATED_USERS, "(OI)(CI)(M)");
+	const originalParent = realAcl(root).evidence.aces;
+	const policy = createPeerStatePermissionPolicy({ platform: "win32" });
+	const receipt = policy.createPrivateArtifactDirectory!(join(root, "receipt-"));
+	policy.assertPrivateArtifactDirectory!(receipt.path, receipt);
+	const child = join(receipt.path, "boot.json");
+	assert.throws(() => receipt.createPrivateFile("../boot.json"), isPeerTransportError);
+	const fd = receipt.createPrivateFile("boot.json");
+	try {
+		policy.assertPrivateArtifactFile!(child, fstatSync(fd, { bigint: true }));
+		writeSync(fd, "synthetic child");
+		assert.throws(() => receipt.createPrivateFile("boot.json"), isPeerTransportError);
+	} finally {
+		closeSync(fd);
+	}
+	assert.throws(() => receipt.removeEmpty(), isPeerTransportError);
+	assert.equal(readFileSync(child, "utf8"), "synthetic child");
+	rmSync(child);
+	const moved = join(root, "moved");
+	renameSync(receipt.path, moved);
+	mkdirSync(receipt.path);
+	const unrelated = realAcl(receipt.path);
+	assert.throws(() => receipt.createPrivateFile("boot.json"), isPeerTransportError);
+	assert.throws(() => realpathSync.native(child), { code: "ENOENT" });
+	assert.throws(() => receipt.removeEmpty(), isPeerTransportError);
+	assert.deepEqual(realAcl(receipt.path), unrelated);
+	rmdirSync(receipt.path);
+	renameSync(moved, receipt.path);
+	receipt.removeEmpty();
+	assert.throws(() => realpathSync.native(receipt.path), { code: "ENOENT" });
+	assert.deepEqual(realAcl(root).evidence.aces, originalParent);
+});
+
+test("native: artifact cleanup and one-shot consumption use exact identities", { skip: SKIP }, (t) => {
+	const parent = realpathSync.native(ownedRoot(t));
+	const policy = createPeerStatePermissionPolicy({ platform: "win32" });
+	const root = policy.createPrivateArtifactDirectory!(join(parent, "receipt-"));
+	const leaf = "native-mcp-bootstrap.json";
+	const file = join(root.path, leaf);
+	const claim = `${file}.prg-consume-claim`;
+	const fd = root.createPrivateFile(leaf);
+	const expected = fstatSync(fd, { bigint: true });
+	try {
+		writeSync(fd, "synthetic credential");
+	} finally {
+		closeSync(fd);
+	}
+	const wrong = { dev: expected.dev, ino: expected.ino + 1n };
+	assert.throws(() => root.removeFile(leaf, wrong), isPeerTransportError);
+	assert.equal(policy.consumePrivateArtifactFile!(file, root, wrong), false);
+	writeFileSync(claim, "existing claim", { flag: "wx" });
+	assert.equal(policy.consumePrivateArtifactFile!(file, root, expected), false);
+	assert.equal(readFileSync(file, "utf8"), "synthetic credential");
+	assert.equal(readFileSync(claim, "utf8"), "existing claim");
+	root.removeFile(`${leaf}.prg-consume-claim`, lstatSync(claim, { bigint: true }));
+	assert.equal(policy.consumePrivateArtifactFile!(file, root, expected), true);
+	assert.equal(policy.consumePrivateArtifactFile!(file, root, expected), false);
+	assert.throws(() => lstatSync(file), { code: "ENOENT" });
+	assert.throws(() => lstatSync(claim), { code: "ENOENT" });
+	root.removeEmpty();
+});
 
 test("native: a real owner-controlled parent and a protected private peers directory", { skip: SKIP }, (t) => {
 	const root = ownedRoot(t);

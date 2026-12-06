@@ -279,6 +279,24 @@ host created (cleanup never deletes anything else). A correction it requests is 
 the provider's own approvals. See
 [Automatic review of hosted native sessions](review-workflow.md#automatic-review-of-hosted-native-sessions).
 
+### Windows native credential storage
+
+Native session hosting and its MCP relays protect the credential artifacts
+Review Gate creates, including private bootstrap files and Claude attachment
+routes. They apply and validate private permissions on those artifacts. They do
+not inspect the ACLs of operator-managed ancestor directories, classify the
+principals on those directories, make exceptions for sandbox products, or change
+existing operator directory permissions. A Codex sandbox grant on the Pi agent
+folder or a launch-artifact parent is not by itself a reason to refuse.
+
+This accepts a residual risk: a principal that can replace or redirect an
+ancestor directory may redirect access to an artifact, even when the artifact
+itself has private permissions. This includes substituting the generated MCP
+configuration before Claude opens its file path. Review Gate still passes that
+configuration by file path; it does not try to restore the ancestor guarantee
+by other means. Sandbox principals are not inherently trusted. This policy does
+not change the separate Network identity or pairing protections.
+
 ### Session-host peer network (optional)
 
 The optional `pi-review-sessions` host can expose a **Network** sidebar for

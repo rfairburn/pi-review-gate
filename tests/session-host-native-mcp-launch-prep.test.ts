@@ -987,9 +987,8 @@ test("Windows staging refuses missing entry points or an unusable parent without
   // point and a parent that is not a usable real directory — staging nothing, on
   // the real policy. What a parent's own descriptor GRANTS is no longer among
   // them (#921; the counterpart positive case follows).
-  // Off Windows, Windows paths are not this host's absolute paths and the
-  // default trusted DACL helper cannot run; the POSIX counterpart
-  // (a group/other-writable existing parent) runs in its own case below.
+  // Use the same missing path in this host's spelling on every platform. An
+  // omitted parent selects the default and tests helper failure, not this guard.
   await fixture(async (root) => {
     const before = artifactRootCount();
     const entriesBefore = readdirSync(root).sort();
@@ -1005,7 +1004,7 @@ test("Windows staging refuses missing entry points or an unusable parent without
       const seen: NativeMcpStagingStage[] = [];
       unavailable(await prepareNativeMcpLaunch(input(backend, [], {
         platform: "win32",
-        ...(WINDOWS ? { artifactParent: missingParent } : {}),
+        artifactParent: missingParent,
         stagingProbe: (stage) => { seen.push(stage); },
       })), "artifact-path-unprotected");
       assert.deepEqual(seen, [], "no staging point was ever reached");
@@ -1752,21 +1751,17 @@ test("a Windows launch whose artifact parent is not a usable directory stages no
     await mkdir(workspace);
     const before = artifactRootCount();
     const entriesBefore = readdirSync(root).sort();
-    // Off Windows the default trusted DACL helper cannot run at all. On native
-    // Windows the real preparation runs against an exact missing parent inside
-    // the owned fixture, which cannot be canonicalized, so nothing can fall back
-    // to the real LOCALAPPDATA (#921: no parent descriptor is consulted).
+    // Exercise the real missing-parent guard on both the Windows host and a
+    // POSIX test host simulating Windows; neither can select a default parent.
     const launcher = createNativeCliLauncher(configWith({
       op: { adapter: "claude-cli", command: exe, args: ["--model", "opus"], review: {} },
     }), {
       platform: "win32",
-      ...(WINDOWS ? {
-        nativeMcpPreparation: (request: NativeMcpLaunchPreparationInput) => prepareNativeMcpLaunch({
-          ...request,
-          artifactParent: join(root, "missing-parent"),
-          hostEnvironment: WINDOWS_HOST_ENVIRONMENT,
-        }),
-      } : {}),
+      nativeMcpPreparation: (request: NativeMcpLaunchPreparationInput) => prepareNativeMcpLaunch({
+        ...request,
+        artifactParent: join(root, "missing-parent"),
+        ...(WINDOWS ? { hostEnvironment: WINDOWS_HOST_ENVIRONMENT } : {}),
+      }),
     });
     const request = { workspace, env: { PATH: bin }, targetId: "external:op" };
     const unarmed = await launcher("claude", request);

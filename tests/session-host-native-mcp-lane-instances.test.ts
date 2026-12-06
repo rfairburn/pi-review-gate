@@ -303,7 +303,9 @@ function makeHarness(label: string, overrides: {
    */
   windowsManagedRoute?: string;
 } = {}): Harness {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `prg-native-mcp-lane-${label}-`)));
+  // The Windows transcript reader compares the exact path reported by the
+  // handle. JS realpath can preserve the caller's case or Win32 short names.
+  const root = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), `prg-native-mcp-lane-${label}-`)));
   const packageRoot = join(root, "package");
   mkdirSync(join(packageRoot, "dist", "src", "session-host"), { recursive: true });
   writeFileSync(join(packageRoot, "dist", "src", "index.js"), "// Synthetic fixture; never executed.\n", "utf8");

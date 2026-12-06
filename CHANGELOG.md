@@ -87,7 +87,8 @@ dates.
   pipe-peer witness prototypes and their dedicated fixtures do not ship.
 - **Cold Claude relay startup (Refs #911):** Share workspace validation without
   loading the host roster ownership probe in one-shot relays. The route and
-  roster validation rules and provider hook deadlines remain unchanged.
+  roster validation rules and provider hook deadlines remain unchanged. The
+  Windows rearm fixture keeps the system environment that Node needs to start.
 
 ## [0.1.0-dev.380]
 

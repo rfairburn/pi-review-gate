@@ -357,8 +357,9 @@ test("real Windows observer CLI: a cold argv-marked run authenticates from the c
   const next = credentials(NEXT_GENERATION);
   await publish(stateRoot, seed, next, 2);
   const rearmedBroker = await controlledBroker(t, next.pipe, ACK);
-  const rearmed = await runChild([compiled("native-hook-relay"), CLAUDE_ATTACH_ROUTE_ARG, seedPath],
-    { ...env, SystemRoot: "", windir: "" }, SESSION_START, children);
+  // Preserve Windows' normal system variables. Node 24 can abort during its
+  // RNG initialization with these blank, before it loads the relay at all.
+  const rearmed = await runChild([compiled("native-hook-relay"), CLAUDE_ATTACH_ROUTE_ARG, seedPath], env, SESSION_START, children);
   assertQuiet(rearmed, [next.statusToken, first.statusToken, obsoleteToken, SECRET_CANARY, seed.secret], "rearmed run");
   assert.equal(rearmedBroker.lines.length, 1);
   const rearmedFrame = JSON.parse(rearmedBroker.lines[0]!) as Record<string, unknown>;

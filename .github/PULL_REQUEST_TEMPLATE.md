@@ -34,14 +34,15 @@ paste fabricated or placeholder results.
 
 ## Changelog
 
-- [ ] Candidate entry added under the per-build candidate heading in
-  CHANGELOG.md (`## [0.1.0-dev.N]`, where `N` is the next build number predicted
-  from this PR's base), stating what this PR changed in that candidate section —
-  code, test-only, CI and fixture, docs-only, or maintenance. Every PR adds an
-  entry; an empty candidate section is not accepted. If main advanced after
-  the branch was cut, update the candidate number and integrate the current main
-  before merging; CI checks the prediction against the exact PR base and fails
-  closed on a stale number.
+- [ ] Exactly one new changelog fragment added as `changes/<name>.md`, with a
+  unique name, stating what this PR changed: code, test-only, CI and fixture,
+  docs-only, or maintenance. It is nonempty, valid UTF-8, plain Markdown that
+  does not open or close a top-level changelog section. This PR does not edit
+  `CHANGELOG.md` or any existing fragment. Every PR adds a fragment; no build
+  number is predicted, and the release fold assigns it to a build.
+- [ ] Or: this is a maintainer-authored changelog backport for release `bN`,
+  generated and verified with `scripts/release/fragments.cjs` from trusted
+  `main` code as described in `docs/releases.md`, and it adds no fragment.
 
 ## Compatibility
 
@@ -54,5 +55,8 @@ explicitly.
 - [ ] Branch named `issue-N/short-slug` for the linked issue.
 - [ ] Focused commits; ready for the repository's squash-only merge.
 - [ ] Main-branch safety protections, independent review, and required CI are
-  satisfied. Any formal-approval exemption is limited to an eligible
+  satisfied. Independent review is replaced only for an exact, verified,
+  mechanical changelog backport whose maintainer has also confirmed its
+  ownership, base, current head, and immutable published tag. That exception
+  never replaces backport validation or required CI. Any formal-approval exemption is limited to an eligible
   maintainer-authored, same-repository PR under the documented review policy.

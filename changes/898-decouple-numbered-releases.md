@@ -1,0 +1,1 @@
+- Separate nightly and on-demand numbered prereleases from `main` integration. Keep full CI on each squash commit and on the exact release commit, collect per-PR changelog fragments without rebasing for a build number, and require the published changelog backport before another release can start.

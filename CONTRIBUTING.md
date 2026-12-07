@@ -45,7 +45,14 @@ distinction is honest about GitHub's mechanics:
   from required GitHub approval, rather than a GitHub self-approval (authors
   cannot approve their own PRs). This exempts only the formal approval
   requirement: independent review (human or reviewer agent) and all required
-  checks still gate every change. The repository relies on this documented
+  checks still gate every change. The one narrow review exception is an exact,
+  verified, mechanical changelog backport: a passing `verify-backport` result,
+  plus the maintainer's confirmation of the pull request's ownership, base,
+  current head, and the immutable published tag, stands in for a fresh
+  independent review (see
+  [Changelog backport](docs/releases.md#changelog-backport)). It never replaces
+  backport validation or required checks, and it relaxes neither merge
+  authorization nor the safety ruleset. The repository relies on this documented
   policy rather than an additional automated authorship check.
 - **External contributions** require an approving maintainer review before merge. The
   distinction above is actor-based, not authorship-enforced: GitHub technically permits
@@ -53,6 +60,19 @@ distinction is honest about GitHub's mechanics:
   regardless of PR author. Policy permits that bypass only for maintainer-authored,
   same-repository PRs; a third-party pull request must never be merged without an
   approving maintainer review, and the safety ruleset remains non-bypassable.
+
+The safety ruleset and the exact-head review policy stay in force: review and
+required checks apply to the exact pull request head that merges. Pull request
+CI runs the full verification under the existing required check names. Because
+pull requests no longer edit a numbered changelog section, the operator may
+later, as an optional and separate settings change, turn off only the
+ruleset's strict "require branches to be up to date before merging" toggle.
+That change adds no bypass and relaxes no other rule. This repository's code
+changes no rulesets or settings.
+
+The project has a sole maintainer. An agent may watch merges the maintainer
+authorized and hand findings back to the maintainer. It does not pause, re-run,
+or revert anything automatically.
 
 ## Verification before opening a PR
 
@@ -73,42 +93,55 @@ description — truthful tests only, never fabricated or placeholder results:
 ## Documentation and changelog
 
 - Public behavior changes update the public docs (`README.md`, `docs/`).
-- Every change lands with an entry in the candidate build section of
-  [CHANGELOG.md](CHANGELOG.md): the topmost numbered section `## [0.1.0-dev.N]`
-  names the next prerelease build, where N is one more than the first-parent
-  distance of the pull request's current base from the immutable baseline (the
-  squash merge lands exactly one first-parent step above that base). CI
-  validates that prediction; if main advances while the pull request is open,
-  update the section number and integrate the current main so strict CI
-  re-validates against the new base — a stale number never publishes. The
-  publisher re-checks the exact merged commit before any remote write and
-  derives the release's collapsed change notes from that exact source.
-- Each candidate build section states what the build did, as part of the release
-  process: every pull request adds its own entry for its change — code,
-  test-only, docs-only, or maintenance — so a build never ships with an empty or
-  placeholder section. A test-only entry names the test(s) or coverage it
-  changed and what changed there (which test, and what it now proves or no
-  longer races) instead of implying a product change.
+- Every pull request adds exactly one new changelog fragment,
+  `changes/<name>.md`, with a name no other fragment uses. It must be a new
+  file: pull requests never edit or delete existing fragments and never edit
+  `CHANGELOG.md` directly. The fragment must be nonempty, valid UTF-8, and
+  plain Markdown that stays inside a build section, so it must not open or
+  close a top-level changelog section. Pull request CI validates it.
+- Fragments describe what the change did: code, test-only, docs-only, or
+  maintenance. A test-only entry names the test(s) or coverage it changed and
+  what changed there (which test, and what it now proves or no longer races)
+  instead of implying a product change.
+- Contributors no longer predict a build number or keep a branch current to
+  renumber a section. Only the release fold assigns fragments to a build. It
+  moves them into a new `## [0.1.0-dev.N]` section of `CHANGELOG.md` on the
+  release branch, and a maintainer-authored changelog backport then brings
+  that section to `main` (see
+  [Changelog backport](docs/releases.md#changelog-backport)). Backport pull
+  requests are the one kind that adds no fragment.
+- Existing numbered sections and the Previous builds history in
+  [CHANGELOG.md](CHANGELOG.md) are released history and stay unchanged.
 - The pull request template requires explicit documentation, changelog, and
   compatibility declarations.
 
 ## Releases
 
-Public summary of the release policy:
+Public summary of the release policy (details in
+[docs/releases.md](docs/releases.md)):
 
-- Each validated PR merge publishes a GitHub **prerelease** named `b<number>` —
-  never a draft and never marked latest or stable.
-- Each prerelease carries a unique package version `0.1.0-dev.N`, the tarball
-  checksum, and the commit SHA it was built from.
+- Merging a pull request publishes nothing. `main` CI runs the full
+  verification for each exact SHA, in its own per-SHA concurrency group, and
+  never publishes.
+- A release workflow runs daily at 03:17 UTC (best effort) and on manual
+  `workflow_dispatch` from `main`. Each run first checks that the previous
+  release is immutable and its changelog backport has landed. It then folds
+  any pending fragments onto a fresh release branch, re-verifies that exact
+  commit with all nine verification jobs, and publishes it. A run with no
+  pending fragments allocates no number.
+- Each release is a GitHub **prerelease** named `b<number>`, never a draft and
+  never marked latest or stable. It carries a unique package version
+  `0.1.0-dev.N`, the signed six-asset set, checksums, and provenance for the
+  exact commit it was built from. A tag, once created, is never reused.
+- The controller is inactive until the operator, after reconciling the old
+  per-merge releases, sets the repository Actions variable
+  `NUMBERED_RELEASE_LEGACY_TAG` to the user-approved final legacy release. No
+  cutover is hardcoded. Legacy releases keep their original bodies, numbers,
+  and read-only verification.
 - A curated normal `v0.1.0` release may be cut later at maintainer discretion.
   No npm publishing is configured or authorized today; a future npm publication
   would require explicit setup against a trusted registry and a corresponding
   docs update.
-- From the build that adopted per-build changelog attribution onward, each release body
-  also carries that build's human-readable changes in a collapsed-by-default details
-  block derived from the exact source changelog. Earlier immutable releases keep their
-  original bodies and verify read-only; pre-adoption history stays under Previous builds
-  in [CHANGELOG.md](CHANGELOG.md) rather than dated releases that do not exist.
 
 ## Security
 

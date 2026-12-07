@@ -15,6 +15,17 @@
 //   - the final release is draft:false, prerelease:true, make_latest:"false".
 //   - publication never rebuilds a different published artifact: retries of an
 //     already-published release verify the published trusted manifest.
+//
+// Two source modes share this orchestration and the six-asset contract:
+//   - legacy push mode: the target is a main commit released through its
+//     merged pull request, numbered by first-parent distance from the baseline;
+//   - exact release-branch mode (a RELEASE_BRANCH_PLAN on a schedule or
+//     workflow_dispatch run): the target is the controller's fold commit on
+//     `release/b<N>-<run>-<attempt>` above the tested main base. Its identity
+//     marker and provenance use distinct schemas binding the exact folded
+//     commit, root tree, base, CHANGELOG.md bytes, notes digests, and the
+//     validated main CI and release workflow run identities. The two modes
+//     never own each other's drafts or certify each other's releases.
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -25,23 +36,36 @@ const {
   BASELINE_SHA,
   HEX40,
   POLICY_ADOPTION_ANCHOR,
+  RELEASE_BRANCH_WORKFLOW_REF,
   RELEASE_TRANSPORT_OPERATIONS,
   REPOSITORY,
   ReleaseError,
   assertReleaseEventContext,
+  canonicalPositiveId,
   createApi,
   describeReleaseTransport,
   git,
+  isReleaseBranchContext,
   sha256Buffer,
 } = require("./common.cjs");
-const { resolveEligibility, summarizeGITHUBOutput } = require("./eligibility.cjs");
+const {
+  assertRemoteReleaseBranch,
+  readCommitChangelog,
+  resolveBranchEligibility,
+  resolveEligibility,
+  summarizeGITHUBOutput,
+} = require("./eligibility.cjs");
 // Module-object reference (not destructured) so the install-smoke call is
 // resolved at invocation time; tests stub the boundary through this object.
 const packagingModule = require("./packaging.cjs");
 const changelog = require("./changelog.cjs");
 const android = require("./android.cjs");
 const {
+  BRANCH_PROVENANCE_SCHEMA,
+  BRANCH_SOURCE_KIND,
+  MAIN_CI_WORKFLOW_PATH,
   PROVENANCE_SCHEMA,
+  buildBranchProvenance,
   buildProvenance,
   buildSha256Sums,
   packStage,
@@ -52,6 +76,11 @@ const {
 
 const PACKAGE_NAME = "pi-review-gate";
 const MARKER_SCHEMA = "pi-review-gate-release-identity/1";
+// Distinct ownership marker of the exact release-branch path. It pins the
+// immutable folded identity only (repository, fold commit, tested base, tag,
+// version, and canonical notes digest); per-attempt run identities live in
+// the provenance, so a draft is owned only by an equivalent exact fold.
+const BRANCH_MARKER_SCHEMA = "pi-review-gate-release-branch-identity/1";
 const TARBALL_ASSET_SUFFIX = ".tgz";
 const PRODUCER_CONTRACT = "node-and-android/1";
 
@@ -61,7 +90,22 @@ const PRODUCER_CONTRACT = "node-and-android/1";
 
 // Deterministic ownership marker embedded in every release body. A draft is
 // "owned" only when this marker pins the exact source identity of the run.
+function isBranchEligibility(eligibility) {
+  return Boolean(eligibility && eligibility.mode === "branch");
+}
+
 function identityMarker(eligibility) {
+  if (isBranchEligibility(eligibility)) {
+    return `<!-- pi-review-gate-release ${JSON.stringify({
+      schema: BRANCH_MARKER_SCHEMA,
+      repository: REPOSITORY,
+      sha: eligibility.target,
+      base: eligibility.base,
+      tag: eligibility.tag,
+      version: eligibility.version,
+      notesSha256: eligibility.notesSha256,
+    })} -->`;
+  }
   return `<!-- pi-review-gate-release ${JSON.stringify({
     schema: MARKER_SCHEMA,
     repository: REPOSITORY,
@@ -116,7 +160,15 @@ function isOwnedDraft(release, eligibility) {
   const body = typeof release.body === "string" ? release.body : "";
   if (!body.includes(identityMarker(eligibility))) return false;
   const provenance = parseProvenanceFromBody(bodyWithoutNotes(body));
-  if (provenance) {
+  if (provenance && isBranchEligibility(eligibility)) {
+    if (provenance?.schema !== BRANCH_PROVENANCE_SCHEMA) return false;
+    if (provenance?.source?.kind !== BRANCH_SOURCE_KIND) return false;
+    if (provenance?.source?.repository !== REPOSITORY) return false;
+    if (provenance?.source?.sha !== eligibility.target) return false;
+    if (provenance?.source?.base?.sha !== eligibility.base) return false;
+    if (provenance?.source?.notes?.sha256 !== eligibility.notesSha256) return false;
+    if (provenance?.package?.version !== eligibility.version) return false;
+  } else if (provenance) {
     if (provenance?.schema !== PROVENANCE_SCHEMA) return false;
     if (provenance?.source?.repository !== REPOSITORY) return false;
     if (provenance?.source?.sha !== eligibility.target) return false;
@@ -131,6 +183,7 @@ function isOwnedDraft(release, eligibility) {
 // byte-identical to the pre-notes legacy shape, so old-format drafts and
 // published releases keep verifying unchanged.
 function releaseBody(eligibility, provenance, notesBlock) {
+  if (isBranchEligibility(eligibility)) return branchReleaseBody(eligibility, provenance, notesBlock);
   const lines = [
     identityMarker(eligibility),
     "",
@@ -143,6 +196,33 @@ function releaseBody(eligibility, provenance, notesBlock) {
   if (notesBlock !== undefined && notesBlock !== null) {
     lines.push("", notesBlock);
   }
+  if (provenance) {
+    lines.push("", "```json", JSON.stringify(provenance, null, 2), "```");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+// Release-branch body: same layout as the legacy body (marker, headline,
+// identity lines, collapsed notes, provenance fence last), but the identity
+// lines describe the fold truthfully — no baseline distance and no pull
+// request. Notes are mandatory on this path.
+function branchReleaseBody(eligibility, provenance, notesBlock) {
+  if (typeof notesBlock !== "string" || notesBlock === "") {
+    throw new ReleaseError("release branch body requires the collapsed notes derived from the exact folded changelog");
+  }
+  const lines = [
+    identityMarker(eligibility),
+    "",
+    `Prerelease \`${eligibility.tag}\` of \`${PACKAGE_NAME}@${eligibility.version}\`.`,
+    "",
+    `- Source: ${REPOSITORY}@${eligibility.target}`,
+    `- Release fold: main ${eligibility.base} folded on \`${eligibility.branch}\` (release number ${eligibility.n})`,
+    `- Changelog notes digest: ${eligibility.notesSha256}`,
+    `- Main CI: workflow run ${eligibility.mainCiRunId} attempt ${eligibility.mainCiAttempt}`,
+    `- Release workflow: run ${eligibility.runId} attempt ${eligibility.attempt}`,
+    "",
+    notesBlock,
+  ];
   if (provenance) {
     lines.push("", "```json", JSON.stringify(provenance, null, 2), "```");
   }
@@ -182,6 +262,18 @@ async function ensureTag({ api, tag, target }) {
     return { created: false, sha: target };
   }
   throw new ReleaseError(`tag ${tag} creation failed: status ${created.status} body ${JSON.stringify(created.text.slice(0, 300))}`);
+}
+
+// Release-branch tag creation with no owned draft: the tag must be newly
+// created by this run. A conflict means another creator holds the
+// reservation, which is never adopted.
+async function createBranchReservationTag({ api, tag, target }) {
+  const created = await api.createTagRef(`refs/tags/${tag}`, target);
+  if (created.status === 201) return { created: true, sha: target };
+  if (created.status === 422) {
+    throw new ReleaseError(`tag ${tag} was created concurrently by another writer; refusing to adopt an unproven reservation; failing closed`);
+  }
+  throw new ReleaseError(`tag ${tag} creation failed: status ${created.status}`);
 }
 
 function assertTagObject(tagResponse, tag, target) {
@@ -365,7 +457,61 @@ async function syncDraftAssets({ api, release, assets }) {
 // must additionally carry EXACTLY the collapsed changes block derived from
 // the exact source changelog — removing, editing, or duplicating notes on a
 // published release fails closed instead of masquerading as legacy.
+// Release-branch provenance identity. The immutable fold identity, the
+// validated main CI input, and the release workflow run, attempt, and branch
+// must all match the validated plan exactly — including on read-only
+// verification of an already-published release. A historical run claim is
+// never accepted on its own say-so: a release published by another run
+// attempt fails closed for operator review instead of being certified.
+function branchProvenanceProblems({ provenance, eligibility, expectedNotesBlock }) {
+  const problems = [];
+  const source = provenance?.source ?? {};
+  if (provenance?.schema !== BRANCH_PROVENANCE_SCHEMA) problems.push("provenance schema mismatch");
+  if (source.kind !== BRANCH_SOURCE_KIND) problems.push("provenance source kind mismatch");
+  if (source.repository !== REPOSITORY) problems.push("provenance repository mismatch");
+  if (source.sha !== eligibility.target) problems.push("provenance source SHA mismatch");
+  if (source.tree !== eligibility.tree) problems.push("provenance source tree mismatch");
+  if (source.base?.ref !== "refs/heads/main" || source.base?.sha !== eligibility.base) problems.push("provenance main base mismatch");
+  if (source.changelog?.path !== "CHANGELOG.md" || source.changelog?.sha256 !== eligibility.changelogSha256) problems.push("provenance changelog digest mismatch");
+  if (source.notes?.sha256 !== eligibility.notesSha256) problems.push("provenance notes digest mismatch");
+  if (source.notes?.renderedSha256 !== sha256Buffer(Buffer.from(expectedNotesBlock, "utf8"))) problems.push("provenance rendered notes digest mismatch");
+  for (const legacyField of ["baseline", "firstParentDistance", "pullRequest"]) {
+    if (Object.hasOwn(source, legacyField)) problems.push(`provenance carries a legacy ${legacyField} claim`);
+  }
+  if (provenance?.release?.number !== eligibility.n) problems.push("provenance release number mismatch");
+  if (provenance?.release?.tag !== eligibility.tag) problems.push("provenance tag mismatch");
+  if (provenance?.release?.prerelease !== true) problems.push("provenance prerelease flag mismatch");
+  if (provenance?.package?.version !== eligibility.version) problems.push("provenance package version mismatch");
+  const mainCi = provenance?.runs?.mainCi ?? {};
+  if (mainCi.repository !== REPOSITORY || mainCi.workflow !== MAIN_CI_WORKFLOW_PATH || mainCi.event !== "push"
+    || mainCi.id !== eligibility.mainCiRunId || mainCi.attempt !== eligibility.mainCiAttempt) {
+    problems.push("provenance main CI run mismatch");
+  }
+  const run = provenance?.runs?.release ?? {};
+  const wellFormedRun = run.repository === REPOSITORY
+    && run.workflowRef === RELEASE_BRANCH_WORKFLOW_REF
+    && typeof run.id === "string" && canonicalPositiveId(run.id) === run.id
+    && typeof run.attempt === "string" && canonicalPositiveId(run.attempt) === run.attempt;
+  if (!wellFormedRun) {
+    problems.push("provenance release workflow run is malformed");
+  } else if (run.id !== eligibility.runId || run.attempt !== eligibility.attempt) {
+    problems.push("provenance release workflow run differs from this run attempt");
+  }
+  if (source.branch?.ref !== `refs/heads/${eligibility.branch}`) problems.push("provenance release branch mismatch");
+  return problems;
+}
+
+// Count (names are not echoed) of assets outside the exact six-name contract.
+function unexpectedBranchAssets(assets, tarballFilename, n) {
+  const allowed = new Set(expectedAssetNames(tarballFilename, n));
+  return (assets ?? []).filter((asset) => !allowed.has(asset?.name)).length;
+}
+
 async function verifyPublishedRelease({ api, release, eligibility, tarballFilename, expectedNotesBlock, legacyVerifyOnly = false, env = process.env, scratch, androidRun, draft = false }) {
+  const branchMode = isBranchEligibility(eligibility);
+  if (branchMode && (legacyVerifyOnly || typeof expectedNotesBlock !== "string" || expectedNotesBlock === "")) {
+    throw new ReleaseError("release branch verification requires the six-asset contract and the exact collapsed notes; failing closed");
+  }
   const problems = [];
   if (release.draft !== draft) problems.push(draft ? "release is not a draft" : "release is not published");
   if (release.prerelease !== true) problems.push("release is not marked prerelease");
@@ -389,6 +535,12 @@ async function verifyPublishedRelease({ api, release, eligibility, tarballFilena
     if (!names.has(expected)) problems.push(`published asset missing: ${expected}`);
     if (matches.length > 1) problems.push(`duplicate asset: ${expected}`);
   }
+  // Release-branch releases carry exactly the six-asset contract: any other
+  // asset would be published (or certified) without ever being verified.
+  if (branchMode) {
+    const unexpected = unexpectedBranchAssets(assets, tarballFilename, eligibility.n);
+    if (unexpected > 0) problems.push(`${unexpected} unexpected asset(s) outside the six-asset contract`);
+  }
   if (problems.length > 0) {
     throw new ReleaseError(`published release verification failed:\n  - ${problems.join("\n  - ")}`);
   }
@@ -398,13 +550,17 @@ async function verifyPublishedRelease({ api, release, eligibility, tarballFilena
   const provenance = JSON.parse(provenanceAsset.buffer.toString("utf8"));
   const source = provenance?.source ?? {};
   const identityProblems = [];
-  if (provenance?.schema !== PROVENANCE_SCHEMA) identityProblems.push("provenance schema mismatch");
-  if (source.repository !== REPOSITORY) identityProblems.push("provenance repository mismatch");
-  if (source.sha !== eligibility.target) identityProblems.push("provenance source SHA mismatch");
-  if (source.baseline !== eligibility.baseline) identityProblems.push("provenance baseline mismatch");
-  if (source.firstParentDistance !== eligibility.n) identityProblems.push("provenance first-parent distance mismatch");
-  if (provenance?.package?.version !== eligibility.version) identityProblems.push("provenance package version mismatch");
-  if (provenance?.release?.tag !== eligibility.tag) identityProblems.push("provenance tag mismatch");
+  if (branchMode) {
+    identityProblems.push(...branchProvenanceProblems({ provenance, eligibility, expectedNotesBlock }));
+  } else {
+    if (provenance?.schema !== PROVENANCE_SCHEMA) identityProblems.push("provenance schema mismatch");
+    if (source.repository !== REPOSITORY) identityProblems.push("provenance repository mismatch");
+    if (source.sha !== eligibility.target) identityProblems.push("provenance source SHA mismatch");
+    if (source.baseline !== eligibility.baseline) identityProblems.push("provenance baseline mismatch");
+    if (source.firstParentDistance !== eligibility.n) identityProblems.push("provenance first-parent distance mismatch");
+    if (provenance?.package?.version !== eligibility.version) identityProblems.push("provenance package version mismatch");
+    if (provenance?.release?.tag !== eligibility.tag) identityProblems.push("provenance tag mismatch");
+  }
   if (identityProblems.length > 0) {
     throw new ReleaseError(`published provenance identity verification failed:\n  - ${identityProblems.join("\n  - ")}`);
   }
@@ -460,12 +616,57 @@ async function verifyPublishedRelease({ api, release, eligibility, tarballFilena
 // Artifact build (staging, packing, verification, provenance)
 // ---------------------------------------------------------------------------
 
+// Provenance for either source mode. Release-branch eligibility must carry the
+// rendered notes digest computed by the publisher from the exact folded
+// changelog before any build (see deriveBranchReleaseNotes).
+function releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256, tarballSize }) {
+  if (isBranchEligibility(eligibility)) {
+    if (!/^[0-9a-f]{64}$/.test(eligibility.notesBlockSha256 ?? "")) {
+      throw new ReleaseError("release branch provenance requires the rendered notes digest; failing closed");
+    }
+    return buildBranchProvenance({
+      repository: REPOSITORY,
+      target: eligibility.target,
+      tree: eligibility.tree,
+      base: eligibility.base,
+      branch: eligibility.branch,
+      n: eligibility.n,
+      tag: eligibility.tag,
+      version: eligibility.version,
+      changelogSha256: eligibility.changelogSha256,
+      notesSha256: eligibility.notesSha256,
+      notesBlockSha256: eligibility.notesBlockSha256,
+      mainCiRunId: eligibility.mainCiRunId,
+      mainCiAttempt: eligibility.mainCiAttempt,
+      releaseRunId: eligibility.runId,
+      releaseAttempt: eligibility.attempt,
+      releaseWorkflowRef: RELEASE_BRANCH_WORKFLOW_REF,
+      tarballFilename,
+      tarballSha256,
+      tarballSize,
+    });
+  }
+  return buildProvenance({
+    repository: REPOSITORY,
+    target: eligibility.target,
+    baseline: eligibility.baseline,
+    n: eligibility.n,
+    tag: eligibility.tag,
+    version: eligibility.version,
+    prNumber: eligibility.prNumber,
+    prMergeCommitSha: eligibility.prMergeCommitSha,
+    tarballFilename,
+    tarballSha256,
+    tarballSize,
+  });
+}
+
 // Derive the full asset set from the exact validated source checkout inside
 // scratch. The live dist is never touched and no version bump is committed.
 async function buildReleaseArtifacts({ eligibility, projectRoot, scratch }) {
   const version = eligibility.version;
   const tarballFilename = tarballFilenameFor(version);
-  const stage = stagePackage({ projectRoot, stageRoot: scratch, version });
+  const stage = stagePackage({ projectRoot, stageRoot: scratch, version, exactCheckout: isBranchEligibility(eligibility) });
   const tarballPath = packStage({ stage, packDestination: scratch });
   const tarballBuffer = fs.readFileSync(tarballPath);
   if (path.basename(tarballPath) !== tarballFilename) {
@@ -485,19 +686,7 @@ async function buildReleaseArtifacts({ eligibility, projectRoot, scratch }) {
     version,
   });
   const tarballSha256 = sha256Buffer(tarballBuffer);
-  const provenance = buildProvenance({
-    repository: REPOSITORY,
-    target: eligibility.target,
-    baseline: eligibility.baseline,
-    n: eligibility.n,
-    tag: eligibility.tag,
-    version,
-    prNumber: eligibility.prNumber,
-    prMergeCommitSha: eligibility.prMergeCommitSha,
-    tarballFilename,
-    tarballSha256,
-    tarballSize: tarballBuffer.length,
-  });
+  const provenance = releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256, tarballSize: tarballBuffer.length });
   const sumsText = buildSha256Sums([{ sha256: tarballSha256, filename: tarballFilename }]);
   const provenanceBuffer = Buffer.from(`${JSON.stringify(provenance, null, 2)}\n`, "utf8");
   return {
@@ -615,6 +804,30 @@ function deriveReleaseNotes({ projectRoot, repoRoot, eligibility, policyAnchor }
   return { notesBlock: derived.notesBlock };
 }
 
+// Release-branch notes: derived with the established collapsed-notes renderer
+// from the EXACT CHANGELOG.md blob of the fold commit (never the working tree),
+// whose digest must equal the one eligibility bound. Notes are mandatory; the
+// rendered block keeps the existing body policy (trimmed section content,
+// `<` escaped) and its digest is recorded separately from the fold verifier's
+// canonical notes digest.
+function deriveBranchReleaseNotes({ repoRoot, eligibility }) {
+  const bytes = readCommitChangelog({ repoRoot, target: eligibility.target });
+  if (sha256Buffer(bytes) !== eligibility.changelogSha256) {
+    throw new ReleaseError("folded changelog bytes changed after eligibility; failing closed");
+  }
+  const text = bytes.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(bytes)) {
+    throw new ReleaseError("folded changelog is not valid UTF-8; failing closed");
+  }
+  let derived;
+  try {
+    derived = changelog.deriveReleaseNotes({ text, n: eligibility.n, tag: eligibility.tag });
+  } catch (error) {
+    throw new ReleaseError(`release notes derivation failed for ${changelog.devVersionFor(eligibility.n)}: ${String((error && error.message) || error).slice(0, 300)}`);
+  }
+  return { notesBlock: derived.notesBlock, notesBlockSha256: sha256Buffer(Buffer.from(derived.notesBlock, "utf8")) };
+}
+
 // ---------------------------------------------------------------------------
 // Transport phase boundary
 // ---------------------------------------------------------------------------
@@ -642,13 +855,27 @@ async function awaitTransportPhaseBoundary() {
 // Orchestration
 // ---------------------------------------------------------------------------
 
-async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildArtifacts, baseline, policyAnchor, legacyVerifyOnly = false, inspectOnly = false, androidRun }) {
+async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildArtifacts, baseline, policyAnchor, legacyVerifyOnly = false, inspectOnly = false, androidRun, verifyFold }) {
   const anchor = policyAnchor ?? POLICY_ADOPTION_ANCHOR;
   const contract = legacyVerifyOnly ? "node-only/1" : PRODUCER_CONTRACT;
   const context = assertReleaseEventContext(env);
-  const eligibility = await resolveEligibility({ env, fetchImpl, repoRoot: projectRoot, baseline });
+  const branchMode = isReleaseBranchContext(context);
+  if (branchMode && legacyVerifyOnly) {
+    throw new ReleaseError("the legacy Node-only verify contract does not apply to a release branch plan; failing closed");
+  }
+  // The release-branch workflow passes only RELEASE_BRANCH_PLAN; the legacy
+  // push plan outcome is never an input there, so its presence fails closed.
+  if (branchMode && env.RELEASE_PLAN_OUTCOME !== undefined && env.RELEASE_PLAN_OUTCOME !== "") {
+    throw new ReleaseError("RELEASE_PLAN_OUTCOME is not accepted on the release branch path; failing closed");
+  }
+  let eligibility = branchMode
+    ? await resolveBranchEligibility({ env, fetchImpl, repoRoot: projectRoot, verifyFold })
+    : await resolveEligibility({ env, fetchImpl, repoRoot: projectRoot, baseline });
   if (eligibility.target !== context.target) {
     throw new ReleaseError("eligibility target drifted from the event context; failing closed");
+  }
+  if (branchMode && (eligibility.base !== context.base || eligibility.n !== context.n || eligibility.branch !== context.branch)) {
+    throw new ReleaseError("release branch eligibility drifted from the plan; failing closed");
   }
   // The checkout must literally be the event SHA: never a floating main.
   const head = git(["rev-parse", "HEAD"], { repoRoot: projectRoot });
@@ -659,8 +886,15 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
   // Per-build notes are derived from the exact source checkout BEFORE any
   // remote write: a stale, missing, duplicate, or empty candidate fails
   // closed here, and the same block is what retries must find published.
-  const { notesBlock } = deriveReleaseNotes({ projectRoot, repoRoot: projectRoot, eligibility, policyAnchor: anchor });
-  const api = createApi({ fetchImpl, token: env.GITHUB_TOKEN, repository: REPOSITORY });
+  let notesBlock;
+  if (branchMode) {
+    const derived = deriveBranchReleaseNotes({ repoRoot: projectRoot, eligibility });
+    notesBlock = derived.notesBlock;
+    eligibility = Object.freeze({ ...eligibility, notesBlockSha256: derived.notesBlockSha256 });
+  } else {
+    ({ notesBlock } = deriveReleaseNotes({ projectRoot, repoRoot: projectRoot, eligibility, policyAnchor: anchor }));
+  }
+  const api = createApi({ fetchImpl, token: env.GITHUB_TOKEN, repository: REPOSITORY, exactTagRefs: branchMode });
 
   // Discover before ANY write: even a missing tag on a published retry must
   // fail read-only, never be recreated. Legacy mode can only verify, not produce.
@@ -683,7 +917,9 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
   if (!legacyVerifyOnly) android.version(eligibility.n);
   if (inspectOnly) {
     if (existing?.draft === false) await assertTagRefMatches({ api, tag: eligibility.tag, target: eligibility.target });
-    return { outcome: existing?.draft === false ? "verify-published" : "build-draft", contract, n: eligibility.n, version: eligibility.version, tag: eligibility.tag, target: eligibility.target };
+    const inspected = { outcome: existing?.draft === false ? "verify-published" : "build-draft", contract, n: eligibility.n, version: eligibility.version, tag: eligibility.tag, target: eligibility.target };
+    if (branchMode) Object.assign(inspected, { base: eligibility.base, branch: eligibility.branch });
+    return inspected;
   }
   const verifyOptions = { legacyVerifyOnly, env, scratch: scratchRoot, androidRun };
 
@@ -707,8 +943,39 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
     };
   }
 
-  const tag = await ensureTag({ api, tag: eligibility.tag, target: eligibility.target });
-  if (!existing) {
+  // Release-branch reservations: ownership is proven before the FIRST write.
+  // An existing draft must carry this exact fold's ownership marker before
+  // its tag may be created or adopted; with no release at all, a pre-existing
+  // bare `b<N>` tag — even at the exact fold SHA — is a reservation this run
+  // cannot prove it owns, so it fails closed, as does losing a tag-creation
+  // race. Only an owned draft (equivalent ownership) adopts an existing tag.
+  if (branchMode) {
+    if (existing && !isOwnedDraft(existing, eligibility)) {
+      throw new ReleaseError(
+        `existing draft for tag ${eligibility.tag} is not owned by this builder (identity mismatch); refusing to touch it or its tag`,
+      );
+    }
+    if (existing && unexpectedBranchAssets(existing.assets, tarballFilename, eligibility.n) > 0) {
+      throw new ReleaseError("owned draft carries asset(s) outside the six-asset contract; refusing to sync or publish; operator review required; failing closed");
+    }
+    if (!existing) {
+      const orphan = await findOrphanedOwnedDraft({ api, eligibility });
+      if (orphan) {
+        throw new ReleaseError(
+          `an owned draft carrying the exact ${eligibility.tag} identity marker exists (release id ${orphan.id}) but its API tag_name is ${JSON.stringify(orphan.tag_name)} (detached draft identity); refusing to create a duplicate draft; operator recovery required; failing closed`,
+        );
+      }
+      if (await api.getTag(`refs/tags/${eligibility.tag}`)) {
+        throw new ReleaseError(
+          `tag ${eligibility.tag} already exists without an owned draft for this exact fold; refusing to adopt an unproven reservation; operator recovery required; failing closed`,
+        );
+      }
+    }
+  }
+  const tag = branchMode && !existing
+    ? await createBranchReservationTag({ api, tag: eligibility.tag, target: eligibility.target })
+    : await ensureTag({ api, tag: eligibility.tag, target: eligibility.target });
+  if (!existing && !branchMode) {
     // No readable release for this tag. Before creating anything, refuse to
     // duplicate an orphaned owned draft: a draft carrying the exact identity
     // marker but detached from its tag (e.g. GitHub `untagged-…` tag_name)
@@ -763,6 +1030,9 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
       projectRoot,
       scratch,
     });
+    if (branchMode && build?.provenance?.schema !== BRANCH_PROVENANCE_SCHEMA) {
+      throw new ReleaseError("release branch artifacts must carry the release branch provenance schema; failing closed before any write");
+    }
     // Android assets are built/signed in separate jobs, never here. Missing
     // inputs are fatal; neither injected Node builders nor retries can omit them.
     if (!/^[a-f0-9]{64}$/.test(env.EXPECTED_SIGNED_SHA256 ?? "") || !/^[a-f0-9]{64}$/.test(env.EXPECTED_SIGNED_METADATA_SHA256 ?? "")) {
@@ -773,7 +1043,7 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
     // The synchronous artifact and APK work above is done; process pending
     // transport events before the first request that follows it.
     await awaitTransportPhaseBoundary();
-    await api.updateRelease(release.id, {
+    const identityWrite = await api.updateRelease(release.id, {
       // Re-assert the bound tag and source on EVERY draft mutation: a live
       // API probe (issue #13) confirmed that a draft PATCH omitting tag_name
       // detaches the stored tag (the draft is re-stored under a synthetic
@@ -786,10 +1056,19 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
       prerelease: true,
       body: releaseBody(eligibility, build.provenance, notesBlock),
     }, RELEASE_TRANSPORT_OPERATIONS.updateDraftIdentity);
+    // Release-branch path: an unacknowledged identity write (403, 5xx, ...)
+    // stops the run before any asset mutation; a readable old draft does not
+    // prove the write happened. The ownership reread below still applies.
+    if (branchMode && identityWrite?.status !== 200) {
+      throw new ReleaseError(`draft identity update failed: status ${identityWrite?.status}; failing closed before any asset mutation`);
+    }
     const refreshed = await api.getRelease(release.id);
     if (!refreshed) throw new ReleaseError("draft release became unreadable after identity write");
     if (!isOwnedDraft(refreshed, eligibility)) {
       throw new ReleaseError("draft release lost its owned identity before publication; failing closed");
+    }
+    if (branchMode && unexpectedBranchAssets(refreshed.assets, build.tarballFilename, eligibility.n) > 0) {
+      throw new ReleaseError("owned draft carries asset(s) outside the six-asset contract; refusing to sync or publish; operator review required; failing closed");
     }
     const sync = await syncDraftAssets({ api, release: refreshed, assets: build.assets });
     // Download and verify the entire six-asset contract while still a draft.
@@ -797,9 +1076,16 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
     const completeDraft = await api.getRelease(release.id);
     if (!isOwnedDraft(completeDraft, eligibility)) throw new ReleaseError("draft identity changed during asset sync");
     await verifyPublishedRelease({ api, release: completeDraft, eligibility, tarballFilename, expectedNotesBlock: notesBlock, ...verifyOptions, scratch, draft: true });
+    // Release-branch path: the remote release branch must still be exactly
+    // the fold commit before publication (read-only lookup). It runs BEFORE
+    // the tag check so no other request separates the tag check from the
+    // publish PATCH: GitHub binds a release to an existing tag, not to
+    // target_commitish, so a tag moved during this lookup is caught while the
+    // release is still a draft.
+    if (branchMode) await assertRemoteReleaseBranch({ api, branch: eligibility.branch, target: eligibility.target });
     // Publication boundary: re-verify the tag ref still points at the exact
     // target immediately before the publish PATCH, and re-assert the bound
-    // tag/source in the publish payload itself.
+    // tag/source in the publish payload itself. Keep this as the last read.
     await assertTagRefMatches({ api, tag: eligibility.tag, target: eligibility.target });
     await api.updateRelease(release.id, {
       tag_name: eligibility.tag,
@@ -840,7 +1126,12 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
 }
 
 module.exports = {
+  BRANCH_MARKER_SCHEMA,
   PRODUCER_CONTRACT,
+  branchProvenanceProblems,
+  branchReleaseBody,
+  deriveBranchReleaseNotes,
+  releaseProvenanceFor,
   assertTagRefMatches,
   awaitTransportPhaseBoundary,
   bodyWithoutNotes,
@@ -883,7 +1174,7 @@ if (require.main === module) {
     .then((summary) => {
       const output = process.env.GITHUB_OUTPUT;
       if (output) {
-        fs.appendFileSync(output, `tag=${summary.tag}\nversion=${summary.version ?? ""}\ntarget=${summary.target}\noutcome=${summary.outcome}\nn=${summary.n ?? ""}\ncontract=${summary.contract ?? PRODUCER_CONTRACT}\n`);
+        fs.appendFileSync(output, `tag=${summary.tag}\nversion=${summary.version ?? ""}\ntarget=${summary.target}\noutcome=${summary.outcome}\nn=${summary.n ?? ""}\ncontract=${summary.contract ?? PRODUCER_CONTRACT}\n${summary.base ? `base=${summary.base}\nbranch=${summary.branch}\n` : ""}`);
       }
       process.stdout.write(`release ${summary.outcome}: ${summary.tag} (${summary.version}) from ${summary.target}\n`);
     })

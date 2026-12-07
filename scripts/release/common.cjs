@@ -27,6 +27,16 @@ const TAG_PREFIX = "b";
 const MAIN_REF = "refs/heads/main";
 const HEX40 = /^[0-9a-f]{40}$/;
 const API_VERSION = "2022-11-28";
+// Shared bounded release-inventory contract: every caller that must reason
+// about the FULL release listing (preflight number allocation, the
+// publisher's draft-aware find-by-tag fallback, and its orphaned owned-draft
+// check) walks the same finite bound of at most RELEASE_INVENTORY_MAX_PAGES
+// pages of RELEASE_INVENTORY_PER_PAGE records. A listing still full at that
+// cap is treated as possibly truncated and fails closed; no caller ever
+// selects a leading pagination subset as if it were the whole inventory.
+const RELEASE_INVENTORY_PER_PAGE = 100;
+const RELEASE_INVENTORY_MAX_PAGES = 20;
+const RELEASE_INVENTORY_BOUNDS = Object.freeze({ perPage: RELEASE_INVENTORY_PER_PAGE, maxPages: RELEASE_INVENTORY_MAX_PAGES });
 
 // Fail-closed error type: every eligibility, integrity, or identity violation
 // is reported through this class so callers can distinguish rejection from bugs.
@@ -42,7 +52,21 @@ class ReleaseError extends Error {
 // caller's original event context (GitHub docs: `github.event`, `github.sha`,
 // and the derived env vars come from the triggering event), so re-validating
 // the env here independently enforces push/main/repo and pins the target SHA.
+//
+// A second, separately scoped mode exists for the exact release-branch path:
+// a `schedule` or `workflow_dispatch` run on main whose controller folded the
+// release fragments into one commit on a dedicated `release/b<N>-<run>-<attempt>`
+// branch. That mode is selected only by a complete RELEASE_BRANCH_PLAN (see
+// parseReleaseBranchPlan) and returns a context with `mode: "branch"` that
+// distinguishes the event base (`github.sha`, the tested main commit) from the
+// release target (the fold commit). The legacy push context is returned
+// byte-for-byte unchanged and never accepts a plan.
 function assertReleaseEventContext(env) {
+  const rawPlan = env.RELEASE_BRANCH_PLAN;
+  const hasPlan = rawPlan !== undefined && rawPlan !== "";
+  // Only a present plan selects the branch path; a plan-less schedule or
+  // dispatch run is rejected by the unchanged push-only checks below.
+  if (hasPlan) return assertReleaseBranchContext(env, rawPlan);
   const problems = [];
   if (env.GITHUB_EVENT_NAME !== "push") {
     problems.push(`GITHUB_EVENT_NAME must be "push", got ${JSON.stringify(env.GITHUB_EVENT_NAME ?? null)}`);
@@ -65,6 +89,173 @@ function assertReleaseEventContext(env) {
   return { target: env.GITHUB_SHA, repository: REPOSITORY, ref: MAIN_REF };
 }
 
+// ---------------------------------------------------------------------------
+// Exact release-branch plan
+//
+// The release coordinator emits one complete plan per workflow run attempt.
+// Every field is required, no other field is accepted, and every value is
+// re-validated against the live run environment here: the plan base must be
+// the event SHA, the run identity must be this run attempt, and the branch name
+// is a pure function of N and that run identity. Diagnostics name the
+// offending fields only; plan values and the raw plan text are never echoed.
+// The release number N is the number the controller folded into the exact
+// changelog; it is NOT a first-parent distance and is never reported as one.
+// ---------------------------------------------------------------------------
+const RELEASE_BRANCH_PLAN_SCHEMA = "pi-review-gate-release-branch-plan/1";
+const RELEASE_BRANCH_EVENTS = Object.freeze(["schedule", "workflow_dispatch"]);
+// The only workflow allowed to run the exact release-branch path: the release
+// controller workflow file on main of the scoped repository.
+const RELEASE_BRANCH_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/release.yml@${MAIN_REF}`;
+const RELEASE_BRANCH_PLAN_KEYS = Object.freeze([
+  "schema", "base", "target", "n", "branch", "runId", "attempt", "notesSha256", "mainCiRunId", "mainCiAttempt",
+]);
+const MAX_RELEASE_BRANCH_PLAN_BYTES = 4096;
+// Same upper bound as the Android versionCode range the six-asset contract uses.
+const MAX_RELEASE_NUMBER = 2100000000;
+const HEX64 = /^[0-9a-f]{64}$/;
+const POSITIVE_DECIMAL = /^[1-9][0-9]{0,15}$/;
+
+// A run/attempt identifier as a canonical positive decimal string. Accepts a
+// positive safe integer or its exact canonical decimal string; anything else
+// (leading zeros, signs, whitespace, fractions, overflow) is rejected.
+function canonicalPositiveId(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? String(value) : null;
+  }
+  if (typeof value === "string" && POSITIVE_DECIMAL.test(value) && Number.isSafeInteger(Number(value))) {
+    return value;
+  }
+  return null;
+}
+
+function releaseBranchName(n, runId, attempt) {
+  return `release/b${n}-${runId}-${attempt}`;
+}
+
+function parseReleaseBranchPlan(text) {
+  if (typeof text !== "string" || text.length === 0) {
+    throw new ReleaseError("RELEASE_BRANCH_PLAN is missing or not a string");
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_RELEASE_BRANCH_PLAN_BYTES) {
+    throw new ReleaseError(`RELEASE_BRANCH_PLAN exceeds ${MAX_RELEASE_BRANCH_PLAN_BYTES} bytes`);
+  }
+  let plan;
+  try {
+    plan = JSON.parse(text);
+  } catch {
+    throw new ReleaseError("RELEASE_BRANCH_PLAN is not valid JSON");
+  }
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+    throw new ReleaseError("RELEASE_BRANCH_PLAN must be a JSON object");
+  }
+  const problems = [];
+  const keys = Object.keys(plan);
+  const unknown = keys.filter((key) => !RELEASE_BRANCH_PLAN_KEYS.includes(key));
+  const missing = RELEASE_BRANCH_PLAN_KEYS.filter((key) => !Object.hasOwn(plan, key));
+  if (unknown.length > 0) problems.push(`unknown field(s) ${unknown.length > 8 ? `(${unknown.length})` : unknown.map((key) => JSON.stringify(key.slice(0, 40))).join(", ")}`);
+  if (missing.length > 0) problems.push(`missing field(s) ${missing.join(", ")}`);
+  if (plan.schema !== RELEASE_BRANCH_PLAN_SCHEMA) problems.push(`schema must be "${RELEASE_BRANCH_PLAN_SCHEMA}"`);
+  if (!isHexSha(plan.base)) problems.push("base must be a 40-hex commit SHA");
+  if (!isHexSha(plan.target)) problems.push("target must be a 40-hex commit SHA");
+  if (isHexSha(plan.base) && plan.base === plan.target) problems.push("target must differ from base (the fold is its own commit)");
+  const nId = canonicalPositiveId(plan.n);
+  const n = nId === null ? null : Number(nId);
+  if (n === null || n > MAX_RELEASE_NUMBER) problems.push(`n must be an integer in 1..${MAX_RELEASE_NUMBER}`);
+  const runId = canonicalPositiveId(plan.runId);
+  const attempt = canonicalPositiveId(plan.attempt);
+  const mainCiRunId = canonicalPositiveId(plan.mainCiRunId);
+  const mainCiAttempt = canonicalPositiveId(plan.mainCiAttempt);
+  if (runId === null) problems.push("runId must be a positive integer");
+  if (attempt === null) problems.push("attempt must be a positive integer");
+  if (mainCiRunId === null) problems.push("mainCiRunId must be a positive integer");
+  if (mainCiAttempt === null) problems.push("mainCiAttempt must be a positive integer");
+  if (typeof plan.notesSha256 !== "string" || !HEX64.test(plan.notesSha256)) problems.push("notesSha256 must be a 64-hex SHA-256 digest");
+  if (n !== null && n <= MAX_RELEASE_NUMBER && runId !== null && attempt !== null) {
+    if (plan.branch !== releaseBranchName(n, runId, attempt)) problems.push("branch must be exactly release/b<n>-<runId>-<attempt>");
+  } else if (typeof plan.branch !== "string") {
+    problems.push("branch must be a string");
+  }
+  if (problems.length > 0) {
+    throw new ReleaseError(`RELEASE_BRANCH_PLAN rejected: ${problems.join("; ")}`);
+  }
+  return Object.freeze({
+    schema: RELEASE_BRANCH_PLAN_SCHEMA,
+    base: plan.base,
+    target: plan.target,
+    n,
+    branch: plan.branch,
+    runId,
+    attempt,
+    notesSha256: plan.notesSha256,
+    mainCiRunId,
+    mainCiAttempt,
+  });
+}
+
+function assertReleaseBranchContext(env, planText) {
+  const problems = [];
+  if (!RELEASE_BRANCH_EVENTS.includes(env.GITHUB_EVENT_NAME)) {
+    problems.push(`a release branch plan is only accepted for ${RELEASE_BRANCH_EVENTS.map((name) => `"${name}"`).join(" or ")} events, got ${JSON.stringify(env.GITHUB_EVENT_NAME ?? null)}`);
+  }
+  if (env.GITHUB_REF !== MAIN_REF) {
+    problems.push(`GITHUB_REF must be "${MAIN_REF}", got ${JSON.stringify(env.GITHUB_REF ?? null)}`);
+  }
+  if (env.GITHUB_REF_TYPE !== "branch") {
+    problems.push(`GITHUB_REF_TYPE must be "branch", got ${JSON.stringify(env.GITHUB_REF_TYPE ?? null)}`);
+  }
+  if (env.GITHUB_REPOSITORY !== REPOSITORY) {
+    problems.push(`GITHUB_REPOSITORY must be "${REPOSITORY}", got ${JSON.stringify(env.GITHUB_REPOSITORY ?? null)}`);
+  }
+  if (!HEX40.test(env.GITHUB_SHA ?? "")) {
+    problems.push(`GITHUB_SHA must be a 40-hex commit SHA, got ${JSON.stringify(env.GITHUB_SHA ?? null)}`);
+  }
+  if (env.GITHUB_WORKFLOW_REF !== RELEASE_BRANCH_WORKFLOW_REF) {
+    problems.push(`GITHUB_WORKFLOW_REF must be "${RELEASE_BRANCH_WORKFLOW_REF}"`);
+  }
+  const runId = typeof env.GITHUB_RUN_ID === "string" ? canonicalPositiveId(env.GITHUB_RUN_ID) : null;
+  const attempt = typeof env.GITHUB_RUN_ATTEMPT === "string" ? canonicalPositiveId(env.GITHUB_RUN_ATTEMPT) : null;
+  if (runId === null) problems.push("GITHUB_RUN_ID must be a positive integer");
+  if (attempt === null) problems.push("GITHUB_RUN_ATTEMPT must be a positive integer");
+  let plan = null;
+  if (planText === undefined) {
+    problems.push("RELEASE_BRANCH_PLAN is required for the exact release-branch path");
+  } else {
+    try {
+      plan = parseReleaseBranchPlan(planText);
+    } catch (error) {
+      problems.push(error instanceof ReleaseError ? error.message : "RELEASE_BRANCH_PLAN rejected");
+    }
+  }
+  if (plan) {
+    if (HEX40.test(env.GITHUB_SHA ?? "") && plan.base !== env.GITHUB_SHA) problems.push("plan base must equal GITHUB_SHA");
+    if (runId !== null && plan.runId !== runId) problems.push("plan runId must equal GITHUB_RUN_ID");
+    if (attempt !== null && plan.attempt !== attempt) problems.push("plan attempt must equal GITHUB_RUN_ATTEMPT");
+  }
+  if (problems.length > 0) {
+    throw new ReleaseError(`release branch context rejected: ${problems.join("; ")}`);
+  }
+  return Object.freeze({
+    mode: "branch",
+    event: env.GITHUB_EVENT_NAME,
+    repository: REPOSITORY,
+    ref: MAIN_REF,
+    workflowRef: RELEASE_BRANCH_WORKFLOW_REF,
+    base: plan.base,
+    target: plan.target,
+    n: plan.n,
+    branch: plan.branch,
+    runId: plan.runId,
+    attempt: plan.attempt,
+    notesSha256: plan.notesSha256,
+    mainCiRunId: plan.mainCiRunId,
+    mainCiAttempt: plan.mainCiAttempt,
+  });
+}
+
+function isReleaseBranchContext(context) {
+  return Boolean(context && context.mode === "branch");
+}
+
 function sha256Buffer(buffer) {
   return crypto.createHash("sha256").update(buffer).digest("hex");
 }
@@ -80,6 +271,14 @@ function git(args, options = {}) {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   }).trim();
+}
+
+// Exact object bytes (no trimming) for digest-bound reads such as a blob at a
+// pinned commit. Same argv-only invocation as git().
+function gitBuffer(args, options = {}) {
+  return execFileSync("git", ["-C", options.repoRoot, ...args], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
 }
 
 function describeApiError(response, bodyText) {
@@ -136,6 +335,12 @@ const RELEASE_TRANSPORT_OPERATIONS = Object.freeze({
   uploadAsset: "upload-asset",
   downloadAsset: "download-asset",
   deleteAsset: "delete-asset",
+  // Read-only lookups of the exact release-branch path.
+  getBranchRef: "get-branch-ref",
+  getWorkflowRunAttempt: "get-workflow-run-attempt",
+  // Post-publication changelog backport pull request.
+  listBranchPullRequests: "list-branch-pull-requests",
+  createPullRequest: "create-pull-request",
 });
 const RELEASE_TRANSPORT_BOUNDARIES = Object.freeze({
   request: "request",
@@ -308,7 +513,11 @@ function describeReleaseTransport(error) {
 // payload, and GET requests never set `init.body` at all (Node's native fetch
 // rejects a GET with any body). Binary responses (asset download) are read via
 // arrayBuffer; JSON responses via text.
-function createApi({ fetchImpl, token, repository }) {
+// `exactTagRefs` (release-branch path only; legacy behavior is unchanged):
+// a successful tag read must name exactly the requested ref as a lightweight
+// commit ref, and a successful create must return the requested ref at the
+// requested SHA. Anything else is not proof of the exact `b<N>` tag.
+function createApi({ fetchImpl, token, repository, exactTagRefs = false }) {
   if (!token) throw new ReleaseError("GITHUB_TOKEN is required for release API calls");
   if (!/^[^\r\n]+$/.test(token)) throw new ReleaseError("GITHUB_TOKEN contains control characters");
   const root = `https://api.github.com/repos/${repository}`;
@@ -394,16 +603,36 @@ function createApi({ fetchImpl, token, repository }) {
     return `${base}${separator}name=${encodeURIComponent(name)}`;
   }
 
+  function assertExactTagRef(record, ref) {
+    if (!record || typeof record !== "object" || record.ref !== ref || record.object?.type !== "commit" || !isHexSha(record.object?.sha)) {
+      throw new ReleaseError("GitHub API did not return the requested lightweight tag ref; failing closed");
+    }
+  }
+
   return {
     async getTag(ref) {
       // GET /git/ref/{ref} expects the ref WITHOUT the refs/ prefix
       // (e.g. tags/b1); the create-ref JSON body keeps the full refs/tags form.
       const bareRef = ref.startsWith("refs/") ? ref.slice("refs/".length) : ref;
       const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.getTag, "GET", `/git/ref/${encodeURIComponent(bareRef)}`);
-      return result.status === 200 ? result.json : null;
+      // Only an explicit 404 proves absence. Any other non-200 (403, 5xx,
+      // rate limiting, an unparseable body) is ambiguous and fails closed: it
+      // must never be read as "no tag" and allow creation or publication to
+      // advance.
+      if (result.status === 404) return null;
+      if (result.status !== 200 || !result.json || typeof result.json !== "object" || Array.isArray(result.json)) {
+        throw new ReleaseError(`GitHub API get tag ref failed: status ${result.status}`);
+      }
+      if (exactTagRefs) assertExactTagRef(result.json, `refs/${bareRef}`);
+      return result.json;
     },
     async createTagRef(ref, sha) {
-      return jsonRequest(RELEASE_TRANSPORT_OPERATIONS.createTagRef, "POST", "/git/refs", { ref, sha });
+      const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.createTagRef, "POST", "/git/refs", { ref, sha });
+      if (exactTagRefs && result.status === 201) {
+        assertExactTagRef(result.json, ref);
+        if (result.json.object.sha !== sha) throw new ReleaseError("created tag does not point at the exact target; failing closed");
+      }
+      return result;
     },
     // GET /releases/tags/{tag} returns only PUBLISHED releases; unpublished
     // drafts are 404 here and must be located via listReleases instead.
@@ -416,13 +645,14 @@ function createApi({ fetchImpl, token, repository }) {
       return result.json;
     },
     // Authenticated release listing, which (unlike the tag endpoint) includes
-    // draft releases. Bounded pagination: at most maxPages pages of perPage.
+    // draft releases. Bounded pagination: at most maxPages pages of perPage
+    // (defaulting to the shared release-inventory contract above).
     // A short (partial) page proves the listing is complete. Exhausting the
     // cap with a still-full final page means the listing may be truncated, so
     // it cannot certify the absence of any release (for example an orphaned
     // owned draft); the walk then fails closed with a bounded, body-free
     // error instead of returning a partial result or issuing more requests.
-    async listReleases({ perPage = 100, maxPages = 5 } = {}) {
+    async listReleases({ perPage = RELEASE_INVENTORY_PER_PAGE, maxPages = RELEASE_INVENTORY_MAX_PAGES } = {}) {
       const releases = [];
       let complete = false;
       for (let page = 1; page <= maxPages; page += 1) {
@@ -506,6 +736,54 @@ function createApi({ fetchImpl, token, repository }) {
       });
       return { buffer: result.bytes, status: result.status };
     },
+    // Read-only exact branch ref lookup (GET /git/ref/heads/{branch}). The
+    // singular endpoint matches the exact ref only; 404 resolves to null and
+    // any other non-200 status fails closed.
+    async getBranchRef(branch) {
+      if (typeof branch !== "string" || branch === "" || branch.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) {
+        throw new ReleaseError("branch ref lookup requires a well-formed branch name");
+      }
+      const encoded = branch.split("/").map(encodeURIComponent).join("/");
+      const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.getBranchRef, "GET", `/git/ref/heads/${encoded}`);
+      if (result.status === 404) return null;
+      if (result.status !== 200 || !result.json || typeof result.json !== "object" || Array.isArray(result.json)) {
+        throw new ReleaseError(`GitHub API get branch ref failed: status ${result.status}`);
+      }
+      return result.json;
+    },
+    // Read-only workflow run attempt record (GET /actions/runs/{id}/attempts/{n}).
+    // Any status other than 200 fails closed: a cited run must be readable.
+    async getWorkflowRunAttempt(runId, attempt) {
+      const id = canonicalPositiveId(runId);
+      const number = canonicalPositiveId(attempt);
+      if (id === null || number === null) {
+        throw new ReleaseError("workflow run lookup requires positive integer run id and attempt");
+      }
+      const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.getWorkflowRunAttempt, "GET", `/actions/runs/${id}/attempts/${number}`);
+      if (result.status !== 200 || !result.json || typeof result.json !== "object" || Array.isArray(result.json)) {
+        throw new ReleaseError(`GitHub API get workflow run attempt failed: status ${result.status}`);
+      }
+      return result.json;
+    },
+    // Every pull request (any state, any base) whose head is this
+    // repository's `branch`: one bounded page; a full page may be truncated
+    // and fails closed, as does any non-200 or non-array answer.
+    async listBranchPullRequests(branch, { perPage = 100 } = {}) {
+      const query = new URLSearchParams({ state: "all", head: `${repository.split("/")[0]}:${branch}`, per_page: String(perPage), page: "1" });
+      const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.listBranchPullRequests, "GET", `/pulls?${query}`);
+      if (result.status !== 200 || !Array.isArray(result.json)) {
+        throw new ReleaseError(`GitHub API list pull requests for ${branch} failed: status ${result.status}`);
+      }
+      if (result.json.length >= perPage) {
+        throw new ReleaseError(`GitHub API pull request listing for ${branch} may be truncated; failing closed`);
+      }
+      return result.json;
+    },
+    // POST /pulls; the raw result is returned so the caller decides how an
+    // unexpected status is handled (never retried here).
+    async createPullRequest(body) {
+      return jsonRequest(RELEASE_TRANSPORT_OPERATIONS.createPullRequest, "POST", "/pulls", body);
+    },
     async deleteAsset(assetId, name) {
       const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.deleteAsset, "DELETE", `/releases/assets/${assetId}`);
       if (result.status !== 204) {
@@ -518,6 +796,20 @@ function createApi({ fetchImpl, token, repository }) {
 module.exports = {
   API_VERSION,
   BASELINE_SHA,
+  HEX64,
+  MAX_RELEASE_NUMBER,
+  RELEASE_BRANCH_EVENTS,
+  RELEASE_BRANCH_PLAN_KEYS,
+  RELEASE_BRANCH_PLAN_SCHEMA,
+  RELEASE_BRANCH_WORKFLOW_REF,
+  RELEASE_INVENTORY_BOUNDS,
+  RELEASE_INVENTORY_MAX_PAGES,
+  RELEASE_INVENTORY_PER_PAGE,
+  canonicalPositiveId,
+  gitBuffer,
+  isReleaseBranchContext,
+  parseReleaseBranchPlan,
+  releaseBranchName,
   BASE_VERSION,
   POLICY_ADOPTION_ANCHOR,
   HEX40,

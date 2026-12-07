@@ -10,6 +10,8 @@ import type { ReleaseApi } from "./helpers/release-scripts";
 
 const common = loadReleaseModule<{
   REPOSITORY: string;
+  RELEASE_INVENTORY_PER_PAGE: number;
+  RELEASE_INVENTORY_MAX_PAGES: number;
   ReleaseError: new (message: string) => Error;
   createApi(options: { fetchImpl: unknown; token: string; repository: string }): ReleaseApi;
 }>("common.cjs");
@@ -167,6 +169,30 @@ test("listReleases fails closed with bounded requests when the cap ends on a ful
     assert.equal(call.init?.method, "GET");
     assert.equal((call.init as { body?: unknown } | undefined)?.body, undefined);
   }
+});
+
+test("listReleases defaults to the shared bounded full-inventory contract", async () => {
+  // Beyond the former 500-record subset: 1999 records end on a short page 20,
+  // which proves the listing complete with every record returned.
+  const inventory = (total: number) => (call: CapturedCall) => {
+    const params = new URL(call.url).searchParams;
+    const perPage = Number(params.get("per_page"));
+    const page = Number(params.get("page"));
+    const items = Array.from({ length: total }, (_, index) => ({ id: index + 1 })).slice((page - 1) * perPage, page * perPage);
+    return { status: 200, text: JSON.stringify(items) };
+  };
+  const complete = makeClient(inventory(1999));
+  const releases = await complete.api.listReleases();
+  assert.equal(releases.length, 1999);
+  assert.equal(complete.calls.length, 20);
+  for (const call of complete.calls) assert.equal(new URL(call.url).searchParams.get("per_page"), String(common.RELEASE_INVENTORY_PER_PAGE));
+
+  // A full page 20 cannot certify completeness: fail closed after exactly the
+  // shared cap of requests, never returning the leading 2000 records.
+  const truncated = makeClient(inventory(2001));
+  await assert.rejects(truncated.api.listReleases(), /bounded pagination cap of 20 pages of 100/);
+  assert.equal(truncated.calls.length, common.RELEASE_INVENTORY_MAX_PAGES);
+  assert.equal(truncated.calls.at(-1)?.url, `${API_BASE}/releases?per_page=100&page=20`);
 });
 
 test("getCommitPullRequests returns the list-shaped association and fails closed on malformed bodies", async () => {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
@@ -139,6 +141,27 @@ test("workflow triggers cover pull requests, main pushes, and manual dispatch", 
   assert.match(push, /^    branches:$/m);
   assert.match(push, /^      - main$/m, "push must be limited to main");
   assert.doesNotMatch(source, /pull_request_target/, "pull_request_target must stay absent");
+  assert.match(on, /^  workflow_call:$/m, "the trusted release workflow must be able to reuse this exact verification set");
+  assert.doesNotMatch(withoutComments(on), /^  (schedule|workflow_run|pull_request_target):/m,
+    "no scheduling or chained trigger belongs to CI: scheduling is the release workflow's own trigger");
+});
+
+test("the reusable call surface is exactly one required target_sha string and nothing else", () => {
+  const on = blockOf(withoutComments(readWorkflow()), "on", 0);
+  const call = blockOf(on, "workflow_call", 2);
+  assert.deepEqual([...call.matchAll(/^    ([a-z_]+):/gm)].map((match) => match[1]), ["inputs"],
+    "on.workflow_call declares inputs only: no secrets (the reused CI can never sign or publish) and no outputs");
+  const inputs = blockOf(call, "inputs", 4);
+  assert.deepEqual([...inputs.matchAll(/^      ([^\s:][^:]*):/gm)].map((match) => match[1]), ["target_sha"],
+    "the only call input is the exact release target");
+  const target = blockOf(inputs, "target_sha", 6);
+  assert.match(target, /^        required: true$/m, "a reusing caller must always name its exact target");
+  assert.match(target, /^        type: string$/m);
+  assert.doesNotMatch(target, /default:/, "a required target carries no default that could select another commit");
+  // Ordinary manual dispatch declares no inputs, so GitHub rejects a dispatch
+  // that tries to pass target_sha: only the reusing caller can set it.
+  assert.equal(blockOf(on, "workflow_dispatch", 2).trim(), "",
+    "ordinary manual dispatch must keep declaring no inputs");
 });
 
 test("workflow keeps least-privilege read-only permissions", () => {
@@ -152,9 +175,8 @@ test("workflow keeps least-privilege read-only permissions", () => {
 test("concurrency cancels only superseded pull-request heads, never drops merged commits on main", () => {
   const source = readWorkflow();
   const concurrency = blockOf(source, "concurrency", 0);
-  assert.match(concurrency,
-    /group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.event_name \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.sha \}\}/,
-    "groups must be separated by event type and keyed by PR number for pull requests, falling back to the commit SHA: without the event separator a dispatch (or a PR branch named like a main SHA) could replace or cancel the pending push run of that SHA");
+  assert.equal(concurrency.match(/^  group: (.+)$/m)?.[1], CI_CONCURRENCY_GROUP,
+    "ordinary groups must stay separated by event type and keyed by PR number for pull requests, falling back to the commit SHA, and a reused release call (non-empty target) must take its own per-run slot: without the event separator a dispatch (or a PR branch named like a main SHA) could replace or cancel the pending push run of that SHA");
   assert.match(concurrency, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   assert.doesNotMatch(source, /cancel-in-progress: *true/, "cancellation must stay limited to pull_request events");
   assert.doesNotMatch(concurrency, /github\.head_ref/, "grouping by head branch name lets same-named fork branches cancel each other's PR checks");
@@ -162,41 +184,139 @@ test("concurrency cancels only superseded pull-request heads, never drops merged
     "do not group the whole main branch into a single pending slot");
 });
 
-// --- Concurrency group collision simulation ---------------------------------
-// The workflow has no YAML/expression evaluator dependency, so evaluate the
-// exact `group:` template against synthetic event contexts and assert the
-// invariants that keep queued runs from being dropped or cancelled by an
-// unrelated event. Unknown expressions fail loudly so any change to the group
-// is reviewed rather than silently accepted.
+/** The exact ci.yml concurrency group template (ordinary runs and the reused release call). */
+const CI_CONCURRENCY_GROUP = "ci-${{ inputs.target_sha && format('release-{0}-{1}', inputs.target_sha, github.run_id) || format('{0}-{1}-{2}', github.workflow, github.event_name, github.event.pull_request.number || github.sha) }}";
+
+// --- Workflow expression simulation ----------------------------------------
+// The workflow has no YAML/expression evaluator dependency, so this minimal
+// evaluator implements the GitHub expression subset the pinned templates and
+// conditions use: string literals, context paths, format(), !, ==, !=, &&, ||,
+// and parentheses, with GitHub's value-returning && / || and loose,
+// case-insensitive equality. Unknown context paths, functions, or syntax fail
+// loudly so any change to a pinned expression is reviewed rather than
+// silently accepted.
 
 type EventContext = {
-  eventName: "pull_request" | "push" | "workflow_dispatch";
+  eventName: "pull_request" | "push" | "workflow_dispatch" | "schedule";
   sha: string;
   headRef?: string;
   pullRequestNumber?: number;
+  /** github.workflow: "CI" for ordinary runs, the CALLER's name inside a reused call. */
+  workflow?: string;
+  /** inputs.target_sha: set only by a reused release call. */
+  targetSha?: string;
+  runId?: string;
+  ref?: string;
 };
 
-function lookupExpressionPath(path: string, context: EventContext): unknown {
-  const parts = path.split(".");
-  if (parts[0] === "github") {
-    if (parts.length === 2 && parts[1] === "workflow") return "CI"; // workflow name
-    if (parts.length === 2 && parts[1] === "event_name") return context.eventName;
-    if (parts.length === 2 && parts[1] === "sha") return context.sha;
-    if (parts.length === 2 && parts[1] === "head_ref") return context.headRef ?? "";
-    if (parts.length === 4 && parts[1] === "event" && parts[2] === "pull_request" && parts[3] === "number") {
-      return context.pullRequestNumber; // unset for non-PR events
-    }
+type ExpressionValue = string | number | boolean | null;
+
+function lookupExpressionPath(path: string, context: EventContext): ExpressionValue {
+  switch (path) {
+    case "github.workflow": return context.workflow ?? "CI";
+    case "github.event_name": return context.eventName;
+    case "github.sha": return context.sha;
+    case "github.head_ref": return context.headRef ?? "";
+    case "github.run_id": return context.runId ?? "4242";
+    case "github.ref": return context.ref ?? (context.eventName === "pull_request" ? `refs/pull/${context.pullRequestNumber}/merge` : "refs/heads/main");
+    case "github.event.repository.default_branch": return "main";
+    case "github.event.pull_request.number": return context.pullRequestNumber ?? null; // unset for non-PR events
+    case "inputs.target_sha": return context.targetSha ?? null; // absent outside the reusable call
+    default: throw new Error(`unsupported workflow expression path: ${path}`);
   }
-  throw new Error(`unsupported concurrency group expression path: ${path}`);
 }
 
-function evaluateGroupExpression(expression: string, context: EventContext): string {
-  // GitHub expressions use `||` as a truthy fallback (empty values are falsy).
-  for (const part of expression.split("||")) {
-    const value = lookupExpressionPath(part.trim(), context);
-    if (value !== undefined && value !== null && value !== "") return String(value);
-  }
-  return "";
+function expressionTruthy(value: ExpressionValue): boolean {
+  return !(value === null || value === false || value === 0 || value === "" || Number.isNaN(value));
+}
+
+function expressionString(value: ExpressionValue): string {
+  return value === null ? "" : String(value);
+}
+
+function expressionNumber(value: ExpressionValue): number {
+  if (value === null) return 0;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "number") return value;
+  return value.trim() === "" ? 0 : Number(value);
+}
+
+function expressionEquals(left: ExpressionValue, right: ExpressionValue): boolean {
+  if (typeof left === "string" && typeof right === "string") return left.toLowerCase() === right.toLowerCase();
+  if (typeof left === typeof right) return left === right;
+  return expressionNumber(left) === expressionNumber(right);
+}
+
+/** Optional overrides: a job-condition path lookup and zero-argument status functions. */
+type ExpressionHooks = {
+  lookup?: (path: string) => ExpressionValue;
+  statusFunctions?: Record<string, () => boolean>;
+};
+
+function evaluateExpression(expression: string, context: EventContext, hooks: ExpressionHooks = {}): ExpressionValue {
+  const tokens = [...expression.matchAll(/\s*('(?:[^']|'')*'|&&|\|\||==|!=|!|\(|\)|,|[A-Za-z_][\w.-]*|\S)/g)].map((match) => match[1]);
+  let position = 0;
+  const peek = () => tokens[position];
+  const take = (expected?: string) => {
+    const token = tokens[position++];
+    if (expected !== undefined && token !== expected) throw new Error(`expected ${expected} in ${expression}, found ${token}`);
+    return token;
+  };
+  const primary = (): ExpressionValue => {
+    const token = take();
+    if (token === undefined) throw new Error(`unexpected end of expression: ${expression}`);
+    if (token === "(") { const value = or(); take(")"); return value; }
+    if (token === "!") return !expressionTruthy(primary());
+    if (token.startsWith("'")) return token.slice(1, -1).replace(/''/g, "'");
+    if (token === "true" || token === "false") return token === "true";
+    if (token === "null") return null;
+    if (/^\d+$/.test(token)) return Number(token);
+    if (peek() === "(") {
+      const status = hooks.statusFunctions?.[token];
+      if (status) { take("("); take(")"); return status(); }
+      if (token !== "format") throw new Error(`unsupported workflow expression function: ${token}`);
+      take("(");
+      const args = [or()];
+      while (peek() === ",") { take(","); args.push(or()); }
+      take(")");
+      return expressionString(args[0]).replace(/\{(\d+)\}/g, (_, index: string) => expressionString(args[Number(index) + 1]));
+    }
+    if (/^[A-Za-z_]/.test(token)) return hooks.lookup ? hooks.lookup(token) : lookupExpressionPath(token, context);
+    throw new Error(`unsupported workflow expression token ${token} in ${expression}`);
+  };
+  const equality = (): ExpressionValue => {
+    let value = primary();
+    while (peek() === "==" || peek() === "!=") {
+      const operator = take();
+      const right = primary();
+      value = operator === "==" ? expressionEquals(value, right) : !expressionEquals(value, right);
+    }
+    return value;
+  };
+  const and = (): ExpressionValue => {
+    let value = equality();
+    while (peek() === "&&") { take(); const right = equality(); value = expressionTruthy(value) ? right : value; }
+    return value;
+  };
+  const or = (): ExpressionValue => {
+    let value = and();
+    while (peek() === "||") { take(); const right = and(); value = expressionTruthy(value) ? value : right; }
+    return value;
+  };
+  const result = or();
+  if (position !== tokens.length) throw new Error(`trailing workflow expression tokens in ${expression}`);
+  return result;
+}
+
+/** Render a `${{ }}`-interpolated template against a context. */
+function renderTemplate(template: string, context: EventContext): string {
+  return template.replace(/\$\{\{ (.+?) \}\}/g, (_, expression: string) => expressionString(evaluateExpression(expression, context)));
+}
+
+/** Evaluate a job or step `if:` (bare or `${{ }}`-wrapped) for a context. */
+function evaluateCondition(condition: string, context: EventContext): boolean {
+  const wrapped = /^\$\{\{ (.+) \}\}$/.exec(condition.trim());
+  return expressionTruthy(evaluateExpression(wrapped ? wrapped[1] : condition, context));
 }
 
 function concurrencyGroup(context: EventContext): string {
@@ -204,8 +324,27 @@ function concurrencyGroup(context: EventContext): string {
   const concurrency = blockOf(source, "concurrency", 0);
   const match = concurrency.match(/^  group: (.+)$/m);
   assert.ok(match, "expected a concurrency group line");
-  return match[1].replace(/\$\{\{ (.+?) \}\}/g, (_, expression) => evaluateGroupExpression(expression, context));
+  return renderTemplate(match[1], context);
 }
+
+function cancelInProgress(source: string, context: EventContext): string {
+  const concurrency = blockOf(source, "concurrency", 0);
+  const match = concurrency.match(/^  cancel-in-progress: (.+)$/m);
+  assert.ok(match, "expected a cancel-in-progress line");
+  return renderTemplate(match[1], context);
+}
+
+test("the expression simulator follows GitHub semantics for the constructs the pinned templates use", () => {
+  const push: EventContext = { eventName: "push", sha: "a".repeat(40) };
+  assert.equal(evaluateExpression("inputs.target_sha && 'x' || 'y'", push), "y", "an absent input is falsy");
+  assert.equal(evaluateExpression("inputs.target_sha && 'x' || 'y'", { ...push, targetSha: "" }), "y", "an empty input is falsy");
+  assert.equal(evaluateExpression("inputs.target_sha && 'x' || 'y'", { ...push, targetSha: "b".repeat(40) }), "x");
+  assert.equal(evaluateExpression("!inputs.target_sha", push), true);
+  assert.equal(evaluateExpression("github.event_name == 'PUSH'", push), true, "string equality is case-insensitive");
+  assert.equal(evaluateExpression("format('{0}-{1}', 'a', github.event.pull_request.number)", push), "a-", "null formats as empty");
+  assert.throws(() => evaluateExpression("github.token", push), /unsupported workflow expression path/);
+  assert.throws(() => evaluateExpression("contains('a', 'b')", push), /unsupported workflow expression function/);
+});
 
 test("concurrency groups never collide across event types or distinct PRs", () => {
   const mainSha = "a".repeat(40);
@@ -239,6 +378,55 @@ test("concurrency groups never collide across event types or distinct PRs", () =
   // merged commit when another is enqueued.
   const pushOther = concurrencyGroup({ eventName: "push", sha: otherMainSha });
   assert.notEqual(pushMain, pushOther, "distinct main pushes must not share a pending slot");
+});
+
+test("ordinary CI groups are byte-identical to the pre-reuse template", () => {
+  // The pre-reuse group was ci-<workflow>-<event>-<PR number or SHA>; every
+  // ordinary run must still land in exactly that slot (no inputs.target_sha).
+  const legacy = (context: EventContext) =>
+    `ci-CI-${context.eventName}-${context.pullRequestNumber ?? context.sha}`;
+  const contexts: EventContext[] = [
+    { eventName: "push", sha: "a".repeat(40) },
+    { eventName: "workflow_dispatch", sha: "a".repeat(40) },
+    { eventName: "pull_request", sha: "c".repeat(40), pullRequestNumber: 12 },
+  ];
+  for (const context of contexts) {
+    assert.equal(concurrencyGroup(context), legacy(context), `the ordinary ${context.eventName} group must not change`);
+  }
+  assert.equal(cancelInProgress(readWorkflow(), contexts[2]), "true", "a superseded PR head still cancels its own run");
+  assert.equal(cancelInProgress(readWorkflow(), contexts[0]), "false", "a main push is never cancelled");
+  assert.equal(cancelInProgress(readWorkflow(), contexts[1]), "false", "a manual dispatch is never cancelled");
+});
+
+test("a reused release call takes an independent per-run slot that no ordinary run can share", () => {
+  const folded = "f".repeat(40);
+  const mainTip = "a".repeat(40);
+  // Inside a reused workflow the github context belongs to the release caller:
+  // its own name, its schedule or dispatch event, and its trigger SHA.
+  const release = (eventName: "schedule" | "workflow_dispatch", runId: string): EventContext =>
+    ({ eventName, sha: mainTip, workflow: "Release", targetSha: folded, runId });
+  const scheduled = concurrencyGroup(release("schedule", "101"));
+  const dispatched = concurrencyGroup(release("workflow_dispatch", "102"));
+  assert.equal(scheduled, `ci-release-${folded}-101`);
+  assert.equal(dispatched, `ci-release-${folded}-102`);
+  assert.notEqual(scheduled, concurrencyGroup(release("schedule", "103")),
+    "two release runs of one target never share a pending slot, so the called verification never replaces another");
+  const ordinary = [
+    { eventName: "push", sha: folded },
+    { eventName: "push", sha: mainTip },
+    { eventName: "workflow_dispatch", sha: folded },
+    { eventName: "workflow_dispatch", sha: mainTip },
+    { eventName: "pull_request", sha: folded, pullRequestNumber: 5 },
+  ] satisfies EventContext[];
+  for (const context of ordinary) {
+    const group = concurrencyGroup(context);
+    assert.notEqual(group, scheduled, `a release call must never share the ordinary ${context.eventName} slot`);
+    assert.notEqual(group, dispatched, `a dispatched release must never share the ordinary ${context.eventName} slot`);
+    assert.ok(!group.startsWith("ci-release-"), `ordinary groups stay outside the release namespace: ${group}`);
+  }
+  for (const context of [release("schedule", "101"), release("workflow_dispatch", "102")]) {
+    assert.equal(cancelInProgress(readWorkflow(), context), "false", "a release verification is never auto-cancelled");
+  }
 });
 
 test("every action is pinned to an immutable commit SHA with a human version comment", () => {
@@ -611,29 +799,22 @@ test("both real-host @ picker cases honor the required-host CI gate", () => {
   }
 });
 
-// --- Release publisher integration ------------------------------------------
-// CI is the sole caller of the reusable prerelease builder. These assertions pin
-// the caller's trust boundary: correct event/ref/repository, both required check
-// jobs upstream, a closed three-name secret forwarding allowlist (never
-// `secrets: inherit`), and a single narrowly-scoped write grant.
+// --- Reused release verification (#898) ------------------------------------
+// ci.yml no longer publishes. The trusted release workflow reuses this exact
+// workflow through `workflow_call` with a required `target_sha`, so the same
+// nine verification lanes a main push runs also verify the exact folded
+// release commit. ci.yml declares no secret and grants no write, so the reused
+// call can verify but never sign or publish. These are source-level contracts
+// over the checked-in YAML, not proof of live GitHub behavior.
 
-const RELEASE_JOB = "release";
+/** Every job of ci.yml: the complete verification set, and nothing else. */
+const CI_JOB_IDS = ["verify", "full-tests", "windows-launcher", "windows-shell", "windows-session-host", "macos-native"];
 
-function releaseJobBlock(): string {
-  return blockOf(readWorkflow(), RELEASE_JOB, 2);
-}
-
-const RELEASE_IF = "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'rfairburn/pi-review-gate'";
-
-function releaseJobCondition(): string {
-  const release = releaseJobBlock();
-  const match = release.match(/if: >-\n((?:.*\n)*?)(?:    permissions:|    uses:)/);
-  assert.ok(match, "the release caller job must carry an explicit if: condition");
-  return flattened(match[1]);
-}
+/** The release workflow's reusing job name: it prefixes the nine release verification contexts. */
+const RELEASE_VERIFY_JOB_NAME = "Verify exact release commit";
 
 function topLevelJobIds(source: string): string[] {
-  return [...source.matchAll(/^  ([a-z][a-z0-9-]*):$/gm)].map((match) => match[1]);
+  return [...blockOf(source, "jobs", 0).matchAll(/^  ([a-z][a-z0-9-]*):$/gm)].map((match) => match[1]);
 }
 
 function jobPermissions(jobBlock: string): string | null {
@@ -658,338 +839,189 @@ function setupJavaSteps(source: string): string[] {
   return steps;
 }
 
-function callerReleaseConditions(): void {
-  const source = readWorkflow();
-  assert.match(source, /^  release:$/m, "the release caller job id must exist for the reusable publisher");
-  const release = releaseJobBlock();
-  assert.match(release, /uses: \.\/\.github\/workflows\/release\.yml$/m,
-    "the caller must invoke the local reusable release workflow");
-  assert.equal(flattened(releaseJobCondition()), RELEASE_IF,
-    "the caller must pin the original push event, refs/heads/main, and this exact repository; PRs, manual dispatch, forks, and other refs must not reach the publisher");
-  assert.doesNotMatch(release, /pull_request_target|workflow_dispatch|workflow_run/,
-    "the publisher must not gain alternate trigger paths through the caller");
-}
-
-function callerRunsOnlyAfterAllRequiredChecks(): void {
-  const source = readWorkflow();
-  const release = releaseJobBlock();
-  assert.match(release, /needs: \[verify, full-tests, windows-launcher, windows-shell, windows-session-host, macos-native\]/,
-    "the publisher must need Linux verification, both native Windows check jobs, the native session-host alpha matrix, and the native macOS job");
-  assert.match(source, /^  verify:$/m);
-  assert.match(source, /^  full-tests:$/m);
-  assert.match(source, /^  windows-shell:$/m);
-  assert.match(source, /^  macos-native:$/m);
-  // GitHub evaluates a needed job as failure when it fails OR is skipped; the
-  // implicit success() guard therefore blocks the publisher in both cases, but
-  // only as long as the condition is not overridden.
-  assert.doesNotMatch(release, /always\(\)|failure\(\)|cancelled\(\)/,
-    "overriding the implicit success() guard would let failed or skipped checks publish");
-  for (const neededJob of ["verify", "full-tests", "windows-launcher", "windows-shell", "windows-session-host", "macos-native"]) {
-    const job = blockOf(source, neededJob, 2);
-    assert.doesNotMatch(job, /continue-on-error/,
-      `a continue-on-error step or job in ${neededJob} would convert failure into success upstream of the publisher`);
-  }
-}
-
-/**
- * The closed allowlist of secret names the CI caller may forward to the reusable
- * publisher: exactly the three the protected `android-release` signing step reads.
- * Declaring and forwarding these names is the approved interface — the caller
- * still passes no other secret and no input, so `secrets: inherit` and every
- * other name stay forbidden.
- */
-const ANDROID_SIGNING_SECRET_NAMES = [
-  "ANDROID_SIGNING_KEYSTORE_BASE64",
-  "ANDROID_SIGNING_PASSWORD",
-  "ANDROID_SIGNING_ALIAS",
-];
-
-/** The caller's exact contiguous `secrets:` mapping, as it must appear verbatim. */
-const callerSecretMappingLines = ANDROID_SIGNING_SECRET_NAMES
-  .map((name) => `      ${name}: \${{ secrets.${name} }}`)
-  .join("\n");
-
-/** The callee's exact contiguous `on.workflow_call.secrets` declaration block. */
-const calleeSecretDeclarationLines = ANDROID_SIGNING_SECRET_NAMES
-  .map((name) => `      ${name}:\n        required: true`)
-.join("\n");
-
-/**
- * The COMPLETE nested `secrets:` mapping text written at `keyIndent` spaces
- * inside `container`, taken through the blank-line-aware `blockOf` helper: a
- * YAML mapping continues across empty lines, so every deeper-indented line —
- * including an entry separated from the approved ones by a blank line — is part
- * of the extracted block. Trailing blank lines are trimmed for exact comparison.
- */
-function secretsMappingText(container: string, keyIndent: number): string {
-  return blockOf(container, "secrets", keyIndent).replace(/\s+$/, "");
-}
-
-/**
- * Every entry name declared directly inside a secrets mapping block, in any
- * case and in either block or inline flow style, so an extra or renamed entry
- * cannot hide in text an extractor would otherwise ignore.
- */
-function mappingEntryNames(block: string): string[] {
-  return [...block.matchAll(/^      ([^\s:][^:]*):/gm)].map((match) => match[1].trim());
-}
-
-/** The caller release job's complete `secrets:` mapping, as [name, expression]. */
-function callerSecretMapping(source: string): [string, string][] {
-  const block = secretsMappingText(blockOf(source, RELEASE_JOB, 2), 4);
-  const entries = [...block.matchAll(/^      ([^\s:][^:]*): (.+)$/gm)]
-    .map((match) => [match[1].trim(), match[2].trim()] as [string, string]);
-  assert.equal(entries.length, block.split("\n").length,
-    "every line of the caller's secrets block must be one flat `name: value` mapping entry");
-  return entries;
-}
-
-/**
- * The callee's complete `on.workflow_call.secrets` mapping text. Both levels use
- * the blank-line-aware `blockOf` helper, so neither `workflow_call` nor the
- * `secrets:` mapping can be truncated at an empty line.
- */
-function calleeSecretsBlockText(source: string): string {
-  const on = blockOf(source, "on", 0);
-  const call = blockOf(on, "workflow_call", 2);
-  assert.deepEqual([...call.matchAll(/^    ([a-z_]+):/gm)].map((match) => match[1]), ["secrets"],
-    "on.workflow_call must declare only secrets: — no inputs and no other call surface");
-  return secretsMappingText(call, 4);
-}
-
-/** A declaration body normalized for comparison: 8-space indent stripped, blanks trimmed. */
-function dedentDeclaration(body: string): string {
-  return body
-    .split("\n")
-    .map((line) => line.replace(/^ {8}/, "").replace(/\s+$/, ""))
-    .join("\n")
-    .replace(/\n+$/, "");
-}
-
-/**
- * The callee's consumed entries, as [name, declaration body]. Every declared
- * entry name is enumerated (any case or style), and a name whose value is not a
- * block body is counted as an entry without one, so nothing passes unconsumed.
- */
-function calleeSecretDeclarations(source: string): [string, string][] {
-  const block = calleeSecretsBlockText(source);
-  const names = mappingEntryNames(block);
-  assert.deepEqual([...names].sort(), [...ANDROID_SIGNING_SECRET_NAMES].sort(),
-    "on.workflow_call.secrets must declare exactly the three approved names — no omission and no extra name in any case or flow style");
-  const bodies = [...block.matchAll(/^      ([^\s:][^:]*):\n((?:        .*\n?)*)/gm)]
-    .map((match) => [match[1].trim(), dedentDeclaration(match[2])] as [string, string]);
-  assert.equal(bodies.length, names.length,
-    "every declared secrets entry must be a block-style `name:` key carrying its own declaration body");
-  return bodies;
-}
-
-/**
- * Caller side of the approved interface: exactly the three names, each forwarded
- * through its own exact named reference, with no inheritance, no extra secret,
- * and no input. Takes the source so the negative controls can mutate it.
- */
-function assertCallerSecretAllowlist(source: string): void {
-  const clean = withoutComments(source);
-  assert.doesNotMatch(clean, /secrets:\s*inherit/,
-    "inheriting caller secrets would widen the callee's blast radius beyond the three approved names");
-  // The whole mapping is compared, not a recognized prefix of it: an appended,
-  // renamed, lowercased, duplicated, or reformatted entry fails here.
-  assert.equal(secretsMappingText(blockOf(clean, RELEASE_JOB, 2), 4), callerSecretMappingLines,
-    "the caller's complete secrets mapping must be exactly the three pinned named forwardings");
-  assert.equal((clean.match(/^    secrets:$/gm) ?? []).length, 1,
-    "the release caller job is the only job in ci.yml that may pass secrets");
-  assert.doesNotMatch(blockOf(clean, RELEASE_JOB, 2), /^    with:/m,
-    "the caller must pass no inputs: the reusable publisher declares none");
-  const names = callerSecretMapping(clean).map(([name]) => name);
-  assert.deepEqual([...names].sort(), [...ANDROID_SIGNING_SECRET_NAMES].sort(),
-    "the caller must forward exactly the three approved secret names — no omission, no extra name");
-  assert.equal(new Set(names).size, ANDROID_SIGNING_SECRET_NAMES.length, "no duplicate forwarded name");
-  for (const name of ANDROID_SIGNING_SECRET_NAMES) {
-    const entry = callerSecretMapping(clean).find(([key]) => key === name);
-    assert.ok(entry, `the caller must forward ${name}`);
-    assert.equal(entry[1], `\${{ secrets.${name} }}`,
-      `the caller must forward ${name} through its own exact named reference, not another name's or a non-secret expression`);
-  }
-  const references = [...clean.matchAll(/\bsecrets\.[A-Z0-9_]+/g)].map((match) => match[0]);
-  assert.deepEqual([...new Set(references)].sort(), ANDROID_SIGNING_SECRET_NAMES.map((name) => `secrets.${name}`).sort(),
-    "no other secret reference may appear anywhere in ci.yml");
-}
-
-/**
- * Callee side of the approved interface: the reusable publisher declares exactly
- * the three names, each `required: true`. Forwarding presence is what GitHub
- * validates here; the signer's own all-three non-empty gate stays the value check.
- */
-function assertCalleeSecretDeclarations(source: string): void {
-  const clean = withoutComments(source);
-  assert.doesNotMatch(clean, /secrets:\s*inherit/, "the reusable builder must never inherit caller secrets");
-  // Complete-mapping comparison first: the extracted block must equal the pinned
-  // declarations byte for byte, so no declaration form the extractor does not
-  // recognize can slip past the name and `required` checks below.
-  assert.equal(calleeSecretsBlockText(clean), calleeSecretDeclarationLines,
-    "on.workflow_call.secrets must contain exactly the three pinned required declarations — no omission, no extra or reformatted entry");
-  for (const [name, body] of calleeSecretDeclarations(clean)) {
-    assert.equal(body, "required: true",
-      `${name} must be declared exactly required: true, so an unforwarded name fails the call instead of resolving empty`);
-  }
-}
-
-function callerForwardsOnlySigningSecrets(): void {
-  assertCallerSecretAllowlist(readWorkflow());
-}
-
-function calleeDeclaresRequiredSigningSecrets(): void {
-  assertCalleeSecretDeclarations(readReleaseWorkflow());
-}
-
-function rootReadOnlyAndWriteOnlyPublisher(): void {
+test("ci.yml carries no publisher: no release job or call, no secret, no write grant", () => {
   const source = withoutComments(readWorkflow());
-  const rootPermissions = blockOf(source, "permissions", 0);
-  assert.match(rootPermissions.trim(), /^contents:\s*read$/m,
-    "the workflow-level default must stay read-only");
-  const release = releaseJobBlock();
-  assert.match(jobPermissions(release) ?? "", /^      contents:\s*write$/m,
-    "the release caller job must grant contents: write for release and tag creation");
-  // Every job-level permissions block in the file: only the publisher may write.
-  for (const jobId of topLevelJobIds(source)) {
-    const jobPermissionsBlock = jobPermissions(blockOf(source, jobId, 2));
-    if (!jobPermissionsBlock) continue;
-    const grantsWrite = /write/.test(jobPermissionsBlock);
-    assert.ok(jobId === RELEASE_JOB || !grantsWrite,
-      `job ${jobId} must not carry a write-scoped permission`);
+  assert.deepEqual(topLevelJobIds(source), CI_JOB_IDS,
+    "ci.yml holds exactly the verification jobs: the push-triggered publisher moved to the release workflow");
+  assert.doesNotMatch(source, /uses: \.\/\.github\/workflows\/release\.yml/,
+    "CI must never invoke the release workflow: release scheduling and publishing live there alone");
+  assert.doesNotMatch(source, /\bsecrets\b/,
+    "ci.yml references, declares, and forwards no secret, so a reused call has nothing to sign or publish with");
+  assert.doesNotMatch(source, /^\s+[a-z-]+:\s*write\s*$/m, "no job in ci.yml may carry a write-scoped permission");
+  assert.match(blockOf(source, "permissions", 0).trim(), /^contents:\s*read$/,
+    "the workflow-level default stays read-only, which also caps every reused call");
+  for (const jobId of CI_JOB_IDS) {
+    const permissions = jobPermissions(blockOf(source, jobId, 2));
+    if (permissions !== null) assert.equal(permissions.trim(), "contents: read", `job ${jobId} may only restate read-only access`);
   }
-  assert.doesNotMatch(source, /workflows:\s*write/,
-    "GITHUB_TOKEN cannot obtain the workflows permission; the caller must not request it");
+  assert.doesNotMatch(source, /^    environment:/m, "no CI job may enter a protected deployment environment");
+  assert.doesNotMatch(source, /gh (release|pr merge|workflow run|repo deploy)|npm publish|git push|git tag /,
+    "no CI step may publish, tag, push, or trigger another workflow");
+  assert.doesNotMatch(source, /Publish numbered prerelease/, "the publisher check now belongs to the release workflow");
+});
+
+test("inputs.target_sha only selects the checkout, the release slot, and the forwarded matrix target", () => {
+  const lines = withoutComments(readWorkflow()).split("\n").filter((line) => /inputs\.target_sha|^\s*target_sha:/.test(line));
+  assert.ok(lines.length >= 6, "every pinned use of the release target is enumerated here");
+  const allowed = [
+    /^      target_sha:$/, // the call-surface declaration
+    /^  group: ci-\$\{\{ inputs\.target_sha && /, // the per-run release slot
+    /^          ref: \$\{\{ inputs\.target_sha \}\}$/, // the exact checkout
+    /^          TARGET_SHA: \$\{\{ inputs\.target_sha \}\}$/, // the HEAD check, through env only
+    /^      target_sha: \$\{\{ inputs\.target_sha \|\| '' \}\}$/, // forwarded to the alpha matrix
+    /^        if: github\.event_name == 'workflow_dispatch' && !inputs\.target_sha$/, // ordinary-dispatch-only sampling
+  ];
+  for (const line of lines) {
+    assert.ok(allowed.some((pattern) => pattern.test(line)), `unexpected use of the release target: ${line.trim()}`);
+  }
+  // Never interpolated into a script body: the HEAD check reads it from env.
+  for (const step of [...CI_JOB_IDS.flatMap((id) => stepsOf(blockOf(readWorkflow(), id, 2)))]) {
+    const run = step.match(/^        run: [|>]-?\n((?:          .*\n?)*)/m)?.[1] ?? step.match(/^        run: (.+)$/m)?.[1] ?? "";
+    assert.doesNotMatch(run, /\$\{\{[^}]*target_sha/, "a run body must never interpolate the release target");
+  }
+});
+
+test("the PR release candidate hook keeps its script path, stays read-only, and receives only the read-only token", () => {
+  const verify = blockOf(readWorkflow(), "verify", 2);
+  assert.doesNotMatch(verify, /PR changelog candidate check/, "the candidate hook was renamed with its broader rules");
+  const step = stepOf(verify, "PR release candidate check (read-only)");
+  assert.match(step, /^        run: node scripts\/release\/pr-candidate\.cjs$/m,
+    "the replacement candidate rules keep the same script path");
+  assert.equal(flattened(stepEnvOf(step)), "GITHUB_TOKEN: ${{ github.token }}",
+    "the only extra input is the run's own read-only GITHUB_TOKEN (no secret, no broadened permission)");
+  assert.doesNotMatch(step, /^        (if|continue-on-error):/m,
+    "the hook stays unconditional on every Verify lane; the script owns its own event no-op rules");
+  assert.ok(verify.indexOf("- name: Static checks") < verify.indexOf("- name: PR release candidate check (read-only)")
+    && verify.indexOf("- name: PR release candidate check (read-only)") < verify.indexOf("- name: Fast tests"),
+  "the hook keeps its place between static checks and the fast tier");
+});
+
+const EXACT_CHECKOUT_STEP = "Verify exact checkout";
+const CHECKOUT_USES = "      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3";
+
+/** Every job id in a workflow that carries steps, with its ordered steps. */
+function stepJobs(source: string): [string, string[]][] {
+  return topLevelJobIds(source)
+    .map((id) => [id, stepsOf(blockOf(source, id, 2))] as [string, string[]])
+    .filter(([, steps]) => steps.length > 0);
 }
 
-function reusableReleaseWorkflowMirrorsTheBoundary(): void {
-  const source = withoutComments(readReleaseWorkflow());
-  const on = blockOf(source, "on", 0);
-  assert.match(on, /^  workflow_call:$/m, "the builder must stay reusable-workflow-call only");
-  assert.doesNotMatch(on, /^  (push|pull_request|pull_request_target|workflow_dispatch|schedule|workflow_run):/m,
-    "the builder must have no independent trigger path outside the CI caller");
-  // Independent enforcement of the same trust boundary (reusable runs inherit the
-  // caller's original event context, so the condition pins the triggering push).
-  const expectedCondition = "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_type == 'branch' && github.repository == 'rfairburn/pi-review-gate'";
-  for (const job of ["verify", "plan", "android-build", "android-sign", "release"]) {
-    const block = blockOf(source, job, 2);
-    const condition = flattened(block.match(/    if: >-\n((?:      .*\n)+)/)?.[1] ?? "");
-    assert.ok(condition.includes(expectedCondition), `${job} must repeat the exact push/main/repository boundary`);
-  }
-  assert.doesNotMatch(source, /workflow_run/, "no workflow_run privilege chain");
-  const concurrency = blockOf(source, "concurrency", 0);
-  assert.match(concurrency, /group: release-publish-\$\{\{ github\.sha \}\}/,
-    "one publication group per exact target SHA");
-  assert.match(concurrency, /cancel-in-progress: false/,
-    "an in-flight publication must never be auto-cancelled");
-  const rootPermissions = blockOf(source, "permissions", 0);
-  assert.match(rootPermissions.trim(), /^contents:\s*read$/m);
-  assert.doesNotMatch(source, /workflows:\s*write|secrets:\s*inherit/,
-    "no unsupported permission and no inherited secrets anywhere in the builder");
-  const verify = blockOf(source, "verify", 2);
-  assert.match(jobPermissions(verify) ?? "", /^      contents:\s*read$/m,
-    "the builder's verify job stays read-only");
-  const publish = blockOf(source, "release", 2);
-  assert.match(publish, /needs: \[verify, plan, android-build, android-sign\]/);
-  assert.match(jobPermissions(publish) ?? "", /^      contents:\s*write$/m,
-    "the publish job is the only write grant, scoped to release and tag management");
-  // Shared pins match CI; Android-only actions use verified immutable pins.
-  const ciPins = pinnedActions(readWorkflow());
-  const androidPins = new Set([
-    "actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165",
-    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-  ]);
-  for (const reference of pinnedActions(source)) {
-    assert.ok(ciPins.has(reference) || androidPins.has(reference), `${reference} must match an independently verified immutable action pin`);
-    assert.doesNotMatch(source, new RegExp(`uses: \\S+@v\\d`), "no floating version tags");
-  }
-  assert.ok(pinnedActions(source).size >= 2, "checkout and setup-node must be SHA-pinned in the builder");
-}
-
-test("release caller publishes only correct main pushes after all required checks", () => {
-  callerReleaseConditions();
-  callerRunsOnlyAfterAllRequiredChecks();
-});
-
-test("release caller forwards exactly the three signing secret names and carries the only write grant", () => {
-  callerForwardsOnlySigningSecrets();
-  rootReadOnlyAndWriteOnlyPublisher();
-});
-
-test("reusable release builder independently enforces the same trust boundary", () => {
-  reusableReleaseWorkflowMirrorsTheBoundary();
-});
-
-test("reusable release builder declares exactly the three required signing secrets", () => {
-  calleeDeclaresRequiredSigningSecrets();
-});
-
-// Negative controls for the approved forwarding interface. Every mutation is
-// derived from the real workflow text and must be rejected by the same assertion
-// the real file passes, so neither side of the contract can hold vacuously: a
-// dropped name, an extra name in any case, an entry in inline flow style, a
-// crossed or non-secret reference, a loosened `required`, a misplaced
-// declaration, an added input, or broad inheritance all fail here. The mutations
-// are pure string edits on in-memory copies: no file is written and no workflow
-// is executed.
-function rejectMutations(label: string, original: string, cases: [string, string][], check: (source: string) => void): void {
-  assert.doesNotThrow(check.bind(null, original), `the real ${label} must satisfy its own contract`);
-  for (const [caseLabel, mutated] of cases) {
-    assert.notEqual(mutated, original, `the ${label}/${caseLabel} control must actually change the text before it is rejected`);
-    assert.throws(() => check(mutated), `the ${label} contract must reject ${caseLabel}`);
-  }
-}
-
-test("the caller secret allowlist rejects omissions, extras, crossed references, and inheritance", () => {
+test("every checkout selects only the passed release target and verifies HEAD before any other step", () => {
   const ci = readWorkflow();
-  const secretsBlock = `    secrets:\n${callerSecretMappingLines}`;
-  assert.ok(ci.includes(secretsBlock), "the caller mapping must be the pinned contiguous block");
-  rejectMutations("caller", ci, [
-    ["a dropped forwarded name", ci.replace(`      ANDROID_SIGNING_ALIAS: \${{ secrets.ANDROID_SIGNING_ALIAS }}\n`, "")],
-    ["an extra forwarded name", ci.replace(secretsBlock, `${secretsBlock}\n      ANDROID_SIGNING_CERT_SHA256: \${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}`)],
-    ["an extra lowercase forwarded name", ci.replace(secretsBlock, `${secretsBlock}\n      extra_secret: \${{ secrets.extra_secret }}`)],
-    ["an appended inline flow-style forwarded entry", ci.replace(secretsBlock, `${secretsBlock}\n      EXTRA_SECRET: { value: secret }`)],
-    ["an extra forwarding after a blank line", ci.replace(secretsBlock, `${secretsBlock}\n\n      extra_secret: \${{ secrets.extra_secret }}`)],
-    ["an inline flow forwarding after a blank line", ci.replace(secretsBlock, `${secretsBlock}\n\n      EXTRA_SECRET: { value: secret }`)],
-    ["an approved name reformatted to inline flow style", ci.replace(`      ANDROID_SIGNING_ALIAS: \${{ secrets.ANDROID_SIGNING_ALIAS }}`, "      ANDROID_SIGNING_ALIAS: { value: alias }")],
-    ["a duplicate forwarded name", ci.replace(secretsBlock, `${secretsBlock}\n      ANDROID_SIGNING_ALIAS: \${{ secrets.ANDROID_SIGNING_ALIAS }}`)],
-    ["a crossed name mapping", ci.replace(`      ANDROID_SIGNING_ALIAS: \${{ secrets.ANDROID_SIGNING_ALIAS }}`, `      ANDROID_SIGNING_ALIAS: \${{ secrets.ANDROID_SIGNING_PASSWORD }}`)],
-    ["a non-secret forwarded value", ci.replace(`      ANDROID_SIGNING_ALIAS: \${{ secrets.ANDROID_SIGNING_ALIAS }}`, `      ANDROID_SIGNING_ALIAS: \${{ vars.ANDROID_SIGNING_ALIAS }}`)],
-    ["broad inheritance instead of named forwarding", ci.replace(secretsBlock, "    secrets: inherit")],
-    ["a removed secrets block", ci.replace(`${secretsBlock}\n`, "")],
-    ["an added input alongside the secrets", ci.replace("    uses: ./.github/workflows/release.yml", "    with:\n      release-number: main\n    uses: ./.github/workflows/release.yml")],
-  ], assertCallerSecretAllowlist);
+  const alpha = readSessionHostWorkflow();
+  const canonical = stepsOf(blockOf(ci, "verify", 2))[1];
+  assert.ok(canonical.startsWith(`      - name: ${EXACT_CHECKOUT_STEP}`), "the Verify job's second step is the exact-HEAD check");
+  let checkouts = 0;
+  for (const [label, source] of [["ci.yml", ci], ["session-host-alpha.yml", alpha]] as const) {
+    assert.doesNotMatch(withoutComments(source), /actions\/checkout@(?!df4cb1c069e1874edd31b4311f1884172cec0e10)/,
+      `${label}: every checkout keeps the existing pin`);
+    for (const [jobId, steps] of stepJobs(source)) {
+      const checkoutSteps = steps.filter((step) => step.startsWith(CHECKOUT_USES));
+      assert.equal(checkoutSteps.length, 1, `${label}/${jobId} checks out exactly once`);
+      assert.ok(steps[0].startsWith(CHECKOUT_USES), `${label}/${jobId} checks out first`);
+      const checkout = withoutComments(steps[0]);
+      assert.match(checkout, /^        with:$/m);
+      assert.equal((checkout.match(/^          ref: \$\{\{ inputs\.target_sha \}\}$/gm) ?? []).length, 1,
+        `${label}/${jobId}: the ref is exactly the release target, which is empty for ordinary runs so checkout keeps its default event commit (the PR synthetic merge commit)`);
+      assert.equal((checkout.match(/^          ref:/gm) ?? []).length, 1, `${label}/${jobId}: no second ref override`);
+      assert.doesNotMatch(checkout, /github\.(sha|ref|head_ref)|pull_request\.head/,
+        `${label}/${jobId}: the ordinary checkout must not be redirected away from the event default`);
+      assert.ok(steps[1].startsWith(`      - name: ${EXACT_CHECKOUT_STEP}`),
+        `${label}/${jobId}: the exact-HEAD check runs immediately after checkout, before setup, install, or any test`);
+      assert.equal(steps[1].trimEnd(), canonical.trimEnd(), `${label}/${jobId}: every exact-HEAD check is the same simple step`);
+      checkouts += 1;
+    }
+  }
+  assert.equal(checkouts, 6, "five ci.yml jobs plus the alpha matrix job check out source");
+  assert.match(stepsOf(blockOf(ci, "verify", 2))[0], /^          fetch-depth: 0$/m,
+    "the Verify checkout keeps full history for the candidate check");
+  assert.match(canonical, /^        shell: bash$/m, "one shell on every runner, including Windows");
+  assert.equal(flattened(stepEnvOf(canonical)),
+    "TARGET_SHA: ${{ inputs.target_sha }} EVENT_SHA: ${{ github.sha }} RUN_WORKFLOW: ${{ github.workflow }}");
+  assert.doesNotMatch(canonical, /^        (if|continue-on-error):/m, "the exact-HEAD check is unconditional and unforgiving");
 });
 
-test("the reusable publisher's secret declarations reject omissions, extras, loosened required, and added inputs", () => {
-  const release = readReleaseWorkflow();
-  const declarationBlock = `    secrets:\n${calleeSecretDeclarationLines}`;
-  assert.ok(release.includes(declarationBlock), "the callee declarations must be the pinned contiguous block");
-  rejectMutations("callee", release, [
-    ["a dropped declaration", release.replace(`      ANDROID_SIGNING_ALIAS:\n        required: true\n`, "")],
-    ["an extra declared name", release.replace(declarationBlock, `${declarationBlock}\n      ANDROID_SIGNING_CERT_SHA256:\n        required: true`)],
-    ["an appended lowercase declaration", release.replace(declarationBlock, `${declarationBlock}\n      extra_secret:\n        required: false`)],
-    ["an appended inline flow-style declaration", release.replace(declarationBlock, `${declarationBlock}\n      EXTRA_SECRET: { required: false }`)],
-    ["an extra declaration after a blank line", release.replace(declarationBlock, `${declarationBlock}\n\n      extra_secret:\n        required: false`)],
-    ["an inline flow declaration after a blank line", release.replace(declarationBlock, `${declarationBlock}\n\n      EXTRA_SECRET: { required: false }`)],
-    ["an approved name reformatted to inline flow style", release.replace("      ANDROID_SIGNING_ALIAS:\n        required: true", "      ANDROID_SIGNING_ALIAS: { required: true }")],
-    ["a loosened required", release.replace(`      ANDROID_SIGNING_ALIAS:\n        required: true`, `      ANDROID_SIGNING_ALIAS:\n        required: false`)],
-    ["a declaration without required", release.replace(`      ANDROID_SIGNING_ALIAS:\n        required: true`, "      ANDROID_SIGNING_ALIAS:")],
-    ["a declaration moved beside workflow_call", release.replace(declarationBlock, "  secrets:\n    ANDROID_SIGNING_KEYSTORE_BASE64:\n      required: true")],
-    ["an added inputs block", release.replace(declarationBlock, `    inputs:\n      release-number:\n        type: string\n${declarationBlock}`)],
-    ["broad inheritance in the callee", release.replace(declarationBlock, "    secrets: inherit")],
-  ], assertCalleeSecretDeclarations);
+test("the exact-HEAD check accepts only the exact expected commit (executed in a disposable repository)", () => {
+  // Executes the step's own bash body with real Git; the Linux Verify lanes and
+  // full suite always run it, and a host without bash or Git fails, never skips.
+  const body = stepRunOf(stepOf(blockOf(readWorkflow(), "verify", 2), EXACT_CHECKOUT_STEP))
+    .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  const root = mkdtempSync(join(tmpdir(), "prg-exact-checkout-"));
+  try {
+    // A caller such as a Git hook can export repository and config overrides
+    // (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...). Strip every inherited
+    // GIT_* variable so fixture initialization and the Bash check stay inside
+    // the owned root and can never touch another repository.
+    const gitEnv: NodeJS.ProcessEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)),
+    );
+    gitEnv.GIT_CONFIG_NOSYSTEM = "1";
+    gitEnv.GIT_CONFIG_GLOBAL = join(root, "no-global-config");
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", ["-c", "user.name=ci", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false", ...args],
+        { cwd: root, env: gitEnv, encoding: "utf8" });
+      assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr}`);
+      return result.stdout.trim();
+    };
+    git("init", "-q", "--template=");
+    git("commit", "-q", "--allow-empty", "-m", "fixture");
+    const head = git("rev-parse", "HEAD");
+    const other = head === "0".repeat(40) ? "1".repeat(40) : "0".repeat(40);
+    const run = (targetSha: string, eventSha: string, workflow: string) => spawnSync("bash", ["-c", body], {
+      cwd: root, encoding: "utf8",
+      env: { ...gitEnv, TARGET_SHA: targetSha, EVENT_SHA: eventSha, RUN_WORKFLOW: workflow },
+    }).status;
+    assert.equal(run("", head, "CI"), 0, "an ordinary run passes on its own event commit");
+    assert.equal(run("", head, "Session host alpha (Windows)"), 0, "a targeted alpha dispatch passes on its own event commit");
+    assert.equal(run(head, other, "Release"), 0, "a reused release call passes on its exact target, not its trigger commit");
+    assert.notEqual(run(other, head, "Release"), 0, "a release target other than HEAD fails");
+    assert.notEqual(run("", head, "Release"), 0, "a reusing caller with an empty target never falls back to its trigger commit");
+    assert.notEqual(run("", other, "CI"), 0, "an ordinary run on the wrong commit fails");
+    assert.notEqual(run("main", head, "Release"), 0, "a branch name is not an exact target");
+    assert.notEqual(run(head.toUpperCase(), head, "Release"), 0, "only a full lowercase SHA is accepted");
+    assert.notEqual(run(head.slice(0, 12), head, "Release"), 0, "an abbreviated SHA is not an exact target");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  assert.ok(!existsSync(root), "the disposable repository is removed");
 });
+
+test("the full suite's unchanged condition runs on every ordinary path and in the reused release call", () => {
+  const full = blockOf(readWorkflow(), "full-tests", 2);
+  const condition = full.match(/^    if: (.+)$/m)?.[1];
+  assert.ok(condition, "the full suite keeps its existing condition");
+  const folded = "f".repeat(40);
+  const runs: [EventContext, boolean][] = [
+    [{ eventName: "pull_request", sha: "c".repeat(40), pullRequestNumber: 3 }, true],
+    [{ eventName: "push", sha: "a".repeat(40), ref: "refs/heads/main" }, true],
+    [{ eventName: "push", sha: "a".repeat(40), ref: "refs/heads/feature" }, false],
+    [{ eventName: "workflow_dispatch", sha: "a".repeat(40), ref: "refs/heads/feature" }, true],
+    [{ eventName: "schedule", sha: "a".repeat(40), workflow: "Release", targetSha: folded }, true],
+    [{ eventName: "workflow_dispatch", sha: "a".repeat(40), workflow: "Release", targetSha: folded }, true],
+  ];
+  for (const [context, expected] of runs) {
+    assert.equal(evaluateCondition(condition, context), expected,
+      `full-suite condition for ${context.eventName} ${context.ref ?? ""} ${context.targetSha ? "(release)" : ""}`);
+  }
+});
+
 test("Android release isolates unsigned build, protected signing, and immutable transfer", () => {
   const source = withoutComments(readReleaseWorkflow());
   const build = blockOf(source, "android-build", 2);
   const signer = blockOf(source, "android-sign", 2);
   const publisher = blockOf(source, "release", 2);
-  assert.match(build, /needs: \[verify, plan\]/);
+  // Builds, signing, and publishing start only from the attempt-specific
+  // verification evidence, never from the reused verification's own result.
+  assert.ok(jobNeeds(build).includes("verify-evidence"), "the unsigned build needs the verification evidence");
+  assert.ok(!jobNeeds(build).includes("verify"), "the unsigned build never needs the reused verification directly");
+  assert.ok(jobNeeds(build).includes("preflight"), "the unsigned build takes its release number from the preflight plan");
+  assert.match(build, /RELEASE_N: \$\{\{ needs\.preflight\.outputs\.n \}\}/, "the release number comes from the preflight plan");
   assert.match(build, /:client-core:test :app:assembleRelease -PreleaseNumber=/);
   assert.doesNotMatch(build, /secrets\.|contents: write/);
-  assert.match(signer, /needs: \[plan, android-build\]/);
+  for (const needed of ["verify-evidence", "android-build"]) {
+    assert.ok(jobNeeds(signer).includes(needed), `the signer needs ${needed}`);
+  }
+  assert.ok(!jobNeeds(signer).includes("verify"), "the signer never needs the reused verification directly");
   assert.match(signer, /environment: android-release/);
   assert.doesNotMatch(signer, /npm |gradlew|cache:|contents: write/);
   assert.match(signer, /artifact-ids: \$\{\{ needs.android-build.outputs.artifact_id \}\}/);
@@ -1006,47 +1038,293 @@ test("Android release isolates unsigned build, protected signing, and immutable 
   }
   assert.ok(signer.indexOf("android.cjs sdk") < signer.indexOf("secrets.ANDROID_SIGNING"));
   assert.doesNotMatch(source, /secrets: inherit|\.p12|\.keystore|path: \$\{\{ runner.temp \}\}\s*$/m);
-  assert.match(releaseJobBlock(), /actions: read/, "caller must permit read-only immutable artifact lookup");
+  assert.match(jobPermissions(signer) ?? "", /^      actions: read$/m, "the signer reads immutable same-run artifact metadata read-only");
 });
 
-test("Android failures/skips cannot publish; only already-published verification skips builds", () => {
+test("only a fresh valid plan with successful evidence, Android build and signing can publish", () => {
   const publisher = blockOf(withoutComments(readReleaseWorkflow()), "release", 2);
-  const expression = flattened(publisher.match(/    if: >-\n((?:      .*\n)+)/)?.[1] ?? "");
-  assert.match(expression, /needs.verify.result == 'success' && needs.plan.result == 'success'/);
-  const evaluate = (outcome: string, build: string, sign: string, verify = "success", plan = "success") => {
-    const values: Record<string, string> = {
-      "needs.verify.result": verify, "needs.plan.result": plan,
-      "needs.plan.outputs.outcome": outcome, "needs.android-build.result": build,
-      "needs.android-sign.result": sign, "github.event_name": "push",
-      "github.ref": "refs/heads/main", "github.ref_type": "branch", "github.repository": "rfairburn/pi-review-gate",
+  const folded = publisher.match(/^    if: >-\n((?:      .*\n)+)/m)?.[1];
+  const expression = flattened(folded ?? publisher.match(/^    if: (.+)$/m)?.[1] ?? "");
+  assert.notEqual(expression, "", "the publisher carries an explicit condition");
+  assert.match(expression, /needs\.verify-evidence\.result == 'success'/,
+    "publication requires the attempt-specific evidence job's own success");
+  assert.match(expression, /needs\.preflight\.outputs\.outcome == 'build'/, "only a current build plan reaches publication");
+  assert.doesNotMatch(expression, /needs\.(plan|verify)\./,
+    "neither the retired plan job nor the reused verification's own (skippable-as-success) result may decide publication");
+  const needed = jobNeeds(publisher);
+  for (const job of ["preflight", "verify-evidence", "android-build", "android-sign"]) {
+    assert.ok(needed.includes(job), `the publisher needs ${job}`);
+  }
+  const statusNames = ["success", "failure", "cancelled", "always"];
+  const usesStatus = statusNames.some((name) => new RegExp(`\\b${name}\\(\\)`).test(expression));
+
+  // GitHub job-condition semantics: every result defaults to success, a
+  // condition without a status function gets GitHub's implicit success()
+  // guard, and only paths the publisher can actually read are accepted.
+  type Run = { outcome: string; planAttempt?: string; results?: Record<string, string>; cancelled?: boolean };
+  const evaluate = ({ outcome, planAttempt = "1", results = {}, cancelled = false }: Run): boolean => {
+    for (const job of Object.keys(results)) assert.ok(needed.includes(job), `test case names an unneeded job ${job}`);
+    const result = (job: string) => results[job] ?? "success";
+    const github: Record<string, string> = {
+      "github.run_attempt": "1",
     };
-    const substituted = expression.replace(/!cancelled\(\)/g, "true").replace(/needs\.[\w.-]+|github\.[\w.]+/g, (key) => {
-      assert.ok(key in values, `unexpected workflow expression ${key}`);
-      return JSON.stringify(values[key]);
-    });
-    return Function(`return (${substituted})`)() as boolean;
-  };
-  assert.equal(evaluate("build-draft", "success", "success"), true);
-  assert.equal(evaluate("verify-published", "skipped", "skipped"), true);
-  for (const outcome of ["build-draft", "verify-published"]) {
-    for (const bad of ["failure", "cancelled", "skipped"]) {
-      if (outcome === "build-draft" || bad !== "skipped") {
-        assert.equal(evaluate(outcome, bad, "success"), false);
-        assert.equal(evaluate(outcome, "success", bad), false);
+    const lookup = (path: string): ExpressionValue => {
+      const needsMatch = /^needs\.([a-z][a-z0-9-]*)\.(result|outputs\.([a-z_][a-z0-9_]*))$/.exec(path);
+      if (needsMatch) {
+        assert.ok(needed.includes(needsMatch[1]), `the publisher condition reads ${needsMatch[1]}, which it does not need`);
+        if (needsMatch[2] === "result") return result(needsMatch[1]);
+        if (path === "needs.preflight.outputs.outcome") return outcome;
+        if (path === "needs.preflight.outputs.attempt") return planAttempt;
+        throw new Error(`unexpected publisher condition output ${path}`);
       }
-      assert.equal(evaluate(outcome, "success", "success", bad), false);
-      assert.equal(evaluate(outcome, "success", "success", "success", bad), false);
+      if (path in github) return github[path];
+      throw new Error(`unexpected publisher condition path ${path}`);
+    };
+    const statusFunctions = {
+      success: () => !cancelled && needed.every((job) => result(job) === "success"),
+      failure: () => needed.some((job) => result(job) === "failure"),
+      cancelled: () => cancelled,
+      always: () => true,
+    };
+    const value = expressionTruthy(evaluateExpression(expression, { eventName: "schedule", sha: "a".repeat(40) }, { lookup, statusFunctions }));
+    return usesStatus ? value : statusFunctions.success() && value;
+  };
+
+  assert.equal(evaluate({ outcome: "build" }), true, "a fully built and signed candidate can publish");
+  assert.equal(evaluate({ outcome: "build", planAttempt: "2" }), false, "a plan from another attempt cannot publish");
+  for (const bad of ["failure", "cancelled", "skipped"]) {
+    for (const job of needed) {
+      assert.equal(evaluate({ outcome: "build", results: { [job]: bad } }), false, `a ${bad} ${job} job must block publication`);
     }
   }
-  assert.equal(evaluate("unknown", "success", "success"), false);
-  assert.match(publisher, /RELEASE_PLAN_OUTCOME: \$\{\{ needs.plan.outputs.outcome \}\}/);
-  assert.match(publisher, /if: needs.plan.outputs.outcome == 'build-draft'\n        run: npm ci/);
+  assert.equal(evaluate({ outcome: "build", cancelled: true }), false, "a cancelled run never publishes");
+  for (const outcome of ["unknown", "no-change", "disabled", "verify-published"]) {
+    assert.equal(evaluate({ outcome }), false, `a ${outcome} plan never reaches the publisher`);
+  }
+  assert.match(publisher, /RELEASE_BRANCH_PLAN: \$\{\{ needs\.preflight\.outputs\.plan \}\}/);
+});
+
+// --- Settled #898 release layout --------------------------------------------
+// The release workflow owns scheduling and publishing: it runs on its own
+// schedule or a main-only dispatch, queues runs, prepares the exact folded
+// release commit on a release branch from frozen main, reuses the complete CI
+// against that exact commit, independently proves all nine real legs
+// succeeded for this run attempt, and only then builds, signs, and publishes.
+// These assertions describe the settled layout and fail until release.yml
+// adopts it; they never accept the retired push-called publisher.
+
+/** A job's `needs:` list in flow, scalar, or block style. */
+function jobNeeds(jobBlock: string): string[] {
+  const flow = jobBlock.match(/^    needs: \[(.*)\]$/m);
+  if (flow) return flow[1].split(",").map((name) => name.trim()).filter(Boolean);
+  const scalar = jobBlock.match(/^    needs: (\S+)$/m);
+  if (scalar) return [scalar[1]];
+  const block = jobBlock.match(/^    needs:\n((?:      - .*\n?)+)/m);
+  return block ? [...block[1].matchAll(/^      - (\S+)$/gm)].map((match) => match[1]) : [];
+}
+
+test("release.yml reuses the exact complete CI for its folded target and gates every write on attempt-specific evidence (settled #898 layout)", () => {
+  const source = withoutComments(readReleaseWorkflow());
+  const on = blockOf(source, "on", 0);
+  assert.match(on, /^  schedule:$/m, "the release workflow schedules itself");
+  assert.match(on, /^    - cron: '17 3 \* \* \*'$/m, "the settled daily schedule");
+  assert.match(on, /^  workflow_dispatch:$/m, "a manual release dispatch stays available");
+  assert.doesNotMatch(on, /^  (push|pull_request|pull_request_target|workflow_call|workflow_run):/m,
+    "no push-called, reusable, or chained publisher path survives");
+  assert.match(source, /refs\/heads\/main/, "dispatch is accepted only from main");
+  const concurrency = blockOf(source, "concurrency", 0);
+  assert.match(concurrency, /^  queue: max$/m, "release runs queue instead of replacing each other");
+  assert.doesNotMatch(concurrency, /^  cancel-in-progress: (?!false$)/m, "an in-flight release is never auto-cancelled");
+  const group = concurrency.match(/^  group: (.+)$/m)?.[1] ?? "";
+  assert.ok(group !== "" && !group.startsWith("ci-") && !group.startsWith("session-host-alpha-"),
+    `the outer release group must stay outside the CI and matrix namespaces: ${group}`);
+  assert.match(source, /^permissions: \{\}$/m, "the workflow default grants nothing; jobs opt into their exact permissions");
+
+  const jobs = topLevelJobIds(source);
+  const order = ["preflight", "branch", "verify", "verify-evidence"];
+  for (const id of [...order, "android-build", "android-sign", "release", "backport"]) {
+    assert.ok(jobs.includes(id), `release.yml must define the ${id} job`);
+  }
+  assert.deepEqual(order.map((id) => jobs.indexOf(id)), [...order.map((id) => jobs.indexOf(id))].sort((a, b) => a - b),
+    "preflight, then the release branch, then the reused verification, then its evidence");
+
+  const verify = blockOf(source, "verify", 2);
+  assert.match(verify, new RegExp(`^    name: ${escapeRegExp(RELEASE_VERIFY_JOB_NAME)}$`, "m"),
+    "the reusing job's exact name prefixes every qualified release verification context");
+  assert.match(verify, /^    uses: \.\/\.github\/workflows\/ci\.yml$/m, "the release reuses this exact CI workflow");
+  assert.equal(blockOf(verify, "with", 4).replace(/\s+$/, ""), "      target_sha: ${{ needs.branch.outputs.target }}",
+    "the only input is the exact folded commit the branch job prepared");
+  assert.ok(jobNeeds(verify).includes("branch"), "verification needs the prepared release branch");
+  assert.match(verify, /^    if: needs\.preflight\.outputs\.attempt == format\('\{0\}', github\.run_attempt\)$/m,
+    "a partial re-run cannot reuse a plan from another attempt");
+  assert.doesNotMatch(verify, /^    (secrets|continue-on-error):/m,
+    "the reused verification receives no secret and its failure is never tolerated");
+  assert.doesNotMatch(jobPermissions(verify) ?? "", /write/, "the reused verification stays read-only");
+
+  const evidence = blockOf(source, "verify-evidence", 2);
+  assert.deepEqual(jobNeeds(evidence), ["preflight", "verify"],
+    "the evidence job directly needs the preflight plan and the reused verification");
+  assert.doesNotMatch(jobPermissions(evidence) ?? "", /write/, "the evidence job stays read-only");
+  assert.match(jobPermissions(evidence) ?? "", /^      actions: read$/m, "the evidence job reads this run's jobs read-only");
+  assert.match(evidence, /github\.run_attempt/,
+    "evidence is attempt-specific: a skipped or stale leg reported as success by another attempt never counts");
+  assert.doesNotMatch(evidence, /^    (secrets|environment):|secrets\./m, "the evidence job touches no secret");
+
+  for (const id of ["android-build", "android-sign", "release"]) {
+    const needs = jobNeeds(blockOf(source, id, 2));
+    assert.ok(needs.includes("verify-evidence"), `${id} must depend on the attempt-specific verification evidence`);
+    assert.ok(!needs.includes("verify"), `${id} must not accept the reused verification's own (skippable-as-success) result directly`);
+  }
+  assert.match(blockOf(source, "android-sign", 2), /^    environment: android-release$/m,
+    "signing stays in the protected environment");
+  assert.match(blockOf(source, "android-build", 2), /:client-core:test :app:assembleRelease -PreleaseNumber=/,
+    "the unsigned build keeps the full JVM core tests");
+
+  const inventory = blockOf(source, "inventory", 2);
+  assert.equal(jobPermissions(inventory)?.trim(), "contents: write", "draft visibility needs the job-scoped write token");
+  assert.doesNotMatch(source, /NUMBERED_RELEASE_LEGACY_TAG|vars\.NUMBERED_RELEASE/, "no manual cutoff or activation setting survives");
+  assert.deepEqual(jobNeeds(inventory), ["eligibility"], "the write-grant inventory waits for the read-only eligibility stage");
+  assert.match(inventory, /needs\.eligibility\.outputs\.pending == 'true'/,
+    "do not allocate a write token when the exact source has no pending fragments");
+  assert.match(inventory, /for page in \$\(seq 1 20\)/);
+  assert.match(inventory, /releases\?per_page=100&page=\$\{page\}/);
+  assert.match(inventory, /release listing may be truncated; failing closed/);
+  assert.match(inventory, /map\(select\(\.draft == false\)\)/, "reconcile against the full published listing");
+  assert.match(inventory, /test\("\^b\[1-9\]\[0-9\]\*\$"\)/, "other drafts must not reach the output");
+  assert.match(inventory, /sort_by\(\(\.tag_name \| length\), \.tag_name\) \| \.\[-1:\]/,
+    "only the highest numbered draft may cross the job boundary");
+  assert.doesNotMatch(inventory, /\buses:|\b(node|npm|git|gh)\s|--(data|request)|\b(POST|PATCH|DELETE)\b/,
+    "inventory runs only isolated listing code and must not check out, install, or write to GitHub");
+  const eligibility = blockOf(source, "eligibility", 2);
+  assert.equal(jobPermissions(eligibility)?.trim(), "contents: read", "eligibility is an isolated read-only stage");
+  assert.match(eligibility, /ref: \$\{\{ github\.sha \}\}/, "eligibility reads the exact event source");
+  assert.match(eligibility, /persist-credentials: false/);
+  assert.match(eligibility, /node scripts\/release\/branch-plan\.cjs eligibility/);
+  assert.doesNotMatch(eligibility, /GITHUB_TOKEN|secrets\.|vars\.|^    needs:/m, "eligibility needs no token, secret, variable, or prior job");
+  const preflight = blockOf(source, "preflight", 2);
+  assert.deepEqual(jobNeeds(preflight), ["eligibility", "inventory"]);
+  assert.match(preflight, /needs\.eligibility\.outputs\.pending == 'true'/);
+  assert.doesNotMatch(preflight, /cancelled\(\)|always\(\)|result == 'skipped'/,
+    "preflight never runs on a skipped or failed inventory");
+  assert.doesNotMatch(jobPermissions(preflight) ?? "", /write/, "the planning job remains read-only");
+  assert.match(jobPermissions(preflight) ?? "", /^      pull-requests: read$/m,
+    "planning may read the prior release's exact backport PR but cannot write it");
+  assert.match(preflight, /RELEASE_INVENTORY: \$\{\{ needs\.inventory\.outputs\.releases \}\}/);
+  assert.match(preflight, /RELEASE_INVENTORY_ATTEMPT: \$\{\{ needs\.inventory\.outputs\.attempt \}\}/);
+  const writers = jobs.filter((id) => /write/.test(jobPermissions(blockOf(source, id, 2)) ?? ""));
+  assert.match(jobPermissions(blockOf(source, "release", 2)) ?? "", /^      contents: write$/m,
+    "the publisher keeps the contents: write grant needed to create releases and tags");
+  assert.deepEqual(writers.sort(), ["backport", "branch", "inventory", "release"], "isolate jobs that need write-capable Contents access");
+  const backport = blockOf(source, "backport", 2);
+  assert.deepEqual(jobNeeds(backport), ["preflight", "release"]);
+  assert.match(backport, /needs\.release\.result == 'success'/);
+  assert.match(backport, /needs\.preflight\.outputs\.outcome == 'build'/);
+  // Only the opener may run on a later attempt of the same run (a maintainer
+  // re-running just that failed job); it never accepts a later plan, and every
+  // producer keeps its exact same-attempt guard.
+  assert.match(backport, /fromJSON\(needs\.preflight\.outputs\.attempt\) <= fromJSON\(github\.run_attempt\)/);
+  assert.doesNotMatch(backport, /needs\.preflight\.outputs\.attempt == /);
+  for (const id of ["branch", "verify", "verify-evidence", "android-build", "android-sign", "release"]) {
+    const block = blockOf(source, id, 2);
+    assert.match(block, /needs\.preflight\.outputs\.attempt == format\('\{0\}', github\.run_attempt\)/, `${id} keeps its exact attempt guard`);
+    assert.doesNotMatch(block, /fromJSON\(needs\.preflight\.outputs\.attempt\)/, `${id} never accepts an earlier attempt's plan`);
+  }
+  assert.deepEqual((jobPermissions(backport) ?? "").trim().split(/\n\s*/), ["contents: write", "pull-requests: write"]);
+  assert.doesNotMatch(jobs.filter((id) => id !== "backport").map((id) => jobPermissions(blockOf(source, id, 2)) ?? "").join("\n"), /pull-requests: write/);
+  assert.match(backport, /ref: \$\{\{ github\.sha \}\}/);
+  assert.match(backport, /persist-credentials: false/);
+  assert.match(backport, /git fetch --no-tags origin \+refs\/heads\/main:refs\/remotes\/origin\/main/);
+  assert.match(backport, /run: node scripts\/release\/backport-pr\.cjs/);
+  assert.match(backport, /RELEASE_BRANCH_PLAN: \$\{\{ needs\.preflight\.outputs\.plan \}\}/);
+  assert.doesNotMatch(backport, /npm ci|secrets\.|always\(\)|cancelled\(\)/, "no diagnostics or writes on an unsuccessful producer run");
+  for (const line of source.match(/^\s*GITHUB_TOKEN: .+$/gm) ?? []) {
+    assert.equal(line.trim(), "GITHUB_TOKEN: ${{ github.token }}", "the token is always the run's own scoped GITHUB_TOKEN");
+  }
+  assert.doesNotMatch(source, /secrets:\s*inherit|workflows:\s*write|workflow_run/);
+
+  // Shared pins match CI; Android-only actions keep their verified immutable pins.
+  const ciPins = pinnedActions(readWorkflow());
+  const androidPins = new Set([
+    "actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165",
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+  ]);
+  for (const reference of pinnedActions(source)) {
+    assert.ok(ciPins.has(reference) || androidPins.has(reference), `${reference} must match an independently verified immutable action pin`);
+  }
+  assert.doesNotMatch(source, /uses: (?!\.\/)\S+@(?![0-9a-f]{40}\b)/, "no floating action reference");
+
+  // The release workflow is the only caller that reuses CI with a target.
+  const workflowsDir = join(projectRoot, ".github", "workflows");
+  const callers = readdirSync(workflowsDir).filter((name) => /\.ya?ml$/.test(name))
+    .filter((name) => /uses: \.\/\.github\/workflows\/ci\.yml/.test(withoutComments(readText(join(workflowsDir, name)))));
+  assert.deepEqual(callers, ["release.yml"], "only the trusted release workflow reuses CI");
+  assert.equal((source.match(/uses: \.\/\.github\/workflows\/ci\.yml/g) ?? []).length, 1, "CI is reused exactly once per release run");
+});
+
+test("release runs with no pending fragments end after the read-only eligibility stage; trusted main only", () => {
+  const source = withoutComments(readReleaseWorkflow());
+  const conditionOf = (id: string) => {
+    const block = blockOf(source, id, 2);
+    const folded = block.match(/^    if: >-\n((?:      .*\n)+)/m)?.[1];
+    return flattened(folded ?? block.match(/^    if: (.+)$/m)?.[1] ?? "");
+  };
+  type Run = { event: EventContext["eventName"]; ref?: string; refType?: string; repository?: string; pending?: string;
+    results?: Record<string, string> };
+  const runs = (id: string, run: Run): boolean => {
+    const needed = jobNeeds(blockOf(source, id, 2));
+    const result = (job: string) => run.results?.[job] ?? "success";
+    const expression = conditionOf(id);
+    assert.notEqual(expression, "", `${id} carries an explicit condition`);
+    const lookup = (path: string): ExpressionValue => {
+      if (path === "github.repository") return run.repository ?? "rfairburn/pi-review-gate";
+      if (path === "github.ref") return run.ref ?? "refs/heads/main";
+      if (path === "github.ref_type") return run.refType ?? "branch";
+      if (path === "github.event_name") return run.event;
+      if (path === "needs.eligibility.outputs.pending") {
+        assert.ok(needed.includes("eligibility"), `${id} reads eligibility without needing it`);
+        return run.pending ?? "";
+      }
+      throw new Error(`unexpected release condition path ${path} in ${id}`);
+    };
+    const statusFunctions = { success: () => needed.every((job) => result(job) === "success") };
+    const value = expressionTruthy(evaluateExpression(expression, { eventName: run.event, sha: "a".repeat(40) }, { lookup, statusFunctions }));
+    assert.ok(!/\b(always|cancelled|failure)\(\)/.test(expression), `${id} relies on GitHub's implicit success()`);
+    return statusFunctions.success() && value;
+  };
+  for (const event of ["schedule", "workflow_dispatch"] as const) {
+    assert.equal(runs("eligibility", { event }), true, `a ${event} run on trusted main checks eligibility`);
+    assert.equal(runs("inventory", { event, pending: "false" }), false, "no pending fragments: no write-grant inventory");
+    assert.equal(runs("inventory", { event, pending: "" }), false, "a missing eligibility output never allocates the write grant");
+    assert.equal(runs("inventory", { event, pending: "true" }), true);
+    assert.equal(runs("inventory", { event, pending: "true", results: { eligibility: "failure" } }), false,
+      "an invalid pending fragment tree fails eligibility instead of reading as empty");
+    assert.equal(runs("preflight", { event, pending: "false", results: { inventory: "skipped" } }), false,
+      "no pending fragments: no preflight, branch, release CI, tag, or release");
+    assert.equal(runs("preflight", { event, pending: "true", results: { inventory: "skipped" } }), false,
+      "pending fragments never proceed without the authoritative inventory");
+    assert.equal(runs("preflight", { event, pending: "true", results: { inventory: "failure" } }), false);
+    assert.equal(runs("preflight", { event, pending: "true" }), true);
+  }
+  for (const id of ["eligibility", "inventory", "preflight"]) {
+    for (const bad of [{ event: "push" as const }, { event: "pull_request" as const }, { event: "schedule" as const, ref: "refs/heads/topic" },
+      { event: "schedule" as const, refType: "tag" }, { event: "workflow_dispatch" as const, repository: "fork/pi-review-gate" }]) {
+      assert.equal(runs(id, { ...bad, pending: "true" }), false, `${id} refuses ${JSON.stringify(bad)}`);
+    }
+  }
+  // Every downstream job is reachable only through the preflight plan.
+  for (const id of ["branch", "verify", "verify-evidence", "android-build", "android-sign", "release", "backport"]) {
+    const needs = jobNeeds(blockOf(source, id, 2));
+    assert.ok(needs.includes("preflight") || needs.includes("branch"), `${id} depends on the gated preflight`);
+    assert.doesNotMatch(conditionOf(id), /\b(always|cancelled|failure)\(\)/, `${id} is skipped when preflight is skipped`);
+  }
 });
 
 // --- Native Windows session-host alpha matrix caller (issue #211) ----------
 // ci.yml calls .github/workflows/session-host-alpha.yml as a read-only reusable
-// workflow so the native Windows session-host legs become an enforced publication
-// dependency instead of a parallel automatic matrix. These are source-level DAG
+// workflow so the native Windows session-host legs stay part of the complete
+// verification set (ordinary runs and the reused release call) instead of a
+// parallel automatic matrix. These are source-level DAG
 // and trust-boundary contracts. They are NOT proof of live GitHub state: the
 // required-context names a called matrix actually produces, and the repository
 // ruleset that requires them, can only be confirmed from a live run and the live
@@ -1067,7 +1345,7 @@ function evaluateConcurrencyGroup(source: string, context: EventContext): string
   const concurrency = source.slice(start, source.indexOf("\njobs:"));
   const match = concurrency.match(/^  group: (.+)$/m);
   assert.ok(match, "expected a concurrency group line");
-  return match[1].replace(/\$\{\{ (.+?) \}\}/g, (_, expression: string) => evaluateGroupExpression(expression, context));
+  return renderTemplate(match[1], context);
 }
 
 test("ci calls the session-host alpha matrix as an unconditional read-only reusable job", () => {
@@ -1075,20 +1353,20 @@ test("ci calls the session-host alpha matrix as an unconditional read-only reusa
   assert.ok(existsSync(sessionHostWorkflowPath),
     "the called matrix workflow must exist in the checkout: a missing callee fails closed at workflow-parse time, and a caller pointing at an absent file must never be tolerated");
   assert.match(source, new RegExp(`^  ${SESSION_HOST_CALLER_JOB}:$`, "m"),
-    "the caller job id must stay stable for the publisher's needs list");
+    "the caller job id must stay stable: its name prefixes the two matrix contexts");
   const job = sessionHostCallerBlock();
   assert.match(job, /uses: \.\/\.github\/workflows\/session-host-alpha\.yml$/m,
     "the caller must invoke the local reusable matrix workflow by relative path");
   // Unconditional on every enforced trigger path: an `if:` here would be a way
-  // to skip the native legs out of the publisher's dependency set, and a
-  // `needs:` here would let an earlier failure skip the matrix instead of
-  // reporting it.
+  // to skip the native legs out of the verification set, and a `needs:` here
+  // would let an earlier failure skip the matrix instead of reporting it.
   assert.doesNotMatch(job, /^ {4}(if|needs):/m,
-    "the caller must carry no if:/needs: so the matrix runs on every enforced trigger path and can never be skipped out of the publisher's dependency set");
+    "the caller must carry no if:/needs: so the matrix runs on every enforced trigger path and can never be skipped out of the verification set");
   assert.match(jobPermissions(job) ?? "", /^      contents:\s*read$/m,
     "the caller-side grant must stay read-only so the effective token cannot widen");
-  assert.doesNotMatch(job, /^ {4}(secrets|with):/m,
-    "no secret or input may be passed to the read-only verification matrix");
+  assert.doesNotMatch(job, /^ {4}secrets:/m, "no secret may be passed to the read-only verification matrix");
+  assert.equal(blockOf(job, "with", 4).replace(/\s+$/, ""), "      target_sha: ${{ inputs.target_sha || '' }}",
+    "the only input is the release target forwarded unchanged: empty for ordinary runs, the exact folded commit for a reused release call");
   assert.doesNotMatch(job, /runs-on:|steps:/,
     "a reusable-workflow job carries no runner or steps of its own");
   assert.doesNotMatch(job, /continue-on-error/,
@@ -1098,7 +1376,7 @@ test("ci calls the session-host alpha matrix as an unconditional read-only reusa
     "the verification caller must carry no publish path");
 });
 
-test("publication depends on all nine verification legs and the Windows matrix still runs once", () => {
+test("the complete verification set is the nine real legs and the Windows matrix still runs once", () => {
   const source = readWorkflow();
   const alpha = readSessionHostWorkflow();
   const alphaOn = alpha.slice(alpha.indexOf("\non:"));
@@ -1111,9 +1389,10 @@ test("publication depends on all nine verification legs and the Windows matrix s
   assert.match(alphaOn, /^  workflow_dispatch:$/m,
     "the targeted single-commit host run must remain available");
 
-  // Nine real verification legs gate publication: three Verify floors, the full
-  // suite, the two native Windows jobs, the native macOS job, and the matrix's
-  // two Node lines.
+  // Nine real verification legs: three Verify floors, the full suite, the two
+  // native Windows jobs, the native macOS job, and the matrix's two Node lines.
+  // They are every job of ci.yml, so the reused release call runs the same
+  // nine legs as a main push.
   const verifyRows = matrixRows(blockOf(source, "verify", 2));
   assert.deepEqual(verifyRows.map((row) => row.version), ["22.23.5", "24.22.3", "26.13.1"],
     "three Verify legs at the exact patched floors");
@@ -1122,10 +1401,8 @@ test("publication depends on all nine verification legs and the Windows matrix s
     "the matrix contributes exactly two native legs");
   assert.equal(verifyRows.length + 1 + 2 + 1 + alphaRows.length, 9,
     "verify legs + full suite + two native Windows jobs + one native macOS job + two native session-host legs = nine verification legs");
-  const release = releaseJobBlock();
-  for (const needed of ["verify", "full-tests", "windows-launcher", "windows-shell", SESSION_HOST_CALLER_JOB, MACOS_JOB]) {
-    assert.ok(release.includes(needed), `the publisher must still need ${needed}`);
-  }
+  assert.deepEqual(topLevelJobIds(withoutComments(source)), CI_JOB_IDS,
+    "every verification job is part of the reused set, and nothing else is");
   // No duplicated full suite or Windows matrix inside the callee: it runs its
   // own focused native tiers only.
   assert.doesNotMatch(alpha, /npm run test:run|npm run test:integration|dist-test\/tests\/\*\.test\.js/,
@@ -1177,7 +1454,7 @@ test("matrix keeps its fail-closed prerequisites, pins, and deadlines while reus
   assert.ok(alphaPins.size >= 2, "checkout and setup-node must stay SHA-pinned");
 });
 
-test("matrix concurrency can never cancel the caller, another PR head, or a main publication run", () => {
+test("matrix concurrency can never cancel the caller, another PR head, or a main-push run", () => {
   const source = readWorkflow();
   const alpha = readSessionHostWorkflow();
   const mainSha = "a".repeat(40);
@@ -1210,60 +1487,125 @@ test("matrix concurrency can never cancel the caller, another PR head, or a main
     "the matrix must never cancel a run: PR supersession belongs to the caller's own PR-only cancellation");
   assert.doesNotMatch(withoutComments(source), /cancel-in-progress: *true/,
     "ci.yml cancellation must stay event-conditional so a main push is never cancelled");
+  // Ordinary matrix groups are byte-identical to the pre-reuse template.
+  for (const context of contexts) {
+    assert.equal(evaluateConcurrencyGroup(alpha, context),
+      `session-host-alpha-${context.eventName}-${context.pullRequestNumber ?? context.sha}`,
+      `the ordinary ${context.eventName} matrix group must not change`);
+  }
 });
 
-test("failed, skipped, cancelled, missing, and stale matrix outcomes keep publication blocked", () => {
+test("a matrix reached through a reused release call takes its own per-run slot", () => {
   const source = readWorkflow();
-  const release = releaseJobBlock();
+  const alpha = readSessionHostWorkflow();
+  const folded = "f".repeat(40);
+  const mainTip = "a".repeat(40);
+  // The nested matrix inherits the release caller's github context too.
+  const release: EventContext = { eventName: "workflow_dispatch", sha: mainTip, workflow: "Release", targetSha: folded, runId: "77" };
+  const releaseGroup = evaluateConcurrencyGroup(alpha, release);
+  assert.equal(releaseGroup, `session-host-alpha-release-${folded}-77`);
+  assert.notEqual(releaseGroup, evaluateConcurrencyGroup(alpha, { ...release, runId: "78" }),
+    "two release runs never share a matrix slot");
+  assert.notEqual(releaseGroup, evaluateConcurrencyGroup(source, release), "the matrix never shares its caller's slot");
+  for (const context of [
+    { eventName: "workflow_dispatch", sha: mainTip },
+    { eventName: "workflow_dispatch", sha: folded },
+    { eventName: "push", sha: folded },
+    { eventName: "pull_request", sha: folded, pullRequestNumber: 9 },
+  ] satisfies EventContext[]) {
+    assert.notEqual(evaluateConcurrencyGroup(alpha, context), releaseGroup,
+      `an ordinary or targeted ${context.eventName} matrix run can never replace the release verification's matrix`);
+  }
+});
+
+test("failed, skipped, cancelled, or missing lanes fail the verification instead of passing it", () => {
+  const source = readWorkflow();
   const job = sessionHostCallerBlock();
-  // Failed or cancelled matrix leg: the caller job's conclusion is derived from
-  // the called workflow's jobs, and the publisher keeps GitHub's implicit
-  // success() guard, so it cannot run on a failed or cancelled dependency.
-  assert.doesNotMatch(release, /always\(\)|failure\(\)|cancelled\(\)|!cancelled\(\)/,
-    "overriding the implicit success() guard would let a failed, cancelled, or skipped matrix publish");
-  // Skipped: nothing on the enforced path may skip the matrix, so a skipped
-  // dependency can only come from a real problem, which the implicit guard blocks.
-  assert.doesNotMatch(job, /^ {4}if:/m, "a conditional caller could be skipped out of the dependency set");
+  // A failed or cancelled matrix leg fails the caller job, and through it the
+  // whole CI run (or the reusing release job): nothing may tolerate it.
+  assert.doesNotMatch(withoutComments(source), /continue-on-error|always\(\)|failure\(\)/,
+    "no CI job or step may tolerate a failure or override the implicit success() guard");
+  // Skipped: nothing on the enforced path may skip a lane. The full suite's
+  // existing condition is the only job condition (true on every enforced path
+  // and in the reused release call, asserted above), and the only ci.yml step
+  // condition is the ordinary-dispatch-only diagnostic sampling.
+  assert.doesNotMatch(job, /^ {4}if:/m, "a conditional caller could be skipped out of the verification set");
+  const jobConditions = withoutComments(source).match(/^ {4}if: .+$/gm) ?? [];
+  assert.deepEqual(jobConditions.length, 1, "only the full suite carries its existing job condition");
+  assert.ok(blockOf(source, "full-tests", 2).includes(jobConditions[0]));
+  const stepConditions = withoutComments(source).match(/^ {8}if: .+$/gm) ?? [];
+  assert.deepEqual(stepConditions, ["        if: github.event_name == 'workflow_dispatch' && !inputs.target_sha"],
+    "the diagnostic sampling stays the only ci.yml step condition");
   const alphaWorkflow = readSessionHostWorkflow();
   assert.doesNotMatch(withoutComments(alphaWorkflow), /^ {2,6}if:/m,
-    "a conditional matrix job could be skipped out of the dependency set");
+    "a conditional matrix job could be skipped out of the verification set");
   const alphaStepConditions = withoutComments(alphaWorkflow).match(/^ {8}if: (.+)$/gm) ?? [];
   assert.equal(alphaStepConditions.length, 1,
-    "only the launcher acceptance step may carry a condition, so no enforced native leg can be skipped out of the dependency set");
+    "only the launcher acceptance step may carry a condition, so no enforced native leg can be skipped out of the verification set");
   assert.match(alphaStepConditions[0] ?? "", /\$\{\{ !cancelled\(\) && steps\.[a-z][a-z0-9_]*\.outcome == 'success' \}\}/,
     "the one condition must keep requiring a non-cancelled run and a successful prerequisite export, so a skipped launcher can only mean a real failure that already failed the job");
   assert.doesNotMatch(withoutComments(source), /secrets:\s*inherit/, "reuse must not widen the secret blast radius");
-  // Missing: the callee must exist and stay read-only, or the whole run fails to
-  // parse rather than publishing unverified.
+  // Missing: the callee must exist and stay read-only, or the whole run fails
+  // to parse rather than reporting success.
   assert.ok(existsSync(sessionHostWorkflowPath), "the callee workflow must exist");
-  // Stale: reuse adds no second publish path and no event that could publish a
-  // commit other than the exact merged main SHA the publisher re-validates.
-  assert.equal(flattened(releaseJobCondition()), RELEASE_IF,
-    "the publisher condition must stay pinned to the original push/main/repository even with the extra dependency");
-  assert.doesNotMatch(readSessionHostWorkflow(), /gh (release|pr merge|workflow run|repo deploy)|make release|npm publish/,
+  assert.doesNotMatch(alphaWorkflow, /gh (release|pr merge|workflow run|repo deploy)|make release|npm publish/,
     "the reused matrix must not gain a publish path");
 });
 
-test("the six original CI check names stay stable and the new caller name is distinct", () => {
+/** The nine stable check names (top-level contexts for ordinary CI runs). */
+const CI_CHECK_NAMES = [
+  "Verify (Node 22)", "Verify (Node 24)", "Verify (Node 26)",
+  "Full suite (Node 24)",
+  "Windows launcher (Node 22)",
+  "Windows shell (Node 24)",
+  "macOS native validation (Node 24)",
+  "Session host alpha matrix / Windows session host alpha (Node 22)",
+  "Session host alpha matrix / Windows session host alpha (Node 24)",
+];
+
+/**
+ * The check names ci.yml and its called matrix emit, rendered from the job
+ * `name:` templates and matrix rows, with a reusable caller's job name joined
+ * by " / " as GitHub qualifies reusable-workflow jobs. Source-level only: the
+ * live contexts and the ruleset requiring them are confirmed from a live run.
+ */
+function renderedCheckNames(): string[] {
   const source = readWorkflow();
-  const stableNames = [
-    "name: Verify (Node ${{ matrix.node-major }})",
-    "name: Full suite (Node 24)",
-    "name: Windows launcher (Node 22)",
-    "name: Windows shell (Node 24)",
-    "name: Publish numbered prerelease",
-  ];
-  for (const name of stableNames) {
-    assert.ok(source.includes(name), `existing check name must stay byte-identical: ${name}`);
+  const alpha = readSessionHostWorkflow();
+  const render = (template: string, row?: MatrixRow) =>
+    template.replace("${{ matrix.node-major }}", row?.label ?? "<no matrix>");
+  const names: string[] = [];
+  for (const jobId of CI_JOB_IDS) {
+    const job = blockOf(source, jobId, 2);
+    const name = job.match(/^    name: (.+)$/m)?.[1];
+    assert.ok(name, `job ${jobId} carries an explicit stable name`);
+    if (/^    uses: /m.test(job)) {
+      const callee = blockOf(alpha, "windows-acceptance", 2);
+      const calleeName = callee.match(/^    name: (.+)$/m)?.[1] ?? "";
+      for (const row of matrixRows(callee)) names.push(`${name} / ${render(calleeName, row)}`);
+    } else if (/^      matrix:$/m.test(job)) {
+      for (const row of matrixRows(job)) names.push(render(name, row));
+    } else {
+      names.push(name);
+    }
   }
+  return names;
+}
+
+test("the nine ordinary CI check names stay byte-identical", () => {
+  assert.deepEqual(renderedCheckNames().sort(), [...CI_CHECK_NAMES].sort(),
+    "no required context may be renamed, added, or dropped by the release reuse");
   const callerName = sessionHostCallerBlock().match(/^    name: (.+)$/m);
   assert.ok(callerName, "the caller job must carry an explicit stable name");
   assert.equal(callerName![1], "Session host alpha matrix",
-    "the caller's stable name is the qualified-context prefix of the two matrix legs: Session host alpha matrix / Windows session host alpha (Node 22) and (Node 24)");
-  assert.doesNotMatch(callerName![1], /Verify|Full suite|Windows launcher|Windows shell|Publish/,
-    "the new caller's check name must not shadow an existing required-check name");
-  // What the live contexts actually are (including the names the called matrix
-  // contributes) is confirmed from a live run plus the ruleset, not from here.
+    "the caller's stable name is the qualified-context prefix of the two matrix legs");
+  // A reused release call qualifies the same nine names under its own caller
+  // job name, leaving the ordinary top-level contexts untouched.
+  const releaseContexts = CI_CHECK_NAMES.map((name) => `${RELEASE_VERIFY_JOB_NAME} / ${name}`);
+  assert.equal(new Set(releaseContexts).size, 9);
+  for (const name of releaseContexts) {
+    assert.ok(!CI_CHECK_NAMES.includes(name), `a release context never shadows an ordinary required context: ${name}`);
+  }
 });
 
 test("windows launcher job runs the native .cmd coverage on every enforced trigger path", () => {
@@ -1517,21 +1859,37 @@ function samplingLoopBody(run: string): string {
   return body.join("\n");
 }
 
-test("compaction lineage sampling runs only on manual dispatch with the pinned Pi environment", () => {
+test("compaction lineage sampling runs only on ordinary manual dispatch with the pinned Pi environment", () => {
   const job = blockOf(readWorkflow(), "windows-launcher", 2);
   assert.doesNotMatch(readWorkflow(), /^  [a-z-]*sampl[a-z-]*:$/m,
     "sampling must stay a step of the existing Windows launcher job, never a new job");
   assert.doesNotMatch(job, /^    if:/m,
     "the Windows launcher job itself must stay unconditional so every enforced trigger path keeps its required native coverage");
 
-  const dispatchGated = stepsOf(job).filter((step) => /^        if: github\.event_name == 'workflow_dispatch'$/m.test(step));
+  const dispatchGated = stepsOf(job).filter((step) => /^        if: .*workflow_dispatch/m.test(step));
   assert.equal(dispatchGated.length, 1, "exactly one Windows launcher step may be manual-dispatch gated");
   assert.ok(dispatchGated[0].includes(`- name: ${SAMPLING_STEP}`),
     "the manual-dispatch gate belongs to the compaction lineage sampling step alone");
 
   const step = stepOf(job, SAMPLING_STEP);
-  assert.match(step, /^        if: github\.event_name == 'workflow_dispatch'\s*$/m,
-    "the sampling step must be gated on the workflow_dispatch event alone");
+  const condition = step.match(/^        if: (.+)$/m)?.[1] ?? "";
+  assert.equal(condition, "github.event_name == 'workflow_dispatch' && !inputs.target_sha",
+    "the sampling step is gated on an ordinary manual dispatch: a reused release call inherits its caller's event name, so the empty release target is what tells the two apart");
+  // The diagnostic samples run only for an ordinary manual CI dispatch: never
+  // for pull requests or pushes, and never in a reused release call (scheduled
+  // or dispatched), which runs exactly the main-push lanes.
+  const folded = "f".repeat(40);
+  const runs: [EventContext, boolean][] = [
+    [{ eventName: "workflow_dispatch", sha: "a".repeat(40) }, true],
+    [{ eventName: "push", sha: "a".repeat(40) }, false],
+    [{ eventName: "pull_request", sha: "c".repeat(40), pullRequestNumber: 4 }, false],
+    [{ eventName: "workflow_dispatch", sha: "a".repeat(40), workflow: "Release", targetSha: folded }, false],
+    [{ eventName: "schedule", sha: "a".repeat(40), workflow: "Release", targetSha: folded }, false],
+  ];
+  for (const [context, expected] of runs) {
+    assert.equal(evaluateCondition(condition, context), expected,
+      `sampling for ${context.eventName}${context.targetSha ? " (reused release call)" : ""}`);
+  }
 
   // Same pinned installed Pi 1.8.0 environment as the required child-launch step:
   // no new configuration surface, and missing prerequisites still hard-fail.
@@ -1668,7 +2026,7 @@ test("engine floor, CI minimum, and locked Pi fixtures stay consistent", () => {
     "the shipped TUI alias must pin the same exact Pi release as the managed fallback default");
 });
 
-test("Windows shell and the reusable release builder select the exact patched Node 24 floor", () => {
+test("Windows shell and the release workflow select the exact patched Node 24 floor", () => {
   // A floating 24.x can be satisfied by an older runner tool-cache entry, so
   // every remaining Node 24 selection names the exact patched floor.
   const shell = blockOf(readWorkflow(), "windows-shell", 2);
@@ -1676,8 +2034,12 @@ test("Windows shell and the reusable release builder select the exact patched No
   assert.match(shell, /^          node-version: 24\.22\.3$/m);
   const release = withoutComments(readReleaseWorkflow());
   const selections = [...release.matchAll(/^\s*node-version: (\S+)$/gm)].map((match) => match[1]);
-  assert.deepEqual(selections, Array(5).fill("24.22.3"),
-    "every builder, signer, planner, and publisher job must select the exact patched Node 24 floor");
+  for (const id of ["android-build", "android-sign", "release"]) {
+    assert.match(blockOf(release, id, 2), /^          node-version: 24\.22\.3$/m,
+      `${id} must explicitly select the pinned Node runtime`);
+  }
+  assert.deepEqual(selections, Array(selections.length).fill("24.22.3"),
+    "every release job that selects Node must select the exact patched Node 24 floor");
 });
 
 test("Android release jobs select the pinned Temurin JDK with the exact vendor selector", () => {
@@ -1833,7 +2195,7 @@ function macosJobBlock(): string {
 test("the native macOS job is a single unconditional leg on a real macOS runner", () => {
   const source = readWorkflow();
   assert.match(source, new RegExp(`^  ${MACOS_JOB}:$`, "m"),
-    "the job id must stay stable for the publisher's needs list");
+    "the job id must stay stable in the complete verification set");
   const job = macosJobBlock();
   assert.match(job, new RegExp(`^    name: ${escapeRegExp(MACOS_CHECK_NAME)}$`, "m"),
     "the check name keeps the stable per-major Node label and never embeds a pinned patch version");
@@ -1843,7 +2205,7 @@ test("the native macOS job is a single unconditional leg on a real macOS runner"
     "the job selects the exact patched Node 24 security floor already pinned elsewhere in CI");
   assert.match(job, /^    timeout-minutes: 45$/m, "the job carries an active finite cap");
   // Unconditional and single-legged: an `if:` here would be a way to skip the
-  // native legs out of the publisher's dependency set, and a matrix would
+  // native legs out of the verification set, and a matrix would
   // duplicate every native leg under qualified context names.
   assert.doesNotMatch(job, /^    (if|needs|matrix|continue-on-error|secrets):/m,
     "the native job must stay unconditional, single-legged, secret-free, and never tolerate a failure");
@@ -2041,7 +2403,7 @@ test("the native macOS job runs the automatic review lane and tool-evidence suit
   assert.doesNotMatch(step, /^        (if|continue-on-error):/m, "the review lane step stays unconditional and unforgiving");
 });
 
-test("the native macOS job duplicates no broad tier and leaves the publication boundary unchanged", () => {
+test("the native macOS job duplicates no broad tier and adds no secret or publish surface", () => {
   const job = macosJobBlock();
   const clean = withoutComments(job);
   // Every executed command in the job, from whichever scalar style it is written
@@ -2065,16 +2427,11 @@ test("the native macOS job duplicates no broad tier and leaves the publication b
     }
     assert.doesNotMatch(command, /dist-test\/tests\/\*\.test\.js/, "the native job never runs a globbed suite");
   }
-  // The publisher gains one dependency and nothing else: same event/ref/
-  // repository condition, same implicit success() guard, same secret allowlist.
-  const release = releaseJobBlock();
-  assert.equal(flattened(releaseJobCondition()), RELEASE_IF,
-    "adding the native macOS dependency must not touch the publisher's trust boundary");
-  assert.doesNotMatch(release, /always\(\)|failure\(\)|cancelled\(\)|!cancelled\(\)/,
-    "overriding the implicit success() guard would let a failed or skipped native leg publish");
-  assert.equal((readWorkflow().match(/^    secrets:$/gm) ?? []).length, 1,
-    "the release caller job remains the only job that passes secrets");
-  assert.doesNotMatch(readWorkflow(), /secrets:\s*inherit/, "the native job adds no secret surface");
+  // No secret or publish surface anywhere in CI (the reused release call
+  // verifies only; signing and publishing stay in the release workflow).
+  assert.doesNotMatch(withoutComments(readWorkflow()), /\bsecrets\b/, "the native job adds no secret surface");
+  assert.doesNotMatch(clean, /always\(\)|failure\(\)|cancelled\(\)/,
+    "overriding the implicit success() guard would let a failed native leg pass the verification");
   // A new required context must not shadow an existing one.
   assert.doesNotMatch(MACOS_CHECK_NAME, /Verify|Full suite|Windows launcher|Windows shell|Session host|Publish/,
     "the native macOS check name must stay distinct from every existing required-check name");

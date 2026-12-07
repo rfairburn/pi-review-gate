@@ -40,11 +40,15 @@ so explicitly after working through the checklist below.
   maintainer PRs use the formal-approval exemption described in CONTRIBUTING.md instead.
 - External contributions require an approving maintainer review before merge; a
   third-party PR merged without one is a blocker.
-- Independent review and the required CI checks apply to every pull request
-  regardless of author. GitHub technically permits repository administrators to
-  bypass the approval ruleset through pull requests, regardless of PR author;
-  policy restricts that bypass to maintainer-authored, same-repository PRs, so a
-  third-party PR merged without an approving maintainer review is a blocker.
+- The release workflow's generated changelog backport needs the required CI
+  checks and a maintainer's approval of its exact head. Only the exact update
+  from an immutable numbered prerelease passes the whole-tree backport check.
+  See [Changelog backport](../docs/releases.md#changelog-backport).
+- GitHub technically permits repository administrators to bypass the approval
+  ruleset through pull requests regardless of PR author. Policy restricts that
+  bypass to maintainer-authored, same-repository PRs; it never permits bypassing
+  checks, threads, or protections, and third-party PRs still need an approving
+  maintainer review.
 
 ## Verdicts
 

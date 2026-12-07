@@ -16,12 +16,19 @@ const fs = require("node:fs");
 const {
   BASE_VERSION,
   BASELINE_SHA,
+  HEX40,
+  HEX64,
   REPOSITORY,
   ReleaseError,
   TAG_PREFIX,
   assertReleaseEventContext,
   createApi,
+  git,
+  gitBuffer,
+  isReleaseBranchContext,
+  sha256Buffer,
 } = require("./common.cjs");
+const { MAIN_CI_WORKFLOW_PATH } = require("./packaging.cjs");
 const { assertTargetOnMainFirstParent, firstParentDistance } = require("./numbering.cjs");
 
 // Validates a DETAILED pull request record. The `merged` boolean is the
@@ -58,6 +65,9 @@ async function resolveEligibility({ env, fetchImpl, repoRoot, gitDir, baseline =
     throw new ReleaseError("resolveEligibility requires repoRoot or gitDir");
   }
   const context = assertReleaseEventContext(env);
+  if (isReleaseBranchContext(context)) {
+    throw new ReleaseError("merged-pull-request eligibility does not apply to a release branch plan; use resolveReleaseEligibility");
+  }
   const { n, target, baseline: resolvedBaseline } = firstParentDistance({
     repoRoot: repoRoot ?? gitDir,
     target: context.target,
@@ -132,21 +142,232 @@ function summarizeGITHUBOutput(eligibility) {
   ].join("\n");
 }
 
-module.exports = { isEligiblePullRequest, resolveEligibility, summarizeGITHUBOutput };
+
+// ---------------------------------------------------------------------------
+// Exact release-branch eligibility
+//
+// The release-branch path never relies on pull request association. Its
+// eligibility is the exact folded identity from the run's release plan,
+// proven read-only against local history and the remote:
+//   - base (the event SHA) and target (the fold commit) are commits present
+//     locally; base is on the strict first-parent history of the FETCHED
+//     origin/main (no fallback to a local branch) and on target's
+//     first-parent line;
+//   - the checkout HEAD is exactly the target and has no tracked
+//     modifications;
+//   - the fold verifier (scripts/release/fragments.cjs, loaded only on this
+//     path) accepts {base, target, n} and reports the plan's notes digest;
+//   - the remote release branch ref is exactly refs/heads/<plan branch> at
+//     target (read-only lookup);
+//   - the cited main CI run attempt is a successful push run of the CI
+//     workflow on main at exactly the base (read-only lookup).
+// ---------------------------------------------------------------------------
+const CHANGELOG_PATH = "CHANGELOG.md";
+const MAIN_CI_WORKFLOW_PATH_PATTERN = new RegExp(`^${MAIN_CI_WORKFLOW_PATH.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(@.+)?$`);
+
+// Lazy, branch-path-only dependency on the fold verifier so the legacy push
+// path and its tests never load it. A missing module or export fails closed.
+function loadVerifyReleaseFold() {
+  let fragments;
+  try {
+    fragments = require("./fragments.cjs");
+  } catch (error) {
+    if (error && error.code === "MODULE_NOT_FOUND" && String(error.message).includes("fragments.cjs")) {
+      throw new ReleaseError("release fold verifier (scripts/release/fragments.cjs) is unavailable; failing closed");
+    }
+    throw error;
+  }
+  if (!fragments || typeof fragments.verifyReleaseFold !== "function") {
+    throw new ReleaseError("release fold verifier does not export verifyReleaseFold; failing closed");
+  }
+  return fragments.verifyReleaseFold;
+}
+
+function assertCommitObject(repoRoot, label, sha) {
+  let type;
+  try {
+    type = git(["cat-file", "-t", sha], { repoRoot });
+  } catch {
+    throw new ReleaseError(`${label} ${sha} is not a commit (object is missing or unreadable)`);
+  }
+  if (type !== "commit") throw new ReleaseError(`${label} ${sha} is not a commit (git cat-file reported ${type})`);
+}
+
+function resolveFetchedMain(repoRoot) {
+  const ref = "refs/remotes/origin/main";
+  let sha;
+  try {
+    sha = git(["rev-parse", "--verify", "-q", `${ref}^{commit}`], { repoRoot });
+  } catch {
+    sha = "";
+  }
+  if (!HEX40.test(sha)) {
+    throw new ReleaseError(`cannot resolve the fetched main ref ${ref}; fetch origin/main before verifying a release branch plan`);
+  }
+  return { ref, sha };
+}
+
+// Exact CHANGELOG.md bytes of the pinned commit (never the working tree).
+function readCommitChangelog({ repoRoot, target }) {
+  if (!HEX40.test(target ?? "")) throw new ReleaseError("changelog read requires a 40-hex commit SHA");
+  try {
+    return gitBuffer(["cat-file", "blob", `${target}:${CHANGELOG_PATH}`], { repoRoot });
+  } catch {
+    throw new ReleaseError(`target ${target} has no readable ${CHANGELOG_PATH}; failing closed`);
+  }
+}
+
+function assertBranchRefMatches(refJson, branch, target) {
+  const expectedRef = `refs/heads/${branch}`;
+  if (!refJson) throw new ReleaseError(`remote release branch ${expectedRef} does not exist; failing closed`);
+  const problems = [];
+  if (Array.isArray(refJson) || refJson.ref !== expectedRef) problems.push("ref name is not exact");
+  if (refJson?.object?.type !== "commit") problems.push("ref does not point at a commit object");
+  if (refJson?.object?.sha !== target) problems.push("ref does not point at the plan target");
+  if (problems.length > 0) {
+    throw new ReleaseError(`remote release branch ${expectedRef} rejected: ${problems.join(", ")}; failing closed`);
+  }
+}
+
+// Read-only re-check of the remote release branch at an identity boundary.
+async function assertRemoteReleaseBranch({ api, branch, target }) {
+  assertBranchRefMatches(await api.getBranchRef(branch), branch, target);
+}
+
+// Field names only in diagnostics; workflow run payload values are not echoed.
+function assertMainCiRun(run, { base, mainCiRunId, mainCiAttempt }) {
+  const problems = [];
+  if (!run || typeof run !== "object") {
+    throw new ReleaseError("main CI run attempt record is unreadable; failing closed");
+  }
+  if (String(run.id) !== mainCiRunId) problems.push("id");
+  if (String(run.run_attempt) !== mainCiAttempt) problems.push("run_attempt");
+  if (run.head_sha !== base) problems.push("head_sha differs from the plan base");
+  if (run.event !== "push") problems.push("event is not push");
+  if (run.head_branch !== "main") problems.push("head_branch is not main");
+  if (run.status !== "completed") problems.push("status is not completed");
+  if (run.conclusion !== "success") problems.push("conclusion is not success");
+  if (run.repository?.full_name !== REPOSITORY) problems.push("repository mismatch");
+  if (run.head_repository?.full_name !== REPOSITORY) problems.push("head repository mismatch");
+  if (typeof run.path !== "string" || !MAIN_CI_WORKFLOW_PATH_PATTERN.test(run.path)) problems.push("workflow is not the CI workflow");
+  if (problems.length > 0) {
+    throw new ReleaseError(`main CI run ${mainCiRunId} attempt ${mainCiAttempt} does not prove the plan base: ${problems.join(", ")}; failing closed`);
+  }
+}
+
+async function resolveBranchEligibility({ env, fetchImpl, repoRoot, verifyFold }) {
+  if (repoRoot === undefined) throw new ReleaseError("resolveBranchEligibility requires repoRoot");
+  const context = assertReleaseEventContext(env);
+  if (!isReleaseBranchContext(context)) {
+    throw new ReleaseError("release branch eligibility requires a release branch plan context");
+  }
+  const { base, target, n, branch } = context;
+  assertCommitObject(repoRoot, "plan base", base);
+  assertCommitObject(repoRoot, "plan target", target);
+  const main = resolveFetchedMain(repoRoot);
+  const mainChain = git(["rev-list", "--first-parent", main.sha], { repoRoot }).split("\n");
+  if (!mainChain.includes(base)) {
+    throw new ReleaseError(`plan base ${base} is not on the first-parent history of ${main.ref} at ${main.sha}; failing closed`);
+  }
+  const targetChain = git(["rev-list", "--first-parent", target], { repoRoot }).split("\n");
+  const baseIndex = targetChain.indexOf(base);
+  if (baseIndex < 1) {
+    throw new ReleaseError(`plan target ${target} does not descend from the plan base ${base} along its first-parent line; failing closed`);
+  }
+  const head = git(["rev-parse", "HEAD"], { repoRoot });
+  if (head !== target) {
+    throw new ReleaseError(`checkout HEAD ${head} does not match the plan target ${target}`);
+  }
+  if (git(["status", "--porcelain", "--untracked-files=no"], { repoRoot }) !== "") {
+    throw new ReleaseError("checkout of the plan target has tracked modifications; failing closed");
+  }
+  const tree = git(["rev-parse", `${target}^{tree}`], { repoRoot });
+  if (!HEX40.test(tree)) throw new ReleaseError("cannot resolve the plan target root tree");
+  const changelogSha256 = sha256Buffer(readCommitChangelog({ repoRoot, target }));
+  const fold = await (verifyFold ?? loadVerifyReleaseFold())({ repoRoot, base, target, n });
+  if (!fold || typeof fold.notesSha256 !== "string" || !HEX64.test(fold.notesSha256)) {
+    throw new ReleaseError("release fold verifier returned no notes digest; failing closed");
+  }
+  if (fold.notesSha256 !== context.notesSha256) {
+    throw new ReleaseError("release fold notes digest differs from the plan notesSha256; failing closed");
+  }
+  const api = createApi({ fetchImpl, token: env.GITHUB_TOKEN, repository: REPOSITORY });
+  await assertRemoteReleaseBranch({ api, branch, target });
+  assertMainCiRun(await api.getWorkflowRunAttempt(context.mainCiRunId, context.mainCiAttempt), context);
+  return {
+    mode: "branch",
+    n,
+    target,
+    base,
+    tree,
+    branch,
+    tag: `${TAG_PREFIX}${n}`,
+    version: `${BASE_VERSION}-dev.${n}`,
+    notesSha256: context.notesSha256,
+    changelogSha256,
+    mainCiRunId: context.mainCiRunId,
+    mainCiAttempt: context.mainCiAttempt,
+    runId: context.runId,
+    attempt: context.attempt,
+    workflowRef: context.workflowRef,
+    mainRef: main.ref,
+    mainSha: main.sha,
+  };
+}
+
+// Mode dispatcher: the legacy push path keeps resolveEligibility unchanged;
+// a release branch plan context resolves through resolveBranchEligibility.
+async function resolveReleaseEligibility(options) {
+  const context = assertReleaseEventContext(options.env);
+  if (isReleaseBranchContext(context)) {
+    return resolveBranchEligibility({ env: options.env, fetchImpl: options.fetchImpl, repoRoot: options.repoRoot ?? options.gitDir, verifyFold: options.verifyFold });
+  }
+  return resolveEligibility(options);
+}
+
+function summarizeBranchGITHUBOutput(eligibility) {
+  return [
+    `n=${eligibility.n}`,
+    `tag=${eligibility.tag}`,
+    `version=${eligibility.version}`,
+    `target=${eligibility.target}`,
+    `base=${eligibility.base}`,
+    `branch=${eligibility.branch}`,
+    `notes_sha256=${eligibility.notesSha256}`,
+    "",
+  ].join("\n");
+}
+
+module.exports = {
+  assertBranchRefMatches,
+  assertMainCiRun,
+  assertRemoteReleaseBranch,
+  isEligiblePullRequest,
+  loadVerifyReleaseFold,
+  readCommitChangelog,
+  resolveBranchEligibility,
+  resolveEligibility,
+  resolveReleaseEligibility,
+  summarizeBranchGITHUBOutput,
+  summarizeGITHUBOutput,
+};
 
 if (require.main === module) {
-  resolveEligibility({
+  resolveReleaseEligibility({
     env: process.env,
     fetchImpl: globalThis.fetch,
     repoRoot: process.cwd(),
   })
     .then((eligibility) => {
+      const branch = eligibility.mode === "branch";
       const output = process.env.GITHUB_OUTPUT;
       if (output) {
-        fs.appendFileSync(output, summarizeGITHUBOutput(eligibility));
+        fs.appendFileSync(output, branch ? summarizeBranchGITHUBOutput(eligibility) : summarizeGITHUBOutput(eligibility));
       }
       process.stdout.write(
-        `release eligibility verified: ${eligibility.tag} (${eligibility.version}) from ${eligibility.target} via PR #${eligibility.prNumber}\n`,
+        branch
+          ? `release eligibility verified: ${eligibility.tag} (${eligibility.version}) from ${eligibility.target} (release fold of main ${eligibility.base} on ${eligibility.branch})\n`
+          : `release eligibility verified: ${eligibility.tag} (${eligibility.version}) from ${eligibility.target} via PR #${eligibility.prNumber}\n`,
       );
     })
     .catch((error) => {

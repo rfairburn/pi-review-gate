@@ -10,7 +10,10 @@
 # ci.yml's publish job can require it. The matrix no longer starts independently
 # on pull_request/push: a second automatic Windows matrix would duplicate the
 # same legs. The targeted workflow_dispatch path below stays available for
-# investigating one commit without a PR.
+# investigating one commit without a PR. When ci.yml is itself reused by the
+# trusted release workflow, ci.yml forwards its exact release target through
+# the single optional `target_sha` input; every ordinary call passes it empty,
+# so the matrix keeps checking out its event commit.
 #
 # It never publishes, merges, or deploys; it grants no write permission anywhere;
 # it receives no secrets and no broadened token permissions; and it changes
@@ -34,6 +37,12 @@ name: Session host alpha (Windows)
 
 on:
   workflow_call:
+    inputs:
+      target_sha:
+        description: Exact full commit SHA of a reused release verification; empty for ordinary CI.
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
 
 permissions:
@@ -48,9 +57,13 @@ permissions:
 # which already tears down the matrix legs of that superseded head, so this
 # workflow needs none of its own. Repeated manual dispatches of one SHA
 # therefore serialize, and neither a called matrix nor a targeted dispatch
-# cancels a main-push run that is publishing.
+# cancels a main-push run. A matrix reached through a reused release call
+# (non-empty inputs.target_sha) inherits the release caller's event name and
+# SHA, so it groups under its own `session-host-alpha-release-<target>-<run id>`
+# slot instead: it can never share, replace, or be replaced by an ordinary CI
+# call or a targeted dispatch of the same commit.
 concurrency:
-  group: session-host-alpha-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  group: session-host-alpha-${{ inputs.target_sha && format('release-{0}-{1}', inputs.target_sha, github.run_id) || format('{0}-{1}', github.event_name, github.event.pull_request.number || github.sha) }}
   cancel-in-progress: false
 
 jobs:
@@ -91,6 +104,35 @@ jobs:
       PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          # Empty except on a reused release call, so checkout keeps its
+          # default event commit; a release selects its exact folded commit.
+          ref: ${{ inputs.target_sha }}
+      - name: Verify exact checkout
+        # Fail closed before any test. A reused release call must have checked
+        # out exactly inputs.target_sha; every ordinary run must have checked
+        # out the event's own github.sha (the synthetic merge commit for a pull
+        # request). An empty target is accepted only in this repository's own
+        # CI or direct alpha runs, so a reusing caller that resolved an empty
+        # target can never fall back to testing its own trigger commit.
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          EVENT_SHA: ${{ github.sha }}
+          RUN_WORKFLOW: ${{ github.workflow }}
+        run: |
+          expected="${TARGET_SHA:-$EVENT_SHA}"
+          if [ -z "$TARGET_SHA" ] && [ "$RUN_WORKFLOW" != "CI" ] && [ "$RUN_WORKFLOW" != "Session host alpha (Windows)" ]; then
+            echo "::error::a reused verification call must pass a non-empty target_sha"; exit 1
+          fi
+          if ! [[ "$expected" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the expected checkout is not a full lowercase commit SHA"; exit 1
+          fi
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::checked out $actual, expected $expected"; exit 1
+          fi
+          echo "verified exact checkout $actual"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node-version }}

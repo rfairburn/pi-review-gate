@@ -2,16 +2,17 @@
 
 This page owns the build, test, static-check, and packaging workflows plus
 launcher internals. CI lives in the repository's `.github/workflows/ci.yml`
-(present only in the checkout, not shipped in the npm package), alongside two
-reusable workflows it calls: `.github/workflows/release.yml` (the numbered
-prerelease builder) and `.github/workflows/session-host-alpha.yml` (the native
-Windows session-host acceptance matrix). `release.yml` is `workflow_call`-only —
-there is deliberately no manual publish path — while `session-host-alpha.yml` is
-`workflow_call` plus a targeted `workflow_dispatch` for one commit. Neither
-declares an automatic `pull_request` or `push` trigger, so neither starts a
-second automatic matrix or publish path beside CI; CI's publish job needs the
-session-host matrix and the native macOS job, and its nine verification legs
-therefore gate publication.
+(present only in the checkout, not shipped in the npm package). It runs the full
+verification for pull requests and for every exact `main` SHA, the latter in its
+own per-SHA concurrency group, and it never publishes. It calls the reusable
+`.github/workflows/session-host-alpha.yml` (the native Windows session-host
+acceptance matrix, `workflow_call` plus a targeted `workflow_dispatch` for one
+commit, with no automatic `pull_request` or `push` trigger of its own), so its
+nine verification legs run once per CI run. The numbered prerelease builder,
+`.github/workflows/release.yml`, runs only on its daily schedule or a manual
+`workflow_dispatch` from `main`. It folds pending `changes/<name>.md` fragments
+onto a release branch and calls CI again on that exact folded commit, so all
+nine verification legs gate each publication; see [Releases](releases.md).
 Those reuse and dependency contracts are pinned by the source-level workflow
 contract tests (`tests/ci-workflow.test.ts`,
 `tests/session-host-windows-workflow.test.ts`); which required contexts a called
@@ -202,26 +203,26 @@ invocation runner does not remove those or ordinary build outputs and caches.
   minor floor changes only the pin: the required-check names, and therefore the
   ruleset, stay unchanged, and `actions/setup-node` logs the exact version each
   leg installed. Adding or dropping a supported major stays a separate support
-  decision that does rename checks and needs the same coordinated ruleset
-  change. The one-time migration is the exception, because these checks were
-  previously named from the pinned versions, such as **Verify (Node 22.23.4)**:
-  the operator must update the repository ruleset to require **Verify (Node 22)**,
-  **Verify (Node 24)**, **Verify (Node 26)**, **Full suite (Node 24)**,
-  **Windows launcher (Node 22)**, **Windows shell (Node 24)**, **Session host
-  alpha matrix / Windows session host alpha (Node 22)**, and **Session host
-  alpha matrix / Windows session host alpha (Node 24)** in the same window as the
-  merge. Renaming the checks without that update leaves the required contexts
-  unsatisfiable; updating protection first blocks the PR. This documentation
-  states the requirement — neither the workflow change nor this page changes the
-  live ruleset.
-  The native macOS job contributes one further stable required context,
+  decision that does rename checks and needs its own coordinated ruleset
+  change.
+  The native macOS job contributes one further stable context,
   **macOS native validation (Node 24)** (Node 24.22.3 — the same patched Node 24
   floor as the Linux full suite and the Windows shell job, so a floor bump inside
-  the line never renames it). Requiring that context is an operator action in the
-  live branch ruleset, coordinated in one window like the migration above: this
-  change adds no ruleset change, and neither the workflow nor this page can change
-  live branch settings. The job itself runs unconditionally on every enforced
-  trigger path and gates publication through the publisher's `needs` either way.
+  the line never renames it). The nine stable names — **Verify (Node 22)**,
+  **Verify (Node 24)**, **Verify (Node 26)**, **Full suite (Node 24)**,
+  **Windows launcher (Node 22)**, **Windows shell (Node 24)**, **Session host
+  alpha matrix / Windows session host alpha (Node 22)**, **Session host alpha
+  matrix / Windows session host alpha (Node 24)**, and **macOS native validation
+  (Node 24)** — are the existing check names, kept unchanged by the release
+  branch protocol (#898). That rollout requires no ruleset change: neither the
+  workflows nor this page change live branch settings, and the only optional
+  later change is the strict up-to-date toggle described in
+  [CONTRIBUTING.md](../CONTRIBUTING.md#review-and-approvals). (Historically, a
+  one-time migration from version-named checks such as **Verify (Node 22.23.4)**
+  to these per-major names needed a coordinated ruleset update; that migration
+  is not part of this rollout.) Every job runs unconditionally on each enforced
+  trigger path, and the release workflow gates publication on all nine passing
+  again for the exact folded release commit.
 - **TypeScript and type definitions** arrive as ordinary `devDependencies` via
   `npm install`; the runtime dependencies (including Playwright, undici, and the
   HTML/PDF parsing stack) are ordinary npm packages.

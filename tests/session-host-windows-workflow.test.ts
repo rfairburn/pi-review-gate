@@ -182,10 +182,21 @@ test("alpha workflow is reusable-call plus manual dispatch only, with no indepen
     "an independent push trigger would duplicate the main-push matrix the ci.yml caller already provides");
   assert.doesNotMatch(source, /pull_request_target|workflow_run|schedule:/,
     "no alternate trigger path may reach the alpha matrix");
-  // The reusable entry point takes no inputs and no secrets: the matrix reads
-  // only the event's own read-only token.
-  assert.doesNotMatch(on, /^\s+(inputs|secrets):/m,
-    "the reusable interface must stay empty: no inputs and no callable secret surface");
+  // The reusable entry point takes one optional string input (the release
+  // target ci.yml forwards) and no secrets: the matrix reads only the event's
+  // own read-only token.
+  assert.doesNotMatch(on, /^\s+secrets:/m, "no callable secret surface");
+  const call = on.slice(on.indexOf("  workflow_call:\n") + "  workflow_call:\n".length, on.indexOf("  workflow_dispatch:"));
+  assert.equal(withoutComments(call).replace(/\s+$/, ""), [
+    "    inputs:",
+    "      target_sha:",
+    "        description: Exact full commit SHA of a reused release verification; empty for ordinary CI.",
+    "        required: false",
+    "        type: string",
+    "        default: ''",
+  ].join("\n"), "the only call input is the optional release target, defaulting to empty (ordinary CI)");
+  assert.equal(withoutComments(on.slice(on.indexOf("  workflow_dispatch:"))).trim(), "workflow_dispatch:",
+    "the targeted dispatch declares no inputs, so it can never select a release target");
   assert.equal((source.match(/^on:$/gm) ?? []).length, 1, "exactly one on: block");
 });
 
@@ -211,9 +222,9 @@ function groupLine(concurrency: string): string {
 test("alpha concurrency namespace is a fixed prefix that can never collide with ci.yml and never cancels another run", () => {
   const source = readAlpha();
   const concurrency = alphaConcurrency(source);
-  assert.match(concurrency,
-    /group: session-host-alpha-\$\{\{ github\.event_name \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.sha \}\}/,
-    "groups must keep the event separator and the PR-number/SHA key, under a fixed literal prefix");
+  assert.equal(groupLine(concurrency),
+    "session-host-alpha-${{ inputs.target_sha && format('release-{0}-{1}', inputs.target_sha, github.run_id) || format('{0}-{1}', github.event_name, github.event.pull_request.number || github.sha) }}",
+    "ordinary groups keep the event separator and the PR-number/SHA key, and a reused release call takes its own per-run slot, all under a fixed literal prefix");
   // `github.workflow` is the CALLER's name inside a reusable workflow, so
   // interpolating it here would namespace this group by whoever called it and
   // could put the matrix in ci.yml's own namespace.

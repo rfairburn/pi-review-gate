@@ -1,112 +1,212 @@
 # Releases
 
-This page describes the automated numbered prerelease builder: what it
-publishes, the trust boundaries it enforces, and how to recover when it fails.
-The builder is a single reusable workflow
-([`.github/workflows/release.yml`](https://github.com/rfairburn/pi-review-gate/blob/main/.github/workflows/release.yml),
-`workflow_call`) invoked by CI on pushes to `main`; it does not run on demand
-and there is no floating-dispatch publish path.
+This page describes the numbered prerelease builder: what triggers it, how a
+release branch folds pending changelog fragments, what it publishes, the
+changelog backport every release needs, the trust boundaries it enforces, and
+how to recover when it fails. The builder is a single workflow
+([`.github/workflows/release.yml`](https://github.com/rfairburn/pi-review-gate/blob/main/.github/workflows/release.yml))
+with two triggers: a daily schedule and a manual `workflow_dispatch` on `main`.
+Merging a pull request no longer publishes anything.
+
+## Triggers and cadence
+
+- **Schedule:** daily at 03:17 UTC. GitHub schedules are best effort: a run
+  can start late or, under load, be skipped. A skipped run loses nothing,
+  because unreleased fragments stay on `main` until a later run folds them.
+- **Manual dispatch:** `workflow_dispatch`, run from `main` only. Both
+  workflow-level conditions and the preflight script refuse other refs, forks,
+  and other events.
+- **Serialized:** every run joins one `numbered-release` concurrency group, so
+  at most one release runs at a time. Later runs queue; nothing is cancelled.
+- **Frozen source:** each run releases the exact `main` commit of its own event
+  (`github.sha`), never a floating `main`. Commits merged after the event wait
+  for a later run.
+- **No changes, no number:** if `main` has no pending changelog fragments, the
+  run ends after its read-only eligibility stage. It lists no releases with a
+  write grant and creates no branch, release CI run, tag, or release.
+
+Pull request merges keep landing while a release runs, and the next run starts
+from the latest `main`. The changelog backport gate below holds back only the
+**next release**, not ordinary merges: that is partial backpressure.
+
+## First automatic publication after the cutover
+
+There is no cutoff variable or hardcoded legacy release. Pending fragments
+drive every run: the first scheduled or manual run after the
+release controller reaches `main` publishes as soon as `main` has a pending
+fragment and that run passes every existing gate. The change that introduces
+the controller carries its own fragment, so that first run normally publishes.
+
+Each run first passes through a read-only eligibility stage
+(`contents: read`) on the exact event commit. It validates the
+pending fragment tree with the same rules as the fold, so a malformed,
+ambiguous, or empty `changes/` tree fails the run instead of reading as
+"nothing pending". With no pending fragments, the run ends there, after
+"No pending changelog fragments; ending before inventory, branch, CI, tag, or
+release.": the write-grant inventory, preflight, release branch, release CI,
+tag, and release are all skipped.
+
+With pending fragments, preflight infers the last publication from the
+authoritative release listing and Git (see [Preflight](#preflight)). Until the
+first release-branch publication, the newest published numbered release is
+the newest legacy per-merge release. It is accepted only when it is a
+published, immutable prerelease whose lightweight tag points at a commit on
+the frozen `main` first-parent history at its legacy first-parent number, no
+earlier numbered release was a release-branch publication (each earlier one
+must be a lightweight tag at exactly its recorded target, on that history at
+its legacy number), and `main`'s
+`CHANGELOG.md` is byte-identical to that release's. Anything else, including
+missing or malformed evidence, a legacy publication newer than a
+release-branch publication, or unshipped legacy notes on `main`, blocks
+preflight until reconciled. GitHub immutable releases must therefore already
+be in effect for the repository.
+
+Before the controller is merged, the maintainer settles the old per-merge
+model:
+
+- Let every old per-merge publication run finish. Do not re-run an old `main`
+  CI run: a re-run executes that run's original per-merge producer, which is
+  still the old code, and can publish a legacy release. No further legacy
+  publication is planned.
+- Settle open pull requests that still edit a numbered `CHANGELOG.md` section
+  instead of adding a fragment.
+- Complete the [signing environment and key setup](#signing-environment-and-key-setup).
+- In **Settings → Actions → General → Workflow permissions**, enable **Allow
+  GitHub Actions to create and approve pull requests** so GitHub lets the
+  release workflow open its backport PR. Leave the default token permissions
+  and branch protections unchanged. The workflow uses creation only; it never
+  approves or merges a PR.
+
+**Stopping publication:** there is no switch to turn the controller off. Cancel
+queued or in-progress release runs, wait for them to settle, and reconcile any
+branch, tag, draft, or release they left; reverting the controller is a
+separate reviewed change. Published releases and tags are immutable
+and are never deleted, retargeted, or reused. There is no automatic fallback
+to per-merge publication.
 
 ## Naming scheme
 
-- **Number `N`** is the pure first-parent distance from the immutable baseline
-  commit `f7c174f1c12c81447bce2ab1aa39fb5faf4331ec` to the released commit. It
-  is a function of repository history only: later main advances never change the
-  number of an existing commit. Gaps can exist in recorded history (for example
-  from earlier direct pushes to `main`); under the current squash-only pull
-  request merge policy, future merges land as single squash commits, so the
-  numbering stays consecutive going forward.
-- **Tag** `b<N>` identifies the exact commit (for example `b1` after the baseline).
+- **Number `N`:** each release takes one more than the highest number already
+  used, counting every numbered release (draft or published, legacy or
+  release-branch) and every `b<N>` tag. A tag, once created, is an immutable
+  reservation: its number is never reused, even when the tag is orphaned by a
+  lost response or a failed draft. Unpublished drafts and orphaned tags never
+  consume fragments from `main`. Legacy releases keep their original numbers,
+  which are first-parent distances from the immutable baseline commit
+  `f7c174f1c12c81447bce2ab1aa39fb5faf4331ec` (see
+  [Legacy per-merge releases](#legacy-per-merge-releases)). Preflight and the
+  publisher read the full release list under one shared bound of 20 pages of
+  100 releases; a list still full at that bound may be truncated, so both
+  fail closed rather than trust only its first pages.
+- **Tag** `b<N>` points directly at the exact folded release commit. That
+  commit lives on its release branch, one commit above the frozen `main`
+  commit; it is never on `main` itself.
+- **Release branch** `release/b<N>-<run ID>-<run attempt>` is created
+  create-only: an existing branch is never overwritten or reused.
 - **Package version** `0.1.0-dev.<N>` is written only into the staged package
   metadata; no version bump is ever committed and the live `dist` is never
   touched.
-- **Android** uses that same `N` as `versionCode` (bounded to `1..2100000000`),
-  `versionName` `0.1.0+N`, and asset `pi-review-gate-bN.apk`. The application ID
-  and namespace stay `io.github.rfairburn.pireviewgate`, minimum SDK 33,
-  target/compile SDK
-  37. CI release tasks require explicit `-PreleaseNumber=N`; missing,
-  noncanonical, or out-of-range values fail. Ordinary debug defaults remain `1`
-  / `0.1.0`.
+- **Android** uses that same `N` as `versionCode` (bounded to `1..2100000000`;
+  preflight refuses a larger `N`), `versionName` `0.1.0+N`, and asset
+  `pi-review-gate-bN.apk`. The application ID and namespace stay
+  `io.github.rfairburn.pireviewgate`, minimum SDK 33, target/compile SDK 37.
+  CI release tasks require explicit `-PreleaseNumber=N`; missing, noncanonical,
+  or out-of-range values fail. Ordinary debug defaults remain `1` / `0.1.0`.
 
-## Eligibility
+## Preflight
 
-A push to `main` is releasable only when all of the following hold; anything
-else fails closed before any write:
+The read-only preflight job (`contents: read`, `actions: read`) runs on the
+exact event commit of `main` with full history and fails closed before
+anything is created. In order, it:
 
-- The original event is a `push` to `refs/heads/main` on
-  `rfairburn/pi-review-gate`. Reusable workflow runs inherit the caller's
-  original event context, and both the workflow-level conditions and the scripts
-  re-validate the environment, so `workflow_dispatch`, forks, and other refs are
-  refused. CI additionally invokes the builder only after all verification
-  dependencies (`verify`, `full-tests`, `windows-launcher`, `windows-shell`, and
-  `windows-session-host`) succeeded. The `windows-session-host` dependency is
-  CI's read-only reusable call of the native Windows session-host acceptance
-  matrix, so the matrix's two Node legs gate publication; that matrix no longer
-  triggers on its own `pull_request`/`push` events and therefore runs exactly
-  once per CI run, while its targeted `workflow_dispatch` path stays available.
-  Its concurrency group uses a fixed prefix with cancellation disabled, so it
-  can never cancel the calling CI run or a `main` publication run. The `verify`
-  matrix runs the exact per-line Node security floors 22.23.5, 24.22.3, and 26.13.1
-  (see [Node.js security floors](getting-started.md#nodejs-security-floors)).
-  The full suite and the Windows shell job run on Node 24.22.3, and the Windows
-  launcher job runs on Node 22.23.5. Both Windows jobs, the native macOS job
-  (**macOS native validation (Node 24)**), and the full suite gate publication.
-  Each required-check name comes from a stable per-major label
-  that the matrix pairs explicitly with that line's exact pinned runtime, so
-  raising a line's patch or minor floor changes only the pin and keeps every
-  required context name — and therefore the ruleset — unchanged, while
-  `actions/setup-node` logs the exact version each leg installed. Adding or
-  dropping a supported major stays a separate support decision that does rename
-  checks. The one-time migration is the exception, because these checks were
-  previously named from the pinned versions: the operator must update the
-  repository ruleset to require **Verify (Node 22)**, **Verify (Node 24)**,
-  **Verify (Node 26)**, **Full suite (Node 24)**, **Windows launcher (Node 22)**,
-  **Windows shell (Node 24)**, **Session host alpha matrix / Windows session host
-  alpha (Node 22)**, and **Session host alpha matrix / Windows session host alpha
-  (Node 24)** in the same window as the merge; nothing in this repository
-  changes that live configuration. GitHub's implicit `success()` guard on `needs`
-  skips publication when any dependency failed or was skipped. There is no
-  `workflow_run` privilege chain, no custom PAT, and no GitHub App; the only
-  write permission anywhere is `contents: write` on the single publish job.
-  Nine verification legs sit upstream of that guard in total. The dependency is
-  enforced by keeping every automatic verification path unconditional (no
-  job-level `if:` on the matrix, its caller, or the native macOS job, no
-  `continue-on-error`, no `always()`/`failure()`/`cancelled()` override) rather
-  than by counting required contexts: GitHub's required-status-check
-  configuration itself does not reject a skipped or neutral conclusion, and the
-  merge gate is exact-head while publication is re-validated against the exact
-  merged commit.
-- The target SHA is the exact `merge_commit_sha` of a merged pull request
-  against `main` of this repository. The commit-to-pull-request association
-  endpoint returns simplified items without the detailed merge flag, so every
-  associated candidate is confirmed against its detailed pull request record
-  before it counts; direct pushes, open or unmerged pull requests, foreign base
-  branches/repositories, and commits whose merge commit differs from the target
-  are all rejected. Pull request text is never echoed into logs or shells.
-- The baseline lies on the target's first-parent line, `N` is positive, and the
-  target itself lies on current `main`'s strict first-parent history. The
-  publish job fetches the current `main` tip read-only (a remote-tracking ref;
-  nothing is checked out) before eligibility runs, so a commit that was once
-  merged but later removed from `main` by a history rewrite is rejected even on
-  an original-run retry.
-- The checked-out `HEAD` equals the event SHA; `main` is never checked out at a
-  floating ref, and later main advances cannot change the commit being
-  published.
+1. Confirms the context: this repository, `refs/heads/main`, a `schedule` or
+   `workflow_dispatch` event from `release.yml` on `main`, and a checked-out
+   `HEAD` equal to the event SHA, which must lie on `main`'s first-parent
+   history.
+2. Re-validates the pending fragments and ends with the no-change outcome,
+   before any remote request, when there are none. The eligibility stage
+   normally skips preflight in that case (see
+   [First automatic publication after the cutover](#first-automatic-publication-after-the-cutover)).
+3. Reconciles publication from the authoritative listing and Git. The newest
+   published numbered release (by number) must be an immutable, non-draft
+   prerelease whose lightweight tag and recorded target agree; an older record
+   is never a fallback. If its target is on the frozen `main` first-parent
+   history, it is a legacy release and the legacy checks above apply.
+   Otherwise it must verify as a published release-branch fold whose parent is
+   on the frozen `main` history. Preflight checks that the bot's exact
+   `backport/bN` PR was squash-merged into that history, and validates the
+   squash commit against its own parent. A fragment added after that merge
+   doesn't affect the verdict, even if it reuses a filename. A missing,
+   still-open, or closed-unmerged backport blocks the run with:
+
+   ```text
+   Blocked before CI: published bN (RELEASE_SHA) has no validated changelog backport on frozen main MAIN_SHA. Merge its backport first.
+   ```
+
+   The message names the prior tag and its exact commit so the maintainer can
+   identify the blocked backport.
+4. Folds pending fragments deterministically (see
+   [Release branch and verification](#release-branch-and-verification)).
+5. Waits, for a bounded time, for the one `main` push CI run of the exact
+   frozen SHA. That run must have succeeded with all nine verification jobs
+   from its latest attempt, and it must be unchanged when re-read. Without a
+   completed CI run inside the wait, the run fails and a fresh dispatch is
+   needed.
+
+Only then does preflight emit a plan binding the frozen base, the folded
+target, `N`, the branch name, the run ID and attempt, the digest of the folded
+notes, and the verified `main` CI run. Preflight never creates a tag; the
+publisher alone reserves `b<N>` by creating it.
+
+## Release branch and verification
+
+- **Fold:** the release commit is the frozen `main` commit plus one
+  deterministic commit. That commit moves every pending `changes/<name>.md`
+  fragment into a new `## [0.1.0-dev.N]` section of `CHANGELOG.md` and removes
+  those fragment files. Folding the same base and number always produces the
+  same commit, and the branch job re-folds and refuses any difference from the
+  plan.
+- **Branch push:** the release branch job (`contents: write`) pushes the
+  folded commit to its new release branch, create-only, without
+  following tags. The token stays out of URLs, arguments, persistent
+  credential helpers, and logs.
+- **Independent verification:** the release workflow then calls the CI
+  workflow on the exact folded commit, so all nine verification jobs run again
+  from an exact checkout of that commit. They do not reuse PR or `main` results.
+  The build, signing, and publishing jobs bind their work to that same commit.
+- **Verification evidence gate:** a read-only job then confirms that all nine
+  verification jobs of the **current** release run attempt completed
+  successfully for the exact folded commit. The Android build, signing, and
+  publication run only after that gate passes, so results from another attempt
+  or a skipped job never count.
+- **Least privilege:** jobs get only the `GITHUB_TOKEN` scopes they need:
+  an isolated inventory job needs Contents write to see draft releases, even
+  though it only makes bounded GET requests and runs no checked-out code. It
+  runs only after the read-only eligibility stage reports pending fragments.
+  The inventory passes only public tags and the highest numbered draft; it
+  does not pass other unpublished names into logs. A numbered draft reserves
+  its number even if it has no Git tag. Preflight reads contents and Actions
+  and rejects missing or stale inventory. The branch and publisher jobs can
+  write contents; only the post-publication backport job also gets
+  `pull-requests: write`. The PR CI token stays read-only.
+  There is no custom PAT, GitHub App, or `workflow_run` privilege chain.
+- **Failure preserves fragments:** the fold exists only on the release branch.
+  A failed or abandoned release changes nothing on `main`. Its fragments stay
+  pending, and the next run folds them again under a new number if the old one
+  was reserved.
 
 ## Publication model
 
-Each exact target SHA has its own publication group (`release-publish-<sha>`)
-with `cancel-in-progress: false`. Distinct main commits therefore use distinct
-groups and never drop or replace one another's builds. Within one group,
-GitHub's default pending policy applies: a publication that has already started
-is never auto-cancelled, while a newly queued retry of the same SHA replaces a
-still-pending (not yet started) run of that same SHA, so redundant same-SHA
-retries coalesce instead of stacking. The publish job then:
+Publication keeps the existing six-asset semantics. Only the source changes:
+the publisher releases the exact folded release commit, and its provenance
+declares a producer contract distinct from the per-merge producer's. The
+publish job:
 
 1. Creates the lightweight tag `b<N>` first, verifying it points directly at the
-   exact target SHA. An existing annotated tag or a tag pointing anywhere else
-   fails closed; neither is converted or retargeted (see
-   [Annotated tag failures](#annotated-tag-failures)).
+   exact folded commit. An existing annotated tag or a tag pointing anywhere
+   else fails closed; neither is converted or retargeted (see
+   [Annotated tag failures](#annotated-tag-failures)). From this point on the
+   number is reserved.
 2. Creates a **draft** release carrying an ownership marker that pins the source
    repository, SHA, tag, and version. Because the by-tag release endpoint only
    returns published releases, an interrupted draft is located through the
@@ -125,41 +225,40 @@ retries coalesce instead of stacking. The publish job then:
    completes before the publisher starts. Every asset is downloaded and verified
    while still a draft, including APK signature, certificate, application
    identity, SDK versions, digest, and size. The authoritative release-body JSON
-   fence remains **only the original Node provenance**; Android metadata is
-   separate.
+   fence remains **only the Node provenance**; Android metadata is separate.
 5. Publishes the draft with `draft: false`, `prerelease: true`,
-   `make_latest: "false"`, and re-verifies the published release. For
-   policy-adopted builds the body also carries that build's collapsed change
-   notes derived from the exact source changelog (see
-   [Release notes](#release-notes-per-build-changes) below). No npm publish step
-   exists and no milestone tags are created.
+   `make_latest: "false"`, and re-verifies the published release, which must
+   be reported immutable, with a publication time and the exact folded commit
+   as its recorded target; otherwise the run fails closed. The body also
+   carries that build's collapsed change notes derived from the folded
+   changelog (see [Release notes](#release-notes-per-build-changes) below). No
+   npm publish step exists and no milestone tags are created.
 
-An incomplete run resumes: a draft carrying the matching ownership marker may be
-completed by uploading only its missing assets, and mismatched assets of such a
-verified owned temporary draft are replaced narrowly. A draft that does not
-carry the marker is never touched.
+A draft carrying the matching ownership marker may be completed by uploading
+only its missing assets, and mismatched assets of such a verified owned
+temporary draft are replaced narrowly. A draft that does not carry the marker
+is never touched.
 
-Published releases are immutable: retries verify the published assets against
-the published `provenance.json` and `SHA256SUMS` (the tarball bytes themselves
-are only re-built for a draft, because tar packing is not byte-reproducible
-across runs) and otherwise do nothing. New producers also verify all three
-Android assets and the actual APK signature, never rebuild or re-sign them. For
-policy-adopted builds they additionally verify that the published body still
-carries exactly the collapsed change notes derived from the exact source
-changelog. Any mismatch fails closed; nothing is replaced or clobbered.
+Published releases are immutable: verification checks the published assets
+against the published `provenance.json` and `SHA256SUMS` (tarball bytes are only
+rebuilt for a draft, because tar packing is not byte-reproducible across runs),
+verifies all three Android assets and the actual APK signature without
+rebuilding or re-signing them, and checks that the body still carries exactly
+the notes derived from the exact source changelog. Any mismatch fails closed;
+nothing is replaced or clobbered.
 
 ## Android build and isolated signing
 
-All six assets publish together after the existing CI/review/eligibility gates. A missing
-secret, invalid certificate, build failure, environment failure, or signature failure
-blocks the **whole** publication. There is no Node-only fallback, late APK attachment,
-per-release manual approval, Play pipeline, auto-updater, or installation step.
+All six assets publish together after preflight and the independent verification of
+the exact folded commit. A missing secret, invalid certificate, build failure,
+environment failure, or signature failure blocks the **whole** publication. There is
+no Node-only fallback, late APK attachment, per-release manual approval, Play
+pipeline, auto-updater, or installation step.
 
-A read-only planner validates the exact merged SHA and derives `N` through existing
-eligibility. An already-published plan skips both Android build and signing; if that
-release disappears, the publisher fails read-only rather than rebuilding. Otherwise:
+The Android jobs run only for a plan from the current run attempt, after the
+release branch's verification succeeds:
 
-- A separate read-only job checks out the exact event SHA, runs the full JVM
+- A separate read-only job checks out the exact folded release commit, runs the full JVM
   core tests and unsigned release build, and inspects package/version/SDK
   identity and absence of signatures/debuggability. Gradle 9.6.1 retains its
   wrapper checksum; AGP 9.3.1, Kotlin 2.4.21, Temurin JDK 21.0.13.1+2,
@@ -172,8 +271,9 @@ release disappears, the publisher fails read-only rather than rebuilding. Otherw
   No signing secret is available.
 - Only the unsigned APK and public metadata cross to the protected `android-release`
   environment, by same-run immutable artifact ID and digest, not name or latest success.
-  Metadata binds repository, push SHA, run ID/attempt, input digest/size, version, and
-  toolchain. The signer repeats push/main/repository and checkout-HEAD checks.
+  Metadata binds repository, the exact release source, run ID/attempt, input
+  digest/size, version, and toolchain. The signer repeats the repository, exact-source,
+  and checkout-`HEAD` checks.
 - The signer runs no Gradle, npm, application code, dependencies, or artifact
   scripts. SDK/JDK provisioning finishes before the single secret-bearing helper
   step. The dependency-free helper decodes the user-managed PKCS12 into a
@@ -198,24 +298,21 @@ release disappears, the publisher fails read-only rather than rebuilding. Otherw
   certificate digest, and toolchain versions. It contains no alias, password,
   key material, or private path.
 
-The normal CLI producer (`node scripts/release/publish.cjs`) declares the
-`node-and-android/1` contract: Android is mandatory, including published
-verification. `--inspect` is a read-only plan, not certification or publication.
-The explicit `--verify-legacy-node-only` mode is read-only and requires an
-already-published release whose **exact target source** positively declares the
-original three-asset producer contract. Unknown/new producers are rejected,
-never downgraded by missing APKs or an edited release body. Original-run retries
-execute their original immutable producer, so already-published historical
-Node-only releases remain valid under their actual old contract; they are not
-claimed to contain an APK. Nothing attaches Android retroactively.
+Android is mandatory for the release-branch producer, including published
+verification. Its provenance declares a producer contract distinct from the legacy
+per-merge contracts, so a release-branch release can never be accepted or verified
+as a per-merge one, and a missing APK or an edited release body never downgrades it.
+Legacy contracts keep their read-only verification (see
+[Legacy per-merge releases](#legacy-per-merge-releases)).
 
-For an interrupted draft, re-run **all jobs** of the original push run so the
-build and signing metadata share the current run attempt. No per-release
-approval is needed once the one-time environment setup below is complete.
+Artifacts are bound to one run attempt. Partial re-runs cannot reuse them; see
+[Manual recovery](#manual-recovery). No per-release approval is needed once the
+one-time environment setup below is complete.
 
 ### Signing environment and key setup
 
-Complete this setup **before enabling the new producer on main**. Referencing an
+Complete this setup **before the release controller is merged**, because the
+first run after the merge can publish. Referencing an
 absent GitHub environment may create an unprotected one: create and configure
 `android-release` in repository Settings → Environments separately from the
 release workflow, and restrict its deployment branches to **main only**. Keep it
@@ -250,16 +347,12 @@ Upload these environment secrets through GitHub's UI:
 - `ANDROID_SIGNING_PASSWORD`: the shared store/entry password.
 - `ANDROID_SIGNING_ALIAS`: `release` for the command above.
 
-The CI caller forwards exactly these three environment-secret names to the
-reusable release builder (`jobs.release.secrets` in `ci.yml`); the builder
-declares them as required `workflow_call` secrets. No other secrets or inputs
-are forwarded, and broad `secrets: inherit` is forbidden. Only the protected
-`android-release` signing job exports these credentials, in its signing step.
-`required: true` checks that the caller forwarded the names, **not** that their
-values are non-empty or valid: the signer's existing value and cryptographic
-checks remain necessary. This addresses the documented forwarding gap associated
-with build 269's `CONFIG_SECRETS_MISSING` failure; actual credential validity
-and signing success still require verification.
+Only the protected `android-release` signing job references these three
+environment secrets, and only in its signing step. No other job receives them,
+and broad `secrets: inherit` is never used. A secret's presence does **not**
+prove its value is non-empty or valid: the signer's value and cryptographic
+checks still decide, and actual credential validity and signing success still
+require verification.
 
 Set the public repository Actions variable `ANDROID_SIGNING_CERT_SHA256` to the
 certificate's 64 hexadecimal SHA-256 digits; colon-separated fingerprints and
@@ -285,8 +378,7 @@ app signing key and use a separate upload key; no Play publication is configured
 
 ## Release notes (per-build changes)
 
-From the build that adopted per-build changelog attribution onward, every
-release body carries that build's human-readable changes in a
+Every release body carries that build's human-readable changes in a
 collapsed-by-default block:
 
 ```html
@@ -299,78 +391,138 @@ collapsed-by-default block:
 ```
 
 - **Source of truth:** the notes are derived deterministically from the
-  `## [0.1.0-dev.N]` section of the `CHANGELOG.md` checked out at the exact
-  released commit — never from a moving branch, never independently maintained,
-  and never duplicated across releases. The staged tarball carries that same
-  changelog, so the repository, the shipped package, and the release body agree
-  by construction.
-- **Candidate policy:** while a pull request is open, its topmost numbered
-  section is a candidate for the next build. CI (the verify job, full-history
-  checkout) predicts that number as the first-parent distance of the pull
-  request's current base from the immutable baseline plus one — the squash merge
-  lands exactly one first-parent step above that base. This is a provisional
-  prediction: if main advances while the pull request is open, the contributor
-  updates the section number against the new base and strict CI re-validates it.
-  The publisher then re-checks the exact merged commit's own distance before any
-  remote write; a stale, missing, duplicate, or empty candidate fails closed
-  instead of publishing a wrong or absent history.
-- **Policy-adoption boundary:** whether a build requires notes is derived from
-  an immutable source anchor, not from section presence and not from mutable
-  "latest release" state: the anchor is the main commit at the moment per-build
-  attribution was adopted (pinned in the builder next to the numbering
-  baseline). Every strict first-parent descendant of the anchor is a
-  policy-adopted build whose publication requires exact notes — including the
-  first adopted build itself, which cannot omit its own section and be
-  reclassified as legacy. The anchor and its ancestors (the old-format immutable
-  releases) verify read-only through the original marker, provenance, and asset
-  checks without demanding retroactive mutation; a target whose history neither
-  contains nor precedes the anchor fails closed. Removing notes from a
-  new-format release therefore cannot masquerade as legacy — retries re-derive
-  the expected block from the exact source and fail closed on any omission,
-  mismatch, or duplication.
+  `## [0.1.0-dev.N]` section of the `CHANGELOG.md` in the exact folded release
+  commit, which the fold built from the pending fragments. They never come from
+  a moving branch, are never maintained separately, and are never duplicated
+  across releases. The staged tarball carries that same changelog, so the
+  release commit, the shipped package, and the release body agree by
+  construction.
+- **Fragments, not candidate numbers:** pull requests no longer predict a build
+  number or edit a numbered section. Each adds one new `changes/<issue>-<description>.md`
+  fragment (see [CONTRIBUTING.md](../CONTRIBUTING.md#documentation-and-changelog)),
+  and only the release fold assigns fragments to a build.
+- **Required notes:** every release-branch release requires its exact notes.
+  Removing or editing them in a published body fails verification: the
+  expected block is re-derived from the exact source and any omission,
+  mismatch, or duplication fails closed. Which legacy releases required notes
+  is still decided by the legacy policy-adoption anchor (see
+  [Legacy per-merge releases](#legacy-per-merge-releases)).
 - **Body integrity:** the notes sit between the identity/provenance lines and
   the provenance fence. Contributor content is escaped so it can never terminate
   the details block early, open an HTML comment, or inject markup; a release
   body must carry exactly one details block, and the manifest embedded in the
   body must equal the published `provenance.json` asset.
 
+**Oversized notes (release-branch builds only).** GitHub rejects release
+bodies longer than 125,000 characters. A release-branch body therefore has a
+budget of 120,000 UTF-8 bytes. The budget covers the complete body: identity
+lines, the escaped notes block, and the provenance fence, sized for the longest
+possible run identifiers, tarball checksum, and tarball size. When the complete
+escaped notes fit, they appear inline as shown above. When they do not, the
+details block instead links to the build's `## [0.1.0-dev.N]` section of
+`CHANGELOG.md` at the exact release commit SHA, never a floating `main`. That
+section still holds every note in full: the folded changelog, the shipped
+package, and the backport are unchanged, and nothing is truncated, split, or
+renumbered. Preflight makes this choice and checks the budget before the release
+branch is created, and publication repeats it before the tag is reserved. Any
+verification of a published release re-derives the same block from the exact
+release commit. A link to any other commit, or the full inline notes in place of
+a required link, fails closed. Legacy per-merge release bodies keep their
+inline notes unchanged.
+
+## Changelog backport
+
+After `bN` publishes, a final release job verifies the immutable release,
+exact tag, and provenance again. It checks the merge of that release commit
+into a freshly fetched `main`, then opens a `github-actions[bot]` pull request
+from `backport/bN` at the immutable release commit. The PR adds the exact
+released changelog section and deletes only the fragments that shipped in
+`bN`. Fragments merged during or after the release remain pending. The job
+does not overwrite an existing branch.
+
+Ordinary PRs cannot edit `CHANGELOG.md` or delete existing fragments. For the
+bot's backport, PR CI checks the author and branch, verifies the published
+release and provenance, and compares the entire tested merge tree with the
+expected backport. An extra file change, a different released section, or a
+changed consumed fragment blocks the PR.
+
+GitHub requires a maintainer to select **Approve workflows to run** to start
+CI for a PR opened with `GITHUB_TOKEN`. That is separate from approving the
+PR itself. The maintainer reviews and approves the exact head and may
+squash-merge after required checks pass and threads are resolved. The release
+workflow never approves, merges, or bypasses protections.
+
+If strict checks require the backport branch to be current, use **Update
+branch** to merge `main` into the existing branch. Verify required checks
+and approve the resulting exact head before squash-merging. This does not
+rerun the publisher or change branch protections.
+
+Until the exact backport is on `main`, the next scheduled or manual release
+fails in preflight, before waiting for exact `main` CI, creating a release
+branch, or reserving a number. An open, missing, or closed-unmerged backport
+doesn't satisfy the gate. Ordinary merges and their CI continue.
+
 ## Costs and limits
 
-- Runs on standard public runners alongside normal CI: verification, a read-only
-  planner, isolated unsigned build and protected signing, and the single
-  publisher. Published retries skip the Android build/sign jobs and do not
-  rebuild Node assets.
-- The `GITHUB_TOKEN` cannot obtain the `workflows` permission. Per the
+- A run with no pending fragments stops after the read-only eligibility
+  stage. A releasing run adds a bounded wait for the exact `main`
+  CI run, the branch job, a full nine-job verification of the folded commit,
+  the isolated Android build and protected signing, publication, and the backport PR job,
+  all on standard public runners.
+- `main` push CI still runs the full verification for every exact SHA in its
+  own per-SHA concurrency group and never publishes.
+- **Token limitation (#847):** the `GITHUB_TOKEN` cannot obtain the `workflows`
+  permission. Per the
   [GitHub REST releases API](https://docs.github.com/en/rest/releases/releases),
   a target that modifies workflow files relative to the current default branch
-  can therefore be blocked from tag or release creation. Publishing at current
-  `main` works normally; a historical target whose later main commits changed
-  `.github/workflows/` may need operator recovery (creating the tag and assets
-  for the same exact SHA manually). The builder never invents permissions,
-  publishes a wrong SHA, or falls back to broader credentials.
+  can therefore be blocked from tag or release creation. A release folded from
+  `main` works normally. If `main`'s `.github/workflows/` changes between the
+  frozen base and publication, the run can be blocked. The builder never
+  invents permissions, publishes a different SHA, or falls back to broader
+  credentials; see [Manual recovery](#manual-recovery).
 
 ## Manual recovery
 
-Recovery depends on why the original run failed. For ordinary retryable failures,
-recovery is a re-run of the original CI run that performed the push: the reusable
-workflow inherits the original event, so the target SHA stays exact. Never dispatch a
-floating workflow to "publish whatever main is now" — that path does not exist by design.
+Every recovery path keeps the exact source and fails closed. There is no
+fallback publisher, no broader credential, and no way to publish a different
+SHA than the one a run verified.
 
-A re-run always executes that original run's immutable producer code, so merging
-a builder fix does not retroactively repair the producer of an earlier failed
-run; a newly merged fixed producer affects only future commits, which publish
-automatically. While an interrupted release is still a draft, retries of the
-original run repeat the original producer's behavior, so recovery from a
-producer bug may require a manual operator publication at the exact SHA. Once
-the release exists published, a later re-run of the original producer can
-legitimately succeed through its read-only already-published verification path,
-which idempotently verifies the published assets; such a green re-run does not
-mean the old producer's write path performed or repaired the publication, and
-the original failed attempt remains history.
-
-If a draft remains incomplete, a re-run of the same SHA resumes it after identity
-validation; if the failure was a fail-closed identity, integrity, or permission error,
-resolve the underlying condition (or recover manually at the same exact SHA) and re-run.
+- **Fresh dispatch (preferred).** A new `workflow_dispatch` on `main` starts
+  over from the latest `main`. It reconciles publication, re-folds the pending
+  fragments, re-verifies everything, and takes the next unused number. Prefer
+  it after any ambiguity (unknown tag, draft, or response state) and after
+  workflow drift, where `main`'s workflows changed since the failed run.
+- **Re-run all jobs.** This re-runs the same frozen event SHA with the original
+  run's workflow file, under a new run attempt. Preflight recomputes the plan,
+  pushes a new `release/b<N>-<run ID>-<attempt>` branch, re-verifies, and
+  rebuilds and re-signs if preflight passes. If the earlier attempt reserved a
+  tag but did not publish, a re-run that proceeds takes a higher number and
+  leaves the earlier draft unpublished: only an unpublished reservation can be
+  skipped. If the earlier attempt did publish, the frozen SHA cannot contain
+  that release's later backport, so the re-run blocks in preflight. Verify the
+  publication, land its backport, and use a fresh dispatch for the next
+  release.
+- **Only the backport job can be retried separately.** If publication succeeded
+  and creating the backport branch or PR failed, fix the cause and re-run only **Open the exact
+  published changelog backport PR** in the original workflow run. The job
+  verifies that run's original immutable publication and reuses the exact
+  branch if it already exists. If neither the branch nor a PR exists, it can
+  finish creating both. It does not rebuild, sign, publish, or merge.
+  Publishing, signing, and artifact jobs still require the current attempt's
+  plan and artifacts; partial re-runs of those jobs are not supported.
+- **Failure preserves `main`.** A failed run leaves `main` and its fragments
+  untouched. A tag, once created, is never deleted, retargeted, or reused, even
+  when no release is published for it.
+- **Token or workflow drift (#847).** When the token limitation above blocks a
+  release, reconcile what the blocked run left behind (its tag, draft, and
+  branch), then dispatch a fresh run, which starts from a `main` that already
+  contains the workflow change. There is no fallback publication path.
+- **Unmerged or missing backport.** Use the tag and SHA from the preflight
+  error to locate the PR and its release run. If the PR is missing, inspect
+  the failed post-publication job and verify the repository allows Actions
+  to create PRs. Retry only the PR job as described above. Do not rerun the
+  publisher or hand-edit the released section. The next release stays blocked
+  until the exact backport lands.
 
 ### Transport failure attribution
 
@@ -425,14 +577,49 @@ already-published release verification.
 Keep the existing tag unchanged: do not delete, convert, or retarget a protected tag.
 There is no permitted in-place builder recovery while that annotated ref remains;
 leave the automated run blocked rather than blindly re-running the same producer.
-Even a manually published release does not make that producer's retry eligible: its
-tag check still rejects the annotated ref before reaching published-release verification.
+Do not publish a release for an annotated `b<N>` tag, manually or otherwise.
+Preflight accepts as the newest published release only one whose lightweight tag
+points directly at its commit, so publishing against an annotated tag would
+block every later release.
 
-Any separately, explicitly authorized manual exact-source publication must
-preserve the tag, independently verify that it resolves to the exact eligible
-target SHA, and satisfy the existing provenance, asset-integrity, release-notes,
-and published-release immutability requirements. It is not a builder retry or an
-exemption from the builder's lightweight-tag requirement. If the tag resolves to
-another commit, or no policy-compliant manual publication is authorized, leave
-the release blocked. Do not publish a different SHA, dispatch a floating
-workflow, or bypass policy to fill the gap.
+- **Unpublished annotated tag:** the tag reserves its number. Every existing
+  `b<N>` tag counts as used, so a fresh dispatch takes a higher number, folds
+  the still-pending fragments, and publishes normally. The annotated tag's
+  number is skipped, never reused.
+- **Already-published release on an annotated tag:** preflight blocks, and no
+  fresh dispatch can step past it. Reconcile it first. That needs a separately
+  reviewed and explicitly authorized operator decision that preserves the tag,
+  the published release, and its immutability. Do not dispatch until preflight
+  accepts the newest published release.
+
+In either case, do not publish a different SHA, reuse the number, or bypass
+policy to fill the gap.
+
+## Legacy per-merge releases
+
+Releases before the first release-branch publication came from the earlier
+per-merge producer. CI invoked it after a verified `push` to `main`, and it
+published the exact `merge_commit_sha` of a merged pull request. Each was
+numbered by its first-parent distance from the baseline commit and tagged at
+that commit on `main`. That history is kept unchanged:
+
+- Legacy tags, releases, numbers, and assets are never renamed, renumbered,
+  retargeted, re-signed, or edited, and nothing attaches Android retroactively.
+  `CHANGELOG.md` keeps their numbered sections and the
+  [Previous builds](../CHANGELOG.md#previous-builds) history verbatim.
+- Verification of legacy releases stays read-only under their actual
+  contracts. The marker, provenance, and asset checks apply unchanged. The
+  per-build attribution anchor, pinned next to the numbering baseline, still
+  decides which legacy builds require exact notes: its strict first-parent
+  descendants do, and it and its ancestors verify without retroactive notes.
+  The explicit `--verify-legacy-node-only` mode accepts only an
+  already-published release whose exact target source positively declares the
+  original three-asset Node-only contract. Unknown or newer producers are
+  rejected, never downgraded by missing APKs or an edited release body.
+- A re-run of an old `main` CI run still executes that run's immutable
+  per-merge producer. It may verify an already-published release read-only,
+  but a green re-run does not mean its write path repaired anything, and it
+  can still publish a legacy release. Do not re-run old runs. A legacy
+  publication newer than a release-branch publication blocks preflight until
+  reconciled, which is why the old runs are settled before the controller is
+  merged.

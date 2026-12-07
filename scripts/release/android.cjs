@@ -4,7 +4,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
-const { REPOSITORY, ReleaseError, assertReleaseEventContext, git, sha256Buffer } = require("./common.cjs");
+const { REPOSITORY, ReleaseError, assertReleaseEventContext, git, isReleaseBranchContext, sha256Buffer } = require("./common.cjs");
 
 const APPLICATION_ID = "io.github.rfairburn.pireviewgate";
 const SCHEMA = "pi-review-gate-android-provenance/1";
@@ -143,10 +143,41 @@ function fileRecord(file) {
 function same(actual, expected, description, code) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) fail(`${description} mismatch`, code);
 }
+// Run identity bound into the unsigned metadata. The legacy push shape is
+// unchanged. On the exact release-branch path `sha` stays the event base
+// (github.sha: what the artifact API reports as workflow_run.head_sha), while
+// the binary's source identity is the fold `target` from the validated plan;
+// both are recorded so a base/target substitution cannot pass.
 function runIdentity(env) {
-  assertReleaseEventContext(env);
+  const context = assertReleaseEventContext(env);
   if (!/^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID ?? "") || !/^[1-9][0-9]*$/.test(env.GITHUB_RUN_ATTEMPT ?? "")) fail("invalid run identity", "CONFIG_RUN_IDENTITY");
+  if (isReleaseBranchContext(context)) {
+    return { repository: REPOSITORY, event: context.event, sha: env.GITHUB_SHA, target: context.target, branch: context.branch, id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT };
+  }
   return { repository: REPOSITORY, event: "push", sha: env.GITHUB_SHA, id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT };
+}
+// On the release-branch path the eligibility handed to the build/sign
+// boundary must be exactly the plan's fold target and release number.
+// The legacy push path is unchanged (its checkout HEAD check still applies).
+function assertPlanEligibility(eligibility, env) {
+  const context = assertReleaseEventContext(env);
+  if (isReleaseBranchContext(context) && (eligibility.target !== context.target || eligibility.n !== context.n || eligibility.tag !== `b${context.n}`)) {
+    fail("eligibility does not match the release branch plan", "CONFIG_EVENT_CONTEXT");
+  }
+}
+// CLI eligibility: legacy derives it from GITHUB_SHA/RELEASE_N exactly as
+// before; a release branch plan supplies the fold target and N, and a
+// supplied RELEASE_N must agree with the plan.
+function cliEligibility(env) {
+  const plan = env.RELEASE_BRANCH_PLAN;
+  if (plan === undefined || plan === "") {
+    const n = Number(env.RELEASE_N);
+    return { n, target: env.GITHUB_SHA, tag: `b${n}` };
+  }
+  const context = assertReleaseEventContext(env);
+  if (!isReleaseBranchContext(context)) fail("release branch plan context required", "CONFIG_EVENT_CONTEXT");
+  if (env.RELEASE_N !== undefined && env.RELEASE_N !== "" && env.RELEASE_N !== String(context.n)) fail("RELEASE_N does not match the release branch plan", "CONFIG_EVENT_CONTEXT");
+  return { n: context.n, target: context.target, tag: `b${context.n}` };
 }
 function validateMetadata(metadata, eligibility, env) {
   same(metadata.source, identity(eligibility), "unsigned source identity", "INPUT_SOURCE_IDENTITY");
@@ -160,6 +191,7 @@ function output(env, fields) {
 function prepareUnsigned({ apk, eligibility, directory, env = process.env, run = runTool }) {
   const source = identity(eligibility);
   const runId = runIdentity(env);
+  assertPlanEligibility(eligibility, env);
   if (git(["rev-parse", "HEAD"], { repoRoot: process.cwd() }) !== source.sha) fail("checkout HEAD mismatch");
   inspectApk(apk, eligibility, { env, run, signed: false });
   fs.mkdirSync(directory, { recursive: true });
@@ -172,7 +204,7 @@ function prepareUnsigned({ apk, eligibility, directory, env = process.env, run =
   return metadata;
 }
 function signUnsigned({ input, directory, eligibility, env = process.env, run = runTool }) {
-  signStage("CONFIG_EVENT_CONTEXT", () => runIdentity(env));
+  signStage("CONFIG_EVENT_CONTEXT", () => { runIdentity(env); assertPlanEligibility(eligibility, env); });
   signStage("CONFIG_CHECKOUT_MISMATCH", () => {
     if (git(["rev-parse", "HEAD"], { repoRoot: process.cwd() }) !== eligibility.target) fail("checkout HEAD mismatch", "CONFIG_CHECKOUT_MISMATCH");
   });
@@ -293,16 +325,18 @@ async function checkArtifact({ env = process.env, fetchImpl = globalThis.fetch }
   const artifact = await response.json();
   if (String(artifact.id) !== env.ARTIFACT_ID || artifact.expired !== false || artifact.digest !== `sha256:${env.ARTIFACT_DIGEST}` || String(artifact.workflow_run?.id) !== env.GITHUB_RUN_ID || artifact.workflow_run?.head_sha !== env.GITHUB_SHA) fail("artifact source/run/digest mismatch");
 }
-module.exports = { installSdk, checkArtifact, APPLICATION_ID, SCHEMA, TOOLCHAIN, version, certificate, filename, names, identity, inspectApk, prepareUnsigned, signUnsigned, verifyAssets, loadAssets, runIdentity, validateMetadata, SIGN_FAILURE_CODES, signFailureCode };
+module.exports = { installSdk, checkArtifact, assertPlanEligibility, cliEligibility, APPLICATION_ID, SCHEMA, TOOLCHAIN, version, certificate, filename, names, identity, inspectApk, prepareUnsigned, signUnsigned, verifyAssets, loadAssets, runIdentity, validateMetadata, SIGN_FAILURE_CODES, signFailureCode };
 
 if (require.main === module) {
   let signing = false;
   try {
     const [command, input, directory] = process.argv.slice(2);
-    const n = Number(process.env.RELEASE_N);
-    const eligibility = { n, target: process.env.GITHUB_SHA, tag: `b${n}` };
-    if (command === "unsigned" && input && directory) prepareUnsigned({ apk: input, directory, eligibility });
-    else if (command === "sign" && input && directory) { signing = true; signUnsigned({ input, directory, eligibility }); }
+    if (command === "unsigned" && input && directory) prepareUnsigned({ apk: input, directory, eligibility: cliEligibility(process.env) });
+    else if (command === "sign" && input && directory) {
+      signing = true;
+      const eligibility = signStage("CONFIG_EVENT_CONTEXT", () => cliEligibility(process.env));
+      signUnsigned({ input, directory, eligibility });
+    }
     else if (command === "sdk") {
       installSdk({ platform: input === "platform" }).catch(() => { process.stderr.write("Android SDK provisioning failed closed.\n"); process.exitCode = 1; });
     } else if (command === "check-artifact") {

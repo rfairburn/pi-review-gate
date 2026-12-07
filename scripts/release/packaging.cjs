@@ -13,9 +13,15 @@ const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { ReleaseError } = require("./common.cjs");
+const { ReleaseError, git } = require("./common.cjs");
 
 const PROVENANCE_SCHEMA = "pi-review-gate-release-provenance/1";
+// Distinct schema for the exact release-branch path: the source is a folded
+// release commit on a dedicated release branch above a tested main base, so
+// it carries no baseline/first-parent distance and no pull request.
+const BRANCH_PROVENANCE_SCHEMA = "pi-review-gate-release-provenance/2";
+const BRANCH_SOURCE_KIND = "release-branch-fold";
+const MAIN_CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
 const SECRET_FILE_NAME_PATTERN = /(^|[/\\.])(\.env|\.env\..*|.*secret.*|.*credential.*|.*\.pem|.*id_rsa.*|.*\.pfx|.*\.p12)$/i;
 const SECRET_CONTENT_PATTERN = /-----BEGIN (RSA |EC |OPENSSH |PGP |DSA )?PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|gh_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[bap]-[A-Za-z0-9-]{10,}/;
 
@@ -40,9 +46,31 @@ function deriveLockfile(sourceLockRaw, name, version) {
   return `${JSON.stringify(parsed, null, 2)}\n`;
 }
 
-function copyPackageInputs(projectRoot, stage) {
+// Exact-checkout input proof for the release-branch path: the copied package
+// inputs (package.json "files" entries) and the compiled TypeScript scope
+// (`src`) must contain nothing outside the checked-out commit's tree. The
+// tracked-modification check in eligibility does not see untracked or
+// ignored files, and the tarball allowlist is derived from the staged tree,
+// so an extra file would otherwise ship under provenance naming the
+// unchanged fold SHA. `ls-files --others` without --exclude-standard lists
+// ignored files too. Paths are never echoed (only a count).
+function assertExactPackageInputs(projectRoot, parsedPackageJson) {
+  const entries = (parsedPackageJson.files ?? []).filter((entry) => entry !== "dist/src");
+  if (!entries.every((entry) => typeof entry === "string" && entry !== "" && !path.isAbsolute(entry) && !entry.split(/[\\/]/).includes(".."))) {
+    throw new ReleaseError("package.json files entries are not plain relative paths; failing closed");
+  }
+  const inputs = ["src", ...entries];
+  const extra = git(["--literal-pathspecs", "ls-files", "--others", "-z", "--", ...inputs], { repoRoot: projectRoot });
+  if (extra !== "") {
+    const count = extra.split("\0").filter(Boolean).length;
+    throw new ReleaseError(`release package inputs contain ${count} file(s) outside the exact checkout (untracked or ignored); failing closed before staging`);
+  }
+}
+
+function copyPackageInputs(projectRoot, stage, exactCheckout = false) {
   const sourcePackageJson = fs.readFileSync(path.join(projectRoot, "package.json"), "utf8");
   const parsed = JSON.parse(sourcePackageJson);
+  if (exactCheckout) assertExactPackageInputs(projectRoot, parsed);
   for (const entry of parsed.files ?? []) {
     if (entry === "dist/src") continue; // generated below from the exact source
     const source = path.join(projectRoot, entry);
@@ -64,10 +92,10 @@ function compileProductionOutput(projectRoot, stage) {
   );
 }
 
-function stagePackage({ projectRoot, stageRoot, version }) {
+function stagePackage({ projectRoot, stageRoot, version, exactCheckout = false }) {
   const stage = path.join(stageRoot, "package");
   fs.mkdirSync(stage, { recursive: true });
-  const sourcePackageJson = copyPackageInputs(projectRoot, stage);
+  const sourcePackageJson = copyPackageInputs(projectRoot, stage, exactCheckout);
   fs.writeFileSync(path.join(stage, "package.json"), derivePackageJson(sourcePackageJson, version));
   const lockSource = path.join(projectRoot, "package-lock.json");
   if (!fs.existsSync(lockSource)) {
@@ -397,8 +425,55 @@ function buildProvenance({ repository, target, baseline, n, tag, version, prNumb
   };
 }
 
+// Deterministic provenance for the exact release-branch path. Consumer-visible
+// paths shared with the legacy schema keep their meaning (package.version,
+// release.tag, release.prerelease, source.repository, source.sha = the exact
+// released commit, artifacts[tarball]); everything specific to the fold is
+// explicitly tagged: `source.kind`, the root tree of the released commit, the
+// tested main base, the release branch, the exact CHANGELOG.md bytes, the fold
+// verifier's canonical notes digest and the rendered collapsed notes digest
+// (kept separate on purpose: the rendered block follows the established body
+// policy, the canonical digest follows the fold verifier), and the validated
+// main CI and release workflow run identities. N is recorded as the release
+// number only — never as a first-parent distance — and no pull request is
+// claimed.
+function buildBranchProvenance({
+  repository, target, tree, base, branch, n, tag, version,
+  changelogSha256, notesSha256, notesBlockSha256,
+  mainCiRunId, mainCiAttempt, releaseRunId, releaseAttempt, releaseWorkflowRef,
+  tarballFilename, tarballSha256, tarballSize,
+}) {
+  return {
+    schema: BRANCH_PROVENANCE_SCHEMA,
+    package: { name: "pi-review-gate", version },
+    release: { tag, prerelease: true, number: n },
+    source: {
+      kind: BRANCH_SOURCE_KIND,
+      repository,
+      sha: target,
+      tree,
+      base: { ref: "refs/heads/main", sha: base },
+      branch: { ref: `refs/heads/${branch}` },
+      changelog: { path: "CHANGELOG.md", sha256: changelogSha256 },
+      notes: { sha256: notesSha256, renderedSha256: notesBlockSha256 },
+    },
+    runs: {
+      mainCi: { repository, workflow: MAIN_CI_WORKFLOW_PATH, event: "push", id: mainCiRunId, attempt: mainCiAttempt },
+      release: { repository, workflowRef: releaseWorkflowRef, id: releaseRunId, attempt: releaseAttempt },
+    },
+    artifacts: {
+      [tarballFilename]: { sha256: tarballSha256, size: tarballSize },
+    },
+  };
+}
+
 module.exports = {
+  BRANCH_PROVENANCE_SCHEMA,
+  BRANCH_SOURCE_KIND,
+  MAIN_CI_WORKFLOW_PATH,
+  assertExactPackageInputs,
   PROVENANCE_SCHEMA,
+  buildBranchProvenance,
   buildProvenance,
   buildSha256Sums,
   deriveLockfile,

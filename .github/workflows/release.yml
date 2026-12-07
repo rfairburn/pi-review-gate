@@ -1,36 +1,32 @@
-# Exact-main-SHA producer; CI's existing complete verification set stays upstream.
+# Scheduled/manual release from a folded, independently tested release branch.
 name: Release
 on:
-  workflow_call:
-    # Require exactly these forwarded names, never broad inheritance or inputs.
-    # Required checks forwarding presence, not non-empty or valid credentials;
-    # the protected signer's existing value and cryptographic checks still apply.
-    secrets:
-      ANDROID_SIGNING_KEYSTORE_BASE64:
-        required: true
-      ANDROID_SIGNING_PASSWORD:
-        required: true
-      ANDROID_SIGNING_ALIAS:
-        required: true
-permissions:
-  contents: read
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions: {}
 concurrency:
-  group: release-publish-${{ github.sha }}
-  cancel-in-progress: false
+  group: numbered-release
+  queue: max
 env:
   PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
 jobs:
-  verify:
-    name: Verify exact commit (read-only)
+  # There is no activation setting: pending fragments on the exact trusted main
+  # commit drive the run. This read-only stage validates the pending fragment
+  # tree (an invalid one fails, never reads as empty) and, with nothing
+  # pending, ends the run before any inventory, write grant, branch, CI, or tag.
+  eligibility:
+    name: Detect pending changelog fragments (read-only)
     if: >-
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_type == 'branch' &&
-      github.repository == 'rfairburn/pi-review-gate'
+      github.repository == 'rfairburn/pi-review-gate' &&
+      github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      pending: ${{ steps.scope.outputs.pending }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -39,27 +35,84 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24.22.3
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Static checks
-        run: npm run check:static
-      - name: Fast tests
-        run: npm run test:fast
+      - id: scope
+        run: node scripts/release/branch-plan.cjs eligibility
 
-  plan:
-    name: Resolve exact producer inputs (read-only)
-    needs: verify
+  # GitHub lists draft releases only to callers with push access, so a tagless
+  # numbered draft is invisible to a contents: read token. This job alone holds
+  # that grant, runs only when the exact source has pending fragments, checks
+  # out nothing, runs no repository code, action, or dependency, makes only
+  # bounded GET listing requests, and hands the read-only preflight only public
+  # tags and the highest numbered draft. Do not expose other draft names in job outputs.
+  inventory:
+    name: Inventory all releases including drafts (GET only, no checkout)
+    needs: eligibility
     if: >-
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_type == 'branch' &&
-      github.repository == 'rfairburn/pi-review-gate'
+      needs.eligibility.outputs.pending == 'true' &&
+      github.repository == 'rfairburn/pi-review-gate' &&
+      github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      releases: ${{ steps.list.outputs.releases }}
+      attempt: ${{ steps.list.outputs.attempt }}
+    steps:
+      - id: list
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pages="$RUNNER_TEMP/release-inventory.jsonl"
+          trap 'rm -f "$pages"' EXIT
+          : > "$pages"
+          complete=false
+          for page in $(seq 1 20); do
+            # The header comes from a shell builtin on stdin: never argv, a URL, or a log.
+            body="$(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" | curl --silent --show-error --fail \
+              --proto '=https' --max-redirs 0 --max-time 30 -H @- \
+              -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/rfairburn/pi-review-gate/releases?per_page=100&page=${page}")"
+            # Exactly one JSON array per response; a stream of values is malformed.
+            listing="$(jq -ces 'if length == 1 and (.[0] | type == "array") then .[0] else error("malformed release page") end' <<<"$body")"
+            jq -ce '[.[] | {tag_name, draft}]' <<<"$listing" >> "$pages"
+            count="$(jq -e 'length' <<<"$listing")"
+            case "$count" in ''|*[!0-9]*) echo "malformed release page count; failing closed" >&2; exit 1;; esac
+            if [ "$count" -lt 100 ]; then complete=true; break; fi
+          done
+          test "$complete" = true || { echo "release listing may be truncated; failing closed" >&2; exit 1; }
+          releases="$(jq -cs '
+            (add // []) |
+            if all(.[]; (.tag_name | type == "string" and length > 0) and (.draft | type == "boolean")) then
+              map(select(.draft == false)) +
+              (map(select(.draft == true and (.tag_name | test("^b[1-9][0-9]*$")))) |
+                sort_by((.tag_name | length), .tag_name) | .[-1:])
+            else error("malformed release identity") end
+          ' "$pages")"
+          printf 'releases=%s\nattempt=%s\n' "$releases" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  preflight:
+    name: Reconcile publication and verify frozen main (read-only)
+    needs: [eligibility, inventory]
+    if: >-
+      needs.eligibility.outputs.pending == 'true' &&
+      github.repository == 'rfairburn/pi-review-gate' &&
+      github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       outcome: ${{ steps.plan.outputs.outcome }}
+      plan: ${{ steps.plan.outputs.plan }}
       n: ${{ steps.plan.outputs.n }}
+      attempt: ${{ steps.plan.outputs.attempt }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -69,21 +122,75 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24.22.3
-      - run: git fetch origin +refs/heads/main:refs/remotes/origin/main
       - id: plan
-        run: node scripts/release/publish.cjs --inspect
+        run: node scripts/release/branch-plan.cjs preflight
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_INVENTORY: ${{ needs.inventory.outputs.releases }}
+          RELEASE_INVENTORY_ATTEMPT: ${{ needs.inventory.outputs.attempt }}
+
+  branch:
+    name: Create and verify exact changelog commit
+    needs: preflight
+    if: needs.preflight.outputs.outcome == 'build' && needs.preflight.outputs.attempt == format('{0}', github.run_attempt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      target: ${{ steps.branch.outputs.target }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.22.3
+      - id: branch
+        run: node scripts/release/branch-plan.cjs branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH_PLAN: ${{ needs.preflight.outputs.plan }}
+
+  verify:
+    name: Verify exact release commit
+    needs: [preflight, branch]
+    if: needs.preflight.outputs.attempt == format('{0}', github.run_attempt)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      target_sha: ${{ needs.branch.outputs.target }}
+
+  verify-evidence:
+    name: Require all nine successful checks in this release attempt
+    needs: [preflight, verify]
+    if: needs.preflight.outputs.attempt == format('{0}', github.run_attempt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.22.3
+      - run: node scripts/release/branch-plan.cjs verify-ci
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
   android-build:
     name: Build unsigned Android and full core (read-only)
-    needs: [verify, plan]
-    if: >-
-      needs.plan.outputs.outcome == 'build-draft' &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_type == 'branch' &&
-      github.repository == 'rfairburn/pi-review-gate'
+    needs: [preflight, branch, verify-evidence]
+    if: needs.preflight.outputs.attempt == format('{0}', github.run_attempt)
+    env:
+      RELEASE_BRANCH_PLAN: ${{ needs.preflight.outputs.plan }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -94,8 +201,12 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.branch.outputs.target }}
           persist-credentials: false
+      - name: Assert exact folded source
+        env:
+          RELEASE_TARGET: ${{ needs.branch.outputs.target }}
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_TARGET"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24.22.3
@@ -110,18 +221,18 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon :client-core:test :app:assembleRelease -PreleaseNumber="$RELEASE_N"
         env:
-          RELEASE_N: ${{ needs.plan.outputs.n }}
+          RELEASE_N: ${{ needs.preflight.outputs.n }}
           GRADLE_USER_HOME: ${{ runner.temp }}/gradle
       - name: Validate unsigned APK and bind metadata to this run attempt
         id: metadata
         run: node scripts/release/android.cjs unsigned android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/unsigned"
         env:
-          RELEASE_N: ${{ needs.plan.outputs.n }}
+          RELEASE_N: ${{ needs.preflight.outputs.n }}
       - name: Transfer only unsigned APK and public metadata
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-unsigned-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: android-unsigned-${{ needs.branch.outputs.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/unsigned/unsigned.apk
             ${{ runner.temp }}/unsigned/unsigned.json
@@ -130,13 +241,10 @@ jobs:
 
   android-sign:
     name: Sign Android (isolated protected environment)
-    needs: [plan, android-build]
-    if: >-
-      needs.plan.outputs.outcome == 'build-draft' &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_type == 'branch' &&
-      github.repository == 'rfairburn/pi-review-gate'
+    needs: [preflight, branch, verify-evidence, android-build]
+    if: needs.preflight.outputs.attempt == format('{0}', github.run_attempt)
+    env:
+      RELEASE_BRANCH_PLAN: ${{ needs.preflight.outputs.plan }}
     environment: android-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -151,8 +259,12 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.branch.outputs.target }}
           persist-credentials: false
+      - name: Assert exact folded source
+        env:
+          RELEASE_TARGET: ${{ needs.branch.outputs.target }}
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_TARGET"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24.22.3
@@ -178,7 +290,7 @@ jobs:
         id: sign
         run: node scripts/release/android.cjs sign "$RUNNER_TEMP/unsigned" "$RUNNER_TEMP/signed"
         env:
-          RELEASE_N: ${{ needs.plan.outputs.n }}
+          RELEASE_N: ${{ needs.preflight.outputs.n }}
           EXPECTED_UNSIGNED_SHA256: ${{ needs.android-build.outputs.unsigned_sha256 }}
           EXPECTED_METADATA_SHA256: ${{ needs.android-build.outputs.metadata_sha256 }}
           ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
@@ -189,9 +301,9 @@ jobs:
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-signed-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: android-signed-${{ needs.branch.outputs.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/signed/pi-review-gate-b${{ needs.plan.outputs.n }}.apk
+            ${{ runner.temp }}/signed/pi-review-gate-b${{ needs.preflight.outputs.n }}.apk
             ${{ runner.temp }}/signed/ANDROID_SHA256SUMS
             ${{ runner.temp }}/signed/android-provenance.json
           if-no-files-found: error
@@ -199,29 +311,29 @@ jobs:
 
   release:
     name: Publish numbered prerelease (b<N> of the exact commit)
-    needs: [verify, plan, android-build, android-sign]
-    # Only published verification may accept skipped build/sign jobs.
+    needs: [preflight, branch, verify-evidence, android-build, android-sign]
     if: >-
-      !cancelled() &&
-      needs.verify.result == 'success' && needs.plan.result == 'success' &&
-      ((needs.plan.outputs.outcome == 'verify-published' && needs.android-build.result == 'skipped' && needs.android-sign.result == 'skipped') ||
-       (needs.plan.outputs.outcome == 'build-draft' && needs.android-build.result == 'success' && needs.android-sign.result == 'success')) &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      github.ref_type == 'branch' &&
-      github.repository == 'rfairburn/pi-review-gate'
+      needs.preflight.outputs.outcome == 'build' &&
+      needs.preflight.outputs.attempt == format('{0}', github.run_attempt) &&
+      needs.verify-evidence.result == 'success'
+    env:
+      RELEASE_BRANCH_PLAN: ${{ needs.preflight.outputs.plan }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: write
       actions: read
     steps:
-      - name: Check out the exact pushed commit (full history for first-parent numbering)
+      - name: Check out the exact folded release commit
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.branch.outputs.target }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Assert exact folded source
+        env:
+          RELEASE_TARGET: ${{ needs.branch.outputs.target }}
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_TARGET"
       - name: Fetch the current main tip (read-only, for first-parent verification)
         run: git fetch origin +refs/heads/main:refs/remotes/origin/main
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -236,31 +348,57 @@ jobs:
       - name: Install locked public APK verification tools
         run: node scripts/release/android.cjs sdk
       - name: Check immutable same-run signed artifact identity
-        if: needs.plan.outputs.outcome == 'build-draft'
         run: node scripts/release/android.cjs check-artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ needs.android-sign.outputs.artifact_id }}
           ARTIFACT_DIGEST: ${{ needs.android-sign.outputs.artifact_digest }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.plan.outputs.outcome == 'build-draft'
         with:
           artifact-ids: ${{ needs.android-sign.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/signed
-      - name: Install dependencies only for an unpublished draft
-        if: needs.plan.outputs.outcome == 'build-draft'
+      - name: Install dependencies
         run: npm ci
-      - name: Verify release eligibility (exact SHA, merged main PR, first-parent distance)
-        run: node scripts/release/eligibility.cjs
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
       - name: Publish all six verified assets atomically, or verify published read-only
         run: node scripts/release/publish.cjs
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          RELEASE_PLAN_OUTCOME: ${{ needs.plan.outputs.outcome }}
           ANDROID_RELEASE_DIR: ${{ runner.temp }}/signed
           ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
           EXPECTED_SIGNED_SHA256: ${{ needs.android-sign.outputs.signed_sha256 }}
           EXPECTED_SIGNED_METADATA_SHA256: ${{ needs.android-sign.outputs.signed_metadata_sha256 }}
+
+  # A maintainer may re-run just this failed job (for example after a refused
+  # pull request create): the later attempt reuses the original plan and the
+  # successful publisher result, never rerunning verification, build, signing,
+  # or publication. The script binds that plan to this same run and verifies
+  # the original publisher attempt's immutable provenance; a later plan never
+  # runs here.
+  backport:
+    name: Open the exact published changelog backport PR
+    needs: [preflight, release]
+    if: >-
+      needs.preflight.outputs.outcome == 'build' &&
+      fromJSON(needs.preflight.outputs.attempt) <= fromJSON(github.run_attempt) &&
+      needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.22.3
+      - name: Fetch current main (read-only)
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      - run: node scripts/release/backport-pr.cjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH_PLAN: ${{ needs.preflight.outputs.plan }}

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { loadReleaseModule } from "./helpers/release-scripts";
+import { loadReleaseModule, type ReleaseCommon } from "./helpers/release-scripts";
 
 const REPO = "rfairburn/pi-review-gate";
 const BASE = "b".repeat(40);
@@ -21,16 +21,20 @@ const { branchReleaseBody, expectedAssetNames } = loadReleaseModule<{
   branchReleaseBody(eligibility: unknown, manifest: unknown, notesBlock: string): string;
   expectedAssetNames(tarballFilename: string, n: number): string[];
 }>("publish.cjs");
-const { CI_JOBS, exactMainCi, exactReleaseCi, planRelease, reconcile } = loadReleaseModule<{
+const { CI_JOBS, exactMainCi, exactReleaseCi, planRelease, reconcile, releaseEligibility } = loadReleaseModule<{
   CI_JOBS: string[];
   exactMainCi(options: { fetchImpl: Fetch; base: string; token: string; waitMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<unknown>;
   exactReleaseCi(options: { env: Env; repoRoot: string; fetchImpl: Fetch }): Promise<unknown>;
-  planRelease(options: { env: Env; repoRoot: string; fetchImpl: Fetch; loadFragments?: () => unknown }): Promise<unknown>;
-  reconcile(options: { api: { listReleases(): Promise<unknown[]>; getTag(ref: string): Promise<unknown> };
-    repoRoot: string; base: string; legacyTag: string; baseline: string; inventory?: Inventory;
-    fragments: { verifyLandedBackport(input: { target: string; main: string; n: number }): boolean };
+  planRelease(options: { env: Env; repoRoot: string; fetchImpl: Fetch; loadFragments?: () => unknown;
+    verifyPublication?: (input: { release: unknown; target: string; n: number }) => Promise<{ base: string }> }): Promise<unknown>;
+  releaseEligibility(options: { env: Env; repoRoot: string; loadFragments?: () => unknown }): { pending: boolean };
+  reconcile(options: { api: { listReleases(): Promise<unknown[]>; getTag(ref: string): Promise<unknown>;
+    listBranchPullRequests?(branch: string): Promise<unknown[]>; getPullRequest?(number: number): Promise<unknown> };
+    repoRoot: string; base: string; baseline: string; inventory?: Inventory;
+    fragments: { validateBackportTree(input: { target: string; base: string; tree: string; n: number }): unknown };
     verifyPublication(input: { release: unknown; target: string; n: number }): Promise<{ base: string }> }): Promise<number>;
 }>("branch-plan.cjs");
+const { ReleaseError } = loadReleaseModule<ReleaseCommon>("common.cjs");
 
 type Env = Record<string, string>;
 type Inventory = Array<{ tag_name: string; draft: boolean }>;
@@ -117,42 +121,102 @@ function trustedEnv(base: string): Env {
     GITHUB_RUN_ID: "17", GITHUB_RUN_ATTEMPT: "2", GITHUB_TOKEN: "fixture" };
 }
 
-test("cutover is opt-in and accepts no guest workflow, ref, or event", async (t) => {
+test("no activation setting: exact main without fragments ends before inventory or any remote request; no guest context", async (t) => {
   const { root, base } = repo(t);
-  const fetchImpl: Fetch = async () => assert.fail("disabled release must make no remote requests");
-  const env = trustedEnv(base);
-  assert.deepEqual(await planRelease({ repoRoot: root, env, fetchImpl }), { outcome: "disabled" });
-  const overrides: Env[] = [{ GITHUB_EVENT_NAME: "push" }, { GITHUB_WORKFLOW_REF: "another/workflow" },
-    { GITHUB_REF: "refs/heads/topic" }, { GITHUB_SHA: BASE }];
+  const fetchImpl: Fetch = async () => assert.fail("a run without pending fragments must make no remote requests");
+  // No inventory hand-off exists when the inventory job is skipped, and no
+  // cutoff variable is consulted (a stale one is simply ignored).
+  const env = { ...trustedEnv(base), NUMBERED_RELEASE_LEGACY_TAG: "b999" };
+  assert.deepEqual(await planRelease({ repoRoot: root, env, fetchImpl }), { outcome: "no-change" });
+  assert.deepEqual(releaseEligibility({ repoRoot: root, env }), { pending: false });
+  const overrides: Env[] = [{ GITHUB_EVENT_NAME: "push" }, { GITHUB_EVENT_NAME: "pull_request" }, { GITHUB_WORKFLOW_REF: "another/workflow" },
+    { GITHUB_REF: "refs/heads/topic" }, { GITHUB_REF_TYPE: "tag" }, { GITHUB_REPOSITORY: "fork/pi-review-gate" }, { GITHUB_SHA: BASE }];
   for (const override of overrides) {
     await assert.rejects(planRelease({ repoRoot: root, env: { ...env, ...override }, fetchImpl }), /trusted main/);
+    assert.throws(() => releaseEligibility({ repoRoot: root, env: { ...env, ...override } }), /trusted main/);
   }
+  assert.equal(execFileSync("git", ["-C", root, "status", "--porcelain"], { encoding: "utf8" }), "", "eligibility writes nothing");
 });
+
+test("eligibility validates the pending fragment tree read-only; an invalid tree never reads as empty", (t) => {
+  const { root, git } = repo(t);
+  const objects = () => execFileSync("git", ["-C", root, "count-objects", "-v"], { encoding: "utf8" });
+  const at = (sha: string) => ({ ...trustedEnv(sha) });
+  const commitTree = (entries: string) => {
+    const changes = execFileSync("git", ["-C", root, "mktree"], { input: entries, encoding: "utf8" }).trim();
+    const rootEntries = `${git("ls-tree", "HEAD").split("\n").filter((line) => !line.endsWith("\tchanges")).join("\n")}\n040000 tree ${changes}\tchanges\n`;
+    const tree = execFileSync("git", ["-C", root, "mktree"], { input: rootEntries, encoding: "utf8" }).trim();
+    const commit = git("commit-tree", tree, "-p", "HEAD", "-m", "fixture");
+    git("checkout", "-q", "--detach", commit);
+    return commit;
+  };
+  const blob = (text: string) => execFileSync("git", ["-C", root, "hash-object", "-w", "--stdin"], { input: text, encoding: "utf8" }).trim();
+  const note = blob("- A pending note.\n");
+  const valid = commitTree(`100644 blob ${note}\tissue-1-note.md\n`);
+  const before = objects();
+  assert.deepEqual(releaseEligibility({ repoRoot: root, env: at(valid) }), { pending: true });
+  assert.equal(objects(), before, "eligibility writes no Git object");
+  const invalid: Array<[string, RegExp]> = [
+    ["", /empty tree/],
+    [`100644 blob ${note}\tBad-Name.md\n`, /fragment names must match/],
+    [`120000 blob ${note}\tlink.md\n`, /regular 100644/],
+    [`100755 blob ${note}\texec.md\n`, /regular 100644/],
+    [`100644 blob ${blob("## [0.1.0-dev.9]\n")}\tissue-2-heading.md\n`, /cannot be folded/],
+  ];
+  for (const [entries, problem] of invalid) {
+    git("checkout", "-q", "main");
+    const sha = commitTree(entries);
+    assert.throws(() => releaseEligibility({ repoRoot: root, env: at(sha) }), problem, JSON.stringify(entries).slice(0, 60));
+  }
+  git("checkout", "-q", "main");
+});
+
+const BOT = { login: "github-actions[bot]", id: 41898282, type: "Bot" };
+// The detailed record GitHub serves for the canonical merged backport/b<N> bot
+// pull request; tests override single fields to model lookalikes.
+function mergedPull(n: number, merge: string, extra: Record<string, unknown> = {}) {
+  return { number: 7, html_url: `https://github.com/${REPO}/pull/7`, user: BOT, state: "closed", merged: true, merge_commit_sha: merge,
+    head: { ref: `backport/b${n}`, sha: "c".repeat(40), repo: { full_name: REPO } },
+    base: { ref: "main", sha: "d".repeat(40), repo: { full_name: REPO } }, ...extra };
+}
 
 function reconcileFixture(t: { after(fn: () => void): void }) {
   const fixture = repo(t);
-  const { root, legacy, base, baseline, folded } = fixture;
+  const { root, git, legacy, base, baseline, folded } = fixture;
   const release = (tag_name: string, target_commitish: string, extra: Record<string, unknown> = {}) => ({ tag_name, target_commitish,
     draft: false, immutable: true, prerelease: true, published_at: "2026-01-01T00:00:00Z", ...extra });
+  // `base` (one parent: the fold's own parent `legacy`) is the squash commit of
+  // the b3 backport pull request on the frozen main first-parent history.
   const state = { releases: [release("b1", legacy)] as Array<ReturnType<typeof release>>, backport: false, backportChecks: 0,
-    inventory: undefined as Inventory | undefined };
+    pulls: undefined as unknown[] | undefined, pull: {} as Record<string, unknown>, treeProblem: null as string | null,
+    inventory: undefined as Inventory | undefined, tags: {} as Record<string, string>, parent: legacy, verifications: 0 };
   // The read-only credential lists only published releases, exactly as GitHub
   // serves a contents: read token; drafts reach the controller only through the
   // authoritative inventory unless a test opts into a leaking read listing.
   const api = { listReleases: async () => state.releases, getTag: async (ref: string) => ({ ref,
-    object: { type: "commit", sha: ref.endsWith("b1") ? legacy : folded } }) };
-  const fragments = { verifyLandedBackport: (input: { repoRoot?: string; target: string; main: string; n: number }) => {
+    object: { type: "commit", sha: state.tags[ref] ?? (ref.endsWith("b1") ? legacy : folded) } }),
+  listBranchPullRequests: async (branch: string) => {
+    assert.equal(branch, "backport/b3");
+    return state.pulls ?? [{ number: 7 }];
+  },
+  getPullRequest: async (number: number) => {
+    assert.equal(number, 7);
+    return mergedPull(3, base, state.backport ? state.pull : { state: "open", merged: false, merge_commit_sha: null, ...state.pull });
+  } };
+  const fragments = { validateBackportTree: (input: { repoRoot?: string; target: string; base: string; tree: string; n: number }) => {
     state.backportChecks += 1;
-    assert.deepEqual(input, { repoRoot: root, target: folded, main: base, n: 3 });
-    return state.backport;
+    assert.deepEqual(input, { repoRoot: root, target: folded, base: legacy, tree: git("rev-parse", `${base}^{tree}`), n: 3 });
+    if (state.treeProblem) throw new ReleaseError(state.treeProblem);
+    return { notesSha256: "0".repeat(64) };
   } };
   const visible = () => state.releases.map(({ tag_name, draft }) => ({ tag_name, draft }));
   // `null` withholds the inventory entirely.
-  const plan = (override?: Inventory | null) => reconcile({ api, repoRoot: root, base, legacyTag: "b1", baseline, fragments,
+  const plan = (override?: Inventory | null) => reconcile({ api, repoRoot: root, base, baseline, fragments,
     inventory: override === null ? undefined : override ?? state.inventory ?? visible(), verifyPublication: async (input) => {
+      state.verifications += 1;
       assert.equal(input.target, folded);
       assert.equal(input.n, 3);
-      return { base: legacy };
+      return { base: state.parent };
     } });
   return { ...fixture, release, state, plan, visible };
 }
@@ -169,6 +233,153 @@ test("only the published fold gates the next build; a tag-only reservation is sk
   assert.equal(await plan(), 4);
   state.releases = [state.releases[0]!, release("b3", folded, { immutable: false })];
   await assert.rejects(plan(), /not a verified immutable prerelease/);
+});
+
+test("only the one canonical merged bot backport pull request whose squash is the exact backport of its parent unblocks", async (t) => {
+  const { git, baseline, legacy, folded, release, state, plan } = reconcileFixture(t);
+  git("tag", "b3", folded);
+  state.releases = [state.releases[0]!, release("b3", folded)];
+  state.backport = true;
+  assert.equal(await plan(), 4);
+  assert.equal(state.backportChecks, 1, "the landed squash tree is validated once against its own parent");
+
+  const blocked = async (label: string, problem: RegExp, change: () => void) => {
+    const before = state.backportChecks;
+    change();
+    await assert.rejects(plan(), (error: Error) => /^Blocked before CI: published b3 /.test(error.message) && problem.test(error.message), label);
+    assert.equal(state.backportChecks, before, `${label}: no tree validation without the exact merged record`);
+    Object.assign(state, { backport: true, pulls: undefined, pull: {} });
+  };
+  await blocked("missing", /0 pull requests for backport\/b3/, () => { state.pulls = []; });
+  await blocked("ambiguous", /2 pull requests for backport\/b3/, () => { state.pulls = [{ number: 7 }, { number: 8 }]; });
+  await blocked("malformed listing", /identity/, () => { state.pulls = [{ number: "7" }]; });
+  await blocked("listing without a number", /bot backport into main: identity/, () => { state.pulls = [{}]; });
+  await blocked("open", /not merged/, () => { state.backport = false; });
+  await blocked("closed unmerged", /not merged/, () => { state.pull = { merged: false }; });
+  await blocked("merged flag without closed state", /not merged/, () => { state.pull = { state: "open" }; });
+  for (const user of [{ ...BOT, id: 1 }, { ...BOT, id: "41898282" }, { ...BOT, type: "User" }, { ...BOT, login: "github-actions" }]) {
+    await blocked(`lookalike author ${JSON.stringify(user)}`, /author/, () => { state.pull = { user }; });
+  }
+  const head = mergedPull(3, "").head;
+  const baseRef = mergedPull(3, "").base;
+  await blocked("other branch", /head/, () => { state.pull = { head: { ...head, ref: "backport/b3-retry" } }; });
+  await blocked("fork head", /head/, () => { state.pull = { head: { ...head, repo: { full_name: "fork/pi-review-gate" } } }; });
+  await blocked("missing head SHA", /head/, () => { state.pull = { head: { ...head, sha: "" } }; });
+  // A non-string SHA never passes by string coercion.
+  await blocked("array head SHA", /head/, () => { state.pull = { head: { ...head, sha: [head.sha] } }; });
+  await blocked("array merge commit", /bot backport into main: merge commit/, () => { state.pull = { merge_commit_sha: [mergedPull(3, "").head.sha] }; });
+  await blocked("wrong base", /base/, () => { state.pull = { base: { ...baseRef, ref: "release/b3-9-1" } }; });
+  await blocked("fork base", /base/, () => { state.pull = { base: { ...baseRef, repo: { full_name: "fork/pi-review-gate" } } }; });
+  await blocked("other record number", /identity/, () => { state.pull = { number: 8 }; });
+  await blocked("missing merge commit", /merge commit/, () => { state.pull = { merge_commit_sha: null }; });
+  // A merge commit outside the frozen main first-parent history, or one whose
+  // parent precedes the release's own parent, never proves a landing.
+  for (const merge of [folded, legacy, baseline, "e".repeat(40)]) {
+    await blocked(`merge ${merge}`, /is not a single-parent commit on the frozen main first-parent history after/, () => {
+      state.pull = { merge_commit_sha: merge };
+    });
+  }
+
+  // The canonical merged record is not enough: its squash tree must be exact.
+  state.treeProblem = "tested tree does not equal the expected b3 backport";
+  await assert.rejects(plan(), /Blocked before CI: published b3 .*does not equal the expected b3 backport/);
+  assert.equal(state.backportChecks, 2);
+  state.treeProblem = null;
+  assert.equal(await plan(), 4);
+});
+
+test("the first automatic release continues from the newest extant immutable legacy publication", async (t) => {
+  const { root, git, base, baseline, legacy, release, state, plan } = reconcileFixture(t);
+  assert.equal(await plan(), 2, "b1 is legacy: on frozen main at first-parent number 1 with an identical changelog");
+  assert.equal(state.verifications, 0, "a legacy publication is never verified as a release-branch fold");
+  assert.equal(state.backportChecks, 0, "a legacy publication needs no backport");
+
+  // Missing legacy evidence fails closed.
+  state.releases = [];
+  await assert.rejects(plan([]), /cannot find a published numbered prerelease/);
+  state.releases = [release("b1", legacy, { draft: true })];
+  await assert.rejects(plan([{ tag_name: "b1", draft: true }]), /cannot find a published numbered prerelease/);
+  // Invalid legacy records fail closed: mutable, unpublished, retargeted, or annotated/foreign tag.
+  for (const extra of [{ immutable: false }, { prerelease: false }, { published_at: "" }, { target_commitish: base }]) {
+    state.releases = [release("b1", legacy, extra)];
+    await assert.rejects(plan(), /not a verified immutable prerelease|cannot prove the exact lightweight tag/, JSON.stringify(extra));
+  }
+  state.releases = [release("b1", legacy)];
+  state.tags["refs/tags/b1"] = base;
+  await assert.rejects(plan(), /cannot prove the exact lightweight tag/);
+  delete state.tags["refs/tags/b1"];
+
+  // A record on frozen main at the wrong legacy number is not a legacy anchor.
+  git("tag", "b7", legacy);
+  state.releases = [release("b1", legacy), release("b7", legacy)];
+  state.tags["refs/tags/b7"] = legacy;
+  await assert.rejects(plan(), /b7 is on the frozen main history but does not match legacy first-parent numbering/);
+  git("tag", "-d", "b7");
+  delete state.tags["refs/tags/b7"];
+  state.releases = [release("b1", legacy)];
+
+  // Unshipped legacy notes block the first fold instead of being rewritten.
+  writeFileSync(join(root, "CHANGELOG.md"), "# Changelog\n\n## [Unreleased]\n\n- Unshipped legacy note.\n");
+  git("commit", "-qam", "unshipped legacy note");
+  const drifted = git("rev-parse", "HEAD");
+  await assert.rejects(reconcile({ api: { listReleases: async () => state.releases, getTag: async (ref: string) => ({ ref,
+    object: { type: "commit", sha: legacy } }) }, repoRoot: root, base: drifted, baseline,
+  inventory: [{ tag_name: "b1", draft: false }], fragments: { validateBackportTree: () => assert.fail("no backport for legacy") },
+  verifyPublication: async () => assert.fail("legacy is never verified as a fold") }), /changelog different from the latest legacy release b1/);
+});
+
+test("a late legacy publication never outranks a release-branch publication, and a failed newest record has no fallback", async (t) => {
+  const { root, git, baseline, legacy, base, folded, release, state, plan } = reconcileFixture(t);
+  // b3 is a release-branch publication off main; an old per-merge rerun later
+  // published b4 at main's first-parent number 4.
+  git("commit", "--allow-empty", "-qm", "main 3");
+  const main3 = git("rev-parse", "HEAD");
+  git("commit", "--allow-empty", "-qm", "main 4");
+  const late = git("rev-parse", "HEAD");
+  git("tag", "b3", folded);
+  git("tag", "b4", late);
+  const records = [release("b1", legacy), release("b3", folded), release("b4", late)];
+  const getTag = async (ref: string) => ({ ref, object: { type: "commit", sha: ({ "refs/tags/b1": legacy, "refs/tags/b3": folded, "refs/tags/b4": late } as Record<string, string>)[ref] } });
+  const run = (releases: typeof records) => reconcile({ api: { listReleases: async () => releases, getTag }, repoRoot: root, base: late, baseline,
+    inventory: releases.map(({ tag_name, draft }) => ({ tag_name, draft })),
+    fragments: { validateBackportTree: () => assert.fail("the late legacy record is not a fold") },
+    verifyPublication: async () => assert.fail("the late legacy record is not a fold") });
+  await assert.rejects(run(records), /legacy publication b4 is newer than release-branch publication b3/);
+  // Contradictory evidence: the earlier b3 record names an off-main fold while
+  // its fetched tag resolves to a main commit at the right number. It is never
+  // counted as legacy, so no plan proceeds from the later b4.
+  git("tag", "-f", "b3", main3);
+  await assert.rejects(run(records), /cannot prove the exact lightweight tag and recorded source of earlier published b3/);
+  // An annotated tag is never peeled into legacy evidence, even at the recorded main target.
+  git("tag", "-f", "-a", "-m", "annotated", "b3", main3);
+  await assert.rejects(run([release("b1", legacy), release("b3", main3), release("b4", late)]),
+    /cannot prove the exact lightweight tag and recorded source of earlier published b3/);
+  // A consistent lightweight tag on main but at the wrong legacy number fails.
+  git("tag", "-f", "b3", legacy);
+  await assert.rejects(run([release("b1", legacy), release("b3", legacy), release("b4", late)]),
+    /earlier published b3 does not match legacy first-parent numbering/);
+  // The consistent all-legacy shape is accepted.
+  git("tag", "-f", "b3", main3);
+  assert.equal(await run([release("b1", legacy), release("b3", main3), release("b4", late)]), 5);
+  git("tag", "-f", "b3", folded);
+  // Missing tag evidence for an earlier release is never assumed to be legacy.
+  git("tag", "-d", "b1");
+  await assert.rejects(run([release("b1", legacy), release("b4", late)]), /cannot prove the exact lightweight tag and recorded source of earlier published b1/);
+  git("tag", "b1", legacy);
+  assert.equal(await run([release("b1", legacy), release("b4", late)]), 5, "an all-legacy history is a valid anchor");
+
+  // The newest release-branch record must verify itself; the older legacy b1 is never a fallback.
+  state.releases = [release("b1", legacy), release("b3", folded)];
+  state.backport = true;
+  assert.equal(await plan(), 5, "the orphaned local b4 tag still reserves its number");
+  state.parent = late;
+  await assert.rejects(plan(), /did not branch from the frozen main history/, "a fold whose parent is not on frozen main is rejected");
+  state.parent = legacy;
+  const failing = reconcile({ api: { listReleases: async () => state.releases, getTag: async (ref: string) => ({ ref,
+    object: { type: "commit", sha: ref.endsWith("b1") ? legacy : folded } }) }, repoRoot: root, base, baseline,
+  inventory: state.releases.map(({ tag_name, draft }) => ({ tag_name, draft })), fragments: { validateBackportTree: () => assert.fail("unverified publication") },
+  verifyPublication: async () => { throw new Error("cannot verify immutable published fold provenance for b3"); } });
+  await assert.rejects(failing, /cannot verify immutable published fold provenance for b3/);
 });
 
 test("a tagless draft visible only to the authoritative inventory reserves its number without a backport", async (t) => {
@@ -216,7 +427,11 @@ test("an incomplete, stale, or foreign inventory fails closed before any number 
 test("preflight binds the inventory hand-off to this attempt and rejects malformed data before remote reads", async (t) => {
   const { root, base } = repo(t);
   const fetchImpl: Fetch = async () => assert.fail("an unusable inventory must fail before any remote request");
-  const env = { ...trustedEnv(base), NUMBERED_RELEASE_LEGACY_TAG: "b1", RELEASE_INVENTORY: "[]", RELEASE_INVENTORY_ATTEMPT: "2" };
+  const env = { ...trustedEnv(base), RELEASE_INVENTORY: "[]", RELEASE_INVENTORY_ATTEMPT: "2" };
+  const pending = () => ({ pendingFragmentCount: (input: { repoRoot: string; base: string }) => {
+    assert.deepEqual(input, { repoRoot: root, base });
+    return 1;
+  } });
   const cases: Env[] = [
     { RELEASE_INVENTORY_ATTEMPT: "1" }, { RELEASE_INVENTORY_ATTEMPT: "" }, { RELEASE_INVENTORY: "" },
     { RELEASE_INVENTORY: "{}" }, { RELEASE_INVENTORY: "not json" }, { RELEASE_INVENTORY: "[null]" },
@@ -228,13 +443,14 @@ test("preflight binds the inventory hand-off to this attempt and rejects malform
     { RELEASE_INVENTORY: JSON.stringify(Array.from({ length: 2001 }, () => ({ tag_name: "b2", draft: true }))) },
   ];
   for (const override of cases) {
-    await assert.rejects(planRelease({ repoRoot: root, env: { ...env, ...override }, fetchImpl }),
+    await assert.rejects(planRelease({ repoRoot: root, env: { ...env, ...override }, fetchImpl, loadFragments: pending }),
       /release inventory/, JSON.stringify(override).slice(0, 80));
   }
-  const loadFragments = () => assert.fail("disabled release loads nothing");
-  const disabled = { ...env, NUMBERED_RELEASE_LEGACY_TAG: "", RELEASE_INVENTORY: "", RELEASE_INVENTORY_ATTEMPT: "" };
-  assert.deepEqual(await planRelease({ repoRoot: root, env: disabled, fetchImpl, loadFragments }), { outcome: "disabled" },
-    "a skipped inventory job is fine only while releases are not activated");
+  const skipped = { ...env, RELEASE_INVENTORY: "", RELEASE_INVENTORY_ATTEMPT: "" };
+  await assert.rejects(planRelease({ repoRoot: root, env: skipped, fetchImpl, loadFragments: pending }), /release inventory/,
+    "pending fragments never proceed without the current attempt's inventory");
+  assert.deepEqual(await planRelease({ repoRoot: root, env: skipped, fetchImpl }), { outcome: "no-change" },
+    "a skipped inventory job is fine only when the exact source has no pending fragments");
 });
 
 test("release evidence checks the current attempt and rejects neutral or missing jobs", async (t) => {
@@ -392,6 +608,117 @@ test("an oversized real fold keeps every note in the exact fold and backport and
   }
   // The oversized inline form is never the verified body.
   await assert.rejects(record(inline, (manifest) => body(manifest).replace(rendered.notesBlock, inline)), /cannot verify immutable/);
+});
+
+test("only the exact merged backport squash unblocks a scheduled or dispatched run, before the fold, exact-main CI wait, branch, or reservation", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "release-branch-order-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
+  const fragment = (name: string, note: string) => {
+    writeFileSync(join(root, "changes", name), `### Changed\n\n- ${note}\n`);
+    git("add", "-A");
+    git("commit", "-qm", `add ${name}`);
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q", "--initial-branch=main");
+  writeFileSync(join(root, "CHANGELOG.md"), "# Changelog\n\n## Previous builds\n\n- Older.\n");
+  git("add", "CHANGELOG.md");
+  git("commit", "-qm", "baseline");
+  mkdirSync(join(root, "changes"));
+  const published = fragment("issue-1-a.md", "First note.");
+  const { target: b2 } = realFragments.foldRelease({ repoRoot: root, base: published, n: 2 });
+  git("tag", "b2", b2);
+  // A later PR lands while b2's automatic backport PR is still open (or was
+  // closed unmerged): frozen main has a pending fragment but no exact backport.
+  const unlanded = fragment("issue-2-b.md", "Second note.");
+  const exactTree = realFragments.expectedBackportTree({ repoRoot: root, target: b2, n: 2, main: unlanded }).tree;
+
+  const record = { tag_name: "b2", target_commitish: b2, draft: false, prerelease: true, immutable: true, published_at: "2026-01-01T00:00:00Z" };
+  const inventory = JSON.stringify([{ tag_name: "b2", draft: false }]);
+  const plan = async (base: string, event: string, pulls: unknown[], detail: unknown) => {
+    const requests: string[] = [];
+    const reply = (body: unknown) => ({ status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+    const fetchImpl = (async (input: string) => {
+      const url = new URL(input);
+      assert.equal(url.hostname, "api.github.com");
+      const path = url.pathname.replace(`/repos/${REPO}`, "");
+      requests.push(path);
+      if (path === "/releases") return reply([record]);
+      if (path === "/git/ref/tags%2Fb2") return reply({ ref: "refs/tags/b2", object: { type: "commit", sha: b2 } });
+      if (path === "/pulls") {
+        assert.equal(url.searchParams.get("head"), "rfairburn:backport/b2");
+        assert.equal(url.searchParams.get("state"), "all");
+        return reply(pulls);
+      }
+      if (path === "/pulls/7") return reply(detail);
+      const run = { ...exactRun, head_sha: base };
+      if (path === "/actions/workflows/ci.yml/runs") return reply({ total_count: 1, workflow_runs: [run] });
+      if (path === "/actions/runs/17/attempts/2/jobs") return reply({ total_count: exactJobs.length, jobs: exactJobs.map((job) => ({ ...job, head_sha: base })) });
+      if (path === "/actions/runs/17") return reply(run);
+      return assert.fail(`unexpected request ${path}`);
+    }) as unknown as Fetch;
+    const objects = git("count-objects", "-v");
+    const refs = git("for-each-ref");
+    const result = planRelease({ repoRoot: root, fetchImpl, env: { ...trustedEnv(base), GITHUB_EVENT_NAME: event,
+      RELEASE_INVENTORY: inventory, RELEASE_INVENTORY_ATTEMPT: "2" }, verifyPublication: async (input) => {
+      assert.equal(input.target, b2);
+      assert.equal(input.n, 2);
+      return { base: published };
+    } });
+    return { result, requests, objects, refs };
+  };
+  const blocked = async (base: string, pulls: unknown[], detail: unknown, problem: RegExp) => {
+    for (const event of ["schedule", "workflow_dispatch"]) {
+      const { result, requests, objects, refs } = await plan(base, event, pulls, detail);
+      await assert.rejects(result, (error: Error) => error.message.startsWith(
+        `Blocked before CI: published b2 (${b2}) has no validated changelog backport on frozen main ${base}`) && problem.test(error.message), event);
+      assert.ok(requests.length > 0 && requests.every((path) => !path.startsWith("/actions/")), `${event}: no exact-main CI wait before the backport gate`);
+      assert.equal(git("count-objects", "-v"), objects, `${event}: no fold commit is written`);
+      assert.equal(git("for-each-ref"), refs, `${event}: no branch or tag reservation`);
+    }
+  };
+  // The backport pull request's head may have been updated after creation;
+  // only its canonical identity and merge commit matter here.
+  const merged = (merge: string) => mergedPull(2, merge, { number: 7, html_url: `https://github.com/${REPO}/pull/7` });
+  await blocked(unlanded, [], null, /0 pull requests for backport\/b2/);
+  await blocked(unlanded, [{ number: 7 }], { ...merged(unlanded), state: "open", merged: false, merge_commit_sha: null }, /not merged/);
+
+  // The same consumed path re-added by a later pull request after the squash.
+  const squashAndReAdd = (amend?: () => void) => {
+    git("reset", "-q", "--hard", git("commit-tree", exactTree, "-p", unlanded, "-m", "Backport b2 changelog (#7)"));
+    if (amend) {
+      amend();
+      git("add", "-A");
+      git("commit", "-q", "--amend", "-m", "Backport b2 changelog (#7)");
+    }
+    const squash = git("rev-parse", "HEAD");
+    return { squash, later: fragment("issue-1-a.md", "Re-added note.") };
+  };
+  // A canonical merged bot record whose squash is not the exact backport of
+  // its own parent (an extra file, or one more fragment removed) still blocks.
+  for (const amend of [() => writeFileSync(join(root, "extra.md"), "extra\n"), () => rmSync(join(root, "changes", "issue-2-b.md"))]) {
+    const { squash, later } = squashAndReAdd(amend);
+    await blocked(later, [{ number: 7 }], merged(squash), /does not equal the expected b2 backport/);
+  }
+  // A merge commit off the frozen main first-parent history blocks too.
+  const { squash, later } = squashAndReAdd();
+  await blocked(later, [{ number: 7 }], merged(b2), /not a single-parent commit on the frozen main first-parent history/);
+
+  // The exact squash lands: the predecessor is accepted even though the later
+  // same-path fragment is present, and that fragment folds normally into b3.
+  for (const event of ["schedule", "workflow_dispatch"]) {
+    const { result, requests } = await plan(later, event, [{ number: 7 }], merged(squash));
+    const outcome = await result as { outcome: string; plan: { n: number; base: string; target: string } };
+    assert.equal(outcome.outcome, "build");
+    assert.equal(outcome.plan.n, 3);
+    assert.equal(outcome.plan.base, later);
+    const folded = git("show", `${outcome.plan.target}:CHANGELOG.md`);
+    assert.equal(changelogRules.extractBuildSection(folded, 3).content, "### Changed\n\n- Re-added note.\n\n### Changed\n\n- Second note.");
+    assert.equal(changelogRules.extractBuildSection(folded, 2).content, "### Changed\n\n- First note.");
+    const firstCi = requests.findIndex((path) => path.startsWith("/actions/"));
+    assert.ok(firstCi > requests.lastIndexOf("/pulls/7"), `${event}: the backport gate precedes the exact-main CI wait`);
+  }
 });
 
 test("fold notes that cannot render stop preflight and branch creation before any remote step", (t) => {

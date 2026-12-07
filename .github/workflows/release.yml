@@ -11,19 +11,47 @@ concurrency:
 env:
   PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
 jobs:
-  # GitHub lists draft releases only to callers with push access, so a tagless
-  # numbered draft is invisible to a contents: read token. This job alone holds
-  # that grant, runs only when releases are activated, checks out nothing, runs
-  # no repository code, action, or dependency, makes only bounded GET listing
-  # requests, and hands the read-only preflight only public tags and the
-  # highest numbered draft. Do not expose other draft names in job outputs.
-  inventory:
-    name: Inventory all releases including drafts (GET only, no checkout)
+  # There is no activation setting: pending fragments on the exact trusted main
+  # commit drive the run. This read-only stage validates the pending fragment
+  # tree (an invalid one fails, never reads as empty) and, with nothing
+  # pending, ends the run before any inventory, write grant, branch, CI, or tag.
+  eligibility:
+    name: Detect pending changelog fragments (read-only)
     if: >-
       github.repository == 'rfairburn/pi-review-gate' &&
       github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-      vars.NUMBERED_RELEASE_LEGACY_TAG != ''
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      pending: ${{ steps.scope.outputs.pending }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.22.3
+      - id: scope
+        run: node scripts/release/branch-plan.cjs eligibility
+
+  # GitHub lists draft releases only to callers with push access, so a tagless
+  # numbered draft is invisible to a contents: read token. This job alone holds
+  # that grant, runs only when the exact source has pending fragments, checks
+  # out nothing, runs no repository code, action, or dependency, makes only
+  # bounded GET listing requests, and hands the read-only preflight only public
+  # tags and the highest numbered draft. Do not expose other draft names in job outputs.
+  inventory:
+    name: Inventory all releases including drafts (GET only, no checkout)
+    needs: eligibility
+    if: >-
+      needs.eligibility.outputs.pending == 'true' &&
+      github.repository == 'rfairburn/pi-review-gate' &&
+      github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -68,10 +96,9 @@ jobs:
 
   preflight:
     name: Reconcile publication and verify frozen main (read-only)
-    needs: inventory
+    needs: [eligibility, inventory]
     if: >-
-      !cancelled() &&
-      (needs.inventory.result == 'success' || needs.inventory.result == 'skipped') &&
+      needs.eligibility.outputs.pending == 'true' &&
       github.repository == 'rfairburn/pi-review-gate' &&
       github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -80,6 +107,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       outcome: ${{ steps.plan.outputs.outcome }}
       plan: ${{ steps.plan.outputs.plan }}
@@ -98,7 +126,6 @@ jobs:
         run: node scripts/release/branch-plan.cjs preflight
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          NUMBERED_RELEASE_LEGACY_TAG: ${{ vars.NUMBERED_RELEASE_LEGACY_TAG }}
           RELEASE_INVENTORY: ${{ needs.inventory.outputs.releases }}
           RELEASE_INVENTORY_ATTEMPT: ${{ needs.inventory.outputs.attempt }}
 
@@ -341,3 +368,37 @@ jobs:
           ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
           EXPECTED_SIGNED_SHA256: ${{ needs.android-sign.outputs.signed_sha256 }}
           EXPECTED_SIGNED_METADATA_SHA256: ${{ needs.android-sign.outputs.signed_metadata_sha256 }}
+
+  # A maintainer may re-run just this failed job (for example after a refused
+  # pull request create): the later attempt reuses the original plan and the
+  # successful publisher result, never rerunning verification, build, signing,
+  # or publication. The script binds that plan to this same run and verifies
+  # the original publisher attempt's immutable provenance; a later plan never
+  # runs here.
+  backport:
+    name: Open the exact published changelog backport PR
+    needs: [preflight, release]
+    if: >-
+      needs.preflight.outputs.outcome == 'build' &&
+      fromJSON(needs.preflight.outputs.attempt) <= fromJSON(github.run_attempt) &&
+      needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.22.3
+      - name: Fetch current main (read-only)
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      - run: node scripts/release/backport-pr.cjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH_PLAN: ${{ needs.preflight.outputs.plan }}

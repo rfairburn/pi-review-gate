@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,58 +7,35 @@ import type { ChangelogModule } from "./helpers/release-scripts";
 import {
   BASE_CHANGELOG,
   addGitlink,
-  applyPatchToTree,
   blobAt,
   checkoutState,
-  cleanEnv,
   commitFiles,
   commitTree,
-  fakeFetch,
   git,
   gitBuffer,
   lsTree,
-  maintainerPr,
   sha256,
   treeOf,
   withRepo,
-  withRepoAsync,
 } from "./helpers/release-fragments-repo";
 
 // Tests for the changelog-fragment release fold and backport validation
 // (scripts/release/fragments.cjs). Synthetic local repositories only: no
-// network, no remote mutation; GitHub metadata is a deterministic fake.
+// network, no remote mutation; GitHub metadata is a deterministic fake API.
 
 interface FragmentsModule {
-  BACKPORT_ALREADY_LANDED: string;
   foldRelease(o: { repoRoot: string; base: string; n: number }): { target: string; notesSha256: string } | null;
   verifyReleaseFold(o: { repoRoot: string; base: string; target: string; n: number }): { notesSha256: string };
   verifyLandedBackport(o: { repoRoot: string; target: string; n: number; main: string }): boolean;
   expectedBackportTree(o: { repoRoot: string; target: string; n: number; main: string }): { tree: string; notesSha256: string };
-  backportPatch(o: { repoRoot: string; target: string; n: number; main: string }): Buffer;
-  verifyBackportHead(o: { repoRoot: string; target: string; n: number; main: string; head: string }): { notesSha256: string; tree: string };
   validateBackportTree(o: { repoRoot: string; target: string; n: number; base: string; tree: string }): { notesSha256: string };
   validateFragmentBytes(bytes: Buffer): string[];
   validatePullRequestTrees(o: { repoRoot: string; base: string; tested: string }): { kind: string; problems: string[]; added: string[] };
   detectBackportBuild(o: { repoRoot: string; base: string; tested: string }): number;
-  runVerifyBackport(o: {
-    repoRoot: string;
-    args: string[];
-    env: Record<string, string | undefined>;
-    fetchImpl: unknown;
-    publishedFoldVerifier?: ((o: Record<string, unknown>) => unknown) | null;
-  }): Promise<{ number: number; notesSha256: string }>;
 }
 
 const fragments = loadReleaseModule<FragmentsModule>("fragments.cjs");
 const changelog = loadReleaseModule<ChangelogModule>("changelog.cjs");
-const branchPublisher = loadReleaseModule<{
-  branchReleaseBody(eligibility: unknown, manifest: unknown, notesBlock: string): string;
-  expectedAssetNames(tarball: string, n: number): string[];
-}>("publish.cjs");
-const branchPackaging = loadReleaseModule<{
-  buildBranchProvenance(input: Record<string, unknown>): unknown;
-}>("packaging.cjs");
-const SCRIPT = join(projectRoot(), "scripts", "release", "fragments.cjs");
 
 const A = "### Fixed\n\n- **Alpha (Refs #1):** First change.\n";
 const B = "### Changed\n\n- Beta change with `a < b` in code.\n\n```text\n## not a heading inside a fence\n<summary>raw</summary>\n```\n";
@@ -289,24 +265,41 @@ function releasedWithLateC(root: string): Released & { late: string } {
   return { base, release: result.target, late };
 }
 
-test("A/B release with late C: backport patch is exact, leaves C, and the next fold takes only C", () => {
+test("A/B release with late C: backport tree is exact, leaves C, and the next fold takes only C", () => {
   withRepo((root) => {
     const { release, late } = releasedWithLateC(root);
     const before = checkoutState(root);
     assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target: release, n: 5, main: late }), false);
     const expected = fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: late });
-    const patch = fragments.backportPatch({ repoRoot: root, target: release, n: 5, main: late });
     assert.equal(checkoutState(root), before, "backport computation never touches the checkout");
-    assert.equal(applyPatchToTree(root, late, patch), expected.tree, "patch applies exactly against that main");
-    const text = patch.toString("utf8");
-    assert.match(text, /deleted file mode 100644\n.*\n--- a\/changes\/a\.md/);
-    assert.doesNotMatch(text, /changes\/c\.md/);
+    assert.equal(expected.notesSha256, sha256(`${A}\n${B}`.slice(0, -1)), "backport notes equal the released b5 notes");
+
+    // Whole-tree contents: only CHANGELOG.md and the consumed A/B fragments
+    // differ from main; late C and every other entry keep mode and blob.
+    const expectedCommit = commitTree(root, expected.tree, [late], "expected backport");
+    assert.equal(
+      blobAt(root, expectedCommit, "CHANGELOG.md").toString("utf8"),
+      insertBefore(BASE_CHANGELOG, "## [0.1.0-dev.4]", section(5, A, B)),
+    );
+    const ignored = (l: string) => l.endsWith("\tCHANGELOG.md") || l.endsWith("\tchanges");
+    assert.deepEqual(
+      lsTree(root, expectedCommit).filter((l) => !ignored(l)),
+      lsTree(root, late).filter((l) => !ignored(l) && !/\tchanges\/[ab]\.md$/.test(l)),
+    );
+    assert.deepEqual(lsTree(root, expectedCommit).filter((l) => l.includes("\tchanges/")),
+      lsTree(root, late).filter((l) => l.endsWith("\tchanges/c.md")), "late C is preserved byte-identically");
 
     const head = commitTree(root, expected.tree, [late], "Backport b5 changelog");
-    assert.equal(fragments.verifyBackportHead({ repoRoot: root, target: release, n: 5, main: late, head }).tree, expected.tree);
+    // Even an extra executable bit fails whole-tree validation.
+    git(root, "read-tree", expected.tree);
+    git(root, "update-index", "--chmod=+x", "README.md");
+    const extraTree = git(root, "write-tree");
+    git(root, "read-tree", "HEAD");
+    assert.throws(() => fragments.validateBackportTree({ repoRoot: root, target: release, n: 5, base: late, tree: extraTree }),
+      /does not equal the expected b5 backport/);
     git(root, "update-ref", "refs/heads/main", head);
     assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target: release, n: 5, main: head }), true);
-    assert.throws(() => fragments.backportPatch({ repoRoot: root, target: release, n: 5, main: head }), /already landed/);
+    assert.throws(() => fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: head }), /already landed/);
 
     const next = fragments.foldRelease({ repoRoot: root, base: head, n: 6 });
     assert.ok(next);
@@ -323,16 +316,13 @@ test("preflight is blocked while a backport stays open on a newer main and passe
     const result = fragments.foldRelease({ repoRoot: root, base: m1, n: 5 });
     assert.ok(result);
     const release = result.target;
-    // The backport pull request is opened against M1 ...
-    const openHead = commitTree(root, fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: m1 }).tree, [m1], "backport");
-    // ... then main advances with C while it is still open.
+    // The backport PR points to the exact release even as main advances.
     const m2 = commitFiles(root, { "changes/c.md": C }, "late C");
     assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target: release, n: 5, main: m2 }), false, "next-release preflight is blocked");
-    assert.throws(() => fragments.verifyBackportHead({ repoRoot: root, target: release, n: 5, main: m2, head: openHead }), /exactly one parent equal to main/);
 
     // The open head still merges cleanly into the newer main without a rebase,
     // and the tested merge tree is exactly the backport of the newer main.
-    const mergeTree = git(root, "merge-tree", "--write-tree", m2, openHead);
+    const mergeTree = git(root, "merge-tree", "--write-tree", m2, release);
     assert.equal(mergeTree, fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: m2 }).tree);
     assert.deepEqual(
       fragments.validateBackportTree({ repoRoot: root, target: release, n: 5, base: m2, tree: mergeTree }),
@@ -357,7 +347,7 @@ test("landed-backport checks throw on ambiguous partial or changed state", () =>
     const expected = fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: late }).tree;
     const changedA = commitFiles(root, { "changes/a.md": `${A}- edited\n` }, "edit A");
     assert.throws(() => fragments.verifyLandedBackport({ repoRoot: root, target: release, n: 5, main: changedA }), /removed or changed/);
-    assert.throws(() => fragments.backportPatch({ repoRoot: root, target: release, n: 5, main: changedA }), /removed or changed/);
+    assert.throws(() => fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: changedA }), /removed or changed/);
     const removedA = commitTree(root, (() => {
       git(root, "read-tree", late);
       git(root, "update-index", "--force-remove", "changes/a.md");
@@ -393,155 +383,9 @@ test("backport refuses a main that does not descend from the release base", () =
   });
 });
 
-test("backport-patch CLI writes the exact patch, requires the local lightweight tag, and reports landed backports", () => {
-  withRepo((root) => {
-    const { release, late } = releasedWithLateC(root);
-    const run = (args: string[]) => spawnSync(process.execPath, [SCRIPT, ...args], { cwd: root, env: cleanEnv() });
-    const ok = run(["backport-patch", "5", release, late]);
-    assert.equal(ok.status, 0, ok.stderr.toString());
-    assert.ok(Buffer.from(ok.stdout).equals(fragments.backportPatch({ repoRoot: root, target: release, n: 5, main: late })));
-    git(root, "tag", "-d", "b5");
-    const missing = run(["backport-patch", "5", release, late]);
-    assert.equal(missing.status, 1);
-    assert.match(missing.stderr.toString(), /local tag b5 is missing/);
-    git(root, "tag", "-a", "-m", "annotated", "b5", release);
-    const annotated = run(["backport-patch", "5", release, late]);
-    assert.equal(annotated.status, 1);
-    assert.match(annotated.stderr.toString(), /not a lightweight tag/);
-    git(root, "tag", "-d", "b5");
-    git(root, "tag", "b5", release);
-    const landedTree = fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: late }).tree;
-    const landed = commitTree(root, landedTree, [late]);
-    const already = run(["backport-patch", "5", release, landed]);
-    assert.equal(already.status, 3);
-    assert.match(already.stderr.toString(), /already landed/);
-    assert.equal(run(["backport-patch", "05", release, late]).status, 1);
-    assert.equal(run(["bogus"]).status, 2);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Trusted verify-backport (independent GitHub metadata + whole tree)
-// ---------------------------------------------------------------------------
-
-test("verify-backport independently checks main, immutable published tag, provenance, maintainer PR, exact parent, and whole tree", async () => {
-  await withRepoAsync(async (root) => {
-    const { release, late } = releasedWithLateC(root);
-    const tree = fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: late }).tree;
-    const head = commitTree(root, tree, [late], "backport");
-    const env = { GITHUB_TOKEN: "test-token" };
-    const args = ["5", release, late, head];
-    const base = { n: 5, releaseSha: release, mainSha: late, prs: [maintainerPr(head)] };
-
-    // Stand-in for the shared published-fold.cjs verifyPublishedFold helper:
-    // it records exactly what the trusted command binds the provenance to.
-    const seen: Array<Record<string, unknown>> = [];
-    const provenanceOk = async (o: Record<string, unknown>) => {
-      seen.push(o);
-      return { ok: true };
-    };
-    const fetchOk = fakeFetch(base);
-    const ok = await fragments.runVerifyBackport({ repoRoot: root, args, env, fetchImpl: fetchOk, publishedFoldVerifier: provenanceOk });
-    assert.equal(ok.number, 7);
-    assert.ok(fetchOk.calls.every((c) => c.method === "GET"), "read-only");
-    assert.equal(seen.length, 1);
-    assert.equal(seen[0].target, release);
-    assert.equal(seen[0].n, 5);
-    assert.equal(seen[0].repoRoot, root);
-    assert.equal((seen[0].release as { tag_name?: string }).tag_name, "b5");
-    assert.equal((seen[0].fragments as { verifyReleaseFold: unknown }).verifyReleaseFold, fragments.verifyReleaseFold);
-
-    const reject = async (
-      overrides: Record<string, unknown>,
-      pattern: RegExp,
-      runArgs = args,
-      runEnv: Record<string, string | undefined> = env,
-      publishedFoldVerifier: ((o: Record<string, unknown>) => unknown) | null = provenanceOk,
-    ) => {
-      await assert.rejects(
-        fragments.runVerifyBackport({ repoRoot: root, args: runArgs, env: runEnv, fetchImpl: fakeFetch({ ...base, ...overrides }), publishedFoldVerifier }),
-        pattern,
-      );
-    };
-    // Tag, PR author, parent, and tree all match, but the published provenance
-    // is missing, mismatched, or cannot be verified at all: never success.
-    await reject({}, /published provenance does not match.*provenance\.json asset is missing/, args, env, async () => {
-      throw new Error("provenance.json asset is missing");
-    });
-    await reject({}, /published provenance does not match the exact b5 fold$/, args, env, async () => false);
-    await reject({}, /published provenance verification .* is unavailable/, args, env, null);
-    await reject({ release: { id: 1, tag_name: "b5", draft: false, immutable: true, prerelease: false, target_commitish: release } }, /not a numbered prerelease/);
-    await reject({ release: { id: 1, tag_name: "b5", draft: false, immutable: true, prerelease: true, target_commitish: "main" } }, /target_commitish is not exactly/);
-    await reject({}, /GITHUB_TOKEN is required/, args, {});
-    await reject({ mainSha: release }, /main is at/);
-    await reject({ release: null }, /no published release/);
-    await reject({ release: { id: 1, tag_name: "b5", draft: true, immutable: true } }, /not a published release/);
-    await reject({ release: { id: 1, tag_name: "b5", draft: false, immutable: false } }, /not immutable/);
-    await reject({ tagType: "tag" }, /lightweight/);
-    await reject({ releaseSha: late }, /points at/);
-    await reject({ role: "write" }, /not a maintainer/);
-    await reject({ prs: [maintainerPr(head, { head: { sha: head, repo: { full_name: "fork/pi-review-gate" } } })] }, /same-repository/);
-    await reject({ prs: [maintainerPr(head, { author_association: "CONTRIBUTOR" })] }, /not associated/);
-    await reject({ prs: [] }, /exactly one open pull request/);
-    await reject({ prs: [maintainerPr(head, { state: "closed" })] }, /exactly one open pull request/);
-
-    // A head with a stale parent or any extra change never verifies.
-    const staleHead = commitTree(root, tree, [git(root, "rev-parse", `${late}^`)], "stale");
-    await reject({ prs: [maintainerPr(staleHead)] }, /exactly one parent equal to main/, ["5", release, late, staleHead]);
-    git(root, "read-tree", tree);
-    git(root, "update-index", "--chmod=+x", "README.md");
-    const extraTree = git(root, "write-tree");
-    git(root, "read-tree", "HEAD");
-    const extraHead = commitTree(root, extraTree, [late], "extra");
-    await reject({ prs: [maintainerPr(extraHead)] }, /does not equal the expected backport tree/, ["5", release, late, extraHead]);
-
-    // After the backport lands, there is nothing left to exempt.
-    await reject({ mainSha: head, prs: [maintainerPr(head)] }, /already landed/, ["5", release, head, head]);
-  });
-});
-
 // ---------------------------------------------------------------------------
 // Ordinary pull request tree validation
 // ---------------------------------------------------------------------------
-
-test("trusted backport validates the real immutable provenance asset", async () => {
-  await withRepoAsync(async (root) => {
-    const { release, late } = releasedWithLateC(root);
-    const n = 5;
-    const tag = "b5";
-    const version = "0.1.0-dev.5";
-    const base = git(root, "rev-parse", `${release}^1`);
-    const { notesSha256 } = fragments.verifyReleaseFold({ repoRoot: root, base, target: release, n });
-    const bytes = blobAt(root, release, "CHANGELOG.md");
-    const { notesBlock } = changelog.deriveReleaseNotes({ text: bytes.toString("utf8"), n, tag });
-    const repository = "rfairburn/pi-review-gate";
-    const tarballFilename = `pi-review-gate-${version}.tgz`;
-    const eligibility = { mode: "branch", base, target: release, n, tag, version, branch: "release/b5-41-1", notesSha256,
-      runId: "41", attempt: "1", mainCiRunId: "40", mainCiAttempt: "2" };
-    const manifest = branchPackaging.buildBranchProvenance({ ...eligibility, repository,
-      tree: treeOf(root, release), changelogSha256: sha256(bytes), notesBlockSha256: sha256(Buffer.from(notesBlock)),
-      releaseRunId: eligibility.runId, releaseAttempt: eligibility.attempt,
-      releaseWorkflowRef: `${repository}/.github/workflows/release.yml@refs/heads/main`,
-      tarballFilename, tarballSha256: "d".repeat(64), tarballSize: 42 });
-    const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-    const published = { id: 33, tag_name: tag, draft: false, immutable: true, prerelease: true, target_commitish: release,
-      published_at: "2026-12-01T00:00:00Z", body: branchPublisher.branchReleaseBody(eligibility, manifest, notesBlock),
-      assets: branchPublisher.expectedAssetNames(tarballFilename, n).map((name) => name === "provenance.json"
-        ? { name, state: "uploaded", id: 66, size: manifestBytes.length, digest: `sha256:${sha256(manifestBytes)}` }
-        : { name, state: "uploaded" }) };
-    const head = commitTree(root, fragments.expectedBackportTree({ repoRoot: root, target: release, n, main: late }).tree, [late], "backport");
-    const verify = (payload: Buffer) => {
-      const fetcher = fakeFetch({ n, releaseSha: release, mainSha: late, prs: [maintainerPr(head)], release: published });
-      return fragments.runVerifyBackport({ repoRoot: root, args: [String(n), release, late, head], env: { GITHUB_TOKEN: "test-token" },
-        fetchImpl: async (url: string, init?: { method?: string }) => url.endsWith("/releases/assets/66")
-          ? new Response(new Uint8Array(payload)) : fetcher(url, init) });
-    };
-    assert.deepEqual(await verify(manifestBytes), { number: 7, notesSha256 });
-    const corrupt = Buffer.from(manifestBytes);
-    corrupt[5] = corrupt[5]! ^ 1;
-    await assert.rejects(verify(corrupt), /published provenance does not match the exact b5 fold/);
-  });
-});
 
 test("ordinary pull request validation compares the tested tree with the event base", () => {
   withRepo((root) => {

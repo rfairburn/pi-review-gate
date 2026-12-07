@@ -39,31 +39,24 @@
 //     unsafe fragment markup, and anything that would be silently skipped fail
 //     closed instead of being ignored.
 //
-// Backport (verifyLandedBackport / backport-patch / verify-backport)
+// Backport (verifyLandedBackport / expectedBackportTree / validateBackportTree)
 //   - A published release commit R (lightweight tag bN) is an exact fold of
 //     its single parent. Main receives the same effect through a backport pull
 //     request: the exact section bytes inserted into main's CHANGELOG.md and
 //     the original fragment blobs (same mode and content) removed. Fragments
 //     added to main after R's base (a late pull request C) are untouched and go
 //     to a later build.
-//   - The pure local tree validators in this module never authorize a review
-//     exception by themselves. The trusted operator command `verify-backport`
-//     (run from trusted main or release-tag source, never from pull request
-//     source) additionally requires a token and independently verifies, through
-//     the GitHub API, that main is still at the given commit, that bN is a
-//     lightweight tag at R with a published immutable prerelease whose
-//     target_commitish is exactly R and whose provenance.json binds the exact
-//     fold (shared verifyPublishedFold helper; fails closed if unavailable),
-//     and that the
-//     pull request at the given head is an open, same-repository pull request
-//     authored by a maintainer (admin or maintain role).
+//   - These are pure local whole-tree validators. They grant no review
+//     exception: a backport pull request goes through the normal pull request
+//     checks and review. The shared published-fold verifier checks the
+//     immutable prerelease identity and provenance separately.
 //
 // All Git access is argv-only (no shell) with replacement objects disabled and
 // inherited GIT_* environment removed so the caller's environment cannot
 // redirect the repository, index, or object lookups.
 
 const { execFileSync } = require("node:child_process");
-const { HEX40, REPOSITORY, ReleaseError, TAG_PREFIX, createApi, sha256Buffer } = require("./common.cjs");
+const { HEX40, ReleaseError, TAG_PREFIX, sha256Buffer } = require("./common.cjs");
 const changelog = require("./changelog.cjs");
 
 const FRAGMENT_DIR = "changes";
@@ -77,9 +70,6 @@ const MAX_FRAGMENT_BYTES = 16 * 1024;
 const MAX_FRAGMENTS = 500;
 const MAX_REPORTED_PROBLEMS = 20;
 const FOLD_IDENTITY = "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>";
-const MAINTAINER_ROLES = new Set(["admin", "maintain"]);
-const AUTHOR_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-const BACKPORT_ALREADY_LANDED = "BACKPORT_ALREADY_LANDED";
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -585,8 +575,11 @@ function assertBuildNumber(n) {
   }
 }
 
-function computeFold(ctx, base, n) {
-  assertBuildNumber(n);
+// Validate the root and every pending fragment of `base` exactly as a fold
+// does, without writing any object. Returns null only when the root is valid
+// and has no changes/ entry at all; an empty, malformed, or ambiguous fragment
+// tree fails closed instead of reading as "nothing pending".
+function collectFragments(ctx, base) {
   const commit = readCommit(ctx, "base", base);
   const inspected = inspectRoot(ctx, commit.tree);
   if (inspected.problems.length > 0) failWithProblems(`base ${base} cannot be folded`, inspected.problems);
@@ -608,6 +601,14 @@ function computeFold(ctx, base, n) {
   }
   if (problems.length > 0) failWithProblems(`base ${base} has fragments that cannot be folded`, problems);
   fragments.sort((a, b) => Buffer.compare(Buffer.from(a.name, "latin1"), Buffer.from(b.name, "latin1")));
+  return { commit, inspected, fragments };
+}
+
+function computeFold(ctx, base, n) {
+  assertBuildNumber(n);
+  const collected = collectFragments(ctx, base);
+  if (collected === null) return null;
+  const { commit, inspected, fragments } = collected;
   const separator = Buffer.from("\n");
   const bodyParts = [];
   fragments.forEach((fragment, index) => {
@@ -636,6 +637,17 @@ function computeFold(ctx, base, n) {
     notesSha256: sha256Buffer(notesBytes),
     tree,
   };
+}
+
+/**
+ * Read-only release eligibility for the exact main commit `base`: the number of
+ * pending fragments, after the same root, entry, and byte validation as the
+ * fold. Returns 0 only when `base` has no changes/ directory; any invalid
+ * pending tree throws. Never writes objects, refs, the index, or the worktree.
+ */
+function pendingFragmentCount({ repoRoot, base }) {
+  const collected = collectFragments(context(repoRoot), base);
+  return collected === null ? 0 : collected.fragments.length;
 }
 
 function foldMessage(n, count) {
@@ -724,7 +736,7 @@ function backportState(ctx, fold, main) {
   } catch (error) {
     throw new ReleaseError(`main ${CHANGELOG_PATH} is ambiguous: ${bounded(error.message)}`);
   }
-  return { commit, inspected, changesTree, statuses, changelogBytes, section };
+  return { inspected, changesTree, statuses, changelogBytes, section };
 }
 
 // Raw bytes of the build-n section: from its heading line (outside fences)
@@ -795,9 +807,7 @@ function expectedBackport(ctx, { target, n, main }) {
   const fold = foldOfReleaseCommit(ctx, target, n);
   const state = backportState(ctx, fold, main);
   if (classifyBackport(fold, state) === "landed") {
-    const error = new ReleaseError(`the ${TAG_PREFIX}${n} backport has already landed on main ${main}`);
-    error.code = BACKPORT_ALREADY_LANDED;
-    throw error;
+    throw new ReleaseError(`the ${TAG_PREFIX}${n} backport has already landed on main ${main}`);
   }
   const folded = insertSection({ bytes: state.changelogBytes, insertion: fold.insertion, n, notesContent: fold.notesContent });
   const changelogOid = writeBlob(ctx, folded);
@@ -811,7 +821,7 @@ function expectedBackport(ctx, { target, n, main }) {
     edits.set(state.inspected.changesEntry, { oid: writeTree(ctx, state.changesTree, subEdits) });
   }
   const tree = writeTree(ctx, state.inspected.root, edits);
-  return { tree, mainTree: state.commit.tree, notesSha256: fold.notesSha256, fold };
+  return { tree, notesSha256: fold.notesSha256, fold };
 }
 
 /** Expected whole tree of main after the bN backport. */
@@ -819,39 +829,6 @@ function expectedBackportTree({ repoRoot, target, n, main }) {
   const ctx = context(repoRoot);
   const { tree, notesSha256 } = expectedBackport(ctx, { target, n, main });
   return { tree, notesSha256 };
-}
-
-/** Exact binary patch from main's tree to the expected backport tree. */
-function backportPatch({ repoRoot, target, n, main }) {
-  const ctx = context(repoRoot);
-  const { tree, mainTree } = expectedBackport(ctx, { target, n, main });
-  return gitRaw(ctx, [
-    "-c", "core.quotePath=true",
-    "-c", "diff.noprefix=false",
-    "-c", "diff.mnemonicPrefix=false",
-    "-c", "diff.suppressBlankEmpty=false",
-    "diff-tree", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
-    "--no-color", "--diff-algorithm=myers", "-U3", "--src-prefix=a/", "--dst-prefix=b/",
-    mainTree, tree,
-  ]);
-}
-
-/**
- * Pure local check of a backport pull request head: exactly one parent equal
- * to main, and the whole tree equal to the expected backport of main. This
- * alone never authorizes a review exception (see verify-backport).
- */
-function verifyBackportHead({ repoRoot, target, n, main, head }) {
-  const ctx = context(repoRoot);
-  const commit = readCommit(ctx, "pull request head", head);
-  if (commit.parents.length !== 1 || commit.parents[0] !== main) {
-    throw new ReleaseError(`backport head ${head} must have exactly one parent equal to main ${main} (found ${commit.parents.length === 0 ? "none" : commit.parents.join(", ")}); update the backport against current main`);
-  }
-  const expected = expectedBackport(ctx, { target, n, main });
-  if (commit.tree !== expected.tree) {
-    throw new ReleaseError(`backport head ${head} tree ${commit.tree} does not equal the expected backport tree ${expected.tree}`);
-  }
-  return { notesSha256: expected.notesSha256, tree: expected.tree };
 }
 
 /**
@@ -971,259 +948,19 @@ function detectBackportBuild({ repoRoot, base, tested }) {
   return added[0].n;
 }
 
-// ---------------------------------------------------------------------------
-// Independent GitHub metadata checks
-// ---------------------------------------------------------------------------
-
-function tagFor(n) {
-  assertBuildNumber(n);
-  return `${TAG_PREFIX}${n}`;
-}
-
-async function verifyPublishedReleaseIdentity({ api, n, releaseSha }) {
-  const tag = tagFor(n);
-  const ref = await api.getTag(`refs/tags/${tag}`);
-  if (!ref || typeof ref !== "object" || Array.isArray(ref) || ref.ref !== `refs/tags/${tag}`) {
-    throw new ReleaseError(`tag ${tag} is missing or unreadable; only a published release backports`);
-  }
-  if (!ref.object || ref.object.type !== "commit") {
-    throw new ReleaseError(`tag ${tag} is not a lightweight tag of a commit`);
-  }
-  if (ref.object.sha !== releaseSha) {
-    throw new ReleaseError(`tag ${tag} points at ${bounded(ref.object.sha, 64)}, not ${releaseSha}`);
-  }
-  const release = await api.getReleaseByTag(tag);
-  if (!release || typeof release !== "object") {
-    throw new ReleaseError(`no published release exists for ${tag} (drafts never backport)`);
-  }
-  if (release.tag_name !== tag || release.draft !== false) {
-    throw new ReleaseError(`release for ${tag} is not a published release of that tag`);
-  }
-  if (release.immutable !== true) {
-    throw new ReleaseError(`release for ${tag} is not immutable`);
-  }
-  if (release.prerelease !== true) {
-    throw new ReleaseError(`release for ${tag} is not a numbered prerelease`);
-  }
-  if (release.target_commitish !== releaseSha) {
-    throw new ReleaseError(`release for ${tag} target_commitish is not exactly ${releaseSha}`);
-  }
-  return { tag, releaseId: release.id, release };
-}
-
-async function verifyMainRef({ api, main }) {
-  const ref = await api.getTag("refs/heads/main");
-  if (!ref || typeof ref !== "object" || ref.ref !== "refs/heads/main" || !ref.object || ref.object.type !== "commit") {
-    throw new ReleaseError("main ref is unreadable; failing closed");
-  }
-  if (ref.object.sha !== main) {
-    throw new ReleaseError(`main is at ${bounded(ref.object.sha, 64)}, not ${main}; re-run against current main`);
-  }
-}
-
-async function getCollaboratorRole({ fetchImpl, token, login }) {
-  if (!token || !/^[^\r\n]+$/.test(token)) throw new ReleaseError("GITHUB_TOKEN is required for maintainer verification");
-  const url = `https://api.github.com/repos/${REPOSITORY}/collaborators/${encodeURIComponent(login)}/permission`;
-  const response = await fetchImpl(url, {
-    method: "GET",
-    headers: {
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      Authorization: `Bearer ${token}`,
-      "User-Agent": "pi-review-gate-release",
-    },
-  });
-  const text = await response.text();
-  if (response.status !== 200) throw new ReleaseError(`GitHub API collaborator permission lookup failed: status ${response.status}`);
-  let json;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    throw new ReleaseError("GitHub API collaborator permission response is malformed");
-  }
-  return typeof json?.role_name === "string" ? json.role_name : null;
-}
-
-/**
- * Independently verify that a pull request record is an open, same-repository
- * pull request into main at the exact head, authored by a maintainer
- * (repository role admin or maintain). External pull requests never qualify.
- */
-async function verifyMaintainerPullRequest({ pr, head, fetchImpl, token }) {
-  if (!pr || typeof pr !== "object") throw new ReleaseError("pull request record is unreadable");
-  const problems = [];
-  if (pr.state !== "open") problems.push("not open");
-  if (!pr.head || pr.head.sha !== head) problems.push("head does not match");
-  if (!pr.head || !pr.head.repo || pr.head.repo.full_name !== REPOSITORY) problems.push("not a same-repository branch (external pull requests are never review-exempt)");
-  if (!pr.base || !pr.base.repo || pr.base.repo.full_name !== REPOSITORY || pr.base.ref !== "main") problems.push("base is not main of this repository");
-  const login = pr.user && typeof pr.user.login === "string" ? pr.user.login : "";
-  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) problems.push("author is not a user account");
-  if (!AUTHOR_ASSOCIATIONS.has(pr.author_association)) problems.push("author is not associated with the repository");
-  if (problems.length > 0) throw new ReleaseError(`pull request is not an eligible backport: ${problems.join("; ")}`);
-  const role = await getCollaboratorRole({ fetchImpl, token, login });
-  if (!MAINTAINER_ROLES.has(role)) throw new ReleaseError("pull request author is not a maintainer (admin or maintain role required)");
-  return { number: pr.number, login };
-}
-
-async function findPullRequestForHead({ api, head }) {
-  const items = await api.getCommitPullRequests(head);
-  const numbers = [...new Set(items.map((item) => item && item.number).filter((n) => Number.isInteger(n) && n > 0))];
-  const matches = [];
-  for (const number of numbers) {
-    const pr = await api.getPullRequest(number);
-    if (pr && pr.state === "open" && pr.head && pr.head.sha === head && pr.base && pr.base.ref === "main"
-      && pr.base.repo && pr.base.repo.full_name === REPOSITORY) {
-      matches.push(pr);
-    }
-  }
-  if (matches.length !== 1) {
-    throw new ReleaseError(`expected exactly one open pull request into main at head ${head}, found ${matches.length}`);
-  }
-  return matches[0];
-}
-
-function assertLocalTag(ctx, n, releaseSha, { required }) {
-  const tag = tagFor(n);
-  let resolved;
-  try {
-    resolved = gitText(ctx, ["rev-parse", "--verify", "-q", `refs/tags/${tag}`]);
-  } catch {
-    resolved = "";
-  }
-  if (!resolved) {
-    if (required) throw new ReleaseError(`local tag ${tag} is missing; fetch tags before generating a backport`);
-    return;
-  }
-  if (objectType(ctx, resolved) !== "commit") throw new ReleaseError(`local tag ${tag} is not a lightweight tag`);
-  if (resolved !== releaseSha) throw new ReleaseError(`local tag ${tag} points at ${resolved}, not ${releaseSha}`);
-}
-
-// ---------------------------------------------------------------------------
-// Trusted operator CLI
-// ---------------------------------------------------------------------------
-
-const USAGE = [
-  "usage:",
-  "  node scripts/release/fragments.cjs backport-patch N RELEASE_SHA MAIN_SHA",
-  "  node scripts/release/fragments.cjs verify-backport N RELEASE_SHA MAIN_SHA PR_HEAD   (requires GITHUB_TOKEN)",
-].join("\n");
-
-function parseArgs(args, count) {
-  if (args.length !== count) throw new ReleaseError(USAGE);
-  if (!/^[1-9][0-9]{0,8}$/.test(args[0])) throw new ReleaseError(`N must be a positive integer\n${USAGE}`);
-  for (const sha of args.slice(1)) {
-    if (!HEX40.test(sha)) throw new ReleaseError(`commit arguments must be 40-hex SHAs\n${USAGE}`);
-  }
-  return [Number(args[0]), ...args.slice(1)];
-}
-
-/**
- * Trusted review-exception check for a backport pull request. Run it from
- * trusted main or release-tag source, never from pull request source. Every
- * input is verified independently: main ref, published immutable lightweight
- * tag identity (published, immutable, prerelease, exact target_commitish),
- * the published provenance.json bound to the exact fold through the shared
- * verifyPublishedFold helper (fails closed when unavailable), maintainer-owned
- * same-repository open pull request at the exact head, exact parent, and
- * whole tree.
- */
-// The shared published-provenance verifier (scripts/release/published-fold.cjs,
-// `verifyPublishedFold`) binds the immutable release's provenance.json asset to
-// the exact fold. Returns null only when that module is not present; any other
-// load failure propagates. A null verifier makes verify-backport fail closed.
-function loadPublishedFoldVerifier() {
-  let mod;
-  try {
-    mod = require("./published-fold.cjs");
-  } catch (error) {
-    if (error && error.code === "MODULE_NOT_FOUND" && String(error.message).includes("published-fold.cjs")) return null;
-    throw error;
-  }
-  return mod && typeof mod.verifyPublishedFold === "function" ? mod.verifyPublishedFold : null;
-}
-
-async function runVerifyBackport({ repoRoot, args, env, fetchImpl, publishedFoldVerifier = loadPublishedFoldVerifier() }) {
-  const [n, releaseSha, main, head] = parseArgs(args, 4);
-  const token = env.GITHUB_TOKEN;
-  if (!token) throw new ReleaseError("GITHUB_TOKEN is required: the review exception needs independent GitHub verification; failing closed");
-  const ctx = context(repoRoot);
-  assertLocalTag(ctx, n, releaseSha, { required: false });
-  const api = createApi({ fetchImpl, token, repository: REPOSITORY });
-  await verifyMainRef({ api, main });
-  if (typeof publishedFoldVerifier !== "function") {
-    throw new ReleaseError("published provenance verification (published-fold.cjs verifyPublishedFold) is unavailable; the review exception cannot be verified; failing closed");
-  }
-  const { release } = await verifyPublishedReleaseIdentity({ api, n, releaseSha });
-  const pr = await findPullRequestForHead({ api, head });
-  const { number } = await verifyMaintainerPullRequest({ pr, head, fetchImpl, token });
-  if (verifyLandedBackport({ repoRoot, target: releaseSha, n, main })) {
-    throw new ReleaseError(`the ${TAG_PREFIX}${n} backport has already landed on main ${main}; nothing to exempt`);
-  }
-  const { notesSha256 } = verifyBackportHead({ repoRoot, target: releaseSha, n, main, head });
-  let verdict;
-  try {
-    verdict = await publishedFoldVerifier({ api, repoRoot, release, target: releaseSha, n, fragments: { verifyReleaseFold } });
-  } catch (error) {
-    throw new ReleaseError(`published provenance does not match the exact ${TAG_PREFIX}${n} fold: ${bounded(error && error.message ? error.message : error)}`);
-  }
-  if (verdict === false) {
-    throw new ReleaseError(`published provenance does not match the exact ${TAG_PREFIX}${n} fold`);
-  }
-  return { number, notesSha256 };
-}
-
-async function main(argv, { repoRoot = process.cwd(), env = process.env, fetchImpl = globalThis.fetch, stdout = process.stdout, stderr = process.stderr } = {}) {
-  const [command, ...args] = argv;
-  try {
-    if (command === "backport-patch") {
-      const [n, releaseSha, mainSha] = parseArgs(args, 3);
-      assertLocalTag(context(repoRoot), n, releaseSha, { required: true });
-      stdout.write(backportPatch({ repoRoot, target: releaseSha, n, main: mainSha }));
-      return 0;
-    }
-    if (command === "verify-backport") {
-      const { number, notesSha256 } = await runVerifyBackport({ repoRoot, args, env, fetchImpl });
-      stdout.write(`fragments: verified ${TAG_PREFIX}${args[0]} backport pull request #${number} at ${args[3]} against main ${args[2]} (notes sha256 ${notesSha256})\n`);
-      return 0;
-    }
-    stderr.write(`${USAGE}\n`);
-    return 2;
-  } catch (error) {
-    stderr.write(`fragments: ${bounded(error instanceof Error ? error.message : String(error), 2000)}\n`);
-    return error && error.code === BACKPORT_ALREADY_LANDED ? 3 : 1;
-  }
-}
-
 module.exports = {
-  BACKPORT_ALREADY_LANDED,
   CHANGELOG_PATH,
-  FOLD_IDENTITY,
   FRAGMENT_DIR,
   FRAGMENT_NAME_RE,
   MAX_FRAGMENT_BYTES,
-  backportPatch,
   detectBackportBuild,
   expectedBackportTree,
   foldRelease,
   isValidFragmentName,
-  loadPublishedFoldVerifier,
-  main,
-  runVerifyBackport,
+  pendingFragmentCount,
   validateBackportTree,
   validateFragmentBytes,
   validatePullRequestTrees,
-  verifyBackportHead,
   verifyLandedBackport,
-  verifyMaintainerPullRequest,
-  verifyPublishedReleaseIdentity,
   verifyReleaseFold,
 };
-
-if (require.main === module) {
-  main(process.argv.slice(2)).then((code) => {
-    process.exitCode = code;
-  }, (error) => {
-    process.stderr.write(`fragments: ${bounded(error instanceof Error ? error.message : String(error))}\n`);
-    process.exitCode = 1;
-  });
-}

@@ -38,27 +38,19 @@ Main-branch pull requests are governed by two GitHub rulesets:
   bypass of any kind.
 - **Review:** every pull request requires one approval before merge.
 
-Approvals distinguish maintainer-authored PRs from external PRs, and the
+Approvals distinguish maintainer-authored PRs from other PRs, and the
 distinction is honest about GitHub's mechanics:
 
 - **Maintainer-authored, same-repository PRs** use the administrator exemption
   from required GitHub approval, rather than a GitHub self-approval (authors
   cannot approve their own PRs). This exempts only the formal approval
   requirement: independent review (human or reviewer agent) and all required
-  checks still gate every change. The one narrow review exception is an exact,
-  verified, mechanical changelog backport: a passing `verify-backport` result,
-  plus the maintainer's confirmation of the pull request's ownership, base,
-  current head, and the immutable published tag, stands in for a fresh
-  independent review (see
-  [Changelog backport](docs/releases.md#changelog-backport)). It never replaces
-  backport validation or required checks, and it relaxes neither merge
-  authorization nor the safety ruleset. The repository relies on this documented
-  policy rather than an additional automated authorship check.
-- **External contributions** require an approving maintainer review before merge. The
+  checks still gate every change.
+- **External and release-bot PRs** require an approving maintainer review before merge. The
   distinction above is actor-based, not authorship-enforced: GitHub technically permits
   repository administrators to bypass the approval ruleset through pull requests,
   regardless of PR author. Policy permits that bypass only for maintainer-authored,
-  same-repository PRs; a third-party pull request must never be merged without an
+  same-repository PRs; an external or release-bot PR must never be merged without an
   approving maintainer review, and the safety ruleset remains non-bypassable.
 
 The safety ruleset and the exact-head review policy stay in force: review and
@@ -93,7 +85,7 @@ description — truthful tests only, never fabricated or placeholder results:
 ## Documentation and changelog
 
 - Public behavior changes update the public docs (`README.md`, `docs/`).
-- Every pull request adds exactly one new changelog fragment,
+- Every ordinary pull request adds exactly one new changelog fragment,
   `changes/<issue>-<description>.md`. Pick a fresh description if another PR
   uses the same path, including if that fragment has already shipped. Ordinary
   PRs never edit or delete existing fragments or edit `CHANGELOG.md` directly.
@@ -108,8 +100,8 @@ description — truthful tests only, never fabricated or placeholder results:
 - Contributors no longer predict a build number or keep a branch current to
   renumber a section. Only the release fold assigns fragments to a build. It
   moves them into a new `## [0.1.0-dev.N]` section of `CHANGELOG.md` on the
-  release branch, and a maintainer-authored changelog backport then brings
-  that section to `main` (see
+  release branch, and the release workflow opens a changelog backport PR
+  to bring that section to `main` (see
   [Changelog backport](docs/releases.md#changelog-backport)). Backport pull
   requests are the one kind that adds no fragment.
 - Existing numbered sections and the Previous builds history in
@@ -126,20 +118,23 @@ Public summary of the release policy (details in
   verification for each exact SHA, in its own per-SHA concurrency group, and
   never publishes.
 - A release workflow runs daily at 03:17 UTC (best effort) and on manual
-  `workflow_dispatch` from `main`. Each run first checks that the previous
-  release is immutable and its changelog backport has landed. It then folds
-  any pending fragments onto a fresh release branch, re-verifies that exact
-  commit with all nine verification jobs, and publishes it. A run with no
-  pending fragments allocates no number.
+  `workflow_dispatch` from `main`. Runs without pending fragments stop after
+  the read-only eligibility check. With pending fragments, preflight verifies
+  the preceding immutable release and requires an exact landed backport if
+  that release came from a release branch. It then folds the fragments onto a
+  fresh release branch, re-verifies that exact commit with all nine
+  verification jobs, and publishes it. The release workflow then opens the
+  exact backport PR. It does not approve or merge the PR.
 - Each release is a GitHub **prerelease** named `b<number>`, never a draft and
   never marked latest or stable. It carries a unique package version
   `0.1.0-dev.N`, the signed six-asset set, checksums, and provenance for the
   exact commit it was built from. A tag, once created, is never reused.
-- The controller is inactive until the operator, after reconciling the old
-  per-merge releases, sets the repository Actions variable
-  `NUMBERED_RELEASE_LEGACY_TAG` to the user-approved final legacy release. No
-  cutover is hardcoded. Legacy releases keep their original bodies, numbers,
-  and read-only verification.
+- There is no activation setting and no hardcoded cutover: pending fragments
+  drive the first scheduled or manual run after the controller merges, which
+  continues from the newest verified immutable legacy release and publishes
+  if it passes every gate. Old per-merge runs are settled before the merge and
+  never re-run, because a re-run still executes the old producer. Legacy
+  releases keep their original bodies, numbers, and read-only verification.
 - A curated normal `v0.1.0` release may be cut later at maintainer discretion.
   No npm publishing is configured or authorized today; a future npm publication
   would require explicit setup against a trusted registry and a corresponding

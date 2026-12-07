@@ -11,16 +11,17 @@
 //     that is merely behind main never needs a rebase: the release fold decides
 //     the number later.
 //   - A change that edits CHANGELOG.md or removes/changes fragments is only
-//     acceptable as a backport of a published release section. Backport mode
-//     independently requires a same-repository pull request by a maintainer, a
-//     lightweight tag bN whose published release is immutable, and a tested
-//     tree exactly equal to that release's backport of the event base. It
-//     needs GITHUB_TOKEN and fails closed without it.
+//     acceptable as the release workflow's own post-publication backport: an
+//     open, same-repository pull request into main authored by exactly the
+//     github-actions[bot] account (numeric id 41898282, type Bot) from the
+//     canonical branch `backport/bN` for the detected N, whose published
+//     immutable release bN passes the shared verifyPublishedFold provenance
+//     check, and whose tested tree is exactly that release's backport of the
+//     event base. Any other author, branch, or tree fails closed. It needs
+//     GITHUB_TOKEN and fails closed without it.
 //
-// A passing run here is an ordinary required test. It never authorizes a
-// review exception by itself: that decision belongs to the trusted operator
-// command `node scripts/release/fragments.cjs verify-backport ...`, run from
-// trusted main or release-tag source rather than from pull request source.
+// A passing run here is an ordinary required test; the backport pull request
+// keeps the normal approval, CI, and merge rules.
 //
 // The checkout must be the pull request merge commit (the default for
 // pull_request events) with full history, so that the tested tree, the event
@@ -30,6 +31,7 @@ const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
 const { HEX40, REPOSITORY, ReleaseError, TAG_PREFIX, createApi } = require("./common.cjs");
 const fragments = require("./fragments.cjs");
+const { verifyPublishedFold } = require("./published-fold.cjs");
 
 function boundedDetail(error) {
   const message = String((error && error.message) || error);
@@ -65,6 +67,21 @@ function resolveTestedMerge({ repoRoot, baseSha, headSha }) {
   return { tested, tree };
 }
 
+// The verified GitHub account the release workflow opens backports as.
+const RELEASE_BOT = Object.freeze({ login: "github-actions[bot]", id: 41898282, type: "Bot" });
+
+function releaseBotProblems({ pr, n }) {
+  const problems = [];
+  const user = pr.user && typeof pr.user === "object" ? pr.user : {};
+  if (!pr.head || !pr.head.repo || pr.head.repo.full_name !== REPOSITORY) problems.push(`not a ${REPOSITORY} branch (external pull requests never qualify)`);
+  if (user.login !== RELEASE_BOT.login) problems.push(`author login is not ${RELEASE_BOT.login}`);
+  if (user.id !== RELEASE_BOT.id) problems.push(`author id is not ${RELEASE_BOT.id}`);
+  if (user.type !== RELEASE_BOT.type) problems.push(`author type is not ${RELEASE_BOT.type}`);
+  if (pr.state !== "open") problems.push("not open");
+  if (!pr.head || pr.head.ref !== `backport/${TAG_PREFIX}${n}`) problems.push(`head branch is not backport/${TAG_PREFIX}${n}`);
+  return problems;
+}
+
 async function runPullRequestCheck({ env, repoRoot, fetchImpl, stdout, stderr }) {
   if (env.GITHUB_EVENT_NAME !== "pull_request") {
     stdout.write("pr-candidate: not a pull_request event; nothing to validate\n");
@@ -80,6 +97,10 @@ async function runPullRequestCheck({ env, repoRoot, fetchImpl, stdout, stderr })
   const base = (pr && pr.base) || null;
   const baseRef = base ? base.ref : undefined;
   const baseRepo = base && base.repo ? base.repo.full_name : undefined;
+  const nonEmpty = (value) => typeof value === "string" && value !== "";
+  if (!nonEmpty(baseRef) || !nonEmpty(baseRepo)) {
+    throw new ReleaseError("pull request base ref or repository is missing or malformed; failing closed");
+  }
   if (baseRef !== "main" || baseRepo !== REPOSITORY) {
     stdout.write(
       `pr-candidate: base is ${JSON.stringify(baseRepo ?? null)}:${JSON.stringify(baseRef ?? null)}, not ${REPOSITORY}:main; not releasable, nothing to validate\n`,
@@ -118,23 +139,37 @@ async function runPullRequestCheck({ env, repoRoot, fetchImpl, stdout, stderr })
   }
   const n = fragments.detectBackportBuild({ repoRoot, base: baseSha, tested });
   const tag = `${TAG_PREFIX}${n}`;
-  if (!pr.head || !pr.head.repo || pr.head.repo.full_name !== REPOSITORY) {
-    throw new ReleaseError(`CHANGELOG.md edits and fragment removals are only accepted as maintainer backports from ${REPOSITORY} branches; external pull requests never qualify`);
+  // Identity is checked before any token use or API access.
+  const identityProblems = releaseBotProblems({ pr, n });
+  if (identityProblems.length > 0) {
+    throw new ReleaseError(`CHANGELOG.md edits and fragment removals are only accepted as the release workflow's exact ${tag} backport: ${identityProblems.join("; ")}`);
   }
   const token = env.GITHUB_TOKEN;
   if (!token) {
-    throw new ReleaseError(`backport candidate for ${tag} requires GITHUB_TOKEN to verify release and maintainer identity; failing closed`);
+    throw new ReleaseError(`backport candidate for ${tag} requires GITHUB_TOKEN to verify the published release; failing closed`);
   }
   const api = createApi({ fetchImpl, token, repository: REPOSITORY });
-  const ref = await api.getTag(`refs/tags/${tag}`);
-  const releaseSha = ref && ref.object ? ref.object.sha : undefined;
-  if (!HEX40.test(releaseSha ?? "")) throw new ReleaseError(`tag ${tag} is missing or unreadable; only a published release backports`);
-  await fragments.verifyPublishedReleaseIdentity({ api, n, releaseSha });
-  await fragments.verifyMaintainerPullRequest({ pr, head: headSha, fetchImpl, token });
+  const release = await api.getReleaseByTag(tag);
+  if (!release || typeof release !== "object") {
+    throw new ReleaseError(`no published release exists for ${tag}; only a published release backports`);
+  }
+  const releaseSha = release.target_commitish;
+  if (!HEX40.test(releaseSha ?? "")) throw new ReleaseError(`release for ${tag} target_commitish is not an exact commit`);
+  // Publication requires a nonempty string marker; the shared verifier only
+  // checks that it is truthy.
+  if (typeof release.published_at !== "string" || release.published_at === "") {
+    throw new ReleaseError(`release for ${tag} has no valid published_at; only a published release backports`);
+  }
+  // Shared with release planning: lightweight tag at the exact commit,
+  // published immutable prerelease, and provenance bound to the exact fold.
+  try {
+    await verifyPublishedFold({ api, repoRoot, release, target: releaseSha, n });
+  } catch (error) {
+    throw new ReleaseError(`published provenance does not match the exact ${tag} fold: ${boundedDetail(error).slice(0, 300)}`);
+  }
   const { notesSha256 } = fragments.validateBackportTree({ repoRoot, target: releaseSha, n, base: baseSha, tree });
   stdout.write(
-    `pr-candidate: backport of published ${tag} (${releaseSha}) validated as the exact whole-tree backport of the event base (notes sha256 ${notesSha256}); ` +
-    "this required check does not by itself authorize a review exception — that needs the trusted verify-backport command\n",
+    `pr-candidate: release bot backport of published ${tag} (${releaseSha}) with verified fold provenance validated as the exact whole-tree backport of the event base (notes sha256 ${notesSha256})\n`,
   );
   return 0;
 }

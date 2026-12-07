@@ -150,27 +150,11 @@ export function checkoutState(root: string): string {
   });
 }
 
-// Apply a patch to a scratch index seeded from `base` and return the tree.
-export function applyPatchToTree(root: string, base: string, patch: Buffer): string {
-  const indexDir = mkdtempSync(join(tmpdir(), "release-fragments-index-"));
-  try {
-    const env = { ...cleanEnv(), GIT_INDEX_FILE: join(indexDir, "index") };
-    execFileSync("git", ["-C", root, "read-tree", base], { env });
-    execFileSync("git", ["-C", root, "apply", "--cached", "--binary", "-"], { env, input: patch });
-    return execFileSync("git", ["-C", root, "write-tree"], { env, encoding: "utf8" }).trim();
-  } finally {
-    rmSync(indexDir, { recursive: true, force: true });
-  }
-}
-
 export interface FakeApiOptions {
   n: number;
   releaseSha: string;
-  mainSha?: string;
   tagType?: string;
   release?: Record<string, unknown> | null;
-  role?: string;
-  prs?: Array<Record<string, unknown>>;
   missing?: string[];
 }
 
@@ -194,24 +178,9 @@ export function fakeFetch(options: FakeApiOptions): FakeFetch {
     if (path === `/git/ref/${encodeURIComponent(`tags/${tag}`)}`) {
       return reply(200, { ref: `refs/tags/${tag}`, object: { type: options.tagType ?? "commit", sha: options.releaseSha } });
     }
-    if (path === `/git/ref/${encodeURIComponent("heads/main")}`) {
-      return reply(200, { ref: "refs/heads/main", object: { type: "commit", sha: options.mainSha } });
-    }
     if (path === `/releases/tags/${tag}`) {
       if (options.release === null) return reply(404, { message: "Not Found" });
       return reply(200, options.release ?? { id: 11, tag_name: tag, draft: false, prerelease: true, immutable: true, target_commitish: options.releaseSha });
-    }
-    const permission = path.match(/^\/collaborators\/([^/]+)\/permission$/);
-    if (permission) return reply(200, { permission: "admin", role_name: options.role ?? "admin" });
-    const commitPulls = path.match(/^\/commits\/([0-9a-f]{40})\/pulls\?/);
-    if (commitPulls) {
-      const prs = (options.prs ?? []).filter((pr) => (pr.head as { sha?: string } | undefined)?.sha === commitPulls[1]);
-      return reply(200, prs.map((pr) => ({ number: pr.number })));
-    }
-    const pull = path.match(/^\/pulls\/([0-9]+)$/);
-    if (pull) {
-      const pr = (options.prs ?? []).find((p) => p.number === Number(pull[1]));
-      return pr ? reply(200, pr) : reply(404, { message: "Not Found" });
     }
     return reply(404, { message: "Not Found" });
   }) as FakeFetch;

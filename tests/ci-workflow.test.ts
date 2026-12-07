@@ -1142,7 +1142,7 @@ test("release.yml reuses the exact complete CI for its folded target and gates e
 
   const jobs = topLevelJobIds(source);
   const order = ["preflight", "branch", "verify", "verify-evidence"];
-  for (const id of [...order, "android-build", "android-sign", "release"]) {
+  for (const id of [...order, "android-build", "android-sign", "release", "backport"]) {
     assert.ok(jobs.includes(id), `release.yml must define the ${id} job`);
   }
   assert.deepEqual(order.map((id) => jobs.indexOf(id)), [...order.map((id) => jobs.indexOf(id))].sort((a, b) => a - b),
@@ -1182,7 +1182,10 @@ test("release.yml reuses the exact complete CI for its folded target and gates e
 
   const inventory = blockOf(source, "inventory", 2);
   assert.equal(jobPermissions(inventory)?.trim(), "contents: write", "draft visibility needs the job-scoped write token");
-  assert.match(inventory, /vars\.NUMBERED_RELEASE_LEGACY_TAG != ''/, "do not allocate a write token for a disabled publisher");
+  assert.doesNotMatch(source, /NUMBERED_RELEASE_LEGACY_TAG|vars\.NUMBERED_RELEASE/, "no manual cutoff or activation setting survives");
+  assert.deepEqual(jobNeeds(inventory), ["eligibility"], "the write-grant inventory waits for the read-only eligibility stage");
+  assert.match(inventory, /needs\.eligibility\.outputs\.pending == 'true'/,
+    "do not allocate a write token when the exact source has no pending fragments");
   assert.match(inventory, /for page in \$\(seq 1 20\)/);
   assert.match(inventory, /releases\?per_page=100&page=\$\{page\}/);
   assert.match(inventory, /release listing may be truncated; failing closed/);
@@ -1192,15 +1195,48 @@ test("release.yml reuses the exact complete CI for its folded target and gates e
     "only the highest numbered draft may cross the job boundary");
   assert.doesNotMatch(inventory, /\buses:|\b(node|npm|git|gh)\s|--(data|request)|\b(POST|PATCH|DELETE)\b/,
     "inventory runs only isolated listing code and must not check out, install, or write to GitHub");
+  const eligibility = blockOf(source, "eligibility", 2);
+  assert.equal(jobPermissions(eligibility)?.trim(), "contents: read", "eligibility is an isolated read-only stage");
+  assert.match(eligibility, /ref: \$\{\{ github\.sha \}\}/, "eligibility reads the exact event source");
+  assert.match(eligibility, /persist-credentials: false/);
+  assert.match(eligibility, /node scripts\/release\/branch-plan\.cjs eligibility/);
+  assert.doesNotMatch(eligibility, /GITHUB_TOKEN|secrets\.|vars\.|^    needs:/m, "eligibility needs no token, secret, variable, or prior job");
   const preflight = blockOf(source, "preflight", 2);
-  assert.deepEqual(jobNeeds(preflight), ["inventory"]);
+  assert.deepEqual(jobNeeds(preflight), ["eligibility", "inventory"]);
+  assert.match(preflight, /needs\.eligibility\.outputs\.pending == 'true'/);
+  assert.doesNotMatch(preflight, /cancelled\(\)|always\(\)|result == 'skipped'/,
+    "preflight never runs on a skipped or failed inventory");
   assert.doesNotMatch(jobPermissions(preflight) ?? "", /write/, "the planning job remains read-only");
+  assert.match(jobPermissions(preflight) ?? "", /^      pull-requests: read$/m,
+    "planning may read the prior release's exact backport PR but cannot write it");
   assert.match(preflight, /RELEASE_INVENTORY: \$\{\{ needs\.inventory\.outputs\.releases \}\}/);
   assert.match(preflight, /RELEASE_INVENTORY_ATTEMPT: \$\{\{ needs\.inventory\.outputs\.attempt \}\}/);
   const writers = jobs.filter((id) => /write/.test(jobPermissions(blockOf(source, id, 2)) ?? ""));
   assert.match(jobPermissions(blockOf(source, "release", 2)) ?? "", /^      contents: write$/m,
     "the publisher keeps the contents: write grant needed to create releases and tags");
-  assert.deepEqual(writers.sort(), ["branch", "inventory", "release"], "isolate the three jobs that need write-capable Contents access");
+  assert.deepEqual(writers.sort(), ["backport", "branch", "inventory", "release"], "isolate jobs that need write-capable Contents access");
+  const backport = blockOf(source, "backport", 2);
+  assert.deepEqual(jobNeeds(backport), ["preflight", "release"]);
+  assert.match(backport, /needs\.release\.result == 'success'/);
+  assert.match(backport, /needs\.preflight\.outputs\.outcome == 'build'/);
+  // Only the opener may run on a later attempt of the same run (a maintainer
+  // re-running just that failed job); it never accepts a later plan, and every
+  // producer keeps its exact same-attempt guard.
+  assert.match(backport, /fromJSON\(needs\.preflight\.outputs\.attempt\) <= fromJSON\(github\.run_attempt\)/);
+  assert.doesNotMatch(backport, /needs\.preflight\.outputs\.attempt == /);
+  for (const id of ["branch", "verify", "verify-evidence", "android-build", "android-sign", "release"]) {
+    const block = blockOf(source, id, 2);
+    assert.match(block, /needs\.preflight\.outputs\.attempt == format\('\{0\}', github\.run_attempt\)/, `${id} keeps its exact attempt guard`);
+    assert.doesNotMatch(block, /fromJSON\(needs\.preflight\.outputs\.attempt\)/, `${id} never accepts an earlier attempt's plan`);
+  }
+  assert.deepEqual((jobPermissions(backport) ?? "").trim().split(/\n\s*/), ["contents: write", "pull-requests: write"]);
+  assert.doesNotMatch(jobs.filter((id) => id !== "backport").map((id) => jobPermissions(blockOf(source, id, 2)) ?? "").join("\n"), /pull-requests: write/);
+  assert.match(backport, /ref: \$\{\{ github\.sha \}\}/);
+  assert.match(backport, /persist-credentials: false/);
+  assert.match(backport, /git fetch --no-tags origin \+refs\/heads\/main:refs\/remotes\/origin\/main/);
+  assert.match(backport, /run: node scripts\/release\/backport-pr\.cjs/);
+  assert.match(backport, /RELEASE_BRANCH_PLAN: \$\{\{ needs\.preflight\.outputs\.plan \}\}/);
+  assert.doesNotMatch(backport, /npm ci|secrets\.|always\(\)|cancelled\(\)/, "no diagnostics or writes on an unsuccessful producer run");
   for (const line of source.match(/^\s*GITHUB_TOKEN: .+$/gm) ?? []) {
     assert.equal(line.trim(), "GITHUB_TOKEN: ${{ github.token }}", "the token is always the run's own scoped GITHUB_TOKEN");
   }
@@ -1224,6 +1260,64 @@ test("release.yml reuses the exact complete CI for its folded target and gates e
     .filter((name) => /uses: \.\/\.github\/workflows\/ci\.yml/.test(withoutComments(readText(join(workflowsDir, name)))));
   assert.deepEqual(callers, ["release.yml"], "only the trusted release workflow reuses CI");
   assert.equal((source.match(/uses: \.\/\.github\/workflows\/ci\.yml/g) ?? []).length, 1, "CI is reused exactly once per release run");
+});
+
+test("release runs with no pending fragments end after the read-only eligibility stage; trusted main only", () => {
+  const source = withoutComments(readReleaseWorkflow());
+  const conditionOf = (id: string) => {
+    const block = blockOf(source, id, 2);
+    const folded = block.match(/^    if: >-\n((?:      .*\n)+)/m)?.[1];
+    return flattened(folded ?? block.match(/^    if: (.+)$/m)?.[1] ?? "");
+  };
+  type Run = { event: EventContext["eventName"]; ref?: string; refType?: string; repository?: string; pending?: string;
+    results?: Record<string, string> };
+  const runs = (id: string, run: Run): boolean => {
+    const needed = jobNeeds(blockOf(source, id, 2));
+    const result = (job: string) => run.results?.[job] ?? "success";
+    const expression = conditionOf(id);
+    assert.notEqual(expression, "", `${id} carries an explicit condition`);
+    const lookup = (path: string): ExpressionValue => {
+      if (path === "github.repository") return run.repository ?? "rfairburn/pi-review-gate";
+      if (path === "github.ref") return run.ref ?? "refs/heads/main";
+      if (path === "github.ref_type") return run.refType ?? "branch";
+      if (path === "github.event_name") return run.event;
+      if (path === "needs.eligibility.outputs.pending") {
+        assert.ok(needed.includes("eligibility"), `${id} reads eligibility without needing it`);
+        return run.pending ?? "";
+      }
+      throw new Error(`unexpected release condition path ${path} in ${id}`);
+    };
+    const statusFunctions = { success: () => needed.every((job) => result(job) === "success") };
+    const value = expressionTruthy(evaluateExpression(expression, { eventName: run.event, sha: "a".repeat(40) }, { lookup, statusFunctions }));
+    assert.ok(!/\b(always|cancelled|failure)\(\)/.test(expression), `${id} relies on GitHub's implicit success()`);
+    return statusFunctions.success() && value;
+  };
+  for (const event of ["schedule", "workflow_dispatch"] as const) {
+    assert.equal(runs("eligibility", { event }), true, `a ${event} run on trusted main checks eligibility`);
+    assert.equal(runs("inventory", { event, pending: "false" }), false, "no pending fragments: no write-grant inventory");
+    assert.equal(runs("inventory", { event, pending: "" }), false, "a missing eligibility output never allocates the write grant");
+    assert.equal(runs("inventory", { event, pending: "true" }), true);
+    assert.equal(runs("inventory", { event, pending: "true", results: { eligibility: "failure" } }), false,
+      "an invalid pending fragment tree fails eligibility instead of reading as empty");
+    assert.equal(runs("preflight", { event, pending: "false", results: { inventory: "skipped" } }), false,
+      "no pending fragments: no preflight, branch, release CI, tag, or release");
+    assert.equal(runs("preflight", { event, pending: "true", results: { inventory: "skipped" } }), false,
+      "pending fragments never proceed without the authoritative inventory");
+    assert.equal(runs("preflight", { event, pending: "true", results: { inventory: "failure" } }), false);
+    assert.equal(runs("preflight", { event, pending: "true" }), true);
+  }
+  for (const id of ["eligibility", "inventory", "preflight"]) {
+    for (const bad of [{ event: "push" as const }, { event: "pull_request" as const }, { event: "schedule" as const, ref: "refs/heads/topic" },
+      { event: "schedule" as const, refType: "tag" }, { event: "workflow_dispatch" as const, repository: "fork/pi-review-gate" }]) {
+      assert.equal(runs(id, { ...bad, pending: "true" }), false, `${id} refuses ${JSON.stringify(bad)}`);
+    }
+  }
+  // Every downstream job is reachable only through the preflight plan.
+  for (const id of ["branch", "verify", "verify-evidence", "android-build", "android-sign", "release", "backport"]) {
+    const needs = jobNeeds(blockOf(source, id, 2));
+    assert.ok(needs.includes("preflight") || needs.includes("branch"), `${id} depends on the gated preflight`);
+    assert.doesNotMatch(conditionOf(id), /\b(always|cancelled|failure)\(\)/, `${id} is skipped when preflight is skipped`);
+  }
 });
 
 // --- Native Windows session-host alpha matrix caller (issue #211) ----------

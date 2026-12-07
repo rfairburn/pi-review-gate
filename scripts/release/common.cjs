@@ -338,6 +338,9 @@ const RELEASE_TRANSPORT_OPERATIONS = Object.freeze({
   // Read-only lookups of the exact release-branch path.
   getBranchRef: "get-branch-ref",
   getWorkflowRunAttempt: "get-workflow-run-attempt",
+  // Post-publication changelog backport pull request.
+  listBranchPullRequests: "list-branch-pull-requests",
+  createPullRequest: "create-pull-request",
 });
 const RELEASE_TRANSPORT_BOUNDARIES = Object.freeze({
   request: "request",
@@ -761,6 +764,25 @@ function createApi({ fetchImpl, token, repository, exactTagRefs = false }) {
         throw new ReleaseError(`GitHub API get workflow run attempt failed: status ${result.status}`);
       }
       return result.json;
+    },
+    // Every pull request (any state, any base) whose head is this
+    // repository's `branch`: one bounded page; a full page may be truncated
+    // and fails closed, as does any non-200 or non-array answer.
+    async listBranchPullRequests(branch, { perPage = 100 } = {}) {
+      const query = new URLSearchParams({ state: "all", head: `${repository.split("/")[0]}:${branch}`, per_page: String(perPage), page: "1" });
+      const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.listBranchPullRequests, "GET", `/pulls?${query}`);
+      if (result.status !== 200 || !Array.isArray(result.json)) {
+        throw new ReleaseError(`GitHub API list pull requests for ${branch} failed: status ${result.status}`);
+      }
+      if (result.json.length >= perPage) {
+        throw new ReleaseError(`GitHub API pull request listing for ${branch} may be truncated; failing closed`);
+      }
+      return result.json;
+    },
+    // POST /pulls; the raw result is returned so the caller decides how an
+    // unexpected status is handled (never retried here).
+    async createPullRequest(body) {
+      return jsonRequest(RELEASE_TRANSPORT_OPERATIONS.createPullRequest, "POST", "/pulls", body);
     },
     async deleteAsset(assetId, name) {
       const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.deleteAsset, "DELETE", `/releases/assets/${assetId}`);

@@ -8,7 +8,10 @@ const { branchProvenanceProblems, branchReleaseBody, expectedAssetNames, renderB
 
 const MAX_MANIFEST = 64 * 1024;
 
-async function verifyPublishedFold({ api, repoRoot, release, target, n, fragments = require("./fragments.cjs") }) {
+// `expectedRun` (optional) binds the verified provenance to one exact release
+// run attempt: { runId, attempt, branch, mainCiRunId, mainCiAttempt }. Callers
+// that omit it keep the historical behavior.
+async function verifyPublishedFold({ api, repoRoot, release, target, n, fragments = require("./fragments.cjs"), expectedRun }) {
   const tag = `b${n}`;
   const version = `${BASE_VERSION}-dev.${n}`;
   const fail = () => { throw new ReleaseError(`cannot verify immutable published fold provenance for ${tag}`); };
@@ -42,6 +45,9 @@ async function verifyPublishedFold({ api, repoRoot, release, target, n, fragment
   if (manifest?.package?.name !== "pi-review-gate" || !producer || !mainCI) fail();
   const decimalId = (value) => typeof value === "string" && /^[1-9][0-9]{0,15}$/.test(value) && Number.isSafeInteger(Number(value));
   if (![producer.id, producer.attempt, mainCI.id, mainCI.attempt].every(decimalId)) fail();
+  if (expectedRun !== undefined && (producer.id !== expectedRun.runId || producer.attempt !== expectedRun.attempt
+    || mainCI.id !== expectedRun.mainCiRunId || mainCI.attempt !== expectedRun.mainCiAttempt
+    || releaseBranchName(n, producer.id, producer.attempt) !== expectedRun.branch)) fail();
   const eligibility = { mode: "branch", base, target, tree, n, tag, version, notesSha256, changelogSha256: sha256Buffer(changelog),
     branch: releaseBranchName(n, producer.id, producer.attempt), runId: producer.id, attempt: producer.attempt,
     mainCiRunId: mainCI.id, mainCiAttempt: mainCI.attempt };

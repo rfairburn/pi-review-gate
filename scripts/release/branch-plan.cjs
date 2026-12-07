@@ -6,12 +6,13 @@ const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
 const { setTimeout: delay } = require("node:timers/promises");
 const { API_VERSION, BASELINE_SHA, HEX40, REPOSITORY, RELEASE_BRANCH_PLAN_SCHEMA, RELEASE_BRANCH_WORKFLOW_REF, RELEASE_INVENTORY_BOUNDS,
-  ReleaseError, assertReleaseEventContext, createApi, git, releaseBranchName } = require("./common.cjs");
+  ReleaseError, assertReleaseEventContext, createApi, git, isHexSha, releaseBranchName } = require("./common.cjs");
 const { assertTargetOnMainFirstParent, firstParentDistance } = require("./numbering.cjs");
 const { MAIN_CI_WORKFLOW_PATH } = require("./packaging.cjs");
 const { readCommitChangelog } = require("./eligibility.cjs");
 const { renderBranchReleaseNotes } = require("./publish.cjs");
 const { verifyPublishedFold } = require("./published-fold.cjs");
+const { BOT_IDENTITY } = require("./backport-pr.cjs");
 
 const TAG = /^b([1-9][0-9]*)$/;
 const CI_JOBS = [
@@ -112,9 +113,84 @@ function inventoryNumbers({ inventory, releases }) {
   return inventory.map(({ tag_name: tag }) => tagNumber(tag)).filter((n) => n !== null);
 }
 
-async function reconcile({ api, repoRoot, base, legacyTag, fragments, inventory, baseline = BASELINE_SHA, verifyPublication = verifyPublishedFold }) {
-  const floor = tagNumber(legacyTag);
-  requireCondition(floor !== null, "NUMBERED_RELEASE_LEGACY_TAG must name the approved final legacy numbered prerelease");
+// The fetched tag ref itself, unpeeled: a lightweight tag names its commit
+// directly. An annotated or missing tag returns null (never peeled).
+function lightweightTagCommit(repoRoot, tag) {
+  try {
+    const sha = git(["rev-parse", "--verify", "-q", `refs/tags/${tag}`], { repoRoot });
+    return HEX40.test(sha) && git(["cat-file", "-t", sha], { repoRoot }) === "commit" ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+// An earlier publication counts as legacy only with consistent evidence: its
+// recorded target is exactly its fetched lightweight tag, that commit is on
+// the frozen main first-parent history, and it sits at the legacy number.
+function assertEarlierLegacy({ repoRoot, chain, baseline, release, n, newest }) {
+  const tag = release.tag_name;
+  const commit = lightweightTagCommit(repoRoot, tag);
+  requireCondition(commit !== null && release.target_commitish === commit,
+    `cannot prove the exact lightweight tag and recorded source of earlier published ${tag}; failing closed`);
+  requireCondition(chain.has(commit),
+    `legacy publication ${newest} is newer than release-branch publication ${tag}; reconcile before continuing`);
+  requireCondition(firstParentDistance({ repoRoot, target: commit, baseline }).n === n,
+    `earlier published ${tag} does not match legacy first-parent numbering; reconcile before continuing`);
+}
+
+// The published fold's backport has landed only when its one canonical bot
+// pull request (backport/b<N>, same repository, into main) is merged and its
+// squash commit is on the frozen main first-parent history, with exactly one
+// parent at or after the release's own parent. That commit's tree must be the
+// exact backport of its parent: what actually landed, not what present-day
+// main looks like, so a later fragment reusing a consumed path neither hides
+// nor fakes a landing. Anything else blocks before the fold or the CI wait.
+async function assertMergedBackport({ api, repoRoot, base, fragments, tag, target, n, source }) {
+  const branch = `backport/b${n}`;
+  const blocked = (reason) => new ReleaseError(`Blocked before CI: published ${tag} (${target}) has no validated changelog backport `
+    + `on frozen main ${base}. Merge its backport first (${String(reason).slice(0, 300)}).`);
+  const listed = await api.listBranchPullRequests(branch);
+  if (!Array.isArray(listed) || listed.length !== 1) {
+    throw blocked(`${Array.isArray(listed) ? listed.length : "no"} pull requests for ${branch} instead of its one bot pull request`);
+  }
+  const number = listed[0]?.number;
+  const pr = Number.isSafeInteger(number) && number > 0 ? await api.getPullRequest(number) : null;
+  const problems = [];
+  if (pr?.number !== number || pr?.html_url !== `https://github.com/${REPOSITORY}/pull/${number}`) problems.push("identity");
+  if (pr?.user?.login !== BOT_IDENTITY.login || pr.user.id !== BOT_IDENTITY.id || pr.user.type !== BOT_IDENTITY.type) problems.push("author");
+  if (pr?.head?.ref !== branch || pr.head.repo?.full_name !== REPOSITORY || !isHexSha(pr.head.sha)) problems.push("head");
+  if (pr?.base?.ref !== "main" || pr.base.repo?.full_name !== REPOSITORY) problems.push("base");
+  if (pr?.merged !== true || pr.state !== "closed") problems.push("not merged");
+  if (!isHexSha(pr?.merge_commit_sha)) problems.push("merge commit");
+  if (problems.length > 0) throw blocked(`${branch} pull request ${Number.isSafeInteger(number) ? `#${number} ` : ""}is not the merged bot backport into main: ${problems.join(", ")}`);
+  const merge = pr.merge_commit_sha;
+  const chain = git(["rev-list", "--first-parent", base], { repoRoot }).split("\n");
+  const at = chain.indexOf(merge);
+  const parents = at === -1 ? [] : git(["rev-list", "--parents", "-n", "1", merge], { repoRoot }).split(" ").slice(1);
+  const parentAt = chain.indexOf(source);
+  if (at === -1 || parents.length !== 1 || parents[0] !== chain[at + 1] || parentAt === -1 || parentAt < at + 1) {
+    throw blocked(`merge commit ${merge} of #${number} is not a single-parent commit on the frozen main first-parent history after ${source}`);
+  }
+  try {
+    fragments.validateBackportTree({ repoRoot, target, n, base: parents[0], tree: git(["rev-parse", `${merge}^{tree}`], { repoRoot }) });
+  } catch (error) {
+    if (error instanceof ReleaseError) throw blocked(`merge commit ${merge} of #${number}: ${error.message}`);
+    throw error;
+  }
+}
+
+// There is no activation setting or configured cutoff: the authoritative
+// listing and Git history decide what the last publication was. The newest
+// published numbered release (by number) is the only candidate; an older
+// record is never used as a fallback when the newest cannot be proven.
+//   - Legacy: its exact lightweight target is on the frozen main first-parent
+//     history at the legacy first-parent number, no earlier numbered release
+//     was a release-branch publication, and main's CHANGELOG.md is still
+//     byte-identical to it (no unshipped legacy notes are folded or lost).
+//   - Release-branch: off main, it must verify as an immutable published fold
+//     whose parent is on frozen main, with its canonical bot backport pull
+//     request merged there as the exact backport (assertMergedBackport).
+async function reconcile({ api, repoRoot, base, fragments, inventory, baseline = BASELINE_SHA, verifyPublication = verifyPublishedFold }) {
   const releases = await api.listReleases(RELEASE_INVENTORY_BOUNDS);
   requireCondition(Array.isArray(releases) && releases.every((release) => release !== null && typeof release === "object"
     && typeof release.tag_name === "string" && typeof release.draft === "boolean"),
@@ -124,32 +200,30 @@ async function reconcile({ api, repoRoot, base, legacyTag, fragments, inventory,
   const numbered = releases.map((release) => ({ release, n: tagNumber(release.tag_name) })).filter(({ n }) => n !== null);
   const published = numbered.filter(({ release }) => !release.draft).sort((a, b) => b.n - a.n);
   requireCondition(new Set(published.map(({ n }) => n)).size === published.length, "duplicate published numbered releases");
-  const anchor = published.find(({ n }) => n === floor);
-  requireCondition(anchor, `cannot find approved legacy publication ${legacyTag}`);
-  const legacyTarget = await publishedTarget({ api, release: anchor.release, repoRoot });
-  requireCondition(firstParentDistance({ repoRoot, target: legacyTarget, baseline }).n === floor,
-    `${legacyTag} does not match legacy first-parent numbering`);
-  const chain = git(["rev-list", "--first-parent", base], { repoRoot }).split("\n");
-  requireCondition(chain.includes(legacyTarget), "approved legacy release is not on the frozen main first-parent history");
-
+  requireCondition(published.length > 0, "cannot find a published numbered prerelease to continue numbering from; failing closed");
+  const chain = new Set(git(["rev-list", "--first-parent", base], { repoRoot }).split("\n"));
   const last = published[0];
-  if (last.n === floor) {
-    requireCondition(gitBytes(["show", `${legacyTarget}:CHANGELOG.md`], repoRoot)
+  const tag = last.release.tag_name;
+  const target = await publishedTarget({ api, release: last.release, repoRoot });
+
+  if (chain.has(target)) {
+    requireCondition(firstParentDistance({ repoRoot, target, baseline }).n === last.n,
+      `${tag} is on the frozen main history but does not match legacy first-parent numbering; reconcile before continuing`);
+    for (const { release: earlier, n } of published.slice(1)) {
+      assertEarlierLegacy({ repoRoot, chain, baseline, release: earlier, n, newest: tag });
+    }
+    requireCondition(gitBytes(["show", `${target}:CHANGELOG.md`], repoRoot)
       .equals(gitBytes(["show", `${base}:CHANGELOG.md`], repoRoot)),
-    "main has a changelog different from the final legacy release; reconcile unshipped legacy notes before activating");
+    `main has a changelog different from the latest legacy release ${tag}; reconcile unshipped legacy notes before the first release-branch publication`);
   } else {
-    const target = await publishedTarget({ api, release: last.release, repoRoot });
-    const tag = last.release.tag_name;
-    requireCondition(!chain.includes(target), `legacy publication ${tag} is newer than the approved legacy cutoff; reconcile before continuing`);
     const { base: parent } = await verifyPublication({ api, repoRoot, release: last.release, target, n: last.n, fragments });
-    requireCondition(chain.includes(parent), `published ${tag} did not branch from the frozen main history`);
-    requireCondition(fragments.verifyLandedBackport({ repoRoot, target, n: last.n, main: base }),
-      `Blocked before CI: published ${tag} (${target}) has no validated changelog backport on frozen main ${base}. Merge its backport first.`);
+    requireCondition(chain.has(parent), `published ${tag} did not branch from the frozen main history`);
+    await assertMergedBackport({ api, repoRoot, base, fragments, tag, target, n: last.n, source: parent });
   }
 
   // A tag written before a lost response or failed draft is an immutable
   // reservation. Unpublished drafts/tags never consume source fragments.
-  return number(1 + Math.max(floor, ...reserved, ...localNumberedTags(repoRoot)), "next build number");
+  return number(1 + Math.max(last.n, ...reserved, ...localNumberedTags(repoRoot)), "next build number");
 }
 
 async function readActions({ fetchImpl, token }, path) {
@@ -217,16 +291,30 @@ function foldReleaseNotes({ repoRoot, target, n }) {
   }
 }
 
-async function planRelease({ env, repoRoot, fetchImpl = globalThis.fetch, loadFragments = () => require("./fragments.cjs") }) {
+// Isolated read-only stage: the exact trusted main checkout and its validated
+// pending fragment count. No token, remote request, or object write; a run
+// without pending fragments ends here before inventory or any write grant.
+function releaseEligibility({ env, repoRoot, loadFragments = () => require("./fragments.cjs") }) {
+  const { base } = source(env, repoRoot);
+  return { pending: loadFragments().pendingFragmentCount({ repoRoot, base }) > 0 };
+}
+
+// Reconciliation, including the exact landed-backport gate, runs before the
+// fold, the exact-main CI wait, branch creation, and any number reservation:
+// an open, closed-unmerged, missing, or inexact backport pull request leaves
+// frozen main without the exact merged backport and fails the run fast, on
+// schedule and dispatch alike.
+async function planRelease({ env, repoRoot, fetchImpl = globalThis.fetch, loadFragments = () => require("./fragments.cjs"),
+  verifyPublication = verifyPublishedFold }) {
   const context = source(env, repoRoot);
-  if (!env.NUMBERED_RELEASE_LEGACY_TAG) return { outcome: "disabled" };
-  const inventory = releaseInventory(env);
   const fragments = loadFragments();
   const { base, runId, attempt } = context;
+  if (fragments.pendingFragmentCount({ repoRoot, base }) === 0) return { outcome: "no-change" };
+  const inventory = releaseInventory(env);
   assertTargetOnMainFirstParent({ repoRoot, target: base });
   const boundedFetch = (url, init = {}) => fetchImpl(url, { ...init, signal: AbortSignal.timeout(30_000) });
   const api = createApi({ token: env.GITHUB_TOKEN, repository: REPOSITORY, fetchImpl: boundedFetch });
-  const n = await reconcile({ api, repoRoot, base, legacyTag: env.NUMBERED_RELEASE_LEGACY_TAG, fragments, inventory });
+  const n = await reconcile({ api, repoRoot, base, fragments, inventory, verifyPublication });
   requireCondition(n <= 2_100_000_000, "next build number exceeds the Android versionCode limit");
   const fold = fragments.foldRelease({ repoRoot, base, n });
   if (fold === null) return { outcome: "no-change" };
@@ -278,10 +366,13 @@ function pushBranch({ env, repoRoot }) {
 }
 
 async function main(env = process.env, command = process.argv[2], repoRoot = process.cwd()) {
-  if (command === "preflight") {
+  if (command === "eligibility") {
+    const { pending } = releaseEligibility({ env, repoRoot });
+    if (!pending) console.log("No pending changelog fragments; ending before inventory, branch, CI, tag, or release.");
+    fs.appendFileSync(env.GITHUB_OUTPUT, `pending=${pending}\n`);
+  } else if (command === "preflight") {
     const { outcome, plan, notesForm } = await planRelease({ env, repoRoot });
     if (notesForm === "linked") console.log(`Release notes for b${plan.n} exceed the inline release body budget; the release body links to the exact-commit CHANGELOG.md section.`);
-    if (outcome === "disabled") console.log("Numbered releases are not activated: no approved legacy cutoff has been configured.");
     if (outcome === "no-change") console.log("No pending changelog fragments; not reserving a build number.");
     fs.appendFileSync(env.GITHUB_OUTPUT, `outcome=${outcome}\nattempt=${env.GITHUB_RUN_ATTEMPT}\n${plan ? `plan=${JSON.stringify(plan)}\nn=${plan.n}\n` : ""}`);
   } else if (command === "branch") {
@@ -289,10 +380,10 @@ async function main(env = process.env, command = process.argv[2], repoRoot = pro
     fs.appendFileSync(env.GITHUB_OUTPUT, `target=${target}\n`);
   } else if (command === "verify-ci") {
     await exactReleaseCi({ env, repoRoot });
-  } else throw new ReleaseError("expected preflight, branch, or verify-ci");
+  } else throw new ReleaseError("expected eligibility, preflight, branch, or verify-ci");
 }
 
-module.exports = { CI_JOBS, exactMainCi, exactReleaseCi, foldReleaseNotes, planRelease, reconcile, pushBranch };
+module.exports = { CI_JOBS, exactMainCi, exactReleaseCi, foldReleaseNotes, planRelease, reconcile, releaseEligibility, pushBranch };
 if (require.main === module) main().catch((error) => {
   console.error(`Release branch ${process.argv[2] === "branch" ? "creation" : "preflight"} failed closed: ${error instanceof ReleaseError ? error.message : "check GitHub connectivity, git and workflow configuration"}`);
   process.exitCode = 1;

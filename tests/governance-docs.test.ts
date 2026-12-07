@@ -428,7 +428,8 @@ test("PR template requires linked issues and docs/changelog/compatibility declar
   const changelogBlock = /^## Changelog\r?\n([\s\S]*?)\r?\n## /m.exec(pr)?.[1] ?? "";
   assert.ok(changelogBlock !== "", "PR template must keep a Changelog section");
   assert.match(changelogBlock, /Exactly one new changelog fragment added as `changes\/<issue>-<description>\.md`, with a\s+unique name, stating what this PR changed/i);
-  assert.match(changelogBlock, /Or: this is a maintainer-authored changelog backport[\s\S]*?adds no fragment/i);
+  assert.match(changelogBlock, /only exception is the release workflow's generated changelog backport[\s\S]*?adds no fragment/i);
+  assert.match(pr, /bot's backport PR also needs maintainer approval/i);
   assert.ok(
     !/no entry is needed|no notable changes|or state why/i.test(changelogBlock),
     `the changelog checkbox must keep no no-entry opt-out, got ${JSON.stringify(changelogBlock)}`,

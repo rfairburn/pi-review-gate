@@ -22,62 +22,73 @@ Merging a pull request no longer publishes anything.
   (`github.sha`), never a floating `main`. Commits merged after the event wait
   for a later run.
 - **No changes, no number:** if `main` has no pending changelog fragments, the
-  run ends after preflight with "No pending changelog fragments; not reserving
-  a build number". It creates no branch, tag, or release.
+  run ends after its read-only eligibility stage. It lists no releases with a
+  write grant and creates no branch, release CI run, tag, or release.
 
 Pull request merges keep landing while a release runs, and the next run starts
 from the latest `main`. The changelog backport gate below holds back only the
 **next release**, not ordinary merges: that is partial backpressure.
 
-## Activation and the legacy cutoff
+## First automatic publication after the cutover
 
-The release controller ships inactive. Merging it chooses no cutover, changes
-no rulesets or repository settings, and hardcodes no legacy release. While the
-public repository Actions variable `NUMBERED_RELEASE_LEGACY_TAG` is unset,
-every run stops after its read-only context check and prints "Numbered releases
-are not activated: no approved legacy cutoff has been configured."
+There is no cutoff variable or hardcoded legacy release. Pending fragments
+drive every run: the first scheduled or manual run after the
+release controller reaches `main` publishes as soon as `main` has a pending
+fragment and that run passes every existing gate. The change that introduces
+the controller carries its own fragment, so that first run normally publishes.
 
-The operator activates the controller separately, after reconciling the old
-per-merge model:
+Each run first passes through a read-only eligibility stage
+(`contents: read`) on the exact event commit. It validates the
+pending fragment tree with the same rules as the fold, so a malformed,
+ambiguous, or empty `changes/` tree fails the run instead of reading as
+"nothing pending". With no pending fragments, the run ends there, after
+"No pending changelog fragments; ending before inventory, branch, CI, tag, or
+release.": the write-grant inventory, preflight, release branch, release CI,
+tag, and release are all skipped.
 
-1. Settle the old per-merge publishers. A re-run of an old `main` CI run still
-   executes that run's original per-merge producer and can publish a legacy
-   release, so make sure no such run is pending or about to be re-run.
-2. Settle open pull requests that still edit a numbered `CHANGELOG.md` section
-   instead of adding a fragment.
-3. Make sure no notes are left unshipped: `CHANGELOG.md` on `main` must be
-   byte-identical to the `CHANGELOG.md` of the final published legacy release.
-4. Choose, with user approval, the final verified legacy release `bN`. It must
-   be a published, immutable prerelease whose lightweight tag points at a
-   commit on `main`'s first-parent history, and `N` must equal that commit's
-   legacy first-parent number. GitHub immutable releases must therefore
-   already be in effect for the repository: each new release is certified
-   only when GitHub reports it immutable, with a publication time and its
-   exact folded commit as the recorded target, the same check preflight
-   applies to the previous release.
-5. Set `NUMBERED_RELEASE_LEGACY_TAG` to exactly that tag (`bN`).
+With pending fragments, preflight infers the last publication from the
+authoritative release listing and Git (see [Preflight](#preflight)). Until the
+first release-branch publication, the newest published numbered release is
+the newest legacy per-merge release. It is accepted only when it is a
+published, immutable prerelease whose lightweight tag points at a commit on
+the frozen `main` first-parent history at its legacy first-parent number, no
+earlier numbered release was a release-branch publication (each earlier one
+must be a lightweight tag at exactly its recorded target, on that history at
+its legacy number), and `main`'s
+`CHANGELOG.md` is byte-identical to that release's. Anything else, including
+missing or malformed evidence, a legacy publication newer than a
+release-branch publication, or unshipped legacy notes on `main`, blocks
+preflight until reconciled. GitHub immutable releases must therefore already
+be in effect for the repository.
 
-Until the first new release, preflight treats that tag as the pending legacy
-anchor. The anchor must still be the newest published numbered release, and
-`main`'s `CHANGELOG.md` must stay unchanged from the anchor's, so historical
-changelog content is never rewritten before the first fold. A legacy
-publication newer than the cutoff, or any changelog difference, blocks
-preflight until the operator reconciles it.
+Before the controller is merged, the maintainer settles the old per-merge
+model:
 
-**Rollback:** unset `NUMBERED_RELEASE_LEGACY_TAG` to disable new scheduled runs
-and fresh dispatches. GitHub reads repository Actions variables when a run is
-queued. A run already queued or in progress may still publish, even if
-preflight has not started. To stop publication now, cancel those runs, wait
-for them to settle, and reconcile any branch, tag, draft, or release they left.
-Published releases and tags are immutable and are never deleted, retargeted,
-or reused. There is no automatic fallback to per-merge publication: going
-back would need its own reviewed change.
+- Let every old per-merge publication run finish. Do not re-run an old `main`
+  CI run: a re-run executes that run's original per-merge producer, which is
+  still the old code, and can publish a legacy release. No further legacy
+  publication is planned.
+- Settle open pull requests that still edit a numbered `CHANGELOG.md` section
+  instead of adding a fragment.
+- Complete the [signing environment and key setup](#signing-environment-and-key-setup).
+- In **Settings → Actions → General → Workflow permissions**, enable **Allow
+  GitHub Actions to create and approve pull requests** so GitHub lets the
+  release workflow open its backport PR. Leave the default token permissions
+  and branch protections unchanged. The workflow uses creation only; it never
+  approves or merges a PR.
+
+**Stopping publication:** there is no switch to turn the controller off. Cancel
+queued or in-progress release runs, wait for them to settle, and reconcile any
+branch, tag, draft, or release they left; reverting the controller is a
+separate reviewed change. Published releases and tags are immutable
+and are never deleted, retargeted, or reused. There is no automatic fallback
+to per-merge publication.
 
 ## Naming scheme
 
 - **Number `N`:** each release takes one more than the highest number already
-  used, counting the approved legacy cutoff, every numbered release (draft or
-  published), and every `b<N>` tag. A tag, once created, is an immutable
+  used, counting every numbered release (draft or published, legacy or
+  release-branch) and every `b<N>` tag. A tag, once created, is an immutable
   reservation: its number is never reused, even when the tag is orphaned by a
   lost response or a failed draft. Unpublished drafts and orphaned tags never
   consume fragments from `main`. Legacy releases keep their original numbers,
@@ -112,25 +123,30 @@ anything is created. In order, it:
    `workflow_dispatch` event from `release.yml` on `main`, and a checked-out
    `HEAD` equal to the event SHA, which must lie on `main`'s first-parent
    history.
-2. Stops as inactive when `NUMBERED_RELEASE_LEGACY_TAG` is unset (see
-   [Activation and the legacy cutoff](#activation-and-the-legacy-cutoff)).
-3. Reconciles publication. The newest published numbered release must be an
-   immutable, non-draft prerelease whose lightweight tag and recorded target
-   agree. If it is the legacy anchor, the anchor checks above apply. Otherwise
-   it must be a release-branch release whose parent is on the frozen `main`
-   history, and its changelog backport must already have landed on that
-   frozen `main` (see [Changelog backport](#changelog-backport)). A missing,
+2. Re-validates the pending fragments and ends with the no-change outcome,
+   before any remote request, when there are none. The eligibility stage
+   normally skips preflight in that case (see
+   [First automatic publication after the cutover](#first-automatic-publication-after-the-cutover)).
+3. Reconciles publication from the authoritative listing and Git. The newest
+   published numbered release (by number) must be an immutable, non-draft
+   prerelease whose lightweight tag and recorded target agree; an older record
+   is never a fallback. If its target is on the frozen `main` first-parent
+   history, it is a legacy release and the legacy checks above apply.
+   Otherwise it must verify as a published release-branch fold whose parent is
+   on the frozen `main` history. Preflight checks that the bot's exact
+   `backport/bN` PR was squash-merged into that history, and validates the
+   squash commit against its own parent. A fragment added after that merge
+   doesn't affect the verdict, even if it reuses a filename. A missing,
    still-open, or closed-unmerged backport blocks the run with:
 
    ```text
    Blocked before CI: published bN (RELEASE_SHA) has no validated changelog backport on frozen main MAIN_SHA. Merge its backport first.
    ```
 
-   The message names the prior tag and its exact commit, so the operator can
-   build the backport from git objects even after workflow artifacts expire.
+   The message names the prior tag and its exact commit so the maintainer can
+   identify the blocked backport.
 4. Folds pending fragments deterministically (see
-   [Release branch and verification](#release-branch-and-verification)). No
-   fragments means the no-change outcome: no number is allocated.
+   [Release branch and verification](#release-branch-and-verification)).
 5. Waits, for a bounded time, for the one `main` push CI run of the exact
    frozen SHA. That run must have succeeded with all nine verification jobs
    from its latest attempt, and it must be unchanged when re-read. Without a
@@ -150,15 +166,14 @@ publisher alone reserves `b<N>` by creating it.
   those fragment files. Folding the same base and number always produces the
   same commit, and the branch job re-folds and refuses any difference from the
   plan.
-- **Branch push:** the only job allowed to write branches (`contents: write`)
-  pushes the folded commit to its new release branch, create-only, without
+- **Branch push:** the release branch job (`contents: write`) pushes the
+  folded commit to its new release branch, create-only, without
   following tags. The token stays out of URLs, arguments, persistent
   credential helpers, and logs.
 - **Independent verification:** the release workflow then calls the CI
   workflow on the exact folded commit, so all nine verification jobs run again
   from an exact checkout of that commit. They do not reuse PR or `main` results.
-  Every later job checks out that same commit and asserts `HEAD` before doing
-  anything.
+  The build, signing, and publishing jobs bind their work to that same commit.
 - **Verification evidence gate:** a read-only job then confirms that all nine
   verification jobs of the **current** release run attempt completed
   successfully for the exact folded commit. The Android build, signing, and
@@ -166,12 +181,14 @@ publisher alone reserves `b<N>` by creating it.
   or a skipped job never count.
 - **Least privilege:** jobs get only the `GITHUB_TOKEN` scopes they need:
   an isolated inventory job needs Contents write to see draft releases, even
-  though it only makes bounded GET requests and runs no checked-out code.
+  though it only makes bounded GET requests and runs no checked-out code. It
+  runs only after the read-only eligibility stage reports pending fragments.
   The inventory passes only public tags and the highest numbered draft; it
   does not pass other unpublished names into logs. A numbered draft reserves
   its number even if it has no Git tag. Preflight reads contents and Actions
-  and rejects missing or stale inventory; only the
-  branch and publisher jobs make writes. PR permissions do not change.
+  and rejects missing or stale inventory. The branch and publisher jobs can
+  write contents; only the post-publication backport job also gets
+  `pull-requests: write`. The PR CI token stays read-only.
   There is no custom PAT, GitHub App, or `workflow_run` privilege chain.
 - **Failure preserves fragments:** the fold exists only on the release branch.
   A failed or abandoned release changes nothing on `main`. Its fragments stay
@@ -294,7 +311,8 @@ one-time environment setup below is complete.
 
 ### Signing environment and key setup
 
-Complete this setup **before activating releases**. Referencing an
+Complete this setup **before the release controller is merged**, because the
+first run after the merge can publish. Referencing an
 absent GitHub environment may create an unprotected one: create and configure
 `android-release` in repository Settings → Environments separately from the
 release workflow, and restrict its deployment branches to **main only**. Keep it
@@ -414,90 +432,37 @@ inline notes unchanged.
 
 ## Changelog backport
 
-The fold exists only on the release branch. After `bN` publishes, `main` still
-holds the fragments the fold consumed and lacks the new section. A changelog
-backport pull request brings `main` up to date. Until it merges, preflight
-blocks the next release (a missing, open, or closed-unmerged backport all
-block), while ordinary merges continue.
+After `bN` publishes, a final release job verifies the immutable release,
+exact tag, and provenance again. It checks the merge of that release commit
+into a freshly fetched `main`, then opens a `github-actions[bot]` pull request
+from `backport/bN` at the immutable release commit. The PR adds the exact
+released changelog section and deletes only the fragments that shipped in
+`bN`. Fragments merged during or after the release remain pending. The job
+does not overwrite an existing branch.
 
-The backport is generated and checked by trusted code from `main`, never by
-code from the pull request. `RELEASE_SHA` is the commit `bN` points at, and
-`MAIN_SHA` is the current `main` commit the backport starts from. Every input
-comes from git objects (the tag, its parent, and `main`), not from workflow
-artifacts, so the procedure still works after artifacts expire. The
-preflight error message names both the tag and `RELEASE_SHA`.
+Ordinary PRs cannot edit `CHANGELOG.md` or delete existing fragments. For the
+bot's backport, PR CI checks the author and branch, verifies the published
+release and provenance, and compares the entire tested merge tree with the
+expected backport. An extra file change, a different released section, or a
+changed consumed fragment blocks the PR.
 
-1. Fetch `main` and tags. In a clean checkout of `main` at `MAIN_SHA`, create
-   the backport branch following the usual issue-first branch convention.
-   Optionally review the fold itself with `git diff RELEASE_SHA^1 RELEASE_SHA`.
-2. Generate the patch with `main`'s code and apply it on that clean branch,
-   either by redirecting the output to a file and applying it, or through a
-   pipe:
+GitHub requires a maintainer to select **Approve workflows to run** to start
+CI for a PR opened with `GITHUB_TOKEN`. That is separate from approving the
+PR itself. The maintainer reviews and approves the exact head and may
+squash-merge after required checks pass and threads are resolved. The release
+workflow never approves, merges, or bypasses protections.
 
-   ```sh
-   node scripts/release/fragments.cjs backport-patch N RELEASE_SHA MAIN_SHA | git apply --index
-   ```
-
-   The patch adds the `## [0.1.0-dev.N]` section exactly as released and
-   removes exactly the fragment files that release consumed. Fragments added
-   to `main` after the release's base stay untouched.
-3. Commit, push, and open the backport pull request. It adds no fragment of
-   its own.
-4. Fetch the pull request head, then, from a checkout of trusted `main`'s code
-   (not the pull request head), validate it:
-
-   ```sh
-   GITHUB_TOKEN="$(gh auth token --hostname github.com)" \
-     node scripts/release/fragments.cjs verify-backport N RELEASE_SHA MAIN_SHA PR_HEAD
-   ```
-
-`verify-backport` compares the entire Git tree and makes read-only GitHub
-queries. It requires current `main`, exactly one open PR at `PR_HEAD`, a
-maintainer author on a same-repository branch, and a published immutable `bN`
-whose tag, provenance asset, and notes match the release fold. The token is
-scoped to that command; do not paste it into the shell or logs. Normal pull
-request CI separately checks the release identity and the tested merge tree.
-Neither the pull request's code nor its CI is the trust root on its own.
-
-The maintainer authors the backport and normally squash-merges it after all
-pull request checks pass. Two separate questions apply, and neither answers the
-other:
-
-- **Is the backport valid?** `verify-backport` must pass for the pull
-  request's current head, against the `main` it will merge into, and all pull
-  request checks must pass. This requirement has no exception. If validation
-  fails or is inconclusive, or a consumed fragment's path changed on `main`
-  after `MAIN_SHA`, the backport is blocked. Regenerate it against the current
-  `main` and validate again. Independent review never substitutes for a valid
-  backport or passing CI, and nobody may waive the check or hand-edit around
-  it.
-- **Does it need a fresh independent review?** Only an exact, verified,
-  mechanical backport is exempt. Its diff contains nothing but the released
-  section and the consumed fragment removals, and the maintainer has
-  confirmed against GitHub that:
-  - the pull request is maintainer-authored from this repository;
-  - its base is `main`, and its current head is exactly `PR_HEAD`;
-  - `bN` is a published, immutable prerelease whose lightweight tag still
-    points at `RELEASE_SHA`.
-
-  If any of these cannot be confirmed, the review exception is lost. The
-  backport then needs an ordinary independent review in addition to passing
-  validation and CI, never instead of them.
-
-The exception relaxes neither merge authorization nor any safety check, and
-the validator grants no authority to merge automatically.
-
-**Merge-boundary races:** if `main` advances while the backport is open,
-fragments added by other pull requests are preserved, because the backport
-removes only its consumed paths. Any other change at the boundary follows the
-validity rule above: block, regenerate, and validate again.
+Until the exact backport is on `main`, the next scheduled or manual release
+fails in preflight, before waiting for exact `main` CI, creating a release
+branch, or reserving a number. An open, missing, or closed-unmerged backport
+doesn't satisfy the gate. Ordinary merges and their CI continue.
 
 ## Costs and limits
 
-- A run with no pending fragments, or an inactive controller, costs only the
-  read-only preflight. A releasing run adds a bounded wait for the exact `main`
+- A run with no pending fragments stops after the read-only eligibility
+  stage. A releasing run adds a bounded wait for the exact `main`
   CI run, the branch job, a full nine-job verification of the folded commit,
-  the isolated Android build and protected signing, and the single publisher,
+  the isolated Android build and protected signing, publication, and the backport PR job,
   all on standard public runners.
 - `main` push CI still runs the full verification for every exact SHA in its
   own per-SHA concurrency group and never publishes.
@@ -532,10 +497,13 @@ SHA than the one a run verified.
   that release's later backport, so the re-run blocks in preflight. Verify the
   publication, land its backport, and use a fresh dispatch for the next
   release.
-- **Partial re-runs are invalid.** "Re-run failed jobs" or a single-job re-run
-  would reuse an earlier attempt's plan and artifacts. Downstream jobs require
-  the current attempt's preflight plan and skip otherwise, and artifacts from
-  another attempt are never accepted.
+- **Only PR creation can be retried separately.** If publication succeeded
+  and opening the PR failed, fix the cause and re-run only **Open the exact
+  published changelog backport PR** in the original workflow run. The job
+  verifies that run's original immutable publication and reuses the exact
+  branch if it already exists. It does not rebuild, sign, publish, or merge.
+  Publishing, signing, and artifact jobs still require the current attempt's
+  plan and artifacts; partial re-runs of those jobs are not supported.
 - **Failure preserves `main`.** A failed run leaves `main` and its fragments
   untouched. A tag, once created, is never deleted, retargeted, or reused, even
   when no release is published for it.
@@ -543,9 +511,12 @@ SHA than the one a run verified.
   release, reconcile what the blocked run left behind (its tag, draft, and
   branch), then dispatch a fresh run, which starts from a `main` that already
   contains the workflow change. There is no fallback publication path.
-- **Missing backport.** When preflight reports a missing backport, follow
-  [Changelog backport](#changelog-backport) with the tag and SHA from the
-  error message, then dispatch again or wait for the next schedule.
+- **Unmerged or missing backport.** Use the tag and SHA from the preflight
+  error to locate the PR and its release run. If the PR is missing, inspect
+  the failed post-publication job and verify the repository allows Actions
+  to create PRs. Retry only the PR job as described above. Do not rerun the
+  publisher or hand-edit the released section. The next release stays blocked
+  until the exact backport lands.
 
 ### Transport failure attribution
 
@@ -620,7 +591,7 @@ policy to fill the gap.
 
 ## Legacy per-merge releases
 
-Releases up to and including the approved cutoff came from the earlier
+Releases before the first release-branch publication came from the earlier
 per-merge producer. CI invoked it after a verified `push` to `main`, and it
 published the exact `merge_commit_sha` of a merged pull request. Each was
 numbered by its first-parent distance from the baseline commit and tagged at
@@ -641,6 +612,8 @@ that commit on `main`. That history is kept unchanged:
   rejected, never downgraded by missing APKs or an edited release body.
 - A re-run of an old `main` CI run still executes that run's immutable
   per-merge producer. It may verify an already-published release read-only,
-  but a green re-run does not mean its write path repaired anything. A legacy
-  publication beyond the approved cutoff blocks preflight until reconciled,
-  which is why activation settles those runs first.
+  but a green re-run does not mean its write path repaired anything, and it
+  can still publish a legacy release. Do not re-run old runs. A legacy
+  publication newer than a release-branch publication blocks preflight until
+  reconciled, which is why the old runs are settled before the controller is
+  merged.

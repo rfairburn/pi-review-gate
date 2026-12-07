@@ -868,16 +868,46 @@
       "reason": "Portable synthetic fixtures check Windows daemon rendezvous schema, exact seed and slot binding, and the inherited reader's credential-free projection.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
-    "tests/session-host-native-claude-attach-route-windows-relay-windows-native.test.ts": {
+    "tests/session-host-native-claude-attach-route-windows-relay-mcp-windows-native.test.ts": {
       "triage": "a",
-      "reason": "Native observer, review, and MCP relay entrypoints use marked routes under real Windows NTFS and named-pipe fixtures. No provider account is used.",
+      "reason": "The MCP relay reads protected routes and authenticates over a real Windows named pipe.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing"
+      ]
+    },
+    "tests/session-host-native-claude-attach-route-windows-relay-native-teardown-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Real Windows named pipes verify the relay fixture joins open and pending connections at teardown.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "native relay case teardown joins an open broker connection before it completes",
+        "a canceled native relay case refuses new work and closes a broker whose listen was pending"
+      ]
+    },
+    "tests/session-host-native-claude-attach-route-windows-relay-observer-refusal-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "The compiled observer refuses unusable routes against real Windows NTFS and local named-pipe fixtures.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back"
+      ]
+    },
+    "tests/session-host-native-claude-attach-route-windows-relay-observer-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "The compiled observer authenticates from current protected routes under real Windows NTFS and named-pipe fixtures.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
       "nativeCases": [
         "real Windows observer CLI: a cold argv-marked run authenticates from the current route only, and a rearmed route moves it",
-        "real Windows observer CLI: missing, invalid, conflicted, or stale-only routes send nothing and never fall back",
-        "real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential",
-        "real Windows MCP relay: the production reader authenticates the hello from the current route, and a missing route dials nothing",
         "real Windows observer CLI: a protected route beneath a Modify-granting operator parent authenticates within the deadline"
+      ]
+    },
+    "tests/session-host-native-claude-attach-route-windows-relay-review-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "The compiled review relay uses the protected review credential against real Windows NTFS and local named-pipe fixtures.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows review CLI: an argv-marked Stop authenticates from the current route's review credential"
       ]
     },
     "tests/session-host-native-claude-attach-route-windows-relay.test.ts": {
@@ -885,30 +915,67 @@
       "reason": "Portable injected relay tests verify Windows-marked admission, shared deadline, no inline fallback, and caller cancellation without live providers.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
-    "tests/session-host-native-claude-attach-routing-store-windows-native.test.ts": {
+    "tests/session-host-native-claude-attach-routing-store-dacl-fences-windows-native.test.ts": {
       "triage": "a",
-      "reason": "Native NTFS route-store fixtures exercise the real Windows permission policy, exact private storage, and fail-closed writes without a live provider. A missing verified fixture parent fails instead of skipping.",
-      "invocations": [
-        {
-          "job": "session-host-alpha.yml#windows-acceptance",
-          "filter": "full"
-        }
-      ],
+      "reason": "Native NTFS route-store shard: final-name, store-directory, and post-publication DACL, representation, and junction fences fail closed under the real Windows permission policy without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows: a seed whose final name loses its private DACL is never returned and never repaired",
+        "real Windows: a store directory loosened across its private proof stops the publication at that fence",
+        "real Windows: DACL, representation, and junction changes after publication fail closed without writes"
+      ]
+    },
+    "tests/session-host-native-claude-attach-routing-store-daemon-inbox-exact-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store shard: an exact daemon inbox candidate in real private Windows storage survives restart and same-UUID rearm and is withheld after a UUID change, without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows: an exact daemon inbox candidate is restart-readable, kept across a same-UUID rearm, and withheld after a UUID change"
+      ]
+    },
+    "tests/session-host-native-claude-attach-routing-store-daemon-inbox-preserving-rearm-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store shard: a preserving rearm takes the daemon inbox candidate only from the exact protected route it replaces under the real Windows permission policy, without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows: a preserving rearm takes the candidate only from the exact protected route it replaces"
+      ]
+    },
+    "tests/session-host-native-claude-attach-routing-store-daemon-inbox-refusals-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store shard: malformed, POSIX-shaped, foreign, tampered, or unprotected daemon inbox candidates refuse without writes under the real Windows permission policy, without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows: malformed, POSIX-shaped, foreign, tampered, or unprotected daemon inbox candidates refuse without writes"
+      ]
+    },
+    "tests/session-host-native-claude-attach-routing-store-opt-in-round-trip-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store shard: explicit Windows opt-in, unavailable pre-spawn rollback, and the publish, reload, and rearm round trip in exact private storage under the real Windows permission policy, without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
       "nativeCases": [
         "real Windows: production opt-in stays off and the store refuses without an explicit policy",
         "real Windows: pre-spawn rollback is unavailable and leaves protected records untouched",
-        "real Windows: a separately protected state root publishes, reloads, and rearms seed and route",
-        "real Windows: a replacement private state root is refused even when the original store directory keeps its identity",
-        "real Windows: a seed whose final name loses its private DACL is never returned and never repaired",
-        "real Windows: a protected state root beneath an operator Modify parent works, while an unprotected state root, a junction, or a non-canonical spelling is refused",
-        "real Windows: a store directory loosened across its private proof stops the publication at that fence",
+        "real Windows: a separately protected state root publishes, reloads, and rearms seed and route"
+      ]
+    },
+    "tests/session-host-native-claude-attach-routing-store-staging-binding-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store shard: artifact DACL identity binding, cross-seed and forged-seed refusal, and staging protection fail closed without writes or leftover secrets under the real Windows permission policy, without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
         "real Windows: an artifact DACL operation named with another object's identity refuses and mutates nothing",
-        "real Windows: DACL, representation, and junction changes after publication fail closed without writes",
         "real Windows: cross-seed mismatch, a forged seed, and a Windows inbox are refused without byte writes",
-        "real Windows: a refused staging protection or a replaced staging entry never commits and leaves no secret",
-        "real Windows: an exact daemon inbox candidate is restart-readable, kept across a same-UUID rearm, and withheld after a UUID change",
-        "real Windows: a preserving rearm takes the candidate only from the exact protected route it replaces",
-        "real Windows: malformed, POSIX-shaped, foreign, tampered, or unprotected daemon inbox candidates refuse without writes"
+        "real Windows: a refused staging protection or a replaced staging entry never commits and leaves no secret"
+      ]
+    },
+    "tests/session-host-native-claude-attach-routing-store-state-root-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Native NTFS route-store shard: replacement, unprotected, junction, and non-canonical state roots are refused while a protected state root beneath an operator Modify parent works under the real Windows permission policy, without a live provider. A missing verified fixture parent fails instead of skipping.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows: a replacement private state root is refused even when the original store directory keeps its identity",
+        "real Windows: a protected state root beneath an operator Modify parent works, while an unprotected state root, a junction, or a non-canonical spelling is refused"
       ]
     },
     "tests/session-host-native-claude-continuation.test.ts": {

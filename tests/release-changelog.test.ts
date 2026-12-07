@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { loadReleaseModule } from "./helpers/release-scripts";
 import type { ChangelogModule, Eligibility, PublishModule } from "./helpers/release-scripts";
@@ -407,4 +408,89 @@ test("parseProvenanceFromBody returns the last parseable JSON fence (notes fence
   assert.deepEqual(publish.parseProvenanceFromBody(broken), provenance);
   // No parseable fence at all.
   assert.equal(publish.parseProvenanceFromBody("no fences here"), null);
+});
+// --- Release-branch notes form and body budget -----------------------------
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const branchPublish = loadReleaseModule<any>("publish.cjs");
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const branchChangelog = loadReleaseModule<any>("changelog.cjs");
+const BUDGET = 120000;
+const SHA = "c".repeat(40);
+const LINK = `https://github.com/rfairburn/pi-review-gate/blob/${SHA}/CHANGELOG.md#010-dev7`;
+
+function sectionText(n: number, content: string): string {
+  return ["# Changelog", "", `## [0.1.0-dev.${n}]`, "", content, "", "## Previous builds", "", "- Old.", ""].join("\n");
+}
+
+test("branch notes budget is 120000 UTF-8 bytes over the worst-case complete body", () => {
+  assert.equal(branchPublish.MAX_BRANCH_RELEASE_BODY_BYTES, BUDGET);
+  const notesBlock = branchChangelog.renderChangesDetails({ tag: "b7", n: 7, content: "- é note" });
+  // The worst case equals the body of the longest possible real identity.
+  const id = String(Number.MAX_SAFE_INTEGER);
+  const eligibility = { mode: "branch", n: 7, tag: "b7", version: "0.1.0-dev.7", target: SHA, base: "d".repeat(40), tree: "e".repeat(40),
+    branch: `release/b7-${id}-${id}`, notesSha256: "1".repeat(64), changelogSha256: "2".repeat(64), notesBlockSha256: "3".repeat(64),
+    mainCiRunId: id, mainCiAttempt: id, runId: id, attempt: id };
+  const tarballFilename = branchPublish.tarballFilenameFor("0.1.0-dev.7");
+  const provenance = branchPublish.releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256: "4".repeat(64), tarballSize: Number.MAX_SAFE_INTEGER });
+  const body = branchPublish.branchReleaseBody(eligibility, provenance, notesBlock);
+  assert.equal(branchPublish.worstCaseBranchBodyBytes({ n: 7, notesBlock }), Buffer.byteLength(body, "utf8"));
+  // Shorter real identities only shrink the body.
+  const small = { ...eligibility, branch: "release/b7-1-1", mainCiRunId: "1", mainCiAttempt: "1", runId: "1", attempt: "1" };
+  const smallBody = branchPublish.branchReleaseBody(small, branchPublish.releaseProvenanceFor({ eligibility: small, tarballFilename, tarballSha256: "4".repeat(64), tarballSize: 1 }), notesBlock);
+  assert.ok(Buffer.byteLength(smallBody, "utf8") < Buffer.byteLength(body, "utf8"));
+  // A complete body over budget never renders.
+  const oversized = branchChangelog.renderChangesDetails({ tag: "b7", n: 7, content: "x".repeat(BUDGET) });
+  assert.throws(() => branchPublish.branchReleaseBody(small, undefined, oversized), /exceeds 120000 UTF-8 bytes/);
+});
+
+test("branch notes stay inline exactly up to the budget and link the exact commit above it, counting escaped bytes", () => {
+  const render = (content: string) => branchPublish.renderBranchReleaseNotes({ text: sectionText(7, content), n: 7, tag: "b7", target: SHA });
+  const small = render("- Small <note>.");
+  assert.equal(small.notesForm, "inline");
+  assert.equal(small.notesBlock, branchChangelog.renderChangesDetails({ tag: "b7", n: 7, content: "- Small <note>." }));
+
+  // Boundary: pad a note so the worst-case complete body is exactly the budget.
+  const overhead = branchPublish.worstCaseBranchBodyBytes({ n: 7, notesBlock: branchChangelog.renderChangesDetails({ tag: "b7", n: 7, content: "- " }) });
+  const exact = `- ${"x".repeat(BUDGET - overhead)}`;
+  assert.equal(branchPublish.worstCaseBranchBodyBytes({ n: 7, notesBlock: branchChangelog.renderChangesDetails({ tag: "b7", n: 7, content: exact }) }), BUDGET);
+  assert.equal(render(exact).notesForm, "inline");
+  assert.equal(render(`${exact}x`).notesForm, "linked");
+
+  // Raw notes well under the budget whose `<` escaping pushes them over it.
+  const angled = Array.from({ length: 1200 }, (_, index) => `- item ${index}: ${"< ".repeat(24)}<`).join("\n");
+  const unescaped = ["<details>", "<summary>Changes in b7</summary>", "", angled, "", "</details>"].join("\n");
+  assert.ok(branchPublish.worstCaseBranchBodyBytes({ n: 7, notesBlock: unescaped }) <= BUDGET, "the raw notes alone would fit");
+  const linked = render(angled);
+  assert.equal(linked.notesForm, "linked");
+  assert.equal(linked.notesBlock, [
+    "<details>",
+    "<summary>Changes in b7</summary>",
+    "",
+    `The complete notes for b7 are too large to include inline in this release body. They are preserved in full, unsplit, in the \`## [0.1.0-dev.7]\` section of [\`CHANGELOG.md\` at the exact release commit \`${SHA}\`](${LINK}).`,
+    "",
+    "</details>",
+  ].join("\n"));
+  assert.ok(branchPublish.worstCaseBranchBodyBytes({ n: 7, notesBlock: linked.notesBlock }) <= BUDGET);
+  assert.equal(linked.notesBlockSha256, createHash("sha256").update(linked.notesBlock).digest("hex"));
+  // Multi-byte notes are measured in UTF-8 bytes, not characters.
+  const wide = `- ${"é".repeat(Math.ceil((BUDGET - overhead) / 2) + 1)}`;
+  assert.ok(wide.length < BUDGET - overhead);
+  assert.equal(render(wide).notesForm, "linked");
+});
+
+test("the exact-commit link refuses floating refs and a mismatched tag", () => {
+  assert.equal(branchChangelog.changelogSectionUrl({ repository: "rfairburn/pi-review-gate", target: SHA, n: 7 }), LINK);
+  for (const target of ["main", "refs/heads/main", "c".repeat(39), "C".repeat(40)]) {
+    assert.throws(() => branchChangelog.renderLinkedChangesDetails({ tag: "b7", n: 7, repository: "rfairburn/pi-review-gate", target }), /exact 40-hex/);
+  }
+  assert.throws(() => branchPublish.renderBranchReleaseNotes({ text: sectionText(7, "- x"), n: 7, tag: "b8", target: SHA }), /tag does not match/);
+  assert.throws(() => branchPublish.renderBranchReleaseNotes({ text: sectionText(6, "- x"), n: 7, tag: "b7", target: SHA }), /topmost numbered section/);
+});
+
+test("legacy inline release bodies keep embedding the full notes with no branch budget", () => {
+  const content = "x".repeat(BUDGET * 2);
+  const notesBlock = changelog.renderChangesDetails({ tag: "b4", n: 4, content });
+  const body = publish.releaseBody({ n: 4, target: "a".repeat(40), baseline: "b".repeat(40), tag: "b4", version: "0.1.0-dev.4", prNumber: 1, prMergeCommitSha: "a".repeat(40) } as Eligibility, undefined, notesBlock);
+  assert.ok(body.includes(notesBlock));
 });

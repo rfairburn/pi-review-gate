@@ -3,9 +3,8 @@
 // Read-only admission of a prior branch publication. A tag or a draft alone
 // cannot prove a published changelog, even when its Git tree is a valid fold.
 const { BASE_VERSION, HEX40, ReleaseError, git, releaseBranchName, sha256Buffer } = require("./common.cjs");
-const { deriveReleaseNotes } = require("./changelog.cjs");
 const { readCommitChangelog } = require("./eligibility.cjs");
-const { branchProvenanceProblems, branchReleaseBody, expectedAssetNames, tarballFilenameFor } = require("./publish.cjs");
+const { branchProvenanceProblems, branchReleaseBody, expectedAssetNames, renderBranchReleaseNotes, tarballFilenameFor } = require("./publish.cjs");
 
 const MAX_MANIFEST = 64 * 1024;
 
@@ -34,7 +33,10 @@ async function verifyPublishedFold({ api, repoRoot, release, target, n, fragment
   const tree = git(["rev-parse", `${target}^{tree}`], { repoRoot });
   const { notesSha256 } = fragments.verifyReleaseFold({ repoRoot, base, target, n });
   const changelog = readCommitChangelog({ repoRoot, target });
-  const { notesBlock } = deriveReleaseNotes({ text: changelog.toString("utf8"), n, tag });
+  // The same shared renderer as publication: inline notes, or the link to the
+  // exact fold commit's CHANGELOG.md section, so an altered link never verifies.
+  let notesBlock;
+  try { ({ notesBlock } = renderBranchReleaseNotes({ text: changelog.toString("utf8"), n, tag, target })); } catch { fail(); }
   const producer = manifest?.runs?.release;
   const mainCI = manifest?.runs?.mainCi;
   if (manifest?.package?.name !== "pi-review-gate" || !producer || !mainCI) fail();
@@ -43,8 +45,10 @@ async function verifyPublishedFold({ api, repoRoot, release, target, n, fragment
   const eligibility = { mode: "branch", base, target, tree, n, tag, version, notesSha256, changelogSha256: sha256Buffer(changelog),
     branch: releaseBranchName(n, producer.id, producer.attempt), runId: producer.id, attempt: producer.attempt,
     mainCiRunId: mainCI.id, mainCiAttempt: mainCI.attempt };
+  let expectedBody;
+  try { expectedBody = branchReleaseBody(eligibility, manifest, notesBlock); } catch { fail(); }
   if (branchProvenanceProblems({ provenance: manifest, eligibility, expectedNotesBlock: notesBlock }).length > 0
-    || release.body !== branchReleaseBody(eligibility, manifest, notesBlock)) fail();
+    || release.body !== expectedBody) fail();
   return { base, target };
 }
 

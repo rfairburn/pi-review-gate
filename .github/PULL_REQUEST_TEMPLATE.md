@@ -34,7 +34,7 @@ paste fabricated or placeholder results.
 
 ## Changelog
 
-- [ ] Exactly one new changelog fragment added as `changes/<name>.md`, with a
+- [ ] Exactly one new changelog fragment added as `changes/<issue>-<description>.md`, with a
   unique name, stating what this PR changed: code, test-only, CI and fixture,
   docs-only, or maintenance. It is nonempty, valid UTF-8, plain Markdown that
   does not open or close a top-level changelog section. This PR does not edit

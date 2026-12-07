@@ -94,11 +94,13 @@ description — truthful tests only, never fabricated or placeholder results:
 
 - Public behavior changes update the public docs (`README.md`, `docs/`).
 - Every pull request adds exactly one new changelog fragment,
-  `changes/<name>.md`, with a name no other fragment uses. It must be a new
-  file: pull requests never edit or delete existing fragments and never edit
-  `CHANGELOG.md` directly. The fragment must be nonempty, valid UTF-8, and
+  `changes/<issue>-<description>.md`. Pick a fresh description if another PR
+  uses the same path, including if that fragment has already shipped. Ordinary
+  PRs never edit or delete existing fragments or edit `CHANGELOG.md` directly.
+  The fragment must be nonempty, valid UTF-8, and
   plain Markdown that stays inside a build section, so it must not open or
-  close a top-level changelog section. Pull request CI validates it.
+  close a top-level changelog section. Pull request CI checks the event base
+  and its history, not concurrent PRs or changes merged after that check ran.
 - Fragments describe what the change did: code, test-only, docs-only, or
   maintenance. A test-only entry names the test(s) or coverage it changed and
   what changed there (which test, and what it now proves or no longer races)

@@ -11,9 +11,67 @@ concurrency:
 env:
   PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
 jobs:
+  # GitHub lists draft releases only to callers with push access, so a tagless
+  # numbered draft is invisible to a contents: read token. This job alone holds
+  # that grant, runs only when releases are activated, checks out nothing, runs
+  # no repository code, action, or dependency, makes only bounded GET listing
+  # requests, and hands the read-only preflight only public tags and the
+  # highest numbered draft. Do not expose other draft names in job outputs.
+  inventory:
+    name: Inventory all releases including drafts (GET only, no checkout)
+    if: >-
+      github.repository == 'rfairburn/pi-review-gate' &&
+      github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      vars.NUMBERED_RELEASE_LEGACY_TAG != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      releases: ${{ steps.list.outputs.releases }}
+      attempt: ${{ steps.list.outputs.attempt }}
+    steps:
+      - id: list
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pages="$RUNNER_TEMP/release-inventory.jsonl"
+          trap 'rm -f "$pages"' EXIT
+          : > "$pages"
+          complete=false
+          for page in $(seq 1 20); do
+            # The header comes from a shell builtin on stdin: never argv, a URL, or a log.
+            body="$(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" | curl --silent --show-error --fail \
+              --proto '=https' --max-redirs 0 --max-time 30 -H @- \
+              -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/rfairburn/pi-review-gate/releases?per_page=100&page=${page}")"
+            # Exactly one JSON array per response; a stream of values is malformed.
+            listing="$(jq -ces 'if length == 1 and (.[0] | type == "array") then .[0] else error("malformed release page") end' <<<"$body")"
+            jq -ce '[.[] | {tag_name, draft}]' <<<"$listing" >> "$pages"
+            count="$(jq -e 'length' <<<"$listing")"
+            case "$count" in ''|*[!0-9]*) echo "malformed release page count; failing closed" >&2; exit 1;; esac
+            if [ "$count" -lt 100 ]; then complete=true; break; fi
+          done
+          test "$complete" = true || { echo "release listing may be truncated; failing closed" >&2; exit 1; }
+          releases="$(jq -cs '
+            (add // []) |
+            if all(.[]; (.tag_name | type == "string" and length > 0) and (.draft | type == "boolean")) then
+              map(select(.draft == false)) +
+              (map(select(.draft == true and (.tag_name | test("^b[1-9][0-9]*$")))) |
+                sort_by((.tag_name | length), .tag_name) | .[-1:])
+            else error("malformed release identity") end
+          ' "$pages")"
+          printf 'releases=%s\nattempt=%s\n' "$releases" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   preflight:
     name: Reconcile publication and verify frozen main (read-only)
+    needs: inventory
     if: >-
+      !cancelled() &&
+      (needs.inventory.result == 'success' || needs.inventory.result == 'skipped') &&
       github.repository == 'rfairburn/pi-review-gate' &&
       github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -41,6 +99,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NUMBERED_RELEASE_LEGACY_TAG: ${{ vars.NUMBERED_RELEASE_LEGACY_TAG }}
+          RELEASE_INVENTORY: ${{ needs.inventory.outputs.releases }}
+          RELEASE_INVENTORY_ATTEMPT: ${{ needs.inventory.outputs.attempt }}
 
   branch:
     name: Create and verify exact changelog commit

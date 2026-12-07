@@ -431,7 +431,7 @@ link an issue (`Closes #N` for evidenced full resolution, `Refs #N` for partial
 or related work with the remaining scope stated), branches follow
 `issue-N/short-slug`, and merges are maintainer-authorized squash merges that
 happen only after the required review and checks pass. Each pull request adds
-one `changes/<name>.md` changelog fragment. The project is pre-1.0; scheduled or
+one `changes/<issue>-<description>.md` changelog fragment. The project is pre-1.0; scheduled or
 manually dispatched release runs fold pending fragments into GitHub prereleases,
 each with a unique `0.1.0-dev.N` package version, and no npm publishing is
 configured or authorized today.

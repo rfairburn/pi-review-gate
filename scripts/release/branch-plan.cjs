@@ -5,10 +5,12 @@
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
 const { setTimeout: delay } = require("node:timers/promises");
-const { API_VERSION, BASELINE_SHA, HEX40, REPOSITORY, RELEASE_BRANCH_PLAN_SCHEMA, RELEASE_BRANCH_WORKFLOW_REF,
+const { API_VERSION, BASELINE_SHA, HEX40, REPOSITORY, RELEASE_BRANCH_PLAN_SCHEMA, RELEASE_BRANCH_WORKFLOW_REF, RELEASE_INVENTORY_BOUNDS,
   ReleaseError, assertReleaseEventContext, createApi, git, releaseBranchName } = require("./common.cjs");
 const { assertTargetOnMainFirstParent, firstParentDistance } = require("./numbering.cjs");
 const { MAIN_CI_WORKFLOW_PATH } = require("./packaging.cjs");
+const { readCommitChangelog } = require("./eligibility.cjs");
+const { renderBranchReleaseNotes } = require("./publish.cjs");
 const { verifyPublishedFold } = require("./published-fold.cjs");
 
 const TAG = /^b([1-9][0-9]*)$/;
@@ -64,14 +66,62 @@ async function publishedTarget({ api, release, repoRoot }) {
   return target;
 }
 
-async function reconcile({ api, repoRoot, base, legacyTag, fragments, baseline = BASELINE_SHA, verifyPublication = verifyPublishedFold }) {
+// Authoritative release inventory. GitHub lists draft releases only to callers
+// with push access, so the read-only preflight token silently omits drafts
+// (including a numbered draft whose tag was never written). The isolated
+// inventory job lists every release with the only grant that sees drafts and
+// hands over public tags and at most the highest numbered draft; it runs no repository code. This
+// controller stays read-only: it binds the hand-off to this run attempt and
+// cross-checks it against its own read-only listing before trusting it.
+const INVENTORY_MAX_ENTRIES = RELEASE_INVENTORY_BOUNDS.maxPages * RELEASE_INVENTORY_BOUNDS.perPage;
+
+function releaseInventory(env) {
+  requireCondition(env.RELEASE_INVENTORY_ATTEMPT === env.GITHUB_RUN_ATTEMPT,
+    "release inventory is not from this run attempt; use Re-run all jobs or a fresh dispatch");
+  let entries;
+  try {
+    entries = JSON.parse(env.RELEASE_INVENTORY ?? "");
+  } catch {
+    entries = undefined;
+  }
+  requireCondition(Array.isArray(entries) && entries.length <= INVENTORY_MAX_ENTRIES && entries.every((entry) =>
+    entry !== null && typeof entry === "object" && !Array.isArray(entry) && Object.keys(entry).length === 2
+    && typeof entry.tag_name === "string" && entry.tag_name.length > 0 && typeof entry.draft === "boolean")
+    && entries.filter(({ draft }) => draft).length <= 1 && entries.every(({ tag_name: tag, draft }) => !draft || TAG.test(tag)),
+  "missing or malformed authoritative release inventory; failing closed");
+  return entries;
+}
+
+function inventoryNumbers({ inventory, releases }) {
+  requireCondition(Array.isArray(inventory), "missing authoritative release inventory; failing closed");
+  const tags = (list) => list.map(({ tag_name: tag }) => tag).sort();
+  // Every published release (numbered or not) is visible to both credentials;
+  // an exact multiset match proves the hand-off is this repository's complete,
+  // current listing rather than a truncated, stale, or foreign one.
+  const readPublished = tags(releases.filter(({ draft }) => draft === false));
+  const fullPublished = tags(inventory.filter(({ draft }) => draft === false));
+  requireCondition(readPublished.length === fullPublished.length && readPublished.every((tag, index) => tag === fullPublished[index]),
+    "authoritative release inventory disagrees with the read-only published listing; failing closed");
+  const draftHighWater = Math.max(0, ...inventory.filter(({ draft }) => draft)
+    .map(({ tag_name: tag }) => tagNumber(tag)).filter((n) => n !== null));
+  for (const release of releases.filter(({ draft }) => draft)) {
+    const n = tagNumber(release.tag_name);
+    requireCondition(n === null || n <= draftHighWater,
+      "authoritative release inventory is missing a numbered draft the read-only listing shows; failing closed");
+  }
+  return inventory.map(({ tag_name: tag }) => tagNumber(tag)).filter((n) => n !== null);
+}
+
+async function reconcile({ api, repoRoot, base, legacyTag, fragments, inventory, baseline = BASELINE_SHA, verifyPublication = verifyPublishedFold }) {
   const floor = tagNumber(legacyTag);
   requireCondition(floor !== null, "NUMBERED_RELEASE_LEGACY_TAG must name the approved final legacy numbered prerelease");
-  const releases = await api.listReleases({ maxPages: 20 });
+  const releases = await api.listReleases(RELEASE_INVENTORY_BOUNDS);
+  requireCondition(Array.isArray(releases) && releases.every((release) => release !== null && typeof release === "object"
+    && typeof release.tag_name === "string" && typeof release.draft === "boolean"),
+  "unknown release identity or draft state in the read-only listing");
+  // Drafts and tagless drafts reserve numbers but never gate on a backport.
+  const reserved = inventoryNumbers({ inventory, releases });
   const numbered = releases.map((release) => ({ release, n: tagNumber(release.tag_name) })).filter(({ n }) => n !== null);
-  for (const { release, n } of numbered) {
-    requireCondition(typeof release.draft === "boolean", `unknown draft state for b${n}`);
-  }
   const published = numbered.filter(({ release }) => !release.draft).sort((a, b) => b.n - a.n);
   requireCondition(new Set(published.map(({ n }) => n)).size === published.length, "duplicate published numbered releases");
   const anchor = published.find(({ n }) => n === floor);
@@ -99,7 +149,7 @@ async function reconcile({ api, repoRoot, base, legacyTag, fragments, baseline =
 
   // A tag written before a lost response or failed draft is an immutable
   // reservation. Unpublished drafts/tags never consume source fragments.
-  return number(1 + Math.max(floor, ...numbered.map(({ n }) => n), ...localNumberedTags(repoRoot)), "next build number");
+  return number(1 + Math.max(floor, ...reserved, ...localNumberedTags(repoRoot)), "next build number");
 }
 
 async function readActions({ fetchImpl, token }, path) {
@@ -148,21 +198,42 @@ async function exactMainCi({ fetchImpl, token, base, waitMs = 50 * 60_000, sleep
   }
 }
 
+// Release notes of the exact fold commit, rendered by the publisher's shared
+// release-branch renderer: the full escaped notes inline when the worst-case
+// complete body (maximum provenance included) fits the budget, otherwise a
+// link to the exact-commit CHANGELOG.md section. Runs before the exact-main CI
+// wait and again before branch creation, so notes that cannot publish never
+// create a branch or reach the tag-reserving publisher. The folded changelog
+// itself is never altered, split, or renumbered.
+function foldReleaseNotes({ repoRoot, target, n }) {
+  const bytes = readCommitChangelog({ repoRoot, target });
+  const text = bytes.toString("utf8");
+  requireCondition(Buffer.from(text, "utf8").equals(bytes), "folded changelog is not valid UTF-8; failing closed");
+  try {
+    return renderBranchReleaseNotes({ text, n, tag: `b${n}`, target });
+  } catch (error) {
+    if (error instanceof ReleaseError) throw error;
+    throw new ReleaseError(`folded release notes cannot be rendered: ${String(error?.message ?? error).slice(0, 300)}`);
+  }
+}
+
 async function planRelease({ env, repoRoot, fetchImpl = globalThis.fetch, loadFragments = () => require("./fragments.cjs") }) {
   const context = source(env, repoRoot);
   if (!env.NUMBERED_RELEASE_LEGACY_TAG) return { outcome: "disabled" };
+  const inventory = releaseInventory(env);
   const fragments = loadFragments();
   const { base, runId, attempt } = context;
   assertTargetOnMainFirstParent({ repoRoot, target: base });
   const boundedFetch = (url, init = {}) => fetchImpl(url, { ...init, signal: AbortSignal.timeout(30_000) });
   const api = createApi({ token: env.GITHUB_TOKEN, repository: REPOSITORY, fetchImpl: boundedFetch });
-  const n = await reconcile({ api, repoRoot, base, legacyTag: env.NUMBERED_RELEASE_LEGACY_TAG, fragments });
+  const n = await reconcile({ api, repoRoot, base, legacyTag: env.NUMBERED_RELEASE_LEGACY_TAG, fragments, inventory });
   requireCondition(n <= 2_100_000_000, "next build number exceeds the Android versionCode limit");
   const fold = fragments.foldRelease({ repoRoot, base, n });
   if (fold === null) return { outcome: "no-change" };
+  const { notesForm } = foldReleaseNotes({ repoRoot, target: fold.target, n });
   const verification = await exactMainCi({ fetchImpl, token: env.GITHUB_TOKEN, base });
   const { target, notesSha256 } = fold;
-  return { outcome: "build", plan: { schema: RELEASE_BRANCH_PLAN_SCHEMA, base, target, n, branch: releaseBranchName(n, runId, attempt),
+  return { outcome: "build", notesForm, plan: { schema: RELEASE_BRANCH_PLAN_SCHEMA, base, target, n, branch: releaseBranchName(n, runId, attempt),
     runId, attempt, notesSha256, ...verification } };
 }
 
@@ -192,6 +263,7 @@ function pushBranch({ env, repoRoot }) {
   const folded = require("./fragments.cjs").foldRelease({ repoRoot, base: plan.base, n: plan.n });
   requireCondition(folded?.target === plan.target && folded?.notesSha256 === plan.notesSha256,
     "recreated changelog fold differs from the preflight plan");
+  foldReleaseNotes({ repoRoot, target: plan.target, n: plan.n });
   const ref = `refs/heads/${plan.branch}`;
   // The empty lease is create-only; no branch may be overwritten. Do not
   // expose the token via URLs, argv, a persistent credential helper, or logs.
@@ -207,7 +279,8 @@ function pushBranch({ env, repoRoot }) {
 
 async function main(env = process.env, command = process.argv[2], repoRoot = process.cwd()) {
   if (command === "preflight") {
-    const { outcome, plan } = await planRelease({ env, repoRoot });
+    const { outcome, plan, notesForm } = await planRelease({ env, repoRoot });
+    if (notesForm === "linked") console.log(`Release notes for b${plan.n} exceed the inline release body budget; the release body links to the exact-commit CHANGELOG.md section.`);
     if (outcome === "disabled") console.log("Numbered releases are not activated: no approved legacy cutoff has been configured.");
     if (outcome === "no-change") console.log("No pending changelog fragments; not reserving a build number.");
     fs.appendFileSync(env.GITHUB_OUTPUT, `outcome=${outcome}\nattempt=${env.GITHUB_RUN_ATTEMPT}\n${plan ? `plan=${JSON.stringify(plan)}\nn=${plan.n}\n` : ""}`);
@@ -219,7 +292,7 @@ async function main(env = process.env, command = process.argv[2], repoRoot = pro
   } else throw new ReleaseError("expected preflight, branch, or verify-ci");
 }
 
-module.exports = { CI_JOBS, exactMainCi, exactReleaseCi, planRelease, reconcile, pushBranch };
+module.exports = { CI_JOBS, exactMainCi, exactReleaseCi, foldReleaseNotes, planRelease, reconcile, pushBranch };
 if (require.main === module) main().catch((error) => {
   console.error(`Release branch ${process.argv[2] === "branch" ? "creation" : "preflight"} failed closed: ${error instanceof ReleaseError ? error.message : "check GitHub connectivity, git and workflow configuration"}`);
   process.exitCode = 1;

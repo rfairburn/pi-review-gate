@@ -427,7 +427,7 @@ test("PR template requires linked issues and docs/changelog/compatibility declar
   // core.autocrlf=true checkout legitimately yields CRLF bytes here.
   const changelogBlock = /^## Changelog\r?\n([\s\S]*?)\r?\n## /m.exec(pr)?.[1] ?? "";
   assert.ok(changelogBlock !== "", "PR template must keep a Changelog section");
-  assert.match(changelogBlock, /Exactly one new changelog fragment added as `changes\/<name>\.md`, with a\s+unique name, stating what this PR changed/i);
+  assert.match(changelogBlock, /Exactly one new changelog fragment added as `changes\/<issue>-<description>\.md`, with a\s+unique name, stating what this PR changed/i);
   assert.match(changelogBlock, /Or: this is a maintainer-authored changelog backport[\s\S]*?adds no fragment/i);
   assert.ok(
     !/no entry is needed|no notable changes|or state why/i.test(changelogBlock),

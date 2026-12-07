@@ -1180,12 +1180,27 @@ test("release.yml reuses the exact complete CI for its folded target and gates e
   assert.match(blockOf(source, "android-build", 2), /:client-core:test :app:assembleRelease -PreleaseNumber=/,
     "the unsigned build keeps the full JVM core tests");
 
+  const inventory = blockOf(source, "inventory", 2);
+  assert.equal(jobPermissions(inventory)?.trim(), "contents: write", "draft visibility needs the job-scoped write token");
+  assert.match(inventory, /vars\.NUMBERED_RELEASE_LEGACY_TAG != ''/, "do not allocate a write token for a disabled publisher");
+  assert.match(inventory, /for page in \$\(seq 1 20\)/);
+  assert.match(inventory, /releases\?per_page=100&page=\$\{page\}/);
+  assert.match(inventory, /release listing may be truncated; failing closed/);
+  assert.match(inventory, /map\(select\(\.draft == false\)\)/, "reconcile against the full published listing");
+  assert.match(inventory, /test\("\^b\[1-9\]\[0-9\]\*\$"\)/, "other drafts must not reach the output");
+  assert.match(inventory, /sort_by\(\(\.tag_name \| length\), \.tag_name\) \| \.\[-1:\]/,
+    "only the highest numbered draft may cross the job boundary");
+  assert.doesNotMatch(inventory, /\buses:|\b(node|npm|git|gh)\s|--(data|request)|\b(POST|PATCH|DELETE)\b/,
+    "inventory runs only isolated listing code and must not check out, install, or write to GitHub");
+  const preflight = blockOf(source, "preflight", 2);
+  assert.deepEqual(jobNeeds(preflight), ["inventory"]);
+  assert.doesNotMatch(jobPermissions(preflight) ?? "", /write/, "the planning job remains read-only");
+  assert.match(preflight, /RELEASE_INVENTORY: \$\{\{ needs\.inventory\.outputs\.releases \}\}/);
+  assert.match(preflight, /RELEASE_INVENTORY_ATTEMPT: \$\{\{ needs\.inventory\.outputs\.attempt \}\}/);
   const writers = jobs.filter((id) => /write/.test(jobPermissions(blockOf(source, id, 2)) ?? ""));
   assert.match(jobPermissions(blockOf(source, "release", 2)) ?? "", /^      contents: write$/m,
     "the publisher keeps the contents: write grant needed to create releases and tags");
-  for (const id of writers) {
-    assert.ok(id === "branch" || id === "release", `only release-branch preparation and publishing may write, not ${id}`);
-  }
+  assert.deepEqual(writers.sort(), ["branch", "inventory", "release"], "isolate the three jobs that need write-capable Contents access");
   for (const line of source.match(/^\s*GITHUB_TOKEN: .+$/gm) ?? []) {
     assert.equal(line.trim(), "GITHUB_TOKEN: ${{ github.token }}", "the token is always the run's own scoped GITHUB_TOKEN");
   }

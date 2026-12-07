@@ -27,6 +27,16 @@ const TAG_PREFIX = "b";
 const MAIN_REF = "refs/heads/main";
 const HEX40 = /^[0-9a-f]{40}$/;
 const API_VERSION = "2022-11-28";
+// Shared bounded release-inventory contract: every caller that must reason
+// about the FULL release listing (preflight number allocation, the
+// publisher's draft-aware find-by-tag fallback, and its orphaned owned-draft
+// check) walks the same finite bound of at most RELEASE_INVENTORY_MAX_PAGES
+// pages of RELEASE_INVENTORY_PER_PAGE records. A listing still full at that
+// cap is treated as possibly truncated and fails closed; no caller ever
+// selects a leading pagination subset as if it were the whole inventory.
+const RELEASE_INVENTORY_PER_PAGE = 100;
+const RELEASE_INVENTORY_MAX_PAGES = 20;
+const RELEASE_INVENTORY_BOUNDS = Object.freeze({ perPage: RELEASE_INVENTORY_PER_PAGE, maxPages: RELEASE_INVENTORY_MAX_PAGES });
 
 // Fail-closed error type: every eligibility, integrity, or identity violation
 // is reported through this class so callers can distinguish rejection from bugs.
@@ -632,13 +642,14 @@ function createApi({ fetchImpl, token, repository, exactTagRefs = false }) {
       return result.json;
     },
     // Authenticated release listing, which (unlike the tag endpoint) includes
-    // draft releases. Bounded pagination: at most maxPages pages of perPage.
+    // draft releases. Bounded pagination: at most maxPages pages of perPage
+    // (defaulting to the shared release-inventory contract above).
     // A short (partial) page proves the listing is complete. Exhausting the
     // cap with a still-full final page means the listing may be truncated, so
     // it cannot certify the absence of any release (for example an orphaned
     // owned draft); the walk then fails closed with a bounded, body-free
     // error instead of returning a partial result or issuing more requests.
-    async listReleases({ perPage = 100, maxPages = 5 } = {}) {
+    async listReleases({ perPage = RELEASE_INVENTORY_PER_PAGE, maxPages = RELEASE_INVENTORY_MAX_PAGES } = {}) {
       const releases = [];
       let complete = false;
       for (let page = 1; page <= maxPages; page += 1) {
@@ -769,6 +780,9 @@ module.exports = {
   RELEASE_BRANCH_PLAN_KEYS,
   RELEASE_BRANCH_PLAN_SCHEMA,
   RELEASE_BRANCH_WORKFLOW_REF,
+  RELEASE_INVENTORY_BOUNDS,
+  RELEASE_INVENTORY_MAX_PAGES,
+  RELEASE_INVENTORY_PER_PAGE,
   canonicalPositiveId,
   gitBuffer,
   isReleaseBranchContext,

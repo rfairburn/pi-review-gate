@@ -103,7 +103,7 @@ const FAKE_REPO: Repo = { root: "", base: "1".repeat(40), target: "2".repeat(40)
 
 // --- Mock GitHub API (stateful, records every request) ----------------------
 interface Asset { id: number; name: string; size: number }
-interface Release { id: number; tag_name: string; target_commitish: string; body: string; draft: boolean; prerelease: boolean; make_latest: string; assets: Asset[]; html_url: string; upload_url: string; name: string }
+interface Release { id: number; tag_name: string; target_commitish: string; body: string; draft: boolean; prerelease: boolean; make_latest: string; assets: Asset[]; html_url: string; upload_url: string; name: string; immutable?: boolean; published_at?: string | null }
 
 class Mock {
   refs = new Map<string, string>();
@@ -113,6 +113,15 @@ class Mock {
   ciRun: Record<string, unknown>;
   statusOverride: ((method: string, path: string) => number | undefined) | undefined;
   onRequest: ((method: string, path: string) => void) | undefined;
+  // Publication as GitHub reports it for a repository with immutable
+  // releases: the publish PATCH records published_at and immutable:true.
+  // Tests override these to model a mutable or retargeted publication.
+  immutableOnPublish = true;
+  publishedAtOnPublish: string | null = "2026-12-07T03:17:00Z";
+  targetOnPublish: string | undefined;
+  // Unrelated inventory records listed AHEAD of the stateful releases, so a
+  // seeded draft lands beyond them in the paginated listing.
+  inventory: Array<Record<string, unknown>> = [];
   private nextId = 1;
   private nextAsset = 100;
 
@@ -171,7 +180,10 @@ class Mock {
       return respond(201, release);
     }
     if (path === "/releases" && method === "GET") {
-      return respond(200, parsed.searchParams.get("page") === "1" ? [...this.releases.values()] : []);
+      const perPage = Number(parsed.searchParams.get("per_page") ?? "30");
+      const page = Number(parsed.searchParams.get("page") ?? "1");
+      const all = [...this.inventory, ...this.releases.values()];
+      return respond(200, all.slice((page - 1) * perPage, page * perPage));
     }
     if ((match = path.match(/^\/releases\/tags\/(.+)$/))) {
       const release = [...this.releases.values()].find((candidate) => candidate.tag_name === decodeURIComponent(match![1]) && !candidate.draft);
@@ -180,7 +192,15 @@ class Mock {
     if ((match = path.match(/^\/releases\/(\d+)$/))) {
       const release = this.releases.get(Number(match[1]));
       if (!release) return respond(404, { message: "Not Found" });
-      if (method === "PATCH") Object.assign(release, body());
+      if (method === "PATCH") {
+        const patch = body();
+        Object.assign(release, patch);
+        if (patch.draft === false && release.published_at === undefined) {
+          release.published_at = this.publishedAtOnPublish;
+          release.immutable = this.immutableOnPublish;
+          if (this.targetOnPublish !== undefined) release.target_commitish = this.targetOnPublish;
+        }
+      }
       return respond(200, release);
     }
     if ((match = path.match(/^\/releases\/assets\/(\d+)$/))) {
@@ -523,6 +543,72 @@ withRepo("branch publish never adopts a foreign reservation: legacy draft, forei
   assert.deepEqual(ambiguous.writes(), []);
 });
 
+const OVERSIZED_NOTES = Array.from({ length: 2400 }, (_, index) => `- note ${index}: ${"< ".repeat(12)}<`).join("\n");
+
+withRepo("branch publish links oversized notes to the exact fold commit before any tag and verifies only that body", async (repo) => {
+  const github = new Mock(repo);
+  const link = `https://github.com/${REPO}/blob/${repo.target}/CHANGELOG.md#010-dev${N}`;
+  const order: string[] = [];
+  github.onRequest = (method, path) => {
+    if (method === "POST" && path === "/git/refs") order.push("tag");
+    if (method === "POST" && path === "/releases") order.push("draft");
+  };
+  const summary = await runPublish(repo, github);
+  assert.equal(summary.outcome, "published");
+  assert.deepEqual(order, ["tag", "draft"]);
+  const release = [...github.releases.values()][0];
+  assert.ok(Buffer.byteLength(release.body, "utf8") <= publish.MAX_BRANCH_RELEASE_BODY_BYTES);
+  assert.ok(release.body.includes(`](${link})`));
+  assert.ok(!release.body.includes("note 0:"), "no partial notes are embedded");
+  assert.equal((release.body.match(/<details>/g) ?? []).length, 1);
+  const linked = publish.renderBranchReleaseNotes({ text: changelogFor(N, OVERSIZED_NOTES), n: N, tag: `b${N}`, target: repo.target });
+  assert.equal(linked.notesForm, "linked");
+  assert.ok(release.body.includes(linked.notesBlock));
+  const provenanceAsset = release.assets.find((asset) => asset.name === "provenance.json")!;
+  const provenance = JSON.parse(github.contents.get(provenanceAsset.id)!.toString("utf8"));
+  assert.equal(provenance.source.notes.renderedSha256, linked.notesBlockSha256);
+  assert.deepEqual(publish.parseProvenanceFromBody(publish.bodyWithoutNotes(release.body)), provenance);
+  // The folded changelog itself still carries every note.
+  const folded = execFileSync("git", ["-C", repo.root, "cat-file", "blob", `${repo.target}:CHANGELOG.md`], { encoding: "utf8" });
+  assert.ok(folded.includes(OVERSIZED_NOTES));
+
+  // A retry verifies read-only.
+  const before = github.requests.length;
+  assert.equal((await runPublish(repo, github, { build: () => { throw new Error("must not rebuild"); } })).outcome, "already-published");
+  assert.deepEqual(github.requests.slice(before).filter((request) => request.method !== "GET"), []);
+
+  // A link to any other commit, or the full inline notes, fails read-only.
+  const original = release.body;
+  const inline = original.replace(linked.notesBlock, `<details>\n<summary>Changes in b${N}</summary>\n\n${OVERSIZED_NOTES.replace(/</g, "&lt;")}\n\n</details>`);
+  for (const body of [original.split(`/blob/${repo.target}/`).join(`/blob/${repo.base}/`), original.split(`/blob/${repo.target}/`).join("/blob/main/"), inline]) {
+    assert.notEqual(body, original);
+    release.body = body;
+    const from = github.requests.length;
+    await assert.rejects(runPublish(repo, github), /published release notes do not match the exact source changelog/);
+    assert.deepEqual(github.requests.slice(from).filter((request) => request.method !== "GET"), []);
+  }
+  // The expected block and manifest bytes stay intact but readers see a
+  // wrong-SHA link while the real block is hidden in a comment: still rejected.
+  const wrongLink = linked.notesBlock.split(`/blob/${repo.target}/`).join(`/blob/${repo.base}/`)
+    .replace("<details>", "<p>").replace("</details>", "</p>").replace(/<summary>[^\n]*\n/, "");
+  const disguised = original.replace(linked.notesBlock, `${wrongLink}\n\n<!--\n${linked.notesBlock}\n-->`);
+  assert.ok(disguised.includes(linked.notesBlock) && (disguised.match(/<details>/g) ?? []).length === 1);
+  assert.deepEqual(publish.parseProvenanceFromBody(publish.bodyWithoutNotes(disguised)), provenance);
+  release.body = disguised;
+  const disguisedFrom = github.requests.length;
+  await assert.rejects(runPublish(repo, github), /release branch body is not exactly the body rendered/);
+  assert.deepEqual(github.requests.slice(disguisedFrom).filter((request) => request.method !== "GET"), []);
+  release.body = original;
+  assert.equal((await runPublish(repo, github, { build: () => { throw new Error("must not rebuild"); } })).outcome, "already-published");
+}, { foldChangelog: changelogFor(N, OVERSIZED_NOTES) });
+
+withRepo("branch notes that cannot be derived reserve no tag and write nothing", async (repo) => {
+  const github = new Mock(repo);
+  await assert.rejects(runPublish(repo, github), /release notes derivation failed/);
+  assert.deepEqual(github.writes(), []);
+  assert.equal(github.refs.has(`refs/tags/b${N}`), false);
+}, { foldChangelog: changelogFor(N - 1, "- Stale candidate number.") });
+
 withRepo("branch publish fails closed before publication on artifact provenance or branch drift", async (repo) => {
   // Android assets built for the base (not the fold target) are rejected.
   const wrongSource = new Mock(repo);
@@ -751,3 +837,133 @@ for (const status of [403, 500]) {
     assert.equal(github.releases.get(60)?.draft, true);
   });
 }
+
+// --- Shared bounded release inventory --------------------------------------
+
+function unrelatedInventory(count: number): Array<Record<string, unknown>> {
+  // Published records of other numbered tags; none is b<N> or owned.
+  return Array.from({ length: count }, (_, index) => ({
+    id: 10_000 + index, tag_name: `b${1000 + index}`, target_commitish: "4".repeat(40), body: "unrelated", name: "x",
+    draft: false, prerelease: true, immutable: true, published_at: "2026-01-01T00:00:00Z", assets: [],
+  }));
+}
+
+function listedPages(github: Mock): number[] {
+  return github.requests
+    .filter((request) => request.method === "GET" && new URL(request.url).pathname.endsWith("/releases"))
+    .map((request) => {
+      const params = new URL(request.url).searchParams;
+      assert.equal(params.get("per_page"), String(common.RELEASE_INVENTORY_PER_PAGE));
+      return Number(params.get("page"));
+    });
+}
+
+test("publisher and preflight share one bounded release-inventory contract", () => {
+  assert.equal(common.RELEASE_INVENTORY_PER_PAGE, 100);
+  assert.equal(common.RELEASE_INVENTORY_MAX_PAGES, 20);
+  assert.deepEqual({ ...common.RELEASE_INVENTORY_BOUNDS }, { perPage: 100, maxPages: 20 });
+  assert.ok(Object.isFrozen(common.RELEASE_INVENTORY_BOUNDS));
+});
+
+withRepo("branch publish discovers a new bN beyond 500 inventory records and walks the whole listing", async (repo) => {
+  const github = new Mock(repo);
+  github.inventory = unrelatedInventory(500);
+  const summary = await runPublish(repo, github);
+  assert.equal(summary.outcome, "published");
+  assert.equal(summary.mode, "created-draft");
+  // find-by-tag fallback and the orphan check each walk pages 1..6: page 5 is
+  // still full, and only the short page 6 proves the listing complete.
+  assert.deepEqual(listedPages(github), [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]);
+});
+
+withRepo("branch publish finds an owned draft and an orphaned owned draft beyond the former 500-record subset", async (repo) => {
+  // An owned b<N> draft listed after 700 records is resumed, not duplicated.
+  const resumed = new Mock(repo);
+  await seedOwnedDraft(repo, resumed, { tag: true });
+  resumed.inventory = unrelatedInventory(700);
+  const summary = await runPublish(repo, resumed);
+  assert.equal(summary.outcome, "published");
+  assert.equal(summary.mode, "resume-draft");
+  assert.equal(resumed.releases.size, 1, "no duplicate draft is created");
+
+  // A detached owned draft listed after 1200 records is still detected, so no
+  // duplicate draft or tag is created.
+  const orphaned = new Mock(repo);
+  await seedOwnedDraft(repo, orphaned);
+  orphaned.releases.get(60)!.tag_name = "untagged-0123456789abcdef";
+  orphaned.inventory = unrelatedInventory(1200);
+  await assert.rejects(runPublish(repo, orphaned), /detached draft identity/);
+  assert.deepEqual(orphaned.writes(), []);
+});
+
+withRepo("branch publish fails closed on a truly truncated inventory instead of trusting the leading pages", async (repo) => {
+  // 20 full pages: the cap ends on a full page, and an owned orphan listed
+  // after them (page 21) is never read. The run must refuse, not treat the
+  // first 2000 records as the whole inventory and create a duplicate draft.
+  const github = new Mock(repo);
+  await seedOwnedDraft(repo, github);
+  github.releases.get(60)!.tag_name = "untagged-0123456789abcdef";
+  github.inventory = unrelatedInventory(common.RELEASE_INVENTORY_PER_PAGE * common.RELEASE_INVENTORY_MAX_PAGES);
+  await assert.rejects(runPublish(repo, github), /bounded pagination cap of 20 pages of 100 .*truncated/);
+  assert.deepEqual(github.writes(), []);
+  assert.equal(github.releases.size, 1);
+  assert.equal(github.refs.has(`refs/tags/b${N}`), false);
+  const pages = listedPages(github);
+  assert.deepEqual(pages, Array.from({ length: 20 }, (_, index) => index + 1), "the walk stops exactly at the shared cap");
+});
+
+// --- Immutable publication certification ----------------------------------
+
+withRepo("branch publication is never reported verified when GitHub records a mutable or wrong-target release", async (repo) => {
+  const cases: Array<[string, (github: Mock) => void, RegExp]> = [
+    ["mutable", (github) => { github.immutableOnPublish = false; }, /published release is not immutable/],
+    ["no publication time", (github) => { github.publishedAtOnPublish = null; }, /published release has no publication time/],
+    ["base target", (github) => { github.targetOnPublish = repo.base; }, /target_commitish is not exactly the fold commit/],
+    ["floating main target", (github) => { github.targetOnPublish = "main"; }, /target_commitish is not exactly the fold commit/],
+  ];
+  for (const [label, mutate, pattern] of cases) {
+    const github = new Mock(repo);
+    mutate(github);
+    await assert.rejects(runPublish(repo, github), pattern, label);
+    const release = [...github.releases.values()][0];
+    assert.equal(release.draft, false, `${label}: publication happened, but its certification failed closed`);
+    // The retry is read-only and refuses to certify the same record.
+    const from = github.requests.length;
+    await assert.rejects(runPublish(repo, github, { build: () => { throw new Error("must not rebuild"); } }), pattern, `${label} retry`);
+    assert.deepEqual(github.requests.slice(from).filter((request) => request.method !== "GET"), [], `${label}: retry writes nothing`);
+  }
+});
+
+withRepo("an already-published branch release that lost immutability or its exact target is refused read-only", async (repo) => {
+  const github = new Mock(repo);
+  assert.equal((await runPublish(repo, github)).outcome, "published");
+  const release = [...github.releases.values()][0];
+  assert.equal(release.immutable, true);
+  assert.equal(typeof release.published_at, "string");
+  assert.equal((await runPublish(repo, github)).outcome, "already-published");
+  for (const [label, mutate, pattern] of [
+    ["mutable", () => { release.immutable = false; }, /not immutable/],
+    ["immutable absent", () => { delete release.immutable; }, /not immutable/],
+    ["empty published_at", () => { release.published_at = ""; }, /no publication time/],
+    ["wrong target", () => { release.target_commitish = repo.base; }, /target_commitish is not exactly the fold commit/],
+  ] as Array<[string, () => void, RegExp]>) {
+    const saved = { immutable: release.immutable, published_at: release.published_at, target_commitish: release.target_commitish };
+    mutate();
+    const from = github.requests.length;
+    await assert.rejects(runPublish(repo, github), pattern, label);
+    assert.deepEqual(github.requests.slice(from).filter((request) => request.method !== "GET"), [], `${label}: read-only`);
+    Object.assign(release, saved);
+  }
+  assert.equal((await runPublish(repo, github)).outcome, "already-published");
+});
+
+withRepo("draft verification keeps its separate checks: a not-yet-immutable owned draft still syncs and verifies", async (repo) => {
+  const github = new Mock(repo);
+  await seedOwnedDraft(repo, github, { tag: true });
+  const draft = github.releases.get(60)!;
+  assert.equal(draft.immutable, undefined);
+  assert.equal(draft.published_at, undefined);
+  const summary = await runPublish(repo, github);
+  assert.equal(summary.outcome, "published");
+  assert.equal(github.releases.get(60)!.immutable, true);
+});

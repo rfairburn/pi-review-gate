@@ -12,7 +12,9 @@
 //     validation: only missing assets are uploaded, and mismatched assets are
 //     replaced only for such a verified owned temporary draft.
 //   - duplicate-creation races re-read identity instead of blindly retrying.
-//   - the final release is draft:false, prerelease:true, make_latest:"false".
+//   - the final release is draft:false, prerelease:true, make_latest:"false";
+//     a release-branch publication is certified only when GitHub reports it
+//     immutable, with a publication time and the exact fold target_commitish.
 //   - publication never rebuilds a different published artifact: retries of an
 //     already-published release verify the published trusted manifest.
 //
@@ -37,6 +39,7 @@ const {
   HEX40,
   POLICY_ADOPTION_ANCHOR,
   RELEASE_BRANCH_WORKFLOW_REF,
+  RELEASE_INVENTORY_BOUNDS,
   RELEASE_TRANSPORT_OPERATIONS,
   REPOSITORY,
   ReleaseError,
@@ -46,6 +49,7 @@ const {
   describeReleaseTransport,
   git,
   isReleaseBranchContext,
+  releaseBranchName,
   sha256Buffer,
 } = require("./common.cjs");
 const {
@@ -205,8 +209,17 @@ function releaseBody(eligibility, provenance, notesBlock) {
 // Release-branch body: same layout as the legacy body (marker, headline,
 // identity lines, collapsed notes, provenance fence last), but the identity
 // lines describe the fold truthfully — no baseline distance and no pull
-// request. Notes are mandatory on this path.
+// request. Notes are mandatory on this path, and the complete body must fit
+// the branch body budget (see renderBranchReleaseNotes).
 function branchReleaseBody(eligibility, provenance, notesBlock) {
+  const body = composeBranchReleaseBody(eligibility, provenance, notesBlock);
+  if (Buffer.byteLength(body, "utf8") > MAX_BRANCH_RELEASE_BODY_BYTES) {
+    throw new ReleaseError(`release branch body exceeds ${MAX_BRANCH_RELEASE_BODY_BYTES} UTF-8 bytes; failing closed`);
+  }
+  return body;
+}
+
+function composeBranchReleaseBody(eligibility, provenance, notesBlock) {
   if (typeof notesBlock !== "string" || notesBlock === "") {
     throw new ReleaseError("release branch body requires the collapsed notes derived from the exact folded changelog");
   }
@@ -307,12 +320,16 @@ async function assertTagRefMatches({ api, tag, target }) {
 // GET /releases/tags/{tag} returns only PUBLISHED releases (an interrupted
 // draft 404s there), so drafts are found through the authenticated release
 // listing, which includes them. A published release may also become visible
-// there after a by-tag 404. The listing is bounded (see listReleases) and at
-// most one release may exist per tag; anything ambiguous fails closed.
+// there after a by-tag 404. The listing walks the shared bounded full
+// release-inventory contract (RELEASE_INVENTORY_BOUNDS, the same bound
+// preflight allocates numbers from), so a new tag beyond the first pages is
+// still discoverable, while a listing still full at the cap fails closed in
+// listReleases instead of answering from a leading subset. At most one
+// release may exist per tag; anything ambiguous fails closed.
 async function findReleaseByTag({ api, tag }) {
   const byTag = await api.getReleaseByTag(tag);
   if (byTag) return byTag;
-  const releases = await api.listReleases();
+  const releases = await api.listReleases(RELEASE_INVENTORY_BOUNDS);
   const matches = releases.filter((release) => release && release.tag_name === tag);
   if (matches.length > 1) {
     throw new ReleaseError(`multiple releases found for tag ${tag}; failing closed`);
@@ -385,9 +402,11 @@ async function resolveOrCreateDraftRelease({ api, eligibility, notesBlock }) {
 // exact ownership marker) is invisible to tag-based discovery. Without this
 // check, a retry would create a SECOND draft for the same identity instead of
 // touching the orphan. The orphan itself is never mutated here; recovering or
-// removing it is an explicit operator decision.
+// removing it is an explicit operator decision. The same shared bounded
+// inventory contract applies: a possibly truncated listing cannot certify
+// that no orphan exists, so it fails closed.
 async function findOrphanedOwnedDraft({ api, eligibility }) {
-  const releases = await api.listReleases();
+  const releases = await api.listReleases(RELEASE_INVENTORY_BOUNDS);
   const marker = identityMarker(eligibility);
   return releases.find((release) =>
     release
@@ -516,6 +535,17 @@ async function verifyPublishedRelease({ api, release, eligibility, tarballFilena
   if (release.draft !== draft) problems.push(draft ? "release is not a draft" : "release is not published");
   if (release.prerelease !== true) problems.push("release is not marked prerelease");
   if (release.tag_name !== eligibility.tag) problems.push("tag name mismatch");
+  // A published release-branch bN is certified only as the same verified
+  // immutable record the next preflight accepts as its previous release:
+  // immutable, prerelease (checked above), a recorded publication time, and a
+  // target_commitish that is exactly the fold commit. Drafts are never
+  // immutable and keep their separate draft checks; legacy verification is
+  // unchanged.
+  if (branchMode && !draft) {
+    if (release.immutable !== true) problems.push("published release is not immutable");
+    if (typeof release.published_at !== "string" || release.published_at.length === 0) problems.push("published release has no publication time");
+    if (release.target_commitish !== eligibility.target) problems.push("published release target_commitish is not exactly the fold commit");
+  }
   const body = typeof release.body === "string" ? release.body : "";
   if (!body.includes(identityMarker(eligibility))) problems.push("release body does not carry the release identity marker");
   if (expectedNotesBlock !== undefined && expectedNotesBlock !== null) {
@@ -590,6 +620,23 @@ async function verifyPublishedRelease({ api, release, eligibility, tarballFilena
     }
     if (JSON.stringify(embedded) !== JSON.stringify(provenance)) {
       throw new ReleaseError("provenance embedded in the published release body differs from the published provenance asset");
+    }
+  }
+  // Release-branch bodies are certified only as the exact complete body the
+  // builder renders from the verified provenance and notes — the same
+  // comparison published-fold verification makes for the next preflight. A
+  // body that merely contains the expected block (for example hidden in a
+  // comment beside different visible text) is never certified. Legacy
+  // verification keeps its containment checks.
+  if (branchMode) {
+    let expectedBody = null;
+    try {
+      expectedBody = branchReleaseBody(eligibility, provenance, expectedNotesBlock);
+    } catch {
+      expectedBody = null;
+    }
+    if (body !== expectedBody) {
+      throw new ReleaseError("release branch body is not exactly the body rendered from the verified provenance and notes; failing closed");
     }
   }
   if (!legacyVerifyOnly) {
@@ -804,12 +851,69 @@ function deriveReleaseNotes({ projectRoot, repoRoot, eligibility, policyAnchor }
   return { notesBlock: derived.notesBlock };
 }
 
-// Release-branch notes: derived with the established collapsed-notes renderer
+// ---------------------------------------------------------------------------
+// Release-branch notes form and body budget
+// ---------------------------------------------------------------------------
+
+// GitHub's Releases API rejects a release body longer than 125000 characters
+// (`422 Validation Failed: body is too long (maximum is 125000 characters)`;
+// reported by release tooling such as intuit/auto#2418 and release-it#965,
+// which truncates above ~124k). UTF-8 bytes are never fewer than characters
+// (code points or UTF-16 units), so a 120000-byte budget over the COMPLETE
+// body leaves at least 5000 characters of headroom.
+const MAX_BRANCH_RELEASE_BODY_BYTES = 120000;
+// Largest canonical run/attempt identifier (canonicalPositiveId bound).
+const WORST_CASE_ID = String(Number.MAX_SAFE_INTEGER);
+
+// UTF-8 size of the complete release-branch body for build n carrying
+// `notesBlock`, with every value not fixed by (changelog, n) at its maximum
+// encoded length: 40-hex commits/trees, 64-hex digests (including the
+// tarball checksum), the longest canonical run/attempt identifiers and branch
+// name, and the largest safe tarball size. The result therefore depends only
+// on n and the notes block, so preflight, branch creation, publication, and
+// published verification all reach the same decision before any write.
+function worstCaseBranchBodyBytes({ n, notesBlock }) {
+  const version = changelog.devVersionFor(n);
+  const commit = "f".repeat(40);
+  const digest = "f".repeat(64);
+  const eligibility = {
+    mode: "branch", n, tag: `b${n}`, version, target: commit, base: commit, tree: commit,
+    branch: releaseBranchName(n, WORST_CASE_ID, WORST_CASE_ID), notesSha256: digest, changelogSha256: digest,
+    notesBlockSha256: digest, mainCiRunId: WORST_CASE_ID, mainCiAttempt: WORST_CASE_ID, runId: WORST_CASE_ID, attempt: WORST_CASE_ID,
+  };
+  const tarballFilename = tarballFilenameFor(version);
+  const provenance = releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256: digest, tarballSize: Number.MAX_SAFE_INTEGER });
+  return Buffer.byteLength(composeBranchReleaseBody(eligibility, provenance, notesBlock), "utf8");
+}
+
+// Shared release-branch notes renderer (plan, branch creation, publication,
+// and published-fold verification). The complete escaped notes stay inline
+// whenever the worst-case complete body fits the budget; otherwise the block
+// links to build n's section of CHANGELOG.md at the exact fold commit
+// `target`, which carries the full, unsplit notes. The legacy push path never
+// uses this renderer. Throws ChangelogError on structural problems and
+// ReleaseError when no form fits.
+function renderBranchReleaseNotes({ text, n, tag, target }) {
+  if (tag !== `b${n}`) throw new ReleaseError("release branch notes tag does not match the release number; failing closed");
+  let { notesBlock } = changelog.deriveReleaseNotes({ text, n, tag });
+  let notesForm = "inline";
+  if (worstCaseBranchBodyBytes({ n, notesBlock }) > MAX_BRANCH_RELEASE_BODY_BYTES) {
+    notesBlock = changelog.renderLinkedChangesDetails({ tag, n, repository: REPOSITORY, target });
+    notesForm = "linked";
+    if (worstCaseBranchBodyBytes({ n, notesBlock }) > MAX_BRANCH_RELEASE_BODY_BYTES) {
+      throw new ReleaseError(`release branch body cannot fit ${MAX_BRANCH_RELEASE_BODY_BYTES} UTF-8 bytes even with linked notes; failing closed`);
+    }
+  }
+  return { notesBlock, notesForm, notesBlockSha256: sha256Buffer(Buffer.from(notesBlock, "utf8")) };
+}
+
+// Release-branch notes: derived with the shared release-branch renderer
 // from the EXACT CHANGELOG.md blob of the fold commit (never the working tree),
-// whose digest must equal the one eligibility bound. Notes are mandatory; the
-// rendered block keeps the existing body policy (trimmed section content,
-// `<` escaped) and its digest is recorded separately from the fold verifier's
-// canonical notes digest.
+// whose digest must equal the one eligibility bound. Notes are mandatory; an
+// inline block keeps the existing body policy (trimmed section content,
+// `<` escaped), an oversized one links to the exact-commit section, and the
+// rendered digest is recorded separately from the fold verifier's canonical
+// notes digest.
 function deriveBranchReleaseNotes({ repoRoot, eligibility }) {
   const bytes = readCommitChangelog({ repoRoot, target: eligibility.target });
   if (sha256Buffer(bytes) !== eligibility.changelogSha256) {
@@ -821,11 +925,12 @@ function deriveBranchReleaseNotes({ repoRoot, eligibility }) {
   }
   let derived;
   try {
-    derived = changelog.deriveReleaseNotes({ text, n: eligibility.n, tag: eligibility.tag });
+    derived = renderBranchReleaseNotes({ text, n: eligibility.n, tag: eligibility.tag, target: eligibility.target });
   } catch (error) {
+    if (error instanceof ReleaseError) throw error;
     throw new ReleaseError(`release notes derivation failed for ${changelog.devVersionFor(eligibility.n)}: ${String((error && error.message) || error).slice(0, 300)}`);
   }
-  return { notesBlock: derived.notesBlock, notesBlockSha256: sha256Buffer(Buffer.from(derived.notesBlock, "utf8")) };
+  return derived;
 }
 
 // ---------------------------------------------------------------------------
@@ -885,7 +990,10 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
   const tarballFilename = tarballFilenameFor(eligibility.version);
   // Per-build notes are derived from the exact source checkout BEFORE any
   // remote write: a stale, missing, duplicate, or empty candidate fails
-  // closed here, and the same block is what retries must find published.
+  // closed here, and the same block is what retries must find published. On
+  // the release-branch path this also settles the inline-versus-exact-commit
+  // link form against the worst-case complete body budget, so a body that
+  // could not be published never reserves a tag.
   let notesBlock;
   if (branchMode) {
     const derived = deriveBranchReleaseNotes({ repoRoot: projectRoot, eligibility });
@@ -1127,10 +1235,13 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
 
 module.exports = {
   BRANCH_MARKER_SCHEMA,
+  MAX_BRANCH_RELEASE_BODY_BYTES,
   PRODUCER_CONTRACT,
   branchProvenanceProblems,
   branchReleaseBody,
   deriveBranchReleaseNotes,
+  renderBranchReleaseNotes,
+  worstCaseBranchBodyBytes,
   releaseProvenanceFor,
   assertTagRefMatches,
   awaitTransportPhaseBoundary,

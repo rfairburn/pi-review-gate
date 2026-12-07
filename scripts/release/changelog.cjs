@@ -282,9 +282,46 @@ function renderChangesDetails({ tag, n, content }) {
   return ["<details>", `<summary>Changes in ${tag}</summary>`, "", escaped, "", "</details>"].join("\n");
 }
 
+const LINK_REPOSITORY_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+const LINK_COMMIT_RE = /^[0-9a-f]{40}$/;
+
+/**
+ * URL of build n's section in CHANGELOG.md at an EXACT commit (never a
+ * floating branch). The fragment is GitHub's heading anchor for
+ * `## [0.1.0-dev.N]` (brackets and dots dropped: `010-devN`); the commit SHA,
+ * not the anchor, is what binds the link to the released bytes.
+ */
+function changelogSectionUrl({ repository, target, n }) {
+  if (typeof repository !== "string" || !LINK_REPOSITORY_RE.test(repository)) {
+    throw new ChangelogError("changelog link requires an owner/name repository");
+  }
+  if (typeof target !== "string" || !LINK_COMMIT_RE.test(target)) {
+    throw new ChangelogError("changelog link requires the exact 40-hex release commit SHA");
+  }
+  const anchor = devVersionFor(n).replace(/\./g, "");
+  return `https://github.com/${repository}/blob/${target}/CHANGELOG.md#${anchor}`;
+}
+
+/**
+ * Release-branch-only replacement for renderChangesDetails, used when the
+ * complete escaped notes cannot fit inline in the release body. Same
+ * collapsed structure (exactly one details pair, `Changes in bN` summary), but
+ * the body points at the exact-commit CHANGELOG.md section that preserves the
+ * full, unsplit notes. Nothing contributor-controlled is embedded.
+ */
+function renderLinkedChangesDetails({ tag, n, repository, target }) {
+  const url = changelogSectionUrl({ repository, target, n });
+  const line = `The complete notes for ${tag} are too large to include inline in this release body. ` +
+    `They are preserved in full, unsplit, in the \`${buildHeadingFor(n)}\` section of ` +
+    `[\`CHANGELOG.md\` at the exact release commit \`${target}\`](${url}).`;
+  return ["<details>", `<summary>Changes in ${tag}</summary>`, "", line, "", "</details>"].join("\n");
+}
+
 module.exports = {
   ChangelogError,
   buildHeadingFor,
+  changelogSectionUrl,
+  renderLinkedChangesDetails,
   selfKeyedHeadingRegex,
   deriveReleaseNotes,
   devVersionFor,

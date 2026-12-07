@@ -45,6 +45,7 @@ const prc = loadReleaseModule<{
 const fragments = loadReleaseModule<{
   foldRelease(o: { repoRoot: string; base: string; n: number }): { target: string; notesSha256: string } | null;
   expectedBackportTree(o: { repoRoot: string; target: string; n: number; main: string }): { tree: string };
+  verifyLandedBackport(o: { repoRoot: string; target: string; n: number; main: string }): boolean;
 }>("fragments.cjs");
 
 const A = "### Fixed\n\n- Alpha.\n";
@@ -162,14 +163,55 @@ test("malformed SHAs, a missing payload, or a non-merge checkout fail closed", (
 test("an ordinary pull request behind main validates its new fragment without a rebase", () => {
   withRepo((root) => {
     const oldMain = seed(root);
-    const head = commitFiles(root, { "changes/c.md": C, "src/feature.ts": "x\n" }, "pr C");
+    const head = commitFiles(root, { "changes/898-feature-c.md": C, "src/feature.ts": "x\n" }, "pr C");
     git(root, "update-ref", "refs/heads/main", oldMain);
     git(root, "reset", "-q", "--hard", oldMain);
     const newMain = commitFiles(root, { "changes/b.md": B }, "other PR B");
     checkoutMerge(root, newMain, head);
     const res = runCli(root, { event: prEvent(newMain, head) });
     assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stdout, /1 new changelog fragment\(s\) validated against the event base \(changes\/c\.md\)/);
+    assert.match(res.stdout, /1 new changelog fragment\(s\) validated against the event base \(changes\/898-feature-c\.md\)/);
+  });
+});
+
+test("new ordinary fragments use the issue and description, without renaming existing fragments", () => {
+  withRepo((root) => {
+    const base = seed(root);
+    const head = commitFiles(root, { "changes/pr-7-feature.md": B }, "incorrect name");
+    checkoutMerge(root, base, head);
+    const res = runCli(root, { event: prEvent(base, head) });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /use changes\/<issue>-<description>\.md/);
+  });
+});
+
+test("a distinct fragment from the same issue can merge after a fold and backport, but revalidation detects a consumed name", () => {
+  withRepo((root) => {
+    const base = seed(root);
+    const consumed = "changes/898-first.md";
+    const pending = "changes/898-second.md";
+    const first = commitFiles(root, { [consumed]: B }, "first PR");
+    checkoutMerge(root, base, first);
+    assert.equal(runCli(root, { event: prEvent(base, first) }).status, 0);
+    git(root, "reset", "-q", "--hard", base);
+    const second = commitFiles(root, { [pending]: C }, "second PR");
+    checkoutMerge(root, base, second);
+    assert.equal(runCli(root, { event: prEvent(base, second) }).status, 0);
+    git(root, "reset", "-q", "--hard", base);
+    const collision = commitFiles(root, { [consumed]: C }, "PR reusing the first fragment's name");
+
+    const n = 5;
+    const { target } = fragments.foldRelease({ repoRoot: root, base: first, n })!;
+    const { tree } = fragments.expectedBackportTree({ repoRoot: root, target, n, main: first });
+    const backport = commitTree(root, tree, [first], "backport b5");
+    const integrated = checkoutMerge(root, backport, second);
+    assert.equal(git(root, "show", `${integrated}:${pending}`), C.trimEnd());
+    assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target, n, main: integrated }), true);
+
+    checkoutMerge(root, backport, collision);
+    const checkedOnFreshBase = runCli(root, { event: prEvent(backport, collision) });
+    assert.equal(checkedOnFreshBase.status, 1);
+    assert.match(checkedOnFreshBase.stderr, /fragment name already exists in main history/);
   });
 });
 

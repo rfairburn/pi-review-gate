@@ -94,6 +94,11 @@ async function runPullRequestCheck({ env, repoRoot, fetchImpl, stdout, stderr })
   const result = fragments.validatePullRequestTrees({ repoRoot, base: baseSha, tested });
 
   if (result.kind === "ordinary") {
+    for (const path of result.added) {
+      if (!/^changes\/[1-9][0-9]*-[a-z0-9][a-z0-9._-]*\.md$/.test(path)) {
+        result.problems.push(`${path}: use changes/<issue>-<description>.md for a new fragment`);
+      }
+    }
     if (result.problems.length > 0) {
       stderr.write("pr-candidate: changelog fragment validation failed against the event base:\n");
       for (const problem of result.problems) stderr.write(`  - ${problem}\n`);

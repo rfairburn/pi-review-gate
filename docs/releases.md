@@ -50,7 +50,11 @@ per-merge model:
 4. Choose, with user approval, the final verified legacy release `bN`. It must
    be a published, immutable prerelease whose lightweight tag points at a
    commit on `main`'s first-parent history, and `N` must equal that commit's
-   legacy first-parent number.
+   legacy first-parent number. GitHub immutable releases must therefore
+   already be in effect for the repository: each new release is certified
+   only when GitHub reports it immutable, with a publication time and its
+   exact folded commit as the recorded target, the same check preflight
+   applies to the previous release.
 5. Set `NUMBERED_RELEASE_LEGACY_TAG` to exactly that tag (`bN`).
 
 Until the first new release, preflight treats that tag as the pending legacy
@@ -79,7 +83,10 @@ back would need its own reviewed change.
   consume fragments from `main`. Legacy releases keep their original numbers,
   which are first-parent distances from the immutable baseline commit
   `f7c174f1c12c81447bce2ab1aa39fb5faf4331ec` (see
-  [Legacy per-merge releases](#legacy-per-merge-releases)).
+  [Legacy per-merge releases](#legacy-per-merge-releases)). Preflight and the
+  publisher read the full release list under one shared bound of 20 pages of
+  100 releases; a list still full at that bound may be truncated, so both
+  fail closed rather than trust only its first pages.
 - **Tag** `b<N>` points directly at the exact folded release commit. That
   commit lives on its release branch, one commit above the frozen `main`
   commit; it is never on `main` itself.
@@ -158,8 +165,13 @@ publisher alone reserves `b<N>` by creating it.
   publication run only after that gate passes, so results from another attempt
   or a skipped job never count.
 - **Least privilege:** jobs get only the `GITHUB_TOKEN` scopes they need:
-  preflight reads contents and Actions; the branch job writes contents; the
-  publisher writes contents and reads Actions; every other job is read-only.
+  an isolated inventory job needs Contents write to see draft releases, even
+  though it only makes bounded GET requests and runs no checked-out code.
+  The inventory passes only public tags and the highest numbered draft; it
+  does not pass other unpublished names into logs. A numbered draft reserves
+  its number even if it has no Git tag. Preflight reads contents and Actions
+  and rejects missing or stale inventory; only the
+  branch and publisher jobs make writes. PR permissions do not change.
   There is no custom PAT, GitHub App, or `workflow_run` privilege chain.
 - **Failure preserves fragments:** the fold exists only on the release branch.
   A failed or abandoned release changes nothing on `main`. Its fragments stay
@@ -198,7 +210,9 @@ publish job:
    identity, SDK versions, digest, and size. The authoritative release-body JSON
    fence remains **only the Node provenance**; Android metadata is separate.
 5. Publishes the draft with `draft: false`, `prerelease: true`,
-   `make_latest: "false"`, and re-verifies the published release. The body also
+   `make_latest: "false"`, and re-verifies the published release, which must
+   be reported immutable, with a publication time and the exact folded commit
+   as its recorded target; otherwise the run fails closed. The body also
    carries that build's collapsed change notes derived from the folded
    changelog (see [Release notes](#release-notes-per-build-changes) below). No
    npm publish step exists and no milestone tags are created.
@@ -366,7 +380,7 @@ collapsed-by-default block:
   release commit, the shipped package, and the release body agree by
   construction.
 - **Fragments, not candidate numbers:** pull requests no longer predict a build
-  number or edit a numbered section. Each adds one new `changes/<name>.md`
+  number or edit a numbered section. Each adds one new `changes/<issue>-<description>.md`
   fragment (see [CONTRIBUTING.md](../CONTRIBUTING.md#documentation-and-changelog)),
   and only the release fold assigns fragments to a build.
 - **Required notes:** every release-branch release requires its exact notes.
@@ -380,6 +394,23 @@ collapsed-by-default block:
   the details block early, open an HTML comment, or inject markup; a release
   body must carry exactly one details block, and the manifest embedded in the
   body must equal the published `provenance.json` asset.
+
+**Oversized notes (release-branch builds only).** GitHub rejects release
+bodies longer than 125,000 characters. A release-branch body therefore has a
+budget of 120,000 UTF-8 bytes. The budget covers the complete body: identity
+lines, the escaped notes block, and the provenance fence, sized for the longest
+possible run identifiers, tarball checksum, and tarball size. When the complete
+escaped notes fit, they appear inline as shown above. When they do not, the
+details block instead links to the build's `## [0.1.0-dev.N]` section of
+`CHANGELOG.md` at the exact release commit SHA, never a floating `main`. That
+section still holds every note in full: the folded changelog, the shipped
+package, and the backport are unchanged, and nothing is truncated, split, or
+renumbered. Preflight makes this choice and checks the budget before the release
+branch is created, and publication repeats it before the tag is reserved. Any
+verification of a published release re-derives the same block from the exact
+release commit. A link to any other commit, or the full inline notes in place of
+a required link, fails closed. Legacy per-merge release bodies keep their
+inline notes unchanged.
 
 ## Changelog backport
 

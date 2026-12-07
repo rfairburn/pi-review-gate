@@ -10,7 +10,9 @@ const MAX_MANIFEST = 64 * 1024;
 
 // `expectedRun` (optional) binds the verified provenance to one exact release
 // run attempt: { runId, attempt, branch, mainCiRunId, mainCiAttempt }. Callers
-// that omit it keep the historical behavior.
+// that omit it keep the historical behavior. The result also reports the
+// verified producer run identity from the immutable manifest
+// ({ runId, attempt }), which only exists once every check above has passed.
 async function verifyPublishedFold({ api, repoRoot, release, target, n, fragments = require("./fragments.cjs"), expectedRun }) {
   const tag = `b${n}`;
   const version = `${BASE_VERSION}-dev.${n}`;
@@ -55,7 +57,7 @@ async function verifyPublishedFold({ api, repoRoot, release, target, n, fragment
   try { expectedBody = branchReleaseBody(eligibility, manifest, notesBlock); } catch { fail(); }
   if (branchProvenanceProblems({ provenance: manifest, eligibility, expectedNotesBlock: notesBlock }).length > 0
     || release.body !== expectedBody) fail();
-  return { base, target };
+  return { base, target, producer: { runId: producer.id, attempt: producer.attempt } };
 }
 
 module.exports = { verifyPublishedFold };

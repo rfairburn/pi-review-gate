@@ -16,7 +16,8 @@ const BRANCH = "backport/b5";
 const fragments = loadReleaseModule<any>("fragments.cjs");
 const publisher = loadReleaseModule<any>("publish.cjs");
 const branchPlan = loadReleaseModule<any>("branch-plan.cjs");
-const { openBackportPullRequest } = loadReleaseModule<any>("backport-pr.cjs");
+const android = loadReleaseModule<any>("android.cjs");
+const { PUBLISHER_JOB_NAME, openBackportPullRequest } = loadReleaseModule<any>("backport-pr.cjs");
 
 const digest = (input: string | Buffer) => createHash("sha256").update(input).digest("hex");
 const BOT = { login: "github-actions[bot]", id: 41898282, type: "Bot" };
@@ -86,10 +87,26 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2" } 
   const eligibility = { mode: "branch", base, target, n: N, tag: TAG, version, notesSha256, branch: `release/b5-17-${publishedAttempt}`,
     runId: "17", attempt: publishedAttempt, mainCiRunId: "7", mainCiAttempt: "3" };
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-  const asset = { name: "provenance.json", id: 2, state: "uploaded", size: manifestBytes.length, digest: `sha256:${digest(manifestBytes)}` };
+  // The six distinct immutable assets of a signed publication (synthetic
+  // bytes in the shape of tests/release-branch-publish.test.ts): the npm
+  // tarball, its SHA256SUMS, the release provenance, and the signed APK with
+  // its checksum and Android provenance. Each has its own id, size, and digest.
+  const tarballName = `pi-review-gate-${version}.tgz`;
+  const tarball = Buffer.from(`tarball for ${target}`);
+  const apk = Buffer.from(`signed APK fixture for ${target}`);
+  const androidProvenance = { schema: android.SCHEMA, source: android.identity({ n: N, tag: TAG, target }),
+    unsigned: { sha256: "b".repeat(64), size: 12 }, signed: { sha256: digest(apk), size: apk.length }, certificateSha256: "a".repeat(64),
+    toolchain: android.TOOLCHAIN };
+  const assetBytes = new Map<number, Buffer>([
+    [1, Buffer.from(`${digest(tarball)}  ${tarballName}\n`)], [2, manifestBytes], [3, tarball], [4, apk],
+    [5, Buffer.from(`${digest(apk)}  pi-review-gate-b${N}.apk\n`)], [6, Buffer.from(`${JSON.stringify(androidProvenance, null, 2)}\n`)],
+  ]);
+  const assetNames = ["SHA256SUMS", "provenance.json", tarballName, `pi-review-gate-b${N}.apk`, "ANDROID_SHA256SUMS", "android-provenance.json"];
+  assert.deepEqual([...assetNames].sort(), publisher.expectedAssetNames(tarballName, N).sort());
   const release: Record<string, any> = { tag_name: TAG, target_commitish: target, immutable: true, draft: false, prerelease: true,
     published_at: "2026-12-01T00:00:00Z", html_url: `https://github.com/${REPO}/releases/tag/${TAG}`,
-    assets: publisher.expectedAssetNames(`pi-review-gate-${version}.tgz`, N).map((name: string) => name === asset.name ? asset : { ...asset, name }),
+    assets: assetNames.map((name, index) => { const bytes = assetBytes.get(index + 1)!;
+      return { name, id: index + 1, state: "uploaded", size: bytes.length, digest: `sha256:${digest(bytes)}` }; }),
     body: publisher.branchReleaseBody(eligibility, manifest, notesBlock) };
   const env: Record<string, string> = { GITHUB_REPOSITORY: REPO, GITHUB_REF: "refs/heads/main", GITHUB_REF_TYPE: "branch",
     GITHUB_SHA: base, GITHUB_EVENT_NAME: "schedule", GITHUB_WORKFLOW_REF: `${REPO}/.github/workflows/release.yml@refs/heads/main`,
@@ -102,6 +119,20 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2" } 
     onBranchRead: undefined as ((sha: string | null, read: number) => string | null) | undefined,
     releaseStatus: 200, pullReadStatus: 200,
     onCreate: undefined as ((body: any) => { status: number; body?: unknown }) | undefined,
+    // The original producer attempt as GitHub Actions reports it: a scheduled
+    // run whose publisher succeeded but whose opener failed.
+    actionsRun: { id: 17, run_attempt: Number(publishedAttempt), event: "schedule", status: "completed", conclusion: "failure",
+      head_sha: base, head_branch: "main", path: ".github/workflows/release.yml",
+      repository: { full_name: REPO }, head_repository: { full_name: REPO } } as Record<string, any>,
+    actionsRunStatus: 200,
+    actionsJobs: [
+      ["Detect pending changelog fragments (read-only)", "success"], [PUBLISHER_JOB_NAME, "success"],
+      ["Open the exact published changelog backport PR", "failure"],
+    ].map(([name, conclusion], index) => ({ id: 900 + index, run_id: 17, run_attempt: Number(publishedAttempt), name,
+      head_sha: base, status: "completed", conclusion })) as Array<Record<string, any>>,
+    actionsTotal: undefined as number | undefined,
+    actionsReads: [] as string[],
+    assetDownloads: [] as number[],
   };
   const reply = (status: number, body?: unknown) => {
     const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body === undefined ? "" : JSON.stringify(body));
@@ -129,7 +160,22 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2" } 
     }
     if (method === "GET" && path === `/releases/tags/${TAG}` && state.releaseStatus !== 200) return reply(state.releaseStatus, { message: `upstream ${TOKEN}` });
     if (method === "GET" && path === `/releases/tags/${TAG}`) return state.release ? reply(200, state.release) : reply(404);
-    if (method === "GET" && path === "/releases/assets/2") return reply(200, manifestBytes);
+    if (method === "GET" && path.startsWith("/releases/tags/")) return reply(404, { message: "Not Found" });
+    if (method === "GET" && path === `/actions/runs/17/attempts/${publishedAttempt}`) {
+      state.actionsReads.push(path);
+      return state.actionsRunStatus === 200 ? reply(200, state.actionsRun) : reply(state.actionsRunStatus, { message: `upstream ${TOKEN}` });
+    }
+    if (method === "GET" && path === `/actions/runs/17/attempts/${publishedAttempt}/jobs`) {
+      state.actionsReads.push(path);
+      assert.equal(url.searchParams.get("per_page"), "100");
+      return reply(200, { total_count: state.actionsTotal ?? state.actionsJobs.length, jobs: state.actionsJobs });
+    }
+    if (method === "GET" && path.startsWith("/actions/")) return reply(404, { message: "Not Found" });
+    const assetId = path.match(/^\/releases\/assets\/([0-9]+)$/);
+    if (method === "GET" && assetId && assetBytes.has(Number(assetId[1]))) {
+      state.assetDownloads.push(Number(assetId[1]));
+      return reply(200, assetBytes.get(Number(assetId[1])));
+    }
     if (method === "GET" && path === "/pulls") {
       assert.equal(url.searchParams.get("head"), `rfairburn:${BRANCH}`);
       assert.equal(url.searchParams.get("state"), "all");
@@ -154,7 +200,7 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2" } 
   const run = (overrides: Record<string, string | undefined> = {}, remoteUrl = remote) => openBackportPullRequest({
     env: { ...env, ...overrides }, repoRoot: work, fetchImpl, remoteUrl });
   const remoteRefs = () => git(remote, "for-each-ref", "--format=%(refname) %(objectname)");
-  return { root, remote, seed, work, base, later, target, plan, state, run, remoteRefs, fetchMain, advanceMain, mergedTree, pullRecord };
+  return { root, remote, seed, work, base, later, target, plan, state, run, remoteRefs, fetchMain, advanceMain, mergedTree, pullRecord, assetBytes };
 }
 
 test("opens one exact backport at the published fold whose merge is only the published section and the consumed fragments", async (t) => {
@@ -482,4 +528,217 @@ test("a retry cannot adopt a publication from another attempt of the same run", 
   await assert.rejects(f.run({ GITHUB_RUN_ATTEMPT: "3", RELEASE_BRANCH_PLAN: laterPlan }), /cannot verify immutable published fold provenance/);
   assert.equal(f.state.posts.length, 1);
   assert.equal(f.remoteRefs(), f.stranded);
+});
+
+// Distinct-run recovery: an explicit trusted dispatch of release.yml on main,
+// run 99, recovers the opener of b5 that run 17 attempt 1 published before its
+// opener failed and a partial re-run skipped it. The dispatch runs at the
+// current main tip, not at the release's frozen base.
+const RECOVERY = { RELEASE_BRANCH_PLAN: "", BACKPORT_RELEASE_TAG: TAG, GITHUB_EVENT_NAME: "workflow_dispatch",
+  GITHUB_RUN_ID: "99", GITHUB_RUN_ATTEMPT: "1" };
+
+function recoveryFixture(t: { after(fn: () => void): void }) {
+  const f = fixture(t, { publishedAttempt: "1" });
+  git(f.work, "checkout", "-q", "--detach", f.later);
+  const recover = (overrides: Record<string, string | undefined> = {}, remoteUrl?: string) =>
+    f.run({ ...RECOVERY, GITHUB_SHA: f.later, ...overrides }, remoteUrl);
+  return { ...f, recover };
+}
+
+// The live state: the exact backport branch at the published fold exists
+// with no pull request in any state.
+function strandedRecovery(t: { after(fn: () => void): void }) {
+  const f = recoveryFixture(t);
+  git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`);
+  return { ...f, stranded: f.remoteRefs() };
+}
+
+test("a trusted recovery dispatch opens the missing exact backport once from the original failed attempt's verified publication", async (t) => {
+  const f = strandedRecovery(t);
+  // The publication is the signed six-asset record: distinct ids and digests,
+  // each digest matching the bytes the API serves.
+  const assets = f.state.release!.assets as Array<Record<string, any>>;
+  assert.equal(assets.length, 6);
+  assert.equal(new Set(assets.map((asset) => asset.id)).size, 6);
+  assert.equal(new Set(assets.map((asset) => asset.digest)).size, 6);
+  for (const asset of assets) assert.equal(asset.digest, `sha256:${digest(f.assetBytes.get(asset.id)!)}`, asset.name);
+  assert.ok(assets.some((asset) => asset.name === "pi-review-gate-b5.apk"));
+  // A missing remote proves recovery never pushes over the existing branch.
+  const result = await f.recover({}, join(f.root, "no-push.git"));
+  assert.deepEqual([result.outcome, result.number, result.head, result.main, result.branch], ["created", 42, f.target, f.later, BRANCH]);
+  assert.deepEqual(result.recoveredFrom, { runId: "17", attempt: "1" });
+  assert.deepEqual(f.state.actionsReads, ["/actions/runs/17/attempts/1", "/actions/runs/17/attempts/1/jobs"]);
+  assert.deepEqual(f.state.assetDownloads, [2], "the immutable provenance asset was downloaded and digest-verified");
+  assert.equal(f.state.posts.length, 1);
+  assert.deepEqual({ ...f.state.posts[0], body: undefined }, { title: "Backport b5 changelog (0.1.0-dev.5)", head: BRANCH, base: "main", draft: false, body: undefined });
+  assert.equal(f.remoteRefs(), f.stranded, "no branch, tag, or main write");
+  // The opened pull request merges into current main as the exact backport.
+  const tree = f.mergedTree(f.later, f.target);
+  assert.equal(git(f.work, "diff-tree", "-r", "--no-renames", "--name-status", f.later, tree), "M\tCHANGELOG.md\nD\tchanges/1-one.md\nD\tchanges/2-two.md");
+
+  // Repeating the dispatch, or a later attempt of it, acknowledges the exact
+  // pull request read-only: no duplicate.
+  for (const attempt of ["1", "2"]) {
+    const again = await f.recover({ GITHUB_RUN_ATTEMPT: attempt }, join(f.root, "no-push.git"));
+    assert.deepEqual([again.outcome, again.number], ["existing", 42], attempt);
+  }
+  assert.equal(f.state.posts.length, 1, "no duplicate create");
+  assert.deepEqual(f.state.pulls.map((pr: any) => pr.number), [42]);
+  assert.equal(f.remoteRefs(), f.stranded);
+});
+
+test("recovery with neither ref nor pull request creates only the exact branch and one pull request", async (t) => {
+  const f = recoveryFixture(t);
+  const result = await f.recover();
+  assert.deepEqual([result.outcome, result.number, result.head], ["created", 42, f.target]);
+  assert.equal(f.remoteRefs(), `refs/heads/${BRANCH} ${f.target}\nrefs/heads/main ${f.later}`);
+  assert.equal(f.state.posts.length, 1);
+  // After the backport lands, recovery reports it without any write.
+  const merge = git(f.work, "commit-tree", f.mergedTree(f.later, f.target), "-p", f.later, "-p", f.target, "-m", "merge backport");
+  git(f.work, "push", "-q", f.remote, `${merge}:refs/heads/main`);
+  f.fetchMain();
+  assert.equal((await f.recover()).outcome, "already-landed");
+  assert.equal(f.state.posts.length, 1);
+});
+
+test("an untrusted or malformed recovery context refuses before any request", async (t) => {
+  const f = strandedRecovery(t);
+  const cases: Array<[Record<string, string | undefined>, RegExp]> = [
+    ...["b05", "5", "b0", "B5", "b-5", " b5", "b5 ", "b2100000001", "b99999999999", "b5\n"].map((tag) =>
+      [{ BACKPORT_RELEASE_TAG: tag }, /BACKPORT_RELEASE_TAG must be a canonical b<N>/] as [Record<string, string>, RegExp]),
+    [{ RELEASE_BRANCH_PLAN: JSON.stringify(f.plan) }, /RELEASE_BRANCH_PLAN must be absent/],
+    [{ GITHUB_EVENT_NAME: "schedule" }, /GITHUB_EVENT_NAME must be "workflow_dispatch"/],
+    [{ GITHUB_EVENT_NAME: "push" }, /GITHUB_EVENT_NAME must be "workflow_dispatch"/],
+    [{ GITHUB_EVENT_NAME: "pull_request_target" }, /GITHUB_EVENT_NAME must be "workflow_dispatch"/],
+    [{ GITHUB_REF: "refs/heads/topic" }, /GITHUB_REF must be/],
+    [{ GITHUB_REF_TYPE: "tag" }, /GITHUB_REF_TYPE must be/],
+    [{ GITHUB_REPOSITORY: "fork/pi-review-gate" }, /GITHUB_REPOSITORY must be/],
+    [{ GITHUB_WORKFLOW_REF: `${REPO}/.github/workflows/release.yml@refs/heads/topic` }, /GITHUB_WORKFLOW_REF must be/],
+    [{ GITHUB_WORKFLOW_REF: `fork/pi-review-gate/.github/workflows/release.yml@refs/heads/main` }, /GITHUB_WORKFLOW_REF must be/],
+    [{ GITHUB_RUN_ID: "099" }, /GITHUB_RUN_ID must be/],
+    [{ GITHUB_RUN_ATTEMPT: undefined }, /GITHUB_RUN_ATTEMPT must be/],
+    [{ GITHUB_SHA: "not-a-sha" }, /GITHUB_SHA must be/],
+    [{ GITHUB_SHA: f.base }, /exact trusted frozen main checkout/],
+    [{ GITHUB_TOKEN: undefined }, /GITHUB_TOKEN/],
+  ];
+  for (const [overrides, expected] of cases) {
+    await assert.rejects(f.recover(overrides), expected, JSON.stringify(overrides));
+  }
+  assert.equal(f.state.requests, 0, "context failures make no API request");
+  assert.equal(f.remoteRefs(), f.stranded);
+
+  // A dispatch commit that is not on current main is refused before any write.
+  const offMain = git(f.work, "commit-tree", git(f.work, "rev-parse", `${f.later}^{tree}`), "-p", f.later, "-m", "unmerged");
+  git(f.work, "checkout", "-q", "--detach", offMain);
+  await assert.rejects(f.recover({ GITHUB_SHA: offMain }), /dispatch commit \(github\.sha\) is not on current main/);
+  assert.equal(f.state.posts.length, 0);
+  assert.equal(f.remoteRefs(), f.stranded);
+});
+
+test("recovery refuses a wrong tag, unverifiable publication, or an original run or publisher that does not match before any write", async (t) => {
+  const f = strandedRecovery(t);
+  const published = f.state.release!;
+  const run = f.state.actionsRun;
+  const jobs = f.state.actionsJobs;
+  const publisher = jobs.find((job) => job.name === PUBLISHER_JOB_NAME)!;
+  const withPublisher = (overrides: Record<string, unknown>) => { f.state.actionsJobs = jobs.map((job) => job === publisher ? { ...job, ...overrides } : job); };
+  const cases: Array<[string, () => Record<string, string> | void, RegExp]> = [
+    ["another tag", () => ({ BACKPORT_RELEASE_TAG: "b6" }), /no published release exists for b6/],
+    ["draft only", () => { f.state.release = null; }, /no published release/],
+    ["mutable", () => { f.state.release = { ...published, immutable: false }; }, /cannot verify immutable/],
+    ["altered body", () => { f.state.release = { ...published, body: published.body.replace("- One.", "- Other.") }; }, /cannot verify immutable/],
+    ["foreign tag ref", () => { f.state.tagSha = f.base; }, /cannot verify immutable|lightweight tag/],
+    ["unknown fold commit", () => { f.state.release = { ...published, target_commitish: "e".repeat(40) }; }, /does not name a fold commit present/],
+    ["malformed target", () => { f.state.release = { ...published, target_commitish: "main" }; }, /does not name a fold commit present/],
+    ["missing assets", () => { f.state.release = { ...published, assets: published.assets.slice(1) }; }, /cannot verify immutable/],
+    ["produced by this run", () => ({ GITHUB_RUN_ID: "17" }), /produced by this run/],
+    ["unreadable original run", () => { f.state.actionsRunStatus = 404; }, /read of release run 17 attempt 1 failed: status 404/],
+    ["other run id", () => { f.state.actionsRun = { ...run, id: 18 }; }, /\(identity\)/],
+    ["other attempt", () => { f.state.actionsRun = { ...run, run_attempt: 2 }; }, /\(identity\)/],
+    ["push event", () => { f.state.actionsRun = { ...run, event: "push" }; }, /\(event\)/],
+    ["pull request event", () => { f.state.actionsRun = { ...run, event: "pull_request" }; }, /\(event\)/],
+    ["other workflow", () => { f.state.actionsRun = { ...run, path: ".github/workflows/ci.yml" }; }, /\(workflow\)/],
+    ["non-main branch", () => { f.state.actionsRun = { ...run, head_branch: "topic" }; }, /\(workflow\)/],
+    ["fork repository", () => { f.state.actionsRun = { ...run, head_repository: { full_name: "fork/pi-review-gate" } }; }, /\(repository\)/],
+    ["other fold parent", () => { f.state.actionsRun = { ...run, head_sha: f.later }; }, /\(fold parent\)/],
+    ["still running", () => { f.state.actionsRun = { ...run, status: "in_progress", conclusion: null }; }, /\(status\)/],
+    ["failed publisher", () => withPublisher({ conclusion: "failure" }), /lacks exactly one successful publisher job/],
+    ["skipped publisher", () => withPublisher({ conclusion: "skipped" }), /lacks exactly one successful publisher job/],
+    ["publisher in progress", () => withPublisher({ status: "in_progress", conclusion: null }), /lacks exactly one successful publisher job/],
+    ["publisher of another sha", () => withPublisher({ head_sha: f.later }), /has a malformed job list; nothing was written/],
+    ["publisher of another attempt", () => withPublisher({ run_attempt: 2 }), /has a malformed job list; nothing was written/],
+    ["publisher without an attempt", () => withPublisher({ run_attempt: undefined }), /lacks exactly one successful publisher job/],
+    ["no publisher", () => { f.state.actionsJobs = jobs.filter((job) => job !== publisher); }, /lacks exactly one successful publisher job/],
+    ["duplicate publisher", () => { f.state.actionsJobs = [...jobs, { ...publisher, id: 999 }]; }, /lacks exactly one successful publisher job/],
+    ["incomplete job list", () => { f.state.actionsTotal = jobs.length + 1; }, /job list of release run 17 attempt 1 failed: status 200/],
+    // One valid publisher beside a malformed entry does not prove uniqueness.
+    ...([["null entry", null], ["unnamed entry", { ...publisher, id: 990, name: undefined }], ["empty name", { ...publisher, id: 990, name: " " }],
+      ["non-object entry", "job"], ["missing id", { ...publisher, id: undefined, name: "Other" }], ["duplicate id", { ...publisher, name: "Other" }],
+      ["foreign run", { ...publisher, id: 990, name: "Other", run_id: 18 }],
+      ["foreign sha", { ...publisher, id: 990, name: "Other", head_sha: f.later }],
+      ["missing sha", { ...publisher, id: 990, name: "Other", head_sha: undefined }],
+      ["foreign attempt", { ...publisher, id: 990, name: "Other", run_attempt: 2 }]] as Array<[string, unknown]>).map(([label, entry]) =>
+      [`malformed job list: ${label}`, () => { f.state.actionsJobs = [...jobs, entry as Record<string, any>]; }, /has a malformed job list; nothing was written/] as
+        [string, () => void, RegExp]),
+  ];
+  for (const [label, arrange, expected] of cases) {
+    const overrides = arrange() ?? {};
+    await assert.rejects(f.recover(overrides), expected, label);
+    assert.equal(f.state.posts.length, 0, `${label}: no pull request created`);
+    assert.equal(f.remoteRefs(), f.stranded, `${label}: remote refs unchanged`);
+    Object.assign(f.state, { release: published, tagSha: f.target, actionsRun: run, actionsRunStatus: 200, actionsJobs: jobs, actionsTotal: undefined });
+  }
+  // A dispatch run of release.yml on main is an equally trusted original producer.
+  f.state.actionsRun = { ...run, event: "workflow_dispatch", conclusion: "success" };
+  assert.equal((await f.recover({}, join(f.root, "no-push.git"))).outcome, "created");
+});
+
+test("recovery refuses mismatched, closed, foreign, or ambiguous branch and pull request records without writing", async (t) => {
+  const cases: Array<[string, (f: ReturnType<typeof recoveryFixture>) => void, RegExp]> = [
+    ["mismatched branch", (f) => git(f.remote, "update-ref", `refs/heads/${BRANCH}`, f.later), /refusing to overwrite/],
+    ["closed pull request on the exact branch", (f) => { git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`);
+      f.state.pulls = [f.pullRecord(9, { state: "closed" })]; }, /\(state\)/],
+    ["merged-elsewhere draft pull request", (f) => { git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`);
+      f.state.pulls = [f.pullRecord(9, { draft: true })]; }, /\(state\)/],
+    ["foreign pull request", (f) => { git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`);
+      f.state.pulls = [f.pullRecord(9, { user: { login: "someone", id: 7, type: "User" } })]; }, /\(author\)/],
+    ["two pull requests", (f) => { git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`);
+      f.state.pulls = [f.pullRecord(9), f.pullRecord(10)]; }, /has 2 pull requests/],
+    ["deleted branch with a closed pull request", (f) => { f.state.pulls = [f.pullRecord(9, { state: "closed", head: { ref: BRANCH, sha: f.target, repo: { full_name: REPO } } })]; },
+      /closed pull requests are never reopened/],
+    ["branch hidden on the initial lookup", (f) => { git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`); f.state.hideBranchReads = 1; },
+      /Git did not confirm creating backport\/b5/],
+    ["branch moved before the readback", (f) => { git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`);
+      f.state.onBranchRead = (sha, read) => read === 2 ? f.later : sha; }, /no longer reads back at the exact backport head; nothing was opened/],
+  ];
+  for (const [label, arrange, expected] of cases) {
+    const f = recoveryFixture(t);
+    arrange(f);
+    const before = f.remoteRefs();
+    await assert.rejects(f.recover({}, join(f.root, "no-push.git")), expected, label);
+    assert.equal(f.remoteRefs(), before, `${label}: remote refs unchanged`);
+    assert.equal(f.state.posts.length, 0, `${label}: no pull request created`);
+  }
+
+  // A refused create is reported once, with the recovery hint, and never retried.
+  const refused = strandedRecovery(t);
+  refused.state.onCreate = () => ({ status: 403, body: { message: `Resource not accessible by integration ${TOKEN}` } });
+  await assert.rejects(refused.recover(), (error: Error) => {
+    assert.match(error.message, /status 403 .*dispatch the release workflow again with backport_tag b5/);
+    assert.ok(!error.message.includes(TOKEN));
+    return true;
+  });
+  assert.equal(refused.state.posts.length, 1);
+  assert.equal(refused.remoteRefs(), refused.stranded);
+});
+
+test("the normal plan-bound opener ignores an empty recovery tag and refuses a recovery tag beside a plan", async (t) => {
+  const f = fixture(t);
+  await assert.rejects(f.run({ BACKPORT_RELEASE_TAG: TAG }), /backport recovery context rejected: .*RELEASE_BRANCH_PLAN must be absent/);
+  assert.equal(f.state.requests, 0);
+  const result = await f.run({ BACKPORT_RELEASE_TAG: "" });
+  assert.equal(result.outcome, "created");
+  assert.equal(result.recoveredFrom, undefined);
+  assert.deepEqual(f.state.actionsReads, [], "the plan-bound path makes no Actions read");
+  assert.equal(f.state.posts.length, 1);
 });

@@ -1,0 +1,1 @@
+- Recover a missing changelog backport for an already published numbered release without rebuilding or publishing again. Keep opener-only retries from being skipped when GitHub skips the earlier verification jobs.

@@ -23,10 +23,9 @@
 // A maintainer may re-run just this failed job: the later attempt of the same
 // run reuses the original plan and the successful publisher's result, so the
 // plan attempt may precede (never follow) the current attempt while every other
-// binding and the original publisher's immutable provenance stay exact. Such
-// a retry never creates the branch: it only opens the missing pull request for
-// the exact branch an earlier attempt created, with one POST after a fresh
-// readback.
+// binding and the original publisher's immutable provenance stay exact. A
+// retry reuses the exact branch if present, or creates it only when no ref or
+// pull request exists. It makes at most one POST after exact branch readback.
 
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
@@ -157,9 +156,6 @@ async function openBackportPullRequest({ env, repoRoot, fetchImpl = globalThis.f
     }
   } else {
     requireCondition(pulls.length === 0, `pull requests already exist for ${branch} without the branch; closed pull requests are never reopened; failing closed`);
-    // A retry only opens the pull request; branch creation belongs to the
-    // original attempt.
-    requireCondition(!context.retry, `a re-run attempt only opens the pull request for an existing exact ${branch}, which does not exist; nothing was written`);
     createdBranch = pushBranch({ env, repoRoot, remoteUrl, token, head, ref });
   }
   // One fresh readback, whether or not the push reported success.

@@ -429,7 +429,7 @@ test("a retry refuses foreign, future, or mismatched provenance and ambiguous br
     ["foreign pull request", () => { f.state.pulls = [f.pullRecord(9, { user: { login: "someone", id: 7, type: "User" } })]; }, /\(author\)/],
     ["multiple pull requests", () => { f.state.pulls = [f.pullRecord(9), f.pullRecord(10)]; }, /has 2 pull requests/],
     ["mismatched branch", () => { git(f.remote, "update-ref", `refs/heads/${BRANCH}`, f.later); }, /refusing to overwrite/],
-    ["branch unresolved on lookup", () => { f.state.hideBranchReads = 1; }, /only opens the pull request for an existing exact backport\/b5, which does not exist; nothing was written/],
+    ["existing branch hidden on initial lookup", () => { f.state.hideBranchReads = 1; }, /Git did not confirm creating backport\/b5/],
     ["branch moved before the readback", () => { f.state.onBranchRead = (sha, read) => read === 2 ? f.later : sha; },
       /no longer reads back at the exact backport head; nothing was opened/],
   ];
@@ -443,11 +443,28 @@ test("a retry refuses foreign, future, or mismatched provenance and ambiguous br
   }
 });
 
-test("a retry never recreates a deleted backport branch", async (t) => {
+test("rerunning only the opener recovers an initial branch push that never landed", async (t) => {
+  const f = fixture(t);
+  const before = f.remoteRefs();
+  await assert.rejects(f.run({}, join(f.root, "missing.git")), /creating backport\/b5 failed/);
+  assert.equal(refOf(f.remote, `refs/heads/${BRANCH}`), null);
+  assert.equal(f.remoteRefs(), before);
+  assert.equal(f.state.posts.length, 0);
+
+  const created = await f.run(RETRY);
+  assert.deepEqual([created.outcome, created.number], ["created", 42]);
+  assert.equal(refOf(f.remote, `refs/heads/${BRANCH}`), f.target);
+  assert.equal(refOf(f.remote, "refs/heads/main"), f.later);
+  assert.equal((await f.run({ GITHUB_RUN_ATTEMPT: "4" })).outcome, "existing");
+  assert.equal(f.state.posts.length, 1, "only one pull request is opened");
+});
+
+test("a retry never recreates a deleted backport branch with a closed PR", async (t) => {
   const f = await refusedOnce(t);
+  f.state.pulls = [f.pullRecord(9, { state: "closed" })];
   git(f.remote, "update-ref", "-d", `refs/heads/${BRANCH}`);
   const before = f.remoteRefs();
-  await assert.rejects(f.run(RETRY), /re-run attempt only opens the pull request .*which does not exist; nothing was written/);
+  await assert.rejects(f.run(RETRY), /closed pull requests are never reopened/);
   assert.equal(refOf(f.remote, `refs/heads/${BRANCH}`), null, "the deleted ref stays absent");
   assert.equal(f.remoteRefs(), before);
   assert.equal(f.state.posts.length, 1, "no POST beyond the refused one");

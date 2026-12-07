@@ -452,6 +452,11 @@ PR itself. The maintainer reviews and approves the exact head and may
 squash-merge after required checks pass and threads are resolved. The release
 workflow never approves, merges, or bypasses protections.
 
+If strict checks require the backport branch to be current, use **Update
+branch** to merge `main` into the existing branch. Verify required checks
+and approve the resulting exact head before squash-merging. This does not
+rerun the publisher or change branch protections.
+
 Until the exact backport is on `main`, the next scheduled or manual release
 fails in preflight, before waiting for exact `main` CI, creating a release
 branch, or reserving a number. An open, missing, or closed-unmerged backport
@@ -497,11 +502,12 @@ SHA than the one a run verified.
   that release's later backport, so the re-run blocks in preflight. Verify the
   publication, land its backport, and use a fresh dispatch for the next
   release.
-- **Only PR creation can be retried separately.** If publication succeeded
-  and opening the PR failed, fix the cause and re-run only **Open the exact
+- **Only the backport job can be retried separately.** If publication succeeded
+  and creating the backport branch or PR failed, fix the cause and re-run only **Open the exact
   published changelog backport PR** in the original workflow run. The job
   verifies that run's original immutable publication and reuses the exact
-  branch if it already exists. It does not rebuild, sign, publish, or merge.
+  branch if it already exists. If neither the branch nor a PR exists, it can
+  finish creating both. It does not rebuild, sign, publish, or merge.
   Publishing, signing, and artifact jobs still require the current attempt's
   plan and artifacts; partial re-runs of those jobs are not supported.
 - **Failure preserves `main`.** A failed run leaves `main` and its fragments

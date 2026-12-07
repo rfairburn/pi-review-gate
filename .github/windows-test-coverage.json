@@ -85,11 +85,12 @@
     },
     "tests/background-controller-persistence.test.ts": {
       "triage": "a",
-      "reason": "The force-merge persistence cases launch and interrupt real Node executors on native Windows, then verify exact landed bytes and durable outcomes despite post-landing faults. The archive case checks the exact native path for the settled task, reads the referenced archive, and restores the result through its stable task handle.",
+      "reason": "The force-merge persistence cases launch and interrupt real Node executors on native Windows, then verify exact landed bytes and durable outcomes despite post-landing faults. The archive case checks the exact native path for the settled task, reads the referenced archive, and restores the result through its stable task handle. The write-inventory case asserts the exact sorted native write set on restore (manifest, native membership index, and migrated window archives), byte-preserved evicted archives, a manifest-only top-off, and exactly one new archive plus the manifest on settlement.",
       "nativeCases": [
         "force-merge save failure after landing preserves the landed outcome",
         "force-merge publish and wake failures after landing are recorded durably",
-        "settled tasks move to bounded archives and restore through stable task handles"
+        "settled tasks move to bounded archives and restore through stable task handles",
+        "routine saves write only the manifest and changed archives, reusing settled archives"
       ],
       "invocations": [
         {
@@ -97,7 +98,8 @@
           "filter": [
             "^force-merge save failure after landing preserves the landed outcome$",
             "^force-merge publish and wake failures after landing are recorded durably$",
-            "^settled tasks move to bounded archives and restore through stable task handles$"
+            "^settled tasks move to bounded archives and restore through stable task handles$",
+            "^routine saves write only the manifest and changed archives, reusing settled archives$"
           ]
         }
       ]

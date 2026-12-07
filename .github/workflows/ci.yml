@@ -719,6 +719,7 @@ jobs:
           --test-name-pattern="^force-merge save failure after landing preserves the landed outcome$"
           --test-name-pattern="^force-merge publish and wake failures after landing are recorded durably$"
           --test-name-pattern="^settled tasks move to bounded archives and restore through stable task handles$"
+          --test-name-pattern="^routine saves write only the manifest and changed archives, reusing settled archives$"
           dist-test/tests/background-controller-persistence.test.js
       - name: Fresh execute dispatch after cloning into the workspace (native)
         # Use real Git for Windows, whose top-level spelling differs from Node's.

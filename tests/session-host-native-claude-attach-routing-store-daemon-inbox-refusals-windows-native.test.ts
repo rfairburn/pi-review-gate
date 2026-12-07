@@ -10,7 +10,6 @@
  */
 import assert from "node:assert/strict";
 import { closeSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
-import test from "node:test";
 
 import {
   nativeClaudeAttachRouteFromVerifiedWindowsBytes,
@@ -39,6 +38,7 @@ import {
   NEXT_PROVIDER_ID,
   daemonInbox,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 
 test("real Windows: malformed, POSIX-shaped, foreign, tampered, or unprotected daemon inbox candidates refuse without writes", native, async (t) => {
   const root = await ownedRoot(t);

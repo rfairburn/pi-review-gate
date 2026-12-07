@@ -11,7 +11,6 @@
 import assert from "node:assert/strict";
 import { linkSync, lstatSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
-import test from "node:test";
 
 import {
   createNativeClaudeAttachSeed,
@@ -38,6 +37,7 @@ import {
   createdSeed,
   snapshot,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 
 test("real Windows: a seed whose final name loses its private DACL is never returned and never repaired", native, async (t) => {
   const root = await ownedRoot(t);

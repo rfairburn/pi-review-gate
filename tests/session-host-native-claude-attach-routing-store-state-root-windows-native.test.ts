@@ -9,9 +9,8 @@
  * which documents the fixture contract.
  */
 import assert from "node:assert/strict";
-import { linkSync, lstatSync, mkdirSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
+import { linkSync, lstatSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
 
 import {
   NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME,
@@ -29,6 +28,8 @@ import {
   ownedRoot,
   protectedDirectory,
   createFixtureDirectory,
+  makeFixtureDirectory,
+  renameFixtureDirectory,
   storage,
   routeInput,
   nextGeneration,
@@ -39,12 +40,14 @@ import {
   assertPrivate,
   createdSeed,
   snapshot,
+  trackFixtureOperation,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 
 test("real Windows: a replacement private state root is refused even when the original store directory keeps its identity", native, async (t) => {
   const root = await ownedRoot(t);
   const ancestor = join(root, "replacement-ancestor");
-  mkdirSync(ancestor);
+  makeFixtureDirectory(ancestor);
   const stateRoot = protectedDirectory(ancestor);
   const directory = storeDir(stateRoot);
   const real = production();
@@ -77,12 +80,15 @@ test("real Windows: a replacement private state root is refused even when the or
   // directory; its first await then separates those proofs from the seed
   // reader's own store-directory fence. In that gap (no descriptor is open) the
   // state root is replaced by another genuinely private directory and the
-  // original store directory, keeping its identity, is moved into it.
-  const pending = readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, storage(policy));
+  // original store directory, keeping its identity, is moved into it. The read
+  // is registered with the owned root in the same synchronous turn, so a
+  // failing step before the await cannot let teardown remove the root while
+  // the read is still pending.
+  const pending = trackFixtureOperation(root, readNativeClaudeAttachRouteForLaunch(stateRoot, seed.launchId, {}, storage(policy)));
   assert.ok(beforeSwap.includes(`dir:${stateRoot}`) && beforeSwap.includes(`dir:${directory}`),
     "the original state root and store directory were proven before the swap");
   const displaced = join(ancestor, "displaced-root");
-  renameSync(stateRoot, displaced);
+  renameFixtureDirectory(stateRoot, displaced);
   createFixtureDirectory(stateRoot);
   renameSync(join(displaced, NATIVE_CLAUDE_ATTACH_ROUTE_DIRNAME), directory);
   swapped = true;
@@ -108,7 +114,7 @@ test("real Windows: a protected state root beneath an operator Modify parent wor
   // nothing above its own state root, so a privately protected state root
   // beneath that parent publishes, reloads, and rearms.
   const operatorParent = join(root, "operator-parent");
-  mkdirSync(operatorParent);
+  makeFixtureDirectory(operatorParent);
   broaden(operatorParent, "(OI)(CI)M");
   const parentBefore = inspectPeerStateAcl(operatorParent);
   assert.ok(parentBefore !== null, "the native helper observes this test's own parent");
@@ -172,7 +178,7 @@ test("real Windows: a protected state root beneath an operator Modify parent wor
 
   // A state root that only inherits privacy (no protected DACL of its own).
   const inherited = join(root, "inherited");
-  mkdirSync(inherited);
+  makeFixtureDirectory(inherited);
   assert.deepEqual(await createNativeClaudeAttachSeed(inherited, {}, options), { status: "refused", reason: "invalid-state-root" });
   assert.deepEqual(entries(inherited), []);
 

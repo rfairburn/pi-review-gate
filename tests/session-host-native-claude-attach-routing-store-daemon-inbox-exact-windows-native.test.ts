@@ -10,7 +10,6 @@
  */
 import assert from "node:assert/strict";
 import { lstatSync, readFileSync } from "node:fs";
-import test from "node:test";
 
 import {
   nativeClaudeAttachRouteFromVerifiedWindowsBytes,
@@ -39,6 +38,7 @@ import {
   NEXT_PROVIDER_ID,
   daemonInbox,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 
 test("real Windows: an exact daemon inbox candidate is restart-readable, kept across a same-UUID rearm, and withheld after a UUID change", native, async (t) => {
   const root = await ownedRoot(t);

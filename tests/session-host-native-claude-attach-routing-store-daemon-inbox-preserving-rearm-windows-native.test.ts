@@ -10,7 +10,6 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import test from "node:test";
 
 import {
   readNativeClaudeAttachRouteForLaunch,
@@ -32,6 +31,7 @@ import {
   DAEMON_TOKEN,
   daemonInbox,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 
 test("real Windows: a preserving rearm takes the candidate only from the exact protected route it replaces", native, async (t) => {
   const root = await ownedRoot(t);

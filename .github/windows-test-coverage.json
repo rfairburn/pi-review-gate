@@ -878,11 +878,16 @@
     },
     "tests/session-host-native-claude-attach-route-windows-relay-native-teardown-windows-native.test.ts": {
       "triage": "a",
-      "reason": "Real Windows named pipes verify the relay fixture joins open and pending connections at teardown.",
+      "reason": "Real Windows named pipes verify the relay fixture joins open and pending connections at teardown; a parked real route-read close keeps the fixture after the MCP relay returns, and wrapped fallback-temp relay and route-store fixtures keep their refusals and synthetic sentinels when cleanup is unconfirmed.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
       "nativeCases": [
         "native relay case teardown joins an open broker connection before it completes",
-        "a canceled native relay case refuses new work and closes a broker whose listen was pending"
+        "a canceled native relay case refuses new work and closes a broker whose listen was pending",
+        "native relay case teardown keeps the fixture while the default reader's parked seed close outlives the MCP relay's return",
+        "a wrapped fallback-temp relay case whose MCP subprocess never settles keeps its refusal and synthetic sentinel",
+        "a wrapped fallback-temp route-store case with an ambiguous nested fixture directory keeps its refusal and synthetic sentinel",
+        "a wrapped fallback-temp route-store case whose timed-out body is still running keeps its root, refusal, and synthetic sentinel",
+        "wrapped fallback-temp relay and route-store cases resolve their refusals after confirmed cleanup"
       ]
     },
     "tests/session-host-native-claude-attach-route-windows-relay-observer-refusal-windows-native.test.ts": {

@@ -10,7 +10,6 @@
  */
 import assert from "node:assert/strict";
 import { lstatSync } from "node:fs";
-import test from "node:test";
 
 import {
   createNativeClaudeAttachSeed,
@@ -42,6 +41,7 @@ import {
   createdSeed,
   snapshot,
 } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
+import { trackedNativeTest as test } from "./helpers/session-host-native-claude-attach-routing-store-windows-fixture";
 
 test("real Windows: production opt-in stays off and the store refuses without an explicit policy", native, async (t) => {
   const root = await ownedRoot(t);

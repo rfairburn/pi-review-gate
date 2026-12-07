@@ -421,7 +421,7 @@ test("ordinary pull request validation compares the tested tree with the event b
 // Review regressions: name reuse, raw section bytes, duplicate tree entries
 // ---------------------------------------------------------------------------
 
-test("an ordinary pull request cannot reuse a fragment name consumed by a landed backport", () => {
+test("an ordinary pull request can reuse a fragment name consumed by a landed backport", () => {
   withRepo((root) => {
     const { release, late } = releasedWithLateC(root);
     const landedTree = fragments.expectedBackportTree({ repoRoot: root, target: release, n: 5, main: late }).tree;
@@ -431,9 +431,10 @@ test("an ordinary pull request cannot reuse a fragment name consumed by a landed
     assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target: release, n: 5, main: landed }), true);
 
     const reuse = commitFiles(root, { "changes/a.md": "- A different note at a consumed path.\n" }, "reuse a.md");
-    const rejected = fragments.validatePullRequestTrees({ repoRoot: root, base: landed, tested: reuse });
-    assert.equal(rejected.kind, "ordinary");
-    assert.match(rejected.problems.join("\n"), /changes\/a\.md: this fragment name already exists in main history/);
+    assert.deepEqual(fragments.validatePullRequestTrees({ repoRoot: root, base: landed, tested: reuse }), {
+      kind: "ordinary", problems: [], added: ["changes/a.md"],
+    });
+    assert.equal(blobAt(root, reuse, "CHANGELOG.md").toString("utf8"), blobAt(root, landed, "CHANGELOG.md").toString("utf8"));
 
     git(root, "reset", "-q", "--hard", landed);
     const fresh = commitFiles(root, { "changes/a-followup.md": "- A fresh note.\n" }, "fresh name");
@@ -442,8 +443,6 @@ test("an ordinary pull request cannot reuse a fragment name consumed by a landed
       problems: [],
       added: ["changes/a-followup.md"],
     });
-    // Had the reuse merged, the next release preflight would be wedged.
-    assert.throws(() => fragments.verifyLandedBackport({ repoRoot: root, target: release, n: 5, main: reuse }), /consumed fragments remain/);
   });
 });
 

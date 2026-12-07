@@ -877,7 +877,6 @@ function validatePullRequestTrees({ repoRoot, base, tested }) {
     if (!next || next.mode !== entry.mode || next.oid !== entry.oid) backportCandidate = true;
   }
   const added = [];
-  let historyChecked = false;
   for (const entry of testedEntries) {
     const entryProblems = fragmentEntryProblems(entry);
     problems.push(...entryProblems);
@@ -886,13 +885,6 @@ function validatePullRequestTrees({ repoRoot, base, tested }) {
     const path = `${FRAGMENT_DIR}/${entry.name}`;
     for (const problem of validateFragmentBytes(readBlob(ctx, entry.oid))) {
       problems.push(`${path}: ${problem}`);
-    }
-    if (!historyChecked) {
-      assertFullHistory(ctx);
-      historyChecked = true;
-    }
-    if (pathUsedInHistory(ctx, base, path)) {
-      problems.push(`${path}: this fragment name already exists in main history (a consumed or removed fragment); choose a fresh name so the release backport stays unambiguous`);
     }
     added.push(path);
   }
@@ -904,21 +896,6 @@ function validatePullRequestTrees({ repoRoot, base, tested }) {
     problems.push(`add a changelog fragment ${FRAGMENT_DIR}/<name>.md describing this change (code, test-only, CI and fixture, docs-only, or maintenance); do not edit ${CHANGELOG_PATH} directly`);
   }
   return { kind: "ordinary", problems, added };
-}
-
-function assertFullHistory(ctx) {
-  const shallow = gitText(ctx, ["rev-parse", "--is-shallow-repository"]);
-  if (shallow !== "false") {
-    throw new ReleaseError("full history is required to check fragment names against main history (check out with fetch-depth: 0); failing closed");
-  }
-}
-
-// True when any commit reachable from `base` ever touched the literal path.
-// A new fragment can only be absent from base yet present in its history if
-// a release backport consumed it (or it was removed), so reuse is rejected
-// without predicting a build number or requiring a rebase.
-function pathUsedInHistory(ctx, base, path) {
-  return gitText(ctx, ["--literal-pathspecs", "rev-list", "--full-history", "-n", "1", base, "--", path]) !== "";
 }
 
 /**

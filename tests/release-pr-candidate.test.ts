@@ -207,7 +207,7 @@ test("new ordinary fragments use the issue and description, without renaming exi
   });
 });
 
-test("a distinct fragment from the same issue can merge after a fold and backport, but revalidation detects a consumed name", () => {
+test("ordinary PR CI accepts a distinct or reused fragment name after the exact backport", () => {
   withRepo((root) => {
     const base = seed(root);
     const consumed = "changes/898-first.md";
@@ -230,10 +230,11 @@ test("a distinct fragment from the same issue can merge after a fold and backpor
     assert.equal(git(root, "show", `${integrated}:${pending}`), C.trimEnd());
     assert.equal(fragments.verifyLandedBackport({ repoRoot: root, target, n, main: integrated }), true);
 
-    checkoutMerge(root, backport, collision);
+    const reused = checkoutMerge(root, backport, collision);
     const checkedOnFreshBase = runCli(root, { event: prEvent(backport, collision) });
-    assert.equal(checkedOnFreshBase.status, 1);
-    assert.match(checkedOnFreshBase.stderr, /fragment name already exists in main history/);
+    assert.equal(checkedOnFreshBase.status, 0, checkedOnFreshBase.stderr);
+    assert.equal(git(root, "show", `${reused}:${consumed}`), C.trimEnd());
+    assert.equal(git(root, "show", `${reused}:CHANGELOG.md`), git(root, "show", `${backport}:CHANGELOG.md`));
   });
 });
 

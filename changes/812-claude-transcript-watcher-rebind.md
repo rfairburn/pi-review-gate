@@ -1,1 +1,0 @@
-- Keep hosted Claude's background shell count live across one transcript watcher interruption when the same file is still at its last verified record boundary. If the transcript changed or there are unread records, keep the existing `unknown` behavior rather than guessing the count.

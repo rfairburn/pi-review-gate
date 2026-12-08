@@ -48,7 +48,14 @@ import { sourceMutationCoordinator } from "../src/execution/source-mutation-leas
 import { setupInterruptedMergeTask, waitFor } from "./helpers/background-controller-fixtures";
 
 // Private temp tree for this test process; removed even when a test fails.
-const privateTmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-review-recovery-guard-")));
+// #833: the prefix is deliberately short. Every fixture tree this file uses —
+// the Git workspace, and the wave repository whose candidate-snapshot ref
+// `.lock` the force-merge preparation writes — is created under this one
+// directory, so the prefix length counts against the host path limit for the
+// deepest of them. The previous 25-character prefix pushed that `.lock` path
+// past Git for Windows' limit, so `git update-ref` was rejected with
+// "Filename too long" before the preparation hook below ever ran.
+const privateTmp = realpathSync(mkdtempSync(join(tmpdir(), "rg-")));
 const tempVariables = process.platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR"];
 const originalTemp = new Map(tempVariables.map((name) => [name, process.env[name]]));
 for (const name of tempVariables) process.env[name] = privateTmp;
@@ -85,6 +92,52 @@ function barrier(): Barrier {
       await released;
     },
   };
+}
+
+/** Test-only ceiling on a fixture arrival that never comes. */
+const ARRIVAL_CEILING_MS = 60_000;
+
+type ArrivalOutcome = { kind: "arrived" | "completed" | "expired" } | { kind: "rejected"; error: unknown };
+
+/**
+ * Await a fixture barrier's arrival — or any other expected-condition
+ * promise — while watching the operation that has to reach it.
+ *
+ * #833: that operation drives real Git work, and the work can be rejected
+ * before the armed hook ever runs. Waiting on the hook alone swallowed the
+ * rejection and waited forever, which is how the preparation-barrier case
+ * held a Windows worker for tens of minutes. The first outcome wins: the hook
+ * arriving is the expected path; the operation rejecting fails the test with
+ * its own untouched reason; the operation settling before the hook is a
+ * broken fixture ordering and fails too; and a wait with neither outcome is
+ * finite. Attaching the handlers here also keeps a late rejection from
+ * surfacing as an unhandled rejection while the failure path unwinds.
+ */
+async function awaitArrival(
+  arrival: Promise<void>,
+  label: string,
+  operations: readonly Promise<unknown>[],
+  ceilingMs = ARRIVAL_CEILING_MS,
+): Promise<void> {
+  const watched: Array<Promise<ArrivalOutcome>> = operations.map((operation) => operation.then(
+    (): ArrivalOutcome => ({ kind: "completed" }),
+    (error: unknown): ArrivalOutcome => ({ kind: "rejected", error }),
+  ));
+  watched.push(arrival.then((): ArrivalOutcome => ({ kind: "arrived" })));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const outcome = await Promise.race([
+      ...watched,
+      new Promise<ArrivalOutcome>((resolveOutcome) => { timer = setTimeout(() => resolveOutcome({ kind: "expired" }), ceilingMs); }),
+    ]);
+    if (outcome.kind === "arrived") return;
+    // The real rejection is the diagnosis, so it is rethrown as-is.
+    if (outcome.kind === "rejected") throw outcome.error;
+    if (outcome.kind === "completed") assert.fail(`${label}: the operation settled before the hook arrived`);
+    assert.fail(`${label}: neither the hook nor the operation settled within ${ceilingMs}ms`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** A guard that is current until `revoke()`, counting every check. */
@@ -133,7 +186,11 @@ test("ForceMerge: a caller revoked while waiting for the source lease never cros
     const merge = controller.forceMerge({ executionId: started.executionId, taskId, mergeAnyhow: true, instructionId: "force-guarded", actor: "model" }, { effectGuard: caller.guard });
     merge.catch(() => undefined);
     // Queued behind the held lease: entry, backfill, command, preparation, and pre-lease checks all passed.
-    await waitFor(() => tails.get(resolve(root)) !== heldTail);
+    await awaitArrival(
+      waitFor(() => tails.get(resolve(root)) !== heldTail),
+      "the guarded force-merge queueing behind the held source lease",
+      [merge],
+    );
     assert.equal(caller.checks(), 5);
     caller.revoke();
     held();
@@ -180,7 +237,11 @@ test("ForceMerge: a caller whose request signal aborts while queued for the sour
     const guard: ControllerEffectGuard = { isCurrent: () => { checks += 1; return true; }, signal: request.signal };
     const merge = controller.forceMerge({ executionId: started.executionId, taskId, mergeAnyhow: true, instructionId: "force-signal", actor: "model" }, { effectGuard: guard });
     merge.catch(() => undefined);
-    await waitFor(() => tails.get(resolve(root)) !== heldTail);
+    await awaitArrival(
+      waitFor(() => tails.get(resolve(root)) !== heldTail),
+      "the signal-aborted force-merge queueing behind the held source lease",
+      [merge],
+    );
     assert.equal(checks, 5, "queued behind the held lease after the pre-lease check");
     request.abort();
     // The lease is still held: the request must settle on its own.
@@ -217,7 +278,7 @@ test("ForceMerge: revoked inside the tracked source preparation, the preparation
     prepared.arm();
     const merge = controller.forceMerge({ executionId: started.executionId, taskId, mergeAnyhow: true, instructionId: "force-prepare", actor: "model" }, { effectGuard: caller.guard });
     merge.catch(() => undefined);
-    await prepared.arrived;
+    await awaitArrival(prepared.arrived, "the tracked source preparation hook", [merge]);
     assert.equal(caller.checks(), 4, "entry, backfill, command, and preparation checks passed");
     assert.equal((await durableCommand(started.root, taskId, "force-prepare"))?.status, "queued", "the command was recorded before preparation");
     caller.revoke();
@@ -341,7 +402,7 @@ test("Interrupt: owner retirement (shutdown, then detach) waits for an admitted 
     const caller = revocableGuard();
     const interrupt = controller.interrupt({ executionId: started.executionId, taskId, mode: "interrupt_with_merge", instructionId: "interrupt-retire", actor: "model" }, { effectGuard: caller.guard });
     interrupt.catch(() => undefined);
-    await verification.arrived;
+    await awaitArrival(verification.arrived, "the paused post-interrupt writer verification", [interrupt]);
     assert.equal(ownerCommits(controller).size, 1, "the admitted settlement is a registered owner commit");
     assert.equal((await durableCommand(started.root, taskId, "interrupt-retire"))?.status, "delivered");
 
@@ -418,7 +479,7 @@ test("MarkClean: a guarded clearance serialized behind another never clears a su
       const guarded = controller.markClean({ actor: "model", effectGuard: caller.guard });
       guarded.catch(() => undefined);
       // The first clearance removed its gate and is still committing; the guarded call waits behind it.
-      await publish.arrived.then(() => undefined);
+      await awaitArrival(publish.arrived, "the first mark-clean clearance publishing its associations", [unguarded, guarded]);
       const validationsBefore = validations;
       // A successor gate with NO markers: a stale call that wrongly proceeded would validate and clear it.
       await writeFile(join(root, "next.txt"), "no markers here\n", "utf8");
@@ -453,4 +514,34 @@ test("MarkClean: a guarded clearance serialized behind another never clears a su
     await controller.detach().catch(() => undefined);
     await scenario.cleanup();
   }
+});
+
+test("Fixture arrival wait: an operation rejected before the hook fails the wait with its cause, an early settlement fails it too, and neither outcome is bounded (#833)", async () => {
+  const never = new Promise<void>(() => undefined);
+  const idle = new Promise<string>(() => undefined);
+  // The observed Windows shape: the real Git work is rejected before the
+  // armed hook ever runs, so the wait has to surface that reason itself.
+  const cause = new Error("cannot lock ref 'refs/pi-review-gate/waves/abcdef012345/candidate-snapshots/task-01234567': Filename too long");
+  await assert.rejects(
+    awaitArrival(never, "the tracked source preparation hook", [Promise.reject(cause)], 5_000),
+    (error: unknown) => error === cause,
+    "the operation's own rejection is the failure, untouched",
+  );
+  // Completing before the expected hook is a broken ordering, not a pass.
+  await assert.rejects(
+    awaitArrival(never, "the tracked source preparation hook", [Promise.resolve("settled")], 5_000),
+    /settled before the hook arrived/,
+  );
+  // Neither outcome arriving is still a finite test failure.
+  await assert.rejects(
+    awaitArrival(never, "the tracked source preparation hook", [idle], 50),
+    /neither the hook nor the operation settled within 50ms/,
+  );
+  // The expected path is unchanged: the armed hook still releases the wait.
+  const armed = barrier();
+  armed.arm();
+  const waiting = awaitArrival(armed.arrived, "the tracked source preparation hook", [idle], 5_000);
+  const paused = armed.hook();
+  armed.release();
+  await Promise.all([waiting, paused]);
 });

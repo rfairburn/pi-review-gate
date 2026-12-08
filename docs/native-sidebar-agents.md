@@ -792,6 +792,11 @@ Genuine holes in the ledger withdraw exactly as described below.
   counts are **advisory display only**: they are never this host's
   `backgroundTasks` / `backgroundShells`, never ownership, and never stop or idle
   authority.
+- When Claude's transcript watcher fails, the host can replace it once without
+  dropping the live counts if the same transcript is unchanged at the last
+  verified, fully read record boundary. A changed transcript, unread records, or
+  a competing read still uses the normal observation-loss rules. The host does
+  not guess counts or skip records to recover.
 - Arming uses Claude's per-session settings. When the launch arguments carry no
   `--settings` option, the host adds one private `--settings` file for observer
   hooks. On macOS and Linux that file also contains the managed `statusLine`

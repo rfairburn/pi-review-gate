@@ -332,7 +332,7 @@
  *
  * Failures withdraw, per lane. A missing/unreadable/replaced/truncated
  * transcript, a malformed or oversized record inside the scanned window, a window
- * too small to cover the barrier, or a watcher error retires the in-flight
+ * too small to cover the barrier, or an unrecoverable watcher error retires the in-flight
  * generation and withdraws every claim READ FROM THAT FILE — the armed terminal
  * read, the scan cursor, and a source-confirmed `Ready` — so a late read or watch
  * callback from that generation restores nothing. Only a loss of the
@@ -692,6 +692,8 @@ interface ActiveWatch {
   readonly generation: number;
   readonly handle: NativeClaudeFileWatch;
 }
+
+type VerifiedWatchEnd = Pick<NativeJsonlTailSuccess, "identity" | "fileSize" | "mtimeMs" | "ctimeMs">;
 
 /**
  * One pending corroboration of a fresh root `SessionStart`: the ONE read of the
@@ -1201,6 +1203,9 @@ export class NativeClaudeAcquisitionController {
   /** The path whose creation {@link #pendingFileWatch} waits for. */
   #awaitedTranscriptPath: string | null = null;
   #reading = false;
+  // Only an ordinary committed read can attest a fully consumed end of file.
+  #verifiedWatchEnd: VerifiedWatchEnd | null = null;
+  #watchRebound = false;
   #readAgain = false;
   #readSeq = 0;
   #last: NativeClaudeAcquisitionSnapshot | null = null;
@@ -2734,6 +2739,8 @@ export class NativeClaudeAcquisitionController {
       this.#cursor = null;
       this.#identity = null;
       this.#foregroundFloor = 0;
+      this.#verifiedWatchEnd = null;
+      this.#watchRebound = false;
     }
     if (boundary !== "turn") {
       // The TITLE lane loses standing here too, and only here: an ordinary newer-turn
@@ -3883,7 +3890,7 @@ export class NativeClaudeAcquisitionController {
     }
   }
 
-  #attachWatcher(): void {
+  #attachWatcher(reportFailure = true): void {
     if (this.#watcher !== null || this.#disposed) return;
     const path = this.#transcriptPath;
     if (path === null) return;
@@ -3901,6 +3908,7 @@ export class NativeClaudeAcquisitionController {
         onError: () => {
           if (this.#disposed || generation !== this.#generation || this.#watcher?.handle !== handle) return;
           this.#closeWatcher();
+          if (this.#rebindUnchangedTranscriptWatch()) return;
           this.#transcriptFailure("watch-error");
         },
       });
@@ -3910,8 +3918,31 @@ export class NativeClaudeAcquisitionController {
       // against the file changes it depends on: withdraw the transcript-derived
       // claim rather than leave it unmonitored. A last-reported hook count is not
       // a claim about this file, so it is not what this failure contradicts.
-      this.#transcriptFailure("watch-unavailable");
+      if (reportFailure) this.#transcriptFailure("watch-unavailable");
     }
+  }
+
+  /**
+   * A notification failure need not lose transcript bytes. Recover only at an
+   * unchanged, already consumed end, with no competing read or Stop barrier.
+   * This does not rebase or claim continuity across an unread band. If anything
+   * changed while attaching the replacement, use the ordinary loss path.
+   */
+  #rebindUnchangedTranscriptWatch(): boolean {
+    const end = this.#verifiedWatchEnd;
+    if (this.#watchRebound || end === null || this.#reading || this.#armed !== null
+      || this.#activeCompaction() !== null || this.#autoCompaction?.stage === "gap"
+      || this.#identity !== end.identity || this.#cursor !== end.fileSize
+      || this.#compactionSizeFloor() > end.fileSize) return false;
+    const unchanged = (): boolean => {
+      const bound = this.#statBound();
+      return "stats" in bound && bound.stats.dev === end.identity.dev && bound.stats.ino === end.identity.ino
+        && bound.stats.size === end.fileSize && bound.stats.mtimeMs === end.mtimeMs && bound.stats.ctimeMs === end.ctimeMs;
+    };
+    if (!unchanged()) return false;
+    this.#watchRebound = true;
+    this.#attachWatcher(false);
+    return this.#watcher !== null && unchanged();
   }
 
   #closeWatcher(): void {
@@ -4009,6 +4040,7 @@ export class NativeClaudeAcquisitionController {
     let scan: WindowScan | null = null;
     let scannedTo: number | null = null;
     let readIdentity: NativeJsonlFileIdentity | null = null;
+    let verifiedWatchEnd: VerifiedWatchEnd | null = null;
     // The window's records and where they start, kept for the commit below: a
     // membership or question edge accepted while this read is in flight is resolved
     // against what this run holds at COMMIT time, not against the set captured
@@ -4099,6 +4131,11 @@ export class NativeClaudeAcquisitionController {
         else {
           scannedTo = result.scannedTo;
           readIdentity = result.identity;
+          if (compactionFor === null && result.boundaryAtWindowStart && result.scannedToIsRecordBoundary
+            && !result.droppedLeadingPartial && !result.trailingPartial && result.scannedTo === result.fileSize) {
+            const { identity, fileSize, mtimeMs, ctimeMs } = result;
+            verifiedWatchEnd = { identity, fileSize, mtimeMs, ctimeMs };
+          }
         }
       }
     } catch {
@@ -4322,6 +4359,7 @@ export class NativeClaudeAcquisitionController {
         } else {
           this.#cursor = scannedTo;
           this.#identity = readIdentity;
+          this.#verifiedWatchEnd = verifiedWatchEnd;
           this.#transcriptSeenPath = path;
           // Later scans cannot see a record start below the committed cursor.
           if (this.#compactStartOffset !== null && (!readsBoundFile || scannedTo >= this.#compactStartOffset)) {

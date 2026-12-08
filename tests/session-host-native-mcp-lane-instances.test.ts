@@ -471,6 +471,18 @@ async function withHarness(
     await body(harness);
   } finally {
     for (const lease of harness.backendLeases) lease.settle();
+    // #833 (test-only): on a Windows host, disposing the real manager while this
+    // fixture's synthetic child is still "live" makes every row wait out the full
+    // graceful window for a child that can never exit on its own. After the body
+    // has finished unwinding and the fake backend leases have settled, deliver
+    // this harness's own simulated exits — `harness.spawned` holds only the
+    // SpyPtys this fixture's default factory created, never an injected or real
+    // handle — so the unchanged real disposal below sees them as exited. Every
+    // body-time assertion, stop/forced-escalation path, and the POSIX cleanup
+    // path are untouched.
+    if (process.platform === "win32") {
+      for (const pty of harness.spawned) if (!pty.exited) pty.emitExit(0);
+    }
     await harness.manager.dispose();
     rmSync(harness.root, { recursive: true, force: true });
   }

@@ -1201,6 +1201,14 @@ other than the synchronous tool-confirmed landings described below, while
 ordinary `RUNNING` and `REVIEWING` transitions remain passive UI telemetry;
 noisy mode additionally wakes on those two interactive states.
 
+An attention notice also wakes the orchestrator in both modes. It reports a
+task that is still running but cannot settle for a verified reason. Today, the
+only source is a Pi executor that is waiting on background jobs whose
+ownership cannot be verified (see
+[Background shell tools](#background-shell-tools)). The notice changes no task
+state, does not retire an armed `SubtasksWatch`, and is dropped if the task has
+stopped by the time it would be delivered.
+
 Every task completion is reported immediately with its still-active siblings so
 the orchestrator can top off freed capacity without waiting for the entire
 execution. The one exception is a synchronous landing triggered by the
@@ -1339,6 +1347,21 @@ review. Executor timeouts are suspended while verified background work remains
 active (a POSIX process group or Windows owned job); external or unparseable
 `ShellStart` success responses fail closed.
 
+A Windows job whose ownership evidence cannot verify that its processes are
+gone keeps the Pi executor waiting. If such jobs are the only thing the
+executor is waiting on for 15 seconds, and the executor is not working on a
+turn or a steering delivery, the owning orchestrator receives one attention
+notice. The notice names the jobs and says that process cleanup is unverified
+and nothing is reviewed or landed. It also says that neither a `ShellStop`
+acknowledgement nor a missing launcher PID is sufficient by itself. Any change
+starts a new 15-second wait and allows one new notice: a job clears or
+changes, a new job joins, or the executor works on another turn (for example
+after a steer). The task keeps running: nothing is failed,
+retried, stopped, or landed automatically. Recovery is explicit:
+`SubtasksInterrupt` with `interrupt_as_failure` attempts to stop the task
+without landing. It does not guarantee that writers are quiescent or that a
+checkpoint exists, and an in-place task's writes stay in the workspace.
+
 A Claude Code executor keeps its Agent SDK streaming session open for the same
 purpose through the SDK's authoritative `background_tasks_changed` level signal
 rather than through its own process bookkeeping. While that level reports any
@@ -1396,6 +1419,14 @@ that Windows may have reused. Explicit stop settlement requires a successful
 termination call and an empty job; missing or unreadable ownership evidence
 is not proof of completion. Host disappearance uses the kill-on-close
 backstop, not the explicit stop acknowledgement.
+
+The command is handed to the shell as data and parsed only after that
+ownership is established, so a command PowerShell cannot parse is reported as
+an ordinary failed job: it exits 1, `ShellLog` shows the parser's own
+diagnostic for the command text, and the job settles normally. The
+diagnostic's `At line:N` position is two lines past the command's own line,
+because the shell adds two status-capture lines before the command. A parse
+error never prevents ownership from being established.
 
 Only a Store/MSIX PowerShell workload shell gets the Windows launch workaround
 that keeps its ordinary children in the job. Those children can inherit

@@ -746,8 +746,17 @@ function powerShellWatchdogScript(parentPid: number, pollSeconds: number, route:
 }
 
 /** The command and its status capture, shared verbatim by the ordinary
- *  wrapper and the MSIX workload so both map exit status identically. */
-function commandStatusLines(command: string): string[] {
+ *  wrapper and the MSIX workload so both map exit status identically.
+ *
+ *  On BOTH Windows routes this text travels as DATA in the per-job
+ *  environment variable (backgroundCommandVariableName) and becomes a script
+ *  block only after ownership is established. It is never part of the wrapper
+ *  or launcher script text: an ordinary `-Command` script is parsed as a
+ *  whole, so inlining a command with a ParserError would fail the entire
+ *  wrapper before any line ran — no watchdog, no ownership marker, no
+ *  settlement, and a parser diagnostic naming a wrapper line instead of the
+ *  user's command. */
+export function commandStatusLines(command: string): string[] {
   return [
     // Child scope: the call operator runs the command in a CHILD scope —
     // ordinary variable assignments stay out of the wrapper's state (and an
@@ -836,6 +845,18 @@ function commandStatusLines(command: string): string[] {
  * - The user command runs in a child scope (`& { ... }`) so assignments in the
  *   command cannot leak into wrapper state (the Bash version uses a subshell
  *   for the same reason).
+ * - The command text NEVER appears in this script. It arrives as DATA in the
+ *   per-job environment variable (backgroundCommandVariableName) — exactly the
+ *   text commandStatusLines produces — and the wrapper reads it and removes it
+ *   from the process environment before the parent-identity capture, so
+ *   neither the watchdog (spawned later through ProcessStartInfo), the
+ *   command, nor anything the command starts can inherit it. The script block
+ *   is created ONLY after the strict ownership handshake: PowerShell can
+ *   execute code at parse time (`using module` / `using assembly`), so
+ *   nothing derived from user text is parsed or run before ownership exists.
+ *   The block is then dot-sourced, which keeps the child-scope layout,
+ *   `exit N`, `return`, and the in-block `$?`/`$LASTEXITCODE` capture
+ *   byte-for-byte equivalent to inlining the same text.
  *
  * Fail-closed handshake: the watchdog writes `ownership.markerPath` only AFTER
  * the job object exists and this shell is assigned to it; the wrapper waits for
@@ -851,6 +872,14 @@ function commandStatusLines(command: string): string[] {
  * reserved for future use") — only OTHER streams may be redirected onto the
  * success stream, so redirecting output to stderr that way is a parse error
  * that kills the whole wrapper before any line of it runs.
+ *
+ * A command PowerShell cannot parse is deliberately NOT one of those
+ * pre-command failures: by then ownership is established and the watchdog owns
+ * the record, so the wrapper reports the parser's own message on stderr and
+ * exits 1 like any other failed command. Writing `0 failed` there would claim
+ * nothing ran while an owner is live; instead the root exits with an empty job,
+ * the watchdog records `released` on its next poll, and the job settles as
+ * exited 1 with an exit wake.
  *
  * Exit status is preserved: the command runs in a child scope (`& { ... }`),
  * and its own `$?` / `$LASTEXITCODE` are captured as the block's last
@@ -869,10 +898,9 @@ function commandStatusLines(command: string): string[] {
  * because discovery may fall back to the built-in edition.
  */
 export function wrapWithPowerShellWatchdog(
-  command: string,
   parentPid: number,
   pollSeconds = 5,
-  ownership: { markerPath: string; stopPath: string },
+  ownership: { markerPath: string; stopPath: string; commandVariable: string },
   readyTimeoutMs = 30_000,
 ): string {
   // One line on purpose: it sits inside a single-quoted here-string below, and
@@ -884,7 +912,11 @@ export function wrapWithPowerShellWatchdog(
   // file paths are substituted into the watchdog command at RUNTIME (.Replace),
   // never embedded in the here-string text, so a hostile path cannot terminate
   // the here-string.
+  // There is no command parameter at all: the wrapper cannot embed text it was
+  // never given. The command reaches this process as data in the per-job
+  // environment variable, exactly as commandStatusLines wrote it.
   const watchdog = powerShellWatchdogScript(parentPid, pollSeconds, "ordinary");
+  const variable = psLiteral(ownership.commandVariable);
   return [
     POWERSHELL_UTF8_PREFIX,
     // Defined first so EVERY pre-command failure path can record it.
@@ -893,6 +925,20 @@ export function wrapWithPowerShellWatchdog(
     // ran" from lost evidence), names the failing stage on stderr so ShellLog
     // is actionable instead of a bare exit 1, and aborts before any execution.
     `function __pi_review_fail($stage) { try { Set-Content -LiteralPath $__pi_review_marker -Value '0 failed' } catch {}; try { [Console]::Error.WriteLine("pi-review-gate: ShellStart aborted before running the command (stage '$stage'); nothing ran under ownership.") } catch {}; exit 1 }`,
+    // The command script as DATA, read and then removed from the process
+    // environment BEFORE the parent-identity capture and long before the
+    // watchdog is spawned through ProcessStartInfo: neither the watchdog, the
+    // command, nor anything the command starts can inherit the text. The null
+    // is [NullString]::Value, not bare $null: PowerShell binds $null to an
+    // EMPTY STRING for the .NET string parameter, and SetEnvironmentVariable
+    // with an empty value PRESERVES the key on .NET 9 and later — the key
+    // would stay present (and inheritable) with an empty value. NullString is
+    // the true CLR null, so the key itself is deleted on every edition.
+    // Missing or empty text is a pre-command failure like every other one —
+    // nothing can have run, so `0 failed` is the honest record.
+    `$__pi_review_command = [Environment]::GetEnvironmentVariable(${variable})`,
+    `[Environment]::SetEnvironmentVariable(${variable}, [NullString]::Value)`,
+    `if ([string]::IsNullOrEmpty($__pi_review_command)) { __pi_review_fail 'command-text' }`,
     // Establish the parent's creation-time identity BEFORE anything else runs;
     // without it the watchdog cannot tell the real host from a pid reuse, so
     // the job fails to start rather than running unwatched.
@@ -960,15 +1006,40 @@ export function wrapWithPowerShellWatchdog(
     // The watchdog is deliberately NOT killed after the command: it keeps
     // holding the job object for descendants that outlive this shell and
     // releases itself when none remain.
-    ...commandStatusLines(command),
+    // Ownership is established, so THIS is the first point at which anything
+    // derived from the user's text is parsed (PowerShell can execute code at
+    // parse time through `using module` / `using assembly`). The try is
+    // deliberately NARROW — only the Create call — so a `throw` from the
+    // command itself is never caught here. A ParserError is an ordinary failed
+    // command, not a lost-ownership failure: the watchdog owns the record and
+    // writes `released` once this root exits with an empty job, so `0 failed`
+    // is never written here. The parser's own message (the inner exception:
+    // the offending token and its source line from the command text; its
+    // `At line:N` position counts the two status-capture lines
+    // commandStatusLines puts before the user's first line) is
+    // whitespace-collapsed, bounded, and echoed to stderr —
+    // via [Console]::Error.WriteLine, never `1>&2`, which is a PowerShell
+    // parse error that would kill this whole script.
+    `try { $__pi_review_block = [scriptblock]::Create($__pi_review_command) } catch { $__pi_review_parse_note = [string]$_.Exception.Message; if ($_.Exception.InnerException) { $__pi_review_parse_note = [string]$_.Exception.InnerException.Message }; $__pi_review_parse_note = ($__pi_review_parse_note -replace '\\s+', ' '); if ($__pi_review_parse_note.Length -gt 400) { $__pi_review_parse_note = $__pi_review_parse_note.Substring(0, 400) }; try { [Console]::Error.WriteLine("pi-review-gate: PowerShell could not parse the command; it was not run. $__pi_review_parse_note") } catch {}; exit 1 }`,
+    // The text itself is no longer needed by anything: drop the wrapper
+    // variable before the command runs.
+    `Remove-Variable -Name __pi_review_command -ErrorAction SilentlyContinue`,
+    // Dot-sourcing keeps the scope layout identical to inlining the same text:
+    // the command's child scope, `exit N`, `return`, and the in-block
+    // `$?`/`$LASTEXITCODE` capture behave exactly as before, and the status
+    // holder stays in this (dot-sourced, therefore shared) scope.
+    `. $__pi_review_block`,
   ].join("\n");
 }
 
-/** Per-job environment variable that carries the MSIX workload script from
- *  Node to the launcher and from the launcher to the suspended workload. Both
- *  remove it before anything else runs, so neither the watchdog nor the user
- *  command (nor anything it starts) ever sees it. */
-export function msixWorkloadVariableName(token: string): string {
+/** Per-job environment variable that carries the background command script —
+ *  commandStatusLines text, with the UTF-8 prefix added on the MSIX route —
+ *  from Node to the shell that runs it: the ordinary wrapper directly, or the
+ *  launcher and then its suspended workload. Every reader removes it from the
+ *  process environment before anything else runs, so neither the watchdog nor
+ *  the user command (nor anything it starts) ever sees it. The name is derived
+ *  from the per-job ownership token, so one job can never read another's. */
+export function backgroundCommandVariableName(token: string): string {
   return `PI_REVIEW_BG_WORKLOAD_${token}`;
 }
 
@@ -1080,8 +1151,9 @@ const MSIX_LAUNCHER_CLASS =
  * stays the Node-facing root: it exits only when the actual workload root
  * exits, with that root's exit status, and it writes nothing to stdout. The
  * command itself (msixWorkloadScript) arrives in the per-job environment
- * variable `ownership.workloadVariable`, so no user text is part of this
- * script.
+ * variable `ownership.commandVariable`, so no user text is part of this
+ * script. The ordinary wrapper (wrapWithPowerShellWatchdog) carries its
+ * command through the same variable mechanism.
  *
  * Fail-closed startup, in order — every failure aborts with exit 1, records
  * `0 failed` only when nothing can still run, names the stage on stderr, and
@@ -1117,18 +1189,18 @@ const MSIX_LAUNCHER_CLASS =
 export function wrapWithMsixPowerShellLauncher(
   parentPid: number,
   pollSeconds: number,
-  ownership: { markerPath: string; stopPath: string; workloadVariable: string },
+  ownership: { markerPath: string; stopPath: string; commandVariable: string },
   readyTimeoutMs = 30_000,
 ): string {
   const watchdog = powerShellWatchdogScript(parentPid, pollSeconds, "msix");
-  const variable = psLiteral(ownership.workloadVariable);
+  const variable = psLiteral(ownership.commandVariable);
   // The workload's own first statements: read the command text from the
   // per-job variable and remove it from the process environment before the
   // command (or anything it starts) can observe it. Dot-sourcing keeps the
   // command's scope layout identical to the ordinary wrapper.
   const bootstrap =
     `$__pi_review_workload = [Environment]::GetEnvironmentVariable(${variable}); ` +
-    `[Environment]::SetEnvironmentVariable(${variable}, $null); ` +
+    `[Environment]::SetEnvironmentVariable(${variable}, [NullString]::Value); ` +
     `if ([string]::IsNullOrEmpty($__pi_review_workload)) { [Console]::Error.WriteLine('pi-review-gate: the Store PowerShell workload received no command text; nothing ran.'); exit 1 }; ` +
     `. ([scriptblock]::Create($__pi_review_workload))`;
   const encodedBootstrap = Buffer.from(bootstrap, "utf16le").toString("base64");
@@ -1157,7 +1229,7 @@ export function wrapWithMsixPowerShellLauncher(
     `if (-not $__pi_review_launch.ReleaseLauncherInput()) { __pi_review_fail $__pi_review_launch.Stage $__pi_review_launch.LastError }`,
     // The workload's environment block was copied at creation; the watchdog
     // created next must not inherit the command text.
-    `[Environment]::SetEnvironmentVariable(${variable}, $null)`,
+    `[Environment]::SetEnvironmentVariable(${variable}, [NullString]::Value)`,
     `if (-not $__pi_review_launch.PrepareWatchdogHandles()) { __pi_review_fail $__pi_review_launch.Stage $__pi_review_launch.LastError }`,
     `$__pi_review_watchdog_command = @'`,
     watchdog,

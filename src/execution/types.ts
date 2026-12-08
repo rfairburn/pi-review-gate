@@ -56,7 +56,21 @@ export interface ExecutorRequest {
     /** Reopen the durable session and finish compaction before prompting. */
     compactBeforePrompt?: boolean;
   };
-  onUpdate?: (text: string) => void;
+  /**
+   * The optional kind identifies the passive activity mirror of an attention
+   * notice, so a consumer that already received it through `onAttention` does
+   * not project the same notice a second time.
+   */
+  onUpdate?: (text: string, kind?: "attention") => void;
+  /**
+   * #596 part 2: an ACTIONABLE notice for the owning orchestrator, distinct
+   * from the passive `onUpdate` activity stream. It is emitted when the
+   * adapter is still correctly waiting (a task that cannot settle yet) and the
+   * orchestrator must know, because quiet-mode activity never wakes it. It
+   * never changes the adapter's outcome: nothing here fails, cancels, retries,
+   * or tears down the run, and the adapter keeps waiting afterwards.
+   */
+  onAttention?: (text: string) => void;
   /** Optional structured adapter event stream; observational only, not a pre-write acknowledgement. A return value is ignored, but a caller that needs an observation-boundary action to finish may await the call. */
   onToolObservation?: (event: ExecutorToolObservation) => void;
   onProcessStart?: (process: { pid: number; processGroupId?: number }) => void | Promise<void>;
@@ -205,6 +219,13 @@ export interface SubtaskProgressUpdate {
    * worktree, or base is fabricated for queued tasks.
    */
   dispatch?: SubtaskDispatchRecord;
+  /**
+   * #596 part 2: this progress message is an actionable adapter notice (an
+   * `ExecutorRequest.onAttention` delivery), not passive activity. The
+   * lifecycle turns it into an "attention" wake so the orchestrator is
+   * triggered in quiet mode too; it changes no task state and lands nothing.
+   */
+  attention?: true;
 }
 
 export type ContinuationProgressPhase =

@@ -852,12 +852,25 @@ async function runWithPoolFailover(input: {
         workspaceAccess: input.worker.task.backgroundKind === "research" ? "read-only" : "workspace-write",
         executorToolCatalog,
         signal: input.worker.signal,
-        onUpdate: (message) => reportProgress(input.worker, {
+        // The `"attention"` copy is the passive mirror of the `onAttention`
+        // notice below; projecting it here would report the notice twice.
+        onUpdate: (message, kind) => kind === "attention" ? undefined : reportProgress(input.worker, {
           phase: "executing",
           message,
           artifactDir: input.resolvedArtifactDir,
           adapter: adapter!.kind,
           model: adapter!.model,
+        }),
+        // #596 part 2: an actionable adapter notice rides the same progress
+        // path, flagged so the lifecycle wakes the orchestrator for it instead
+        // of leaving it as quiet-mode-suppressed activity.
+        onAttention: (message) => reportProgress(input.worker, {
+          phase: "executing",
+          message,
+          artifactDir: input.resolvedArtifactDir,
+          adapter: adapter!.kind,
+          model: adapter!.model,
+          attention: true,
         }),
         onLiveControl: input.worker.onLiveControl,
         onToolObservation: input.worker.evidence

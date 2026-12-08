@@ -12,6 +12,17 @@ export interface TrackedBackgroundProcess {
   /** Windows only: present when ShellStart launched the job on the Store/MSIX
    *  route (#800); the record is then validated as a Store record. */
   ownershipRoute?: "msix";
+  /**
+   * #596 part 2: a per-snapshot OBSERVATION, never tracked state. A `running`
+   * entry returned by `snapshot()` carries it when the job is blocked purely
+   * because its ownership evidence is unreadable (the shell root exited and no
+   * verdict can be reached), as opposed to positively proven to be running.
+   * It is recomputed on every snapshot and never persisted on the stored
+   * tracker, so there is exactly one representation of the job. Nothing about
+   * `running` membership changes: an unverifiable job blocks readiness exactly
+   * as before (fail closed).
+   */
+  ownership?: "unverifiable";
 }
 
 export interface BackgroundReadinessSnapshot {
@@ -94,8 +105,14 @@ export class BackgroundProcessReadiness {
   }
 
   snapshot(): BackgroundReadinessSnapshot {
+    const running: TrackedBackgroundProcess[] = [];
     for (const [key, tracked] of this.processes) {
       let alive: boolean;
+      // #596 part 2: computed alongside the existing verdict so the flag can
+      // never disagree with (or replace) it, and only for an entry that stays
+      // in `running`. Fresh copies are handed out so a consumer can never
+      // mutate the stored tracker through a snapshot.
+      let ownershipUnverifiable = false;
       if (process.platform === "win32" && tracked.ownershipMarker && tracked.ownershipRoute === "msix") {
         // Store/MSIX route (#800): the per-job marker alone decides. Only an
         // explicit, strictly validated terminal record clears; a missing,
@@ -103,12 +120,19 @@ export class BackgroundProcessReadiness {
         // consulted, so its reuse by an unrelated live process cannot hold a
         // verified-settled job open (and never proves an unsettled one clear).
         alive = ownershipAcknowledgement(tracked.ownershipMarker, "msix") === undefined;
+        // A possibly reused live launcher pid only suppresses the flag; it can
+        // never clear the job, and a dead launcher pid never clears it either.
+        ownershipUnverifiable = alive
+          && !processIsAlive(tracked.pid)
+          && ownershipVerdict(tracked.ownershipMarker, false, processIsAlive, "msix") === "unverifiable";
       } else if (process.platform === "win32" && tracked.ownershipMarker) {
         // Job-object ownership bounds the job, not the root pid: keep a
         // root-exited job accounted for until its record verifies completion,
         // and treat missing evidence as blocking (it stays in `running` —
         // fail closed), never as clear.
-        alive = ownershipVerdict(tracked.ownershipMarker, processIsAlive(tracked.pid), processIsAlive) !== "clear";
+        const verdict = ownershipVerdict(tracked.ownershipMarker, processIsAlive(tracked.pid), processIsAlive);
+        alive = verdict !== "clear";
+        ownershipUnverifiable = verdict === "unverifiable";
       } else {
         alive = process.platform === "win32"
           ? processIsAlive(tracked.pid)
@@ -117,11 +141,13 @@ export class BackgroundProcessReadiness {
       if (!alive) {
         this.processes.delete(key);
         this.revision += 1;
+        continue;
       }
+      running.push(ownershipUnverifiable ? { ...tracked, ownership: "unverifiable" } : { ...tracked });
     }
     return {
       revision: this.revision,
-      running: [...this.processes.values()],
+      running,
       unverifiable: [...this.unverifiable],
     };
   }

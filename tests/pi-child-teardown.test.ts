@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -228,9 +228,21 @@ interface NativeWindowsPiFixture extends OwnedDescendantFixture {
   backgroundPidPath?: string;
   backgroundStopPath?: string;
   backgroundStoppedPath?: string;
+  /** #596 part 2 (`rpc-blocked-settlement`): the ownership record path the
+   *  ShellStart details name. The fixture never creates it by itself, so the
+   *  job's ownership evidence is missing exactly as the blocked case needs. */
+  markerPath?: string;
+  /** One line per prompt the fake RPC entry actually accepted. */
+  promptsPath?: string;
+  /** While this file exists, a prompt's turn emits `turn_start` and then
+   *  stays open; removing it finishes the turn. While `<this>.state` exists,
+   *  `get_state` is never answered. Neither is created by default. */
+  turnHoldPath?: string;
+  /** Written only if run() reaches its final-text request (completion). */
+  finalTextRequestPath?: string;
 }
 
-type NativeWindowsPiMode = "rpc" | "rpc-background" | "compaction";
+type NativeWindowsPiMode = "rpc" | "rpc-background" | "compaction" | "rpc-blocked-settlement";
 
 interface NativeWindowsPiSources {
   root: string;
@@ -245,6 +257,10 @@ interface NativeWindowsPiSources {
   backgroundStopPath: string;
   backgroundStoppedPath: string;
   getstatePath: string;
+  markerPath: string;
+  promptsPath: string;
+  turnHoldPath: string;
+  finalTextRequestPath: string;
   workerScript: string;
   backgroundScript: string;
   entryScript: string;
@@ -274,6 +290,12 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
   const backgroundStopPath = join(root, "background.stop");
   const backgroundStoppedPath = join(root, "background.stopped");
   const getstatePath = join(root, "entry.getstate");
+  // #596 part 2 (`rpc-blocked-settlement`): the ownership record the ShellStart
+  // details name, the accepted-prompt ledger, and the completion marker.
+  const markerPath = join(root, "job-ownership.job");
+  const promptsPath = join(root, "prompts.log");
+  const turnHoldPath = join(root, "turn.hold");
+  const finalTextRequestPath = join(root, "final-text.requested");
   const workerScript = [
     "const fs=require('node:fs');const [pidPath,readyPath,stopPath,stoppedPath]=process.argv.slice(2);",
     "fs.writeFileSync(pidPath,String(process.pid));fs.writeFileSync(readyPath,'ready');",
@@ -307,6 +329,32 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
       "const out=(value)=>process.stdout.write(JSON.stringify(value)+'\\n');let input='';let prompted=false;process.stdin.setEncoding('utf8');",
       "process.stdin.on('data',chunk=>{input+=chunk;for(;;){const newline=input.indexOf('\\n');if(newline<0)break;const raw=input.slice(0,newline);input=input.slice(newline+1);if(!raw.trim())continue;const command=JSON.parse(raw);if(command.type==='prompt'){prompted=true;out({type:'response',id:command.id,command:'prompt',success:true});" + backgroundResult + "out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'native Windows teardown fixture'}]}});out({type:'turn_end'});ack();out({type:'agent_end'});}else if(command.type==='get_state'){out({type:'response',id:command.id,command:'get_state',success:true,data:{sessionId:settlementSession,sessionFile:path.join(process.cwd(),settlementSession+'.jsonl'),isStreaming:false,pendingMessageCount:0}});if(prompted){fs.writeFileSync(" + JSON.stringify(getstatePath) + ",'1');setTimeout(()=>process.exit(0),50);}}}});",
     ];
+  } else if (mode === "rpc-blocked-settlement") {
+    // A settled, idle executor plus one ShellStart job whose shell root is
+    // positively gone and whose ownership record does not exist: readiness
+    // stays blocked forever (fail closed) even though the executor's own turn
+    // settled and it is idle.
+    // Every other RPC command is answered, so nothing but the blocked
+    // settlement decides what the adapter does next.
+    entryLines = [
+      "const fs=require('node:fs');const crypto=require('node:crypto');const path=require('node:path');const {spawn}=require('node:child_process');",
+      "const settlementSession=process.env.PI_REVIEW_GATE_SETTLEMENT_SESSION;const settlementChild=process.env.PI_REVIEW_GATE_SETTLEMENT_CHILD;const settlementSecret=process.env.PI_REVIEW_GATE_SETTLEMENT_SECRET;const settlementPath=process.env.PI_REVIEW_GATE_SETTLEMENT_PATH;",
+      "for(const key of ['PI_REVIEW_GATE_SETTLEMENT_SESSION','PI_REVIEW_GATE_SETTLEMENT_CHILD','PI_REVIEW_GATE_SETTLEMENT_SECRET','PI_REVIEW_GATE_SETTLEMENT_PATH'])delete process.env[key];",
+      "const out=(value)=>process.stdout.write(JSON.stringify(value)+'\\n');",
+      "const ack=(settlement)=>{const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',settlementSecret).update('pi-review-gate-live-browser-settlement-key:v2:'+settlement).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,settlementSession,settlementChild,settlement,pid])).digest('base64url');const receipt={version,sessionId:settlementSession,childId:settlementChild,settlement,pid,mac};fs.mkdirSync(path.dirname(settlementPath),{recursive:true,mode:0o700});const temporary=settlementPath+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,settlementPath);};",
+      `const markerPath=${JSON.stringify(markerPath)};const promptsPath=${JSON.stringify(promptsPath)};const turnHoldPath=${JSON.stringify(turnHoldPath)};const finalTextRequestPath=${JSON.stringify(finalTextRequestPath)};`,
+      // The job's shell root is a disposable process this entry exits itself:
+      // after 'close' its pid is gone the way a real exited shell root is, so
+      // the ownership verdict is computed from the record alone.
+      "let deadRootPid;const early=[];",
+      "const rootStandIn=spawn(process.execPath,['-e','setInterval(()=>{},60000)'],{stdio:'ignore'});const standInPid=rootStandIn.pid;rootStandIn.once('close',()=>{deadRootPid=standInPid;for(const command of early.splice(0))handle(command);});rootStandIn.kill();",
+      "let prompts=0;",
+      "const handle=(command)=>{if(command.type==='prompt'){prompts+=1;fs.appendFileSync(promptsPath,String(prompts)+' '+(command.message||'')+'\\n');out({type:'response',id:command.id,command:'prompt',success:true});if(prompts===1){out({type:'tool_execution_end',toolName:'ShellStart',result:{content:[{type:'text',text:'Started '+String.fromCharCode(34)+'unverifiable ownership'+String.fromCharCode(34)+' as jobU (pid '+deadRootPid+').'}],details:{kind:'pi-review-bg-shell',event:'started',id:'jobU',label:'unverifiable ownership',pid:deadRootPid,processGroupId:deadRootPid,ownershipMarker:markerPath}},isError:false});}const turn=prompts;const finish=()=>{out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'blocked settlement fixture turn '+turn}]}});out({type:'turn_end'});ack(turn);out({type:'agent_end'});};out({type:'turn_start'});const settle=()=>{if(fs.existsSync(turnHoldPath))setTimeout(settle,20);else finish();};settle();}else if(command.type==='get_state'){out({type:'response',id:command.id,command:'get_state',success:true,data:{sessionId:settlementSession,sessionFile:path.join(process.cwd(),settlementSession+'.jsonl'),isStreaming:false,pendingMessageCount:0}});}else if(command.type==='get_last_assistant_text'){fs.writeFileSync(finalTextRequestPath,'requested');out({type:'response',id:command.id,command:'get_last_assistant_text',success:true,data:{text:'blocked settlement fixture final'}});}};",
+      "let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{input+=chunk;for(;;){const newline=input.indexOf('\\n');if(newline<0)break;const raw=input.slice(0,newline);input=input.slice(newline+1);if(!raw.trim())continue;const command=JSON.parse(raw);if(command.type==='get_state'&&fs.existsSync(turnHoldPath+'.state'))continue;if(command.type==='prompt'&&deadRootPid===undefined){early.push(command);continue;}handle(command);}});",
+      // A normally completing run closes stdin at settlement; the entry must
+      // leave so the adapter's normal shutdown observes a real exit.
+      "process.stdin.on('end',()=>process.exit(0));",
+    ];
   } else {
     entryLines = [
       ...commonRunner,
@@ -326,6 +374,10 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
     backgroundStopPath,
     backgroundStoppedPath,
     getstatePath,
+    markerPath,
+    promptsPath,
+    turnHoldPath,
+    finalTextRequestPath,
     workerScript,
     backgroundScript,
     entryScript: entryLines.join("\n"),
@@ -379,6 +431,12 @@ async function createNativeWindowsPiFixture(mode: NativeWindowsPiMode): Promise<
     workerPath,
     restorePath,
     ...(mode === "rpc-background" ? { backgroundPidPath, backgroundStopPath, backgroundStoppedPath } : {}),
+    ...(mode === "rpc-blocked-settlement" ? {
+      markerPath: sources.markerPath,
+      promptsPath: sources.promptsPath,
+      turnHoldPath: sources.turnHoldPath,
+      finalTextRequestPath: sources.finalTextRequestPath,
+    } : {}),
   };
 }
 
@@ -1944,5 +2002,390 @@ test("native Windows CMD root exit with a live Node descendant is reported as un
     } finally {
       await running.catch(() => undefined);
     }
+  }
+});
+
+/**
+ * #596 part 2: a Windows ShellStart job whose shell root exited WITHOUT a
+ * readable job-object ownership record keeps background readiness blocked
+ * forever by design (fail closed), so the run can never complete. What must
+ * happen instead is bounded and specific: exactly one actionable notice per
+ * blocked blocker set, and one more after a later turn ends (here, after a
+ * steer) while the same blocker remains. The decision is made from the
+ * readiness samples the wait already takes — no executor-state probe and no
+ * extra RPC request — while run() keeps waiting with no failure, retry, kill,
+ * teardown, or landing, and explicit recovery stays on the existing
+ * interruption path. The control proves a positively running job is never
+ * announced and still settles normally once its record verifies.
+ */
+
+const BLOCKED_SETTLEMENT_ATTENTION_GRACE_MS = 250;
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
+}
+
+/** What the orchestrator must be told, and nothing looser than that. */
+function assertBlockedSettlementNotice(notice: string, context: string): void {
+  for (const required of [
+    "jobU",
+    "unverifiable ownership",
+    "Settlement of this task is blocked by background job(s)",
+    "ownership evidence does not verify that their processes are gone",
+    "process cleanup is unverified",
+    "the executor cannot complete, and nothing is reviewed or landed",
+    "not a successful completion",
+    "neither a ShellStop acknowledgement nor a missing launcher PID is sufficient by itself",
+    "does not guarantee writer quiescence or a checkpoint",
+    "SubtasksInterrupt with interrupt_as_failure attempts to stop the task without landing",
+    "an in-place task's writes stay in the workspace",
+  ]) {
+    assert.ok(notice.includes(required), `${context}: the notice must contain "${required}": ${notice}`);
+  }
+  assert.ok(!notice.includes("\n"), `${context}: the notice stays one paragraph: ${notice}`);
+  assert.ok(notice.length <= 1_200, `${context}: the notice is bounded (${notice.length} chars)`);
+  // The notice may only claim what the readiness sample proves: it must never
+  // assert that the executor's turn completed.
+  for (const forbidden of ["turn completed", "the turn completed", "completed successfully"]) {
+    assert.ok(!notice.toLowerCase().includes(forbidden), `${context}: the notice must not claim "${forbidden}": ${notice}`);
+  }
+}
+
+async function promptLinesOf(path: string): Promise<string[]> {
+  const text = await readFile(path, "utf8");
+  return text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+}
+
+/** True when `running` is still pending after `milliseconds` more of waiting. */
+async function stillPending(running: Promise<unknown>, milliseconds: number): Promise<boolean> {
+  const settled = running.then(() => "settled" as const, () => "settled" as const);
+  const outcome = await Promise.race([
+    settled,
+    delay(milliseconds).then(() => "pending" as const),
+  ]);
+  return outcome === "pending";
+}
+
+interface BlockedSettlementHarness {
+  fixture: NativeWindowsPiFixture;
+  adapter: PiExecutorAdapter;
+  running: Promise<Awaited<ReturnType<PiExecutorAdapter["run"]>>>;
+  attention: string[];
+  updates: string[];
+  /** The `onUpdate` copies that arrived flagged as the attention mirror, in
+   *  delivery order. Both notices carry identical text, so counting them needs
+   *  the flagged stream rather than a text match. */
+  passive: string[];
+  controlReady: Promise<ExecutorLiveControl>;
+  readinessWaited: Promise<void>;
+  artifactDir: string;
+  /** Owned cancellation: terminates the run when live control is unavailable
+   *  or cannot be confirmed within its own deadline. */
+  cancel: () => void;
+  /** Bounded cleanup that reports anything it could not confirm. */
+  settle: () => Promise<void>;
+}
+
+/** Upper bound for every individual blocked-settlement cleanup step. */
+const BLOCKED_SETTLEMENT_CLEANUP_STEP_MS = 30_000;
+
+async function startBlockedSettlementRun(
+  turn: number,
+  /** Injected observer failures for the notice call site. A throwing observer
+   *  is its own failure: the blocked wait must keep waiting and the other copy
+   *  must still be delivered. */
+  observers: {
+    /** Throw from `onAttention` after recording this numbered notice. */
+    attentionNoticeToFail?: number;
+    /** Throw from the passive `onUpdate` mirror after recording this one. */
+    passiveMirrorToFail?: number;
+    /** Ownership record content published BEFORE `adapter.run()` starts, so a
+     *  control job is positively running from the first readiness sample. */
+    initialRecord?: string;
+  } = {},
+): Promise<BlockedSettlementHarness> {
+  const fixture = await createNativeWindowsPiFixture("rpc-blocked-settlement");
+  const artifactDir = join(fixture.root, "artifacts");
+  await mkdir(artifactDir);
+  if (observers.initialRecord !== undefined) await writeFile(fixture.markerPath!, observers.initialRecord);
+  let restorePath: (() => void) | undefined = fixture.restorePath;
+  const attention: string[] = [];
+  const updates: string[] = [];
+  const passive: string[] = [];
+  let resolveControl!: (control: ExecutorLiveControl) => void;
+  const controlReady = new Promise<ExecutorLiveControl>((resolve) => { resolveControl = resolve; });
+  let resolveReadiness!: () => void;
+  const readinessWaited = new Promise<void>((resolve) => { resolveReadiness = resolve; });
+  let control: ExecutorLiveControl | undefined;
+  const cancellation = new AbortController();
+  const adapter = new PiExecutorAdapter({
+    model: "provider/model",
+    timeoutMs: 60_000,
+    backgroundAttentionGraceMs: BLOCKED_SETTLEMENT_ATTENTION_GRACE_MS,
+  });
+  const running = adapter.run({
+    cwd: fixture.root,
+    prompt: "start the background job, then report its state",
+    artifactDir,
+    turn,
+    signal: cancellation.signal,
+    executorToolCatalog: { allowedToolCatalog: ["read", "ShellStart"], initialActiveTools: ["read", "ShellStart"] },
+    onProcessStart: () => {
+      // The fixture's PATH override is only needed to launch the child.
+      restorePath?.();
+      restorePath = undefined;
+    },
+    onLiveControl: (live) => {
+      if (!live) return;
+      control = live;
+      resolveControl(live);
+    },
+    onAttention: (text) => {
+      attention.push(text);
+      if (observers.attentionNoticeToFail === attention.length) {
+        throw new Error("injected onAttention failure");
+      }
+    },
+    onUpdate: (message, kind) => {
+      updates.push(message);
+      if (kind === "attention") {
+        passive.push(message);
+        if (observers.passiveMirrorToFail === passive.length) {
+          throw new Error("injected passive attention mirror failure");
+        }
+        return;
+      }
+      if (message.startsWith("executor waiting for 1 background process group")) resolveReadiness();
+    },
+  });
+  void running.catch(() => undefined);
+  const runSettled = (): Promise<boolean> => running.then(() => true, () => true);
+  const settledWithin = async (timeoutMs: number): Promise<boolean> => Promise.race([
+    runSettled(),
+    delay(timeoutMs).then(() => false),
+  ]);
+  return {
+    fixture,
+    adapter,
+    running,
+    attention,
+    updates,
+    passive,
+    controlReady,
+    readinessWaited,
+    artifactDir,
+    cancel: () => cancellation.abort(),
+    // Never leave the owned child or this run behind, whatever failed. Every
+    // step is bounded, an unregistered live control has an owned cancellation
+    // fallback, and unconfirmed cleanup is reported instead of swallowed.
+    settle: async () => {
+      restorePath?.();
+      restorePath = undefined;
+      const problems: string[] = [];
+      if (!await settledWithin(1_000)) {
+        if (control) {
+          const interrupted = await Promise.race([
+            control.interrupt().then(() => true, () => true),
+            delay(BLOCKED_SETTLEMENT_CLEANUP_STEP_MS).then(() => false),
+          ]);
+          if (!interrupted) problems.push("live-control interruption did not confirm within its deadline");
+        }
+        // Owned cancellation covers a run whose live control never registered
+        // and one whose interruption request is unanswered.
+        cancellation.abort();
+        if (!await settledWithin(BLOCKED_SETTLEMENT_CLEANUP_STEP_MS)) {
+          problems.push("the owned run did not settle after cancellation");
+        }
+      }
+      try {
+        await removeOwnedFixtureRoot(fixture.root);
+      } catch (error) {
+        problems.push(`fixture root removal failed: ${(error as Error).message}`);
+      }
+      if (existsSync(fixture.root)) problems.push(`the fixture root still exists: ${fixture.root}`);
+      if (problems.length > 0) {
+        throw new Error(`blocked-settlement fixture cleanup is unconfirmed: ${problems.join("; ")}`);
+      }
+    },
+  };
+}
+
+/**
+ * Cleanup policy shared by the blocked-settlement regressions. The owned run,
+ * child, and fixture root are always cleaned up, and the reported failure is
+ * the one that actually happened: a body failure is re-raised unchanged (with
+ * any cleanup problem logged beside it, never silently), while an unconfirmed
+ * cleanup with a passing body fails the test so an owned child or fixture
+ * directory can never leak unreported.
+ */
+async function finishBlockedSettlement(
+  harness: BlockedSettlementHarness,
+  bodyFailure: unknown,
+  extraProblems: string[] = [],
+): Promise<void> {
+  const problems = [...extraProblems];
+  await harness.settle().catch((error: unknown) => { problems.push((error as Error).message); });
+  if (problems.length === 0) return;
+  if (bodyFailure !== undefined) {
+    console.error(`blocked-settlement cleanup problems: ${problems.join("; ")}`);
+    return;
+  }
+  throw new Error(`blocked-settlement fixture cleanup is unconfirmed: ${problems.join("; ")}`);
+}
+
+test("a settled turn blocked by unverifiable Windows ownership surfaces one actionable notice per episode and keeps waiting", {
+  skip: process.platform !== "win32",
+  timeout: 120_000,
+}, async () => {
+  // Both notice observers throw once, on the actionable copy of the first
+  // notice and on the passive copy of the second. Neither may turn an
+  // unverifiable-ownership wait into an executor protocol failure.
+  const harness = await startBlockedSettlementRun(21, { attentionNoticeToFail: 1, passiveMirrorToFail: 2 });
+  const fixture = harness.fixture;
+  let failure: unknown;
+  try {
+    const control = await within(harness.controlReady, 30_000, "Pi live-control registration");
+    await within(harness.readinessWaited, 30_000, "the background readiness wait to start");
+    assert.ok(
+      harness.updates.some((message) => message.startsWith("executor waiting for 1 background process group")),
+      "the passive readiness activity is unchanged",
+    );
+
+    await waitFor(() => harness.attention.length === 1, "one blocked-settlement attention notice", 15_000);
+    assertBlockedSettlementNotice(harness.attention[0]!, "first blocked episode");
+    assert.ok(harness.updates.includes(harness.attention[0]!), "the same text also reaches passive activity");
+    assert.equal(
+      harness.passive.length === 1 && harness.passive[0] === harness.attention[0],
+      true,
+      "the passive copy is still delivered when the attention observer throws",
+    );
+    assert.equal(
+      await stillPending(harness.running, BLOCKED_SETTLEMENT_ATTENTION_GRACE_MS * 6),
+      true,
+      "the notice must not complete, fail, or abandon the wait",
+    );
+    assert.equal(harness.attention.length, 1, "one notice per blocked episode, never in a loop");
+    assert.equal(existsSync(fixture.finalTextRequestPath!), false, "a blocked settlement never reaches completion");
+    assert.deepEqual(await promptLinesOf(fixture.promptsPath!), [
+      "1 start the background job, then report its state",
+    ], "no automatic prompt is injected for the blocked blocker");
+
+    // A cleanup-directed steer resumes the idle executor. Its turn is held
+    // open well past the grace: while the executor is working, unverifiable
+    // ownership is not the only thing preventing settlement, so nothing may
+    // be announced. Once the turn ends with the same blocker remaining, it
+    // re-surfaces exactly once more, after a fresh grace.
+    await writeFile(fixture.turnHoldPath!, "hold");
+    const steerAck = await within(
+      control.steer("stop that background job and report its final state", "instr-blocked-1"),
+      15_000,
+      "live-control steering of the idle executor",
+    );
+    assert.equal(steerAck.status, "acknowledged", steerAck.message);
+    await waitFor(
+      () => existsSync(fixture.promptsPath!) && readFileSync(fixture.promptsPath!, "utf8").trim().split(/\r?\n/).length === 2,
+      "the steered prompt to be accepted",
+      15_000,
+    );
+    assert.equal(
+      await stillPending(harness.running, BLOCKED_SETTLEMENT_ATTENTION_GRACE_MS * 8),
+      true,
+      "the held steered turn keeps the run waiting",
+    );
+    assert.equal(harness.attention.length, 1, "no notice while the steered turn is still active");
+    await rm(fixture.turnHoldPath!, { force: true });
+    await waitFor(() => harness.attention.length === 2, "the second completed turn to re-surface the blocker once", 15_000);
+    assertBlockedSettlementNotice(harness.attention[1]!, "second blocked episode");
+    assert.equal(
+      harness.passive.length === 2 && harness.passive[1] === harness.attention[1],
+      true,
+      "the passive copy is still recorded before its own observer failure",
+    );
+    assert.equal(
+      await stillPending(harness.running, BLOCKED_SETTLEMENT_ATTENTION_GRACE_MS * 6),
+      true,
+      "the second notice also keeps waiting rather than settling",
+    );
+    assert.equal(harness.attention.length, 2, "still exactly one notice per episode");
+    const prompts = await promptLinesOf(fixture.promptsPath!);
+    assert.equal(prompts.length, 2, `only the initial prompt and the steer were delivered: ${JSON.stringify(prompts)}`);
+    assert.match(prompts[1]!, /stop that background job/);
+
+    // Explicit recovery stays the existing interruption path. The interrupt's
+    // state probe is withheld, so the readiness wait always starts terminal
+    // teardown first and cancels it; the acknowledgement must still come only
+    // from an observed child close, never from the cancelled probe.
+    await writeFile(`${fixture.turnHoldPath!}.state`, "withhold the interrupt state reply");
+    const interruptAck = await within(control.interrupt(), 30_000, "live-control interruption");
+    assert.equal(interruptAck.status, "acknowledged", interruptAck.message);
+    const result = await within(harness.running, 40_000, "the interruption to end the blocked run");
+    assert.equal(result.aborted, true, "explicit interruption is an interruption, not a completion");
+    assert.equal(result.timedOut, false);
+    assert.equal(result.text, "", "an unverifiable cleanup never exposes accepted assistant text");
+    assert.match(result.failure?.message ?? "", /cleanup uncertain/);
+    assert.match(result.failure?.message ?? "", /jobU/, "the retained blocker is named in the failure");
+    assert.equal(existsSync(fixture.finalTextRequestPath!), false, "the interrupted run never requested final text");
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await finishBlockedSettlement(harness, failure);
+  }
+});
+
+test("a positively running Windows job is never announced and settles normally once its record verifies", {
+  skip: process.platform !== "win32",
+  timeout: 120_000,
+}, async () => {
+  // A live disposable watchdog stand-in: the record names it, so the job is
+  // positively running (not unverifiable) until it verifies itself empty. It is
+  // spawned inside the protected scope, its record is published before the
+  // adapter starts (so no readiness sample can ever see the job unverifiable),
+  // and its exit is awaited independently of adapter cleanup, so a failing
+  // regression cannot leak it silently.
+  let watchdog: ChildProcess | undefined;
+  let watchdogPid = 0;
+  let watchdogExited = Promise.resolve(true);
+  let harness: BlockedSettlementHarness | undefined;
+  let failure: unknown;
+  try {
+    watchdog = spawn(process.execPath, ["-e", "setInterval(()=>{},60000)"], { stdio: "ignore" });
+    watchdogPid = watchdog.pid ?? 0;
+    watchdogExited = new Promise<boolean>((resolve) => watchdog!.once("exit", () => resolve(true)));
+    assert.ok(watchdogPid > 0, "the disposable watchdog stand-in must have a pid");
+    harness = await startBlockedSettlementRun(22, { initialRecord: `${watchdogPid} running\n` });
+    const fixture = harness.fixture;
+    await within(harness.controlReady, 30_000, "Pi live-control registration");
+    await within(harness.readinessWaited, 30_000, "the background readiness wait to start");
+    assert.equal(
+      await stillPending(harness.running, BLOCKED_SETTLEMENT_ATTENTION_GRACE_MS * 8),
+      true,
+      "a positively running job keeps blocking readiness exactly as before",
+    );
+    assert.deepEqual(harness.attention, [], "a positively running job is never announced");
+
+    await writeFile(fixture.markerPath!, `${watchdogPid} released\n`);
+    const result = await within(harness.running, 40_000, "the run to complete after the verified release");
+    assert.equal(result.failure, undefined, result.failure?.message ?? "");
+    assert.equal(result.aborted, false);
+    assert.equal(result.text, "blocked settlement fixture final");
+    assert.deepEqual(harness.attention, [], "the normal path never produces an attention notice");
+    const prompts = await promptLinesOf(fixture.promptsPath!);
+    assert.equal(prompts.length, 2, `the automatic readiness prompt still follows: ${JSON.stringify(prompts)}`);
+    assert.match(prompts[1]!, /ShellStart work that previously blocked this executor/);
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    const problems: string[] = [];
+    if (watchdog && watchdogPid > 0) {
+      watchdog.kill();
+      const exited = await Promise.race([watchdogExited, delay(5_000).then(() => false)]);
+      if (!exited) problems.push(`the disposable watchdog stand-in (pid ${watchdogPid}) is still live`);
+    }
+    // The watchdog is settled first and on its own, then the adapter/run/root
+    // cleanup runs regardless; neither can mask the other's failure.
+    if (harness) await finishBlockedSettlement(harness, failure, problems);
+    else if (problems.length > 0) throw new Error(problems.join("; "));
   }
 });

@@ -240,7 +240,7 @@ export class WakeDelivery {
    */
   retireWakeWatch(
     task: BackgroundTaskRecord,
-    kind: "completion" | "failure" | "state",
+    kind: SubtaskWakeKind,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
   ): void {
     if (!isActionableWakeKind(kind)) return;
@@ -248,9 +248,21 @@ export class WakeDelivery {
     if (owner) this.cancelWatch(owner.executionId);
   }
 
+  /** True while the live owner still holds this exact task, running, at the
+   *  generation the attention notice was raised for. */
+  private attentionStillCurrent(
+    raised: BackgroundTaskRecord,
+    raisedOwner: BackgroundExecutionGroup | undefined,
+  ): boolean {
+    const live = this.env.groupOf(raised.taskId);
+    if (!live || (raisedOwner && live.executionId !== raisedOwner.executionId)) return false;
+    const liveTask = live.tasks.find((candidate) => candidate.taskId === raised.taskId);
+    return liveTask !== undefined && liveTask.state === "running" && liveTask.generation === raised.generation;
+  }
+
   async wake(
     task: BackgroundTaskRecord,
-    kind: "completion" | "failure" | "state",
+    kind: SubtaskWakeKind,
     content: string,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
   ): Promise<void> {
@@ -302,6 +314,12 @@ export class WakeDelivery {
       // A new human action may install its gate while this wake awaits an
       // earlier notice. Recheck the same canonical lane before sending.
     } while (pending !== this.launchNoticeGateOf(eventOwner ?? owner));
+    // #596 part 2: an attention notice talks about a task that is still
+    // running. It may have waited behind a launch or steer notice above, so
+    // recheck the LIVE record before either transport: a task that stopped,
+    // moved to another owner, or restarted as a new generation meanwhile is
+    // never reported as running and blocked.
+    if (kind === "attention" && !this.attentionStillCurrent(eventTask, eventOwner)) return;
     const sink = env.nativeEventSink?.();
     if (sink) {
       this.deliverNative(sink, {

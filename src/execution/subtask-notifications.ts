@@ -41,8 +41,18 @@ import { isWorkerReviewEvidenceWarning } from "./review-evidence-warning";
 
 // ── Wake policy types ────────────────────────────────────────────────────────
 
-/** Kinds of wakes the controller delivers to the orchestrator. */
-export type SubtaskWakeKind = "completion" | "failure" | "state";
+/**
+ * Kinds of wakes the controller delivers to the orchestrator.
+ *
+ * "attention" (#596 part 2) is an adapter-reported actionable notice about a
+ * task that is still legitimately working but cannot settle for a verified
+ * reason (for example a background job whose Windows ownership record is
+ * unreadable, so cleanup stays unproven). It is actionable in quiet AND noisy
+ * modes and steers like any other actionable wake, yet it is NOT a completion
+ * or failure: the task keeps running, nothing lands, and no one-shot watch is
+ * retired by it.
+ */
+export type SubtaskWakeKind = "completion" | "failure" | "state" | "attention";
 
 /** Quiet and noisy delivery modes (see execution.subtaskNotifications). */
 export type SubtaskNotificationMode = "quiet" | "noisy";
@@ -85,14 +95,21 @@ export function subtaskNotificationMode(config: Pick<ReviewGateConfig, "executio
   return config.execution?.subtaskNotifications ?? DEFAULT_SUBTASK_NOTIFICATION_MODE;
 }
 
-/** Completion and failure/conflict/recovery events are actionable in both modes. */
+/**
+ * Completion and failure/conflict/recovery events are actionable in both modes.
+ * #596 part 2: an "attention" notice is actionable for DELIVERY (it triggers a
+ * turn in both modes) but deliberately not here: this predicate is the
+ * watch-retirement rule, and a notice that changes no outcome must never
+ * retire a task's armed one-shot checkpoint.
+ */
 export function isActionableWakeKind(kind: SubtaskWakeKind): boolean {
   return kind === "completion" || kind === "failure";
 }
 
 /**
  * Quiet mode suppresses ordinary state transitions; every other wake kind is
- * actionable. Noisy mode wakes for state transitions too.
+ * actionable (including "attention", #596 part 2). Noisy mode wakes for state
+ * transitions too.
  */
 export function isTurnWake(kind: SubtaskWakeKind, mode: SubtaskNotificationMode): boolean {
   return kind !== "state" || mode === "noisy";
@@ -103,7 +120,8 @@ export function isQuietSuppressedWake(kind: SubtaskWakeKind, mode: SubtaskNotifi
   return !isTurnWake(kind, mode);
 }
 
-/** Lane for a wake: completion is a follow-up; failures and state wakes are immediate. */
+/** Lane for a wake: completion is a follow-up; failures, attention notices, and
+ *  state wakes are immediate. */
 export function notificationLane(kind: SubtaskWakeKind): SubtaskNotificationLane {
   return kind === "completion" ? "soon" : "now";
 }

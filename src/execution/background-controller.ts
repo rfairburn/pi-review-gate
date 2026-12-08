@@ -129,6 +129,7 @@ import {
   completionGroupAggregateLines,
   isToolResultConfirmedCompletionWake,
   type SubtaskWakeActor,
+  type SubtaskWakeKind,
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorInteractionAcknowledgement, ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
@@ -6495,7 +6496,7 @@ export class BackgroundExecutionController {
    */
   private async wake(
     task: BackgroundTaskRecord,
-    kind: "completion" | "failure" | "state",
+    kind: SubtaskWakeKind,
     content: string,
     eventSnapshot?: { group: BackgroundExecutionGroup; task: BackgroundTaskRecord },
   ): Promise<void> {

@@ -132,8 +132,8 @@
       "reason": "The only Windows branch picks the temp variable (TEMP/TMP vs TMPDIR) for fixture isolation; symlink cases skip on win32."
     },
     "tests/background-process-readiness.test.ts": {
-      "triage": "b",
-      "reason": "Header (L112-116): verdict and record logic runs on every platform; native end-to-end coverage is background-shell-windows. Two POSIX-group cases skip on win32. Stays in windows-shell, recorded as (b).",
+      "triage": "a",
+      "reason": "Header (L112-116): verdict and record logic runs on every platform; native end-to-end coverage is background-shell-windows. Two POSIX-group cases skip on win32. The #596 per-snapshot ownership-flag cases are win32-only (snapshot() reads ownership markers only on win32) and need a real Windows runner.",
       "invocations": [
         {
           "job": "ci.yml#windows-shell",
@@ -142,6 +142,12 @@
             "PI_REVIEW_GATE_REQUIRE_PWSH": "1"
           }
         }
+      ],
+      "nativeCases": [
+        "missing Windows ownership evidence after root exit flags the still-blocking entry",
+        "positively running Windows jobs carry no unverifiable flag",
+        "a verified terminal Windows record clears the entry with or without the flag",
+        "the Store/MSIX route flags only a dead launcher with unverifiable evidence"
       ]
     },
     "tests/background-shell-acknowledged-settlement.test.ts": {
@@ -556,7 +562,9 @@
         "native Windows teardown before worker readiness reports the executor's live-root force kill",
         "native Windows default pi.cmd root exit bounds authenticated background readiness with uncertain cleanup",
         "native Windows compaction recovery rejects uncertain cleanup after its CMD root exits",
-        "native Windows CMD root exit with a live Node descendant is reported as uncertain cleanup"
+        "native Windows CMD root exit with a live Node descendant is reported as uncertain cleanup",
+        "a settled turn blocked by unverifiable Windows ownership surfaces one actionable notice per episode and keeps waiting",
+        "a positively running Windows job is never announced and settles normally once its record verifies"
       ]
     },
     "tests/pi-installed-launch.test.ts": {

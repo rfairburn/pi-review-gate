@@ -367,12 +367,25 @@ export async function runInplaceTurnLoop(input: {
           signal: input.signal,
           session,
           recovery,
-          onUpdate: (message) => input.onUpdate?.({
+          // The `"attention"` copy is the passive mirror of the `onAttention`
+          // notice below; projecting it here would report the notice twice.
+          onUpdate: (message, kind) => kind === "attention" ? undefined : input.onUpdate?.({
             phase: "executing",
             message,
             artifactDir: input.artifactDir,
             adapter: input.adapter.kind,
             model: input.adapter.model,
+          }),
+          // #596 part 2: an actionable adapter notice rides the same progress
+          // path, flagged so the in-place lifecycle wakes the orchestrator
+          // instead of leaving it as quiet-mode-suppressed activity.
+          onAttention: (message) => input.onUpdate?.({
+            phase: "executing",
+            message,
+            artifactDir: input.artifactDir,
+            adapter: input.adapter.kind,
+            model: input.adapter.model,
+            attention: true,
           }),
           onLiveControl: input.onLiveControl,
           onToolObservation: (event) => {

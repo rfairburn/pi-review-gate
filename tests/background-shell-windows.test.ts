@@ -42,8 +42,9 @@ import { rmWithRetry, runWithTempCleanup } from "./helpers/temp-file-cleanup";
 import registerBackgroundShell, { __test as backgroundShellTest, reapAll } from "../src/background-shell";
 import {
   POWERSHELL_ARGS,
+  backgroundCommandVariableName,
+  commandStatusLines,
   msixWorkloadScript,
-  msixWorkloadVariableName,
   wrapWithMsixPowerShellLauncher,
   wrapWithPowerShellWatchdog,
 } from "../src/background-shell/jobs";
@@ -56,7 +57,7 @@ import {
   spawnBackgroundJob,
 } from "../src/background-shell/shell";
 import { BackgroundProcessReadiness } from "../src/background-process-readiness";
-import { probePwshPrerequisite, resolvePwshPrerequisite } from "./helpers/pwsh-prerequisite";
+import { probePwshPrerequisite, resolvePwshPrerequisite, type PwshSkip } from "./helpers/pwsh-prerequisite";
 
 const IS_WINDOWS = process.platform === "win32";
 const SKIP = { skip: !IS_WINDOWS };
@@ -1094,16 +1095,25 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
   it("fails closed before running the command when ownership cannot be established", SKIP, async (t) => {
     const markerDir = mkdtempSync(join(tmpdir(), "pi-review-owner-fail-"));
     await runWithTempCleanup([markerDir], { recursive: true }, async () => {
+      const ownerFailVariable = backgroundCommandVariableName("ownerfail00000000");
       const wrapped = wrapWithPowerShellWatchdog(
-        "Write-Output OWNERFAIL-CANARY; exit 0",
         process.pid,
         1,
-        { markerPath: markerDir, stopPath: join(tmpdir(), "pi-review-owner-fail.stop") },
+        {
+          markerPath: markerDir,
+          stopPath: join(tmpdir(), "pi-review-owner-fail.stop"),
+          commandVariable: ownerFailVariable,
+        },
         5_000,
       );
       const executable = resolveWindowsPowerShell();
       const spawnedAt = Date.now();
-      const child = spawn(executable, [...POWERSHELL_ARGS, wrapped], { windowsHide: true });
+      const child = spawn(executable, [...POWERSHELL_ARGS, wrapped], {
+        windowsHide: true,
+        // The command IS available (as data): this fixture must reach the
+        // ownership handshake, not abort earlier on missing command text.
+        env: { ...process.env, [ownerFailVariable]: commandStatusLines("Write-Output OWNERFAIL-CANARY; exit 0").join("\n") },
+      });
       // The exact owned root: the directly spawned wrapper's own pid.
       const rootPid = child.pid;
       let out = "";
@@ -1175,15 +1185,25 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
     mkdirSync(dir, { recursive: true });
     await runWithTempCleanup([join(tmpdir(), "pi review owner")], { recursive: true }, async () => {
       const markerPath = join(dir, "job file.job");
+      const hostilePathVariable = backgroundCommandVariableName("hostilepath00000");
       const wrapped = wrapWithPowerShellWatchdog(
-        "Write-Output HOSTILEPATH-OK; exit 0",
         process.pid,
         1,
-        { markerPath, stopPath: join(dir, "stop file.stop") },
+        {
+          markerPath,
+          stopPath: join(dir, "stop file.stop"),
+          commandVariable: hostilePathVariable,
+        },
         30_000,
       );
       const executable = resolveWindowsPowerShell();
-      const child = spawn(executable, [...POWERSHELL_ARGS, wrapped], { windowsHide: true });
+      const child = spawn(executable, [...POWERSHELL_ARGS, wrapped], {
+        windowsHide: true,
+        env: {
+          ...process.env,
+          [hostilePathVariable]: commandStatusLines("Write-Output HOSTILEPATH-OK; exit 0").join("\n"),
+        },
+      });
       let out = "";
       child.stdout!.on("data", (d) => { out += d.toString(); });
       expect(await until(() => child.exitCode !== null || child.signalCode !== null, 30_000), "wrapper exited").toBe(true);
@@ -1255,6 +1275,241 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
     await withWindowsPowerShell51(runNaturalCompletion);
   });
 });
+
+// ── The command is parsed only after ownership (#596) ────────────────────
+//
+// Before #596 the ordinary route inlined the command into its -Command script,
+// so a PowerShell ParserError failed the WHOLE wrapper at parse time: no
+// watchdog, no ownership marker, no record, no settlement — ShellList showed
+// `unverifiable` with a climbing timer forever, and the parser diagnostic
+// named a wrapper line instead of the user's command. The command now travels
+// as data in the per-job environment variable and becomes a script block only
+// after the strict ownership handshake, so a parse failure is an ordinary
+// failed job: exit 1, the parser's own diagnostic in ShellLog, the watchdog's
+// terminal `released` record, an exit wake, and readiness cleared. The same
+// variable is also DELETED (not blanked) before anything runs, so no process
+// can even see the key.
+
+describe("ShellStart on native Windows: an unparseable command is an ordinary failed job (#596)", () => {
+  // The canary is only ever PRINTED if the command runs. The parser echoes the
+  // offending source line, so the literal is split in the command text and the
+  // assembled value is what must never appear anywhere in the log.
+  const CANARY = "PARSE-CANARY-596";
+  const PARSE_ERROR_COMMAND =
+    "Get-ChildItem . | ForEach-Object { $_ .Line }; " +
+    "Write-Output ('PARSE-CANARY' + '-596')";
+
+  // The command text must be GONE from the environment of the process that runs
+  // it, not merely empty: an empty value leaves the KEY present (and therefore
+  // inheritable) on .NET 9 and later. The probe enumerates the keys its own
+  // process can see and sets a control key first, so `ENVLEFT=[]` means the
+  // key is absent — not present-but-empty, and not a probe that saw nothing.
+  const ENV_PROBE_COMMAND =
+    "$env:PI_REVIEW_BG_CONTROL_596 = 'present'; " +
+    "$keys = @([Environment]::GetEnvironmentVariables().Keys); " +
+    "$left = @($keys | Where-Object { $_ -like 'PI_REVIEW_BG_WORKLOAD_*' } | Sort-Object); " +
+    "$control = $keys -contains 'PI_REVIEW_BG_CONTROL_596'; " +
+    "Write-Output (\"ENVLEFT=[{0}] CONTROL=[{1}]\" -f ($left -join ','), $control); exit 0";
+
+  /** One #596 job with the exact ownership paths it owns. */
+  interface OwnedJob { id: string; marker: string; stop: string; route?: "ordinary" | "msix" }
+
+  /** Register the job a ShellStart result describes the moment it starts, so a
+   *  failure anywhere later — including a failure while starting the NEXT job —
+   *  still has this one's exact paths to settle and clean. */
+  function register(owned: OwnedJob[], result: any): OwnedJob {
+    const marker = result.details.ownershipMarker as string;
+    expect(typeof marker, "ownershipMarker").toBe("string");
+    const job: OwnedJob = {
+      id: textOf(result).match(/as (job\d+)/)![1],
+      marker,
+      stop: marker.replace(/\.job$/, ".stop"),
+      route: result.details.shellRoute,
+    };
+    owned.push(job);
+    return job;
+  }
+
+  /** Settle and remove exactly the jobs one case started. Settled means the
+   *  host side is done AND the watchdog wrote a valid terminal record — a stop
+   *  request alone is not proof it stopped writing — so an unsettled job is
+   *  ended through its own production stop file (never a pid kill) and awaited
+   *  under a bound. A fixture whose settlement cannot be verified keeps its
+   *  files as evidence and is named in the returned leftovers, which fail the
+   *  case instead of being deleted. This runs BEFORE the shared
+   *  `afterEach(reapAll)`, so no stop file is recreated after the removal. */
+  async function finishOwnedJobs(owned: OwnedJob[]): Promise<string[]> {
+    const leftovers: string[] = [];
+    for (const job of owned.splice(0)) {
+      const settled = (): boolean =>
+        !backgroundShellTest.ownershipHeldForTests(job.id) &&
+        ownershipAcknowledgement(job.marker, job.route) !== undefined;
+      if (!settled()) writeFileSync(job.stop, "stop\n");
+      if (!(await until(settled, 30_000))) {
+        leftovers.push(`${job.id}: record ${readRecord(job.marker)} at ${job.marker}`);
+        continue;
+      }
+      for (const path of [job.marker, job.stop]) await rmWithRetry(path);
+    }
+    return leftovers;
+  }
+
+  function assertCleaned(leftovers: string[]): void {
+    expect(
+      leftovers.join("; "),
+      "every #596 job settled, and only the marker/stop files it owns were removed",
+    ).toBe("");
+  }
+
+  /** The PowerShell 7 cases here need the ORDINARY route specifically: an
+   *  unpackaged pwsh.exe that production selection actually picks. A verified
+   *  absence of PowerShell 7 skips through the shared prerequisite probe, and a
+   *  Store-only host — PowerShell 7 present, but only the packaged one — skips
+   *  here with the specific reason that the ordinary route cannot host the job
+   *  at all. PI_REVIEW_GATE_REQUIRE_PWSH=1 turns either absence into a failure
+   *  instead of a silent loss of coverage, and a failed, timed-out, or
+   *  malformed lookup still fails inside the shared probe. */
+  function requireOrdinaryPowerShell7(skip: PwshSkip): boolean {
+    if (!resolvePwshPrerequisite(probePwshPrerequisite(), skip)) return false;
+    const selection = selectWindowsPowerShellForJobs();
+    const image = basename(selection.executable).toLowerCase();
+    if (image === "pwsh.exe" && selection.route === "ordinary") return true;
+    const reason =
+      "this case needs the ordinary PowerShell 7 route; production selection picks " +
+      `${image} on the ${selection.route} route on this host`;
+    if (process.env.PI_REVIEW_GATE_REQUIRE_PWSH === "1") {
+      expect(`${image} ${selection.route}`, `PI_REVIEW_GATE_REQUIRE_PWSH=1: ${reason}`).toBe("pwsh.exe ordinary");
+    }
+    skip(reason);
+    return false;
+  }
+
+  async function runParseFailureRegression(): Promise<void> {
+    const { sent, call } = wire();
+    const owned: OwnedJob[] = [];
+    try {
+      const firstResult = await call("ShellStart", { command: PARSE_ERROR_COMMAND, label: "ps-parse-error" });
+      expectNoError(firstResult);
+      const first = register(owned, firstResult);
+      const secondResult = await call("ShellStart", {
+        command: "Write-Output PARSE-RECOVERED-596; cmd /c exit 7",
+        label: "ps-parse-recovered",
+      });
+      expectNoError(secondResult);
+      const second = register(owned, secondResult);
+      const readiness = new BackgroundProcessReadiness();
+      expect(readiness.observeToolResult("ShellStart", firstResult) !== undefined, "first job tracked").toBe(true);
+      expect(readiness.observeToolResult("ShellStart", secondResult) !== undefined, "second job tracked").toBe(true);
+
+      // (b) the pi-review-gate message AND the parser's own diagnostic (which
+      // echoes the USER's line, not a wrapper line) reach ShellLog.
+      const { ok, log } = await untilLog(call, first.id, (t) => t.includes("could not parse the command"), 30_000);
+      expect(ok, `expected the parse diagnostic in ShellLog; observed:\n${log}`).toBe(true);
+      expect(log).toContain("pi-review-gate: PowerShell could not parse the command; it was not run.");
+      expect(log, "the parser quotes the user's own text").toContain("ForEach-Object { $_ .Line }");
+      // A parse failure is NOT a pre-command fail-closed abort: ownership was
+      // established, so the wrapper never writes `0 failed` or a stage line.
+      expect(log).not.toContain("ShellStart aborted");
+      // (a) the canary never ran.
+      expect(log, "the command never ran").not.toContain(CANARY);
+      // (c) terminal failure with the wrapper's own exit code and an exit wake.
+      // The valid job was started alongside it, so each wake is matched by its
+      // own label rather than by arrival order.
+      const woken = (label: string, status: string): boolean =>
+        sent.some((s) => s.content.includes(`"${label}"`) && s.content.includes(status));
+      expect(
+        await until(() => woken("ps-parse-error", "exited 1"), 30_000),
+        "exit wake for the unparseable job",
+      ).toBe(true);
+      // (d) the watchdog owns the record and closes it as `released`.
+      expect(
+        await until(() => /^\d+ released$/.test(readFileSync(first.marker, "utf8").trim()), 30_000),
+        `terminal released record (observed ${readRecord(first.marker)})`,
+      ).toBe(true);
+      expect(ownershipAcknowledgement(first.marker), "the record acknowledges completion").toBe("released");
+      // (e) readiness stops blocking on this job (the valid job may still be
+      // tracked, so this asks about THIS job's own marker, not a count).
+      const stillTracked = (): boolean => {
+        const snap = readiness.snapshot();
+        return (
+          snap.running.some((job) => job.ownershipMarker === first.marker) ||
+          snap.unverifiable.some((entry) => entry.includes(first.marker))
+        );
+      };
+      expect(
+        await until(() => !stillTracked(), 30_000),
+        "readiness no longer blocks on the unparseable job",
+      ).toBe(true);
+      // (f) stopping it afterwards is the ordinary already-exited answer, not a
+      // 'Stopping' that changes nothing.
+      const stopped = await call("ShellStop", { id: first.id });
+      expect(stopped.isError, "stop is not an error").toBe(false);
+      expect(textOf(stopped), "already exited").toContain("had already exited");
+      expect(textOf(stopped), "the already-exited status carries the failure code").toContain("failed(1)");
+      // The next command still runs and maps its exit status normally.
+      const { ok: ok2, log: log2 } = await untilLog(call, second.id, (t) => t.includes("PARSE-RECOVERED-596"), 30_000);
+      expect(ok2, `the next job ran; observed:\n${log2}`).toBe(true);
+      expect(
+        await until(() => woken("ps-parse-recovered", "exited 7"), 30_000),
+        "exit wake for the next job",
+      ).toBe(true);
+      expect(
+        await until(() => /^\d+ released$/.test(readFileSync(second.marker, "utf8").trim()), 30_000),
+        `the next job released too (observed ${readRecord(second.marker)})`,
+      ).toBe(true);
+      expect(await until(() => readiness.snapshot().running.length === 0, 30_000), "readiness clear").toBe(true);
+    } finally {
+      assertCleaned(await finishOwnedJobs(owned));
+    }
+  }
+
+  // The carried command script is removed from the process environment before
+  // the command runs, and the removal deletes the KEY: the job's own process
+  // enumerates its environment and must find no PI_REVIEW_BG_WORKLOAD_* entry
+  // at all, while its control key proves the enumeration sees real variables.
+  async function runCommandVariableRemoved(): Promise<void> {
+    const { call } = wire();
+    const owned: OwnedJob[] = [];
+    try {
+      const started = await call("ShellStart", { command: ENV_PROBE_COMMAND, label: "ps-env-probe" });
+      expectNoError(started);
+      register(owned, started);
+      const id = textOf(started).match(/as (job\d+)/)![1];
+      const { ok, log } = await untilLog(call, id, (t) => t.includes("ENVLEFT="), 30_000);
+      expect(ok, `the environment probe ran; observed:\n${log}`).toBe(true);
+      expect(log, "the enumeration really sees this process's variables").toContain("CONTROL=[True]");
+      expect(log, "the per-job command variable is absent, not merely empty").toContain("ENVLEFT=[]");
+    } finally {
+      assertCleaned(await finishOwnedJobs(owned));
+    }
+  }
+
+  it("reports an unparseable command as exit 1 with its parser diagnostic (PowerShell 7)", SKIP, async (t) => {
+    if (!requireOrdinaryPowerShell7((message) => t.skip(message))) return;
+    await runParseFailureRegression();
+  });
+
+  it("deletes the per-job command variable from the running job's environment (PowerShell 7)", SKIP, async (t) => {
+    if (!requireOrdinaryPowerShell7((message) => t.skip(message))) return;
+    await runCommandVariableRemoved();
+  });
+
+  it("reports an unparseable command as exit 1 with its parser diagnostic (Windows PowerShell 5.1)", SKIP, async () => {
+    await withWindowsPowerShell51(runParseFailureRegression);
+  });
+
+  it("deletes the per-job command variable from the running job's environment (Windows PowerShell 5.1)", SKIP, async () => {
+    await withWindowsPowerShell51(runCommandVariableRemoved);
+  });
+
+  // The Store route carries the same variable through its launcher into the
+  // workload; it must leave the job's environment just as completely.
+  it("deletes the per-job command variable from the running job's environment (Store PowerShell 7)", SKIP, async (t) => {
+    const target = storeExecutable(t, "alias");
+    if (!target) return;
+    await withStorePowerShellOnly(target.exe, runCommandVariableRemoved);
+  });
+});
 // ── Root identity guard before job assignment (#705) ─────────────────────
 //
 // The watchdog assigns the shell root to its job only after the root's
@@ -1271,9 +1526,10 @@ describe("ShellStart on native Windows: descendant ownership after root exit (#9
 /** The producer's one-line kernel32 class text, exactly as embedded in the
  *  watchdog's single-quoted Add-Type string (apostrophe-free by construction). */
 function producerJobApiClass(): string {
-  const script = wrapWithPowerShellWatchdog("Write-Output unused", process.pid, 1, {
+  const script = wrapWithPowerShellWatchdog(process.pid, 1, {
     markerPath: "unused.job",
     stopPath: "unused.stop",
+    commandVariable: backgroundCommandVariableName("unused0000000000"),
   });
   const match = script.match(/Add-Type -TypeDefinition '([^']*public static class PiReviewBgJobApi \{[^']*)'/);
   if (!match) throw new Error("producer PiReviewBgJobApi class text not found in wrapWithPowerShellWatchdog output");
@@ -2382,13 +2638,13 @@ async function runStoreLauncherFixture(
     const stopPath = join(dir, "record.stop");
     const canary = join(dir, "canary.txt");
     stage({ dir, markerPath, stopPath });
-    const workloadVariable = msixWorkloadVariableName(randomBytes(8).toString("hex"));
+    const commandVariable = backgroundCommandVariableName(randomBytes(8).toString("hex"));
     const env: NodeJS.ProcessEnv = { ...process.env };
-    if (withWorkload) env[workloadVariable] = msixWorkloadScript(`Set-Content -LiteralPath '${canary}' -Value ran; exit 0`);
+    if (withWorkload) env[commandVariable] = msixWorkloadScript(`Set-Content -LiteralPath '${canary}' -Value ran; exit 0`);
     const started = Date.now();
     const proc = spawn(
       executable,
-      [...POWERSHELL_ARGS, wrapWithMsixPowerShellLauncher(process.pid, 1, { markerPath, stopPath, workloadVariable }, 10_000)],
+      [...POWERSHELL_ARGS, wrapWithMsixPowerShellLauncher(process.pid, 1, { markerPath, stopPath, commandVariable }, 10_000)],
       { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env },
     );
     let stderr = "";

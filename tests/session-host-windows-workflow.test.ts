@@ -87,6 +87,40 @@ function withoutComments(source: string): string {
   return source.split("\n").filter((line) => !line.trimStart().startsWith("#")).join("\n");
 }
 
+type TestDeclaration = { callee: string; title: string | undefined; options: string | undefined; arity: number; topLevel: boolean };
+
+/**
+ * Every node:test-style declaration in a source, read through the TypeScript
+ * parser so a commented-out or quoted copy never counts: the callee spelling
+ * (`test`, `test.skip`, `it`, `describe`, ...), the literal title if any, the
+ * options argument's source text, its argument count, and whether it is a
+ * top-level statement.
+ */
+function testDeclarations(source: string): TestDeclaration[] {
+  const file = ts.createSourceFile("declarations.test.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const found: TestDeclaration[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const base = ts.isIdentifier(callee) ? callee
+        : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) ? callee.expression : undefined;
+      if (base !== undefined && ["test", "it", "describe"].includes(base.text)) {
+        const [title, options] = node.arguments;
+        found.push({
+          callee: callee.getText(file),
+          title: title !== undefined && ts.isStringLiteralLike(title) ? title.text : undefined,
+          options: options?.getText(file),
+          arity: node.arguments.length,
+          topLevel: ts.isExpressionStatement(node.parent) && ts.isSourceFile(node.parent.parent),
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
 const LAUNCHER_STEP = "Real source launcher acceptance (cmd and direct PowerShell, opt-in, fail-closed)";
 /** Each real source-launcher leg's own test file, keyed by its fixed leg name. */
 const LAUNCHER_LEG_FILES: ReadonlyArray<readonly [leg: string, file: string]> = [
@@ -732,29 +766,76 @@ test("alpha compiles tests directly and runs only explicit focused test files", 
   assert.match(launcherStep, /PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"/,
     "the launcher acceptance must hard-fail on missing Windows prerequisites, never skip");
 
+  // #935: the four real Windows relay cases run one fixed case per file, then
+  // the original file's two portable relay-child cases; up to four files
+  // overlap, each in its own Node process.
   const relayStep = stepOf(job, "Real Windows native MCP broker-to-relay bootstrap acceptance");
-  assert.match(relayStep, /^        run: node --test dist-test\/tests\/session-host-native-mcp-windows-relay\.test\.js\s*$/m,
-    "the real Windows broker-to-relay native MCP bootstrap acceptance must run as an explicit compiled file");
-  assert.match(relayStep, /^        timeout-minutes: 15\s*$/m, "the relay acceptance step keeps its own finite cap");
-  // The step cap covers several real Windows cases; each case stays bounded on
-  // its own, well inside the step cap, so one hang cannot consume the step.
-  const relaySource = readText(join(projectRoot, "tests", "session-host-native-mcp-windows-relay.test.ts"));
-  const caseTimeout = /^const TEST_TIMEOUT_MS = (\d+) \* 60_000;$/m.exec(relaySource);
-  assert.ok(caseTimeout, "the relay acceptance cases declare one finite per-case timeout");
-  assert.ok(Number(caseTimeout[1]) > 0 && Number(caseTimeout[1]) < 15, "each relay acceptance case is capped below the step cap");
-  assert.match(relaySource, /^const native = \{\n[\s\S]*?^  timeout: TEST_TIMEOUT_MS,\n\};$/m, "the native case options carry the per-case timeout");
-  // Discover every top-level case regardless of line wrapping: the title and
-  // its options argument may be split across lines.
-  const relayCases = [...relaySource.matchAll(/^test\(\s*(["'`])((?:(?!\1)[\s\S])*)\1\s*,\s*([^,]+?)\s*,/gm)];
-  const realWindowsCases = relayCases.filter((match) => /real Windows/u.test(match[2]!));
-  assert.equal(relayCases.length, (relaySource.match(/^test\(/gm) ?? []).length, "every top-level relay case declaration is parsed");
-  assert.ok(realWindowsCases.length > 0, "the relay acceptance file declares real Windows cases");
-  for (const match of realWindowsCases) {
-    assert.equal(match[3], "native", `every real Windows relay case is bounded by the native options: ${match[2]}`);
+  const relayPrefix = "session-host-native-mcp-windows-relay";
+  const relayNative: ReadonlyArray<readonly [file: string, title: string]> = [
+    [`${relayPrefix}-claude-bootstrap-windows-native`, "real Windows: production ACL staging, the broker's named pipe, and a subprocess relay serve one authenticated list and call, once"],
+    [`${relayPrefix}-codex-held-ready-windows-native`, "#911 real Windows: a held first broker ready keeps the protected startup catalog session; nothing is dispatched before ready, then exactly one call"],
+    [`${relayPrefix}-codex-capacity-windows-native`, "#911 real Windows: with all 16 authenticated Codex slots held, capacity is temporary and evicts nobody; one freed slot serves the same relay session exactly one call"],
+    [`${relayPrefix}-codex-fail-closed-windows-native`, "#911 real Windows: bad credentials, a first-open protocol violation, and a withdrawn startup catalog fail closed with nothing dispatched"],
+  ];
+  const relayPortable = [
+    { title: "portable: the relay child wrapper withholds secret-bearing output and reports only allowlisted closed codes", options: "{ timeout: 60_000 }" },
+    { title: "portable: relay child teardown settles a graceful exit, and terminates a child blocked in a synchronous helper as a tree", options: "{ timeout: 120_000 }" },
+  ];
+  const relayFiles = [...relayNative.map(([file]) => file), relayPrefix];
+  const relayCommand = relayStep.match(/^        run: >-\n((?:          .+\n?)+)/m)?.[1]?.trim().split(/\s+/);
+  assert.deepEqual(relayCommand, ["node", "--test", "--test-concurrency=4", ...relayFiles.map((file) => `dist-test/tests/${file}.test.js`)],
+    "the four real Windows relay files run first, then the portable file, at most four files at once");
+  for (const file of relayFiles) {
+    assert.equal(job.split(`dist-test/tests/${file}.test.js`).length - 1, 1, `${file} is selected exactly once`);
   }
+  assert.deepEqual(readdirSync(join(projectRoot, "tests")).filter((file) => file.startsWith(`${relayPrefix}-`) && file.endsWith(".test.ts")).sort(),
+    relayNative.map(([file]) => `${file}.test.ts`).sort(), "every relay case file is one of the selected native files");
+  assert.match(relayStep, /^        timeout-minutes: 15\s*$/m, "the relay acceptance step keeps its own finite cap");
   assert.equal(conditions(relayStep).length, 0, "the relay acceptance step must not become conditionally skippable");
-  assert.equal(job.match(/dist-test\/tests\/session-host-native-mcp-windows-relay\.test\.js/g)?.length, 1,
-    "the real Windows relay acceptance is selected exactly once");
+  // Each real case keeps its own 5-minute bound, inside the step cap, so one
+  // hang cannot consume the step; its skip off Windows is never evidence.
+  const relaySupport = readText(join(projectRoot, "tests", `${relayPrefix}-native-support.ts`));
+  assert.match(relaySupport, /^const IS_WINDOWS = process\.platform === "win32";$/m);
+  assert.match(relaySupport, /^const TEST_TIMEOUT_MS = 5 \* 60_000;$/m, "each real Windows relay case keeps its 5-minute timeout");
+  assert.match(relaySupport, /^export const native = \{\n  skip: IS_WINDOWS\n    \? false\n    : "real Windows ACL, named-pipe, and subprocess relay acceptance requires a Windows host; a POSIX skip is not Windows evidence",\n  timeout: TEST_TIMEOUT_MS,\n\};$/m,
+    "the native case options keep their skip reason and per-case timeout");
+  // Every selected file imports the support module, so a declaration there
+  // would register in each of those processes.
+  assert.deepEqual(testDeclarations(relaySupport), [], "relay support must not register tests");
+  // Exact declarations, read as real call expressions: each native file holds
+  // only its one case with the native options, the original file holds only
+  // the two portable cases with their own timeouts, and the manifest maps
+  // each native file to exactly its case.
+  const relayDeclarations = (file: string): Array<{ title: string | undefined; options: string | undefined }> => {
+    const declarations = testDeclarations(readText(join(projectRoot, "tests", `${file}.test.ts`)));
+    for (const declaration of declarations) {
+      assert.ok(declaration.callee === "test" && declaration.topLevel && declaration.arity === 3,
+        `${file}: only plain top-level test(title, options, body) declarations`);
+    }
+    return declarations.map(({ title, options }) => ({ title, options }));
+  };
+  const manifest = JSON.parse(readText(join(projectRoot, ".github", "windows-test-coverage.json"))) as {
+    files: Record<string, { nativeCases?: string[]; invocations?: unknown[] }>;
+  };
+  for (const [file, title] of relayNative) {
+    assert.deepEqual(relayDeclarations(file), [{ title, options: "native" }], `${file} declares exactly its one real Windows case`);
+    assert.deepEqual(manifest.files[`tests/${file}.test.ts`]?.nativeCases, [title], `${file}: the manifest maps exactly that case`);
+    assert.deepEqual(manifest.files[`tests/${file}.test.ts`]?.invocations,
+      [{ job: "session-host-alpha.yml#windows-acceptance", filter: "full" }], `${file}: one unfiltered alpha invocation`);
+  }
+  assert.deepEqual(relayDeclarations(relayPrefix), relayPortable, "the original file keeps exactly the two portable cases");
+  assert.equal(manifest.files[`tests/${relayPrefix}.test.ts`]?.nativeCases, undefined, "the portable file maps no native case");
+  // Each of the six relay registrations is declared exactly once in the suite.
+  const relayTitles = [...relayNative.map(([, title]) => title), ...relayPortable.map(({ title }) => title)];
+  const relayTitleCounts = new Map(relayTitles.map((title) => [title, 0]));
+  for (const file of readdirSync(join(projectRoot, "tests")).filter((candidate) => candidate.endsWith(".test.ts"))) {
+    const source = readText(join(projectRoot, "tests", file));
+    if (!relayTitles.some((title) => source.includes(title))) continue;
+    for (const { title } of testDeclarations(source)) {
+      if (title !== undefined && relayTitleCounts.has(title)) relayTitleCounts.set(title, relayTitleCounts.get(title)! + 1);
+    }
+  }
+  assert.deepEqual([...relayTitleCounts.values()], relayTitles.map(() => 1), "each relay registration is declared exactly once");
 
   const reviewLaneStep = stepOf(job, "Native automatic review lane (named-pipe relay, Codex shim, coordinator)");
   const reviewSuites = [

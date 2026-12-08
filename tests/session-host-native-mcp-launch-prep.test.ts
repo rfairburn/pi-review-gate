@@ -105,9 +105,10 @@ import { retainedFixtureBase } from "./helpers/scratch-fixture-base";
  *   `assertWindowsPrivate`.
  *
  * The same native Windows path is also accepted end to end, with no seam, in
- * ./session-host-native-mcp-windows-relay.test.ts (production staging, a real
- * relay subprocess consuming the bootstrap, replay and private-ACL refusals,
- * cleanup). Nothing here replaces that evidence with a weaker one.
+ * ./session-host-native-mcp-windows-relay-claude-bootstrap-windows-native.test.ts
+ * (production staging, a real relay subprocess consuming the bootstrap, replay
+ * and private-ACL refusals, cleanup). Nothing here replaces that evidence with
+ * a weaker one.
  */
 
 /**

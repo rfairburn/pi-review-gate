@@ -309,9 +309,18 @@ jobs:
         # The original relay case plus the #911 Codex startup catalog and
         # continuity capacity cases. Each case runs many production DACL
         # proofs (one bounded system PowerShell helper each) and has its own
-        # 5-minute test timeout.
+        # 5-minute test timeout. Each of the four real Windows cases is its own
+        # file and owns its fixture, broker, pipes, relays, and leases; up to
+        # four files overlap, each in its own Node process. The two portable
+        # relay-child cases follow in the original file.
         timeout-minutes: 15
-        run: node --test dist-test/tests/session-host-native-mcp-windows-relay.test.js
+        run: >-
+          node --test --test-concurrency=4
+          dist-test/tests/session-host-native-mcp-windows-relay-claude-bootstrap-windows-native.test.js
+          dist-test/tests/session-host-native-mcp-windows-relay-codex-held-ready-windows-native.test.js
+          dist-test/tests/session-host-native-mcp-windows-relay-codex-capacity-windows-native.test.js
+          dist-test/tests/session-host-native-mcp-windows-relay-codex-fail-closed-windows-native.test.js
+          dist-test/tests/session-host-native-mcp-windows-relay.test.js
       - name: Native automatic review lane (named-pipe relay, Codex shim, coordinator)
         # The opt-in review lane and private tool-evidence route for hosted
         # Claude Code and Codex rows. This exercises Windows named pipes, ACLs,

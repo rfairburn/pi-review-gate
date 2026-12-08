@@ -1290,9 +1290,41 @@
       "triage": "b",
       "reason": "Header: portable simulations with platform: \"win32\"; the simulated cases skip on real Windows (L78) and point to the native lane, session-host-native-mcp-windows-relay (alpha)."
     },
+    "tests/session-host-native-mcp-windows-relay-claude-bootstrap-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "Real broker-to-relay bootstrap on Windows: production protection (icacls/DACL), named-pipe transport, and a genuine relay subprocess; replay and an unprotected bootstrap are refused; skip !== win32.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "real Windows: production ACL staging, the broker's named pipe, and a subprocess relay serve one authenticated list and call, once"
+      ]
+    },
+    "tests/session-host-native-mcp-windows-relay-codex-capacity-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "#911: a Codex continuity bootstrap and startup catalog staged through the production Windows policy; an in-process relay over the broker's real named pipe waits out all 16 slots at capacity; skip !== win32.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "#911 real Windows: with all 16 authenticated Codex slots held, capacity is temporary and evicts nobody; one freed slot serves the same relay session exactly one call"
+      ]
+    },
+    "tests/session-host-native-mcp-windows-relay-codex-fail-closed-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "#911: bad credentials, a first-open protocol violation, and a withdrawn startup catalog fail closed over the broker's real named pipe under the production Windows policy; skip !== win32.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "#911 real Windows: bad credentials, a first-open protocol violation, and a withdrawn startup catalog fail closed with nothing dispatched"
+      ]
+    },
+    "tests/session-host-native-mcp-windows-relay-codex-held-ready-windows-native.test.ts": {
+      "triage": "a",
+      "reason": "#911: a held first broker ready keeps the protected startup catalog session over the broker's real named pipe under the production Windows policy; skip !== win32.",
+      "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }],
+      "nativeCases": [
+        "#911 real Windows: a held first broker ready keeps the protected startup catalog session; nothing is dispatched before ready, then exactly one call"
+      ]
+    },
     "tests/session-host-native-mcp-windows-relay.test.ts": {
       "triage": "a",
-      "reason": "Real broker-to-relay bootstrap on Windows: production protection (icacls/DACL), named-pipe transport, relay; skip !== win32. The #911 cases stage the Codex continuity startup catalog through the same policy and drive an in-process relay over the broker's named pipe: held first ready, all 16 slots at capacity, bad credentials, a first-open protocol violation, and a withdrawn catalog.",
+      "reason": "Portable checks of the owned relay child wrapper; on Windows its forced teardown is the real taskkill /T tree termination. The four real broker-to-relay cases run one per session-host-native-mcp-windows-relay-*-windows-native file in the same step.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",

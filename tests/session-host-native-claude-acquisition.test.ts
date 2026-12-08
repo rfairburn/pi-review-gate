@@ -2734,6 +2734,77 @@ test("a tool-result row without its envelope and a task-notification row are not
 
 /* ------------------------------------------- per-lane withdrawal of one claim */
 
+test("#812: one watcher error at an unchanged scanned end preserves live shell counting", async () => {
+  const received: NativeClaudeWatchHandlers[] = [];
+  const h = await createHarness({ watchFile: manualWatch(received) });
+  const opens = observeOpens();
+  const drain = () => drainObservedReads(() => opens.of(h.transcript));
+  try {
+    h.controller.observeOwnedStartup();
+    await beginTurn(h, "watch-turn");
+    h.hook("PreToolUse", { prompt_id: "watch-turn", tool_name: "Bash", tool_use_id: "launch" });
+    await drain();
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 });
+    const old = received.at(-1)!;
+    old.onError(new Error("simulated notification interruption"));
+    const replacement = received.at(-1)!;
+    assert.notEqual(replacement, old);
+    assert.deepEqual(h.gaps, []);
+    old.onError(new Error("stale watcher error"));
+    h.hook("PostToolUse", {
+      prompt_id: "watch-turn", tool_name: "Bash", tool_use_id: "launch",
+      background_started: { id: SHELL_1, kind: "shell" },
+    });
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 1 }, "exact before Stop");
+    await drain();
+    await h.append(taskStatusRow(SHELL_1, "completed"));
+    replacement.onChange();
+    await drain();
+    assert.deepEqual(countsOf(h.latest()), { tasks: 0, shells: 0 }, "settles without a Stop");
+    assert.deepEqual(h.gaps, []);
+    replacement.onError(new Error("another interruption"));
+    assert.deepEqual(h.gaps, ["watch-error"], "no repeated replacement on this binding");
+  } finally {
+    h.controller.dispose();
+    opens.restore();
+    await committed(opens.of(h.transcript));
+  }
+});
+
+test("#812: watcher replacement must not silently skip an unread record", async () => {
+  for (const appendDuringRebind of [false, true]) {
+    const received: NativeClaudeWatchHandlers[] = [];
+    let appendOnAttach: (() => void) | undefined;
+    const watchFile: NativeClaudeWatchFactory = (p, handlers) => {
+      appendOnAttach?.();
+      return manualWatch(received)(p, handlers);
+    };
+    const h = await createHarness({ watchFile });
+    const opens = observeOpens();
+    try {
+      h.controller.observeOwnedStartup();
+      await beginTurn(h, "watch-turn");
+      h.hook("PostToolUse", {
+        prompt_id: "watch-turn", tool_name: "Bash", tool_use_id: "launch",
+        background_started: { id: SHELL_1, kind: "shell" },
+      });
+      await drainObservedReads(() => opens.of(h.transcript));
+      assert.equal(h.latest().activeShells, 1);
+      const old = received.at(-1)!;
+      const completion = taskStatusRow(SHELL_1, "completed");
+      if (appendDuringRebind) appendOnAttach = () => appendFileSync(h.transcript, completion);
+      else await h.append(completion);
+      old.onError(new Error("simulated notification interruption"));
+      assert.deepEqual(h.gaps, ["watch-error"]);
+      assert.equal(h.latest().activeShells, null, "no stale one or guessed zero");
+    } finally {
+      h.controller.dispose();
+      opens.restore();
+      await committed(opens.of(h.transcript));
+    }
+  }
+});
+
 test("a transcript gap withdraws only the claim it supported, keeping the hook census", async () => {
   const received: NativeClaudeWatchHandlers[] = [];
   const h = await createHarness({ watchFile: manualWatch(received) });

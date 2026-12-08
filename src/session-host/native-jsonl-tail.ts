@@ -85,6 +85,9 @@ export interface NativeJsonlTailOptions {
 
 export interface NativeJsonlTailSuccess {
   readonly ok: true;
+  /** Modification metadata from the same handle and observation as fileSize. */
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
   /** Identity of the file actually read. */
   readonly identity: NativeJsonlFileIdentity;
   /** File size observed under that same handle. */
@@ -217,6 +220,8 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
       if (firstSeparator < 0) {
         return complete({
           ok: true,
+          mtimeMs: stats.mtimeMs,
+          ctimeMs: stats.ctimeMs,
           identity,
           fileSize,
           windowStart,
@@ -257,6 +262,8 @@ export async function readNativeJsonlTail(options: NativeJsonlTailOptions): Prom
     // `consumed` is exactly the offset the caller may resume from.
     return complete({
       ok: true,
+      mtimeMs: stats.mtimeMs,
+      ctimeMs: stats.ctimeMs,
       identity,
       fileSize,
       windowStart,

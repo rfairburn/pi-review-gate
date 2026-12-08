@@ -1467,6 +1467,75 @@ import { runWaveWorkerLifecycle, type WaveWorkerLifecycleResult } from "../src/e
 import { captureWaveBase, type WaveCaptureResult } from "../src/execution/wave-repository";
 import { createWorkerWorktree, removeWorktree, type WorkerWorktree } from "../src/execution/wave-worktrees";
 
+// Ceiling for the active-correction fixture's arrival wait (#833). Before the
+// lifecycle reports `correcting`, it has to run a real executor turn and a
+// real reviewer process; the ceiling sits far above that observed short-path
+// cost (seconds), so it only bounds a wait in which neither the expected
+// phase nor the watched lifecycle ever settles.
+const ARRIVAL_CEILING_MS = 120_000;
+
+type ArrivalOutcome =
+  | { kind: "arrived" }
+  | { kind: "expired" }
+  | { kind: "settled"; value: unknown }
+  | { kind: "rejected"; error: unknown };
+
+/**
+ * Await a fixture barrier's arrival — here the lifecycle's `correcting` phase
+ * — while watching the operation that has to reach it.
+ *
+ * #833: that operation drives real capture, candidate-snapshot ref, worktree,
+ * executor, and reviewer work, and it can be rejected or settle long before
+ * the armed phase ever runs. Waiting on the phase alone swallowed that
+ * outcome and waited forever — which is how the Windows active-correction
+ * case held its worker after `git update-ref` was rejected with "Filename too
+ * long" while the lifecycle had already returned `executor_error` with zero
+ * reviews. The first outcome wins: the phase arriving is the expected path;
+ * the operation rejecting fails the test with its own untouched reason; the
+ * operation settling before the phase is a broken fixture ordering and fails
+ * with its actual status and evidence; and a wait with neither outcome is
+ * finite, with its timer cleared. Attaching the handlers here also keeps a
+ * late rejection from surfacing as an unhandled rejection while the failure
+ * path unwinds.
+ */
+async function awaitArrival(
+  arrival: Promise<void>,
+  label: string,
+  operations: readonly Promise<unknown>[],
+  ceilingMs = ARRIVAL_CEILING_MS,
+  describeSettled?: (value: unknown) => string,
+): Promise<void> {
+  const watched: Array<Promise<ArrivalOutcome>> = operations.map((operation) => operation.then(
+    (value): ArrivalOutcome => ({ kind: "settled", value }),
+    (error: unknown): ArrivalOutcome => ({ kind: "rejected", error }),
+  ));
+  watched.push(arrival.then((): ArrivalOutcome => ({ kind: "arrived" })));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const outcome = await Promise.race([
+      ...watched,
+      new Promise<ArrivalOutcome>((resolveOutcome) => { timer = setTimeout(() => resolveOutcome({ kind: "expired" }), ceilingMs); }),
+    ]);
+    if (outcome.kind === "arrived") return;
+    // The real rejection is the diagnosis, so it is rethrown as-is.
+    if (outcome.kind === "rejected") throw outcome.error;
+    if (outcome.kind === "settled") {
+      const detail = describeSettled ? describeSettled(outcome.value) : String(outcome.value);
+      assert.fail(`${label}: the operation settled before the hook arrived: ${detail}`);
+    }
+    assert.fail(`${label}: neither the hook nor the operation settled within ${ceilingMs}ms`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The settled-lifecycle evidence a failed arrival wait reports (#833). */
+function describeLifecycleOutcome(value: unknown): string {
+  const result = (value ?? {}) as Partial<WaveWorkerLifecycleResult>;
+  const cycles = Array.isArray(result.reviewCycles) ? result.reviewCycles.length : "unknown";
+  return `status=${result.status ?? "unknown"}, error=${result.error ?? "none"}, summary=${result.summary ?? "none"}, completedReviewCycles=${cycles}`;
+}
+
 /** One durable completed review cycle record (reviews/<waveId>/cycle-NNNN.json). */
 function reviewCycleFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -1885,7 +1954,15 @@ test("regression #50: registered SubtasksInspect exposes completed needs_changes
     }
   };
   try {
-    const base = join(root, "active-review-e2e");
+    // #833: this fixture's private directory name is deliberately short. The
+    // lifecycle pins a create-once candidate ref in the wave repository while
+    // it snapshots the worker candidate, and Git for Windows rejects that
+    // ref's `.lock` path with "Filename too long" past its limit: the previous
+    // 17-character name plus the 18-character synthetic wave id pushed the
+    // deepest fixture path over it on a representative scratch depth. Only
+    // these two private identifiers shrink; the task, artifact, worktree,
+    // capture, reviewer, and cleanup identities below are unchanged.
+    const base = join(root, "ar");
     const sourceRoot = join(base, "source");
     await mkdir(sourceRoot, { recursive: true });
 
@@ -1931,7 +2008,7 @@ test("regression #50: registered SubtasksInspect exposes completed needs_changes
     const captureResult = await captureWaveBase({
       cwd: sourceRoot,
       maxSnapshotBytes: 1_000_000,
-      waveId: "active-review-wave",
+      waveId: "ar",
       artifactDir: base,
     });
     capture = captureResult;
@@ -1994,8 +2071,17 @@ workerResources: { "default": { selection: { source: "external", id: "active-exe
     });
     lifecyclePromise = lifecycleCall;
 
-    // Wait until the worker is actively correcting (cycle 1 completed).
-    await correctionStarted;
+    // Wait until the worker is actively correcting (cycle 1 completed) while
+    // watching the lifecycle that has to reach that phase: a lifecycle
+    // rejected or settled before it fails here with its own reason or its
+    // actual status and evidence instead of holding the worker forever.
+    await awaitArrival(
+      correctionStarted,
+      "the active correction phase",
+      [lifecycleCall],
+      ARRIVAL_CEILING_MS,
+      describeLifecycleOutcome,
+    );
     let resultExists = true;
     try { await access(join(artifactDir, "result.json")); } catch { resultExists = false; }
     assert.equal(resultExists, false, "no final result may exist while correcting");
@@ -2075,4 +2161,43 @@ workerResources: { "default": { selection: { source: "external", id: "active-exe
     if (previousRole === undefined) delete process.env.PI_REVIEW_GATE_RUNTIME_ROLE;
     else process.env.PI_REVIEW_GATE_RUNTIME_ROLE = previousRole;
   }
+});
+
+test("Fixture arrival wait: an operation rejected or settled before the phase fails the wait with its own evidence, and a wait with neither outcome is finite (#833)", async () => {
+  // Pure promise witnesses: no capture, worktree, executor, or reviewer is
+  // created here, so the wait's own contract is what is under test.
+  const never = new Promise<void>(() => undefined);
+  const idle = new Promise<string>(() => undefined);
+  // The observed Windows shape: the real Git work is rejected before the
+  // armed phase ever runs, so the wait has to surface that reason itself.
+  const cause = new Error("git update-ref failed: cannot lock ref 'refs/pi-review-gate/waves/ar/candidate-snapshots/task-active-review/0123456789abcdef0123456789abcdef01234567': Filename too long");
+  await assert.rejects(
+    awaitArrival(never, "the active correction phase", [Promise.reject(cause)], 5_000),
+    (error: unknown) => error === cause,
+    "the operation's own rejection is the failure, untouched",
+  );
+  // Settling before the expected phase is a broken ordering, not a pass, and
+  // the settled lifecycle's own status, error, summary, and completed-cycle
+  // count are the diagnosis the report needs.
+  const settled = {
+    status: "executor_error" as const,
+    error: "git update-ref failed: Filename too long",
+    summary: "Executor failed before any review cycle completed.",
+    reviewCycles: [],
+  };
+  await assert.rejects(
+    awaitArrival(never, "the active correction phase", [Promise.resolve(settled)], 5_000, describeLifecycleOutcome),
+    /settled before the hook arrived: status=executor_error, error=git update-ref failed: Filename too long, summary=Executor failed before any review cycle completed\., completedReviewCycles=0/,
+  );
+  // Neither outcome arriving is still a finite test failure.
+  await assert.rejects(
+    awaitArrival(never, "the active correction phase", [idle], 50),
+    /neither the hook nor the operation settled within 50ms/,
+  );
+  // The expected path is unchanged: the armed phase still releases the wait.
+  let releasePhase: () => void = () => {};
+  const armed = new Promise<void>((resolvePromise) => { releasePhase = () => resolvePromise(); });
+  const waiting = awaitArrival(armed, "the active correction phase", [idle], 5_000);
+  releasePhase();
+  await waiting;
 });

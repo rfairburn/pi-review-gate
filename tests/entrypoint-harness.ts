@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { access, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach } from "node:test";
 import { activate } from "../src/index";
 
@@ -203,12 +203,18 @@ export async function runFirstReviewSession(dir: string, sessionFile: string) {
   return first;
 }
 
+/** Recover the raw bundle directory from a transmission's immutable pass line.
+ *  Production joins that path with `node:path`, so its final two segments carry
+ *  the host's own separator: the suffix here is the host-native delimiter plus
+ *  the complete `reviews` segment and the requested zero-padded sequence, which
+ *  keeps a stale or misplaced bundle from matching. The returned prefix is the
+ *  untouched raw text before that suffix, never a normalized path. */
 export function extractBundleDir(message: string, reviewSequence: number): string {
-  const suffix = `/reviews/${String(reviewSequence).padStart(4, "0")}`;
+  const suffix = `${sep}${join("reviews", String(reviewSequence).padStart(4, "0"))}`;
   const line = message.split("\n").find((entry) => entry.startsWith("Complete immutable pass evidence: "));
   assert.ok(line, "transmission includes the immutable pass path");
   const passDir = line.slice("Complete immutable pass evidence: ".length);
-  assert.ok(passDir.endsWith(suffix));
+  assert.ok(passDir.endsWith(suffix), `pass evidence path ends with the host-native ${suffix} suffix`);
   return passDir.slice(0, -suffix.length);
 }
 

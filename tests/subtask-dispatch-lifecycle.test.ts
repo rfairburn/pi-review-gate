@@ -48,6 +48,9 @@ async function mkRepo(prefix: string): Promise<string> {
  * its stdin (the far end of the authoritative dispatch boundary), optionally
  * fails the requested turn once to exercise re-dispatch, and emits a valid
  * run-as-binary protocol response.
+ *
+ * The shared launch below runs this script as `node <script>` with no shell, so
+ * its shebang and mode stay POSIX script metadata rather than the launch path.
  */
 async function writeRecordingExecutor(root: string, options: { stdinCapture: string; failTurn?: number; delayMs?: number; holdPattern?: string }): Promise<void> {
   const executor = join(root, "dispatch-executor.cjs");
@@ -94,6 +97,14 @@ async function setupCapture(sourceDir: string): Promise<WaveCaptureResult> {
   });
 }
 
+/**
+ * Shared fake-executor launch. The fake is a Node script, not a native image,
+ * so host Node executes it identically on every platform: `command` is the
+ * running Node binary and the script path is its argv, with no shell anywhere
+ * in the transport. A bare script path is not a spawnable image on native
+ * Windows (`spawn EFTYPE` before any stdin write), so the earlier bare-script
+ * launch never reached the dispatch boundary there.
+ */
 function controllerConfig(root: string, executorPath: string, maxConcurrent = 1): ReviewGateConfig {
   return normalizeConfig({
     enabled: true,
@@ -101,8 +112,11 @@ function controllerConfig(root: string, executorPath: string, maxConcurrent = 1)
     externalAgents: {
       "fake": {
         adapter: "run-as-binary",
-        command: executorPath,
-        execution: { protocol: "pi-review-executor-jsonl-v1" as const }
+        command: process.execPath,
+        execution: {
+          protocol: "pi-review-executor-jsonl-v1" as const,
+          args: [executorPath],
+        }
       }
     },
     execution: {

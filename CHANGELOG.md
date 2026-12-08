@@ -15,6 +15,10 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.384]
+
+- Separate nightly and on-demand numbered prereleases from `main` integration. Keep full CI on each squash commit and on the exact release commit, collect changelog fragments without rebasing for a build number, and automatically open the changelog backport PR after verified publication. The next release waits for that PR to merge.
+
 ## [0.1.0-dev.383]
 
 ### Fixed

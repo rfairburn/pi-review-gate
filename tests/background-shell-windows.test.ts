@@ -1312,7 +1312,7 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
     "Write-Output (\"ENVLEFT=[{0}] CONTROL=[{1}]\" -f ($left -join ','), $control); exit 0";
 
   /** One #596 job with the exact ownership paths it owns. */
-  interface OwnedJob { id: string; marker: string; stop: string }
+  interface OwnedJob { id: string; marker: string; stop: string; route?: "ordinary" | "msix" }
 
   /** Register the job a ShellStart result describes the moment it starts, so a
    *  failure anywhere later — including a failure while starting the NEXT job —
@@ -1324,6 +1324,7 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
       id: textOf(result).match(/as (job\d+)/)![1],
       marker,
       stop: marker.replace(/\.job$/, ".stop"),
+      route: result.details.shellRoute,
     };
     owned.push(job);
     return job;
@@ -1342,7 +1343,7 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
     for (const job of owned.splice(0)) {
       const settled = (): boolean =>
         !backgroundShellTest.ownershipHeldForTests(job.id) &&
-        ownershipAcknowledgement(job.marker) !== undefined;
+        ownershipAcknowledgement(job.marker, job.route) !== undefined;
       if (!settled()) writeFileSync(job.stop, "stop\n");
       if (!(await until(settled, 30_000))) {
         leftovers.push(`${job.id}: record ${readRecord(job.marker)} at ${job.marker}`);
@@ -1499,6 +1500,14 @@ describe("ShellStart on native Windows: an unparseable command is an ordinary fa
 
   it("deletes the per-job command variable from the running job's environment (Windows PowerShell 5.1)", SKIP, async () => {
     await withWindowsPowerShell51(runCommandVariableRemoved);
+  });
+
+  // The Store route carries the same variable through its launcher into the
+  // workload; it must leave the job's environment just as completely.
+  it("deletes the per-job command variable from the running job's environment (Store PowerShell 7)", SKIP, async (t) => {
+    const target = storeExecutable(t, "alias");
+    if (!target) return;
+    await withStorePowerShellOnly(target.exe, runCommandVariableRemoved);
   });
 });
 // ── Root identity guard before job assignment (#705) ─────────────────────

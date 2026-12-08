@@ -1139,10 +1139,10 @@ describe("wrapWithMsixPowerShellLauncher (#800, generated text)", () => {
     const encoded = /-EncodedCommand ([A-Za-z0-9+/=]+)'\)\) \{ __pi_review_fail/.exec(launcher)?.[1];
     expect(typeof encoded, "workload bootstrap is encoded").toBe("string");
     const bootstrap = Buffer.from(encoded!, "base64").toString("utf16le");
-    const removed = bootstrap.indexOf("[Environment]::SetEnvironmentVariable('PI_REVIEW_BG_WORKLOAD_0123456789abcdef', $null)");
+    const removed = bootstrap.indexOf("[Environment]::SetEnvironmentVariable('PI_REVIEW_BG_WORKLOAD_0123456789abcdef', [NullString]::Value)");
     const run = bootstrap.indexOf(". ([scriptblock]::Create($__pi_review_workload))");
     expect(removed !== -1 && run !== -1 && removed < run, "bootstrap clears the variable first").toBe(true);
-    const launcherClears = launcher.indexOf("[Environment]::SetEnvironmentVariable('PI_REVIEW_BG_WORKLOAD_0123456789abcdef', $null)");
+    const launcherClears = launcher.indexOf("[Environment]::SetEnvironmentVariable('PI_REVIEW_BG_WORKLOAD_0123456789abcdef', [NullString]::Value)");
     expect(launcherClears > launcher.indexOf(".Prepare(") && launcherClears < launcher.indexOf(".StartWatchdog("), "launcher clears before the watchdog").toBe(true);
   });
 

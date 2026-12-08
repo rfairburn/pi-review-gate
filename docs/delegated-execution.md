@@ -1420,8 +1420,10 @@ backstop, not the explicit stop acknowledgement.
 The command is handed to the shell as data and parsed only after that
 ownership is established, so a command PowerShell cannot parse is reported as
 an ordinary failed job: it exits 1, `ShellLog` shows the parser's own
-diagnostic for the command text, and the job settles normally. A parse error
-never prevents ownership from being established.
+diagnostic for the command text, and the job settles normally. The
+diagnostic's `At line:N` position is two lines past the command's own line,
+because the shell adds two status-capture lines before the command. A parse
+error never prevents ownership from being established.
 
 Only a Store/MSIX PowerShell workload shell gets the Windows launch workaround
 that keeps its ordinary children in the job. Those children can inherit

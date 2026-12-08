@@ -1013,9 +1013,11 @@ export function wrapWithPowerShellWatchdog(
     // command itself is never caught here. A ParserError is an ordinary failed
     // command, not a lost-ownership failure: the watchdog owns the record and
     // writes `released` once this root exits with an empty job, so `0 failed`
-    // is never written here. The parser's own message (the inner exception,
-    // which names the line and character of the USER's text rather than a
-    // wrapper line) is whitespace-collapsed, bounded, and echoed to stderr —
+    // is never written here. The parser's own message (the inner exception:
+    // the offending token and its source line from the command text; its
+    // `At line:N` position counts the two status-capture lines
+    // commandStatusLines puts before the user's first line) is
+    // whitespace-collapsed, bounded, and echoed to stderr —
     // via [Console]::Error.WriteLine, never `1>&2`, which is a PowerShell
     // parse error that would kill this whole script.
     `try { $__pi_review_block = [scriptblock]::Create($__pi_review_command) } catch { $__pi_review_parse_note = [string]$_.Exception.Message; if ($_.Exception.InnerException) { $__pi_review_parse_note = [string]$_.Exception.InnerException.Message }; $__pi_review_parse_note = ($__pi_review_parse_note -replace '\\s+', ' '); if ($__pi_review_parse_note.Length -gt 400) { $__pi_review_parse_note = $__pi_review_parse_note.Substring(0, 400) }; try { [Console]::Error.WriteLine("pi-review-gate: PowerShell could not parse the command; it was not run. $__pi_review_parse_note") } catch {}; exit 1 }`,
@@ -1198,7 +1200,7 @@ export function wrapWithMsixPowerShellLauncher(
   // command's scope layout identical to the ordinary wrapper.
   const bootstrap =
     `$__pi_review_workload = [Environment]::GetEnvironmentVariable(${variable}); ` +
-    `[Environment]::SetEnvironmentVariable(${variable}, $null); ` +
+    `[Environment]::SetEnvironmentVariable(${variable}, [NullString]::Value); ` +
     `if ([string]::IsNullOrEmpty($__pi_review_workload)) { [Console]::Error.WriteLine('pi-review-gate: the Store PowerShell workload received no command text; nothing ran.'); exit 1 }; ` +
     `. ([scriptblock]::Create($__pi_review_workload))`;
   const encodedBootstrap = Buffer.from(bootstrap, "utf16le").toString("base64");
@@ -1227,7 +1229,7 @@ export function wrapWithMsixPowerShellLauncher(
     `if (-not $__pi_review_launch.ReleaseLauncherInput()) { __pi_review_fail $__pi_review_launch.Stage $__pi_review_launch.LastError }`,
     // The workload's environment block was copied at creation; the watchdog
     // created next must not inherit the command text.
-    `[Environment]::SetEnvironmentVariable(${variable}, $null)`,
+    `[Environment]::SetEnvironmentVariable(${variable}, [NullString]::Value)`,
     `if (-not $__pi_review_launch.PrepareWatchdogHandles()) { __pi_review_fail $__pi_review_launch.Stage $__pi_review_launch.LastError }`,
     `$__pi_review_watchdog_command = @'`,
     watchdog,

@@ -728,6 +728,18 @@ jobs:
           node --test
           --test-name-pattern="#875 raw -> Git: a window cloned into still dispatches, reviews, and lands, and both raw owners keep their evidence"
           dist-test/tests/background-controller-fresh-dispatch-checkpoint-transition.test.js
+      - name: Controller conflicted mark-clean notification dedup (native)
+        # The shared conflict fixture launches the host Node executor natively,
+        # so a real capture, conflict materialization, mark-clean, and wake
+        # suppression all run on Windows. Match the third title's apostrophe
+        # with \x27 for the manifest parser.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^#117 model-actor mark-clean suppresses the completion wake and folds in the group aggregate$"
+          --test-name-pattern="^#117 user-actor mark-clean keeps the completion wake and folds nothing in$"
+          --test-name-pattern="^#117 a suppressed model mark-clean cancels the group\x27s armed watch instead of letting a stale checkpoint fire$"
+          dist-test/tests/background-controller-notifications.test.js
       - name: Session-host launch resolver (native)
         # Native drive/PATHEXT resolution through the session-host launch path.
         timeout-minutes: 8

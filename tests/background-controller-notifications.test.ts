@@ -460,13 +460,23 @@ test("regression: synthetic launch failure stays terminal because the fixture ga
 });
 
 /**
+ * Bounded ceiling for the active sibling's fixture-owned release wait. Its
+ * expiry fails the synthetic executor: only the release receipt authorizes the
+ * successful completion the consumer's later wake depends on.
+ */
+const SIBLING_RELEASE_CEILING_MS = 30_000;
+
+/**
  * #117 harness: an execution whose landing genuinely conflicts with a
  * concurrent main-workspace change (the worker worktree and main both modify
  * shared.txt after capture). The conflicted failure wake is delivered through
  * the real pi.sendMessage seam and is awaited here so consumers never race its
  * delivery; the test then resolves the markers and drives markClean with the
  * actor under test. With `activeSibling`, a second task keeps the group active
- * (so a watch can be armed) and lands on its own a few seconds later.
+ * (so a watch can be armed) and holds its own completion until the consumer
+ * calls `releaseSibling()`, so "still active at mark-clean" and "a legitimate
+ * later completion" are fixture-owned ordering rather than a race against a
+ * fixed timer on a slower runner.
  */
 async function setupConflictedLanding(
   unique: string,
@@ -477,86 +487,142 @@ async function setupConflictedLanding(
   started: BackgroundInspection;
   taskId: string;
   siblingTaskId?: string;
+  /** Let the held active sibling complete; a no-op without `activeSibling`. */
+  releaseSibling: () => Promise<void>;
   messages: SubtaskEventMessage[];
   cleanup: () => Promise<void>;
 }> {
   const root = await mkdtemp(join(tmpdir(), `pi-review-background-dedupe-${unique}-`));
-  await initGitRepo(root, { "base.txt": "base\n", "shared.txt": "base shared\n" });
-  const sentinel = `${unique.toUpperCase()}_SENTINEL`;
-  const siblingSentinel = `${unique.toUpperCase()}_B_SENTINEL`;
-  const executor = join(root, `conflict-executor-${unique}.cjs`);
-  await writeFile(executor, [
-    "#!/usr/bin/env node",
-    "const fs=require('node:fs');let prompt='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>prompt+=c);",
-    "process.stdin.on('end',()=>{",
-    // Active sibling: lands on its own a few seconds after dispatch so the
-    // group stays active (watch-armable) and later completes distinctly.
-    `if(prompt.includes('${siblingSentinel}')){fs.writeFileSync('b.txt','b landed\\n');setTimeout(()=>{console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'completed requested edit'}));},2500);return;}`,
-    `if(prompt.includes('${sentinel}')){`,
-    "fs.writeFileSync('marker.txt','landed\\n');",
-    // Candidate side: the worker worktree modifies shared.txt.
-    "fs.writeFileSync('shared.txt','candidate shared\\n');",
-    // Current side: main diverges on the same file while the turn is in
-    // flight, so landing revalidation materializes a genuine conflict.
-    `fs.writeFileSync(${JSON.stringify(join(root, "shared.txt"))},'current shared\\n');}`,
-    "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));",
-    "console.log(JSON.stringify({type:'assistant',text:'completed requested edit'}));",
-    "});",
-  ].join("\n"), "utf8");
-  await chmod(executor, 0o755);
-  const config = normalizeConfig({
-    enabled: true,
-    review: { activeReviewers: [] },
-    externalAgents: {
-      [`dedupe-${unique}`]: {
-        adapter: "run-as-binary",
-        command: executor,
-        execution: { protocol: "pi-review-executor-jsonl-v1" }
-      }
-    },
-    execution: {
-      ...(options?.notificationMode ? { subtaskNotifications: options.notificationMode } : {}),
-      maxWorkers: 1,
-      workerResources: { "default": { selection: { source: "external", id: `dedupe-${unique}` }, maxConcurrent: 1 } },
-      routes: { execute: [{ resourceId: "default" }], research: [] },
-    },
-    retainBundles: "always",
-  });
-  const messages: SubtaskEventMessage[] = [];
-  const controller = new BackgroundExecutionController({
-    pi: { sendMessage: (message: SubtaskEventMessage) => messages.push(message) },
-    config,
-    state: createState(),
-    cwd: () => root,
-  });
-  const started = await controller.start(options?.activeSibling
-    ? [
-      { title: "conflict target", instructions: sentinel, acceptanceCriteria: ["marker.txt exists"] },
-      { title: "sibling second", instructions: siblingSentinel, acceptanceCriteria: ["b.txt exists"] },
-    ]
-    : [{
-      title: "conflict target",
-      instructions: sentinel,
-      acceptanceCriteria: ["marker.txt exists"],
-    }]);
-  const taskId = started.tasks[0]!.taskId;
-  await waitFor(() => controller.inspect(started.executionId, taskId).tasks[0]?.state === "conflicted");
-  // The conflicted failure wake is part of the established precondition: it
-  // lands after the state transition's save/publish steps, so wait for it
-  // instead of letting consumers race its delivery.
-  await waitFor(() => failureEvents(messages).length === 1);
-  return {
-    root,
-    controller,
-    started,
-    taskId,
-    ...(options?.activeSibling ? { siblingTaskId: started.tasks[1]!.taskId } : {}),
-    messages,
-    cleanup: async () => {
-      await controller.shutdown().catch(() => undefined);
-      await rm(root, { recursive: true, force: true });
-    },
+  let controlRoot: string | undefined;
+  let siblingRelease: string | undefined;
+  let controller: BackgroundExecutionController | undefined;
+  let siblingReleased = false;
+  const releaseSibling = async (): Promise<void> => {
+    if (siblingRelease === undefined || siblingReleased) return;
+    // The flag flips only once the receipt write succeeded, so teardown can
+    // retry a failed write instead of leaving the sibling held forever.
+    await writeFile(siblingRelease, "release\n", "utf8");
+    siblingReleased = true;
   };
+  // One fixture-owned teardown covers both a rejected setup — where the caller
+  // never receives the cleanup callback — and ordinary cleanup. A held sibling
+  // settles before the controller, a shutdown failure never masks the removal
+  // results, and every owned directory is removed even when another removal
+  // fails, with the first failure reported so a leak cannot pass silently.
+  const teardown = async (): Promise<void> => {
+    await releaseSibling().catch(() => undefined);
+    await controller?.shutdown().catch(() => undefined);
+    let failure: unknown;
+    for (const owned of [root, controlRoot] as const) {
+      if (owned === undefined) continue;
+      try {
+        await rm(owned, { recursive: true, force: true });
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure !== undefined) throw failure;
+  };
+  try {
+    // Keep the release receipt outside the fixture repository so the main
+    // workspace keeps exactly the one conflict under test. The allocation lives
+    // inside this try so its failure still tears down the owned root above.
+    if (options?.activeSibling) {
+      controlRoot = await mkdtemp(join(tmpdir(), `pi-review-background-dedupe-control-${unique}-`));
+      siblingRelease = join(controlRoot, "sibling-release");
+    }
+    await initGitRepo(root, { "base.txt": "base\n", "shared.txt": "base shared\n" });
+    const sentinel = `${unique.toUpperCase()}_SENTINEL`;
+    const siblingSentinel = `${unique.toUpperCase()}_B_SENTINEL`;
+    const executor = join(root, `conflict-executor-${unique}.cjs`);
+    await writeFile(executor, [
+      "#!/usr/bin/env node",
+      "const fs=require('node:fs');let prompt='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>prompt+=c);",
+      "process.stdin.on('end',()=>{",
+      // Active sibling: after its edit it holds its completion until this
+      // fixture releases it, so the group is deterministically still active
+      // (watch-armable) across the consumer's mark-clean and then completes
+      // distinctly. Only the release receipt authorizes a successful
+      // completion: at the bounded ceiling the executor fails with a timeout
+      // diagnostic instead of inventing the same success the release emits.
+      // Without an active sibling the branch stays unreachable and is left as
+      // it was.
+      ...(siblingRelease === undefined
+        ? [`if(prompt.includes('${siblingSentinel}')){fs.writeFileSync('b.txt','b landed\\n');setTimeout(()=>{console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'completed requested edit'}));},2500);return;}`]
+        : [`if(prompt.includes('${siblingSentinel}')){fs.writeFileSync('b.txt','b landed\\n');const release=${JSON.stringify(siblingRelease)};const deadline=Date.now()+${SIBLING_RELEASE_CEILING_MS};const poll=()=>{if(fs.existsSync(release)){console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));console.log(JSON.stringify({type:'assistant',text:'completed requested edit'}));return;}if(Date.now()>=deadline){console.error('conflict-executor sibling: no fixture release receipt within ${SIBLING_RELEASE_CEILING_MS}ms, failing instead of completing unauthorised');process.exit(1);}setTimeout(poll,50);};poll();return;}`]),
+      `if(prompt.includes('${sentinel}')){`,
+      "fs.writeFileSync('marker.txt','landed\\n');",
+      // Candidate side: the worker worktree modifies shared.txt.
+      "fs.writeFileSync('shared.txt','candidate shared\\n');",
+      // Current side: main diverges on the same file while the turn is in
+      // flight, so landing revalidation materializes a genuine conflict.
+      `fs.writeFileSync(${JSON.stringify(join(root, "shared.txt"))},'current shared\\n');}`,
+      "console.log(JSON.stringify({type:'session',sessionId:process.env.PI_REVIEW_EXECUTOR_SESSION_ID}));",
+      "console.log(JSON.stringify({type:'assistant',text:'completed requested edit'}));",
+      "});",
+    ].join("\n"), "utf8");
+    await chmod(executor, 0o755);
+    const config = normalizeConfig({
+      enabled: true,
+      review: { activeReviewers: [] },
+      externalAgents: {
+        [`dedupe-${unique}`]: {
+          adapter: "run-as-binary",
+          // The host Node executable runs the synthetic .cjs executor: a shebang
+          // script is not directly executable on native Windows.
+          command: process.execPath,
+          execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] }
+        }
+      },
+      execution: {
+        ...(options?.notificationMode ? { subtaskNotifications: options.notificationMode } : {}),
+        maxWorkers: 1,
+        workerResources: { "default": { selection: { source: "external", id: `dedupe-${unique}` }, maxConcurrent: 1 } },
+        routes: { execute: [{ resourceId: "default" }], research: [] },
+      },
+      retainBundles: "always",
+    });
+    const messages: SubtaskEventMessage[] = [];
+    const initialized = new BackgroundExecutionController({
+      pi: { sendMessage: (message: SubtaskEventMessage) => messages.push(message) },
+      config,
+      state: createState(),
+      cwd: () => root,
+    });
+    // Registered before the first await so teardown settles a controller whose
+    // start or conflicted-state wait later rejects.
+    controller = initialized;
+    const started = await initialized.start(options?.activeSibling
+      ? [
+        { title: "conflict target", instructions: sentinel, acceptanceCriteria: ["marker.txt exists"] },
+        { title: "sibling second", instructions: siblingSentinel, acceptanceCriteria: ["b.txt exists"] },
+      ]
+      : [{
+        title: "conflict target",
+        instructions: sentinel,
+        acceptanceCriteria: ["marker.txt exists"],
+      }]);
+    const taskId = started.tasks[0]!.taskId;
+    await waitFor(() => initialized.inspect(started.executionId, taskId).tasks[0]?.state === "conflicted");
+    // The conflicted failure wake is part of the established precondition: it
+    // lands after the state transition's save/publish steps, so wait for it
+    // instead of letting consumers race its delivery.
+    await waitFor(() => failureEvents(messages).length === 1);
+    return {
+      root,
+      controller: initialized,
+      started,
+      taskId,
+      ...(options?.activeSibling ? { siblingTaskId: started.tasks[1]!.taskId } : {}),
+      releaseSibling,
+      messages,
+      cleanup: teardown,
+    };
+  } catch (error) {
+    // A rejected setup still owns its directories and any started controller.
+    await teardown().catch(() => undefined);
+    throw error;
+  }
 }
 
 /**
@@ -1051,10 +1117,11 @@ test("#117 a suppressed model mark-clean cancels the group's armed watch instead
   try {
     const { controller, started, taskId, siblingTaskId, messages } = scenario;
     assert.ok(siblingTaskId, "the active sibling started");
-    // B keeps the group active after A's conflicted landing (whose failure
-    // wake already delivered), so the one-shot checkpoint can be armed. #160:
-    // the controlled deadline stays armed across the production mark-clean
-    // however slow it is; the test itself releases the deadline afterwards.
+    // B stays active after A's conflicted landing (whose failure wake already
+    // delivered) because the fixture holds its completion until this test
+    // releases it, so the one-shot checkpoint can be armed. #160: the
+    // controlled deadline stays armed across the production mark-clean however
+    // slow it is; the test itself releases the deadline afterwards.
     const arm = armControlledWatch(controller, started.executionId, 1_200);
     try {
       // Inside the try so arm.release() always runs on failure; an early
@@ -1095,6 +1162,9 @@ test("#117 a suppressed model mark-clean cancels the group's armed watch instead
       assert.equal(watchEvents(messages).length, 0, "no stale checkpoint fires after the direct-result-confirmed landing");
     } finally {
       arm.release();
+      // The fixture-held sibling is deterministically still active through the
+      // mark-clean above; release it so its own later completion can arrive.
+      await scenario.releaseSibling();
     }
 
     // B's own executor-driven completion is a distinct event and still wakes.

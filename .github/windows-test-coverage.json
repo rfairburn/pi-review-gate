@@ -72,6 +72,25 @@
         }
       ]
     },
+    "tests/background-controller-notifications.test.ts": {
+      "triage": "a",
+      "reason": "The conflicted mark-clean cases launch the shared conflict fixture's executor through the host Node executable on native Windows, so a real capture, genuine shared-file conflict, mark-clean revalidation, and notification path all run natively: a model-actor mark-clean folds in the group aggregate and suppresses its completion wake, a user-actor mark-clean keeps the wake and folds nothing, and a suppressed model mark-clean cancels the armed checkpoint watch while the still-active sibling later completes as its own distinct wake.",
+      "nativeCases": [
+        "#117 model-actor mark-clean suppresses the completion wake and folds in the group aggregate",
+        "#117 user-actor mark-clean keeps the completion wake and folds nothing in",
+        "#117 a suppressed model mark-clean cancels the group's armed watch instead of letting a stale checkpoint fire"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^#117 model-actor mark-clean suppresses the completion wake and folds in the group aggregate$",
+            "^#117 user-actor mark-clean keeps the completion wake and folds nothing in$",
+            "^#117 a suppressed model mark-clean cancels the group\\x27s armed watch instead of letting a stale checkpoint fire$"
+          ]
+        }
+      ]
+    },
     "tests/background-controller-owner-transition.test.ts": {
       "triage": "a",
       "reason": "The crossed force-merge case launches and interrupts the shared Node executor on native Windows before checking that the merge drains under its original owner.",

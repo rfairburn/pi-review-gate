@@ -653,7 +653,7 @@ test("alpha compiles tests directly and runs only explicit focused test files", 
   ];
   const reviewCommand = reviewLaneStep.match(/^        run: >-\n((?:          .+\n?)+)/m)?.[1]?.trim().split(/\s+/);
   const reviewFiles = reviewSuites.map((suite) => `dist-test/tests/${suite}.test.js`);
-  assert.deepEqual(reviewCommand, ["node", "--test", "--test-concurrency=1", ...reviewFiles]);
+  assert.deepEqual(reviewCommand, ["node", "--test", "--test-concurrency=4", ...reviewFiles]);
   for (const file of reviewFiles) {
     assert.equal(job.split(file).length - 1, 1, `${file} is selected exactly once`);
   }

@@ -759,6 +759,25 @@
       "triage": "b",
       "reason": "The Windows branch only leaves out POSIX symlink, mode or binary fixtures; the remaining assertions are platform-neutral."
     },
+    "tests/salvage.test.ts": {
+      "triage": "a",
+      "reason": "The salvage controller fixture launches its synthetic .cjs worker through the host Node executable on native Windows, so a real worker starts in the retained worktree and the salvage paths run natively: an attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work with forced-salvage provenance, one explicit force-merge materializes text conflict markers while landing the clean path, and a live writer still blocks force-merge before any salvage.",
+      "nativeCases": [
+        "salvage — attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work",
+        "salvage — one explicit force-merge materializes text conflicts and lands clean paths",
+        "salvage — a live writer still blocks force-merge before any salvage"
+      ],
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": [
+            "^salvage . attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work$",
+            "^salvage . one explicit force-merge materializes text conflicts and lands clean paths$",
+            "^salvage . a live writer still blocks force-merge before any salvage$"
+          ]
+        }
+      ]
+    },
     "tests/scheduled-route-invalidation.test.ts": {
       "triage": "c",
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."

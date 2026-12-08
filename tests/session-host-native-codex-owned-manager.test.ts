@@ -122,6 +122,20 @@ class SpyPty implements InstancePty {
   readonly killSignals: string[] = [];
   readonly writes: (string | Buffer)[] = [];
   exitsOnSignal: "SIGTERM" | "SIGKILL" | "none" = "SIGTERM";
+  /**
+   * OFF by default. When a case turns it on, a genuinely argument-less `kill()` on
+   * THIS handle is answered the way a cooperative owned handle answers its forced
+   * escalation: with this handle's own exit event. That call is what the manager
+   * makes after the grace window on the platform whose owned PTY handle takes no
+   * signal argument, so a case whose stop ladder ends there can observe its real
+   * ladder instead of a TUI that can never settle. It stays handle-local and
+   * independent of the backend: never for an explicit `undefined` argument, never
+   * for a handle that declared `exitsOnSignal: "none"`, never once this handle has
+   * exited, and never because this row's backend settled. Recorded signal names,
+   * the SIGTERM and SIGKILL translations, and every other case's fake-exit
+   * semantics are untouched.
+   */
+  exitsOnForcedHandleCall = false;
   exited = false;
   readonly #dataListeners: ((data: string) => void)[] = [];
   readonly #exitListeners: ((event: { exitCode: number; signal?: number }) => void)[] = [];
@@ -150,10 +164,17 @@ class SpyPty implements InstancePty {
   pause(): void { /* not exercised */ }
   resume(): void { /* not exercised */ }
 
-  kill(signal?: string): void {
-    const name = signal ?? "SIGHUP";
+  kill(...args: [] | [signal?: string]): void {
+    const name = args[0] ?? "SIGHUP";
     this.killSignals.push(name);
-    if (!this.exited && this.exitsOnSignal === name) this.emitExit(name === "SIGKILL" ? 9 : 15);
+    if (this.exited) return;
+    if (this.exitsOnSignal === name) {
+      this.emitExit(name === "SIGKILL" ? 9 : 15);
+    } else if (args.length === 0 && this.exitsOnForcedHandleCall && this.exitsOnSignal !== "none") {
+      // A forced owned-handle escalation carries no POSIX signal, so this handle's
+      // exit is reported with a code and no signal.
+      this.emitExit(1);
+    }
   }
 
   emitExit(exitCode: number, signal?: number): void {
@@ -2148,6 +2169,9 @@ test("manager disposal requests the owned stop of every unsettled backend and gi
   try {
     await launchCodex(harness);
     const lease = lastLease(harness);
+    // This row's TUI settles on the manager's forced argument-less owned-handle call,
+    // so the disposal window ends on that exit and the backend's own settlement.
+    lastPty(harness).exitsOnForcedHandleCall = true;
     const disposing = harness.manager.dispose();
     await until(() => lease.requestStopCount === 1, "the owned stop was requested");
     assert.equal(harness.abortSignals.length, 1);
@@ -2167,6 +2191,9 @@ test("a backend that never settles is reported as remaining, within a bounded wi
   try {
     const id = await launchCodex(harness);
     const lease = lastLease(harness);
+    // Its TUI settles on that forced call, so what stays remaining here is exactly the
+    // unsettled backend rather than a synthetic TUI that could never settle.
+    lastPty(harness).exitsOnForcedHandleCall = true;
     const started = Date.now();
     const result = await harness.manager.shutdown({ graceMs: 60, killMs: 40 });
     const elapsed = Date.now() - started;
@@ -2192,6 +2219,9 @@ test("a backend that settles inside the stop window is not reported as remaining
   try {
     await launchCodex(harness);
     const lease = lastLease(harness);
+    // Its TUI settles on that forced call, so an empty remaining report can only mean
+    // the backend settled inside the window.
+    lastPty(harness).exitsOnForcedHandleCall = true;
     setTimeout(() => lease.settle(), 30);
     const result = await harness.manager.shutdown({ graceMs: 500, killMs: 100 });
     assert.deepEqual(result.remainingIds, [], "a settlement inside the window is not remaining");
@@ -2242,6 +2272,9 @@ test("a backend force attempt whose exit and readers are unconfirmed is forced a
   try {
     const id = await launchCodex(harness);
     const lease = lastLease(harness);
+    // Its TUI settles on that forced call, so this row stays remaining on the backend's
+    // unconfirmed exit and readers alone.
+    lastPty(harness).exitsOnForcedHandleCall = true;
     const shutting = harness.manager.shutdown({ graceMs: 60, killMs: 40 });
     await until(() => lease.requestStopCount === 1, "the owned stop request");
     lease.forceEscalationAttempted = true;

@@ -660,6 +660,29 @@ test("alpha compiles tests directly and runs only explicit focused test files", 
   assert.match(reviewLaneStep, /^        timeout-minutes: \d+\s*$/m, "the review lane step keeps its own finite cap");
   assert.equal(conditions(reviewLaneStep).length, 0, "the review lane step must not become conditionally skippable");
 
+  // #912 route-store shards: every native shard on disk is selected exactly
+  // once in the one unconditional storage step, and the retired single file
+  // is never selected again.
+  const testFiles = readdirSync(join(projectRoot, "tests")).sort();
+  for (const { name, prefix, count, timeout, portable } of [
+    { name: "Native Windows Claude private route storage", prefix: "session-host-native-claude-attach-routing-store", count: 7, timeout: 900000, portable: false },
+    { name: "Windows Claude relays read exact protected routes", prefix: "session-host-native-claude-attach-route-windows-relay", count: 5, timeout: 300000, portable: true },
+  ]) {
+    const step = stepOf(job, name);
+    const nativeShards = testFiles.filter((file) => file.startsWith(`${prefix}-`) && file.endsWith("-windows-native.test.ts"));
+    assert.equal(nativeShards.length, count, `${name}: all native shards are present`);
+    const files = [...nativeShards, ...(portable ? [`${prefix}.test.ts`] : [])]
+      .map((file) => `dist-test/tests/${file.slice(0, -".ts".length)}.js`);
+    const command = step.match(/^        run: >-\n((?:          .+\n?)+)/m)?.[1]?.trim().split(/\s+/);
+    assert.deepEqual(command, ["node", "--test", "--test-concurrency=4", `--test-timeout=${timeout}`, ...files], name);
+    for (const file of files) {
+      assert.equal(job.split(file).length - 1, 1, `${file} is selected exactly once`);
+    }
+    assert.ok(!job.includes(`dist-test/tests/${prefix}-windows-native.test.js`), `${name}: the retired monolith is not selected`);
+    assert.match(step, /^        timeout-minutes: 20\s*$/m, `${name}: keep the 20-minute cap`);
+    assert.equal(conditions(step).length, 0, `${name}: no conditional skip`);
+  }
+
   const source = readAlpha();
   assert.doesNotMatch(source, /dist-test\/tests\/\*\.test\.js/,
     "the alpha matrix must stay focused; the broad suite glob belongs to ordinary CI");

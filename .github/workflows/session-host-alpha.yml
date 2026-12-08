@@ -360,12 +360,23 @@ jobs:
           dist-test/tests/claude-daemon-inbox-pipe-send.test.js
           dist-test/tests/session-host-native-windows-claude-managed-callback.test.js
       - name: Native Windows Claude private route storage
-        # #912: native NTFS proofs against the real permission policy. Each
+        # #912: native NTFS proofs against the real permission policy, run as
+        # explicit route-store shard files over one shared fixture helper. Each
         # case owns its fixture; no provider or signed-in account is needed.
-        # The CLI timeout applies to the whole file. Hosted Node 22 passed
-        # the first 15 cases but hit ten minutes during the final case.
+        # The synchronous Windows ACL work inside each case is unchanged and
+        # cases within a shard still run in order; only up to four shard files
+        # overlap, each in its own Node process. The CLI timeout and the step
+        # cap stay as they were.
         timeout-minutes: 20
-        run: node --test --test-concurrency=1 --test-timeout=900000 dist-test/tests/session-host-native-claude-attach-routing-store-windows-native.test.js
+        run: >-
+          node --test --test-concurrency=4 --test-timeout=900000
+          dist-test/tests/session-host-native-claude-attach-routing-store-dacl-fences-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-routing-store-daemon-inbox-exact-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-routing-store-daemon-inbox-preserving-rearm-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-routing-store-daemon-inbox-refusals-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-routing-store-opt-in-round-trip-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-routing-store-staging-binding-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-routing-store-state-root-windows-native.test.js
       - name: Managed Windows Claude launch and saved-slot routing
         # The ordinary fresh route and exact saved-slot Attach/Resume use
         # synthetic launcher seams. No installed or signed-in provider is used.
@@ -375,12 +386,17 @@ jobs:
           dist-test/tests/session-host-native-cli-windows-attach-route-launch.test.js
           dist-test/tests/session-host-native-claude-attach-route-windows-daemon-inbox.test.js
       - name: Windows Claude relays read exact protected routes
-        # Owned NTFS and local pipe fixtures, not a signed-in provider run.
+        # Each native shard owns its NTFS fixtures and local pipes. Overlap
+        # independent files, not cases sharing one process or fixture.
         timeout-minutes: 20
         run: >-
-          node --test --test-concurrency=1 --test-timeout=300000
+          node --test --test-concurrency=4 --test-timeout=300000
+          dist-test/tests/session-host-native-claude-attach-route-windows-relay-mcp-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-route-windows-relay-native-teardown-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-route-windows-relay-observer-refusal-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-route-windows-relay-observer-windows-native.test.js
+          dist-test/tests/session-host-native-claude-attach-route-windows-relay-review-windows-native.test.js
           dist-test/tests/session-host-native-claude-attach-route-windows-relay.test.js
-          dist-test/tests/session-host-native-claude-attach-route-windows-relay-windows-native.test.js
       - name: Trusted PowerShell console-attachment probe (opt-in, fail-closed)
         # Real ConPTY plus trusted PowerShell console attachment; the opt-in
         # makes a missing prerequisite a hard failure instead of a skip.

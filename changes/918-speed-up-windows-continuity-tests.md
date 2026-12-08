@@ -1,1 +1,0 @@
-- Tests and CI: run independent native Windows Claude route-store and relay cases in parallel, preserving the real NTFS permission, protected-route publication, and named-pipe assertions.

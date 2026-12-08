@@ -15,6 +15,186 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.385]
+
+- Windows `ShellStart` jobs on the ordinary PowerShell route (unpackaged
+  PowerShell 7 and Windows PowerShell 5.1) now pass the command to the
+  wrapper as data and parse it only after job-object ownership is established,
+  as the Store PowerShell route already did. A command PowerShell cannot parse
+  is now reported as an ordinary failed job (exit 1, with the parser
+  diagnostic in `ShellLog` and an exit wake). Before, the whole wrapper failed
+  to parse, so the job stayed `unverifiable`, its timer and the active-job
+  indicator kept running, and `ShellStop` could not clear it.
+- A Pi executor whose turn has settled but is still waiting on background jobs
+  whose ownership cannot be verified now sends its orchestrator one actionable
+  `attention` notification for each blocked episode, even in quiet mode. It
+  stays quiet while the executor is working on a turn or a steer, and sends one
+  again if the block ends and returns or outlasts a later turn. The task stays
+  running and fail closed: nothing is reviewed, landed, retried, or
+  stopped automatically, and a `ShellStop` acknowledgement or a missing
+  launcher PID still does not count as settlement. Recovery remains an
+  explicit `SubtasksInterrupt`. An interrupt whose status check is cancelled
+  by the executor's own shutdown now waits for the child to close, instead of
+  falsely reporting that the interrupt failed. It is still acknowledged only
+  when that close is observed.
+
+- Keep hosted Claude's background shell count live across one transcript watcher interruption when the same file is still at its last verified record boundary. If the transcript changed or there are unread records, keep the existing `unknown` behavior rather than guessing the count.
+
+- Test-only, no product change: the routine-save write-inventory case in
+  `tests/background-controller-persistence.test.ts` now builds its expected
+  restore write set with host-native paths, so the exact sorted set is the
+  manifest, the authenticated membership index, and the 32 migrated window
+  archives, compared with the observed native writes without normalizing either
+  side or allowing extras. The case still verifies that the evicted settled
+  archives are reused byte-for-byte, that a top-off writes only the manifest,
+  and that a settlement writes exactly one new archive plus the manifest.
+  Windows CI now runs this case beside the existing native persistence cases.
+
+- Test-only, no product change: the shared conflict fixture
+  `setupConflictedLanding` in `tests/background-controller-notifications.test.ts`
+  now launches its synthetic `.cjs` executor through the host Node executable
+  (`command: process.execPath` with `execution.args: [executor]`), so its three
+  consumers — the model-actor mark-clean suppression and aggregate fold, the
+  user-actor mark-clean wake with nothing folded in, and the suppressed model
+  mark-clean that cancels the armed checkpoint watch — run their real capture,
+  genuine shared-file conflict, mark-clean revalidation, and notification paths
+  on native Windows instead of timing out before the conflicted state. The
+  active sibling of the third case now holds its completion until that fixture
+  releases it (bounded ceiling, released in fixture cleanup), so "the sibling is
+  still active at mark-clean" and "a legitimate later sibling completion still
+  wakes" are fixture-owned ordering instead of a race against a fixed timer.
+  Windows CI runs exactly these three cases in the shell lane.
+
+- Test-only, no product change: the Windows coverage contract in
+  `tests/ci-test-platform-manifest.test.ts` now reads the real repository inputs
+  once per test-file invocation instead of once per case. The snapshot holds every
+  top-level `tests/*.test.ts` source, the two enforced workflow files, and the
+  coverage manifest text, and its support-module reader reads each `tests/` helper
+  at most once per path. Each case still receives an isolated view — its own
+  `tests` map and a freshly parsed manifest over immutable workflow strings — so
+  the renamed case, commented-out declaration, added Windows-only case, deleted
+  manifest entry, and unclassified file cases mutate only their own copy, and a
+  case that supplies its own `readSupport` never consults the cached reads. Parsed
+  declaration facts (exact literal `test` and `it` titles, and the ones that skip
+  unless on Windows) are reused only for byte-identical source text, never by
+  filename, so a mutated source is always parsed afresh. No abstract syntax tree,
+  validator result, or on-disk cache is retained and nothing persists between test
+  files. All 14 drift cases keep their existing names, inputs, and assertions, so
+  title, skip, platform, dependency, and workflow drift still fail the contract;
+  what goes away is reading every test source thirteen times per run and
+  re-parsing unchanged sources on every validation pass.
+
+- Test-only, no product change: the one positive combined-catalog case in
+  `tests/session-host-native-mcp-lane-instances.test.ts` — construction that
+  accepts a 7 MiB `preProofTools` catalog and a 7 MiB `deliveryTools` catalog
+  together and then lists both descriptors in full — now supplies the existing
+  synthetic Windows managed route on native Windows, the route its neighboring
+  Windows receipt fixtures already set. Native Windows Claude has one callback
+  path, so a launch whose provider published no managed route has its verified
+  delivery receipt revoked before spawn and never advertises the delivery
+  catalog: on Windows the case saw `Baseline` alone and failed its
+  `["Baseline", "Delivery"]` list while the same case passed on POSIX. The
+  route is added to that one positive fixture only, behind the platform guard
+  the file already uses, so the baseline-only acceptance, the combined
+  oversize refusal, the absent-receipt and unsupported-receipt siblings, the
+  POSIX receipt path, the exact test titles, the 7 MiB and 9 MiB catalog
+  sizes, the proof and metadata authorization checks, this fixture's role,
+  path, and guard, the public APIs, and all production gating, size caps, CI
+  lanes, and skip behavior are unchanged. Production launch request
+  construction is untouched: only this one Windows fixture's synthetic
+  provider answer now carries the managed attach routing its route supplies.
+
+- Test-only, no product change: the synthetic PTY of the native MCP lane
+  fixture in `tests/session-host-native-mcp-lane-instances.test.ts` now models
+  the pinned PTY's forced owned-handle operation. Its `kill` cooperated only
+  with an explicit `SIGTERM`, while the manager's Windows stop ladder
+  escalates with a no-argument `kill()` because the public Windows kill takes
+  no signal argument, so a stopped synthetic child never produced its own exit
+  event. The fake now ends itself on a genuine no-argument call, without
+  claiming any POSIX signal for it: an explicit `kill(undefined)` is not that
+  call and still changes nothing, and an already-exited child never exits
+  twice. This is the fixture's only semantic change — the class had no
+  deliberate never-exits mode and no case relied on a child that ignores its
+  stop. The three lane cases that stop a row and assert that row's actual exit
+  — `a pre-proof catalog is never served by a lane revoked or stopped before proof`,
+  `an exact-run revocation ends both the call context and the run scope, terminally`,
+  and `lanes are per row: one row's proof or stop never reaches another` —
+  keep their exact titles, expectations, lanes, proof and revocation checks,
+  artifact-cleanup assertions, and fixture cleanup, and now wait on the same
+  owned-handle exit the stop ladder performs there. The real `#911` transcript
+  witness readers, the `SIGTERM` cooperation every instance already had, the
+  cases that pin their stop to another platform, every deadline, and the POSIX
+  path are untouched, as are the controls
+  `an unwired manager arms nothing and its launch request is unchanged` and
+  `the real broker accepts the manager's lane endpoint and the source is gone after exit`.
+
+- Test-only, no product change: the four owned-manager settlement cases in
+  `tests/session-host-native-codex-owned-manager.test.ts` — manager disposal
+  giving every unsettled backend its bounded settlement window, a backend that
+  never settles being reported as remaining and never dropped, a backend that
+  settles inside the stop window not being reported as remaining, and a backend
+  force attempt whose exit and readers are unconfirmed being forced and still
+  remaining — opt their synthetic TUI handle into one new, default-off SpyPty
+  mode. It answers a genuinely argument-less kill on that handle with that
+  handle's own exit event, which is the forced escalation the manager sends
+  after its grace window on the platform whose owned PTY handle takes no signal
+  argument, so those four cases run their real stop ladder on native Windows
+  instead of reporting an always-live synthetic TUI as remaining. The mode is
+  per-handle and only those four cases set it: it never fires for an explicit
+  undefined argument, for a handle that declared no exit-on-signal, for an
+  already-exited handle, or because the row's backend settled, so SIGTERM and
+  SIGKILL translation, recorded signal names, never-exit fixtures, the backend
+  lease's own stop and settlement witnesses, the POSIX stop paths, and every
+  existing assertion, deadline, and case title are unchanged.
+
+- Test-only, no product change: the recovery effect-guard suite in
+  `tests/background-controller-recovery-effect-guard.test.ts` now names its
+  fixture-owned private temp tree with a short prefix, which adds 22 characters
+  of Windows path headroom to the deepest fixture path — the wave repository's
+  candidate-snapshot ref `.lock` that a force-merge writes while it prepares the
+  tracked source — so ordinary Git for Windows accepts it at a representative
+  scratch depth instead of rejecting `git update-ref` with `Filename too long`.
+  The same suite's barrier waits now watch the operation that has to reach the
+  hook: an operation rejected before its hook fails the test with that untouched
+  rejection reason instead of waiting forever, an operation that settles before
+  its expected hook fails as the broken fixture ordering it is, and a
+  hook-arrival wait with neither outcome is bounded by a test-only ceiling. All
+  eight cases keep their intent, real conflict, lease, crossing, and failure
+  witnesses, revocation and no-mutation assertions, process ownership, and the
+  unchanged fixture teardown and cleanup on Windows and POSIX.
+
+- Test-only, no product change: the shared salvage controller fixture in
+  `tests/salvage.test.ts` now launches its synthetic `.cjs` worker through the
+  host Node executable (`command: process.execPath` with
+  `execution.args: [executor]`) instead of executing the shebang script
+  directly, which native Windows cannot spawn — the worker never started, so
+  the salvage cases where attached-HEAD checkpoint failure with a retained
+  dirty worktree lands the actual worker work, and one explicit force-merge
+  materializes text conflicts and lands clean paths, spent their whole wait
+  budget on `worktreeFileVisible(dirty.txt)` instead of exercising salvage.
+  The fixture also pins its own repository to `core.autocrlf=false`, because
+  the wave replays the source checkout's effective line-ending configuration
+  and an ambient Windows `core.autocrlf=true` would otherwise land worker
+  files with CRLF and turn the pre-existing literal byte and conflict-marker
+  assertions into a report on the runner's Git defaults. The same executor
+  script, real Git worktrees, interrupt and force-merge calls, salvage
+  provenance, cleanup assertions, and POSIX behavior are unchanged, and
+  `salvage — a live writer still blocks force-merge before any salvage` keeps
+  its exact refusal, interruption, and settlement. Windows CI runs exactly
+  these three cases in the shell lane.
+
+- Recover a missing changelog backport for an already published numbered release without rebuilding or publishing again. Keep opener-only retries from being skipped when GitHub skips the earlier verification jobs.
+
+- Gate numbered releases only on the full CI of the exact folded release commit in the same release run. Scheduled and manual releases no longer wait for or require the `main` push CI of the frozen commit, which still runs for every `main` commit. New release provenance and bodies no longer name a `main` CI run; earlier releases such as `b384` keep verifying unchanged.
+
+- Tests and CI: run independent native Windows Claude route-store and relay cases in parallel, preserving the real NTFS permission, protected-route publication, and named-pipe assertions.
+
+- Tests and CI: the Windows alpha "Native automatic review lane" step now runs its same ten whole test files, in the same order, up to four at a time in separate Node processes instead of one at a time. Every case, assertion, skip, step cap, and check name is unchanged, as is the macOS review lane. The Windows workflow contract test now pins the four-file limit. No product behavior changes.
+
+- Tests and CI: the Windows alpha "Real source launcher acceptance" step now runs the cmd and direct PowerShell legs of the session-host-launcher-windows-acceptance test from their own test files, up to two at once in separate Node processes, while its portable cases still run once from the original file. Each leg keeps its cold install and build, case, assertions, skip, 9-minute deadline, and cleanup; the step's 20-minute cap, name, and gate are unchanged. No product behavior changes.
+
+- Tests and CI: the Windows alpha "Real Windows native MCP broker-to-relay bootstrap acceptance" step now runs its four real Windows cases one per test file, up to four at a time in separate Node processes, followed by the two portable relay-child cases. Every case title, assertion, skip, 5-minute case timeout, fixture ownership and cleanup, the 15-minute step cap, and the check name are unchanged. The Windows workflow contract test and coverage manifest now pin the exact files, their cases, and the four-file limit. No product behavior changes.
+
 ## [0.1.0-dev.384]
 
 - Separate nightly and on-demand numbered prereleases from `main` integration. Keep full CI on each squash commit and on the exact release commit, collect changelog fragments without rebasing for a build number, and automatically open the changelog backport PR after verified publication. The next release waits for that PR to merge.

@@ -368,6 +368,12 @@ async function startSalvageScenario(
 ): Promise<SalvageScenario> {
   const root = await mkTmp(`pi-salvage-ctl-${unique}-`);
   await git(["init", "--quiet"], root);
+  // The wave freezes and replays the source checkout's effective line-ending
+  // configuration, so this fixture pins its own: an ambient Windows
+  // core.autocrlf=true would smudge every landed worker file to CRLF and the
+  // pre-existing literal byte and conflict-marker assertions would describe
+  // the runner's Git defaults instead of the transferred worker bytes.
+  await git(["config", "core.autocrlf", "false"], root);
   await writeFile(join(root, "base.txt"), "base\n", "utf8");
   await git(["add", "."], root);
   await git(["commit", "--quiet", "-m", "base"], root);
@@ -388,8 +394,12 @@ async function startSalvageScenario(
     externalAgents: {
       "salvage": {
         adapter: "run-as-binary",
-        command: executor,
-        execution: { protocol: "pi-review-executor-jsonl-v1" },
+        // The host Node executable runs the synthetic .cjs executor: a shebang
+        // script is not directly executable on native Windows, so the same
+        // script, protocol, prompt delivery, and provenance assertions start
+        // the real worker shell-free on every platform.
+        command: process.execPath,
+        execution: { protocol: "pi-review-executor-jsonl-v1", args: [executor] },
       },
     },
     execution: {

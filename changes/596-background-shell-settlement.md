@@ -9,8 +9,12 @@
 - A Pi executor whose turn has settled but is still waiting on background jobs
   whose ownership cannot be verified now sends its orchestrator one actionable
   `attention` notification for each blocked episode, even in quiet mode. It
-  sends one again if a steered turn finishes and the same block remains. The
-  task stays running and fail closed: nothing is reviewed, landed, retried, or
+  stays quiet while the executor is working on a turn or a steer, and sends one
+  again if the block ends and returns or outlasts a later turn. The task stays
+  running and fail closed: nothing is reviewed, landed, retried, or
   stopped automatically, and a `ShellStop` acknowledgement or a missing
   launcher PID still does not count as settlement. Recovery remains an
-  explicit `SubtasksInterrupt`.
+  explicit `SubtasksInterrupt`. An interrupt whose status check is cancelled
+  by the executor's own shutdown now waits for the child to close, instead of
+  falsely reporting that the interrupt failed. It is still acknowledged only
+  when that close is observed.

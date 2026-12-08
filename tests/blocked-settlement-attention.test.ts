@@ -358,14 +358,14 @@ function positivelyRunning(...ids: string[]): TrackedBackgroundProcess[] {
 
 function attentionHarness(graceMs: number = GRACE_MS): {
   notices: string[];
-  sample: (running: TrackedBackgroundProcess[], now: number, settledGeneration?: number) => void;
+  sample: (running: TrackedBackgroundProcess[], now: number, settledGeneration?: number, executorBusy?: boolean) => void;
 } {
   let state: BlockedSettlementAttentionState = { graceMs };
   const notices: string[] = [];
   return {
     notices,
-    sample(running, now, settledGeneration = 1) {
-      const decision = blockedSettlementAttentionDecision(running, now, settledGeneration, state);
+    sample(running, now, settledGeneration = 1, executorBusy = false) {
+      const decision = blockedSettlementAttentionDecision(running, now, settledGeneration, state, executorBusy);
       state = decision.state;
       if (decision.notice !== undefined) notices.push(decision.notice);
     },
@@ -438,31 +438,82 @@ test("one positively running job means an ordinary wait that is never announced"
   assert.equal(harness.notices.length, 0, "proven-live ownership is not a blocked ownership episode");
 });
 
-test("a later settled generation re-surfaces the same blocker exactly once", () => {
+test("a later settled generation re-surfaces the same blocker exactly once, after a full fresh grace", () => {
   const harness = attentionHarness();
   harness.sample(flagged("jobA"), 0, 1);
   harness.sample(flagged("jobA"), GRACE_MS, 1);
   assert.equal(harness.notices.length, 1, "the first blocked set is told once");
 
-  // A steered replacement turn ended while the same blocker remained. The
-  // generation is only a re-notify trigger, never proof of anything.
+  // A replacement turn started and ended between samples of the same blocker
+  // (no busy sample was ever observed). The generation is never proof of
+  // anything; it only starts a new episode with its own full grace.
   harness.sample(flagged("jobA"), GRACE_MS + 100, 2);
-  assert.equal(harness.notices.length, 2, "the same blocker is surfaced once more for the new generation");
-  for (const now of [GRACE_MS + 200, GRACE_MS * 3, GRACE_MS * 6]) harness.sample(flagged("jobA"), now, 2);
+  harness.sample(flagged("jobA"), GRACE_MS * 2 + 99, 2);
+  assert.equal(harness.notices.length, 1, "the same blocker cannot inherit grace across turns");
+  harness.sample(flagged("jobA"), GRACE_MS * 2 + 100, 2);
+  assert.equal(harness.notices.length, 2, "the blocker is surfaced again after a full grace");
+  for (const now of [GRACE_MS * 3, GRACE_MS * 6]) harness.sample(flagged("jobA"), now, 2);
   assert.equal(harness.notices.length, 2, "never in a loop within one generation");
+});
+
+test("a blocker that flaps after it was announced is announced again after a fresh grace, same generation", () => {
+  const harness = attentionHarness();
+  harness.sample(flagged("jobA"), 0);
+  harness.sample(flagged("jobA"), GRACE_MS);
+  assert.equal(harness.notices.length, 1, "the first episode is told once");
+
+  // jobA is positively running for one sample, then unverifiable again, all
+  // within settled generation 1: the earlier notice must not silence the new
+  // episode forever.
+  harness.sample(positivelyRunning("jobA"), GRACE_MS + 100);
+  harness.sample(flagged("jobA"), GRACE_MS + 200);
+  harness.sample(flagged("jobA"), GRACE_MS * 2 + 199);
+  assert.equal(harness.notices.length, 1, "the new episode waits out its own full grace");
+  harness.sample(flagged("jobA"), GRACE_MS * 2 + 200);
+  assert.equal(harness.notices.length, 2, "the new episode is told exactly once");
+  for (const now of [GRACE_MS * 3, GRACE_MS * 6]) harness.sample(flagged("jobA"), now);
+  assert.equal(harness.notices.length, 2, "and never in a loop");
+});
+
+test("a busy executor (steered turn held open past the grace) is never announced; a fresh grace follows its end", () => {
+  const harness = attentionHarness();
+  harness.sample(flagged("jobA"), 0);
+  harness.sample(flagged("jobA"), GRACE_MS - 1_000);
+  // A steer starts a replacement turn before the first grace expires and the
+  // turn stays active well past the original deadline.
+  for (const now of [GRACE_MS - 500, GRACE_MS, GRACE_MS * 2, GRACE_MS * 4]) harness.sample(flagged("jobA"), now, 1, true);
+  assert.equal(harness.notices.length, 0, "unverifiable ownership is not the only blocker while the executor works");
+
+  // The turn ends (generation 2) with the same blocker remaining.
+  harness.sample(flagged("jobA"), GRACE_MS * 4 + 100, 2);
+  harness.sample(flagged("jobA"), GRACE_MS * 5 + 99, 2);
+  assert.equal(harness.notices.length, 0, "the busy period earns no grace");
+  harness.sample(flagged("jobA"), GRACE_MS * 5 + 100, 2);
+  assert.equal(harness.notices.length, 1, "told once the blocker alone has held for a full grace");
+
+  // A later steer makes the executor busy again: nothing new while busy, and
+  // one more notice after a fresh grace once it is idle.
+  harness.sample(flagged("jobA"), GRACE_MS * 6, 2, true);
+  harness.sample(flagged("jobA"), GRACE_MS * 8, 3, true);
+  assert.equal(harness.notices.length, 1, "never announced while busy, even after a notice");
+  harness.sample(flagged("jobA"), GRACE_MS * 8 + 1, 3);
+  harness.sample(flagged("jobA"), GRACE_MS * 9, 3);
+  assert.equal(harness.notices.length, 1, "the next idle episode still has one millisecond of grace");
+  harness.sample(flagged("jobA"), GRACE_MS * 9 + 1, 3);
+  assert.equal(harness.notices.length, 2, "the next idle episode is told once after its own grace");
 });
 
 /** The fixed cleanup and recovery text must survive a maximum-size notice. */
 const REQUIRED_NOTICE_TEXT = [
   "Settlement of this task is blocked by background job(s)",
-  "shell root exited without a readable job-object ownership record",
+  "ownership evidence does not verify that their processes are gone",
   "process cleanup is unverified",
-  "the executor cannot complete and nothing is reviewed or landed",
+  "the executor cannot complete, and nothing is reviewed or landed",
   "not a successful completion",
-  "ShellStop acknowledgement or an absent launcher PID does not clear it",
-  "only a verified terminal ownership record does",
-  "SubtasksInterrupt with interrupt_as_failure",
-  "keeps the verified checkpoint without landing",
+  "neither a ShellStop acknowledgement nor a missing launcher PID is sufficient by itself",
+  "does not guarantee writer quiescence or a checkpoint",
+  "SubtasksInterrupt with interrupt_as_failure attempts to stop the task without landing",
+  "an in-place task's writes stay in the workspace",
 ];
 
 test("a maximum-size blocked-settlement notice keeps its cleanup and recovery instructions", () => {
@@ -494,5 +545,11 @@ test("a maximum-size blocked-settlement notice keeps its cleanup and recovery in
   assert.ok(single.includes("jobU"), "a single blocker is named");
   for (const required of REQUIRED_NOTICE_TEXT) {
     assert.ok(single.includes(required), `a single-blocker notice must keep "${required}"`);
+  }
+  // The same notice reaches in-place tasks, which have no captured
+  // checkpoint, and interruption itself may fail to verify quiescence: the
+  // recovery text must never promise a checkpoint or verified cleanup.
+  for (const overclaim of ["keeps the verified checkpoint", "verified checkpoint", "only a verified terminal ownership record"]) {
+    assert.ok(!single.includes(overclaim), `the notice must not claim "${overclaim}": ${single}`);
   }
 });

@@ -1347,17 +1347,20 @@ review. Executor timeouts are suspended while verified background work remains
 active (a POSIX process group or Windows owned job); external or unparseable
 `ShellStart` success responses fail closed.
 
-A Windows job whose shell exited without readable ownership evidence keeps the
-Pi executor waiting, because its processes cannot be proven gone. If that is
-the only thing the executor is waiting on for 15 seconds, the owning
-orchestrator receives one attention notice. The notice names the jobs and says
-that process cleanup is unverified and nothing is reviewed or landed. It also
-says that a `ShellStop` acknowledgement or a missing launcher PID does not
-clear the jobs. The orchestrator gets one more notice if a later executor turn
-ends with the same jobs still blocking, for example after a steer. The task
-keeps running: nothing is failed, retried, stopped, or landed automatically.
-Recovery is explicit: `SubtasksInterrupt` with `interrupt_as_failure` keeps the
-verified checkpoint without landing.
+A Windows job whose ownership evidence cannot verify that its processes are
+gone keeps the Pi executor waiting. If such jobs are the only thing the
+executor is waiting on for 15 seconds, and the executor is not working on a
+turn or a steering delivery, the owning orchestrator receives one attention
+notice. The notice names the jobs and says that process cleanup is unverified
+and nothing is reviewed or landed. It also says that neither a `ShellStop`
+acknowledgement nor a missing launcher PID is sufficient by itself. Any change
+starts a new 15-second wait and allows one new notice: a job clears or
+changes, a new job joins, or the executor works on another turn (for example
+after a steer). The task keeps running: nothing is failed,
+retried, stopped, or landed automatically. Recovery is explicit:
+`SubtasksInterrupt` with `interrupt_as_failure` attempts to stop the task
+without landing. It does not guarantee that writers are quiescent or that a
+checkpoint exists, and an in-place task's writes stay in the workspace.
 
 A Claude Code executor keeps its Agent SDK streaming session open for the same
 purpose through the SDK's authoritative `background_tasks_changed` level signal

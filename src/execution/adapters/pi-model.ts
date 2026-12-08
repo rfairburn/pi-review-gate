@@ -86,6 +86,10 @@ const PI_EXECUTOR_TERMINAL_SHUTDOWN_MS = 15_000;
 const PI_EXECUTOR_TERMINAL_CLEANUP_MS = 2_000 + PROCESS_TREE_CLEANUP_GRACE_MS;
 const PI_RPC_ROOT_EXIT_DRAIN_MS = 100;
 
+/** The rejection `PiRpc.terminate()` gives requests and waiters it cancels:
+ *  local teardown, never an answer from the child. */
+class PiRpcTerminationRequestedError extends Error {}
+
 // #596 part 2: how long a background blocker must stay continuously
 // unverifiable before the orchestrator is told once, and the bounds of the
 // notice text itself. The decision is made on the readiness samples the loop
@@ -255,6 +259,11 @@ export class PiExecutorAdapter implements ExecutorAdapter {
         },
       };
     })();
+    // #596: the settlement generation current when the latest accepted
+    // steering delivery was sent. Until a later `agent_end`, the turn that
+    // delivery produces (or joined) is pending or active, even before its own
+    // start event arrives, so a blocked-settlement notice stays quiet.
+    let steerSettlesAfter: number | undefined;
     // Set synchronously with run()'s completion break so a steer starting
     // after it fails truthfully instead of acknowledging into a finishing
     // run (issue #63).
@@ -421,7 +430,9 @@ export class PiExecutorAdapter implements ExecutorAdapter {
               if (!options?.interrupt && rpcState(state).isStreaming) {
                 // Injected into the active turn; its settlement is already
                 // tracked by run() through the ongoing generation.
+                const beforeSteer = rpc.settledGeneration;
                 await rpc.request("steer", { message: instruction }, instructionId);
+                steerSettlesAfter = Math.max(steerSettlesAfter ?? beforeSteer, beforeSteer);
                 return { status: "acknowledged", message: "Pi RPC acknowledged live steering." };
               }
               let interruptedActiveTurn = false;
@@ -432,7 +443,9 @@ export class PiExecutorAdapter implements ExecutorAdapter {
                 await rpc.request("abort", {});
                 interruptedActiveTurn = true;
               }
+              const beforePrompt = rpc.settledGeneration;
               await rpc.request("prompt", { message: instruction }, instructionId);
+              steerSettlesAfter = Math.max(steerSettlesAfter ?? beforePrompt, beforePrompt);
               return {
                 status: "acknowledged",
                 message: options?.interrupt
@@ -451,8 +464,16 @@ export class PiExecutorAdapter implements ExecutorAdapter {
         interrupt: async (): Promise<ExecutorInteractionAcknowledgement> => {
           try {
             interruptedByControl = true;
-            const state = await rpc.request("get_state", {});
-            if (!rpcState(state).isStreaming) {
+            // The readiness wait reacts to interruptedByControl and may start
+            // terminal teardown while this probe is still pending (#596).
+            // Only that local teardown cancellation falls back to the bounded
+            // close check below; any real RPC failure still fails the request,
+            // and acknowledgement still requires an observed child close.
+            const state = await rpc.request("get_state", {}).catch((error: unknown) => {
+              if (!(error instanceof PiRpcTerminationRequestedError)) throw error;
+              return undefined;
+            });
+            if (state === undefined || !rpcState(state).isStreaming) {
               rpc.terminate();
               const close = await rpc.waitForCloseBounded(PI_EXECUTOR_TERMINAL_CLEANUP_MS);
               if (!close.closeObserved) {
@@ -488,6 +509,12 @@ export class PiExecutorAdapter implements ExecutorAdapter {
         ? this.options.backgroundAttentionGraceMs!
         : BACKGROUND_SETTLEMENT_ATTENTION_GRACE_MS;
       let attentionState: BlockedSettlementAttentionState = { graceMs: attentionGraceMs };
+      // The executor is still working: a steering delivery in flight, a turn
+      // in progress per the passive event stream, or an accepted steering
+      // delivery whose turn has not settled yet (even before it starts).
+      const executorBusy = (): boolean => steerHandoff.isPending()
+        || rpc.turnInProgress
+        || (steerSettlesAfter !== undefined && rpc.settledGeneration <= steerSettlesAfter);
       for (;;) {
         const background = backgroundReadiness.snapshot();
         if (background.unverifiable.length > 0) {
@@ -542,6 +569,7 @@ export class PiExecutorAdapter implements ExecutorAdapter {
               Date.now(),
               rpc.settledGeneration,
               attentionState,
+              executorBusy(),
             );
             attentionState = decision.state;
             if (decision.notice === undefined) return;
@@ -791,6 +819,11 @@ export class PiRpc {
   private pending = new Map<string, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }>();
   private settledWaiters: Array<{ after: number; resolve: () => void; reject: (error: Error) => void }> = [];
   private settledCount = 0;
+  // Passive turn lifecycle from the event stream alone (no request): a turn
+  // is in progress from its `agent_start`/`turn_start` until `agent_end`.
+  // Used only to keep a blocked-settlement notice quiet while the executor is
+  // still working (#596); it never gates settlement.
+  private agentTurnActive = false;
   // The first failure of any child pipe is latched here. A broken transport
   // cannot carry further protocol traffic, and the failure must survive even
   // when it arrives with no request in flight (after the final response,
@@ -941,6 +974,11 @@ export class PiRpc {
     return this.settledCount;
   }
 
+  /** Whether the event stream shows a turn in progress (passive; see field). */
+  get turnInProgress(): boolean {
+    return this.agentTurnActive;
+  }
+
   waitForSettled(after = this.settledCount): Promise<void> {
     if (this.settledCount > after) return Promise.resolve();
     if (this.transportFailure) return Promise.reject(this.transportFailure);
@@ -959,7 +997,7 @@ export class PiRpc {
     // of cleanup and must retain the existing terminal signaling path.
     if (this.closeStatus && !this.closeCleanupUncertain) return;
     this.terminationRequested = true;
-    const termination = new Error("Pi RPC process termination was requested.");
+    const termination = new PiRpcTerminationRequestedError("Pi RPC process termination was requested.");
     for (const pending of this.pending.values()) pending.reject(termination);
     this.pending.clear();
     for (const waiter of this.settledWaiters) waiter.reject(termination);
@@ -1101,7 +1139,10 @@ export class PiRpc {
           ...(isRecord(event.args) ? { toolInput: event.args } : {}),
           ...(typeof event.toolCallId === "string" ? { observationId: event.toolCallId } : {}),
         });
+      } else if (event.type === "agent_start" || event.type === "turn_start") {
+        this.agentTurnActive = true;
       } else if (event.type === "agent_end") {
+        this.agentTurnActive = false;
         this.settledCount += 1;
         const ready = this.settledWaiters.filter((waiter) => waiter.after < this.settledCount);
         this.settledWaiters = this.settledWaiters.filter((waiter) => waiter.after >= this.settledCount);
@@ -1391,7 +1432,7 @@ async function waitForBackgroundProcesses(
 }
 
 const ATTENTION_NOTICE_PREFIX = "Settlement of this task is blocked by background job(s)";
-const ATTENTION_NOTICE_SUFFIX = " whose shell root exited without a readable job-object ownership record; process cleanup is unverified; the executor cannot complete and nothing is reviewed or landed while this persists; this is not a successful completion; a ShellStop acknowledgement or an absent launcher PID does not clear it, only a verified terminal ownership record does; explicit recovery: SubtasksInterrupt with interrupt_as_failure keeps the verified checkpoint without landing.";
+const ATTENTION_NOTICE_SUFFIX = " whose ownership evidence does not verify that their processes are gone; process cleanup is unverified; the executor cannot complete, and nothing is reviewed or landed while this persists; this is not a successful completion; neither a ShellStop acknowledgement nor a missing launcher PID is sufficient by itself; explicit recovery: SubtasksInterrupt with interrupt_as_failure attempts to stop the task without landing; it does not guarantee writer quiescence or a checkpoint, and an in-place task's writes stay in the workspace.";
 
 /**
  * One bounded, single-paragraph actionable notice for a blocked settlement. It
@@ -1428,54 +1469,69 @@ export function blockedSettlementNotice(running: TrackedBackgroundProcess[]): st
 export interface BlockedSettlementAttentionState {
   /** How long a blocker set must stay continuously blocked before it is told. */
   readonly graceMs: number;
-  /** The blocked set the current grace counts for; undefined when none. */
+  /** The blocked set plus the settled generation the current grace counts
+   *  for; undefined when nothing is blocked. A later settled generation (a
+   *  turn ended, even one that started and ended between samples) is a new
+   *  episode, never proof of anything. */
   graceKey?: string;
   graceStart?: number;
-  /** What was last told: the blocked set plus the settlement generation that
-   *  was current then. The generation is only a re-notify trigger — a later
-   *  turn ended, for example after a steer — never proof of anything. */
-  notifyKey?: string;
+  /** Whether this episode has already been told. */
+  notified?: boolean;
+}
+
+/**
+ * The blocked set of one readiness sample: the sorted ids when the sample is
+ * non-empty and EVERY entry carries the unverifiable-ownership flag;
+ * otherwise undefined (nothing is blocked only by unverifiable ownership).
+ */
+export function blockedSettlementKey(running: TrackedBackgroundProcess[]): string | undefined {
+  const blocked = running.length > 0 && running.every((job) => job.ownership === "unverifiable");
+  return blocked ? JSON.stringify(running.map((job) => job.id).sort()) : undefined;
 }
 
 /**
  * #596 part 2: one blocked-settlement attention decision, evaluated
  * synchronously on a readiness sample.
  *
- * A Windows ShellStart job whose shell root exited without a readable
- * job-object ownership record keeps background readiness blocked forever by
- * design (fail closed), so a run can wait on it indefinitely. This decides
- * when to say so, and nothing else: it does not probe the executor, send any
- * request, or change the wait, its timeout suspension, or teardown.
+ * A Windows ShellStart job without verifiable ownership evidence keeps
+ * background readiness blocked by design (fail closed), so a run can wait on
+ * it indefinitely. This decides when to say so, and nothing else: it does not
+ * probe the executor, send any request, or change the wait, its timeout
+ * suspension, or teardown.
  *
- * - the blocked set is the sorted ids when the sample is non-empty and EVERY
- *   entry carries the unverifiable-ownership flag; otherwise there is none;
- * - no blocked set clears the grace, and any change to it — a job clearing, a
- *   flag flap, a newly started already-flagged job — restarts it on this very
- *   sample, so no job inherits elapsed time it was not observed for;
- * - a notice is due once that exact set has been continuously blocked for the
- *   grace period and has not already been told for the current generation.
+ * - the sample is blocked only when `blockedSettlementKey` names a set AND
+ *   the executor is not working (`executorBusy`: a turn in progress, or a
+ *   steering delivery pending or not yet settled). While it is working,
+ *   unverifiable ownership is not yet the only thing preventing settlement;
+ * - an episode is one exact blocked set within one settled generation. No
+ *   blocked set ends the episode, and any change — a job clearing, a flag
+ *   flap, a newly started already-flagged job, the executor working, or a
+ *   later settled generation — starts a new one on this very sample: the
+ *   grace restarts and nothing told earlier suppresses the new episode;
+ * - a notice is due once the episode has lasted the full grace period, at
+ *   most once per episode.
  *
- * Pure over `(sample, now, settledGeneration, state)`, and exported as the
- * test seam for those rules.
+ * Pure over `(sample, now, settledGeneration, state, executorBusy)`, and
+ * exported as the test seam for those rules.
  */
 export function blockedSettlementAttentionDecision(
   running: TrackedBackgroundProcess[],
   now: number,
   settledGeneration: number,
   state: BlockedSettlementAttentionState,
+  executorBusy = false,
 ): { state: BlockedSettlementAttentionState; notice?: string } {
-  const blocked = running.length > 0 && running.every((job) => job.ownership === "unverifiable");
-  const blockedKey = blocked ? JSON.stringify(running.map((job) => job.id).sort()) : undefined;
+  const blockedKey = executorBusy ? undefined : blockedSettlementKey(running);
   if (blockedKey === undefined) {
-    return { state: { ...state, graceKey: undefined, graceStart: undefined } };
+    return { state: state.graceKey === undefined ? state : { graceMs: state.graceMs } };
   }
-  if (blockedKey !== state.graceKey) {
-    return { state: { ...state, graceKey: blockedKey, graceStart: now } };
+  const graceKey = `${blockedKey}|${settledGeneration}`;
+  if (graceKey !== state.graceKey) {
+    return { state: { graceMs: state.graceMs, graceKey, graceStart: now } };
   }
   const graceStart = state.graceStart ?? now;
-  const notifyKey = `${blockedKey}|${settledGeneration}`;
-  if (now - graceStart >= state.graceMs && notifyKey !== state.notifyKey) {
-    return { state: { ...state, graceStart, notifyKey }, notice: blockedSettlementNotice(running) };
+  if (!state.notified && now - graceStart >= state.graceMs) {
+    return { state: { ...state, graceStart, notified: true }, notice: blockedSettlementNotice(running) };
   }
   return { state: { ...state, graceStart } };
 }

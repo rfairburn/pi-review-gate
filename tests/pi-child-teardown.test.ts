@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -234,6 +234,10 @@ interface NativeWindowsPiFixture extends OwnedDescendantFixture {
   markerPath?: string;
   /** One line per prompt the fake RPC entry actually accepted. */
   promptsPath?: string;
+  /** While this file exists, a prompt's turn emits `turn_start` and then
+   *  stays open; removing it finishes the turn. While `<this>.state` exists,
+   *  `get_state` is never answered. Neither is created by default. */
+  turnHoldPath?: string;
   /** Written only if run() reaches its final-text request (completion). */
   finalTextRequestPath?: string;
 }
@@ -255,6 +259,7 @@ interface NativeWindowsPiSources {
   getstatePath: string;
   markerPath: string;
   promptsPath: string;
+  turnHoldPath: string;
   finalTextRequestPath: string;
   workerScript: string;
   backgroundScript: string;
@@ -289,6 +294,7 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
   // details name, the accepted-prompt ledger, and the completion marker.
   const markerPath = join(root, "job-ownership.job");
   const promptsPath = join(root, "prompts.log");
+  const turnHoldPath = join(root, "turn.hold");
   const finalTextRequestPath = join(root, "final-text.requested");
   const workerScript = [
     "const fs=require('node:fs');const [pidPath,readyPath,stopPath,stoppedPath]=process.argv.slice(2);",
@@ -336,15 +342,15 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
       "for(const key of ['PI_REVIEW_GATE_SETTLEMENT_SESSION','PI_REVIEW_GATE_SETTLEMENT_CHILD','PI_REVIEW_GATE_SETTLEMENT_SECRET','PI_REVIEW_GATE_SETTLEMENT_PATH'])delete process.env[key];",
       "const out=(value)=>process.stdout.write(JSON.stringify(value)+'\\n');",
       "const ack=(settlement)=>{const pid=process.pid;const version=2;const oneShot=crypto.createHmac('sha256',settlementSecret).update('pi-review-gate-live-browser-settlement-key:v2:'+settlement).digest();const mac=crypto.createHmac('sha256',oneShot).update(JSON.stringify([version,settlementSession,settlementChild,settlement,pid])).digest('base64url');const receipt={version,sessionId:settlementSession,childId:settlementChild,settlement,pid,mac};fs.mkdirSync(path.dirname(settlementPath),{recursive:true,mode:0o700});const temporary=settlementPath+'.tmp.'+crypto.randomUUID();fs.writeFileSync(temporary,JSON.stringify(receipt)+'\\n',{mode:0o600});fs.renameSync(temporary,settlementPath);};",
-      `const markerPath=${JSON.stringify(markerPath)};const promptsPath=${JSON.stringify(promptsPath)};const finalTextRequestPath=${JSON.stringify(finalTextRequestPath)};`,
+      `const markerPath=${JSON.stringify(markerPath)};const promptsPath=${JSON.stringify(promptsPath)};const turnHoldPath=${JSON.stringify(turnHoldPath)};const finalTextRequestPath=${JSON.stringify(finalTextRequestPath)};`,
       // The job's shell root is a disposable process this entry exits itself:
       // after 'close' its pid is gone the way a real exited shell root is, so
       // the ownership verdict is computed from the record alone.
       "let deadRootPid;const early=[];",
       "const rootStandIn=spawn(process.execPath,['-e','setInterval(()=>{},60000)'],{stdio:'ignore'});const standInPid=rootStandIn.pid;rootStandIn.once('close',()=>{deadRootPid=standInPid;for(const command of early.splice(0))handle(command);});rootStandIn.kill();",
       "let prompts=0;",
-      "const handle=(command)=>{if(command.type==='prompt'){prompts+=1;fs.appendFileSync(promptsPath,String(prompts)+' '+(command.message||'')+'\\n');out({type:'response',id:command.id,command:'prompt',success:true});if(prompts===1){out({type:'tool_execution_end',toolName:'ShellStart',result:{content:[{type:'text',text:'Started '+String.fromCharCode(34)+'unverifiable ownership'+String.fromCharCode(34)+' as jobU (pid '+deadRootPid+').'}],details:{kind:'pi-review-bg-shell',event:'started',id:'jobU',label:'unverifiable ownership',pid:deadRootPid,processGroupId:deadRootPid,ownershipMarker:markerPath}},isError:false});}out({type:'turn_start'});out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'blocked settlement fixture turn '+prompts}]}});out({type:'turn_end'});ack(prompts);out({type:'agent_end'});}else if(command.type==='get_state'){out({type:'response',id:command.id,command:'get_state',success:true,data:{sessionId:settlementSession,sessionFile:path.join(process.cwd(),settlementSession+'.jsonl'),isStreaming:false,pendingMessageCount:0}});}else if(command.type==='get_last_assistant_text'){fs.writeFileSync(finalTextRequestPath,'requested');out({type:'response',id:command.id,command:'get_last_assistant_text',success:true,data:{text:'blocked settlement fixture final'}});}};",
-      "let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{input+=chunk;for(;;){const newline=input.indexOf('\\n');if(newline<0)break;const raw=input.slice(0,newline);input=input.slice(newline+1);if(!raw.trim())continue;const command=JSON.parse(raw);if(command.type==='prompt'&&deadRootPid===undefined){early.push(command);continue;}handle(command);}});",
+      "const handle=(command)=>{if(command.type==='prompt'){prompts+=1;fs.appendFileSync(promptsPath,String(prompts)+' '+(command.message||'')+'\\n');out({type:'response',id:command.id,command:'prompt',success:true});if(prompts===1){out({type:'tool_execution_end',toolName:'ShellStart',result:{content:[{type:'text',text:'Started '+String.fromCharCode(34)+'unverifiable ownership'+String.fromCharCode(34)+' as jobU (pid '+deadRootPid+').'}],details:{kind:'pi-review-bg-shell',event:'started',id:'jobU',label:'unverifiable ownership',pid:deadRootPid,processGroupId:deadRootPid,ownershipMarker:markerPath}},isError:false});}const turn=prompts;const finish=()=>{out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'blocked settlement fixture turn '+turn}]}});out({type:'turn_end'});ack(turn);out({type:'agent_end'});};out({type:'turn_start'});const settle=()=>{if(fs.existsSync(turnHoldPath))setTimeout(settle,20);else finish();};settle();}else if(command.type==='get_state'){out({type:'response',id:command.id,command:'get_state',success:true,data:{sessionId:settlementSession,sessionFile:path.join(process.cwd(),settlementSession+'.jsonl'),isStreaming:false,pendingMessageCount:0}});}else if(command.type==='get_last_assistant_text'){fs.writeFileSync(finalTextRequestPath,'requested');out({type:'response',id:command.id,command:'get_last_assistant_text',success:true,data:{text:'blocked settlement fixture final'}});}};",
+      "let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{input+=chunk;for(;;){const newline=input.indexOf('\\n');if(newline<0)break;const raw=input.slice(0,newline);input=input.slice(newline+1);if(!raw.trim())continue;const command=JSON.parse(raw);if(command.type==='get_state'&&fs.existsSync(turnHoldPath+'.state'))continue;if(command.type==='prompt'&&deadRootPid===undefined){early.push(command);continue;}handle(command);}});",
       // A normally completing run closes stdin at settlement; the entry must
       // leave so the adapter's normal shutdown observes a real exit.
       "process.stdin.on('end',()=>process.exit(0));",
@@ -370,6 +376,7 @@ function nativeWindowsPiFixtureSources(root: string, mode: NativeWindowsPiMode):
     getstatePath,
     markerPath,
     promptsPath,
+    turnHoldPath,
     finalTextRequestPath,
     workerScript,
     backgroundScript,
@@ -427,6 +434,7 @@ async function createNativeWindowsPiFixture(mode: NativeWindowsPiMode): Promise<
     ...(mode === "rpc-blocked-settlement" ? {
       markerPath: sources.markerPath,
       promptsPath: sources.promptsPath,
+      turnHoldPath: sources.turnHoldPath,
       finalTextRequestPath: sources.finalTextRequestPath,
     } : {}),
   };
@@ -2023,14 +2031,14 @@ function assertBlockedSettlementNotice(notice: string, context: string): void {
     "jobU",
     "unverifiable ownership",
     "Settlement of this task is blocked by background job(s)",
-    "shell root exited without a readable job-object ownership record",
+    "ownership evidence does not verify that their processes are gone",
     "process cleanup is unverified",
-    "the executor cannot complete and nothing is reviewed or landed",
+    "the executor cannot complete, and nothing is reviewed or landed",
     "not a successful completion",
-    "ShellStop acknowledgement or an absent launcher PID does not clear it",
-    "only a verified terminal ownership record does",
-    "SubtasksInterrupt with interrupt_as_failure",
-    "keeps the verified checkpoint without landing",
+    "neither a ShellStop acknowledgement nor a missing launcher PID is sufficient by itself",
+    "does not guarantee writer quiescence or a checkpoint",
+    "SubtasksInterrupt with interrupt_as_failure attempts to stop the task without landing",
+    "an in-place task's writes stay in the workspace",
   ]) {
     assert.ok(notice.includes(required), `${context}: the notice must contain "${required}": ${notice}`);
   }
@@ -2262,14 +2270,30 @@ test("a settled turn blocked by unverifiable Windows ownership surfaces one acti
       "1 start the background job, then report its state",
     ], "no automatic prompt is injected for the blocked blocker");
 
-    // A cleanup-directed steer resumes the idle executor; its completed turn
-    // leaves the same blocker, which must re-surface exactly once more.
+    // A cleanup-directed steer resumes the idle executor. Its turn is held
+    // open well past the grace: while the executor is working, unverifiable
+    // ownership is not the only thing preventing settlement, so nothing may
+    // be announced. Once the turn ends with the same blocker remaining, it
+    // re-surfaces exactly once more, after a fresh grace.
+    await writeFile(fixture.turnHoldPath!, "hold");
     const steerAck = await within(
       control.steer("stop that background job and report its final state", "instr-blocked-1"),
       15_000,
       "live-control steering of the idle executor",
     );
     assert.equal(steerAck.status, "acknowledged", steerAck.message);
+    await waitFor(
+      () => existsSync(fixture.promptsPath!) && readFileSync(fixture.promptsPath!, "utf8").trim().split(/\r?\n/).length === 2,
+      "the steered prompt to be accepted",
+      15_000,
+    );
+    assert.equal(
+      await stillPending(harness.running, BLOCKED_SETTLEMENT_ATTENTION_GRACE_MS * 8),
+      true,
+      "the held steered turn keeps the run waiting",
+    );
+    assert.equal(harness.attention.length, 1, "no notice while the steered turn is still active");
+    await rm(fixture.turnHoldPath!, { force: true });
     await waitFor(() => harness.attention.length === 2, "the second completed turn to re-surface the blocker once", 15_000);
     assertBlockedSettlementNotice(harness.attention[1]!, "second blocked episode");
     assert.equal(
@@ -2287,7 +2311,11 @@ test("a settled turn blocked by unverifiable Windows ownership surfaces one acti
     assert.equal(prompts.length, 2, `only the initial prompt and the steer were delivered: ${JSON.stringify(prompts)}`);
     assert.match(prompts[1]!, /stop that background job/);
 
-    // Explicit recovery stays the existing interruption path.
+    // Explicit recovery stays the existing interruption path. The interrupt's
+    // state probe is withheld, so the readiness wait always starts terminal
+    // teardown first and cancels it; the acknowledgement must still come only
+    // from an observed child close, never from the cancelled probe.
+    await writeFile(`${fixture.turnHoldPath!}.state`, "withhold the interrupt state reply");
     const interruptAck = await within(control.interrupt(), 30_000, "live-control interruption");
     assert.equal(interruptAck.status, "acknowledged", interruptAck.message);
     const result = await within(harness.running, 40_000, "the interruption to end the blocked run");

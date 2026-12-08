@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      # Blank (the default) is an ordinary release run. A nonempty value is an
+      # explicit maintainer recovery of one exact published tag: it disables
+      # the whole release graph and reaches only the backport opener below.
+      backport_tag:
+        description: Recovery only - exact published tag whose changelog backport PR to (re)open; leave blank for a normal release
+        required: false
+        type: string
+        default: ''
 permissions: {}
 concurrency:
   group: numbered-release
@@ -15,9 +24,11 @@ jobs:
   # commit drive the run. This read-only stage validates the pending fragment
   # tree (an invalid one fails, never reads as empty) and, with nothing
   # pending, ends the run before any inventory, write grant, branch, CI, or tag.
+  # A backport recovery dispatch never enters this graph.
   eligibility:
     name: Detect pending changelog fragments (read-only)
     if: >-
+      inputs.backport_tag == '' &&
       github.repository == 'rfairburn/pi-review-gate' &&
       github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -374,20 +385,38 @@ jobs:
   # successful publisher result, never rerunning verification, build, signing,
   # or publication. The script binds that plan to this same run and verifies
   # the original publisher attempt's immutable provenance; a later plan never
-  # runs here.
+  # runs here. A re-run re-evaluates the reused verification as skipped, so an
+  # implicit success() would skip this job: the condition instead states
+  # !cancelled() plus the exact preflight and publisher results it requires.
+  # The only other path is an explicit backport_tag recovery dispatch on
+  # trusted main, where every producer job is skipped and the script proves the
+  # tag's immutable provenance and historical publisher run itself (with an
+  # empty plan; never a fold, build, sign, or publish).
   backport:
     name: Open the exact published changelog backport PR
     needs: [preflight, release]
     if: >-
+      !cancelled() &&
+      github.repository == 'rfairburn/pi-review-gate' &&
+      github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.backport_tag != '') ||
+      (inputs.backport_tag == '' &&
+      needs.preflight.result == 'success' &&
       needs.preflight.outputs.outcome == 'build' &&
       fromJSON(needs.preflight.outputs.attempt) <= fromJSON(github.run_attempt) &&
-      needs.release.result == 'success'
+      needs.release.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
       pull-requests: write
+      actions: read
     steps:
+      # Expression string comparison is case-insensitive, so the job condition
+      # also admits a distinct branch such as refs/heads/Main. Refuse anything
+      # but the exact trusted ref before any repository code is checked out.
+      - name: Require the exact trusted main ref (case-sensitive)
+        run: test "$GITHUB_REF" = 'refs/heads/main'
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ github.sha }}
@@ -401,4 +430,5 @@ jobs:
       - run: node scripts/release/backport-pr.cjs
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          RELEASE_BRANCH_PLAN: ${{ needs.preflight.outputs.plan }}
+          RELEASE_BRANCH_PLAN: ${{ inputs.backport_tag == '' && needs.preflight.outputs.plan || '' }}
+          BACKPORT_RELEASE_TAG: ${{ inputs.backport_tag }}

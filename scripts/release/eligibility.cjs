@@ -28,7 +28,7 @@ const {
   isReleaseBranchContext,
   sha256Buffer,
 } = require("./common.cjs");
-const { MAIN_CI_WORKFLOW_PATH } = require("./packaging.cjs");
+const { BRANCH_PROVENANCE_SCHEMA } = require("./packaging.cjs");
 const { assertTargetOnMainFirstParent, firstParentDistance } = require("./numbering.cjs");
 
 // Validates a DETAILED pull request record. The `merged` boolean is the
@@ -158,12 +158,12 @@ function summarizeGITHUBOutput(eligibility) {
 //   - the fold verifier (scripts/release/fragments.cjs, loaded only on this
 //     path) accepts {base, target, n} and reports the plan's notes digest;
 //   - the remote release branch ref is exactly refs/heads/<plan branch> at
-//     target (read-only lookup);
-//   - the cited main CI run attempt is a successful push run of the CI
-//     workflow on main at exactly the base (read-only lookup).
+//     target (read-only lookup).
+// The main push CI result is never read here: the release workflow gates
+// publication on the nine verification jobs of the exact folded target in
+// this same run attempt (its verify-evidence job) before this step runs.
 // ---------------------------------------------------------------------------
 const CHANGELOG_PATH = "CHANGELOG.md";
-const MAIN_CI_WORKFLOW_PATH_PATTERN = new RegExp(`^${MAIN_CI_WORKFLOW_PATH.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(@.+)?$`);
 
 // Lazy, branch-path-only dependency on the fold verifier so the legacy push
 // path and its tests never load it. A missing module or export fails closed.
@@ -234,27 +234,6 @@ async function assertRemoteReleaseBranch({ api, branch, target }) {
   assertBranchRefMatches(await api.getBranchRef(branch), branch, target);
 }
 
-// Field names only in diagnostics; workflow run payload values are not echoed.
-function assertMainCiRun(run, { base, mainCiRunId, mainCiAttempt }) {
-  const problems = [];
-  if (!run || typeof run !== "object") {
-    throw new ReleaseError("main CI run attempt record is unreadable; failing closed");
-  }
-  if (String(run.id) !== mainCiRunId) problems.push("id");
-  if (String(run.run_attempt) !== mainCiAttempt) problems.push("run_attempt");
-  if (run.head_sha !== base) problems.push("head_sha differs from the plan base");
-  if (run.event !== "push") problems.push("event is not push");
-  if (run.head_branch !== "main") problems.push("head_branch is not main");
-  if (run.status !== "completed") problems.push("status is not completed");
-  if (run.conclusion !== "success") problems.push("conclusion is not success");
-  if (run.repository?.full_name !== REPOSITORY) problems.push("repository mismatch");
-  if (run.head_repository?.full_name !== REPOSITORY) problems.push("head repository mismatch");
-  if (typeof run.path !== "string" || !MAIN_CI_WORKFLOW_PATH_PATTERN.test(run.path)) problems.push("workflow is not the CI workflow");
-  if (problems.length > 0) {
-    throw new ReleaseError(`main CI run ${mainCiRunId} attempt ${mainCiAttempt} does not prove the plan base: ${problems.join(", ")}; failing closed`);
-  }
-}
-
 async function resolveBranchEligibility({ env, fetchImpl, repoRoot, verifyFold }) {
   if (repoRoot === undefined) throw new ReleaseError("resolveBranchEligibility requires repoRoot");
   const context = assertReleaseEventContext(env);
@@ -293,9 +272,9 @@ async function resolveBranchEligibility({ env, fetchImpl, repoRoot, verifyFold }
   }
   const api = createApi({ fetchImpl, token: env.GITHUB_TOKEN, repository: REPOSITORY });
   await assertRemoteReleaseBranch({ api, branch, target });
-  assertMainCiRun(await api.getWorkflowRunAttempt(context.mainCiRunId, context.mainCiAttempt), context);
   return {
     mode: "branch",
+    provenanceSchema: BRANCH_PROVENANCE_SCHEMA,
     n,
     target,
     base,
@@ -305,8 +284,6 @@ async function resolveBranchEligibility({ env, fetchImpl, repoRoot, verifyFold }
     version: `${BASE_VERSION}-dev.${n}`,
     notesSha256: context.notesSha256,
     changelogSha256,
-    mainCiRunId: context.mainCiRunId,
-    mainCiAttempt: context.mainCiAttempt,
     runId: context.runId,
     attempt: context.attempt,
     workflowRef: context.workflowRef,
@@ -340,7 +317,6 @@ function summarizeBranchGITHUBOutput(eligibility) {
 
 module.exports = {
   assertBranchRefMatches,
-  assertMainCiRun,
   assertRemoteReleaseBranch,
   isEligiblePullRequest,
   loadVerifyReleaseFold,

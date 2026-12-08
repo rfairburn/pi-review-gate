@@ -23,11 +23,14 @@
 //     merged pull request, numbered by first-parent distance from the baseline;
 //   - exact release-branch mode (a RELEASE_BRANCH_PLAN on a schedule or
 //     workflow_dispatch run): the target is the controller's fold commit on
-//     `release/b<N>-<run>-<attempt>` above the tested main base. Its identity
+//     `release/b<N>-<run>-<attempt>` above the frozen main base. Its identity
 //     marker and provenance use distinct schemas binding the exact folded
 //     commit, root tree, base, CHANGELOG.md bytes, notes digests, and the
-//     validated main CI and release workflow run identities. The two modes
-//     never own each other's drafts or certify each other's releases.
+//     release workflow run identity whose same attempt verified the exact
+//     folded commit (main push CI is neither read nor claimed). Releases
+//     already published under the earlier provenance schema, which also
+//     recorded a main CI run, keep their exact read-only verification. The
+//     two modes never own each other's drafts or certify each other's releases.
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -67,9 +70,11 @@ const android = require("./android.cjs");
 const {
   BRANCH_PROVENANCE_SCHEMA,
   BRANCH_SOURCE_KIND,
+  LEGACY_BRANCH_PROVENANCE_SCHEMA,
   MAIN_CI_WORKFLOW_PATH,
   PROVENANCE_SCHEMA,
   buildBranchProvenance,
+  buildLegacyBranchProvenance,
   buildProvenance,
   buildSha256Sums,
   packStage,
@@ -81,7 +86,7 @@ const {
 const PACKAGE_NAME = "pi-review-gate";
 const MARKER_SCHEMA = "pi-review-gate-release-identity/1";
 // Distinct ownership marker of the exact release-branch path. It pins the
-// immutable folded identity only (repository, fold commit, tested base, tag,
+// immutable folded identity only (repository, fold commit, frozen base, tag,
 // version, and canonical notes digest); per-attempt run identities live in
 // the provenance, so a draft is owned only by an equivalent exact fold.
 const BRANCH_MARKER_SCHEMA = "pi-review-gate-release-branch-identity/1";
@@ -96,6 +101,17 @@ const PRODUCER_CONTRACT = "node-and-android/1";
 // "owned" only when this marker pins the exact source identity of the run.
 function isBranchEligibility(eligibility) {
   return Boolean(eligibility && eligibility.mode === "branch");
+}
+
+// Release-branch record format, named explicitly by every branch eligibility
+// (see packaging.cjs). The current schema is the only one ever produced; the
+// legacy schema exists solely for read-only verification of a release already
+// published with it, whose body and provenance also record the main push CI
+// run that producer waited for. Anything else fails closed.
+function branchRecordFormat(provenanceSchema) {
+  if (provenanceSchema === BRANCH_PROVENANCE_SCHEMA) return { legacyMainCi: false };
+  if (provenanceSchema === LEGACY_BRANCH_PROVENANCE_SCHEMA) return { legacyMainCi: true };
+  throw new ReleaseError("release branch record names no known provenance schema; failing closed");
 }
 
 function identityMarker(eligibility) {
@@ -208,9 +224,10 @@ function releaseBody(eligibility, provenance, notesBlock) {
 
 // Release-branch body: same layout as the legacy body (marker, headline,
 // identity lines, collapsed notes, provenance fence last), but the identity
-// lines describe the fold truthfully — no baseline distance and no pull
-// request. Notes are mandatory on this path, and the complete body must fit
-// the branch body budget (see renderBranchReleaseNotes).
+// lines describe the fold truthfully — no baseline distance, no pull request,
+// and no main CI claim. Only a legacy-schema record, verified read-only,
+// renders its original main CI line. Notes are mandatory on this path, and the
+// complete body must fit the branch body budget (see renderBranchReleaseNotes).
 function branchReleaseBody(eligibility, provenance, notesBlock) {
   const body = composeBranchReleaseBody(eligibility, provenance, notesBlock);
   if (Buffer.byteLength(body, "utf8") > MAX_BRANCH_RELEASE_BODY_BYTES) {
@@ -223,6 +240,11 @@ function composeBranchReleaseBody(eligibility, provenance, notesBlock) {
   if (typeof notesBlock !== "string" || notesBlock === "") {
     throw new ReleaseError("release branch body requires the collapsed notes derived from the exact folded changelog");
   }
+  const { legacyMainCi } = branchRecordFormat(eligibility.provenanceSchema);
+  if (legacyMainCi && (canonicalPositiveId(eligibility.mainCiRunId) !== eligibility.mainCiRunId
+    || canonicalPositiveId(eligibility.mainCiAttempt) !== eligibility.mainCiAttempt)) {
+    throw new ReleaseError("legacy release branch body requires its recorded main CI run identity; failing closed");
+  }
   const lines = [
     identityMarker(eligibility),
     "",
@@ -231,7 +253,7 @@ function composeBranchReleaseBody(eligibility, provenance, notesBlock) {
     `- Source: ${REPOSITORY}@${eligibility.target}`,
     `- Release fold: main ${eligibility.base} folded on \`${eligibility.branch}\` (release number ${eligibility.n})`,
     `- Changelog notes digest: ${eligibility.notesSha256}`,
-    `- Main CI: workflow run ${eligibility.mainCiRunId} attempt ${eligibility.mainCiAttempt}`,
+    ...(legacyMainCi ? [`- Main CI: workflow run ${eligibility.mainCiRunId} attempt ${eligibility.mainCiAttempt}`] : []),
     `- Release workflow: run ${eligibility.runId} attempt ${eligibility.attempt}`,
     "",
     notesBlock,
@@ -476,16 +498,25 @@ async function syncDraftAssets({ api, release, assets }) {
 // must additionally carry EXACTLY the collapsed changes block derived from
 // the exact source changelog — removing, editing, or duplicating notes on a
 // published release fails closed instead of masquerading as legacy.
-// Release-branch provenance identity. The immutable fold identity, the
-// validated main CI input, and the release workflow run, attempt, and branch
-// must all match the validated plan exactly — including on read-only
-// verification of an already-published release. A historical run claim is
-// never accepted on its own say-so: a release published by another run
-// attempt fails closed for operator review instead of being certified.
+// Release-branch provenance identity. The immutable fold identity and the
+// release workflow run, attempt, and branch must all match the validated plan
+// exactly — including on read-only verification of an already-published
+// release. A historical run claim is never accepted on its own say-so: a
+// release published by another run attempt fails closed for operator review
+// instead of being certified. The eligibility names the one schema the
+// record must carry: a current record names exactly the release run and
+// claims no main CI run; a legacy record (verify-only) must carry exactly the
+// main CI run identity its own verified body displays.
 function branchProvenanceProblems({ provenance, eligibility, expectedNotesBlock }) {
   const problems = [];
   const source = provenance?.source ?? {};
-  if (provenance?.schema !== BRANCH_PROVENANCE_SCHEMA) problems.push("provenance schema mismatch");
+  let format = null;
+  try {
+    format = branchRecordFormat(eligibility.provenanceSchema);
+  } catch {
+    problems.push("release branch eligibility names no known provenance schema");
+  }
+  if (format === null || provenance?.schema !== eligibility.provenanceSchema) problems.push("provenance schema mismatch");
   if (source.kind !== BRANCH_SOURCE_KIND) problems.push("provenance source kind mismatch");
   if (source.repository !== REPOSITORY) problems.push("provenance repository mismatch");
   if (source.sha !== eligibility.target) problems.push("provenance source SHA mismatch");
@@ -501,12 +532,17 @@ function branchProvenanceProblems({ provenance, eligibility, expectedNotesBlock 
   if (provenance?.release?.tag !== eligibility.tag) problems.push("provenance tag mismatch");
   if (provenance?.release?.prerelease !== true) problems.push("provenance prerelease flag mismatch");
   if (provenance?.package?.version !== eligibility.version) problems.push("provenance package version mismatch");
-  const mainCi = provenance?.runs?.mainCi ?? {};
-  if (mainCi.repository !== REPOSITORY || mainCi.workflow !== MAIN_CI_WORKFLOW_PATH || mainCi.event !== "push"
-    || mainCi.id !== eligibility.mainCiRunId || mainCi.attempt !== eligibility.mainCiAttempt) {
-    problems.push("provenance main CI run mismatch");
+  const runs = provenance?.runs !== null && typeof provenance?.runs === "object" && !Array.isArray(provenance.runs) ? provenance.runs : {};
+  if (format?.legacyMainCi) {
+    const mainCi = runs.mainCi ?? {};
+    if (mainCi.repository !== REPOSITORY || mainCi.workflow !== MAIN_CI_WORKFLOW_PATH || mainCi.event !== "push"
+      || mainCi.id !== eligibility.mainCiRunId || mainCi.attempt !== eligibility.mainCiAttempt) {
+      problems.push("provenance main CI run mismatch");
+    }
+  } else if (Object.keys(runs).length !== 1 || !Object.hasOwn(runs, "release")) {
+    problems.push(Object.hasOwn(runs, "mainCi") ? "provenance carries a main CI run claim" : "provenance runs must name exactly the release workflow run");
   }
-  const run = provenance?.runs?.release ?? {};
+  const run = runs.release ?? {};
   const wellFormedRun = run.repository === REPOSITORY
     && run.workflowRef === RELEASE_BRANCH_WORKFLOW_REF
     && typeof run.id === "string" && canonicalPositiveId(run.id) === run.id
@@ -671,7 +707,11 @@ function releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256, tar
     if (!/^[0-9a-f]{64}$/.test(eligibility.notesBlockSha256 ?? "")) {
       throw new ReleaseError("release branch provenance requires the rendered notes digest; failing closed");
     }
-    return buildBranchProvenance({
+    // The legacy shape is reproduced only to size a legacy record's
+    // worst-case body during read-only verification; artifacts are built and
+    // published with the current schema alone (publishRelease enforces it).
+    const { legacyMainCi } = branchRecordFormat(eligibility.provenanceSchema);
+    return (legacyMainCi ? buildLegacyBranchProvenance : buildBranchProvenance)({
       repository: REPOSITORY,
       target: eligibility.target,
       tree: eligibility.tree,
@@ -683,8 +723,7 @@ function releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256, tar
       changelogSha256: eligibility.changelogSha256,
       notesSha256: eligibility.notesSha256,
       notesBlockSha256: eligibility.notesBlockSha256,
-      mainCiRunId: eligibility.mainCiRunId,
-      mainCiAttempt: eligibility.mainCiAttempt,
+      ...(legacyMainCi ? { mainCiRunId: eligibility.mainCiRunId, mainCiAttempt: eligibility.mainCiAttempt } : {}),
       releaseRunId: eligibility.runId,
       releaseAttempt: eligibility.attempt,
       releaseWorkflowRef: RELEASE_BRANCH_WORKFLOW_REF,
@@ -870,16 +909,21 @@ const WORST_CASE_ID = String(Number.MAX_SAFE_INTEGER);
 // encoded length: 40-hex commits/trees, 64-hex digests (including the
 // tarball checksum), the longest canonical run/attempt identifiers and branch
 // name, and the largest safe tarball size. The result therefore depends only
-// on n and the notes block, so preflight, branch creation, publication, and
-// published verification all reach the same decision before any write.
-function worstCaseBranchBodyBytes({ n, notesBlock }) {
+// on n, the notes block, and the record's provenance schema, so preflight,
+// branch creation, publication, and published verification all reach the same
+// decision before any write. New records use the current schema; a legacy
+// record is re-measured with its own larger shape (its main CI line and run),
+// so its published notes form is reproduced exactly.
+function worstCaseBranchBodyBytes({ n, notesBlock, provenanceSchema = BRANCH_PROVENANCE_SCHEMA }) {
+  const { legacyMainCi } = branchRecordFormat(provenanceSchema);
   const version = changelog.devVersionFor(n);
   const commit = "f".repeat(40);
   const digest = "f".repeat(64);
   const eligibility = {
-    mode: "branch", n, tag: `b${n}`, version, target: commit, base: commit, tree: commit,
+    mode: "branch", provenanceSchema, n, tag: `b${n}`, version, target: commit, base: commit, tree: commit,
     branch: releaseBranchName(n, WORST_CASE_ID, WORST_CASE_ID), notesSha256: digest, changelogSha256: digest,
-    notesBlockSha256: digest, mainCiRunId: WORST_CASE_ID, mainCiAttempt: WORST_CASE_ID, runId: WORST_CASE_ID, attempt: WORST_CASE_ID,
+    notesBlockSha256: digest, runId: WORST_CASE_ID, attempt: WORST_CASE_ID,
+    ...(legacyMainCi ? { mainCiRunId: WORST_CASE_ID, mainCiAttempt: WORST_CASE_ID } : {}),
   };
   const tarballFilename = tarballFilenameFor(version);
   const provenance = releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256: digest, tarballSize: Number.MAX_SAFE_INTEGER });
@@ -891,16 +935,18 @@ function worstCaseBranchBodyBytes({ n, notesBlock }) {
 // whenever the worst-case complete body fits the budget; otherwise the block
 // links to build n's section of CHANGELOG.md at the exact fold commit
 // `target`, which carries the full, unsplit notes. The legacy push path never
-// uses this renderer. Throws ChangelogError on structural problems and
-// ReleaseError when no form fits.
-function renderBranchReleaseNotes({ text, n, tag, target }) {
+// uses this renderer. `provenanceSchema` selects the record shape the budget
+// is measured against: the current schema for every new release, or the
+// legacy schema only to re-derive a legacy release's published form. Throws
+// ChangelogError on structural problems and ReleaseError when no form fits.
+function renderBranchReleaseNotes({ text, n, tag, target, provenanceSchema = BRANCH_PROVENANCE_SCHEMA }) {
   if (tag !== `b${n}`) throw new ReleaseError("release branch notes tag does not match the release number; failing closed");
   let { notesBlock } = changelog.deriveReleaseNotes({ text, n, tag });
   let notesForm = "inline";
-  if (worstCaseBranchBodyBytes({ n, notesBlock }) > MAX_BRANCH_RELEASE_BODY_BYTES) {
+  if (worstCaseBranchBodyBytes({ n, notesBlock, provenanceSchema }) > MAX_BRANCH_RELEASE_BODY_BYTES) {
     notesBlock = changelog.renderLinkedChangesDetails({ tag, n, repository: REPOSITORY, target });
     notesForm = "linked";
-    if (worstCaseBranchBodyBytes({ n, notesBlock }) > MAX_BRANCH_RELEASE_BODY_BYTES) {
+    if (worstCaseBranchBodyBytes({ n, notesBlock, provenanceSchema }) > MAX_BRANCH_RELEASE_BODY_BYTES) {
       throw new ReleaseError(`release branch body cannot fit ${MAX_BRANCH_RELEASE_BODY_BYTES} UTF-8 bytes even with linked notes; failing closed`);
     }
   }
@@ -925,7 +971,8 @@ function deriveBranchReleaseNotes({ repoRoot, eligibility }) {
   }
   let derived;
   try {
-    derived = renderBranchReleaseNotes({ text, n: eligibility.n, tag: eligibility.tag, target: eligibility.target });
+    derived = renderBranchReleaseNotes({ text, n: eligibility.n, tag: eligibility.tag, target: eligibility.target,
+      provenanceSchema: eligibility.provenanceSchema });
   } catch (error) {
     if (error instanceof ReleaseError) throw error;
     throw new ReleaseError(`release notes derivation failed for ${changelog.devVersionFor(eligibility.n)}: ${String((error && error.message) || error).slice(0, 300)}`);
@@ -981,6 +1028,11 @@ async function publishRelease({ env, fetchImpl, projectRoot, scratchRoot, buildA
   }
   if (branchMode && (eligibility.base !== context.base || eligibility.n !== context.n || eligibility.branch !== context.branch)) {
     throw new ReleaseError("release branch eligibility drifted from the plan; failing closed");
+  }
+  // A new publication (and its read-only retry) is always the current
+  // record format; the legacy format is never produced or certified here.
+  if (branchMode && eligibility.provenanceSchema !== BRANCH_PROVENANCE_SCHEMA) {
+    throw new ReleaseError("release branch eligibility must name the current provenance schema; failing closed");
   }
   // The checkout must literally be the event SHA: never a floating main.
   const head = git(["rev-parse", "HEAD"], { repoRoot: projectRoot });

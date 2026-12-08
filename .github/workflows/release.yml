@@ -105,6 +105,12 @@ jobs:
           ' "$pages")"
           printf 'releases=%s\nattempt=%s\n' "$releases" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
+  # Reconciles the previous publication (including its merged exact backport),
+  # folds the pending fragments, and emits the plan. It never queries, waits
+  # for, or requires the main push CI of the frozen commit: that CI still runs
+  # independently for every main commit, but the only release CI gate is the
+  # nine verification jobs of the exact folded commit in this run attempt
+  # (verify, then verify-evidence), so it needs no Actions grant.
   preflight:
     name: Reconcile publication and verify frozen main (read-only)
     needs: [eligibility, inventory]
@@ -114,10 +120,9 @@ jobs:
       github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     permissions:
       contents: read
-      actions: read
       pull-requests: read
     outputs:
       outcome: ${{ steps.plan.outputs.outcome }}

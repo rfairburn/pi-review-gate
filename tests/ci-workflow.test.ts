@@ -1262,6 +1262,8 @@ test("release.yml reuses the exact complete CI for its folded target and gates e
   assert.doesNotMatch(jobPermissions(preflight) ?? "", /write/, "the planning job remains read-only");
   assert.match(jobPermissions(preflight) ?? "", /^      pull-requests: read$/m,
     "planning may read the prior release's exact backport PR but cannot write it");
+  assert.deepEqual((jobPermissions(preflight) ?? "").trim().split(/\n\s*/), ["contents: read", "pull-requests: read"],
+    "planning holds no Actions grant: it neither queries nor waits for main push CI");
   assert.match(preflight, /RELEASE_INVENTORY: \$\{\{ needs\.inventory\.outputs\.releases \}\}/);
   assert.match(preflight, /RELEASE_INVENTORY_ATTEMPT: \$\{\{ needs\.inventory\.outputs\.attempt \}\}/);
   const writers = jobs.filter((id) => /write/.test(jobPermissions(blockOf(source, id, 2)) ?? ""));

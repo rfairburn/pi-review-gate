@@ -1,0 +1,1 @@
+- Gate numbered releases only on the full CI of the exact folded release commit in the same release run. Scheduled and manual releases no longer wait for or require the `main` push CI of the frozen commit, which still runs for every `main` commit. New release provenance and bodies no longer name a `main` CI run; earlier releases such as `b384` keep verifying unchanged.

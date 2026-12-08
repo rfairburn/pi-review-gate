@@ -501,7 +501,7 @@ test("published fold verification binds the remote immutable asset and displayed
       assert.deepEqual(input, { repoRoot: root, base, target, n });
       return { notesSha256 };
     } } });
-  assert.deepEqual(await verify(release), { base, target });
+  assert.deepEqual(await verify(release), { base, target, producer: { runId: "9", attempt: "1" } });
   await assert.rejects(verify({ ...release, draft: true }), /cannot verify immutable/);
   await assert.rejects(verify({ ...release, assets: [] }), /cannot verify immutable/);
   await assert.rejects(verify({ ...release, body: body.replace("- Fixture release.", "- Unrelated notes.") }), /cannot verify immutable/);
@@ -596,7 +596,7 @@ test("an oversized real fold keeps every note in the exact fold and backport and
   };
   const body = (manifest: unknown) => publisher.branchReleaseBody(eligibility, manifest, rendered.notesBlock);
   assert.ok(Buffer.byteLength(body({})) <= publisher.MAX_BRANCH_RELEASE_BODY_BYTES);
-  assert.deepEqual(await record(rendered.notesBlock), { base, target });
+  assert.deepEqual(await record(rendered.notesBlock), { base, target, producer: { runId: "9", attempt: "1" } });
 
   // A link to any other commit (here the base, then a floating main) fails,
   // even when the manifest digest is recomputed for the altered block.

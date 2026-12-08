@@ -13,9 +13,10 @@ Merging a pull request no longer publishes anything.
 - **Schedule:** daily at 03:17 UTC. GitHub schedules are best effort: a run
   can start late or, under load, be skipped. A skipped run loses nothing,
   because unreleased fragments stay on `main` until a later run folds them.
-- **Manual dispatch:** `workflow_dispatch`, run from `main` only. Both
-  workflow-level conditions and the preflight script refuse other refs, forks,
-  and other events.
+- **Manual dispatch:** `workflow_dispatch`, run from `main` only. Leave
+  `backport_tag` blank for a numbered release. Set it only to recover a
+  backport for an already published release (see [Manual recovery](#manual-recovery)).
+  The workflow refuses other refs and forks.
 - **Serialized:** every run joins one `numbered-release` concurrency group, so
   at most one release runs at a time. Later runs queue; nothing is cancelled.
 - **Frozen source:** each run releases the exact `main` commit of its own event
@@ -510,6 +511,14 @@ SHA than the one a run verified.
   finish creating both. It does not rebuild, sign, publish, or merge.
   Publishing, signing, and artifact jobs still require the current attempt's
   plan and artifacts; partial re-runs of those jobs are not supported.
+- **Backport-only dispatch.** If the original workflow cannot retry the
+  opener, run **Release** on `main` with `backport_tag` set to the published
+  tag (for example, `gh workflow run release.yml --ref main -f backport_tag=b384`).
+  Only the opener runs. It verifies the immutable tag and fold, the original
+  successful publisher job, and the exact proposed merge into `main`. It
+  creates or reuses the exact backport branch and opens the missing bot PR;
+  it does not reopen a closed PR, change a release, or merge anything. An
+  existing exact open PR is reported without creating another.
 - **Failure preserves `main`.** A failed run leaves `main` and its fragments
   untouched. A tag, once created, is never deleted, retargeted, or reused, even
   when no release is published for it.
@@ -520,9 +529,9 @@ SHA than the one a run verified.
 - **Unmerged or missing backport.** Use the tag and SHA from the preflight
   error to locate the PR and its release run. If the PR is missing, inspect
   the failed post-publication job and verify the repository allows Actions
-  to create PRs. Retry only the PR job as described above. Do not rerun the
-  publisher or hand-edit the released section. The next release stays blocked
-  until the exact backport lands.
+  to create PRs. Retry only the opener or use a backport-only dispatch as
+  described above. Do not rerun the publisher or hand-edit the released
+  section. The next release stays blocked until the exact backport lands.
 
 ### Transport failure attribution
 

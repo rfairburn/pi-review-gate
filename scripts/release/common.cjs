@@ -338,6 +338,7 @@ const RELEASE_TRANSPORT_OPERATIONS = Object.freeze({
   // Read-only lookups of the exact release-branch path.
   getBranchRef: "get-branch-ref",
   getWorkflowRunAttempt: "get-workflow-run-attempt",
+  listWorkflowRunAttemptJobs: "list-workflow-run-attempt-jobs",
   // Post-publication changelog backport pull request.
   listBranchPullRequests: "list-branch-pull-requests",
   createPullRequest: "create-pull-request",
@@ -764,6 +765,26 @@ function createApi({ fetchImpl, token, repository, exactTagRefs = false }) {
         throw new ReleaseError(`GitHub API get workflow run attempt failed: status ${result.status}`);
       }
       return result.json;
+    },
+    // Read-only job list of one workflow run attempt
+    // (GET /actions/runs/{id}/attempts/{n}/jobs): one bounded page. Any
+    // non-200, malformed, incomplete, or possibly truncated answer fails closed.
+    async listWorkflowRunAttemptJobs(runId, attempt, { perPage = 100 } = {}) {
+      const id = canonicalPositiveId(runId);
+      const number = canonicalPositiveId(attempt);
+      if (id === null || number === null) {
+        throw new ReleaseError("workflow run job lookup requires positive integer run id and attempt");
+      }
+      const result = await jsonRequest(RELEASE_TRANSPORT_OPERATIONS.listWorkflowRunAttemptJobs, "GET",
+        `/actions/runs/${id}/attempts/${number}/jobs?per_page=${perPage}&page=1`);
+      const jobs = result.json?.jobs;
+      if (result.status !== 200 || !Array.isArray(jobs) || result.json.total_count !== jobs.length) {
+        throw new ReleaseError(`GitHub API list workflow run attempt jobs failed: status ${result.status}`);
+      }
+      if (jobs.length >= perPage) {
+        throw new ReleaseError("GitHub API workflow run attempt job listing may be truncated; failing closed");
+      }
+      return jobs;
     },
     // Every pull request (any state, any base) whose head is this
     // repository's `branch`: one bounded page; a full page may be truncated

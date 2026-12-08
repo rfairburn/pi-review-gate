@@ -190,9 +190,12 @@ const CI_CONCURRENCY_GROUP = "ci-${{ inputs.target_sha && format('release-{0}-{1
 // --- Workflow expression simulation ----------------------------------------
 // The workflow has no YAML/expression evaluator dependency, so this minimal
 // evaluator implements the GitHub expression subset the pinned templates and
-// conditions use: string literals, context paths, format(), !, ==, !=, &&, ||,
-// and parentheses, with GitHub's value-returning && / || and loose,
-// case-insensitive equality. Unknown context paths, functions, or syntax fail
+// conditions use: string literals, context paths, format(), fromJSON(), !, ==,
+// !=, <, <=, >, >=, &&, ||, and parentheses, with GitHub's value-returning and
+// short-circuiting && / || and loose, case-insensitive comparison. A fromJSON()
+// of malformed JSON (such as a skipped job's empty output) throws exactly when
+// GitHub would actually evaluate it; an operand && / || short-circuits past is
+// still parsed and its paths still validated, but never decoded. Unknown context paths, functions, or syntax fail
 // loudly so any change to a pinned expression is reviewed rather than
 // silently accepted.
 
@@ -247,6 +250,20 @@ function expressionEquals(left: ExpressionValue, right: ExpressionValue): boolea
   return expressionNumber(left) === expressionNumber(right);
 }
 
+/** GitHub's <, <=, >, >=: case-insensitive for two strings, otherwise numeric (NaN compares false). */
+function expressionCompare(operator: string, left: ExpressionValue, right: ExpressionValue): boolean {
+  const both = typeof left === "string" && typeof right === "string";
+  const a = both ? (left as string).toLowerCase() : expressionNumber(left);
+  const b = both ? (right as string).toLowerCase() : expressionNumber(right);
+  if (Number.isNaN(a) || Number.isNaN(b)) return false;
+  switch (operator) {
+    case "<": return a < b;
+    case "<=": return a <= b;
+    case ">": return a > b;
+    default: return a >= b;
+  }
+}
+
 /** Optional overrides: a job-condition path lookup and zero-argument status functions. */
 type ExpressionHooks = {
   lookup?: (path: string) => ExpressionValue;
@@ -254,8 +271,9 @@ type ExpressionHooks = {
 };
 
 function evaluateExpression(expression: string, context: EventContext, hooks: ExpressionHooks = {}): ExpressionValue {
-  const tokens = [...expression.matchAll(/\s*('(?:[^']|'')*'|&&|\|\||==|!=|!|\(|\)|,|[A-Za-z_][\w.-]*|\S)/g)].map((match) => match[1]);
+  const tokens = [...expression.matchAll(/\s*('(?:[^']|'')*'|&&|\|\||==|!=|<=|>=|<|>|!|\(|\)|,|[A-Za-z_][\w.-]*|\S)/g)].map((match) => match[1]);
   let position = 0;
+  let skipping = 0;
   const peek = () => tokens[position];
   const take = (expected?: string) => {
     const token = tokens[position++];
@@ -274,6 +292,15 @@ function evaluateExpression(expression: string, context: EventContext, hooks: Ex
     if (peek() === "(") {
       const status = hooks.statusFunctions?.[token];
       if (status) { take("("); take(")"); return status(); }
+      if (token === "fromJSON") {
+        take("(");
+        const text = expressionString(or());
+        take(")");
+        if (skipping > 0) return null;
+        const decoded: unknown = JSON.parse(text); // malformed JSON is a workflow evaluation error
+        if (decoded !== null && typeof decoded === "object") throw new Error(`unsupported non-scalar fromJSON in ${expression}`);
+        return decoded as ExpressionValue;
+      }
       if (token !== "format") throw new Error(`unsupported workflow expression function: ${token}`);
       take("(");
       const args = [or()];
@@ -284,23 +311,39 @@ function evaluateExpression(expression: string, context: EventContext, hooks: Ex
     if (/^[A-Za-z_]/.test(token)) return hooks.lookup ? hooks.lookup(token) : lookupExpressionPath(token, context);
     throw new Error(`unsupported workflow expression token ${token} in ${expression}`);
   };
-  const equality = (): ExpressionValue => {
+  const comparison = (): ExpressionValue => {
     let value = primary();
+    while (["<", "<=", ">", ">="].includes(peek())) {
+      const operator = take();
+      value = expressionCompare(operator, value, primary());
+    }
+    return value;
+  };
+  const equality = (): ExpressionValue => {
+    let value = comparison();
     while (peek() === "==" || peek() === "!=") {
       const operator = take();
-      const right = primary();
+      const right = comparison();
       value = operator === "==" ? expressionEquals(value, right) : !expressionEquals(value, right);
     }
     return value;
   };
+  /** Parse (and validate) an operand GitHub never evaluates because && / || already short-circuited. */
+  const skipped = (parse: () => ExpressionValue): void => { skipping += 1; try { parse(); } finally { skipping -= 1; } };
   const and = (): ExpressionValue => {
     let value = equality();
-    while (peek() === "&&") { take(); const right = equality(); value = expressionTruthy(value) ? right : value; }
+    while (peek() === "&&") {
+      take();
+      if (expressionTruthy(value)) value = equality(); else skipped(equality);
+    }
     return value;
   };
   const or = (): ExpressionValue => {
     let value = and();
-    while (peek() === "||") { take(); const right = and(); value = expressionTruthy(value) ? value : right; }
+    while (peek() === "||") {
+      take();
+      if (expressionTruthy(value)) skipped(and); else value = and();
+    }
     return value;
   };
   const result = or();
@@ -344,6 +387,16 @@ test("the expression simulator follows GitHub semantics for the constructs the p
   assert.equal(evaluateExpression("format('{0}-{1}', 'a', github.event.pull_request.number)", push), "a-", "null formats as empty");
   assert.throws(() => evaluateExpression("github.token", push), /unsupported workflow expression path/);
   assert.throws(() => evaluateExpression("contains('a', 'b')", push), /unsupported workflow expression function/);
+  assert.equal(evaluateExpression("null == ''", push), true, "an absent input equals the empty string");
+  assert.equal(evaluateExpression("fromJSON('1') <= fromJSON('2')", push), true);
+  assert.equal(evaluateExpression("fromJSON('3') <= fromJSON('2')", push), false);
+  assert.equal(evaluateExpression("fromJSON('2') <= fromJSON('2') && 1 < 2 && 2 > 1 && 2 >= 2", push), true);
+  assert.equal(evaluateExpression("'b' > 'A'", push), true, "string ordering is case-insensitive");
+  assert.throws(() => evaluateExpression("fromJSON('') <= 1", push), SyntaxError, "a skipped job's empty output cannot be decoded");
+  assert.equal(evaluateExpression("false && fromJSON('') <= 1", push), false, "&& never evaluates past a falsy operand");
+  assert.equal(evaluateExpression("true || fromJSON('') <= 1", push), true, "|| never evaluates past a truthy operand");
+  assert.throws(() => evaluateExpression("false && github.token", push), /unsupported workflow expression path/,
+    "a short-circuited operand is still validated");
 });
 
 test("concurrency groups never collide across event types or distinct PRs", () => {
@@ -1229,14 +1282,17 @@ test("release.yml reuses the exact complete CI for its folded target and gates e
     assert.match(block, /needs\.preflight\.outputs\.attempt == format\('\{0\}', github\.run_attempt\)/, `${id} keeps its exact attempt guard`);
     assert.doesNotMatch(block, /fromJSON\(needs\.preflight\.outputs\.attempt\)/, `${id} never accepts an earlier attempt's plan`);
   }
-  assert.deepEqual((jobPermissions(backport) ?? "").trim().split(/\n\s*/), ["contents: write", "pull-requests: write"]);
+  assert.deepEqual((jobPermissions(backport) ?? "").trim().split(/\n\s*/), ["contents: write", "pull-requests: write", "actions: read"],
+    "the opener adds only a read grant to query the original publisher run's evidence");
   assert.doesNotMatch(jobs.filter((id) => id !== "backport").map((id) => jobPermissions(blockOf(source, id, 2)) ?? "").join("\n"), /pull-requests: write/);
   assert.match(backport, /ref: \$\{\{ github\.sha \}\}/);
   assert.match(backport, /persist-credentials: false/);
   assert.match(backport, /git fetch --no-tags origin \+refs\/heads\/main:refs\/remotes\/origin\/main/);
   assert.match(backport, /run: node scripts\/release\/backport-pr\.cjs/);
-  assert.match(backport, /RELEASE_BRANCH_PLAN: \$\{\{ needs\.preflight\.outputs\.plan \}\}/);
-  assert.doesNotMatch(backport, /npm ci|secrets\.|always\(\)|cancelled\(\)/, "no diagnostics or writes on an unsuccessful producer run");
+  assert.match(backport, /RELEASE_BRANCH_PLAN: \$\{\{ inputs\.backport_tag == '' && needs\.preflight\.outputs\.plan \|\| '' \}\}/,
+    "an ordinary opener receives the preflight plan; a recovery dispatch receives an empty plan");
+  assert.doesNotMatch(backport, /npm ci|secrets\.|always\(\)|failure\(\)|success\(\)/, "no diagnostics or writes on an unsuccessful producer run");
+  assert.deepEqual(backport.match(/!?cancelled\(\)/g), ["!cancelled()"], "the opener's only status function is the explicit !cancelled() guard");
   for (const line of source.match(/^\s*GITHUB_TOKEN: .+$/gm) ?? []) {
     assert.equal(line.trim(), "GITHUB_TOKEN: ${{ github.token }}", "the token is always the run's own scoped GITHUB_TOKEN");
   }
@@ -1270,7 +1326,7 @@ test("release runs with no pending fragments end after the read-only eligibility
     return flattened(folded ?? block.match(/^    if: (.+)$/m)?.[1] ?? "");
   };
   type Run = { event: EventContext["eventName"]; ref?: string; refType?: string; repository?: string; pending?: string;
-    results?: Record<string, string> };
+    backportTag?: string | null; results?: Record<string, string> };
   const runs = (id: string, run: Run): boolean => {
     const needed = jobNeeds(blockOf(source, id, 2));
     const result = (job: string) => run.results?.[job] ?? "success";
@@ -1281,6 +1337,8 @@ test("release runs with no pending fragments end after the read-only eligibility
       if (path === "github.ref") return run.ref ?? "refs/heads/main";
       if (path === "github.ref_type") return run.refType ?? "branch";
       if (path === "github.event_name") return run.event;
+      // Absent for a scheduled run; the blank default for an ordinary dispatch.
+      if (path === "inputs.backport_tag") return run.backportTag !== undefined ? run.backportTag : run.event === "workflow_dispatch" ? "" : null;
       if (path === "needs.eligibility.outputs.pending") {
         assert.ok(needed.includes("eligibility"), `${id} reads eligibility without needing it`);
         return run.pending ?? "";
@@ -1306,18 +1364,291 @@ test("release runs with no pending fragments end after the read-only eligibility
     assert.equal(runs("preflight", { event, pending: "true", results: { inventory: "failure" } }), false);
     assert.equal(runs("preflight", { event, pending: "true" }), true);
   }
+  assert.equal(runs("eligibility", { event: "workflow_dispatch", backportTag: "" }), true, "a blank backport_tag is an ordinary release run");
+  for (const backportTag of ["b384", " ", "0"]) {
+    assert.equal(runs("eligibility", { event: "workflow_dispatch", backportTag }), false,
+      `a nonempty backport_tag (${JSON.stringify(backportTag)}) never enters the release graph`);
+  }
   for (const id of ["eligibility", "inventory", "preflight"]) {
     for (const bad of [{ event: "push" as const }, { event: "pull_request" as const }, { event: "schedule" as const, ref: "refs/heads/topic" },
       { event: "schedule" as const, refType: "tag" }, { event: "workflow_dispatch" as const, repository: "fork/pi-review-gate" }]) {
       assert.equal(runs(id, { ...bad, pending: "true" }), false, `${id} refuses ${JSON.stringify(bad)}`);
     }
   }
-  // Every downstream job is reachable only through the preflight plan.
+  // Every downstream producer is reachable only through the preflight plan.
+  // The opener alone states !cancelled() so a legitimate re-run is not skipped
+  // by a re-evaluated reusable verification; its own explicit results gate it
+  // (see the opener dispatch and retry contract below).
   for (const id of ["branch", "verify", "verify-evidence", "android-build", "android-sign", "release", "backport"]) {
     const needs = jobNeeds(blockOf(source, id, 2));
     assert.ok(needs.includes("preflight") || needs.includes("branch"), `${id} depends on the gated preflight`);
+    if (id === "backport") continue;
     assert.doesNotMatch(conditionOf(id), /\b(always|cancelled|failure)\(\)/, `${id} is skipped when preflight is skipped`);
   }
+});
+
+// --- Opener retry and explicit backport recovery (#898 follow-up) ----------
+// Live run 47900981914 published an immutable b384 on attempt 1, then the
+// opener failed. Re-running it (attempt 2) re-evaluated the reused verification
+// as skipped (its same-attempt guard no longer matched), and the opener's
+// implicit success() saw that skipped ancestor and skipped the opener despite
+// the successful original publisher. This simulates the whole release job graph
+// under GitHub-like job semantics: a job without a status function gets the
+// implicit success() over ALL transitive ancestors (so an ancestor skip
+// propagates), `needs.<id>` reads only direct needs, a skipped job's outputs are
+// empty, jobs kept from an earlier attempt are not re-evaluated, and an
+// expression error (such as fromJSON of an empty output) fails the test.
+
+type ReleaseGraphRun = {
+  event: EventContext["eventName"];
+  /** inputs.backport_tag; defaults to absent for schedule, blank for workflow_dispatch. */
+  backportTag?: string | null;
+  repository?: string;
+  ref?: string;
+  refType?: string;
+  runAttempt?: string;
+  cancelled?: boolean;
+  pending?: string;
+  outcome?: string;
+  planAttempt?: string;
+  /** Results of jobs that run in this attempt (default success). */
+  fail?: Record<string, string>;
+  /** Jobs kept from an earlier attempt with their earlier result; they are not re-evaluated. */
+  retained?: Record<string, string>;
+  /** Replace a job's condition (used only to reproduce the pre-fix opener). */
+  conditions?: Record<string, string>;
+};
+
+const RELEASE_PRODUCER_JOBS = ["eligibility", "inventory", "preflight", "branch", "verify", "verify-evidence",
+  "android-build", "android-sign", "release"];
+
+function releaseConditionOf(source: string, id: string): string {
+  const block = blockOf(source, id, 2);
+  const folded = block.match(/^    if: >-\n((?:      .*\n)+)/m)?.[1];
+  return flattened(folded ?? block.match(/^    if: (.+)$/m)?.[1] ?? "");
+}
+
+function releaseGraphLookup(run: ReleaseGraphRun, needs: string[], results: Record<string, string>) {
+  const outputs: Record<string, Record<string, string>> = {
+    eligibility: { pending: run.pending ?? "true" },
+    preflight: { outcome: run.outcome ?? "build", attempt: run.planAttempt ?? "1", plan: "{\"plan\":\"exact\"}" },
+  };
+  return (path: string): ExpressionValue => {
+    switch (path) {
+      case "github.repository": return run.repository ?? "rfairburn/pi-review-gate";
+      case "github.ref": return run.ref ?? "refs/heads/main";
+      case "github.ref_type": return run.refType ?? "branch";
+      case "github.event_name": return run.event;
+      case "github.run_attempt": return run.runAttempt ?? "1";
+      case "inputs.backport_tag":
+        return run.backportTag !== undefined ? run.backportTag : run.event === "workflow_dispatch" ? "" : null;
+    }
+    const match = /^needs\.([a-z][a-z0-9-]*)\.(result|outputs\.([a-z_][a-z0-9_]*))$/.exec(path);
+    if (!match) throw new Error(`unexpected release condition path ${path}`);
+    assert.ok(needs.includes(match[1]), `${path} reads a job that is not a direct need`);
+    const result = results[match[1]];
+    assert.ok(result !== undefined, `${match[1]} must be settled before its dependents`);
+    if (match[2] === "result") return result;
+    if (result === "skipped") return "";
+    const value = outputs[match[1]]?.[match[3]];
+    if (value === undefined) throw new Error(`unexpected release condition output ${path}`);
+    return value;
+  };
+}
+
+function simulateReleaseGraph(run: ReleaseGraphRun): Record<string, string> {
+  const source = withoutComments(readReleaseWorkflow());
+  const results: Record<string, string> = {};
+  const ancestors: Record<string, Set<string>> = {};
+  for (const id of topLevelJobIds(source)) {
+    const needs = jobNeeds(blockOf(source, id, 2));
+    ancestors[id] = new Set(needs.flatMap((need) => [need, ...(ancestors[need] ?? [])]));
+    if (run.retained && id in run.retained) { results[id] = run.retained[id]; continue; }
+    const expression = run.conditions?.[id] ?? releaseConditionOf(source, id);
+    assert.notEqual(expression, "", `${id} carries an explicit condition`);
+    const chain = [...ancestors[id]].map((job) => results[job]);
+    const statusFunctions = {
+      success: () => !run.cancelled && chain.every((result) => result === "success"),
+      failure: () => chain.some((result) => result === "failure"),
+      cancelled: () => run.cancelled === true,
+      always: () => true,
+    };
+    const usesStatus = /\b(success|failure|cancelled|always)\(\)/.test(expression);
+    // GitHub evaluates `success() && (<if>)` for a condition without a status function.
+    const runsJob = (usesStatus || statusFunctions.success()) && expressionTruthy(evaluateExpression(expression,
+      { eventName: run.event, sha: "a".repeat(40) }, { lookup: releaseGraphLookup(run, needs, results), statusFunctions }));
+    results[id] = runsJob ? run.fail?.[id] ?? "success" : "skipped";
+  }
+  return results;
+}
+
+/** The jobs a simulated run actually started (any non-skipped result). */
+function startedJobs(results: Record<string, string>, retained: Record<string, string> = {}): string[] {
+  return Object.keys(results).filter((id) => !(id in retained) && results[id] !== "skipped");
+}
+
+test("the backport_tag input is an optional blank-by-default dispatch string reaching only the opener's step env", () => {
+  const source = withoutComments(readReleaseWorkflow());
+  const dispatch = blockOf(blockOf(source, "on", 0), "workflow_dispatch", 2);
+  assert.deepEqual([...blockOf(dispatch, "inputs", 4).matchAll(/^      (\S+):$/gm)].map((match) => match[1]), ["backport_tag"],
+    "backport_tag is the only dispatch input");
+  const input = blockOf(dispatch, "backport_tag", 6);
+  assert.match(input, /^        type: string$/m);
+  assert.match(input, /^        required: false$/m);
+  assert.match(input, /^        default: ''$/m, "a blank default keeps an ordinary dispatch a normal release");
+  assert.doesNotMatch(source, /github\.event\.inputs/, "inputs are read only through the typed inputs context");
+  const uses = source.split("\n").filter((line) => line.includes("inputs.backport_tag"));
+  const jobs = topLevelJobIds(source);
+  const owners = uses.map((line) => jobs.find((id) => blockOf(source, id, 2).split("\n").includes(line)));
+  assert.deepEqual([...new Set(owners)], ["eligibility", "backport"], "only the release entry gate and the opener read the input");
+  for (const id of jobs) {
+    for (const step of stepsOf(blockOf(source, id, 2))) {
+      const run = step.match(/^      (?:- |  )run: (.*(?:\n {10}.*)*)/m)?.[1] ?? "";
+      assert.doesNotMatch(run, /inputs\.|BACKPORT_RELEASE_TAG/, `${id} never interpolates the tag into a shell script`);
+    }
+    for (const line of blockOf(source, id, 2).split("\n").filter((candidate) => /\$\{\{[^}]*inputs\.backport_tag/.test(candidate))) {
+      assert.match(line, /^          (RELEASE_BRANCH_PLAN|BACKPORT_RELEASE_TAG): /, `${id} passes the tag only through a step env value: ${line.trim()}`);
+    }
+  }
+  const openerSteps = stepsOf(blockOf(source, "backport", 2)).filter((candidate) => candidate.includes("BACKPORT_RELEASE_TAG"));
+  assert.equal(openerSteps.length, 1, "exactly one opener step receives the tag");
+  const step = openerSteps[0];
+  assert.match(step, /^      - run: node scripts\/release\/backport-pr\.cjs$/m, "only the backport script receives the tag");
+  assert.match(stepEnvOf(step), /^          BACKPORT_RELEASE_TAG: \$\{\{ inputs\.backport_tag \}\}$/m);
+  assert.equal((source.match(/BACKPORT_RELEASE_TAG/g) ?? []).length, 1, "the tag env exists only on the opener step");
+
+  // An ordinary opener receives the exact preflight plan; recovery always an empty one.
+  const plan = stepEnvOf(step).match(/^          RELEASE_BRANCH_PLAN: \$\{\{ (.+) \}\}$/m)?.[1] ?? "";
+  const render = (backportTag: string | null) => evaluateExpression(plan, { eventName: "workflow_dispatch", sha: "a".repeat(40) }, {
+    lookup: (path) => {
+      if (path === "inputs.backport_tag") return backportTag;
+      if (path === "needs.preflight.outputs.plan") return "{\"plan\":\"exact\"}";
+      throw new Error(`unexpected plan path ${path}`);
+    },
+  });
+  assert.equal(expressionString(render("")), "{\"plan\":\"exact\"}");
+  assert.equal(expressionString(render(null)), "{\"plan\":\"exact\"}", "a scheduled run (absent input) keeps the plan");
+  assert.equal(expressionString(render("b384")), "", "a recovery dispatch never forwards a plan, even if one existed");
+
+  // Recovery shares the workflow-level numbered queue; no job opts out of it.
+  const concurrency = blockOf(source, "concurrency", 0);
+  assert.equal(concurrency.trim(), "group: numbered-release\n  queue: max");
+  assert.doesNotMatch(blockOf(source, "jobs", 0), /^    concurrency:/m, "no job takes a separate concurrency slot");
+});
+
+test("the opener refuses any ref but the exact case-sensitive main before running repository code", () => {
+  const source = withoutComments(readReleaseWorkflow());
+  const steps = stepsOf(blockOf(source, "backport", 2));
+  const guard = steps[0];
+  assert.match(guard, /^        run: test "\$GITHUB_REF" = 'refs\/heads\/main'$/m, "the opener's first step is the exact ref guard");
+  assert.doesNotMatch(guard, /\$\{\{|^\s+(uses|env|if|continue-on-error):/m,
+    "the guard reads only the runner's own GITHUB_REF and can neither be skipped nor tolerated");
+  const firstCheckout = steps.findIndex((step) => /uses: actions\/checkout@/.test(step));
+  assert.ok(firstCheckout > 0, "no checkout, action, or repository script precedes the guard");
+  assert.ok(steps.slice(0, firstCheckout).every((step) => !/\buses:|node |npm |git /.test(step)));
+  // GitHub's case-insensitive expression equality admits a case-variant
+  // branch to the job condition; only the guard step stops it.
+  assert.deepEqual(startedJobs(simulateReleaseGraph({ event: "workflow_dispatch", backportTag: "b384", ref: "refs/heads/Main" })),
+    ["backport"], "the job condition alone cannot distinguish refs/heads/Main");
+  const run = guard.match(/^        run: (.+)$/m)?.[1] ?? "";
+  const exit = (ref: string) => spawnSync("bash", ["-c", run], { env: { PATH: process.env.PATH ?? "", GITHUB_REF: ref } }).status;
+  assert.equal(exit("refs/heads/main"), 0, "the exact trusted ref passes");
+  for (const ref of ["refs/heads/Main", "refs/heads/MAIN", "refs/heads/main-x", "refs/heads/main ", "refs/tags/main", "main", ""]) {
+    assert.notEqual(exit(ref), 0, `${JSON.stringify(ref)} is refused before checkout`);
+  }
+});
+
+test("a nonempty backport_tag on trusted main runs only the opener; any other context runs nothing", () => {
+  const recovery = simulateReleaseGraph({ event: "workflow_dispatch", backportTag: "b384" });
+  assert.deepEqual(startedJobs(recovery), ["backport"], "no eligibility, inventory, plan, verification, build, sign, or publish");
+  for (const id of RELEASE_PRODUCER_JOBS) assert.equal(recovery[id], "skipped", `${id} never runs in recovery`);
+  // The pending output cannot leak the producers back in.
+  assert.deepEqual(startedJobs(simulateReleaseGraph({ event: "workflow_dispatch", backportTag: "b384", pending: "true" })), ["backport"]);
+  // A maintainer re-running a failed recovery opener still runs only the opener.
+  assert.deepEqual(startedJobs(simulateReleaseGraph({ event: "workflow_dispatch", backportTag: "b384", runAttempt: "2",
+    retained: Object.fromEntries(RELEASE_PRODUCER_JOBS.map((id) => [id, "skipped"])) }),
+  Object.fromEntries(RELEASE_PRODUCER_JOBS.map((id) => [id, "skipped"]))), ["backport"]);
+
+  const refusals: Array<[string, ReleaseGraphRun]> = [
+    ["a cancelled run", { event: "workflow_dispatch", backportTag: "b384", cancelled: true }],
+    ["a fork", { event: "workflow_dispatch", backportTag: "b384", repository: "fork/pi-review-gate" }],
+    ["another branch", { event: "workflow_dispatch", backportTag: "b384", ref: "refs/heads/topic" }],
+    ["a tag ref", { event: "workflow_dispatch", backportTag: "b384", ref: "refs/tags/b384", refType: "tag" }],
+    ["a scheduled event", { event: "schedule", backportTag: "b384" }],
+    ["a push event", { event: "push", backportTag: "b384" }],
+    ["a pull_request event", { event: "pull_request", backportTag: "b384" }],
+  ];
+  for (const [what, run] of refusals) {
+    assert.deepEqual(startedJobs(simulateReleaseGraph(run)), [], `a backport_tag from ${what} runs no job at all`);
+  }
+});
+
+test("the normal release graph is unchanged and the opener survives a legitimate retry's skipped verification", () => {
+  const all = [...RELEASE_PRODUCER_JOBS, "backport"];
+  for (const event of ["schedule", "workflow_dispatch"] as const) {
+    assert.deepEqual(startedJobs(simulateReleaseGraph({ event })), all, `a ${event} build plan runs every job once`);
+    assert.deepEqual(startedJobs(simulateReleaseGraph({ event, pending: "false" })), ["eligibility"],
+      "no pending fragments: only eligibility, and the opener's condition never decodes an empty attempt");
+    for (const outcome of ["no-change", "verify-published", "disabled", "unknown"]) {
+      assert.deepEqual(startedJobs(simulateReleaseGraph({ event, outcome })), ["eligibility", "inventory", "preflight"],
+        `a ${outcome} plan never reaches a producer or the opener`);
+    }
+    for (const failed of RELEASE_PRODUCER_JOBS) {
+      const results = simulateReleaseGraph({ event, fail: { [failed]: "failure" } });
+      assert.equal(results.backport, "skipped", `a failed ${failed} never opens a backport`);
+      assert.equal(results.release === "success", false, `a failed ${failed} never publishes`);
+    }
+    assert.deepEqual(startedJobs(simulateReleaseGraph({ event, cancelled: true })), [], "a cancelled run starts nothing");
+  }
+
+  // Attempt 2 of live run 47900981914: the producers' attempt-1 results are
+  // kept, the reused verification is re-evaluated (and skipped), and the failed
+  // opener is re-run.
+  const kept = { eligibility: "success", inventory: "success", preflight: "success", branch: "success",
+    "verify-evidence": "success", "android-build": "success", "android-sign": "success", release: "success" };
+  const retry: ReleaseGraphRun = { event: "schedule", runAttempt: "2", retained: kept };
+  const preFix = "needs.preflight.outputs.outcome == 'build' && fromJSON(needs.preflight.outputs.attempt) <= " +
+    "fromJSON(github.run_attempt) && needs.release.result == 'success'";
+  const reproduced = simulateReleaseGraph({ ...retry, conditions: { backport: preFix } });
+  assert.equal(reproduced.verify, "skipped", "the reused verification is re-evaluated as skipped on a later attempt");
+  assert.equal(reproduced.backport, "skipped", "the simulator reproduces the live implicit-success() skip");
+  const fixed = simulateReleaseGraph(retry);
+  assert.deepEqual(startedJobs(fixed, kept), ["backport"], "only the opener re-runs, never a producer");
+  assert.equal(fixed.backport, "success", "a legitimate retry opens the backport despite the skipped verification");
+  // Re-evaluating (hence skipping) every producer between preflight and the
+  // kept successful publisher changes nothing; the producers stay skipped.
+  const planKept = { eligibility: "success", inventory: "success", preflight: "success" };
+  const widened = simulateReleaseGraph({ event: "schedule", runAttempt: "2", retained: { ...planKept, release: "success" } });
+  assert.deepEqual(startedJobs(widened, { ...planKept, release: "success" }), ["backport"]);
+  // A re-evaluated publisher is skipped by its same-attempt guard and never
+  // counts as the original successful publisher.
+  const republish = simulateReleaseGraph({ event: "schedule", runAttempt: "2", retained: planKept });
+  assert.deepEqual(startedJobs(republish, planKept), [], "a retry never re-runs a producer or opens without the original publisher");
+  assert.equal(simulateReleaseGraph({ event: "workflow_dispatch", runAttempt: "3", retained: kept }).backport, "success");
+
+  const inconsistent: Array<[string, ReleaseGraphRun]> = [
+    ["a failed original publisher", { ...retry, retained: { ...kept, release: "failure" } }],
+    ["a cancelled original publisher", { ...retry, retained: { ...kept, release: "cancelled" } }],
+    ["a skipped original publisher", { ...retry, retained: { ...kept, release: "skipped" } }],
+    ["a failed original preflight", { ...retry, retained: { ...kept, preflight: "failure" } }],
+    ["a plan from a later attempt", { ...retry, planAttempt: "3" }],
+    ["a non-build plan", { ...retry, outcome: "no-change" }],
+    ["a cancelled retry", { ...retry, cancelled: true }],
+    ["a retry from a fork", { ...retry, repository: "fork/pi-review-gate" }],
+    ["a retry off main", { ...retry, ref: "refs/heads/topic" }],
+    ["a nonempty backport_tag outside a dispatch, even beside kept producer results", { ...retry, backportTag: "b384" }],
+  ];
+  for (const [what, run] of inconsistent) {
+    assert.equal(simulateReleaseGraph(run).backport, "skipped", `${what} never opens a backport`);
+  }
+
+  // Only the opener states a status function; every producer keeps GitHub's
+  // implicit success() and its own unchanged gate.
+  const source = withoutComments(readReleaseWorkflow());
+  for (const id of RELEASE_PRODUCER_JOBS) {
+    assert.doesNotMatch(releaseConditionOf(source, id), /\b(success|failure|cancelled|always)\(\)/, `${id} keeps the implicit success() guard`);
+  }
+  assert.match(releaseConditionOf(source, "backport"), /^!cancelled\(\) && /, "the opener states !cancelled() explicitly");
 });
 
 // --- Native Windows session-host alpha matrix caller (issue #211) ----------

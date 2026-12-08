@@ -108,6 +108,7 @@ test("every API method attributes its own static operation label at the request 
     [ops.deleteAsset, (api) => api.deleteAsset(1, "asset.tgz")],
     [ops.getBranchRef, (api) => (api as ReleaseApi & { getBranchRef(branch: string): Promise<unknown> }).getBranchRef("release/b2-1-1")],
     [ops.getWorkflowRunAttempt, (api) => (api as ReleaseApi & { getWorkflowRunAttempt(id: string, attempt: string): Promise<unknown> }).getWorkflowRunAttempt("1", "1")],
+    [ops.listWorkflowRunAttemptJobs, (api) => (api as ReleaseApi & { listWorkflowRunAttemptJobs(id: string, attempt: string): Promise<unknown> }).listWorkflowRunAttemptJobs("1", "1")],
     [ops.listBranchPullRequests, (api) => (api as ReleaseApi & { listBranchPullRequests(branch: string): Promise<unknown> }).listBranchPullRequests("backport/b2")],
     [ops.createPullRequest, (api) => (api as ReleaseApi & { createPullRequest(body: unknown): Promise<unknown> }).createPullRequest({ head: "backport/b2" })],
   ];

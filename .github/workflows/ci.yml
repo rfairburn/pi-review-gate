@@ -740,6 +740,22 @@ jobs:
           --test-name-pattern="^#117 user-actor mark-clean keeps the completion wake and folds nothing in$"
           --test-name-pattern="^#117 a suppressed model mark-clean cancels the group\x27s armed watch instead of letting a stale checkpoint fire$"
           dist-test/tests/background-controller-notifications.test.js
+      - name: Salvage worker work through the host Node executor (native)
+        # The shared salvage fixture launches its synthetic .cjs worker through
+        # the host Node executable, so a real worker starts in the retained
+        # worktree on Windows and salvage runs natively: an attached-HEAD
+        # checkpoint failure lands the dirty worker work, one explicit
+        # force-merge materializes text conflicts while landing clean paths,
+        # and a live writer still refuses before any salvage. The titles' em
+        # dashes are matched with a single-character class so the step stays
+        # ASCII; a filter that matched nothing would pass silently.
+        timeout-minutes: 5
+        run: >-
+          node --test
+          --test-name-pattern="^salvage . attached-HEAD checkpoint failure with a retained dirty worktree lands the actual worker work$"
+          --test-name-pattern="^salvage . one explicit force-merge materializes text conflicts and lands clean paths$"
+          --test-name-pattern="^salvage . a live writer still blocks force-merge before any salvage$"
+          dist-test/tests/salvage.test.js
       - name: Session-host launch resolver (native)
         # Native drive/PATHEXT resolution through the session-host launch path.
         timeout-minutes: 8

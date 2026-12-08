@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import test from "node:test";
 import {
   compatibilityFallbackConfigPath,
@@ -29,11 +29,29 @@ import { loadConfig } from "../src/config";
  * platform seam; native Windows execution is not claimed anywhere below.
  */
 
+/**
+ * The expected discovery string for the `platform: "darwin"` seam.
+ *
+ * The seam joins discovered paths with the separators of the platform it is
+ * told to resolve for, so a forced Darwin resolution keeps the fixture's
+ * host-native `homeDir` prefix verbatim and joins the remaining segments with
+ * "/". Host-native fixture paths are therefore only the physical files: the
+ * discovery expectations come from this join, never from the host join, and
+ * never from the production resolver. Off Windows the two joins agree.
+ */
+function darwinJoined(...segments: string[]): string {
+  return posix.join(...segments);
+}
+
 interface ConfigFixture {
   root: string;
   home: string;
   defaultConfigPath: string;
+  /** What the forced Darwin seam reports for the default location. */
+  darwinDefaultConfigPath: string;
   fallbackConfigPath: string;
+  /** What the forced Darwin seam reports for the compatibility fallback. */
+  darwinFallbackConfigPath: string;
   /** The location removed by issue 94: must never be discovered. */
   removedConfigPath: string;
 }
@@ -43,11 +61,17 @@ async function makeConfigFixture(prefix: string): Promise<ConfigFixture> {
   const root = await mkdtemp(join(tmpdir(), `${prefix} space `));
   const home = join(root, "home dir");
   await mkdir(home, { recursive: true });
+  // The segments are written and cleaned up through the host join and are
+  // expected back from discovery through the forced platform's join.
+  const defaultSegments = [".pi", "agent", "review-gate.json"];
+  const fallbackSegments = [".config", "pi-review-gate", "config.json"];
   return {
     root,
     home,
-    defaultConfigPath: join(home, ".pi", "agent", "review-gate.json"),
-    fallbackConfigPath: join(home, ".config", "pi-review-gate", "config.json"),
+    defaultConfigPath: join(home, ...defaultSegments),
+    darwinDefaultConfigPath: darwinJoined(home, ...defaultSegments),
+    fallbackConfigPath: join(home, ...fallbackSegments),
+    darwinFallbackConfigPath: darwinJoined(home, ...fallbackSegments),
     removedConfigPath: join(home, ".config", "pi", "review-gate.json"),
   };
 }
@@ -148,7 +172,7 @@ test("loadConfig discovers the Pi-agent default without an explicit override", a
   try {
     await writeJsonConfig(fixture.defaultConfigPath, { enabled: true });
     const loaded = loadConfig({ PI_CODING_AGENT_DIR: "" }, { homeDir: fixture.home, platform: "darwin" });
-    assert.equal(loaded.path, fixture.defaultConfigPath);
+    assert.equal(loaded.path, fixture.darwinDefaultConfigPath);
     assert.equal(loaded.config.enabled, true);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
@@ -164,7 +188,9 @@ test("loadConfig honors PI_CODING_AGENT_DIR for implicit discovery", async () =>
       { PI_CODING_AGENT_DIR: "~/agent dir" },
       { homeDir: fixture.home, platform: "darwin" },
     );
-    assert.equal(loaded.path, join(agentDir, "review-gate.json"));
+    // The seam joins the expanded override onto the home with "/", so the
+    // expectation joins the same segments the resolver does.
+    assert.equal(loaded.path, darwinJoined(fixture.home, "agent dir", "review-gate.json"));
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -175,7 +201,7 @@ test("loadConfig falls back to the compatibility path only when the default is a
   try {
     await writeJsonConfig(fixture.fallbackConfigPath, { enabled: true });
     const loaded = loadConfig({}, { homeDir: fixture.home, platform: "darwin" });
-    assert.equal(loaded.path, fixture.fallbackConfigPath);
+    assert.equal(loaded.path, fixture.darwinFallbackConfigPath);
     assert.equal(loaded.config.enabled, true);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
@@ -188,7 +214,7 @@ test("loadConfig prefers the Pi-agent default when both candidates exist", async
     await writeJsonConfig(fixture.defaultConfigPath, { enabled: true });
     await writeJsonConfig(fixture.fallbackConfigPath, { enabled: true });
     const loaded = loadConfig({}, { homeDir: fixture.home, platform: "darwin" });
-    assert.equal(loaded.path, fixture.defaultConfigPath);
+    assert.equal(loaded.path, fixture.darwinDefaultConfigPath);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -224,7 +250,7 @@ test("loadConfig treats discovery stat errors other than absence as present", as
     await writeJsonConfig(fixture.fallbackConfigPath, { enabled: true, reviewerTimeoutMs: 123 });
 
     const loaded = loadConfig({}, { homeDir: fixture.home, platform: "darwin" });
-    assert.equal(loaded.path, fixture.defaultConfigPath);
+    assert.equal(loaded.path, fixture.darwinDefaultConfigPath);
     assert.deepEqual(loaded.warnings, ["Configuration could not be read or parsed; using built-in defaults."]);
     assert.equal(loaded.config.reviewerTimeoutMs, 600_000);
   } finally {
@@ -245,7 +271,7 @@ test("the removed ~/.config/pi/review-gate.json location is never discovered", a
 
     // Even alongside the compatibility fallback, the removed location loses.
     await writeJsonConfig(fixture.fallbackConfigPath);
-    assert.equal(loadConfig({}, { homeDir: fixture.home, platform: "darwin" }).path, fixture.fallbackConfigPath);
+    assert.equal(loadConfig({}, { homeDir: fixture.home, platform: "darwin" }).path, fixture.darwinFallbackConfigPath);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -256,7 +282,7 @@ test("an empty PI_REVIEW_GATE_CONFIG override is ignored like Pi treats empty ov
   try {
     await writeJsonConfig(fixture.defaultConfigPath);
     const loaded = loadConfig({ PI_REVIEW_GATE_CONFIG: "" }, { homeDir: fixture.home, platform: "darwin" });
-    assert.equal(loaded.path, fixture.defaultConfigPath);
+    assert.equal(loaded.path, fixture.darwinDefaultConfigPath);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }

@@ -34,7 +34,10 @@ function refOf(cwd: string, ref: string): string | null {
 // Seed main at `base` (two pending fragments), publish the b5 fold of base,
 // then advance remote main with a late fragment. `work` is the trusted job
 // checkout at base with current main fetched read-only, as the workflow does.
-function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2" } = {}) {
+// `legacyRecord` publishes b5 in the earlier provenance shape (b384 and
+// before): schema /2 with the main push CI run recorded in the manifest and a
+// "Main CI" line in the body.
+function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2", legacyRecord = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "release-backport-pr-"));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const remote = join(root, "remote.git");
@@ -73,19 +76,21 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2" } 
   const mergedTree = (main: string, head: string) => git(work, "merge-tree", "--write-tree", "--no-messages", main, head);
 
   const { target, notesSha256 } = fragments.foldRelease({ repoRoot: work, base, n: N });
-  const plan = { schema: "pi-review-gate-release-branch-plan/1", base, target, n: N, branch: "release/b5-17-2",
-    runId: "17", attempt: "2", notesSha256, mainCiRunId: "7", mainCiAttempt: "3" };
+  const plan = { schema: "pi-review-gate-release-branch-plan/2", base, target, n: N, branch: "release/b5-17-2",
+    runId: "17", attempt: "2", notesSha256 };
   const version = "0.1.0-dev.5";
   const { notesBlock } = branchPlan.foldReleaseNotes({ repoRoot: work, target, n: N });
   const changelog = execFileSync("git", ["-C", work, "cat-file", "blob", `${target}:CHANGELOG.md`]);
-  const manifest = { schema: "pi-review-gate-release-provenance/2", package: { name: "pi-review-gate", version },
+  const provenanceSchema = legacyRecord ? "pi-review-gate-release-provenance/2" : "pi-review-gate-release-provenance/3";
+  const releaseRun = { repository: REPO, workflowRef: `${REPO}/.github/workflows/release.yml@refs/heads/main`, id: "17", attempt: publishedAttempt };
+  const manifest = { schema: provenanceSchema, package: { name: "pi-review-gate", version },
     release: { tag: TAG, prerelease: true, number: N }, source: { kind: "release-branch-fold", repository: REPO, sha: target,
       tree: git(work, "rev-parse", `${target}^{tree}`), base: { ref: "refs/heads/main", sha: base }, branch: { ref: `refs/heads/release/b5-17-${publishedAttempt}` },
       changelog: { path: "CHANGELOG.md", sha256: digest(changelog) }, notes: { sha256: notesSha256, renderedSha256: digest(notesBlock) } },
-    runs: { release: { repository: REPO, workflowRef: `${REPO}/.github/workflows/release.yml@refs/heads/main`, id: "17", attempt: publishedAttempt },
-      mainCi: { repository: REPO, workflow: ".github/workflows/ci.yml", event: "push", id: "7", attempt: "3" } } };
-  const eligibility = { mode: "branch", base, target, n: N, tag: TAG, version, notesSha256, branch: `release/b5-17-${publishedAttempt}`,
-    runId: "17", attempt: publishedAttempt, mainCiRunId: "7", mainCiAttempt: "3" };
+    runs: legacyRecord ? { mainCi: { repository: REPO, workflow: ".github/workflows/ci.yml", event: "push", id: "7", attempt: "3" }, release: releaseRun }
+      : { release: releaseRun } };
+  const eligibility = { mode: "branch", provenanceSchema, base, target, n: N, tag: TAG, version, notesSha256, branch: `release/b5-17-${publishedAttempt}`,
+    runId: "17", attempt: publishedAttempt, ...(legacyRecord ? { mainCiRunId: "7", mainCiAttempt: "3" } : {}) };
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
   // The six distinct immutable assets of a signed publication (synthetic
   // bytes in the shape of tests/release-branch-publish.test.ts): the npm
@@ -537,8 +542,8 @@ test("a retry cannot adopt a publication from another attempt of the same run", 
 const RECOVERY = { RELEASE_BRANCH_PLAN: "", BACKPORT_RELEASE_TAG: TAG, GITHUB_EVENT_NAME: "workflow_dispatch",
   GITHUB_RUN_ID: "99", GITHUB_RUN_ATTEMPT: "1" };
 
-function recoveryFixture(t: { after(fn: () => void): void }) {
-  const f = fixture(t, { publishedAttempt: "1" });
+function recoveryFixture(t: { after(fn: () => void): void }, { legacyRecord = false } = {}) {
+  const f = fixture(t, { publishedAttempt: "1", legacyRecord });
   git(f.work, "checkout", "-q", "--detach", f.later);
   const recover = (overrides: Record<string, string | undefined> = {}, remoteUrl?: string) =>
     f.run({ ...RECOVERY, GITHUB_SHA: f.later, ...overrides }, remoteUrl);
@@ -547,8 +552,8 @@ function recoveryFixture(t: { after(fn: () => void): void }) {
 
 // The live state: the exact backport branch at the published fold exists
 // with no pull request in any state.
-function strandedRecovery(t: { after(fn: () => void): void }) {
-  const f = recoveryFixture(t);
+function strandedRecovery(t: { after(fn: () => void): void }, { legacyRecord = false } = {}) {
+  const f = recoveryFixture(t, { legacyRecord });
   git(f.work, "push", "-q", f.remote, `${f.target}:refs/heads/${BRANCH}`);
   return { ...f, stranded: f.remoteRefs() };
 }
@@ -585,6 +590,27 @@ test("a trusted recovery dispatch opens the missing exact backport once from the
   assert.equal(f.state.posts.length, 1, "no duplicate create");
   assert.deepEqual(f.state.pulls.map((pr: any) => pr.number), [42]);
   assert.equal(f.remoteRefs(), f.stranded);
+});
+
+test("recovery still opens the backport of a release published with the earlier main-CI provenance shape, read-only and unchanged", async (t) => {
+  const f = strandedRecovery(t, { legacyRecord: true });
+  const published = JSON.stringify(f.state.release);
+  assert.match(f.state.release!.body, /^- Main CI: workflow run 7 attempt 3$/m, "the published body keeps its original main CI line");
+  assert.equal(JSON.parse(f.assetBytes.get(2)!.toString("utf8")).schema, "pi-review-gate-release-provenance/2");
+  const result = await f.recover({}, join(f.root, "no-push.git"));
+  assert.deepEqual([result.outcome, result.number, result.head], ["created", 42, f.target]);
+  assert.deepEqual(result.recoveredFrom, { runId: "17", attempt: "1" });
+  // Only the original release run is read back; the recorded main CI run is not.
+  assert.deepEqual(f.state.actionsReads, ["/actions/runs/17/attempts/1", "/actions/runs/17/attempts/1/jobs"]);
+  assert.equal(JSON.stringify(f.state.release), published, "the immutable record is never rewritten");
+  assert.equal(f.remoteRefs(), f.stranded);
+});
+
+test("a plan-bound opener accepts only its own current-shape publication", async (t) => {
+  const f = fixture(t, { legacyRecord: true });
+  await assert.rejects(f.run(), /cannot verify immutable published fold provenance/);
+  assert.equal(f.state.posts.length, 0);
+  assert.deepEqual(f.state.actionsReads, []);
 });
 
 test("recovery with neither ref nor pull request creates only the exact branch and one pull request", async (t) => {

@@ -11,7 +11,7 @@ const REPO = "rfairburn/pi-review-gate";
 const BASE = "b".repeat(40);
 const { verifyPublishedFold } = loadReleaseModule<{
   verifyPublishedFold(options: { api: { getTag(ref: string): Promise<unknown>; downloadAsset(id: number): Promise<unknown> };
-    repoRoot: string; release: unknown; target: string; n: number;
+    repoRoot: string; release: unknown; target: string; n: number; expectedRun?: { runId: string; attempt: string; branch: string };
     fragments: { verifyReleaseFold(input: { base: string; target: string; n: number }): { notesSha256: string } } }): Promise<unknown>;
 }>("published-fold.cjs");
 const { deriveReleaseNotes } = loadReleaseModule<{
@@ -21,9 +21,8 @@ const { branchReleaseBody, expectedAssetNames } = loadReleaseModule<{
   branchReleaseBody(eligibility: unknown, manifest: unknown, notesBlock: string): string;
   expectedAssetNames(tarballFilename: string, n: number): string[];
 }>("publish.cjs");
-const { CI_JOBS, exactMainCi, exactReleaseCi, planRelease, reconcile, releaseEligibility } = loadReleaseModule<{
+const { CI_JOBS, exactReleaseCi, planRelease, reconcile, releaseEligibility } = loadReleaseModule<{
   CI_JOBS: string[];
-  exactMainCi(options: { fetchImpl: Fetch; base: string; token: string; waitMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<unknown>;
   exactReleaseCi(options: { env: Env; repoRoot: string; fetchImpl: Fetch }): Promise<unknown>;
   planRelease(options: { env: Env; repoRoot: string; fetchImpl: Fetch; loadFragments?: () => unknown;
     verifyPublication?: (input: { release: unknown; target: string; n: number }) => Promise<{ base: string }> }): Promise<unknown>;
@@ -39,60 +38,9 @@ const { ReleaseError } = loadReleaseModule<ReleaseCommon>("common.cjs");
 type Env = Record<string, string>;
 type Inventory = Array<{ tag_name: string; draft: boolean }>;
 type Fetch = (url: string, init: { redirect: string }) => Promise<{ status: number; json: () => Promise<unknown> }>;
-const exactRun = { id: 17, run_attempt: 2, head_sha: BASE, head_branch: "main", event: "push",
-  status: "completed", conclusion: "success", path: ".github/workflows/ci.yml", head_repository: { full_name: REPO } };
 const exactJobs = CI_JOBS.map((name) => ({ name, head_sha: BASE, status: "completed", conclusion: "success" }));
 
 function response(body: unknown) { return { status: 200, json: async () => body }; }
-
-function mainApi({ runs = [exactRun], jobs = exactJobs, current = exactRun }: {
-  runs?: Array<Partial<typeof exactRun>>; jobs?: typeof exactJobs; current?: typeof exactRun;
-} = {}): Fetch {
-  return async (input, init) => {
-    assert.equal(init.redirect, "error");
-    const url = new URL(input);
-    assert.equal(url.hostname, "api.github.com");
-    const path = url.pathname.replace(`/repos/${REPO}`, "");
-    if (path === "/actions/workflows/ci.yml/runs") {
-      assert.equal(url.searchParams.get("head_sha"), BASE);
-      assert.equal(url.searchParams.get("event"), "push");
-      assert.equal(url.searchParams.get("branch"), "main");
-      assert.equal(url.searchParams.has("status"), false, "never filter out a failed current attempt");
-      return response({ total_count: runs.length, workflow_runs: runs });
-    }
-    if (path === "/actions/runs/17/attempts/2/jobs") return response({ total_count: jobs.length, jobs });
-    if (path === "/actions/runs/17") return response(current);
-    assert.fail(`unexpected ${path}`);
-  };
-}
-
-const check = (fetchImpl: Fetch) => exactMainCi({ fetchImpl, base: BASE, token: "read-only-fixture", waitMs: 0 });
-
-test("preflight verifies one exact main push attempt and all nine real successes", async () => {
-  assert.deepEqual(await check(mainApi()), { mainCiRunId: 17, mainCiAttempt: 2 });
-  await assert.rejects(check(mainApi({ runs: [] })), /bounded wait/);
-  await assert.rejects(check(mainApi({ runs: [exactRun, exactRun] })), /one authoritative/);
-  await assert.rejects(check(mainApi({ runs: [{ ...exactRun, head_sha: "a".repeat(40) }] })), /identity/);
-  await assert.rejects(check(mainApi({ runs: [{ ...exactRun, event: "workflow_dispatch" }] })), /identity/);
-  await assert.rejects(check(mainApi({ runs: [{ ...exactRun, conclusion: "failure" }] })), /concluded failure/);
-  await assert.rejects(check(mainApi({ jobs: exactJobs.slice(1) })), /lacks nine/);
-  await assert.rejects(check(mainApi({ jobs: [...exactJobs.slice(1), exactJobs[1]!] })), /lacks nine/);
-  await assert.rejects(check(mainApi({ jobs: [{ ...exactJobs[0]!, conclusion: "skipped" }, ...exactJobs.slice(1)] })), /lacks nine/);
-  await assert.rejects(check(mainApi({ current: { ...exactRun, run_attempt: 3 } })), /changed during/);
-});
-
-test("preflight waits only for the same SHA, under one elapsed deadline", async () => {
-  let calls = 0;
-  let clock = 0;
-  const sleeps: number[] = [];
-  const fetchImpl: Fetch = async (url, init) => {
-    if (url.includes("/ci.yml/runs?") && calls++ === 0) return mainApi({ runs: [] })(url, init);
-    return mainApi()(url, init);
-  };
-  assert.deepEqual(await exactMainCi({ fetchImpl, base: BASE, token: "fixture", waitMs: 21_000,
-    now: () => clock, sleep: async (ms) => { sleeps.push(ms); clock += ms; } }), { mainCiRunId: 17, mainCiAttempt: 2 });
-  assert.deepEqual(sleeps, [20_000]);
-});
 
 function repo(t: { after(fn: () => void): void }) {
   const root = mkdtempSync(join(tmpdir(), "release-branch-plan-"));
@@ -464,48 +412,160 @@ test("release evidence checks the current attempt and rejects neutral or missing
   await run(jobs);
   await assert.rejects(run(jobs.slice(1)), /does not have nine/);
   await assert.rejects(run([{ ...jobs[0]!, conclusion: "neutral" }, ...jobs.slice(1)]), /does not have nine/);
+  // The folded-target CI of this attempt is the only release CI gate: a
+  // skipped, still-running, or other-commit (stale) leg, or a duplicate leg
+  // standing in for a missing one, never counts.
+  await assert.rejects(run([{ ...jobs[0]!, conclusion: "skipped" }, ...jobs.slice(1)]), /does not have nine/);
+  await assert.rejects(run([{ ...jobs[0]!, status: "in_progress", conclusion: null as unknown as string }, ...jobs.slice(1)]), /does not have nine/);
+  await assert.rejects(run([{ ...jobs[0]!, head_sha: "a".repeat(40) }, ...jobs.slice(1)]), /does not have nine/);
+  await assert.rejects(run([...jobs.slice(1), jobs[1]!]), /does not have nine/);
 });
 
-test("published fold verification binds the remote immutable asset and displayed notes to the exact repository tree", async (t) => {
+const CURRENT_PROVENANCE = "pi-review-gate-release-provenance/3";
+const LEGACY_PROVENANCE = "pi-review-gate-release-provenance/2";
+const RELEASE_WORKFLOW_REF = `${REPO}/.github/workflows/release.yml@refs/heads/main`;
+type MainCi = { id: string; attempt: string };
+interface RecordInput {
+  schema: string; n: number; base: string; target: string; tree: string; changelogSha256: string; notesSha256: string;
+  notesBlock: string; runId: string; attempt: string; mainCi?: MainCi;
+}
+
+// Literal published shapes, written out field by field (never produced by the
+// code under test): the current manifest names only the release run; the
+// legacy manifest b384 and earlier carry also records the main push CI run.
+function literalManifest(input: RecordInput) {
+  const { schema, n, base, target, tree, changelogSha256, notesSha256, notesBlock, runId, attempt, mainCi } = input;
+  const version = `0.1.0-dev.${n}`;
+  const release = { repository: REPO, workflowRef: RELEASE_WORKFLOW_REF, id: runId, attempt };
+  return { schema, package: { name: "pi-review-gate", version }, release: { tag: `b${n}`, prerelease: true, number: n },
+    source: { kind: "release-branch-fold", repository: REPO, sha: target, tree, base: { ref: "refs/heads/main", sha: base },
+      branch: { ref: `refs/heads/release/b${n}-${runId}-${attempt}` }, changelog: { path: "CHANGELOG.md", sha256: changelogSha256 },
+      notes: { sha256: notesSha256, renderedSha256: createHash("sha256").update(notesBlock).digest("hex") } },
+    runs: mainCi ? { mainCi: { repository: REPO, workflow: ".github/workflows/ci.yml", event: "push", id: mainCi.id, attempt: mainCi.attempt }, release }
+      : { release },
+    artifacts: { [`pi-review-gate-${version}.tgz`]: { sha256: "d".repeat(64), size: 7458446 } } };
+}
+
+// The exact body layout; `mainCi` adds the line the earlier producer rendered.
+function literalBody(input: RecordInput, manifest: unknown) {
+  const { n, base, target, notesSha256, notesBlock, runId, attempt, mainCi } = input;
+  const tag = `b${n}`;
+  const version = `0.1.0-dev.${n}`;
+  return [
+    `<!-- pi-review-gate-release ${JSON.stringify({ schema: "pi-review-gate-release-branch-identity/1", repository: REPO, sha: target, base, tag, version, notesSha256 })} -->`,
+    "",
+    `Prerelease \`${tag}\` of \`pi-review-gate@${version}\`.`,
+    "",
+    `- Source: ${REPO}@${target}`,
+    `- Release fold: main ${base} folded on \`release/b${n}-${runId}-${attempt}\` (release number ${n})`,
+    `- Changelog notes digest: ${notesSha256}`,
+    ...(mainCi ? [`- Main CI: workflow run ${mainCi.id} attempt ${mainCi.attempt}`] : []),
+    `- Release workflow: run ${runId} attempt ${attempt}`,
+    "",
+    notesBlock,
+    "",
+    "```json",
+    JSON.stringify(manifest, null, 2),
+    "```",
+    "",
+  ].join("\n");
+}
+
+// One immutable published record served read-only. Every request is recorded;
+// no Actions (CI run) endpoint exists on this fake.
+function servedRecord(input: RecordInput, overrides: { manifest?: unknown; body?: string } = {}) {
+  const manifest = overrides.manifest ?? literalManifest(input);
+  const buffer = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  const version = `0.1.0-dev.${input.n}`;
+  const asset = { name: "provenance.json", id: 2, state: "uploaded", size: buffer.length, digest: `sha256:${createHash("sha256").update(buffer).digest("hex")}` };
+  const assets = expectedAssetNames(`pi-review-gate-${version}.tgz`, input.n).map((name) => name === asset.name ? asset : { ...asset, name });
+  const release = { tag_name: `b${input.n}`, target_commitish: input.target, immutable: true, draft: false, prerelease: true,
+    published_at: "2026-12-07T20:07:00Z", assets, body: overrides.body ?? literalBody(input, manifest) };
+  const requests: string[] = [];
+  const api = { getTag: async (ref: string) => { requests.push(`tag ${ref}`); return { ref, object: { type: "commit", sha: input.target } }; },
+    downloadAsset: async (id: number) => { requests.push(`asset ${id}`); assert.equal(id, 2); return { status: 200, buffer }; } };
+  return { release, api, manifest, requests };
+}
+
+function foldFixture(t: { after(fn: () => void): void }, n: number, content: string) {
   const { root, git, base } = repo(t);
-  const n = 3;
-  const tag = "b3";
-  const version = "0.1.0-dev.3";
-  const text = "# Changelog\n\n## [0.1.0-dev.3]\n\n- Fixture release.\n\n## Previous builds\n\n- Older work.\n";
+  const text = `# Changelog\n\n## [0.1.0-dev.${n}]\n\n${content}\n\n## Previous builds\n\n- Older work.\n`;
   writeFileSync(join(root, "CHANGELOG.md"), text);
   git("add", "CHANGELOG.md");
   git("commit", "-qm", "fold fixture");
   const target = git("rev-parse", "HEAD");
-  const tree = git("rev-parse", "HEAD^{tree}");
-  const digest = (input: string | Buffer) => createHash("sha256").update(input).digest("hex");
-  const notesSha256 = digest("fixture fold");
-  const { notesBlock } = deriveReleaseNotes({ text, n, tag });
-  const manifest = { schema: "pi-review-gate-release-provenance/2", package: { name: "pi-review-gate", version },
-    release: { tag, prerelease: true, number: n }, source: { kind: "release-branch-fold", repository: REPO, sha: target, tree,
-      base: { ref: "refs/heads/main", sha: base }, branch: { ref: "refs/heads/release/b3-9-1" },
-      changelog: { path: "CHANGELOG.md", sha256: digest(text) }, notes: { sha256: notesSha256, renderedSha256: digest(notesBlock) } },
-    runs: { release: { repository: REPO, workflowRef: `${REPO}/.github/workflows/release.yml@refs/heads/main`, id: "9", attempt: "1" },
-      mainCi: { repository: REPO, workflow: ".github/workflows/ci.yml", event: "push", id: "7", attempt: "2" } } };
-  const body = branchReleaseBody({ mode: "branch", base, target, n, tag, version, notesSha256,
-    branch: "release/b3-9-1", runId: "9", attempt: "1", mainCiRunId: "7", mainCiAttempt: "2" }, manifest, notesBlock);
-  const buffer = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-  const asset = { name: "provenance.json", id: 2, state: "uploaded", size: buffer.length, digest: `sha256:${digest(buffer)}` };
-  const assets = expectedAssetNames(`pi-review-gate-${version}.tgz`, n).map((name) => name === asset.name ? asset : { ...asset, name });
-  const release = { tag_name: tag, target_commitish: target, immutable: true, draft: false, prerelease: true,
-    published_at: "2026-01-01T00:00:00Z", assets, body };
-  const api = { getTag: async (ref: string) => ({ ref, object: { type: "commit", sha: target } }), downloadAsset: async (id: number) => {
-    assert.equal(id, 2); return { status: 200, buffer };
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+  const notesSha256 = digest(`fixture fold ${n}`);
+  const fragments = { verifyReleaseFold: (input: { base: string; target: string; n: number }) => {
+    assert.deepEqual(input, { repoRoot: root, base, target, n });
+    return { notesSha256 };
   } };
-  const verify = (record: typeof release) => verifyPublishedFold({ api, repoRoot: root, release: record, target, n,
-    fragments: { verifyReleaseFold: (input) => {
-      assert.deepEqual(input, { repoRoot: root, base, target, n });
-      return { notesSha256 };
-    } } });
-  assert.deepEqual(await verify(release), { base, target, producer: { runId: "9", attempt: "1" } });
-  await assert.rejects(verify({ ...release, draft: true }), /cannot verify immutable/);
-  await assert.rejects(verify({ ...release, assets: [] }), /cannot verify immutable/);
-  await assert.rejects(verify({ ...release, body: body.replace("- Fixture release.", "- Unrelated notes.") }), /cannot verify immutable/);
-  await assert.rejects(verify({ ...release, assets: assets.map((item) => item === asset ? { ...asset, digest: `sha256:${"0".repeat(64)}` } : item) }), /cannot verify immutable/);
+  return { root, base, target, tree: git("rev-parse", "HEAD^{tree}"), text, changelogSha256: digest(text), notesSha256, fragments };
+}
+
+test("published fold verification binds the remote immutable asset and displayed notes to the exact repository tree; new records claim no main CI", async (t) => {
+  const n = 3;
+  const { root, base, target, tree, text, changelogSha256, notesSha256, fragments } = foldFixture(t, n, "- Fixture release.");
+  const { notesBlock } = deriveReleaseNotes({ text, n, tag: "b3" });
+  const input: RecordInput = { schema: CURRENT_PROVENANCE, n, base, target, tree, changelogSha256, notesSha256, notesBlock, runId: "9", attempt: "1" };
+  const served = servedRecord(input);
+  // The shared renderer produces exactly the literal current body: no main CI line.
+  const rendered = branchReleaseBody({ mode: "branch", provenanceSchema: CURRENT_PROVENANCE, base, target, n, tag: "b3", version: "0.1.0-dev.3",
+    notesSha256, branch: "release/b3-9-1", runId: "9", attempt: "1" }, served.manifest, notesBlock);
+  assert.equal(rendered, served.release.body);
+  assert.doesNotMatch(rendered, /Main CI/);
+  const verify = (record: typeof served, expectedRun?: { runId: string; attempt: string; branch: string }) =>
+    verifyPublishedFold({ api: record.api, repoRoot: root, release: record.release, target, n, fragments, expectedRun });
+  assert.deepEqual(await verify(served), { base, target, producer: { runId: "9", attempt: "1" } });
+  assert.deepEqual(await verify(served, { runId: "9", attempt: "1", branch: "release/b3-9-1" }), { base, target, producer: { runId: "9", attempt: "1" } });
+  assert.ok(served.requests.every((request) => !request.includes("actions")), "verification reads no CI run");
+  await assert.rejects(verify(served, { runId: "9", attempt: "2", branch: "release/b3-9-2" }), /cannot verify immutable/);
+  const variant = (release: Partial<typeof served.release>) => ({ ...served, release: { ...served.release, ...release } });
+  await assert.rejects(verify(variant({ draft: true })), /cannot verify immutable/);
+  await assert.rejects(verify(variant({ assets: [] })), /cannot verify immutable/);
+  await assert.rejects(verify(variant({ body: served.release.body.replace("- Fixture release.", "- Unrelated notes.") })), /cannot verify immutable/);
+  await assert.rejects(verify(variant({ assets: served.release.assets.map((item) => item.name === "provenance.json" ? { ...item, digest: `sha256:${"0".repeat(64)}` } : item) })), /cannot verify immutable/);
+  // A current record never carries a main CI claim, in the manifest or the body.
+  const withMainCi = { ...input, mainCi: { id: "7", attempt: "2" } };
+  await assert.rejects(verify(servedRecord(input, { manifest: literalManifest(withMainCi) })), /cannot verify immutable/);
+  await assert.rejects(verify(servedRecord(input, { body: literalBody(withMainCi, literalManifest(input)) })), /cannot verify immutable/);
+  const claimed = literalManifest(withMainCi);
+  await assert.rejects(verify(servedRecord(withMainCi, { manifest: claimed, body: literalBody(input, claimed) })), /cannot verify immutable/);
+  // An unknown schema, or the legacy schema without its recorded main CI run, fails.
+  for (const schema of ["pi-review-gate-release-provenance/1", "pi-review-gate-release-provenance/4", LEGACY_PROVENANCE]) {
+    await assert.rejects(verify(servedRecord({ ...input, schema })), /cannot verify immutable/, schema);
+  }
+});
+
+test("a b384-shaped legacy record keeps verifying read-only with its recorded main CI run and original body", async (t) => {
+  const n = 384;
+  const content = "- Separate nightly and on-demand numbered prereleases from `main` integration.";
+  const { root, base, target, tree, text, changelogSha256, notesSha256, fragments } = foldFixture(t, n, content);
+  const { notesBlock } = deriveReleaseNotes({ text, n, tag: "b384" });
+  const mainCi = { id: "47896134485", attempt: "1" };
+  const input: RecordInput = { schema: LEGACY_PROVENANCE, n, base, target, tree, changelogSha256, notesSha256, notesBlock,
+    runId: "47900981914", attempt: "1", mainCi };
+  const served = servedRecord(input);
+  assert.match(served.release.body, /^- Main CI: workflow run 47896134485 attempt 1$/m);
+  const verify = (record: typeof served, expectedRun?: { runId: string; attempt: string; branch: string }) =>
+    verifyPublishedFold({ api: record.api, repoRoot: root, release: record.release, target, n, fragments, expectedRun });
+  // Preflight's previous-release gate, backport PR CI, and the distinct-run
+  // recovery opener all verify it without a run binding; nothing is rewritten.
+  const before = JSON.stringify(served.release);
+  assert.deepEqual(await verify(served), { base, target, producer: { runId: "47900981914", attempt: "1" } });
+  assert.equal(JSON.stringify(served.release), before);
+  assert.deepEqual(served.requests, ["tag refs/tags/b384", "asset 2"], "read-only: the exact tag and the immutable manifest only");
+  // Only the current producer's own run binds a same-run opener.
+  await assert.rejects(verify(served, { runId: "47900981914", attempt: "1", branch: "release/b384-47900981914-1" }), /cannot verify immutable/);
+  // Its exact old shape is required: the recorded main CI run, its line in the
+  // body, and agreement between the two.
+  const { mainCi: _dropped, ...withoutMainCi } = input;
+  await assert.rejects(verify(servedRecord(input, { manifest: literalManifest({ ...withoutMainCi, schema: LEGACY_PROVENANCE }) })), /cannot verify immutable/);
+  await assert.rejects(verify(servedRecord(input, { body: literalBody(withoutMainCi, served.manifest) })), /cannot verify immutable/);
+  await assert.rejects(verify(servedRecord(input, { body: literalBody({ ...input, mainCi: { id: "47896134486", attempt: "1" } }, served.manifest) })), /cannot verify immutable/);
+  const relabeled = { ...literalManifest(input), schema: CURRENT_PROVENANCE };
+  await assert.rejects(verify(servedRecord(input, { manifest: relabeled })), /cannot verify immutable/);
+  await assert.rejects(verify(servedRecord(input, { body: served.release.body.replace(content, "- Different notes.") })), /cannot verify immutable/);
 });
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -577,15 +637,14 @@ test("an oversized real fold keeps every note in the exact fold and backport and
   // binds the rendered link digest, and the body must be exactly the linked one.
   const tree = git("rev-parse", `${target}^{tree}`);
   const changelogBytes = execFileSync("git", ["-C", root, "cat-file", "blob", `${target}:CHANGELOG.md`]);
-  const eligibility = { mode: "branch", base, target, n, tag, version, notesSha256, branch: "release/b5-9-1",
-    runId: "9", attempt: "1", mainCiRunId: "7", mainCiAttempt: "2" };
+  const eligibility = { mode: "branch", provenanceSchema: CURRENT_PROVENANCE, base, target, n, tag, version, notesSha256, branch: "release/b5-9-1",
+    runId: "9", attempt: "1" };
   const record = (notesBlock: string, bodyFor = (manifest: unknown) => publisher.branchReleaseBody(eligibility, manifest, notesBlock)) => {
-    const manifest = { schema: "pi-review-gate-release-provenance/2", package: { name: "pi-review-gate", version },
+    const manifest = { schema: CURRENT_PROVENANCE, package: { name: "pi-review-gate", version },
       release: { tag, prerelease: true, number: n }, source: { kind: "release-branch-fold", repository: REPO, sha: target, tree,
         base: { ref: "refs/heads/main", sha: base }, branch: { ref: "refs/heads/release/b5-9-1" },
         changelog: { path: "CHANGELOG.md", sha256: digest(changelogBytes) }, notes: { sha256: notesSha256, renderedSha256: digest(notesBlock) } },
-      runs: { release: { repository: REPO, workflowRef: `${REPO}/.github/workflows/release.yml@refs/heads/main`, id: "9", attempt: "1" },
-        mainCi: { repository: REPO, workflow: ".github/workflows/ci.yml", event: "push", id: "7", attempt: "2" } } };
+      runs: { release: { repository: REPO, workflowRef: `${REPO}/.github/workflows/release.yml@refs/heads/main`, id: "9", attempt: "1" } } };
     const buffer = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
     const asset = { name: "provenance.json", id: 2, state: "uploaded", size: buffer.length, digest: `sha256:${digest(buffer)}` };
     const assets = expectedAssetNames(`pi-review-gate-${version}.tgz`, n).map((name) => name === asset.name ? asset : { ...asset, name });
@@ -610,7 +669,7 @@ test("an oversized real fold keeps every note in the exact fold and backport and
   await assert.rejects(record(inline, (manifest) => body(manifest).replace(rendered.notesBlock, inline)), /cannot verify immutable/);
 });
 
-test("only the exact merged backport squash unblocks a scheduled or dispatched run, before the fold, exact-main CI wait, branch, or reservation", async (t) => {
+test("only the exact merged backport squash unblocks a scheduled or dispatched run, before the fold, branch, or reservation; preflight never reads main CI", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "release-branch-order-"));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
@@ -636,7 +695,14 @@ test("only the exact merged backport squash unblocks a scheduled or dispatched r
 
   const record = { tag_name: "b2", target_commitish: b2, draft: false, prerelease: true, immutable: true, published_at: "2026-01-01T00:00:00Z" };
   const inventory = JSON.stringify([{ tag_name: "b2", draft: false }]);
-  const plan = async (base: string, event: string, pulls: unknown[], detail: unknown) => {
+  // Main push CI of the frozen base still runs independently, but preflight
+  // must never query, wait for, or require it: this fake would answer as a
+  // missing, still-running, or failed run, and every Actions request is recorded.
+  type MainCiState = "missing" | "pending" | "failed";
+  const mainCiRuns = (state: MainCiState, base: string) => state === "missing" ? [] : [{ id: 17, run_attempt: 1, head_sha: base, head_branch: "main",
+    event: "push", path: ".github/workflows/ci.yml", head_repository: { full_name: REPO },
+    status: state === "pending" ? "in_progress" : "completed", conclusion: state === "pending" ? null : "failure" }];
+  const plan = async (base: string, event: string, pulls: unknown[], detail: unknown, mainCi: MainCiState = "failed") => {
     const requests: string[] = [];
     const reply = (body: unknown) => ({ status: 200, json: async () => body, text: async () => JSON.stringify(body) });
     const fetchImpl = (async (input: string) => {
@@ -652,10 +718,8 @@ test("only the exact merged backport squash unblocks a scheduled or dispatched r
         return reply(pulls);
       }
       if (path === "/pulls/7") return reply(detail);
-      const run = { ...exactRun, head_sha: base };
-      if (path === "/actions/workflows/ci.yml/runs") return reply({ total_count: 1, workflow_runs: [run] });
-      if (path === "/actions/runs/17/attempts/2/jobs") return reply({ total_count: exactJobs.length, jobs: exactJobs.map((job) => ({ ...job, head_sha: base })) });
-      if (path === "/actions/runs/17") return reply(run);
+      const runs = mainCiRuns(mainCi, base);
+      if (path === "/actions/workflows/ci.yml/runs") return reply({ total_count: runs.length, workflow_runs: runs });
       return assert.fail(`unexpected request ${path}`);
     }) as unknown as Fetch;
     const objects = git("count-objects", "-v");
@@ -673,7 +737,7 @@ test("only the exact merged backport squash unblocks a scheduled or dispatched r
       const { result, requests, objects, refs } = await plan(base, event, pulls, detail);
       await assert.rejects(result, (error: Error) => error.message.startsWith(
         `Blocked before CI: published b2 (${b2}) has no validated changelog backport on frozen main ${base}`) && problem.test(error.message), event);
-      assert.ok(requests.length > 0 && requests.every((path) => !path.startsWith("/actions/")), `${event}: no exact-main CI wait before the backport gate`);
+      assert.ok(requests.length > 0 && requests.every((path) => !path.startsWith("/actions/")), `${event}: no main CI query`);
       assert.equal(git("count-objects", "-v"), objects, `${event}: no fold commit is written`);
       assert.equal(git("for-each-ref"), refs, `${event}: no branch or tag reservation`);
     }
@@ -708,16 +772,20 @@ test("only the exact merged backport squash unblocks a scheduled or dispatched r
   // The exact squash lands: the predecessor is accepted even though the later
   // same-path fragment is present, and that fragment folds normally into b3.
   for (const event of ["schedule", "workflow_dispatch"]) {
-    const { result, requests } = await plan(later, event, [{ number: 7 }], merged(squash));
-    const outcome = await result as { outcome: string; plan: { n: number; base: string; target: string } };
-    assert.equal(outcome.outcome, "build");
-    assert.equal(outcome.plan.n, 3);
-    assert.equal(outcome.plan.base, later);
-    const folded = git("show", `${outcome.plan.target}:CHANGELOG.md`);
-    assert.equal(changelogRules.extractBuildSection(folded, 3).content, "### Changed\n\n- Re-added note.\n\n### Changed\n\n- Second note.");
-    assert.equal(changelogRules.extractBuildSection(folded, 2).content, "### Changed\n\n- First note.");
-    const firstCi = requests.findIndex((path) => path.startsWith("/actions/"));
-    assert.ok(firstCi > requests.lastIndexOf("/pulls/7"), `${event}: the backport gate precedes the exact-main CI wait`);
+    for (const mainCi of ["missing", "pending", "failed"] as MainCiState[]) {
+      const { result, requests } = await plan(later, event, [{ number: 7 }], merged(squash), mainCi);
+      const outcome = await result as { outcome: string; plan: Record<string, unknown> & { n: number; base: string; target: string } };
+      assert.equal(outcome.outcome, "build", `${event}/${mainCi}`);
+      assert.equal(outcome.plan.n, 3);
+      assert.equal(outcome.plan.base, later);
+      // The plan binds only this run attempt and the exact fold: no main CI run.
+      assert.deepEqual(Object.keys(outcome.plan), ["schema", "base", "target", "n", "branch", "runId", "attempt", "notesSha256"]);
+      assert.equal(outcome.plan.schema, "pi-review-gate-release-branch-plan/2");
+      assert.deepEqual(requests.filter((path) => path.startsWith("/actions/")), [], `${event}/${mainCi}: preflight never reads main CI`);
+      const folded = git("show", `${outcome.plan.target}:CHANGELOG.md`);
+      assert.equal(changelogRules.extractBuildSection(folded, 3).content, "### Changed\n\n- Re-added note.\n\n### Changed\n\n- Second note.");
+      assert.equal(changelogRules.extractBuildSection(folded, 2).content, "### Changed\n\n- First note.");
+    }
   }
 });
 
@@ -732,4 +800,33 @@ test("fold notes that cannot render stop preflight and branch creation before an
   git("add", "CHANGELOG.md");
   git("commit", "-qm", "invalid utf-8");
   assert.throws(() => branchPlan.foldReleaseNotes({ repoRoot: root, target: git("rev-parse", "HEAD"), n: 5 }), /not valid UTF-8/);
+});
+
+test("a legacy record re-derives its own published notes form; new records use the current budget", async (t) => {
+  const n = 7;
+  const tag = "b7";
+  // Notes the current (smaller) worst-case body fits inline exactly at the
+  // budget, while the legacy worst case (its main CI line and run) did not.
+  const empty = changelogRules.renderChangesDetails({ tag, n, content: "- " });
+  const overhead = publisher.worstCaseBranchBodyBytes({ n, notesBlock: empty });
+  const legacyOverhead = publisher.worstCaseBranchBodyBytes({ n, notesBlock: empty, provenanceSchema: LEGACY_PROVENANCE });
+  assert.ok(legacyOverhead > overhead, "the legacy worst case also carries a main CI line and run");
+  const content = `- ${"x".repeat(publisher.MAX_BRANCH_RELEASE_BODY_BYTES - overhead)}`;
+  const { root, base, target, tree, text, changelogSha256, notesSha256, fragments } = foldFixture(t, n, content);
+  const current = publisher.renderBranchReleaseNotes({ text, n, tag, target });
+  const legacy = publisher.renderBranchReleaseNotes({ text, n, tag, target, provenanceSchema: LEGACY_PROVENANCE });
+  assert.equal(current.notesForm, "inline");
+  assert.equal(legacy.notesForm, "linked");
+  assert.throws(() => publisher.renderBranchReleaseNotes({ text, n, tag, target, provenanceSchema: "pi-review-gate-release-provenance/4" }), /no known provenance schema/);
+  const verify = (input: RecordInput) => {
+    const served = servedRecord(input);
+    return verifyPublishedFold({ api: served.api, repoRoot: root, release: served.release, target, n, fragments });
+  };
+  const shared = { n, base, target, tree, changelogSha256, notesSha256, runId: "9", attempt: "1" };
+  const legacyInput: RecordInput = { ...shared, schema: LEGACY_PROVENANCE, notesBlock: legacy.notesBlock, mainCi: { id: "7", attempt: "2" } };
+  assert.deepEqual(await verify(legacyInput), { base, target, producer: { runId: "9", attempt: "1" } });
+  await assert.rejects(verify({ ...legacyInput, notesBlock: current.notesBlock }), /cannot verify immutable/);
+  const currentInput: RecordInput = { ...shared, schema: CURRENT_PROVENANCE, notesBlock: current.notesBlock };
+  assert.deepEqual(await verify(currentInput), { base, target, producer: { runId: "9", attempt: "1" } });
+  await assert.rejects(verify({ ...currentInput, notesBlock: legacy.notesBlock }), /cannot verify immutable/);
 });

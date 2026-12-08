@@ -58,7 +58,7 @@ class ReleaseError extends Error {
 // release fragments into one commit on a dedicated `release/b<N>-<run>-<attempt>`
 // branch. That mode is selected only by a complete RELEASE_BRANCH_PLAN (see
 // parseReleaseBranchPlan) and returns a context with `mode: "branch"` that
-// distinguishes the event base (`github.sha`, the tested main commit) from the
+// distinguishes the event base (`github.sha`, the frozen main commit) from the
 // release target (the fold commit). The legacy push context is returned
 // byte-for-byte unchanged and never accepts a plan.
 function assertReleaseEventContext(env) {
@@ -100,14 +100,18 @@ function assertReleaseEventContext(env) {
 // offending fields only; plan values and the raw plan text are never echoed.
 // The release number N is the number the controller folded into the exact
 // changelog; it is NOT a first-parent distance and is never reported as one.
+// The plan names no main push CI run: the release gates on the verification
+// jobs of the exact folded target in this same run attempt. Plan /1 (which
+// carried a main CI run) is not accepted; a plan is only ever consumed by the
+// run attempt, and code, that emitted it.
 // ---------------------------------------------------------------------------
-const RELEASE_BRANCH_PLAN_SCHEMA = "pi-review-gate-release-branch-plan/1";
+const RELEASE_BRANCH_PLAN_SCHEMA = "pi-review-gate-release-branch-plan/2";
 const RELEASE_BRANCH_EVENTS = Object.freeze(["schedule", "workflow_dispatch"]);
 // The only workflow allowed to run the exact release-branch path: the release
 // controller workflow file on main of the scoped repository.
 const RELEASE_BRANCH_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/release.yml@${MAIN_REF}`;
 const RELEASE_BRANCH_PLAN_KEYS = Object.freeze([
-  "schema", "base", "target", "n", "branch", "runId", "attempt", "notesSha256", "mainCiRunId", "mainCiAttempt",
+  "schema", "base", "target", "n", "branch", "runId", "attempt", "notesSha256",
 ]);
 const MAX_RELEASE_BRANCH_PLAN_BYTES = 4096;
 // Same upper bound as the Android versionCode range the six-asset contract uses.
@@ -163,12 +167,8 @@ function parseReleaseBranchPlan(text) {
   if (n === null || n > MAX_RELEASE_NUMBER) problems.push(`n must be an integer in 1..${MAX_RELEASE_NUMBER}`);
   const runId = canonicalPositiveId(plan.runId);
   const attempt = canonicalPositiveId(plan.attempt);
-  const mainCiRunId = canonicalPositiveId(plan.mainCiRunId);
-  const mainCiAttempt = canonicalPositiveId(plan.mainCiAttempt);
   if (runId === null) problems.push("runId must be a positive integer");
   if (attempt === null) problems.push("attempt must be a positive integer");
-  if (mainCiRunId === null) problems.push("mainCiRunId must be a positive integer");
-  if (mainCiAttempt === null) problems.push("mainCiAttempt must be a positive integer");
   if (typeof plan.notesSha256 !== "string" || !HEX64.test(plan.notesSha256)) problems.push("notesSha256 must be a 64-hex SHA-256 digest");
   if (n !== null && n <= MAX_RELEASE_NUMBER && runId !== null && attempt !== null) {
     if (plan.branch !== releaseBranchName(n, runId, attempt)) problems.push("branch must be exactly release/b<n>-<runId>-<attempt>");
@@ -187,8 +187,6 @@ function parseReleaseBranchPlan(text) {
     runId,
     attempt,
     notesSha256: plan.notesSha256,
-    mainCiRunId,
-    mainCiAttempt,
   });
 }
 
@@ -247,8 +245,6 @@ function assertReleaseBranchContext(env, planText) {
     runId: plan.runId,
     attempt: plan.attempt,
     notesSha256: plan.notesSha256,
-    mainCiRunId: plan.mainCiRunId,
-    mainCiAttempt: plan.mainCiAttempt,
   });
 }
 

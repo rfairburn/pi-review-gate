@@ -4,11 +4,9 @@
 // owns tag reservation and publication; this controller never writes either.
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
-const { setTimeout: delay } = require("node:timers/promises");
 const { API_VERSION, BASELINE_SHA, HEX40, REPOSITORY, RELEASE_BRANCH_PLAN_SCHEMA, RELEASE_BRANCH_WORKFLOW_REF, RELEASE_INVENTORY_BOUNDS,
   ReleaseError, assertReleaseEventContext, createApi, git, isHexSha, releaseBranchName } = require("./common.cjs");
 const { assertTargetOnMainFirstParent, firstParentDistance } = require("./numbering.cjs");
-const { MAIN_CI_WORKFLOW_PATH } = require("./packaging.cjs");
 const { readCommitChangelog } = require("./eligibility.cjs");
 const { renderBranchReleaseNotes } = require("./publish.cjs");
 const { verifyPublishedFold } = require("./published-fold.cjs");
@@ -144,7 +142,7 @@ function assertEarlierLegacy({ repoRoot, chain, baseline, release, n, newest }) 
 // parent at or after the release's own parent. That commit's tree must be the
 // exact backport of its parent: what actually landed, not what present-day
 // main looks like, so a later fragment reusing a consumed path neither hides
-// nor fakes a landing. Anything else blocks before the fold or the CI wait.
+// nor fakes a landing. Anything else blocks before the fold, branch, or CI.
 async function assertMergedBackport({ api, repoRoot, base, fragments, tag, target, n, source }) {
   const branch = `backport/b${n}`;
   const blocked = (reason) => new ReleaseError(`Blocked before CI: published ${tag} (${target}) has no validated changelog backport `
@@ -236,49 +234,13 @@ async function readActions({ fetchImpl, token }, path) {
   return response.json();
 }
 
-async function exactMainCi({ fetchImpl, token, base, waitMs = 50 * 60_000, sleep = delay, now = Date.now }) {
-  const read = (path) => readActions({ fetchImpl, token }, path);
-  const query = new URLSearchParams({ event: "push", branch: "main", head_sha: base, per_page: "20" });
-  const deadline = now() + waitMs;
-  for (;;) {
-    const result = await read(`/actions/workflows/ci.yml/runs?${query}`);
-    requireCondition(Array.isArray(result.workflow_runs) && result.total_count === result.workflow_runs.length && result.total_count <= 1,
-      "cannot identify one authoritative exact-main CI run");
-    const run = result.workflow_runs[0];
-    if (run) {
-      const id = number(run.id, "CI run ID");
-      const attempt = number(run.run_attempt, "CI run attempt");
-      requireCondition(run.event === "push" && run.head_branch === "main" && run.head_sha === base
-        && (run.path === MAIN_CI_WORKFLOW_PATH || run.path === `${MAIN_CI_WORKFLOW_PATH}@refs/heads/main`) && run.head_repository?.full_name === REPOSITORY,
-      "main CI run identity does not match the frozen main push");
-      if (run.status === "completed") {
-        requireCondition(run.conclusion === "success", `Exact main CI ${id} attempt ${attempt} concluded ${run.conclusion}; not releasing ${base}`);
-        const jobs = await read(`/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`);
-        requireCondition(jobs.total_count === CI_JOBS.length && Array.isArray(jobs.jobs)
-          && jobs.jobs.length === CI_JOBS.length && new Set(jobs.jobs.map(({ name }) => name)).size === CI_JOBS.length
-          && jobs.jobs.every((job) => CI_JOBS.includes(job.name) && job.head_sha === base
-            && job.status === "completed" && job.conclusion === "success"),
-        `Exact main CI ${id} attempt ${attempt} lacks nine successful verification jobs from that attempt`);
-        const current = await read(`/actions/runs/${id}`);
-        requireCondition(current.id === id && current.head_sha === base && current.run_attempt === attempt
-          && current.status === "completed" && current.conclusion === "success", "exact main CI changed during verification");
-        return { mainCiRunId: id, mainCiAttempt: attempt };
-      }
-    }
-    const remaining = deadline - now();
-    requireCondition(remaining > 0, `no completed exact main CI for ${base} within the bounded wait; dispatch a fresh run after verification`);
-    await sleep(Math.min(20_000, remaining));
-    requireCondition(now() < deadline, `no completed exact main CI for ${base} within the bounded wait; dispatch a fresh run after verification`);
-  }
-}
-
 // Release notes of the exact fold commit, rendered by the publisher's shared
 // release-branch renderer: the full escaped notes inline when the worst-case
 // complete body (maximum provenance included) fits the budget, otherwise a
-// link to the exact-commit CHANGELOG.md section. Runs before the exact-main CI
-// wait and again before branch creation, so notes that cannot publish never
-// create a branch or reach the tag-reserving publisher. The folded changelog
-// itself is never altered, split, or renumbered.
+// link to the exact-commit CHANGELOG.md section. Runs in preflight and again
+// before branch creation, so notes that cannot publish never create a branch
+// or reach the tag-reserving publisher. The folded changelog itself is never
+// altered, split, or renumbered.
 function foldReleaseNotes({ repoRoot, target, n }) {
   const bytes = readCommitChangelog({ repoRoot, target });
   const text = bytes.toString("utf8");
@@ -300,10 +262,13 @@ function releaseEligibility({ env, repoRoot, loadFragments = () => require("./fr
 }
 
 // Reconciliation, including the exact landed-backport gate, runs before the
-// fold, the exact-main CI wait, branch creation, and any number reservation:
-// an open, closed-unmerged, missing, or inexact backport pull request leaves
-// frozen main without the exact merged backport and fails the run fast, on
-// schedule and dispatch alike.
+// fold, branch creation, release CI, and any number reservation: an open,
+// closed-unmerged, missing, or inexact backport pull request leaves frozen
+// main without the exact merged backport and fails the run fast, on schedule
+// and dispatch alike. Preflight never queries, waits for, or requires the
+// main push CI of the frozen base: that CI still runs independently for every
+// main commit, but the only release CI gate is the nine verification jobs of
+// the exact folded target in this run attempt (exactReleaseCi, verify-ci).
 async function planRelease({ env, repoRoot, fetchImpl = globalThis.fetch, loadFragments = () => require("./fragments.cjs"),
   verifyPublication = verifyPublishedFold }) {
   const context = source(env, repoRoot);
@@ -319,10 +284,9 @@ async function planRelease({ env, repoRoot, fetchImpl = globalThis.fetch, loadFr
   const fold = fragments.foldRelease({ repoRoot, base, n });
   if (fold === null) return { outcome: "no-change" };
   const { notesForm } = foldReleaseNotes({ repoRoot, target: fold.target, n });
-  const verification = await exactMainCi({ fetchImpl, token: env.GITHUB_TOKEN, base });
   const { target, notesSha256 } = fold;
   return { outcome: "build", notesForm, plan: { schema: RELEASE_BRANCH_PLAN_SCHEMA, base, target, n, branch: releaseBranchName(n, runId, attempt),
-    runId, attempt, notesSha256, ...verification } };
+    runId, attempt, notesSha256 } };
 }
 
 async function exactReleaseCi({ env, repoRoot, fetchImpl = globalThis.fetch }) {
@@ -383,7 +347,7 @@ async function main(env = process.env, command = process.argv[2], repoRoot = pro
   } else throw new ReleaseError("expected eligibility, preflight, branch, or verify-ci");
 }
 
-module.exports = { CI_JOBS, exactMainCi, exactReleaseCi, foldReleaseNotes, planRelease, reconcile, releaseEligibility, pushBranch };
+module.exports = { CI_JOBS, exactReleaseCi, foldReleaseNotes, planRelease, reconcile, releaseEligibility, pushBranch };
 if (require.main === module) main().catch((error) => {
   console.error(`Release branch ${process.argv[2] === "branch" ? "creation" : "preflight"} failed closed: ${error instanceof ReleaseError ? error.message : "check GitHub connectivity, git and workflow configuration"}`);
   process.exitCode = 1;

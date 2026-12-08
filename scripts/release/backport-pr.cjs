@@ -198,8 +198,7 @@ async function openBackportPullRequest({ env, repoRoot, fetchImpl = globalThis.f
     requireCondition(present, `published ${tag} does not name a fold commit present in this checkout; failing closed`);
   }
   const verified = await verifyPublishedFold({ api, repoRoot, release, target, n, fragments, expectedRun: recovery ? undefined : {
-    runId: context.runId, attempt: context.attempt, branch: context.branch,
-    mainCiRunId: context.mainCiRunId, mainCiAttempt: context.mainCiAttempt } });
+    runId: context.runId, attempt: context.attempt, branch: context.branch } });
   if (recovery) {
     requireCondition(verified.producer.runId !== context.runId,
       `published ${tag} was produced by this run; re-run only its failed opener job instead of a recovery dispatch`);

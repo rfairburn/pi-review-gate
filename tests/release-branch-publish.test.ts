@@ -67,7 +67,7 @@ function makeRepo(options: { foldChangelog?: string; baseOnMain?: boolean } = {}
 
 function plan(repo: Repo, overrides: Record<string, unknown> = {}): string {
   return JSON.stringify({
-    schema: "pi-review-gate-release-branch-plan/1",
+    schema: "pi-review-gate-release-branch-plan/2",
     base: repo.base,
     target: repo.target,
     n: N,
@@ -75,8 +75,6 @@ function plan(repo: Repo, overrides: Record<string, unknown> = {}): string {
     runId: RUN_ID,
     attempt: ATTEMPT,
     notesSha256: NOTES_SHA,
-    mainCiRunId: "4242",
-    mainCiAttempt: "1",
     ...overrides,
   });
 }
@@ -110,7 +108,6 @@ class Mock {
   releases = new Map<number, Release>();
   contents = new Map<number, Buffer>();
   requests: Array<{ method: string; url: string }> = [];
-  ciRun: Record<string, unknown>;
   statusOverride: ((method: string, path: string) => number | undefined) | undefined;
   onRequest: ((method: string, path: string) => void) | undefined;
   // Publication as GitHub reports it for a repository with immutable
@@ -127,11 +124,11 @@ class Mock {
 
   constructor(repo: Repo) {
     this.refs.set(`refs/heads/${BRANCH}`, repo.target);
-    this.ciRun = {
-      id: 4242, run_attempt: 1, head_sha: repo.base, event: "push", head_branch: "main", status: "completed",
-      conclusion: "success", path: ".github/workflows/ci.yml", repository: { full_name: REPO }, head_repository: { full_name: REPO },
-    };
   }
+
+  // The release-branch publisher never reads a CI run: main push CI is not a
+  // release gate, and the folded-target evidence is checked by its own job.
+  actionsReads() { return this.requests.filter((request) => new URL(request.url).pathname.includes("/actions/")); }
 
   writes() { return this.requests.filter((request) => request.method !== "GET"); }
 
@@ -168,9 +165,8 @@ class Mock {
       this.refs.set(ref, sha);
       return respond(201, { ref, object: { sha, type: "commit" } });
     }
-    if ((match = path.match(/^\/actions\/runs\/(\d+)\/attempts\/(\d+)$/))) {
-      return String(this.ciRun.id) === match[1] && String(this.ciRun.run_attempt) === match[2] ? respond(200, this.ciRun) : respond(404, { message: "Not Found" });
-    }
+    // A main CI run would read back as failed if anything asked for it.
+    if (path.startsWith("/actions/")) return respond(200, { id: 4242, run_attempt: 1, status: "completed", conclusion: "failure" });
     if (path === "/releases" && method === "POST") {
       const input = body();
       if ([...this.releases.values()].some((release) => release.tag_name === input.tag_name)) return respond(422, { message: "exists" });
@@ -304,7 +300,7 @@ test("branch plan context derives base and target; the legacy push context is un
   assert.equal(context.workflowRef, WORKFLOW_REF);
   assert.equal(common.assertReleaseEventContext(branchEnv(FAKE_REPO, { GITHUB_EVENT_NAME: "workflow_dispatch" })).event, "workflow_dispatch");
   // Numeric run identities normalize to the same canonical strings.
-  assert.equal(common.assertReleaseEventContext(branchEnv(FAKE_REPO, { RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { runId: 777, attempt: 2, mainCiRunId: 4242, mainCiAttempt: 1 }) })).runId, RUN_ID);
+  assert.equal(common.assertReleaseEventContext(branchEnv(FAKE_REPO, { RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { runId: 777, attempt: 2 }) })).runId, RUN_ID);
   const legacy = { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main", GITHUB_REF_TYPE: "branch", GITHUB_REPOSITORY: REPO, GITHUB_SHA: FAKE_REPO.base };
   assert.deepEqual(common.assertReleaseEventContext(legacy), { target: FAKE_REPO.base, repository: REPO, ref: "refs/heads/main" });
   assert.deepEqual(common.assertReleaseEventContext({ ...legacy, RELEASE_BRANCH_PLAN: "" }), { target: FAKE_REPO.base, repository: REPO, ref: "refs/heads/main" });
@@ -325,16 +321,18 @@ test("branch plan context rejects wrong scope, identity, and malformed plans wit
     [{ GITHUB_RUN_ATTEMPT: "02" }, /GITHUB_RUN_ATTEMPT must be a positive integer/],
     [{ RELEASE_BRANCH_PLAN: "{" }, /not valid JSON/],
     [{ RELEASE_BRANCH_PLAN: "[]" }, /must be a JSON object/],
-    [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { schema: "pi-review-gate-release-branch-plan/2" }) }, /schema must be/],
+    [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { schema: "pi-review-gate-release-branch-plan/3" }) }, /schema must be/],
+    // A plan of the earlier shape, which named a main CI run, is never accepted.
+    [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { schema: "pi-review-gate-release-branch-plan/1", mainCiRunId: "4242", mainCiAttempt: "1" }) }, /schema must be.*unknown field|unknown field.*schema must be/],
+    [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { mainCiRunId: "4242", mainCiAttempt: "1" }) }, /unknown field\(s\) "mainCiRunId", "mainCiAttempt"/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { target: FAKE_REPO.base }) }, /target must differ from base/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { branch: `release/b${N}-${RUN_ID}-1` }) }, /branch must be exactly/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { n: 6 }) }, /branch must be exactly/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { n: 0 }) }, /n must be an integer/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { n: "5.0" }) }, /n must be an integer/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { notesSha256: "D".repeat(64) }) }, /notesSha256 must be/],
-    [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { mainCiAttempt: -1 }) }, /mainCiAttempt must be/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { extra: PLANTED }) }, /unknown field/],
-    [{ RELEASE_BRANCH_PLAN: JSON.stringify({ ...JSON.parse(plan(FAKE_REPO)), mainCiRunId: undefined }) }, /missing field\(s\) mainCiRunId/],
+    [{ RELEASE_BRANCH_PLAN: JSON.stringify({ ...JSON.parse(plan(FAKE_REPO)), notesSha256: undefined }) }, /missing field\(s\) notesSha256/],
     [{ RELEASE_BRANCH_PLAN: plan(FAKE_REPO, { base: PLANTED }) }, /base must be a 40-hex/],
   ];
   for (const [overrides, pattern] of cases) {
@@ -395,7 +393,7 @@ test("Android run identity keeps the event base as sha and binds the fold target
 
 // --- Eligibility -----------------------------------------------------------
 
-withRepo("branch eligibility proves base on fetched origin/main, exact HEAD, fold, remote branch, and main CI read-only", async (repo) => {
+withRepo("branch eligibility proves base on fetched origin/main, exact HEAD, fold, and remote branch read-only, without reading main CI", async (repo) => {
   const github = new Mock(repo);
   const eligibility = await eligibilityModule.resolveReleaseEligibility({ env: branchEnv(repo), fetchImpl: github.fetch, repoRoot: repo.root, verifyFold: verifyFold() });
   assert.equal(eligibility.mode, "branch");
@@ -407,6 +405,9 @@ withRepo("branch eligibility proves base on fetched origin/main, exact HEAD, fol
   assert.equal(eligibility.changelogSha256, common.sha256Buffer(execFileSync("git", ["-C", repo.root, "cat-file", "blob", `${repo.target}:CHANGELOG.md`])));
   assert.equal(eligibility.mainSha, repo.mainTip);
   assert.ok(!("baseline" in eligibility) && !("prNumber" in eligibility));
+  assert.equal(eligibility.provenanceSchema, packaging.BRANCH_PROVENANCE_SCHEMA);
+  assert.ok(!("mainCiRunId" in eligibility) && !("mainCiAttempt" in eligibility), "eligibility claims no main CI run");
+  assert.deepEqual(github.actionsReads(), [], "main push CI is never queried, even when it would read back as failed");
   assert.deepEqual(github.writes(), []);
   assert.match(eligibilityModule.summarizeBranchGITHUBOutput(eligibility), new RegExp(`^n=${N}\ntag=b${N}\nversion=0\\.1\\.0-dev\\.${N}\ntarget=${repo.target}\nbase=${repo.base}\nbranch=release/`));
   await assert.rejects(eligibilityModule.resolveEligibility({ env: branchEnv(repo), fetchImpl: github.fetch, repoRoot: repo.root }), /does not apply to a release branch plan/);
@@ -424,10 +425,6 @@ withRepo("branch eligibility rejects identity mismatches before or without write
   await attempt((github) => github.refs.delete(`refs/heads/${BRANCH}`), /does not exist/);
   await attempt((github) => github.refs.set(`refs/heads/${BRANCH}`, repo.base), /does not point at the plan target/);
   await attempt((github) => { github.statusOverride = (_method, path) => (path.startsWith("/git/ref/heads/") ? 403 : undefined); }, /get branch ref failed: status 403/);
-  for (const [field, value] of [["head_sha", repo.target], ["conclusion", "failure"], ["event", "workflow_dispatch"], ["head_branch", "feature"], ["path", ".github/workflows/release.yml"], ["status", "in_progress"]] as Array<[string, unknown]>) {
-    await attempt((github) => { github.ciRun[field] = value; }, /main CI run 4242 attempt 1 does not prove the plan base/);
-  }
-  await attempt((github) => { github.ciRun.run_attempt = 2; }, /get workflow run attempt failed: status 404/);
   // Default fold loader fails closed while scripts/release/fragments.cjs is absent or lacks the export.
   let loaded: unknown;
   try {
@@ -493,10 +490,14 @@ withRepo("branch publish uploads and verifies all six assets, then publishes dis
     notes: { sha256: NOTES_SHA, renderedSha256: common.sha256Buffer(Buffer.from(expectedNotes)) },
   });
   assert.deepEqual(provenance.release, { tag: `b${N}`, prerelease: true, number: N });
+  assert.equal(provenance.schema, "pi-review-gate-release-provenance/3");
+  // The release run whose same attempt verified the exact fold is the only
+  // run identity; no main CI run is claimed in the provenance or the body.
   assert.deepEqual(provenance.runs, {
-    mainCi: { repository: REPO, workflow: ".github/workflows/ci.yml", event: "push", id: "4242", attempt: "1" },
     release: { repository: REPO, workflowRef: WORKFLOW_REF, id: RUN_ID, attempt: ATTEMPT },
   });
+  assert.doesNotMatch(release.body, /Main CI|ci\.yml/);
+  assert.deepEqual(github.actionsReads(), [], "publication never reads a CI run");
   assert.deepEqual(publish.parseProvenanceFromBody(publish.bodyWithoutNotes(release.body)), provenance);
 
   // A retry of the published fold verifies read-only.

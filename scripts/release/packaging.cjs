@@ -16,10 +16,19 @@ const path = require("node:path");
 const { ReleaseError, git } = require("./common.cjs");
 
 const PROVENANCE_SCHEMA = "pi-review-gate-release-provenance/1";
-// Distinct schema for the exact release-branch path: the source is a folded
-// release commit on a dedicated release branch above a tested main base, so
+// Distinct schemas for the exact release-branch path: the source is a folded
+// release commit on a dedicated release branch above a frozen main base, so
 // it carries no baseline/first-parent distance and no pull request.
-const BRANCH_PROVENANCE_SCHEMA = "pi-review-gate-release-provenance/2";
+//   - /3 (current, the only schema ever emitted): the release workflow run is
+//     the only run identity. The release gates on the nine verification jobs
+//     of the exact folded commit in that same run attempt; it never reads or
+//     claims the main push CI result.
+//   - /2 (verify-only): releases already published by the earlier producer
+//     also record the main push CI run it waited for. They keep their exact
+//     read-only verification, rendered body, and notes-form decision; no new
+//     record is ever written in this shape.
+const BRANCH_PROVENANCE_SCHEMA = "pi-review-gate-release-provenance/3";
+const LEGACY_BRANCH_PROVENANCE_SCHEMA = "pi-review-gate-release-provenance/2";
 const BRANCH_SOURCE_KIND = "release-branch-fold";
 const MAIN_CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
 const SECRET_FILE_NAME_PATTERN = /(^|[/\\.])(\.env|\.env\..*|.*secret.*|.*credential.*|.*\.pem|.*id_rsa.*|.*\.pfx|.*\.p12)$/i;
@@ -430,21 +439,40 @@ function buildProvenance({ repository, target, baseline, n, tag, version, prNumb
 // release.tag, release.prerelease, source.repository, source.sha = the exact
 // released commit, artifacts[tarball]); everything specific to the fold is
 // explicitly tagged: `source.kind`, the root tree of the released commit, the
-// tested main base, the release branch, the exact CHANGELOG.md bytes, the fold
+// frozen main base, the release branch, the exact CHANGELOG.md bytes, the fold
 // verifier's canonical notes digest and the rendered collapsed notes digest
 // (kept separate on purpose: the rendered block follows the established body
-// policy, the canonical digest follows the fold verifier), and the validated
-// main CI and release workflow run identities. N is recorded as the release
-// number only — never as a first-parent distance — and no pull request is
-// claimed.
-function buildBranchProvenance({
+// policy, the canonical digest follows the fold verifier), and the release
+// workflow run identity whose same attempt verified the exact folded commit.
+// N is recorded as the release number only — never as a first-parent
+// distance — and no pull request or main CI run is claimed.
+function buildBranchProvenance(input) {
+  return branchProvenance(BRANCH_PROVENANCE_SCHEMA, { release: releaseRun(input) }, input);
+}
+
+// Verify-only reproduction of the /2 shape published by the earlier producer,
+// field for field and in the same key order, including its main push CI run.
+// Used only to reproduce that schema's worst-case body budget when verifying a
+// release already published with it; never written to a new release.
+function buildLegacyBranchProvenance(input) {
+  const { repository, mainCiRunId, mainCiAttempt } = input;
+  return branchProvenance(LEGACY_BRANCH_PROVENANCE_SCHEMA, {
+    mainCi: { repository, workflow: MAIN_CI_WORKFLOW_PATH, event: "push", id: mainCiRunId, attempt: mainCiAttempt },
+    release: releaseRun(input),
+  }, input);
+}
+
+function releaseRun({ repository, releaseRunId, releaseAttempt, releaseWorkflowRef }) {
+  return { repository, workflowRef: releaseWorkflowRef, id: releaseRunId, attempt: releaseAttempt };
+}
+
+function branchProvenance(schema, runs, {
   repository, target, tree, base, branch, n, tag, version,
   changelogSha256, notesSha256, notesBlockSha256,
-  mainCiRunId, mainCiAttempt, releaseRunId, releaseAttempt, releaseWorkflowRef,
   tarballFilename, tarballSha256, tarballSize,
 }) {
   return {
-    schema: BRANCH_PROVENANCE_SCHEMA,
+    schema,
     package: { name: "pi-review-gate", version },
     release: { tag, prerelease: true, number: n },
     source: {
@@ -457,10 +485,7 @@ function buildBranchProvenance({
       changelog: { path: "CHANGELOG.md", sha256: changelogSha256 },
       notes: { sha256: notesSha256, renderedSha256: notesBlockSha256 },
     },
-    runs: {
-      mainCi: { repository, workflow: MAIN_CI_WORKFLOW_PATH, event: "push", id: mainCiRunId, attempt: mainCiAttempt },
-      release: { repository, workflowRef: releaseWorkflowRef, id: releaseRunId, attempt: releaseAttempt },
-    },
+    runs,
     artifacts: {
       [tarballFilename]: { sha256: tarballSha256, size: tarballSize },
     },
@@ -470,10 +495,12 @@ function buildBranchProvenance({
 module.exports = {
   BRANCH_PROVENANCE_SCHEMA,
   BRANCH_SOURCE_KIND,
+  LEGACY_BRANCH_PROVENANCE_SCHEMA,
   MAIN_CI_WORKFLOW_PATH,
   assertExactPackageInputs,
   PROVENANCE_SCHEMA,
   buildBranchProvenance,
+  buildLegacyBranchProvenance,
   buildProvenance,
   buildSha256Sums,
   deriveLockfile,

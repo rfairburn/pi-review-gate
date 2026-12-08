@@ -428,15 +428,26 @@ test("branch notes budget is 120000 UTF-8 bytes over the worst-case complete bod
   const notesBlock = branchChangelog.renderChangesDetails({ tag: "b7", n: 7, content: "- é note" });
   // The worst case equals the body of the longest possible real identity.
   const id = String(Number.MAX_SAFE_INTEGER);
-  const eligibility = { mode: "branch", n: 7, tag: "b7", version: "0.1.0-dev.7", target: SHA, base: "d".repeat(40), tree: "e".repeat(40),
-    branch: `release/b7-${id}-${id}`, notesSha256: "1".repeat(64), changelogSha256: "2".repeat(64), notesBlockSha256: "3".repeat(64),
-    mainCiRunId: id, mainCiAttempt: id, runId: id, attempt: id };
+  const eligibility = { mode: "branch", provenanceSchema: "pi-review-gate-release-provenance/3", n: 7, tag: "b7", version: "0.1.0-dev.7",
+    target: SHA, base: "d".repeat(40), tree: "e".repeat(40), branch: `release/b7-${id}-${id}`, notesSha256: "1".repeat(64),
+    changelogSha256: "2".repeat(64), notesBlockSha256: "3".repeat(64), runId: id, attempt: id };
   const tarballFilename = branchPublish.tarballFilenameFor("0.1.0-dev.7");
   const provenance = branchPublish.releaseProvenanceFor({ eligibility, tarballFilename, tarballSha256: "4".repeat(64), tarballSize: Number.MAX_SAFE_INTEGER });
   const body = branchPublish.branchReleaseBody(eligibility, provenance, notesBlock);
   assert.equal(branchPublish.worstCaseBranchBodyBytes({ n: 7, notesBlock }), Buffer.byteLength(body, "utf8"));
+  assert.doesNotMatch(body, /Main CI/, "a new body claims no main CI run");
+  // A legacy record is measured with its own shape: its main CI line and run.
+  const legacy = { ...eligibility, provenanceSchema: "pi-review-gate-release-provenance/2", mainCiRunId: id, mainCiAttempt: id };
+  const legacyBody = branchPublish.branchReleaseBody(legacy, branchPublish.releaseProvenanceFor({ eligibility: legacy, tarballFilename,
+    tarballSha256: "4".repeat(64), tarballSize: Number.MAX_SAFE_INTEGER }), notesBlock);
+  assert.match(legacyBody, new RegExp(`^- Main CI: workflow run ${id} attempt ${id}$`, "m"));
+  assert.equal(branchPublish.worstCaseBranchBodyBytes({ n: 7, notesBlock, provenanceSchema: legacy.provenanceSchema }), Buffer.byteLength(legacyBody, "utf8"));
+  assert.ok(Buffer.byteLength(legacyBody, "utf8") > Buffer.byteLength(body, "utf8"));
+  // Every branch record names a known schema; a legacy one needs its recorded run.
+  assert.throws(() => branchPublish.branchReleaseBody({ ...eligibility, provenanceSchema: undefined }, undefined, notesBlock), /no known provenance schema/);
+  assert.throws(() => branchPublish.branchReleaseBody({ ...legacy, mainCiRunId: undefined }, undefined, notesBlock), /recorded main CI run identity/);
   // Shorter real identities only shrink the body.
-  const small = { ...eligibility, branch: "release/b7-1-1", mainCiRunId: "1", mainCiAttempt: "1", runId: "1", attempt: "1" };
+  const small = { ...eligibility, branch: "release/b7-1-1", runId: "1", attempt: "1" };
   const smallBody = branchPublish.branchReleaseBody(small, branchPublish.releaseProvenanceFor({ eligibility: small, tarballFilename, tarballSha256: "4".repeat(64), tarballSize: 1 }), notesBlock);
   assert.ok(Buffer.byteLength(smallBody, "utf8") < Buffer.byteLength(body, "utf8"));
   // A complete body over budget never renders.

@@ -116,8 +116,8 @@ to per-merge publication.
 
 ## Preflight
 
-The read-only preflight job (`contents: read`, `actions: read`) runs on the
-exact event commit of `main` with full history and fails closed before
+The read-only preflight job (`contents: read`, `pull-requests: read`) runs on
+the exact event commit of `main` with full history and fails closed before
 anything is created. In order, it:
 
 1. Confirms the context: this repository, `refs/heads/main`, a `schedule` or
@@ -148,16 +148,19 @@ anything is created. In order, it:
    identify the blocked backport.
 4. Folds pending fragments deterministically (see
    [Release branch and verification](#release-branch-and-verification)).
-5. Waits, for a bounded time, for the one `main` push CI run of the exact
-   frozen SHA. That run must have succeeded with all nine verification jobs
-   from its latest attempt, and it must be unchanged when re-read. Without a
-   completed CI run inside the wait, the run fails and a fresh dispatch is
-   needed.
 
-Only then does preflight emit a plan binding the frozen base, the folded
-target, `N`, the branch name, the run ID and attempt, the digest of the folded
-notes, and the verified `main` CI run. Preflight never creates a tag; the
-publisher alone reserves `b<N>` by creating it.
+Preflight then emits a plan binding the frozen base, the folded target, `N`,
+the branch name, the run ID and attempt, and the digest of the folded notes.
+Preflight never creates a tag; the publisher alone reserves `b<N>` by creating
+it.
+
+Preflight never queries, waits for, or requires the `main` push CI run of the
+frozen commit, and has no Actions permission. That CI still runs
+independently for every `main` commit, including merged backports, but a
+missing, pending, or failed result for the frozen commit neither delays nor
+blocks a release. The only CI gate for a release is the nine verification jobs
+of the exact folded release commit in the same release run attempt (see
+[Release branch and verification](#release-branch-and-verification)).
 
 ## Release branch and verification
 
@@ -179,15 +182,17 @@ publisher alone reserves `b<N>` by creating it.
   verification jobs of the **current** release run attempt completed
   successfully for the exact folded commit. The Android build, signing, and
   publication run only after that gate passes, so results from another attempt
-  or a skipped job never count.
+  or a skipped job never count. This is the release's only CI gate: no `main`
+  CI result is read, required, or recorded.
 - **Least privilege:** jobs get only the `GITHUB_TOKEN` scopes they need:
   an isolated inventory job needs Contents write to see draft releases, even
   though it only makes bounded GET requests and runs no checked-out code. It
   runs only after the read-only eligibility stage reports pending fragments.
   The inventory passes only public tags and the highest numbered draft; it
   does not pass other unpublished names into logs. A numbered draft reserves
-  its number even if it has no Git tag. Preflight reads contents and Actions
-  and rejects missing or stale inventory. The branch and publisher jobs can
+  its number even if it has no Git tag. Preflight reads contents and pull
+  requests (for the previous release's backport), has no Actions grant, and
+  rejects missing or stale inventory. The branch and publisher jobs can
   write contents; only the post-publication backport job also gets
   `pull-requests: write`. The PR CI token stays read-only.
   There is no custom PAT, GitHub App, or `workflow_run` privilege chain.
@@ -247,6 +252,19 @@ verifies all three Android assets and the actual APK signature without
 rebuilding or re-signing them, and checks that the body still carries exactly
 the notes derived from the exact source changelog. Any mismatch fails closed;
 nothing is replaced or clobbered.
+
+**Provenance records.** A release-branch `provenance.json` (schema
+`pi-review-gate-release-provenance/3`) and its release body name the release
+workflow run and attempt whose own verification gate covered the exact folded
+commit. They do not name or claim a `main` CI run. Releases published earlier
+by the release-branch producer, such as `b384`, carry schema
+`pi-review-gate-release-provenance/2`: it also records the `main` push CI run
+that producer waited for, and the body shows it on a `Main CI` line. Those
+immutable records are never rewritten. Preflight's previous-release gate,
+backport PR CI, and the backport recovery dispatch verify them exactly as
+published, including the original body and the notes form chosen by that
+schema's own body budget. Each record is checked in full against the schema it
+names, and any other schema fails closed.
 
 ## Android build and isolated signing
 
@@ -459,19 +477,20 @@ and approve the resulting exact head before squash-merging. This does not
 rerun the publisher or change branch protections.
 
 Until the exact backport is on `main`, the next scheduled or manual release
-fails in preflight, before waiting for exact `main` CI, creating a release
-branch, or reserving a number. An open, missing, or closed-unmerged backport
+fails in preflight, before folding, creating a release branch, running release
+CI, or reserving a number. An open, missing, or closed-unmerged backport
 doesn't satisfy the gate. Ordinary merges and their CI continue.
 
 ## Costs and limits
 
 - A run with no pending fragments stops after the read-only eligibility
-  stage. A releasing run adds a bounded wait for the exact `main`
-  CI run, the branch job, a full nine-job verification of the folded commit,
-  the isolated Android build and protected signing, publication, and the backport PR job,
-  all on standard public runners.
+  stage. A releasing run adds the branch job, a full nine-job verification of
+  the folded commit, the isolated Android build and protected signing,
+  publication, and the backport PR job, all on standard public runners. It
+  does not wait for `main` CI.
 - `main` push CI still runs the full verification for every exact SHA in its
-  own per-SHA concurrency group and never publishes.
+  own per-SHA concurrency group and never publishes. Release runs neither read
+  nor wait for its result.
 - **Token limitation (#847):** the `GITHUB_TOKEN` cannot obtain the `workflows`
   permission. Per the
   [GitHub REST releases API](https://docs.github.com/en/rest/releases/releases),

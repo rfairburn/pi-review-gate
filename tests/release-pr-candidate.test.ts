@@ -59,6 +59,7 @@ const branchPublisher = loadReleaseModule<{
   expectedAssetNames(tarball: string, n: number): string[];
 }>("publish.cjs");
 const branchPackaging = loadReleaseModule<{
+  BRANCH_PROVENANCE_SCHEMA: string;
   buildBranchProvenance(input: Record<string, unknown>): unknown;
 }>("packaging.cjs");
 
@@ -327,8 +328,8 @@ function publishedRelease(root: string, release: string) {
   const bytes = blobAt(root, release, "CHANGELOG.md");
   const { notesBlock } = changelog.deriveReleaseNotes({ text: bytes.toString("utf8"), n, tag });
   const tarballFilename = `pi-review-gate-${version}.tgz`;
-  const eligibility = { mode: "branch", base: foldBase, target: release, n, tag, version, branch: "release/b5-41-1", notesSha256,
-    runId: "41", attempt: "1", mainCiRunId: "40", mainCiAttempt: "2" };
+  const eligibility = { mode: "branch", provenanceSchema: branchPackaging.BRANCH_PROVENANCE_SCHEMA, base: foldBase, target: release, n, tag, version,
+    branch: "release/b5-41-1", notesSha256, runId: "41", attempt: "1" };
   const manifest = branchPackaging.buildBranchProvenance({ ...eligibility, repository: REPO,
     tree: treeOf(root, release), changelogSha256: sha256(bytes), notesBlockSha256: sha256(Buffer.from(notesBlock)),
     releaseRunId: eligibility.runId, releaseAttempt: eligibility.attempt,

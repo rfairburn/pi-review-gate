@@ -308,9 +308,11 @@ jobs:
         # The opt-in review lane and private tool-evidence route for hosted
         # Claude Code and Codex rows. This exercises Windows named pipes, ACLs,
         # checkpoints and loopback relay fixtures, not live provider accounts.
+        # The same whole suites, in the same order; up to four files overlap,
+        # each in its own Node process. Cases within a file still run in order.
         timeout-minutes: 10
         run: >-
-          node --test --test-concurrency=1
+          node --test --test-concurrency=4
           dist-test/tests/session-host-native-review-hook.test.js
           dist-test/tests/session-host-native-review-hook-launch-prep.test.js
           dist-test/tests/session-host-native-review-coordinator.test.js

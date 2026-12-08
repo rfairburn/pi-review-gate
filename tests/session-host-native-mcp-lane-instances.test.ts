@@ -3227,6 +3227,9 @@ test("construction refuses catalogs that fit the transport separately but not to
   }, {
     ...CLEARABLE,
     laneOwner: { registrar: fitRegistrar, serverName: SERVER_NAME, delegate, preProofTools: fitting("Baseline"), deliveryTools: fitting("Delivery") },
+    // Native Windows Claude carries its delivery receipt only on the managed route, so
+    // this fitting combination is proved the way the neighboring Windows fixtures prove.
+    ...(process.platform === "win32" ? { windowsManagedRoute: UUID_B } : {}),
   });
 });
 

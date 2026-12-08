@@ -8,8 +8,9 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { win32 } from "node:path";
 import {
   POWERSHELL_ARGS,
+  backgroundCommandVariableName,
+  commandStatusLines,
   msixWorkloadScript,
-  msixWorkloadVariableName,
   wrapWithMsixPowerShellLauncher,
   wrapWithParentWatchdog,
   wrapWithPowerShellWatchdog,
@@ -495,14 +496,18 @@ export interface SpawnedBackgroundJob {
  * The single production spawn point for background jobs — ShellStart and the
  * tests both go through here, so what is tested is what runs.
  *
- * Windows, ordinary route (unchanged): spawn the selected PowerShell directly
- * with Pi's exact argument list plus the watchdog-wrapped command as one
- * -Command string (Node passes it verbatim; no cmd.exe layer). No `detached` —
- * Windows has no POSIX process group; instead the wrapper hands the whole tree
- * to a job object owned by a per-job watchdog that outlives the shell root
- * (see wrapWithPowerShellWatchdog and ownership.ts); the per-job stop file is
- * the stop request, and the watchdog terminates the job object on its next
- * poll.
+ * Windows, ordinary route: spawn the selected PowerShell directly with Pi's
+ * exact argument list plus the watchdog wrapper as one -Command string (Node
+ * passes it verbatim; no cmd.exe layer). The wrapper text carries NO command
+ * text: the command script travels in the per-job environment variable the
+ * wrapper reads and removes, and becomes a script block only after the
+ * ownership handshake — so a command PowerShell cannot parse is an ordinary
+ * failed job (exit 1, parser diagnostic in ShellLog) rather than a wrapper
+ * that never parsed at all. No `detached` — Windows has no POSIX process
+ * group; instead the wrapper hands the whole tree to a job object owned by a
+ * per-job watchdog that outlives the shell root (see
+ * wrapWithPowerShellWatchdog and ownership.ts); the per-job stop file is the
+ * stop request, and the watchdog terminates the job object on its next poll.
  *
  * Windows, Store/MSIX route: the same executable runs the MSIX launcher
  * instead (wrapWithMsixPowerShellLauncher). The command text travels in a
@@ -525,16 +530,19 @@ export function spawnBackgroundJob(
     // Ownership identity created BEFORE the shell starts: the wrapper fails
     // closed without it, and the record/stop paths must already be agreed.
     const ownership = createBackgroundJobOwnership();
+    // The command script travels as DATA in a per-job variable named from the
+    // ownership token on BOTH Windows routes, so no user text is ever part of
+    // a script that PowerShell parses as a whole.
+    const commandVariable = backgroundCommandVariableName(ownership.token);
     if (chosen.route === "msix") {
-      const workloadVariable = msixWorkloadVariableName(ownership.token);
       return {
         proc: spawn(
           chosen.executable,
-          [...POWERSHELL_ARGS, wrapWithMsixPowerShellLauncher(parentPid, pollSeconds, { ...ownership, workloadVariable })],
+          [...POWERSHELL_ARGS, wrapWithMsixPowerShellLauncher(parentPid, pollSeconds, { ...ownership, commandVariable })],
           {
             stdio: ["pipe", "pipe", "pipe"],
             windowsHide: true,
-            env: { ...process.env, [workloadVariable]: msixWorkloadScript(command) },
+            env: { ...process.env, [commandVariable]: msixWorkloadScript(command) },
           },
         ),
         ownership,
@@ -544,11 +552,15 @@ export function spawnBackgroundJob(
     return {
       proc: spawn(
         chosen.executable,
-        [...POWERSHELL_ARGS, wrapWithPowerShellWatchdog(command, parentPid, pollSeconds, ownership)],
+        [...POWERSHELL_ARGS, wrapWithPowerShellWatchdog(parentPid, pollSeconds, { ...ownership, commandVariable })],
         {
           stdio: ["pipe", "pipe", "pipe"],
           // No console window for background jobs.
           windowsHide: true,
+          // The same data transport as the Store route, carrying exactly the
+          // shared command/status text: the wrapper reads it, removes it from
+          // its environment, and parses it only after ownership is proven.
+          env: { ...process.env, [commandVariable]: commandStatusLines(command).join("\n") },
         },
       ),
       ownership,

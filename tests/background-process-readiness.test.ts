@@ -236,3 +236,198 @@ test("structured ShellStart details carry the ownership marker into tracking", (
     ownershipMarker: "C:\\Users\\ci\\AppData\\Local\\Temp\\pi-review-bg-abc123.job",
   });
 });
+
+/*
+ * #596 part 2: the per-snapshot `ownership: "unverifiable"` observation. These
+ * are Windows-gated because the flag is computed only on the win32 ownership
+ * routes. `running` membership itself must not change anywhere: an
+ * unverifiable job keeps blocking readiness exactly as before, a positively
+ * running job and a verified terminal record behave exactly as before, and the
+ * stored tracker is never mutated (there is one representation of each job).
+ */
+
+function structuredStart(details: Record<string, unknown>): unknown {
+  return { content: [{ type: "text", text: "Started output wording may change freely." }], details };
+}
+
+test("missing Windows ownership evidence after root exit flags the still-blocking entry", { skip: process.platform !== "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-review-owner-snap-missing-"));
+  try {
+    const marker = join(dir, "missing.job");
+    const dead = await deadPid();
+    const readiness = new BackgroundProcessReadiness();
+    const tracked = readiness.observeToolResult("ShellStart", structuredStart({
+      kind: "pi-review-bg-shell",
+      event: "started",
+      id: "jobU",
+      label: "unverifiable job",
+      pid: dead,
+      processGroupId: dead,
+      ownershipMarker: marker,
+    }));
+    assert.ok(tracked, "the structured result is tracked");
+    assert.equal("ownership" in tracked, false, "the observation is never persisted on the tracker");
+
+    const first = readiness.snapshot();
+    assert.equal(first.running.length, 1, "missing evidence after root exit keeps blocking readiness");
+    assert.equal(first.running[0]?.id, "jobU");
+    assert.equal(first.running[0]?.ownership, "unverifiable");
+
+    // A malformed record is the same absent evidence.
+    writeFileSync(marker, "not a record\n");
+    const malformed = readiness.snapshot();
+    assert.equal(malformed.running.length, 1);
+    assert.equal(malformed.running[0]?.ownership, "unverifiable");
+
+    // Fresh objects per snapshot: consumers cannot mutate readiness through one,
+    // and the stored tracker stays exactly as it was observed.
+    const second = readiness.snapshot();
+    assert.notEqual(first.running[0], second.running[0], "each snapshot hands out a fresh entry");
+    assert.equal(second.running[0]?.ownership, "unverifiable");
+    assert.equal("ownership" in tracked, false);
+    assert.equal(tracked.ownership, undefined);
+    assert.equal(readiness.snapshot().running.length, 1, "the flag never clears the job by itself");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("positively running Windows jobs carry no unverifiable flag", { skip: process.platform !== "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-review-owner-snap-running-"));
+  try {
+    const marker = join(dir, "running.job");
+    const dead = await deadPid();
+    const readiness = new BackgroundProcessReadiness();
+    writeFileSync(marker, `${process.pid} running\n`);
+    readiness.observeToolResult("ShellStart", structuredStart({
+      kind: "pi-review-bg-shell",
+      event: "started",
+      id: "jobHeld",
+      label: "live watchdog",
+      pid: dead,
+      processGroupId: dead,
+      ownershipMarker: marker,
+    }));
+    const held = readiness.snapshot();
+    assert.equal(held.running.length, 1, "a live watchdog keeps its job accounted for");
+    assert.equal(held.running[0]?.ownership, undefined, "positive evidence is not an unverifiable blocker");
+
+    // The startup window: a live root with no record yet is positively running.
+    const liveRoot = new BackgroundProcessReadiness();
+    liveRoot.observeToolResult("ShellStart", structuredStart({
+      kind: "pi-review-bg-shell",
+      event: "started",
+      id: "jobLive",
+      label: "live root",
+      pid: process.pid,
+      processGroupId: process.pid,
+      ownershipMarker: join(dir, "never-written.job"),
+    }));
+    const running = liveRoot.snapshot();
+    assert.equal(running.running.length, 1);
+    assert.equal(running.running[0]?.ownership, undefined, "a live root is not an unverifiable blocker");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a verified terminal Windows record clears the entry with or without the flag", { skip: process.platform !== "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-review-owner-snap-clear-"));
+  try {
+    const dead = await deadPid();
+    // A fresh marker and a fresh tracked blocker per terminal state, so each
+    // state's clearance is observed on its own job rather than on one the
+    // previous iteration already removed.
+    for (const state of ["released", "terminated", "failed"] as const) {
+      const marker = join(dir, `terminal-${state}.job`);
+      const readiness = new BackgroundProcessReadiness();
+      readiness.observeToolResult("ShellStart", structuredStart({
+        kind: "pi-review-bg-shell",
+        event: "started",
+        id: `jobDone-${state}`,
+        label: "terminal",
+        pid: dead,
+        processGroupId: dead,
+        ownershipMarker: marker,
+      }));
+      const blocked = readiness.snapshot();
+      assert.equal(blocked.running.length, 1, `${state}: the job blocks before its record exists`);
+      assert.equal(blocked.running[0]?.ownership, "unverifiable", `${state}: missing evidence is flagged first`);
+      writeFileSync(marker, `0 ${state}\n`);
+      const cleared = readiness.snapshot();
+      assert.equal(cleared.running.length, 0, `terminal state ${state} verifies the job clear exactly as before`);
+      assert.ok(cleared.revision > blocked.revision, `${state}: clearing advances the revision`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the Store/MSIX route flags only a dead launcher with unverifiable evidence", { skip: process.platform !== "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-review-owner-snap-msix-"));
+  try {
+    const dead = await deadPid();
+    const observe = (marker: string) => {
+      const readiness = new BackgroundProcessReadiness();
+      readiness.observeToolResult("ShellStart", structuredStart({
+        kind: "pi-review-bg-shell",
+        event: "started",
+        id: "jobStore",
+        label: "store job",
+        pid: dead,
+        ownershipMarker: marker,
+        ownershipRoute: "msix",
+      }));
+      return readiness;
+    };
+
+    const missing = join(dir, "missing-msix.job");
+    const blocked = observe(missing).snapshot();
+    assert.equal(blocked.running.length, 1, "a Store job with no record stays blocked");
+    assert.equal(blocked.running[0]?.ownership, "unverifiable");
+
+    const held = join(dir, "held-msix.job");
+    writeFileSync(held, `${process.pid} running msix\n`);
+    const heldSnapshot = observe(held).snapshot();
+    assert.equal(heldSnapshot.running.length, 1);
+    assert.equal(heldSnapshot.running[0]?.ownership, undefined, "a live watchdog is positive evidence");
+
+    // A possibly reused live launcher pid only suppresses the flag; the job
+    // stays blocked exactly as it was.
+    const suppressed = new BackgroundProcessReadiness();
+    suppressed.observeToolResult("ShellStart", structuredStart({
+      kind: "pi-review-bg-shell",
+      event: "started",
+      id: "jobReuse",
+      label: "reused launcher",
+      pid: process.pid,
+      ownershipMarker: join(dir, "never-written-msix.job"),
+      ownershipRoute: "msix",
+    }));
+    const suppressedSnapshot = suppressed.snapshot();
+    assert.equal(suppressedSnapshot.running.length, 1, "a live launcher pid never clears the job");
+    assert.equal(suppressedSnapshot.running[0]?.ownership, undefined);
+
+    const terminal = join(dir, "terminal-msix.job");
+    writeFileSync(terminal, "4242 released msix\n");
+    assert.equal(observe(terminal).snapshot().running.length, 0, "an explicit terminal Store record clears");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("POSIX readiness entries never carry the Windows ownership observation", { skip: process.platform === "win32" }, async () => {
+  const live = spawn(process.execPath, ["-e", "setTimeout(()=>{},150)"], { detached: true, stdio: "ignore" });
+  const pid = live.pid;
+  assert.ok(pid);
+  try {
+    const readiness = new BackgroundProcessReadiness();
+    readiness.observeToolResult("ShellStart", `Started "posix" as job1 (pid ${pid}).`);
+    const snapshot = readiness.snapshot();
+    assert.equal(snapshot.running.length, 1);
+    assert.equal(snapshot.running[0]?.ownership, undefined);
+    assert.equal("ownership" in (snapshot.running[0] ?? {}), false);
+  } finally {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* already exited */ }
+  }
+});

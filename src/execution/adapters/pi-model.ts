@@ -19,6 +19,7 @@ import { PiJsonlActivityExtractor } from "../progress";
 import { ExecutorLifecycleError, type ExecutorAdapter, type ExecutorInteractionAcknowledgement, type ExecutorRequest, type ExecutorTurn } from "../types";
 import type { ThinkingLevel } from "../../config";
 import { BackgroundProcessReadiness } from "../../background-process-readiness";
+import type { TrackedBackgroundProcess } from "../../background-process-readiness";
 import { assertNoPiToolPolicyArgs } from "../../pi-tool-policy";
 import { verifyWindowsProcessLineage } from "../windows-process-lineage";
 import {
@@ -68,6 +69,15 @@ export interface PiExecutorOptions {
    * delegated Pi launches always carry it (including an explicit Off pin).
    */
   toolProtection?: ToolProtectionLaunchPin;
+  /**
+   * #596 part 2: TEST/EMBEDDING override for the blocked-settlement attention
+   * grace only — how long a background blocker must stay continuously
+   * unverifiable before one actionable notice is surfaced to the orchestrator.
+   * It shortens (or lengthens) the notice delay and nothing else: it never
+   * changes what the notice claims, what it wakes, or the fact that run()
+   * keeps waiting. Absent uses the production default.
+   */
+  backgroundAttentionGraceMs?: number;
 }
 
 // Successful settlement leaves a live browser. Terminal cleanup gets its
@@ -75,6 +85,17 @@ export interface PiExecutorOptions {
 const PI_EXECUTOR_TERMINAL_SHUTDOWN_MS = 15_000;
 const PI_EXECUTOR_TERMINAL_CLEANUP_MS = 2_000 + PROCESS_TREE_CLEANUP_GRACE_MS;
 const PI_RPC_ROOT_EXIT_DRAIN_MS = 100;
+
+// #596 part 2: how long a background blocker must stay continuously
+// unverifiable before the orchestrator is told once, and the bounds of the
+// notice text itself. The decision is made on the readiness samples the loop
+// already takes, so there is no probe interval or probe deadline here.
+const BACKGROUND_SETTLEMENT_ATTENTION_GRACE_MS = 15_000;
+const BACKGROUND_ATTENTION_MAX_JOBS = 8;
+const BACKGROUND_ATTENTION_MIN_ENTRY = 8;
+const BACKGROUND_ATTENTION_MAX_ID = 60;
+const BACKGROUND_ATTENTION_MAX_LABEL = 80;
+const BACKGROUND_ATTENTION_MAX_CHARS = 1_200;
 
 export class PiExecutorAdapter implements ExecutorAdapter {
   readonly kind = "pi-model";
@@ -289,6 +310,14 @@ export class PiExecutorAdapter implements ExecutorAdapter {
       }
       await acknowledgement;
     };
+    // #596 part 2: a Windows ShellStart job whose shell root exited WITHOUT a
+    // readable job-object ownership record stays in `running` forever by
+    // design (fail closed), so the run can never complete and the only signal
+    // was passive onUpdate text the orchestrator never sees in quiet mode.
+    // Keep waiting exactly as before — no failure, retry, kill, ShellStop,
+    // teardown, or landing — and surface one actionable notice per blocked
+    // blocker set instead. The decision itself lives with the turn loop below,
+    // where the readiness samples it is made from are taken.
     const timer = setInterval(() => {
       if (startupReady && backgroundReadiness.snapshot().running.length > 0 && !rootExitObserved
         && !aborted && !request.signal?.aborted
@@ -450,6 +479,15 @@ export class PiExecutorAdapter implements ExecutorAdapter {
       lastSettlementAcknowledged = false;
       await waitForAuthenticatedSettlement(settledGeneration);
       authenticatedSettlementGeneration = rpc.settledGeneration;
+      // #596 part 2: blocked-settlement attention state. The decision is made
+      // synchronously on every readiness sample by the poll loop below: no
+      // executor-state probe, no extra RPC request, and nothing awaited, so
+      // the wait, its timeout suspension, and its teardown are untouched.
+      const attentionGraceMs = Number.isSafeInteger(this.options.backgroundAttentionGraceMs)
+        && (this.options.backgroundAttentionGraceMs ?? 0) >= 0
+        ? this.options.backgroundAttentionGraceMs!
+        : BACKGROUND_SETTLEMENT_ATTENTION_GRACE_MS;
+      let attentionState: BlockedSettlementAttentionState = { graceMs: attentionGraceMs };
       for (;;) {
         const background = backgroundReadiness.snapshot();
         if (background.unverifiable.length > 0) {
@@ -496,6 +534,33 @@ export class PiExecutorAdapter implements ExecutorAdapter {
           request.signal,
           rootExit,
           () => timedOut || aborted || interruptedByControl || rpc.terminationWasRequested,
+          // Pure and synchronous on the sample that is already in hand: it can
+          // only talk about the blocked wait, never disturb it.
+          (running) => {
+            const decision = blockedSettlementAttentionDecision(
+              running,
+              Date.now(),
+              rpc.settledGeneration,
+              attentionState,
+            );
+            attentionState = decision.state;
+            if (decision.notice === undefined) return;
+            // An observer's failure is the observer's own business: neither
+            // the actionable notice nor its passive activity mirror may end
+            // the blocked wait, so each is contained independently (rejected
+            // promises included) and the other copy still runs.
+            const notice = decision.notice;
+            for (const deliver of [
+              () => request.onAttention?.(notice),
+              () => request.onUpdate?.(notice, "attention"),
+            ]) {
+              try {
+                void Promise.resolve(deliver()).catch(() => undefined);
+              } catch {
+                // Notification delivery cannot fail or end the readiness wait.
+              }
+            }
+          },
         );
         if (request.signal?.aborted || timedOut || aborted || interruptedByControl || rpc.terminationWasRequested) break;
         const idleRevision = backgroundReadiness.snapshot().revision;
@@ -1296,11 +1361,24 @@ async function waitForBackgroundProcesses(
   signal: AbortSignal | undefined,
   rootExit: Promise<{ code: number | null; signal: NodeJS.Signals | null }>,
   shouldStop: () => boolean,
+  /** #596 part 2: per-poll attention hook (blocked-settlement attention).
+   *  Synchronous by contract and never awaited: it must not delay readiness
+   *  polling, the stop checks, or teardown, and it never ends the wait early.
+   *  It is called with the sample the loop already took and only reports. */
+  onPoll?: (running: TrackedBackgroundProcess[]) => void,
 ): Promise<void> {
   const rootExitWait = rootExit.then((status) => ({ kind: "root-exit" as const, status }));
-  while (readiness.snapshot().running.length > 0) {
+  for (;;) {
+    const running = readiness.snapshot().running;
+    if (running.length === 0) {
+      // Forward the cleared observation before returning so a later wait cannot
+      // inherit grace from a set that is no longer blocked.
+      onPoll?.(running);
+      return;
+    }
     if (signal?.aborted) throw abortError(signal);
     if (shouldStop()) return;
+    onPoll?.(running);
     const outcome = await Promise.race([
       new Promise<{ kind: "poll" }>((resolvePromise) => setTimeout(() => resolvePromise({ kind: "poll" }), 100)),
       rootExitWait,
@@ -1310,6 +1388,102 @@ async function waitForBackgroundProcesses(
       throw new Error(`Pi RPC root exited while waiting for background process readiness (${code ?? exitSignal ?? "unknown"}).`);
     }
   }
+}
+
+const ATTENTION_NOTICE_PREFIX = "Settlement of this task is blocked by background job(s)";
+const ATTENTION_NOTICE_SUFFIX = " whose shell root exited without a readable job-object ownership record; process cleanup is unverified; the executor cannot complete and nothing is reviewed or landed while this persists; this is not a successful completion; a ShellStop acknowledgement or an absent launcher PID does not clear it, only a verified terminal ownership record does; explicit recovery: SubtasksInterrupt with interrupt_as_failure keeps the verified checkpoint without landing.";
+
+/**
+ * One bounded, single-paragraph actionable notice for a blocked settlement. It
+ * claims only what the readiness sample proves: the task's settlement is
+ * blocked by these jobs' unreadable ownership, never that a turn completed.
+ *
+ * The fixed cleanup and recovery text is reserved first and only the job list
+ * is fitted into the remaining budget (`+N more` marker plus progressive
+ * per-entry clipping), so a maximum-size notice still carries the
+ * no-landing wording and the `SubtasksInterrupt` recovery instruction instead
+ * of losing the tail. Exported as a test seam for that guarantee.
+ */
+export function blockedSettlementNotice(running: TrackedBackgroundProcess[]): string {
+  const listed = running.slice(0, BACKGROUND_ATTENTION_MAX_JOBS);
+  const budget = Math.max(
+    0,
+    BACKGROUND_ATTENTION_MAX_CHARS - ATTENTION_NOTICE_PREFIX.length - ATTENTION_NOTICE_SUFFIX.length - 2,
+  );
+  const more = running.length > listed.length ? `, +${running.length - listed.length} more` : "";
+  let idChars = BACKGROUND_ATTENTION_MAX_ID;
+  let labelChars = BACKGROUND_ATTENTION_MAX_LABEL;
+  let body = "";
+  for (;;) {
+    body = `${listed.map((job) => `${clipOneLine(job.id, idChars)} (${clipOneLine(job.label, labelChars)})`).join(", ")}${more}`;
+    if (body.length <= budget
+      || (idChars <= BACKGROUND_ATTENTION_MIN_ENTRY && labelChars <= BACKGROUND_ATTENTION_MIN_ENTRY)) break;
+    idChars = Math.max(BACKGROUND_ATTENTION_MIN_ENTRY, Math.floor(idChars / 2));
+    labelChars = Math.max(BACKGROUND_ATTENTION_MIN_ENTRY, Math.floor(labelChars / 2));
+  }
+  return clipOneLine(`${ATTENTION_NOTICE_PREFIX} ${body}${ATTENTION_NOTICE_SUFFIX}`, BACKGROUND_ATTENTION_MAX_CHARS);
+}
+
+/** What blocked-settlement attention has already decided for this run. */
+export interface BlockedSettlementAttentionState {
+  /** How long a blocker set must stay continuously blocked before it is told. */
+  readonly graceMs: number;
+  /** The blocked set the current grace counts for; undefined when none. */
+  graceKey?: string;
+  graceStart?: number;
+  /** What was last told: the blocked set plus the settlement generation that
+   *  was current then. The generation is only a re-notify trigger — a later
+   *  turn ended, for example after a steer — never proof of anything. */
+  notifyKey?: string;
+}
+
+/**
+ * #596 part 2: one blocked-settlement attention decision, evaluated
+ * synchronously on a readiness sample.
+ *
+ * A Windows ShellStart job whose shell root exited without a readable
+ * job-object ownership record keeps background readiness blocked forever by
+ * design (fail closed), so a run can wait on it indefinitely. This decides
+ * when to say so, and nothing else: it does not probe the executor, send any
+ * request, or change the wait, its timeout suspension, or teardown.
+ *
+ * - the blocked set is the sorted ids when the sample is non-empty and EVERY
+ *   entry carries the unverifiable-ownership flag; otherwise there is none;
+ * - no blocked set clears the grace, and any change to it — a job clearing, a
+ *   flag flap, a newly started already-flagged job — restarts it on this very
+ *   sample, so no job inherits elapsed time it was not observed for;
+ * - a notice is due once that exact set has been continuously blocked for the
+ *   grace period and has not already been told for the current generation.
+ *
+ * Pure over `(sample, now, settledGeneration, state)`, and exported as the
+ * test seam for those rules.
+ */
+export function blockedSettlementAttentionDecision(
+  running: TrackedBackgroundProcess[],
+  now: number,
+  settledGeneration: number,
+  state: BlockedSettlementAttentionState,
+): { state: BlockedSettlementAttentionState; notice?: string } {
+  const blocked = running.length > 0 && running.every((job) => job.ownership === "unverifiable");
+  const blockedKey = blocked ? JSON.stringify(running.map((job) => job.id).sort()) : undefined;
+  if (blockedKey === undefined) {
+    return { state: { ...state, graceKey: undefined, graceStart: undefined } };
+  }
+  if (blockedKey !== state.graceKey) {
+    return { state: { ...state, graceKey: blockedKey, graceStart: now } };
+  }
+  const graceStart = state.graceStart ?? now;
+  const notifyKey = `${blockedKey}|${settledGeneration}`;
+  if (now - graceStart >= state.graceMs && notifyKey !== state.notifyKey) {
+    return { state: { ...state, graceStart, notifyKey }, notice: blockedSettlementNotice(running) };
+  }
+  return { state: { ...state, graceStart } };
+}
+
+/** Collapse whitespace and bound one notice fragment. */
+function clipOneLine(value: string, maxChars: number): string {
+  const single = value.replace(/\s+/g, " ").trim();
+  return single.length <= maxChars ? single : `${single.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
 function rpcState(response: Record<string, unknown>): { isStreaming: boolean; pendingMessageCount: number } {

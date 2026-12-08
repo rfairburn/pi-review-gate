@@ -9,6 +9,7 @@ import {
 import type { BackgroundConflictGate, BackgroundExecutionGroup, BackgroundInspection, BackgroundTaskRecord, BackgroundWatchSubscription } from "../src/execution/background-controller";
 import { normalizeConfig } from "../src/config";
 import { createState } from "../src/state";
+import { transitionTaskState } from "../src/execution/task-state";
 import {
   SubtaskEventMessage,
   completionEvents,
@@ -108,10 +109,12 @@ async function setupBlockingFailureHarness(options: { notifications: "quiet" | "
   started: BackgroundInspection;
   messages: string[];
   sentMessages: Array<{ content: string; details?: { diagnostic?: unknown } }>;
+  /** The delivery shape each wake passed to pi.sendMessage (#596 part 2). */
+  deliveries: Array<{ deliverAs: string; triggerTurn: boolean }>;
   internals: {
     groups: Map<string, BackgroundExecutionGroup>;
     handleLaunchRejection: (group: BackgroundExecutionGroup, task: BackgroundTaskRecord, error: unknown) => Promise<void>;
-    wake: (task: BackgroundTaskRecord, kind: "completion" | "failure" | "state", content: string, eventSnapshot?: unknown) => Promise<void>;
+    wake: (task: BackgroundTaskRecord, kind: "completion" | "failure" | "state" | "attention", content: string, eventSnapshot?: unknown) => Promise<void>;
     setConflictGate: (gate: BackgroundConflictGate) => void;
   };
   cleanup: () => Promise<void>;
@@ -146,10 +149,13 @@ workerResources: { "default": { selection: { source: "external", id: "blocking-f
     });
     const messages: string[] = [];
     const sentMessages: Array<{ content: string; details?: { diagnostic?: unknown } }> = [];
+    /** The delivery shape each wake passed to pi.sendMessage (#596 part 2). */
+    const deliveries: Array<{ deliverAs: string; triggerTurn: boolean }> = [];
     controller = new BackgroundExecutionController({
-      pi: { sendMessage: (message: { content: string; details?: { diagnostic?: unknown } }) => {
+      pi: { sendMessage: (message: { content: string; details?: { diagnostic?: unknown } }, delivery: { deliverAs: string; triggerTurn: boolean }) => {
         messages.push(message.content);
         sentMessages.push(message);
+        deliveries.push(delivery);
       } },
       config,
       state: createState(),
@@ -184,7 +190,7 @@ workerResources: { "default": { selection: { source: "external", id: "blocking-f
     const internals = controller as unknown as {
       groups: Map<string, BackgroundExecutionGroup>;
       handleLaunchRejection: (group: BackgroundExecutionGroup, task: BackgroundTaskRecord, error: unknown) => Promise<void>;
-      wake: (task: BackgroundTaskRecord, kind: "completion" | "failure" | "state", content: string, eventSnapshot?: unknown) => Promise<void>;
+      wake: (task: BackgroundTaskRecord, kind: "completion" | "failure" | "state" | "attention", content: string, eventSnapshot?: unknown) => Promise<void>;
       setConflictGate: (gate: BackgroundConflictGate) => void;
     };
     return {
@@ -193,6 +199,7 @@ workerResources: { "default": { selection: { source: "external", id: "blocking-f
       started,
       messages,
       sentMessages,
+      deliveries,
       internals,
       cleanup: async () => {
         await controller?.shutdown().catch(() => undefined);
@@ -1376,5 +1383,85 @@ test("#117 a conflicted model force-merge keeps its failure wake and conflict ga
     } finally {
       await scenario.cleanup();
     }
+  }
+});
+
+// ── #596 part 2: actionable "attention" wakes ────────────────────────────────
+
+/**
+ * A blocked-settlement attention notice is actionable in quiet mode: it
+ * triggers a steering turn, it never changes the task's state, and because it
+ * is not a completion/failure it must not retire the group's armed one-shot
+ * watch checkpoint.
+ */
+test("#596 an attention wake triggers a steering turn in quiet mode without changing state or retiring a watch", async () => {
+  const scenario = await setupBlockingFailureHarness({ notifications: "quiet" });
+  const { controller, started, internals, sentMessages, deliveries, cleanup } = scenario;
+  try {
+    const group = internals.groups.get(started.executionId)!;
+    const task = group.tasks[0]!;
+    assert.equal(task.state, "running", "the fixture task is running");
+    const watch = armControlledWatch(controller, started.executionId, 60_000);
+    const deliveredBefore = sentMessages.length;
+    try {
+      await internals.wake(
+        task,
+        "attention",
+        "Settlement of this task is blocked by background job(s) jobU (unverifiable job).",
+      );
+      const delivered = sentMessages.slice(deliveredBefore);
+      assert.equal(delivered.length, 1, `exactly one attention event is delivered: ${JSON.stringify(delivered.map((entry) => entry.content.slice(0, 80)))}`);
+      assert.match(delivered[0]!.content, /Settlement of this task is blocked by background job\(s\)/);
+      assert.match(delivered[0]!.content, new RegExp(`Task: ${task.taskId} · wake diagnostic target · running`), "the task line shows the real running state");
+      assert.deepEqual(deliveries.slice(deliveredBefore), [{ deliverAs: "steer", triggerTurn: true }], "attention steers and triggers a turn");
+      assert.ok(!delivered[0]!.content.includes("NO TOOL ACTION IS NECESSARY"), "an actionable notice never says no action is needed");
+      assert.equal(controller.inspect(started.executionId).tasks[0]?.state, "running", "the notice changes no task state");
+      assert.equal(watch.wasCleared(), false, "an attention notice never retires the armed one-shot watch");
+    } finally {
+      watch.release();
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("#596 an attention wake held behind a launch notice is dropped when the task stops meanwhile", async () => {
+  const scenario = await setupBlockingFailureHarness({ notifications: "quiet" });
+  const { controller, started, internals, sentMessages, cleanup } = scenario;
+  try {
+    const group = internals.groups.get(started.executionId)!;
+    const task = group.tasks[0]!;
+    assert.equal(task.state, "running", "the fixture task is running when the notice is raised");
+    const wakes = (controller as unknown as {
+      wakes: { setLaunchNoticeGate(executionId: string, gate: Promise<void>): void };
+    }).wakes;
+    let release!: () => void;
+    wakes.setLaunchNoticeGate(started.executionId, new Promise<void>((resolvePromise) => { release = resolvePromise; }));
+    const before = sentMessages.length;
+    const pending = internals.wake(task, "attention", "Settlement of this task is blocked by background job(s) jobU (unverifiable job).");
+    // The task stops while the notice waits behind the launch-notice gate.
+    transitionTaskState(task, "interrupted");
+    release();
+    await pending;
+    assert.equal(sentMessages.length, before, "a stopped task is never reported as running and blocked");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("#596 a state wake stays quiet-suppressed while an attention wake for the same task still delivers", async () => {
+  const scenario = await setupBlockingFailureHarness({ notifications: "quiet" });
+  const { controller, started, internals, sentMessages, cleanup } = scenario;
+  try {
+    const group = internals.groups.get(started.executionId)!;
+    const task = group.tasks[0]!;
+    const before = sentMessages.length;
+    await internals.wake(task, "state", "Task task-x changed state: CAPTURING -> RUNNING. The task is ACTIVE.");
+    assert.equal(sentMessages.length, before, "quiet mode keeps an ordinary state wake passive");
+    await internals.wake(task, "attention", "Settlement of this task is blocked by background job(s) for jobU.");
+    assert.equal(sentMessages.length, before + 1, "the attention wake for the same task still triggers a turn");
+    assert.equal(controller.inspect(started.executionId).tasks[0]?.state, "running");
+  } finally {
+    await cleanup();
   }
 });

@@ -84,7 +84,7 @@ function fixtureGroup(overrides: Record<string, unknown> = {}): any {
 
 // ── Wake policy: quiet/noisy eligibility ─────────────────────────────────────
 
-const WAKE_KINDS: SubtaskWakeKind[] = ["completion", "failure", "state"];
+const WAKE_KINDS: SubtaskWakeKind[] = ["completion", "failure", "state", "attention"];
 
 test("quiet mode keeps ordinary state transitions passive while terminal events stay actionable", () => {
   assert.equal(isQuietSuppressedWake("state", "quiet"), true, "quiet suppresses state transitions");
@@ -102,6 +102,34 @@ test("completion, failure, conflict, and recovery-required events are actionable
   assert.equal(isActionableWakeKind("completion"), true);
   assert.equal(isActionableWakeKind("failure"), true, "failure/conflict/recovery-required is actionable");
   assert.equal(isActionableWakeKind("state"), false, "state transitions are not terminal-actionable");
+  // #596 part 2: "attention" is actionable for DELIVERY (it triggers a turn in
+  // both modes) but is deliberately not a completion/failure, so it never
+  // retires a task's armed one-shot watch checkpoint.
+  assert.equal(isQuietSuppressedWake("attention", "quiet"), false, "attention wakes in quiet mode");
+  assert.equal(isTurnWake("attention", "quiet"), true);
+  assert.equal(isTurnWake("attention", "noisy"), true);
+  assert.equal(isActionableWakeKind("attention"), false, "attention is not a completion/failure for watch retirement");
+  assert.equal(notificationLane("attention"), "now", "attention steers immediately like other actionable wakes");
+  assert.deepEqual(deliveryForLane(notificationLane("attention")), { deliverAs: "steer", triggerTurn: true });
+});
+
+test("an attention notice renders the generic event body with the task's real running state", () => {
+  const group = fixtureGroup({
+    tasks: [
+      fixtureTask({ state: "running" }),
+      fixtureTask({ taskId: "task-2", state: "landed" }),
+    ],
+  });
+  const content = "Settlement of this task is blocked by background job(s) jobU (unverifiable job).";
+  const text = formatExecutionEvent(group, group.tasks[0], "attention", content, undefined);
+  assert.ok(text.startsWith(content), "the notice text is delivered verbatim as the event body");
+  assert.ok(text.includes("Task: task-1 · First task · running"), "the task line shows the real RUNNING state");
+  assert.ok(text.includes("Execution revision: 5"), "attention is not a completion aggregate");
+  assert.ok(text.includes("- task-1 · First task · running"), "the still-running task is listed as not landed");
+  assert.ok(!text.includes("NO TOOL ACTION IS NECESSARY"), "an actionable notice never tells the orchestrator to do nothing");
+  assert.ok(!text.includes("This is an informational state update"), "attention is not presented as a passive state update");
+  assert.ok(!text.includes("interaction reported a failure"), "attention is not a failure event");
+  assert.ok(!/LANDED|completion notification/.test(text.split("\n")[0] ?? ""), "no completion is implied");
 });
 
 test("notification mode resolution falls back to quiet and honors explicit configuration", () => {

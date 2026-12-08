@@ -197,6 +197,10 @@ export function inPlaceProgress(
     && (update.subtaskId === undefined || update.subtaskId === task.taskId),
   );
   const next = isDispatchCapture
+    // #596 part 2: an attention notice is observational activity, never a
+    // state transition — an in-flight shutdown may already have stopped this
+    // task, and a notice must not resurrect it as running.
+    || update.attention === true
     ? undefined
     : update.phase === "reviewing"
       ? "reviewing"
@@ -225,6 +229,19 @@ export function inPlaceProgress(
     synchronizeEventSnapshot(snapshot!, persisted);
     return deps.wake.wake(task, "state", transition, snapshot);
   }).catch(() => undefined);
+  // #596 part 2: an adapter attention notice (a settlement that cannot complete
+  // for a verified reason) is actionable in quiet AND noisy modes, changes no
+  // task state, and retires no watch. Deliver it after its progress is saved.
+  if (update.attention === true
+    && task.state === "running"
+    && (update.subtaskId === undefined || update.subtaskId === task.taskId)) {
+    const attentionSnapshot = transitionEventSnapshot(group, task);
+    void saved.then((persisted) => {
+      if (task.state !== "running") return;
+      synchronizeEventSnapshot(attentionSnapshot, persisted);
+      return deps.wake.wake(task, "attention", update.message, attentionSnapshot);
+    }).catch(() => undefined);
+  }
   deps.indicator.update();
 }
 

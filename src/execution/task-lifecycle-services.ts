@@ -14,6 +14,7 @@ import type { BackgroundExecutionGroup } from "./background-group-store";
 import type { BackgroundCommandRecord, BackgroundTaskRecord } from "./task-state";
 import type { ConflictGate } from "./conflict-gate-store";
 import type { ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
+import type { SubtaskWakeKind } from "./subtask-notifications";
 
 /** The save() result shape the runners observe for persisted-snapshot sync. */
 export interface PersistedGroupRevision {
@@ -23,8 +24,12 @@ export interface PersistedGroupRevision {
   integritySha256: string;
 }
 
-/** Result-notification kinds (completion states, failures, transitions). */
-export type WakeKind = "completion" | "failure" | "state";
+/**
+ * Result-notification kinds (completion states, failures, transitions, and the
+ * #596 part 2 actionable "attention" notice). One alias of the policy module's
+ * kind so a lifecycle can never name a kind the delivery policy does not own.
+ */
+export type WakeKind = SubtaskWakeKind;
 
 /** Persistence-aware event snapshot handed to state wakes. */
 export interface EventSnapshot {

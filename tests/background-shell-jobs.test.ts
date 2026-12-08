@@ -41,8 +41,9 @@ import {
   truncateText,
   wrapWithParentWatchdog,
   wrapWithPowerShellWatchdog,
+  backgroundCommandVariableName,
+  commandStatusLines,
   msixWorkloadScript,
-  msixWorkloadVariableName,
   wrapWithMsixPowerShellLauncher,
   POWERSHELL_ARGS,
   POWERSHELL_UTF8_PREFIX,
@@ -460,12 +461,21 @@ describe("wrapWithParentWatchdog", () => {
 });
 
 describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
-  const COMMAND = "Write-Output hi; exit 0";
+  // A distinctive canary: NONE of this may appear in the wrapper text.
+  const COMMAND = "Write-Output ORDINARY-ROUTE-CANARY; exit 0";
   const ownership = {
     markerPath: "C:\\pi-review-bg\\test.job",
     stopPath: "C:\\pi-review-bg\\test.stop",
+    commandVariable: backgroundCommandVariableName("0123456789abcdef"),
   };
-  const wrapped = wrapWithPowerShellWatchdog(COMMAND, 4242, 5, ownership);
+  // What spawnBackgroundJob carries in that variable for this command.
+  const carried = commandStatusLines(COMMAND).join("\n");
+  const wrapped = wrapWithPowerShellWatchdog(4242, 5, ownership);
+  /** Where the command text becomes a script block. Everything that must
+   *  precede execution is ordered against this instead of against the command
+   *  text, which the wrapper no longer contains. */
+  const PARSE = wrapped.indexOf("[scriptblock]::Create($__pi_review_command)");
+  const RUN = wrapped.indexOf(". $__pi_review_block");
 
   it("initializes best-effort UTF-8 console output first (Pi-compatible prefix)", () => {
     expect(wrapped.split("\n")[0]).toBe(POWERSHELL_UTF8_PREFIX);
@@ -480,6 +490,67 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
     expect(wrapped).toContain('Set-Content -LiteralPath $mk -Value "$PID running"');
   });
 
+  it("carries no command text; the command script travels as data in the per-job variable (#596)", () => {
+    // The wrapper takes no command parameter at all, so it cannot inline one:
+    // a PowerShell ParserError in the command can no longer fail the wrapper,
+    // the ownership handshake, or the record at parse time.
+    expect(wrapped).not.toContain(COMMAND);
+    expect(wrapped).not.toContain("ORDINARY-ROUTE-CANARY");
+    const hereStart = wrapped.indexOf("$__pi_review_watchdog_command = @'");
+    const hereEnd = wrapped.indexOf("\n'@", hereStart);
+    expect(hereStart !== -1 && hereEnd > hereStart, "watchdog here-string present").toBe(true);
+    expect(wrapped.slice(hereStart, hereEnd), "no command text in the here-string").not.toContain("ORDINARY-ROUTE-CANARY");
+    // The carried script is exactly the shared command/status text — the same
+    // lines the MSIX workload runs, without the UTF-8 prefix the wrapper
+    // already emits as its own first line.
+    expect(carried.startsWith("$__pi_review_status = @($null, $null)"), "no UTF-8 prefix in the carried text").toBe(true);
+    expect(msixWorkloadScript(COMMAND).endsWith(carried), "same status mapping as the MSIX workload").toBe(true);
+    expect(carried).toContain("Write-Output ORDINARY-ROUTE-CANARY");
+  });
+
+  it("reads the command variable and removes it before parent identity and the watchdog spawn", () => {
+    const read = wrapped.indexOf("$__pi_review_command = [Environment]::GetEnvironmentVariable('PI_REVIEW_BG_WORKLOAD_0123456789abcdef')");
+    const removed = wrapped.indexOf("[Environment]::SetEnvironmentVariable('PI_REVIEW_BG_WORKLOAD_0123456789abcdef', [NullString]::Value)");
+    const empty = wrapped.indexOf("if ([string]::IsNullOrEmpty($__pi_review_command)) { __pi_review_fail 'command-text' }");
+    const parentIdentity = wrapped.indexOf("GetProcessById(4242)");
+    const watchdogSpawn = wrapped.indexOf("[System.Diagnostics.Process]::Start($__psi)");
+    expect(read !== -1 && removed !== -1 && empty !== -1, "read, remove, then the empty check").toBe(true);
+    expect(read < removed && removed < empty, "removed before anything uses it").toBe(true);
+    // Neither the watchdog (spawned later through ProcessStartInfo), the
+    // command, nor anything it starts can inherit the command text.
+    expect(removed < parentIdentity && removed < watchdogSpawn, "no process inherits the variable").toBe(true);
+    // Bare `$null` is NOT a removal: PowerShell binds it to an EMPTY STRING for
+    // the .NET string parameter, and SetEnvironmentVariable with an empty value
+    // preserves the key on .NET 9 and later, leaving it present and inheritable.
+    expect(wrapped, "the removal passes a true CLR null")
+      .not.toContain("[Environment]::SetEnvironmentVariable('PI_REVIEW_BG_WORKLOAD_0123456789abcdef', $null)");
+    expect(wrapped).not.toContain("1>&2");
+  });
+
+  it("parses the command only after the strict handshake, in a try narrow enough to leave a user throw alone", () => {
+    const recordCheck = wrapped.indexOf("$__pi_review_record -ne ([string]$__pi_review_watchdog.Id + ' running')");
+    expect(recordCheck !== -1, "strict record validation exists").toBe(true);
+    expect(recordCheck < PARSE && PARSE < RUN, "the block is created and run after the handshake").toBe(true);
+    const create = "try { $__pi_review_block = [scriptblock]::Create($__pi_review_command) } catch {";
+    const at = wrapped.indexOf(create);
+    expect(at !== -1, "only Create is inside the try").toBe(true);
+    const catchLine = wrapped.slice(at, wrapped.indexOf("\n", at));
+    expect(catchLine.endsWith("exit 1 }"), "the try closes before any command runs").toBe(true);
+    expect(catchLine.split("[scriptblock]::Create(").length - 1, "Create appears exactly once").toBe(1);
+    // The parser's own line/character detail for the USER's text is the inner
+    // exception; the outer message only names the failed method call.
+    expect(catchLine).toContain("$_.Exception.InnerException");
+    expect(catchLine).toContain('[Console]::Error.WriteLine("pi-review-gate: PowerShell could not parse the command; it was not run.');
+    expect(catchLine).not.toContain("1>&2");
+    // Ownership is established by then and the watchdog owns the record, so
+    // this path never claims "nothing ran".
+    expect(catchLine).not.toContain("0 failed");
+    expect(wrapped.slice(recordCheck).split("'0 failed'").length - 1, "no '0 failed' after the handshake").toBe(0);
+    const drop = wrapped.indexOf("Remove-Variable -Name __pi_review_command");
+    expect(drop !== -1 && drop < RUN, "the text variable is dropped before the command runs").toBe(true);
+    expect(wrapped.slice(RUN), "the block is dot-sourced as the last statement").toBe(". $__pi_review_block");
+  });
+
   it("records '0 failed' on every pre-command failure path, then exits 1", () => {
     // The fail helper writes the record (so readiness can distinguish "nothing
     // ran" from lost evidence) and aborts before the user command runs.
@@ -487,9 +558,9 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
       "function __pi_review_fail($stage) { try { Set-Content -LiteralPath $__pi_review_marker -Value '0 failed' } catch {};",
 
     );
-    for (const stage of ["parent-identity", "self-path", "root-identity", "watchdog-spawn", "watchdog-alive", "ownership-handshake", "stop-during-startup", "record-unreadable", "record-mismatch"]) {
+    for (const stage of ["command-text", "parent-identity", "self-path", "root-identity", "watchdog-spawn", "watchdog-alive", "ownership-handshake", "stop-during-startup", "record-unreadable", "record-mismatch"]) {
       const gate = wrapped.indexOf(`__pi_review_fail '${stage}'`);
-      expect(gate !== -1 && gate < wrapped.indexOf(COMMAND), `${stage} aborts before the command`).toBe(true);
+      expect(gate !== -1 && gate < PARSE, `${stage} aborts before the command is built`).toBe(true);
     }
     expect(wrapped).toContain('[Console]::Error.WriteLine("pi-review-gate: ShellStart aborted');
     expect(wrapped).not.toContain("1>&2");
@@ -502,9 +573,8 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
     const parentIdentity = wrapped.indexOf("GetProcessById(4242)");
     const parentStart = wrapped.indexOf("$__pi_review_parent_start");
     const rootTicks = wrapped.indexOf("$__pi_review_root_ticks = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.Ticks");
-    const command = wrapped.indexOf(COMMAND);
     expect(parentIdentity !== -1 && parentStart !== -1 && rootTicks !== -1).toBe(true);
-    expect(parentIdentity < parentStart && parentStart < rootTicks && rootTicks < command).toBe(true);
+    expect(parentIdentity < parentStart && parentStart < rootTicks && rootTicks < PARSE).toBe(true);
   });
 
   it("launches a hidden watchdog process of the same shell edition with isolated stdio", () => {
@@ -551,13 +621,12 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
 
   it("waits for the ownership handshake before running the command (fail closed)", () => {
     const wait = wrapped.indexOf("Test-Path -LiteralPath $__pi_review_marker");
-    const command = wrapped.indexOf(COMMAND);
-    expect(wait !== -1 && wait < command).toBe(true);
+    expect(wait !== -1 && wait < PARSE).toBe(true);
     // Timeout or early watchdog exit: stderr diagnostic + fail, never an
     // unprotected run.
     expect(wrapped).toContain("the command was NOT run.");
     const failGate = wrapped.indexOf("__pi_review_fail 'ownership-handshake'");
-    expect(failGate > wait && failGate < command).toBe(true);
+    expect(failGate > wait && failGate < PARSE).toBe(true);
   });
 
   it("never kills the watchdog when the shell root exits (ownership survives)", () => {
@@ -621,8 +690,7 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
     // record must be exactly this watchdog's "<pid> running".
     const stopCheck = wrapped.indexOf(`if (Test-Path -LiteralPath 'C:\\pi-review-bg\\test.stop') { __pi_review_fail 'stop-during-startup' }`);
     const recordCheck = wrapped.indexOf("$__pi_review_record -ne ([string]$__pi_review_watchdog.Id + ' running')");
-    const command = wrapped.indexOf(COMMAND);
-    expect(stopCheck !== -1 && recordCheck !== -1 && stopCheck < recordCheck && recordCheck < command).toBe(true);
+    expect(stopCheck !== -1 && recordCheck !== -1 && stopCheck < recordCheck && recordCheck < PARSE).toBe(true);
   });
 
   it("substitutes the per-job marker/stop paths at runtime, quoted as PS expressions", () => {
@@ -641,21 +709,27 @@ describe("wrapWithPowerShellWatchdog (Windows, #99)", () => {
   });
 
   it("runs the command in a child scope and captures $? before any other statement", () => {
+    // The dot-source runs this same text in the wrapper's scope, so the child
+    // scope, the holder, and the in-block capture behave exactly as when the
+    // text was inlined.
     const block = `& {\n${COMMAND}\n$__pi_review_status[0] = $?\n$__pi_review_status[1] = $LASTEXITCODE\n}`;
-    const idx = wrapped.indexOf(block);
+    const idx = carried.indexOf(block);
     expect(idx !== -1, "capture the command status immediately, inside its scope").toBe(true);
-    const holder = wrapped.indexOf("$__pi_review_status = @($null, $null)");
+    const holder = carried.indexOf("$__pi_review_status = @($null, $null)");
     expect(holder !== -1 && holder < idx, "mutable status holder belongs to the outer scope").toBe(true);
-    expect(wrapped.slice(idx + block.length).startsWith("\n$__pi_review_invocation_ok = $?"), "capture invocation status immediately for early return").toBe(true);
-    expect(wrapped).toContain("if ($null -eq $__pi_review_status[0]) { $__pi_review_status[0] = $__pi_review_invocation_ok; $__pi_review_status[1] = $LASTEXITCODE }");
+    expect(carried.slice(idx + block.length).startsWith("\n$__pi_review_invocation_ok = $?"), "capture invocation status immediately for early return").toBe(true);
+    expect(carried).toContain("if ($null -eq $__pi_review_status[0]) { $__pi_review_status[0] = $__pi_review_invocation_ok; $__pi_review_status[1] = $LASTEXITCODE }");
   });
 
   it("preserves the exit status", () => {
-    expect(wrapped).toContain("$__pi_review_status[1] = $LASTEXITCODE");
-    expect(wrapped).toContain("if ($null -eq $__pi_review_status[1]) { $__pi_review_status[1] = 0 }");
+    expect(carried).toContain("$__pi_review_status[1] = $LASTEXITCODE");
+    expect(carried).toContain("if ($null -eq $__pi_review_status[1]) { $__pi_review_status[1] = 0 }");
     // Failed cmdlet (false $?, no native status) maps to nonzero.
-    expect(wrapped).toContain("if (-not $__pi_review_status[0] -and $__pi_review_status[1] -eq 0) { $__pi_review_status[1] = 1 }");
-    expect(wrapped.trimEnd().endsWith("exit $__pi_review_status[1]")).toBe(true);
+    expect(carried).toContain("if (-not $__pi_review_status[0] -and $__pi_review_status[1] -eq 0) { $__pi_review_status[1] = 1 }");
+    expect(carried.trimEnd().endsWith("exit $__pi_review_status[1]")).toBe(true);
+    // Dot-sourcing keeps that `exit N`: the wrapper's last statement is the
+    // dot-source, so the command's own status is the shell's exit status.
+    expect(wrapped.trimEnd().endsWith(". $__pi_review_block")).toBe(true);
   });
 
   it("stays Windows-PowerShell-5.1 compatible (no PS7-only operators)", () => {
@@ -693,10 +767,10 @@ function occurrences(text: string, needle: string): number {
 }
 
 describe("wrapWithPowerShellWatchdog root identity guard (Windows, #705)", () => {
-  const COMMAND = "Write-Output hi; exit 0";
-  const wrapped = wrapWithPowerShellWatchdog(COMMAND, 4242, 5, {
+  const wrapped = wrapWithPowerShellWatchdog(4242, 5, {
     markerPath: "C:\\pi-review-bg\\guard.job",
     stopPath: "C:\\pi-review-bg\\guard.stop",
+    commandVariable: backgroundCommandVariableName("ffffffffffffffff"),
   });
   const hereStart = wrapped.indexOf("$__pi_review_watchdog_command = @'");
   const hereEnd = wrapped.indexOf("\n'@", hereStart);
@@ -1035,7 +1109,7 @@ describe("wrapWithMsixPowerShellLauncher (#800, generated text)", () => {
   const ownership = {
     markerPath: "C:\\pi-review-bg\\msix.job",
     stopPath: "C:\\pi-review-bg\\msix.stop",
-    workloadVariable: msixWorkloadVariableName("0123456789abcdef"),
+    commandVariable: backgroundCommandVariableName("0123456789abcdef"),
   };
   const launcher = wrapWithMsixPowerShellLauncher(4242, 5, ownership);
   const watchdogStart = launcher.indexOf("$__pi_review_watchdog_command = @'\n") + "$__pi_review_watchdog_command = @'\n".length;
@@ -1047,11 +1121,18 @@ describe("wrapWithMsixPowerShellLauncher (#800, generated text)", () => {
     expect(launcher).not.toContain("MSIX-CANARY");
     const workload = msixWorkloadScript(COMMAND);
     expect(workload.split("\n")[0]).toBe(POWERSHELL_UTF8_PREFIX);
-    // Byte-identical command block and exit mapping to the ordinary wrapper.
-    const ordinary = wrapWithPowerShellWatchdog(COMMAND, 4242, 5, { markerPath: "m", stopPath: "s" });
-    const tail = workload.slice(workload.indexOf("$__pi_review_status = @($null, $null)"));
-    expect(ordinary.endsWith(tail), "same command/status block as the ordinary route").toBe(true);
-    expect(ownership.workloadVariable).toBe("PI_REVIEW_BG_WORKLOAD_0123456789abcdef");
+    // Byte-identical command block and exit mapping to the ordinary route's
+    // carried command script — and neither route inlines it in script text.
+    const carried = commandStatusLines(COMMAND).join("\n");
+    expect(workload.endsWith(carried), "same command/status block as the ordinary route").toBe(true);
+    const ordinary = wrapWithPowerShellWatchdog(4242, 5, {
+      markerPath: "m",
+      stopPath: "s",
+      commandVariable: backgroundCommandVariableName("fedcba9876543210"),
+    });
+    expect(ordinary, "the ordinary wrapper carries no command text either").not.toContain("MSIX-CANARY");
+    expect(ordinary).not.toContain(carried);
+    expect(ownership.commandVariable).toBe("PI_REVIEW_BG_WORKLOAD_0123456789abcdef");
   });
 
   it("removes the workload variable before the command can run and before the watchdog starts", () => {

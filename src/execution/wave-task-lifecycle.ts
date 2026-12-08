@@ -493,7 +493,13 @@ function landedReviewStatus(task: BackgroundTaskRecord): LandedReviewStatus {
   return landedReviewStatusOf(task.result?.taskResults[0]);
 }
 
-function waveProgress(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, update: WaveProgressUpdate, deps: WaveLifecycleDeps): void {
+/**
+ * Wave (execute) progress → task state, activity, persistence, and wakes.
+ * Exported for the same narrow lifecycle seam the in-place and research
+ * progress handlers already expose to tests: real handler, synthetic
+ * capabilities, no controller authority.
+ */
+export function waveProgress(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, update: WaveProgressUpdate, deps: WaveLifecycleDeps): void {
   // #93: a dispatch capture is a provenance fact, not a lifecycle
   // transition. Adjacent progress events (starting/executing) already carry
   // the task state; letting the transport-boundary capture — which is the
@@ -503,7 +509,10 @@ function waveProgress(group: BackgroundExecutionGroup, task: BackgroundTaskRecor
     update.subtask?.dispatch
     && (update.subtask.subtaskId === undefined || update.subtask.subtaskId === task.taskId),
   );
-  const next = isDispatchCapture ? undefined : stateFromWaveProgress(update);
+  // #596 part 2: an attention notice is observational activity, never a state
+  // transition — an in-flight shutdown may already have stopped this task, and
+  // a notice must not resurrect it as running.
+  const next = isDispatchCapture || update.subtask?.attention === true ? undefined : stateFromWaveProgress(update);
   const previous = next ? transitionTaskState(task, next) : task.state;
   if (!next) task.updatedAt = new Date().toISOString();
   const warning = update.subtask?.reviewEvidenceWarning;
@@ -528,16 +537,28 @@ function waveProgress(group: BackgroundExecutionGroup, task: BackgroundTaskRecor
     synchronizeEventSnapshot(snapshot!, persisted);
     return deps.wake.wake(task, "state", transition, snapshot);
   }).catch(() => undefined);
+  // #596 part 2: an adapter attention notice (a settlement that cannot complete
+  // for a verified reason) is actionable in quiet AND noisy modes, changes no
+  // task state, and retires no watch. Deliver it after its progress is saved.
+  if (isAttentionProgress(update.subtask, task.taskId) && task.state === "running") {
+    const attentionSnapshot = transitionEventSnapshot(group, task);
+    void saved.then((persisted) => {
+      if (task.state !== "running") return;
+      synchronizeEventSnapshot(attentionSnapshot, persisted);
+      return deps.wake.wake(task, "attention", update.message, attentionSnapshot);
+    }).catch(() => undefined);
+  }
   deps.indicator.update();
 }
 
-function waveContinuationProgress(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, update: ContinuationProgressUpdate, deps: WaveLifecycleDeps): void {
+/** Continuation progress → the same projection (see `waveProgress`). */
+export function waveContinuationProgress(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, update: ContinuationProgressUpdate, deps: WaveLifecycleDeps): void {
   // #93: dispatch captures are provenance facts; adjacent phases carry state.
   const isDispatchCapture = Boolean(
     update.dispatch
     && (update.subtaskId === undefined || update.subtaskId === task.taskId),
   );
-  const next = isDispatchCapture ? undefined : stateFromContinuationProgress(update);
+  const next = isDispatchCapture || update.attention === true ? undefined : stateFromContinuationProgress(update);
   const previous = next ? transitionTaskState(task, next) : task.state;
   const warning = update.reviewEvidenceWarning;
   if (warning?.scope === "worktree" && warning.method === "tool-only-fallback") void deps.notify(warning.message);
@@ -556,7 +577,25 @@ function waveContinuationProgress(group: BackgroundExecutionGroup, task: Backgro
     synchronizeEventSnapshot(snapshot!, persisted);
     return deps.wake.wake(task, "state", transition, snapshot);
   }).catch(() => undefined);
+  // #596 part 2: same actionable notice on the continuation path.
+  if (isAttentionProgress(update, task.taskId) && task.state === "running") {
+    const attentionSnapshot = transitionEventSnapshot(group, task);
+    void saved.then((persisted) => {
+      if (task.state !== "running") return;
+      synchronizeEventSnapshot(attentionSnapshot, persisted);
+      return deps.wake.wake(task, "attention", update.message, attentionSnapshot);
+    }).catch(() => undefined);
+  }
   deps.indicator.update();
+}
+
+/** #596 part 2: a worker progress update carrying an actionable adapter notice. */
+function isAttentionProgress(
+  update: { attention?: true; subtaskId?: string } | undefined,
+  taskId: string,
+): boolean {
+  return update?.attention === true
+    && (update.subtaskId === undefined || update.subtaskId === taskId);
 }
 
 /**

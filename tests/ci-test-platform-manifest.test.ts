@@ -194,11 +194,33 @@ function isNotWindowsPlatform(node: ts.Node): boolean {
     && sides.some((side) => ts.isStringLiteralLike(side) && side.text === WIN_ID);
 }
 
+/** Parsed declaration facts for one exact source text. */
+type CaseFacts = { titles: Set<string>; windowsOnly: string[] };
+
+/**
+ * Declaration facts keyed by the exact source text they were parsed from. A case
+ * that renames, comments out, or adds a declaration passes a different string and
+ * is parsed afresh, so drift detection is unchanged. Only the compact facts are
+ * kept (never the AST), and the cache lives for one file invocation only.
+ */
+const caseFacts = new Map<string, CaseFacts>();
+
 /**
  * Exact literal titles of real `test(...)`/`it(...)` call expressions, and the
  * ones whose options skip unless on Windows. Comments and strings are not calls.
+ * Identical source text reuses the parsed facts; every caller gets its own copy,
+ * so no case can mutate another case's facts.
  */
-function declaredCases(source: string): { titles: Set<string>; windowsOnly: string[] } {
+function declaredCases(source: string): CaseFacts {
+  let parsed = caseFacts.get(source);
+  if (parsed === undefined) {
+    parsed = parseCaseFacts(source);
+    caseFacts.set(source, parsed);
+  }
+  return { titles: new Set(parsed.titles), windowsOnly: [...parsed.windowsOnly] };
+}
+
+function parseCaseFacts(source: string): CaseFacts {
   const titles = new Set<string>();
   const windowsOnly: string[] = [];
   const file = ts.createSourceFile("case.test.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -358,21 +380,63 @@ function coverageProblems(input: CoverageInput): string[] {
   return problems;
 }
 
-function readInput(): CoverageInput {
+/** The real repository inputs, as read once for this file invocation. */
+type InputSnapshot = {
+  readonly ci: string;
+  readonly alpha: string;
+  readonly manifestText: string;
+  readonly tests: ReadonlyMap<string, string>;
+  readonly readSupport: (relativePath: string) => string | undefined;
+};
+
+let snapshot: InputSnapshot | undefined;
+
+/**
+ * Reads every repository input once. The Node test runner gives this file its own
+ * process, so the snapshot cannot outlive the invocation, and nothing is written
+ * to disk or cached between invocations.
+ */
+function captureSnapshot(): InputSnapshot {
   const testsDir = join(projectRoot, "tests");
   const tests = new Map<string, string>();
   for (const file of readdirSync(testsDir)) {
     if (file.endsWith(".test.ts")) tests.set(file.slice(0, -".test.ts".length), readFileSync(join(testsDir, file), "utf8"));
   }
+  // Support modules are read at most once per path, and only through this
+  // snapshot's own reader: a case that supplies other support text passes its own
+  // `readSupport`, which never consults this map, so it cannot see a stale read.
+  const support = new Map<string, string | undefined>();
+  const readSupport = (relativePath: string): string | undefined => {
+    if (!support.has(relativePath)) {
+      const absolute = join(projectRoot, ...relativePath.split("/"));
+      support.set(relativePath, existsSync(absolute) && statSync(absolute).isFile() ? readFileSync(absolute, "utf8") : undefined);
+    }
+    return support.get(relativePath);
+  };
   return {
     ci: readFileSync(CI_PATH, "utf8"),
     alpha: readFileSync(ALPHA_PATH, "utf8"),
-    manifest: JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as Manifest,
+    manifestText: readFileSync(MANIFEST_PATH, "utf8"),
     tests,
-    readSupport: (relativePath) => {
-      const absolute = join(projectRoot, ...relativePath.split("/"));
-      return existsSync(absolute) && statSync(absolute).isFile() ? readFileSync(absolute, "utf8") : undefined;
-    },
+    readSupport,
+  };
+}
+
+/**
+ * The repository inputs for one case, from the single read above. The view is
+ * isolated: `ci`/`alpha` are immutable strings, `tests` is a fresh Map, and the
+ * manifest is parsed afresh, so a case that mutates its input (a renamed case, a
+ * commented-out declaration, a deleted manifest entry) changes only its own copy
+ * and never the snapshot or another case's input.
+ */
+function baseInput(): CoverageInput {
+  snapshot ??= captureSnapshot();
+  return {
+    ci: snapshot.ci,
+    alpha: snapshot.alpha,
+    manifest: JSON.parse(snapshot.manifestText) as Manifest,
+    tests: new Map(snapshot.tests),
+    readSupport: snapshot.readSupport,
   };
 }
 
@@ -389,13 +453,13 @@ const expectProblem = (input: CoverageInput, file: string, what: string): void =
 };
 
 test("the Windows coverage manifest classifies every selected test file and matches the enforced Windows commands", () => {
-  const input = readInput();
+  const input = baseInput();
   assert.equal(input.manifest.schema, 1, "manifest schema version");
   assert.deepEqual(coverageProblems(input), []);
 });
 
 test("every class (a) file has a Windows invocation and every class is accounted for", () => {
-  const { manifest } = readInput();
+  const { manifest } = baseInput();
   const entries = Object.values(manifest.files);
   assert.ok(entries.some((entry) => entry.triage === "a"), "class (a) entries exist");
   assert.ok(entries.some((entry) => entry.triage === "b"), "class (b) entries exist");
@@ -406,7 +470,7 @@ test("every class (a) file has a Windows invocation and every class is accounted
 });
 
 test("a filter added to a full-file invocation fails although the file stays in the workflow", () => {
-  const input = readInput();
+  const input = baseInput();
   const alpha = once(input.alpha,
     "run: node --test dist-test/tests/session-host-broker.test.js",
     "run: node --test --test-name-pattern=\"does-not-match\" dist-test/tests/session-host-broker.test.js");
@@ -414,7 +478,7 @@ test("a filter added to a full-file invocation fails although the file stays in 
 });
 
 test("removing a declared opt-in fails although the file stays in the workflow", () => {
-  const input = readInput();
+  const input = baseInput();
   const alpha = once(input.alpha,
     "        env:\n          PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: \"1\"\n        run: node --test dist-test/tests/session-host-native-windows-console-probe.test.js",
     "        run: node --test dist-test/tests/session-host-native-windows-console-probe.test.js");
@@ -422,7 +486,7 @@ test("removing a declared opt-in fails although the file stays in the workflow",
 });
 
 test("a skip pattern beside a matching positive filter fails", () => {
-  const input = readInput();
+  const input = baseInput();
   const ci = once(input.ci,
     "      - name: Windows Git checkpoint native smoke (Node 24)\n        run: node --test --test-name-pattern=\"native Windows Git checkpoint\" dist-test/tests/git-checkpoint.test.js",
     "      - name: Windows Git checkpoint native smoke (Node 24)\n        run: node --test --test-name-pattern=\"native Windows Git checkpoint\" --test-skip-pattern=\"native Windows Git checkpoint\" dist-test/tests/git-checkpoint.test.js");
@@ -430,7 +494,7 @@ test("a skip pattern beside a matching positive filter fails", () => {
 });
 
 test("renaming a required native case in source alone fails", () => {
-  const input = readInput();
+  const input = baseInput();
   const tests = new Map(input.tests);
   const original = tests.get("session-host-payload-transport");
   assert.ok(original, "payload-transport source exists");
@@ -441,7 +505,7 @@ test("renaming a required native case in source alone fails", () => {
 });
 
 test("a new Windows-only case outside a declared filter fails", () => {
-  const input = readInput();
+  const input = baseInput();
   const tests = new Map(input.tests);
   const original = tests.get("git-checkpoint");
   assert.ok(original, "git-checkpoint source exists");
@@ -451,7 +515,7 @@ test("a new Windows-only case outside a declared filter fails", () => {
 });
 
 test("dropping a class (a) step or moving it behind a dispatch-only condition fails", () => {
-  const input = readInput();
+  const input = baseInput();
   const removed = once(input.ci, "        run: node --test dist-test/tests/cli-launch-preparation.test.js\n", "        run: echo removed\n");
   expectProblem({ ...input, ci: removed }, "tests/cli-launch-preparation.test.ts", "removing the class (a) step");
   const gated = once(input.ci,
@@ -465,14 +529,14 @@ test("dropping a class (a) step or moving it behind a dispatch-only condition fa
 });
 
 test("a job-level dispatch-only condition removes that job's coverage", () => {
-  const input = readInput();
+  const input = baseInput();
   const ci = once(input.ci, "    name: Windows shell (Node 24)\n", "    name: Windows shell (Node 24)\n    if: github.event_name == 'workflow_dispatch'\n");
   expectProblem({ ...input, ci }, "tests/cli-launch-preparation.test.ts", "a dispatch-only windows-shell job");
   expectProblem({ ...input, ci }, "tests/background-shell-windows.test.ts", "a dispatch-only windows-shell job");
 });
 
 test("commenting out a required native case in source alone fails although its text remains", () => {
-  const input = readInput();
+  const input = baseInput();
   const tests = new Map(input.tests);
   const original = lf(tests.get("background-shell-integration") ?? "");
   const title = "  it(\"tracks exact ShellStart call liveness until the job settles\"";
@@ -486,7 +550,7 @@ test("commenting out a required native case in source alone fails although its t
 });
 
 test("replacing a pinned prerequisite command with a no-op fails although its id and order remain", () => {
-  const input = readInput();
+  const input = baseInput();
   const alpha = lf(input.alpha);
   const marker = "        id: live_authority_host_support\n        timeout-minutes: 2\n        run: >-\n          ";
   const at = alpha.indexOf(marker);
@@ -497,7 +561,7 @@ test("replacing a pinned prerequisite command with a no-op fails although its id
 });
 
 test("a Windows-job file whose manifest entry is deleted fails although the workflow is unchanged", () => {
-  const input = readInput();
+  const input = baseInput();
   const files = { ...input.manifest.files };
   assert.ok(files["tests/background-shell-jobs.test.ts"], "background-shell-jobs is classified today");
   delete files["tests/background-shell-jobs.test.ts"];
@@ -505,7 +569,7 @@ test("a Windows-job file whose manifest entry is deleted fails although the work
 });
 
 test("an unclassified Windows-named test file fails", () => {
-  const input = readInput();
+  const input = baseInput();
   const tests = new Map(input.tests);
   tests.set("synthetic-windows-drift", "test(\"x\", () => {});\n");
   expectProblem({ ...input, tests }, "tests/synthetic-windows-drift.test.ts", "an unclassified Windows-named file");

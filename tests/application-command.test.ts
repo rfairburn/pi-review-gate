@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { resolveApplicationCommand } from "../src/application-command";
 import { applicationCommandAvailable } from "../src/settings/validation";
@@ -64,8 +64,11 @@ test("PATH discovery keeps first-match order, skips empty entries, and never re-
     await mkdir(second);
     await executable(join(first, "codex"));
     await executable(join(second, "codex"));
-    assert.equal(await resolveApplicationCommand("codex", { PATH: `${first}:${second}` }, "linux"), join(first, "codex"));
-    assert.equal(await resolveApplicationCommand("codex", { PATH: `${second}:${first}` }, "linux"), join(second, "codex"));
+    // Entries are joined with the host PATH delimiter, the one the resolver
+    // splits a non-Windows lookup on, so the fixture spells two entries the
+    // way the host filesystem carries them.
+    assert.equal(await resolveApplicationCommand("codex", { PATH: `${first}${delimiter}${second}` }, "linux"), join(first, "codex"));
+    assert.equal(await resolveApplicationCommand("codex", { PATH: `${second}${delimiter}${first}` }, "linux"), join(second, "codex"));
     // An empty PATH entry would mean the current directory: never searched.
     assert.equal(await resolveApplicationCommand("codex", { PATH: "" }, "linux"), undefined);
     // An explicit path is tested exactly as given; PATH is never consulted.
@@ -113,9 +116,10 @@ test("a supplied base directory anchors relative discovery to the run directory"
     assert.equal(await selected("claude", { PATH: "bin" }, "linux", first), join(first, "bin", "claude"));
     assert.equal(await selected("claude", { PATH: "bin" }, "linux", second), join(second, "bin", "claude"));
     // A relative entry keeps its PATH precedence against an absolute one, and
-    // anchoring never reorders the search.
-    assert.equal(await selected("claude", { PATH: `bin:${join(second, "bin")}` }, "linux", first), join(first, "bin", "claude"));
-    assert.equal(await selected("claude", { PATH: `${join(second, "bin")}:bin` }, "linux", first), join(second, "bin", "claude"));
+    // anchoring never reorders the search. The two entries are joined with the
+    // host PATH delimiter, the one the resolver splits a non-Windows lookup on.
+    assert.equal(await selected("claude", { PATH: `bin${delimiter}${join(second, "bin")}` }, "linux", first), join(first, "bin", "claude"));
+    assert.equal(await selected("claude", { PATH: `${join(second, "bin")}${delimiter}bin` }, "linux", first), join(second, "bin", "claude"));
     // An absolute spelling is never rewritten by the base, and stays exact.
     assert.equal(await resolveApplicationCommand(join(second, "wrapper"), {}, "linux", first), join(second, "wrapper"));
     assert.equal(await resolveApplicationCommand(join(first, "bin", "claude"), { PATH: "bin" }, "linux", second), join(first, "bin", "claude"));

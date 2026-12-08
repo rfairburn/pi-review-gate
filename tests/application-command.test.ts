@@ -165,11 +165,37 @@ test("the base directory anchors Windows relative discovery without rewriting ab
     await executable(join(workspace, "bin", "claude.cmd"));
     assert.equal(await selected("./codex", {}, "win32", workspace), join(workspace, "codex.cmd"));
     assert.equal(await selected("claude", { PATH: "bin", PATHEXT: ".CMD" }, "win32", workspace), join(workspace, "bin", "claude.cmd"));
-    // A drive-qualified command is absolute in the Windows convention, so the
-    // base never prefixes it: the decoy file whose literal POSIX name is that
-    // drive spelling stays unreachable.
-    await executable(join(workspace, "C:\\codex"));
-    assert.equal(await resolveApplicationCommand("C:\\codex", {}, "win32", workspace), undefined);
+    if (process.platform === "win32") {
+      // On the host that owns the Windows path convention, a drive-qualified
+      // request is genuinely absolute, so it is tested exactly as given and
+      // nothing is hardcoded to a system volume: the requested file is an
+      // owned absolute path under this fixture root, outside the run
+      // directory, and the same basename waits in that run directory and on
+      // PATH as a decoy that a lookup may never consult.
+      const outside = join(directory, "outside the workspace");
+      await mkdir(outside, { recursive: true });
+      const exact = join(outside, "codex.cmd");
+      await executable(exact);
+      const environment = { PATH: workspace, PATHEXT: ".CMD" };
+      assert.equal(await resolveApplicationCommand(exact, environment, "win32", workspace), exact,
+        "an absolute request is returned exactly, never re-searched against the run directory or PATH");
+      // Remove only that exact file. The run-directory and PATH decoy are
+      // still in place, and the answer is still nothing: the miss does not
+      // fall through to a lower-priority search.
+      await rm(exact);
+      assert.equal(await resolveApplicationCommand(exact, environment, "win32", workspace), undefined,
+        "an absent absolute request must not fall through to the run-directory or PATH decoy");
+      // Control: that decoy is a real selectable candidate for the bare name,
+      // so the miss above is the absolute-request rule at work, not a fixture
+      // whose search path leads nowhere.
+      assert.equal(await resolveApplicationCommand("codex", environment, "win32", workspace), join(workspace, "codex.cmd"));
+    } else {
+      // A drive-qualified command is absolute in the Windows convention, so the
+      // base never prefixes it: the decoy file whose literal POSIX name is that
+      // drive spelling stays unreachable.
+      await executable(join(workspace, "C:\\codex"));
+      assert.equal(await resolveApplicationCommand("C:\\codex", {}, "win32", workspace), undefined);
+    }
   });
 });
 

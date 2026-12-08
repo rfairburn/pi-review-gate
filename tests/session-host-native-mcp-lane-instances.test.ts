@@ -106,6 +106,16 @@ class SpyPty implements InstancePty {
   pause(): void { /* unused */ }
   resume(): void { /* unused */ }
   kill(signal?: string): void {
+    // A genuine no-argument kill is the pinned PTY's forced owned-handle
+    // operation on a Windows host, where its public kill takes no signal
+    // argument. Such a call ends this synthetic child with its own exit event;
+    // it is not a POSIX signal and claims none. An explicit `kill(undefined)`
+    // is a different call and still changes nothing, and an exited child never
+    // exits twice.
+    if (arguments.length === 0) {
+      this.emitExit(1);
+      return;
+    }
     if (!this.exited && (signal ?? "SIGHUP") === "SIGTERM") this.emitExit(15);
   }
   emitExit(exitCode: number): void {

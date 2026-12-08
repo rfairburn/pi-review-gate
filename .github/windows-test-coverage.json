@@ -812,9 +812,35 @@
       "triage": "c",
       "reason": "POSIX launcher acceptance; isWindows is used only to skip."
     },
+    "tests/session-host-launcher-windows-acceptance-cmd.test.ts": {
+      "triage": "a",
+      "reason": "Real source launcher acceptance for the cmd.exe wrapper leg only, opt-in and fail-closed, registered once through the shared helpers/session-host-launcher-windows-acceptance-leg.ts case so the cold leg runs in its own Node test-file process.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full",
+          "env": {
+            "PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST": "1"
+          }
+        }
+      ]
+    },
+    "tests/session-host-launcher-windows-acceptance-direct-ps.test.ts": {
+      "triage": "a",
+      "reason": "Real source launcher acceptance for the direct PowerShell wrapper leg only, opt-in and fail-closed, registered once through the shared helpers/session-host-launcher-windows-acceptance-leg.ts case so the cold leg runs in its own Node test-file process.",
+      "invocations": [
+        {
+          "job": "session-host-alpha.yml#windows-acceptance",
+          "filter": "full",
+          "env": {
+            "PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST": "1"
+          }
+        }
+      ]
+    },
     "tests/session-host-launcher-windows-acceptance.test.ts": {
       "triage": "a",
-      "reason": "Real source launcher acceptance (cmd.exe and direct PowerShell), opt-in and fail-closed; portable arithmetic cases run everywhere.",
+      "reason": "Portable source launcher contracts (arithmetic, witness, journal, cleanup, and retained-stage negatives); the real cmd.exe and direct PowerShell legs run from their own per-leg test files. Runs once in the same opt-in launcher acceptance step.",
       "invocations": [
         {
           "job": "session-host-alpha.yml#windows-acceptance",

@@ -121,6 +121,107 @@ function testDeclarations(source: string): TestDeclaration[] {
   return found;
 }
 
+const LAUNCHER_STEP = "Real source launcher acceptance (cmd and direct PowerShell, opt-in, fail-closed)";
+/** Each real source-launcher leg's own test file, keyed by its fixed leg name. */
+const LAUNCHER_LEG_FILES: ReadonlyArray<readonly [leg: string, file: string]> = [
+  ["cmd", "session-host-launcher-windows-acceptance-cmd"],
+  ["direct-ps", "session-host-launcher-windows-acceptance-direct-ps"],
+];
+const LAUNCHER_PORTABLE_FILE = "session-host-launcher-windows-acceptance";
+/** Both cold legs first, each in its own Node process, then the portable file; at most two at once. */
+const LAUNCHER_COMMAND = [
+  "node", "--test", "--test-concurrency=2",
+  ...[...LAUNCHER_LEG_FILES.map(([, file]) => file), LAUNCHER_PORTABLE_FILE].map((file) => `dist-test/tests/${file}.test.js`),
+];
+
+/**
+ * The whitespace-split tokens of a step's folded `run: >-` command, or
+ * undefined unless it folds into ONE command line. YAML keeps the line breaks
+ * around a more-indented or blank line in a folded scalar, so every command
+ * line must sit at exactly the ten-space block indent with no blank line.
+ */
+function foldedRun(step: string): string[] | undefined {
+  const lines = step.split("\n");
+  const at = lines.findIndex((line) => line === "        run: >-");
+  if (at === -1) return undefined;
+  const block: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    if (line.trim() !== "" && !line.startsWith(" ".repeat(9))) break;
+    block.push(line);
+  }
+  while (block.length > 0 && block[block.length - 1]!.trim() === "") block.pop();
+  if (block.length === 0 || !block.every((line) => /^ {10}\S/.test(line))) return undefined;
+  return block.join(" ").trim().split(/\s+/);
+}
+
+/** Every executable call to `name` in a TypeScript source; comments and strings never count. */
+function sourceCalls(source: string, name: string): Array<{ call: ts.CallExpression; topLevel: boolean }> {
+  const file = ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const calls: Array<{ call: ts.CallExpression; topLevel: boolean }> = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name) {
+      calls.push({ call: node, topLevel: ts.isExpressionStatement(node.parent) && node.parent.parent === file });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return calls;
+}
+
+/** The one test call executed directly by the shared registration function. */
+function sharedLauncherCase(source: string): ts.CallExpression | undefined {
+  const calls = sourceCalls(source, "test");
+  if (calls.length !== 1) return undefined;
+  const call = calls[0]!.call;
+  const statement = call.parent;
+  if (!ts.isExpressionStatement(statement) || !ts.isBlock(statement.parent)) return undefined;
+  const body = statement.parent;
+  const owner = body.parent;
+  return ts.isFunctionDeclaration(owner) && owner.name?.text === "registerWindowsSourceLauncherLeg"
+    && owner.body === body && body.statements.length === 1 ? call : undefined;
+}
+
+/**
+ * The leg each executable `registerWindowsSourceLauncherLeg` call registers:
+ * its literal leg when it is a top-level statement with one string literal,
+ * otherwise a marker that can never equal a leg name.
+ */
+function launcherLegRegistrations(source: string): string[] {
+  return sourceCalls(source, "registerWindowsSourceLauncherLeg").map(({ call, topLevel }) => {
+    const [leg, ...extra] = call.arguments;
+    return topLevel && leg !== undefined && extra.length === 0 && ts.isStringLiteral(leg) ? leg.text : "<not a fixed top-level leg>";
+  });
+}
+
+/** Declared `test(...)` titles in source order, duplicates kept; a non-literal title is a marker. */
+function declaredTestTitles(source: string): string[] {
+  return sourceCalls(source, "test").map(({ call, topLevel }) => {
+    const title = call.arguments[0];
+    return topLevel && title !== undefined && ts.isStringLiteral(title) ? title.text : "<not a literal top-level case>";
+  });
+}
+
+/** The portable source-launcher cases, each registered exactly once, in order. */
+const LAUNCHER_PORTABLE_TITLES = [
+  "source-launcher acceptance bounds are finite and fit the whole-file budget",
+  "launcher New ownership witness rejects the welcome header, a stale footer, and a partial native border",
+  "launcher owner draft witness rejects a fresh header over a stale native pane and altered drafts",
+  "launcher frame-wait diagnostics carry bounded exit and journal evidence, never terminal content",
+  "launcher native journal wait observes a durable session_start whose notification was dropped",
+  "launcher native journal wait keeps its unchanged 30-second deadline and fabricates no readiness",
+  "launcher native journal wait keeps the leg abort fences verbatim",
+  "launcher native journal wait diagnostics are bounded counts that never carry journal content",
+  "launcher failure cleanup reserves every step inside the original budget",
+  "launcher failure cleanup charges every step against one elapsed deadline",
+  "launcher ConPTY reader settlement is bounded and keeps the observed-outer-exit guard",
+  "launcher restoration witnesses reject corrupted options, unrestored raw mode, and provider drift",
+  "leg deadline blocks further input and observer creation after cancellation",
+  "leg deadline cancels a pending guarded wait",
+  "launcher frame-wait diagnostics never include terminal content",
+  "retained launcher-stage proof is bound to the current prepared-stage producer",
+  "retained launcher-stage proof admits only one complete current stage",
+];
+
 type MatrixRow = { label: string; version: string };
 
 /**
@@ -434,8 +535,16 @@ test("launcher acceptance collects its own outcome after a Main failure without 
     "the launcher step cap must stay unchanged by the gate");
   assert.match(launcherStep, /PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"/,
     "the launcher step must keep its fail-closed opt-in under the gate");
-  assert.match(launcherStep, /^        run: node --test dist-test\/tests\/session-host-launcher-windows-acceptance\.test\.js\s*$/m,
-    "the launcher step command must stay unchanged by the gate");
+  assert.deepEqual(foldedRun(launcherStep), LAUNCHER_COMMAND,
+    "the gate never changes the launcher step command: the two per-leg files, then the portable file, at most two at once");
+  // Negative controls: a more-indented or blank line would split the folded
+  // scalar into several PowerShell lines, so it must fail the command pin.
+  const cmdLine = "          dist-test/tests/session-host-launcher-windows-acceptance-cmd.test.js\n";
+  assert.equal(launcherStep.split(cmdLine).length - 1, 1, "the cmd leg file sits on its own command line");
+  assert.equal(foldedRun(launcherStep.replace(cmdLine, `  ${cmdLine}`)), undefined,
+    "a more-indented command line must fail the launcher command pin");
+  assert.equal(foldedRun(launcherStep.replace(cmdLine, `\n${cmdLine}`)), undefined,
+    "a blank line inside the command must fail the launcher command pin");
 });
 
 test("alpha roots are fresh exclusive runner-temp children, never cleaned or replaced", () => {
@@ -648,9 +757,12 @@ test("alpha compiles tests directly and runs only explicit focused test files", 
   assert.match(mainStep, /PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"/,
     "missing Pi/ConPTY/PowerShell prerequisites must hard-fail, never skip");
 
-  const launcherStep = stepOf(job, "Real source launcher acceptance (cmd and direct PowerShell, opt-in, fail-closed)");
-  assert.match(launcherStep, /node --test dist-test\/tests\/session-host-launcher-windows-acceptance\.test\.js/,
-    "the real source launcher acceptance must run as an explicit compiled file");
+  const launcherStep = stepOf(job, LAUNCHER_STEP);
+  assert.deepEqual(foldedRun(launcherStep), LAUNCHER_COMMAND,
+    "the real source launcher acceptance runs each cold leg file in its own Node process, at most two at once, plus the portable file");
+  for (const file of LAUNCHER_COMMAND.filter((token) => token.startsWith("dist-test/"))) {
+    assert.equal(job.split(file).length - 1, 1, `${file} is selected exactly once`);
+  }
   assert.match(launcherStep, /PI_REVIEW_GATE_REQUIRE_WINDOWS_SESSION_HOST: "1"/,
     "the launcher acceptance must hard-fail on missing Windows prerequisites, never skip");
 
@@ -817,17 +929,69 @@ test("alpha launcher acceptance exercises both real source wrappers with require
   assert.match(helper, /LAUNCHER_PTY_VERSION = "1\.2\.0-beta\.15"/, "the lane pins the exact public node-pty version");
   assert.match(helper, /assertShellSafeArguments/, "unverifiable shell quoting must fail loud instead of being faked");
 
-  const testSource = readText(join(projectRoot, "tests", "session-host-launcher-windows-acceptance.test.ts"));
-  assert.match(testSource,
+  // The real leg case lives once in the shared non-test helper; each per-leg
+  // test file registers it exactly once for its fixed leg.
+  const legSource = readText(join(projectRoot, "tests", "helpers", "session-host-launcher-windows-acceptance-leg.ts"));
+  assert.match(legSource, /^export function registerWindowsSourceLauncherLeg\(leg: LauncherLegName\): void \{$/m,
+    "the shared leg case registers exactly one named leg per call");
+  const registration = sharedLauncherCase(legSource);
+  assert.ok(registration, "calling the shared helper must register exactly one real leg case unconditionally");
+  const caseSource = registration.getText();
+  assert.equal(sharedLauncherCase(legSource.replace(caseSource, (text) => `if (false)\n  ${text}`)), undefined,
+    "a disabled native test registration must not satisfy the inventory");
+  assert.match(caseSource,
+    /^test\(`real Windows source launcher \(\$\{leg\}\) stages, builds, runs a native Pi child, and restores`, \{\n    timeout: LAUNCHER_LEG_DEADLINE_MS,\n/,
+    "the real leg case keeps its exact title and its enforced 9-minute test deadline");
+  assert.match(legSource, /^const optIn = process\.env\[LAUNCHER_REQUIRE_ENV\] === "1";$/m,
+    "the opt-in is read from the same fail-closed environment variable");
+  assert.match(caseSource,
     /skip: optIn \? false : `\$\{LAUNCHER_REQUIRE_ENV\}=1 is required; this is not Windows host proof`/,
     "without the opt-in env the lane must skip and say it is not Windows host proof");
-  assert.match(testSource, /resolveLauncherRuntime\(\)/, "the opted-in lane must resolve its pinned runtime before any harness work");
-  assert.match(testSource, /new LegDeadline\(LAUNCHER_BODY_DEADLINE_MS, testSignal\)/,
+  assert.match(caseSource, /resolveLauncherRuntime\(\)/, "the opted-in lane must resolve its pinned runtime before any harness work");
+  assert.match(caseSource, /new LegDeadline\(LAUNCHER_BODY_DEADLINE_MS, testSignal\)/,
     "the leg must carry an explicit enforced deadline linked to the test signal, with cleanup reserved");
-  assert.match(testSource, /driver\.deadline\.assertOpen\("exit observer creation"\)/,
+  assert.match(caseSource, /driver\.deadline\.assertOpen\("exit observer creation"\)/,
     "observer creation must be blocked after cancellation");
-  assert.match(testSource, /await driver\.settleSubscriptions\(\);\n\s*deadline\.dispose\(\);/,
+  assert.match(caseSource, /await driver\.settleSubscriptions\(\);\n\s*deadline\.dispose\(\);/,
     "subscriptions must always settle in finally even on a cancelled leg");
+  assert.doesNotMatch(legSource, /\bconcurrency\s*:/, "the leg case never runs concurrently inside its file");
+
+  // Full inventory: across every top-level test file, each shipped leg is
+  // registered exactly once, from its own per-leg file and nowhere else.
+  const testsDir = join(projectRoot, "tests");
+  const registrations: Array<[file: string, leg: string]> = [];
+  for (const name of readdirSync(testsDir).filter((entry) => entry.endsWith(".test.ts")).sort()) {
+    const text = readText(join(testsDir, name));
+    // A call must name the function, so files without the name hold none.
+    if (!text.includes("registerWindowsSourceLauncherLeg")) continue;
+    for (const leg of launcherLegRegistrations(text)) registrations.push([name.slice(0, -".test.ts".length), leg]);
+  }
+  assert.deepEqual(registrations, LAUNCHER_LEG_FILES.map(([leg, file]) => [file, leg]),
+    "each real wrapper leg is registered exactly once, by an executable top-level call with its fixed literal leg, in its own test file");
+  for (const [leg, file] of LAUNCHER_LEG_FILES) {
+    const wrapper = readText(join(testsDir, `${file}.test.ts`));
+    assert.doesNotMatch(wrapper, /\bconcurrency\s*:/, `${file} adds no in-file concurrency`);
+    for (const runner of ["test", "it", "describe", "suite"]) {
+      assert.equal(sourceCalls(wrapper, runner).length, 0, `${file} stays a thin wrapper: no ${runner}() of its own`);
+    }
+    // Negative controls: a commented-out or duplicated registration never
+    // satisfies the inventory.
+    const call = `registerWindowsSourceLauncherLeg(${JSON.stringify(leg)});`;
+    assert.equal(wrapper.split(call).length - 1, 1, `${file} carries its one registration statement`);
+    assert.deepEqual(launcherLegRegistrations(wrapper.replace(call, `// ${call}`)), [],
+      "a commented-out registration must not count as a registered leg");
+    assert.deepEqual(launcherLegRegistrations(wrapper.replace(call, `${call}\n${call}`)), [leg, leg],
+      "a duplicated registration must be counted twice");
+  }
+
+  const testSource = readText(join(projectRoot, "tests", "session-host-launcher-windows-acceptance.test.ts"));
+  assert.doesNotMatch(testSource, /real Windows source launcher \(|for \(const leg of LAUNCHER_LEGS\)/,
+    "the portable file no longer registers a real leg, so neither leg can run twice");
+  assert.doesNotMatch(testSource, /\bconcurrency\s*:/, "the portable cases still run in order inside their file");
+  assert.deepEqual(declaredTestTitles(testSource), LAUNCHER_PORTABLE_TITLES,
+    "the original file declares exactly the portable source-launcher cases, each once and in order, and no real leg");
+  assert.equal(sourceCalls(testSource, "registerWindowsSourceLauncherLeg").length, 0,
+    "the portable file registers no real leg");
   assert.match(testSource, /launcher restoration witnesses reject corrupted options, unrestored raw mode/,
     "the synthetic restoration negatives must stay in the lane");
   assert.match(testSource, /leg deadline blocks further input and observer creation after cancellation/,

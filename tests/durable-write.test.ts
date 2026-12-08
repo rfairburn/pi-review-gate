@@ -31,6 +31,21 @@ async function tempFiles(directory: string): Promise<string[]> {
   return (await readdir(directory)).sort();
 }
 
+/**
+ * The mode bits `stat` reports on this host for a file the durable writers
+ * published through their restrictive `0o600` request.
+ *
+ * This is the expected *observed result*, not a request and not an access
+ * control claim. The writers still ask for `0o600` (and still ask for no mode
+ * at all under the `useDefaultFileMode` opt-in); what a host reports back for a
+ * writable regular file is the host's own observation. Native Windows reports
+ * `0o666` because Node derives `stat` mode bits for a regular file from its
+ * read-only attribute rather than from the file's ACL, so the Windows arm says
+ * nothing about which ACL the file carries and nothing about the mode the
+ * product requests. POSIX keeps the exact `0o600` observation.
+ */
+const EXPECTED_PUBLISHED_MODE = process.platform === "win32" ? 0o666 : 0o600;
+
 test("atomicWrite replaces target content, uses restrictive modes, and leaves no temp litter", async () => {
   const root = await tempDir("durable-write-ok-");
   try {
@@ -38,7 +53,7 @@ test("atomicWrite replaces target content, uses restrictive modes, and leaves no
     await atomicWrite(target, "first\n");
     assert.equal(await readFile(target, "utf8"), "first\n");
     // Parent directories are created restrictively alongside the file.
-    assert.equal((await stat(target)).mode & 0o777, 0o600);
+    assert.equal((await stat(target)).mode & 0o777, EXPECTED_PUBLISHED_MODE);
 
     await atomicWrite(target, "second\n");
     assert.equal(await readFile(target, "utf8"), "second\n");
@@ -165,7 +180,7 @@ test("atomicWriteExclusive creates exclusively, fsyncs, and preserves foreign ta
 
     await atomicWriteExclusive(join(root, "fresh.json"), "claimed\n");
     assert.equal(await readFile(join(root, "fresh.json"), "utf8"), "claimed\n");
-    assert.equal((await stat(join(root, "fresh.json"))).mode & 0o777, 0o600);
+    assert.equal((await stat(join(root, "fresh.json"))).mode & 0o777, EXPECTED_PUBLISHED_MODE);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -186,7 +201,7 @@ test("writeOperationRecord is durable: sequential writes, restrictive mode, no t
     await writeOperationRecord(record);
     const path = operationRecordPath(root);
     const afterFirst = await readFile(path, "utf8");
-    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.equal((await stat(path)).mode & 0o777, EXPECTED_PUBLISHED_MODE);
     assert.equal(JSON.parse(afterFirst).revision, 1);
 
     await writeOperationRecord(record);
@@ -221,7 +236,7 @@ test("wave-owner heartbeat and release writes are durable with no temp litter", 
     const path = join(root, "wave-owner.json");
     const heartbeatAt = JSON.parse(await readFile(path, "utf8")).heartbeatAt;
     assert.equal(lease.heartbeatAt, heartbeatAt);
-    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.equal((await stat(path)).mode & 0o777, EXPECTED_PUBLISHED_MODE);
     await releaseWaveOwner(root, lease);
     assert.equal((await inspectWaveOwner(root)).status, "released");
     assert.deepEqual(await tempFiles(root), ["wave-owner.json"], "no temp litter after owner writes");
@@ -258,7 +273,7 @@ test("persistTaskDefinition preserves metadata, uses restrictive mode, and keeps
     const persisted = JSON.parse(await readFile(path, "utf8"));
     assert.equal(persisted.custom, "keep");
     assert.equal(persisted.task.title, "durable task");
-    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.equal((await stat(path)).mode & 0o777, EXPECTED_PUBLISHED_MODE);
     assert.deepEqual(await tempFiles(root), ["task.json"], "no temp litter after task definition writes");
 
     const stage: DurableWriteStage = "before_rename";
@@ -315,11 +330,12 @@ test("durable writers keep 0600 by default and opt in to the filesystem default 
     await writeFile(plain, "plain\n", "utf8");
     const platformMode = (await stat(plain)).mode & 0o777;
 
-    // Callers that do not opt in are unchanged.
+    // Callers that do not opt in are unchanged: they still request `0o600`, and
+    // the published file carries the mode this host reports for that request.
     await atomicWrite(join(root, "default-rename.json"), "body\n");
     await atomicWriteExclusive(join(root, "default-exclusive.json"), "body\n");
-    assert.equal((await stat(join(root, "default-rename.json"))).mode & 0o777, 0o600);
-    assert.equal((await stat(join(root, "default-exclusive.json"))).mode & 0o777, 0o600);
+    assert.equal((await stat(join(root, "default-rename.json"))).mode & 0o777, EXPECTED_PUBLISHED_MODE);
+    assert.equal((await stat(join(root, "default-exclusive.json"))).mode & 0o777, EXPECTED_PUBLISHED_MODE);
 
     // The opt-in publishes the same mode a plain writeFile would have produced.
     await atomicWrite(join(root, "optin-rename.json"), "body\n", { useDefaultFileMode: true });

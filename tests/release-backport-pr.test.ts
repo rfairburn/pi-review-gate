@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -31,15 +31,65 @@ function refOf(cwd: string, ref: string): string | null {
   try { return git(cwd, "rev-parse", "--verify", "-q", ref); } catch { return null; }
 }
 
-// Seed main at `base` (two pending fragments), publish the b5 fold of base,
-// then advance remote main with a late fragment. `work` is the trusted job
-// checkout at base with current main fetched read-only, as the workflow does.
-// `legacyRecord` publishes b5 in the earlier provenance shape (b384 and
-// before): schema /2 with the main push CI run recorded in the manifest and a
-// "Main CI" line in the body.
-function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2", legacyRecord = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "release-backport-pr-"));
-  t.after(() => rmSync(root, { force: true, recursive: true }));
+// The Git setup every fixture needs, built once per file invocation instead of
+// once per fixture: seed main at `base` (two pending fragments), publish the b5
+// fold of base, then advance remote main with a late fragment. `work` is the
+// trusted job checkout at base with current main fetched read-only, as the
+// workflow does. The template holds only the three repositories and the
+// repository-derived strings below; every fixture gets a physical copy of the
+// repositories and rebuilds its own provenance record, assets, and API state.
+interface GitTemplate {
+  root: string;
+  remote: string;
+  seed: string;
+  work: string;
+  base: string;
+  later: string;
+  target: string;
+  targetTree: string;
+  notesSha256: string;
+  notesBlock: string;
+  changelogSha256: string;
+}
+
+let templateRoot: string | undefined;
+let sharedTemplate: GitTemplate | undefined;
+let templateFailure: { error: unknown } | undefined;
+
+// The template root is this file's own allocation, removed exactly once after
+// every fixture has torn down its own copy, including a root left behind by a
+// setup that failed partway through.
+test.after(() => {
+  if (templateRoot !== undefined) rmSync(templateRoot, { force: true, recursive: true });
+});
+
+// A physical copy of one repository: every entry is read and rewritten, so no
+// object, ref, index, or worktree file is aliased. Anything that is not a plain
+// file or directory fails closed instead of being shared.
+function copyTree(from: string, to: string): void {
+  mkdirSync(to);
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const source = join(from, entry.name);
+    const destination = join(to, entry.name);
+    if (entry.isDirectory()) copyTree(source, destination);
+    else if (entry.isFile()) copyFileContents(source, destination);
+    else throw new Error(`the shared release fixture template holds ${source}, which is neither a plain file nor a directory`);
+  }
+}
+
+// The copy carries the source's permission bits with the owner read and write
+// bits forced on: an executable hook installed by a Git init template stays
+// executable in the copy, while a read-only loose object never becomes a copy
+// this file cannot remove.
+function copyFileContents(from: string, to: string): void {
+  const mode = statSync(from).mode & 0o777;
+  writeFileSync(to, readFileSync(from));
+  chmodSync(to, mode | 0o600);
+}
+
+function buildGitTemplate(): GitTemplate {
+  const root = mkdtempSync(join(tmpdir(), "release-backport-pr-template-"));
+  templateRoot = root;
   const remote = join(root, "remote.git");
   const seed = join(root, "seed");
   const work = join(root, "work");
@@ -62,6 +112,50 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2", l
   git(seed, "commit", "-qm", "late pull request");
   const later = git(seed, "rev-parse", "HEAD");
   git(seed, "push", "-q", remote, "HEAD:refs/heads/main");
+  git(work, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main");
+  // The real fold of base and the real rendered notes, computed once.
+  const { target, notesSha256 } = fragments.foldRelease({ repoRoot: work, base, n: N });
+  const { notesBlock } = branchPlan.foldReleaseNotes({ repoRoot: work, target, n: N });
+  return { root, remote, seed, work, base, later, target, notesSha256, notesBlock,
+    targetTree: git(work, "rev-parse", `${target}^{tree}`),
+    changelogSha256: digest(execFileSync("git", ["-C", work, "cat-file", "blob", `${target}:CHANGELOG.md`])) };
+}
+
+function gitTemplate(): GitTemplate {
+  // Construction is attempted exactly once. A failed setup keeps its allocated
+  // root registered for this file's cleanup and every later fixture rethrows
+  // the same error, so a broken setup never allocates another template.
+  if (templateFailure !== undefined) throw templateFailure.error;
+  if (sharedTemplate === undefined) {
+    try {
+      sharedTemplate = buildGitTemplate();
+    } catch (error) {
+      templateFailure = { error };
+      throw error;
+    }
+  }
+  return sharedTemplate;
+}
+
+// `legacyRecord` publishes b5 in the earlier provenance shape (b384 and
+// before): schema /2 with the main push CI run recorded in the manifest and a
+// "Main CI" line in the body.
+function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2", legacyRecord = false } = {}) {
+  const { remote: templateRemote, seed: templateSeed, work: templateWork, base, later, target, targetTree,
+    notesSha256, notesBlock, changelogSha256 } = gitTemplate();
+  const root = mkdtempSync(join(tmpdir(), "release-backport-pr-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const remote = join(root, "remote.git");
+  const seed = join(root, "seed");
+  const work = join(root, "work");
+  // Each fixture owns its own copy of the three repositories, so its objects,
+  // refs, index, worktree, and bare remote are private to it.
+  copyTree(templateRemote, remote);
+  copyTree(templateSeed, seed);
+  copyTree(templateWork, work);
+  // The copy's origin names only this fixture's own bare remote, before the
+  // fetch below and before any product write through origin.
+  git(work, "remote", "set-url", "origin", remote);
   const fetchMain = () => git(work, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main");
   fetchMain();
   // Another ordinary pull request merged to remote main after the job fetched it.
@@ -75,18 +169,17 @@ function fixture(t: { after(fn: () => void): void }, { publishedAttempt = "2", l
   // The tree GitHub's merge of the backport head into a main commit yields.
   const mergedTree = (main: string, head: string) => git(work, "merge-tree", "--write-tree", "--no-messages", main, head);
 
-  const { target, notesSha256 } = fragments.foldRelease({ repoRoot: work, base, n: N });
+  // The repository-derived values are the template's; the provenance record,
+  // the six assets, and the API state below are rebuilt per fixture.
   const plan = { schema: "pi-review-gate-release-branch-plan/2", base, target, n: N, branch: "release/b5-17-2",
     runId: "17", attempt: "2", notesSha256 };
   const version = "0.1.0-dev.5";
-  const { notesBlock } = branchPlan.foldReleaseNotes({ repoRoot: work, target, n: N });
-  const changelog = execFileSync("git", ["-C", work, "cat-file", "blob", `${target}:CHANGELOG.md`]);
   const provenanceSchema = legacyRecord ? "pi-review-gate-release-provenance/2" : "pi-review-gate-release-provenance/3";
   const releaseRun = { repository: REPO, workflowRef: `${REPO}/.github/workflows/release.yml@refs/heads/main`, id: "17", attempt: publishedAttempt };
   const manifest = { schema: provenanceSchema, package: { name: "pi-review-gate", version },
     release: { tag: TAG, prerelease: true, number: N }, source: { kind: "release-branch-fold", repository: REPO, sha: target,
-      tree: git(work, "rev-parse", `${target}^{tree}`), base: { ref: "refs/heads/main", sha: base }, branch: { ref: `refs/heads/release/b5-17-${publishedAttempt}` },
-      changelog: { path: "CHANGELOG.md", sha256: digest(changelog) }, notes: { sha256: notesSha256, renderedSha256: digest(notesBlock) } },
+      tree: targetTree, base: { ref: "refs/heads/main", sha: base }, branch: { ref: `refs/heads/release/b5-17-${publishedAttempt}` },
+      changelog: { path: "CHANGELOG.md", sha256: changelogSha256 }, notes: { sha256: notesSha256, renderedSha256: digest(notesBlock) } },
     runs: legacyRecord ? { mainCi: { repository: REPO, workflow: ".github/workflows/ci.yml", event: "push", id: "7", attempt: "3" }, release: releaseRun }
       : { release: releaseRun } };
   const eligibility = { mode: "branch", provenanceSchema, base, target, n: N, tag: TAG, version, notesSha256, branch: `release/b5-17-${publishedAttempt}`,
@@ -767,4 +860,77 @@ test("the normal plan-bound opener ignores an empty recovery tag and refuses a r
   assert.equal(result.recoveredFrom, undefined);
   assert.deepEqual(f.state.actionsReads, [], "the plan-bound path makes no Actions read");
   assert.equal(f.state.posts.length, 1);
+});
+
+// The shared Git template is a copy source only. Each fixture owns physically
+// separate repositories, refs, buffers, and API state, so nothing one fixture
+// writes can reach another fixture or the template.
+test("one fixture's repositories, refs, asset bytes, and API state never reach another fixture or the shared template", async (t) => {
+  const a = fixture(t);
+  const b = fixture(t);
+  const shared = gitTemplate();
+  const originOf = (f: ReturnType<typeof fixture>) => git(f.work, "config", "--get", "remote.origin.url");
+  const hasObject = (repo: string, sha: string) => {
+    try { git(repo, "cat-file", "-e", sha); return true; } catch { return false; }
+  };
+  const sharedState = () => [git(shared.remote, "for-each-ref", "--format=%(refname) %(objectname)"),
+    git(shared.work, "rev-parse", "HEAD"), git(shared.work, "rev-parse", "refs/remotes/origin/main")].join("\n");
+
+  // Two independent roots, each work naming only its own bare remote and none
+  // of them sharing an object store with the template or with each other.
+  assert.notEqual(realpathSync(a.root), realpathSync(b.root));
+  assert.notEqual(realpathSync(a.work), realpathSync(b.work));
+  for (const f of [a, b]) {
+    assert.equal(realpathSync(originOf(f)), join(realpathSync(f.root), "remote.git"), "origin is this fixture's own bare remote");
+    assert.equal(existsSync(join(f.work, ".git", "objects", "info", "alternates")), false, "the checkout borrows no object store");
+  }
+  // The copies are byte-identical, so identical ref values prove nothing on
+  // their own: every check below is a real ref, object, or buffer observation.
+  assert.equal(a.base, b.base);
+  assert.equal(a.target, b.target);
+
+  // The template holds exactly the two pushed mains and the detached base.
+  const pristine = sharedState();
+  assert.deepEqual(pristine.split("\n"), [`refs/heads/main ${shared.later}`, shared.base, shared.later]);
+
+  // A writes for real: a new main commit through its own seed, its fetched
+  // origin ref moved to it, and the exact branch pushed to its own remote.
+  const advanced = a.advanceMain("changes/5-isolation.md", "### Fixed\n\n- Isolation.\n");
+  a.fetchMain();
+  assert.equal(git(a.work, "rev-parse", "refs/remotes/origin/main"), advanced, "A fetched its own advanced main");
+  const created = await a.run();
+  assert.deepEqual([created.outcome, created.main], ["created", advanced], "A reads back its own fetched main");
+  assert.equal(a.state.posts.length, 1);
+
+  // None of it exists in B: not the branch, not the advanced main, not the
+  // commit objects, and not a single API request or recorded write.
+  assert.equal(b.remoteRefs(), `refs/heads/main ${b.later}`);
+  assert.equal(refOf(b.remote, `refs/heads/${BRANCH}`), null, "the backport branch is absent from B's remote");
+  assert.equal(git(b.work, "rev-parse", "refs/remotes/origin/main"), b.later, "B keeps the main it fetched");
+  assert.equal(hasObject(b.remote, advanced), false, "A's new commit object is absent from B's remote");
+  assert.equal(hasObject(b.work, advanced), false, "A's fetched objects are absent from B's checkout");
+  assert.equal(hasObject(shared.remote, advanced), false, "A's new commit object is absent from the template");
+  assert.deepEqual([b.state.posts, b.state.pulls, b.state.requests], [[], [], 0], "B's API state is its own");
+
+  // The publication record and the six asset buffers are per-fixture objects.
+  a.state.release!.tag_name = "b999";
+  a.state.release!.assets[1].digest = `sha256:${"0".repeat(64)}`;
+  a.state.release!.body = "mutated by A";
+  for (const bytes of a.assetBytes.values()) bytes.fill(0x61);
+
+  // B still verifies its own untouched publication and opens its own pull
+  // request against its own branch and its own fetched main.
+  const fromB = await b.run();
+  assert.deepEqual([fromB.outcome, fromB.head, fromB.main], ["created", b.target, b.later]);
+  assert.notEqual(b.state.release, a.state.release);
+  assert.equal(b.state.release!.tag_name, TAG, "A's release mutation did not reach B");
+  assert.ok(!b.state.release!.body.includes("mutated by A"), "A's body mutation did not reach B");
+  assert.equal(b.assetBytes.get(3)!.toString("utf8"), `tarball for ${b.target}`, "A's buffer writes did not reach B");
+  for (const asset of b.state.release!.assets as Array<Record<string, any>>) {
+    assert.equal(asset.digest, `sha256:${digest(b.assetBytes.get(asset.id)!)}`, `${asset.name}: B's digests still match B's bytes`);
+  }
+
+  // And the other direction: B's branch write left A's refs where A put them.
+  assert.equal(a.remoteRefs(), `refs/heads/${BRANCH} ${a.target}\nrefs/heads/main ${advanced}`, "B did not move A's refs");
+  assert.equal(sharedState(), pristine, "no fixture wrote the shared template");
 });

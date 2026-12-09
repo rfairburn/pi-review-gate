@@ -151,12 +151,10 @@ reader, network, and console-probe witnesses use `createWindowsHarnessRoot()`
 under checkout-local `node_modules/.winmain/`, which the wrapper does not clean.
 The Windows alpha matrix selects the first four, not the console probe. These
 native fixtures have their own settlement and failure-retention policies.
-The saved-copy witness uses a short sibling directory for its broker socket. It
-removes its own private tree after the PTYs, clipboard recorders and broker
-settle, including on assertion failure. It reports the path if `--preserve` is
-set or cleanup is unconfirmed. The editor-handoff process tests pass their own
-temporary directory to Pi so an interrupted edit cannot leave its prompt in
-shared temp. Native Main's skipped shutdown cases allocate no scratch; the
+The native external-editor witness keeps its
+edit fixture in its own private temporary root so an interrupted edit cannot
+leave its prompt in shared temp. Native Main's skipped shutdown cases allocate
+no scratch; the
 synthetic background-counts path-contract case disposes of its own entries.
 
 The POSIX source-launcher and native Main row-lifecycle witnesses allocate
@@ -417,8 +415,7 @@ fail, which is what CI always does:
 node --test --test-concurrency=1 \
   dist-test/tests/session-host-native-main.test.js \
   dist-test/tests/session-host-native-main-lifecycle.test.js \
-  dist-test/tests/session-host-native-main-notice.test.js \
-  dist-test/tests/session-host-native-main-framing.test.js
+  dist-test/tests/session-host-native-main-notice.test.js
 
 PI_REVIEW_GATE_REQUIRE_PI_HOST=1 PI_REVIEW_GATE_REQUIRE_SAVED_SESSION_HOST=1 \
   node --test --test-concurrency=1 \
@@ -440,7 +437,7 @@ node --test --test-concurrency=1 \
   dist-test/tests/temp-file-cleanup.test.js
 ```
 
-With the installed-Pi pins exported, those five commands execute the 14
+With the installed-Pi pins exported, those five commands execute the
 macOS-only real-Main/PTY legs and the 17 native filesystem legs (10 real
 extended-ACL proofs in storage protection, 4 in peer-state permissions, and 3
 `chflags` contention legs). The ACL selector is deliberately narrower than a bare
@@ -627,8 +624,7 @@ bytes, not which bytes a particular terminal emits.
 After `npm run build:test`, the focused controls are:
 
 ```sh
-node --test dist-test/tests/session-host-native-clipboard.test.js \
-  dist-test/tests/session-host-native-clipboard-routing.test.js \
+node --test dist-test/tests/session-host-native-cli-copy.test.js \
   dist-test/tests/session-host-terminal.test.js \
   dist-test/tests/session-host-input.test.js \
   dist-test/tests/session-host-main.test.js \
@@ -638,35 +634,21 @@ node --test dist-test/tests/session-host-native-clipboard.test.js \
   dist-test/tests/user-question-mouse-host.test.js
 ```
 
-The native routing test uses the installed package's declared **bundled** Pi
-CLI on owned POSIX PTYs and an inactive scratch build. The canonical full UI
-fixture exercises Pi 1.8.0. Native OS clipboard-module loading is blocked in
-the child; all clipboard commands resolve
-to owned recording helpers. No user's clipboard or private session is
-read/written. It compares the exact native Unicode/multiline encoded selection
-with authenticated host consumption, retains the local-helper-only control,
-exercises configured explicit copy and reload, and challenges raw/render-path
-OSC 52 decoys. A real public `runSessionHost` process inside an owned outer PTY
-covers native Main and foreground question/notice input through actual
-`ProcessTerminal` clipboard output and normal host shutdown/restoration. Codec
-and host controls separately cover replay, identity/epoch, geometry/focus,
-unsupported requests, and raw-terminal filtering. Main controls also assert that
+These controls cover the capture itself: exactly one standard
+clipboard-selection field and one payload on the row's own surface, a clipboard
+query refused outright, and canonical-base64 UTF-8 text inside the
+100,000-character bound accepted whole while binary, empty, malformed, or
+over-bound payloads are refused with nothing truncated and no control sequence
+re-emitted. They cover last-input attribution — owner-local input routes to the
+owner's own terminal under the live-row and actually-displayed-Main guards, one
+viewer's admitted input routes only to that viewer's own copy sink, and a row
+with no prior input delivers nothing — and they challenge raw OSC 52 decoys on
+surfaces that did not opt into a capture, whose requests are never relayed to the
+outer terminal. Main controls also assert that
 neither a successful copy nor an ordinary refusal adds a host clipboard status,
-and that actual eligible-owner failures persist through the existing
-Terminal diagnostics log with fixed `host-clipboard` codes and no payload,
-stack, exception text, or path. The source observer never patches Pi or reads
-private selection fields; unavailable runtime provenance fails closed.
-
-The clipboard runtime resolver is the Pi release eligibility gate shared with
-external-editor handoff. Its stable minimum (1.3.0, including any separate
-TUI package used for selection provenance) is distinct from the existing
-launcher and native session SDK minimum (1.0.4). Exact versions still serve
-three different purposes: the launcher provisions a specific build; the
-installed-runtime, TUI dependency, and parity fixtures reproduce specific code;
-and the session SDK binds to the already admitted CLI version when one is
-supplied. None of those exact checks declares later releases incompatible.
-A higher version with missing or changed provenance still fails closed; a
-passing synthetic version check is not hosted-runtime evidence.
+and that an actual eligible-owner terminal-write failure persists through the
+existing Terminal diagnostics log with the fixed `host-clipboard` code and no
+payload, stack, exception text, or path.
 
 These are process/protocol controls, not proof of physical clipboard delivery or
 the reported SSH host's exact environment. Use the
@@ -676,12 +658,10 @@ client**.
 
 ### Native external-editor input (#499)
 
-The handoff is enabled without an operating-system allowlist. The general
-adapter suite (`tests/session-host-native-editor-handoff.test.ts`) checks
-universal enablement, Windows' native shell/ConPTY launch adaptation, unchanged
-payload bytes, and shared ownership/settlement guards. The Windows launcher CI
-step runs this same suite alongside the installed-Pi RPC/registration smoke; it
-is not an editor- or shell-brand-specific reproduction. That smoke allows 90
+Pi's own Ctrl+G action opens the configured editor inside the row's PTY, exactly
+as it does in standalone Pi, so the coverage is the real-editor leg rather than
+a host relay suite. The Windows launcher CI step runs the installed-Pi
+RPC/registration smoke; that smoke allows 90
 seconds per RPC request on Windows for cold startup, while retaining 30 seconds
 elsewhere. Its bounded diagnostic fixtures and the product's process-stop
 deadlines are unchanged.
@@ -692,17 +672,31 @@ With the explicit installed-Pi pins described above, after `npm run build:test`:
 node --test dist-test/tests/session-host-native-external-editor.test.js
 ```
 
-This case drives public Main with its production default-on framing, creates an
-owned native Pi session, and sends the real Ctrl+G action through the outer PTY.
-The configured editor is a non-Node shell wrapper around real Vim, so a Node
-input shim cannot mask leaked frames. It checks the exact original prefill,
+This case drives public Main, creates an owned
+native Pi session, and sends the real Ctrl+G action through the outer PTY.
+The configured editor is a non-Node shell wrapper around real Vim. It checks the
+exact original prefill,
 ordinary editor commands, Unicode bracketed paste, exact saved file bytes, draft
 return, quit without saving, nonzero editor failure, and ordinary Pi input after
 each return. A subsequent editor prefill independently checks Pi's actual
 returned draft rather than accepting a stale rendered match. No model, provider,
-physical clipboard, or live user draft is used. Vim is a test consumer only:
-production handoff follows Pi's generic configured external-editor action, not
+physical clipboard, or live user draft is used. Vim is a test consumer only: the
+action follows Pi's generic configured external-editor action, not
 an editor executable name.
+
+`session-host-native-raw-editor.test.ts` is the raw-input proof (#933). It runs
+on every platform, native Windows included. It launches a real Pi child through
+the production native launch path, sends Ctrl+G through the same host write path
+a local keystroke uses, and checks that the configured editor (a Node recorder,
+plus a non-Node program) receives exactly the bytes the host wrote, with no
+framing text. It also checks that the edited draft comes back into Pi. It needs
+the same installed-Pi pin as the case above
+(`PI_REVIEW_GATE_INSTALLED_AGENT`). With `PI_REVIEW_GATE_REQUIRE_PI_HOST=1` a
+missing pinned runtime or PTY support fails the run instead of skipping it:
+
+```sh
+node --test dist-test/tests/session-host-native-raw-editor.test.js
+```
 
 Editor paths containing spaces are a pinned Pi limitation. Pi 1.6.0's POSIX
 Ctrl+G handler splits `EDITOR` on spaces and does not honor quotes or
@@ -738,7 +732,8 @@ scope token domain. It runs no PTY, transport, or native Pi.
 #### Hosted native CLI input (#277)
 
 Rows the owner hosts as a native CLI child (`claude` or `codex`) have no Pi
-registration, no bootstrap readiness, and no per-registration encoder. The
+registration and no Pi conversation.
+The
 optional `native-input-cli-v1` capability, which also depends on
 `native-input-copy-v1`, gives those rows their own phase `native-cli` input
 source whose token commitment key is private to the current process incarnation.
@@ -759,10 +754,10 @@ provider binary.
 
 `session-host-native-cli-input.test.ts` is the manager tier on synthetic in-memory
 PTYs: separate sources per hosted row, exact raw keyboard/paste/mouse bytes to the
-addressed child only, no Pi framing on a provider child, refusal of every
+addressed child only, refusal of every
 cross-source, ABA, mode, forged, closed-viewer, exited-child, and stopped-row case
 with zero bytes, and no clipboard receipt from a hosted row. It needs no status
-registration or bootstrap readiness.
+registration.
 
 `session-host-native-cli-content-lane.test.ts` is the endpoint tier on a synthetic
 loopback content channel and a thin fake of the owning-host service: what a
@@ -773,7 +768,7 @@ hosted rows remains `session-host-native-cli-pty.test.ts`, which drives owned
 POSIX PTY children of the recorded CLI targets.
 
 The other two are different proof levels. Both exercise the native I/O bridge
-wiring directly (manager framing option and coordinator callbacks) rather than a
+wiring directly (manager options and coordinator callbacks) rather than a
 physical production Main; production Main enables that bridge by default, with a
 per-viewer Remote input/copy setting that the coordinator and Main source tests
 cover separately.
@@ -781,10 +776,10 @@ cover separately.
 `session-host-network-session-content-integration.test.ts` runs the real `/app`
 TLS listener and WebSocket upgrade, both signed in-memory identities, pairing
 and its directional grant, one real local owning-host service and one instance
-manager in native setup with the `nativeInputOriginFraming` manager option, the
+manager in native setup with the
 real per-viewer input scopes and scope tokens, and both content endpoints. Its
-child is a synthetic in-memory PTY, and its readiness signal, native tuples,
-copy capsules, and the viewer's actual-written receipt seam are generated by the
+child is a synthetic in-memory PTY, and its native tuples, captured copy events,
+and the viewer's actual-written receipt seam are generated by the
 case. It covers real transport and endpoint semantics, not a real native child
 or a physical Main.
 
@@ -794,9 +789,8 @@ conversation admitted through the real public catalog, the real native copy
 producer, the same real TLS/pin/grant/service/manager stack, and the full-copy
 path. Its input legs cover Unicode and a whole paste of exactly 1 MiB checked by
 an exact native digest, and its copy leg retains the full 100,000-character
-producer bound across the wire pages. An F7 raw-write decoy witness checks that
-a synchronous public shortcut write is refused as unverified provenance instead
-of becoming a copy. Its startup leg launches a fresh owned child that shows Pi's
+producer bound across the wire pages. Its startup leg launches a fresh owned
+child that shows Pi's
 normal `Trust project folder?` selector before any conversation exists. The
 selector protects task-owned project resources inside an owned workspace, with
 no automatic trust option and no Pi patch. The leg answers it over the
@@ -817,7 +811,7 @@ clipboard module. Every clipboard command must also resolve to an owned PATH
 recorder. A real backend object, a missing module/export/witness, or an
 unrecorded block fails closed before any copy gesture. The case never uses a
 physical clipboard read or write as its probe. The existing local native
-clipboard routing and origin fixtures remain separate and are not replaced by
+clipboard controls remain separate and are not replaced by
 these two files.
 
 The real-child network case also sends the production Ctrl+G action through the
@@ -831,11 +825,6 @@ The two network files are same-host POSIX evidence. They do not establish
 cross-machine behavior, Windows ConPTY, a mobile client, a physical OS clipboard
 write, a physical Main focus or write receipt, operator certification,
 full-suite or CI success, or release approval.
-
-`tests/session-host-native-clipboard-origin-bridge.test.ts` and
-`tests/session-host-native-main-framing.test.ts` remain the child-bridge framing
-and real-Main local-New framing regressions; the main-framing case requests the
-framing explicitly, which production Main now also does by default.
 
 ### Sidebar suspend control (#566)
 

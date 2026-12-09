@@ -172,6 +172,12 @@ interface FakeCreateOptions {
   nativeCliTarget?: string;
   /** The owner-private native restoration intent a restart carried (#277). */
   nativeResumeConversationId?: string;
+  /**
+   * #953: the owner-private one-shot waiting notice an AUTOMATIC restoration of
+   * one exact remembered Claude conversation carries. Captured so a test can
+   * prove which creates opted in (and that no other create ever does).
+   */
+  claudeRestoreWait?: { readonly onWaiting: () => void };
   /** Captures a supplied label so tests can detect an unexpected legacy caption. */
   label?: string;
 }
@@ -222,6 +228,19 @@ class FakeManager {
   brokenStateQueries = false;
   createCallCount = 0;
   gateCreateCall?: number;
+  /** #953: hold several restores at once, as two waiting Claude rows do. */
+  gateCreateCalls?: Set<number>;
+  /**
+   * #953: which create calls answer that the exact remembered conversation is
+   * still open as an interactive Claude session. Only those creates deliver the
+   * row's one-shot waiting notice, so a test that does not script an interactive
+   * answer also sees no notice.
+   */
+  interactiveRestoreCalls?: Set<number>;
+  /** #953: how many waiting notices this fake actually delivered. */
+  restoreWaitNotices = 0;
+  /** The next Claude create settles as the launcher's typed expired-wait refusal. */
+  nextRestoreWaitExpired = false;
   createGate?: Promise<void>;
   createGateEntered?: () => void;
   readonly pendingCreates = new Set<Promise<string>>();
@@ -306,14 +325,30 @@ class FakeManager {
       })).catch(() => undefined);
     }
     this.onChange?.(id);
-    const pending = this.finishCreate(id, sessionId, ++this.createCallCount);
+    const call = ++this.createCallCount;
+    // #953: the real provider notices only after its fresh inventory read, well
+    // after the row exists, and only when that read really found the exact
+    // conversation still open — which a test scripts per create call.
+    if (nativeBackend === "claude" && options.claudeRestoreWait !== undefined
+      && this.interactiveRestoreCalls?.has(call) === true) {
+      const notice = options.claudeRestoreWait.onWaiting;
+      queueMicrotask(() => {
+        this.restoreWaitNotices += 1;
+        try {
+          notice();
+        } catch {
+          // A throwing presentation hook never breaks the launch.
+        }
+      });
+    }
+    const pending = this.finishCreate(id, sessionId, call);
     this.pendingCreates.add(pending);
     void pending.then(() => this.pendingCreates.delete(pending), () => this.pendingCreates.delete(pending));
     return pending;
   }
 
   private async finishCreate(id: string, sessionId: string, call: number): Promise<string> {
-    if (this.createGate && this.gateCreateCall === call) {
+    if (this.createGate && (this.gateCreateCall === call || this.gateCreateCalls?.has(call) === true)) {
       this.createGateEntered?.();
       await this.createGate;
     }
@@ -323,6 +358,21 @@ class FakeManager {
     if (this.nextCreateError) {
       this.nextCreateError = false;
       this.views[index] = { ...view, lifecycle: "error", hasLiveProcess: false, error: "synthetic-launch-error" };
+      this.onChange?.(id);
+      return id;
+    }
+    if (this.nextRestoreWaitExpired && view.backend === "claude") {
+      // The shared wait reached its bound with Claude still reporting the exact
+      // conversation open: the launcher's typed refusal, settled on this row and
+      // carrying its typed reason to the roster.
+      this.nextRestoreWaitExpired = false;
+      this.views[index] = {
+        ...view,
+        lifecycle: "error",
+        hasLiveProcess: false,
+        error: "native launch refused (raw provider detail)",
+        claudeRestoreProblem: "interactive-session-open",
+      };
       this.onChange?.(id);
       return id;
     }
@@ -2870,15 +2920,11 @@ test("a restart resumes native conversations exactly without their legacy captio
     assert.equal(manager.createOptions[0]?.savedSession?.sessionId, "conv-ws-pi", "the Pi slot restores exactly as before");
     assert.equal(manager.createOptions[0]?.backend, undefined);
     assert.equal(manager.createOptions[0]?.nativeResumeConversationId, undefined, "a Pi restore carries no native intent");
-    assert.deepEqual(manager.createOptions.slice(1), [
-      {
-        workspace: realpathSync(wsClaude), backend: "claude", nativeCliTarget: "claude",
-        nativeResumeConversationId: CLAUDE_UUID,
-      },
-      {
-        workspace: realpathSync(wsCodex), backend: "codex", nativeCliTarget: "codex",
-        nativeResumeConversationId: CODEX_UUID,
-      },
+    assert.deepEqual(manager.createOptions.slice(1).map((option) => [
+      option.workspace, option.backend, option.nativeCliTarget, option.nativeResumeConversationId,
+    ]), [
+      [realpathSync(wsClaude), "claude", "claude", CLAUDE_UUID],
+      [realpathSync(wsCodex), "codex", "codex", CODEX_UUID],
     ], "each native slot resumes in order with its exact id and workspace, without a label; legacy worker targets map to the backend default");
     assert.deepEqual(manager.nativeLaunchRequests.map((request) => [request.backend, request.targetId, request.resumeConversationId]), [
       ["claude", "claude", CLAUDE_UUID],
@@ -2945,19 +2991,12 @@ test("a remembered legacy worker target restores with its backend default, exact
     const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
     const manager = await readyWith(harness, () => undefined);
 
-    assert.deepEqual(manager.createOptions, [
-      {
-        workspace: realpathSync(wsA), backend: "claude", nativeCliTarget: "claude",
-        nativeResumeConversationId: CLAUDE_UUID,
-      },
-      {
-        workspace: realpathSync(wsB), backend: "claude", nativeCliTarget: "claude",
-        nativeResumeConversationId: LATER_UUID,
-      },
-      {
-        workspace: realpathSync(wsC), backend: "codex", nativeCliTarget: "codex",
-        nativeResumeConversationId: CODEX_UUID,
-      },
+    assert.deepEqual(manager.createOptions.map((option) => [
+      option.workspace, option.backend, option.nativeCliTarget, option.nativeResumeConversationId,
+    ]), [
+      [realpathSync(wsA), "claude", "claude", CLAUDE_UUID],
+      [realpathSync(wsB), "claude", "claude", LATER_UUID],
+      [realpathSync(wsC), "codex", "codex", CODEX_UUID],
     ], "legacy worker targets restore as base Claude/Codex in remembered order with the exact conversation and workspace");
     assert.deepEqual(manager.nativeLaunchRequests.map((request) => [request.backend, request.targetId, request.resumeConversationId]), [
       ["claude", "claude", CLAUDE_UUID],
@@ -3273,6 +3312,199 @@ test("a deliberate activation during a slow native restore wins over the remembe
     assert.equal(harness.sidebar?.activeMainOwnerID, "row-1", "the late remembered active entry never overrides the user");
     assert.equal(manager.writes.length, 0, "activation alone sends nothing to the provider");
     assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#953 two waiting Claude restores hold up neither the later Codex restore nor the roster, and each settles on its own row", async () => {
+  const root = makeRoot("restore-wait");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const wsA = join(root, "ws-a");
+  const wsB = join(root, "ws-b");
+  const wsC = join(root, "ws-c");
+  for (const workspace of [wsA, wsB, wsC]) mkdirSync(workspace);
+  const entries: RosterEntry[] = [
+    { slotId: "slot-claude-a", workspace: realpathSync(wsA), backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID },
+    { slotId: "slot-claude-b", workspace: realpathSync(wsB), backend: "claude", nativeTargetId: "claude", nativeConversationId: LATER_UUID },
+    { slotId: "slot-codex", workspace: realpathSync(wsC), backend: "codex", nativeTargetId: "codex", nativeConversationId: CODEX_UUID },
+  ];
+  try {
+    writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries, activeSlotId: "slot-claude-a" });
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+    await nextTurn();
+    const manager = harness.manager;
+    assert.ok(manager);
+    // Both Claude restorations are still awaiting their provider's fresh answer;
+    // only the Codex row's create is allowed to finish.
+    let release!: () => void;
+    manager.gateCreateCalls = new Set([1, 2]);
+    // Both fresh reads found the exact conversation still open interactively, so
+    // both rows deliver their own waiting notice.
+    manager.interactiveRestoreCalls = new Set([1, 2]);
+    manager.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.observer.settle(0);
+    for (let attempt = 0; attempt < 20 && manager.createOptions.length < 3; attempt += 1) await nextTurn();
+    assert.equal(manager.createOptions.length, 3,
+      "the later Codex restore is admitted while the Claude rows wait");
+
+    const items = () => harness.sidebar?.items ?? [];
+    assert.deepEqual(items().filter((item) => item.restoreWaiting === true).map((item) => item.id), ["row-1", "row-2"],
+      "both exact Claude rows present themselves as waiting, in their remembered order");
+    assert.deepEqual(manager.createOptions.map((option) => option.claudeRestoreWait !== undefined), [true, true, false],
+      "only the automatic Claude restorations opt in; Codex carries no wait at all");
+    for (const id of ["row-1", "row-2"]) {
+      const item = items().find((candidate) => candidate.id === id);
+      assert.equal(item?.lifecycle, "starting", `${id} stays its own managed starting row`);
+      assert.equal(item?.unavailable, undefined, "waiting is never an unavailable placeholder");
+      assert.equal(item?.retryNativeRestore, undefined, "a waiting row offers no Retry");
+      assert.equal(item?.hasLiveProcess, false);
+    }
+    const codex = items().find((item) => item.id === "row-3");
+    assert.equal(codex?.restoreWaiting, undefined, "the Codex row carries no waiting presentation");
+    assert.equal(codex?.retryNativeRestore, undefined, "and no other affordance");
+    assert.ok(codex?.lifecycle !== undefined, "the later Codex restore got its own launch while Claude waited");
+
+    // The sidebar keeps working while a recheck is outstanding: the operator
+    // walks the roster and reads the waiting card while the checks are still
+    // running, and a waiting restoration never takes input ownership.
+    harness.terminal.emitInput(UP); // New session -> Saved conversations
+    harness.terminal.emitInput(UP); // -> the restored Codex row
+    harness.terminal.emitInput(UP); // -> the second waiting Claude row
+    assert.equal(harness.sidebar?.selectedId, "row-2", "navigation never waits for a restore recheck");
+    assert.equal(harness.sidebar?.focus, "sidebar", "a waiting restoration never steals input ownership");
+    const drawn = harness.sidebar === undefined ? [] : drawnRoster(harness.sidebar);
+    assert.ok(drawn.some((line) => line.includes("waiting to restore")),
+      `the highlighted row shows its own waiting card: ${drawn.join("|")}`);
+
+    // The fresh answer arrives: each waiting row settles on its own, in place.
+    release();
+    for (let attempt = 0; attempt < 20 && items().some((item) => item.restoreWaiting === true); attempt += 1) await nextTurn();
+    assert.deepEqual(items().map((item) => [item.id, item.restoreWaiting === true]),
+      [["row-1", false], ["row-2", false], ["row-3", false]],
+      "each row clears its own waiting presentation when its own launch settles");
+    assert.deepEqual(items().map((item) => item.id), ["row-1", "row-2", "row-3"], "no row moved, replaced, or reordered");
+    assert.deepEqual(items().map((item) => item.lifecycle), ["alive", "alive", "alive"],
+      "the Codex row is untouched by the Claude rows settling");
+    assert.equal(harness.sidebar?.selectedId, "row-2", "settling never moves the operator's cursor");
+    assert.equal(manager.writes.length, 0, "no input is ever replayed into a restored conversation");
+
+    assert.equal(await quit(harness), 0, "Quit settles a host with outstanding restore waits");
+    const slots = rememberedSlots(loadedRoster(agentDir));
+    assert.deepEqual(slots.map((entry) => entry.slotId), ["slot-claude-a", "slot-claude-b", "slot-codex"],
+      "the remembered order survives a waited-on restore");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#953 an expired restore wait keeps its saved row, says so, and leaves exactly one wait-free deliberate Retry", async () => {
+  const root = makeRoot("restore-wait-expired");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const workspace = join(root, "ws");
+  mkdirSync(workspace);
+  const entry: RosterEntry = { slotId: "wait-slot", workspace: realpathSync(workspace), backend: "claude",
+    nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
+  try {
+    writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [entry] });
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+    await nextTurn();
+    const manager = harness.manager;
+    assert.ok(manager);
+    let release!: () => void;
+    manager.gateCreateCall = 1;
+    // Only THIS create's fresh read found the conversation still open, so only
+    // this row delivers a waiting notice.
+    manager.interactiveRestoreCalls = new Set([1]);
+    manager.createGate = new Promise<void>((resolve) => { release = resolve; });
+    harness.observer.settle(0);
+    const items = () => harness.sidebar?.items ?? [];
+    for (let attempt = 0; attempt < 20 && items().every((item) => item.restoreWaiting !== true); attempt += 1) await nextTurn();
+    const waiting = items().find((item) => item.id === "row-1");
+    assert.equal(waiting?.restoreWaiting, true, "the restoration waits on its own row");
+    assert.equal(manager.restoreWaitNotices, 1, "the notice came from the scripted interactive answer, not from the opt-in alone");
+    assert.equal(waiting?.retryNativeRestore, undefined, "a waiting row offers no Retry");
+
+    // The row's bound arrives with Claude still reporting the conversation open:
+    // the launcher's typed refusal settles on THIS row.
+    manager.nextRestoreWaitExpired = true;
+    release();
+    for (let attempt = 0; attempt < 20 && items().every((item) => item.restoreWaiting === true); attempt += 1) await nextTurn();
+    const expired = items().find((item) => item.id === "row-1");
+    assert.equal(expired?.restoreWaiting, undefined, "a settled row never still claims to be waiting");
+    assert.equal(expired?.unavailable, true, "the row became the bounded unavailable restore placeholder");
+    assert.equal(expired?.retryNativeRestore, true, "the SAME row, with its saved identity, offers a deliberate Retry");
+    assert.ok(expired !== undefined && expired.activity.some((line) => line.includes("Claude still reports this conversation open")),
+      `the row says why nothing started: ${JSON.stringify(expired?.activity)}`);
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry], "the expiry kept the exact slot, workspace, target, and conversation");
+    assert.deepEqual(manager.createOptions.map((option) => option.nativeResumeConversationId), [CLAUDE_UUID],
+      "the automatic attempt was the exact remembered conversation");
+
+    // The operator's deliberate Retry: one attempt of the same conversation, and
+    // it never re-enters the automatic wait.
+    harness.terminal.emitInput(UP); // New session -> Saved conversations
+    harness.terminal.emitInput(UP); // -> the expired Claude row
+    assert.equal(harness.sidebar?.selectedId, "row-1");
+    const drawn = harness.sidebar === undefined ? [] : drawnRoster(harness.sidebar);
+    assert.ok(drawn.some((line) => line.includes("Retry (enter to retry)")),
+      `the expired row offers Retry: ${drawn.join("|")}`);
+    harness.terminal.emitInput(ENTER);
+    for (let attempt = 0; attempt < 20 && manager.createOptions.length < 2; attempt += 1) await nextTurn();
+    await nextTurn();
+    assert.equal(manager.createCallCount, 2, "one deliberate Retry, never a second automatic attempt");
+    assert.deepEqual(manager.createOptions.map((option) => option.nativeResumeConversationId), [CLAUDE_UUID, CLAUDE_UUID],
+      "the Retry reopens the same exact saved conversation");
+    assert.equal(manager.createOptions[1]?.claudeRestoreWait, undefined,
+      "a deliberate Retry never opts into the automatic wait");
+    assert.equal(manager.restoreWaitNotices, 1, "and it delivered no second waiting notice");
+    assert.equal(await quit(harness), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#953 Quit cancels an outstanding restore wait and the late answer starts nothing", async () => {
+  const root = makeRoot("restore-wait-quit");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  const wsA = join(root, "ws-a");
+  mkdirSync(wsA);
+  try {
+    writeRosterStore(agentDir, {
+      version: ROSTER_STORE_VERSION,
+      entries: [{ slotId: "slot-claude", workspace: realpathSync(wsA), backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID }],
+    });
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+    await nextTurn();
+    const manager = harness.manager;
+    assert.ok(manager);
+    let answered = false;
+    let releaseGate!: () => void;
+    manager.gateCreateCall = 1;
+    manager.interactiveRestoreCalls = new Set([1]);
+    // The held launch answers only while Quit is already running: an answer that
+    // arrives for a row whose wait was cancelled must never become a spawn.
+    manager.createGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    void manager.createGate.then(() => { answered = true; });
+    harness.observer.settle(0);
+    for (let attempt = 0; attempt < 20 && (harness.sidebar?.items ?? []).every((item) => item.restoreWaiting !== true); attempt += 1) {
+      await nextTurn();
+    }
+    assert.equal(harness.sidebar?.items?.find((item) => item.id === "row-1")?.restoreWaiting, true,
+      "the row is waiting when Quit begins");
+
+    setTimeout(() => { releaseGate(); }, 10);
+    assert.equal(await quit(harness), 0, "Quit completes despite the outstanding provider answer");
+    const rowsAfterQuit = manager.list().length;
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    assert.equal(answered, true, "the provider did answer while the host was closing");
+    assert.equal(manager.list().length, rowsAfterQuit, "a late answer creates no row and revives none");
+    assert.equal(manager.writes.length, 0, "and it sends nothing to any provider");
+    assert.equal(await harness.result, 0, "the host still exits cleanly");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

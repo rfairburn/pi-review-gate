@@ -105,8 +105,10 @@ focus; opening the popup clears a selection made before it opened, so the copy
 key reads only selections made over the visible popup. Selections starting
 outside the popup, and all mouse handling in regular mode, are unchanged. A
 parent Main sidebar is outside the child conversation viewport and is not
-covered by this overlay. For SSH use through the sidebar, the host forwards
-verified native copy requests to the connecting terminal without adding popup
+covered by this overlay. For SSH use through the sidebar, the host captures that
+row's copied text and issues a new terminal clipboard request only for the
+eligible last-input recipient — this host's displayed Main owner, or the one
+paired viewer whose input the owner accepted last — without adding popup
 selection state; see
 [SSH clipboard copying](session-host-alpha.md#clipboard-copying-over-ssh). Pi's
 native **Copied!** feedback is unchanged and the host adds no per-copy notice;

@@ -1220,6 +1220,315 @@ test("close cancels a pending default-cadence redraw", async (t) => {
 	assert.ok(outputText(output, 2).includes(`${ESC}[?1049l`));
 });
 
+test("an expedite window draws the pending frame at once and replaces an armed interval timer", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	const driver = writer(output, { redrawIntervalMs: 80 });
+	driver.start();
+	driver.submit(frame(["first"]), 20, 1);
+	assert.equal(output.writes.length, 2, "the first frame after start is drawn at once");
+	t.mock.timers.tick(10);
+	driver.submit(frame(["stale pending"]), 20, 1);
+	assert.equal(output.writes.length, 2, "without an expedite the redraw waits for the interval");
+	driver.expedite(50);
+	assert.equal(output.writes.length, 2, "an expedite request with no outstanding refresh never draws by itself");
+	driver.submit(frame(["typed echo"]), 20, 1);
+	assert.equal(output.writes.length, 3, "the next pump inside the window draws at once instead of waiting");
+	assert.match(outputText(output, 2), /typed echo/);
+	assert.doesNotMatch(outputText(output, 2), /stale/, "only the newest frame is drawn");
+	t.mock.timers.tick(70);
+	assert.equal(output.writes.length, 3, "the replaced interval timer never fires");
+	// Outside the window the minimum interval is honored exactly as before: this
+	// submit is 70 ms after the last write, so it waits out the remaining 10 ms.
+	driver.submit(frame(["after"]), 20, 1);
+	assert.equal(output.writes.length, 3, "the next redraw waits for the interval from the last write");
+	t.mock.timers.tick(9);
+	assert.equal(output.writes.length, 3);
+	t.mock.timers.tick(1);
+	assert.equal(output.writes.length, 4);
+	assert.match(outputText(output, 3), /after/);
+	assert.equal(await driver.close(), true);
+});
+
+test("invalidate inside an expedite window keeps the armed slot so the replacement, not the stale frame, takes the full repaint", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	const dispositions: string[] = [];
+	const driver = writer(output, { redrawIntervalMs: 80 });
+	driver.start();
+	driver.submit(frame(["before"]), 20, 1);
+	assert.equal(output.writes.length, 2, "the first frame after start is drawn at once");
+	t.mock.timers.tick(10);
+	driver.submit(frame(["same bytes"]), 20, 1, (disposition) => dispositions.push(`stale:${disposition}`));
+	assert.equal(output.writes.length, 2, "the stale candidate waits for the armed interval timer");
+	driver.expedite(50);
+	driver.invalidate();
+	assert.equal(output.writes.length, 2, "invalidate never accelerates the armed slot onto the stale retained frame");
+	assert.equal(dispositions.length, 0, "the stale candidate is not settled by the forced repaint");
+	driver.submit(frame(["same bytes"]), 20, 1, (disposition) => dispositions.push(`replacement:${disposition}`));
+	assert.equal(output.writes.length, 3, "the replacement submission takes the expedited slot");
+	assert.match(outputText(output, 2), /same bytes/);
+	assert.deepEqual(dispositions, ["replacement:written"],
+		"only the byte-identical replacement settles, and it settles as written by the forced full repaint");
+	t.mock.timers.tick(80);
+	assert.equal(output.writes.length, 3, "the replaced interval timer never fires a second draw");
+	assert.equal(await driver.close(), true);
+});
+
+test("an expedite window never draws while a frame write is still in flight", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	output.deferCallbacks = true;
+	const driver = writer(output, { redrawIntervalMs: 80 });
+	driver.start();
+	output.completeCallback(0); // the alternate-screen entry write settles
+	driver.submit(frame(["in flight"]), 20, 1);
+	assert.equal(output.writes.length, 2, "the first frame after start is taken for drawing");
+	driver.expedite(50);
+	driver.submit(frame(["behind in flight"]), 20, 1);
+	assert.equal(output.writes.length, 2, "an in-flight write fences every expedited redraw");
+	assert.equal(driver.hasPendingFrame(), true, "the newer frame is retained, never queued");
+	t.mock.timers.tick(10);
+	output.completeCallback(1);
+	assert.equal(output.writes.length, 3, "the retained frame is drawn at once inside the window");
+	assert.match(outputText(output, 2), /behind in flight/);
+	output.deferCallbacks = false;
+	assert.equal(await driver.close(), true);
+});
+
+test("an expedite window never draws while the sink is blocked and draws at once after drain", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	output.writeResults.push(false); // the alternate-screen entry write is refused
+	const driver = writer(output, { redrawIntervalMs: 80 });
+	driver.start();
+	assert.equal(output.writes.length, 1, "the refused write blocks the sink");
+	driver.expedite(50);
+	driver.submit(frame(["one"]), 20, 1);
+	driver.submit(frame(["two"]), 20, 1);
+	assert.equal(output.writes.length, 1, "a blocked sink is never drawn into, expedited or not");
+	t.mock.timers.tick(10);
+	output.emit("drain");
+	assert.equal(output.writes.length, 2, "the first draw after drain happens inside the window");
+	assert.match(outputText(output, 1), /two/);
+	assert.doesNotMatch(outputText(output, 1), /one/, "only the newest frame survives backpressure");
+	// The window closed at 50 ms; this submit is 40 ms after the drained write.
+	t.mock.timers.tick(40);
+	driver.submit(frame(["three"]), 20, 1);
+	assert.equal(output.writes.length, 2, "the next redraw waits for the interval again");
+	t.mock.timers.tick(39);
+	assert.equal(output.writes.length, 2);
+	t.mock.timers.tick(1);
+	assert.equal(output.writes.length, 3);
+	assert.match(outputText(output, 2), /three/);
+	assert.equal(await driver.close(), true);
+});
+
+test("a frame refresh requested inside the window is served at once with the newest composition", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	const frames = writer(output, { redrawIntervalMs: 80 });
+	frames.start();
+	frames.submit(frame(["first"]), 20, 1);
+	assert.equal(output.writes.length, 2, "the first frame is drawn at once");
+	t.mock.timers.tick(10);
+	frames.submit(frame(["stale"]), 20, 1);
+	frames.expedite(50);
+	let refreshes = 0;
+	frames.requestFrameRefresh(() => {
+		refreshes += 1;
+		// The deferred composition Main queues here still wins this same slot.
+		queueMicrotask(() => frames.submit(frame(["fresh echo"]), 20, 1));
+	});
+	assert.equal(refreshes, 1, "the request is served now instead of at the next interval slot");
+	assert.equal(output.writes.length, 2, "the refresh still defers the draw by one microtask");
+	await Promise.resolve();
+	assert.equal(output.writes.length, 3, "exactly one frame is drawn in that slot");
+	assert.match(outputText(output, 2), /fresh echo/);
+	assert.doesNotMatch(outputText(output, 2), /stale/);
+	t.mock.timers.tick(200);
+	assert.equal(refreshes, 1, "a consumed request is never repeated");
+	assert.equal(output.writes.length, 3);
+	assert.equal(await frames.close(), true);
+});
+
+test("an expedite window serves a frame refresh registered before the window opened", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	const frames = writer(output, { redrawIntervalMs: 80 });
+	frames.start();
+	frames.submit(frame(["first"]), 20, 1);
+	t.mock.timers.tick(10);
+	frames.submit(frame(["streamed"]), 20, 1); // this arms the interval timer
+	let refreshes = 0;
+	frames.requestFrameRefresh(() => {
+		refreshes += 1;
+		// The caller's deferred composition, exactly as Main queues it.
+		queueMicrotask(() => frames.submit(frame(["newest stream"]), 20, 1));
+	});
+	assert.equal(refreshes, 0, "a request alone never runs the refresh");
+	await Promise.resolve();
+	assert.equal(output.writes.length, 2, "nothing is drawn before the armed slot");
+	frames.expedite(50); // input arrives while that request is still outstanding
+	assert.equal(refreshes, 1, "the outstanding request is served when the window opens");
+	await Promise.resolve();
+	assert.equal(output.writes.length, 3, "the newest composition is drawn in that slot");
+	assert.match(outputText(output, 2), /newest stream/);
+	assert.doesNotMatch(outputText(output, 2), /streamed/);
+	t.mock.timers.tick(200);
+	assert.equal(output.writes.length, 3, "the original slot drew nothing further");
+	assert.equal(refreshes, 1, "a served request is never repeated");
+	assert.equal(await frames.close(), true);
+});
+
+test("a refresh that submits synchronously still waits for the microtask it queued", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	const frames = writer(output, { redrawIntervalMs: 80 });
+	frames.start();
+	frames.submit(frame(["first"]), 20, 1);
+	t.mock.timers.tick(10);
+	frames.submit(frame(["stale"]), 20, 1);
+	frames.expedite(50);
+	frames.requestFrameRefresh(() => {
+		// A synchronous submission must not reenter this pump and draw before the
+		// newer composition queued for the same slot.
+		frames.submit(frame(["synchronous"]), 20, 1);
+		queueMicrotask(() => frames.submit(frame(["newest"]), 20, 1));
+	});
+	assert.equal(output.writes.length, 2, "the refresh's own submission never draws before the microtask");
+	await Promise.resolve();
+	assert.equal(output.writes.length, 3, "exactly one frame is drawn in that slot");
+	assert.match(outputText(output, 2), /newest/);
+	assert.doesNotMatch(outputText(output, 2), /synchronous/);
+	assert.doesNotMatch(outputText(output, 2), /stale/);
+	t.mock.timers.tick(200);
+	assert.equal(output.writes.length, 3, "the deferred pump ran once for that slot");
+	assert.equal(await frames.close(), true);
+});
+
+test("expedite(0) closes an open window so the next frame waits for the interval", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	const driver = writer(output, { redrawIntervalMs: 80 });
+	driver.start();
+	driver.submit(frame(["first"]), 20, 1);
+	driver.expedite(50);
+	t.mock.timers.tick(10);
+	driver.expedite(0); // a zero-length window replaces the open one
+	driver.submit(frame(["second"]), 20, 1);
+	assert.equal(output.writes.length, 2, "the closed window restores the minimum interval");
+	t.mock.timers.tick(69);
+	assert.equal(output.writes.length, 2);
+	t.mock.timers.tick(1);
+	assert.equal(output.writes.length, 3);
+	assert.match(outputText(output, 2), /second/);
+	assert.equal(await driver.close(), true);
+});
+
+test("expedite windows are clamped to one second and invalid values never shorten the interval", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const output = new SyntheticWritable();
+	const driver = writer(output, { redrawIntervalMs: 80 });
+	driver.start();
+	driver.submit(frame(["first"]), 20, 1);
+	t.mock.timers.tick(10);
+	driver.expedite(60_000); // clamped to MAX_EXPEDITE_WINDOW_MS (1000 ms)
+	driver.submit(frame(["second"]), 20, 1);
+	assert.equal(output.writes.length, 3, "the clamped window covers the next frame");
+	t.mock.timers.tick(990); // 1000 ms after the request: still inside the clamped window
+	driver.submit(frame(["third"]), 20, 1);
+	assert.equal(output.writes.length, 4, "the clamped window is still open one second after the request");
+	t.mock.timers.tick(20); // the clamped window has now closed
+	driver.submit(frame(["fourth"]), 20, 1);
+	assert.equal(output.writes.length, 4, "the expired window restores the minimum interval");
+	t.mock.timers.tick(59);
+	assert.equal(output.writes.length, 4);
+	t.mock.timers.tick(1);
+	assert.equal(output.writes.length, 5);
+	assert.match(outputText(output, 4), /fourth/);
+	assert.equal(await driver.close(), true);
+
+	const refused = new SyntheticWritable();
+	const plain = writer(refused, { redrawIntervalMs: 80 });
+	plain.start();
+	plain.submit(frame(["one"]), 20, 1);
+	for (const value of [-25, Number.NaN, Number.POSITIVE_INFINITY, undefined as unknown as number, "50" as unknown as number]) {
+		plain.expedite(value);
+	}
+	t.mock.timers.tick(10);
+	plain.submit(frame(["two"]), 20, 1);
+	assert.equal(refused.writes.length, 2, "invalid expedite requests never shorten the interval");
+	t.mock.timers.tick(69);
+	assert.equal(refused.writes.length, 2);
+	t.mock.timers.tick(1);
+	assert.equal(refused.writes.length, 3);
+	assert.match(outputText(refused, 2), /two/);
+	assert.equal(await plain.close(), true);
+});
+
+test("an expedite window never bypasses start gating, close, or output failure", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const unstarted = new SyntheticWritable();
+	const beforeStart = writer(unstarted, { redrawIntervalMs: 80 });
+	beforeStart.expedite(50);
+	assert.throws(() => beforeStart.submit(frame(["not started"]), 20, 1), /not started/);
+	t.mock.timers.tick(1000);
+	assert.equal(unstarted.writes.length, 0, "an unstarted writer emits nothing, expedited or not");
+	beforeStart.start();
+	beforeStart.submit(frame(["after start"]), 20, 1);
+	assert.equal(unstarted.writes.length, 2);
+	assert.equal(await beforeStart.close(), true);
+
+	const closingOutput = new SyntheticWritable();
+	closingOutput.deferCallbacks = true; // every owned write, cleanup included, is held
+	const closingDriver = writer(closingOutput, { redrawIntervalMs: 80, cleanupTimeoutMs: 5_000 });
+	closingDriver.start();
+	closingOutput.completeCallback(0); // the alternate-screen entry write settles
+	closingDriver.submit(frame(["visible"]), 20, 1);
+	t.mock.timers.tick(10);
+	closingOutput.completeCallback(1); // the visible frame settles
+	closingDriver.submit(frame(["pending redraw"]), 20, 1);
+	assert.equal(closingOutput.writes.length, 2, "the second submit is coalesced into a scheduled redraw");
+	const closing = closingDriver.close(); // cleanup is written but its callback is held
+	const writesWhileClosing = closingOutput.writes.length; // entry, frame, cleanup
+	closingDriver.expedite(50);
+	let closingRefreshes = 0;
+	closingDriver.requestFrameRefresh(() => { closingRefreshes += 1; });
+	t.mock.timers.tick(1000);
+	assert.equal(closingOutput.writes.length, writesWhileClosing, "a closing writer draws nothing, expedited or not");
+	assert.equal(closingRefreshes, 0, "no deferred composition runs while cleanup is still pending");
+	closingOutput.completeCallback(2); // the held cleanup callback settles
+	assert.equal(await closing, true, "the bounded cleanup still completes");
+	const writesAtClose = closingOutput.writes.length;
+	closingDriver.expedite(50);
+	closingDriver.requestFrameRefresh(() => { closingRefreshes += 1; });
+	t.mock.timers.tick(1000);
+	assert.equal(closingOutput.writes.length, writesAtClose, "a closed writer draws nothing, expedited or not");
+	assert.equal(closingRefreshes, 0, "a request made while closing is dropped and never called");
+
+	const failedOutput = new SyntheticWritable();
+	failedOutput.deferCallbacks = true;
+	let errors = 0;
+	const failedDriver = writer(failedOutput, {
+		redrawIntervalMs: 80,
+		onError: () => { errors += 1; },
+	});
+	failedDriver.start();
+	failedOutput.completeCallback(0);
+	failedDriver.submit(frame(["failed frame"]), 20, 1);
+	failedOutput.deferCallbacks = false;
+	failedOutput.completeCallback(1, new Error("synthetic-secret"));
+	assert.equal(errors, 1);
+	const writesAtFailure = failedOutput.writes.length;
+	failedDriver.expedite(50);
+	failedDriver.requestFrameRefresh(() => { throw new Error("must never run after failure"); });
+	assert.throws(() => failedDriver.submit(frame(["later"]), 20, 1), /unavailable/);
+	t.mock.timers.tick(1000);
+	assert.equal(failedOutput.writes.length, writesAtFailure, "a failed writer draws nothing more, expedited or not");
+	assert.equal(await failedDriver.close(), true, "final cleanup is still attempted after a failed frame");
+});
+
 test("synchronous write failures and throwing error callbacks are guarded and non-sensitive", async () => {
 	const output = new SyntheticWritable();
 	output.throwNextWrite = true;

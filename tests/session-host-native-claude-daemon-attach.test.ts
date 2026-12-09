@@ -219,9 +219,35 @@ test("a short id bound to more than one row is ambiguous-selector", () => {
 });
 
 test("an interactive row is not attachable and every background row must expose its selector", () => {
+  // #953: the exact interactive conversation in the exact workspace is a typed
+  // "Claude still reports it open" observation, never a generic refusal and
+  // never attach evidence (it carries no selector).
   assert.deepEqual(classify(inventory(
     { pid: 11, cwd: WORKSPACE, kind: "interactive", startedAt: 4, sessionId: SESSION, status: "busy" },
-  )), { outcome: "unavailable", reason: "session-not-attachable" });
+  )), { outcome: "exact-interactive-session", sessionId: SESSION, workspace: WORKSPACE });
+  const interactive = classify(inventory(
+    { pid: 11, cwd: WORKSPACE, kind: "interactive", startedAt: 4, sessionId: SESSION, status: "busy" },
+  ));
+  assert.ok(Object.isFrozen(interactive), "the typed outcome is frozen like every other");
+  assert.equal("selector" in interactive, false, "an interactive session is never an attach selector");
+  assert.equal("pid" in interactive, false, "no provider process fact is exposed");
+  // The same interactive row under another workspace stays the existing
+  // workspace refusal, and a case variant of the UUID stays ambiguous.
+  assert.deepEqual(classify(inventory(
+    { pid: 11, cwd: "/other/project", kind: "interactive", startedAt: 4, sessionId: SESSION, status: "busy" },
+  )), { outcome: "unavailable", reason: "workspace-mismatch" });
+  assert.deepEqual(classify(inventory(
+    { pid: 11, cwd: WORKSPACE, kind: "interactive", startedAt: 4, sessionId: SESSION, status: "busy" },
+    { pid: 12, cwd: WORKSPACE, kind: "interactive", startedAt: 5, sessionId: SESSION.toUpperCase(), status: "busy" },
+  )), { outcome: "unavailable", reason: "ambiguous-session" });
+  assert.deepEqual(classify(inventory(
+    { pid: 11, cwd: WORKSPACE, kind: "interactive", startedAt: 4, sessionId: SESSION, status: "busy" },
+    { pid: 12, cwd: WORKSPACE, kind: "interactive", startedAt: 5, status: "busy" },
+  )), { outcome: "unavailable", reason: "unattributed-session" });
+  // Every other not-attachable shape keeps its existing generic refusal: an
+  // id-less background row is unreadable output (asserted below), and the
+  // resolver's `session-not-attachable` reason stays a closed refusal rather
+  // than becoming an absence or a resume.
   const unrecognized = { outcome: "unavailable", reason: "inventory-unrecognized" };
   const noId = liveJob();
   delete noId.id;

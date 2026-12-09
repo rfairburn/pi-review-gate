@@ -464,7 +464,22 @@ jobs:
           PI_REVIEW_GATE_CANDIDATE_ENTRY: ${{ github.workspace }}\dist\src\index.js
           PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
           PI_REVIEW_GATE_EXPECT_PI_VERSION: "1.8.0"
-        run: node --test dist-test/tests/pi-installed-launch.test.js dist-test/tests/session-host-native-editor-handoff.test.js
+        run: node --test dist-test/tests/pi-installed-launch.test.js
+      - name: Hosted Pi external editor over raw ConPTY input (native Windows)
+        # Issue #933: a hosted Pi row now receives the owner's raw bytes, so Pi's
+        # own Ctrl+G external-editor action — spawned by the runtime with inherited
+        # stdio through cmd.exe — reads exactly what the host wrote, with no
+        # framing text and no editor handoff. The real Pi child is launched by the
+        # production native launch path on a real ConPTY; one case edits through a
+        # Node recorder, the other through Windows PowerShell's own console reader.
+        # Missing pinned-runtime or PTY prerequisites fail, never skip.
+        timeout-minutes: 5
+        env:
+          PI_REVIEW_GATE_INSTALLED_PI_BIN: ${{ runner.temp }}\pi-ui-runtime\node_modules\.bin
+          PI_REVIEW_GATE_INSTALLED_AGENT: ${{ runner.temp }}\pi-ui-runtime\node_modules\@earendil-works\pi-coding-agent
+          PI_REVIEW_GATE_REQUIRE_PI_HOST: "1"
+          PI_REVIEW_GATE_EXPECT_PI_VERSION: "1.8.0"
+        run: node --test dist-test/tests/session-host-native-raw-editor.test.js
       - name: Fresh Pi session storage and directory custody (native Windows)
         env:
           PI_REVIEW_GATE_INSTALLED_AGENT: ${{ runner.temp }}\pi-ui-runtime\node_modules\@earendil-works\pi-coding-agent
@@ -998,7 +1013,7 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build:test
-      # The 14 existing macOS-only real-Main/PTY legs, in three bounded serial
+      # The existing macOS-only real-Main/PTY legs, in three bounded serial
       # steps over whole compiled files. Each step sets
       # PI_REVIEW_GATE_REQUIRE_PI_HOST=1, so a missing pin, Node floor, or PTY
       # dependency is a hard failure instead of the harness's ordinary local
@@ -1015,7 +1030,6 @@ jobs:
           dist-test/tests/session-host-native-main.test.js
           dist-test/tests/session-host-native-main-lifecycle.test.js
           dist-test/tests/session-host-native-main-notice.test.js
-          dist-test/tests/session-host-native-main-framing.test.js
       - name: Native Saved conversations and resume (real PTY, real Pi)
         timeout-minutes: 8
         env:
@@ -1034,6 +1048,7 @@ jobs:
           dist-test/tests/session-host-native-cli-main-pty.test.js
           dist-test/tests/session-host-native-images.test.js
           dist-test/tests/session-host-native-external-editor.test.js
+          dist-test/tests/session-host-native-raw-editor.test.js
           dist-test/tests/session-host-native-background-counts.test.js
       # The 14 existing macOS-only real extended-ACL proofs (10 in
       # session-host-storage-protection, 4 in session-host-peer-state-permissions)

@@ -264,7 +264,44 @@ test("the shared row contract still refuses an unreadable inventory as a whole",
     { outcome: "no-matching-live-job", reason: "no-entry" });
   assert.deepEqual(
     classify(inventory({ pid: 11, cwd: WORKSPACE, kind: "interactive", sessionId: SESSION, status: "busy" })),
-    { outcome: "unavailable", reason: "session-not-attachable" },
+    // #953: the exact interactive conversation in the exact workspace is the
+    // positive "Claude still reports it open" answer the automatic restore waits
+    // on — on Windows exactly as on POSIX. It is never attach evidence (it
+    // carries no selector and no PID) and never a resume.
+    { outcome: "exact-interactive-session", sessionId: SESSION, workspace: WORKSPACE },
+  );
+  const windowsInteractive = classify(inventory(
+    { pid: 11, cwd: WORKSPACE, kind: "interactive", sessionId: SESSION, status: "busy" },
+  ));
+  assert.ok(Object.isFrozen(windowsInteractive), "the typed outcome is frozen like every other");
+  assert.equal("selector" in windowsInteractive, false, "an interactive session is never an attach selector");
+  assert.equal("pid" in windowsInteractive, false, "no provider process fact is exposed");
+  // Waiting widens nothing: the interactive answer is still bound to the exact
+  // workspace (ordinal, case never folded), one attributed row, and one match.
+  assert.deepEqual(
+    classify(inventory({ pid: 11, cwd: "C:\\work\\other", kind: "interactive", sessionId: SESSION, status: "busy" })),
+    { outcome: "unavailable", reason: "workspace-mismatch" },
+  );
+  assert.deepEqual(
+    classify(inventory(
+      { pid: 11, cwd: WORKSPACE, kind: "interactive", sessionId: SESSION, status: "busy" },
+      { pid: 12, cwd: WORKSPACE, kind: "interactive", sessionId: SESSION, status: "busy" },
+    )),
+    { outcome: "unavailable", reason: "ambiguous-session" },
+  );
+  assert.deepEqual(
+    classify(inventory({ pid: 11, cwd: WORKSPACE, kind: "interactive", sessionId: SESSION, status: "busy" },
+      { pid: 12, cwd: WORKSPACE, kind: "interactive", status: "busy" })),
+    { outcome: "unavailable", reason: "unattributed-session" },
+  );
+  // Every other not-attachable shape keeps its existing generic refusal: an
+  // id-less background row stays unreadable output, and the closed
+  // `session-not-attachable` reason is still reachable for a non-interactive,
+  // non-background row shape.
+  assert.equal(
+    classify(inventory({ pid: 11, cwd: WORKSPACE, kind: "interactive", sessionId: OTHER_SESSION, status: "busy" }))
+      .outcome, "no-matching-live-job",
+    "an interactive row for another conversation is still just no entry here",
   );
 });
 

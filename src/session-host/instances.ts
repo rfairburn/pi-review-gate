@@ -36,7 +36,7 @@ import {
 import { createTerminalGraphicsBudget, type TerminalGraphicsBudget } from "./kitty-graphics";
 import { TerminalSurface, type TerminalInputModes } from "./terminal-surface";
 import type { TerminalDiagnosticEvent } from "./terminal-diagnostics";
-import { createNativeClipboardReceiver, isNativeCliCopyEncoded, type NativeClipboardEvent, type NativeClipboardOriginEvent } from "./native-clipboard";
+import { isNativeCliCopyEncoded, type NativeClipboardEvent } from "./native-clipboard";
 import {
 	isNativeCategoryUnsupported,
 	mergeNativeStatusSupport,
@@ -49,17 +49,13 @@ import {
 	type NativeStatusSupportMap,
 } from "./native-status";
 import {
-	createNativeInputEncoder,
 	mintNativeViewerScopeToken,
 	mintNativeViewerStartupScopeToken,
 	mintNativeViewerNativeCliScopeToken,
-	parseNativeViewerScopeToken,
 	verifyNativeViewerScopeToken,
+	verifyNativeViewerStartupScopeToken,
 	verifyNativeViewerNativeCliScopeToken,
 	NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES,
-	type NativeInputEncoder,
-	type NativeInputExpectedFence,
-	type NativeInputOrigin,
 	type NativeViewerScopeFacts,
 	type NativeViewerStartupScopeFacts,
 	type NativeViewerNativeCliScopeFacts,
@@ -255,13 +251,11 @@ import {
  *   guarded per instance and can never affect another row.
  * - Every byte this host writes to a child PTY goes through ONE private
  *   per-record seam used by exactly its two existing sources (local user input
- *   and the surface's terminal query replies). A row whose registration
- *   recorded the closed input-framing mode encodes every such write with that
- *   registration's single encoder (user input `local`, protocol replies `none`)
- *   and refuses ALL of them until that same registration's authenticated
- *   readiness arrives — no raw fallback, no fabricated reply, no queue or
- *   replay, and no framing text typed into a legacy child. Rows without the
- *   mode keep forwarding bytes unchanged. Viewer input travels only through the
+ *   and the surface's terminal query replies). Every hosted row — a Pi row and a
+ *   hosted provider CLI row alike — receives those bytes RAW, exactly as
+ *   standalone Pi does: nothing is encoded, wrapped, or preceded by any host-side
+ *   framing, and there is no child-side fence or readiness state to wait for.
+ *   Viewer input travels only through the
  *   strict same-manager viewer seam and stays refused by default: an opaque origin
  *   is a classification, never a grant, and every viewer write is fenced on the
  *   manager's own current row, registration, native tuple, geometry, revision, and
@@ -291,13 +285,13 @@ import {
  *   arguments, no config contents, no tokens, and no provider environment
  *   values; the bootstrap token is redacted even if it somehow surfaced in
  *   an upstream message.
- * - The native clipboard capsule route (#466) is per row and strictly fenced:
- *   each row's receiver is created only from that row's own authenticated
- *   registration bootstrap, and a verified event is forwarded to the host only
- *   for the exact current row whose registration, owned live process, and
- *   current native conversation tuple still match. A released registration, an
- *   exited or stopped row, a replaced row, a sibling's capsule, and every
- *   capsule payload itself never reach the host callback, a log, or a frame.
+ * - The host-captured native copy route (#466) is per row and strictly fenced:
+ *   each row's surface hands this manager only a parsed, canonical-base64 OSC 52
+ *   TEXT payload, and a captured event is forwarded to the host only for the exact
+ *   current row whose registration, owned live process, and current native
+ *   conversation tuple still match. A released registration, an exited or stopped
+ *   row, a replaced row, a sibling's copy, and every encoded payload itself never
+ *   reach the host callback, a log, or a frame.
  * - Per-session viewing geometry (issue 474): each row owns its canonical content
  *   geometry, and one or more registered viewers of that row decide it together as
  *   the independent minimum columns and minimum rows across the viewers that
@@ -319,12 +313,13 @@ import {
  *   child: its launch descriptor comes only from the host-injected
  *   {@linkcode InstanceManagerOptions.nativeCliLaunch} provider, it gets NO
  *   status registration, no Pi bootstrap/preload/startup-payload/title
- *   environment, no input framing, and no native clipboard receiver, so every
+ *   environment, and no Pi native conversation, so every
  *   provider field stays truthfully unknown and only the owned PTY's own exit
  *   settles the row. Its workspace is validated and canonicalized here without
- *   any Pi agent-directory setup. Local input is forwarded raw, exactly as for
- *   a legacy unframed row; the viewer input seam refuses it because that row has
- *   no registration to fence a scope against. A known native CLI row owns no Pi
+ *   any Pi agent-directory setup. Local input is forwarded raw, exactly as for a
+ *   Pi row; the viewer input seam fences it against this manager's own live
+ *   ownership of that child rather than a Pi registration. A known native CLI row
+ *   owns no Pi
  *   conversation, so it contributes nothing to the saved-conversation censuses,
  *   while an unknown Pi row keeps refusing exactly as before.
  *
@@ -570,7 +565,7 @@ export interface NativeViewerInputSource {
 /**
  * The host's own immutable description of one viewer's input scope while its row
  * is in the explicit native STARTUP phase (issue 389): the row's own registration
- * is framed, ready, and still before its first accepted status, and the manager
+ * is live, unreleased, and still before its first accepted status, and the manager
  * has never observed a conversation tuple for it.
  *
  * It carries the same run, viewer, row, registration, geometry, and token facts as
@@ -597,7 +592,7 @@ export interface NativeViewerStartupInputSource {
  * The host's own immutable description of one viewer's input scope on a NATIVE
  * CLI row (issue 277 native remote-input slice): a hosted provider child this
  * manager owns only as a PTY process, with no Pi status registration, no bootstrap
- * token, no input framing, and no Pi native conversation.
+ * token, and no Pi native conversation.
  *
  * It carries the host run, viewer identity and revision, row, the row's positively
  * recorded provider backend, and the canonical geometry and its revision — and NO
@@ -667,7 +662,8 @@ export type NativeViewerInputRefusal =
 	| "no-input-source"
 	/** Displays no row, or its row is gone, finished, stopping, or unregistered. */
 	| "row-unavailable"
-	/** Framing not requested for this registration, or its readiness unverified. */
+	/** Reserved refusal reason in the closed vocabulary; no current host path produces
+	 *  it, because raw hosted input has no readiness state to wait for. */
 	| "input-unready"
 	/** The row's current native conversation is unknown. */
 	| "unknown-native-tuple"
@@ -702,9 +698,9 @@ export interface NativeViewerInputRequest {
 	/**
 	 * Native translated bytes; legacy X10 mouse packets must remain byte-oriented.
 	 * One dispatch is bounded, in raw bytes (UTF-8 for a string, `length` for a
-	 * Buffer), by the child's technical whole-dispatch assembly bound — the agreed
+	 * Buffer), by the row's technical whole-dispatch assembly bound — the agreed
 	 * 1 MiB paste body plus its two markers. Larger input is refused as
-	 * `invalid-input` before the PTY, never truncated and never sent unframed.
+	 * `invalid-input` before the PTY and is never truncated or partially sent.
 	 */
 	readonly data: string | Buffer;
 }
@@ -886,12 +882,9 @@ export interface InstanceStatusBootstrap {
 	/** Private host-owned startup payload namespace; absent withholds long-prompt delivery. */
 	readonly payloadDir?: string;
 	/**
-	 * Closed input-framing mode marker actually recorded in THIS registration's
-	 * bootstrap. Absence means legacy; the manager never frames a byte unless the
-	 * bootstrap it received carries exactly mode version 1.
+	 * Closed routed-spawn support marker actually recorded in THIS registration's
+	 * bootstrap. Absence means this host routes no SessionSpawn.
 	 */
-	readonly inputOriginFraming?: 1;
-	/** Routed SessionSpawn support marker actually recorded in THIS registration's bootstrap. */
 	readonly spawnRouting?: 1;
 	/** Read-only SessionHosts discovery marker actually recorded in THIS registration's bootstrap. */
 	readonly sessionHosts?: 1;
@@ -918,27 +911,13 @@ export type InstanceActivityRefreshStatus = StatusActivityRefreshResult["status"
  */
 export interface StatusRegistrar {
 	/**
-	 * Registers one row before its child is spawned. The closed
-	 * {@link InstanceStatusRegistrationOptions} input-framing request is passed
-	 * through to the ACTUAL bootstrap the registrar issues; a registrar that does
-	 * not record the request in that bootstrap makes the opted-in row fail closed
-	 * rather than frame against a legacy child.
+	 * Registers one row before its child is spawned. This manager passes no
+	 * per-registration options; a registrar that receives any is free to refuse it.
 	 */
 	register(
 		instanceId: string,
 		handlers: InstanceStatusHandlers,
-		options?: InstanceStatusRegistrationOptions,
 	): InstanceStatusRegistration;
-}
-
-/** Closed per-registration request the manager may pass to its registrar. */
-export interface InstanceStatusRegistrationOptions {
-	/**
-	 * Request the closed child-side input-framing bootstrap mode (version 1) for
-	 * this registration only. Sent only when the manager was constructed with the
-	 * internal opt-in; absent keeps the legacy bootstrap byte-for-byte.
-	 */
-	readonly inputOriginFraming?: boolean;
 }
 
 /** Immutable, copied view row for one instance (later SidebarItem shape). */
@@ -1050,7 +1029,7 @@ export interface CreateInstanceOptions {
 	 * provider's own interactive CLI through the host-injected
 	 * {@linkcode InstanceManagerOptions.nativeCliLaunch} provider instead of the
 	 * Pi launch composition, and therefore never receives a status registration,
-	 * Pi bootstrap, preload, startup payload, title token, or input framing.
+	 * Pi bootstrap, preload, startup payload, or title token.
 	 */
 	backend?: SessionBackend;
 	/**
@@ -1074,6 +1053,19 @@ export interface CreateInstanceOptions {
 	nativeResumeConversationId?: string;
 	/** A saved Claude route reference, supplied only by the owning roster. */
 	claudeAttachLaunchId?: string;
+	/**
+	 * INTERNAL owner-only opt-in (issue #953) to the bounded startup-restore wait.
+	 * It is admitted ONLY beside a Claude backend and an exact
+	 * {@linkcode CreateInstanceOptions.nativeResumeConversationId}, i.e. only for
+	 * ONE automatic roster restoration of one exact remembered Claude conversation,
+	 * and it carries nothing but a one-shot `onWaiting` notice the owning host uses
+	 * to present that row as waiting. A deliberate start, a manual Retry, a Codex
+	 * or Pi row, and any other combination are refused before any row exists.
+	 * It grants no launch authority and changes no argv, environment, or route
+	 * admission; the launch it may eventually hand back is admitted exactly as
+	 * every other launch is.
+	 */
+	claudeRestoreWait?: { readonly onWaiting: () => void };
 	/**
 	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
 	 * makes this row's own launch preparation ensure its workspace exists with one
@@ -1164,6 +1156,13 @@ export interface NativeCliLaunchRequest {
 	 */
 	readonly resumeConversationId?: string;
 	readonly claudeAttachRouting?: { readonly stateRoot: string; readonly slotId: string; readonly launchId?: string };
+	/**
+	 * #953: present ONLY for the one automatic roster restoration whose owner
+	 * opted into the bounded startup-restore wait, and carrying ONLY the owner's
+	 * one-shot waiting notice plus this row's own cancellation signal. Absence is
+	 * every other launch, exactly as before.
+	 */
+	readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
 	 * instruction that points at this manager's owned staged prompt file, plus the
@@ -1686,8 +1685,8 @@ export interface NativeMcpLaneActivity {
  * events and closed failures to it, and reads back only complete
  * {@linkcode NativeStatusObservation} values through the run's own status
  * capture. It is not a status registration and it never becomes one — no Pi
- * bootstrap, broker reporter namespace, native conversation tuple, input
- * framing, startup payload, or ownership count exists on this path — and nothing
+ * bootstrap, broker reporter namespace, native conversation tuple, startup
+ * payload, or ownership count exists on this path — and nothing
  * here can mark a process settled, synthesize an exit, or change a stop decision.
  *
  * The OBSERVER (not the manager) owns its own session/prompt/read-generation
@@ -1955,9 +1954,9 @@ export interface InstanceManagerOptions {
 	 */
 	onTerminalDiagnostic?: (instanceId: string, event: TerminalDiagnosticEvent) => void;
 	/**
-	 * Host routing for one verified native clipboard request observed on a row
+	 * Host routing for one verified native clipboard request captured on a row
 	 * (#466). The manager forwards only the exact current row's live, unstopped
-	 * request whose native conversation tuple still matches; the capsule and its
+	 * request whose native conversation tuple still matches; the event and its
 	 * encoded payload are never logged, rendered, or retained by this module.
 	 */
 	onNativeClipboard?: (instanceId: string, event: NativeClipboardEvent) => void;
@@ -2025,21 +2024,6 @@ export interface InstanceManagerOptions {
 	getSidebarTitleColumns?: () => number;
 	/** PTY factory; defaults to the pinned real @lydell/node-pty (lazily loaded). */
 	ptyFactory?: PtyFactory;
-	/**
-	 * Internal opt-in (default false) for the closed native input-framing mode.
-	 * When true, every row's registration requests the closed bootstrap mode, the
-	 * host frames EVERY byte it writes to that child's PTY with one encoder per
-	 * registration, and it refuses to write anything until that exact
-	 * registration's authenticated readiness arrives. Absent/false keeps the
-	 * legacy behavior byte-for-byte: raw bytes forwarded, v1 capsules only, no
-	 * readiness observed. This is not a user setting, a permission, or remote
-	 * input: viewer input is admitted only through {@linkcode writeViewerInput} on a
-	 * surface this host registered with its own run identity and its own copy sink,
-	 * and an opaque origin alone is never a grant. Only native setup may request it
-	 * — legacy private profiles and injected non-native preparers cannot frame by
-	 * accident.
-	 */
-	nativeInputOriginFraming?: boolean;
 	/**
 	 * Host-injected launch provider for the native CLI backends (issue 277). It is
 	 * required only when a row is created with a native backend; a manager without
@@ -2433,31 +2417,14 @@ interface ManagedInstance {
 	/** Bumped on every accepted geometry change; stale interaction is fenced on it. */
 	geometryRevision: number;
 	/**
-	 * True only when THIS registration's own bootstrap carries the closed
-	 * input-framing mode. Set once at registration and never again.
-	 */
-	inputFramingRequested: boolean;
-	/**
-	 * Set once, and only by this registration's own verified readiness capsule
-	 * while this exact record still owns a live, unreleased, un-stopping child.
-	 * Never inherited across a restart, release, exit, or another row.
-	 */
-	inputFramingReady: boolean;
-	/**
 	 * Sticky per-registration startup-phase fact (issue 389). Set once, only when a
-	 * correctly framed registration is recorded, and cleared for good at this
+	 * native-setup registration is recorded, and cleared for good at this
 	 * registration's first ACCEPTED status (even one with a null tuple), a reporter
 	 * disconnect or reconnect, registration release, a stop that closes admission,
 	 * the child's exit, and manager stop/disposal. It never reopens within one
 	 * process incarnation, and it is never inferred from a missing tuple.
 	 */
 	startupInputOpen: boolean;
-	/**
-	 * One encoder per registration, created from this registration's own
-	 * bootstrap before the child spawned. Never reset on reporter reconnect or
-	 * extension reload; a new child/registration gets a new encoder.
-	 */
-	inputEncoder?: NativeInputEncoder;
 	/**
 	 * Owner-private secret of THIS row's current provider-child process incarnation
 	 * (issue 277 native remote-input slice). Minted once, right before the owned PTY
@@ -2492,9 +2459,10 @@ interface ManagedInstance {
 	 */
 	nativeStatusObserverGeneration: number;
 	/**
-	 * Owner-private routing convention of THIS row's current provider-child incarnation
-	 * (issue 277 native text-copy slice): the most recent ACTUAL accepted nonempty
-	 * input forwarded to that PTY, either owner-local or one viewer's verified input.
+	 * Owner-private routing convention of THIS row's current process incarnation
+	 * (issue 277 native text-copy slice, now shared by hosted Pi rows): the most
+	 * recent ACTUAL accepted nonempty input forwarded to that PTY, either
+	 * owner-local or one viewer's verified input.
 	 *
 	 * It is set only when bytes really left this manager for that child — never by a
 	 * selected form, a refused or rejected request, a received copy request, or a
@@ -2504,13 +2472,13 @@ interface ManagedInstance {
 	 * confirm or change it. Absent means no origin is known, which is a refusal, never
 	 * a fallback to some other viewer or the owner.
 	 */
-	nativeCliController?: NativeCliCopyController;
+	lastInputController?: HostCopyController;
 	/**
 	 * Monotonic owner ordinal of accepted nonempty input on this incarnation, starting
 	 * at 0. Each accepted input takes the next value, and a copy frozen at acceptance
 	 * carries the ordinal of the input that established its recipient.
 	 */
-	nativeCliInputOrdinal: number;
+	lastInputOrdinal: number;
 	/**
 	 * The owner-side OPTIONAL native status source of THIS row's current provider
 	 * child (issue #277 native status owner slice): the broker registration issued
@@ -2556,6 +2524,15 @@ interface ManagedInstance {
 	 */
 	launchCancel?: Promise<void>;
 	resolveLaunchCancel?: () => void;
+	/**
+	 * #953: this row's own bounded startup-restore wait, present only for the one
+	 * automatic roster restoration whose owner opted in. The launch's per-row race
+	 * is not itself a signal the provider's POSIX inventory read can carry, so the
+	 * wait owns its cancellation explicitly: a row-level cancellation or a host
+	 * shutdown aborts this controller, which stops any further probe and guarantees
+	 * a canceled or expired row can never produce a spawn, whatever the race.
+	 */
+	nativeRestoreWait?: { readonly onWaiting: () => void; readonly controller: AbortController };
 	/** Spawn admission closes while an idle preflight or confirmed Stop is unresolved. */
 	stopAdmissionClosed: boolean;
 	sigtermSent: boolean;
@@ -3865,13 +3842,27 @@ function validateShutdownMs(value: number, label: string): void {
 
 /**
  * Owner-private record of the most recent actual accepted input on one hosted
- * provider child incarnation. `viewer` carries that viewer's id and the exact scope
- * token its input was verified under, so a later copy re-proves the CURRENT viewer
- * facts instead of trusting a cached destination.
+ * child incarnation, of ANY backend. `viewer` carries that viewer's id and the exact
+ * scope token its input was verified under, so a later copy re-proves the CURRENT
+ * viewer facts instead of trusting a cached destination. `scope` names which
+ * host-side scope family that token belongs to, because the family decides which
+ * copy route a later capture may use: a hosted provider `nvcli1` token selects the
+ * provider copy lane, a Pi conversation `nvs1` token selects the Pi conversation
+ * lane, and a Pi `nvst1` STARTUP token names no conversation at all and therefore
+ * never receives a copy.
  */
-type NativeCliCopyController =
+type HostCopyController =
 	| { readonly kind: "local"; readonly ordinal: number }
-	| { readonly kind: "viewer"; readonly viewerId: string; readonly sourceToken: string; readonly ordinal: number };
+	| {
+		readonly kind: "viewer";
+		readonly viewerId: string;
+		readonly sourceToken: string;
+		readonly ordinal: number;
+		readonly scope: "native-cli" | "conversation" | "startup";
+	};
+
+/** The viewer branch of {@linkcode HostCopyController}, named for reuse. */
+type HostCopyViewerController = Extract<HostCopyController, { readonly kind: "viewer" }>;
 
 /**
  * The owner-private capture/submit seam of ONE live hosted provider run (issue 277
@@ -3910,7 +3901,7 @@ export interface NativeCliCopyCapture {
  * or erroring row, a stop in progress, a removed row, or a disposed manager accepts
  * nothing, and this object can never address another row. It is not a status
  * registration: it never mints or impersonates a Pi bootstrap, token, broker
- * namespace, native conversation tuple, or input framing, and it changes no Pi
+ * namespace, or native conversation tuple, and it changes no Pi
  * bridge, input, or clipboard provenance path. It is never reachable from a peer,
  * a wire frame, or a child.
  *
@@ -4017,26 +4008,6 @@ type InstanceErrorCode = keyof typeof PUBLIC_INSTANCE_ERRORS;
  * exported, published, or derived from anything observable about the child.
  */
 const NATIVE_CLI_INCARNATION_BYTES = 32;
-
-/**
- * The host's own local-user input origin. It is a closed classification of
- * where an already-admitted dispatch came from, never a permission, a trust
- * claim, or a viewer grant.
- */
-const LOCAL_INPUT_ORIGIN: NativeInputOrigin = Object.freeze({ kind: "local" } as const);
-
-/**
- * TerminalSurface protocol replies (DA/DSR/kitty keyboard) and any other
- * host-generated child input carry no user origin, so they can never authorize
- * or label a clipboard copy.
- */
-const PROTOCOL_INPUT_ORIGIN: NativeInputOrigin = Object.freeze({ kind: "none" } as const);
-
-/**
- * The closed child-side fence of a startup-phase viewer dispatch. It names the
- * child's own explicit startup phase and nothing else: no tuple, id, or epoch.
- */
-const STARTUP_INPUT_FENCE: NativeInputExpectedFence = Object.freeze({ phase: "startup" } as const);
 
 /** Printable-ASCII bounded identity field shared by every viewer input source fact. */
 const VIEWER_FACT_FIELD = /^[\x21-\x7e]{1,128}$/;
@@ -4562,7 +4533,6 @@ export class InstanceManager {
 	readonly #statusRegistrar: StatusRegistrar;
 	readonly #profilePreparer: ProfilePreparer;
 	readonly #nativeSetup: boolean;
-	readonly #inputOriginFraming: boolean;
 	readonly #args: readonly string[];
 	readonly #env: NodeJS.ProcessEnv;
 	#cols: number;
@@ -4687,16 +4657,6 @@ export class InstanceManager {
 			throw new Error("session-host: nativeSetup:false requires an explicitly injected legacy setup preparer");
 		}
 		this.#nativeSetup = options.nativeSetup ?? true;
-		if (options.nativeInputOriginFraming !== undefined && typeof options.nativeInputOriginFraming !== "boolean") {
-			throw new Error("session-host: nativeInputOriginFraming must be a boolean or absent");
-		}
-		this.#inputOriginFraming = options.nativeInputOriginFraming === true;
-		// The capture mode is a property of the native launch composition only.
-		// Legacy private profiles and injected preparers can never frame, so a
-		// request there fails at construction instead of being silently ignored.
-		if (this.#inputOriginFraming && !this.#nativeSetup) {
-			throw new Error("session-host: native input framing is available only for native setup launches");
-		}
 		this.#profilePreparer = options.profileRegistry ?? new NativeAgentRegistry({ env: this.#env });
 		this.#getSupportedKeyboardFlags = options.getSupportedKeyboardFlags;
 		this.#graphicsBudget = options.graphicsBudget ?? createTerminalGraphicsBudget();
@@ -5250,6 +5210,19 @@ export class InstanceManager {
 			|| !/^[0-9a-f]{32}$/u.test(claudeAttachLaunchId))) {
 			throw new Error("session-host: an exact Claude attach route requires a saved Claude conversation");
 		}
+		// #953: the startup-restore wait is an owner-private affordance of exactly
+		// one automatic restoration of one exact remembered Claude conversation. Any
+		// other combination — a fresh start, a Codex or Pi row, a manual Retry that
+		// carries no resume intent, or a malformed notice — is refused here, before
+		// any row, reservation, or callback exists, so it can never quietly widen.
+		const claudeRestoreWait = options.claudeRestoreWait;
+		if (claudeRestoreWait !== undefined) {
+			if (backend !== "claude" || nativeResumeConversationId === undefined
+				|| claudeRestoreWait === null || typeof claudeRestoreWait !== "object"
+				|| typeof claudeRestoreWait.onWaiting !== "function") {
+				throw new Error("session-host: the Claude restore wait is only valid for one exact saved Claude conversation resume");
+			}
+		}
 		// Synchronous known-owned duplicate fence and reservation BEFORE any
 		// await: concurrent deliberate opens of the same saved conversation
 		// cannot both spawn, including pending creations of siblings.
@@ -5295,10 +5268,13 @@ export class InstanceManager {
 			cols: this.#cols,
 			rows: this.#rows,
 			geometryRevision: 0,
-			inputFramingRequested: false,
-			inputFramingReady: false,
-			nativeCliInputOrdinal: 0,
+			lastInputOrdinal: 0,
 			startupInputOpen: false,
+			// #953: only the one opted-in restoration carries a wait, and its
+			// controller is created with the row so no later step can miss it.
+			...(claudeRestoreWait === undefined
+				? {}
+				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting, controller: new AbortController() } }),
 			savedReservation: savedSession !== undefined
 				? { sessionId: savedSession.sessionId, file: savedSession.file }
 				: undefined,
@@ -5667,19 +5643,19 @@ export class InstanceManager {
 		// Local user input only. There is deliberately no origin parameter: a
 		// viewer cannot route input through this seam in this phase, and an opaque
 		// viewer token alone would be no grant.
-		if (data.length > 0 && isNativeCliBackend(record.backend)) {
-			// Nonempty owner-local user input is about to be handed to a hosted provider
-			// child, so the previous controller stops being the copy recipient NOW: a
-			// write that partially reaches the child and then throws leaves nobody
-			// attributed until a later input write actually returns. Empty writes,
-			// protocol replies, and Pi rows never reach here and change nothing.
-			record.nativeCliController = undefined;
+		if (data.length > 0) {
+			// Nonempty owner-local user input is about to be handed to the child, so the
+			// previous controller stops being the copy recipient NOW: a write that
+			// partially reaches the child and then throws leaves nobody attributed until
+			// a later input write actually returns. Empty writes and terminal protocol
+			// replies never reach here and change nothing.
+			record.lastInputController = undefined;
 		}
-		this.#writeChildInput(record, pty, data, LOCAL_INPUT_ORIGIN);
-		// Only bytes that actually left for this child count. On a hosted provider row
-		// this makes the owner the current copy recipient; on a Pi row it changes
-		// nothing, because Pi copies carry their own per-dispatch origin.
-		this.#noteNativeCliLocalInput(record, data);
+		this.#writeChildInput(record, pty, data);
+		// Only bytes that actually left for this child count: on ANY hosted row this
+		// makes the owner the current recipient of that row's host-side copy capture.
+		// A hosted Pi row whose seam is closed throws above and never reaches here.
+		this.#noteHostLocalInput(record, data);
 	}
 
 	/**
@@ -5881,7 +5857,7 @@ export class InstanceManager {
 	 * this surface cannot take viewer input right now: it is unknown or retired, was
 	 * registered without this host's run identity (or, for a Pi row, without its own
 	 * copy sink), shows no row or a row that is gone/finished/stopping, is a Pi row
-	 * whose framing was not requested or whose readiness was never verified, or has no
+	 * whose registration is missing or released, or has no
 	 * current native conversation outside its explicit startup phase. A hosted
 	 * provider CLI row yields its process-incarnation source only while this manager
 	 * still owns its live PTY and surface. Resolving never writes, resizes, queues,
@@ -5904,7 +5880,7 @@ export class InstanceManager {
 	 * 1. the request shape (a malformed request, empty bytes, or a dispatch larger
 	 *    than the child's technical whole-dispatch assembly bound is refused);
 	 * 2. the CURRENT scope — same manager, live row, exact unreleased registration,
-	 *    framed and ready, known native tuple, and a mintable scope token; or, for a
+	 *    known native tuple, and a mintable scope token; or, for a
 	 *    hosted provider CLI row, this manager's live ownership of its PTY and surface
 	 *    and that process incarnation's current private scope key;
 	 * 3. EVERY expected source fact against the current one, including the canonical
@@ -5919,12 +5895,15 @@ export class InstanceManager {
 	 * 5. one more core-scope recheck after the modes read, in case a reentrant
 	 *    observer changed the facts in between.
 	 *
-	 * A Pi row's input is then framed with this registration's own encoder under the
-	 * viewer origin, carrying the current native tuple as the child-side fence. A
-	 * hosted provider CLI row's input is written RAW to its own PTY, because no Pi
-	 * registration, encoder, or child-side decoder exists for it.
-	 * A refusal never touches the child. Once the write seam was invoked, a throw is
-	 * reported as `unknown` — never retried, queued, replayed, or re-routed.
+	 * Every hosted row's bytes — a Pi row's and a hosted provider CLI row's alike —
+	 * are then written RAW to that row's own PTY. Nothing is framed and no child-side
+	 * fence travels with them; what admits a write is the host's own proof, re-checked
+	 * immediately before the write, that this viewer's scope token still verifies
+	 * under the CURRENT key (the current native tuple for a Pi conversation source,
+	 * the still-open startup phase for a Pi startup source, the current process
+	 * incarnation for a provider source) and that this manager still owns the live
+	 * row. A refusal never touches the child. Once the write seam was invoked, a throw
+	 * is reported as `unknown` — never retried, queued, replayed, or re-routed.
 	 */
 	writeViewerInput(viewerId: string, request: NativeViewerInputRequest): NativeViewerInputResult {
 		if (invalidViewerInputRequest(request)) {
@@ -5963,31 +5942,13 @@ export class InstanceManager {
 			// live ownership of this exact handle, and a non-stopping row.
 			return this.#writeNativeCliViewerInput(current.viewer, current.record, pty, current.source, request.data);
 		}
-		let fence: NativeInputExpectedFence;
-		if (isNativeViewerStartupInputSource(current.source)) {
-			// The startup fence is the child's own explicit phase, never a tuple. The
-			// row must STILL be before its first accepted status with no observed
-			// tuple at this exact instant; a once-known or lost tuple never qualifies.
-			if (!current.record.startupInputOpen || current.record.nativeSession !== null) {
-				return { status: "refused", reason: "stale-source" };
-			}
-			fence = STARTUP_INPUT_FENCE;
-		} else {
-			const native = current.record.nativeSession;
-			if (native === null) {
-				return { status: "refused", reason: "row-unavailable" };
-			}
-			fence = Object.freeze({ sessionId: native.sessionId, epoch: native.epoch });
-		}
-		const origin: NativeInputOrigin = Object.freeze({ kind: "viewer" as const, token: current.source.sourceToken });
-		try {
-			this.#writeChildInput(current.record, pty, request.data, origin, fence);
-		} catch {
-			// The seam was open when it was last checked and the write was invoked, so
-			// whether the child received the bytes is genuinely unknown.
-			return { status: "unknown" };
-		}
-		return { status: "submitted" };
+		// A hosted Pi row's bytes go out RAW too — the same mechanism a hosted
+		// provider row uses. There is no encoder, no framed origin, and no child-side
+		// fence: every remaining fence is host-side and is re-checked immediately
+		// before the write, exactly as the provider path does it.
+		return this.#writePiViewerInput(
+			current.viewer, current.record, pty, current.source, request.data,
+		);
 	}
 
 	/**
@@ -6056,11 +6017,8 @@ export class InstanceManager {
 		if (record.pty === undefined || record.ptyExited || record.lifecycle !== "alive" || record.stopAdmissionClosed) {
 			return { ok: false, reason: "row-unavailable" };
 		}
-		if (!record.inputFramingRequested || !record.inputFramingReady || record.inputEncoder === undefined) {
-			return { ok: false, reason: "input-unready" };
-		}
 		if (record.nativeSession === null) {
-			// The ONLY tuple-less source: this exact framed, ready, live registration is
+			// The ONLY tuple-less source: this exact live, unreleased registration is
 			// still in its sticky startup phase (before its first accepted status) and
 			// the manager has never observed a conversation for this row. A missing,
 			// cleared, or lost tuple is never reinterpreted as startup.
@@ -6205,7 +6163,7 @@ export class InstanceManager {
 		// a write that partially reaches the child and then throws must not leave a
 		// stale surface attributed for whatever the child copies next. A recipient is
 		// established again only once a write actually returns.
-		record.nativeCliController = undefined;
+		record.lastInputController = undefined;
 		try {
 			pty.write(data);
 		} catch {
@@ -6216,7 +6174,75 @@ export class InstanceManager {
 		}
 		// The bytes were handed to THIS child, so this surface is now the recipient of
 		// any later copy capture on this incarnation. A refusal above never reaches here.
-		this.#noteNativeCliViewerInput(record, viewer.id, source.sourceToken);
+		this.#noteHostViewerInput(record, viewer.id, source.sourceToken, "native-cli");
+		return { status: "submitted" };
+	}
+
+	/**
+	 * The one raw handoff of viewer input to a hosted Pi child, reached only after the
+	 * shared scope, source-equality, and mode fences have passed. It is the exact
+	 * shape of {@linkcode #writeNativeCliViewerInput}: re-prove the token under the
+	 * CURRENT key, re-check admission, clear the previous recipient, write RAW bytes,
+	 * and only then record this viewer as the copy recipient.
+	 *
+	 * There is no encoder, no framed origin, and no child-side conversation fence for
+	 * this child. The conversation-equivalent fences are host-side and immediate: a
+	 * STARTUP token verifies only while this registration's startup phase is still
+	 * open with no tuple ever observed, and a conversation token verifies against the
+	 * CURRENT native tuple — so a `/new`, `/resume`, reload, replaced registration,
+	 * closed startup phase, or retired viewer revision refuses before any byte moves.
+	 * A throw after the write was invoked is `unknown`, never a retry.
+	 */
+	#writePiViewerInput(
+		viewer: ManagedViewer,
+		record: ManagedInstance,
+		pty: InstancePty,
+		source: NativeViewerInputSource | NativeViewerStartupInputSource,
+		data: string | Buffer,
+	): NativeViewerInputResult {
+		const registration = record.registration;
+		if (registration === undefined || record.registrationReleased) {
+			return { status: "refused", reason: "row-unavailable" };
+		}
+		let scope: "conversation" | "startup";
+		if (isNativeViewerStartupInputSource(source)) {
+			// The startup phase is a host-side fact, never a tuple: the row must STILL
+			// be before its first accepted status with no observed tuple at this exact
+			// instant; a once-known or lost tuple never qualifies.
+			if (!record.startupInputOpen || record.nativeSession !== null) {
+				return { status: "refused", reason: "stale-source" };
+			}
+			const facts = this.#viewerStartupScopeFacts(viewer, record, registration);
+			if (facts === undefined
+				|| !verifyNativeViewerStartupScopeToken(registration.bootstrap, source.sourceToken, facts)) {
+				return { status: "refused", reason: "stale-source" };
+			}
+			scope = "startup";
+		} else {
+			const facts = this.#viewerScopeFacts(viewer, record, registration);
+			if (facts === undefined
+				|| !verifyNativeViewerScopeToken(registration.bootstrap, source.sourceToken, facts)) {
+				return { status: "refused", reason: "stale-source" };
+			}
+			scope = "conversation";
+		}
+		if (!this.#hostInputAdmissible(record, pty)) {
+			return { status: "refused", reason: "row-unavailable" };
+		}
+		// Every refusal is behind us and this nonempty user input is about to be handed
+		// to the child, so the previous controller stops being the copy recipient NOW.
+		record.lastInputController = undefined;
+		try {
+			pty.write(data);
+		} catch {
+			// The seam was open when it was last checked and the write was invoked, so
+			// whether the child received the bytes is genuinely unknown, and no surface
+			// is attributed until a later input write succeeds.
+			return { status: "unknown" };
+		}
+		// The bytes were handed to THIS child, so this viewer is now the recipient of
+		// any later copy capture on this row. A refusal above never reaches here.
+		this.#noteHostViewerInput(record, viewer.id, source.sourceToken, scope);
 		return { status: "submitted" };
 	}
 
@@ -6239,58 +6265,91 @@ export class InstanceManager {
 	}
 
 	/**
-	 * Record that nonempty bytes actually left for one hosted provider child as
-	 * owner-local input, making the owner the recipient of any later copy capture on
-	 * THIS incarnation. Called only after the write seam was invoked; an empty write,
-	 * a refused write, a terminal protocol reply, or a Pi row never reaches it, and a
-	 * prior viewer recipient is replaced rather than kept as a fallback.
+	 * The backend-neutral ownership admission evaluated immediately before one raw
+	 * write to ANY hosted child and on every host-side copy capture: still the current
+	 * record for its id, still holding this exact live PTY, not exited, not inside a
+	 * stop, alive, and still holding THIS row's own process-identity key — the hosted
+	 * provider incarnation's private secret, or this Pi row's own unreleased status
+	 * registration. `false` means no byte leaves now and no recipient is recorded;
+	 * nothing is queued, retried, or retargeted.
 	 */
-	#noteNativeCliLocalInput(record: ManagedInstance, data: string | Buffer): void {
-		if (data.length === 0 || !isNativeCliBackend(record.backend)) {
+	#hostInputAdmissible(record: ManagedInstance, pty: InstancePty): boolean {
+		if (this.#disposed || this.#stopping
+			|| this.#records.get(record.id) !== record
+			|| record.pty !== pty || record.ptyExited
+			|| record.stopAdmissionClosed
+			|| record.lifecycle !== "alive") {
+			return false;
+		}
+		return isNativeCliBackend(record.backend)
+			? record.nativeCliIncarnation !== undefined
+			: record.registration !== undefined && !record.registrationReleased;
+	}
+
+	/**
+	 * Record that nonempty bytes actually left for one hosted child as owner-local
+	 * input, making the owner the recipient of any later copy capture on THIS
+	 * incarnation. Called only after the write seam was invoked; an empty write, a
+	 * refused write, or a terminal protocol reply never reaches it, and a prior viewer
+	 * recipient is replaced rather than kept as a fallback.
+	 */
+	#noteHostLocalInput(record: ManagedInstance, data: string | Buffer): void {
+		if (data.length === 0) {
 			return;
 		}
 		const pty = record.pty;
-		if (pty === undefined || !this.#nativeCliInputAdmissible(record, pty)) {
+		if (pty === undefined || !this.#hostInputAdmissible(record, pty)) {
 			return;
 		}
-		record.nativeCliInputOrdinal += 1;
-		record.nativeCliController = Object.freeze({ kind: "local" as const, ordinal: record.nativeCliInputOrdinal });
+		record.lastInputOrdinal += 1;
+		record.lastInputController = Object.freeze({ kind: "local" as const, ordinal: record.lastInputOrdinal });
 	}
 
 	/**
 	 * Record that one viewer's verified nonempty input actually left for this hosted
-	 * provider child, making that surface the recipient of any later copy capture on
-	 * THIS incarnation. The viewer id and the exact scope token its input verified
-	 * under are kept so a later copy re-proves the CURRENT facts instead of trusting
-	 * this cached destination.
+	 * child, making that viewer the recipient of any later copy capture on THIS
+	 * incarnation. The viewer id, the exact scope token its input verified under, and
+	 * the scope FAMILY of that token are kept so a later copy re-proves the CURRENT
+	 * facts instead of trusting this cached destination and never carries a
+	 * provider-family token onto the Pi copy lane (or the reverse).
 	 */
-	#noteNativeCliViewerInput(record: ManagedInstance, viewerId: string, sourceToken: string): void {
-		if (!isNativeCliBackend(record.backend)) {
-			return;
-		}
+	#noteHostViewerInput(
+		record: ManagedInstance,
+		viewerId: string,
+		sourceToken: string,
+		scope: HostCopyViewerController["scope"],
+	): void {
 		const pty = record.pty;
-		if (pty === undefined || !this.#nativeCliInputAdmissible(record, pty)) {
+		if (pty === undefined || !this.#hostInputAdmissible(record, pty)) {
 			return;
 		}
-		record.nativeCliInputOrdinal += 1;
-		record.nativeCliController = Object.freeze({
+		record.lastInputOrdinal += 1;
+		record.lastInputController = Object.freeze({
 			kind: "viewer" as const,
 			viewerId,
 			sourceToken,
-			ordinal: record.nativeCliInputOrdinal,
+			scope,
+			ordinal: record.lastInputOrdinal,
 		});
 	}
 
 	/**
-	 * This row's own CLOSED OSC 52 TEXT capture sink, attached to a hosted provider
-	 * surface only. The incarnation whose private key a captured copy is bound to is
-	 * captured here, once, beside the exact PTY handle this surface parses.
+	 * This row's own CLOSED OSC 52 TEXT capture sink, attached to every hosted row's
+	 * surface — a hosted provider row's and a hosted Pi row's alike. The incarnation
+	 * whose private key a captured provider copy is bound to is captured here, once,
+	 * beside the exact PTY handle this surface parses; a Pi row's capture is bound to
+	 * that row's own registration instead, which the submit path re-reads.
 	 */
-	#nativeCliOsc52Sink(record: ManagedInstance, pty: InstancePty): (encoded: string) => void {
+	#hostOsc52Sink(record: ManagedInstance, pty: InstancePty): (encoded: string) => void {
 		const incarnation = record.nativeCliIncarnation;
+		const nativeCli = isNativeCliBackend(record.backend);
 		return (encoded) => {
 			try {
-				this.#submitNativeCliCopy(record, pty, incarnation, encoded);
+				if (nativeCli) {
+					this.#submitNativeCliCopy(record, pty, incarnation, encoded);
+				} else {
+					this.#submitPiCopy(record, pty, encoded);
+				}
 			} catch {
 				// Containment: a capture or routing failure never escapes into xterm's
 				// parser, and nothing here ever becomes a clipboard action by accident.
@@ -6340,7 +6399,7 @@ export class InstanceManager {
 	 * stop in progress, a removed row, or a disposed manager accepts nothing. It
 	 * cannot address another row, it is never reachable from a peer or a wire frame,
 	 * and it never becomes a status registration: no Pi bootstrap, token, broker
-	 * namespace, native conversation tuple, startup payload, or input framing is
+	 * namespace, native conversation tuple, or startup payload is
 	 * created, consulted, or changed by anything here. `undefined` means there is no
 	 * live hosted run to bind to — never a late-binding handle.
 	 */
@@ -11868,7 +11927,8 @@ export class InstanceManager {
 
 	/**
 	 * The ONE route a captured hosted provider TEXT copy can take, shared by the
-	 * surface's OSC 52 sink and this run's capture seam.
+	 * surface's OSC 52 sink and this run's capture seam. A hosted Pi row's captured
+	 * copy has its own sibling route in {@linkcode #submitPiCopy}.
 	 *
 	 * Everything is re-proved here, at delivery time: the payload is re-validated as
 	 * normalized text; the row is still the current record holding this exact live,
@@ -11896,7 +11956,7 @@ export class InstanceManager {
 			return false;
 		}
 		// Frozen at acceptance: this snapshot is the whole recipient decision.
-		const controller = record.nativeCliController;
+		const controller = record.lastInputController;
 		if (controller === undefined) {
 			// No known origin on this incarnation: nothing is forwarded, and nothing
 			// falls back to the owner or to another surface.
@@ -11907,6 +11967,73 @@ export class InstanceManager {
 			return this.#forwardNativeCliLocalCopy(record, event);
 		}
 		return this.#forwardNativeCliViewerCopy(record, controller, event);
+	}
+
+	/**
+	 * The ONE route a captured hosted Pi TEXT copy can take. Pi emits its own OSC 52
+	 * copy sequence (the launcher's `PI_CLIPBOARD_OSC52=1` capture mode makes it do
+	 * so even when its local OS clipboard write succeeded), and THIS host parses it
+	 * on the row's own terminal surface — there is no in-child bridge, capsule,
+	 * sequence counter, or child-side origin claim involved.
+	 *
+	 * Everything is re-proved here, at delivery time, exactly as a hosted provider
+	 * copy does: the payload is re-validated as normalized text; the row is still the
+	 * current record holding this exact live, unexited, un-stopping PTY under its own
+	 * unreleased status registration; a current native conversation exists to
+	 * attribute the copy to; and a recipient exists at all. The recipient is frozen
+	 * from the row's last accepted input, so input that arrives after this copy was
+	 * accepted never retargets it, and a recipient that is no longer eligible delivers
+	 * nothing. `local` goes to the host's unchanged owner-local Pi route under the
+	 * unchanged live-row/current-registration/current-tuple fence; `viewer` goes to
+	 * exactly the one viewer whose conversation-scope token this row last accepted
+	 * input from, after that token re-verifies against the CURRENT facts. A STARTUP
+	 * token names no conversation and delivers nothing. There is never a broadcast,
+	 * never an owner-local fallback for a viewer-routed copy, never a sibling viewer,
+	 * and never a queue or retry.
+	 */
+	#submitPiCopy(
+		record: ManagedInstance,
+		pty: InstancePty,
+		encoded: string,
+	): boolean {
+		if (!isNativeCliCopyEncoded(encoded)) {
+			return false;
+		}
+		if (!this.#hostInputAdmissible(record, pty)) {
+			return false;
+		}
+		const registration = record.registration;
+		if (registration === undefined || record.registrationReleased) {
+			return false;
+		}
+		const native = record.nativeSession;
+		if (native === null) {
+			// No current native conversation means no attributable source session.
+			return false;
+		}
+		// Frozen at acceptance: this snapshot is the whole recipient decision.
+		const controller = record.lastInputController;
+		if (controller === undefined) {
+			// No known origin on this row: nothing is forwarded, and nothing falls back
+			// to the owner or to another surface.
+			return false;
+		}
+		const event: NativeClipboardEvent = Object.freeze({
+			kind: "copy" as const,
+			encoded,
+			sessionId: native.sessionId,
+			sessionEpoch: native.epoch,
+		});
+		if (controller.kind === "local") {
+			this.#forwardNativeClipboard(record, registration, event);
+			return true;
+		}
+		if (controller.scope !== "conversation") {
+			// A provider-family or startup-family token never names a Pi conversation
+			// copy destination.
+			return false;
+		}
+		return this.#forwardViewerNativeClipboard(record, registration, controller, event);
 	}
 
 	/**
@@ -12075,21 +12202,10 @@ export class InstanceManager {
 		record: ManagedInstance,
 		registration: InstanceStatusRegistration,
 	): NativeViewerStartupInputSource | undefined {
-		const hostRunId = viewer.hostRunId;
-		if (hostRunId === undefined || viewer.nativeClipboardSink === undefined) {
+		const facts = this.#viewerStartupScopeFacts(viewer, record, registration);
+		if (facts === undefined) {
 			return undefined;
 		}
-		const facts: NativeViewerStartupScopeFacts = Object.freeze({
-			hostRunId,
-			viewerId: viewer.id,
-			viewerRevision: viewer.revision,
-			rowId: record.id,
-			registrationIdentity: registration.bootstrap.instanceId,
-			registrationGeneration: registration.bootstrap.generation,
-			cols: record.cols,
-			rows: record.rows,
-			geometryRevision: record.geometryRevision,
-		});
 		const sourceToken = mintNativeViewerStartupScopeToken(registration.bootstrap, facts);
 		if (sourceToken === undefined) {
 			return undefined;
@@ -12108,6 +12224,34 @@ export class InstanceManager {
 			registrationIdentity: facts.registrationIdentity,
 			registrationGeneration: facts.registrationGeneration,
 			sourceToken,
+		});
+	}
+
+	/**
+	 * The immutable facts one viewer's STARTUP scope commits to, read from the
+	 * CURRENT record: run, viewer and revision, row, exact registration and
+	 * generation, and canonical geometry and revision — and no conversation field.
+	 * Undefined when a fact is missing (no run identity or no copy destination).
+	 */
+	#viewerStartupScopeFacts(
+		viewer: ManagedViewer,
+		record: ManagedInstance,
+		registration: InstanceStatusRegistration,
+	): NativeViewerStartupScopeFacts | undefined {
+		const hostRunId = viewer.hostRunId;
+		if (hostRunId === undefined || viewer.nativeClipboardSink === undefined) {
+			return undefined;
+		}
+		return Object.freeze({
+			hostRunId,
+			viewerId: viewer.id,
+			viewerRevision: viewer.revision,
+			rowId: record.id,
+			registrationIdentity: registration.bootstrap.instanceId,
+			registrationGeneration: registration.bootstrap.generation,
+			cols: record.cols,
+			rows: record.rows,
+			geometryRevision: record.geometryRevision,
 		});
 	}
 
@@ -12387,6 +12531,15 @@ export class InstanceManager {
 	/** Publish the notification once, immediately after the stopping latch is set. */
 	#publishShutdownNotice(): void {
 		this.#awaitShutdownNotice();
+		// #953: teardown also ends every outstanding restore wait, so a shutting-
+		// down host stops probing and no waiting row can be handed to a spawn.
+		for (const record of this.#records.values()) {
+			try {
+				record.nativeRestoreWait?.controller.abort();
+			} catch {
+				// Contained: the shutdown notice below still ends every launch.
+			}
+		}
 		this.#shutdownNoticeResolve?.();
 	}
 
@@ -12425,6 +12578,14 @@ export class InstanceManager {
 		// Created before it is resolved, so a launch that reaches the race afterwards still
 		// sees an already-cancelled row rather than a fresh, unresolved notification.
 		this.#awaitNativeLaunchCancellation(record);
+		// #953: the same row-level cancellation ends this row's bounded restore
+		// wait at once, so no further inventory probe runs for a row its operator
+		// already stopped and no late answer can reach a spawn.
+		try {
+			record.nativeRestoreWait?.controller.abort();
+		} catch {
+			// An already-aborted or unabortable signal changes nothing above.
+		}
 		try {
 			record.resolveLaunchCancel?.();
 		} catch {
@@ -12534,13 +12695,13 @@ export class InstanceManager {
 			}
 		}
 		record.surface = new TerminalSurface(record.cols, record.rows, {
-			onReply: (data) => this.#onQueryReply(record, undefined, data),
+			onReply: (data) => this.#onQueryReply(record, data),
 			onChange: () => this.#safeChanged(record.id),
 			onBackpressure: (paused) => this.#onBackpressure(record, paused),
 			onDiagnostic: (event) => this.#safeTerminalDiagnostic(record.id, event),
 			// The closed TEXT copy capture of THIS child: bound to this exact
 			// handle and incarnation, and installed on no other surface.
-			onNativeCliOsc52Copy: this.#nativeCliOsc52Sink(record, pty),
+			onNativeCliOsc52Copy: this.#hostOsc52Sink(record, pty),
 			getSupportedKeyboardFlags: this.#getSupportedKeyboardFlags,
 			graphicsBudget: this.#graphicsBudget,
 		});
@@ -12570,8 +12731,8 @@ export class InstanceManager {
 	 * What this path deliberately never does is the point of it: no setup admission
 	 * and no Pi agent-directory initialization, no Pi launch composition, no status
 	 * registration (so no bootstrap token exists for this child anywhere), no
-	 * startup payload, no preload/NODE_OPTIONS or title-columns environment, no
-	 * input framing, and no native clipboard receiver. The injected provider owns
+	 * startup payload, no preload/NODE_OPTIONS or title-columns environment, and no
+	 * Pi status source. The injected provider owns
 	 * the executable, argv, and provider-side environment sanitization; the manager
 	 * contributes nothing to the child's environment except the removal of its own
 	 * host capability tokens.
@@ -12699,6 +12860,12 @@ export class InstanceManager {
 					: { resumeConversationId: record.nativeResumeConversationId }),
 				...(attachSlot === undefined ? {} : { claudeAttachRouting: { stateRoot: sessionHostStateDir(record.agentDir),
 					slotId: attachSlot, ...(record.claudeAttachLaunchId === undefined ? {} : { launchId: record.claudeAttachLaunchId }) } }),
+				// #953: the wait opt-in travels with the request it belongs to, and
+				// carries only the owner's notice plus THIS row's cancellation signal.
+				...(record.nativeRestoreWait === undefined ? {} : { claudeRestoreWait: {
+					onWaiting: record.nativeRestoreWait.onWaiting,
+					signal: record.nativeRestoreWait.controller.signal,
+				} }),
 				...(initialPrompt === undefined ? {} : { initialPrompt }),
 				...(claudeInboxCompatibility ? { claudeInboxCompatibility: true } : {}),
 				...(claudeInboxCompatibility && claudeInboxRequiresMcpLane
@@ -13152,10 +13319,6 @@ export class InstanceManager {
 					: composeFreshSessionSpawnArgs(this.#args, options.initialRequest.title),
 				env: this.#env,
 				...(options.savedSession !== undefined ? { savedSession: options.savedSession } : {}),
-				// Only an opted-in native launch asks for the supported static capture
-				// flag; the descriptor is composed once, before the child exists, and the
-				// manager never mutates its own or the caller's environment.
-				...(this.#inputOriginFraming ? { nativeInputOriginFraming: true } : {}),
 			});
 			record.workspace = descriptor.cwd;
 
@@ -13200,32 +13363,16 @@ export class InstanceManager {
 						return inspect(record.id, context, parentStillCurrent);
 					},
 				}),
-			}, this.#inputOriginFraming ? { inputOriginFraming: true } : undefined);
+			});
 			registration.current = handle;
 			record.registration = handle;
 			record.registrationReleased = false;
-			// An opted-in row frames only against a bootstrap that ACTUALLY carries
-			// the closed mode, composed before the child exists. A registrar that
-			// ignored the request fails this launch closed (no child, no raw bytes)
-			// instead of typing framed headers into a legacy Pi. The encoder is
-			// created once here, from this registration's own bootstrap, and is
-			// never rebuilt or reset for this registration.
-			if (this.#inputOriginFraming) {
-				if (handle.bootstrap.inputOriginFraming !== 1) {
-					throw new Error("session-host: the status registrar did not record the requested native input framing mode");
-				}
-				record.inputFramingRequested = true;
-				record.inputEncoder = createNativeInputEncoder(handle.bootstrap);
-				// The startup phase can begin only on this correctly framed
-				// registration; readiness, liveness, and every other fact are still
-				// required separately before any startup input is admitted.
-				record.startupInputOpen = true;
-			}
-			// The native clipboard receiver (#466) exists only after this row's own
-			// registration actually exists, is built from that registration's own
-			// bootstrap, and is bound to this exact row/registration pair. A row
-			// never receives another row's receiver or capsule.
-			const nativeClipboardCapsule = this.#nativeClipboardCapsuleHandler(record, handle);
+			// The sticky startup phase of this row's own registration begins here, before
+			// the child exists, and only on a native-setup launch. It is a host-side fact
+			// used to fence a viewer's STARTUP input source; every other fact (a live
+			// row, an unreleased registration, a mintable and still-verifying startup
+			// token) is still required separately before any startup byte is admitted.
+			if (this.#nativeSetup) record.startupInputOpen = true;
 
 			// 4. Synchronous spawn stretch: nothing yields until handlers and
 			// the terminal surface are attached, so ownership is recorded
@@ -13278,11 +13425,15 @@ export class InstanceManager {
 					}
 				}
 				record.surface = new TerminalSurface(record.cols, record.rows, {
-					onReply: (data) => this.#onQueryReply(record, handle, data),
+					onReply: (data) => this.#onQueryReply(record, data),
 					onChange: () => this.#safeChanged(record.id),
 					onBackpressure: (paused) => this.#onBackpressure(record, paused),
 					onDiagnostic: (event) => this.#safeTerminalDiagnostic(record.id, event),
-					onNativeClipboardCapsule: nativeClipboardCapsule,
+					// The row's own CLOSED OSC 52 TEXT capture: Pi's own copy sequence
+					// (forced by the launcher's PI_CLIPBOARD_OSC52=1) is parsed here and
+					// attributed to this row's last accepted input. Every other OSC number,
+					// including a stray private one, keeps the surface's default denial.
+					onNativeCliOsc52Copy: this.#hostOsc52Sink(record, pty),
 					getSupportedKeyboardFlags: this.#getSupportedKeyboardFlags,
 					graphicsBudget: this.#graphicsBudget,
 				});
@@ -13397,7 +13548,7 @@ export class InstanceManager {
 		this.#failRunningInstance(record, "ptyRead");
 	}
 
-	#onQueryReply(record: ManagedInstance, registration: InstanceStatusRegistration | undefined, data: string): void {
+	#onQueryReply(record: ManagedInstance, data: string): void {
 		if (this.#records.get(record.id) !== record || this.#disposed) {
 			return;
 		}
@@ -13406,24 +13557,13 @@ export class InstanceManager {
 			return;
 		}
 		try {
-			// Discard only a never-sent automatic reply for an otherwise-admissible
-			// framing child awaiting its OWN readiness. Read only manager-owned facts:
-			// no callback may reenter between these fences and the discard. The mode
-			// and encoder were fixed from this exact registration before spawn.
-			if (!this.#disposed && !this.#stopping
-				&& this.#records.get(record.id) === record
-				&& record.registration === registration && !record.registrationReleased
-				&& record.pty === pty && !record.ptyExited
-				&& !record.stopAdmissionClosed && record.lifecycle === "alive"
-				&& record.inputFramingRequested && record.inputEncoder !== undefined
-				&& !record.inputFramingReady) {
-				return; // No write, encoding, queue, or replay when readiness arrives.
-			}
 			// TerminalSurface replies (DA/DSR/kitty) are host protocol, never user
-			// input, so future replies after readiness carry the closed `none`
-			// origin and can never authorize a copy. All other refusals and genuine
-			// encoding/write failures keep the existing owned-row failure path.
-			this.#writeChildInput(record, pty, data, PROTOCOL_INPUT_ORIGIN);
+			// input. They are raw bytes for the child and they NEVER establish or
+			// change this row's copy recipient: only owner and viewer input do. On a
+			// hosted Pi row a closed seam refuses the reply without writing, and that
+			// refusal — like a genuine write failure — keeps the existing owned-row
+			// failure path instead of silently typing into a stopping child.
+			this.#writeChildInput(record, pty, data);
 		} catch {
 			this.#failRunningInstance(record, "queryReply");
 		}
@@ -13473,7 +13613,7 @@ export class InstanceManager {
 		this.#retireOwnedCodexBackend(record.nativeCodexBackend);
 		// The routing convention belonged to that process incarnation and goes with it:
 		// a replacement child starts with no known recipient at all.
-		record.nativeCliController = undefined;
+		record.lastInputController = undefined;
 		// The process incarnation is over, so its startup phase is over for good.
 		this.#closeStartupInput(record, false);
 		// A finished child displays nothing: every surface's participation in this
@@ -14118,77 +14258,6 @@ export class InstanceManager {
 	}
 
 	/**
-	 * Build this row's capsule handler from this row's own registration
-	 * bootstrap (#466). Absent a host callback AND absent input framing no
-	 * receiver exists at all, so a row keeps its previous behavior of swallowing
-	 * the capsule OSC entirely.
-	 *
-	 * A framing row always has a receiver, because its readiness signal and its
-	 * v2 copy receipts both arrive on this same ordered stdout stream. Readiness
-	 * is independent of the native conversation tuple (it can and must be
-	 * observed before any session metadata exists), while copy callbacks keep the
-	 * unchanged tuple/live-record fences. A strict row delivers a typed v2 `local`
-	 * receipt on the owner's local route only: its own strict bridge emits v2
-	 * capsules only, so an authenticated v1 capsule on such a row is NOT a
-	 * downgrade path and is dropped (its sequence is still consumed, so the same
-	 * authenticated request can never be replayed as v2). A viewer-origin capsule is
-	 * routed ONLY to the viewer its token names, and only after that viewer's current
-	 * facts re-commit to exactly that token; anything else about it is dropped
-	 * quietly — no owner-terminal fallback, no local delivery, no sibling viewer, no
-	 * broadcast, and no copy diagnostic — and it is never downgraded to a v1 event.
-	 * Legacy rows observe neither v2 nor readiness at all and keep the v1 route
-	 * exactly as before.
-	 */
-	#nativeClipboardCapsuleHandler(
-		record: ManagedInstance,
-		registration: InstanceStatusRegistration,
-	): ((capsule: string) => void) | undefined {
-		const framing = record.inputFramingRequested;
-		if (this.#onNativeClipboard === undefined && !framing) {
-			return undefined;
-		}
-		let receiver: (capsule: string) => void;
-		try {
-			const onCopyEvent = (event: NativeClipboardEvent): void => {
-				this.#forwardNativeClipboard(record, registration, event);
-			};
-			receiver = framing
-				? createNativeClipboardReceiver(
-					registration.bootstrap,
-					// Strict mode has no v1 local route: this child's own bridge emits v2
-					// capsules only, so an authenticated v1 capsule is a shape this row must
-					// never deliver locally. It is consumed (sequence-consuming inside the
-					// receiver, so it cannot be replayed) and otherwise dropped.
-					() => undefined,
-					(receipt) => {
-						if (receipt.origin.kind === "local") {
-							onCopyEvent(receipt.event);
-							return;
-						}
-						// A viewer-origin copy belongs to the one viewer whose input caused it,
-						// and to nobody else: never the owner's local clipboard route, never a
-						// sibling viewer, never a broadcast, and never a diagnostic.
-						this.#forwardViewerNativeClipboard(record, registration, receipt);
-					},
-					() => this.#markInputFramingReady(record, registration),
-				)
-				: createNativeClipboardReceiver(registration.bootstrap, onCopyEvent);
-		} catch {
-			// No receiver means no clipboard route for this row; the row itself is
-			// untouched and its capsule OSCs stay denied.
-			return undefined;
-		}
-		return (capsule) => {
-			try {
-				receiver(capsule);
-			} catch {
-				// Verification stays contained: nothing escapes into xterm's parser,
-				// and an unverified capsule never becomes an event.
-			}
-		};
-	}
-
-	/**
 	 * Strict source fence for one verified event: only the row still living in
 	 * the map under this id, still holding this exact unreleased registration,
 	 * still owning a live unstopped child, and still reporting the same current
@@ -14217,7 +14286,7 @@ export class InstanceManager {
 	}
 
 	/**
-	 * The shared live-source fence for one verified capsule on this row: only the
+	 * The shared live-source fence for one captured copy event on this row: only the
 	 * row still living in the map under this id, still holding this exact unreleased
 	 * registration, still owning a live unstopped child, and still reporting the
 	 * same current native conversation tuple may route anything. It is the unchanged
@@ -14243,15 +14312,17 @@ export class InstanceManager {
 	}
 
 	/**
-	 * Route one authenticated viewer-origin copy to the ONE viewer that caused it.
+	 * Route one host-captured Pi copy to the ONE viewer whose input this row last
+	 * accepted.
 	 *
-	 * A hosted provider CLI row is refused here first: it has no copy producer, no
-	 * Pi conversation to attribute a copy to, and its `nvcli1` input scope is
-	 * input-only, so a native CLI row can never reach a clipboard sink.
+	 * A hosted provider row never reaches this route: its captured copy is proved
+	 * against its own `nvcli1` scope in {@linkcode #forwardNativeCliViewerCopy}, and
+	 * the two copy families never mix on one receipt.
 	 *
-	 * The token is only a lookup aid: its handle names the viewer record to consult,
-	 * and the copy is delivered only after that record is re-read and its CURRENT
-	 * facts re-commit to exactly the received token under THIS registration's key.
+	 * The stored token is only a lookup commitment: delivery happens only after the
+	 * unchanged live-source/tuple fence has re-passed, the viewer record has been
+	 * re-read, and its CURRENT facts re-commit to exactly that token under THIS
+	 * registration's key — including the CURRENT native tuple.
 	 * So a retired or closed viewer, a viewer now showing another row, a replaced row,
 	 * a released registration, a new run, a new native epoch, an ABA geometry change,
 	 * or a newer viewer revision delivers nothing. Nothing is scanned, broadcast, or
@@ -14262,146 +14333,73 @@ export class InstanceManager {
 	#forwardViewerNativeClipboard(
 		record: ManagedInstance,
 		registration: InstanceStatusRegistration,
-		receipt: NativeClipboardOriginEvent,
-	): void {
-		if (!this.#clipboardEventLive(record, registration, receipt.event)) {
-			return;
+		controller: HostCopyViewerController,
+		event: NativeClipboardEvent,
+	): boolean {
+		if (!this.#clipboardEventLive(record, registration, event)) {
+			return false;
 		}
-		if (isNativeCliBackend(record.backend)) {
-			// Input-only by construction: a native CLI input source can never carry a
-			// copy receipt, and nothing on this row is a copy producer.
-			return;
-		}
-		const origin = receipt.origin;
-		if (origin.kind !== "viewer") {
-			return; // A closed origin shape: only a viewer dispatch routes to a viewer.
-		}
-		const handle = parseNativeViewerScopeToken(origin.token);
-		if (handle === undefined) {
-			return;
-		}
-		const viewer = this.#viewers.get(handle.viewerId);
+		const viewer = this.#viewers.get(controller.viewerId);
 		const sink = viewer?.nativeClipboardSink;
 		if (viewer === undefined || sink === undefined || viewer.sessionId !== record.id) {
-			return;
+			return false;
 		}
 		const facts = this.#viewerScopeFacts(viewer, record, registration);
 		if (facts === undefined
-			|| !verifyNativeViewerScopeToken(registration.bootstrap, origin.token, facts)) {
-			return;
+			|| !verifyNativeViewerScopeToken(registration.bootstrap, controller.sourceToken, facts)) {
+			return false;
 		}
 		const delivered: NativeViewerClipboardReceipt = Object.freeze({
-			source: this.#viewerInputSourceFromFacts(facts, origin.token),
-			event: Object.freeze({ ...receipt.event }),
-			dispatchId: receipt.dispatchId,
+			source: this.#viewerInputSourceFromFacts(facts, controller.sourceToken),
+			event,
+			dispatchId: controller.ordinal,
 		});
 		try {
 			sink(delivered);
 		} catch {
 			// A viewer's own refusal cannot break a row or escape into the parser.
 		}
+		return true;
 	}
 
 	/**
-	 * The ONE seam through which every byte the host writes to a hosted child's
+	 * The ONE seam through which every byte the host writes to a hosted Pi child's
 	 * PTY passes, for exactly the three admitted sources: local user input
 	 * ({@linkcode write}), TerminalSurface protocol replies
-	 * ({@linkcode #onQueryReply}), and strict viewer-origin input
-	 * ({@linkcode writeViewerInput}) on a Pi row. There is no raw unframed bypass of
-	 * a Pi row's framing and no fourth caller here. A hosted provider CLI row never
-	 * enters this seam: it has no registration and no encoder, and its viewer input is
-	 * handed to its own PTY by {@linkcode #writeNativeCliViewerInput}, which carries
-	 * its own ownership and process-incarnation fences.
+	 * ({@linkcode #onQueryReply}), and admitted viewer-origin input
+	 * ({@linkcode #writePiViewerInput}). The bytes go out RAW, exactly as a hosted
+	 * provider row's always did: there is no encoder, no per-keystroke framing, and
+	 * no child-side decoder, and every admission decision is made host-side by the
+	 * caller immediately before this seam is invoked. A hosted provider row's viewer
+	 * input is handed to its own PTY by {@linkcode #writeNativeCliViewerInput}, which
+	 * carries its own ownership and process-incarnation fences.
 	 *
-	 * - Legacy rows (mode absent) forward the bytes exactly as before.
-	 * - Framing rows encode EVERY write with this registration's single encoder:
-	 *   local user input as `local`, protocol replies as `none`. The complete
-	 *   framing string goes out as one write so two dispatches can never
-	 *   interleave.
-	 * - Before this registration's own verified readiness, a framing write is
-	 *   refused: no raw fallback, no fabricated acknowledgement, no queue, no
-	 *   replay, and nothing is ever typed into a legacy child. User input still
-	 *   gets a thrown refusal. Only an otherwise-admissible row's never-sent early
-	 *   automatic protocol reply is discarded by #onQueryReply before this seam;
-	 *   all other protocol-reply failures still fail the owned row truthfully.
-	 * - Readiness is re-checked against CURRENT ownership on EVERY framed write,
-	 *   not only when it was first armed: an in-flight or unconfirmed Stop (and a
-	 *   manager-wide stop or disposal) closes the seam immediately even though the
-	 *   row stays `alive` until its child's actual exit event, and ownership of the
-	 *   still-running child is retained rather than silently dropped.
+	 * This seam changes nothing about ownership: a throwing write stays the caller's
+	 * problem to report truthfully (a protocol reply fails the owned row, viewer
+	 * input reports `unknown`), and nothing here queues, replays, or retargets a byte.
 	 *
-	 * `expectedFence` accompanies a viewer dispatch only: either the native
-	 * conversation the child must still be in, or the closed startup phase the child
-	 * must still be in, before it delivers any of these bytes. It is authenticated
-	 * inside the frame. Local and protocol-reply dispatches keep their unchanged
-	 * shape and semantics.
+	 * Raw input is NOT an admission waiver. A hosted Pi row keeps the same fence the
+	 * provider path enforces, re-checked here immediately before every byte leaves:
+	 * {@linkcode
+	 * #hostInputAdmissible} is re-checked here, on CURRENT facts, so a confirmed or
+	 * in-flight Stop that leaves the row `alive` while its child is still running,
+	 * a manager-wide stop, disposal, a superseded record, a released registration,
+	 * or an exited PTY refuses BOTH remaining write sources — owner input (thrown)
+	 * and automatic protocol replies (thrown, so the caller reports the owned-row
+	 * failure) — and no byte reaches a child that is on its way out. The refusal is
+	 * never a raw fallback, and ownership of the still-running child is retained so
+	 * the stop path still settles on the real exit event. A hosted provider row's
+	 * owner and protocol writes keep their unchanged behavior: this fence, and the
+	 * separate process-incarnation fence on its viewer input path, are Pi-row
+	 * machinery that never applied to them.
 	 */
-	#writeChildInput(
-		record: ManagedInstance,
-		pty: InstancePty,
-		data: string | Buffer,
-		origin: NativeInputOrigin,
-		expectedFence?: NativeInputExpectedFence,
-	): void {
-		if (!record.inputFramingRequested) {
-			pty.write(data);
-			return;
-		}
-		const encoder = this.#admittedInputEncoder(record, pty);
-		if (encoder === undefined) {
+	#writeChildInput(record: ManagedInstance, pty: InstancePty, data: string | Buffer): void {
+		if (!isNativeCliBackend(record.backend) && !this.#hostInputAdmissible(record, pty)) {
 			throw new Error(
-				`session-host: instance ${record.id} has no admitted native input framing; refusing unframed input`,
+				`session-host: instance ${record.id} has no admitted host input seam; refusing input to a stopping or unowned child`,
 			);
 		}
-		pty.write(encoder.encode(
-			typeof data === "string" ? Buffer.from(data, "utf8") : data,
-			origin,
-			expectedFence,
-		));
-	}
-
-	/**
-	 * The framing admission check evaluated immediately before EACH encoded write.
-	 * Arming readiness once is never a standing grant: the row must still be the
-	 * current record for its id, still hold this exact unreleased registration and
-	 * this exact live PTY, must not have exited, must not be inside a stop (an
-	 * idle-preflight or confirmed Stop closes admission while the child is still
-	 * running and unconfirmed), and the manager must not be stopping or disposed.
-	 * `undefined` means "no framed byte may leave now"; the caller never falls back
-	 * to raw input, and the owned child and its registration stay untouched so the
-	 * stop path still settles on the real exit event.
-	 */
-	#admittedInputEncoder(record: ManagedInstance, pty: InstancePty): NativeInputEncoder | undefined {
-		if (this.#disposed || this.#stopping
-			|| this.#records.get(record.id) !== record
-			|| record.registration === undefined || record.registrationReleased
-			|| record.pty !== pty || record.ptyExited
-			|| record.stopAdmissionClosed
-			|| record.lifecycle !== "alive"
-			|| !record.inputFramingRequested || !record.inputFramingReady) {
-			return undefined;
-		}
-		return record.inputEncoder;
-	}
-
-	/**
-	 * Arm one framing row from its own verified readiness capsule only. The
-	 * capsule's identity/HMAC was already verified by this registration's
-	 * receiver; these fences additionally require that the receiver still belongs
-	 * to the current record, its exact unreleased registration, and an owned,
-	 * live, not-stopping child. A foreign or stale bootstrap can never activate
-	 * another row, and readiness never survives an exit, release, stop, or
-	 * disposal.
-	 */
-	#markInputFramingReady(record: ManagedInstance, registration: InstanceStatusRegistration): void {
-		if (this.#disposed || this.#stopping
-			|| this.#records.get(record.id) !== record
-			|| record.registration !== registration || record.registrationReleased
-			|| record.pty === undefined || record.ptyExited || record.stopAdmissionClosed
-			|| !record.inputFramingRequested) {
-			return;
-		}
-		record.inputFramingReady = true;
+		pty.write(data);
 	}
 
 	/** Forward one surface's bounded diagnostics; delivery failures stay contained. */

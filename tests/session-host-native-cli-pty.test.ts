@@ -167,15 +167,14 @@ interface RealHandle {
 
 /** A registrar that records every request, so a native row's silence is provable. */
 class RecordingRegistrar implements StatusRegistrar {
-  readonly requests: { instanceId: string; framing?: boolean }[] = [];
+  readonly requests: { instanceId: string }[] = [];
   readonly releases: string[] = [];
 
   register(
     instanceId: string,
     _handlers: InstanceStatusHandlers,
-    options?: { inputOriginFraming?: boolean },
   ): InstanceStatusRegistration {
-    this.requests.push({ instanceId, ...(options?.inputOriginFraming === true ? { framing: true } : {}) });
+    this.requests.push({ instanceId });
     return {
       bootstrap: {
         version: 1,
@@ -183,7 +182,6 @@ class RecordingRegistrar implements StatusRegistrar {
         token: randomBytes(32).toString("hex"),
         instanceId,
         generation: randomUUID(),
-        ...(options?.inputOriginFraming === true ? { inputOriginFraming: 1 as const } : {}),
       },
       release: () => { this.releases.push(instanceId); },
     };
@@ -199,7 +197,6 @@ interface HarnessOptions {
    * the harness's own evidence decision.
    */
   config?: ReviewGateConfig | ((root: string) => ReviewGateConfig);
-  framing?: boolean;
   envExtras?: NodeJS.ProcessEnv;
 }
 
@@ -284,7 +281,6 @@ function makeHarness(root: string, options: HarnessOptions): Harness {
     env,
     args: [],
     nativeCliLaunch: (backend, request) => launcher(backend, request),
-    ...(options.framing === undefined ? {} : { nativeInputOriginFraming: options.framing }),
     ptyFactory: (descriptor) => {
       // The production default factory: the pinned real @lydell/node-pty.
       const pty = defaultFactory(descriptor);
@@ -696,8 +692,8 @@ test("Claude, Codex, and Pi rows in one real manager keep independent PTYs, outp
   });
 });
 
-test("with host input framing ON, a native row still receives raw bytes while the framing Pi row refuses every byte", { skip: REAL_PTY_SKIP, timeout: 120_000 }, async () => {
-  await withHarness("framing-on", { framing: true }, async (harness) => {
+test("one manager mixes a provider row and a hosted Pi row, and BOTH receive the caller's raw bytes", { skip: REAL_PTY_SKIP, timeout: 120_000 }, async () => {
+  await withHarness("raw-both-backends", {}, async (harness) => {
     const claudeId = await harness.manager.create({ workspace: harness.workspaceAlpha, backend: "claude" });
     await untilFrame(harness.manager, claudeId, /HELLO tag=claude pid=\d+ tty=1/, "the claude child's identity line");
 
@@ -709,13 +705,17 @@ test("with host input framing ON, a native row still receives raw bytes while th
     await untilFrame(harness.manager, claudeId, /GOT claude "\\u001b\[A"/, "the raw escape sequence arrives byte-for-byte");
     await untilFrame(harness.manager, claudeId, /CONFIRMED claude/, "the answer reaches the owning child");
     assert.equal(viewOf(harness.manager, claudeId).lifecycle, "alive");
-    assert.deepEqual(harness.registrar.requests, [], "a provider row never requests or receives a framing registration");
+    assert.deepEqual(harness.registrar.requests, [], "a provider row never registers with the status broker");
 
-    // The Pi row in the SAME manager still refuses every byte before readiness.
+    // The Pi row in the SAME manager is a raw row too: its one-shot registration
+    // carries no registration option, and its child receives the caller's bytes.
     const piId = await harness.manager.create({ workspace: harness.workspaceAlpha });
-    assert.deepEqual(harness.registrar.requests, [{ instanceId: piId, framing: true }], "only the Pi row requested framing, and only once");
-    assert.throws(() => harness.manager.write(piId, "ls\r"), /refusing unframed input/);
-    await frameStaysWithout(harness.manager, piId, /PIGOT/, "no unframed byte reaches a framing Pi child");
+    assert.deepEqual(harness.registrar.requests, [{ instanceId: piId }],
+      "the Pi row registers normally and passes no registration option");
+    harness.manager.write(piId, "ping-pi\r");
+    await untilFrame(harness.manager, piId, /PIGOT pi "ping-pi"/, "the Pi child echoes the raw line it was given");
+    assert.equal(viewOf(harness.manager, piId).lifecycle, "alive");
+    await frameStaysWithout(harness.manager, claudeId, /PIGOT|ping-pi/, "the provider row never receives the Pi byte");
 
     // The strict viewer seam fences a hosted row against its own process-incarnation
     // scope: the row mints the raw `native-cli` variant, with no registration identity

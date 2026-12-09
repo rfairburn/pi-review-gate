@@ -414,7 +414,6 @@ class RecordingRegistrar implements StatusRegistrar {
   register(
     instanceId: string,
     _handlers: InstanceStatusHandlers,
-    _options?: { inputOriginFraming?: boolean },
   ): InstanceStatusRegistration {
     this.requests.push(instanceId);
     return {

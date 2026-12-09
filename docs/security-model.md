@@ -479,12 +479,11 @@ local row, sibling destination, or silent fallback replaces it.
 Remote keyboard, canonical mouse, whole text paste, and text-copy transport ride
 that same content lane through a native I/O bridge that normal production Main
 enables by default; there is no CLI, environment, or configuration flag,
-live-child retrofit, human handoff, or system-environment change, and only a
-dependency-only explicit-false test seam keeps the legacy display-only path.
+live-child retrofit, human handoff, or system-environment change.
 Each viewing sidebar has its own remembered Remote input/copy setting (default
 on). Turning it off stops only that viewer's forwarding of input and copies for
 the remote pane it displays; it never disconnects, revokes, changes owner
-framing, Hosting, Auto, or another viewer, and it does not cancel owner work
+Hosting, Auto, or another viewer, and it does not cancel owner work
 that was already accepted. Unavailable or malformed settings are treated as off,
 never as the default. `native-input-copy-v1` negotiation is explicit and fixed
 for the coordinator's lifetime. Every protected write is re-proved against the
@@ -495,8 +494,8 @@ runs before every write and is re-checked after callback reentry; an actual
 setting change (including Off and back On) invalidates earlier admissions and
 written receipts, and the source token is descriptive rather than a grant or
 lease. A whole paste is validated up to exactly 1 MiB of decoded UTF-8 before
-one PTY handoff and is never truncated, and a completed copy reaches only its
-exact initiating viewer. Input submission reports `not-sent` only before any
+one PTY handoff and is never truncated, and a completed copy reaches only the
+one viewer the host attributed it to when the copy was captured. Input submission reports `not-sent` only before any
 transport-write invocation, `submitted` only as local transport completion, and
 a possibly invoked loss or source change as `unknown`, with no replay, retry, or
 cancellation claim. Several viewers may control the same owner row
@@ -506,12 +505,13 @@ The optional `native-input-startup-v1` capability, which depends on
 `native-input-copy-v1`, lets an authorized viewer answer a native startup prompt
 such as `Trust project folder?` with ordinary keys before the child has a
 conversation. Startup authority is explicit rather than inferred from a missing
-tuple. The child arms it only after its owned reporter registered the mandatory
-public hooks, and the first session update closes it permanently. The owner's
+tuple. The host admits a startup submission only under that separate token
+domain, and only while the row still has no conversation. The owner's
 registration closes it at the first accepted status, disconnect, or exit. A
 startup source has no native session field and its own token domain. Pi's trust
 decision and persistence are unchanged, nothing is trusted automatically, and
-copy is unsupported until a real conversation exists. A paired-host
+because a startup submission names no conversation tuple it cannot complete as a
+viewer-routed copy. A paired-host
 `SessionSpawn` uses the roster lane described above, not this content lane, and
 human handoff remains unimplemented. Close remains owner-routed from the
 requesting sidebar's actually written highlighted row, as described below.
@@ -519,15 +519,17 @@ requesting sidebar's actually written highlighted row, as described below.
 The optional `native-input-cli-v1` capability, which also depends on
 `native-input-copy-v1`, extends the same content lane to rows the owner hosts as
 a native CLI child (`claude` or `codex`) instead of a Pi conversation. Such a row
-has no Pi registration, no bootstrap readiness, and no per-registration encoder,
-so its bytes are handed to that row's PTY raw, exactly as the owner's own Main
+has no Pi registration and no Pi conversation,
+so its bytes are handed to that row's PTY raw, exactly as on a Pi row and exactly
+as the owner's own Main
 types them. The source states phase `native-cli`, the recorded backend, and no
 native session field, under a third token domain whose commitment key is private
 to the current process incarnation: a replaced child invalidates every identical
 public fact instead of accepting a re-labelled handle. This is terminal-process
 control only, never an attestation of provider conversation state. A hosted provider
-row's own text copy is a separate closed family on this lane under the optional
-`native-copy-cli-v1` capability, never the Pi conversation copy route, and it is
+row's own text copy rides this lane on the optional
+`native-copy-cli-v1` capability, whose frames name that row's backend rather than
+a Pi conversation, and it is
 described under
 [Session-host clipboard transport](#session-host-clipboard-transport). Every other
 fence is unchanged: current owner
@@ -619,92 +621,70 @@ unknown outcome stays so. See
 
 ### Session-host clipboard transport
 
-Raw child OSC 52 is still default-denied on every surface that did not explicitly
-opt into the one hosted provider text-copy sink described below; that sink is the
-only exception, it is scoped to a single owned hosted provider row, and it changes
-nothing about the Pi path below. Native copy requires an identified public Pi
-CLI package declaring a stable version of at least 1.3.0. If a selection-copy
-frame comes from a separate Pi TUI package, that package must also meet the
-identity and version checks. Eligibility alone proves nothing about the copy:
-the owned Node stdio adapter distinguishes native clipboard producer and
-copy-surface provenance from arbitrary rendered or PTY output, without changing
-Pi's selection or copy callbacks. Input delivery
-captures the reporter's current native session tuple; an asynchronous request
-from a replaced session cannot acquire the new session's identity. A bounded,
-HMAC-authenticated private terminal capsule carries the existing native encoded
-text, child/generation identity, native session epoch, and a monotonic sequence.
-It is neither a status snapshot nor raw control passthrough. Authentication,
-replay rejection, exact current tuple, owned-process lifetime, and the host's
-actually displayed Main input owner all gate the generated outer-terminal
-request. Missing/changed source provenance fails closed. This is an application
-integration fence, not a sandbox against trusted executable extensions with the
-user's process authority.
+Raw child OSC 52 is never passed through to the outer terminal. Each hosted row —
+a Pi row or a hosted Claude or Codex row — opts its own terminal surface into one
+closed text-copy capture, and no other surface accepts a clipboard control at all.
+The capture parses rather than relays: exactly one standard clipboard-selection
+field (empty is the standard spelling of the default selection) and exactly one
+payload; a clipboard **query** is refused outright, because this host never
+answers one and never sends clipboard content back toward a child; and the
+payload must be canonical base64 decoding to non-empty strict UTF-8 text inside
+the 100,000-character producer bound (at most 75,000 decoded bytes). Binary,
+empty, malformed, or over-bound payloads are refused whole and never truncated,
+no control sequence is re-emitted, and capture is bound to one row and one
+child-process incarnation.
 
-The owned-bridge input framing can authenticate ASCII input fragments, including
-payload bytes and explicit local, non-user, or opaque viewer origins, and carry
-that immutable origin through asynchronous native copy callbacks in a separate
-v2 capsule. Each frame is printable ASCII end to end and ends in one printable
-`;`, never a control byte, so a terminal that rewrites control characters cannot
-move or erase a frame boundary. Only that exact versioned framing is accepted:
-the older line-feed-terminated wire, a carriage return, and a
-terminal-substituted key ending are malformed framing that poisons that decoder,
-and a host and a child built from different framing versions refuse each other
-rather than downgrade or fall back to raw input. Its signed one-shot readiness
-statement proves only decoder installation, not input permission, a drawn
-source, or clipboard delivery. This host mode is on by default for the children
-normal production Main creates (only a dependency-only explicit-false test seam
-omits it), and it requires that readiness before any child write, including
-local user input and non-user terminal replies. While an otherwise-current,
-live, non-stopping framing child awaits its own authenticated readiness, only
-never-sent automatic terminal replies are discarded without failing the row;
-they are not queued or replayed on readiness. User input stays refused until
-ready, and all other reply failures keep their existing failure paths. Unknown
-bootstrap modes or requested installation failures refuse without downgrade or
-raw fallback. Non-user input cannot authorize a copy. A viewer's Remote
-input/copy setting never toggles this owner-side framing.
+**What the trust is.** The host is the only writer to a child PTY it owns, and it
+writes raw bytes: the owner's own keystrokes, terminal-protocol replies the host
+generates itself, and input admitted from one paired viewer after the host's own
+checks. There is no per-input authentication between host and child and no
+producer stack proof. A copy request that appeared inside the PTY this host owns
+and opened for that child is accepted alike whether the hosted agent's own UI, a
+tool it ran, or a program it started wrote it — the fence is the owned PTY, not a
+verified producer gesture. That is the same model for a hosted Pi row as for a
+hosted Claude or Codex row, and it is an application integration fence, not a
+sandbox against trusted executable extensions running with the user's process
+authority.
 
-Pi children created with that bridge receive a cloned environment with Pi's
-static `PI_CLIPBOARD_OSC52=1` capture flag; normal descendant inheritance stays
-inside that hosted process tree, and standalone launches and the system
-environment are unchanged. Native owner OS clipboard writes stay unchanged.
-Local-origin capsules still require existing current/liveness/written/uncovered
-source proof; viewer-origin capsules never fall back to the owner's outer
-terminal or local clipboard callback. A completed viewer-origin copy travels
-only to its exact initiating viewer, with the full native encoded payload up to
-the unchanged 100,000-character producer bound retained whole, and that viewer
-writes it to its own terminal only while its Remote input/copy setting is on. A
-copy cannot originate from the pre-conversation startup phase. No native Pi
-change or live retrofit is involved. Authenticated local and SSH clipboard
-copying is unchanged, nothing is broadcast, and raw PTY OSC 52 stays denied on every
-surface that did not opt into the hosted provider sink.
+**Who receives it.** Attribution is host-side last-input: the recipient is the
+origin of the most recent **actual accepted** nonempty input this host forwarded
+to that exact row — the owner's own local Main input, or one viewer's admitted
+input — never a currently selected form, a refused or rejected request, a
+received copy request, or a terminal protocol query/reply. It is frozen when the
+host accepts the copy, so input arriving later never retargets a copy already in
+flight, and the ordinal that travels with it is that routing convention rather
+than causal proof. An owner-routed copy keeps its own live-row and
+actually-displayed-Main proof: current row, live child, Main focus, uncovered,
+current geometry, and no open form, so a stale, hidden, covered, sibling, or
+shutting-down owner cannot write the client clipboard. A viewer-routed copy
+travels only to that one viewer's own copy sink, never to a sibling viewer and
+never falling back to the owner's outer terminal or local clipboard, and only
+while that viewer's own written, uncovered, Main-focused frame and its
+**Remote input/copy** setting are current; the full payload is retained up to the
+unchanged 100,000-character producer bound. Ineligibility delivers nothing at
+all: no fallback to the other peer, no broadcast, no retry, no queue, and no
+global clipboard monitor, and a row nobody has typed into copies nowhere.
 
-A hosted provider (Claude or Codex) row has no audited Pi producer to pin, so its text
-copy is a separate, closed family, and its trust is the owned PTY rather than producer
-provenance: a standard OSC 52 TEXT request that appeared inside the PTY this host owns
-and opened for that provider is accepted as a copy request whether the provider's own
-UI, a tool it ran, or a program it started wrote it. Only text crosses that fence:
-exactly one standard clipboard-selection field and one payload, a clipboard **query**
-refused outright because this host never answers one and never sends clipboard content
-back toward a child, and a canonical-base64 payload decoding to non-empty strict UTF-8
-text inside the unchanged 100,000-character producer bound. Binary, empty, malformed,
-or over-bound payloads are refused whole and never truncated, no control sequence is
-re-emitted, and capture is bound to one row and one child-process incarnation. The
-recipient is the origin of the most recent **actual accepted** nonempty input
-forwarded to that exact child — the owner's own local Main input or one viewer's
-verified input — never a currently selected form, a refused or rejected request, a
-received copy request, or a terminal protocol query/reply; it is frozen when the owner
-accepts the copy, so input arriving later never retargets a copy already in flight, and
-the ordinal that travels with it is that routing convention rather than causal proof.
-An ineligible recipient delivers nothing: no fallback to the other peer, no broadcast,
-no retry, no queue, and no global clipboard monitor, and a row nobody has typed into
-copies nowhere. The wire family is tuple-less and names only that row's recorded
-backend under the optional `native-copy-cli-v1` capability, which is negotiated only
-beside native IO and hosted native CLI input, so no Pi conversation identity is
-invented and the two producer families never mix on one frame. Existing pairing and
+Hosted Pi children are started with Pi's own static `PI_CLIPBOARD_OSC52=1`
+capture flag, so Pi emits that standard request without the host disabling Pi's
+native clipboard helper. The flag stays inside the hosted process tree;
+standalone launches and the system environment are unchanged. A Pi viewer copy
+names that row's current native conversation tuple. Before writing viewer input
+to the PTY, the host re-verifies the scope token against the row's current tuple,
+or against the separate startup token domain while startup input is open. A
+stale submission writes no bytes. This is a host-side admission check, not a
+child-side check when Pi consumes bytes already written to the PTY. No native
+Pi change or live retrofit is involved.
+
+A hosted provider (Claude or Codex) row keeps its own wire family on that lane.
+Its copy frame carries the tuple-less hosted source and an event naming only that
+row's recorded backend under the optional `native-copy-cli-v1` capability, which
+is negotiated only beside native IO and hosted native CLI input, so no Pi
+conversation identity is invented and the two producer families never mix on one
+frame. Existing pairing and
 consent, the per-viewer Remote input/copy setting, and the actual
-written/uncovered/current-Main/source/backend/PTY-incarnation/geometry/run guards are
-all still required, and the owner's own terminal write keeps the same actual-display
-proof the Pi route uses. A hosted Codex child is additionally given `HERDR_ENV=1` —
+written/uncovered/current-Main/source/backend/PTY-incarnation/geometry/run guards
+are all still required. A hosted Codex child is additionally given `HERDR_ENV=1` —
 the one value of an undocumented upstream branch, reviewed at the pinned
 `rust-v0.167.2` tag, under which Codex writes that extra terminal request *beside* its
 own native OS clipboard write — applied to that composed child environment only, after
@@ -721,8 +701,7 @@ children, and "captured" means only that the owner accepted the request and wrot
 outer one — not that any desktop clipboard changed.
 
 The selected text is transient transport data, not a new diagnostic, roster, or clipboard
-history. Source stacks are inspected in memory and not logged. HMAC authenticates but
-does not encrypt the payload. Ordinary native local-helper copying and downstream
+history. Ordinary native local-helper copying and downstream
 terminal/multiplexer permissions are unchanged. Sending a request cannot attest to the
 client OS clipboard; the host says to paste on the client to verify. No clipboard read,
 paste, bidirectional synchronization, image transfer, or new network service is added.

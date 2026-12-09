@@ -135,21 +135,20 @@ class SpyPty implements InstancePty {
 
 /** A registrar that records every request, so a native row's silence is provable. */
 class RecordingRegistrar implements StatusRegistrar {
-  readonly requests: { instanceId: string; options?: { inputOriginFraming?: boolean } }[] = [];
+  readonly requests: { instanceId: string }[] = [];
   readonly releases: string[] = [];
 
-  register(instanceId: string, _handlers: InstanceStatusHandlers, options?: { inputOriginFraming?: boolean }): InstanceStatusRegistration {
-    this.requests.push({ instanceId, ...(options === undefined ? {} : { options: { ...options } }) });
+  register(instanceId: string, _handlers: InstanceStatusHandlers): InstanceStatusRegistration {
+    this.requests.push({ instanceId });
     return {
       bootstrap: {
         version: 1,
         socketPath: `/synthetic/${instanceId}.sock`,
-        // The production registration token shape, so a framing row can build its
-        // encoder from it exactly as the real broker's registration allows.
+        // The production registration token shape, so a Pi row's bootstrap keeps
+        // the exact shape the real broker's registration allows.
         token: randomBytes(32).toString("hex"),
         instanceId,
         generation: randomUUID(),
-        ...(options?.inputOriginFraming === true ? { inputOriginFraming: 1 as const } : {}),
       },
       release: () => { this.releases.push(instanceId); },
     };
@@ -171,7 +170,6 @@ interface NativeHarness {
 }
 
 interface NativeHarnessOptions {
-  framing?: boolean;
   provider?: NativeCliLaunch;
   envExtras?: NodeJS.ProcessEnv;
 }
@@ -227,7 +225,6 @@ function makeNativeHarness(label: string, options: NativeHarnessOptions = {}): N
     env,
     args: [],
     nativeCliLaunch: provider,
-    ...(options.framing === undefined ? {} : { nativeInputOriginFraming: options.framing }),
     ptyFactory: (descriptor) => {
       const pty = new SpyPty(descriptor);
       spawned.push(pty);
@@ -408,27 +405,34 @@ test("Pi, Claude, and Codex rows in one manager keep separate PTYs, registration
   }
 });
 
-test("host-wide input framing stays Pi-only: a native row's local input is raw while a framing Pi row still refuses", async () => {
-  const harness = makeNativeHarness("framing-isolation", { framing: true });
+test("every owned row takes raw input: a native row and a Pi row in the SAME manager both receive the caller's bytes", async () => {
+  const harness = makeNativeHarness("raw-input-isolation");
   try {
     const nativeId = await harness.manager.create({ workspace: harness.workspace, backend: "claude" });
     const nativePty = lastPty(harness);
     harness.manager.write(nativeId, "ls -la\r");
     harness.manager.write(nativeId, Buffer.from([0x1b, 0x5b, 0x41]));
     assert.deepEqual(nativePty.writes, ["ls -la\r", Buffer.from([0x1b, 0x5b, 0x41])],
-      "a native CLI row receives raw bytes, exactly as a legacy unframed row does");
+      "a native CLI row receives raw bytes, exactly as a Pi row does");
     assert.equal(viewOf(harness.manager, nativeId).lifecycle, "alive");
 
-    // The Pi row in the SAME manager still refuses every byte before readiness.
+    // The Pi row in the SAME manager now takes the identical raw path: the exact
+    // bytes, in order, with no encoder, no fence, and no readiness refusal.
     const piId = await harness.manager.create({ workspace: harness.workspace });
-    assert.deepEqual(harness.registrar.requests, [{ instanceId: piId, options: { inputOriginFraming: true } }],
-      "only the Pi row requested framing, and only once");
-    assert.throws(() => harness.manager.write(piId, "ls\r"), /refusing unframed input/);
-    assert.deepEqual(harness.spawned.at(-1)?.writes ?? [], [], "no unframed byte reaches a framing Pi child");
+    assert.deepEqual(harness.registrar.requests, [{ instanceId: piId }],
+      "a Pi registration passes no registration option at all");
+    harness.manager.write(piId, "ls\r");
+    harness.manager.write(piId, Buffer.from("echo\r", "utf8"));
+    const piPty = harness.spawned.at(-1);
+    assert.ok(piPty, "the Pi row owns its PTY");
+    assert.deepEqual(piPty.writes, ["ls\r", Buffer.from("echo\r", "utf8")],
+      "the Pi child receives exactly the caller's bytes, in order");
+    assert.equal(piPty.writes.map((write) => write.toString("utf8")).join("").includes("prg-ni-v2;"), false,
+      "no input-origin frame is ever written to a Pi child");
 
-    // The strict viewer seam fences a hosted row against its OWN process-incarnation
-    // scope. The variant exists and is raw, but a forged Pi-shaped source is still
-    // refused before any byte: this is never an unframed back door into a child.
+    // The strict viewer seam still fences a hosted row against its OWN
+    // process-incarnation scope: a forged Pi-shaped source is refused before any
+    // byte, so raw input is never an unauthenticated back door into a child.
     const viewer = harness.manager.openViewer({ hostRunId: "run-1", nativeClipboardSink: () => undefined });
     assert.ok(viewer);
     assert.equal(harness.manager.updateViewer(viewer.viewerId, { sessionId: nativeId, cols: 80, rows: 24 }).applied, true);
@@ -1139,6 +1143,76 @@ test("createWorkspace must be an exact boolean and is refused beside a native re
     assert.deepEqual(harness.manager.list(), [], "no row was posted for a refused option");
     await harness.manager.dispose();
   } finally {
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("#953 the restore wait is admitted only for one exact Claude resume, reaches the provider with its own signal, and a shutdown cancels it", async () => {
+  const uuid = randomUUID();
+  let notices = 0;
+  let seenSignal: AbortSignal | undefined;
+  let providerCalls = 0;
+  let releaseProvider!: () => void;
+  const providerGate = new Promise<void>((resolve) => { releaseProvider = resolve; });
+  const harness = makeNativeHarness("restore-wait", {
+    provider: async (backend, request) => {
+      providerCalls += 1;
+      const wait = request.claudeRestoreWait;
+      seenSignal = wait?.signal;
+      wait?.onWaiting();
+      // The real wait ends the moment its row's signal aborts; this fake mirrors
+      // only that, so a cancelled launch can never return a descriptor.
+      await new Promise<void>((resolve) => {
+        if (wait?.signal === undefined || wait.signal.aborted) return resolve();
+        wait.signal.addEventListener("abort", () => resolve(), { once: true });
+        void providerGate.then(() => resolve());
+      });
+      if (wait?.signal.aborted === true) throw new Error("synthetic restore wait was cancelled");
+      return {
+        file: "/synthetic/bin/claude", args: ["--resume", uuid], env: { PATH: "/synthetic/bin" }, cwd: request.workspace,
+      };
+    },
+  });
+  const refuse: CreateInstanceOptions[] = [
+    // A fresh Claude start waits for nothing.
+    { workspace: harness.workspace, backend: "claude", claudeRestoreWait: { onWaiting: () => undefined } },
+    // Another backend never does.
+    { workspace: harness.workspace, backend: "codex", claudeRestoreWait: { onWaiting: () => undefined } },
+    // A notice that is not a function is refused beside an exact resume.
+    { workspace: harness.workspace, backend: "claude", nativeResumeConversationId: uuid, claudeRestoreWait: {} as { onWaiting: () => void } },
+  ];
+  try {
+    for (const options of refuse) {
+      await assert.rejects(harness.manager.create(options), /restore wait/u);
+    }
+    assert.deepEqual(harness.manager.list(), [], "a refused option posts no row");
+    assert.equal(harness.spawned.length, 0, "and spawns nothing");
+    assert.equal(providerCalls, 0, "and never reaches the provider");
+
+    // Admitted: the notice and THIS row's own signal are the only things that
+    // reach the provider.
+    const created = harness.manager.create({
+      workspace: harness.workspace, backend: "claude", nativeResumeConversationId: uuid,
+      claudeRestoreWait: { onWaiting: () => { notices += 1; } },
+    });
+    for (let attempt = 0; attempt < 40 && seenSignal === undefined; attempt += 1) await sleep(5);
+    assert.equal(notices, 1, "the owner's one-shot notice fired");
+    assert.ok(seenSignal !== undefined, "the request carried a cancellation signal");
+    assert.equal(seenSignal.aborted, false, "the wait is live while the row is starting");
+    assert.equal(harness.manager.list().length, 1, "the waiting row is an ordinary managed row");
+    assert.equal(harness.manager.list()[0]?.lifecycle, "starting");
+    assert.equal(harness.spawned.length, 0, "and nothing has been spawned yet");
+
+    // Teardown cancels the outstanding wait; the late answer spawns nothing.
+    await harness.manager.dispose();
+    assert.equal(seenSignal.aborted, true, "teardown aborts this row's own wait");
+    releaseProvider();
+    await created.catch(() => undefined);
+    assert.equal(harness.spawned.length, 0, "a provider that answers after teardown spawns nothing");
+    const rows = harness.manager.list();
+    assert.ok(rows.every((row) => row.lifecycle !== "alive"), "and no row is reported alive");
+  } finally {
+    releaseProvider();
     rmSync(harness.root, { recursive: true, force: true });
   }
 });

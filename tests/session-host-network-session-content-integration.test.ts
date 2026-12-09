@@ -68,17 +68,10 @@ import {
 	type StatusRegistrar,
 } from "../src/session-host/instances";
 import {
-	encodeNativeClipboardOriginCapsule,
 	type NativeClipboardEvent,
 } from "../src/session-host/native-clipboard";
 import {
-	createNativeInputDecoder,
-	NATIVE_INPUT_RAW_FRAGMENT_BYTES,
 	NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES,
-	type NativeInputDecoder,
-	type NativeInputExpectedTuple,
-	type NativeInputFragment,
-	type NativeInputOrigin,
 } from "../src/session-host/native-input-origin";
 import type { PreparedProfile, ProfilePreparer } from "../src/session-host/profiles";
 import {
@@ -1503,57 +1496,28 @@ test("a stopped or disconnected viewer drops its view immediately and can never 
  * Real here: the `/app` TLS listener and WebSocket upgrade, the pairing accept
  * and the one directional grant it records, both in-memory signed TLS
  * identities, ONE `createLocalOwningHostService` over ONE `InstanceManager` in
- * native setup with the closed `nativeInputOriginFraming` opt-in, that
- * manager's real terminal surfaces, real status path, real per-row
- * viewer-geometry rule, real `readViewerInputSource` / `writeViewerInput`
- * fences, real scope-token minting and verification, real input framing and
- * HMAC, real OSC 777 capsule verification, and BOTH content endpoints with the
+ * native setup, that manager's real terminal surfaces, real status path, real
+ * per-row viewer-geometry rule, real `readViewerInputSource` /
+ * `writeViewerInput` fences, real scope-token minting and host-side
+ * verification, raw PTY input to the child, and BOTH content endpoints with the
  * native IO capability actually negotiated in the hello.
  *
  * Synthetic, and deliberately so: the child is an in-memory PTY whose stdout
- * this test drives, and its input-framing readiness and copy capsules are
- * encoded here with that registration's own bootstrap key. These are therefore
+ * this test drives, and a copy is one standard OSC 52 sequence written into
+ * that stdout exactly as a hosted Pi child emits it. These are therefore
  * LEVEL1 real-transport acceptance cases against the settled public contracts.
- * They make no claim about a real native Pi process or the order in which its
- * decoder installs, a physical OS clipboard, Main-side proof, cross-machine or
- * mobile behavior, native Windows exchange, or real-native CLI acceptance.
+ * They make no claim about a real native Pi process, a physical OS clipboard,
+ * Main-side proof, cross-machine or mobile behavior, native Windows exchange,
+ * or real-native CLI acceptance.
  */
 
-const NATIVE_READY_PREFIX = "prg-native-input-ready-v1;";
-const NATIVE_READY_DOMAIN = "pi-review-gate/native-input-ready/v1\0";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 const COPY_FRAME_TYPES: readonly SessionContentFrame["type"][] = ["copy", "copy_begin", "copy_chunk", "copy_end"];
 
-/** The private capsule OSC the strict child bridge writes on the same stdout. */
-const capsuleOsc = (capsule: string): string => `\x1b]777;${capsule}\x07`;
-
-/** Re-derives this registration's child-side readiness wire format. */
-function nativeReadyCapsule(bootstrap: InstanceStatusRegistration["bootstrap"]): string {
-	const body = JSON.stringify({
-		version: 1,
-		kind: "input-framing-ready",
-		instanceId: bootstrap.instanceId,
-		generation: bootstrap.generation,
-	});
-	const encoded = Buffer.from(body, "utf8").toString("base64");
-	const mac = createHmac("sha256", Buffer.from(bootstrap.token, "hex"))
-		.update(NATIVE_READY_DOMAIN)
-		.update(encoded)
-		.digest("hex");
-	return `${NATIVE_READY_PREFIX}${encoded};${mac}`;
-}
-
-/** One authentic v2 copy capsule for this registration, on the child's stdout. */
-function nativeCopyCapsule(
-	bootstrap: InstanceStatusRegistration["bootstrap"],
-	sequence: number,
-	event: NativeClipboardEvent,
-	origin: { readonly kind: "local" } | { readonly kind: "viewer"; readonly token: string },
-	dispatchId: number,
-): string {
-	return capsuleOsc(encodeNativeClipboardOriginCapsule(bootstrap, sequence, event, { origin, dispatchId }));
-}
+/** One standard OSC 52 clipboard copy, as a hosted Pi child writes it on stdout. */
+const osc52Copy = (text: string): string =>
+	`\x1b]52;c;${Buffer.from(text, "utf8").toString("base64")}\x07`;
 
 function copyEventOf(text: string, sessionId: string, sessionEpoch: number): NativeClipboardEvent {
 	return { kind: "copy", encoded: Buffer.from(text, "utf8").toString("base64"), sessionId, sessionEpoch };
@@ -1786,54 +1750,7 @@ function assertNativeMessagesInsideBound(...wires: NativeWire[]): void {
 	}
 }
 
-/** One logical host dispatch, verified with this registration's own decoder. */
-interface NativeDispatch {
-	readonly dispatchId: number;
-	readonly origin: NativeInputOrigin;
-	readonly expectedNativeTuple: NativeInputExpectedTuple | undefined;
-	readonly expectedNativePhase: NativeInputFragment["expectedNativePhase"];
-	readonly fragments: readonly NativeInputFragment[];
-	readonly payload: Buffer;
-}
-
-/**
- * Independent reader of the framed bytes the manager actually handed the child:
- * the expectation is re-derived from this registration's own decoder rather than
- * from the manager's private state, and every write must authenticate.
- */
-function nativeDispatchReader(
-	decoder: NativeInputDecoder,
-): (writes: readonly (string | Buffer)[]) => readonly NativeDispatch[] {
-	const dispatches: NativeDispatch[] = [];
-	let fed = 0;
-	let open: NativeInputFragment[] = [];
-	return (writes) => {
-		while (fed < writes.length) {
-			const framed = writes[fed];
-			fed += 1;
-			const outcome = decoder.feed(framed);
-			assert.equal(outcome.ok, true, `every host write authenticates on this registration: ${outcome.ok ? "" : outcome.code}`);
-			for (const fragment of outcome.fragments) {
-				open.push(fragment);
-				if (!fragment.end) continue;
-				const first = open[0];
-				assert.ok(first !== undefined, "a completed dispatch carries its first fragment");
-				dispatches.push(Object.freeze({
-					dispatchId: first.dispatchId,
-					origin: first.origin,
-					expectedNativeTuple: first.expectedNativeTuple,
-					expectedNativePhase: first.expectedNativePhase,
-					fragments: Object.freeze([...open]),
-					payload: Buffer.concat(open.map((entry) => entry.payload)),
-				}));
-				open = [];
-			}
-		}
-		return dispatches;
-	};
-}
-
-/** In-memory PTY that records the exact framed strings the manager wrote. */
+/** In-memory PTY that records the exact raw strings the manager wrote. */
 class NativePty implements InstancePty {
 	static #nextPid = 940_000;
 	readonly pid: number;
@@ -2018,7 +1935,7 @@ function nativeStatusRegistrar(
 	const entries: NativeRegistrarEntry[] = [];
 	return {
 		entries,
-		register(instanceId, rowHandlers, options) {
+		register(instanceId, rowHandlers) {
 			const entry: NativeRegistrarEntry = {
 				instanceId,
 				released: false,
@@ -2028,7 +1945,6 @@ function nativeStatusRegistrar(
 					token: randomBytes(32).toString("hex"),
 					instanceId,
 					generation: randomUUID(),
-					...(options?.inputOriginFraming === true ? { inputOriginFraming: 1 as const } : {}),
 				},
 			};
 			entries.push(entry);
@@ -2078,14 +1994,16 @@ interface NativeOwnerFixture {
 	setConversation(row: NativeRow, sessionId: string, epoch: number): void;
 	/** Deliver one arbitrary status (for example a null tuple) through the real status path. */
 	emitStatus(row: NativeRow, update: InstanceStatusUpdate): void;
-	/** Deliver this row's own readiness capsule and await the parse that verifies it. */
-	markReady(row: NativeRow): Promise<void>;
+	/** Let this row's surface settle so a later host write is observable. */
+	armInput(row: NativeRow): Promise<void>;
 	ptyFor(row: NativeRow | NativeCliRow): NativePty;
 	surfaceFor(row: NativeRow | NativeCliRow): TerminalSurface;
 	feed(row: NativeRow | NativeCliRow, chunks: readonly string[]): Promise<void>;
-	/** The dispatches this row's child actually received, verified independently. */
-	dispatches(row: NativeRow): readonly NativeDispatch[];
-	lastDispatch(row: NativeRow): NativeDispatch;
+	/** The exact raw strings this row's child was handed, in write order. */
+	rowWrites(row: NativeRow | NativeCliRow): string[];
+	lastWrite(row: NativeRow | NativeCliRow): string;
+	/** The same writes as raw bytes, for high-bit payloads a UTF-8 read would mangle. */
+	rowWriteBytes(row: NativeRow | NativeCliRow): Buffer[];
 	expectContentAttachment(): Promise<{ readonly wire: NativeWire; readonly binding: SessionContentChannelBinding }>;
 	whenDiagnostic(code: SessionContentHostDiagnosticCode): Promise<void>;
 	/**
@@ -2153,7 +2071,6 @@ async function startNativeOwner(
 		// Native setup is the production mode this seam runs in, and the closed
 		// opt-in is what makes EVERY host write to this child a framed dispatch.
 		nativeSetup: true,
-		nativeInputOriginFraming: true,
 		args: [],
 		env: { ...nativeEnv },
 		cols: options.cols ?? DEFAULT_INSTANCE_COLS,
@@ -2250,7 +2167,10 @@ async function startNativeOwner(
 		const entry = registrar.entries.find((candidate) => candidate.instanceId === id);
 		assert.ok(entry, `creating a row registers it (${label})`);
 		assert.equal(entry.released, false);
-		assert.equal(entry.bootstrap.inputOriginFraming, 1, "the closed mode is recorded before the child exists");
+		assert.equal(Object.hasOwn(entry.bootstrap, "inputOriginFraming"), false,
+			"a Pi row asks for no input framing before the child exists");
+		assert.equal(pty.spawnDescriptor.env.PI_CLIPBOARD_OSC52, "1",
+			"the launched Pi is told to emit its copies as OSC 52 for this host to capture");
 		return { id, pty, bootstrap: entry.bootstrap, entry };
 	};
 	const createNativeCliRow = async (label: string, backend: "claude" | "codex" = "claude"): Promise<NativeCliRow> => {
@@ -2278,15 +2198,10 @@ async function startNativeOwner(
 		assert.ok(pty, `no synthetic PTY was spawned for row ${row.id}`);
 		return pty;
 	};
-	const decoders = new Map<string, (writes: readonly (string | Buffer)[]) => readonly NativeDispatch[]>();
-	const dispatches = (row: NativeRow): readonly NativeDispatch[] => {
-		let reader = decoders.get(row.id);
-		if (reader === undefined) {
-			reader = nativeDispatchReader(createNativeInputDecoder(row.bootstrap));
-			decoders.set(row.id, reader);
-		}
-		return reader(row.pty.writes);
-	};
+	const rowWrites = (row: NativeRow | NativeCliRow): string[] =>
+		ptyFor(row).writes.map((write) => (typeof write === "string" ? write : write.toString("utf8")));
+	const rowWriteBytes = (row: NativeRow | NativeCliRow): Buffer[] =>
+		ptyFor(row).writes.map((write) => (Buffer.isBuffer(write) ? write : Buffer.from(write, "latin1")));
 
 	return {
 		root,
@@ -2320,10 +2235,9 @@ async function startNativeOwner(
 			assert.ok(handlers, `row ${row.id} has no live status registration`);
 			handlers.onStatus(update);
 		},
-		async markReady(row) {
-			row.pty.emitData(capsuleOsc(nativeReadyCapsule(row.bootstrap)));
-			// Readiness is observed by the terminal parser, so the parse is the real
-			// signal that a later write may be framed.
+		async armInput(row) {
+			// Input is raw, so nothing has to be armed inside the child: the parse
+			// settle is all a later host write needs to be observable.
 			await surfaceFor(row).flush();
 		},
 		ptyFor,
@@ -2333,11 +2247,12 @@ async function startNativeOwner(
 			for (const chunk of chunks) pty.emitData(chunk);
 			await surfaceFor(row).flush();
 		},
-		dispatches,
-		lastDispatch(row) {
-			const list = dispatches(row);
-			assert.ok(list.length > 0, `row ${row.id} received at least one framed dispatch`);
-			return list[list.length - 1];
+		rowWrites,
+		rowWriteBytes,
+		lastWrite(row) {
+			const writes = rowWrites(row);
+			assert.ok(writes.length > 0, `row ${row.id} received at least one host write`);
+			return writes[writes.length - 1]!;
 		},
 		expectContentAttachment() {
 			return new Promise<{ wire: NativeWire; binding: SessionContentChannelBinding }>((resolveAttachment) => {
@@ -2697,7 +2612,7 @@ for (const kittyFlags of [0, 7]) {
 		const sibling = await owner.createRow("unselected-newline-owner");
 		const row = await owner.createRow("selected-newline-owner");
 		owner.setConversation(row, "newline-conversation", 1);
-		await owner.markReady(row);
+		await owner.armInput(row);
 		await owner.feed(row, [`\x1b[=0;1u\x1b[=${kittyFlags};1u`, "native prompt"]);
 		const viewer = await connectNativeViewer(t, owner, {
 			label: "newline-viewer", sessionId: row.id, cols: 80, rows: 24,
@@ -2714,10 +2629,9 @@ for (const kittyFlags of [0, 7]) {
 				text: normalizeNativeSourceInput(packet, sourceKitty),
 			}), { status: "submitted" });
 			await row.pty.whenWrites(count + 1, "newline input reached its exact owner");
-			const dispatch = owner.lastDispatch(row);
-			assert.deepEqual(dispatch.origin, { kind: "viewer", token: source.sourceToken });
-			assert.deepEqual(dispatch.expectedNativeTuple, { sessionId: "newline-conversation", epoch: 1 });
-			const text = dispatch.payload.toString("utf8");
+			// The admitted viewer write reaches the child as exactly its own bytes:
+			// the host verified this viewer's scope token before writing anything.
+			const text = owner.lastWrite(row);
 			// Actual authenticated owner bytes enter the real CustomEditor. The PTY
 			// itself is synthetic; this is TLS/protocol + headless editor evidence.
 			editor.handleInput(text);
@@ -2753,7 +2667,7 @@ test("a native viewer's input crosses TLS into the framed child under the owner'
 	const owner = await startNativeOwner(t);
 	const row = await owner.createRow("native-input");
 	owner.setConversation(row, "conversation-native-input", 7);
-	await owner.markReady(row);
+	await owner.armInput(row);
 	await owner.feed(row, ["\x1b[2J\x1b[H", "\x1b[?2004h", "owner prompt\n"]);
 
 	const viewer = await connectNativeViewer(t, owner, {
@@ -2806,15 +2720,10 @@ test("a native viewer's input crosses TLS into the framed child under the owner'
 	// recorded write is the receipt that the owner received, admitted, and
 	// dispatched them.
 	await row.pty.whenWrites(1, "the committed keyboard packet reached the child");
-	assert.equal(row.pty.writes.length, 1, "one logical keyboard packet is exactly one framed PTY write");
-	const framedKeyboard = String(row.pty.writes[0]);
-	assert.notEqual(framedKeyboard, "ls\r");
-	assert.equal(framedKeyboard.includes("ls\r"), false, "no unframed byte reaches the child");
-	const keyboard = owner.lastDispatch(row);
-	assert.deepEqual(keyboard.origin, { kind: "viewer", token: first.sourceToken });
-	assert.deepEqual(keyboard.expectedNativeTuple, { sessionId: "conversation-native-input", epoch: 7 });
-	assert.equal(keyboard.payload.toString("utf8"), "ls\r", "a normalized keyboard packet is not reinterpreted");
-	assert.equal(keyboard.fragments.length, 1);
+	assert.equal(row.pty.writes.length, 1, "one logical keyboard packet is exactly one PTY write");
+	const keyboard = owner.lastWrite(row);
+	assert.equal(keyboard, "ls\r", "the admitted viewer write is the caller's raw bytes");
+	assert.equal(keyboard.includes("prg-ni-v2;"), false, "no input-origin frame is written to the child");
 
 	// A canonical SGR report in content coordinates is re-encoded exactly once for
 	// the child's ACTUAL mouse state: DECSET 1000 with the default (legacy) encoding
@@ -2835,10 +2744,14 @@ test("a native viewer's input crosses TLS into the framed child under the owner'
 		{ status: "submitted" },
 	);
 	await row.pty.whenWrites(2, "the legacy mouse report reached the child");
-	const mouse = owner.lastDispatch(row);
-	assert.deepEqual([...mouse.payload], [0x1b, 0x5b, 0x4d, 32, 202, 202],
+	// The host's own query replies are writes too, so the report is found by its own
+	// legacy X10 lead bytes rather than by write position.
+	const mouse = owner.rowWriteBytes(row).filter((bytes) => bytes.length === 6
+		&& bytes[0] === 0x1b && bytes[1] === 0x5b && bytes[2] === 0x4d);
+	assert.equal(mouse.length, 1, "exactly one legacy mouse report was written to this child");
+	assert.deepEqual([...mouse[0]!], [0x1b, 0x5b, 0x4d, 32, 202, 202],
 		"the report leaves as the six legacy bytes the child's own mode expects");
-	assert.equal(mouse.payload.length, 6, "no UTF-8 re-encoding of the high-bit coordinates");
+	assert.equal(mouse[0]!.length, 6, "no UTF-8 re-encoding of the high-bit coordinates");
 
 	// Exactly 1 MiB of decoded UTF-8, with bracketed paste ON.
 	const body = pasteBodyOf(NATIVE_TEXT_PASTE_MAX_BYTES);
@@ -2871,17 +2784,16 @@ test("a native viewer's input crosses TLS into the framed child under the owner'
 		"the pages reassemble to the whole body, untruncated and unreordered");
 	assert.equal(viewer.outbound.count("input_end"), 1);
 	assertNativeMessagesInsideBound(viewer.outbound);
-	const paste = owner.lastDispatch(row);
+	const paste = owner.lastWrite(row);
 	const pastePayloadBytes = NATIVE_TEXT_PASTE_MAX_BYTES + PASTE_START.length + PASTE_END.length;
-	assert.equal(paste.fragments.length, Math.ceil(pastePayloadBytes / NATIVE_INPUT_RAW_FRAGMENT_BYTES),
-		"the 1 MiB body plus its two markers is 33 raw fragments, not 32");
-	assert.equal(paste.payload.length, pastePayloadBytes);
+	assert.equal(Buffer.byteLength(paste, "utf8"), pastePayloadBytes,
+		"the whole 1 MiB body plus its two markers reaches the child in one raw write");
 	assert.equal(NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES, pastePayloadBytes,
-		"the child's whole-dispatch bound is exactly the 1 MiB body plus its two markers");
-	assert.equal(paste.payload.subarray(0, PASTE_START.length).toString("utf8"), PASTE_START);
-	assert.equal(paste.payload.subarray(paste.payload.length - PASTE_END.length).toString("utf8"), PASTE_END);
-	assert.equal(paste.payload.subarray(PASTE_START.length, paste.payload.length - PASTE_END.length).toString("utf8"), body);
-	assert.deepEqual(paste.origin, { kind: "viewer", token: pasteSource.sourceToken });
+		"the accepted whole-dispatch bound is exactly the 1 MiB body plus its two markers");
+	assert.equal(paste.slice(0, PASTE_START.length), PASTE_START);
+	assert.equal(paste.slice(paste.length - PASTE_END.length), PASTE_END);
+	assert.equal(paste.slice(PASTE_START.length, paste.length - PASTE_END.length), body,
+		"the pasted body is preserved byte-exactly, never re-encoded or split");
 
 	// One byte over the same bound is refused before a single frame exists.
 	const over = pasteBodyOf(NATIVE_TEXT_PASTE_MAX_BYTES + 1);
@@ -2917,7 +2829,7 @@ test("a native viewer's input crosses TLS into the framed child under the owner'
 		{ status: "submitted" },
 	);
 	await row.pty.whenWrites(4, "the unwrapped paste reached the child");
-	assert.equal(owner.lastDispatch(row).payload.toString("utf8"), "pasted body",
+	assert.equal(owner.lastWrite(row), "pasted body",
 		"the body is never reinterpreted as a keyboard packet and gains no second wrapper");
 
 	// A real native-tuple change moves the source; the old one is refused locally.
@@ -3011,18 +2923,15 @@ test("a native viewer's input crosses TLS into the framed child under the owner'
 		{ status: "submitted" },
 	);
 	await row.pty.whenWrites(5, "the packet on the newer scope reached the child");
-	const after = owner.lastDispatch(row);
-	assert.equal(after.payload.toString("utf8"), "current\r");
-	assert.deepEqual(after.origin, { kind: "viewer", token: movedSource.sourceToken });
+	assert.equal(owner.lastWrite(row), "current\r", "the newer scope's bytes are raw too");
 	assert.notEqual(movedSource.sourceToken, currentSource.sourceToken,
 		"the abandoned source was never retargeted onto the newer viewport");
-	assert.deepEqual(after.expectedNativeTuple, { sessionId: "conversation-native-input", epoch: 8 });
 
 	// Page sequences no honest endpoint produces: an abandoned partial, then pages
 	// that arrive out of order. Both write nothing and stop nothing.
 	const pageRow = await owner.createRow("native-pages");
 	owner.setConversation(pageRow, "conversation-pages", 3);
-	await owner.markReady(pageRow);
+	await owner.armInput(pageRow);
 	await owner.feed(pageRow, ["\x1b[2J\x1b[H\x1b[?2004h", "pages\n"]);
 	const raw = await openRawNativeSubscription(t, owner, {
 		label: "raw-pages",
@@ -3064,7 +2973,7 @@ test("a native viewer's input crosses TLS into the framed child under the owner'
 	// admitted, and dispatched the packet above. A frame this side merely handed to
 	// its own socket would say nothing about the owner at all.
 	await pageRow.pty.whenWrites(1, "the packet after an abandoned partial reached the child");
-	assert.ok(owner.dispatches(pageRow).some((entry) => entry.payload.toString("utf8") === "next\r"),
+	assert.ok(owner.rowWrites(pageRow).some((write) => write === "next\r"),
 		"the packet after an abandoned partial is admitted normally");
 
 	const reordered = buildNativeInputPaste({
@@ -3102,7 +3011,7 @@ test("input held for a native redraw wakes for the whole parsed chunk, and a pac
 	const owner = await startNativeOwner(t);
 	const row = await owner.createRow("native-defer");
 	owner.setConversation(row, "conversation-native-defer", 7);
-	await owner.markReady(row);
+	await owner.armInput(row);
 	await owner.feed(row, ["\x1b[2J\x1b[H", "\x1b[?1003h\x1b[?1006h\x1b[?2004h", "prompt\n"]);
 
 	const viewer = await connectNativeViewer(t, owner, {
@@ -3147,7 +3056,7 @@ test("input held for a native redraw wakes for the whole parsed chunk, and a pac
 	);
 	await row.pty.whenWrites(1, "current input on current facts still crosses");
 	assert.equal(row.pty.writes.length, 1, "exactly one byte sequence ever reached this child");
-	assert.equal(owner.lastDispatch(row).payload.toString("utf8"), "now\r",
+	assert.equal(owner.lastWrite(row), "now\r",
 		"and it is the current packet, not the discarded click");
 });
 
@@ -3162,7 +3071,7 @@ test("input admitted between the parser parts of a graphics-split chunk never ou
 	const owner = await startNativeOwner(t);
 	const row = await owner.createRow("native-mid-chunk");
 	owner.setConversation(row, "conversation-native-mid-chunk", 7);
-	await owner.markReady(row);
+	await owner.armInput(row);
 	await owner.feed(row, ["\x1b[2J\x1b[H", "\x1b[?1003h\x1b[?1006h\x1b[?2004h", "prompt\n"]);
 	const viewer = await connectNativeViewer(t, owner, {
 		label: "native-mid-chunk-viewer", sessionId: row.id, cols: 240, rows: 200,
@@ -3229,7 +3138,7 @@ test("input admitted between the parser parts of a graphics-split chunk never ou
 	);
 	await row.pty.whenWrites(1, "current input on the committed frame still crosses");
 	assert.equal(row.pty.writes.length, 1, "exactly one byte sequence ever reached this child");
-	assert.equal(owner.lastDispatch(row).payload.toString("utf8"), "now\r");
+	assert.equal(owner.lastWrite(row), "now\r");
 });
 
 test("a native parse failure cancels input held for its redraw and receives no byte, then refuses later input too", async (t) => {
@@ -3239,7 +3148,7 @@ test("a native parse failure cancels input held for its redraw and receives no b
 	const owner = await startNativeOwner(t);
 	const row = await owner.createRow("native-parse-failure");
 	owner.setConversation(row, "conversation-native-parse-failure", 7);
-	await owner.markReady(row);
+	await owner.armInput(row);
 	await owner.feed(row, ["\x1b[2J\x1b[H", "\x1b[?2004h", "prompt\n"]);
 	const viewer = await connectNativeViewer(t, owner, {
 		label: "native-parse-failure-viewer", sessionId: row.id, cols: 240, rows: 200,
@@ -3290,7 +3199,7 @@ test("a native copy reaches only the viewer whose own input caused it, whole, in
 	const owner = await startNativeOwner(t);
 	const row = await owner.createRow("native-copy");
 	owner.setConversation(row, "conversation-copy", 11);
-	await owner.markReady(row);
+	await owner.armInput(row);
 	await owner.feed(row, ["\x1b[2J\x1b[H", "copy owner prompt\n"]);
 
 	const first = await connectNativeViewer(t, owner, { label: "copy-viewer-a", sessionId: row.id, cols: 120, rows: 40 });
@@ -3313,97 +3222,74 @@ test("a native copy reaches only the viewer whose own input caused it, whole, in
 	const sourceB = statedSource(bView.meta.inputSource);
 	assert.notEqual(sourceA.sourceToken, sourceB.sourceToken, "two viewers of one row hold two distinct scopes");
 
-	// Three real inputs cross TLS into their own framed dispatches: two from A and
-	// one from B, so one binding can later emit two copies out of dispatch order.
+	// Three real inputs cross TLS into three raw child writes: two from A and one
+	// from B, each interleaved with a copy, so each copy's recipient is exactly the
+	// viewer whose input the row accepted most recently.
 	first.commit(sourceA);
 	second.commit(sourceB);
 	// Each input is awaited at the child before the next one is submitted. Two
 	// viewers are two independent connections: submitting both says nothing about
-	// the order the owner processed them, and only that order can establish the
-	// dispatch ids the copy cases below pair with their capsules.
+	// the order the owner processed them, and only that order can establish which
+	// viewer a following copy is attributed to.
 	assert.deepEqual(
 		await first.viewer.sendInput({ source: sourceA, inputModes: aView.meta.inputModes, kind: "keyboard", text: "a-one\r" }),
 		{ status: "submitted" },
 	);
 	await row.pty.whenWrites(1, "A's first input reached the child before B submits");
+	assert.equal(owner.lastWrite(row), "a-one\r", "viewer A's input reaches the child raw");
+	// The child copies immediately after A's input.
+	row.pty.emitData(osc52Copy("the copy A's first input caused"));
+	await owner.surfaceFor(row).flush();
 	assert.deepEqual(
 		await second.viewer.sendInput({ source: sourceB, inputModes: bView.meta.inputModes, kind: "keyboard", text: "b-one\r" }),
 		{ status: "submitted" },
 	);
 	await row.pty.whenWrites(2, "B's input reached the child before A submits again");
+	assert.equal(owner.lastWrite(row), "b-one\r");
+	row.pty.emitData(osc52Copy("the copy B's own input caused"));
+	await owner.surfaceFor(row).flush();
 	assert.deepEqual(
 		await first.viewer.sendInput({ source: sourceA, inputModes: aView.meta.inputModes, kind: "keyboard", text: "a-two\r" }),
 		{ status: "submitted" },
 	);
-	await row.pty.whenWrites(3, "all three viewer inputs reached the child as their own dispatches");
-	const dispatches = owner.dispatches(row);
-	assert.equal(dispatches.length, 3, "each viewer's input is its own framed dispatch to the child");
-	const byPayload = new Map(dispatches.map(
-		(entry): [string, NativeDispatch] => [entry.payload.toString("utf8"), entry],
-	));
-	const dispatchA1 = byPayload.get("a-one\r");
-	const dispatchA2 = byPayload.get("a-two\r");
-	const dispatchB = byPayload.get("b-one\r");
-	assert.ok(dispatchA1 !== undefined && dispatchA2 !== undefined && dispatchB !== undefined,
-		"every input produced its own verified dispatch");
-	assert.deepEqual(dispatchA1.origin, { kind: "viewer", token: sourceA.sourceToken },
-		"viewer A's input carries A's own scope token");
-	assert.deepEqual(dispatchA2.origin, { kind: "viewer", token: sourceA.sourceToken });
-	assert.deepEqual(dispatchB.origin, { kind: "viewer", token: sourceB.sourceToken },
-		"viewer B's input carries B's own scope token");
-	assert.ok(dispatchA2.dispatchId > dispatchB.dispatchId && dispatchB.dispatchId > dispatchA1.dispatchId,
-		"native dispatch ids rise with the inputs that produced them");
-
-	// The child emits three copies, each naming the dispatch AND the viewer scope
-	// that actually caused it. They are emitted in an order that is not the input
-	// order: an asynchronous copy caused by a later input may legitimately be
-	// emitted first, and each binding numbers its own copies from one.
-	const copyFromB1 = copyEventOf("the copy B's own input caused", "conversation-copy", 11);
-	const copyFromA2 = copyEventOf("the copy A's second input caused", "conversation-copy", 11);
-	const copyFromA1 = copyEventOf("the copy A's first input caused", "conversation-copy", 11);
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 1, copyFromB1,
-		{ kind: "viewer", token: sourceB.sourceToken }, dispatchB.dispatchId));
-	await owner.surfaceFor(row).flush();
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 2, copyFromA2,
-		{ kind: "viewer", token: sourceA.sourceToken }, dispatchA2.dispatchId));
-	await owner.surfaceFor(row).flush();
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 3, copyFromA1,
-		{ kind: "viewer", token: sourceA.sourceToken }, dispatchA1.dispatchId));
+	await row.pty.whenWrites(3, "all three viewer inputs reached the child as their own raw writes");
+	assert.equal(owner.lastWrite(row), "a-two\r");
+	row.pty.emitData(osc52Copy("the copy A's second input caused"));
 	await owner.surfaceFor(row).flush();
 
 	const deliveredB = await second.nextCopy("the copy viewer B's own input caused");
 	const deliveredA1 = await first.nextCopy("the first copy viewer A's own input caused");
 	const deliveredA2 = await first.nextCopy("the second copy viewer A's own input caused");
-	assert.deepEqual(deliveredB.event, copyFromB1);
-	assert.deepEqual(deliveredA1.event, copyFromA2);
-	assert.deepEqual(deliveredA2.event, copyFromA1);
+	assert.deepEqual(deliveredB.event,
+		copyEventOf("the copy B's own input caused", "conversation-copy", 11));
+	assert.deepEqual(deliveredA1.event,
+		copyEventOf("the copy A's first input caused", "conversation-copy", 11));
+	assert.deepEqual(deliveredA2.event,
+		copyEventOf("the copy A's second input caused", "conversation-copy", 11));
 	assert.deepEqual(deliveredB.source, sourceB, "a copy is addressed to the initiating viewer's own current scope");
 	assert.deepEqual(deliveredA1.source, sourceA);
-	assert.equal(deliveredB.dispatchId, dispatchB.dispatchId, "a copy names the dispatch that caused it");
-	assert.equal(deliveredA1.dispatchId, dispatchA2.dispatchId);
-	assert.equal(deliveredA2.dispatchId, dispatchA1.dispatchId);
+	assert.equal(deliveredB.dispatchId, 2, "B's copy names B's own input, the row's second accepted input");
+	assert.equal(deliveredA1.dispatchId, 1, "the copy names the row's own accepted-input ordinal");
+	assert.equal(deliveredA2.dispatchId, 3, "and A's later copy names its own later input");
 	assert.equal(second.copies.length, 1, "no broadcast: B receives only the copy B's own input caused");
 	assert.equal(first.copies.length, 2, "and A receives only A's own two copies");
 	assert.deepEqual(owner.localCopies, [], "a viewer-origin copy never becomes the owner's local clipboard route");
-	// Emission order is each binding's own monotonic copy sequence, never the input
-	// dispatch id: A's sequence 1 names its HIGHER dispatch and sequence 2 its lower
-	// one, while B's own numbering starts again at 1.
+	// Emission order is each binding's own monotonic copy sequence, and each binding
+	// numbers its own copies from one: B's single copy is sequence 1 as well.
 	const copiesToA = first.wire.framesOf("copy");
 	const copyToB = lastFrameOfType(second.wire, "copy");
 	assert.ok(copyToB !== undefined, "each whole small copy crossed as one frame");
 	assert.equal(copiesToA.length, 2);
 	assert.deepEqual(copiesToA.map((frame) => frame.sequence), [1, 2]);
-	assert.deepEqual(copiesToA.map((frame) => frame.dispatchId), [dispatchA2.dispatchId, dispatchA1.dispatchId]);
-	assert.ok(dispatchA2.dispatchId > dispatchA1.dispatchId,
-		"the binding's own copy sequence, not the dispatch id, decides the order it is told");
+	assert.deepEqual(copiesToA.map((frame) => frame.dispatchId), [1, 3],
+		"A's two copies name A's own two accepted inputs, in order");
 	assert.equal(copyToB.sequence, 1, "a sibling viewer keeps its own emission numbering");
-	assert.equal(copyToB.dispatchId, dispatchB.dispatchId);
+	assert.equal(copyToB.dispatchId, 2, "B's copy names B's own input, the row's second accepted input");
 
-	// A replay of an already-delivered emission, and a raw OSC 52 decoy from the
-	// child, are both refused by the owner's own receivers.
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 3, copyFromA1,
-		{ kind: "viewer", token: sourceA.sourceToken }, dispatchA1.dispatchId));
-	row.pty.emitData("\x1b]52;c;aGVsbG8=\x07");
+	// Every OSC 52 the child emits is its own copy, attributed to whatever input the
+	// row accepted most recently — there is no child-side sequence to deduplicate,
+	// and no emission is ever re-delivered or replayed into another viewer.
+	row.pty.emitData(osc52Copy("hello"));
 	await owner.feed(row, ["\x1b[2J\x1b[Hafter the replay\n"]);
 	const replayBarrierA = await nextSnapshotMatching(first.inbox, "the ordering barrier on viewer A",
 		(snapshot) => textOf(snapshot.frame).includes("after the replay"));
@@ -3411,9 +3297,15 @@ test("a native copy reaches only the viewer whose own input caused it, whole, in
 		(snapshot) => textOf(snapshot.frame).includes("after the replay"));
 	assert.ok(textOf(replayBarrierA.frame).includes("after the replay"));
 	assert.ok(textOf(replayBarrierB.frame).includes("after the replay"));
-	assert.equal(first.copies.length, 2, "a replayed emission delivers nothing a second time");
+	const helloCopy = await first.nextCopy("the copy still follows A's last accepted input");
+	assert.ok(helloCopy.event.kind === "copy" && "sessionId" in helloCopy.event,
+		"a Pi copy carries its conversation tuple, never a provider backend");
+	assert.equal(Buffer.from(helloCopy.event.encoded, "base64").toString("utf8"), "hello");
+	assert.deepEqual(helloCopy.source, sourceA,
+		"a copy emitted while B never typed again still belongs to A, the last accepted input");
+	assert.equal(first.copies.length, 3);
 	assert.equal(second.copies.length, 1);
-	assert.equal(first.wire.count("copy") + first.wire.count("copy_begin"), 2);
+	assert.equal(first.wire.count("copy") + first.wire.count("copy_begin"), 3);
 	assert.deepEqual(owner.localCopies, [], "a raw OSC 52 write routes no copy anywhere, local or remote");
 
 	// The full producer bound crosses whole. The wire carries the producer's
@@ -3424,15 +3316,16 @@ test("a native copy reaches only the viewer whose own input caused it, whole, in
 	const bigEncoded = Buffer.from(bigBody, "utf8").toString("base64");
 	assert.equal(bigEncoded.length, NATIVE_COPY_MAX_ENCODED_CHARS, "the bound is 100,000 canonical base64 characters");
 	assert.equal(Buffer.from(bigEncoded, "base64").length, 75_000);
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 4, copyEventOf(bigBody, "conversation-copy", 11),
-		{ kind: "viewer", token: sourceA.sourceToken }, dispatchA1.dispatchId));
+	row.pty.emitData(osc52Copy(bigBody));
 	await owner.surfaceFor(row).flush();
 	const bigCopy = await first.nextCopy("the whole 100,000-character copy");
 	assert.equal(bigCopy.event.kind, "copy");
 	assert.ok(bigCopy.event.kind === "copy");
 	assert.equal(bigCopy.event.encoded, bigEncoded, "the copy arrives whole, never truncated to one message");
 	assert.equal(Buffer.from(bigCopy.event.encoded, "base64").toString("utf8"), bigBody);
-	assert.equal(bigCopy.sequence, 3, "the paged copy continues this binding's own emission order");
+	assert.equal(bigCopy.sequence, 4, "the paged copy continues this binding's own emission order");
+	assert.equal(bigCopy.dispatchId, 3,
+		"a copy with no newer input still names the input it followed");
 	const copyBegin = lastFrameOfType(first.wire, "copy_begin");
 	assert.ok(copyBegin !== undefined, "a bound-sized copy crosses as one atomic paged transfer");
 	assert.equal(copyBegin.byteLength, NATIVE_COPY_MAX_ENCODED_CHARS, "the header counts encoded characters, the wire payload");
@@ -3467,8 +3360,7 @@ test("a native copy reaches only the viewer whose own input caused it, whole, in
 	// A copy whose scope goes stale mid-transfer is never finished or delivered:
 	// the owner's next protected copy write re-proves the scope and stops.
 	first.wire.holdCopyBody = true;
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 5, copyEventOf(bigBody, "conversation-copy", 11),
-		{ kind: "viewer", token: sourceA.sourceToken }, dispatchA1.dispatchId));
+	row.pty.emitData(osc52Copy(bigBody));
 	await owner.surfaceFor(row).flush();
 	await withTimeout(first.wire.whenHolding(), 5_000, "the owner never reached the copy write it is holding");
 	second.viewer.resize(90, 30);
@@ -3479,7 +3371,7 @@ test("a native copy reaches only the viewer whose own input caused it, whole, in
 	await withTimeout(owner.whenDiagnostic("copy_dropped"), 5_000, "the owner never dropped the copy its own facts stale-dated");
 	await withTimeout(first.binding.closed, 5_000, "the owner never retired the subscription whose copy went stale");
 	await withTimeout(first.viewer.closed, 5_000, "the viewer never retired with its stale copy");
-	assert.equal(first.copies.length, 3, "a copy whose scope went stale is never delivered");
+	assert.equal(first.copies.length, 4, "a copy whose scope went stale is never delivered");
 	assert.equal(first.wire.count("copy_chunk"), copyBegin.chunkCount, "no further page of it is ever emitted");
 	assert.equal(first.wire.count("copy_end"), 1, "its transfer is never completed");
 	// Only this endpoint retires: the row, its child, and the sibling viewer live on.
@@ -3516,12 +3408,10 @@ test("a native copy reaches only the viewer whose own input caused it, whole, in
 		{ status: "submitted" },
 	);
 	await row.pty.whenWrites(writesBeforeLoss + 1, "the loss-copy initiating input reached the child");
-	const lossDispatch = owner.lastDispatch(row);
-	assert.deepEqual(lossDispatch.origin, { kind: "viewer", token: lossSource.sourceToken },
-		"the copy is paired with the dispatch that actually caused it");
+	assert.equal(owner.lastWrite(row), "copy before loss\r",
+		"the copy's initiating input is this viewer's own raw write");
 	second.wire.holdCopyChunkFrom = 1;
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 6, copyEventOf(bigBody, "conversation-copy", 11),
-		{ kind: "viewer", token: lossSource.sourceToken }, lossDispatch.dispatchId));
+	row.pty.emitData(osc52Copy(bigBody));
 	await owner.surfaceFor(row).flush();
 	await withTimeout(second.wire.whenHolding(), 5_000, "the owner never reached the copy page it is holding");
 	assert.equal(second.wire.count("copy_begin"), 1, "the transfer really started on the wire");
@@ -3557,7 +3447,7 @@ test("a revoked grant stops every protected native write, releases only that vie
 	const owner = await startNativeOwner(t);
 	const row = await owner.createRow("revoke");
 	owner.setConversation(row, "conversation-revoke", 5);
-	await owner.markReady(row);
+	await owner.armInput(row);
 	await owner.feed(row, ["\x1b[?2004h", "revoked view prompt\n"]);
 
 	const small = await connectNativeViewer(t, owner, { label: "revoke-viewer-a", sessionId: row.id, cols: 100, rows: 40 });
@@ -3632,9 +3522,10 @@ test("a revoked grant stops every protected native write, releases only that vie
 	assert.ok(textOf(bView.frame).includes("revoked view prompt"),
 		"the row's own content is untouched");
 
-	// A copy the child emits afterwards, naming the revoked viewer's scope, reaches
-	// nobody: not the sibling, not the owner's local clipboard route.
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 1, copyEventOf("after revocation", "conversation-revoke", 5), { kind: "viewer", token: sourceA.sourceToken }, 1));
+	// A copy the child emits afterwards reaches nobody: the revoked viewer is gone,
+	// no other viewer's input is the last accepted one, and the owner's local route
+	// is never a fallback for a viewer-routed copy.
+	row.pty.emitData(osc52Copy("after revocation"));
 	await owner.feed(row, ["the revoked copy changed nothing\n"]);
 	const copyBarrier = await nextSnapshotMatching(large.inbox, "the surviving viewer's copy barrier",
 		(snapshot) => textOf(snapshot.frame).includes("the revoked copy changed nothing"));
@@ -3667,7 +3558,7 @@ test("a revoked grant stops every protected native write, releases only that vie
 	// is the owner's NEXT protected copy write that has to stop.
 	const copyRow = await owner.createRow("revoke-copy");
 	owner.setConversation(copyRow, "conversation-revoke-copy", 6);
-	await owner.markReady(copyRow);
+	await owner.armInput(copyRow);
 	await owner.feed(copyRow, ["\x1b[?2004h", "copy prompt\n"]);
 	const courier = await connectNativeViewer(t, owner, {
 		label: "revoke-copy-viewer",
@@ -3689,15 +3580,13 @@ test("a revoked grant stops every protected native write, releases only that vie
 		{ status: "submitted" },
 	);
 	await copyRow.pty.whenWrites(1, "the input that caused the copy reached the child");
-	const courierDispatch = owner.lastDispatch(copyRow);
-	assert.deepEqual(courierDispatch.origin, { kind: "viewer", token: courierSource.sourceToken });
+	assert.equal(owner.lastWrite(copyRow), "copy this\r",
+		"the copy's initiating input is this viewer's own raw write");
 
 	// A copy at the producer bound, so its body really is a transfer: the begin
 	// frame and the first page go out; the second page is held in flight.
 	courier.wire.holdCopyChunkFrom = 1;
-	const revokedBody = copyEventOf(pasteBodyOf(75_000), "conversation-revoke-copy", 6);
-	copyRow.pty.emitData(nativeCopyCapsule(copyRow.bootstrap, 1, revokedBody,
-		{ kind: "viewer", token: courierSource.sourceToken }, courierDispatch.dispatchId));
+	copyRow.pty.emitData(osc52Copy(pasteBodyOf(75_000)));
 	await owner.surfaceFor(copyRow).flush();
 	await withTimeout(courier.wire.whenHolding(), 5_000, "the owner never reached the copy page it is holding");
 	assert.equal(courier.wire.count("copy_begin"), 1, "the copy transfer started before the revocation");
@@ -3778,7 +3667,7 @@ test("startup-phase input crosses TLS before the first status, carries only the 
 	const owner = await startNativeOwner(t);
 	const row = await owner.createRow("native-startup");
 	// Framed and ready, but no status yet: the row is in its explicit startup phase.
-	await owner.markReady(row);
+	await owner.armInput(row);
 	await owner.feed(row, ["\x1b[2J\x1b[H", "Trust project folder?\n"]);
 
 	const viewer = await connectNativeViewer(t, owner, { label: "startup-viewer", sessionId: row.id, cols: 100, rows: 30 });
@@ -3806,7 +3695,7 @@ test("startup-phase input crosses TLS before the first status, carries only the 
 		"the manager states the startup variant for this exact viewer");
 	assert.equal(row.pty.writes.length, 0, "stating a source writes nothing to the child");
 
-	// One authorized keyboard answer, framed with the startup fence and nothing else.
+	// One authorized keyboard answer, admitted by the startup scope and written raw.
 	viewer.commit(startup);
 	assert.deepEqual(
 		await viewer.viewer.sendInput({ source: startup, inputModes: startupView.meta.inputModes, kind: "keyboard", text: "1" }),
@@ -3814,17 +3703,12 @@ test("startup-phase input crosses TLS before the first status, carries only the 
 		"submitted means transport handoff only",
 	);
 	await row.pty.whenWrites(1, "the startup answer reached the child");
-	const answer = owner.lastDispatch(row);
-	assert.deepEqual(answer.origin, { kind: "viewer", token: startup.sourceToken },
-		"the answer is explicit viewer input, never local");
-	assert.equal(answer.expectedNativeTuple, undefined, "no conversation tuple, real or fabricated");
-	assert.equal(answer.expectedNativePhase, "startup", "the child-side fence is the startup phase");
-	assert.equal(answer.payload.toString("utf8"), "1");
+	assert.equal(owner.lastWrite(row), "1",
+		"the startup answer reaches the child as exactly the viewer's own byte");
 
-	// A capsule naming the startup token is never a copy: there is no conversation to
-	// attribute it to, so it reaches neither the viewer nor the owner's local route.
-	row.pty.emitData(nativeCopyCapsule(row.bootstrap, 1, copyEventOf("startup copy", "conversation-later", 1),
-		{ kind: "viewer", token: startup.sourceToken }, answer.dispatchId));
+	// A copy during the startup phase is never delivered: a startup token names no
+	// conversation, so the copy reaches neither the viewer nor the owner's local route.
+	row.pty.emitData(osc52Copy("startup copy"));
 	await owner.surfaceFor(row).flush();
 	assert.equal(viewer.copies.length, 0, "startup confers no copy authority");
 	assert.deepEqual(owner.localCopies, []);

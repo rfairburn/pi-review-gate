@@ -13,16 +13,7 @@ import {
   listSavedSessions,
   type SavedSessionAdmission,
 } from "../src/session-host/saved-sessions";
-import {
-  createNativeClipboardReceiver,
-  type NativeClipboardEvent,
-  type NativeClipboardOriginEvent,
-} from "../src/session-host/native-clipboard";
-import {
-  createNativeInputDecoder,
-  type NativeInputFragment,
-  type NativeInputOrigin,
-} from "../src/session-host/native-input-origin";
+import { type NativeClipboardEvent } from "../src/session-host/native-clipboard";
 import { TerminalSurface, stripGeneratedSgr } from "../src/session-host/terminal-surface";
 import type { SessionHostBootstrap } from "../src/session-host/protocol";
 import { ChangeSignal, compileAndStageCandidate, makeNativeAgentRoot } from "./helpers/session-host-native-main-harness";
@@ -47,10 +38,9 @@ import { skipOrFail } from "./bridge-fakes";
  *   by the host's own `savedSession` admission receipt. No model, provider,
  *   credential, or network request happens in a copy child: the assistant text
  *   already exists in the resumed conversation.
- * - Every child runs in the closed, explicitly opted-in framing mode
- *   (`nativeInputOriginFraming: true` on this owned manager only; the product
- *   default stays false), so each copy receipt carries an explicit input origin
- *   and logical dispatch id.
+ * - Every child is a raw hosted Pi row: input is the caller's own bytes and each
+ *   copy is captured by THIS host from the child's OSC 52 output, then delivered to
+ *   the destination named by that row's last accepted input.
  * - Before ANY copy key is pressed, this file requires a positive per-child
  *   attestation written by this fixture's own `--require` preload: the OS
  *   clipboard native module is blocked in THAT child pid, and every clipboard
@@ -120,14 +110,6 @@ interface Attestation {
   resolved: Record<string, string | null>;
   blocked: string[];
   reason: string[];
-}
-
-/** Inspect-only decode of this child's own v2 capsules (the receiver verifies them). */
-interface CapsuleBody {
-  version: number;
-  sequence: number;
-  event: { kind: string; encoded?: string; sessionId: string; sessionEpoch: number; reason?: string };
-  input?: { origin: { kind: string }; dispatchId: number };
 }
 
 /**
@@ -538,8 +520,6 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     };
     const text = (surface: TerminalSurface): string => surface.frame().lines.map(stripGeneratedSgr).join("\n");
     const helperRecords = (): string[] => readFileSync(helperLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string);
-    const capsuleBodies = (raw: string): CapsuleBody[] => [...raw.matchAll(/\x1b\]777;prg-native-copy-v2;([A-Za-z0-9+/]+={0,2});[0-9a-f]{64}\x07/g)]
-      .map((match) => JSON.parse(Buffer.from(match[1]!, "base64").toString("utf8")) as CapsuleBody);
     // Every per-process attestation record in the owned scratch root: one per
     // pid, so the native child's evidence survives every helper descendant.
     const attestationRecords = (): Array<Attestation & { file: string }> => readdirSync(attestRoot)
@@ -554,8 +534,8 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
         }
       });
 
-    // One explicitly framed row with its own attestation nonce, recording view of
-    // the host's own PTY writes, and an independent decoder over them.
+    // One hosted Pi row with its own attestation nonce, a recording view of the
+    // host's own PTY writes, and the copies this host captured from its output.
     interface Row {
       readonly manager: InstanceManager;
       readonly id: string;
@@ -565,12 +545,12 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       readonly writes: string[];
       readonly delivered: NativeClipboardEvent[];
       readonly input: (data: string) => void;
-      /** The local dispatch id whose assembled payload is exactly `payload`. */
-      readonly dispatchOf: (payload: string) => number;
-      /** Every decoded dispatch id with its explicit origin. */
-      readonly origins: () => Map<number, NativeInputOrigin>;
-      /** Receipts authenticated against this registration from this child's output. */
-      readonly receipt: () => NativeClipboardOriginEvent[];
+      /** True when the host's own write stream contains `payload` verbatim. */
+      readonly sawWrite: (payload: string) => boolean;
+      /** How many OSC 52 copies this host captured from this child's output. */
+      readonly copyCount: () => number;
+      /** The decoded text of the `index`th captured copy, in emission order. */
+      readonly copyText: (index: number) => string;
       /** This row's OWN child attestation record (pid-scoped, never a descendant's). */
       readonly attestationFile: () => string;
       /** Bounded, leg-scoped facts for the owned failure artifact (no capsule secrets). */
@@ -600,7 +580,7 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       let bootstrap: SessionHostBootstrap | undefined;
       const manager = new InstanceManager({
         packageRoot: candidate.root, piExecutable: cli, statusRegistrar: broker,
-        profileRegistry: new NativeAgentRegistry({ env }), nativeSetup: true, nativeInputOriginFraming: true,
+        profileRegistry: new NativeAgentRegistry({ env }), nativeSetup: true,
         env, args, cols: 80, rows: 30,
         onChange: () => signal.notify(),
         onNativeClipboard: (_id, event) => { delivered.push(event); signal.notify(); },
@@ -638,83 +618,44 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       }
       const framedChild = child;
       const framedBootstrap = bootstrap;
-      assert.equal(framedBootstrap.inputOriginFraming, 1, "the closed mode reached the actual one-shot bootstrap");
-      // An independent decoder over the host's own writes for this registration.
-      // One logical dispatch is one host write here, so a dispatch's fragments stay
-      // contiguous and an interleaved protocol reply can never merge into it.
-      const frames: NativeInputFragment[] = [];
-      const decoder = createNativeInputDecoder(framedBootstrap);
+      assert.equal(Object.hasOwn(framedBootstrap, "inputOriginFraming"), false,
+        "a hosted Pi row's one-shot bootstrap carries no input-framing mode");
+      // The host's own writes for this row are recorded so every payload can be
+      // checked byte-for-byte on the wire.
       const attestationFile = (): string => join(attestRoot, `${nonce}.${framedChild.pid}.json`);
-      // Receipts are re-authenticated here from this child's own capsules with
-      // this registration; the v2 origin and dispatch id exist only on the
-      // receipt, never on the v1 event handed to `onNativeClipboard`.
-      const receipts = (): NativeClipboardOriginEvent[] => {
-        const seen: NativeClipboardOriginEvent[] = [];
-        const receive = createNativeClipboardReceiver(framedBootstrap, () => undefined, (receipt) => { seen.push(receipt); });
-        for (const match of framedChild.raw.matchAll(/\x1b\]777;([^\x07]*)\x07/g)) receive(match[1]!);
-        return seen;
-      };
-      let through = 0;
-      const assembled = (): Map<number, { origin: NativeInputOrigin; payload: string }> => {
-        for (; through < writes.length; through += 1) {
-          const fed = decoder.feed(writes[through]!);
-          assert.equal(fed.ok, true, `every host write authenticates against this registration: ${fed.ok ? "" : fed.code}`);
-          frames.push(...fed.fragments);
-        }
-        const byId = new Map<number, { origin: NativeInputOrigin; parts: Buffer[] }>();
-        for (const fragment of frames) {
-          const entry = byId.get(fragment.dispatchId) ?? { origin: fragment.origin, parts: [] };
-          entry.parts.push(fragment.payload);
-          byId.set(fragment.dispatchId, entry);
-        }
-        return new Map([...byId].map(([dispatchId, entry]): [number, { origin: NativeInputOrigin; payload: string }] =>
-          [dispatchId, { origin: entry.origin, payload: Buffer.concat(entry.parts).toString("utf8") }]));
-      };
+      // The copy channel is the standard OSC 52 request the child itself emits.
+      const captured = (): string[] =>
+        [...framedChild.raw.matchAll(/\x1b]52;c;([A-Za-z0-9+/]+={0,2})\x07/g)].map((match) => match[1]!);
+      // Every host write, concatenated: the exact byte stream this host produced.
+      const hostWrites = (): string => writes.join("");
       const row: Row = {
         manager, id, pane, child: framedChild, bootstrap: framedBootstrap, writes, delivered,
         attestationFile,
         input: (data) => manager.write(id, data),
-        dispatchOf: (payload) => {
-          const matches = [...assembled()].filter(([, entry]) => entry.origin.kind === "local" && entry.payload === payload);
-          assert.ok(matches.length > 0, "the recorded keystroke travelled as its own local dispatch");
-          return matches.at(-1)![0];
-        },
-        origins: () => new Map([...assembled()].map(([dispatchId, entry]): [number, NativeInputOrigin] => [dispatchId, entry.origin])),
-        receipt: receipts,
+        sawWrite: (payload) => hostWrites().includes(payload),
+        copyCount: () => captured().length,
+        copyText: (index) => Buffer.from(captured()[index]!, "base64").toString("utf8"),
         facts: () => ({
           nonce, instanceId: id, pid: framedChild.pid, hostWrites: writes.length,
-          unframedWrites: writes.filter((frame) => !frame.startsWith("prg-ni-v2;")).length,
+          framedWrites: writes.filter((frame) => frame.includes("prg-ni-v2;")).length,
           // Whether this child's own shortcut callback ran and issued its write: the
           // fact that separates "refused" from "never attempted" on an N2 failure.
           shortcutWitness: readShortcutWitness(),
           attestation: existsSync(attestationFile()) ? JSON.parse(readFileSync(attestationFile(), "utf8")) as Attestation : null,
-          dispatches: [...assembled()].slice(0, 64).map(([dispatchId, entry]) =>
-            ({ dispatchId, origin: entry.origin.kind, payload: entry.payload.slice(0, 64) })),
-          receipts: receipts().slice(0, 16).map((receipt) =>
-            ({ kind: receipt.event.kind, origin: receipt.origin.kind, dispatchId: receipt.dispatchId,
-              sessionId: receipt.event.sessionId, sessionEpoch: receipt.event.sessionEpoch,
-              ...("reason" in receipt.event ? { reason: receipt.event.reason } : {}) })),
+          copies: captured().slice(0, 16).map((encoded) => encoded.slice(0, 24)),
           delivered: delivered.map((event) => event.kind),
           helperCalls: helperRecords().length,
           nativeSession: manager.list().find((view) => view.id === id)?.nativeSession ?? null,
         }),
       };
 
-      await signal.waitFor(() => framedChild.raw.includes("\x1b]777;prg-native-input-ready-v1;"), 20_000,
-        "the strict child authenticated its decoder installation");
       await signal.waitFor(() => {
         const native = manager.list().find((view) => view.id === id)?.nativeSession;
         return text(pane).includes("─".repeat(20)) && native?.sessionId === admission.sessionId
           && native.epoch >= 1;
       }, 20_000, "opted-in native editor and admitted conversation tuple");
-      const readyAt = framedChild.raw.indexOf("\x1b]777;prg-native-input-ready-v1;");
-      const firstQuery = Math.min(...["\x1b[?u", "\x1b[>0q", "\x1b[6n", "\x1b]10;?"].map((probe) => {
-        const at = framedChild.raw.indexOf(probe);
-        return at < 0 ? Number.POSITIVE_INFINITY : at;
-      }));
-      assert.ok(Number.isFinite(firstQuery), "the actual native child emitted a startup query");
-      assert.ok(readyAt < firstQuery, "readiness precedes this child's own startup queries, so a reply can never be typed unframed");
-      assert.ok(writes.every((frame) => frame.startsWith("prg-ni-v2;")), "no host byte ever reached this child unframed");
+      assert.ok(writes.every((frame) => !frame.includes("prg-ni-v2;") && !frame.includes("prg-ni-v1;")),
+        "every host byte reached this child raw, with no framing header");
 
       // Pre-copy safety fence: positive per-child attestation that the OS clipboard
       // backend is intercepted in THIS pid and every clipboard command resolves to
@@ -760,10 +701,9 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       guard.input(CTRL_X);
       await signal.waitFor(() => guard.child.raw.includes("No agent messages to copy yet."), 20_000,
         "native reports there is nothing to copy, with no assistant message in the resumed conversation");
-      await signal.waitForQuiet(() => guard.delivered.length > 0 || helperRecords().length > guardHelperBefore, 300,
-        "the same key with no assistant text produces no capsule and no helper invocation");
-      assert.equal(guard.child.raw.includes("\x1b]777;prg-native-copy"), false,
-        "a conversation with no assistant message emits no copy capsule at all");
+      await signal.waitForQuiet(() => guard.child.raw.includes("\x1b]52;")
+        || guard.delivered.length > 0 || helperRecords().length > guardHelperBefore, 300,
+        "the same key with no assistant text emits no OSC 52, routes no copy, and invokes no helper");
       const guardStop = await guard.manager.shutdown({ graceMs: 8000, killMs: 2000 });
       assert.deepEqual(guardStop.remainingIds, []);
       assert.deepEqual(guardStop.forcedIds, []);
@@ -785,68 +725,60 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       leg = "copy key Ctrl+X on the resumed conversation";
       const helperBefore = helperRecords().length;
       row.input(CTRL_X);
-      const ctrlXDispatch = row.dispatchOf(CTRL_X);
+      assert.ok(row.sawWrite(CTRL_X), "the copy keystroke reached the child as a raw write");
       // Pi's own confirmation for the copy-key path is a transient composite; the
       // child's raw output stream keeps the evidence without racing the flash.
       await signal.waitFor(() => row.child.raw.includes("Copied!"), 20_000, "native confirms the copy-key gesture");
       await signal.waitFor(() => row.delivered.some((event) => event.kind === "copy"), 20_000,
         "the resumed conversation's last-assistant copy routes through the host");
+      await signal.waitForRecheck(() => helperRecords().length >= helperBefore + 1, 20_000,
+        "the copy-key helper records the clipboard write");
       assert.equal(helperRecords().length, helperBefore + 1, "the unchanged native helper ran exactly once");
       assert.equal(helperRecords().at(-1), ASSISTANT_TEXT,
         "the bytes handed to the recording helper are the seeded assistant text exactly");
-      const first = row.receipt();
-      assert.equal(first.length, 1, "one copy receipt, and readiness consumed no copy sequence");
-      assert.equal(first[0]!.origin.kind, "local", "the copy is explicitly attributed to local user input");
-      assert.equal(first[0]!.dispatchId, ctrlXDispatch,
-        "the copy is caused by the recorded Ctrl+X dispatch, even though native awaits the helper first");
-      const firstEvent = first[0]!.event;
-      if (firstEvent.kind !== "copy") throw new Error(`the documented copy key must yield a copy receipt, got ${firstEvent.kind}`);
+      await signal.waitFor(() => row.copyCount() === 1, 20_000,
+        "exactly one OSC 52 copy was captured from this child");
+      assert.equal(row.copyText(0), ASSISTANT_TEXT,
+        "the captured payload is the resumed conversation's assistant text byte-exactly");
+      const firstEvent = row.delivered[0]!;
+      if (firstEvent.kind !== "copy") throw new Error(`the documented copy key must yield a copy, got ${firstEvent.kind}`);
       assert.equal(Buffer.from(firstEvent.encoded, "base64").toString("utf8"), ASSISTANT_TEXT,
-        "the authenticated payload is the resumed conversation's assistant text byte-exactly");
-      assert.equal(first[0]!.event.sessionId, assisted.sessionId, "the receipt names the resumed conversation id");
-      assert.equal(first[0]!.event.sessionEpoch, resumed.epoch, "the receipt names the resumed conversation epoch");
+        "the delivered payload matches the capture byte-for-byte");
+      assert.equal(firstEvent.sessionId, assisted.sessionId, "the delivery names the resumed conversation id");
+      assert.equal(firstEvent.sessionEpoch, resumed.epoch, "the delivery names the resumed conversation epoch");
 
       // Trigger 2: the documented `/copy` command, a different producer entry point.
       leg = "documented /copy command";
       const statusHelperBefore = helperRecords().length;
       row.input("/copy\r");
-      const copyDispatch = row.dispatchOf("/copy\r");
+      assert.ok(row.sawWrite("/copy\r"), "the /copy command reached the child as a raw write");
       await signal.waitFor(() => row.child.raw.includes("Copied last agent message to clipboard"), 20_000,
         "native reports the documented /copy command copied the last assistant message");
       await signal.waitFor(() => row.delivered.filter((event) => event.kind === "copy").length === 2, 20_000,
         "the documented command routes exactly one more copy");
+      await signal.waitForRecheck(() => helperRecords().length >= statusHelperBefore + 1, 20_000,
+        "the /copy helper records the clipboard write");
       assert.equal(helperRecords().length, statusHelperBefore + 1, "the second documented trigger uses the helper once");
-      const second = row.receipt()[1]!;
-      assert.equal(second.dispatchId, copyDispatch, "/copy is caused by its own dispatch, not the earlier keystroke");
-      assert.equal(second.origin.kind, "local");
-      assert.ok(second.event.kind === "copy" && Buffer.from(second.event.encoded, "base64").toString("utf8") === ASSISTANT_TEXT);
+      await signal.waitFor(() => row.copyCount() === 2, 20_000, "the second trigger emitted its own OSC 52 copy");
+      assert.equal(row.copyText(1), ASSISTANT_TEXT, "/copy's own copy carries the same assistant text");
+      const secondEvent = row.delivered.filter((event) => event.kind === "copy")[1]!;
+      assert.ok(secondEvent.kind === "copy" && Buffer.from(secondEvent.encoded, "base64").toString("utf8") === ASSISTANT_TEXT);
 
-      // N2: a raw OSC 52 write issued synchronously inside a live local dispatch —
+      // N2: a raw OSC 52 write issued synchronously inside a live input callback —
       // the fixture's own extension shortcut, run by Pi from the F7 keystroke's
-      // input handling — grants nothing.
+      // input handling. OSC 52 IS the copy channel now, so this capture is
+      // indistinguishable from a genuine copy: what stays bounded is WHERE it can
+      // go — this row's own last accepted input, and nowhere else.
       leg = "N2 raw OSC 52 decoy from a native input-shortcut callback";
       const decoyHelperBefore = helperRecords().length;
       assert.equal(readShortcutWitness(), null, "the shortcut witness is empty before this keystroke");
       row.input(F7);
-      const decoyDispatch = row.dispatchOf(F7);
-      try {
-        await signal.waitFor(() => row.delivered.some((event) => event.kind === "unavailable"), 20_000,
-          "the decoy is observed and refused as unverified provenance");
-      } catch (error) {
-        // Same failure, same budget, one extra fact: whether this child's own shortcut
-        // callback ran at all distinguishes "write issued and dropped outside an input
-        // context" from "the keystroke never reached a handler".
-        const witnessAtFailure = readShortcutWitness();
-        if (error instanceof Error) {
-          error.message = `${error.message} [shortcut witness: ${witnessAtFailure === null
-            ? "absent — the F7 callback never ran" : JSON.stringify(witnessAtFailure)}]`;
-        }
-        throw error;
-      }
+      assert.ok(row.sawWrite(F7), "the shortcut keystroke reached the child as a raw write");
+      await signal.waitFor(() => row.copyCount() === 3, 20_000, "the shortcut's own OSC 52 was captured");
       // The witness is a durable file the callback itself writes around the write.
       // It is re-checked independently of notifications, and it is required: it proves
-      // the callback executed in this child and that the raw OSC 52 write was issued,
-      // so the refusal below cannot be a keystroke that silently did nothing.
+      // the callback executed in this child and issued the write, so the capture below
+      // cannot be a keystroke that silently did nothing.
       await signal.waitForRecheck(() => {
         const stage = readShortcutWitness()?.stage;
         return stage === "wrote" || stage === "threw";
@@ -854,49 +786,49 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       const witness = readShortcutWitness();
       assert.equal(witness?.pid, row.child.pid, "the decoy callback ran in this child's own pid");
       assert.equal(witness?.stage, "wrote", `the raw OSC 52 write was issued inside the shortcut callback: ${witness?.failure ?? ""}`);
-      const refused = row.receipt().find((receipt) => receipt.event.kind === "unavailable");
-      assert.ok(refused, "the refusal travels as its own authenticated receipt");
-      assert.equal(refused.event.kind === "unavailable" ? refused.event.reason : undefined, "unverified-native-origin");
-      assert.equal(refused.dispatchId, decoyDispatch, "the refusal is attributed to the decoy's own dispatch");
-      assert.equal(refused.origin.kind, "local", "a live local dispatch explains the write without authorizing it");
-      assert.equal(row.receipt().filter((receipt) => receipt.event.kind === "copy").length, 2,
-        "a user-input timing window grants nothing to arbitrary output");
-      assert.equal(helperRecords().length, decoyHelperBefore, "a refused decoy never reaches the clipboard helper");
-      assert.equal(row.child.raw.includes(decoy), false, "the refused payload never leaves the child, capsule or raw stream");
-      leg = "genuine copy after the refused decoy";
+      // The host's route is asynchronous: the child's write and this row's own
+      // delivery are separate facts, so the delivery is awaited before anything
+      // is read back out of the capture.
+      await signal.waitFor(() => row.delivered.length >= 3, 20_000,
+        "the host finished routing the shortcut's OSC 52 copy");
+      await row.pane.flush();
+      // The capture decodes; the child wrote base64. Compare decoded with decoded
+      // and the routed event with the exact encoded payload, never the two forms
+      // against each other.
+      assert.equal(row.copyText(2), Buffer.from(decoy, "base64").toString("utf8"),
+        "the decoded capture matches the shortcut text");
+      const thirdEvent = row.delivered[2];
+      if (thirdEvent === undefined || thirdEvent.kind !== "copy") {
+        throw new Error(`the shortcut's OSC 52 must route as this row's third copy, got ${thirdEvent?.kind ?? "nothing"}`);
+      }
+      assert.equal(thirdEvent.encoded, decoy, "the host routes the exact encoded OSC 52 payload");
+      assert.equal(row.delivered.filter((event) => event.kind === "copy").length, 3,
+        "the capture reaches only this row's own recipient, and no other surface");
+      assert.equal(helperRecords().length, decoyHelperBefore,
+        "a host-side capture never invokes the local clipboard helper by itself");
+      assert.ok(!text(row.pane).includes(decoy), "a captured OSC 52 never becomes screen text");
+      leg = "genuine copy after the shortcut copy";
       row.input(CTRL_X);
-      const retryDispatch = row.dispatchOf(CTRL_X);
-      assert.notEqual(retryDispatch, ctrlXDispatch, "the retry is its own dispatch, not the earlier keystroke");
-      await signal.waitFor(() => row.delivered.filter((event) => event.kind === "copy").length === 3, 20_000,
-        "the genuine producer still copies after a refused decoy in the same dispatch stream");
-      const third = row.receipt().filter((receipt) => receipt.event.kind === "copy").at(-1)!;
-      assert.equal(third.dispatchId, retryDispatch, "the surviving copy is attributed to its own keystroke");
+      await signal.waitFor(() => row.delivered.filter((event) => event.kind === "copy").length === 4, 20_000,
+        "the genuine producer still copies after a shortcut copy in the same stream");
+      assert.equal(row.copyText(3), ASSISTANT_TEXT, "the surviving copy carries the assistant text again");
+      await signal.waitForRecheck(() => helperRecords().length >= decoyHelperBefore + 1, 20_000,
+        "the genuine copy after the shortcut records its helper write");
       assert.equal(helperRecords().length, decoyHelperBefore + 1);
 
-      // N3: host protocol replies are `none` origin and can never be a copy.
-      leg = "N3 none-origin protocol-reply and capsule audit";
-      const origins = row.origins();
-      const replyDispatches = [...origins].filter(([, origin]) => origin.kind === "none").map(([id]) => id);
-      assert.ok(replyDispatches.length > 0, "the host's own terminal replies travelled as framed none-origin dispatches");
-      const receipts = row.receipt();
-      assert.equal(receipts.length, 4, "three copies and one refusal, nothing else claimed this registration");
-      assert.ok(receipts.every((receipt) => receipt.origin.kind === "local"), "no receipt ever carries the none origin");
-      assert.equal(receipts.some((receipt) => replyDispatches.includes(receipt.dispatchId)), false,
-        "no copy receipt references a protocol-reply dispatch");
+      // N3: host protocol replies are ordinary raw writes and can never be a copy.
+      leg = "N3 protocol-reply and capsule audit";
+      assert.ok(row.delivered.every((event) => event.kind === "copy"),
+        "nothing that is not a copy ever reaches the host route");
       assert.deepEqual(row.delivered.map((event) => [event.kind, event.sessionId, event.sessionEpoch]),
-        receipts.map((receipt) => [receipt.event.kind, receipt.event.sessionId, receipt.event.sessionEpoch]),
-        "the production route delivered exactly the receipts this registration authenticated");
-      assert.ok(receipts.every((receipt) => receipt.event.sessionId === assisted.sessionId
-        && receipt.event.sessionEpoch === resumed.epoch),
-        "every event stayed bound to the resumed conversation tuple");
-      const bodies = capsuleBodies(row.child.raw);
-      assert.deepEqual(bodies.map((body) => body.sequence), [1, 2, 3, 4],
-        "one process-owned bridge, one monotonic sequence, and readiness consumed no copy sequence");
-      assert.ok(bodies.every((body) => body.version === 2), "a strict row emits v2 capsules only");
-      assert.equal(row.child.raw.includes("prg-native-copy-v1;"), false, "a strict row never emits or accepts a v1 capsule");
-      assert.equal(row.child.raw.includes("\x1b]52;c;"), false, "no raw clipboard relay leaves the opted-in child");
+        [[ "copy", assisted.sessionId, resumed.epoch], ["copy", assisted.sessionId, resumed.epoch],
+          ["copy", assisted.sessionId, resumed.epoch], ["copy", assisted.sessionId, resumed.epoch]],
+        "the production route delivered exactly the captures, each bound to the resumed tuple");
+      assert.equal(row.child.raw.includes("prg-native-copy-v1;"), false, "no v1 clipboard capsule exists in the product");
+      assert.equal(row.child.raw.includes("prg-native-copy-v2;"), false, "no v2 clipboard capsule exists in the product");
+      assert.equal(row.child.raw.includes("prg-native-input-ready-v1;"), false, "no decoder-readiness capsule exists");
       assert.equal(/prg-ni-v[12]/.test(text(row.pane)) || text(row.pane).includes("prg-native-"), false,
-        "framing and capsules never become screen text");
+        "no framing or capsule marker ever becomes screen text");
       assert.equal(text(row.pane).includes(row.bootstrap.token), false, "the registration token never reaches the frame");
       // After the helper actually ran, this child's OWN pid-scoped record must
       // still carry its own pid and interception evidence: every clipboard

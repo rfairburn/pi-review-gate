@@ -12,7 +12,7 @@ import { ReviewEvidenceCaptureFailure, TOOL_ONLY_HISTORY_NOTICE } from "../src/r
 import { NON_GIT_WORKSPACE_WARNING } from "../src/activation/non-git-workspace";
 import { BackgroundExecutionController } from "../src/execution/background-controller";
 import { isActiveTaskState } from "../src/execution/task-state";
-import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { initExecutorFixtureRepo, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
 import { removeReviewBundle } from "../src/bundle";
 import { GenericCliAdapter } from "../src/adapters/generic-cli";
 import * as reviewActivity from "../src/activation/review-activity";
@@ -380,7 +380,9 @@ for (const strategy of ["raw", "git"] as const) {
       const f = await fixture(mode.startsWith("disable") ? { primaryToolOnly: true }
         : mode === "fallback" ? { snapshotFailureFallback: true } : {}, true, 3, async (stage, owned) => {
         if (stage === "beforeActivation" && strategy === "git") {
-          await initGitRepo(join(owned.root, "workspace"), { SCRIPT: "BEFORE_SCRIPT\n" });
+          // The git rows assert the exact landed LANDED bytes, so the landing
+          // target pins its own checkout line endings.
+          await initExecutorFixtureRepo(join(owned.root, "workspace"), { SCRIPT: "BEFORE_SCRIPT\n" });
         }
       });
       let controller: BackgroundExecutionController | undefined;

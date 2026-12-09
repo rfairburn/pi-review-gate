@@ -5,7 +5,6 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
 
-import * as nativeInputCodec from "../src/session-host/native-input-origin";
 import * as hostProtocol from "../src/session-host/protocol";
 import { SidebarController } from "../src/session-host/sidebar";
 import { stripGeneratedSgr } from "../src/session-host/terminal-surface";
@@ -56,7 +55,7 @@ import {
 const observationBootstrap: hostProtocol.SessionHostBootstrap = {
   version: 1, socketPath: "/owned/test.sock", token: "a".repeat(64),
   instanceId: "11111111-1111-4111-8111-111111111111",
-  generation: "22222222-2222-4222-8222-222222222222", inputOriginFraming: 1,
+  generation: "22222222-2222-4222-8222-222222222222",
 };
 
 /** Exercise the actual runner observer without executing main or loading a native addon. */
@@ -89,7 +88,6 @@ function structuralObservation() {
   };
   const productionRequire = Object.assign((name: string): unknown => {
     if (name === "./protocol.js") return hostProtocol;
-    if (name === "./native-input-origin.js") return nativeInputCodec;
     throw new Error("unexpected production observation dependency");
   }, { resolve: (name: string) => { assert.equal(name, "@lydell/node-pty"); return "owned-pty-double"; } });
   runInNewContext(`${functions[0]!.getText(source)}; installPtyExitObservation('/candidate/main.js', 'exit', 'control');`, {
@@ -114,10 +112,9 @@ function structuralObservation() {
   return { spawn, controls, writes, result, state };
 }
 
-test("structural PTY observation retains exact legacy Escape recognition for a valid unframed bootstrap", () => {
+test("structural PTY observation retains exact legacy Escape recognition for a valid raw bootstrap", () => {
   const fixture = structuralObservation();
-  const { inputOriginFraming: _mode, ...legacy } = observationBootstrap;
-  const handle = fixture.spawn(JSON.stringify(legacy));
+  const handle = fixture.spawn(JSON.stringify(observationBootstrap));
   for (const key of ["\x1b", "\x1b[27u", "\x1b[27;1u", "\x1b[27;1:1u"]) handle.write(key);
   for (const key of ["x", "x\x1b", "\x1bx", "\x1b[27;2u", Buffer.from([0x9b])]) handle.write(key);
   assert.equal(fixture.controls.length, 4);
@@ -125,57 +122,40 @@ test("structural PTY observation retains exact legacy Escape recognition for a v
     Array.from({ length: 4 }, (_, i) => [handle.pid, "/owned/workspace", i === 0 ? "legacy" : "csi-u"]));
 });
 
-test("structural PTY observation authenticates complete framed Escape including split string and Buffer transport", () => {
-  for (const key of ["\x1b", "\x1b[27u", "\x1b[27;1u", "\x1b[27;1:1u"]) {
+test("structural PTY observation recognizes only a complete raw Escape write, never a split or buffered one", () => {
+  for (const [key, encoding] of [["\x1b", "legacy"], ["\x1b[27u", "csi-u"], ["\x1b[27;1u", "csi-u"],
+    ["\x1b[27;1:1u", "csi-u"]] as const) {
     const fixture = structuralObservation(); const handle = fixture.spawn();
-    const encoder = nativeInputCodec.createNativeInputEncoder(observationBootstrap);
-    const frame = encoder.encode(Buffer.from(key), { kind: "local" });
-    handle.write(frame.slice(0, 11));
-    assert.equal(fixture.controls.length, 0, "an incomplete authenticated frame is no witness");
-    handle.write(Buffer.from(frame.slice(11)));
+    handle.write(key);
     assert.deepEqual(fixture.controls, [{ type: "pty_control", key: "escape", pid: handle.pid,
-      cwd: "/owned/workspace", encoding: key === "\x1b" ? "legacy" : "csi-u", framing: "authenticated", origin: "local" }]);
+      cwd: "/owned/workspace", encoding }]);
   }
+  // The raw witness is one complete public write. A CSI-u key split across two
+  // writes is never reassembled into a control.
+  const split = structuralObservation(); const splitHandle = split.spawn();
+  splitHandle.write("\x1b["); splitHandle.write("27u");
+  assert.deepEqual(split.controls, [], "a split raw sequence is no witness");
+  // A Buffer payload is not a string write, and a lone Escape delivered as bytes
+  // stays unjournaled: the raw witness is exactly the public string form.
+  const buffered = structuralObservation(); const bufferHandle = buffered.spawn();
+  bufferHandle.write(Buffer.from("\x1b"));
+  assert.deepEqual(buffered.controls, []);
 });
 
 test("structural PTY observation never confuses paste fragments or high-bit bytes with a complete Escape", () => {
   const fixture = structuralObservation(); const handle = fixture.spawn();
-  const encoder = nativeInputCodec.createNativeInputEncoder(observationBootstrap);
-  for (const payload of [Buffer.concat([Buffer.alloc(nativeInputCodec.NATIVE_INPUT_RAW_FRAGMENT_BYTES, 97), Buffer.from([27])]),
-    Buffer.from([0x9b]), Buffer.from("x\x1b"), Buffer.from("\x1bx")]) {
-    handle.write(encoder.encode(payload, { kind: "local" }));
-  }
+  for (const payload of ["a".repeat(32 * 1024) + "\x1b", "\x1b[27;5u", "x\x1b", "\x1bx"]) handle.write(payload);
+  handle.write(Buffer.from([0x9b]));
   assert.deepEqual(fixture.controls, []);
 });
 
-test("structural PTY observation is poisoned by malformed, foreign, replayed, and invalid-sequence frames without raw downgrade", () => {
-  const frame = () => nativeInputCodec.createNativeInputEncoder(observationBootstrap).encode(Buffer.from([27]), { kind: "local" });
-  const original = frame();
-  const encoder = nativeInputCodec.createNativeInputEncoder(observationBootstrap);
-  encoder.encode(Buffer.from("first"), { kind: "local" });
-  // The third case flips one MAC hex digit and keeps the printable terminator, so it
-  // stays an authentication failure rather than an accidental terminator change.
-  const cases = ["\x1b", "not-a-frame\n", original.slice(0, -2) + (original.at(-2) === "a" ? "b" : "a") + ";",
-    encoder.encode(Buffer.from([27]), { kind: "local" }),
-    ...[{ ...observationBootstrap, token: "b".repeat(64) },
-      { ...observationBootstrap, instanceId: "33333333-3333-4333-8333-333333333333" },
-      { ...observationBootstrap, generation: "44444444-4444-4444-8444-444444444444" }]
-      .map((bootstrap) => nativeInputCodec.createNativeInputEncoder(bootstrap).encode(Buffer.from([27]), { kind: "local" }))];
-  for (const invalid of cases) {
-    const fixture = structuralObservation(); const handle = fixture.spawn();
-    handle.write(invalid); handle.write(original); handle.write("\x1b");
-    assert.deepEqual(fixture.controls, [], "invalid framed input never becomes raw or a later positive");
-  }
-  const fixture = structuralObservation(); const handle = fixture.spawn();
-  handle.write(original); handle.write(original); handle.write(frame());
-  assert.equal(fixture.controls.length, 1, "a replay poisons the per-handle observer");
-});
-
 test("structural PTY observation refuses absent, malformed, and unsupported owned bootstrap even with a valid ambient identity", () => {
-  for (const bootstrap of ["", "{", "null", "{}", ...[0, 2, true, "1"].map((mode) =>
-    JSON.stringify({ ...observationBootstrap, inputOriginFraming: mode }))]) {
+  // The stale input-framing marker is now a refused bootstrap shape, so a child
+  // launched with it gets no observation at all: a stale field grants nothing.
+  for (const bootstrap of ["", "{", "null", "{}",
+    ...[1, 0, 2, true, "1"].map((mode) => JSON.stringify({ ...observationBootstrap, inputOriginFraming: mode }))]) {
     const fixture = structuralObservation(); const handle = fixture.spawn(bootstrap);
-    handle.write("\x1b"); handle.write(nativeInputCodec.createNativeInputEncoder(observationBootstrap).encode(Buffer.from([27]), { kind: "local" }));
+    handle.write("\x1b");
     assert.deepEqual(fixture.controls, []);
   }
   const fixture = structuralObservation(); const handle = fixture.spawn(null);
@@ -184,36 +164,33 @@ test("structural PTY observation refuses absent, malformed, and unsupported owne
 
 test("structural PTY observation preserves exact forwarding and error identity and never witnesses a throwing write", () => {
   const fixture = structuralObservation(); const handle = fixture.spawn();
-  const encoder = nativeInputCodec.createNativeInputEncoder(observationBootstrap);
-  const bytes = Buffer.from(encoder.encode(Buffer.from([27]), { kind: "local" })); const extra = {};
+  const bytes = "\x1b"; const extra = {};
   assert.equal(handle.write(bytes, extra), fixture.result);
   assert.equal(fixture.writes.length, 1); assert.equal(fixture.writes[0]!.receiver, handle);
   assert.equal(fixture.writes[0]!.args[0], bytes); assert.equal(fixture.writes[0]!.args[1], extra);
   const error = new Error("owned-write-failure"); fixture.state.writeError = error;
-  const failedFrame = encoder.encode(Buffer.from([27]), { kind: "local" });
-  assert.throws(() => handle.write(failedFrame), (thrown) => thrown === error);
-  handle.write(failedFrame);
+  assert.throws(() => handle.write("\x1b[27u"), (thrown) => thrown === error);
+  handle.write("\x1b[27u");
   assert.equal(fixture.controls.length, 1, "uncertain partial effects cannot create or revive observation");
   const failedObserver = structuralObservation(); const second = failedObserver.spawn();
-  const secondEncoder = nativeInputCodec.createNativeInputEncoder(observationBootstrap);
   failedObserver.state.appendError = new Error("owned-observer-failure");
-  assert.equal(second.write(secondEncoder.encode(Buffer.from([27]), { kind: "local" })), failedObserver.result);
+  assert.equal(second.write("\x1b"), failedObserver.result);
   delete failedObserver.state.appendError;
-  second.write(secondEncoder.encode(Buffer.from([27]), { kind: "local" }));
+  second.write("\x1b");
   assert.deepEqual(failedObserver.controls, [], "observation failure is sticky but never changes IO forwarding");
 });
 
-test("structural PTY observation isolates actual handle identity and keeps every origin visible to negative guards", () => {
+test("structural PTY observation isolates actual handle identity across the owned spawns", () => {
   const fixture = structuralObservation(); const first = fixture.spawn(); const second = fixture.spawn(JSON.stringify(observationBootstrap), "/owned/other");
-  const encoder = nativeInputCodec.createNativeInputEncoder(observationBootstrap);
-  first.write(encoder.encode(Buffer.from([27]), { kind: "none" }));
-  first.write(encoder.encode(Buffer.from([27]), { kind: "viewer", token: "owned-viewer" }, { sessionId: "owned-session", epoch: 1 }));
-  second.write(nativeInputCodec.createNativeInputEncoder(observationBootstrap).encode(Buffer.from([27]), { kind: "local" }));
-  assert.deepEqual(fixture.controls.map((record) => [record.pid, record.cwd, record.origin]),
-    [[first.pid, "/owned/workspace", "none"], [first.pid, "/owned/workspace", "viewer"], [second.pid, "/owned/other", "local"]]);
+  first.write("\x1b");
+  first.write("\x1b[27u");
+  second.write("\x1b");
+  assert.deepEqual(fixture.controls.map((record) => [record.pid, record.cwd, record.encoding]),
+    [[first.pid, "/owned/workspace", "legacy"], [first.pid, "/owned/workspace", "csi-u"],
+      [second.pid, "/owned/other", "legacy"]]);
   const metadata = JSON.stringify(fixture.controls);
-  assert.equal(metadata.includes(observationBootstrap.token), false);
-  assert.equal(metadata.includes("owned-viewer"), false, "scope tokens and payloads are never journaled");
+  assert.equal(metadata.includes(observationBootstrap.token), false,
+    "the registration secret never enters the observation journal");
 });
 
 async function settingsSmoke(driver: MainPtyDriver, session: OwnedSession, workspaceEditValue: string, editorMarker: string): Promise<void> {

@@ -48,15 +48,15 @@ import {
   remoteViewport,
 } from "./helpers/session-host-main-remote";
 
-test("production Main wires native IO by default and only the explicit-false legacy seam keeps it inert", async (t) => {
+test("production Main wires native IO by default and only the explicit-false bridge seam keeps it inert", async (t) => {
   const hosts = [
     remotePeerHost({ id: "lab-a", label: "Lab Alpha", hostRunId: "run-a", rows: [remoteRosterRow({ id: "row-a" })] }),
   ];
   // Absent dependency: the production default, with no injected opt-in at all.
   const defaulted = await remoteContentMainHarness(t, hosts);
   try {
-    assert.equal(harnessManager(defaulted.harness).options.nativeInputOriginFraming, true,
-      "children created by the production default use strict authenticated framing");
+    assert.equal(Object.hasOwn(harnessManager(defaulted.harness).options, "nativeInputOriginFraming"), false,
+      "the production default gives owned children no input-framing option at all");
     assert.equal(typeof defaulted.peer.options?.nativeIo?.authorizeInput, "function",
       "the default supplies the coordinator's dynamic written-source proof");
     assert.equal(typeof defaulted.peer.options?.nativeIo?.onCopy, "function",
@@ -65,21 +65,22 @@ test("production Main wires native IO by default and only the explicit-false leg
     assert.equal(await closeWithSignal(defaulted.harness), 0);
   }
 
-  const explicitOn = await remoteContentMainHarness(t, hosts, { nativeInputOriginFraming: true });
+  const explicitOn = await remoteContentMainHarness(t, hosts, { nativeIoBridge: true });
   try {
-    assert.equal(harnessManager(explicitOn.harness).options.nativeInputOriginFraming, true);
+    assert.equal(Object.hasOwn(harnessManager(explicitOn.harness).options, "nativeInputOriginFraming"), false,
+      "the bridge is a remote-path switch and never re-arms child framing");
     assert.equal(typeof explicitOn.peer.options?.nativeIo?.authorizeInput, "function");
   } finally {
     assert.equal(await closeWithSignal(explicitOn.harness), 0);
   }
 
-  // The dependency-only legacy test seam: explicit false keeps the old shape.
-  const legacy = await remoteContentMainHarness(t, hosts, { nativeInputOriginFraming: false });
+  // The dependency-only bridge seam: explicit false keeps the display-only shape.
+  const legacy = await remoteContentMainHarness(t, hosts, { nativeIoBridge: false });
   try {
     assert.equal(legacy.peer.options?.nativeIo, undefined,
       "the explicit-false seam gives the coordinator no native input/copy callbacks");
-    assert.equal(harnessManager(legacy.harness).options.nativeInputOriginFraming, undefined,
-      "the explicit-false seam keeps the legacy manager call shape");
+    assert.equal(Object.hasOwn(harnessManager(legacy.harness).options, "nativeInputOriginFraming"), false,
+      "the explicit-false seam changes no child-input option either");
   } finally {
     assert.equal(await closeWithSignal(legacy.harness), 0);
   }
@@ -131,7 +132,8 @@ test("viewer Remote input/copy Off refuses this viewer's input and copies while 
     assert.equal(harness.terminal.writes.slice(terminalWrites).some((write) => write.includes("]52;")), false);
 
     // The owner-side bridge and the coordinator capability are immutable.
-    assert.equal(manager.options.nativeInputOriginFraming, true, "owner framing is never toggled by the viewer");
+    assert.equal(Object.hasOwn(manager.options, "nativeInputOriginFraming"), false,
+      "owned child input is never a framing option, and the viewer never toggles it");
     assert.equal(typeof peer.options?.nativeIo?.authorizeInput, "function");
     assert.equal(peer.commands.some((command) => command.type === "peer-disconnect"), false);
     assert.equal(peer.closeCalls, 0, "the coordinator is never restarted to apply the preference");
@@ -1082,10 +1084,10 @@ test("remote-enabled Main captures the displayed owner's own mouse reporting mod
   }
 });
 
-test("the explicit-false legacy seam keeps the host's press-only capture for published mouse modes", async (t) => {
+test("the explicit-false bridge seam keeps the host's press-only capture for published mouse modes", async (t) => {
   const { harness, content, dispatch } = await remoteContentMainHarness(t, [
     remotePeerHost({ id: "lab-a", label: "Lab Alpha", hostRunId: "run-a", rows: [remoteRosterRow({ id: "row-a" })] }),
-  ], { nativeInputOriginFraming: false });
+  ], { nativeIoBridge: false });
   try {
     dispatch({ type: "select-remote", hostId: "lab-a", hostRunId: "run-a", rowId: "row-a" });
     await nextTurn();
@@ -1401,10 +1403,10 @@ test("the remote focus-only click needs the current written, unshifted content c
   }
 });
 
-test("a status-only remote pane is no focus target, and the legacy display-only seam focuses without forwarding", async (t) => {
+test("a status-only remote pane is no focus target, and the display-only bridge seam focuses without forwarding", async (t) => {
   const { harness, content, dispatch } = await remoteContentMainHarness(t, [
     remotePeerHost({ id: "lab-a", label: "Lab Alpha", hostRunId: "run-a", rows: [remoteRosterRow({ id: "row-a" })] }),
-  ], { nativeInputOriginFraming: false });
+  ], { nativeIoBridge: false });
   try {
     dispatch({ type: "select-remote", hostId: "lab-a", hostRunId: "run-a", rowId: "row-a" });
     await nextTurn();

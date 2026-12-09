@@ -1068,7 +1068,7 @@ form opens**. Choosing a native provider changes nothing else about the form —
 A native row is deliberately a plain provider child rather than a Pi child:
 
 - It gets no Pi status registration, no Pi bootstrap/preload/startup-payload/title
-  environment, no input framing, and no Pi clipboard receiver, so no Pi
+  environment, and no Pi conversation, so no Pi
   reporter is involved anywhere on the row, and the owned PTY's own exit is what
   settles that interactive child — on a row with no owned backend of its own that exit
   is the whole settlement witness, while a hosted Codex row additionally stays
@@ -1138,11 +1138,12 @@ A native row is deliberately a plain provider child rather than a Pi child:
   packets, and whole pastes to the row's PTY raw under the negotiated
   `native-input-cli-v1` capability, exactly as its own Main types them (see
   [Native input and copy](#native-input-and-copy)). That is terminal-process
-  control only. Text can also be copied **out** of a hosted row, but that is its own
-  closed mechanism, not the Pi clipboard route: the owner captures one standard
+  control only. Text can also be copied **out** of a hosted row through the same
+  host-side OSC 52 capture and last-input attribution a Pi row uses: the owner
+  captures one standard
   OSC 52 text request inside that row's PTY and hands it to the one recipient its own
   last accepted input established — its own displayed Main, or that one viewer under
-  the optional `native-copy-cli-v1` capability — or drops it (the
+  the separate optional `native-copy-cli-v1` wire family — or drops it (the
   **Hosted provider text copy** part of
   [Native input and copy](#native-input-and-copy)).
 - Each new session selects its native kind again: the chosen kind's executable,
@@ -1808,15 +1809,13 @@ saved conversations (see
 `SessionSpawn` reaches another owner only when it names that exact paired
 `host` (see [Starting and owning sessions](#starting-and-owning-sessions)), and
 human handoff is not implemented. The owner-routed Close
-controls are described below. Authenticated local and SSH clipboard copying,
-ordinary standalone Pi, and local host input are unchanged: nothing is broadcast,
-a remote copy reaches only its initiating viewer, raw PTY OSC 52 stays denied on
-every surface that did not explicitly opt into the hosted provider copy sink, and
-no last-input-origin routing applies to a Pi conversation copy — that routing
-exists only for a captured hosted provider copy, and only inside the one row it
-came from (see the **Hosted provider text copy** part of
-[Native input and copy](#native-input-and-copy)). Native Pi
-clipboard-producer coverage keeps the limits the
+controls are described below. Standalone Pi is unchanged. Each
+hosted row's own surface captures OSC 52 without passing it through to the outer
+terminal. At capture, the host attributes the copy to the last accepted input on
+that exact row — the owner or one viewer — and a viewer-routed copy reaches only
+that viewer if it remains eligible, with no broadcast and no owner fallback (see
+[Native input and copy](#native-input-and-copy)). The limits
+local and SSH copying keep are the ones the
 [clipboard section](#clipboard-copying-over-ssh) describes.
 
 ### Owner Close transport foundation
@@ -3025,73 +3024,74 @@ The sidebar previously discarded that request while still displaying Pi's
 ordinary **Copied!** flash; a successful clipboard helper on the remote machine
 did not mean the connecting client's clipboard changed.
 
-The host now transports verified native copy requests separately from
-reconstructed screen text. Pi remains the only selection and clipboard producer:
-native Main, visible question/notice selections, copy-on-select, the configured
-application copy shortcut, and the original local clipboard helper remain
-native. Nothing patches Pi, changes its settings, or adds a second selection
-engine. Raw PTY OSC 52 remains denied on every surface that did not explicitly opt
-into the hosted provider text-copy sink; that separate, closed capture for hosted
-Claude and Codex rows is described under **Hosted provider text copy** in the next
-section, and it changes nothing here. The owned child observes the native
-producer's runtime/call-stack provenance through Node's stdio boundary, then
-authenticates a bounded request with its existing per-child capability. The host
-checks the current session epoch and live, actually displayed Main input owner
-before generating its own outer-terminal OSC 52 command. Stale, hidden, covered,
-sibling, or shutting-down owners cannot write the client clipboard. Ordinary
-local helper-only copying is unchanged.
+The host captures that request on the row that emitted it. Pi's Main and visible
+question/notice selections, copy-on-select, configured copy shortcut, and
+clipboard helper remain native. Nothing patches Pi, changes its settings, or
+adds a second selection engine. Every hosted Pi child is started
+with Pi's own static `PI_CLIPBOARD_OSC52=1` capture setting, so Pi emits its
+standard OSC 52 request, and that row's own terminal surface captures it through
+the same closed OSC 52 parser used for hosted Claude and Codex rows — described
+once, for every hosted row, under **Hosted provider text copy** in the next
+section, which states the parse rules, payload bounds, and refusals. Raw OSC 52
+from any row is never passed through to the outer terminal, and every surface
+that did not opt into that per-row capture keeps raw OSC 52 denied.
 
-The adapter requires stable **Pi 1.3.0 or newer** for native copy and
-external-editor handoff. A separately resolved Pi TUI package must meet the
-same floor to supply a selection-copy frame. Package identity and the actual
-producer and origin checks still apply; unavailable or changed provenance fails
-closed rather than admitting arbitrary output. Hosted copy was exercised on
-Pi **1.6.1**; a newer release is eligible, not presumed compatible or verified.
-This is not a sandbox against trusted executable extensions running with the
-user's operating-system authority. Clipboard payloads are transient authenticated
-transport, not encrypted storage or a sync service.
+What the host trusts is the owned PTY, not a proven producer: a request that
+appeared inside the PTY this host owns and opened for that child is accepted
+alike whether Pi's own selection path, a tool it ran, or a program it started
+wrote it. The recipient is decided host-side from the last input surface on that
+exact row — the owner's own local Main input, or one paired viewer's admitted
+input. An owner-routed copy additionally requires the current row, a live child,
+and the live, actually displayed Main input owner, so a stale, hidden, covered,
+sibling, or shutting-down owner cannot write the client clipboard. A
+viewer-routed copy goes only to that viewer's own copy sink, never to another
+viewer and never to the owner. A row nobody has typed into copies nowhere.
+Ordinary local helper-only copying is unchanged. This is not a sandbox against
+trusted executable extensions running with the user's operating-system
+authority. Clipboard payloads are transient transport, not encrypted storage or
+a sync service.
 
 Copy feedback stays native: Pi's own **Copied!** flash is the only per-copy
 status, and the host adds no header notice, dialog, or setting for a copy.
 Ordinary safety refusals (stale, sibling, hidden, unfocused, covered, form,
-changed-geometry, or shutting-down owners) stay quiet. Only actual routing
-failures for the current, displayed Main owner are recorded, through the
+changed-geometry, or shutting-down owners, and a row with no prior input) stay
+quiet. Only an actual routing failure for the current, displayed Main owner is
+recorded, through the
 existing [terminal diagnostics](#terminal-parser-diagnostics) warning and
-private log: an authenticated unsupported-runtime or unavailable-provenance
-report, or a failed write of the host's OSC 52 request to the outer terminal.
-Those records carry only the `host-clipboard` category and a fixed message
-identifier (`clipboard-unsupported-runtime`, `clipboard-provenance-unavailable`,
-or `clipboard-terminal-write-failed`), with no stack or invented cause. No
-clipboard text or encoding, source stack, exception message, environment value,
-or path is recorded, and malformed, raw, or unauthenticated controls never
+private log: a failed write of the host's OSC 52 request to the outer terminal.
+That record carries only the `host-clipboard` category and the fixed message
+identifier `clipboard-terminal-write-failed`, with no stack or invented cause.
+No clipboard text or encoding, source stack, exception message, environment
+value, or path is recorded, and malformed, raw, or over-bound controls never
 produce a record.
 
 A successful copy records nothing. It means only that bytes were submitted, not
 that Ghostty or another terminal acknowledged an OS clipboard write; only a
 paste on the client verifies delivery. Existing terminal permissions,
-multiplexers, and size limits still apply (the bridge accepts at most 100,000
-encoded OSC 52 characters, matching the native producer on Pi 1.6.1). No
+multiplexers, and size limits still apply (the capture accepts at most 100,000
+encoded OSC 52 characters, the bound stated under **Hosted provider text
+copy**). No
 terminal/SSH configuration or multiplexer passthrough is forced. A terminal or
 multiplexer that disables/does not implement clipboard writes may discard the
 request. There is no clipboard read, paste, synchronization, image transfer, or
-remote-host backend here. The local routing follows the actually displayed
-owner: while a remote viewport is displayed, this host has no displayed local
-owner to copy for, and nothing is broadcast to a child or a peer. Through the
-native I/O bridge described next, a completed remote copy is delivered only to
-its initiating viewer, and only while that viewer's Remote input/copy setting is
-on.
+remote-host backend here, and this copy path adds no Pi version requirement
+beyond the launcher and session-SDK floors. The local routing follows the
+actually displayed owner: while a remote viewport is displayed, this host has
+no displayed local owner to copy for. A viewer-routed copy goes only to the
+viewer whose accepted input was last on that row when the host captured the
+copy, and only if that viewer remains eligible and its Remote input/copy setting
+is on.
 
 #### Native input and copy
 
 The content lane carries native keyboard, canonical mouse, whole text paste, and
 text-copy results between one remote viewer and the exact native child that
-viewer displays. In normal production Main this bridge is **on by default**:
-every child the host creates uses the strict authenticated input-origin framing
-described below, and Main always supplies its native I/O callbacks to the one
-coordinator. That bridge support is fixed for the host's lifetime. Only the
-dependency-only `MainDependencies.nativeInputOriginFraming === false` legacy
-test seam keeps the old display-only call shape; there is no CLI, environment,
-or configuration flag, and no standalone or live-child retrofit.
+viewer displays. In normal production Main this bridge is **on by default**: the
+host writes raw bytes to the PTY of every child it owns — the owner's own
+keystrokes, its own terminal-protocol replies, and admitted paired-viewer input
+alike — and Main always supplies its native I/O callbacks to the one coordinator.
+That bridge support is fixed for the host's lifetime. There is no CLI,
+environment, or configuration flag, and no standalone or live-child retrofit.
 
 Two separate, remembered **Network** menu settings sit on top of that bridge:
 
@@ -3102,7 +3102,7 @@ Two separate, remembered **Network** menu settings sit on top of that bridge:
   completed copy is not written to this terminal's clipboard while it is off. It
   does not disconnect, revoke, reconnect, change Hosting or Auto, stop children,
   cancel owner work that was already accepted, re-negotiate the content lane, or
-  touch owner framing, the owner's own local input and copying, other viewers,
+  touch the owner's own local input and copying, other viewers,
   or the sidebar's New, Close, and Saved host actions. Every protected write and
   every completed copy re-reads the current setting. An actual change starts a
   new setting generation, so an input admitted before it cannot complete, and
@@ -3135,23 +3135,12 @@ rows the owner hosts as a native CLI child (see **Hosted provider input**
 below). The owner
 side binds one viewer to one existing content subscription and states a
 host-written source; the viewer side only describes and submits against that
-exact source. On the child side, the bridge requests bootstrap mode `1` and
-requires its own authenticated readiness statement before any child write. Only
-never-sent automatic terminal-query replies for an otherwise-current, live,
-non-stopping framing child awaiting that readiness are discarded without failing
-the row. They are never queued or replayed; readiness enables only future framed
-replies with non-user origin. User input stays refused until ready, and other
-reply failures retain their existing failure paths. Unknown bootstrap modes and
-requested bridge-installation failures refuse without downgrade, raw fallback,
-queued replay, or a late readiness guess. Each input frame is printable ASCII
-end to end and ends in one printable `;` rather than a control byte, so a
-terminal that rewrites control characters cannot move or erase a frame boundary.
-Only that exact versioned framing is accepted: the older line-feed-terminated
-wire and a terminal-substituted key ending are malformed framing that poisons
-the child's decoder, and a host and a child built from different framing
-versions refuse each other instead of downgrading. Local-origin and non-user
-origins keep their existing local-path fences; non-user input cannot authorize a
-copy.
+exact source. Admission is decided entirely on the owner: before one byte
+reaches a child the host re-proves its own current facts for that row, then
+writes the caller's bytes to that row's PTY unchanged. Terminal-protocol replies
+the host generates itself (device attributes, cursor-position reports, and Kitty
+keyboard queries) are ordinary host writes on the same PTY and are never
+recorded as input, so a reply cannot authorize a copy.
 
 **Input authority.** Every protected write is measured against the frame the
 writer actually committed: one uncovered, Main-focused remote viewer frame, with
@@ -3178,16 +3167,16 @@ mouse reports, and whole text pastes are the only input kinds; images and files
 are not expressible. A paste is validated whole as decoded UTF-8 at up to
 exactly 1,048,576 bytes before one PTY handoff, never truncated; bracketed-paste
 markers are added only when the child's current native mode asks for them. The
-child authenticates and assembles an entire viewer logical dispatch before one
-stdin handoff, so no native listener sees part of it. It uses a technical
-assembly bound of 1,048,588 bytes (the 1 MiB body plus its two six-byte paste
-markers). A phase or conversation-tuple change drops an assembly in progress
-immediately, even when the source later changes back. Mouse bytes, including
-high-bit bytes, are handed over exactly. There is no raw fallback and no
-downgrade of viewer input to local input. Local input and non-user
-terminal-query replies use the same authenticated child decoder. Legacy unframed
-children retain their existing paths. Atomic assembly and admission are protocol
-boundaries, not an operating-system delivery guarantee.
+owner re-checks, immediately before that handoff, that the addressed row is
+still current, its child process is live, the canonical geometry and revision
+still match, and the submission's scope token still verifies against the row's
+CURRENT Pi conversation tuple — or, while the startup phase is open, against the
+separate startup token domain. A conversation change therefore drops a pending
+submission at that check instead of delivering stale input. Mouse bytes,
+including high-bit bytes, are handed over exactly. There is no raw fallback and
+no downgrade of viewer input to local input: an admitted submission reaches that
+exact child's PTY as the same bytes the owner's own keystrokes produce. Atomic
+admission is a protocol boundary, not an operating-system delivery guarantee.
 
 **Native chat editing.** Local and remote panes preserve Pi's native editor
 keybindings: with the defaults, Ctrl+J and Shift+Enter insert a draft newline
@@ -3208,33 +3197,27 @@ editor or protocol tests do not establish which bytes a physical terminal emits
 or certify the complete pane route.
 
 **External editing.** Ctrl+G still opens Pi's configured external editor; it
-does not open a host replacement editor or change the editor setting. The
-handoff shares the stable Pi 1.3.0 floor with clipboard copy and has no
-operating-system enablement filter. An editor-specific PTY relay
-in a framing child keeps the authenticated decoder in front of that editor:
-ordinary commands, text, and supported paste reach the editor as terminal input,
-not as printable `prg-ni-v2;` records. Pi and the external editor never share an
-active input consumer. Input retained across an ownership transition is
-discarded rather than replayed into the next consumer. Saving returns Pi's
-edited draft once; quitting without saving or an editor failure preserves the
-draft under Pi's existing rules. After the owned editor exits, Pi resumes its
-normal input and terminal modes. The local or selected remote pane follows the
-native cursor's position and visibility, including when a smaller session
-viewport is padded inside a larger pane. It does not draw an editor-specific
-substitute or force a cursor the editor has hidden. The relay does not disable
-framing, create a raw-input window, or broaden remote input permissions; viewer
-input retains its existing authorization and source fences. Windows retains Pi's
-shell-based configured-editor launch through the pinned ConPTY surface; other
-platforms retain their native command/argument launch. Missing terminal
-capabilities or unverified launch provenance fail that edit closed, never by
-exposing framed input directly. Enablement tests are separate from
-physical-terminal acceptance.
+does not open a host replacement editor or change the editor setting. Pi's own
+editor runs in that row's PTY exactly as it does in standalone Pi: the host adds
+no editor relay, no enablement filter, and no Pi version requirement for the
+handoff. Ordinary commands, text, and supported paste reach the editor as
+terminal input — the same raw bytes the owner's own Main types. Pi and the
+external editor never share an active input consumer.
+Saving returns Pi's edited draft once; quitting without saving or an editor
+failure preserves the draft under Pi's existing rules. After the owned editor
+exits, Pi resumes its normal input and terminal modes. The local or selected
+remote pane follows the native cursor's position and visibility, including when
+a smaller session viewport is padded inside a larger pane. It does not draw an
+editor-specific substitute or force a cursor the editor has hidden. Windows
+retains Pi's shell-based configured-editor launch through the pinned ConPTY
+surface; other platforms retain their native command/argument launch. Nothing
+about an edit changes a viewer's existing authorization or source fences.
 
 For manual acceptance in an isolated profile with a synthetic draft, configure
 your chosen editor through Pi's existing editor setting and open a native
 session in Main. Type a recognizable draft, press Ctrl+G, make a small edit
 (including Unicode/paste supported by the terminal), and save/exit. Confirm the
-exact edited draft returns, with no unintended frame records, and ordinary Pi
+exact edited draft returns and ordinary Pi
 typing still works. Repeat with the editor's quit-without-save action and a
 deliberately failing editor command: the prior draft must remain and input must
 recover without restarting the host. Compare standalone Pi, local Main, Windows,
@@ -3255,50 +3238,62 @@ do not verify this paired setup.
 before it has a conversation, such as Pi's `Trust project folder?` selector.
 When both sides negotiated `native-input-startup-v1`, an authorized viewer can
 answer that prompt with ordinary keys. Startup authority is explicit, never
-inferred from a missing conversation tuple. The child's startup phase is armed
-only after the owned reporter has registered its mandatory public hooks. The
-child's first session update, whatever its value, closes the phase for good. On
+inferred from a missing conversation tuple. The host admits a startup
+submission only under the separate startup token domain, and only while that row
+still has no conversation tuple. On
 the owner, the registration's first accepted status, a disconnect, an exit, or a
-similar event closes it too. A startup source states phase `startup` and carries
-no native session field, not even a fake or null one, under a source token
-domain separate from conversation sources. All other fences above still apply.
-Pi's native trust decision and its persistence are unchanged: there is no
-automatic trust, no Pi patch, and no new API. Copy is unsupported during
-startup. An asynchronous copy begun during startup can neither become a local
-copy nor complete as a remote one after the phase ends.
+similar event closes the phase for good. A startup source states phase `startup`
+and carries no native session field, not even a fake or null one, under a source
+token domain separate from conversation sources. All other fences above still
+apply. Pi's native trust decision and its persistence are unchanged: there is no
+automatic trust, no Pi patch, and no new API. A startup submission names no
+conversation tuple, so it cannot complete as a viewer-routed copy: copy is
+unsupported during startup.
 
 **Hosted provider input.** A row the owner hosts as a native CLI child (`claude`
-or `codex`) has no Pi registration, no bootstrap readiness, and no per-
-registration encoder, so when both sides negotiated `native-input-cli-v1` an
-authorized viewer's keys, canonical mouse packets, and whole pastes are handed to
-that row's PTY raw, exactly as the owner's own Main types them. The source states
+or `codex`) has no Pi registration and no Pi conversation, so when both sides
+negotiated `native-input-cli-v1` an authorized viewer's keys, canonical mouse
+packets, and whole pastes are handed to that row's PTY raw, exactly as on a Pi
+row and exactly as the owner's own Main types them. The source states
 phase `native-cli` and the recorded backend, and carries no native session field
 and no registration field, under a source token domain separate from both Pi
 families. Its commitment key is private to the current process incarnation, so a
 replaced child invalidates every identical public fact rather than accepting a
 re-labelled handle; an exit, a stop, a removed row, or a retired viewer yields no
 source at all. This is terminal-process control only: it is never a claim about
-provider conversation state. A hosted provider row's own text copy is the separate
-family described under **Hosted provider text copy** below, and it is never routed
-through the Pi conversation copy route. All other fences
+provider conversation state. A hosted provider row's own text copy uses the same
+host capture and the same last-input routing as a Pi row, on the separate wire
+family described under **Hosted provider text copy** below, whose frames name
+that row's recorded backend rather than a Pi conversation. All other fences
 above still apply, including the per-viewer Remote input/copy setting. A channel
 that never negotiated the capability publishes no hosted source, and hosted input
 sent without negotiating it is a protocol violation that writes zero bytes. Older
 and unnegotiated peers keep their existing display-only behavior.
 
-**Text copy (Pi conversations).** Only the exact initiating viewer receives a
-completed copy; there is no owner outer-terminal or local clipboard fallback,
-broadcast, raw OSC 52
-relay, or highest-input-dispatch filter. An asynchronous copy caused by earlier
-input A still arrives after input B when it is still valid, because copies are
-ordered by their own emission sequence, not by input dispatch id. The full
-native producer payload is retained: up to 100,000 canonical base64 characters,
+**Text copy (Pi conversations).** A Pi row's copy reaches the host as a standard
+OSC 52 request emitted by Pi itself, captured on that row's own surface by the
+closed parser described under **Hosted provider text copy** below; the trust is
+the owned PTY, not a proven producer. The recipient is the origin of the most
+recent **actual accepted** nonempty input this host forwarded to that exact row —
+the owner's own local Main input, or one viewer's admitted input — never a
+currently selected form, a refused or rejected request, a received copy request,
+or a terminal protocol query/reply. It is frozen when the host accepts the copy,
+so input arriving afterwards never retargets a copy already in flight. Viewer A
+types, then viewer B types, then Pi copies: **B** receives it. A copy accepted
+for A before B's input arrives stays **A**, and is dropped rather than retargeted
+if A is no longer eligible; there is no sibling viewer and no owner fallback. A
+row nobody has typed into delivers nothing.
+
+Viewer-routed copies travel in copy-emission order, not input-dispatch order. A
+newer input alone does not invalidate a copy the host already captured, and copy
+ordering does not establish which input caused it. The full native producer
+payload is retained: up to 100,000 canonical base64 characters,
 representing at most 75,000 decoded text bytes. Small copies may fit inline;
 paging preserves the complete encoded string as ASCII bytes, and the pages are
 joined before the text is decoded, without reducing the producer bound to a
 single message. Copy delivery is a terminal-write submission on the viewer, not
 proof of a physical OS clipboard write. The native producer and OS clipboard
-writer are unchanged. Each Pi child tree created with the bridge receives
+writer are unchanged. Each hosted Pi child tree receives
 the static `PI_CLIPBOARD_OSC52=1` capture setting, and it inherits only inside
 that tree; standalone launches and the system environment stay unchanged, and no
 clipboard image push, read, or synchronization is added. While this viewer's
@@ -3319,9 +3314,12 @@ clipboard content back toward a child; and the payload must be canonical base64
 decoding to non-empty strict UTF-8 text inside the unchanged 100,000-character
 producer bound (at most 75,000 decoded bytes). Binary, empty, malformed, or
 over-bound payloads are refused whole and never truncated, and no control sequence is
-re-emitted. Every other surface — every Pi row included — keeps raw OSC 52 denied
-exactly as before, and Pi's per-dispatch origin, capsule authentication, and
-producer provenance are untouched. The trust here is the owned PTY, not a proven
+re-emitted. No other surface opts in, and raw OSC 52 from any row is never
+passed through to the outer terminal. This same capture and the same last-input
+routing serve a hosted Pi row too, as described under **Text copy (Pi
+conversations)** above; the two families stay separate only on the wire, where a
+Pi copy names its conversation tuple and a hosted provider copy names that row's
+recorded backend instead. The trust is the owned PTY, not a proven
 producer gesture: a copy request written by the provider's own UI, by a tool it ran,
 or by a program it started is accepted alike, and only text crosses that fence.
 
@@ -3486,7 +3484,9 @@ clipboard_proof node "$PI_CLI" --offline --no-context-files --no-skills --no-ext
    native **Copied!** flash alone is not success evidence; the host adds no per-copy
    notice, and an absent Terminal diagnostics warning is not client-paste evidence.
 4. Create a sibling in `$proof/b`; switch focus, show/hide the sidebar, and open/cancel
-   a host form. Copy only from the visible foreground owner. No old/sibling selection
+   a host form. Copy only from the visible foreground owner, and confirm the client
+   clipboard receives the copy attributed to the row you last typed into. No
+   old/sibling selection
    may overwrite the client clipboard, and ordinary typing/mouse behavior must remain.
 5. Quit normally. In **only the disposable agent's** `settings.json`, change
    `fullscreenCopyOnSelect` to `false`. Repeat standalone/hosted: releasing a
@@ -3674,7 +3674,14 @@ one that returns to the previous dimensions) redraw fully, cursor-only changes
 emit only the cursor sequence, and an unchanged frame emits nothing. Rapid
 invalidations coalesce so that only the newest composed frame is drawn at the
 next allowed redraw, and when the terminal refuses a write (backpressure) only
-the newest bounded frame is retained until drain. Changes that only update
+the newest bounded frame is retained until drain. After a just-forwarded local key,
+paste, or click, or input just submitted by this remote viewer, the next frame is
+not held behind that interval for a short bounded window, so the echo — drawn on
+the terminal that sent the input — is not delayed behind a stream of child output.
+This changes only when a retained frame is taken: in-flight, backpressure, start,
+and close safeguards are unchanged, a full-repaint invalidation does not
+itself advance an already scheduled redraw, and outside that window the ordinary minimum interval and
+coalescing apply unchanged. Changes that only update
 displayed content (parsed child output, roster and status changes, and an arriving
 remote viewport) are not composed while the writer still retains an undrawn frame:
 they are composed once, immediately before the writer takes its next frame, so
@@ -3685,9 +3692,11 @@ rows that did not change are not recomposed or reserialized. Main-focus input
 that leaves the child screen unchanged no longer reconciles host layout or prepares/submits
 a speculative frame for that unchanged screen. The child's existing output
 `onChange` path still updates the display; host UI, focus, layout, and resize
-actions remain immediate. This changes only redundant redraw work: it does not
-filter terminal output or ANSI sequences, alter wheel, keyboard, paste, or click
-forwarding, or change redraw cadence, coalescing, or backpressure. This bounds
+actions remain immediate. This changes only redundant redraw work and that
+bounded input window: it does not
+filter terminal output or ANSI sequences or alter wheel, keyboard, paste, or
+click forwarding, and apart from that window it does not change redraw cadence,
+coalescing, or backpressure. This bounds
 output volume; it does not promise a particular on-screen smoothness or physical
 paint timing. Normal and alternate child buffers, terminal query replies, and
 resize state are kept per instance and routed only to that same child. Cell

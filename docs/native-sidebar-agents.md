@@ -279,17 +279,19 @@ boundaries; [Development](development.md) owns verification commands.
   [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)
   for its file-backed initial request and title handling). The Saved picker and the
   standalone launchers keep creating Pi sessions and behave exactly as before. A
-  native row has no Pi status registration, so Pi's input framing and its
-  per-registration encoder do not apply to it. Instead, when both sides negotiated
+  native row has no Pi status registration and no Pi conversation, so the Pi
+  conversation source families do not apply to it. When both sides negotiated
   the optional `native-input-cli-v1` capability, an authorized and consented viewer's
   keys, canonical mouse packets, and whole pastes are handed to that row's PTY raw,
-  exactly as the owner's own Main types them, under a source-token domain separate
+  exactly as on a Pi row and exactly as the owner's own Main types them, under a
+  source-token domain separate
   from both Pi families and the same per-viewer Remote input/copy setting. That is
   terminal-process control only: it is never a claim about provider conversation
   state and no provider-tool behavior is claimed for a native row. Copying text
-  **out** of such a row is a separate, closed mechanism of its own —
-  [Copying text out of a hosted row](#copying-text-out-of-a-hosted-row) — not part of
-  the input lane.
+  **out** uses the same host-side OSC 52 capture and last-input routing as Pi.
+  Viewer delivery uses the separate `native-copy-cli-v1` capability on the same
+  content lane; see
+  [Copying text out of a hosted row](#copying-text-out-of-a-hosted-row).
 - A remembered native row keeps its backend and workspace across a host restart
   and is **restored automatically** when its exact conversation can be verified —
   see [Restart restoration of native rows](#restart-restoration-of-native-rows).
@@ -384,6 +386,45 @@ host owns, asked to resume exactly one conversation:
   until they settle and is removed only by your deliberate Delete. The remembered
   UUID and target, when present, are kept, so the next restart can try again;
   Delete is the only way to forget the row.
+- **Waiting for a conversation Claude still has open.** On Linux, macOS, and
+  Windows, an automatic startup restoration whose fresh trusted inventory finds
+  its exact remembered conversation still open as an interactive Claude session
+  in the same recorded workspace waits instead of failing. The fresh trusted read
+  is each platform's own — the POSIX background-job inventory, or the Windows
+  same-profile job read — and everything else about the wait is shared: one
+  notice, one cadence, one bound, one cancellation. The card keeps its own row,
+  id, position, and title and says `waiting to restore` on its status line — not
+  `error`, not `<Provider> (unavailable)`, and no claim that the old process is
+  gone — with the fixed line `Claude still reports it open` as its own row
+  directly under it, drawn collapsed or expanded. This is presentation only: the
+  row is still the same manager-owned row with the same launch owner, and nothing
+  has been started. The host re-runs its own fresh, trusted inventory read about
+  every 5 seconds, one check at a time, for at most about 45 seconds for that row.
+  A check that positively reports the conversation closed gives the row the same
+  exact `--resume <UUID>` it would otherwise have composed; a check that finds the
+  exact attachable job instead goes through the live-attachment admission above,
+  with every current route, ownership, and review check still applied — on
+  Windows that is the same protected-binding rearm and direct attach a live job
+  always gets, and a closed conversation still re-checks its exact saved slot
+  before the resume is written. Any other answer — an unavailable, unreadable, or
+  unverified inventory, a different workspace, an ambiguity, or the conversation
+  still open when the bound is reached — ends the wait with the bounded
+  unavailable row and its normal **Retry** below, and never with a resume this
+  host cannot prove. Each check re-runs that platform's whole trusted read — the
+  exact executable, environment, workspace, and session, and on POSIX the
+  executable's observed identity — rather than reusing a cached selection. The
+  bound is measured on a monotonic clock: no check is ever started past it, a
+  check still running when it is reached is ended, and a check that cannot be
+  interrupted still cannot hold the row past the bound — its late answer is not
+  acted on. And a delayed answer is admitted as
+  freshly as a first one: the exact executable is re-admitted and, on POSIX, the
+  saved route the attachment would reuse is read again, so a binding that changed
+  while the row waited is refused with nothing written. Only automatic startup
+  restoration waits: a deliberate New, a manual **Retry**, a blocked or ambiguous
+  restore, Codex, and Pi are unchanged. Other rows and the whole sidebar keep
+  responding while a row waits, and that row's eventual answer changes only its
+  own card, never your selection. Quitting the host cancels an outstanding wait
+  immediately, and an answer that arrives afterwards starts nothing.
 - **Claude Resume and Retry.** **Resume** on a stopped Claude card and
   **Retry** on an unavailable Claude card reopen only that card's saved
   conversation in its original slot; another failure keeps the slot. A genuinely
@@ -981,6 +1022,11 @@ has a census (for example, two native tasks plus one managed task is `bg tasks 3
 If either applicable count is unknown, the total is unknown. Shell counts and
 stop authority are unchanged. An unobserved field is never rendered as a zero
 or as rest, and a displayed foreground rest never grants idle-only stop authority.
+The one automatic Claude restoration that is waiting for Claude to close its
+conversation replaces that card's status line with `waiting to restore` and adds
+exactly one fixed row directly under it (`Claude still reports it open`),
+collapsed or expanded, and the card is exactly that one row taller; every other
+card keeps the rows above unchanged.
 
 **Current state versus events, and freshness.** The host's status model is
 event-driven with no periodic polling, and the shipped observer keeps that rule: the
@@ -1028,11 +1074,11 @@ cannot be finished. Missing observations are never turned into fabricated zeros.
 
 ## Copying text out of a hosted row
 
-A hosted Claude or Codex row can copy **text** out. This is its own closed
-mechanism, deliberately separate from Pi's authenticated clipboard bridge: Pi's
-selection producers, per-dispatch origin, capsule authentication, and provenance
-fences are unchanged, raw OSC 52 stays default-denied on every surface that did not
-opt into this sink, and nothing here adds clipboard **read**, paste, image or file
+A hosted Claude or Codex row can copy **text** out through the same closed
+capture a hosted Pi row uses: that row's own terminal surface parses one standard
+OSC 52 text request and no other surface opts in. Raw OSC 52 from any row is
+never passed through to the outer terminal, and nothing here adds clipboard
+**read**, paste, image or file
 transfer, synchronization, a right-click change, or any new status, notice, or
 count.
 
@@ -1047,12 +1093,12 @@ empty, malformed, or over-bound payloads are refused whole — nothing is ever
 truncated to fit, and no control sequence is re-emitted. Capture is bound to one row
 and one child-process incarnation, and the sink is installed on no other surface.
 
-**What the trust is, and what it is not.** Pi's route proves a native *producer* by
-runtime call-stack provenance, because Pi has an audited producer to pin. A provider
-CLI has no such audited producer, so the fence here is different and narrower: the
+**What the trust is, and what it is not.** The fence is the owned PTY, not a
+producer proof: the
 request is accepted because it appeared inside a PTY this host owns and opened for
 that provider — which means a copy request written by the provider's own UI, by a
-tool it ran, or by a program it started is accepted alike. Only text crosses that
+tool it ran, or by a program it started is accepted alike. A hosted Pi row is
+trusted the same way. Only text crosses that
 fence: no query, no binary, no clipboard direction back toward the child.
 
 **Who receives it.** The recipient is the origin of the most recent **actual
@@ -1074,7 +1120,8 @@ owner-local route whose own live-row, focus, actual-coverage, and geometry proof
 refuses. There is no fallback to the other peer, no broadcast, no automatic retry,
 no queue, and no global clipboard monitor — and a row nobody has ever typed into
 copies nowhere at all. On the owner's own machine the host writes its outer-terminal
-OSC 52 request only under the same display guards the Pi copy route already uses; a
+OSC 52 request only under the same live-row and actual-display guards every
+hosted row's owner route uses; a
 hosted provider child has no Pi conversation, so no conversation tuple is compared
 and none is invented: the copy names that row's recorded backend and nothing else.
 

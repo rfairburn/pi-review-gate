@@ -339,6 +339,17 @@ export interface SidebarItem {
    * byte.
    */
   readonly retryNativeRestore?: true;
+  /**
+   * #953: present (only ever `true`) exactly when Main is holding this row as
+   * the ONE automatic Claude restoration that is waiting for Claude to close the
+   * exact conversation it still reports open. It is a PRESENTATION fact only:
+   * the row stays the same managed row with the same launch owner, it is never
+   * `unavailable`, never an error, and never a claim that the old process is
+   * gone or that this host owns or runs anything. Main is the sole authority;
+   * the sidebar never infers waiting from a label, an activity phrase, or a
+   * lifecycle, and a value other than `true` is dropped.
+   */
+  readonly restoreWaiting?: true;
   /** true/false when observed; null means unknown (never rendered as false). */
   readonly busy: boolean | null;
   readonly pendingInput: boolean | null;
@@ -3043,6 +3054,33 @@ const CARD_COLLAPSED_ROWS = 3;
 const CARD_EXPANDED_ROWS = 5;
 const ACTIVITY_LINES_MAX = CARD_EXPANDED_ROWS - CARD_COLLAPSED_ROWS;
 /**
+ * #953: the two fixed lines of a row Main is waiting to restore. The status
+ * line replaces the lifecycle word, and the fixed explanation is its OWN row
+ * directly under it — both collapsed and expanded, because the reason must
+ * survive a collapsed card. They are complete at the production card widths
+ * (35 columns, and 34 with the scrollbar lane) and never carry a conversation
+ * id, a path, a pid, or any provider text.
+ */
+const CLAUDE_RESTORE_WAITING_STATUS = "waiting to restore";
+const CLAUDE_RESTORE_WAITING_DETAIL = "  Claude still reports it open";
+
+/**
+ * #953: the ONE eligibility rule for the waiting presentation, applied to every
+ * renderer and to the height count so they cannot drift. Main is the authority
+ * that a row is its own automatic Claude restoration that is waiting; the
+ * sidebar fails closed around that flag — a flag on a Pi or Codex row, on a row
+ * this host reports as holding a live process, or on a row that already settled
+ * keeps its existing card exactly, so a mis-set flag can never hide a real
+ * process or dress up another provider's row.
+ */
+function offersClaudeRestoreWait(item: SessionStatusFacts): boolean {
+  return item.restoreWaiting === true
+    && item.backend === "claude"
+    && item.hasLiveProcess !== true
+    && item.lifecycle === "starting";
+}
+
+/**
  * #912: the dedicated Retry affordance row drawn on a flagged exact Claude
  * restore. `Retry` leads so truncation in a narrow pane can never hide the offer.
  */
@@ -3506,6 +3544,16 @@ interface SessionStatusFacts {
    */
   readonly statusSupport?: NativeStatusSupportMap;
   readonly exitCode?: number;
+  /**
+   * #953: the same presentation-only waiting fact a local row carries. Absence
+   * is every other card — every Pi row, every remote card, and the Network
+   * activity summary — and keeps the existing status classification unchanged.
+   */
+  readonly restoreWaiting?: true;
+  /** The row's own backend, for the waiting rule's fail-closed guard. */
+  readonly backend?: SessionBackend;
+  /** True only while the host still owns the instance's native process handle. */
+  readonly hasLiveProcess?: boolean;
 }
 
 /**
@@ -3608,6 +3656,13 @@ function foregroundAtRest(item: SessionStatusFacts): boolean {
  */
 function cardStatusSegments(item: SessionStatusFacts): CardStatusSegment[] {
   const parts: CardStatusSegment[] = [];
+  // #953: a row Main is waiting to restore says exactly that, and nothing else.
+  // It is not an error and not a lifecycle: the agent/input classification below
+  // describes a session this host does not have yet, so no part of it is drawn
+  // for a waiting row. Every other row reaches the unchanged classification.
+  if (offersClaudeRestoreWait(item)) {
+    return [{ label: "", value: CLAUDE_RESTORE_WAITING_STATUS, role: "statusWaiting" }];
+  }
   const inputUnreportable = isNativeCategoryUnsupported(item.statusSupport, "input");
   switch (item.lifecycle) {
     case "starting":
@@ -3949,6 +4004,7 @@ function copyItem(item: SidebarItem): SidebarItem {
     ...(item.unavailable === true ? { unavailable: true } : {}),
     ...(isSessionBackend(item.backend) ? { backend: item.backend } : {}),
     ...(item.retryNativeRestore === true ? { retryNativeRestore: true } : {}),
+    ...(item.restoreWaiting === true ? { restoreWaiting: true } : {}),
     busy: item.busy,
     pendingInput: item.pendingInput,
     inputSurface: item.inputSurface,
@@ -9422,8 +9478,12 @@ export class SidebarController {
     const retryRows = offersNativeRowRetry(entry.item)
       ? (this.collapsedItemIds.has(entry.item.id) && rowFailureReason(entry.item) !== undefined ? 2 : 1)
       : 0;
+    // #953: a row Main is waiting to restore draws its one fixed explanation row,
+    // collapsed or expanded. Exactly what the renderer emits, so the hit map and
+    // the height fence stay in step.
+    const waitingRows = offersClaudeRestoreWait(entry.item) ? 1 : 0;
     return (this.collapsedItemIds.has(entry.item.id) ? CARD_COLLAPSED_ROWS : CARD_EXPANDED_ROWS)
-      + callback + retryRows;
+      + callback + retryRows + waitingRows;
   }
 
   /**
@@ -18027,8 +18087,13 @@ export class SidebarController {
       const lines = [
         wrapRow(cardTitle(item), cols, titleSgr),
         wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(item)}`, cols),
-        wrapRow(this.cardBackgroundLine(item, cols), cols),
       ];
+      // #953: the waiting row's fixed explanation is its own row, directly under
+      // the status line and drawn collapsed or expanded, so the reason is never
+      // hidden by a collapsed card. It is one fixed line of item state: a
+      // pending request, a notice, or a focus change never changes it.
+      if (offersClaudeRestoreWait(item)) lines.push(wrapRow(CLAUDE_RESTORE_WAITING_DETAIL, cols));
+      lines.push(wrapRow(this.cardBackgroundLine(item, cols), cols));
       const callback = this.cardCallbackLine(item.callbackDelivery, cols);
       if (callback !== undefined) lines.push(callback);
       if (!this.collapsedItemIds.has(item.id)) {

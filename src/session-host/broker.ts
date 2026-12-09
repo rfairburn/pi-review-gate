@@ -207,7 +207,6 @@ import os from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
   ACTIVITY_CENSUS_CAPABILITY,
-  INPUT_ORIGIN_FRAMING_MODE,
   SESSION_SPAWN_ROUTING_MODE,
   SESSION_HOSTS_DISCOVERY_MODE,
   SESSION_SPAWN_CREATE_WORKSPACE_MODE,
@@ -390,21 +389,13 @@ export function hasSessionSpawnCreateWorkspaceHandlers(handlers: StatusBrokerSta
 
 /**
  * Closed per-registration options accepted by {@link StatusBroker.register}.
- * An unknown key or a non-boolean mode request is refused outright; the broker
- * never guesses at a half-understood option shape.
+ * No option is accepted any more: the former `inputOriginFraming` request left
+ * with the child-side input framing (issue #933). An object carrying ANY own
+ * key — that stale field included — is refused outright before the broker
+ * creates any state, so an old caller can neither half-register a row nor
+ * silently request a mode that no longer exists.
  */
-export interface StatusRegistrationOptions {
-  /**
-   * Request the closed child-side input-framing mode (protocol mode version 1)
-   * in this registration's one-shot bootstrap, recorded before the child is
-   * spawned and never mutated afterwards. Absent/false keeps the legacy
-   * bootstrap byte-for-byte. Recording the request grants nothing: the broker
-   * opens no transport, observes no readiness, and trusts no input. The child
-   * still has to install its decoder and signal readiness on this exact
-   * registration before any host may frame a byte.
-   */
-  readonly inputOriginFraming?: boolean;
-}
+export type StatusRegistrationOptions = Record<string, never>;
 
 /** One per-instance registration issued before the native PTY is spawned. */
 export interface StatusRegistration {
@@ -1110,24 +1101,30 @@ interface ConnectionState {
 }
 
 /**
- * Strict parse of {@link StatusRegistrationOptions}. Absence and an explicit
- * false both mean the legacy bootstrap; anything but a closed boolean request
- * fails closed before the broker creates any state.
+ * Strict parse of {@link StatusRegistrationOptions}. Absence (or an explicitly
+ * empty object) means the ordinary bootstrap; an object carrying ANY own key —
+ * enumerable or not, string or symbol — and the removed `inputOriginFraming`
+ * request by PRESENCE (own, non-enumerable, or inherited) fail closed before the
+ * broker creates any state, so a stale caller never half-registers a row or
+ * silently asks for a mode that no longer exists.
+ *
+ * Exported because a host-side registrar adapter in front of the broker must
+ * apply the SAME closed rule at its own boundary rather than letting a stale
+ * option object evaporate before the broker ever sees it.
  */
-function parseRegistrationOptions(options: StatusRegistrationOptions | undefined): boolean {
-  if (options === undefined) return false;
+export function assertStatusRegistrationOptions(options: StatusRegistrationOptions | undefined): void {
+  if (options === undefined) return;
   if (typeof options !== "object" || options === null || Array.isArray(options)) {
     throw new Error("pi-review-gate: the session-host registration options must be a plain object or absent");
   }
-  const keys = Object.keys(options);
-  if (keys.length > 1 || (keys.length === 1 && keys[0] !== "inputOriginFraming")) {
-    throw new Error("pi-review-gate: the session-host registration options accept only inputOriginFraming");
+  // The old broker read this marker through normal property lookup, so a hidden
+  // (non-enumerable) or inherited marker was stale just as surely as an ordinary
+  // own one: reject it by PRESENCE. The empty-object census then has to see every
+  // own key, enumerable or not and symbols included, so no hidden option slips
+  // into a bootstrap that never advertised it.
+  if ("inputOriginFraming" in options || Reflect.ownKeys(options).length > 0) {
+    throw new Error("pi-review-gate: the session-host registration options accept no options");
   }
-  const requested: unknown = (options as { readonly inputOriginFraming?: unknown }).inputOriginFraming;
-  if (requested !== undefined && typeof requested !== "boolean") {
-    throw new Error("pi-review-gate: the session-host inputOriginFraming registration option must be a boolean");
-  }
-  return requested === true;
 }
 
 /** Verifies two strings are equal without content-dependent timing. */
@@ -1571,9 +1568,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     if (typeof handlers?.onStatus !== "function" || typeof handlers?.onDisconnect !== "function") {
       throw new Error("pi-review-gate: the session-host registration requires onStatus and onDisconnect callbacks");
     }
-    // Refuse a malformed mode request before any token, namespace, or map entry
+    // Refuse a malformed option object before any token, namespace, or map entry
     // exists: an unknown option shape never half-registers a row.
-    const inputOriginFraming = parseRegistrationOptions(options);
+    assertStatusRegistrationOptions(options);
     // Reuse the shared bootstrap validator to enforce the admitted instance-id
     // (and bootstrap) shape; the fixture token/generation exist only for that
     // shape check and never authenticate anything.
@@ -1651,10 +1648,6 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       instanceId,
       generation: this.generation,
       payloadDir: payloadNamespace.path,
-      // The closed mode marker lives only here: it is composed into the actual
-      // one-shot bootstrap before any child exists, and nothing mutates this
-      // object (or its token/secret fields) after validation.
-      ...(inputOriginFraming ? { inputOriginFraming: INPUT_ORIGIN_FRAMING_MODE } : {}),
       // Routed-spawn support is advertised only from an actually installed
       // routed handler; a host that forwards only the legacy handler (or none)
       // keeps the legacy bootstrap, and its reporter refuses selectors locally.

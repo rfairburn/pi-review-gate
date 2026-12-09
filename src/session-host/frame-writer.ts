@@ -12,6 +12,8 @@ const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 const DEFAULT_REDRAW_INTERVAL_MS = 16;
 const MAX_REDRAW_INTERVAL_MS = 1000;
+/** Upper bound on one caller-supplied expedite window. */
+const MAX_EXPEDITE_WINDOW_MS = 1000;
 const DEFAULT_CLEANUP_TIMEOUT_MS = 250;
 const MAX_CLEANUP_TIMEOUT_MS = 5000;
 const MAX_SGR_BYTES = 256;
@@ -126,6 +128,21 @@ export interface SessionHostFrameWriter {
 	 * pending frame is drawn as it is.
 	 */
 	requestFrameRefresh(refresh: () => void): void;
+	/**
+	 * Prefer the next redraw immediately rather than waiting out the remaining
+	 * minimum redraw interval, for `windowMs` milliseconds from now. Values are
+	 * clamped to `MAX_EXPEDITE_WINDOW_MS`; `0` closes an open window at once, and
+	 * only non-finite or negative values are ignored. The request is a no-op while
+	 * closing, closed, or failed. It is meant for input the user just submitted,
+	 * whose echo should not wait for the next pacing slot, and it also serves a
+	 * `requestFrameRefresh` the caller registered earlier, which would otherwise
+	 * wait for the slot armed before the window opened. It changes only *when* a
+	 * retained frame is taken, never what is written: no frame is drawn while one
+	 * is in flight, while the sink is blocked awaiting `drain`, before `start()`,
+	 * or after closing, and the newest pending frame still replaces older ones.
+	 * Outside the window the redraw interval is honored exactly as before.
+	 */
+	expedite(windowMs: number): void;
 	close(): Promise<boolean>;
 }
 
@@ -256,6 +273,8 @@ export function createSessionHostFrameWriter(
 	let nextGraphicsPlacementId = 1;
 	let redrawTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastFrameAt: number | undefined;
+	/** Until when a redraw may skip the remaining interval wait (`expedite()`); 0 = none. */
+	let expediteUntil = 0;
 	let closePromise: Promise<boolean> | undefined;
 	let finishClose: ((flushed: boolean) => void) | undefined;
 	let cleanupAttempted = false;
@@ -421,6 +440,11 @@ export function createSessionHostFrameWriter(
 		const refresh = frameRefresh;
 		if (refresh !== undefined) {
 			frameRefresh = undefined;
+			// The one-turn hold is armed before the callback runs, so a submission the
+			// refresh makes synchronously cannot reenter this pump and draw before the
+			// microtask it queued. The deferred pump is still enqueued afterwards, so
+			// that queued work runs first and this slot takes the newest frame.
+			refreshPumpQueued = true;
 			try {
 				refresh();
 			} catch {
@@ -428,8 +452,7 @@ export function createSessionHostFrameWriter(
 			}
 			// Work the refresh queued as a microtask (a composition and its
 			// submit) runs before this deferred pump, which then takes the newest
-			// pending frame in this same slot. The pump is held for that one turn.
-			refreshPumpQueued = true;
+			// pending frame in this same slot.
 			queueMicrotask(() => {
 				refreshPumpQueued = false;
 				pump();
@@ -579,11 +602,26 @@ export function createSessionHostFrameWriter(
 		settleWritten();
 	}
 
-	function schedulePump(): void {
+	/**
+	 * `expeditable` is false only for invalidate(): a forced repaint must keep the
+	 * armed pacing slot so the caller's replacement submission, not the stale
+	 * retained frame, is the one drawn in full. Only a submission or an explicit
+	 * refresh may take an expedited slot.
+	 */
+	function schedulePump(expeditable = true): void {
 		if (refreshPumpQueued) return; // the deferred pump takes the newest pending frame itself
 		if (!started || closing || closed || failed || blocked || frameInFlight
-			|| pending === undefined || redrawTimer !== undefined) return;
-		if (redrawIntervalMs === 0 || lastFrameAt === undefined) {
+			|| pending === undefined) return;
+		const expedited = expeditable && Date.now() < expediteUntil;
+		if (redrawTimer !== undefined) {
+			// Inside an expedite window the armed interval wait is replaced by an
+			// immediate draw of the newest pending frame; outside it stays armed.
+			if (!expedited) return;
+			clearRedrawTimer();
+			pump();
+			return;
+		}
+		if (expedited || redrawIntervalMs === 0 || lastFrameAt === undefined) {
 			pump();
 			return;
 		}
@@ -774,7 +812,7 @@ export function createSessionHostFrameWriter(
 			// blocked sink repaints fully when its queued write drains.
 			baseline = undefined;
 			forceGraphicsRepaint = true;
-			schedulePump();
+			schedulePump(false);
 		},
 
 		hasPendingFrame(): boolean {
@@ -785,6 +823,21 @@ export function createSessionHostFrameWriter(
 		requestFrameRefresh(refresh: () => void): void {
 			if (closing || closed || failed || typeof refresh !== "function") return;
 			frameRefresh = refresh;
+			// Inside an expedite window the deferred composition this request covers
+			// must not wait for the next pacing slot either.
+			if (Date.now() < expediteUntil) schedulePump();
+		},
+
+		expedite(windowMs: number): void {
+			if (closing || closed || failed) return;
+			if (!Number.isFinite(windowMs) || windowMs < 0) return;
+			expediteUntil = Date.now() + Math.min(windowMs, MAX_EXPEDITE_WINDOW_MS);
+			// A deferred composition already requested by the caller never comes back
+			// through this writer, so it would otherwise wait for the slot armed
+			// before the window opened. The guarded pump stays fully guarded: with no
+			// retained frame, an in-flight write, a blocked sink, or an open lifecycle
+			// gate it does nothing.
+			if (frameRefresh !== undefined) schedulePump();
 		},
 
 		close(): Promise<boolean> {

@@ -28,7 +28,6 @@ import {
   type InstanceSpawnDescriptor,
   type InstanceStatusHandlers,
   type InstanceStatusRegistration,
-  type InstanceStatusRegistrationOptions,
   type InstanceStatusUpdate,
   type NativeInstanceView,
   type NativeViewerClipboardReceipt,
@@ -64,18 +63,8 @@ import {
   unlinkSync as guardedUnlinkSync,
 } from "node:fs";
 import { SESSION_HOST_BOOTSTRAP_ENV, composeFreshSessionSpawnArgs, prepareNativeLaunch } from "../src/session-host/launch";
-import {
-  createNativeInputDecoder,
-  NATIVE_INPUT_RAW_FRAGMENT_BYTES,
-  NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES,
-  type NativeInputDecoder,
-  type NativeInputFragment,
-  type NativeInputOrigin,
-} from "../src/session-host/native-input-origin";
-import {
-  encodeNativeClipboardOriginCapsule,
-  type NativeClipboardEvent,
-} from "../src/session-host/native-clipboard";
+import { NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES } from "../src/session-host/native-input-origin";
+import { type NativeClipboardEvent } from "../src/session-host/native-clipboard";
 import { SESSION_HOST_STARTUP_REQUEST_ENV, SESSION_HOST_TITLE_COLUMNS_ENV } from "../src/session-host/startup-request";
 import { readSessionHostPayloadSync } from "../src/session-host/payload";
 import { TerminalSurface, type TerminalInputModes } from "../src/session-host/terminal-surface";
@@ -445,9 +434,7 @@ class FakeRegistrar implements StatusRegistrar {
   readonly order: string[] = ["registrar"];
   readonly renameRequests: { instanceId: string; request: StatusRenameRequest }[] = [];
   /** Every registration request the manager made, in order, for propagation checks. */
-  readonly registrationRequests: Array<{ instanceId: string; options?: InstanceStatusRegistrationOptions }> = [];
-  /** Simulates a registrar predating the closed mode: it ignores the request. */
-  dropFramingMode = false;
+  readonly registrationRequests: Array<{ instanceId: string }> = [];
   renameHandler?: (entry: RegistrarEntry, request: StatusRenameRequest) => Promise<StatusRenameResult>;
   shutdownHandler?: (entry: RegistrarEntry, options?: { readonly requireIdle?: boolean }) => Promise<StatusShutdownResult>;
   nextToken?: string;
@@ -460,11 +447,9 @@ class FakeRegistrar implements StatusRegistrar {
   register(
     instanceId: string,
     handlers: RegistrarEntry["handlers"],
-    options?: InstanceStatusRegistrationOptions,
   ): InstanceStatusRegistration {
     this.order.push(`register ${instanceId}`);
-    this.registrationRequests.push({ instanceId, ...(options === undefined ? {} : { options: { ...options } }) });
-    const framingRequested = options?.inputOriginFraming === true && !this.dropFramingMode;
+    this.registrationRequests.push({ instanceId });
     let payloadDir: string | undefined;
     let payloadIdentity: { dev: number; ino: number } | undefined;
     if (this.#payloadRoot !== undefined) {
@@ -485,7 +470,6 @@ class FakeRegistrar implements StatusRegistrar {
         instanceId,
         generation: randomUUID(),
         ...(payloadDir === undefined ? {} : { payloadDir }),
-        ...(framingRequested ? { inputOriginFraming: 1 as const } : {}),
       },
     };
     this.nextToken = undefined;
@@ -4409,73 +4393,44 @@ test("a registered session's known-to-unknown count transition stays whole at th
 });
 
 // ---------------------------------------------------------------------------
-// Opt-in native input framing: one host encoder per registration, gated on the
-// child's authenticated readiness, covering BOTH hosted PTY write sources
-// (local user input and TerminalSurface protocol replies).
+// Hosted Pi rows: raw PTY input and host-side OSC 52 copy capture (issue 933).
+//
+// A hosted Pi row uses exactly the mechanism a hosted provider row uses: the
+// host writes RAW bytes to the child's PTY for every admitted source (local
+// user input, TerminalSurface protocol replies, and admitted viewer input), and
+// the child's own copy sequence (`PI_CLIPBOARD_OSC52=1` makes Pi emit
+// `ESC ]52;c;<base64> BEL`) is captured host-side on that row's terminal
+// surface and attributed to the row's LAST ACCEPTED INPUT. There is no
+// per-keystroke framing, no readiness signal, and no in-child clipboard bridge.
 //
 // IMPORTANT EVIDENCE SCOPE: these cases use the same synthetic PTYs and
 // synthetic registrar as the rest of this file. They prove the HOST-side
-// contract only — strict mode propagation before spawn, refusal before an
-// authenticated READY on this exact registration, closed origin classification of
-// every framed write, per-registration encoder continuity, lifecycle fences, and
-// that the legacy default stays byte-identical. They make no claim about the real
-// PTY, a real Pi child's decoder installation order, Windows ConPTY, or any
-// physical clipboard; the parent owns the native CLI proof.
+// contract only — what the launch descriptor carries, that every write is the
+// caller's bytes unchanged, that a protocol reply never becomes a copy
+// recipient, and which surface a captured copy may reach. They make no claim
+// about the real PTY, a real Pi child's copy implementation order, Windows
+// ConPTY, or any physical clipboard; the parent owns that proof.
 // ---------------------------------------------------------------------------
 
-const FRAMING_READY_PREFIX = "prg-native-input-ready-v1;";
-const FRAMING_READY_DOMAIN = "pi-review-gate/native-input-ready/v1\0";
-const FRAMING_HEX_TOKEN = "ab".repeat(32);
-// Startup infrastructure output can query DA before the bridge is ready.
+const FIXED_HEX_TOKEN = "ab".repeat(32);
+// Startup infrastructure output can query DA before the child draws anything.
 const EARLY_WINDOWS_TERMINAL_PREFIX = "\x1b[1t\x1b[c\x1b[?1004h\x1b[?9001h";
 /**
- * A fresh valid hex64 registration token per row: the input codec derives its
- * HMAC key from exactly this production shape, and distinct keys are what make
- * cross-row readiness refusal mean something.
+ * A fresh valid hex64 registration token per row: the viewer scope-token
+ * families derive their HMAC keys from exactly this production shape, and
+ * distinct keys are what make cross-row scope refusal mean something.
  */
-const framingToken = (): string => randomBytes(32).toString("hex");
-/** The private capsule OSC the child bridge writes on the same stdout stream. */
+const registrationToken = (): string => randomBytes(32).toString("hex");
+/** The private capsule OSC no hosted row attaches a receiver to any more. */
 const capsuleOsc = (capsule: string): string => `\x1b]777;${capsule}\x07`;
+/** One Pi copy sequence, exactly as the child's own OSC 52 emission spells it. */
+const osc52 = (encoded: string): string => `\x1b]52;c;${encoded}\x07`;
+/** The canonical base64 of one UTF-8 copy payload. */
+const copyEncoded = (text: string): string => Buffer.from(text, "utf8").toString("base64");
 
-type FramingBootstrap = InstanceStatusRegistration["bootstrap"];
+type PiRowBootstrap = InstanceStatusRegistration["bootstrap"];
 
-/** Independently re-derive the child bridge's readiness wire format. */
-function readyCapsule(
-  bootstrap: FramingBootstrap,
-  overrides: { token?: string; instanceId?: string; generation?: string; body?: Record<string, unknown> } = {},
-): string {
-  const body = JSON.stringify(overrides.body ?? {
-    version: 1,
-    kind: "input-framing-ready",
-    instanceId: overrides.instanceId ?? bootstrap.instanceId,
-    generation: overrides.generation ?? bootstrap.generation,
-  });
-  const encoded = Buffer.from(body, "utf8").toString("base64");
-  const mac = createHmac("sha256", Buffer.from(overrides.token ?? bootstrap.token, "hex"))
-    .update(FRAMING_READY_DOMAIN).update(encoded).digest("hex");
-  return `${FRAMING_READY_PREFIX}${encoded};${mac}`;
-}
-
-/** Verify a framed host write with this registration's own decoder. */
-function decodeFramedWrite(bootstrap: FramingBootstrap, framed: string, decoder = createNativeInputDecoder(bootstrap)): NativeInputFragment[] {
-  assert.equal(typeof framed, "string");
-  assert.notEqual(framed, "", "a framed write carries its framing bytes");
-  const fed = decoder.feed(framed);
-  assert.equal(fed.ok, true, `the framed write authenticates against this registration: ${fed.ok ? "" : fed.code}`);
-  const closed = decoder.finish();
-  assert.equal(closed.ok, true, "one host write is one complete logical dispatch");
-  return [...fed.fragments];
-}
-
-function framedPayload(bootstrap: FramingBootstrap, framed: string): { text: string; origin: NativeInputOrigin } {
-  const fragments = decodeFramedWrite(bootstrap, framed);
-  assert.equal(fragments.length, 1, "short host input travels as one fragment");
-  const first = fragments[0]!;
-  assert.deepEqual([first.start, first.end], [true, true]);
-  return { text: first.payload.toString("utf8"), origin: first.origin };
-}
-
-interface FramingHarness {
+interface PiRowHarness {
   root: string;
   workspace: string;
   packageRoot: string;
@@ -4485,16 +4440,17 @@ interface FramingHarness {
   manager: InstanceManager;
   /** The caller's own env object; the manager and launch must never mutate it. */
   callerEnv: NodeJS.ProcessEnv;
+  /** Every owner-local Pi copy route delivery this harness observed. */
+  ownerCopies: Array<{ id: string; event: NativeClipboardEvent }>;
 }
 
-function makeFramingHarness(
+function makePiRowHarness(
   label: string,
   options: {
-    framing?: boolean;
     onNativeClipboard?: (instanceId: string, event: NativeClipboardEvent) => void;
     getSupportedKeyboardFlags?: () => number;
   } = {},
-): FramingHarness {
+): PiRowHarness {
   const root = makeTestRoot(label);
   const pkg = makePackageFixture(root);
   const home = join(root, "home");
@@ -4513,6 +4469,7 @@ function makeFramingHarness(
   };
   const registrar = new FakeRegistrar();
   const spawned: FakePty[] = [];
+  const ownerCopies: Array<{ id: string; event: NativeClipboardEvent }> = [];
   const manager = new InstanceManager({
     packageRoot: pkg.packageRoot,
     piExecutable: pkg.piExecutable,
@@ -4526,25 +4483,26 @@ function makeFramingHarness(
       spawned.push(pty);
       return pty;
     },
-    ...(options.framing === undefined ? {} : { nativeInputOriginFraming: options.framing }),
-    ...(options.onNativeClipboard === undefined ? {} : { onNativeClipboard: options.onNativeClipboard }),
+    // Every harness row gets the real owner-local Pi copy route, so an
+    // owner-attributed capture has somewhere to go and a misrouted one is visible.
+    onNativeClipboard: options.onNativeClipboard
+      ?? ((instanceId, event) => { ownerCopies.push({ id: instanceId, event }); }),
     ...(options.getSupportedKeyboardFlags === undefined ? {} : { getSupportedKeyboardFlags: options.getSupportedKeyboardFlags }),
   });
-  return { root, workspace, packageRoot: pkg.packageRoot, piExecutable: pkg.piExecutable, registrar, spawned, manager, callerEnv };
+  return { root, workspace, packageRoot: pkg.packageRoot, piExecutable: pkg.piExecutable, registrar, spawned, manager, callerEnv, ownerCopies };
 }
 
-interface FramingRow {
+interface PiRowFixture {
   id: string;
   pty: FakePty;
-  bootstrap: FramingBootstrap;
+  bootstrap: PiRowBootstrap;
   entry: RegistrarEntry;
 }
 
-async function createFramingRow(harness: FramingHarness): Promise<FramingRow> {
-  // The codec derives its key from the production hex64 registration token shape,
-  // and every registration gets its OWN token so no row can borrow another's
-  // readiness, framed bytes, or capsules.
-  harness.registrar.nextToken = framingToken();
+async function createPiRowFixture(harness: PiRowHarness): Promise<PiRowFixture> {
+  // Every registration gets its OWN token so no row can borrow another's
+  // viewer scope tokens or copy attribution.
+  harness.registrar.nextToken = registrationToken();
   const id = await harness.manager.create({ workspace: harness.workspace });
   const pty = harness.spawned.at(-1);
   assert.ok(pty, "creating a row spawns its owned child");
@@ -4554,325 +4512,169 @@ async function createFramingRow(harness: FramingHarness): Promise<FramingRow> {
   return { id, pty, bootstrap: entry.bootstrap, entry };
 }
 
-/**
- * Deliver this row's readiness capsule on its own stdout stream and wait for the
- * parse that verifies it: readiness is observed by the terminal parser, so a
- * later write in the same tick is still honestly refused.
- */
-async function markReady(harness: FramingHarness, row: FramingRow): Promise<void> {
-  row.pty.emitData(capsuleOsc(readyCapsule(row.bootstrap)));
-  await harness.manager.surface(row.id)?.flush();
-}
-
-/** Deliver bytes and wait for the parse that may produce a query reply. */
-async function deliver(harness: FramingHarness, row: FramingRow, data: string): Promise<void> {
+/** Deliver bytes and wait for the parse that may produce a query reply or copy. */
+async function deliver(harness: PiRowHarness, row: PiRowFixture, data: string): Promise<void> {
   row.pty.emitData(data);
   await harness.manager.surface(row.id)?.flush();
 }
 
-async function disposeFramingHarness(harness: FramingHarness): Promise<void> {
+/** Emit one Pi copy sequence on this row's own stdout and let the parser see it. */
+async function emitCopy(harness: PiRowHarness, row: PiRowFixture, text: string): Promise<void> {
+  await deliver(harness, row, osc52(copyEncoded(text)));
+}
+
+async function disposePiRowHarness(harness: PiRowHarness): Promise<void> {
   for (const pty of harness.spawned) pty.emitExit(0);
   await harness.manager.dispose();
   rmSync(harness.root, { recursive: true, force: true });
 }
 
-test("an opted-in native row records the closed mode in its actual bootstrap and spawn env before the child exists", async () => {
-  const harness = makeFramingHarness("framing-propagation", { framing: true });
+test("a hosted Pi row requests no input framing and carries the static OSC 52 capture flag before the child exists", async () => {
+  const harness = makePiRowHarness("pi-launch-capture-env");
   const callerEnvBefore = JSON.stringify(harness.callerEnv);
   try {
-    const row = await createFramingRow(harness);
+    const row = await createPiRowFixture(harness);
     const request = harness.registrar.registrationRequests.at(-1);
-    assert.deepEqual(request, { instanceId: row.id, options: { inputOriginFraming: true } },
-      "the registration request carries the closed opt-in");
-    assert.equal(row.bootstrap.inputOriginFraming, 1, "the mode lives in the bootstrap the host hands to the child");
-    // The child receives this object only as one-shot JSON env: the marker must
-    // survive serialization into the actual spawn environment.
-    const spawnBootstrap = JSON.parse(row.pty.spawnDescriptor.env[SESSION_HOST_BOOTSTRAP_ENV] as string) as FramingBootstrap;
-    assert.equal(spawnBootstrap.inputOriginFraming, 1, "the mode is present before the child exists");
+    assert.deepEqual(request, { instanceId: row.id },
+      "the registration request carries no input-framing option any more");
+    assert.equal(Object.hasOwn(row.bootstrap, "inputOriginFraming"), false,
+      "the bootstrap handed to the child carries no framing mode");
+    const spawnBootstrap = JSON.parse(row.pty.spawnDescriptor.env[SESSION_HOST_BOOTSTRAP_ENV] as string) as PiRowBootstrap;
+    assert.equal(Object.hasOwn(spawnBootstrap, "inputOriginFraming"), false);
     assert.equal(spawnBootstrap.token, row.bootstrap.token);
     assert.equal(row.pty.spawnDescriptor.env.PI_CLIPBOARD_OSC52, "1",
-      "the supported static capture flag is supplied for this opted-in native launch only");
+      "every native-setup Pi launch gets the supported static capture flag");
     assert.equal(JSON.stringify(harness.callerEnv), callerEnvBefore, "the caller's env object is never mutated");
-    // Exactly one registration carried the request, and the marker reached the
-    // child through the one-shot spawn env (registration strictly precedes spawn).
     assert.equal(harness.registrar.registrationRequests.length, 1, "one registration per row");
-    // Nothing has been written yet, and nothing may be before readiness.
-    assert.deepEqual(row.pty.writes, [], "no byte reaches a framing child before readiness");
-    await disposeFramingHarness(harness);
+    // Nothing has been written yet: no input happened.
+    assert.deepEqual(row.pty.writes, [], "no byte reaches a child that received no input");
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
-test("the framing opt-in is a closed boolean and never applies to a non-native manager", () => {
-  const harness = makeFramingHarness("framing-opt-in-validation");
+test("a hosted Pi row writes local input RAW, in whatever type it was given, with no readiness to wait for", async () => {
+  const harness = makePiRowHarness("pi-local-input-raw");
   try {
-    const base = {
-      packageRoot: harness.packageRoot,
-      piExecutable: harness.piExecutable,
-      statusRegistrar: new FakeRegistrar(),
-      args: [],
-      env: { ...harness.callerEnv },
-      ptyFactory: (descriptor: InstanceSpawnDescriptor) => new FakePty(descriptor),
-    };
-    // Constructing these managers spawns nothing; both refusals happen in the
-    // constructor before any registration, launch, or child exists.
-    assert.throws(
-      () => new InstanceManager({ ...base, nativeInputOriginFraming: "yes" as never }),
-      /must be a boolean or absent/,
-      "a malformed opt-in is refused instead of guessing",
-    );
-    assert.throws(
-      () => new InstanceManager({
-        ...base,
-        nativeSetup: false,
-        profileRegistry: new ProfileRegistry({ stateRoot: join(harness.root, "state") }),
-        nativeInputOriginFraming: true,
-      }),
-      /available only for native setup launches/,
-      "a legacy private-profile manager can never frame input",
-    );
-    // The explicit default is the legacy manager, unchanged.
-    const legacy = new InstanceManager({ ...base, nativeInputOriginFraming: false });
-    assert.equal(harness.spawned.length, 0);
-    void legacy.dispose();
-  } finally {
-    rmSync(harness.root, { recursive: true, force: true });
-  }
-});
-
-test("a default manager keeps legacy PTY bytes and a legacy bootstrap byte-for-byte", async () => {
-  const harness = makeFramingHarness("framing-default-legacy");
-  try {
-    const row = await createFramingRow(harness);
-    assert.equal(Object.hasOwn(row.bootstrap, "inputOriginFraming"), false, "absence is the legacy bootstrap");
-    const spawnBootstrap = JSON.parse(row.pty.spawnDescriptor.env[SESSION_HOST_BOOTSTRAP_ENV] as string) as Record<string, unknown>;
-    assert.equal(Object.hasOwn(spawnBootstrap, "inputOriginFraming"), false);
-    assert.equal(row.pty.spawnDescriptor.env.PI_CLIPBOARD_OSC52, undefined,
-      "an ordinary native launch never gains the capture flag");
-    // Legacy rows forward exactly the bytes they were given, in whatever type.
+    const row = await createPiRowFixture(harness);
+    // The very first write needs no warm-up of any kind.
     harness.manager.write(row.id, "ls -la\r");
     harness.manager.write(row.id, Buffer.from([0x1b, 0x5b, 0x41]));
-    assert.deepEqual(row.pty.writes, ["ls -la\r", Buffer.from([0x1b, 0x5b, 0x41])]);
-    // Early automatic replies on a legacy row still go out raw, without READY.
-    await deliver(harness, row, EARLY_WINDOWS_TERMINAL_PREFIX);
-    await deliver(harness, row, "\x1b[>7u\x1b[?u");
-    assert.deepEqual(row.pty.writes.slice(2), ["\x1b[?1;2c", "\x1b[?7u"]);
-    assert.equal(viewFor(harness.manager, row.id).lifecycle, "alive");
-    // A legacy row also ignores readiness capsules entirely: no mode, no framing.
-    await markReady(harness, row);
-    harness.manager.write(row.id, "after-foreign-ready");
-    assert.deepEqual(row.pty.writes.at(-1), "after-foreign-ready");
-    await disposeFramingHarness(harness);
-  } finally {
-    rmSync(harness.root, { recursive: true, force: true });
-  }
-});
-
-test("a framing row refuses every write until its own verified readiness, then frames local input", async () => {
-  const harness = makeFramingHarness("framing-readiness", { framing: true });
-  try {
-    const row = await createFramingRow(harness);
-
-    // Refusal before readiness: an honest error and zero bytes, never raw input.
-    assert.throws(() => harness.manager.write(row.id, "typed-before-ready"), /refusing unframed input/);
-    assert.equal(row.pty.writes.length, 0, "a refused framing write puts nothing in the child");
-
-    // A readiness capsule signed by a foreign registration arms nothing.
-    const foreign: FramingBootstrap = { ...row.bootstrap, token: "cd".repeat(32) };
-    await deliver(harness, row, capsuleOsc(readyCapsule(foreign)));
-    assert.throws(() => harness.manager.write(row.id, "still-refused"), /refusing unframed input/);
-
-    // A valid capsule for a different generation, kind, or MAC is refused too.
-    await deliver(harness, row, capsuleOsc(readyCapsule(row.bootstrap, { generation: randomUUID() })));
-    await deliver(harness, row, capsuleOsc(readyCapsule(row.bootstrap, { body: {
-      version: 1, kind: "clipboard-copy-ready",
-      instanceId: row.bootstrap.instanceId, generation: row.bootstrap.generation,
-    } })));
-    const tampered = readyCapsule(row.bootstrap);
-    await deliver(harness, row, capsuleOsc(`${tampered.slice(0, -1)}${tampered.endsWith("0") ? "1" : "0"}`));
-    assert.throws(() => harness.manager.write(row.id, "still-refused"), /refusing unframed input/);
-    assert.equal(row.pty.writes.length, 0, "no refused readiness ever produced a byte");
-
-    // The child's own readiness for THIS registration arms exactly this row.
-    await markReady(harness, row);
+    assert.deepEqual(row.pty.writes, ["ls -la\r", Buffer.from([0x1b, 0x5b, 0x41])],
+      "the child receives exactly the caller's bytes, in order, unchanged");
     const text = "ünïcödé ⌨ — αβ\n";
     harness.manager.write(row.id, text);
-    const framed = row.pty.writes.at(-1);
-    assert.equal(typeof framed, "string");
-    const framedText = framed as string;
-    assert.ok(framedText.startsWith("prg-ni-v2;"), "the write is an authenticated framed dispatch");
-    assert.equal(framedText.includes(text), false, "the user's bytes never travel as raw terminal input");
-    assert.deepEqual(framedPayload(row.bootstrap, framedText), { text, origin: { kind: "local" } });
-
-    // Readiness is consumed at most once per registration; later writes keep
-    // framing under the same encoder and monotonic sequence.
-    await markReady(harness, row);
-    const decoder = createNativeInputDecoder(row.bootstrap);
-    const first = decodeFramedWrite(row.bootstrap, framedText, decoder);
-    harness.manager.write(row.id, "b");
-    const second = decodeFramedWrite(row.bootstrap, row.pty.writes.at(-1) as string, decoder);
-    assert.deepEqual(first.map((fragment) => fragment.dispatchId), [1]);
-    assert.deepEqual(second.map((fragment) => fragment.dispatchId), [2],
-      "one encoder per registration continues its sequence; readiness never resets it");
-
-    // A reporter reconnect (extension reload) never resets this registration's
-    // encoder or revokes its readiness: the sequence stays monotonic.
-    row.entry.handlers.onReconnect?.();
-    harness.manager.write(row.id, "c");
-    const third = decodeFramedWrite(row.bootstrap, row.pty.writes.at(-1) as string, decoder);
-    assert.deepEqual(third.map((fragment) => fragment.dispatchId), [3],
-      "a reconnect reuses the same per-registration encoder instead of starting over");
-    await disposeFramingHarness(harness);
+    assert.equal(row.pty.writes.at(-1), text, "multibyte input travels as itself");
+    // A large paste is still one raw write, not a sequence of dispatches.
+    const paste = "x".repeat(200_000);
+    harness.manager.write(row.id, paste);
+    assert.equal(row.pty.writes.at(-1), paste, "one paste is one raw write");
+    assert.equal(viewFor(harness.manager, row.id).lifecycle, "alive");
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
-test("a live framing row discards early automatic replies without replay, then frames future replies as none", async () => {
-  const harness = makeFramingHarness("framing-protocol", { framing: true });
+test("automatic protocol replies on a hosted Pi row go out raw and never become a copy recipient", async () => {
+  const harness = makePiRowHarness("pi-protocol-replies");
   try {
-    const row = await createFramingRow(harness);
-    const assertLiveOwned = (): void => {
-      const view = viewFor(harness.manager, row.id);
-      assert.equal(view.lifecycle, "alive");
-      assert.equal(view.error, undefined, "discarding an unsent reply is not a row error");
-      assert.equal(row.pty.exited, false, "the same child stays alive");
-      assert.deepEqual(row.pty.killSignals, [], "no owned stop was initiated");
-      assert.equal(row.entry.released, false, "the same registration stays owned");
-    };
-
-    // The actual early Windows DA prefix and a kitty query arrive before READY.
-    // Neither raw replies nor HMAC framing bytes may leave, and user input is
-    // still refused rather than queued, downgraded, or mistaken for protocol.
+    const row = await createPiRowFixture(harness);
+    // The actual early Windows DA prefix and a kitty query: both are answered
+    // immediately, because nothing awaits a readiness signal any more.
     await deliver(harness, row, EARLY_WINDOWS_TERMINAL_PREFIX);
     await deliver(harness, row, "\x1b[>7u\x1b[?u");
-    assert.deepEqual(row.pty.writes, [], "no raw or framed protocol reply reaches the child");
-    assert.throws(() => harness.manager.write(row.id, "typed-before-ready"), /refusing unframed input/);
-    assert.deepEqual(row.pty.writes, [], "refused local input also writes zero bytes");
-    assertLiveOwned();
+    assert.deepEqual(row.pty.writes, ["\x1b[?1;2c", "\x1b[?7u"],
+      "every automatic reply is the raw payload the child asked for");
+    const view = viewFor(harness.manager, row.id);
+    assert.equal(view.lifecycle, "alive");
+    assert.equal(view.error, undefined, "answering a reply is not a row error");
+    assert.deepEqual(row.pty.killSignals, [], "no owned stop was initiated");
+    assert.equal(row.entry.released, false, "the same registration stays owned");
 
-    // Foreign, wrong-generation, and tampered readiness arm nothing on this row.
-    const tampered = readyCapsule(row.bootstrap);
-    for (const capsule of [
-      readyCapsule({ ...row.bootstrap, token: "cd".repeat(32) }),
-      readyCapsule(row.bootstrap, { generation: randomUUID() }),
-      `${tampered.slice(0, -1)}${tampered.endsWith("0") ? "1" : "0"}`,
-    ]) {
-      await deliver(harness, row, capsuleOsc(capsule));
-      await deliver(harness, row, "\x1b[c\x1b[?u");
-      assert.throws(() => harness.manager.write(row.id, "still-refused"), /refusing unframed input/);
-      assert.deepEqual(row.pty.writes, [], "bad readiness authorizes neither replies nor user input");
-      assertLiveOwned();
-    }
+    // Report a conversation, then make the child copy. A protocol reply is host
+    // protocol, never user input, so it must NOT have made the owner the copy
+    // recipient: with no owner or viewer input there is no recipient at all.
+    reportConversation(row, "conversation-protocol-reply", 1);
+    await emitCopy(harness, row, "copied after a protocol reply");
+    assert.equal(harness.ownerCopies.length, 0,
+      "a terminal protocol reply never establishes a copy recipient");
 
-    // This SAME child's own authenticated READY enables only future queries.
-    await markReady(harness, row);
-    assert.deepEqual(row.pty.writes, [], "readiness never replays any previously discarded reply");
-    assertLiveOwned();
-    await deliver(harness, row, EARLY_WINDOWS_TERMINAL_PREFIX);
-    await deliver(harness, row, "\x1b[?u");
-    assert.equal(row.pty.writes.length, 2, "only the two future queries produce writes");
-    const decoder = createNativeInputDecoder(row.bootstrap);
-    const replies = row.pty.writes.flatMap((reply) => {
-      assert.equal(typeof reply, "string");
-      assert.ok((reply as string).startsWith("prg-ni-v2;"), "every future protocol reply is framed");
-      return decodeFramedWrite(row.bootstrap, reply as string, decoder);
+    // Owner input does establish it, and the copy then reaches the owner route.
+    harness.manager.write(row.id, "a");
+    await emitCopy(harness, row, "copied after owner input");
+    assert.equal(harness.ownerCopies.length, 1, "exactly one owner-route delivery");
+    assert.equal(harness.ownerCopies[0]?.id, row.id);
+    assert.deepEqual(harness.ownerCopies[0]?.event, {
+      kind: "copy",
+      encoded: copyEncoded("copied after owner input"),
+      sessionId: "conversation-protocol-reply",
+      sessionEpoch: 1,
     });
-    assert.deepEqual(replies.map((reply) => reply.payload.toString("utf8")), ["\x1b[?1;2c", "\x1b[?7u"],
-      "the original DA and kitty payloads travel unchanged inside frames");
-    assert.deepEqual(replies.map((reply) => reply.origin), [{ kind: "none" }, { kind: "none" }],
-      "protocol replies carry neither local nor viewer origin");
-    assert.deepEqual(replies.map((reply) => reply.dispatchId), [1, 2],
-      "discarded replies and refused input spent no encoder dispatches");
-    assertLiveOwned();
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
-test("readiness is bound to one registration: a sibling's capsule never arms another row", async () => {
-  const harness = makeFramingHarness("framing-cross-row", { framing: true });
+test("a hosted Pi row still fails and stops its owned child on a genuine protocol PTY write error", async () => {
+  const harness = makePiRowHarness("pi-reply-write-error");
   try {
-    const rowA = await createFramingRow(harness);
-    const rowB = await createFramingRow(harness);
-    assert.notEqual(rowA.bootstrap.token, rowB.bootstrap.token);
-
-    // Each row's own READY delivered to the OTHER row's stdout is rejected by
-    // that row's receiver (identity/HMAC), so both stay unframed.
-    await deliver(harness, rowA, capsuleOsc(readyCapsule(rowB.bootstrap)));
-    await deliver(harness, rowB, capsuleOsc(readyCapsule(rowA.bootstrap)));
-    assert.throws(() => harness.manager.write(rowA.id, "a"), /refusing unframed input/);
-    assert.throws(() => harness.manager.write(rowB.id, "b"), /refusing unframed input/);
-    assert.deepEqual([rowA.pty.writes, rowB.pty.writes], [[], []]);
-
-    await markReady(harness, rowA);
-    harness.manager.write(rowA.id, "armed");
-    assert.equal(typeof rowA.pty.writes.at(-1), "string");
-    assert.ok((rowA.pty.writes.at(-1) as string).startsWith("prg-ni-v2;"));
-    assert.deepEqual(rowB.pty.writes, [], "readiness never crosses rows");
-
-    // After A's child exits, a late readiness capsule cannot revive its row.
-    rowA.pty.emitExit(0);
-    rowA.pty.emitData(capsuleOsc(readyCapsule(rowA.bootstrap)));
-    assert.throws(() => harness.manager.write(rowA.id, "late"), /not accepting input/);
-    assert.equal(rowA.pty.writes.length, 1, "an exited row receives nothing, ready or not");
-    await disposeFramingHarness(harness);
-  } finally {
-    rmSync(harness.root, { recursive: true, force: true });
-  }
-});
-
-test("a framing row whose registrar ignored the mode fails the launch closed instead of framing a legacy child", async () => {
-  const harness = makeFramingHarness("framing-registrar-drop", { framing: true });
-  try {
-    harness.registrar.dropFramingMode = true;
-    harness.registrar.nextToken = FRAMING_HEX_TOKEN;
-    const id = await harness.manager.create({ workspace: harness.workspace });
-    const view = viewFor(harness.manager, id);
-    assert.equal(view.lifecycle, "error");
-    assert.equal(view.error, "session-host: instance launch preparation failed");
-    assert.equal(harness.spawned.length, 0, "no child ever existed, so no raw byte could be typed into one");
-    const entry = harness.registrar.entries.find((candidate) => candidate.instanceId === id);
-    assert.ok(entry, "the registration was still attempted and then released");
-    assert.equal(entry.released, true, "the refused launch released its registration");
-    assert.throws(() => harness.manager.write(id, "anything"), /not accepting input|unknown instance id/);
-    await harness.manager.dispose();
-  } finally {
-    rmSync(harness.root, { recursive: true, force: true });
-  }
-});
-
-test("an unresolved stop closes the framing seam for both write sources while ownership stays retained", async () => {
-  const harness = makeFramingHarness("framing-stop-fence", { framing: true });
-  try {
-    const row = await createFramingRow(harness);
-    // A stubborn child: the owned stop signals it, but no exit event ever arrives,
-    // so the stop stays unconfirmed while the row is still `alive`.
+    const row = await createPiRowFixture(harness);
+    // The harness child exits on SIGTERM by default; this one ignores the graceful
+    // stop, so retention before the real exit is observed rather than raced.
     row.pty.exitsOnSignal = "none";
-    await markReady(harness, row);
+    row.pty.writeError = new Error("synthetic query write failure");
+    await deliver(harness, row, "\x1b[c");
+    assert.equal(row.pty.writes.length, 0, "the failing write produced nothing");
+    const view = viewFor(harness.manager, row.id);
+    assert.equal(view.lifecycle, "error");
+    assert.equal(view.error, "session-host: instance query reply write failed");
+    await until(() => row.pty.killSignals.length > 0, "the failed row's owned child gets its graceful stop");
+    assert.equal(row.pty.killSignals.includes("SIGKILL"), false,
+      "the owned stop starts gracefully, not with a force signal");
+    assert.equal(row.pty.exited, false);
+    assert.equal(row.entry.released, false, "ownership stays until the real exit");
+    row.pty.emitExit(0);
+    await until(() => row.entry.released, "the actual exit released the registration");
+    assert.equal(viewFor(harness.manager, row.id).lifecycle, "error");
+    await disposePiRowHarness(harness);
+  } finally {
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("an unresolved stop closes the raw Pi input seam for both write sources while ownership stays retained", async () => {
+  const harness = makePiRowHarness("pi-stop-fence");
+  try {
+    const row = await createPiRowFixture(harness);
+    // A stubborn child: the owned stop signals it, but no exit event ever
+    // arrives, so the stop stays unconfirmed while the row is still `alive`.
+    row.pty.exitsOnSignal = "none";
     harness.manager.write(row.id, "before-stop");
     const writesBefore = row.pty.writes.length;
-    assert.ok((row.pty.writes.at(-1) as string).startsWith("prg-ni-v2;"), "the row framed while it was running");
+    assert.equal(row.pty.writes.at(-1), "before-stop", "the row took raw input while it was running");
 
-    // Fire-and-forget: the confirmed stop signals the child and then waits for the
-    // actual exit this child never sends.
+    // Fire-and-forget: the confirmed stop signals the child and then waits for
+    // the actual exit this child never sends.
     void harness.manager.stop(row.id, { confirmed: true }).catch(() => undefined);
     await until(() => row.pty.killSignals.length > 0, "the owned stop signalled its own child");
-    assert.equal(row.pty.killSignals.at(-1), "SIGTERM", "the stop is the owned graceful signal path");
+    assert.equal(row.pty.killSignals.includes("SIGKILL"), false,
+      "the stop is the owned graceful signal path, never a force signal");
     assert.equal(row.entry.released, false, "an unconfirmed stop never releases the registration");
 
-    // Readiness armed earlier is not a standing grant: local user input is refused.
-    assert.throws(() => harness.manager.write(row.id, "during-stop"), /refusing unframed input/);
-    assert.equal(row.pty.writes.length, writesBefore, "no framed byte left during the unresolved stop");
+    // Raw input is not a standing grant. Local user input is refused on CURRENT
+    // facts, with no raw write and no silent drop into a stopping child.
+    assert.throws(() => harness.manager.write(row.id, "during-stop"), /no admitted host input seam/);
+    assert.equal(row.pty.writes.length, writesBefore, "no owner byte left during the unresolved stop");
     assert.equal(viewFor(harness.manager, row.id).lifecycle, "alive",
       "the row stays alive and owned until its real exit event");
 
     // The second write source is refused by the same fence, and the refusal is
-    // reported truthfully rather than hidden or retried as raw input.
+    // reported truthfully instead of hidden or retried.
     await deliver(harness, row, "\x1b[>7u\x1b[?u");
-    assert.equal(row.pty.writes.length, writesBefore, "no unframed or framed protocol reply left either");
+    assert.equal(row.pty.writes.length, writesBefore, "no protocol reply left the closed seam either");
     const failed = viewFor(harness.manager, row.id);
     assert.equal(failed.lifecycle, "error");
     assert.equal(failed.error, "session-host: instance query reply write failed");
@@ -4883,10 +4685,6 @@ test("an unresolved stop closes the framing seam for both write sources while ow
     // The row still settles on the child's actual exit, and nothing arrives after.
     row.pty.emitExit(0);
     await until(() => row.entry.released, "the confirmed exit released the registration");
-    // The truthful lifecycle survives the confirmed exit: a row that failed while
-    // stopping keeps reporting its failure instead of pretending a clean stop.
-    assert.equal(viewFor(harness.manager, row.id).lifecycle, "error",
-      "the reported failure is not rewritten by the later exit");
     assert.equal(row.pty.writes.length, writesBefore, "the row received nothing after the stop began");
     assert.throws(() => harness.manager.write(row.id, "after-exit"), /not accepting input/);
     await harness.manager.dispose();
@@ -4895,135 +4693,106 @@ test("an unresolved stop closes the framing seam for both write sources while ow
   }
 });
 
-test("an unready framing row stopped reentrantly during a query still fails the closed reply seam", async () => {
-  let closeAdmission: (() => void) | undefined;
-  let stopping: ReturnType<InstanceManager["stop"]> | undefined;
-  let shutdownRequests = 0;
-  const harness = makeFramingHarness("framing-unready-stop", {
-    framing: true,
-    getSupportedKeyboardFlags: () => {
-      const close = closeAdmission;
-      closeAdmission = undefined;
-      close?.();
-      return 7;
-    },
-  });
-  // Observe the owned native stop request without depending on OS signal policy.
-  harness.registrar.shutdownHandler = async () => {
-    shutdownRequests += 1;
-    return { requestId: "unready-owned-stop", status: "requested" };
-  };
+test("a manager-wide stop closes the raw Pi input seam for both write sources while ownership stays retained", async () => {
+  const harness = makePiRowHarness("pi-shutdown-fence");
   try {
-    const row = await createFramingRow(harness);
+    const row = await createPiRowFixture(harness);
     row.pty.exitsOnSignal = "none";
-    // The surface's supported-flags callback can reenter before onReply. The
-    // discard must inspect CURRENT stop/admission facts, not earlier liveness.
-    closeAdmission = () => { stopping = harness.manager.stop(row.id, { confirmed: true }); };
-    await deliver(harness, row, "\x1b[?u");
-    assert.ok(stopping, "the callback started this row's owned stop before its reply");
-    assert.deepEqual(row.pty.writes, [], "neither a framed nor raw reply leaves the closed seam");
-    assert.equal(viewFor(harness.manager, row.id).lifecycle, "error");
-    assert.equal(viewFor(harness.manager, row.id).error, "session-host: instance query reply write failed");
-    assert.equal(shutdownRequests, 1, "the reply failure joins the existing owned stop");
-    assert.equal(row.pty.exited, false);
-    assert.equal(row.entry.released, false, "the unconfirmed child's registration stays owned");
-    await markReady(harness, row);
-    assert.throws(() => harness.manager.write(row.id, "during-stop"), /not accepting input|refusing unframed input/);
-    assert.deepEqual(row.pty.writes, [], "late readiness cannot reopen stopped admission");
-    row.pty.emitExit(0);
-    await stopping;
-    assert.equal(row.entry.released, true, "only the actual child exit releases ownership");
-    assert.equal(viewFor(harness.manager, row.id).lifecycle, "error");
-  } finally {
-    closeAdmission = undefined;
-    await disposeFramingHarness(harness);
-  }
-});
-
-test("a ready framing row still fails and stops its owned child on a genuine protocol PTY write error", async () => {
-  const harness = makeFramingHarness("framing-protocol-write-error", { framing: true });
-  let shutdownRequests = 0;
-  harness.registrar.shutdownHandler = async () => {
-    shutdownRequests += 1;
-    return { requestId: "failed-query-owned-stop", status: "requested" };
-  };
-  try {
-    const row = await createFramingRow(harness);
-    row.pty.exitsOnSignal = "none";
-    await markReady(harness, row);
-    row.pty.writeError = new Error("synthetic framed query-write failure");
-    await deliver(harness, row, "\x1b[c");
-    assert.deepEqual(row.pty.writes, [], "the failing PTY accepted no write");
-    assert.equal(viewFor(harness.manager, row.id).lifecycle, "error");
-    assert.equal(viewFor(harness.manager, row.id).error, "session-host: instance query reply write failed");
-    assert.equal(shutdownRequests, 1, "the genuine failure initiated the owned native stop");
-    assert.equal(row.pty.exited, false);
-    assert.equal(row.entry.released, false, "ownership is retained until actual exit");
-    row.pty.emitExit(0);
-    await until(() => row.entry.released, "the actual exit released the registration");
-    assert.equal(viewFor(harness.manager, row.id).lifecycle, "error");
-  } finally {
-    await disposeFramingHarness(harness);
-  }
-});
-
-test("a manager-wide shutdown closes the framing seam before any child confirms", async () => {
-  const harness = makeFramingHarness("framing-manager-stop", { framing: true });
-  try {
-    const row = await createFramingRow(harness);
-    row.pty.exitsOnSignal = "none";
-    await markReady(harness, row);
     harness.manager.write(row.id, "before-shutdown");
     const writesBefore = row.pty.writes.length;
-    // Shutdown has begun but its child has not confirmed: the seam is already shut.
-    const shutdown = harness.manager.dispose();
-    assert.throws(() => harness.manager.write(row.id, "during-shutdown"), /disposed|refusing unframed input/);
-    assert.equal(row.pty.writes.length, writesBefore, "shutdown wrote nothing new to the child");
+
+    // Shutdown begins synchronously; the child never confirms its exit.
+    const disposing = harness.manager.dispose();
+    assert.throws(() => harness.manager.write(row.id, "during-shutdown"),
+      /no admitted host input seam|disposed|not accepting input/);
+    assert.equal(row.pty.writes.length, writesBefore, "a manager-wide stop admits no owner byte");
+
+    await deliver(harness, row, "\x1b[c");
+    assert.equal(row.pty.writes.length, writesBefore, "and no automatic protocol reply either");
+    assert.equal(row.entry.released, false, "the unconfirmed child stays owned while shutdown waits");
+
     row.pty.emitExit(0);
-    await shutdown;
-    assert.equal(row.pty.writes.length, writesBefore);
+    await disposing;
+    assert.equal(row.pty.writes.length, writesBefore, "nothing reached the child after shutdown began");
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
-test("a disposed framing manager refuses input and ignores late readiness", async () => {
-  const harness = makeFramingHarness("framing-dispose", { framing: true });
+test("a disposed manager leaves a hosted Pi row nothing to write to", async () => {
+  const harness = makePiRowHarness("pi-dispose");
   try {
-    const row = await createFramingRow(harness);
-    await markReady(harness, row);
+    const row = await createPiRowFixture(harness);
     harness.manager.write(row.id, "before-dispose");
     assert.equal(row.pty.writes.length, 1);
+    const disposing = harness.manager.dispose();
     row.pty.emitExit(0);
-    await harness.manager.dispose();
-    row.pty.emitData(capsuleOsc(readyCapsule(row.bootstrap)));
+    await disposing;
     assert.throws(() => harness.manager.write(row.id, "after-dispose"), /disposed|not accepting input/);
-    assert.equal(row.pty.writes.length, 1, "disposal closes the write seam");
+    assert.equal(row.pty.writes.length, 1,
+      "the raw write seam stays closed once the manager is disposed, exactly as before");
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
-test("framing input survives a large paste and multibyte boundaries as one contiguous dispatch", async () => {
-  const harness = makeFramingHarness("framing-large", { framing: true });
+test("a captured OSC 52 copy needs a recipient: no input delivers nothing, and stale state never revives one", async () => {
+  const harness = makePiRowHarness("pi-copy-attribution-fences");
   try {
-    const row = await createFramingRow(harness);
-    await markReady(harness, row);
-    const paste = `\x1b[200~${"雪あα".repeat(40_000)}\x1b[201~`;
-    harness.manager.write(row.id, paste);
-    const framed = row.pty.writes.at(-1) as string;
-    assert.equal(typeof framed, "string");
-    const fragments = decodeFramedWrite(row.bootstrap, framed);
-    assert.ok(fragments.length > 1, "a paste larger than the technical fragment bound splits into ordered fragments");
-    assert.equal(fragments[0]?.start, true);
-    assert.equal(fragments.at(-1)?.end, true);
-    assert.equal(new Set(fragments.map((fragment) => fragment.dispatchId)).size, 1,
-      "one paste is one logical dispatch");
-    assert.deepEqual(fragments.map((fragment, index) => fragment.part), fragments.map((_, index) => index));
-    const rejoined = Buffer.concat(fragments.map((fragment) => fragment.payload)).toString("utf8");
-    assert.equal(rejoined, paste, "payload bytes are preserved exactly across fragment boundaries");
-    assert.deepEqual(fragments[0]?.origin, { kind: "local" });
-    await disposeFramingHarness(harness);
+    const row = await createPiRowFixture(harness);
+    reportConversation(row, "conversation-attribution", 1);
+
+    // (1) No input at all: the capture is swallowed, with no owner fallback.
+    await emitCopy(harness, row, "before any input");
+    assert.equal(harness.ownerCopies.length, 0, "no known recipient means no delivery");
+
+    // (2) Owner input makes the owner the recipient.
+    harness.manager.write(row.id, "a");
+    await emitCopy(harness, row, "owner copy");
+    assert.equal(harness.ownerCopies.length, 1);
+
+    // (3) A malformed or over-bound payload is refused whole.
+    row.pty.emitData("\x1b]52;c;not base64!!\x07");
+    row.pty.emitData("\x1b]52;?;AAAA\x07");
+    row.pty.emitData(`\x1b]52;c;${"A".repeat(100_004)}\x07`);
+    await harness.manager.surface(row.id)?.flush();
+    assert.equal(harness.ownerCopies.length, 1, "a refused payload delivers nothing");
+
+    // (4) The conversation moved on: the copy is attributed to the CURRENT tuple.
+    harness.manager.write(row.id, "b");
+    reportConversation(row, "conversation-attribution", 2);
+    await emitCopy(harness, row, "copy after the tuple moved");
+    assert.equal(harness.ownerCopies.length, 2);
+    assert.deepEqual(harness.ownerCopies[1]?.event, {
+      kind: "copy",
+      encoded: copyEncoded("copy after the tuple moved"),
+      sessionId: "conversation-attribution",
+      sessionEpoch: 2,
+    }, "the delivered event names the conversation the row is actually in");
+
+    // (5) The child exited: nothing is delivered for a dead incarnation.
+    harness.manager.write(row.id, "c");
+    row.pty.emitExit(0);
+    await emitCopy(harness, row, "copy after exit");
+    assert.equal(harness.ownerCopies.length, 2, "an exited row delivers nothing");
+    await harness.manager.dispose();
+  } finally {
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});
+
+test("a stray OSC 777 capsule stays swallowed on every hosted row", async () => {
+  const harness = makePiRowHarness("pi-capsule-swallowed");
+  try {
+    const row = await createPiRowFixture(harness);
+    reportConversation(row, "conversation-capsule", 1);
+    harness.manager.write(row.id, "a");
+    await deliver(harness, row, capsuleOsc("prg-native-copy-v1;eyJ2ZXJzaW9uIjoxfQ==;deadbeef"));
+    await harness.manager.surface(row.id)?.flush();
+    assert.equal(harness.ownerCopies.length, 0, "no receiver exists for a capsule any more");
+    assert.equal(frameText(harness.manager.surface(row.id)).includes("prg-native-copy-v1"), false,
+      "a capsule never reaches frame text or default OSC handling");
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
@@ -5084,7 +4853,7 @@ function displayRow(manager: InstanceManager, viewerId: string, rowId: string): 
 }
 
 /** Report the row's current native conversation the way its live client would. */
-function reportConversation(row: FramingRow, sessionId: string, epoch: number): void {
+function reportConversation(row: PiRowFixture, sessionId: string, epoch: number): void {
   row.entry.handlers.onStatus({
     busy: false, pendingInput: false, inputSurface: false, activity: [],
     nativeSession: { sessionId, epoch, name: `Viewer ${epoch}` },
@@ -5112,60 +4881,16 @@ function viewerRequest(
 }
 
 /**
- * Framed dispatches are an ORDERED stream for one registration: a later frame
- * cannot be decoded by a restarted decoder. One decoder per row consumes every
- * framed write in order and remembers the fragments of the last one.
+ * The exact bytes the most recent accepted write handed to this child. A hosted
+ * Pi row's viewer input is RAW, so what reached the child is literally what the
+ * caller's translator produced — nothing else may appear around it.
  */
-interface ViewerFrameStream {
-  readonly decoder: NativeInputDecoder;
-  next: number;
-  last: readonly NativeInputFragment[];
-}
-const viewerFrameStreams = new WeakMap<FramingRow, ViewerFrameStream>();
-
-function readViewerFrames(row: FramingRow): readonly NativeInputFragment[] {
-  let stream = viewerFrameStreams.get(row);
-  if (stream === undefined) {
-    stream = { decoder: createNativeInputDecoder(row.bootstrap), next: 0, last: [] };
-    viewerFrameStreams.set(row, stream);
-  }
-  while (stream.next < row.pty.writes.length) {
-    const write = row.pty.writes[stream.next++];
-    if (typeof write !== "string" || !write.startsWith("prg-ni-v2;")) continue;
-    const fed = stream.decoder.feed(write);
-    assert.equal(fed.ok, true,
-      `this registration decodes its own framing in order: ${fed.ok ? "" : fed.code}`);
-    const closed = stream.decoder.finish();
-    assert.equal(closed.ok, true, "one host write is one complete logical dispatch");
-    stream.last = fed.fragments;
-  }
-  return stream.last;
-}
-
-/** The one dispatch the most recent framed write produced. */
-function lastViewerFrame(row: FramingRow): {
-  text: string;
-  origin: NativeInputOrigin;
-  tuple: { sessionId: string; epoch: number } | undefined;
-} {
-  const fragments = readViewerFrames(row);
-  assert.equal(fragments.length, 1, "the accepted write left exactly one framed fragment");
-  const fragment = fragments[0]!;
-  return {
-    text: fragment.payload.toString("utf8"),
-    origin: fragment.origin,
-    tuple: fragment.expectedNativeTuple === undefined ? undefined : { ...fragment.expectedNativeTuple },
-  };
-}
-
-/** One authenticated v2 copy capsule from this row's own child bridge. */
-function originCapsule(
-  row: FramingRow, sequence: number, event: NativeClipboardEvent,
-  input: { origin: { kind: "local" } | { kind: "viewer"; token: string }; dispatchId: number },
-): string {
-  return encodeNativeClipboardOriginCapsule(
-    row.bootstrap as SessionHostBootstrap, sequence, event, input,
-  );
+function lastRawWrite(row: PiRowFixture): string {
+  const write = row.pty.writes.at(-1);
+  assert.ok(write !== undefined, "an admitted write produced a PTY write");
+  const text = typeof write === "string" ? write : write.toString("utf8");
+  assert.equal(text.startsWith("prg-ni-v2;"), false, "no framing header precedes a raw write");
+  return text;
 }
 
 const copyEvent = (text: string, sessionId: string, sessionEpoch: number): NativeClipboardEvent => ({
@@ -5175,10 +4900,10 @@ const copiedText = (event: NativeClipboardEvent | NativeCliClipboardEvent): stri
   event.kind === "copy" ? event.encoded : "", "base64",
 ).toString("utf8");
 
-test("a viewer input source exists only for a bound surface on a ready framed row with a known conversation", async () => {
-  const harness = makeFramingHarness("viewer-source", { framing: true });
+test("a viewer input source exists only for a bound surface, and is the startup scope until a conversation is known", async () => {
+  const harness = makePiRowHarness("viewer-source");
   try {
-    const row = await createFramingRow(harness);
+    const row = await createPiRowFixture(harness);
     // Exactly the four bindings under test: no options at all, a sink with no run
     // identity, a run identity with no sink, and a fully bound surface.
     const plain = openSurface(harness.manager);
@@ -5195,11 +4920,8 @@ test("a viewer input source exists only for a bound surface on a ready framed ro
     "a malformed request is refused before any fact is read");
 
     displayRow(harness.manager, bound.viewerId, row.id);
-    assert.equal(harness.manager.readViewerInputSource(bound.viewerId), undefined,
-      "readiness was never verified on this row");
-    await markReady(harness, row);
-    // Before its first accepted status a ready framed row is in its explicit startup
-    // phase: the scope is the tuple-less startup variant, never a guessed conversation.
+    // Before its first accepted status the row is in its explicit startup phase: the
+    // scope is the tuple-less startup variant, never a guessed conversation.
     const startupScope = harness.manager.readViewerInputSource(bound.viewerId);
     assert.ok(startupScope !== undefined && isNativeViewerStartupInputSource(startupScope)
       && !Object.hasOwn(startupScope, "nativeSession") && /^nvst1\./.test(startupScope.sourceToken),
@@ -5250,17 +4972,16 @@ test("a viewer input source exists only for a bound surface on a ready framed ro
     assert.deepEqual(harness.manager.writeViewerInput("viewer-never-registered", liveRequest),
       { status: "refused", reason: "unknown-viewer" });
     assert.deepEqual(row.pty.writes, [], "every refusal above left the child untouched");
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
 test("a malformed viewer request, options object, or surface is refused without touching any state", async () => {
-  const harness = makeFramingHarness("viewer-request-shape", { framing: true });
+  const harness = makePiRowHarness("viewer-request-shape");
   try {
-    const row = await createFramingRow(harness);
-    await markReady(harness, row);
+    const row = await createPiRowFixture(harness);
     reportConversation(row, VIEWER_SESSION, 1);
     const bound = boundSurface(harness.manager);
     displayRow(harness.manager, bound.viewerId, row.id);
@@ -5313,18 +5034,17 @@ test("a malformed viewer request, options object, or surface is refused without 
     assert.throws(() => harness.manager.openViewer({ nativeClipboardSink: "sink" } as never), /must be a function/);
     assert.equal(harness.manager.sessionViewers(row.id).length, 1, "a refused registration created no surface");
     assert.equal(row.pty.writes.length, writes, "a refused registration wrote nothing");
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
 test("every viewer write is fenced on the manager's current facts and refuses before any byte", async () => {
-  const harness = makeFramingHarness("viewer-fence", { framing: true });
+  const harness = makePiRowHarness("viewer-fence");
   try {
-    const row = await createFramingRow(harness);
+    const row = await createPiRowFixture(harness);
     row.pty.exitsOnSignal = "none";
-    await markReady(harness, row);
     reportConversation(row, VIEWER_SESSION, 4);
     const bound = boundSurface(harness.manager);
     displayRow(harness.manager, bound.viewerId, row.id);
@@ -5334,15 +5054,13 @@ test("every viewer write is fenced on the manager's current facts and refuses be
     const request = (data: string): NativeViewerInputRequest =>
       ({ expectedSource: source, expectedInputModes: modes, data });
 
-    // The admitted write frames with the viewer origin and the CURRENT conversation
-    // as the child-side fence, verified here by an independent decoder.
+    // The admitted write goes out RAW: the child receives exactly the caller's
+    // bytes, with no framing and no child-side fence travelling with them. What
+    // fences the write is the host's own current-fact proof, re-checked next.
     assert.deepEqual(harness.manager.writeViewerInput(bound.viewerId, request("ls\r")), { status: "submitted" });
     let admitted = row.pty.writes.length;
     assert.equal(admitted, 1, "the admitted write is the only write this child has taken");
-    const frame = lastViewerFrame(row);
-    assert.equal(frame.text, "ls\r", "the payload travels exactly as given");
-    assert.deepEqual(frame.origin, { kind: "viewer", token: source.sourceToken });
-    assert.deepEqual(frame.tuple, { sessionId: VIEWER_SESSION, epoch: 4 });
+    assert.equal(lastRawWrite(row), "ls\r", "the payload reaches the PTY exactly as given");
 
     const refuse = (reason: NativeViewerInputRefusal, label: string): void => {
       assert.deepEqual(harness.manager.writeViewerInput(bound.viewerId, request("stale bytes")),
@@ -5361,9 +5079,8 @@ test("every viewer write is fenced on the manager's current facts and refuses be
       { expectedSource: source, expectedInputModes: freshModes, data: "ok\r" }), { status: "submitted" },
     "the mode fence is a freshness check, never a blanket refusal");
     admitted = row.pty.writes.length;
-    assert.equal(admitted, 2, "the freshness check admitted exactly one more dispatch");
-    assert.deepEqual(readViewerFrames(row).map((fragment) => fragment.payload.toString("utf8")), ["ok\r"],
-      "the second dispatch decodes in stream order, never with a restarted decoder");
+    assert.equal(admitted, 2, "the freshness check admitted exactly one more write");
+    assert.equal(lastRawWrite(row), "ok\r", "the second admitted write is raw too");
 
     // A newer native conversation (an in-child /new or /resume) invalidates it.
     reportConversation(row, VIEWER_SESSION, 5);
@@ -5432,7 +5149,7 @@ test("every viewer write is fenced on the manager's current facts and refuses be
   }
 });
 
-function geometryOf(harness: FramingHarness, row: FramingRow): { cols: number; rows: number; revision: number } {
+function geometryOf(harness: PiRowHarness, row: PiRowFixture): { cols: number; rows: number; revision: number } {
   const geometry = harness.manager.instanceGeometry(row.id);
   assert.ok(geometry, "the row still has canonical geometry");
   return geometry;
@@ -5522,10 +5239,9 @@ test("the input-mode fence alone refuses a no-change held frame that every other
   ];
   for (const leg of legs) {
     // One fresh fixture per leg, so no leg inherits another leg's frame or refusal.
-    const harness = makeFramingHarness(`viewer-mode-hold-${leg.name}`, { framing: true });
+    const harness = makePiRowHarness(`viewer-mode-hold-${leg.name}`);
     try {
-      const row = await createFramingRow(harness);
-      await markReady(harness, row);
+      const row = await createPiRowFixture(harness);
       reportConversation(row, VIEWER_SESSION, 7);
       const bound = boundSurface(harness.manager);
       displayRow(harness.manager, bound.viewerId, row.id);
@@ -5567,12 +5283,7 @@ test("the input-mode fence alone refuses a no-change held frame that every other
       assert.equal(row.pty.writes.length - writesBefore, leg.writes,
         `exactly the admitted dispatch reaches the child (${leg.name})`);
       if (leg.writes === 1) {
-        const frame = lastViewerFrame(row);
-        assert.equal(frame.text === CTRL_X, true, "the copy key travelled exactly as sent");
-        assert.equal(frame.origin.kind === "viewer" && frame.origin.token === capturedSource.sourceToken, true,
-          "the dispatch retains this viewer's origin without exposing its token");
-        assert.equal(frame.tuple?.sessionId === VIEWER_SESSION && frame.tuple.epoch === 7, true,
-          "the dispatch retains this conversation fence");
+        assert.equal(lastRawWrite(row), CTRL_X, "the copy key reached the child exactly as sent");
       }
       if (leg.hold === "begin") {
         // Ending the held frame is the only change: the same observation is current
@@ -5584,7 +5295,7 @@ test("the input-mode fence alone refuses a no-change held frame that every other
       }
     } finally {
       try {
-        await disposeFramingHarness(harness);
+        await disposePiRowHarness(harness);
       } finally {
         rmSync(harness.root, { recursive: true, force: true });
       }
@@ -5592,15 +5303,13 @@ test("the input-mode fence alone refuses a no-change held frame that every other
   }
 });
 
-test("a viewer-origin copy reaches exactly the viewer whose input caused it", async () => {
+test("a host-captured Pi copy reaches exactly the viewer whose input the row last accepted", async () => {
   const routed: { instanceId: string; event: NativeClipboardEvent }[] = [];
-  const harness = makeFramingHarness("viewer-copy", {
-    framing: true,
+  const harness = makePiRowHarness("viewer-copy", {
     onNativeClipboard: (instanceId, event) => { routed.push({ instanceId, event }); },
   });
   try {
-    const row = await createFramingRow(harness);
-    await markReady(harness, row);
+    const row = await createPiRowFixture(harness);
     reportConversation(row, VIEWER_SESSION, 2);
     const a = boundSurface(harness.manager);
     const b = boundSurface(harness.manager);
@@ -5610,61 +5319,81 @@ test("a viewer-origin copy reaches exactly the viewer whose input caused it", as
     const sourceB = harness.manager.readViewerInputSource(b.viewerId);
     assert.ok(sourceA && sourceB);
     assert.notEqual(sourceA.sourceToken, sourceB.sourceToken, "each surface commits to its own scope");
+    const modes = harness.manager.surface(row.id)!.inputModes();
+    const send = (viewerId: string, source: NativeViewerAnyInputSource, data: string): void => {
+      assert.deepEqual(harness.manager.writeViewerInput(viewerId,
+        { expectedSource: source, expectedInputModes: modes, data }), { status: "submitted" });
+    };
 
-    // A copy for B's dispatch arrives first, then the older copy for A's dispatch:
-    // each lands on its own sink with its own dispatch id and origin.
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 1,
-      copyEvent("copied by B", VIEWER_SESSION, 2), { origin: { kind: "viewer", token: sourceB.sourceToken }, dispatchId: 7 })));
+    // Nothing was input yet: the capture has no recipient at all.
+    await emitCopy(harness, row, "before any input");
+    assert.equal(a.receipts.length, 0, "a.receipts stays empty");
+    assert.equal(b.receipts.length, 0, "b.receipts stays empty");
+    assert.equal(routed.length, 0, "no input means no owner fallback either");
+
+    // B's input makes B the recipient; the copy lands on B's sink only.
+    send(b.viewerId, sourceB, "b-key");
+    assert.equal(lastRawWrite(row), "b-key", "the admitted viewer write is raw");
+    await emitCopy(harness, row, "copied after B typed");
     assert.deepEqual(b.receipts.map((receipt) => [copiedText(receipt.event), receipt.dispatchId, receipt.source.sourceToken]),
-      [["copied by B", 7, sourceB.sourceToken]]);
-    assert.deepEqual([...a.receipts], [], "a copy is never attributed to the most recent viewer");
-    assert.deepEqual(sibling.receipts, [], "a copy is never broadcast to a sibling surface");
-    assert.deepEqual(routed, [], "a viewer copy never takes the owner's local clipboard route");
-
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 2,
-      copyEvent("copied by A", VIEWER_SESSION, 2), { origin: { kind: "viewer", token: sourceA.sourceToken }, dispatchId: 3 })));
-    assert.deepEqual(a.receipts.map((receipt) => [copiedText(receipt.event), receipt.dispatchId]),
-      [["copied by A", 3]], "the initiating viewer gets its own copy, in whatever order it arrives");
-    assert.equal(b.receipts.length, 1);
-    const receipt = a.receipts[0]!;
+      [["copied after B typed", 1, sourceB.sourceToken]]);
+    assert.deepEqual([...a.receipts], [], "a copy is never attributed to another viewer");
+    assert.equal(sibling.receipts.length, 0, "a copy is never broadcast to a sibling surface");
+    assert.equal(routed.length, 0, "a viewer copy never takes the owner's local clipboard route");
+    const receipt = b.receipts[0]!;
     assert.deepEqual(Object.keys(receipt).sort(), ["dispatchId", "event", "source"]);
     assert.ok(Object.isFrozen(receipt) && Object.isFrozen(receipt.event) && Object.isFrozen(receipt.source));
-    assert.deepEqual(receipt.source, sourceA, "the receipt restates the exact scope that caused the copy");
-    assert.deepEqual(routed, []);
+    assert.deepEqual(receipt.source, sourceB, "the receipt restates the exact scope that caused the copy");
 
-    // Anything the token does not vouch for delivers nothing anywhere.
-    const closedToken = sourceB.sourceToken;
+    // A's later input retargets the NEXT copy; the earlier one already went to B.
+    send(a.viewerId, sourceA, "a-key");
+    await emitCopy(harness, row, "copied after A typed");
+    assert.deepEqual(a.receipts.map((r) => [copiedText(r.event), r.dispatchId]), [["copied after A typed", 2]]);
+    assert.equal(b.receipts.length, 1, "a later input never re-routes an earlier copy");
+    assert.equal(routed.length, 0, "routed stays empty");
+
+    // A retired surface delivers nothing and nothing falls back to the owner.
+    send(b.viewerId, sourceB, "b-again");
     assert.equal(harness.manager.closeViewer(b.viewerId), true);
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 3,
-      copyEvent("after close", VIEWER_SESSION, 2), { origin: { kind: "viewer", token: closedToken }, dispatchId: 8 })));
-    assert.deepEqual(routed, [], "a retired surface gets nothing, and nothing falls back to the owner");
-    assert.equal(a.receipts.length, 1);
+    await emitCopy(harness, row, "after close");
+    assert.equal(b.receipts.length, 1, "a retired surface gets nothing");
+    assert.equal(routed.length, 0, "and nothing falls back to the owner's route");
 
-    // A newer surface revision invalidates a token minted for the older one.
+    // A newer surface revision invalidates the token its input was verified under.
     assert.equal(harness.manager.updateViewer(a.viewerId, { cols: 90, rows: 30 }).applied, true);
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 4,
-      copyEvent("stale revision", VIEWER_SESSION, 2), { origin: { kind: "viewer", token: sourceA.sourceToken }, dispatchId: 9 })));
+    await emitCopy(harness, row, "stale revision");
     assert.equal(a.receipts.length, 1, "a stale scope token delivers nothing");
 
-    // A stale conversation, a foreign or uncanonical token, and a surface with no
-    // sink are all dropped quietly — never re-attributed, never broadcast.
-    const siblingToken = harness.manager.readViewerInputSource(sibling.viewerId)!.sourceToken;
-    for (const [sequence, input] of [
-      [5, { origin: { kind: "viewer", token: siblingToken }, dispatchId: 10, event: copyEvent("wrong conversation", VIEWER_SESSION, 1) }],
-      [6, { origin: { kind: "viewer", token: "nvs1.viewer-nobody.00000000000000000000000000000000" }, dispatchId: 11, event: copyEvent("nobody", VIEWER_SESSION, 2) }],
-      [7, { origin: { kind: "viewer", token: "peer-token-1" }, dispatchId: 12, event: copyEvent("uncanonical", VIEWER_SESSION, 2) }],
-      [8, { origin: { kind: "viewer", token: `nvs1.${sibling.viewerId}.00000000000000000000000000000000` }, dispatchId: 13, event: copyEvent("forged", VIEWER_SESSION, 2) }],
-    ] as const) {
-      await deliver(harness, row, capsuleOsc(originCapsule(row, sequence, input.event, {
-        origin: input.origin, dispatchId: input.dispatchId,
-      })));
-    }
-    assert.deepEqual(routed, [], "none of those became a local copy");
-    assert.equal(sibling.receipts.length, 0, "a forged commitment never opens a sink");
-    assert.equal(a.receipts.length, 1);
+    // A moved native conversation invalidates it too: the copy is proved against
+    // the CURRENT tuple, not the one the input was admitted under.
+    const freshA = harness.manager.readViewerInputSource(a.viewerId)!;
+    send(a.viewerId, freshA, "a-after-geometry");
+    await emitCopy(harness, row, "attributed while the tuple still matched");
+    assert.equal(a.receipts.length, 2, "the fresh write was admitted and its copy delivered");
+    reportConversation(row, VIEWER_SESSION, 3);
+    await emitCopy(harness, row, "stale tuple");
+    assert.equal(a.receipts.length, 2, "a moved conversation delivers nothing to that viewer");
+    assert.equal(routed.length, 0, "and it never becomes an owner copy instead");
 
-    // A surface with no sink of its own is never a copy destination, and a sink
-    // that refuses cannot break the row or push the copy somewhere else.
+    // A surface with no sink of its own is never even an input source.
+    const noSink = harness.manager.openViewer({ hostRunId: VIEWER_HOST_RUN });
+    assert.ok(noSink);
+    displayRow(harness.manager, noSink!.viewerId, row.id);
+    assert.equal(harness.manager.readViewerInputSource(noSink!.viewerId), undefined,
+      "a surface without its own copy destination has no input path");
+    assert.deepEqual(harness.manager.writeViewerInput(noSink!.viewerId, {
+      expectedSource: {
+        hostRunId: VIEWER_HOST_RUN, viewerId: noSink!.viewerId, viewerRevision: 2, rowId: row.id,
+        nativeSession: { sessionId: VIEWER_SESSION, epoch: 3 },
+        geometry: { cols: 80, rows: 24, revision: 0 },
+        registrationIdentity: row.bootstrap.instanceId, registrationGeneration: row.bootstrap.generation,
+        sourceToken: "nvs1.aaaa.00000000000000000000000000000000",
+      },
+      expectedInputModes: modes, data: "ls\r",
+    }), { status: "refused", reason: "no-input-source" },
+    "a forged source on a sink-less surface is refused before any byte");
+
+    // A sink that refuses cannot break the row or push the copy somewhere else.
     const grumpy = harness.manager.openViewer({
       hostRunId: VIEWER_HOST_RUN,
       nativeClipboardSink: () => { throw new Error("the viewer refused"); },
@@ -5673,24 +5402,22 @@ test("a viewer-origin copy reaches exactly the viewer whose input caused it", as
     displayRow(harness.manager, grumpy!.viewerId, row.id);
     const grumpySource = harness.manager.readViewerInputSource(grumpy!.viewerId);
     assert.ok(grumpySource, "a bound surface with its own sink is a source even if that sink refuses");
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 9,
-      copyEvent("refused copy", VIEWER_SESSION, 2), { origin: { kind: "viewer", token: grumpySource.sourceToken }, dispatchId: 14 })));
+    send(grumpy!.viewerId, grumpySource, "g");
+    await emitCopy(harness, row, "refused copy");
     assert.equal(viewFor(harness.manager, row.id).lifecycle, "alive", "a throwing sink cannot break the row");
-    assert.deepEqual(routed, [], "a refused viewer copy never escapes to the owner's route");
-    assert.equal(a.receipts.length, 1, "and it never lands on another viewer instead");
+    assert.equal(routed.length, 0, "a refused viewer copy never escapes to the owner's route");
+    assert.equal(a.receipts.length, 2, "and it never lands on another viewer instead");
 
-    // A local receipt still travels ONLY the unchanged local route, and the exit
-    // fence closes both routes.
-    const localEvent = copyEvent("owner copy", VIEWER_SESSION, 2);
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 10, localEvent, { origin: { kind: "local" }, dispatchId: 15 })));
-    assert.deepEqual(routed, [{ instanceId: row.id, event: localEvent }],
-      "the owner's local route is unchanged and stays the only destination for a local receipt");
-    assert.equal(a.receipts.length, 1, "a local receipt never becomes a viewer copy");
-
+    // Owner input now routes ONLY the owner route, and the exit closes both.
+    harness.manager.write(row.id, "owner-key");
+    await emitCopy(harness, row, "owner copy");
+    assert.deepEqual(routed.map((entry) => [entry.instanceId, copiedText(entry.event)]),
+      [[row.id, "owner copy"]], "the owner route is the only destination for an owner copy");
+    assert.equal(a.receipts.length, 2, "an owner copy never becomes a viewer copy");
+    harness.manager.write(row.id, "owner-key-2");
     row.pty.emitExit(0);
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 11,
-      copyEvent("after exit", VIEWER_SESSION, 2), { origin: { kind: "viewer", token: sourceA.sourceToken }, dispatchId: 16 })));
-    assert.equal(a.receipts.length, 1, "an exited row delivers nothing at all");
+    await emitCopy(harness, row, "after exit");
+    assert.equal(a.receipts.length, 2, "an exited row delivers nothing at all");
     assert.equal(routed.length, 1);
     await harness.manager.dispose();
   } finally {
@@ -5698,76 +5425,52 @@ test("a viewer-origin copy reaches exactly the viewer whose input caused it", as
   }
 });
 
-test("the viewer input seam is closed on a legacy row and never changes local or protocol bytes", async () => {
-  const harness = makeFramingHarness("viewer-legacy-closed");
+test("a startup-phase viewer is never a copy destination, and local and protocol bytes stay raw", async () => {
+  const harness = makePiRowHarness("viewer-local-shape");
   try {
-    const row = await createFramingRow(harness);
-    reportConversation(row, VIEWER_SESSION, 1);
+    const row = await createPiRowFixture(harness);
     const bound = boundSurface(harness.manager);
     displayRow(harness.manager, bound.viewerId, row.id);
+    // Before its first accepted status the row is in its startup phase, and the
+    // only source is the tuple-less startup one.
+    const startup = harness.manager.readViewerInputSource(bound.viewerId);
+    assert.ok(startup !== undefined && isNativeViewerStartupInputSource(startup), "the startup source exists");
     const modes = harness.manager.surface(row.id)!.inputModes();
-    assert.equal(harness.manager.readViewerInputSource(bound.viewerId), undefined,
-      "a legacy row is never an input source, ready or not");
     assert.deepEqual(harness.manager.writeViewerInput(bound.viewerId, {
-      expectedSource: {
-        hostRunId: VIEWER_HOST_RUN, viewerId: bound.viewerId, viewerRevision: 2, rowId: row.id,
-        nativeSession: { sessionId: VIEWER_SESSION, epoch: 1 },
-        geometry: { cols: 80, rows: 24, revision: 0 },
-        registrationIdentity: row.bootstrap.instanceId, registrationGeneration: row.bootstrap.generation,
-        sourceToken: "nvs1.aaaa.00000000000000000000000000000000",
-      },
-      expectedInputModes: modes, data: "ls\r",
-    }), { status: "refused", reason: "input-unready" },
-    "an unframed child is never typed into with framing text or raw viewer bytes");
-    assert.deepEqual(row.pty.writes, [], "a refused viewer write put nothing in the legacy child");
+      expectedSource: startup, expectedInputModes: modes, data: "startup-request\r",
+    }), { status: "submitted" });
+    assert.equal(lastRawWrite(row), "startup-request\r", "startup input goes out raw too");
 
-    // Local input on that same legacy row is still the unchanged raw forward.
-    harness.manager.write(row.id, "ls -la\r");
+    // A copy while the row is still in that phase names no conversation, so the
+    // startup-token recipient gets nothing and neither does anyone else.
+    await emitCopy(harness, row, "startup copy");
+    assert.equal(bound.receipts.length, 0, "a startup token never names a copy destination");
+    assert.equal(harness.ownerCopies.length, 0, "and it never falls back to the owner");
+
+    // The two pre-existing write sources keep their raw shape on the same row.
+    harness.manager.write(row.id, "local\r");
+    assert.equal(lastRawWrite(row), "local\r", "local input is the unchanged raw forward");
     harness.manager.write(row.id, Buffer.from([0x1b, 0x5b, 0x41]));
-    assert.deepEqual(row.pty.writes, ["ls -la\r", Buffer.from([0x1b, 0x5b, 0x41])]);
+    assert.deepEqual(row.pty.writes.at(-1), Buffer.from([0x1b, 0x5b, 0x41]),
+      "a Buffer input still travels as a Buffer");
+    await deliver(harness, row, "\x1b[?u");
+    // The surface's own reply for this row's actual keyboard flags, written straight
+    // to the child: protocol bytes are never framed and never reach a copy route.
+    assert.equal(lastRawWrite(row), "\x1b[?0u", "a protocol reply is the raw payload");
     // The no-argument registration and its published facts are unchanged.
     const plain = harness.manager.openViewer();
     assert.deepEqual(Object.keys(plain!).sort(), ["cols", "revision", "rows", "sessionId", "viewerId"]);
     assert.equal(plain!.revision, 1);
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
-  }
-
-  // On a framed row, the two pre-existing write sources keep their exact dispatch
-  // shape: no expected native tuple, no new key, no viewer origin.
-  const framing = makeFramingHarness("viewer-local-shape", { framing: true });
-  try {
-    const row = await createFramingRow(framing);
-    await markReady(framing, row);
-    reportConversation(row, VIEWER_SESSION, 1);
-    framing.manager.write(row.id, "local keys");
-    const localFrame = readViewerFrames(row);
-    assert.equal(localFrame.length, 1);
-    assert.deepEqual(localFrame[0]!.origin, { kind: "local" });
-    assert.equal(Object.hasOwn(localFrame[0]!, "expectedNativeTuple"), true);
-    assert.equal(localFrame[0]!.expectedNativeTuple, undefined,
-      "a local dispatch keeps its unchanged body: the fence is viewer-only");
-    assert.match(row.pty.writes.at(-1) as string,
-      /^prg-ni-v2;[0-9a-f]{16};[1-9][0-9]*;[A-Za-z0-9_-]+;[0-9a-f]{64};$/,
-      "the printable v2 frame shape is unchanged: five ASCII fields and one semicolon terminator");
-
-    await deliver(framing, row, "\x1b[>7u\x1b[?u");
-    const reply = readViewerFrames(row);
-    assert.deepEqual(reply[0]!.origin, { kind: "none" }, "a protocol reply still carries no user origin");
-    assert.equal(reply[0]!.expectedNativeTuple, undefined);
-    assert.equal(viewFor(framing.manager, row.id).lifecycle, "alive");
-    await disposeFramingHarness(framing);
-  } finally {
-    rmSync(framing.root, { recursive: true, force: true });
   }
 });
 
 test("a strict viewer input preserves translated legacy mouse bytes without UTF-8 conversion", async () => {
-  const harness = makeFramingHarness("viewer-native-mouse", { framing: true });
+  const harness = makePiRowHarness("viewer-native-mouse");
   try {
-    const row = await createFramingRow(harness);
-    await markReady(harness, row);
+    const row = await createPiRowFixture(harness);
     reportConversation(row, VIEWER_SESSION, 1);
     const bound = boundSurface(harness.manager);
     assert.equal(harness.manager.updateViewer(bound.viewerId, {
@@ -5790,27 +5493,22 @@ test("a strict viewer input preserves translated legacy mouse bytes without UTF-
       expectedSource: source, expectedInputModes: modes, data: native,
     }), { status: "submitted" });
     assert.equal(row.pty.writes.length, before + 1);
-    const framed = row.pty.writes.at(-1);
-    assert.ok(typeof framed === "string", "viewer bytes travel as authenticated framing, never raw mouse bytes");
-    const fragments = decodeFramedWrite(row.bootstrap, framed);
-    assert.equal(fragments.length, 1);
-    assert.deepEqual(fragments[0]!.payload, native, "high-bit native mouse bytes are not UTF-8 re-encoded");
-    assert.deepEqual(fragments[0]!.origin, { kind: "viewer", token: source.sourceToken });
-    assert.deepEqual(fragments[0]!.expectedNativeTuple, { sessionId: VIEWER_SESSION, epoch: 1 });
+    // The bytes reach the child exactly as the native translator produced them:
+    // raw, byte-oriented, and never UTF-8 re-encoded on the way.
+    assert.deepEqual(row.pty.writes.at(-1), native, "high-bit native mouse bytes travel unchanged");
   } finally {
     try {
-      await disposeFramingHarness(harness);
+      await disposePiRowHarness(harness);
     } finally {
       rmSync(harness.root, { recursive: true, force: true });
     }
   }
 });
 
-test("a conversation identity outside ASCII is still a viewer input source and still frames", async () => {
-  const harness = makeFramingHarness("viewer-identity-domain", { framing: true });
+test("a conversation identity outside ASCII is still a viewer input source and still admits raw input", async () => {
+  const harness = makePiRowHarness("viewer-identity-domain");
   try {
-    const row = await createFramingRow(harness);
-    await markReady(harness, row);
+    const row = await createPiRowFixture(harness);
     const bound = boundSurface(harness.manager);
     displayRow(harness.manager, bound.viewerId, row.id);
 
@@ -5829,26 +5527,21 @@ test("a conversation identity outside ASCII is still a viewer input source and s
       assert.deepEqual(harness.manager.writeViewerInput(bound.viewerId,
         { expectedSource: source, expectedInputModes: modes, data: "x" }), { status: "submitted" },
       "input is admitted for a conversation whose identity is not ASCII");
-      const frame = lastViewerFrame(row);
-      assert.deepEqual(frame.tuple, { sessionId, epoch }, "the child is told this exact conversation");
-      assert.equal(frame.text, "x", "the payload travels unchanged");
-      const raw = row.pty.writes.at(-1) as string;
-      assert.equal(/[\u0080-\uffff]/.test(raw), false, "the framed bytes stay ASCII");
+      assert.equal(lastRawWrite(row), "x", "the payload reaches the child unchanged");
       scopes.push(source.sourceToken);
     }
     assert.notEqual(scopes[0], scopes[1], "each conversation identity commits to its own scope");
     assert.equal(viewFor(harness.manager, row.id).lifecycle, "alive");
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
-test("a viewer dispatch is admitted only up to the child's whole-dispatch assembly bound", async () => {
-  const harness = makeFramingHarness("viewer-payload-bound", { framing: true });
+test("a viewer dispatch is admitted only up to the whole-dispatch bound, and travels raw", async () => {
+  const harness = makePiRowHarness("viewer-payload-bound");
   try {
-    const row = await createFramingRow(harness);
-    await markReady(harness, row);
+    const row = await createPiRowFixture(harness);
     reportConversation(row, VIEWER_SESSION, 1);
     const bound = boundSurface(harness.manager);
     displayRow(harness.manager, bound.viewerId, row.id);
@@ -5865,14 +5558,8 @@ test("a viewer dispatch is admitted only up to the child's whole-dispatch assemb
     assert.deepEqual(send(exactBytes), { status: "submitted" });
     let admitted = row.pty.writes.length;
     assert.equal(admitted, 1, "the exact-bound dispatch is the only write this child has taken");
-    const byteFragments = readViewerFrames(row);
-    assert.ok(byteFragments.length > 1, "the bounded payload still travels as several transport fragments");
-    assert.ok(byteFragments.every((fragment) => fragment.payload.length <= NATIVE_INPUT_RAW_FRAGMENT_BYTES),
-      "the unchanged per-fragment transport bound still applies to the framed wire body");
-    assert.equal(Buffer.concat(byteFragments.map((fragment) => fragment.payload)).equals(exactBytes), true,
-      "the exact bound arrives byte-exact");
-    assert.deepEqual(byteFragments[0]!.origin, { kind: "viewer", token: source.sourceToken });
-    assert.deepEqual(byteFragments[0]!.expectedNativeTuple, { sessionId: VIEWER_SESSION, epoch: 1 });
+    assert.equal(row.pty.writes[0], exactBytes, "the exact bound arrives byte-exact as one raw write");
+    assert.equal(Buffer.isBuffer(row.pty.writes[0]), true, "a Buffer dispatch stays a Buffer write");
 
     // One byte over is refused before the PTY: no truncation, no prefix, no error.
     assert.deepEqual(send(Buffer.alloc(NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES + 1)), {
@@ -5887,8 +5574,7 @@ test("a viewer dispatch is admitted only up to the child's whole-dispatch assemb
     assert.deepEqual(send(exactText), { status: "submitted" });
     admitted = row.pty.writes.length;
     assert.equal(admitted, 2, "the byte-exact string dispatch is admitted");
-    const textFragments = readViewerFrames(row);
-    assert.equal(Buffer.concat(textFragments.map((fragment) => fragment.payload)).toString("utf8"), exactText,
+    assert.equal(row.pty.writes[1], exactText,
       "the string travels exactly, with no character-length shortcut");
 
     // Fewer characters than the bound but more UTF-8 bytes is over the bound.
@@ -5903,30 +5589,29 @@ test("a viewer dispatch is admitted only up to the child's whole-dispatch assemb
     // A refusal is not sticky: a normal dispatch on the same row still works.
     assert.deepEqual(send("still works\r"), { status: "submitted" });
     assert.equal(row.pty.writes.length, admitted + 1, "the next admitted dispatch is written normally");
-    assert.equal(lastViewerFrame(row).text, "still works\r");
+    assert.equal(lastRawWrite(row), "still works\r");
 
     // Local user input keeps its unchanged, uncapped behavior: the bound is a
     // viewer-dispatch admission fact, not a paste policy for local writes.
     const localPayload = "L".repeat(NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES + 1);
     harness.manager.write(row.id, localPayload);
     assert.equal(row.pty.writes.length, admitted + 2, "local input past the viewer bound is still written");
-    const localFragments = readViewerFrames(row);
-    assert.equal(Buffer.concat(localFragments.map((fragment) => fragment.payload)).toString("utf8"), localPayload,
+    assert.equal(row.pty.writes.at(-1), localPayload,
       "local input beyond the viewer assembly bound travels unchanged");
-    assert.deepEqual(localFragments[0]!.origin, { kind: "local" });
 
     assert.equal(viewFor(harness.manager, row.id).lifecycle, "alive");
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
 // ---------------------------------------------------------------------------
-// Startup-phase viewer input (issue 389): a ready framed registration before its
-// first accepted status states an explicit tuple-less startup source whose
-// dispatch carries only the startup fence; the phase is sticky-closed by status,
-// disconnect, reconnect, and exit, and never becomes a copy scope.
+// Startup-phase viewer input (issue 389, host-side since issue 933): a live
+// native-setup registration before its first accepted status states an explicit
+// tuple-less startup source whose dispatch is admitted raw while that phase is
+// still open; the phase is sticky-closed by status, disconnect, reconnect, and
+// exit, and never becomes a copy scope.
 // ---------------------------------------------------------------------------
 
 function startupSourceOf(manager: InstanceManager, viewerId: string): NativeViewerAnyInputSource {
@@ -5935,19 +5620,15 @@ function startupSourceOf(manager: InstanceManager, viewerId: string): NativeView
   return source;
 }
 
-test("startup input: a ready framed row before its first status admits only startup-fenced viewer dispatches", async () => {
+test("startup input: a live row before its first status admits only startup-scoped viewer dispatches", async () => {
   const routed: { instanceId: string; event: NativeClipboardEvent }[] = [];
-  const harness = makeFramingHarness("viewer-startup", {
-    framing: true,
+  const harness = makePiRowHarness("viewer-startup", {
     onNativeClipboard: (instanceId, event) => { routed.push({ instanceId, event }); },
   });
   try {
-    const row = await createFramingRow(harness);
+    const row = await createPiRowFixture(harness);
     const bound = boundSurface(harness.manager);
     displayRow(harness.manager, bound.viewerId, row.id);
-    assert.equal(harness.manager.readViewerInputSource(bound.viewerId), undefined,
-      "an unready registration has no startup source either");
-    await markReady(harness, row);
     const startup = startupSourceOf(harness.manager, bound.viewerId);
     assert.equal(Object.hasOwn(startup, "nativeSession"), false);
     assert.match(startup.sourceToken, /^nvst1\./);
@@ -5975,24 +5656,18 @@ test("startup input: a ready framed row before its first status admits only star
         { expectedSource: forged, expectedInputModes: modes, data: "x" }),
       { status: "refused", reason: "stale-source" });
     }
-    assert.deepEqual(row.pty.writes.filter((write) => typeof write === "string" && write.startsWith("prg-ni-v2;"))
-      .length, 0, "no refused startup write reached the child");
+    assert.deepEqual(row.pty.writes, [], "no refused startup write reached the child");
 
-    // The admitted write carries the startup fence and nothing else.
+    // The admitted startup write goes out RAW, like every other admitted write.
     assert.deepEqual(harness.manager.writeViewerInput(bound.viewerId,
       { expectedSource: startup, expectedInputModes: modes, data: "1" }), { status: "submitted" });
-    const fragments = readViewerFrames(row);
-    assert.equal(fragments.length, 1);
-    assert.deepEqual(fragments[0]!.origin, { kind: "viewer", token: startup.sourceToken });
-    assert.equal(fragments[0]!.expectedNativeTuple, undefined, "no tuple, real or fabricated");
-    assert.equal(fragments[0]!.expectedNativePhase, "startup");
-    assert.equal(fragments[0]!.payload.toString("utf8"), "1");
+    assert.deepEqual(row.pty.writes, ["1"], "the startup dispatch is exactly the caller's byte");
 
-    // A copy capsule naming the startup token is never routed: startup is no copy scope.
-    await deliver(harness, row, capsuleOsc(originCapsule(row, 1, copyEvent("startup copy", VIEWER_SESSION, 1),
-      { origin: { kind: "viewer", token: startup.sourceToken }, dispatchId: fragments[0]!.dispatchId })));
-    assert.deepEqual(bound.receipts, [], "a startup token never opens a copy sink");
-    assert.deepEqual(routed, [], "and never falls back to the owner's local route");
+    // A copy while the row is still in its startup phase is never routed: startup
+    // names no conversation, so it is no copy scope for anyone.
+    await emitCopy(harness, row, "startup copy");
+    assert.equal(bound.receipts.length, 0, "a startup token never opens a copy sink");
+    assert.equal(routed.length, 0, "and never falls back to the owner's local route");
 
     // An ABA geometry change retires the old startup commitment; a fresh one works.
     assert.equal(harness.manager.updateViewer(bound.viewerId, { cols: 90, rows: 30 }).applied, true);
@@ -6018,30 +5693,28 @@ test("startup input: a ready framed row before its first status admits only star
     row.entry.handlers.onStatus({ busy: false, pendingInput: false, inputSurface: false, activity: [], nativeSession: null });
     assert.equal(harness.manager.readViewerInputSource(bound.viewerId), undefined,
       "a once-known, now lost tuple never becomes startup");
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
 
-test("startup input is sticky-closed by disconnect, reconnect, and exit, and a status before readiness never opens it", async () => {
-  const harness = makeFramingHarness("viewer-startup-retire", { framing: true });
+test("startup input is sticky-closed by disconnect, reconnect, exit, and the first status", async () => {
+  const harness = makePiRowHarness("viewer-startup-retire");
   try {
-    const disconnected = await createFramingRow(harness);
-    const reconnected = await createFramingRow(harness);
-    const exited = await createFramingRow(harness);
-    const statusFirst = await createFramingRow(harness);
-    const surfaces = new Map<FramingRow, string>();
+    const disconnected = await createPiRowFixture(harness);
+    const reconnected = await createPiRowFixture(harness);
+    const exited = await createPiRowFixture(harness);
+    const statusFirst = await createPiRowFixture(harness);
+    const surfaces = new Map<PiRowFixture, string>();
     for (const row of [disconnected, reconnected, exited, statusFirst]) {
       const bound = boundSurface(harness.manager);
       displayRow(harness.manager, bound.viewerId, row.id);
       surfaces.set(row, bound.viewerId);
     }
-    // A status that lands BEFORE readiness already retired startup on that row.
     statusFirst.entry.handlers.onStatus({ busy: false, pendingInput: false, inputSurface: false, activity: [], nativeSession: null });
-    for (const row of [disconnected, reconnected, exited, statusFirst]) await markReady(harness, row);
     assert.equal(harness.manager.readViewerInputSource(surfaces.get(statusFirst)!), undefined,
-      "readiness after the first status never opens startup");
+      "the first accepted status closes startup for good");
 
     for (const row of [disconnected, reconnected, exited]) startupSourceOf(harness.manager, surfaces.get(row)!);
     disconnected.entry.handlers.onDisconnect();
@@ -6056,7 +5729,7 @@ test("startup input is sticky-closed by disconnect, reconnect, and exit, and a s
     for (const row of [disconnected, reconnected, statusFirst]) {
       assert.equal(viewFor(harness.manager, row.id).lifecycle, "alive", "closing startup never stops a child");
     }
-    await disposeFramingHarness(harness);
+    await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });
   }

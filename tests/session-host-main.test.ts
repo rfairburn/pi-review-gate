@@ -12,7 +12,7 @@ import test from "node:test";
 import { isKittyProtocolActive, setKittyProtocolActive } from "pi-session-host-tui";
 
 import type { ComposedHostFrame } from "../src/session-host/compositor";
-import { InstanceManager, type CreateInstanceOptions, type InstancePty, type InstanceSpawnDescriptor, type InstanceStatusUpdate, type StopInstanceResult } from "../src/session-host/instances";
+import { InstanceManager, type CreateInstanceOptions, type InstancePty, type InstanceSpawnDescriptor, type InstanceStatusRegistration, type InstanceStatusUpdate, type StopInstanceResult } from "../src/session-host/instances";
 import {
   createSessionHostFrameWriter,
   type SessionHostFrameDisposition,
@@ -2722,19 +2722,27 @@ test("native clipboard rejects undrawn/changed geometry quietly and logs only ac
     manager.options.onNativeClipboard?.("native-2", event);
     assert.equal(count(), 1, "failed write is not successful delivery");
     harness.terminal.writeError = undefined;
-    manager.options.onNativeClipboard?.("native-2", { kind: "unavailable", reason: "unsupported-runtime", sessionId: event.sessionId, sessionEpoch: 1 });
-    manager.options.onNativeClipboard?.("native-2", { kind: "unavailable", reason: "unverified-native-origin", sessionId: event.sessionId, sessionEpoch: 1 });
-    assert.equal(count(), 1, "unavailable runtime or provenance does not emit clipboard bytes");
-    // Sibling or stale reports are not the eligible owner's errors.
-    manager.options.onNativeClipboard?.("native-1", { kind: "unavailable", reason: "unsupported-runtime", sessionId: "conversation-native-1", sessionEpoch: 1 });
-    manager.options.onNativeClipboard?.("native-2", { kind: "unavailable", reason: "unsupported-runtime", sessionId: event.sessionId, sessionEpoch: 2 });
+    // The copy event is now produced by THIS host's own OSC 52 capture, so there is
+    // no in-child producer left to report an unavailable copy. A non-copy shape is a
+    // shape this host never emits: it delivers nothing and records no diagnostic.
+    for (const reason of ["unsupported-runtime", "unverified-native-origin"] as const) {
+      manager.options.onNativeClipboard?.("native-2",
+        { kind: "unavailable", reason, sessionId: event.sessionId, sessionEpoch: 1 });
+    }
+    // Sibling or stale reports are not the eligible owner's errors either.
+    manager.options.onNativeClipboard?.("native-1",
+      { kind: "unavailable", reason: "unsupported-runtime", sessionId: "conversation-native-1", sessionEpoch: 1 });
+    manager.options.onNativeClipboard?.("native-2",
+      { kind: "unavailable", reason: "unsupported-runtime", sessionId: event.sessionId, sessionEpoch: 2 });
     await nextTurn();
-    assert.equal(warnings(), 3, "actual eligible-owner failures enter the existing Terminal diagnostics warning");
+    assert.equal(warnings(), 1,
+      "the one actual eligible-owner write failure enters the existing Terminal diagnostics warning");
     const shown = output.writes.map((bytes) => bytes.toString("utf8")).join("");
     assert.ok(shown.includes("Terminal diagnostics"), "the existing generic diagnostics indicator is drawn");
     assert.doesNotMatch(shown.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""), HOST_CLIPBOARD_STATUS, "no per-copy host clipboard status is drawn");
     await waitFor(() => existsSync(diagnosticsLogPath(owned.agentDir))
-      && readFileSync(diagnosticsLogPath(owned.agentDir), "utf8").split("\"kind\":\"diagnostic\"").length === 4, "three diagnostic lines");
+      && readFileSync(diagnosticsLogPath(owned.agentDir), "utf8").split("\"kind\":\"diagnostic\"").length === 2,
+    "one diagnostic line");
   } finally {
     harness.signals.emit("SIGTERM");
     output.drain();
@@ -2745,12 +2753,10 @@ test("native clipboard rejects undrawn/changed geometry quietly and logs only ac
     assert.ok(!logged.includes(forbidden), `persisted diagnostics never include ${JSON.stringify(forbidden)}`);
   }
   const entries = logged.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
-  assert.deepEqual(entries.map((entry) => entry.kind), ["host-run", "diagnostic", "diagnostic", "diagnostic", "host-run-end"]);
+  assert.deepEqual(entries.map((entry) => entry.kind), ["host-run", "diagnostic", "host-run-end"]);
   const diagnostics = entries.filter((entry) => entry.kind === "diagnostic");
   assert.deepEqual(diagnostics.map((entry) => [entry.instance, entry.level, entry.category, entry.messageId]), [
     ["native-2", "error", "host-clipboard", "clipboard-terminal-write-failed"],
-    ["native-2", "warn", "host-clipboard", "clipboard-unsupported-runtime"],
-    ["native-2", "warn", "host-clipboard", "clipboard-provenance-unavailable"],
   ]);
   for (const entry of diagnostics) {
     assert.equal(entry.originatingStack, "not-captured", "no xterm parser cause or stack is fabricated");
@@ -8952,7 +8958,7 @@ function adapterPtyFactory(spawned: AdapterSpawnedPty[]): (descriptor: InstanceS
   };
 }
 
-test("the production Main status adapter forwards the closed framing option through the real broker before the manager spawns", async () => {
+test("the production Main status adapter forwards the caller's closures through the real broker before the manager spawns", async () => {
   const root = makeMainTestDirectory("main-framing-adapter");
   const fixture = makeMainAdapterPackageFixture(root);
   const socketRoot = realpathSync(mkdtempSync(join(tmpdir(), "prg-ma-")));
@@ -8972,7 +8978,7 @@ test("the production Main status adapter forwards the closed framing option thro
   };
   const spawned: AdapterSpawnedPty[] = [];
   const managers: InstanceManager[] = [];
-  const newManager = (framing: boolean | undefined): InstanceManager => {
+  const newManager = (): InstanceManager => {
     const manager = new InstanceManager({
       packageRoot: fixture.packageRoot,
       piExecutable: fixture.piExecutable,
@@ -8980,21 +8986,19 @@ test("the production Main status adapter forwards the closed framing option thro
       args: [],
       env: { ...fixture.env },
       ptyFactory: adapterPtyFactory(spawned),
-      ...(framing === undefined ? {} : { nativeInputOriginFraming: framing }),
     });
     managers.push(manager);
     return manager;
   };
   try {
-    // Direct adapter registration: the exact options object and the caller's
-    // closures must reach the actual broker unchanged.
+    // Direct adapter registration: the caller's closures must reach the actual
+    // broker unchanged, and no option object travels with them.
     const updates: InstanceStatusUpdate[] = [];
     let disconnects = 0;
     let reconnects = 0;
     const onDisconnect = () => { disconnects += 1; };
     const onReconnect = () => { reconnects += 1; };
     const onSpawnRequest = async () => "failed" as const;
-    const registrationOptions = { inputOriginFraming: true } as const;
     const directId = "11111111-1111-4111-8111-111111111111";
     const registrar = __test.statusRegistrar(forwardingBroker);
     const registration = registrar.register(directId, {
@@ -9002,16 +9006,58 @@ test("the production Main status adapter forwards the closed framing option thro
       onDisconnect,
       onReconnect,
       onSpawnRequest,
-    }, registrationOptions);
+    });
     const direct = forwarded.at(-1)!;
-    assert.equal(direct.options, registrationOptions, "the exact manager options object is forwarded unchanged");
+    assert.equal(direct.options, undefined, "the adapter hands the broker no option object");
     assert.equal(direct.instanceId, directId);
     assert.equal(direct.registration, registration, "the adapter returns the broker's exact registration");
     assert.equal(direct.handlers.onDisconnect, onDisconnect, "the caller's disconnect closure is preserved");
     assert.equal(direct.handlers.onReconnect, onReconnect, "the caller's reconnect closure is preserved");
     assert.equal(direct.handlers.onSpawnRequest, onSpawnRequest, "the caller's spawn-request closure is preserved");
-    assert.equal(registration.bootstrap.inputOriginFraming, 1,
-      "the actual broker records mode 1 before any child exists");
+    assert.equal(Object.hasOwn(registration.bootstrap, "inputOriginFraming"), false,
+      "the actual broker records no removed input-framing marker before any child exists");
+    // A stale caller that still asks for the removed mode is refused at THIS
+    // adapter's own boundary: the third argument is validated, never silently
+    // dropped on its way to the broker. Reflect.apply carries the extra argument
+    // past the two-argument registrar contract, exactly as a stale caller does.
+    const staleId = "33333333-3333-4333-8333-333333333333";
+    const staleHandlers = { onStatus: () => undefined, onDisconnect: () => undefined };
+    for (const [shape, stale] of [
+      ["an own enumerable marker", { inputOriginFraming: true }],
+      ["the old numeric marker", { inputOriginFraming: 1 }],
+      ["a hidden non-enumerable marker", Object.defineProperty({}, "inputOriginFraming", { value: 1 })],
+      ["an inherited marker", Object.create({ inputOriginFraming: true })],
+      ["an unrelated option", { someOtherOption: true }],
+    ] as Array<[string, unknown]>) {
+      assert.throws(
+        () => Reflect.apply(registrar.register, registrar, [staleId, staleHandlers, stale]),
+        /session-host registration options accept no options/,
+        `Main's adapter refuses a registration carrying ${shape} before creating any state`,
+      );
+      // The same option shape reaches the real broker behind the adapter and is
+      // refused by the SAME rule, so adapter and broker cannot drift.
+      assert.throws(
+        () => forwardingBroker.register(staleId, staleHandlers, stale as never),
+        /session-host registration options accept no options/,
+        `the real broker behind the adapter refuses the identical ${shape} shape`,
+      );
+    }
+    assert.equal(forwarded.filter((entry) => entry.instanceId === staleId).length, 0,
+      "the refused registrations created no broker state and reached no downstream path");
+    // Refusal is not sticky: an empty option object is the broker's accepted
+    // absence, and the refused row's ID still registers normally afterwards.
+    const emptyOptions: InstanceStatusRegistration = Reflect.apply(
+      registrar.register, registrar, ["44444444-4444-4444-8444-444444444444", staleHandlers, {}],
+    );
+    assert.equal(forwarded.at(-1)!.options, undefined,
+      "an explicitly empty option object is the broker's accepted absence, and the adapter still hands it no option object");
+    assert.equal(Object.hasOwn(emptyOptions.bootstrap, "inputOriginFraming"), false,
+      "the accepted empty-options registration carries no removed marker");
+    emptyOptions.release();
+    const recovered = registrar.register(staleId, staleHandlers);
+    assert.equal(Object.hasOwn(recovered.bootstrap, "inputOriginFraming"), false,
+      "the refused row's ID registers normally afterwards, with no marker");
+    recovered.release();
     const nativeSession = { sessionId: "conversation-a", epoch: 2, name: "Conversation A" };
     direct.handlers.onStatus({
       version: 1, type: "status", instanceId: directId, generation: broker.generation, sequence: 1,
@@ -9038,34 +9084,23 @@ test("the production Main status adapter forwards the closed framing option thro
     const legacy = forwarded.at(-1)!;
     assert.equal(legacy.options, undefined, "an ordinary registration forwards no option object");
     assert.equal(Object.hasOwn(legacyRegistration.bootstrap, "inputOriginFraming"), false,
-      "absence keeps the legacy bootstrap byte-for-byte");
+      "absence keeps the ordinary bootstrap byte-for-byte");
     legacyRegistration.release();
 
-    // Real manager admission: an opted-in row must reach the actual spawn. An
-    // adapter that dropped the option refuses here before any PTY is created.
-    const manager = newManager(true);
+    // Real manager admission: the manager passes no per-registration option, so
+    // its registration reaches the actual broker with no option object at all.
+    const manager = newManager();
     const id = await manager.create({ workspace: fixture.workspace });
-    const framing = forwarded.find((entry) => entry.instanceId === id);
-    assert.ok(framing, "the manager registered its row through Main's adapter");
-    assert.deepEqual(framing.options, { inputOriginFraming: true },
-      "the manager's closed request reaches the actual broker unchanged");
+    const managerRegistration = forwarded.find((entry) => entry.instanceId === id);
+    assert.ok(managerRegistration, "the manager registered its row through Main's adapter");
+    assert.equal(managerRegistration.options, undefined,
+      "a Pi row passes no registration option, so no option object reaches the broker");
     const spawn = spawned.at(-1);
-    assert.ok(spawn, "the opted-in row spawned its PTY through the manager seam");
+    assert.ok(spawn, "the row spawned its PTY through the manager seam");
     const bootstrap = JSON.parse(String(spawn.descriptor.env[SESSION_HOST_BOOTSTRAP_ENV])) as Record<string, unknown>;
-    assert.equal(bootstrap.inputOriginFraming, 1,
-      "the mode is present in the one-shot bootstrap before the child exists");
-    assert.equal(bootstrap.token, framing.registration.bootstrap.token);
-
-    // The same real seam without the internal opt-in stays legacy.
-    const defaultManager = newManager(undefined);
-    const legacyRow = await defaultManager.create({ workspace: fixture.workspace });
-    const legacyForward = forwarded.find((entry) => entry.instanceId === legacyRow);
-    assert.ok(legacyForward);
-    assert.equal(legacyForward.options, undefined, "the default manager sends no registration options");
-    const defaultSpawn = spawned.at(-1)!;
-    const defaultBootstrap = JSON.parse(String(defaultSpawn.descriptor.env[SESSION_HOST_BOOTSTRAP_ENV])) as Record<string, unknown>;
-    assert.equal(Object.hasOwn(defaultBootstrap, "inputOriginFraming"), false,
-      "the ordinary manager row keeps the legacy bootstrap and never opts in");
+    assert.equal(Object.hasOwn(bootstrap, "inputOriginFraming"), false,
+      "the Pi row's bootstrap carries no input-framing mode");
+    assert.equal(bootstrap.token, managerRegistration.registration.bootstrap.token);
   } finally {
     for (const manager of managers) await manager.dispose().catch(() => undefined);
     await broker.dispose().catch(() => undefined);

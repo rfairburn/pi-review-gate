@@ -81,7 +81,7 @@ import type {
 } from "../src/session-host/native-hook-protocol";
 import type { NativeStatusObservation, NativeStatusSupportMap } from "../src/session-host/native-status";
 import type { NativeCodexTuiRootFactsSource, NativeCodexTuiRootFactsSnapshot } from "../src/session-host/native-codex-tui-root-facts";
-import type { NativeCodexLiveNameProof } from "../src/session-host/native-codex-rpc-status";
+import { NativeCodexRpcStatusObserver, type NativeCodexLiveNameProof } from "../src/session-host/native-codex-rpc-status";
 import { createNativeStatusObserverFactory } from "../src/session-host/native-observer-factory";
 import {
   FakeCodexAppServer,
@@ -1545,6 +1545,25 @@ test("peer selection proof: a guard cannot start a second write for the same row
 
 test("peer selection proof: gain, withdrawal, and renewal each arrive as an ordinary row notice in the production observer", async (t) => {
   const seen: Array<string | undefined> = [];
+  // Every count below is a statement about what ONE census published, so each one
+  // has to be taken after that census commits. A proof notice lands while the
+  // census that proved the scope is still walking, and that same census commits
+  // later with its own ordinary row notice: sampled at the first notice, the
+  // baseline is overtaken by a notice that belongs to a census already counted,
+  // and the next unchanged census is blamed for it. Settle on the production
+  // observer's own census completion instead of on a moment. Capturing it changes
+  // nothing about how it is built: this is the real factory, the real observer,
+  // and the real connection, and `t.mock` restores the prototype itself.
+  const realStart = NativeCodexRpcStatusObserver.prototype.start;
+  const dialed: NativeCodexRpcStatusObserver[] = [];
+  t.mock.method(
+    NativeCodexRpcStatusObserver.prototype,
+    "start",
+    function (this: NativeCodexRpcStatusObserver): Promise<void> {
+      dialed.push(this);
+      return realStart.call(this);
+    },
+  );
   const f = await nameEditHarness(t, {
     // `systemError` is a real provider state that is neither Ready nor zero, so this
     // row's foreground status is unknown before, during, and after the proof, and the
@@ -1556,6 +1575,31 @@ test("peer selection proof: gain, withdrawal, and renewal each arrive as an ordi
     initialTitle: null,
     onRowNotice: (manager, instanceId) => { seen.push(viewOf(manager, instanceId).nativeNameSelection); },
   });
+  // The one RPC observer this row's owned lane dialed for exactly the bound root.
+  // Re-read at every settle, so a second observer for the same root is a loud
+  // failure here rather than a barrier watching a retired observer.
+  const rpcObserver = (): NativeCodexRpcStatusObserver => {
+    const bound = dialed.filter((candidate) => candidate.rootThreadId === NAME_A);
+    assert.equal(bound.length, 1, "this row keeps exactly one RPC observer for the bound root");
+    return bound[0]!;
+  };
+  /** Reads of exactly this row's bound root — `f.reads()` also counts a prior census's descendant read. */
+  const rootReads = (): number => f.server.requests
+    .filter(({ method, params }) => method === "thread/read" && params.threadId === NAME_A)
+    .length;
+  /**
+   * One census is over when the production observer itself says it is. It hands
+   * its commit publication to the manager synchronously BEFORE clearing that
+   * state, so once this is true every notice that census owes the row is already
+   * in `seen` — no delay, no debounce, no fixed number of ticks.
+   */
+  const committed = (what: string): Promise<void> =>
+    until(() => rpcObserver().censusInFlight === false, `the census ${what} committed`);
+  /** Positive read barrier first: a NEW read of exactly this root, then its commit. */
+  const settledCensus = async (readsBefore: number, what: string): Promise<void> => {
+    await until(() => rootReads() > readsBefore, `the census ${what} re-read exactly the bound root`);
+    await committed(what);
+  };
   const published = () => {
     const view = viewOf(f.h.manager, f.id);
     return {
@@ -1579,16 +1623,22 @@ test("peer selection proof: gain, withdrawal, and renewal each arrive as an ordi
   await until(() => seen.some((token) => token !== undefined), "the gain arrives inside a row notice");
   const gained = seen.find((token) => token !== undefined);
   assert.equal(typeof gained, "string", "the row's notice carried the new token");
+
+  // Drain the census that proved the gain before sampling anything. Its commit is
+  // a later ordinary notice for this same row and it is what settles the row's
+  // counts, so both the notice baseline below and the view this case ends on are
+  // taken from a committed census rather than from one still walking.
+  await committed("that proved the gain");
   const unchanged = published();
   assert.equal(unchanged.label, "Codex", "the gain invented no name for the row");
   assert.equal(unchanged.busy, null, "a systemError root is neither Ready nor zero");
 
   // A census that changes nothing is NOT a proof edge: the proof is already held,
   // so nothing is re-minted and the row is not noticed again.
-  const readsBeforeQuiet = f.reads();
+  const readsBeforeQuiet = rootReads();
   const noticesBeforeQuiet = seen.length;
   f.server.broadcast("thread/name/updated", { threadId: NAME_A });
-  await until(() => f.reads() > readsBeforeQuiet, "the redundant census re-read the same root");
+  await settledCensus(readsBeforeQuiet, "of the redundant census");
   assert.equal(seen.length, noticesBeforeQuiet, "an unchanged census publishes nothing new");
   assert.equal(viewOf(f.h.manager, f.id).nativeNameSelection, gained, "and the token is not churned");
 
@@ -1596,8 +1646,10 @@ test("peer selection proof: gain, withdrawal, and renewal each arrive as an ordi
   let failReads = false;
   f.server.onRequest = (method) => failReads && method === "thread/read" ? "fail" : undefined;
   const beforeWithdrawal = seen.length;
+  const readsBeforeWithdrawal = rootReads();
   failReads = true;
   f.server.broadcast("thread/name/updated", { threadId: NAME_A });
+  await settledCensus(readsBeforeWithdrawal, "that could not read the root");
   await until(
     () => seen.slice(beforeWithdrawal).some((token) => token === undefined),
     "the withdrawal arrives inside a row notice",
@@ -1606,8 +1658,10 @@ test("peer selection proof: gain, withdrawal, and renewal each arrive as an ordi
 
   // RENEWAL: a later census reads the same root, with the same title and counts.
   const beforeRenewal = seen.length;
+  const readsBeforeRenewal = rootReads();
   failReads = false;
   f.server.broadcast("thread/name/updated", { threadId: NAME_A });
+  await settledCensus(readsBeforeRenewal, "that re-proved the root");
   await until(
     () => seen.length > beforeRenewal && seen.at(-1) !== undefined && seen.at(-1) !== gained,
     "the renewal arrives inside a row notice carrying a NEW token",

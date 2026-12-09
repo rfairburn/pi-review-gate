@@ -597,20 +597,24 @@ interface GitDiscovery {
 
 async function discoverGitFiles(cwd: string, signal?: AbortSignal): Promise<GitDiscovery | null> {
   try {
-    const [listing, location] = await Promise.all([
-      execFileAsync("git", ["ls-files", "-co", "--exclude-standard", "-z"], {
-        cwd,
-        encoding: "buffer",
-        maxBuffer: 20 * 1024 * 1024,
-        signal,
-      }),
-      execFileAsync("git", ["rev-parse", "--show-prefix"], {
-        cwd,
-        encoding: "buffer",
-        maxBuffer: 1024 * 1024,
-        signal,
-      }),
-    ]);
+    // The prefix probe settles before the listing starts. A non-repository cwd
+    // makes `rev-parse` reject, and a listing spawned alongside it is still
+    // running when that rejection is handled: the fallback walk would then
+    // proceed while an owned Git child still holds cwd open, which on Windows
+    // keeps the capture directory busy. Sequencing also avoids launching a
+    // listing for a cwd that was never a repository.
+    const location = await execFileAsync("git", ["rev-parse", "--show-prefix"], {
+      cwd,
+      encoding: "buffer",
+      maxBuffer: 1024 * 1024,
+      signal,
+    });
+    const listing = await execFileAsync("git", ["ls-files", "-co", "--exclude-standard", "-z"], {
+      cwd,
+      encoding: "buffer",
+      maxBuffer: 20 * 1024 * 1024,
+      signal,
+    });
     const { stdout, stderr } = listing;
     const stderrText = stderr.toString("utf8");
     const cwdPrefix = location.stdout.toString("utf8").trim();

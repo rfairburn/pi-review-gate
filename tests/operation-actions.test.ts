@@ -19,6 +19,8 @@ test("landed operation can rehydrate its checkpoint, continue, land, and dedupli
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-operation-actions-")));
   try {
     await execFileAsync("git", ["init"], { cwd: root });
+    // Exact-LF landing bytes: pin the fixture's checkout form, not the host default.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
     await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
     await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
     await writeFile(join(root, "README.md"), "base\n", "utf8");
@@ -129,6 +131,8 @@ test("operation landing retry waits without a signal and preserves its stage set
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-operation-retry-delay-")));
   try {
     await execFileAsync("git", ["init"], { cwd: root });
+    // Exact-LF landing bytes: pin the fixture's checkout form, not the host default.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
     await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
     await execFileAsync("git", ["config", "user.name", "test"], { cwd: root });
     await writeFile(join(root, "README.md"), "base\n", "utf8");
@@ -225,6 +229,8 @@ test("reviewed continuation of a -gN original wave lands and keeps its immutable
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-operation-reviewed-")));
   try {
     await execFileAsync("git", ["init"], { cwd: root });
+    // Exact-LF landing bytes: pin the fixture's checkout form, not the host default.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
     await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
     await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
     await writeFile(join(root, "README.md"), "base\n", "utf8");
@@ -340,6 +346,8 @@ test("continuing one task lands only that task and leaves an already-landed sibl
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-operation-order-")));
   try {
     await execFileAsync("git", ["init"], { cwd: root });
+    // Exact-LF landing bytes: pin the fixture's checkout form, not the host default.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
     await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
     await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
     await writeFile(join(root, "README.md"), "base\n", "utf8");
@@ -410,6 +418,8 @@ test("a confirmed-dead writer can be reconciled and continued in a fresh executo
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-operation-restart-")));
   try {
     await execFileAsync("git", ["init"], { cwd: root });
+    // Exact-LF landing bytes: pin the fixture's checkout form, not the host default.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
     await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
     await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
     await writeFile(join(root, "README.md"), "base\n", "utf8");
@@ -485,6 +495,8 @@ test("continuation whose checkpoint belongs to another task fails before restori
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-operation-xtask-")));
   try {
     await execFileAsync("git", ["init"], { cwd: root });
+    // Exact-LF landing bytes: pin the fixture's checkout form, not the host default.
+    await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
     await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: root });
     await execFileAsync("git", ["config", "user.name", "Test"], { cwd: root });
     await writeFile(join(root, "README.md"), "base\n", "utf8");

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import test from "node:test";
@@ -26,7 +26,8 @@ import { loadConfig } from "../src/config";
  * All fixtures live under owned temporary directories; production resolution
  * is exercised through `loadConfig` with an explicit home/platform resolution
  * seam. Windows path forms are covered deterministically on POSIX via the
- * platform seam; native Windows execution is not claimed anywhere below.
+ * platform seam; the one fixture that needs a real dangling link creates the
+ * host-appropriate dangling link its own case describes.
  */
 
 /**
@@ -223,15 +224,35 @@ test("loadConfig prefers the Pi-agent default when both candidates exist", async
 test("loadConfig treats a dangling primary symlink as present and never bypasses it to the fallback", async () => {
   const fixture = await makeConfigFixture("pi-review-gate-dangling-");
   try {
-    // Discovery is fail-closed: the dangling symlink counts as present, so it
+    // Discovery is fail-closed: the dangling link counts as present, so it
     // is returned for loadConfig's existing unreadable-config recovery and
     // the lower-priority fallback is not loaded instead.
     await mkdir(join(fixture.defaultConfigPath, ".."), { recursive: true });
-    await symlink("/nonexistent/review-gate-target", fixture.defaultConfigPath);
+    // The fixture is the dangling link itself, so each host builds one it can
+    // actually create unprivileged: a symlink to a path that never exists off
+    // Windows, where ordinary symlink creation there fails EPERM, and a real
+    // junction to a fresh owned target that is never created on it. A junction
+    // is the same shape the case depends on — the link is there for lstat and
+    // nothing follows it for stat — so the precedence below is observed on a
+    // native Windows host rather than skipped or simulated.
+    if (process.platform === "win32") {
+      await symlink(join(fixture.root, "absent primary target"), fixture.defaultConfigPath, "junction");
+    } else {
+      await symlink("/nonexistent/review-gate-target", fixture.defaultConfigPath);
+    }
+    // Witness that the fixture really is a dangling link, so the assertion on
+    // precedence cannot be satisfied by a directory or any other stand-in.
+    assert.ok((await lstat(fixture.defaultConfigPath)).isSymbolicLink(),
+      "the primary must be a real link on the host running this case");
+    await assert.rejects(stat(fixture.defaultConfigPath),
+      (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT",
+      "nothing may follow the link: stat must report absence");
     await writeJsonConfig(fixture.fallbackConfigPath, { enabled: true, reviewerTimeoutMs: 123 });
 
     const loaded = loadConfig({}, { homeDir: fixture.home, platform: "darwin" });
-    assert.equal(loaded.path, fixture.defaultConfigPath,
+    // The reported path is the discovery string the forced Darwin seam built,
+    // not the host-joined physical path used to build the fixture.
+    assert.equal(loaded.path, fixture.darwinDefaultConfigPath,
       "the dangling primary must be reported, not bypassed");
     assert.deepEqual(loaded.warnings, ["Configuration could not be read or parsed; using built-in defaults."]);
     // Built-in defaults, not the fallback's settings.

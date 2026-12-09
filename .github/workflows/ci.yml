@@ -375,6 +375,18 @@ jobs:
           PI_REVIEW_GATE_SKIP_PLAYWRIGHT_CHROMIUM: "1"
       - name: Build test bundle
         run: npm run build:test
+      # Issue 833 native positive controls: both path fixtures build the
+      # host-real Windows artifact their own case names, so each is proven on a
+      # real Windows runner rather than only through an injected platform seam.
+      # The config-path file runs whole; the application-command file runs only
+      # the drive-qualified case named below, because its separate symlink-parent
+      # case is a native Windows EPERM failure of its own and stays in the Linux
+      # full suite. That filter anchors the exact case title with ^ and $, so a
+      # future title that merely contains this text can never join the step.
+      - name: Windows config discovery native dangling-link fixture
+        run: node --test dist-test/tests/config-path.test.js
+      - name: Windows drive-qualified application command anchoring
+        run: node --test --test-name-pattern="^the base directory anchors Windows relative discovery without rewriting absolute spellings$" dist-test/tests/application-command.test.js
       # Broad pattern on purpose: it selects EVERY "native Windows Git
       # checkpoint …" regression in the file, so new win32-only checkpoint
       # tests are exercised natively without further workflow edits.

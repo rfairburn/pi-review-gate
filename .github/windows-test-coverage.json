@@ -27,8 +27,10 @@
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
     "tests/application-command.test.ts": {
-      "triage": "b",
-      "reason": "Windows resolution logic is driven with an injected \"win32\" argument or a redefined process.platform; real-process cases skip on win32."
+      "triage": "a",
+      "reason": "Windows discovery is driven with an injected \"win32\" argument, and the base-directory anchoring case additionally builds a host-real drive-qualified absolute .cmd outside the run directory on a Windows host, so an absolute request is proven natively never to consult the run directory or PATH instead of only against a literal POSIX decoy spelling. Only that case is scheduled: the separate symlink-parent case in this file remains a native Windows EPERM failure of its own and is not claimed here.",
+      "nativeCases": ["the base directory anchors Windows relative discovery without rewriting absolute spellings"],
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": ["^the base directory anchors Windows relative discovery without rewriting absolute spellings$"] }]
     },
     "tests/apply-patch.test.ts": {
       "triage": "c",
@@ -301,6 +303,12 @@
       "nativeCases": [
         "Codex framing fixture settles and joins a hung child's actual close before removing its root (#239)"
       ]
+    },
+    "tests/config-path.test.ts": {
+      "triage": "a",
+      "reason": "The dangling-primary case builds the host-real dangling link its own title names: on a Windows host that is a real junction to an owned target that is never created, because unprivileged ordinary symlink creation there reproducibly fails EPERM, so the fail-closed lstat-present with stat-ENOENT precedence is observed on a native Windows runner and not only through the forced darwin seam. The remaining cases are driven through the injected platform seam.",
+      "nativeCases": ["loadConfig treats a dangling primary symlink as present and never bypasses it to the fallback"],
+      "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
     "tests/conflict-materialization.test.ts": {
       "triage": "a",

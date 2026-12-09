@@ -17,12 +17,15 @@
     MCP, `ToolSearch`, `Skill`, agent tools, or a payload that could not be
     retained) are marked "payload not captured", listed in a new evidence
     section, and the reviewer is told to corroborate them from durable state
-    instead of treating them as missing work. Those names never displace
-    captured payload within the existing 200-event limit.
+    instead of treating them as missing work. Those names are outcomes only,
+    never a call start, and never displace captured payload within the
+    existing 200-event limit, including names kept from an earlier exchange.
   - Review Gate's own managed MCP tools (`Subtasks*`, `SessionSpawn`,
     `SessionHosts`) get exact schema projections: canonical input fields
-    under the existing caps, and from results only a redacted status summary
-    (`SessionHosts`: host ids and kinds, no saved labels). The host keeps
+    under the existing caps, and from results only the redacted first
+    (template) outcome line, since later lines can carry verbatim multiline
+    task titles (`SessionHosts`: host ids and kinds from its structured
+    result, no saved labels). The host keeps
     that payload only for its own exact MCP server name, and a managed call
     is always partial evidence, so Tools-only review eligibility is
     unchanged.

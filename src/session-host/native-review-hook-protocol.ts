@@ -99,7 +99,6 @@ import {
   isBoundedEvidenceText,
   projectObservedToolEvidence,
   uncapturedToolResultSummary,
-  UNCAPTURED_TOOL_CALL_SUMMARY,
   type EvidenceEvent,
 } from "../evidence";
 import { isRecord } from "../record-guard";
@@ -249,42 +248,31 @@ export function hasClaudeReviewToolPayloadEvidence(toolName: string): boolean {
 }
 
 /**
- * #961: the fixed summaries of an identity-only edge. A root call whose input or
- * result is not captured (any tool outside the payload set, or a payload this
- * lane could not retain) is still named in the evidence by its exact tool name,
- * call id, and genuine observed outcome — the provider event it arrived on
+ * #961: the fixed summary of an identity-only result. A root call whose result
+ * is not captured (any tool outside the payload set, or a payload this lane
+ * could not retain) is still named in the evidence by its exact tool name, call
+ * id, and genuine observed outcome — the provider event it arrived on
  * (`PostToolUse` success, `PostToolUseFailure` failure) — with no payload and no
- * failure text. These summaries are the only text such an edge carries.
+ * failure text. This summary is the only text such an edge carries. There is no
+ * identity-only call: an uncaptured start stays absent, so an identity never
+ * stands in for the start a same-turn response boundary requires.
  */
-export const CLAUDE_REVIEW_UNCAPTURED_CALL_SUMMARY = UNCAPTURED_TOOL_CALL_SUMMARY;
 export const claudeReviewUncapturedResultSummary = uncapturedToolResultSummary;
 
-/** The canonical identity-only edge for one root call. */
-export function claudeReviewIdentityEvidence(
-  toolName: string,
-  toolId: string,
-  phase: NativeReviewToolEvidenceEvent["phase"],
-  isError = false,
-): NativeReviewToolEvidenceEvent {
-  return phase === "tool_call"
-    ? {
-      phase, toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId,
-      summary: CLAUDE_REVIEW_UNCAPTURED_CALL_SUMMARY, candidatePaths: [], riskSignals: [],
-    }
-    : {
-      phase, toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId,
-      summary: claudeReviewUncapturedResultSummary(isError), candidatePaths: [],
-      riskSignals: isError ? ["tool_result_error"] : [], isError,
-    };
+/** The canonical identity-only result edge for one root call. */
+export function claudeReviewIdentityEvidence(toolName: string, toolId: string, isError = false): NativeReviewToolEvidenceEvent {
+  return {
+    phase: "tool_result", toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId,
+    summary: claudeReviewUncapturedResultSummary(isError), candidatePaths: [],
+    riskSignals: isError ? ["tool_result_error"] : [], isError,
+  };
 }
 
 /** True only for an edge exactly equal to {@link claudeReviewIdentityEvidence}'s shape for its own fields. */
 export function isClaudeReviewIdentityEvidence(value: unknown): boolean {
   if (!isRecord(value) || Array.isArray(value) || typeof value.toolName !== "string" || typeof value.observationId !== "string"
-    || (value.phase !== "tool_call" && value.phase !== "tool_result")) return false;
-  const isError = value.phase === "tool_result" && value.isError === true;
-  if (value.phase === "tool_result" && typeof value.isError !== "boolean") return false;
-  const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.phase, isError);
+    || value.phase !== "tool_result" || typeof value.isError !== "boolean") return false;
+  const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.isError);
   return JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
     === JSON.stringify(Object.entries(expected).sort(([a], [b]) => a.localeCompare(b)));
 }
@@ -926,7 +914,7 @@ function parseToolEvidence(
     // its name must itself be a bounded, redaction-stable identity.
     if (!incomplete || !isClaudeReviewToolName(value.toolName) || redactSensitiveText(value.toolName) !== value.toolName
       || value.toolName.toLowerCase().includes(token)) return undefined;
-    return claudeReviewIdentityEvidence(value.toolName, toolId, phase, value.isError === true);
+    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError === true);
   }
   if (!hasClaudeReviewToolPayloadEvidence(value.toolName)) return undefined;
   const text = (input: unknown, maxChars: number, applyRedaction = redact): string | undefined => {
@@ -1096,13 +1084,12 @@ export function restrictClaudeReviewManagedEvidence(
     return parsed !== undefined && parsed.serverName !== serverName;
   });
   if (!managed) return observation;
-  const { call, result, ...identity } = observation;
+  // Only the observed outcome survives: a dropped start stays absent, and with
+  // no observed result there is no outcome to name.
+  const { call: _call, result, ...identity } = observation;
   return {
     ...identity,
-    ...(call === undefined ? {} : { call: claudeReviewIdentityEvidence(call.toolName, observation.toolId, "tool_call") }),
-    ...(result === undefined ? {} : {
-      result: claudeReviewIdentityEvidence(result.toolName, observation.toolId, "tool_result", result.isError === true),
-    }),
+    ...(result === undefined ? {} : { result: claudeReviewIdentityEvidence(result.toolName, observation.toolId, result.isError === true) }),
     incomplete: true,
   };
 }

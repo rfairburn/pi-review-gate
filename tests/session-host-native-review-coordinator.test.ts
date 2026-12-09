@@ -807,13 +807,13 @@ test("#961: at the event limit, captured payload evicts staged identity-only edg
     coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
   const named = (toolId: string): NativeReviewToolObservation => ({
     sessionId: id, turnId: "root", toolId, readOnly: false, incomplete: true,
-    call: claudeReviewIdentityEvidence("ToolSearch", toolId, "tool_call"),
-    result: claudeReviewIdentityEvidence("ToolSearch", toolId, "tool_result", false),
+    result: claudeReviewIdentityEvidence("ToolSearch", toolId, false),
   });
   try {
     await harness.setMode("needs_changes");
     assert.deepEqual(await send(ups(id)), { action: "allow" });
-    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS / 2; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
+    // One identity-only result each; one id short of the per-interval id limit.
+    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 1; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
     coordinator.noteToolObservation(observation(id, "root", "payload", "payload"));
     coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
     coordinator.noteToolObservation(named("toolu_late"));
@@ -822,9 +822,82 @@ test("#961: at the event limit, captured payload evicts staged identity-only edg
     assert.equal(evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
     assert.deepEqual(evidence.events.slice(-2).map((event) => event.summary), ["payload call", "payload result"]);
     assert.equal(evidence.events.filter((event) => event.observationId === "toolu_late").length, 0);
-    assert.equal(evidence.events.filter((event) => event.observationId === "toolu_n0").length, 0, "the oldest identities yield first");
+    assert.deepEqual(evidence.events.filter((event) => ["toolu_n0", "toolu_n1"].includes(event.observationId ?? "")).map((event) => event.observationId),
+      ["toolu_n1"], "the oldest identity yields first");
     const notes = evidence.toolObservabilityNotes.join("\n");
     assert.match(notes, /uncaptured tool call identities were omitted to retain captured tool payloads/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#961: a correction's captured payload evicts identities an earlier exchange retained, not that exchange's payload", async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  const { coordinator } = harness;
+  const id = "two-pass-budget";
+  const send = (request: NativeReviewRequest) =>
+    coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  const named = (toolId: string): NativeReviewToolObservation => ({
+    sessionId: id, turnId: "root", toolId, readOnly: false, incomplete: true,
+    result: claudeReviewIdentityEvidence("ToolSearch", toolId, false),
+  });
+  try {
+    await harness.setMode("needs_changes");
+    assert.deepEqual(await send(ups(id)), { action: "allow" });
+    coordinator.noteToolObservation(observation(id, "root", "toolu_original", "original"));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 2; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
+    await writeFile(join(harness.workspace, "index.ts"), "first\n");
+    const first = await observationBundle(await send(stop(id)));
+    assert.equal(first.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS, "the first pass fills the shared limit");
+
+    coordinator.noteToolObservation(observation(id, "root", "toolu_correction", "correction"));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    await writeFile(join(harness.workspace, "index.ts"), "corrected\n");
+    const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
+    const summaries = second.evidence.events.map((event) => event.summary);
+    for (const summary of ["original call", "original result", "correction call", "correction result"]) {
+      assert.ok(summaries.includes(summary), `${summary} is retained`);
+    }
+    assert.equal(second.evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
+    assert.deepEqual(second.evidence.events.filter((event) => ["toolu_n0", "toolu_n1", "toolu_n2"].includes(event.observationId ?? ""))
+      .map((event) => event.observationId), ["toolu_n2"], "the earlier exchange's oldest identities yield");
+    assert.match(second.evidence.toolObservabilityNotes.join("\n"), /uncaptured tool call identities were omitted to retain captured tool payloads/);
+    assert.doesNotMatch(second.evidence.toolObservabilityNotes.join("\n"), /Earlier exchange observations were omitted/);
+    // The first pass's completed bundle is immutable.
+    const reread = JSON.parse(await readText(join(first.invocation, "evidence.json"))) as EvidenceBundle;
+    assert.equal(reread.events.filter((event) => event.observationId === "toolu_n0").length, 1);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#961: a first-seen identity-only result after a Stop block is not attributed to the correction", async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  const { coordinator } = harness;
+  const id = "response-tail";
+  const send = (request: NativeReviewRequest) =>
+    coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  try {
+    await harness.setMode("needs_changes");
+    assert.deepEqual(await send(ups(id)), { action: "allow" });
+    coordinator.noteToolObservation(observation(id, "root", "toolu_first", "first"));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    await writeFile(join(harness.workspace, "index.ts"), "first\n");
+    await observationBundle(await send(stop(id)));
+    // A late uncaptured result with no start evidence: it may be the prior exchange's tail.
+    coordinator.noteToolObservation({
+      sessionId: id, turnId: "root", toolId: "toolu_tail", readOnly: false, incomplete: true,
+      result: claudeReviewIdentityEvidence("mcp__probe_echo__Echo", "toolu_tail", false),
+    });
+    coordinator.noteToolObservation(observation(id, "root", "toolu_correction", "correction"));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    await writeFile(join(harness.workspace, "index.ts"), "corrected\n");
+    const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
+    assert.equal(second.evidence.events.filter((event) => event.observationId === "toolu_tail").length, 0);
+    assert.deepEqual(second.evidence.events.filter((event) => event.exchangeSequence === 2).map((event) => event.summary),
+      ["correction call", "correction result"]);
+    assert.match(second.evidence.toolObservabilityNotes.join("\n"), /Some observations were incomplete/, "the withheld result is disclosed");
   } finally {
     await harness.dispose();
   }

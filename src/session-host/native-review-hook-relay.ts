@@ -756,22 +756,18 @@ function projectClaudeToolObservation(
   const readOnly = isClaudeReadOnlyTool(toolName);
   const isError = event === "PostToolUseFailure";
   // #961: every root call is named by its exact tool name, call id, and genuine
-  // observed outcome (the event it arrived on). A missing result is the fixed
-  // identity-only result. A missing call is synthesized only when the result
-  // is uncaptured too: a captured result without a valid start stays unpaired,
-  // so a same-turn response still withholds a possible prior-exchange tail.
+  // observed outcome (the event it arrived on): a missing result is the fixed
+  // identity-only result. A start is never synthesized: an uncaptured input
+  // stays absent, so a same-turn response still withholds a possible
+  // prior-exchange tail instead of treating an identity as an established start.
   type Edge = NativeReviewToolObservation["result"];
-  const edges = (call: Edge, result: Edge) => ({
-    ...(call !== undefined ? { call } : result === undefined ? { call: identityCall } : {}),
-    result: result ?? identityResult,
-  });
-  const identityCall = claudeReviewIdentityEvidence(toolName, toolId, "tool_call");
-  const identityResult = claudeReviewIdentityEvidence(toolName, toolId, "tool_result", isError);
+  const edges = (call: Edge, result: Edge) => ({ ...(call !== undefined ? { call } : {}), result: result ?? identityResult });
+  const identityResult = claudeReviewIdentityEvidence(toolName, toolId, isError);
   const managed = parseClaudeReviewManagedToolName(toolName);
   // Agent/Task, third-party MCP, and all other unsupported tools carry no input
   // or output, including failure text: identity and outcome only.
   if (!hasClaudeReviewToolEvidence(toolName) && managed === undefined) {
-    return { sessionId, turnId, toolId, readOnly, call: identityCall, result: identityResult, incomplete: true };
+    return { sessionId, turnId, toolId, readOnly, result: identityResult, incomplete: true };
   }
 
   let incomplete = false;
@@ -789,7 +785,7 @@ function projectClaudeToolObservation(
     return { sessionId, turnId, toolId, readOnly, ...edges(call?.event, end?.event), incomplete: true };
   }
   if (!hasClaudeReviewToolEvidence(toolName)) {
-    return { sessionId, turnId, toolId, readOnly, call: identityCall, result: identityResult, incomplete: true };
+    return { sessionId, turnId, toolId, readOnly, result: identityResult, incomplete: true };
   }
   const fields = toolFields[toolName];
 
@@ -885,16 +881,15 @@ async function runClaudeToolObservation(
     const { call, result, ...identity } = observation;
     // #961: the projection always names a result edge, so the tool name is known.
     const toolName = (call ?? result)?.toolName;
-    const identityCall = toolName === undefined ? undefined : claudeReviewIdentityEvidence(toolName, identity.toolId, "tool_call");
     const identityResult = toolName === undefined ? undefined
-      : claudeReviewIdentityEvidence(toolName, identity.toolId, "tool_result", event === "PostToolUseFailure");
+      : claudeReviewIdentityEvidence(toolName, identity.toolId, event === "PostToolUseFailure");
     const line = encodeNativeReviewToolObservation(bootstrap, observation)
       // If combined evidence is over the wire bound or contains an unsafe
-      // field, keep a usable edge if possible, name the other by identity and
-      // outcome, and never imply completeness.
+      // field, keep a usable edge if possible, name the outcome by identity,
+      // never synthesize a start, and never imply completeness.
       ?? (call && encodeNativeReviewToolObservation(bootstrap, { ...identity, call, result: identityResult, incomplete: true }))
       ?? (result && encodeNativeReviewToolObservation(bootstrap, { ...identity, result, incomplete: true }))
-      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, call: identityCall, result: identityResult, incomplete: true })
+      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, result: identityResult, incomplete: true })
       ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, incomplete: true });
     if (!line || !await exchangeObservation(line, bootstrap.socketPath, options, isParentAlive)) return dropped;
     return { status: "observation-acknowledged" };

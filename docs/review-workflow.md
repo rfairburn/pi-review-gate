@@ -319,19 +319,25 @@ observed outcome (success or failure). Inputs and results are retained only for
 Claude's built-in shell, file, search, and web tools and for this host's own
 managed MCP tools (the `Subtasks*` tools, `SessionSpawn`, and `SessionHosts`).
 A managed call keeps its handles, mode flags, and the caller's own
-instructions, and from its result only a status summary: the outcome line, task
-states, and group, landing, and conflict-gate status (`SessionHosts` keeps host
-ids and kinds, never saved labels). Subtask transcripts, worker output, and
-review bundles are never copied. A managed call is always recorded as partial
+instructions, and from its result only the first, template-built outcome line
+(for example "Conflict gate cleared for 1 path(s)…"); `SessionHosts` keeps host
+ids and kinds from its structured result, never saved labels. Later result
+lines are not kept, because task titles are inserted there verbatim and can
+span lines, so the reviewer corroborates task, landing, and gate state from
+durable state instead. Subtask transcripts, worker output, and review bundles
+are never copied. A managed call is always recorded as partial
 evidence, so it never by itself satisfies the **Tools only** requirement for a
 complete reviewable observation. Third-party MCP tools,
 other unsupported tools such as `ToolSearch`, `Skill`, and agent tools, and any
 payload the hooks could not retain are marked "payload not captured". The
 bundle lists those calls and tells the reviewer that a named but uncaptured
 call is a claim to corroborate from durable state it is shown, not missing
-work. Uncaptured names share the existing event limit but never displace
-captured inputs and results; when the limit is reached, the oldest uncaptured
-names of the current interval are omitted first and the bundle says so. A
+work. An uncaptured call is recorded by its outcome only, never as a start, so a
+late result that may belong to the previous exchange is withheld from a
+correction rather than attributed to it. Uncaptured names share the existing
+event limit but never displace captured inputs and results; when the limit is
+reached, the oldest uncaptured names are omitted first, including names an
+earlier exchange retained, and the bundle says so. A
 message typed into a busy Claude Code turn, or into the continuation after a
 `needs_changes` correction, re-submits that turn's own prompt identity; it
 joins the open review window instead of discarding the turn's observations.

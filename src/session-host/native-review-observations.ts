@@ -334,13 +334,34 @@ export class NativeReviewObservations {
       exactGap: false, scopedGap: false, lateGap: false };
   }
 
-  /** Drop one staged identity-only edge of this unsealed interval to admit captured payload. */
+  /**
+   * Drop one identity-only edge to admit captured payload, oldest first: one an
+   * earlier exchange already retained in the window's live evidence, then one
+   * staged in this unsealed interval. Completed bundle files are immutable;
+   * only the in-memory copies (the window's events and each completed
+   * exchange's own list) lose the name, so a later pass cannot restore it.
+   */
   private evictUncapturedEdge(interval: Interval): boolean {
-    const index = interval.staged.findIndex(isUncapturedToolEvidence);
-    if (index === -1) return false;
-    interval.staged.splice(index, 1);
-    interval.incomplete = true;
-    recordToolEventObservability(interval.window.evidence, "Native review", { mode: "structured",
+    const { window, exchange } = interval;
+    const events = window.evidence.events;
+    const rolling = window.evidence.observedEventRolling === true;
+    // Only events before this exchange's own window: its retained events stay put.
+    const firstOwn = rolling ? events.findIndex(({ sequence }) => sequence > exchange.evidenceEventStart) : exchange.evidenceEventStart;
+    const earlier = events.slice(0, firstOwn === -1 ? events.length : firstOwn).findIndex(isUncapturedToolEvidence);
+    if (earlier !== -1) {
+      const [removed] = events.splice(earlier, 1);
+      if (!rolling) exchange.evidenceEventStart -= 1;
+      for (const completed of window.exchanges) {
+        completed.evidenceEvents = completed.evidenceEvents.filter(({ sequence }) => sequence !== removed!.sequence);
+      }
+      window.evidence.toolObservationsTruncated = true;
+    } else {
+      const staged = interval.staged.findIndex(isUncapturedToolEvidence);
+      if (staged === -1) return false;
+      interval.staged.splice(staged, 1);
+      interval.incomplete = true;
+    }
+    recordToolEventObservability(window.evidence, "Native review", { mode: "structured",
       description: "Some uncaptured tool call identities were omitted to retain captured tool payloads within the event limit." });
     return true;
   }

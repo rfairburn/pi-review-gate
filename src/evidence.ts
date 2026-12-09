@@ -69,20 +69,19 @@ export interface EvidenceEvent {
 }
 
 /**
- * #961: the fixed summaries of an identity-only native tool edge: a root call
- * that was observed by exact tool name, call id, and outcome, but whose input or
- * result payload was not captured. Such an edge carries no detail and no paths.
+ * #961: the fixed summary of an identity-only native tool result: a root call
+ * observed by exact tool name, call id, and outcome whose result payload was not
+ * captured. Such an edge carries no detail and no paths, and is never a call:
+ * an uncaptured start is simply absent, so it never proves an exchange.
  */
-export const UNCAPTURED_TOOL_CALL_SUMMARY = "[payload not captured; identity only]";
 export function uncapturedToolResultSummary(isError: boolean): string {
   return `[payload not captured; identity only; outcome ${isError ? "failure" : "success"}]`;
 }
 
-/** True for an identity-only edge (see {@link UNCAPTURED_TOOL_CALL_SUMMARY}). */
+/** True for an identity-only result edge (see {@link uncapturedToolResultSummary}). */
 export function isUncapturedToolEvidence(event: Pick<EvidenceEvent, "phase" | "summary" | "detail" | "isError">): boolean {
-  if (event.detail !== undefined) return false;
-  return event.phase === "tool_call" ? event.summary === UNCAPTURED_TOOL_CALL_SUMMARY
-    : event.summary === uncapturedToolResultSummary(event.isError === true);
+  return event.phase === "tool_result" && event.detail === undefined
+    && event.summary === uncapturedToolResultSummary(event.isError === true);
 }
 
 export interface EvidenceCandidate {
@@ -1597,8 +1596,7 @@ function renderEvidenceMarkdown(bundle: Omit<EvidenceBundle, "markdown">): strin
     for (const event of bundle.events) {
       if (!isUncapturedToolEvidence(event)) continue;
       const key = `${event.toolName}\u0000${event.observationId ?? `#${event.sequence}`}`;
-      if (event.phase === "tool_result") uncaptured.set(key, `${event.toolName}${event.observationId ? ` id=${event.observationId}` : ""}: outcome ${event.isError ? "failure" : "success"}`);
-      else if (!uncaptured.has(key)) uncaptured.set(key, `${event.toolName}${event.observationId ? ` id=${event.observationId}` : ""}`);
+      uncaptured.set(key, `${event.toolName}${event.observationId ? ` id=${event.observationId}` : ""}: outcome ${event.isError ? "failure" : "success"}`);
     }
     if (uncaptured.size > 0) {
       lines.push(

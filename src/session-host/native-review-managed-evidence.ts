@@ -13,13 +13,17 @@
  * - input: the canonical parameter fields only (execution/task handles, mode
  *   flags, the caller's own instructions and task definitions), each under the
  *   relay's existing text and list caps;
- * - result: a bounded STATUS summary only — the first (outcome) line, task
- *   handle/state pairs, and group COMPLETE/IN PROGRESS/INCOMPLETE and conflict
- *   gate lines. Everything else in a managed result (worker claims, activity,
- *   evidence previews and deep reads, aggregate bodies, artifact paths) is
- *   omitted, so subtask transcripts, worker tool output, and review bundles never
- *   enter the parent's evidence. Any omission or clip marks the observation
- *   incomplete: a summary is never presented as the whole result.
+ * - result: the first (outcome) line only, which every managed producer writes
+ *   from a fixed template with handles, counts, and controller diagnostics.
+ *   Later lines are never kept: task titles are caller text inserted verbatim
+ *   and may span lines, so the text cannot prove that a later "task", group, or
+ *   conflict-gate line is producer status rather than title or detail. Worker
+ *   claims, activity, evidence previews and deep reads, aggregate bodies, and
+ *   artifact paths therefore never enter the parent's evidence, and neither do
+ *   subtask transcripts, worker tool output, or review bundles. Any omitted line
+ *   or clip marks the observation incomplete, so the reviewer corroborates task
+ *   and gate state from durable state instead of a partial summary.
+ *   `SessionHosts` keeps host ids and kinds from its typed structured content.
  *
  * Text is redacted BEFORE it is clipped, so a clip can never cut a secret into a
  * form the redactor no longer recognizes; the shared projector redacts again.
@@ -47,16 +51,6 @@ export const CLAUDE_REVIEW_MANAGED_SESSION_TOOLS = Object.freeze(["SessionSpawn"
 export const CLAUDE_REVIEW_MANAGED_TOOLS: readonly string[] = Object.freeze([
   ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action]),
   ...CLAUDE_REVIEW_MANAGED_SESSION_TOOLS,
-]);
-
-/**
- * The canonical subtask task states, restated for the same reason; a focused
- * test pins them to `BACKGROUND_TASK_STATES`. A task line whose state is not one
- * of these is not retained.
- */
-export const CLAUDE_REVIEW_MANAGED_TASK_STATES: readonly string[] = Object.freeze([
-  "queued", "capturing", "running", "reviewing", "accepted", "waiting_to_land", "landing", "landed",
-  "reported", "failed", "interrupted", "conflicted", "paused_recoverable", "stopped_for_application_exit",
 ]);
 
 /** `mcp__<server>__<tool>` for the host server-name grammar (prefix + 32 lowercase hex). */
@@ -158,16 +152,21 @@ export function projectClaudeManagedToolInput(tool: string, input: unknown, lost
   return select(fields, input, lost);
 }
 
-/** Longest retained outcome or status line, after redaction. */
-const MAX_STATUS_LINE_CHARS = 500;
-/** Most retained task-state pairs and status lines in one summary. */
-const MAX_STATUS_ENTRIES = 50;
+/** Longest retained outcome line, after redaction. */
+const MAX_OUTCOME_CHARS = 500;
 
-function statusLine(line: string, lost: Lost): string {
-  const redacted = redactSensitiveText(line);
-  if (redacted.length <= MAX_STATUS_LINE_CHARS) return redacted;
+/**
+ * The first line of one managed text result: its template-built outcome. The
+ * line is redacted BEFORE it is clipped. Any later non-empty line is omitted
+ * (see the module comment) and marks the observation incomplete.
+ */
+function outcomeLine(source: string, lost: Lost): string {
+  const [first = "", ...rest] = source.split(/\r?\n/u);
+  if (rest.some((line) => line.length > 0)) lost();
+  const redacted = redactSensitiveText(first);
+  if (redacted.length <= MAX_OUTCOME_CHARS) return redacted;
   lost();
-  return `${redacted.slice(0, MAX_STATUS_LINE_CHARS)} [... clipped ...]`;
+  return `${redacted.slice(0, MAX_OUTCOME_CHARS)} [... clipped ...]`;
 }
 
 /** Text blocks of one Claude MCP `tool_response` (an array of text blocks, a CallToolResult, or one string). */
@@ -183,78 +182,41 @@ function responseText(response: unknown): string | undefined {
   return texts.join("\n");
 }
 
-const TASK_LINE = /^- (task-[A-Za-z0-9_-]{1,100}) · ./u;
-const GROUP_LINE = /^(?:Execution|Research|In-place) (exec-[A-Za-z0-9_-]{1,100}) (?:COMPLETE|IN PROGRESS|INCOMPLETE|has|currently has)\b/u;
-const AGGREGATE_LINE = /^Group aggregate for (?:(exec-[A-Za-z0-9_-]{1,100}) \/ (task-[A-Za-z0-9_-]{1,100})|this synchronous landing)\b/u;
-// Only the producers' own gate templates, never free text that mentions a gate.
-const GATE_LINE = /^(?:Conflict gate(?: cleared for \d+ path\(s\);|: | \(automatic landings are blocked| restore in progress\.)|No workspace conflict gate is active\.$)/u;
-
 /**
- * The bounded status summary of one managed text result. Only the first line,
- * unindented task handle/state pairs (the title is dropped), unindented group
- * status and aggregate headers, and unindented conflict-gate lines survive.
- * Indented lines are always detail (activity, evidence, previews, deep reads).
+ * SessionHosts' typed snapshot, from the canonical result's `structuredContent`
+ * or from the one JSON document Claude delivers in its place (observed on
+ * 2.1.340): kinds and host ids only, never a saved label. The prose text form
+ * embeds labels and cannot be projected, so it is uncaptured.
  */
-function statusSummary(source: string, lost: Lost): { outcome: string; tasks?: { taskId: string; state: string }[]; status?: string[] } {
-  const lines = source.split(/\r?\n/u);
-  const outcome = statusLine(lines[0] ?? "", lost);
-  const tasks: { taskId: string; state: string }[] = [];
-  const status: string[] = [];
-  const seenTasks = new Set<string>();
-  for (const line of lines.slice(1)) {
-    if (line.length === 0) continue;
-    const taskMatch = TASK_LINE.exec(line);
-    if (taskMatch) {
-      const parts = line.split(" · ");
-      // The inspection form appends a live-control column; the aggregate form does not.
-      const state = CLAUDE_REVIEW_MANAGED_TASK_STATES.includes(parts.at(-1)!) ? parts.at(-1)! : parts.at(-2);
-      if (state !== undefined && CLAUDE_REVIEW_MANAGED_TASK_STATES.includes(state) && !seenTasks.has(taskMatch[1]!)) {
-        if (tasks.length < MAX_STATUS_ENTRIES) {
-          seenTasks.add(taskMatch[1]!);
-          tasks.push({ taskId: taskMatch[1]!, state });
-          continue;
-        }
-      }
-      lost();
-      continue;
+function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | undefined {
+  let snapshot: unknown;
+  if (isRecord(response) && !Array.isArray(response) && Object.hasOwn(response, "structuredContent")) {
+    snapshot = response.structuredContent;
+  } else if (typeof response === "string") {
+    try {
+      snapshot = JSON.parse(response);
+    } catch {
+      snapshot = undefined;
     }
-    if (!/^\s/u.test(line) && (GROUP_LINE.test(line) || AGGREGATE_LINE.test(line) || GATE_LINE.test(line))
-      && status.length < MAX_STATUS_ENTRIES) {
-      status.push(statusLine(line, lost));
-      continue;
-    }
-    // Everything else is detail this summary deliberately omits.
-    lost();
   }
-  return { outcome, ...(tasks.length > 0 ? { tasks } : {}), ...(status.length > 0 ? { status } : {}) };
-}
-
-/** SessionHosts' structured snapshot: kinds and host ids only (no saved labels). */
-function hostsSummary(source: string, lost: Lost): Record<string, unknown> | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(source);
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(parsed) || Array.isArray(parsed)) return undefined;
+  if (!isRecord(snapshot) || Array.isArray(snapshot)) { lost(); return undefined; }
   const kinds = list(text);
-  const summary = select({
+  return select({
     ownKinds: kinds,
     hosts: list((value, onLost) => {
       if (!isRecord(value) || Array.isArray(value)) { onLost(); return undefined; }
       if (Object.hasOwn(value, "label")) onLost();
       return select({ id: text, kinds }, { ...(value.id === undefined ? {} : { id: value.id }), ...(value.kinds === undefined ? {} : { kinds: value.kinds }) }, onLost);
     }),
-  }, parsed, lost);
-  return summary;
+  }, snapshot, lost);
 }
 
 /**
- * The bounded result of one managed call. A success is a structured status
- * summary; a failure is the same summary as plain text (the relay's failure
- * shape). `undefined` means no usable result was observed, which the caller
- * reports as an uncaptured result with the genuine outcome.
+ * The bounded result of one managed call: `{ outcome }` for a success, the
+ * outcome line as plain text for a failure (the relay's failure shape), and
+ * SessionHosts' typed snapshot. `undefined` means no usable result was
+ * observed, which the caller reports as an uncaptured result with the genuine
+ * outcome.
  */
 export function projectClaudeManagedToolResult(
   tool: string,
@@ -263,16 +225,9 @@ export function projectClaudeManagedToolResult(
   isError: boolean,
   lost: Lost,
 ): Record<string, unknown> | string | undefined {
+  if (!isError && tool === "SessionHosts") return hostsSummary(response, lost);
   const source = isError ? (typeof error === "string" ? error : undefined) : responseText(response);
   if (source === undefined || source.length === 0) { lost(); return undefined; }
-  if (!isError && tool === "SessionHosts") {
-    // Claude delivers the tool's structuredContent as one JSON document. The
-    // prose text form embeds saved labels, so anything else is uncaptured.
-    const hosts = hostsSummary(source, lost);
-    if (hosts === undefined) lost();
-    return hosts;
-  }
-  const summary = statusSummary(source, lost);
-  if (!isError) return summary;
-  return [summary.outcome, ...(summary.tasks ?? []).map(({ taskId, state }) => `${taskId}: ${state}`), ...(summary.status ?? [])].join("\n");
+  const outcome = outcomeLine(source, lost);
+  return isError ? outcome : { outcome };
 }

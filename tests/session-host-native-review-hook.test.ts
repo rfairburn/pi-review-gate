@@ -86,7 +86,6 @@ import {
   type NativeReviewToolObservation,
   type NativeReviewVerdict,
   claudeReviewIdentityEvidence,
-  CLAUDE_REVIEW_UNCAPTURED_CALL_SUMMARY,
 } from "../src/session-host/native-review-hook-protocol";
 import { prepareNativeReviewHookLaunch } from "../src/session-host/native-review-hook-launch-prep";
 import {
@@ -2516,10 +2515,10 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   await post("PostToolUse", { ...read, tool_response: { type: "image", file: { base64: "private-image-bytes", content: "private-image-bytes" } } });
   assert.equal(observations[3]!.incomplete, true);
   // #961: an uncaptured edge is named by identity and genuine outcome, never absent.
-  assert.deepEqual(observations[3]!.result, claudeReviewIdentityEvidence("Read", "toolu_read", "tool_result", false));
+  assert.deepEqual(observations[3]!.result, claudeReviewIdentityEvidence("Read", "toolu_read", false));
   await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_response: { stdout: "private-image-bytes", isImage: true } });
   assert.equal(observations[4]!.incomplete, true);
-  assert.deepEqual(observations[4]!.result, claudeReviewIdentityEvidence("Bash", "toolu_exact", "tool_result", false));
+  assert.deepEqual(observations[4]!.result, claudeReviewIdentityEvidence("Bash", "toolu_exact", false));
   for (const tool_name of ["Agent", "Task", "mcp__unknown__tool"]) {
     await post("PostToolUse", {
       ...CLAUDE_BASH_POST, tool_name,
@@ -2532,8 +2531,7 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     const toolName = ["Agent", "Task", "mcp__unknown__tool"][index]!;
     assert.deepEqual(hint, {
       sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_exact", readOnly: false,
-      call: claudeReviewIdentityEvidence(toolName, "toolu_exact", "tool_call"),
-      result: claudeReviewIdentityEvidence(toolName, "toolu_exact", "tool_result", false),
+      result: claudeReviewIdentityEvidence(toolName, "toolu_exact", false),
       incomplete: true,
     });
   }
@@ -2545,7 +2543,7 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   assert.match(observations[8]!.result?.detail ?? "", /all checks passed/);
   await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_response: { stdout: registration.bootstrap.token } });
   assert.equal(observations[9]!.incomplete, true);
-  assert.deepEqual(observations[9]!.result, claudeReviewIdentityEvidence("Bash", "toolu_exact", "tool_result", false));
+  assert.deepEqual(observations[9]!.result, claudeReviewIdentityEvidence("Bash", "toolu_exact", false));
 
   const plainBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
   const write = {
@@ -2557,7 +2555,7 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   });
   assert.equal(observations[10]!.call?.toolName, "Write");
   assert.equal(observations[10]!.incomplete, true);
-  assert.deepEqual(observations[10]!.result, claudeReviewIdentityEvidence("Write", "toolu_write", "tool_result", false));
+  assert.deepEqual(observations[10]!.result, claudeReviewIdentityEvidence("Write", "toolu_write", false));
   const writeContent = "password=local-write-secret\nversion=2.3.4";
   const writeInput = { file_path: "notes.txt", content: writeContent };
   const writeResult = { type: "update", filePath: "notes.txt", content: writeContent };
@@ -2809,12 +2807,12 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
     assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary|No matching structured tool observations/);
     assert.match(byId("toolu_before")[1]?.detail ?? "", /UU notes\.txt/);
 
-    // This host's managed tool: bounded status projection, no worker detail.
+    // This host's managed tool: its exact input and template outcome line only.
     const [cleanCall, cleanResult] = byId("toolu_mark_clean");
-    assert.equal(cleanCall?.summary === CLAUDE_REVIEW_UNCAPTURED_CALL_SUMMARY, false);
-    assert.match(cleanResult?.detail ?? "", /Conflict gate cleared for 1 path/);
-    assert.match(cleanResult?.detail ?? "", /Execution exec-aa11 COMPLETE: 1\/1 tasks landed\./);
-    assert.match(cleanResult?.detail ?? "", /"taskId": "task-bb22"[\s\S]*"state": "landed"/);
+    assert.equal(cleanCall?.phase, "tool_call");
+    assert.equal(cleanCall?.detail, "{}");
+    assert.match(cleanResult?.detail ?? "", /"outcome": "Conflict gate cleared for 1 path/);
+    assert.doesNotMatch(cleanResult?.detail ?? "", /Execution exec-aa11|task-bb22/, "later lines are never trusted as status");
     assert.match(byId("toolu_inspect")[0]?.detail ?? "", /"executionId": "exec-aa11"[\s\S]*"find": "landed"/);
 
     // A server that only matches the grammar, a third-party server, and an
@@ -2825,8 +2823,7 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
       ["toolu_search", "ToolSearch", true],
     ] as const) {
       assert.deepEqual(byId(id).map(({ sequence: _s, exchangeSequence: _e, ...event }) => event), [
-        claudeReviewIdentityEvidence(toolName, id, "tool_call"),
-        claudeReviewIdentityEvidence(toolName, id, "tool_result", failed),
+        claudeReviewIdentityEvidence(toolName, id, failed),
       ]);
       assert.match(markdown, new RegExp(`${toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} id=${id}: outcome ${failed ? "failure" : "success"}`));
     }
@@ -3353,9 +3350,9 @@ test("a post-tool relay closes a silent receipt socket without a notice or retry
   const frame = JSON.parse(received);
   assert.equal(frame.type, "native_review_tool_observation");
   assert.equal(frame.incomplete, true);
-  // #961: an unsupported tool is sent as identity and outcome only.
-  assert.deepEqual(frame.call, claudeReviewIdentityEvidence("Agent", CLAUDE_BASH_POST.tool_use_id, "tool_call"));
-  assert.deepEqual(frame.result, claudeReviewIdentityEvidence("Agent", CLAUDE_BASH_POST.tool_use_id, "tool_result", false));
+  // #961: an unsupported tool is sent as identity and outcome only, with no start.
+  assert.equal(frame.call, undefined);
+  assert.deepEqual(frame.result, claudeReviewIdentityEvidence("Agent", CLAUDE_BASH_POST.tool_use_id, false));
 });
 
 test("the genuine compiled entrypoint exits zero and prints the exact decision line", async () => {

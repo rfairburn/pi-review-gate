@@ -1469,6 +1469,355 @@ test("git discovery warnings are captured cwd-relative when cwd is a repository 
   }
 });
 
+/**
+ * Isolated-process child for the Git discovery settlement regression. Its
+ * test-only spy replaces `execFile` on the `node:child_process` namespace
+ * before the capture module is loaded, and that is process-global state no
+ * other fixture in this file may observe, so the patch lives here and the
+ * parent only ever reads the single JSON object this prints on stdout.
+ */
+const GIT_DISCOVERY_CHILD_SCRIPT = String.raw`
+const fs = require('node:fs');
+const util = require('node:util');
+const childProcess = require('node:child_process');
+
+const started = [];
+
+// Records every Git child the capture module starts and whether that child had
+// settled by the time discovery returned. The execFile callback runs only after
+// the child exited and its stdio closed, so an unsettled record is a live child
+// still holding its cwd open.
+function installChildSpy() {
+  const realExecFile = childProcess.execFile;
+  function spy(...callArgs) {
+    const callbackIndex = callArgs.findIndex((value) => typeof value === 'function');
+    const argv = Array.isArray(callArgs[1]) ? callArgs[1].map(String) : [];
+    const record = { command: [String(callArgs[0]), ...argv].join(' '), settled: false, failed: false };
+    started.push(record);
+    if (callbackIndex < 0) return realExecFile.apply(childProcess, callArgs);
+    const callback = callArgs[callbackIndex];
+    callArgs[callbackIndex] = (error, ...rest) => {
+      if (!record.settled) {
+        record.settled = true;
+        record.failed = Boolean(error);
+      }
+      return callback(error, ...rest);
+    };
+    return realExecFile.apply(childProcess, callArgs);
+  }
+  // capture.ts promisifies execFile at module load and awaits the { stdout,
+  // stderr } shape Node's own promisified execFile resolves, with the streams
+  // attached to the rejection. Preserve that contract exactly so the spy only
+  // observes; it changes no option, signal, buffer cap, or result.
+  spy[util.promisify.custom] = (file, args, options) => new Promise((resolve, reject) => {
+    spy(file, args, options, (error, stdout, stderr) => {
+      if (error) reject(Object.assign(error, { stdout, stderr }));
+      else resolve({ stdout, stderr });
+    });
+  });
+  childProcess.execFile = spy;
+}
+
+async function main() {
+  installChildSpy();
+  const capture = require(process.env.PRG_GIT_DISCOVERY_MODULE);
+  const cwd = process.env.PRG_GIT_DISCOVERY_CWD;
+  const mode = process.env.PRG_GIT_DISCOVERY_MODE;
+  const discovery = await capture.discoverFiles(cwd);
+  const snapshot = {
+    mode,
+    commands: started.map((entry) => ({ ...entry })),
+    unsettled: started.filter((entry) => !entry.settled).map((entry) => entry.command),
+    paths: [...discovery.paths].sort(),
+    omissions: discovery.omissions,
+    omissionsTruncated: discovery.omissionsTruncated,
+  };
+  if (mode === 'non-repo') {
+    // The fallback has to yield a real snapshot, not only a path list.
+    const captured = await capture.createWorkspaceSnapshot(cwd, {
+      maxFileBytes: 1024 * 1024,
+      maxSnapshotBytes: 10 * 1024 * 1024,
+    });
+    snapshot.snapshotFiles = [...captured.files.keys()].sort();
+    snapshot.contents = {};
+    for (const path of snapshot.snapshotFiles) {
+      snapshot.contents[path] = captured.files.get(path)?.content ?? null;
+    }
+    snapshot.commandsAfterSnapshot = started.map((entry) => entry.command);
+    snapshot.unsettledAfterSnapshot = started.filter((entry) => !entry.settled).map((entry) => entry.command);
+  }
+  // One JSON object is the whole receipt. A failure never comes through this
+  // channel; it is the ordinary nonzero exit whose stderr carries the stack.
+  fs.writeSync(1, JSON.stringify(snapshot) + '\n');
+}
+
+main().catch((error) => {
+  // Plain concatenation, not a template literal: this script lives inside
+  // String.raw, where a nested backtick would end the raw template and a
+  // dollar-brace substitution would be evaluated by the parent, not the child.
+  process.stderr.write('git discovery child threw: ' + String((error && error.stack) || error) + '\n');
+  process.exitCode = 1;
+});
+`;
+
+interface GitDiscoveryChildResult {
+  mode: string;
+  commands: Array<{ command: string; settled: boolean; failed: boolean }>;
+  unsettled: string[];
+  paths: string[];
+  omissions: SnapshotOmission[];
+  omissionsTruncated: boolean;
+  snapshotFiles?: string[];
+  contents?: Record<string, string | null>;
+  commandsAfterSnapshot?: string[];
+  unsettledAfterSnapshot?: string[];
+}
+
+// Fixture-only ceiling for one discovery child. Its real work is two Git
+// invocations plus a tiny filesystem walk — about half a second on a native
+// host — so this generous bound only ever fires on a wedged child, which then
+// fails the fixture instead of hanging the suite. Node's own execFile `timeout`
+// kills the child: no separate timer, race, or process-tree sweep is added, and
+// a timeout is reported as a failure because the state of every Git descendant
+// the child started is then unknown, not settled.
+const GIT_DISCOVERY_CHILD_TIMEOUT_MS = 30_000;
+
+// The child's receipt is one small JSON object, so a bounded buffer is enough
+// for any legitimate run and caps what a runaway child can make the parent hold.
+const GIT_DISCOVERY_CHILD_MAX_BUFFER_BYTES = 1024 * 1024;
+
+/** Keep embedded child output in a failure message readable. */
+function boundedChildOutput(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return "<none>";
+  return trimmed.length > 2_000 ? `${trimmed.slice(0, 2_000)}… (${trimmed.length} chars)` : trimmed;
+}
+
+/** Explain how an awaited discovery child went wrong: exit, signal, or ceiling. */
+function describeGitDiscoveryChildFailure(error: unknown): string {
+  const failure = error as {
+    code?: string | number | null;
+    signal?: NodeJS.Signals | null;
+    killed?: boolean;
+    stdout?: unknown;
+    stderr?: unknown;
+  };
+  const stdout = typeof failure.stdout === "string" ? failure.stdout : "";
+  const stderr = typeof failure.stderr === "string" ? failure.stderr : "";
+  const output = `child output: ${boundedChildOutput(stderr || stdout)}`;
+  if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+    return `overflowed the ${GIT_DISCOVERY_CHILD_MAX_BUFFER_BYTES}-byte fixture buffer; ${output}`;
+  }
+  if (typeof failure.code !== "number" && failure.killed) {
+    return `exceeded the ${GIT_DISCOVERY_CHILD_TIMEOUT_MS}ms fixture ceiling and was killed `
+      + `(${failure.signal ?? "unknown signal"}); any Git descendant it started is of unknown `
+      + `state, so this is a failure rather than a settlement; ${output}`;
+  }
+  const exit = typeof failure.code === "number" ? `exit ${failure.code}` : `signal ${failure.signal ?? "unknown"}`;
+  return `${exit}; ${output}`;
+}
+
+/**
+ * The child's only successful output is exactly one JSON object on stdout. An
+ * empty, malformed, or ambiguous receipt (two objects, stray text) and a receipt
+ * missing any field the regressions assert on are fixture failures with the raw
+ * output attached, never a silently empty result. A clean child exit is already
+ * established here: execFile resolves only on a zero exit with no signal, so a
+ * nonzero or signalled child can never reach this parse step.
+ */
+function parseGitDiscoveryChildReceipt(
+  stdout: string,
+  mode: "non-repo" | "repo-root" | "repo-subdir",
+): GitDiscoveryChildResult {
+  const receipt = stdout.trim();
+  if (receipt.length === 0) {
+    throw new Error("git discovery child exited cleanly without a JSON receipt on stdout");
+  }
+  const unusable = (reason: string) => new Error(
+    `git discovery child returned an unusable receipt (${reason}): ${boundedChildOutput(receipt)}`,
+  );
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(receipt);
+  } catch {
+    throw unusable("stdout is not exactly one JSON object");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw unusable("expected a single JSON object");
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.mode !== mode) throw unusable(`receipt reports mode ${String(record.mode)}, not ${mode}`);
+  if (typeof record.omissionsTruncated !== "boolean") throw unusable('"omissionsTruncated" is not a boolean');
+  for (const field of ["commands", "unsettled", "paths", "omissions"] as const) {
+    if (!Array.isArray(record[field])) throw unusable(`"${field}" is not an array`);
+  }
+  const commands = record.commands as unknown[];
+  if (!commands.every((entry) => typeof entry === "object" && entry !== null
+    && typeof (entry as { command?: unknown }).command === "string"
+    && typeof (entry as { settled?: unknown }).settled === "boolean"
+    && typeof (entry as { failed?: unknown }).failed === "boolean")) {
+    throw unusable('"commands" holds something other than { command, settled, failed } records');
+  }
+  for (const field of ["unsettled", "paths"] as const) {
+    if (!(record[field] as unknown[]).every((entry) => typeof entry === "string")) {
+      throw unusable(`"${field}" holds a non-string`);
+    }
+  }
+  // The non-repository regression asserts on the snapshot-capture fields too,
+  // so a receipt that omits them is unusable rather than an implicit `[]` or
+  // `{}` that would let "the snapshot started no listing child" pass without
+  // evidence.
+  if (mode === "non-repo") {
+    for (const field of ["snapshotFiles", "commandsAfterSnapshot", "unsettledAfterSnapshot"] as const) {
+      if (!Array.isArray(record[field])) throw unusable(`"${field}" is not an array`);
+      if (!(record[field] as unknown[]).every((entry) => typeof entry === "string")) {
+        throw unusable(`"${field}" holds a non-string`);
+      }
+    }
+    const contents = record.contents;
+    if (typeof contents !== "object" || contents === null || Array.isArray(contents)) {
+      throw unusable('"contents" is not an object');
+    }
+    if (!Object.values(contents).every((value) => typeof value === "string" || value === null)) {
+      throw unusable('"contents" holds a value that is neither a string nor null');
+    }
+  }
+  return record as unknown as GitDiscoveryChildResult;
+}
+
+/**
+ * Run one capture discovery in a fresh child process whose `execFile` is
+ * spied. `ceiling` is exported as GIT_CEILING_DIRECTORIES so Git's own
+ * no-repository report is the only discovery outcome a non-repository fixture
+ * can get, whatever repository happens to sit above the host temp root.
+ */
+async function runGitDiscoveryChild(
+  mode: "non-repo" | "repo-root" | "repo-subdir",
+  cwd: string,
+  ceiling: string,
+): Promise<GitDiscoveryChildResult> {
+  let stdout: string;
+  let stderr: string;
+  try {
+    // The same shell-free execFile the rest of this file uses, with Node's own
+    // timeout and buffer bound so neither the child nor its output is unbounded.
+    const result = await execFileAsync(process.execPath, ["-e", GIT_DISCOVERY_CHILD_SCRIPT], {
+      cwd: process.cwd(),
+      env: {
+        ...gitEnv(),
+        GIT_CEILING_DIRECTORIES: ceiling,
+        PRG_GIT_DISCOVERY_MODULE: require.resolve("../src/capture"),
+        PRG_GIT_DISCOVERY_CWD: cwd,
+        PRG_GIT_DISCOVERY_MODE: mode,
+      },
+      encoding: "utf8",
+      maxBuffer: GIT_DISCOVERY_CHILD_MAX_BUFFER_BYTES,
+      timeout: GIT_DISCOVERY_CHILD_TIMEOUT_MS,
+    });
+    stdout = result.stdout;
+    stderr = result.stderr;
+  } catch (error) {
+    const diagnosis = `git discovery child failed (${describeGitDiscoveryChildFailure(error)})`;
+    // The fixture's `finally` teardown can fail with EBUSY when a Git descendant
+    // outlives the killed child and still holds the fixture directory open, and
+    // that rm error would then replace this one in the reported failure. Write the
+    // bounded diagnosis to stderr first so the child's own outcome survives
+    // beside the cleanup error; nothing here suppresses the cleanup failure or
+    // claims the Git descendants settled.
+    process.stderr.write(`${diagnosis}\n`);
+    throw new Error(diagnosis, { cause: error });
+  }
+  try {
+    return parseGitDiscoveryChildReceipt(stdout, mode);
+  } catch (error) {
+    // Same rule for an unusable receipt: a failing teardown must not end up as
+    // the only reported failure when the child's output was never usable.
+    const message = error instanceof Error ? error.message : String(error);
+    // A zero-exit child can still have written its own diagnostic, and dropping
+    // it would lose what the child actually reported.
+    const diagnosis = stderr.trim()
+      ? `${message}; child stderr: ${boundedChildOutput(stderr)}`
+      : message;
+    process.stderr.write(`${diagnosis}\n`);
+    if (diagnosis === message) throw error;
+    throw new Error(diagnosis, { cause: error });
+  }
+}
+
+const PREFIX_PROBE = "git rev-parse --show-prefix";
+const LISTING = "git ls-files -co --exclude-standard -z";
+
+test("a failing prefix probe falls back with no sibling listing child left alive", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-gate-git-fallback-settle-"));
+  try {
+    const plain = join(root, "plain");
+    await mkdir(join(plain, "nested"), { recursive: true });
+    await writeFile(join(plain, "keep.txt"), "keep\n", "utf8");
+    await writeFile(join(plain, "nested", "inner.txt"), "inner\n", "utf8");
+
+    const result = await runGitDiscoveryChild("non-repo", plain, root);
+
+    // The regression: a non-repository cwd starts the prefix probe and nothing
+    // else, so the filesystem fallback can never run beside a still-live
+    // listing child that owns the capture directory (the Windows teardown
+    // EBUSY this fixes).
+    assert.deepEqual(result.commands.map((entry) => entry.command), [PREFIX_PROBE],
+      "a rejected prefix probe must never start the listing");
+    assert.equal(result.commands[0]?.failed, true, "the prefix probe must actually have failed");
+    assert.deepEqual(result.unsettled, [], "no owned Git child may still be running once discovery returns");
+
+    // The fallback is the ordinary omission-aware filesystem walk.
+    assert.deepEqual(result.paths, ["keep.txt", "nested/inner.txt"]);
+    assert.deepEqual(result.omissions, []);
+    assert.equal(result.omissionsTruncated, false);
+    assert.deepEqual(result.snapshotFiles, ["keep.txt", "nested/inner.txt"]);
+    assert.deepEqual(result.contents, { "keep.txt": "keep\n", "nested/inner.txt": "inner\n" });
+    assert.deepEqual((result.commandsAfterSnapshot ?? []).filter((command) => command.startsWith("git ls-files")), [],
+      "capturing the fallback snapshot starts no listing child either");
+    assert.deepEqual(result.unsettledAfterSnapshot, [],
+      "the whole fallback capture settles with no owned Git child left running");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sequenced git discovery keeps the valid-repo listing and the subdirectory prefix rebase", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-gate-git-sequenced-"));
+  try {
+    const repo = join(root, "repo");
+    await mkdir(repo, { recursive: true });
+    await initGit(repo);
+    await writeFile(join(repo, "tracked.txt"), "tracked\n", "utf8");
+    await mkdir(join(repo, "sub"), { recursive: true });
+    await writeFile(join(repo, "sub", "keep.txt"), "keep\n", "utf8");
+    await gitAddCommit(repo, "seed");
+    // Written after the commit so it is genuinely untracked when discovery
+    // runs: the listing has to come from `-o`, not from the index.
+    await writeFile(join(repo, "untracked.txt"), "untracked\n", "utf8");
+
+    const atRoot = await runGitDiscoveryChild("repo-root", repo, root);
+    assert.deepEqual(atRoot.commands.map((entry) => entry.command), [PREFIX_PROBE, LISTING],
+      "the listing starts only once the prefix probe settled");
+    assert.deepEqual(atRoot.commands.map((entry) => entry.failed), [false, false]);
+    assert.deepEqual(atRoot.unsettled, [], "both owned Git children settled before discovery returned");
+    assert.deepEqual(atRoot.paths, ["sub/keep.txt", "tracked.txt", "untracked.txt"],
+      "tracked, non-ignored untracked, and nested paths all still come from Git");
+    assert.deepEqual(atRoot.omissions, []);
+
+    const inSub = await runGitDiscoveryChild("repo-subdir", join(repo, "sub"), root);
+    assert.deepEqual(inSub.commands.map((entry) => entry.command), [PREFIX_PROBE, LISTING]);
+    // Mirrors the root control: with both Git children successful the paths can
+    // only be the Git listing, never the filesystem fallback's identical walk.
+    assert.deepEqual(inSub.commands.map((entry) => entry.failed), [false, false],
+      "the subdirectory listing came from a successful Git listing, not the fallback walk");
+    assert.deepEqual(inSub.paths, ["keep.txt"],
+      "a non-empty prefix still yields a cwd-relative listing");
+    assert.deepEqual(inSub.unsettled, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("parseGitDirectoryWarnings extracts unreadable entries from git stderr", () => {
   assert.deepEqual(parseGitDirectoryWarnings(
     "warning: could not open directory 'protected/': Permission denied\n",

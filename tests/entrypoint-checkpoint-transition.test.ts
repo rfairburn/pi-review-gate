@@ -79,7 +79,19 @@ function countingNeedsChangesReviewerWithPromptDump(id: string, invocationPath: 
 
 async function fixture(t: TestContext, snapshotFailureFallback: boolean, verdict: "pass" | "needs_changes" = "pass",
   options: { gated?: boolean; maxCorrectionCycles?: number; activateDependencies?: Parameters<typeof activate>[1] } = {}) {
-  const root = await mkdtemp(join(tmpdir(), "prg-format-"));
+  // The spelling this fixture hands the session has to be the canonical spelling
+  // the product derives from it. The arm-time root and the Git-loss classifier
+  // come from `await realpath`, which canonicalizes case, while the armed
+  // workspace-identity gate compares the session's path with `fs.realpathSync`,
+  // whose Windows result preserves the caller's spelling. A host whose
+  // temporary-directory spelling is not the on-disk canonical one therefore arms
+  // a workspace the Git-loss settlement can never recognize, and the fail-closed
+  // gate refuses its own replacement capture: reproduced locally by pointing
+  // TMP/TEMP/TMPDIR at a correctly existing but differently spelled temporary
+  // directory, which fails both cases with the hosted stack frame for frame.
+  // Canonicalizing here changes no security boundary: the gate still requires
+  // the arm-time root, device and inode, and it keeps refusing anything else.
+  const root = await realpath(await mkdtemp(join(tmpdir(), "prg-format-")));
   const cwd = join(root, "workspace");
   const priorCeiling = process.env.GIT_CEILING_DIRECTORIES;
   process.env.GIT_CEILING_DIRECTORIES = root;
@@ -1409,7 +1421,8 @@ type TrackedBackgroundWriter = {
    * exited and released its handle: SIGTERM, then SIGKILL through the same
    * handle. Resolves true only on that confirmation, which is what makes the
    * retry's readiness sample see a settled writer, and only that confirmation
-   * clears the scratch cleanup refusal armed before this child was launched. It
+   * clears the scratch cleanup refusal armed before this child was launched (a
+   * wrapper run only: with no invocation root no refusal exists to clear). It
    * never throws, so a case's finally block cannot overwrite the finding it is
    * already reporting; an unconfirmed cleanup leaves the refusal pending so the
    * invocation keeps its evidence, and the caller reports settlement as unknown. */
@@ -1421,8 +1434,10 @@ type TrackedBackgroundWriter = {
 async function launchTrackedBackgroundWriter(): Promise<TrackedBackgroundWriter> {
   // Armed before the child exists: a settlement this fixture cannot prove leaves
   // the invocation root retained with its evidence, instead of a passing-looking
-  // teardown deleting a failing case's scratch tree. Only the proofs below clear
-  // it, and a successful case leaves no marker and no live handle behind.
+  // teardown deleting a failing case's scratch tree. Without a test-scratch
+  // invocation root this records nothing, so a direct run keeps its own evidence
+  // only through the diagnostic the case reports. Only the proofs below clear
+  // the refusal, and a successful case leaves no marker and no live handle behind.
   const resolveRefusal = signalCleanupRefusal("git-loss tracked background writer settlement pending");
   const child = spawn(process.execPath, TRACKED_WRITER_ARGS, { detached: true, stdio: "ignore" });
   let exited = false;
@@ -1501,6 +1516,13 @@ async function launchTrackedBackgroundWriter(): Promise<TrackedBackgroundWriter>
 const trackedChildCase = (snapshotFailureFallback: boolean) =>
   async (t: TestContext): Promise<void> => {
     const f = await fixture(t, snapshotFailureFallback);
+    // The armed-identity gate compares the session's workspace spelling with the
+    // canonical root it recorded at arm time, so the retry's adoption depends on
+    // that spelling. Checked here because a regression is otherwise first visible
+    // as a fail-closed `verifying baseline failed (not_a_git_repository)` refusal
+    // several statements later, which names neither the workspace nor the spelling.
+    assert.equal(f.cwd, await realpath(f.cwd),
+      "the session's workspace spelling is the canonical root the Git-loss identity gate compares against");
     await f.initGit(true);
     await f.startSession();
     await f.start("edit story when the Git metadata is removed");
@@ -1565,15 +1587,22 @@ const trackedChildCase = (snapshotFailureFallback: boolean) =>
       assert.match(gapEntries[0]!.workspacePatch, /not assessed/i, "the settled gap exchange stays explicitly unassessed");
     } finally {
       // The passing path already stopped the child; this covers a failed
-      // assertion, stays bounded, and never throws over the finding. A cleanup
-      // that could not be confirmed keeps its pre-armed scratch refusal pending
-      // so this invocation's evidence is retained, and says what is unknown
-      // rather than promising a child this case can no longer observe.
+      // assertion, stays bounded, and never throws over the finding. The unknown
+      // settlement is reported in every invocation mode; only a wrapper run has
+      // a retention to claim, because `signalCleanupRefusal` records nothing
+      // without an invocation root, so a direct run says what is unknown without
+      // promising a child or a retained tree it cannot deliver.
       if (!(await writer.stop())) {
+        // Match `signalCleanupRefusal`, which treats an empty root as no root.
+        const wrapperRoot = process.env.PI_TEST_SCRATCH_ROOT;
         t.diagnostic(`the tracked background writer (pid ${writer.pid}) never confirmed its exit and handle`
           + ` release${writer.problems.length === 0 ? "" : ` (reported: ${writer.problems.join("; ")})`}`
-          + "; whether it is still running is unknown, and its cleanup refusal stays pending so the"
-          + " invocation root and its evidence are retained instead of removed");
+          + "; whether it is still running is unknown"
+          + (!wrapperRoot
+            ? "; this run has no test-scratch invocation root, so no cleanup refusal was recorded and nothing"
+              + " is retained on its behalf — the case teardown still attempts to remove this case's own root"
+            : `; the pending cleanup refusal makes the test-scratch runner retain its invocation root`
+              + ` (${wrapperRoot}) and any artifacts still present inside it`));
       }
     }
   };

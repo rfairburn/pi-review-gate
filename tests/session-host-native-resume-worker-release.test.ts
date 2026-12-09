@@ -45,6 +45,9 @@ const WORKER_FIXTURE = join(process.cwd(), "tests", "fixtures", "session-host-na
 const RELEASE_NAMES = ["worker-release.json", "stopped-recoverable-release.json"] as const;
 /** The exact release record the fixture worker's strict reader accepts. */
 const RELEASE_BODY = '{"release":true}\n';
+// Node reports writeability bits rather than the ACL on Windows. These checks
+// observe the staged and final modes, not Windows access control.
+const EXPECTED_PUBLISHED_MODE = process.platform === "win32" ? 0o666 : 0o600;
 
 type WatchListener = (event: string, filename: string | null) => void;
 type ErrorListener = (error: unknown) => void;
@@ -528,7 +531,8 @@ test("the durable exclusive publisher stages the complete record before the fina
     "the actual strict reader had nothing to read while the record was staged");
   assert.equal(boundary.stagedBytes, Buffer.byteLength(RELEASE_BODY),
     "the staged record already holds every byte before the commit");
-  assert.equal(boundary.stagedMode, 0o600, "preparation keeps the owner-only staged mode");
+  assert.equal(boundary.stagedMode, EXPECTED_PUBLISHED_MODE,
+    "preparation has the expected host-reported staged mode");
   assert.equal(tracked.state, SETTLED.pending, "the commit itself does not settle the wait ahead of its bounded reread");
 
   t.mock.timers.tick(fixtureWorker.RELEASE_RECHECK_INTERVAL_MS);
@@ -539,8 +543,8 @@ test("the durable exclusive publisher stages the complete record before the fina
     "the committed record is exactly the existing release JSON, with no partial prefix");
   assert.deepEqual(readdirSync(directory), ["worker-release.json"],
     "publication removes only its own staged name and leaves no partial record behind");
-  assert.equal(lstatSync(release).mode & 0o777, 0o600,
-    "the published release keeps the owner-only mode the fixture already required");
+  assert.equal(lstatSync(release).mode & 0o777, EXPECTED_PUBLISHED_MODE,
+    "publication keeps the expected host-reported mode");
   assert.equal(watcher.closeCount, 1);
   assert.deepEqual([...timers.liveTimeouts], []);
   assert.deepEqual([...timers.liveIntervals], []);

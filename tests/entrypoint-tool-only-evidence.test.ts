@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, truncate, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import test, { mock } from "node:test";
 import { activate } from "../src/index";
@@ -809,6 +809,25 @@ for (const failure of ["ineligible", "unsupported", "rejection"] as const) {
   });
 }
 
+/** This fixture's owned raw-checkpoint storage root in the exact host-native
+ * spelling the capture creates its store with: the canonical agent directory
+ * plus the product's own `sessions`/namespace/session/checkpoint chain. The
+ * capture builds these paths with host `join`, so the injected storage and
+ * publication faults target that same spelling instead of any separator
+ * convention. */
+async function ownedCheckpointStorageRoot(): Promise<string> {
+  const agentDir = resolve(testAgentDir);
+  const namespace = relative(agentDir, checkpoints.reviewCheckpointSessionDirectory({ agentDir, sessionId: "primary-evidence" }));
+  return join(await realpath(agentDir), namespace);
+}
+
+/** Exact host-native containment: the candidate is the owned storage root
+ * itself or a path below it, never a sibling path or a different root. */
+function withinCheckpointStorage(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 /** This fixture's raw checkpoint directory in the shared test agent store. */
 async function rawRecordDirectories(cwd: string): Promise<string[]> {
   const scope = { agentDir: testAgentDir, sessionId: "primary-evidence" };
@@ -829,16 +848,18 @@ for (const enabled of [true, false]) {
         const open = fsPromises.open;
         const mkdirOriginal = fsPromises.mkdir;
         const rename = fsPromises.rename;
+        const ownedStorage = await ownedCheckpointStorageRoot();
         if (stage === "content") mock.method(fsPromises, "open", async (...args: Parameters<typeof open>) => {
           if (String(args[0]) === join(f.cwd, "SCRIPT")) throw Object.assign(new Error("injected acquisition EACCES"), { code: "EACCES" });
           return open(...args);
         });
         if (stage === "storage") mock.method(fsPromises, "mkdir", async (...args: Parameters<typeof mkdirOriginal>) => {
-          if (String(args[0]).includes("/checkpoints")) throw Object.assign(new Error("injected storage EACCES"), { code: "EACCES" });
+          if (withinCheckpointStorage(ownedStorage, String(args[0]))) throw Object.assign(new Error("injected storage EACCES"), { code: "EACCES" });
           return mkdirOriginal(...args);
         });
         if (stage === "publication") mock.method(fsPromises, "rename", async (...args: Parameters<typeof rename>) => {
-          if (String(args[1]).endsWith("/record.json")) throw Object.assign(new Error("injected publication EIO"), { code: "EIO" });
+          const destination = String(args[1]);
+          if (basename(destination) === "record.json" && withinCheckpointStorage(ownedStorage, destination)) throw Object.assign(new Error("injected publication EIO"), { code: "EIO" });
           return rename(...args);
         });
         const queued: string[] = [];

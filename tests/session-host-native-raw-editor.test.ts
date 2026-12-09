@@ -6,7 +6,7 @@ import {
   readdirSync, readSync, realpathSync, rmSync, writeFileSync, type BigIntStats,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import {
@@ -659,8 +659,8 @@ async function waitUntil(predicate: () => boolean, ms: number): Promise<boolean>
 /** One path spelling compared against another, as the OS resolves them. */
 function sameDirectory(left: string, right: string): boolean {
   try {
-    const a = realpathSync(left);
-    const b = realpathSync(right);
+    const a = realpathSync.native(left);
+    const b = realpathSync.native(right);
     return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
   } catch {
     return false;
@@ -1067,7 +1067,12 @@ async function driveExternalEditor(t: TestContext, kind: "node" | "non-node", pa
   // because that is what the inherited shell is handed — inside the child's private
   // temporary directory, and prefilled it with the exact draft.
   const promptPath = witness.argv[witness.argv.length - 1] ?? "";
-  assert.match(relative(realpathSync(fixture.temp), resolve(witness.cwd, promptPath)),
+  // Both sides go through the OS's own final-path resolution: an editor can report
+  // its cwd in long form while the fixture's TEMP is an 8.3 short spelling of the
+  // same directory (as on hosted Windows runners), and the JS realpath keeps both.
+  const promptAbsolute = resolve(witness.cwd, promptPath);
+  assert.match(relative(realpathSync.native(fixture.temp),
+    join(realpathSync.native(dirname(promptAbsolute)), basename(promptAbsolute))),
     /^pi-editor-[^/\\]+[/\\]prompt\.md$/,
     `the launcher's prompt file is confined to the fixture's private TMPDIR: ${promptPath} as seen from ${witness.cwd}`);
   assert.equal(witness.prefill.toString("utf8"), draft, "Pi's launcher prefilled the exact draft into its prompt file");

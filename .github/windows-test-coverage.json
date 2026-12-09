@@ -1384,7 +1384,7 @@
       "nativeCases": [
         "a hosted Pi row's Ctrl+G editor receives the host's raw bytes and returns its edit to Pi",
         "a non-Node editor program receives the hosted row's raw bytes, with no framing text",
-        "the fixture's teardown settles a surviving editor by identity and refuses to signal a pid it cannot identify"
+        "the fixture's teardown waits for its own editor to exit, never signals by pid, and retains the root for a survivor"
       ]
     },
     "tests/session-host-native-resume-tasks.test.ts": {

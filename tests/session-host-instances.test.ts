@@ -4622,6 +4622,9 @@ test("a hosted Pi row still fails and stops its owned child on a genuine protoco
   const harness = makePiRowHarness("pi-reply-write-error");
   try {
     const row = await createPiRowFixture(harness);
+    // The harness child exits on SIGTERM by default; this one ignores the graceful
+    // stop, so retention before the real exit is observed rather than raced.
+    row.pty.exitsOnSignal = "none";
     row.pty.writeError = new Error("synthetic query write failure");
     await deliver(harness, row, "\x1b[c");
     assert.equal(row.pty.writes.length, 0, "the failing write produced nothing");
@@ -4631,7 +4634,11 @@ test("a hosted Pi row still fails and stops its owned child on a genuine protoco
     await until(() => row.pty.killSignals.length > 0, "the failed row's owned child gets its graceful stop");
     assert.equal(row.pty.killSignals.includes("SIGKILL"), false,
       "the owned stop starts gracefully, not with a force signal");
+    assert.equal(row.pty.exited, false);
     assert.equal(row.entry.released, false, "ownership stays until the real exit");
+    row.pty.emitExit(0);
+    await until(() => row.entry.released, "the actual exit released the registration");
+    assert.equal(viewFor(harness.manager, row.id).lifecycle, "error");
     await disposePiRowHarness(harness);
   } finally {
     rmSync(harness.root, { recursive: true, force: true });

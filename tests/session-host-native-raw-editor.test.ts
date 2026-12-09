@@ -102,6 +102,8 @@ const nodeRequire = createRequire(__filename);
 const STEP_MS = 40_000;
 const EDITOR_MS = 30_000;
 const SETTLE_MS = 10_000;
+/** Every fixture editor ends itself on its own timeout within this bound. */
+const EDITOR_SELF_EXIT_MS = 25_000;
 
 /** Pi's own keybinding for the external-editor action (`app.editor.external`). */
 const CTRL_G = "\x07";
@@ -181,6 +183,10 @@ function isNodeCliEntry(path: string): boolean {
   return interpreter === "node" || (interpreter === "env" && match[2] === "node");
 }
 
+/** CI's exact pin; when set, no other audited version is accepted. */
+const expectedPiVersion = process.env.PI_REVIEW_GATE_EXPECT_PI_VERSION?.trim() || undefined;
+let piVersionMismatch: string | undefined;
+
 /** The first installed audited Pi runtime whose shipped launcher inherits stdio. */
 function auditedRuntime(): AuditedRuntime | undefined {
   for (const directory of candidateAgentDirs()) {
@@ -194,6 +200,10 @@ function auditedRuntime(): AuditedRuntime | undefined {
       if (manifest.name !== "@earendil-works/pi-coding-agent") continue;
       const version = manifest.version ?? "";
       if (!AUDITED_PI_VERSIONS.includes(version)) continue;
+      if (expectedPiVersion !== undefined && version !== expectedPiVersion) {
+        piVersionMismatch = `${packageRoot} is Pi ${version}, not the expected ${expectedPiVersion}`;
+        continue;
+      }
       // The claim under test lives in the runtime's own launcher: it must still
       // spawn the configured editor with inherited stdio.
       const launcher = readFileSync(join(packageRoot, "dist", "modes", "interactive", "external-editor.js"), "utf8");
@@ -228,7 +238,7 @@ function nativePrerequisite(t: { skip(message?: string): void }): AuditedRuntime
   if (ptyAvailable && runtime !== undefined) return runtime;
   const missing = !ptyAvailable
     ? "the pinned @lydell/node-pty addon is unavailable, so no real PTY child can be owned"
-    : `no installed Pi ${AUDITED_PI_VERSIONS.join("/")} runtime with the inherited-stdio external-editor launcher`;
+    : `no installed Pi ${expectedPiVersion ?? AUDITED_PI_VERSIONS.join("/")} runtime with the inherited-stdio external-editor launcher${piVersionMismatch === undefined ? "" : ` (${piVersionMismatch})`}`;
   if (process.env.PI_REVIEW_GATE_REQUIRE_PI_HOST === "1") {
     throw new Error(`required native raw-editor host unavailable: ${missing}`);
   }
@@ -534,38 +544,6 @@ function alive(pid: number): boolean {
 }
 
 /** What the OS itself reports about a live pid, so a pid alone never authorizes a signal. */
-interface ProcessDetail {
-  readonly commandLine?: string;
-  readonly parentPid?: number;
-}
-
-function processDetailOf(pid: number): ProcessDetail | undefined {
-  try {
-    if (process.platform === "win32") {
-      const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
-      if (systemRoot === undefined || systemRoot === "") return undefined;
-      const powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-      const out = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command",
-        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { "$($p.ParentProcessId)|$($p.CommandLine)" }`],
-      { encoding: "utf8", timeout: 20_000, windowsHide: true }).trim();
-      if (out === "") return undefined;
-      const split = out.indexOf("|");
-      const parent = Number.parseInt(split === -1 ? out : out.slice(0, split), 10);
-      return {
-        ...(Number.isSafeInteger(parent) ? { parentPid: parent } : {}),
-        ...(split === -1 ? {} : { commandLine: out.slice(split + 1) }),
-      };
-    }
-    const out = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "ppid=", "-o", "args="],
-      { encoding: "utf8", timeout: 20_000 }).trim();
-    const match = /^(\d+)[ \t]+([\s\S]*)$/.exec(out);
-    if (match === null) return undefined;
-    return { parentPid: Number.parseInt(match[1]!, 10), commandLine: match[2]!.trim() };
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * The pids this fixture's own record file positively identifies: the editor and the
  * helper readers it started. Read defensively — a half-written line is not a record —
@@ -622,45 +600,49 @@ function noncePids(nonce: string): number[] {
 }
 
 /**
- * Settle every process this fixture's nonce names, and nothing else, before the root is
- * removed. Ownership is rechecked against the OS command line immediately before each
- * signal, so a recycled pid is never signaled on the strength of an earlier inventory. A
- * live pid the record claims as the editor but the nonce does not is reported and left
- * alone; a survivor this fixture cannot name retains the root instead of being deleted
- * around.
+ * Confirm that every process this fixture's nonce names has exited before the root is
+ * removed. It never signals: a numeric pid is not an identity that stays bound to the
+ * process it was read from, so a pid that exits and is reused between an inventory and
+ * a signal would hand the signal to an unrelated process. Settlement instead relies on
+ * the editor's own bounded exit (every recorder ends itself within
+ * EDITOR_SELF_EXIT_MS) and on the row's PTY having been shut down first. A process
+ * still named by the nonce after the wait, or a live pid the record claims that the
+ * nonce does not name, is reported, which retains the root instead of deleting around a
+ * survivor.
  */
-async function settleEditorProcesses(fixture: Fixture, unsettled: string[]): Promise<void> {
+async function settleEditorProcesses(
+  fixture: Fixture,
+  unsettled: string[],
+  waitMs = EDITOR_SELF_EXIT_MS + SETTLE_MS,
+): Promise<void> {
   const editor = fixture.editor;
   if (editor === undefined) return;
-  let pids: Set<number>;
-  try {
-    pids = new Set(noncePids(fixture.nonce));
-  } catch (error) {
-    unsettled.push(`could not inventory fixture editor processes: ${String(error)}`);
-    return;
-  }
+  const inventory = (): Set<number> | undefined => {
+    try {
+      return new Set(noncePids(fixture.nonce));
+    } catch (error) {
+      unsettled.push(`could not inventory fixture editor processes: ${String(error)}`);
+      return undefined;
+    }
+  };
+  let pids = inventory();
+  if (pids === undefined) return;
   const reported = ownedProcessesOf(editor.record)?.pid;
   if (reported !== undefined && alive(reported) && !pids.has(reported)) {
     unsettled.push(`live pid ${reported} is not verifiably this fixture's editor; it was not signaled`);
   }
+  if (pids.size === 0) return;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    await delay(100);
+    const live = inventory();
+    if (live === undefined) return;
+    pids = live;
+    if (pids.size === 0) return;
+    if (Date.now() >= deadline) break;
+  }
   for (const pid of pids) {
-    for (const signal of ["SIGTERM", "SIGKILL"] as const) {
-      if (!alive(pid)) break;
-      const command = processDetailOf(pid)?.commandLine;
-      if (!command?.split(/\s+/).includes(fixture.nonce)) {
-        if (alive(pid)) {
-          unsettled.push(`could not recheck ownership of live pid ${pid}; it was not signaled`);
-        }
-        break;
-      }
-      try {
-        process.kill(pid, signal);
-      } catch {
-        // Settlement is confirmed by the wait below, not by this call surviving.
-      }
-      if (await waitUntil(() => !alive(pid), SETTLE_MS)) break;
-      if (signal === "SIGKILL") unsettled.push(`process ${pid} survived this fixture's stop ladder`);
-    }
+    unsettled.push(`fixture editor process ${pid} did not exit within ${waitMs}ms; it was not signaled`);
   }
 }
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1153,7 +1135,7 @@ test("a non-Node editor program receives the hosted row's raw bytes, with no fra
  * reported rather than signaled. The two real cases above cannot force this, because
  * taking a row's PTY down closes its editor subtree before teardown ever looks.
  */
-test("the fixture's teardown settles a surviving editor by identity and refuses to signal a pid it cannot identify", {
+test("the fixture's teardown waits for its own editor to exit, never signals by pid, and retains the root for a survivor", {
   timeout: 120_000,
 }, async (t) => {
   const root = mkdtempSync(join(retainedFixtureBase(), "prg-native-raw-editor-settle-"));
@@ -1188,10 +1170,11 @@ test("the fixture's teardown settles a surviving editor by identity and refuses 
     await disposeFixture(t, fixture, receipt);
   });
   /** One real process that outlives its caller, publishing the editor's own record. */
-  const start = (argv: readonly string[]): number => {
+  const start = (argv: readonly string[], exitAfterMs?: number): number => {
     // A deliberately long command line ahead of the nonce: on a POSIX ps whose width
     // is not unbounded, this is what pushes the nonce past the display limit.
-    const script = `/* ${"x".repeat(256)} */ setInterval(() => {}, 1000)`;
+    const body = exitAfterMs === undefined ? "setInterval(() => {}, 1000)" : `setTimeout(() => {}, ${exitAfterMs})`;
+    const script = `/* ${"x".repeat(256)} */ ${body}`;
     const child = spawn(process.execPath, ["-e", script, ...argv],
       { stdio: "ignore", detached: true, windowsHide: true });
     children.push(child);
@@ -1204,18 +1187,27 @@ test("the fixture's teardown settles a surviving editor by identity and refuses 
     return child.pid;
   };
 
-  const ours = start([nonce, join(root, "prompt.md")]);
-  const unsettled: string[] = [];
-  await settleEditorProcesses(fixture, unsettled);
-  assert.deepEqual(unsettled, [], "the teardown settled the process it could identify");
-  assert.equal(alive(ours), false,
-    "an editor that outlived its row is signaled and settled before the root is removed");
+  // An editor that ends itself inside the wait is settled without any signal.
+  const selfExiting = start([nonce, join(root, "prompt.md")], 1_500);
+  const settled: string[] = [];
+  await settleEditorProcesses(fixture, settled, 15_000);
+  assert.deepEqual(settled, [], "the teardown confirmed the exit of the process it could identify");
+  assert.equal(alive(selfExiting), false, "the fixture's editor exited on its own before the root was released");
 
-  // A live process the fixture's nonce cannot name is reported, never signaled. The
-  // hook above, not the body, is what stops it afterwards.
+  // One that outlives the wait is reported, which retains the root, and is never
+  // signaled: a pid can be reused between an inventory and a kill. The hook above,
+  // through the child handle this case owns, is what stops it afterwards.
+  const survivor = start([nonce, join(root, "prompt.md")]);
+  const retained: string[] = [];
+  await settleEditorProcesses(fixture, retained, 1_000);
+  assert.equal(retained.length, 1, `the survivor was reported, not signaled: ${retained.join("; ")}`);
+  assert.ok(retained[0]!.includes(`process ${survivor} did not exit`), retained[0]);
+  assert.equal(alive(survivor), true, "the teardown never signals a nonce-named survivor by pid");
+
+  // A live process the record claims but the nonce cannot name is reported, never signaled.
   const stranger = start(["somebody-elses-process", join(root, "prompt.md")]);
   const refused: string[] = [];
-  await settleEditorProcesses({ ...fixture, nonce: `not-the-${nonce}` }, refused);
+  await settleEditorProcesses({ ...fixture, nonce: `not-the-${nonce}` }, refused, 1_000);
   assert.equal(refused.length, 1, `the unverifiable pid was reported, not signaled: ${refused.join("; ")}`);
   assert.equal(alive(stranger), true, "a process this fixture cannot identify is left running");
 });

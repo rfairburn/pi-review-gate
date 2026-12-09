@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import { activate } from "../src/index";
@@ -28,12 +28,20 @@ import * as gateState from "../src/state";
 import { SessionStateStore } from "../src/session-state";
 import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-helpers";
 import { agentCatalog, fakeNeedsChangesConfig } from "./helpers";
+import { waitForProcessClose } from "./helpers/owned-fixture-root";
 import {
   countingPassReviewerWithPromptDump, createSessionRuntime, extractBundleDir,
   indexTestConfig, releaseGatedCountingPassReviewer, testAgentDir, trigger, triggerAgentEnd, waitForCondition, waitForFile,
 } from "./entrypoint-harness";
 
 const exec = promisify(execFile);
+// Resolved from the COMPILED test (dist-test/tests -> package root), never from
+// the caller's working directory. A tracked child whose settlement cannot be
+// proven leaves this entry unresolved, so the test-scratch runner retains the
+// invocation root instead of deleting a failing case's evidence around it.
+const { signalCleanupRefusal } = require(resolve(__dirname, "../../scripts/test-scratch-refusal.cjs")) as {
+  signalCleanupRefusal(reason?: string): () => void;
+};
 /** The live `node:fs/promises` module object: the unconfirmed-cleanup fixtures
  * mock its `open` where a raw capture's own writer settlement must be observed,
  * so the require (not a namespace import) is what production modules call
@@ -1373,10 +1381,125 @@ for (const snapshotFailureFallback of [false, true]) {
   });
 }
 
-for (const snapshotFailureFallback of [false, true]) {
-  const fallback = snapshotFailureFallback ? "On" : "Off";
+/**
+ * The synthetic tracked writer the two Git-loss deferral cases launch: one
+ * host-Node child that keeps the thirty-second fixture lifetime those cases
+ * were written against. `process.execPath` is what makes the launch portable —
+ * a native Windows host has no `sleep` binary — and it is started argv-only
+ * (no shell) and `detached`, so the marker-less ShellStart event the cases
+ * supply is answered by the documented legacy readiness route: the actual child
+ * pid on Windows and the actual detached process group on POSIX. Nothing here
+ * claims a Windows job object, descendant coverage, or an ownership marker.
+ */
+const TRACKED_WRITER_ARGS = ["-e", "setTimeout(() => {}, 30_000)"];
+/** Every launch and exit observation is bounded, so neither a failed spawn nor
+ * a child that never reports its exit can hold a case open indefinitely. */
+const TRACKED_WRITER_BOUND_MS = 5_000;
 
-  test(`a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback ${fallback}`, async (t) => {
+type TrackedBackgroundWriter = {
+  /** The pid the launch actually reported, as handed to the ShellStart event. */
+  readonly pid: number;
+  /** True only once this child reported its own exit. An `error` report — a
+   * failed signal or a handle fault — never stands in for it. */
+  readonly exited: boolean;
+  /** Post-launch `error` reports, kept for diagnosis. They are never accepted
+   * as settlement, so a failed kill cannot masquerade as a stopped writer. */
+  readonly problems: readonly string[];
+  /** Stop the owned child and observe, under a bounded deadline, that it both
+   * exited and released its handle: SIGTERM, then SIGKILL through the same
+   * handle. Resolves true only on that confirmation, which is what makes the
+   * retry's readiness sample see a settled writer, and only that confirmation
+   * clears the scratch cleanup refusal armed before this child was launched. It
+   * never throws, so a case's finally block cannot overwrite the finding it is
+   * already reporting; an unconfirmed cleanup leaves the refusal pending so the
+   * invocation keeps its evidence, and the caller reports settlement as unknown. */
+  stop(): Promise<boolean>;
+};
+
+/** One owned handle launches, tracks, and terminates the writer: no remembered
+ * pid stands in for the child and no raw-pid kill reaches for it. */
+async function launchTrackedBackgroundWriter(): Promise<TrackedBackgroundWriter> {
+  // Armed before the child exists: a settlement this fixture cannot prove leaves
+  // the invocation root retained with its evidence, instead of a passing-looking
+  // teardown deleting a failing case's scratch tree. Only the proofs below clear
+  // it, and a successful case leaves no marker and no live handle behind.
+  const resolveRefusal = signalCleanupRefusal("git-loss tracked background writer settlement pending");
+  const child = spawn(process.execPath, TRACKED_WRITER_ARGS, { detached: true, stdio: "ignore" });
+  let exited = false;
+  let closed = false;
+  let launchFailure: unknown;
+  const problems: string[] = [];
+  // One permanent listener keeps every error report and classifies it: with no
+  // pid yet it is the launch failure, whose own identity is preserved as the
+  // cause; once the child exists it is a failed signal or a handle fault, which
+  // is diagnosis only. Neither path may set the exit flag or confirm settlement.
+  const firstError = new Promise<void>((resolvePromise) => {
+    child.on("error", (error) => {
+      if (child.pid === undefined) launchFailure = error;
+      else problems.push(String(error));
+      resolvePromise();
+    });
+  });
+  // Only the child's own exit sets the flag. Nothing else — neither an error
+  // report nor a bounded wait — substitutes for it.
+  child.once("exit", () => { exited = true; });
+  // The handle is released only once the child is fully settled, so a retry that
+  // samples liveness afterwards sees the pid and the detached group gone rather
+  // than a child that merely stopped running.
+  const handleClosed = new Promise<void>((resolvePromise) => {
+    child.once("close", () => { closed = true; resolvePromise(); });
+  });
+  if (child.pid === undefined) {
+    // A failed spawn reports its own cause on a later tick: wait for it under
+    // the same bound instead of guessing at it.
+    await waitForProcessClose(firstError, TRACKED_WRITER_BOUND_MS);
+    // This launch reported no pid, so it started no child. The actual close of
+    // its own handle is the only settlement proof that may clear the refusal;
+    // without it the launch failure keeps the invocation's evidence.
+    if (closed || await waitForProcessClose(handleClosed, TRACKED_WRITER_BOUND_MS)) resolveRefusal();
+    throw new Error("the tracked background writer could not be launched"
+      + ` (${launchFailure === undefined ? "no pid and no spawn error reported" : String(launchFailure)})`,
+      launchFailure === undefined ? undefined : { cause: launchFailure });
+  }
+  const pid = child.pid;
+  // Settlement is both observations together: an exit whose handle is still open
+  // is not released, and a close with no exit report never proves the child's own
+  // exit. Neither is substituted by a bounded wait or an error report.
+  const settled = () => exited && closed;
+  // Only the owned handle is signaled — never a remembered pid, a process group,
+  // or anything else this fixture does not own. A failed signal is diagnosis.
+  const signalWriter = (signal: NodeJS.Signals) => {
+    try {
+      child.kill(signal);
+    } catch (error) {
+      problems.push(`${signal} signal failed: ${String(error)}`);
+    }
+  };
+  const confirm = async (escalate: boolean): Promise<boolean> => {
+    if (!exited) signalWriter(escalate ? "SIGKILL" : "SIGTERM");
+    return await waitForProcessClose(handleClosed, TRACKED_WRITER_BOUND_MS) && settled();
+  };
+  return {
+    pid,
+    get exited() { return exited; },
+    get problems() { return problems; },
+    async stop() {
+      if (settled() || await confirm(false) || await confirm(true)) {
+        resolveRefusal();
+        return true;
+      }
+      // Unconfirmed cleanup: the armed refusal stays pending, so the invocation
+      // cannot be cleaned up, and the caller reports an unknown, not a promise.
+      return false;
+    },
+  };
+}
+
+// Registered as two literal `test(...)` titles rather than in a fallback loop:
+// .github/windows-test-coverage.json pins each required native case by exact
+// declared title, and an interpolated title is not a declaration it can check.
+const trackedChildCase = (snapshotFailureFallback: boolean) =>
+  async (t: TestContext): Promise<void> => {
     const f = await fixture(t, snapshotFailureFallback);
     await f.initGit(true);
     await f.startSession();
@@ -1392,15 +1515,14 @@ for (const snapshotFailureFallback of [false, true]) {
     // A real tracked ShellStart process group that stays running across the
     // command: a capture taken now says nothing about the lost interval, and
     // neither does settling the exchange or replacing its basis.
-    const writer = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
-    const writerPid = writer.pid!;
-    let exited = false;
-    const writerExit = new Promise<void>((resolvePromise) => { writer.on("exit", () => { exited = true; resolvePromise(); }); });
+    const writer = await launchTrackedBackgroundWriter();
     try {
       await trigger(f.rt.hooks, "tool_result", {
-        toolName: "ShellStart", toolCallId: "bg-writer", input: { command: "sleep 30", label: "slow-writer" },
-        result: { kind: "pi-review-bg-shell", event: "started", id: "bg-writer", label: "slow-writer", pid: writerPid, processGroupId: writerPid },
+        toolName: "ShellStart", toolCallId: "bg-writer",
+        input: { command: `${process.execPath} ${TRACKED_WRITER_ARGS.join(" ")}`, label: "slow-writer" },
+        result: { kind: "pi-review-bg-shell", event: "started", id: "bg-writer", label: "slow-writer", pid: writer.pid, processGroupId: writer.pid },
       }, f.rt.ctx);
+      assert.equal(writer.exited, false, "the owned writer is still running when the manual review starts");
       const recordsBefore = await rawRecords(scope);
       await f.rt.commands.get("review-now")?.("", f.rt.ctx);
       // The normal restore API correctly rejects the still-lost Git checkpoint
@@ -1424,9 +1546,12 @@ for (const snapshotFailureFallback of [false, true]) {
         "the run is disclosed as deferred while tracked background work is running");
       assert.doesNotMatch(f.rt.notices.join("\n"), /fallback is Off|Tools only \(snapshot-failure fallback\)/,
         "a deferred run never claims a fallback disposition it did not take");
+      // The deferral is a live-child decision rather than a settled one: the
+      // same owned writer is still running when the deferred run returns.
+      assert.equal(writer.exited, false, "the deferred run left the tracked writer running for the retry");
 
-      writer.kill();
-      await waitForCondition(() => exited);
+      assert.ok(await writer.stop(), "the owned writer settled and released its handle before the retry"
+        + (writer.problems.length === 0 ? "" : ` (reported: ${writer.problems.join("; ")})`));
       await f.rt.commands.get("review-now")?.("", f.rt.ctx);
       assert.ok((await rawRecords(scope)).length > recordsBefore.length,
         "the retry captures the replacement once the tracked writer has settled");
@@ -1439,11 +1564,22 @@ for (const snapshotFailureFallback of [false, true]) {
       assert.equal(gapEntries.length, 1, "the original exchange is settled exactly once");
       assert.match(gapEntries[0]!.workspacePatch, /not assessed/i, "the settled gap exchange stays explicitly unassessed");
     } finally {
-      writer.kill();
-      await writerExit;
+      // The passing path already stopped the child; this covers a failed
+      // assertion, stays bounded, and never throws over the finding. A cleanup
+      // that could not be confirmed keeps its pre-armed scratch refusal pending
+      // so this invocation's evidence is retained, and says what is unknown
+      // rather than promising a child this case can no longer observe.
+      if (!(await writer.stop())) {
+        t.diagnostic(`the tracked background writer (pid ${writer.pid}) never confirmed its exit and handle`
+          + ` release${writer.problems.length === 0 ? "" : ` (reported: ${writer.problems.join("; ")})`}`
+          + "; whether it is still running is unknown, and its cleanup refusal stays pending so the"
+          + " invocation root and its evidence are retained instead of removed");
+      }
     }
-  });
-}
+  };
+
+test("a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off", trackedChildCase(false));
+test("a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On", trackedChildCase(true));
 
 for (const snapshotFailureFallback of [false, true]) {
   const fallback = snapshotFailureFallback ? "On" : "Off";

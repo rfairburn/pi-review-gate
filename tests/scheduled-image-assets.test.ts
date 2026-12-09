@@ -112,6 +112,35 @@ async function exists(path: string): Promise<boolean> {
   return stat(path).then(() => true).catch(() => false);
 }
 
+/**
+ * The mode bits the host `stat` actually reports for the directories and files
+ * these fixtures create. On POSIX they are the requested bits themselves (a
+ * 0600 managed file, a 0700 managed store, a 0755 foreign link target). On
+ * native Windows Node derives the `stat` bits of a writable file or directory
+ * from its read-only attribute rather than from its ACL, so all three report
+ * `0o666` whatever the product or the fixture requested. Each value is chosen
+ * here from the platform and never recomputed from the product's own result
+ * (the same seam `tests/durable-write.test.ts` uses), so it records an
+ * observed host outcome: on Windows these are reported bits only, never
+ * evidence about Windows access control or privacy, and nothing here requests
+ * a different mode, changes a mode, or touches an ACL.
+ */
+const PRIVATE_FILE_MODE = process.platform === "win32" ? 0o666 : 0o600;
+const PRIVATE_DIR_MODE = process.platform === "win32" ? 0o666 : 0o700;
+const LINK_TARGET_DIR_MODE = process.platform === "win32" ? 0o666 : 0o755;
+
+/**
+ * The link type for a managed directory the host can actually create: a real
+ * POSIX directory symlink, or a real Windows directory JUNCTION (a Windows
+ * directory symlink needs privileges this fixture does not claim). Node's
+ * `lstat` reports both as symbolic links, so the product's fail-closed link
+ * check and the fixtures' `isSymbolicLink()` witness see a real link on either
+ * host. No substitution is made for file or `..` link semantics.
+ */
+function directoryLinkType(): "junction" | "dir" {
+  return process.platform === "win32" ? "junction" : "dir";
+}
+
 test("the store root resolves a relative config path so managed paths stay absolute", () => {
   // The supported PI_REVIEW_GATE_CONFIG=<relative path> spelling must still
   // produce a managed ABSOLUTE path a later run can read from any cwd.
@@ -397,16 +426,18 @@ test("prepare copies a validated pasted image and rewrites the staged path befor
     const rewritten = prepared.catalog["task-alpha"]!.instructions;
     assert.match(rewritten, /^Analyze this screenshot: /);
     const managed = rewritten.replace("Analyze this screenshot: ", "");
-    assert.ok(managed.startsWith(join(root, "task-alpha") + "/"), `the managed path is in the per-task store: ${managed}`);
+    // Exact immediate-parent identity: the copy sits directly inside this
+    // config's per-task store directory, whatever separator the host produced.
+    assert.equal(dirname(managed), join(root, "task-alpha"), `the managed path is in the per-task store: ${managed}`);
     assert.ok(!rewritten.includes(temp), "the temporary path no longer appears in the instructions");
 
     const info = await stat(managed);
     assert.ok(info.isFile());
-    assert.equal(info.mode & 0o777, 0o600, "managed files are private 0600");
+    assert.equal(info.mode & 0o777, PRIVATE_FILE_MODE, "the managed file reports the private file bits (POSIX 0600; native Windows reported 0666)");
     assert.deepEqual(await readFile(managed), PNG_BYTES, "the managed copy carries the validated image bytes");
     const rootInfo = await stat(root);
-    assert.equal(rootInfo.mode & 0o777, 0o700, "the managed store is private 0700");
-    assert.equal((await stat(join(root, "task-alpha"))).mode & 0o777, 0o700, "per-task directories are private 0700");
+    assert.equal(rootInfo.mode & 0o777, PRIVATE_DIR_MODE, "the managed store reports the private directory bits (POSIX 0700; native Windows reported 0666)");
+    assert.equal((await stat(join(root, "task-alpha"))).mode & 0o777, PRIVATE_DIR_MODE, "per-task directories report the private directory bits");
     // The managed extension reflects the sniffed content, not the source name.
     assert.match(managed, /\.png$/);
     // Unrelated entries are never mutated, and the source stays untouched.
@@ -430,7 +461,7 @@ test("all occurrences of one pasted path share one managed copy", async () => {
     const match = rewritten.match(/^First (\S+) then (\S+)\.$/);
     assert.ok(match, `both occurrences were rewritten: ${rewritten}`);
     assert.equal(match[1], match[2], "both occurrences reference the same managed copy");
-    assert.ok(match[1]!.startsWith(join(root, "task-alpha") + "/"));
+    assert.equal(dirname(match[1]!), join(root, "task-alpha"), "the shared copy sits directly in the per-task store");
     const names = (await readdir(join(root, "task-alpha"))).filter((name) => !name.startsWith("."));
     assert.equal(names.length, 1);
   } finally {
@@ -613,7 +644,11 @@ test("an existing loose managed store directory is tightened to 0700", async () 
     await chmod(root, 0o777);
     const catalog: ScheduledTaskCatalog = { "task-alpha": entryOf({ instructions: `Analyze ${temp}` }) };
     await prepareScheduledImageAssets(configPath, catalog, new Map([["task-alpha", [temp]]]));
-    assert.equal((await stat(root)).mode & 0o777, 0o700, "the store is private after Save");
+    // On POSIX the Save must have tightened the loose 0777 back to exactly
+    // 0700. Native Windows reports the same writable-directory bits whatever
+    // was requested or changed, so the expectation there is exactly those
+    // reported bits — a reported bit pattern, not Windows ACL evidence.
+    assert.equal((await stat(root)).mode & 0o777, PRIVATE_DIR_MODE, "the store reports the private directory bits after Save (POSIX 0700; native Windows reported 0666)");
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     await rm(temp, { force: true });
@@ -729,16 +764,18 @@ test("a symlinked managed store root is rejected and the symlink target is never
     const foreign = join(dir, "foreign-store");
     await mkdir(foreign, { recursive: true });
     await chmod(foreign, 0o755);
-    await symlink(foreign, root);
+    const foreignModeBefore = (await stat(foreign)).mode & 0o777;
+    await symlink(foreign, root, directoryLinkType());
     const catalog: ScheduledTaskCatalog = { "task-alpha": entryOf({ instructions: `Analyze ${temp}` }) };
     await assert.rejects(
       prepareScheduledImageAssets(configPath, catalog, new Map([["task-alpha", [temp]]])),
       (error: unknown) => error instanceof ScheduledImageAssetError && /symbolic link/.test(error.message),
     );
     const foreignInfo = await stat(foreign);
-    assert.equal(foreignInfo.mode & 0o777, 0o755, "the symlink target's mode is untouched");
+    assert.equal(foreignInfo.mode & 0o777, LINK_TARGET_DIR_MODE, "the link target's mode bits are untouched (POSIX 0755; native Windows reported 0666)");
+    assert.equal(foreignInfo.mode & 0o777, foreignModeBefore, "the link target's reported bits are unchanged across the refused Save");
     assert.deepEqual(await readdir(foreign), [], "nothing was copied into the foreign directory");
-    assert.equal((await lstat(root)).isSymbolicLink(), true, "the symlink itself was not removed or replaced");
+    assert.equal((await lstat(root)).isSymbolicLink(), true, "the link itself was not removed or replaced");
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     await rm(temp, { force: true });
@@ -753,17 +790,19 @@ test("a symlinked per-task directory is rejected and the symlink target is never
     const foreign = join(dir, "foreign-task");
     await mkdir(foreign, { recursive: true });
     await chmod(foreign, 0o755);
+    const foreignModeBefore = (await stat(foreign)).mode & 0o777;
     const taskLink = join(root, "task-alpha");
-    await symlink(foreign, taskLink);
+    await symlink(foreign, taskLink, directoryLinkType());
     const catalog: ScheduledTaskCatalog = { "task-alpha": entryOf({ instructions: `Analyze ${temp}` }) };
     await assert.rejects(
       prepareScheduledImageAssets(configPath, catalog, new Map([["task-alpha", [temp]]])),
       (error: unknown) => error instanceof ScheduledImageAssetError && /symbolic link/.test(error.message),
     );
     const foreignInfo = await stat(foreign);
-    assert.equal(foreignInfo.mode & 0o777, 0o755, "the symlink target's mode is untouched");
+    assert.equal(foreignInfo.mode & 0o777, LINK_TARGET_DIR_MODE, "the link target's mode bits are untouched (POSIX 0755; native Windows reported 0666)");
+    assert.equal(foreignInfo.mode & 0o777, foreignModeBefore, "the link target's reported bits are unchanged across the refused Save");
     assert.deepEqual(await readdir(foreign), [], "nothing was copied into the foreign directory");
-    assert.equal((await lstat(taskLink)).isSymbolicLink(), true, "the symlink itself was not removed or replaced");
+    assert.equal((await lstat(taskLink)).isSymbolicLink(), true, "the link itself was not removed or replaced");
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     await rm(temp, { force: true });
@@ -813,23 +852,36 @@ test("readBoundedImage returns exactly the bounded content for an honest source"
 // ---------------------------------------------------------------------------
 
 test("rollback after a landed persistence failure matches JSON-escaped managed paths", async () => {
-  // On POSIX a managed path can legally contain a quote or a backslash; JSON
-  // escapes both, so raw-text matching would fail to see a referenced copy
-  // and delete an asset the persisted config still names. The rollback must
-  // inspect the PARSED saved instructions instead.
+  // A managed path can carry characters JSON must escape, so raw-text matching
+  // would fail to see a referenced copy and delete an asset the persisted
+  // config still names. The rollback must inspect the PARSED saved
+  // instructions instead. On POSIX one segment can legally hold both a quote
+  // and a backslash; on native Windows neither is legal inside a single name
+  // (`"` is reserved, `\` is the separator), so the same premise is built from
+  // legal host segments whose joined path still carries genuine backslashes
+  // that JSON has to escape.
   const { dir, configPath } = await prepareFixture();
   try {
-    const weirdDir = join(dir, `weird"dir\\sub`);
+    const escapedSegments = process.platform === "win32" ? ["back\\slash", "sub"] : [`weird"dir\\sub`];
+    const weirdDir = join(dir, ...escapedSegments);
     await mkdir(weirdDir, { recursive: true });
     const referenced = join(weirdDir, "kept.png");
     const unreferenced = join(weirdDir, "removed.png");
     await writeFile(referenced, PNG_BYTES);
     await writeFile(unreferenced, PNG_BYTES);
     // Simulate a persistence failure whose write already landed with an entry
-    // referencing ONLY `referenced` (JSON.stringify escapes " and \).
-    await writeFile(configPath, JSON.stringify({
+    // referencing ONLY `referenced` (JSON.stringify escapes the quote and
+    // every backslash in the path).
+    const savedConfig = JSON.stringify({
       scheduledTasks: { "task-alpha": { instructions: `Analyze ${referenced}` } },
-    }));
+    });
+    await writeFile(configPath, savedConfig);
+    // The landed bytes hold the escaped encoding, not the raw path: this is
+    // exactly the distinction a raw-text matcher gets wrong.
+    const escapedPath = JSON.stringify(referenced).slice(1, -1);
+    assert.notEqual(escapedPath, referenced, "the saved encoding escapes this managed path");
+    assert.ok(savedConfig.includes(escapedPath), "the landed config bytes carry the escaped path");
+    assert.ok(!savedConfig.includes(referenced), "the landed config bytes do not carry the raw path");
     await rollbackScheduledImageAssetsUnlessPersisted(configPath, {
       catalog: {},
       createdFiles: [referenced, unreferenced],
@@ -995,15 +1047,16 @@ test("full TUI flow: a native image paste in scheduled instructions is copied to
     const instructions = saved.scheduledTasks["task-imageaa"].instructions as string;
     assert.match(instructions, /^Analyze the attached screenshot /);
     const managed = instructions.replace("Analyze the attached screenshot ", "");
-    assert.ok(
-      managed.startsWith(join(dir, "scheduled-image-assets", "task-imageaa") + "/"),
-      `the managed path is persisted: ${managed}`,
+    assert.equal(
+      dirname(managed),
+      join(dir, "scheduled-image-assets", "task-imageaa"),
+      `the managed path is persisted directly in the per-task store: ${managed}`,
     );
     assert.ok(!instructions.includes(temp), "the temp path is gone from the saved instructions");
     assert.deepEqual(await readFile(managed), PNG_BYTES, "the managed copy carries the validated image bytes");
-    assert.equal((await stat(managed)).mode & 0o777, 0o600, "managed files are private 0600");
-    assert.equal((await stat(dirname(managed))).mode & 0o777, 0o700, "per-task directories are private 0700");
-    assert.equal((await stat(dirname(dirname(managed)))).mode & 0o777, 0o700, "the store root is private 0700");
+    assert.equal((await stat(managed)).mode & 0o777, PRIVATE_FILE_MODE, "the managed file reports the private file bits (POSIX 0600; native Windows reported 0666)");
+    assert.equal((await stat(dirname(managed))).mode & 0o777, PRIVATE_DIR_MODE, "per-task directories report the private directory bits (POSIX 0700; native Windows reported 0666)");
+    assert.equal((await stat(dirname(dirname(managed)))).mode & 0o777, PRIVATE_DIR_MODE, "the store root reports the private directory bits");
     // The sibling entry is untouched, and the source file is left alone.
     assert.equal(saved.scheduledTasks["task-imagebb"].instructions, "Summarize upstream releases");
     assert.deepEqual(await readFile(temp), PNG_BYTES);
@@ -1110,7 +1163,11 @@ test("full TUI flow: an unobserved Pi clipboard temp reference in a reopened ent
     // The failed Save mutated nothing: the reopened entry's byte-identical
     // instructions are still on disk, including the unverifiable temp path.
     const configAfter = await readFile(configPath, "utf8");
-    assert.ok(configAfter.includes(temp), "the temp reference remains for the user to fix");
+    // The config is written through JSON.stringify, so the reference lives in
+    // the file in its escaped encoding (native Windows backslashes appear as
+    // `\\` there). The textual witness checks that encoding; the parsed
+    // deep-equality below keeps the exact-value witness.
+    assert.ok(configAfter.includes(JSON.stringify(temp).slice(1, -1)), "the temp reference remains for the user to fix");
     assert.deepEqual(JSON.parse(configAfter), {
       scheduledTasks: {
         "task-imageaa": {
@@ -1245,9 +1302,9 @@ test("full TUI flow: Escape applies the managed copy session-only; reopen Ctrl+S
     const liveInstructions = config.scheduledTasks!["task-imageaa"].instructions;
     assert.match(liveInstructions, /^Analyze the attached screenshot /);
     const managed = liveInstructions.replace("Analyze the attached screenshot ", "");
-    assert.ok(managed.startsWith(join(dir, "scheduled-image-assets", "task-imageaa") + "/"), `the managed path is live: ${managed}`);
+    assert.equal(dirname(managed), join(dir, "scheduled-image-assets", "task-imageaa"), `the managed path is live directly in the per-task store: ${managed}`);
     assert.deepEqual(await readFile(managed), PNG_BYTES, "the approved managed copy exists live");
-    assert.equal((await stat(managed)).mode & 0o777, 0o600, "managed files are private 0600");
+    assert.equal((await stat(managed)).mode & 0o777, PRIVATE_FILE_MODE, "the managed file reports the private file bits (POSIX 0600; native Windows reported 0666)");
     assert.equal(await readFile(configPath, "utf8"), original, "Escape must not write the config file");
 
     // Run 2: reopen and press Ctrl+S at root — persists without re-paste.

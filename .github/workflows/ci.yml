@@ -810,6 +810,18 @@ jobs:
           --test-name-pattern="default run exports one external root and removes it after a settled child"
           --test-name-pattern="a symlinked temporary ancestor is detected and retained"
           dist-test/tests/test-scratch-wrapper.test.js
+      - name: Scheduled-image managed store fixtures with real Windows junctions (native)
+        # Nine of this file's 45 cases recorded a native Windows failure and now
+        # pass natively. The two managed-directory rejection cases create the
+        # link the host can actually build — here a real Windows directory
+        # junction, which Node's lstat also reports as a symbolic link — so the
+        # fail-closed refusal, the untouched foreign target, and the surviving
+        # junction are proven on Win32, and the mode expectations take the
+        # platform-chosen reported bits rather than a POSIX-only value. The
+        # whole suite runs, so the portable byte, image-content, TUI, and
+        # transaction regressions run natively on this Node line too.
+        timeout-minutes: 5
+        run: node --test dist-test/tests/scheduled-image-assets.test.js
       - name: Timed-out fixture body retention and Windows path report (native)
         # Select the native Windows path-reporting case: a real nested
         # node:test child times out, its teardown refuses removal, and its

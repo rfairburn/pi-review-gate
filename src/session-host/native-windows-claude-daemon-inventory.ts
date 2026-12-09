@@ -49,6 +49,11 @@
  *   a safely-classified terminal state (`done` or `stopped`); for `working`,
  *   `blocked`, or `failed` it is `job-state-without-process-evidence`, never
  *   proof that a job stopped and never an ordinary resume.
+ *   One `interactive` row for the exact session in the exact workspace is the
+ *   shared row contract's positive answer that Claude still reports that
+ *   conversation open (#953): it is typed apart from every other
+ *   not-attachable shape, and it is never an attach, never a resume, and never
+ *   a claim that the conversation closed.
  * - **No derived readiness.** Every field the provider printed about the
  *   matched row is handed on unchanged (`pid`, `providerStatus`,
  *   `providerState`), and the consumer decides what they mean.
@@ -176,8 +181,26 @@ export interface WindowsClaudeExactLiveJob {
   readonly startedAtMs?: number;
 }
 
+/**
+ * #953: exactly one row carries the exact session UUID, it is an `interactive`
+ * conversation, and it is listed in the exact expected workspace (ordinal
+ * equality). That is a positive observation that Claude still holds this
+ * conversation open in a terminal — not an attachable background job, and not
+ * an absence — so it is typed apart from `session-not-attachable` (which stays
+ * every other not-attachable shape) and apart from `no-matching-live-job`. It
+ * carries no selector, no PID, and no process-evidence claim, and it can never
+ * render an attach invocation or a resume.
+ */
+export interface WindowsClaudeExactInteractiveSession {
+  readonly outcome: "exact-interactive-session";
+  readonly sessionId: string;
+  /** The exact expected workspace, equal to the row's `cwd`. */
+  readonly workspace: string;
+}
+
 export type WindowsClaudeDaemonInventoryOutcome =
   | WindowsClaudeExactLiveJob
+  | WindowsClaudeExactInteractiveSession
   | { readonly outcome: "no-matching-live-job"; readonly reason: WindowsClaudeDaemonNoLiveJobReason }
   | { readonly outcome: "unavailable"; readonly reason: WindowsClaudeDaemonUnavailableReason };
 
@@ -282,6 +305,15 @@ export function classifyWindowsNativeClaudeAgentsInventory(
   // Ordinal equality only: Windows path case is never folded.
   if (cwd !== workspace) return unavailable("workspace-mismatch");
 
+  // #953: one interactive row for the exact UUID in the exact workspace is a
+  // positive "Claude still reports it open" observation, typed apart from the
+  // generic not-attachable refusal. Every rule above (attribution, single
+  // match, exact workspace) already held; nothing below the interactive branch
+  // is reached for it, and every other not-attachable shape keeps its existing
+  // answer unchanged.
+  if (row.kind === "interactive") {
+    return Object.freeze({ outcome: "exact-interactive-session", sessionId, workspace });
+  }
   if (row.kind !== "background" || row.id === undefined) return unavailable("session-not-attachable");
   const shortId = row.id;
   if (rows.filter((other) => other.id === shortId).length !== 1) return unavailable("ambiguous-selector");

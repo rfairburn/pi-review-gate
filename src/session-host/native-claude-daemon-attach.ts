@@ -1032,6 +1032,22 @@ export interface NativeClaudeExactLiveJob {
   readonly waitingFor?: NativeClaudeProviderWaitingFor;
 }
 
+/**
+ * #953: exactly one row carries the exact session UUID, it is an `interactive`
+ * conversation, and it is listed in the exact expected workspace. That is a
+ * positive observation that Claude still holds this conversation open in a
+ * terminal — not an attachable background job, and not an absence — so it is
+ * typed apart from `session-not-attachable` (which stays every other
+ * not-attachable shape) and apart from `no-matching-live-job`. It carries no
+ * selector and can never render an attach invocation.
+ */
+export interface NativeClaudeExactInteractiveSession {
+  readonly outcome: "exact-interactive-session";
+  readonly sessionId: string;
+  /** The exact expected workspace, equal to the row's `cwd`. */
+  readonly workspace: string;
+}
+
 /** Closed reasons no live job exists for the exact session (authoritative). */
 export type NativeClaudeNoLiveJobReason =
   /** No row carries the exact session UUID, and every row is attributed. */
@@ -1077,6 +1093,7 @@ export type NativeClaudeDaemonUnavailableReason =
 
 export type NativeClaudeDaemonAttachOutcome =
   | NativeClaudeExactLiveJob
+  | NativeClaudeExactInteractiveSession
   | { readonly outcome: "no-matching-live-job"; readonly reason: NativeClaudeNoLiveJobReason }
   | { readonly outcome: "unavailable"; readonly reason: NativeClaudeDaemonUnavailableReason };
 
@@ -1325,7 +1342,16 @@ export function classifyNativeClaudeAgentsInventory(
   if (typeof cwd !== "string" || cwd.length === 0) return unavailable("inventory-unrecognized");
   if (cwd !== workspace) return unavailable("workspace-mismatch");
 
-  if (row.kind !== "background" || row.id === undefined) return unavailable("session-not-attachable");
+  // #953: one interactive row for the exact UUID in the exact workspace is a
+  // positive "Claude still reports it open" observation, typed apart from the
+  // generic not-attachable refusal. Every rule above (attribution, single
+  // match, exact workspace) already held; nothing below the interactive branch
+  // is reached for it, and every other not-attachable shape keeps its existing
+  // answer unchanged.
+  if (row.kind === "interactive") {
+    return Object.freeze({ outcome: "exact-interactive-session", sessionId, workspace });
+  }
+  if (row.id === undefined) return unavailable("session-not-attachable");
   const shortId = row.id;
   if (rows.filter((other) => other.id === shortId).length !== 1) return unavailable("ambiguous-selector");
 

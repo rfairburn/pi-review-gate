@@ -1193,6 +1193,15 @@ interface RosterRecord {
    * exit before that conversation was proved is presented as unavailable.
    */
   nativeRestoreAttempted?: boolean;
+  /**
+   * Memory only, never persisted (#953): this run's automatic restoration is
+   * waiting for Claude to close the exact conversation its fresh, trusted
+   * inventory still reports open in the remembered workspace. It is an explicit
+   * PRESENTATION reason for the row's own card — never an error, never
+   * `unavailableReason`, and never a claim about the old process — and it is
+   * cleared when that row's launch settles.
+   */
+  restoreWaiting?: true;
   /** Bounded truthful reason this remembered conversation is not restorable. */
   unavailableReason?: string;
 }
@@ -3949,6 +3958,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     if (problem === "managed-route-unavailable") return "Claude is running this conversation in Agents view; its Review Gate route is not available to this host. The job was left running.";
     if (problem === "workspace-mismatch") return "The live Claude job reports a different workspace. It was left running and the saved slot was kept.";
     if (problem === "inventory-unavailable") return "Claude’s background inventory is unavailable; no duplicate session was started.";
+    // #953: the bounded wait ended with Claude still holding the conversation
+    // open (or an unproven answer), so nothing was started and Retry stays.
+    if (problem === "interactive-session-open") return "Claude still reports this conversation open; it was not restarted.";
     return undefined;
   }
 
@@ -3969,7 +3981,14 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         emitted.add(view.id);
         items.push(restoredNativeRowUnproved(record, view)
           ? toUnprovedRestoreItem(record, view)
-          : { ...toSidebarItem(view), ...(view.lifecycle === "exited" && view.hasLiveProcess === false
+          : { ...toSidebarItem(view),
+              // #953: the one row this run's restoration is waiting on, and only
+              // while its own launch is still preparing. Read at presentation
+              // time from the slot's memory-only fact, never cached anywhere.
+              ...(record.restoreWaiting === true && view.backend === "claude"
+                && view.lifecycle === "starting" && view.hasLiveProcess !== true
+                ? { restoreWaiting: true as const } : {}),
+              ...(view.lifecycle === "exited" && view.hasLiveProcess === false
               && canRetryClaudeRestore(record) ? { retryNativeRestore: true as const } : {}) });
         continue;
       }
@@ -4497,7 +4516,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     });
     for (const decision of decisions) {
       if (shutdownRequested || manager !== activeManager) return;
-      const record = roster.getLocal(decision.entry.slotId);
+      const slotId = decision.entry.slotId;
+      const record = roster.getLocal(slotId);
       if (record === undefined) continue;
       if (decision.createOptions === undefined) {
         record.rowId = undefined;
@@ -4507,24 +4527,77 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // Memory only: this slot's next row is a native resume whose settlement
       // before proof must be presented as unavailable, not as a plain exit.
       if (decision.createOptions.nativeResumeConversationId !== undefined) record.nativeRestoreAttempted = true;
-      adoptingSlot = decision.entry.slotId;
+      const createOptions = decision.createOptions;
+      // #953: ONLY this automatic restoration of one exact remembered Claude
+      // conversation opts into the bounded startup-restore wait, and it carries
+      // nothing but a one-shot notice. A deliberate start, a manual Retry, a
+      // Codex or Pi entry, and every blocked or ambiguous decision above are
+      // untouched. The notice changes this row's PRESENTATION and nothing else:
+      // the same managed row keeps the same launch owner.
+      let waiting: { readonly notice: Promise<void>; readonly settle: () => void } | undefined;
+      if (createOptions.backend === "claude" && createOptions.nativeResumeConversationId !== undefined) {
+        let settle: () => void = () => undefined;
+        const notice = new Promise<void>((fulfill) => { settle = fulfill; });
+        waiting = { notice, settle };
+        createOptions.claudeRestoreWait = {
+          onWaiting: () => {
+            const live = roster.getLocal(slotId);
+            if (live === undefined || shutdownRequested || manager !== activeManager) {
+              settle();
+              return;
+            }
+            live.restoreWaiting = true;
+            settle();
+            // Only this one row's drawn state changed; it keeps its position,
+            // its id, and the current selection.
+            syncRosterAndSchedule();
+          },
+        };
+      }
+      // Clearing the presentation fact and drawing the settled row is the same
+      // one path whether the launch settles while this loop waits or long after
+      // it has moved on, and it never touches the active selection.
+      const clearWaiting = (): void => {
+        const live = roster.getLocal(slotId);
+        if (live === undefined || live.restoreWaiting === undefined) return;
+        live.restoreWaiting = undefined;
+        syncRosterAndSchedule();
+      };
+      adoptingSlot = slotId;
       let created: Promise<string>;
       try {
         // Restoration creates on the same single manager the owning-host service
         // opened: the slot-adoption window has to wrap the synchronous stretch of
         // the create call itself, so this path cannot use the async start path.
-        created = activeManager.create(decision.createOptions);
+        created = activeManager.create(createOptions);
       } finally {
         adoptingSlot = undefined;
       }
-      try {
-        await created;
-      } catch {
-        const live = roster.getLocal(decision.entry.slotId);
-        if (live !== undefined && live.rowId === undefined) {
-          live.unavailableReason = "This conversation could not be started; it was not replaced";
-        }
+      // The launch is observed from this instant, whether or not this loop is
+      // still standing here for it: a waiting row's eventual outcome updates
+      // only its own row.
+      const settled = created.then(
+        () => {
+          clearWaiting();
+          return "settled" as const;
+        },
+        () => {
+          const live = roster.getLocal(slotId);
+          if (live !== undefined && live.rowId === undefined) {
+            live.unavailableReason = "This conversation could not be started; it was not replaced";
+          }
+          clearWaiting();
+          return "failed" as const;
+        },
+      );
+      if (waiting === undefined) {
+        await settled;
+        continue;
       }
+      // Advance the rest of the restoration as soon as this row is positively
+      // waiting — later rows (Codex and Pi alike) and every sidebar control never
+      // wait for a Claude recheck — while the handler above keeps observing it.
+      await Promise.race([settled, waiting.notice]);
     }
     if (shutdownRequested || manager !== activeManager) return;
     // The remembered active entry is applied only after every restore attempt

@@ -1142,3 +1142,73 @@ test("createWorkspace must be an exact boolean and is refused beside a native re
     rmSync(harness.root, { recursive: true, force: true });
   }
 });
+
+test("#953 the restore wait is admitted only for one exact Claude resume, reaches the provider with its own signal, and a shutdown cancels it", async () => {
+  const uuid = randomUUID();
+  let notices = 0;
+  let seenSignal: AbortSignal | undefined;
+  let providerCalls = 0;
+  let releaseProvider!: () => void;
+  const providerGate = new Promise<void>((resolve) => { releaseProvider = resolve; });
+  const harness = makeNativeHarness("restore-wait", {
+    provider: async (backend, request) => {
+      providerCalls += 1;
+      const wait = request.claudeRestoreWait;
+      seenSignal = wait?.signal;
+      wait?.onWaiting();
+      // The real wait ends the moment its row's signal aborts; this fake mirrors
+      // only that, so a cancelled launch can never return a descriptor.
+      await new Promise<void>((resolve) => {
+        if (wait?.signal === undefined || wait.signal.aborted) return resolve();
+        wait.signal.addEventListener("abort", () => resolve(), { once: true });
+        void providerGate.then(() => resolve());
+      });
+      if (wait?.signal.aborted === true) throw new Error("synthetic restore wait was cancelled");
+      return {
+        file: "/synthetic/bin/claude", args: ["--resume", uuid], env: { PATH: "/synthetic/bin" }, cwd: request.workspace,
+      };
+    },
+  });
+  const refuse: CreateInstanceOptions[] = [
+    // A fresh Claude start waits for nothing.
+    { workspace: harness.workspace, backend: "claude", claudeRestoreWait: { onWaiting: () => undefined } },
+    // Another backend never does.
+    { workspace: harness.workspace, backend: "codex", claudeRestoreWait: { onWaiting: () => undefined } },
+    // A notice that is not a function is refused beside an exact resume.
+    { workspace: harness.workspace, backend: "claude", nativeResumeConversationId: uuid, claudeRestoreWait: {} as { onWaiting: () => void } },
+  ];
+  try {
+    for (const options of refuse) {
+      await assert.rejects(harness.manager.create(options), /restore wait/u);
+    }
+    assert.deepEqual(harness.manager.list(), [], "a refused option posts no row");
+    assert.equal(harness.spawned.length, 0, "and spawns nothing");
+    assert.equal(providerCalls, 0, "and never reaches the provider");
+
+    // Admitted: the notice and THIS row's own signal are the only things that
+    // reach the provider.
+    const created = harness.manager.create({
+      workspace: harness.workspace, backend: "claude", nativeResumeConversationId: uuid,
+      claudeRestoreWait: { onWaiting: () => { notices += 1; } },
+    });
+    for (let attempt = 0; attempt < 40 && seenSignal === undefined; attempt += 1) await sleep(5);
+    assert.equal(notices, 1, "the owner's one-shot notice fired");
+    assert.ok(seenSignal !== undefined, "the request carried a cancellation signal");
+    assert.equal(seenSignal.aborted, false, "the wait is live while the row is starting");
+    assert.equal(harness.manager.list().length, 1, "the waiting row is an ordinary managed row");
+    assert.equal(harness.manager.list()[0]?.lifecycle, "starting");
+    assert.equal(harness.spawned.length, 0, "and nothing has been spawned yet");
+
+    // Teardown cancels the outstanding wait; the late answer spawns nothing.
+    await harness.manager.dispose();
+    assert.equal(seenSignal.aborted, true, "teardown aborts this row's own wait");
+    releaseProvider();
+    await created.catch(() => undefined);
+    assert.equal(harness.spawned.length, 0, "a provider that answers after teardown spawns nothing");
+    const rows = harness.manager.list();
+    assert.ok(rows.every((row) => row.lifecycle !== "alive"), "and no row is reported alive");
+  } finally {
+    releaseProvider();
+    rmSync(harness.root, { recursive: true, force: true });
+  }
+});

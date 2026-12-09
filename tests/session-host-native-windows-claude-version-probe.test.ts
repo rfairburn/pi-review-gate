@@ -956,7 +956,7 @@ test("composition: only the launcher and host composition use it, closed surface
     // never imports the version runner, so the ordinary exact-job read it composes
     // (./native-windows-claude-daemon-inventory's `readWindowsClaudeAgentJob`) starts
     // its one bounded inventory command and no version probe.
-    ["native-cli-launch.ts", [[PROBE_MODULE, ["probeWindowsClaudeInboxCompatibility", "type WindowsClaudeInboxCompatibilityResult", "type WindowsClaudeVersionProbe", "type WindowsExactImageVersionRunner", "type WindowsExecutableIdentityReader"]]]],
+    ["native-cli-launch.ts", [[PROBE_MODULE, ["probeWindowsClaudeInboxCompatibility", "type WindowsClaudeInboxCompatibilityResult", "type WindowsClaudeVersionProbe", "type WindowsExactImageVersionRunner", "type WindowsExecutableIdentity", "type WindowsExecutableIdentityReader"]]]],
     // The host composition is the ONLY module that composes the version runner.
     ["native-windows-claude-host-composition.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment", "type WindowsExactImageVersionRunner", "windowsClaudeTargetAncestors"]], [RUNNER_MODULE, ["buildWindowsClaudeVersionRunnerHelperEnvironment", "createWindowsClaudeVersionRunner", "type WindowsClaudeVersionRunnerSpawn"]]]],
     ["native-windows-claude-daemon-inventory-shape.ts", [[PROBE_MODULE, ["buildWindowsClaudeVersionEnvironment"]]]],

@@ -1,6 +1,6 @@
 import { constants as fsConstants, realpathSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { open, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readlink, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { types as utilTypes } from "node:util";
 import {
@@ -28,7 +28,10 @@ import {
 import { resolveNativeClaudeAttachRouteCarrier } from "./native-claude-attach-route-carrier";
 import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
 import type { NativeClaudeHostedRoute } from "./instances";
-import { buildNativeClaudeAttachInvocation, resolveNativeClaudeDaemonAttach } from "./native-claude-daemon-attach";
+import {
+  buildNativeClaudeAttachInvocation,
+  resolveNativeClaudeDaemonAttach,
+} from "./native-claude-daemon-attach";
 import {
   createNativeClaudeAttachSeed, isNativeClaudeAttachLaunchId, isNativeClaudeAttachRouteForSeed, isNativeClaudeAttachRouteForTarget,
   nativeClaudeAttachSeedPath, readNativeClaudeAttachRouteForLaunch, readNativeClaudeAttachSeed,
@@ -61,6 +64,7 @@ import {
   type WindowsClaudeInboxCompatibilityResult,
   type WindowsClaudeVersionProbe,
   type WindowsExactImageVersionRunner,
+  type WindowsExecutableIdentity,
   type WindowsExecutableIdentityReader,
 } from "./native-windows-claude-version-probe";
 import {
@@ -352,6 +356,21 @@ export interface NativeCliLaunchRequest {
    */
   resumeConversationId?: string;
   readonly claudeAttachRouting?: { readonly stateRoot: string; readonly slotId: string; readonly launchId?: string };
+  /**
+   * OPTIONAL owner-private opt-in (#953) to the bounded startup-restore wait for
+   * exactly one automatic roster restoration of one exact remembered Claude
+   * conversation. Absence — every deliberate start, every manual Retry, every
+   * Codex or Pi row, and every Windows launch — keeps the existing behavior byte
+   * for byte: an interactive session that still holds the conversation is
+   * reported unavailable at once, with no wait and no new line.
+   *
+   * Presence carries only two things: a one-shot `onWaiting` notice this launch
+   * calls when it has positively found the exact conversation still open, and the
+   * row's own cancellation `signal`. It never changes argv, environment, route
+   * admission, or any descriptor field, and it grants no new launch authority:
+   * the resumed or attached launch that follows goes through every existing check.
+   */
+  readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
   /**
    * OPTIONAL fresh SessionSpawn startup request (issue #493): the owner's short
    * generated instruction pointing at its own staged prompt file, never the
@@ -735,6 +754,20 @@ export interface NativeCliLauncherOptions {
   claudeDaemonRestore?: boolean;
   /** Test seam past the real launcher resolution. */
   claudeDaemonInventory?: typeof resolveNativeClaudeDaemonAttach;
+  /**
+   * #953 test seam ONLY: the bounded startup-restore wait's step interval and
+   * whole-row bound (defaults `CLAUDE_RESTORE_WAIT_INTERVAL_MS` and
+   * `CLAUDE_RESTORE_WAIT_DEADLINE_MS`), its monotonic clock, and the step that
+   * actually waits. Production callers pass nothing, get the fixed 5s/45s
+   * bounds, `Date.now`, and one real timer per step, and no test ever sleeps
+   * for wall-clock 45 seconds.
+   */
+  claudeRestoreWaitTiming?: {
+    readonly intervalMs?: number;
+    readonly deadlineMs?: number;
+    readonly clock?: () => number;
+    readonly sleep?: ClaudeRestoreWaitSleep;
+  };
   /**
    * Test seam for the bounded Windows same-profile job read of the saved-slot
    * reopen (see `claudeDaemonRestore`). Production callers pass nothing and get
@@ -1167,8 +1200,177 @@ export class NativeCodexOwnedProfileUnsupportedError extends Error {
 
 /** Safe launch outcomes the owning row may disclose without raw provider output. */
 export class NativeClaudeDaemonRestoreError extends Error {
-  constructor(readonly reason: "managed-route-unavailable" | "inventory-unavailable" | "workspace-mismatch") {
+  constructor(readonly reason: "managed-route-unavailable" | "inventory-unavailable" | "workspace-mismatch"
+    | "interactive-session-open") {
     super("session-host: exact Claude background restore could not be established");
+  }
+}
+
+/**
+ * #953: the fixed bounds of the startup-restore wait. One fresh check runs at
+ * most every {@link CLAUDE_RESTORE_WAIT_INTERVAL_MS}, and one affected row
+ * waits at most {@link CLAUDE_RESTORE_WAIT_DEADLINE_MS} in total. They are
+ * constants of the product, never settings, and only a test seam replaces them.
+ */
+export const CLAUDE_RESTORE_WAIT_INTERVAL_MS = 5_000;
+export const CLAUDE_RESTORE_WAIT_DEADLINE_MS = 45_000;
+
+/** How one bounded wait step resolves: the interval elapsed, or the row was cancelled. */
+export type ClaudeRestoreWaitSleep = (ms: number, signal: AbortSignal) => Promise<"waited" | "aborted">;
+
+function sleepClaudeRestoreWait(ms: number, signal: AbortSignal): Promise<"waited" | "aborted"> {
+  return new Promise<"waited" | "aborted">((resolve) => {
+    if (signal.aborted) {
+      resolve("aborted");
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve("aborted");
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve("waited");
+    }, Math.max(0, ms));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * #953: the ONE bounded recheck loop of an automatic Claude restore whose
+ * fresh, trusted inventory found the exact remembered conversation still open
+ * as an interactive Claude session in the exact remembered workspace.
+ *
+ * It runs strictly in sequence for its own row: notify once, wait, run ONE
+ * fresh probe, decide. Probes never overlap for one row, the bound is enforced
+ * before anything is scheduled or started, and every probe carries the row's own
+ * cancellation linked with the row's remaining bound, so a stopped row stops
+ * probing at once and an in-flight probe is ended AT expiry rather than waited
+ * out. Only two answers ever end the wait with something launchable:
+ *
+ * This loop is the WHOLE shared contract of the wait — the one-shot notice, the
+ * fixed cadence, the row's own bound and cancellation, and which answers are
+ * launchable — and it is deliberately platform-agnostic. `probe` is the caller's
+ * ONE fresh platform read (the POSIX inventory read with its re-stat'd
+ * executable identity, or the Windows same-profile job read), so nothing here
+ * knows, duplicates, or weakens how either platform proves its route or its
+ * ownership.
+ *
+ * - `no-matching-live-job` (a current, affirmative no-live answer) — the caller
+ *   composes the exact `--resume`;
+ * - `exact-live-job` — the caller runs the EXISTING attach admission of its own
+ *   platform, so every current route, ownership, and review check still applies.
+ *
+ * Anything else — an unavailable or unproven inventory, a probe that could not
+ * answer, another still-open answer at the deadline, or a cancellation — throws.
+ * There is deliberately no path from here to a POSIX legacy `--resume` or a
+ * Windows saved-slot resume on an unproven read, and nothing at or past the
+ * deadline is ever handed to the launch machinery, whatever the race. Elapsed
+ * time is measured on the monotonic clock the launcher is given, so a backward
+ * wall-clock adjustment can neither extend the wait nor admit a late answer.
+ */
+async function awaitClaudeRestoreJobClosed<Answer extends { readonly outcome: string }>(deps: {
+  /**
+   * ONE fresh, full admission of the exact session and workspace, run with the
+   * signal this probe owns: the row's cancellation linked with the row's
+   * remaining bound.
+   */
+  readonly probe: (signal: AbortSignal) => Promise<Answer>;
+  readonly signal: AbortSignal;
+  readonly onWaiting: () => void;
+  readonly intervalMs: number;
+  readonly deadlineMs: number;
+  readonly clock: () => number;
+  readonly sleep: ClaudeRestoreWaitSleep;
+}): Promise<Exclude<Answer, { readonly outcome: "exact-interactive-session" }>> {
+  const cancelled = () => new Error("session-host: the Claude restore wait was cancelled");
+  const expired = () => new NativeClaudeDaemonRestoreError("interactive-session-open");
+  const unproven = (reason?: unknown): Error => new NativeClaudeDaemonRestoreError(
+    reason === "workspace-mismatch" ? "workspace-mismatch" : "inventory-unavailable",
+  );
+  const startedAt = deps.clock();
+  // Never negative: an out-of-order clock reading is treated as the bound being
+  // reached, so the wait can only ever get shorter, never longer.
+  const remaining = (): number => deps.deadlineMs - Math.max(0, deps.clock() - startedAt);
+  // A row that is already gone never announces that it is waiting.
+  if (deps.signal.aborted) throw cancelled();
+  try {
+    // The row's presentation is the only consumer of this one-shot notice, and
+    // a throwing presentation hook can never break or extend the wait.
+    deps.onWaiting();
+  } catch {
+    // Contained by design.
+  }
+  for (;;) {
+    if (deps.signal.aborted) throw cancelled();
+    // The bound is enforced before anything is scheduled: no sleep ever runs
+    // past it, and no probe is ever started for a row that has used it up.
+    if (remaining() <= 0) throw expired();
+    const slept = await deps.sleep(Math.min(deps.intervalMs, remaining()), deps.signal);
+    if (slept === "aborted" || deps.signal.aborted) throw cancelled();
+    if (remaining() <= 0) throw expired();
+    // The probe carries the row's cancellation linked with the row's remaining
+    // bound, so an in-flight read is ended AT expiry rather than waited out, and
+    // its handle is always released. Ending it is only cleanup, though: the bound
+    // is honored by RACING the probe against that interruption, because a probe
+    // can be stuck in a route read or an executable resolution that takes no
+    // signal at all. The row still settles at its bound, and a probe that was
+    // interrupted can never authorize a launch or start another iteration.
+    const probeController = new AbortController();
+    let notifyInterrupted!: () => void;
+    const interrupted = new Promise<undefined>((resolve) => {
+      notifyInterrupted = () => resolve(undefined);
+    });
+    const abortProbe = (): void => {
+      notifyInterrupted();
+      try {
+        probeController.abort();
+      } catch {
+        // An unabortable or already-settled controller changes nothing below.
+      }
+    };
+    deps.signal.addEventListener("abort", abortProbe, { once: true });
+    const expiry = setTimeout(abortProbe, Math.max(0, Math.ceil(remaining())));
+    let answer: Answer;
+    try {
+      // The platform probe re-admits everything its own proof requires — for
+      // POSIX the exact executable identity, for Windows the same-profile
+      // configuration binding — so the wait never carries a cached answer,
+      // route, or inventory selection forward. `Promise.race` keeps observing
+      // the loser, so a probe that answers after its interruption is discarded
+      // rather than left unhandled.
+      const result = await Promise.race([
+        interrupted,
+        Promise.resolve().then(() => deps.probe(probeController.signal)),
+      ]);
+      if (result === undefined) throw deps.signal.aborted ? cancelled() : expired();
+      answer = result;
+    } catch (error) {
+      // Row cancellation first, then this probe's own expiry: a read the bound
+      // ended is never reported as a provider shortfall the row could retry.
+      if (deps.signal.aborted) throw cancelled();
+      if (probeController.signal.aborted) throw expired();
+      // A probe that reached its own typed refusal — a rebinding, or an image
+      // that is no longer the admitted one — keeps that exact reason.
+      if (error instanceof NativeClaudeDaemonRestoreError) throw error;
+      // The exact image or configuration this launch resolved can no longer be
+      // observed: the answer is unproven, so nothing is launched.
+      throw unproven(undefined);
+    } finally {
+      clearTimeout(expiry);
+      deps.signal.removeEventListener("abort", abortProbe);
+    }
+    if (deps.signal.aborted) throw cancelled();
+    // A probe that was interrupted — by the row or by the bound — or that
+    // answered at or after the row's whole bound is not a launchable answer any
+    // more, whatever it said.
+    if (probeController.signal.aborted || remaining() <= 0) throw expired();
+    if (answer.outcome === "no-matching-live-job" || answer.outcome === "exact-live-job") {
+      // The caller's own platform admission runs on this exact answer.
+      return answer as Exclude<Answer, { readonly outcome: "exact-interactive-session" }>;
+    }
+    if (answer.outcome === "exact-interactive-session") continue;
+    throw unproven((answer as { readonly reason?: unknown }).reason);
   }
 }
 
@@ -2687,6 +2889,17 @@ export function createNativeCliLauncher(
   }
   const codexVersionCommandRunner = options.codexVersionCommandRunner;
   const readClaudeDaemon = options.claudeDaemonInventory ?? resolveNativeClaudeDaemonAttach;
+  // #953: the wait's bounds are fixed product constants. Only the test seam may
+  // replace them, and a malformed seam falls back to the production bounds
+  // rather than becoming an unbounded or zero-interval wait.
+  const waitTiming = options.claudeRestoreWaitTiming;
+  const positiveBound = (value: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  const claudeRestoreWaitIntervalMs = positiveBound(waitTiming?.intervalMs, CLAUDE_RESTORE_WAIT_INTERVAL_MS);
+  const claudeRestoreWaitDeadlineMs = positiveBound(waitTiming?.deadlineMs, CLAUDE_RESTORE_WAIT_DEADLINE_MS);
+  const claudeRestoreWaitClock = typeof waitTiming?.clock === "function" ? waitTiming.clock : (): number => performance.now();
+  const claudeRestoreWaitSleep: ClaudeRestoreWaitSleep
+    = typeof waitTiming?.sleep === "function" ? waitTiming.sleep : sleepClaudeRestoreWait;
   if (options.windowsClaudeAgentJob !== undefined && typeof options.windowsClaudeAgentJob !== "function") {
     throw refuse("the Windows Claude agent job reader launcher option must be a function or absent");
   }
@@ -2924,6 +3137,74 @@ export function createNativeCliLauncher(
     // to bar the ordinary exact resume through the same target. Claude itself
     // still refuses a live-job collision under that ordinary `--resume`. An
     // eligible target keeps every fail-closed route and inventory check.
+    // #953: a delayed restoration answer must be attributed to the executable
+    // this launch admitted, so every delayed observation re-resolves the
+    // configured command through this same environment, workspace, and platform
+    // before it runs. Ordinary starts and a deliberate Retry never call this.
+    const stillResolvesRestoreExecutable = async (): Promise<boolean> => {
+      try {
+        return await realpath(await locateCliExecutable({ command, env, platform, cwd, refuse,
+          subject: `target "${target.id}"` })) === file;
+      } catch {
+        return false;
+      }
+    };
+    /**
+     * #953: the observed identity of the resolved image, read asynchronously and
+     * never on a delayed restoration's critical path outside the probe that owns
+     * it. A restoration compares this against the identity it admitted, so a
+     * same-path replacement or a vanished image is never mistaken for the target
+     * this launch resolved, and a filesystem read that stalls can only ever stall
+     * the probe that is already raced against the row's bound.
+     */
+    const restoreExecutableImage = async (): Promise<{ readonly dev: bigint; readonly ino: bigint } | undefined> => {
+      try {
+        const current = await stat(file, { bigint: true });
+        return { dev: current.dev, ino: current.ino };
+      } catch {
+        return undefined;
+      }
+    };
+    /**
+     * #953: the ordered delayed target check. The configured command is
+     * re-resolved FIRST and the identity observation is the LAST awaited proof
+     * about the target, so an image replaced at the same canonical pathname while
+     * the lookup was in flight is described by this observation rather than by an
+     * earlier one. The comparison is always against the identity this launch
+     * admitted, never against a freshly cached image.
+     */
+    const stillAdmitsRestoreImage = async (
+      signal: AbortSignal | undefined,
+      expected: { readonly dev: bigint; readonly ino: bigint },
+    ): Promise<boolean> => {
+      const aborted = (): boolean => signal?.aborted === true;
+      if (aborted() || !await stillResolvesRestoreExecutable()) return false;
+      const observed = await restoreExecutableImage();
+      return observed !== undefined && !aborted()
+        && observed.dev === expected.dev && observed.ino === expected.ino;
+    };
+    /**
+     * #953: the Windows delayed-admission fingerprint of the resolved image, in
+     * the shape the Windows target proof already verifies (`dev`, `ino`, `size`,
+     * `mtimeNs`, `ctimeNs`, no-follow). An in-place rewrite of `claude.exe`
+     * preserves the device and file index, so the length and change times are
+     * what show that the bytes behind the path are not the ones this launch
+     * admitted; a path that is no longer a plain file is never admitted.
+     */
+    const restoreWindowsIdentity = async (): Promise<WindowsExecutableIdentity | undefined> => {
+      try {
+        const current = await lstat(file, { bigint: true });
+        if (!current.isFile()) return undefined;
+        return Object.freeze({
+          dev: current.dev, ino: current.ino, size: current.size,
+          mtimeNs: current.mtimeNs, ctimeNs: current.ctimeNs,
+        });
+      } catch {
+        return undefined;
+      }
+    };
+    const sameWindowsRestoreIdentity = (a: WindowsExecutableIdentity, b: WindowsExecutableIdentity): boolean =>
+      a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
     const claudeManagedRoutingRequested = backend === "claude" && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform)
       && (request.claudeAttachRouting !== undefined || options.claudeDaemonRestore === true);
     const claudeInventoryEligible = claudeManagedRoutingRequested && await isClaudeInventoryTarget();
@@ -2968,11 +3249,46 @@ export function createNativeCliLauncher(
     if (attachRouting?.launchId !== undefined && resumeConversationId !== undefined && previousRoute === undefined) {
       throw new NativeClaudeDaemonRestoreError("managed-route-unavailable");
     }
+    // #953: the exact saved binding a delayed restoration is about to reuse, read
+    // fresh and required to be UNCHANGED. Both records come from the same
+    // protected reader, so any difference — another UUID, owner, inbox, lane, or
+    // revision — is a rebinding, and a row whose wait was cancelled confirms
+    // nothing. This is run inside the store's serialized publication (see
+    // `makeClaudeRoute`'s `beforeFirstPublish`), so a publication queued behind a
+    // competing one is fenced against the state that publication actually replaces.
+    const confirmSavedPosixSlot = previousRoute === undefined || attachRouting?.launchId === undefined
+      ? undefined : async (): Promise<NativeClaudeAttachRoute> => {
+        const read = await readNativeClaudeAttachRouteForLaunch(attachRouting.stateRoot, previousRoute.launchId);
+        if (read.status !== "loaded" || JSON.stringify(read.route) !== JSON.stringify(previousRoute)
+          || request.claudeRestoreWait?.signal.aborted === true) {
+          throw new NativeClaudeDaemonRestoreError("managed-route-unavailable");
+        }
+        return read.route;
+      };
+    // Only a restoration that actually waited carries these confirmations; every
+    // other launch keeps its existing single read of the saved route.
+    let confirmDelayedPosixSlot: typeof confirmSavedPosixSlot = undefined;
     function makeClaudeRoute(
       routing: NonNullable<NativeCliLaunchRequest["claudeAttachRouting"]>, seed: NativeClaudeAttachSeed,
       initial: Pick<NativeClaudeAttachRouteInput, "providerConversationId" | "mcpBootstrap" | "statusBootstrap" | "reviewBootstrap">,
       attached: boolean, facts?: Pick<NativeClaudeHostedRoute, "transcriptPath" | "inbox" | "ownerConversationId">,
+      /**
+       * #953: the executable identity admitted for THIS route. A restoration that
+       * waited hands the identity it re-observed after the wait, so the hosted
+       * route's later refreshes are bound to the image this launch actually
+       * settled on, never to a pre-wait observation.
+       */
+      image?: { readonly dev: bigint; readonly ino: bigint },
+      /**
+       * #953: run inside the store's serialized publication of this route — after
+       * it has read the prior state, before it stages anything — so a competing
+       * publication that committed while this launch was deciding is seen here
+       * rather than replaced. It is consumed by the first publication only.
+       */
+      beforeFirstPublish?: () => Promise<void>,
     ): NativeClaudeHostedRoute {
+      const admittedImage = image ?? attachImage;
+      let beforeStagingHook = beforeFirstPublish;
       const cleanEnv = { ...env };
       delete cleanEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
       delete cleanEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
@@ -2984,45 +3300,122 @@ export function createNativeCliLauncher(
         ...(initial.statusBootstrap.claudeStatusLineOrdering === true ? { statusLinePrepared: true as const } : {}),
         ...facts,
         refresh: async (sessionId: string, signal: AbortSignal) => {
-          if (attachImage === undefined) return undefined;
-          const current = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
+          if (admittedImage === undefined) return undefined;
+          const current = await readClaudeDaemon({ file, cwd, identity: { dev: admittedImage.dev, ino: admittedImage.ino },
             env: cleanEnv, workspace: cwd, sessionId, signal });
           return current.outcome === "exact-live-job" ? current.providerStatus : undefined;
         },
         publish: async (providerConversationId: string, transcriptPath?: string,
           inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string) => {
+          const beforeStaging = beforeStagingHook;
+          beforeStagingHook = undefined;
           const result = await writeNativeClaudeAttachRoute(routing.stateRoot, seed, {
             ...initial, workspace: cwd, slotId: routing.slotId, providerConversationId,
             ...(transcriptPath === undefined ? {} : { transcriptPath }),
             ...(inbox === undefined ? {} : { inbox: { ...inbox, sessionId: providerConversationId } }),
             ...(ownerConversationId === undefined ? {} : { ownerConversationId }),
-          });
+          }, beforeStaging === undefined ? {} : { beforeStaging });
           return result.status === "published";
         },
       });
     }
+    // The executable identity every route this launch hands on is bound to. It
+    // starts as this launch's admitted image, and a restoration that waited
+    // replaces it only with the SAME image re-observed after the wait.
+    let admittedImage: { readonly dev: bigint; readonly ino: bigint } | undefined = attachImage;
     if (options.claudeDaemonRestore === true && attachImage !== undefined && backend === "claude" && resumeConversationId !== undefined
       && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform)) {
-      const job = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
+      let job = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
         env, workspace: cwd, sessionId: resumeConversationId });
+      // #953: the exact remembered conversation is still open in an interactive
+      // Claude session in its own remembered workspace. Only an automatic roster
+      // restoration (the owner's `claudeRestoreWait`) waits for it to close;
+      // every other launch keeps its existing immediate refusal, and a POSIX
+      // legacy `--resume` is never composed while that session is unproven.
+      let waitedForInteractive = false;
+      if (job.outcome === "exact-interactive-session") {
+        const restoreWait = request.claudeRestoreWait;
+        // Only an opted-in automatic restoration waits. Every other launch keeps
+        // the answer this shape always produced: an unattachable live session,
+        // refused or fallen through to exactly as before, never a new refusal.
+        if (restoreWait === undefined) {
+          job = { outcome: "unavailable", reason: "session-not-attachable" };
+        } else {
+          waitedForInteractive = true;
+          confirmDelayedPosixSlot = confirmSavedPosixSlot;
+          job = await awaitClaudeRestoreJobClosed({
+            probe: async (probeSignal: AbortSignal) => {
+              // Every delayed check is attributed to what it actually observed:
+              // the saved binding is confirmed, the configured target must still
+              // resolve to this launch's executable, the probe's own cancellation
+              // is honored, and the inventory runs only against the ORIGINAL
+              // admitted inode. An image that appears and disappears inside one
+              // probe can therefore never authorize anything.
+              if (confirmDelayedPosixSlot !== undefined) await confirmDelayedPosixSlot();
+              const unprovenImage = (): Error => new NativeClaudeDaemonRestoreError("inventory-unavailable");
+              // Re-resolve, then observe the identity last: the answer is bound
+              // to the image that exists AFTER the lookup completed.
+              if (!await stillAdmitsRestoreImage(probeSignal, attachImage)) throw unprovenImage();
+              const answer = await readClaudeDaemon({
+                file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
+                env, workspace: cwd, sessionId: resumeConversationId, signal: probeSignal,
+              });
+              // #953: the read's own attribution is verified HERE, inside the
+              // probe the row raced, and never after the wait returned: a target
+              // that was replaced, retargeted, or is still being looked at when
+              // the bound arrives can neither extend that row's wait nor authorize
+              // a late spawn. The lookup runs first and the identity observation
+              // lands last, so a replacement that happened during the lookup is
+              // seen here; on equality the probe keeps answering against the SAME
+              // identity this launch admitted, and nothing is re-read later.
+              if (!await stillAdmitsRestoreImage(probeSignal, attachImage)) throw unprovenImage();
+              return answer;
+            },
+            signal: restoreWait.signal,
+            onWaiting: restoreWait.onWaiting,
+            intervalMs: claudeRestoreWaitIntervalMs,
+            deadlineMs: claudeRestoreWaitDeadlineMs,
+            clock: claudeRestoreWaitClock,
+            sleep: claudeRestoreWaitSleep,
+          });
+        }
+      }
       if (job.outcome === "unavailable" && (previousRoute !== undefined || job.reason === "workspace-mismatch" || job.reason === "ambiguous-session"
         || job.reason === "ambiguous-selector" || job.reason === "session-not-attachable")) {
         throw new NativeClaudeDaemonRestoreError(job.reason === "workspace-mismatch" ? "workspace-mismatch" : "inventory-unavailable");
+      }
+      // #953: on the delayed path the exact executable was already re-admitted
+      // on both sides of the read that produced this answer, INSIDE the probe the
+      // owner raced, and `admittedImage` is still that same admitted identity —
+      // which is what the composed route, attach, or exact `--resume` is bound
+      // to. Nothing is re-read here: a verification outside the race could
+      // outlive the row's bound and still decide a launch.
+      if (waitedForInteractive && (job.outcome === "exact-live-job" || job.outcome === "no-matching-live-job")) {
+        if (admittedImage === undefined || admittedImage.dev !== attachImage.dev || admittedImage.ino !== attachImage.ino) {
+          throw new NativeClaudeDaemonRestoreError("inventory-unavailable");
+        }
       }
       if (job.outcome === "exact-live-job") {
         const refuseRoute = () => new NativeClaudeDaemonRestoreError("managed-route-unavailable");
         const hook = parseNativeHookBootstrap(request.nativeHook?.bootstrap);
         if (attachRouting?.launchId === undefined || hook === undefined || mcpBootstrap?.claudeContinuity !== true) throw refuseRoute();
         if (previousRoute === undefined || (previousRoute.reviewBootstrap === undefined) !== (reviewBootstrap === undefined)) throw refuseRoute();
+        // #953: a delayed attach reuses the EXACT saved binding, confirmed now
+        // and confirmed again inside the store's serialized publication, so a
+        // competing publication that committed after this launch's own read is
+        // refused there rather than overwritten.
+        const confirm = confirmDelayedPosixSlot;
+        const current = confirm === undefined ? previousRoute : await confirm();
         const seed = await readNativeClaudeAttachSeed(attachRouting.stateRoot, attachRouting.launchId);
         if (seed.status !== "loaded") throw refuseRoute();
         if (buildNativeClaudeAttachInvocation(job).status !== "ready") throw refuseRoute();
         const route = makeClaudeRoute(attachRouting, seed.seed, {
           providerConversationId: resumeConversationId, mcpBootstrap,
-          statusBootstrap: previousRoute.statusBootstrap.claudeStatusLineOrdering === true ? { ...hook, claudeStatusLineOrdering: true } : hook,
+          statusBootstrap: current.statusBootstrap.claudeStatusLineOrdering === true ? { ...hook, claudeStatusLineOrdering: true } : hook,
           ...(reviewBootstrap === undefined ? {} : { reviewBootstrap }),
-        }, true, { transcriptPath: previousRoute.transcriptPath, inbox: previousRoute.inbox,
-          ownerConversationId: previousRoute.ownerConversationId });
+        }, true, { transcriptPath: current.transcriptPath, inbox: current.inbox,
+          ownerConversationId: current.ownerConversationId }, admittedImage,
+        confirm === undefined ? undefined : async () => { await confirm(); });
         if (!await route.publish(resumeConversationId, route.transcriptPath, route.inbox, route.ownerConversationId)) throw refuseRoute();
         const invocation = buildNativeClaudeAttachInvocation(job);
         if (invocation.status !== "ready") throw refuseRoute();
@@ -3133,6 +3526,37 @@ export function createNativeCliLauncher(
           // to the ORIGINAL seed (the same launch id and secret). A route the same
           // seed was rebound to for another UUID, or anything unverifiable, refuses.
           const original = saved;
+          let waitedForInteractive = false;
+          // #953: an opted-in restoration records the WINDOWS FINGERPRINT of the
+          // executable it admitted — device, file index, length, and change times,
+          // in the shape the Windows target proof already uses — BEFORE its first
+          // job read, so every delayed observation is compared against that image
+          // and not merely against the path. An in-place rewrite of `claude.exe`
+          // keeps the device and file index, so the length and change times are
+          // what refuse it; a same-path replacement changes the index, and a
+          // restoration whose fingerprint could not be recorded is never trusted
+          // later. Any other Windows restore — ordinary startup without the
+          // opt-in, a deliberate Retry — records and checks nothing here.
+          let admittedWindowsIdentity: WindowsExecutableIdentity | undefined;
+          const windowsImageAdmissionAttempted = request.claudeRestoreWait !== undefined;
+          if (windowsImageAdmissionAttempted) admittedWindowsIdentity = await restoreWindowsIdentity();
+          // #953: everything a delayed restoration observes must be attributed to
+          // the executable this launch admitted and to a row that is still there.
+          // A pre-read check alone cannot catch a retarget or a rewrite that
+          // happens DURING a read, so this runs on both sides of every delayed
+          // read, and again in the store's serialized in-turn fence — always
+          // re-resolving first and taking the fingerprint observation last.
+          // Ordinary starts and a deliberate Retry never reach it.
+          const requireDelayedWindowsTarget = async (signal?: AbortSignal): Promise<void> => {
+            const aborted = (): boolean => signal?.aborted === true || request.claudeRestoreWait?.signal.aborted === true;
+            if (aborted() || !await stillResolvesRestoreExecutable()) throw unavailable("inventory-unavailable");
+            const current = await restoreWindowsIdentity();
+            if (aborted() || current === undefined || !windowsImageAdmissionAttempted
+              || admittedWindowsIdentity === undefined
+              || !sameWindowsRestoreIdentity(current, admittedWindowsIdentity)) {
+              throw unavailable("inventory-unavailable");
+            }
+          };
           const requireExactSlot = async (): Promise<NonNullable<typeof saved>> => {
             const latest = original === undefined ? undefined
               : await readSavedWindowsSlot(stateRoot, original.route.launchId, slotId, savedSlot, storage);
@@ -3149,6 +3573,9 @@ export function createNativeCliLauncher(
           ): NativeCliWindowsClaudeSlotCheck => async () => {
             const { route } = await requireExactSlot();
             if (!matchesPreparedRoute(route)) throw unavailable();
+            // A delayed restoration's write is fenced against the target too, in
+            // the same serialized turn the store already gives this slot.
+            if (waitedForInteractive) await requireDelayedWindowsTarget();
           };
           // The bounded same-profile job read, in a copy of the child environment
           // that carries no bootstrap or route marker.
@@ -3156,9 +3583,24 @@ export function createNativeCliLauncher(
           delete inventoryEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
           delete inventoryEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
           delete inventoryEnv.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
-          const readJob = async () => {
+          const readJob = async (signal?: AbortSignal) => {
             try {
-              return await readWindowsAgentJob({ file, workspace: cwd, sessionId: savedSlot, env: { ...inventoryEnv } });
+              // A recovery confirmation that names no signal of its own still
+              // belongs to this row: Quit ends it instead of leaving a late
+              // affirmative answer to authorize a route write.
+              const readSignal = signal ?? (waitedForInteractive ? request.claudeRestoreWait?.signal : undefined);
+              // #953: every read made after the wait started is re-attributed to
+              // what it observes: the exact saved slot is required again, and the
+              // configured target must still resolve to this launch's image both
+              // before the query and after it returned.
+              if (waitedForInteractive) {
+                if (original !== undefined) await requireExactSlot();
+                await requireDelayedWindowsTarget(readSignal);
+              }
+              const answer = await readWindowsAgentJob({ file, workspace: cwd, sessionId: savedSlot, env: { ...inventoryEnv },
+                ...(readSignal === undefined ? {} : { signal: readSignal }) });
+              if (waitedForInteractive) await requireDelayedWindowsTarget(readSignal);
+              return answer;
             } catch {
               return undefined;
             }
@@ -3167,7 +3609,37 @@ export function createNativeCliLauncher(
             && job.outcome === "exact-live-job" && job.sessionId === savedSlot && job.workspace === cwd
             && job.selector?.kind === "short-id" && typeof job.selector.value === "string"
             && CLAUDE_SHORT_JOB_ID.test(job.selector.value) && Number.isSafeInteger(job.pid) && job.pid > 0 ? job : undefined;
-          const job = await readJob();
+          let job = await readJob();
+          // #953: the exact remembered conversation is still open in an
+          // interactive Claude session in its own remembered workspace. Only an
+          // automatic roster restoration (the owner's `claudeRestoreWait`) waits,
+          // and it runs the SAME shared bounded wait as a POSIX restore — one
+          // notice, one cadence, one bound, one cancellation. The only Windows
+          // part is the probe: this same-profile job read. Every Windows route,
+          // seed, ownership, and review proof below still runs, unchanged, on the
+          // answer the wait hands back. Without the opt-in the row keeps the
+          // answer this shape always produced: `session-not-attachable`.
+          if (job?.outcome === "exact-interactive-session") {
+            const restoreWait = request.claudeRestoreWait;
+            if (restoreWait === undefined) {
+              job = { outcome: "unavailable", reason: "session-not-attachable" };
+            } else {
+              waitedForInteractive = true;
+              job = await awaitClaudeRestoreJobClosed({
+                probe: async (probeSignal: AbortSignal): Promise<Awaited<ReturnType<typeof readWindowsAgentJob>>> => {
+                  const answer = await readJob(probeSignal);
+                  // A read that could not answer at all is unproven, never "closed".
+                  return answer ?? { outcome: "unavailable", reason: "inventory-output-failed" };
+                },
+                signal: restoreWait.signal,
+                onWaiting: restoreWait.onWaiting,
+                intervalMs: claudeRestoreWaitIntervalMs,
+                deadlineMs: claudeRestoreWaitDeadlineMs,
+                clock: claudeRestoreWaitClock,
+                sleep: claudeRestoreWaitSleep,
+              });
+            }
+          }
           if (job?.outcome === "exact-live-job") {
             // (b) An exact live job. Only its own protected binding may be rearmed.
             const live = exactJob(job);
@@ -3183,6 +3655,9 @@ export function createNativeCliLauncher(
             // Windows version receipt; an unsettled probe child refuses the attach.
             let compatibility: NativeClaudeInboxCompatibilityOutcome | undefined;
             if (claudeInboxCompatibilityRequested) {
+              // The version probe is another observation of this launch's image:
+              // a delayed restoration re-attributes it before running it.
+              if (waitedForInteractive) await requireDelayedWindowsTarget();
               const probed = await composeWindowsClaudeInboxCompatibility({
                 file,
                 rowId: status.instanceId,
@@ -3287,7 +3762,11 @@ export function createNativeCliLauncher(
             // to another UUID meanwhile refuses with no write. The latest owner of
             // the same UUID is what the descriptor and the write carry, and the
             // write repeats the tuple check inside its serialized turn.
-            if (original === undefined) return undefined;
+            if (original === undefined) {
+              // Even a slot this launch is arming fresh keeps its in-turn delayed
+              // target fence, so a recovery never writes from a stale image.
+              return waitedForInteractive ? { expectSlot: () => requireDelayedWindowsTarget() } : undefined;
+            }
             const latest = await requireExactSlot();
             const { ownerConversationId } = latest.route;
             return {
@@ -3791,6 +4270,9 @@ export function createNativeCliLauncher(
           restoreArgs = ["--session-id", freshWindowsUuid];
         }
       }
+      // #953: a delayed restoration confirms the saved binding before its saved
+      // owner is carried into a newly armed route.
+      const resumeRoute = confirmDelayedPosixSlot === undefined ? previousRoute : await confirmDelayedPosixSlot();
       if (attachRouting !== undefined && preparedMcp !== undefined && mcpBootstrap?.claudeContinuity === true
         && nativeHook?.observation === "prepared"
         && (reviewBootstrap === undefined || nativeReview?.review === "prepared")) {
@@ -3803,7 +4285,7 @@ export function createNativeCliLauncher(
             const route = makeClaudeRoute(attachRouting, seed.seed, {
               providerConversationId: uuid, statusBootstrap: hook, mcpBootstrap,
               ...(reviewBootstrap === undefined ? {} : { reviewBootstrap }),
-            }, false, { ownerConversationId: previousRoute?.ownerConversationId });
+            }, false, { ownerConversationId: resumeRoute?.ownerConversationId }, admittedImage);
             if (markerPath !== undefined && await route.publish(uuid, undefined, undefined, route.ownerConversationId)) {
               env.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE = markerPath;
               claudeHostedRoute = route;

@@ -57,7 +57,8 @@
  *   backup; on an initialized one, repeated reads were observed to write
  *   nothing. The read therefore runs only when the selected `.claude.json`
  *   exists, and any change to it or to its configuration directory across the
- *   read makes the result `config-mutated`.
+ *   read discards its answer. A completed read that left an observable
+ *   initialized config may be repeated once inside the original deadline.
  * - The build must be a well-formed STABLE version at or above the verified
  *   capability floor ({@linkcode CLAUDE_DAEMON_ATTACH_MIN_CLI_VERSION}), proven
  *   by a bounded `--version` run of the same image (same fingerprint as the
@@ -555,6 +556,8 @@ export interface NativeClaudeCommandRunOptions {
   readonly cwd: string;
   readonly identity: NativeClaudeExecutableIdentity;
   readonly timeoutMs: number;
+  /** Optional absolute monotonic cutoff shared by the resolver's commands. */
+  readonly deadline?: number;
   readonly maxOutputBytes: number;
   readonly signal?: AbortSignal;
   /**
@@ -676,6 +679,7 @@ interface RunAdmission {
   readonly cwd: string;
   readonly identity: NativeClaudeExecutableIdentity;
   readonly timeoutMs: number;
+  readonly deadline: number | undefined;
   readonly maxOutputBytes: number;
   readonly signal: AbortSignal | undefined;
   readonly beforeSpawn: NativeClaudeCommandRunOptions["beforeSpawn"];
@@ -698,13 +702,14 @@ function snapshotRunAdmission(args: unknown, options: unknown): RunAdmission | u
       if (typeof value !== "string") return undefined;
       argv.push(value);
     }
-    const { env, cwd, identity, timeoutMs, maxOutputBytes, signal, beforeSpawn, expectedImage } =
+    const { env, cwd, identity, timeoutMs, deadline, maxOutputBytes, signal, beforeSpawn, expectedImage } =
       options as Record<keyof NativeClaudeCommandRunOptions, unknown>;
     const envCopy = snapshotEnv(env);
     const identityCopy = snapshotIdentity(identity);
     if (envCopy === undefined || identityCopy === undefined || !isAbsoluteNormalized(cwd)
       || typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0
       || timeoutMs > CLAUDE_AGENTS_INVENTORY_MAX_TIMEOUT_MS
+      || (deadline !== undefined && (typeof deadline !== "number" || !Number.isFinite(deadline)))
       || typeof maxOutputBytes !== "number" || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0
       || maxOutputBytes > CLAUDE_AGENTS_INVENTORY_MAX_OUTPUT_BYTES
       || (signal !== undefined && !(signal instanceof AbortSignal))
@@ -718,6 +723,7 @@ function snapshotRunAdmission(args: unknown, options: unknown): RunAdmission | u
       cwd,
       identity: identityCopy,
       timeoutMs,
+      deadline,
       maxOutputBytes,
       signal,
       beforeSpawn: beforeSpawn as NativeClaudeCommandRunOptions["beforeSpawn"],
@@ -760,14 +766,14 @@ export async function runBoundedNativeClaudeCommand(
   const platform = host.platform;
   if (!sameArgs(argv, CLAUDE_VERSION_ARGS) && !sameArgs(argv, CLAUDE_AGENTS_INVENTORY_ARGS)) return { kind: "failed" };
   const groupSignal = deps.groupSignal ?? productionGroupSignal;
-  const deadline = performance.now() + admission.timeoutMs;
+  const deadline = Math.min(performance.now() + admission.timeoutMs, admission.deadline ?? Infinity);
   const cleanupDeadline = deadline + CLAUDE_AGENTS_INVENTORY_CLEANUP_MS;
 
   // The checks race the same deadline and the caller's signal: an abandoned
   // check never spawns.
   let stopWaiting = (): void => undefined;
   const interrupted = new Promise<"timeout" | "aborted">((resolve) => {
-    const timer = setTimeout(() => resolve("timeout"), admission.timeoutMs);
+    const timer = setTimeout(() => resolve("timeout"), Math.max(0, Math.ceil(deadline - performance.now())));
     const onAbort = (): void => resolve("aborted");
     signal?.addEventListener("abort", onAbort, { once: true });
     stopWaiting = () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
@@ -1429,7 +1435,7 @@ export async function resolveNativeClaudeDaemonAttach(
   if (watch === undefined) return unavailable("invalid-request");
   if (isAborted(signal)) return unavailable("aborted");
 
-  // One deadline covers every configuration observation and both runs.
+  // One deadline covers every configuration observation and command.
   const deadline = performance.now() + timeoutMs;
   const observe = admitted.configObserver ?? observeConfig;
   // A configuration observation that fails is "unobservable", never an exception.
@@ -1440,7 +1446,7 @@ export async function resolveNativeClaudeDaemonAttach(
   // Proven context: an initialized configuration, observed before any spawn.
   const initial = await readConfig();
   if (typeof initial === "string") return unavailable(runFailure({ kind: initial }));
-  const configBefore = initial.value;
+  let configBefore = initial.value;
   if (configBefore === undefined) return unavailable("config-uninitialized");
   const checkConfig = async (): Promise<"config-mutated" | "timeout" | "aborted" | undefined> => {
     const observed = await readConfig();
@@ -1470,6 +1476,7 @@ export async function resolveNativeClaudeDaemonAttach(
         cwd,
         identity,
         timeoutMs: remaining,
+        deadline,
         maxOutputBytes: CLAUDE_AGENTS_INVENTORY_MAX_OUTPUT_BYTES,
         ...(expectedImage !== undefined ? { expectedImage } : {}),
         ...(signal !== undefined ? { signal } : {}),
@@ -1493,26 +1500,30 @@ export async function resolveNativeClaudeDaemonAttach(
     return unavailable("unverified-build");
   }
 
-  // The inventory may run only on the image that passed the build check.
-  const inventoryRun = await runOnce(CLAUDE_AGENTS_INVENTORY_ARGS, versionRun.image);
-  if (typeof inventoryRun === "string") return unavailable(inventoryRun);
-  if (inventoryRun.image !== versionRun.image) return unavailable("executable-changed");
-  const issuedAtMs = clock();
-  const configRefusal = await checkConfig();
-  if (configRefusal !== undefined) return unavailable(runFailure({ kind: configRefusal }));
-
-  const classified = classifyNativeClaudeAgentsInventory(inventoryRun.stdout, { sessionId, workspace });
-  // The final observation checked its bounds before this continuation resumed:
-  // decide on the live signal and clock before publishing any classification
-  // (an absence is evidence too) or issuing a selection.
-  if (isAborted(signal)) return unavailable("aborted");
-  if (performance.now() >= deadline) return unavailable("inventory-timeout");
-  if (classified.outcome !== "exact-live-job") return classified;
-  const outcome: NativeClaudeExactLiveJob = Object.freeze({ ...classified, providerVersion: version });
-  ISSUED.set(outcome, Object.freeze({
-    file, env, cwd, issuedAtMs, shortId: classified.selector.value, providerVersion: version,
-  }));
-  return outcome;
+  for (let attempt = 0; ; attempt++) {
+    const run = await runOnce(CLAUDE_AGENTS_INVENTORY_ARGS, versionRun.image);
+    if (typeof run === "string") return unavailable(run);
+    if (run.image !== versionRun.image) return unavailable("executable-changed");
+    const issuedAtMs = clock();
+    const after = await readConfig();
+    if (typeof after === "string") return unavailable(runFailure({ kind: after }));
+    if (after.value !== configBefore) {
+      if (attempt !== 0 || after.value === undefined) return unavailable("config-mutated");
+      // Claude may normalize config once. Discard that stdout, even if it
+      // looks usable; the same executable must produce a stable fresh read.
+      configBefore = after.value;
+      continue;
+    }
+    const classified = classifyNativeClaudeAgentsInventory(run.stdout, { sessionId, workspace });
+    if (isAborted(signal)) return unavailable("aborted");
+    if (performance.now() >= deadline) return unavailable("inventory-timeout");
+    if (classified.outcome !== "exact-live-job") return classified;
+    const outcome: NativeClaudeExactLiveJob = Object.freeze({ ...classified, providerVersion: version });
+    ISSUED.set(outcome, Object.freeze({
+      file, env, cwd, issuedAtMs, shortId: classified.selector.value, providerVersion: version,
+    }));
+    return outcome;
+  }
 }
 
 // ---------------------------------------------------------------------------

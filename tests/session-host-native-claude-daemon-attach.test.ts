@@ -404,6 +404,7 @@ test("the resolver proves the build, then reads `agents --json --all`, through t
     assert.equal(run.options.maxOutputBytes, CLAUDE_AGENTS_INVENTORY_MAX_OUTPUT_BYTES);
     assert.equal(run.options.signal, controller.signal);
   }
+  assert.equal(runs[0]!.options.deadline, runs[1]!.options.deadline);
   const defaults: RecordedRun[] = [];
   await resolveNativeClaudeDaemonAttach(request({ runner: syntheticRunner(completed("[]"), defaults) }));
   assert.ok(defaults[0]!.options.timeoutMs <= CLAUDE_AGENTS_INVENTORY_TIMEOUT_MS && defaults[0]!.options.timeoutMs > CLAUDE_AGENTS_INVENTORY_TIMEOUT_MS - 1_000);
@@ -491,15 +492,45 @@ test("the read runs only against an initialized configuration and refuses one it
     runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => appendFile(join(rewritten, ".claude.json"), " ")),
   })), mutated);
   const backedUp = await freshConfig("cfg-backed-up");
+  let backup = 0;
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
     env: { CLAUDE_CONFIG_DIR: backedUp },
-    runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => mkdir(join(backedUp, "backups")).then(() => undefined)),
+    runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => mkdir(join(backedUp, `backup-${++backup}`)).then(() => undefined)),
   })), mutated);
   const homeBackups = await freshConfig("home-backups");
+  const homeConfig = join(homeBackups, ".claude");
+  await mkdir(homeConfig);
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
     env: { HOME: homeBackups },
-    runner: syntheticRunner(completed("[]"), [], undefined, () => mkdir(join(homeBackups, ".claude")).then(() => undefined)),
+    runner: syntheticRunner(completed("[]"), [], undefined, () => mkdir(join(homeConfig, `backup-${++backup}`)).then(() => undefined)),
   })), mutated);
+});
+
+test("#953 a one-time config write discards the first inventory and uses only a stable fresh answer", async () => {
+  for (const [first, fresh, expected] of [
+    [inventory(liveJob()), "[]", "no-matching-live-job"],
+    ["[]", inventory(liveJob()), "exact-live-job"],
+  ] as const) {
+    const dir = await freshConfig(`once-${expected}`);
+    const runs: RecordedRun[] = [];
+    const answer = await resolveNativeClaudeDaemonAttach(request({
+      env: { CLAUDE_CONFIG_DIR: dir },
+      runner: async (file, args, options) => {
+        runs.push({ file, args, options });
+        if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
+        if (runs.length === 2) {
+          await appendFile(join(dir, ".claude.json"), " ");
+          return completed(first);
+        }
+        return completed(fresh);
+      },
+    }));
+    assert.equal(answer.outcome, expected);
+    assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS]);
+    assert.equal(new Set(runs.map((r) => r.options.deadline)).size, 1);
+    assert.equal(runs[2]!.options.expectedImage, runs[1]!.options.expectedImage);
+    assert.equal(buildNativeClaudeAttachInvocation(answer).status, expected === "exact-live-job" ? "ready" : "refused");
+  }
 });
 
 test("a configuration removed during the build check is rechecked before the inventory, which never runs", async () => {
@@ -575,10 +606,10 @@ test("configuration observations are bounded by the deadline and the signal and 
     runner: syntheticRunner(completed(inventory(liveJob()))),
   })), { outcome: "unavailable", reason: "aborted" });
 
-  // A changed fingerprint at the final observation is config-mutated; a stable one admits the job.
+  // A second changed fingerprint is config-mutated; a stable read admits the job.
   calls = 0;
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    configObserver: async () => (++calls <= 2 ? value : "other"),
+    configObserver: async () => (++calls <= 2 ? value : calls <= 4 ? "other" : "changed-again"),
     runner: syntheticRunner(completed(inventory(liveJob()))),
   })), { outcome: "unavailable", reason: "config-mutated" });
   assert.equal((await resolveNativeClaudeDaemonAttach(request({

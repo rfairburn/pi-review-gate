@@ -240,7 +240,9 @@ import {
 import type { TerminalFrame, TerminalInputModes, TerminalMouseReportingRequest } from "./terminal-surface";
 import type { NativeClipboardEvent } from "./native-clipboard";
 import type { NativeCliClipboardEvent } from "./instances";
-import { createNativeCliLauncher, listNativeCliNewSessionTargets } from "./native-cli-launch";
+import {
+  CLAUDE_RESTORE_WAIT_DEADLINE_MS, CLAUDE_RESTORE_WAIT_INTERVAL_MS, createNativeCliLauncher, listNativeCliNewSessionTargets,
+} from "./native-cli-launch";
 import { createNativeStatusObserverFactory } from "./native-observer-factory";
 import { createNativeReviewLaneOwner } from "./native-review-lane-owner";
 import {
@@ -2200,6 +2202,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // for exactly one replacement child id and removed on settlement.
   const rowReadinessWaiters = new Map<string, Set<(forced: RowResumeReadiness | undefined) => void>>();
   const deferredRowResumes = new Map<number, { readonly requestId: number; readonly id: string; readonly retryNative?: true }>();
+  // Automatic Retry timers by slot; their negative request ids never name a sidebar request.
+  const claudeAutoRetries = new Map<string, NodeJS.Timeout>();
+  let nextClaudeAutoRetryRequestId = -1;
   const deferredCreates = new Map<number, Extract<SidebarAction, { type: "create" }>>();
   /**
    * The frozen written-frame geometry of each checked Local create (#493) whose
@@ -3984,7 +3989,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   function claudeRestoreReason(problem: NativeInstanceView["claudeRestoreProblem"]): string | undefined {
     if (problem === "managed-route-unavailable") return "Claude is running this conversation in Agents view; its Review Gate route is not available to this host. The job was left running.";
     if (problem === "workspace-mismatch") return "The live Claude job reports a different workspace. It was left running and the saved slot was kept.";
-    if (problem === "inventory-unavailable") return "Claude’s background inventory is unavailable; no duplicate session was started.";
+    if (problem === "inventory-unavailable" || problem === "inventory-cleanup-unconfirmed") return "Claude’s background inventory is unavailable; no duplicate session was started.";
     // #953: the bounded wait ended with Claude still holding the conversation
     // open (or an unproven answer), so nothing was started and Retry stays.
     if (problem === "interactive-session-open") return "Claude still reports this conversation open; it was not restarted.";
@@ -4541,6 +4546,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       }
       return { entry, createOptions, reason };
     });
+    let initialActiveRowId: string | undefined;
     for (const decision of decisions) {
       if (shutdownRequested || manager !== activeManager) return;
       const slotId = decision.entry.slotId;
@@ -4597,8 +4603,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         // opened: the slot-adoption window has to wrap the synchronous stretch of
         // the create call itself, so this path cannot use the async start path.
         created = activeManager.create(createOptions);
+        if (slotId === stored?.activeSlotId) initialActiveRowId = record.rowId;
       } finally {
         adoptingSlot = undefined;
+      }
+      // A refused or unproved exact Claude restore is retried later, never holding up this loop.
+      if (createOptions.backend === "claude" && createOptions.nativeResumeConversationId !== undefined) {
+        scheduleClaudeAutoRetry(slotId, createOptions.nativeResumeConversationId);
       }
       // The launch is observed from this instant, whether or not this loop is
       // still standing here for it: a waiting row's eventual outcome updates
@@ -4627,13 +4638,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       await Promise.race([settled, waiting.notice]);
     }
     if (shutdownRequested || manager !== activeManager) return;
-    // The remembered active entry is applied only after every restore attempt
-    // and only while no deliberate user action occurred since restoration began,
-    // so a slow restore can never override a user's own focus or action.
+    // Only the remembered entry's initial row can become active at startup.
+    // A retry may replace it while a later row is pending, and deliberate
+    // input still takes precedence over startup activation.
     if (deliberateActionGeneration === generationAtStart) {
       const activeSlot = stored?.activeSlotId;
       const activeRecord = activeSlot === undefined ? undefined : roster.getLocal(activeSlot);
-      if (activeRecord?.rowId !== undefined) {
+      if (initialActiveRowId !== undefined && activeRecord?.rowId === initialActiveRowId) {
         contentTarget = { kind: "local", id: activeRecord.rowId };
         rememberedActiveSlot = activeRecord.slotId;
         reconcileLayout(true);
@@ -6845,7 +6856,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
    * replaced only when a new independently owned child actually became ready;
    * cancellation never kills a child that already started.
    */
-  function launchRowResume(requestId: number, id: string, retryNative = false): void {
+  function launchRowResume(requestId: number, id: string, retryNative = false, autoDeadline?: number): void {
     if (!manager || !sidebar || shutdownRequested) return;
     const existing = rowResumeTasks.get(id);
     if (existing !== undefined) {
@@ -6870,7 +6881,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     task = (async () => {
       await Promise.resolve();
       try {
-        if (retryNative) await retryClaudeRestore(record, requestId, id);
+        if (retryNative) await retryClaudeRestore(record, requestId, id, autoDeadline);
         else await runRowResume(record, requestId, id);
       } finally {
         if (rowResumeTasks.get(id) === record) rowResumeTasks.delete(id);
@@ -6883,6 +6894,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
 
   async function retryClaudeRestore(
     attempt: { readonly controller: AbortController; spawned: boolean }, requestId: number, itemId: string,
+    autoDeadline?: number,
   ): Promise<void> {
     const owner = manager;
     const ui = sidebar;
@@ -6907,7 +6919,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       fail("The saved Claude workspace or launch target is unavailable; the slot was kept");
       return;
     }
-    ui.noteRowReplacement(itemId);
     const oldId = slot.rowId;
     if (oldId !== undefined) {
       const view = owner.list().find((entry) => entry.id === oldId);
@@ -6916,6 +6927,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         fail("This Claude row has already changed; nothing was restarted");
         return;
       }
+    }
+    // An automatic attempt rechecks its slot's deadline after these admission reads.
+    if (autoDeadline !== undefined && performance.now() >= autoDeadline) return;
+    ui.noteRowReplacement(itemId);
+    if (oldId !== undefined) {
       const wasSyncing = rosterSyncInProgress;
       try {
         // Removing a settled failed child must not remove the saved slot in its
@@ -6928,6 +6944,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         removedExitedIds.add(oldId);
         rowSlots.delete(oldId);
         slot.rowId = undefined;
+        if (requestId < 0 && localActiveId() === oldId) {
+          // The removed row stops owning content; its slot stays the remembered active entry.
+          contentTarget = undefined;
+          contentSelectionGeneration += 1;
+          rememberedActiveSlot = slot.slotId;
+          localViewerDirty = true;
+        }
       } catch {
         fail("The failed Claude attempt could not be removed; the slot was kept");
         return;
@@ -6937,6 +6960,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     }
     slot.unavailableReason = "The exact Claude conversation could not be reopened; Retry keeps this slot";
     slot.nativeRestoreAttempted = true;
+    // An automatic attempt (negative id) moves a highlight still on the replaced row, activating nothing.
+    const keepHighlight = requestId < 0 && ui.selectedId === itemId;
+    if (autoDeadline !== undefined && performance.now() >= autoDeadline) {
+      syncRosterAndSchedule(); // expired during removal: publish the kept slot unavailable, launch nothing
+      if (keepHighlight) ui.followRowReplacement(rosterErrorItemId(slot.slotId));
+      ui.clearRowReplacement(itemId);
+      return;
+    }
     attempt.spawned = true;
     adoptingSlot = slot.slotId;
     let created: Promise<string>;
@@ -6949,6 +6980,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     } finally {
       adoptingSlot = undefined;
     }
+    if (keepHighlight && slot.rowId !== undefined && slot.rowId !== itemId) ui.followRowReplacement(slot.rowId);
     try {
       const id = await created;
       const readiness = (): RowResumeReadiness => {
@@ -6969,6 +7001,44 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     } catch {
       fail("Claude could not reopen the saved conversation; the slot was kept");
     }
+  }
+
+  /** Recheck exact-slot Retry eligibility on the restore-wait cadence until the slot deadline. */
+  function scheduleClaudeAutoRetry(slotId: string, conversationId: string,
+    deadline = performance.now() + CLAUDE_RESTORE_WAIT_DEADLINE_MS, requestId?: number): void {
+    const timer = setTimeout(() => {
+      if (claudeAutoRetries.get(slotId) !== timer) return;
+      claudeAutoRetries.delete(slotId);
+      const owner = manager;
+      const slot = roster.getLocal(slotId);
+      if (owner === undefined || shutdownRequested || slot === undefined || !canRetryClaudeRestore(slot)
+        || slot.nativeConversationId !== conversationId || performance.now() >= deadline) return;
+      let itemId: string | undefined;
+      try {
+        const view = slot.rowId === undefined ? undefined : owner.list().find((entry) => entry.id === slot.rowId);
+        if (view !== undefined && (owner.hasProvedNativeConversation?.(view.id) === true
+          || view.claudeRestoreProblem === "inventory-cleanup-unconfirmed")) return;
+        itemId = view !== undefined ? (restoredNativeRowUnproved(slot, view) ? view.id : undefined)
+          : slot.rowId === undefined && slot.unavailableReason !== undefined ? rosterErrorItemId(slotId) : undefined;
+      } catch {
+        return;
+      }
+      if (itemId !== undefined && (requestId === undefined || !rowResumeRequests.has(requestId))
+        && !rowResumeTasks.has(itemId) && !rowStopTasks.has(itemId)
+        && ![...deferredRowResumes.values()].some((deferred) => deferred.id === itemId)) {
+        requestId = nextClaudeAutoRetryRequestId--;
+        launchRowResume(requestId, itemId, true, deadline);
+      }
+      scheduleClaudeAutoRetry(slotId, conversationId, deadline, requestId);
+    }, CLAUDE_RESTORE_WAIT_INTERVAL_MS);
+    timer.unref?.(); // a recheck never keeps the process alive; Quit also clears it
+    claudeAutoRetries.set(slotId, timer);
+  }
+
+  function cancelClaudeAutoRetry(slotId: string | undefined): void {
+    if (slotId === undefined) return;
+    clearTimeout(claudeAutoRetries.get(slotId));
+    claudeAutoRetries.delete(slotId);
   }
 
   async function runRowResume(
@@ -7295,7 +7365,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           if (notify && !shutdownRequested && sidebar) { sidebar.showError(REMOVE_FAILURE_MESSAGE); scheduleRedraw(); }
           return { kind: "refused" };
         }
+        const slotId = rowSlots.get(id);
+        // A submitted Stop ends automatic restarts unless it only asks to confirm (or throws, below).
+        if (confirmed) cancelClaudeAutoRetry(slotId);
         const result = await stop.call(owner, id, { confirmed: confirmed === true });
+        if (!confirmed && result.status !== "confirmation-required") cancelClaudeAutoRetry(slotId);
         // Teardown began, or this is no longer the host's manager run: what
         // happened to the child is unknown, and nothing may be re-sent or
         // re-signalled on its behalf, so no exit or removal is claimed.
@@ -7332,6 +7406,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
             ? { kind: "unconfirmed" }
             : { kind: "unknown" };
       } catch {
+        cancelClaudeAutoRetry(rowSlots.get(id));
         // The manager threw, so whether it signalled anything is unknown. The
         // local route keeps its existing bounded failure notice; no exit,
         // removal, or cleanup is ever claimed for either route.
@@ -10158,6 +10233,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         scheduleRedraw();
         return;
       case "retry-native-row":
+        // A deliberate Retry takes over this slot: no automatic one follows it.
+        cancelClaudeAutoRetry(slotIdFromRosterErrorItemId(action.id) ?? rowSlots.get(action.id));
         if (negotiationReady) launchRowResume(action.requestId, action.id, true);
         else deferredRowResumes.set(action.requestId, { requestId: action.requestId, id: action.id, retryNative: true });
         scheduleRedraw();
@@ -10487,6 +10564,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     createWorkspaceFrameProofs.clear();
     deferredSavedOpens.clear();
     deferredRowResumes.clear();
+    for (const slotId of [...claudeAutoRetries.keys()]) cancelClaudeAutoRetry(slotId);
     // Abort an in-flight startup roster restoration; nothing it has not already
     // started is spawned, and an already-started child stays owned.
     try { restoreAbort?.abort(); } catch { /* abort is best-effort */ }

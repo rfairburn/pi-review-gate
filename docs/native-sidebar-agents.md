@@ -425,6 +425,14 @@ host owns, asked to resume exactly one conversation:
   responding while a row waits, and that row's eventual answer changes only its
   own card, never your selection. Quitting the host cancels an outstanding wait
   immediately, and an answer that arrives afterwards starts nothing.
+- **Automatic Retry after startup failure.** A saved Claude row still tries
+  immediately on Linux, macOS, and Windows. If it cannot start, the host uses
+  the existing exact-slot Retry path automatically while the startup recovery
+  window remains, without holding up the rest of the sidebar. A live or already
+  proved session is not replayed. If it cannot recover, manual **Retry** remains.
+  If the first POSIX inventory read observes a one-time change to an initialized
+  Claude config, it discards that answer and verifies a fresh one within the
+  same initial attempt and deadline, without waiting for the background Retry.
 - **Claude Resume and Retry.** **Resume** on a stopped Claude card and
   **Retry** on an unavailable Claude card reopen only that card's saved
   conversation in its original slot; another failure keeps the slot. A genuinely

@@ -6030,6 +6030,11 @@ export class SidebarController {
     }
   }
 
+  /** Main's automatic in-slot replacement: move a vacated highlight, touching no request or focus. */
+  followRowReplacement(id: string): void {
+    if (this.selectedEntryKey === undefined && this.desiredSelectionId === undefined) this.acceptCompletedRow(id);
+  }
+
   /** Backend-driven selection (e.g. for a spawn the host initiated). */
   select(id: string): void {
     if (typeof id !== "string" || id.length === 0) {

@@ -3270,6 +3270,169 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
   }
 });
 
+async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Promise<void>,
+  firstAttempt: { refused: boolean; active?: true } = { refused: true }) {
+  const root = makeRoot(name);
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  [agentDir, workspace].forEach((dir) => mkdirSync(dir));
+  const entry: RosterEntry = { slotId: "auto-slot", workspace: realpathSync(workspace), backend: "claude",
+    nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
+  const codex: RosterEntry = { slotId: "codex-slot", workspace: realpathSync(workspace), backend: "codex",
+    nativeTargetId: "codex", nativeConversationId: CODEX_UUID };
+  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: codexGate === undefined ? [entry] : [entry, codex],
+    ...(firstAttempt.active === true ? { activeSlotId: entry.slotId } : {}) });
+  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const manager = await readyWith(harness, (owner) => {
+    owner.nextNativeLaunchRefused = firstAttempt.refused;
+    if (codexGate !== undefined) [owner.gateCreateCall, owner.createGate] = [2, codexGate];
+  });
+  const step = async (ms: number, late = 0): Promise<void> => {
+    clock += ms + late;
+    t.mock.timers.tick(ms);
+    for (let i = 0; i < 6; i += 1) await nextTurn();
+  };
+  const close = async (): Promise<void> => {
+    t.mock.timers.reset();
+    assert.equal(await quit(harness), 0);
+    rmSync(root, { recursive: true, force: true });
+  };
+  return { agentDir, entry, harness, manager, step, close, advance: (ms: number) => { clock += ms; } };
+}
+
+test("a startup Claude restore refused before spawn is retried automatically in its exact slot, and never after proof", async (t) => {
+  const host = await claudeAutoRetryHost(t, "claude-auto-retry", undefined, { refused: true, active: true });
+  const { manager, harness, step } = host;
+  try {
+    assert.equal(manager.createCallCount, 1, "the first attempt stays immediate");
+    harness.terminal.emitInput(UP); // New -> Saved
+    harness.terminal.emitInput(UP); // -> the refused Claude row
+    assert.equal(harness.sidebar?.selectedId, "row-1");
+    const focus = harness.sidebar?.focus;
+    assert.equal(harness.sidebar?.activeMainOwnerID, "row-1", "the remembered active entry is the refused row");
+    manager.nextNativeLaunchRefused = true;
+    await step(4_999);
+    assert.equal(manager.createCallCount, 1, "nothing is retried before the shared cadence");
+    await step(1);
+    assert.equal(manager.createCallCount, 2, "the refused slot is retried without a click");
+    assert.equal(harness.sidebar?.selectedId, "row-2", "the highlight follows the in-slot replacement");
+    assert.equal(harness.sidebar?.activeMainOwnerID, undefined, "the replacement is not activated");
+    assert.equal(loadedRoster(host.agentDir).activeSlotId, host.entry.slotId, "the slot stays the remembered active entry");
+    await step(5_000);
+    assert.equal(manager.createCallCount, 3, "a second settled refusal is retried again");
+    await step(5_000);
+    assert.equal(manager.createCallCount, 3, "a live, still unproved attempt is never duplicated");
+    assert.equal(manager.proveNativeConversation("row-3", CLAUDE_UUID), true);
+    await step(5_000);
+    assert.deepEqual(manager.list().map((view) => [view.id, view.lifecycle]), [["row-3", "alive"]],
+      "each retry replaced the failed row in place");
+    assert.deepEqual(manager.createOptions.map((option) => [option.nativeResumeConversationId, option.workspace,
+      option.nativeCliTarget, option.claudeRestoreWait !== undefined]),
+    [[CLAUDE_UUID, host.entry.workspace, "claude", true], ...Array.from({ length: 2 },
+      () => [CLAUDE_UUID, host.entry.workspace, "claude", false])], "every attempt is the exact saved slot");
+    assert.deepEqual(rememberedSlots(loadedRoster(host.agentDir)), [host.entry], "the slot is kept, not moved or duplicated");
+    assert.equal(harness.sidebar?.selectedId, "row-3");
+    assert.equal(harness.sidebar?.focus, focus, "an automatic retry changes no focus");
+    assert.notEqual(harness.sidebar?.activeMainOwnerID, "row-3", "and activates nothing");
+    manager.exitRow("row-3");
+    for (let i = 0; i < 8; i += 1) await step(5_000);
+    assert.equal(manager.createCallCount, 3, "a proved run that later exits is never retried automatically");
+  } finally {
+    await host.close();
+  }
+});
+
+test("automatic Claude restore retries stop at the absolute restore-wait deadline", async (t) => {
+  const host = await claudeAutoRetryHost(t, "claude-auto-retry-window");
+  try {
+    for (let i = 0; i < 12; i += 1) {
+      host.manager.nextNativeLaunchRefused = true;
+      await host.step(5_000);
+    }
+    assert.equal(host.manager.createCallCount, 9, "one immediate attempt and one retry per 5s inside the 45s window");
+    assert.deepEqual(rememberedSlots(loadedRoster(host.agentDir)), [host.entry]);
+    assert.equal(host.harness.sidebar?.items.find((item) => item.unavailable === true)?.retryNativeRestore, true,
+      "the deliberate Retry remains offered afterwards");
+  } finally {
+    await host.close();
+  }
+  const late = await claudeAutoRetryHost(t, "claude-auto-retry-late");
+  try {
+    await late.step(5_000, 45_000);
+    assert.equal(late.manager.createCallCount, 1, "a first callback delayed past the deadline admits nothing");
+  } finally {
+    await late.close();
+  }
+  for (const hook of ["list", "closeExited"] as const) {
+    const slow = await claudeAutoRetryHost(t, `claude-auto-retry-slow-${hook}`);
+    try {
+      const [original, calls] = [slow.manager[hook].bind(slow.manager) as (id?: string) => never, { count: 0 }];
+      Object.assign(slow.manager, { [hook]: (id?: string) => {
+        if (++calls.count === (hook === "list" ? 2 : 1)) slow.advance(45_000);
+        return original(id);
+      } });
+      await slow.step(5_000);
+      assert.equal(slow.manager.createCallCount, 1, `a ${hook} that outlives the deadline launches nothing`);
+      assert.equal(slow.harness.sidebar?.items.find((item) => item.unavailable === true)?.retryNativeRestore, true);
+    } finally {
+      await slow.close();
+    }
+  }
+});
+
+test("automatic Claude restore retry skips unconfirmed probe cleanup and a submitted Stop, and never waits for later rows", async (t) => {
+  let release!: () => void;
+  const gated = await claudeAutoRetryHost(t, "claude-auto-retry-gated",
+    new Promise<void>((resolve) => { release = resolve; }), { refused: true, active: true });
+  try {
+    await gated.step(5_000);
+    assert.deepEqual(gated.manager.createOptions.map((option) => option.backend), ["claude", "codex", "claude"],
+      "the Claude slot is retried while the later Codex restore is still pending");
+    release();
+    await gated.step(0);
+    assert.equal(gated.harness.sidebar?.activeMainOwnerID, undefined, "startup completion does not activate the replacement");
+    assert.equal(loadedRoster(gated.agentDir).activeSlotId, gated.entry.slotId, "the slot stays remembered");
+  } finally {
+    release();
+    await gated.close();
+  }
+  const cleanup = await claudeAutoRetryHost(t, "claude-auto-retry-cleanup");
+  try {
+    cleanup.manager.views[0] = { ...cleanup.manager.views[0]!, claudeRestoreProblem: "inventory-cleanup-unconfirmed" };
+    cleanup.manager.onChange?.("row-1");
+    await cleanup.step(5_000);
+    assert.equal(cleanup.manager.createCallCount, 1, "an unconfirmed probe cleanup is never retried automatically");
+    const row = cleanup.harness.sidebar?.items.find((item) => item.id === "row-1");
+    assert.equal(row?.retryNativeRestore, true, "the deliberate Retry stays offered");
+    assert.ok(row?.activity.some((line) => line.includes("background inventory is unavailable")), "with the existing message");
+  } finally {
+    await cleanup.close();
+  }
+  for (const idle of [false, true]) {
+    const stopped = await claudeAutoRetryHost(t, `claude-auto-retry-stop-${idle}`, undefined, { refused: false });
+    try {
+      stopped.manager.stop = async () => { throw new Error("synthetic stop failure"); };
+      if (idle) Object.assign(stopped.manager.views[0]!, { busy: false, pendingInput: false, backgroundTasks: 0, backgroundShells: 0 });
+      stopped.manager.onChange?.("row-1");
+      stopped.harness.terminal.emitInput(UP); // New -> Saved
+      stopped.harness.terminal.emitInput(UP); // -> the live, unproved Claude row
+      stopped.harness.terminal.emitInput(DELETE);
+      await stopped.step(0); // a confirmation warning is drawn before it can be confirmed
+      if (!idle) stopped.harness.terminal.emitInput(ENTER);
+      for (let i = 0; i < 6; i += 1) await nextTurn();
+      assert.notEqual(stopped.harness.sidebar?.focus, "confirm", "the Stop was submitted");
+      stopped.manager.exitRow("row-1");
+      for (let i = 0; i < 3; i += 1) await stopped.step(5_000);
+      assert.equal(stopped.manager.createCallCount, 1, "a submitted Stop is never followed by an automatic restart");
+    } finally {
+      await stopped.close();
+    }
+  }
+});
+
 test("a deliberate activation during a slow native restore wins over the remembered active entry", async () => {
   const root = makeRoot("native-restore-fence");
   const agentDir = join(root, "agent");

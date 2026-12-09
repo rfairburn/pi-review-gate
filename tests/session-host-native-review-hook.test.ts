@@ -3298,6 +3298,30 @@ test("observation ingress is one-shot and strictly bounded, even when the held r
 
   const markedOmission = raw({ call: omittedCall, result: writeResult, incomplete: true });
   assert.deepEqual(decodeNativeReviewClientFrame(markedOmission), { kind: "observation", frame: JSON.parse(markedOmission) });
+
+  // #961: the managed invariants hold at ingress, not only in the relay. A
+  // managed summary pair never claims completeness, and a managed failure
+  // crosses only as the canonical identity, never with diagnostic text.
+  const managedTool = `mcp__pi_review_gate_${"a".repeat(32)}__SubtasksSteer`;
+  const managedCommon = { toolName: managedTool, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: "toolu_1" };
+  const managedCall = projectObservedToolEvidence({ ...managedCommon, stage: "start", toolInput: { executionId: "exec-1" } }).event;
+  const managedResult = projectObservedToolEvidence({ ...managedCommon, stage: "end", result: { outcome: "Steered task-1." }, isError: false }).event;
+  const managedError = projectObservedToolEvidence({
+    ...managedCommon, stage: "end", result: "SubtasksSteer failed: synthetic-executor-diagnostic", isError: true,
+  }).event;
+  for (const rejected of [
+    raw({ call: managedCall, result: managedResult, incomplete: undefined }),
+    raw({ call: managedCall, incomplete: undefined }),
+    raw({ call: managedCall, result: managedError, incomplete: true }),
+    raw({ call: undefined, result: managedError, incomplete: true }),
+  ]) {
+    assert.equal(decodeNativeReviewClientFrame(rejected), undefined);
+    assert.equal((await sendRaw(broker.socketPath, rejected)).raw, "");
+  }
+  for (const accepted of [
+    raw({ call: managedCall, result: managedResult, incomplete: true }),
+    raw({ call: managedCall, result: claudeReviewIdentityEvidence(managedTool, "toolu_1", true), incomplete: true }),
+  ]) assert.equal(decodeNativeReviewClientFrame(accepted)?.kind, "observation");
   assert.equal((await sendRaw(broker.socketPath, markedOmission)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
   assert.equal(observations[3]?.incomplete, true);
   assert.deepEqual(observations[3]?.call, omittedCall);

@@ -917,6 +917,12 @@ function parseToolEvidence(
     return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError === true);
   }
   if (!hasClaudeReviewToolPayloadEvidence(value.toolName)) return undefined;
+  // #961: the launch credential authenticates the row, not the relay's
+  // projection, so the managed invariants hold at ingress too: a managed
+  // summary never forms a complete observation, and a managed failure crosses
+  // only as the canonical identity above, never with diagnostic text.
+  if (parseClaudeReviewManagedToolName(value.toolName) !== undefined
+    && (!incomplete || (phase === "tool_result" && value.isError === true))) return undefined;
   const text = (input: unknown, maxChars: number, applyRedaction = redact): string | undefined => {
     const maxBytes = maxChars * 3 + Buffer.byteLength(EVIDENCE_TEXT_TRUNCATION_MARKER);
     if (!isBoundedEvidenceText(input, maxChars) || !isBoundedMessage(input, maxBytes)

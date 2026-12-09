@@ -15,6 +15,390 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.386]
+
+- Test-only, no product change: the seven `loadConfig` discovery cases in
+  `tests/config-path.test.ts` now expect the discovery string the resolver
+  seam actually returns under an explicit `platform: "darwin"` — the
+  fixture's host-native home prefix kept verbatim and the remaining segments
+  joined with `posix.join` from `node:path`. On a Windows host these
+  expectations were built with the host `join`, so each case compared a
+  backslash-joined path against the forced Darwin POSIX path and failed on
+  separator form alone, while the same case passed off Windows. Each fixture
+  now builds its path from one shared segment list: the physical file, still
+  written and cleaned up through the host join, and the expected discovery
+  path, joined through one small test-side helper rather than through the
+  production resolver. The seven cases are Pi-agent default discovery, the
+  implicit `PI_CODING_AGENT_DIR` agent directory, the compatibility fallback,
+  the default winning when both candidates exist, a present primary directory
+  that cannot be read as config still being selected rather than bypassed,
+  the removed location losing to the fallback, and an empty override falling
+  back to discovery. Physical fixture paths and
+  cleanup, the forced `platform: "darwin"` seam, explicit overrides, the
+  negative never-discovered and undefined-path assertions, the
+  unreadable-config warning, built-in defaults, precedence, and identity
+  controls, the Windows drive-form and tilde-backslash string checks that pin
+  native and foreign separator forms, every test title, and the absence of
+  skips are unchanged, and off Windows the host join and the POSIX join are
+  the same function, so those expectations stay byte-identical there. The
+  dangling-primary-symlink case keeps its fixture and its assertion exactly
+  as they are and remains a separate native failure of its own: creating a
+  symlink is not permitted for the unprivileged test account, which is
+  unrelated to separator form. Production resolution, the resolution seam,
+  the mode tests, and every CI lane are untouched.
+
+- Workspace discovery now settles its Git probe before it starts its Git
+  listing. `discoverGitFiles` awaited `git ls-files -co --exclude-standard -z`
+  and `git rev-parse --show-prefix` together, so in a directory that is not a
+  repository either one of them could fail first and hand control to the
+  omission-aware filesystem fallback while the other was still running and
+  still holding that directory open. On Windows such a live child is what kept
+  a capture directory busy while its owner was deleting it. The
+  probe is awaited first now, and the listing starts only when the probe
+  succeeded, so if the prefix probe fails discovery falls back without starting
+  a sibling listing process, and a directory that was never a repository no
+  longer pays for a listing that cannot answer. Cancellation behavior is
+  unchanged: an aborted signal still propagates without waiting for a running
+  Git child to close. Both commands keep their arguments, `cwd`, buffer caps,
+  abort-signal handling, and error behavior, and either one failing still
+  falls back to the filesystem walk. The warning-derived omissions, the
+  repository-prefix rebase, the bounded omission ledger, and the
+  valid-repository listing are unchanged. New coverage exercises both
+  discovery paths in an isolated child process whose only alteration is a
+  recorded log of every Git child the capture module starts. On a run without
+  cancellation a non-repository directory there starts the prefix probe and
+  nothing else, still returns the filesystem walk and a full snapshot of its
+  contents, and reports no unsettled child, while a valid repository root and a
+  repository subdirectory still list tracked, genuinely untracked, and nested
+  paths cwd-relative with both of their Git children settled.
+
+- Test-only, no product change: the two application-command fixtures that
+  build a multi-entry `PATH` for a simulated non-Windows lookup now join the
+  entries with the `node:path` host `delimiter` instead of a hardcoded colon,
+  which is the separator the shared resolver splits that lookup on. The cases
+  are `PATH discovery keeps first-match order, skips empty entries, and never re-searches for an explicit path`
+  and `a supplied base directory anchors relative discovery to the run directory`.
+  On a Windows host the two entries are therefore joined with a semicolon, so
+  each fixture spells `PATH` the way that host carries it and the first-match
+  order, the empty-entry skip, and the relative-against-absolute precedence
+  assertions run there instead of collapsing two entries into one directory
+  that never exists. Every title, expectation, and other input in those cases
+  is unchanged, including the deliberate `"linux"` simulated platform that
+  keeps them out of the `PATHEXT` branch, so a Linux or macOS host still joins
+  the same two entries with a colon. The resolver, the simulated platform
+  argument, the Windows cases with their own semicolon separators and `PATHEXT`
+  handling, the symlinked-directory and drive-qualified cases, and every other
+  fixture, assertion, and skip in the file are untouched.
+
+- Test-only, no product change: the production-observer peer selection case
+  `peer selection proof: gain, withdrawal, and renewal each arrive as an ordinary row notice in the production observer`
+  now settles each provider census before it counts that row's notices instead of
+  sampling at whatever moment a condition first went true. The census that mints
+  the proof owes its own ordinary row notice when it commits — strictly later than
+  the proof-edge notice the case was waiting for — so the
+  "an unchanged census publishes nothing new" comparison could be taken while that
+  census was still walking, and the next census was blamed for a notice belonging
+  to the one already counted. That was the intermittent `8 !== 7` a full-suite run
+  reported. The case now captures the one RPC observer its own fixture dials (the
+  real factory, the real construction, the real connection; the prototype is
+  restored by the test runner itself), waits after each `thread/name/updated` for a
+  new `thread/read` of exactly the bound root, and then for that observer's own
+  census-completion state, which its commit publication precedes. Draining the
+  census that proved the gain also moved the settled-view snapshot onto a committed
+  census, so the end-of-case comparison is against committed counts rather than
+  against one still walking. Every provider event, in-notice gain, withdrawal and
+  renewal token, settled-view, and no-write assertion is unchanged; no expectation
+  was relaxed and no delay, timer, debounce, or polling interval was added — the
+  observer's own census completion and the targeted root read are the only new
+  signals. Production code, the observer's limits, and every other case in the file
+  are untouched.
+
+- Test-only, no product change: the disposable Git setups in
+  `tests/release-backport-pr.test.ts` now reuse one lazily built template per
+  file invocation instead of each rebuilding the same three repositories. The
+  template performs the real setup once: a bare remote, a seed advanced through
+  the frozen `base` commit and then a late pull request, a detached `work`
+  checkout of `base` with `origin/main` fetched, and the fold of `base` with its
+  rendered notes, and it is removed by a cleanup this file owns. Each fixture
+  then receives a physical copy of all three repositories, so its objects, refs,
+  index, worktree, and bare remote are its own: nothing is hardlinked, symlinked,
+  or borrowed from a shared or alternate object store, each copied file keeps the
+  source's permission bits so an executable Git hook stays executable, and its
+  copied checkout's `origin` is repointed to only its own bare remote before that
+  fixture's first fetch. Only immutable repository-derived values are shared,
+  namely the base, later, and fold commits, the fold tree, the notes and
+  changelog digests, and the rendered notes; the provenance manifest, the six
+  release asset buffers, eligibility, the environment, and the whole API double
+  are rebuilt per fixture exactly as before, so no mutable state and no byte
+  buffer is shared. Every existing test title, case, input, threshold, and
+  fail-closed assertion is unchanged, including the detached base, the stale
+  fetched main, the initially absent backport branch, and the real push, fetch,
+  merge-tree, and ref reads, and per-fixture teardown is unchanged. One added
+  test observes the isolation directly: the two fixtures have distinct realpaths
+  and distinct copied origins, a real branch, main commit, and fetched ref
+  written by one are absent from the other's refs and object stores and from the
+  template, mutated release fields and asset bytes in one never reach the other,
+  and the second fixture still opens its own exact pull request while the first
+  keeps its own refs. No timing claim is made here: the effect on the file's
+  runtime is measured separately.
+
+- Test-only, no product change: the active-correction end-to-end case in
+  `tests/subtask-evidence.test.ts` — registered SubtasksInspect exposes
+  completed needs_changes findings while the worker actively corrects — now
+  names its private fixture directory and its synthetic wave id with short
+  identifiers, which adds 31 characters of Windows path headroom to the
+  deepest path that case creates: the `.lock` file `git update-ref` writes
+  for the create-once candidate ref the lifecycle pins in the wave repository
+  while it snapshots the worker candidate. Git for Windows rejected the
+  observed 268-character path with "Filename too long", so the
+  lifecycle resolved `executor_error` with zero reviews while the case waited
+  forever for a correction phase that could never arrive. That case's wait
+  for the phase now watches the lifecycle that has to reach it: a lifecycle
+  rejected before the phase fails the case with that untouched rejection
+  reason; a lifecycle that settles before the phase fails as the broken
+  fixture ordering it is and reports its actual status, error, summary, and
+  completed review-cycle count; and a wait with neither outcome is bounded by
+  a test-only ceiling whose timer is cleared, with the existing release file,
+  lifecycle settlement, and ownership-aware worktree teardown still ordered in
+  the `finally`. One pure-promise case covers that waiter — early rejection,
+  early settled evidence, finite ceiling, and the armed arrival — without
+  creating a capture, worktree, executor, or reviewer. The case keeps its
+  exact title, real repository, capture, and worker worktree, the independent
+  blocking reviewer and its unique finding marker, both completed review
+  cycles, the filter, find, and deep-read tool surface, the
+  no-final-result-while-correcting and post-settlement durable evidence
+  assertions, the byte-exact cycle records, the release-gated correction turn,
+  and POSIX behavior. No Git path-length configuration is set and no
+  production timeout, setting, workflow, or other fixture changes; this
+  corrects one fixture's own path depth and failure witness, not the
+  unrelated native path-limit failures elsewhere in the suite.
+
+- Test-only, no product change: in the two cases that fail a raw capture at the content, storage and publication stages — one with the
+  snapshot-failure fallback On, one with it Off — the storage and publication faults are now targeted by host-native path containment instead of a
+  hardcoded separator spelling. The expected location is derived from the product's own session and checkpoint namespace for this fixture's test
+  agent directory, so on a native Windows host the owned checkpoint directory and the `record.json` publication destination match in backslash
+  spelling and both faults fire; previously neither predicate matched, the capture published a real record, and the case failed its no-owned-record
+  cleanup assertion before either fallback path ran. Both policies share that one exact owned-storage and publication fault witness. The content
+  stage, the three stage signatures, the injected storage EACCES and publication EIO error identities, the single queued originating failure, the
+  no-owned-record and fail-closed cleanup assertions, and the fallback On versus review-disabled Off behavior are unchanged, with no skip, platform
+  guard, retry, or CI lane change introduced.
+
+- Test-only, no product change: the two Windows path fixtures now build the host-real artifact each case names, so each exercises the behavior it names on a Windows host instead of failing
+  before it starts. In `tests/config-path.test.ts` the case `loadConfig treats a dangling primary symlink as present and never bypasses it to the fallback` keeps a real POSIX symlink off
+  Windows and, on a Windows host, a real junction to a fresh owned target that is never created under the same fixture root, because unprivileged ordinary symlink creation there reproducibly
+  fails `EPERM`. It witnesses `lstat` present with `stat` `ENOENT`, so no stand-in directory satisfies it, and still asserts the fail-closed precedence: the dangling primary is reported
+  rather than bypassed, the compatibility fallback is not loaded, and the unreadable-configuration warning and built-in defaults return. The expected path now matches the forced `darwin` resolver
+  spelling, which is unchanged off Windows. In `tests/application-command.test.ts` the case
+  `the base directory anchors Windows relative discovery without rewriting absolute spellings` keeps both relative cases and its off-Windows literal drive-spelling decoy probe unchanged, and
+  on a Windows host adds an inert exact absolute `codex.cmd` under a sibling of the run directory inside the same owned fixture root, with a same-named decoy in the run directory and on
+  `PATH`: the host-owned drive-qualified request returns that exact file, and nothing once only that file is removed, so an absolute request never consults the run directory or `PATH`, while
+  the control shows that decoy is selectable for a bare name; neither host reads nor writes a hardcoded system volume. The separate symlink-parent case
+  `anchoring keeps a '..' that belongs to a symlinked directory for the filesystem` is untouched and remains a native Windows `EPERM` failure of its own: a junction is not equivalent for
+  that symlinked-parent semantic, where the native probe showed the parent collapsed first and a decoy selected. The resolver, discovery precedence, the resolution seam, every test title,
+  and the absence of skips, added tests, removed tests, and weakened assertions are unchanged. Both files are now class **a** in the Windows CI coverage contract, each bound to its exact
+  enforced `ci.yml#windows-launcher` command: `tests/config-path.test.ts` runs whole there and `tests/application-command.test.ts` runs only the drive-qualified case named above, so the
+  native positive control stays enforced while the untouched symlink-parent case is not claimed.
+
+- Test-only, no product change: the one shared fake-executor launch used by
+  every dispatch-card case in `tests/subtask-dispatch-lifecycle.test.ts` — the
+  `run-as-binary` fixture that records the exact prompt the transport writes to
+  its stdin — is now started as host Node with that script as its argument
+  (`command: process.execPath`, execution-role `args: [executorPath]`) instead
+  of being spawned by the bare script path. On native Windows a bare `.cjs`
+  path is not a spawnable image, so that launch failed with `spawn EFTYPE`
+  before any stdin write and the cases then timed out waiting for real dispatch
+  records that were never produced; the trusted-executable transport spawns with
+  no shell, so no shell wrapper is introduced anywhere. The change is that one
+  config helper, unconditional across platforms and shell-free: the recorded
+  stdin bytes, the `pi-review-executor-jsonl-v1` protocol and every emitted
+  message, the real Git capture, controller, worktree, store, and durable
+  dispatch records, the no-I/O byte-identical-tree assertion, the pre-prompt
+  failure control's deliberately unresolvable executor selection, every existing
+  assertion, exact test title, bound, and deadline, the re-dispatch and
+  unsubscribe/cleanup paths, the forced-GC skip gating, and the POSIX shebang,
+  mode, and script contents are unchanged.
+
+- Test-only, no product change: the seven published-file mode comparisons in
+  `tests/durable-write.test.ts` now expect the mode bits the host actually
+  reports for a file the durable writers published through their restrictive
+  `0o600` request — exactly `0o600` on POSIX and `0o666` on native Windows,
+  where Node derives the `stat` mode bits of a writable regular file from its
+  read-only attribute rather than from the file's ACL. The single test-local
+  expected-result constant is chosen by platform and never recomputed from the
+  writer's own result, so it records an observed host outcome without claiming
+  anything about Windows access control and without changing what the product
+  requests: the writers still request `0o600` by default and still request no
+  mode at all for the `useDefaultFileMode` opt-in, which keeps being compared
+  against the mode a plain same-directory write produced. The requested-mode
+  parity suite, the staged-mode and mkdir probes, the no-chmod expectation, the
+  POSIX-only parent-directory case and its existing Windows skip, and every
+  content, no-temp-litter, staged-collision ownership, exclusive-create, fsync,
+  heartbeat, metadata-preservation, and old-bytes-on-failure assertion are
+  unchanged, so the same cases now run natively on Windows with no dropped,
+  skipped, or loosened check.
+
+- Test-only, no product change: the shared entry-point transmission parser
+  `extractBundleDir` in `tests/entrypoint-harness.ts` now recognizes the
+  immutable pass-evidence path in the separator form the host actually carries.
+  Production transmits that path as the `node:path` join of the bundle
+  directory, the `reviews` directory, and the zero-padded review sequence, so
+  on a native Windows host its final two segments are backslash-separated,
+  while the parser compared a hardcoded forward-slash suffix and returned the
+  raw prefix only when that POSIX spelling matched. Every fixture that reads
+  review artifacts out of the transmitted bundle therefore failed on separator
+  form alone, before it could assert anything about the evidence itself: the
+  observed native failures ran through the accumulated-window primary control,
+  the same-window and fresh-window review-window identity controls, the
+  correction cases that request a later padded sequence, and the tool-only
+  evidence cases, across the four entry-point suites that share this helper.
+  The expected suffix is now built from the host separator and the host join of
+  those same two segments, so the boundary delimiter, both complete final
+  segments, and the exact requested zero-padded sequence are still required:
+  an evidence path with no suffix, a different sequence, a misplaced or
+  truncated final segment, or the other host's separator still fails the
+  assertion rather than matching loosely, and no substring or regular-expression
+  match is introduced. The returned value stays the untouched raw prefix of the
+  transmitted line, so the bundle directory keeps the exact spelling production
+  wrote and no path is normalized here, and the assertion now names the
+  host-native suffix it expected. The transmission text, the evidence writer,
+  the entry-point suites' titles and assertions, their fixtures and teardown,
+  the POSIX behavior, and every CI lane are unchanged.
+
+- Test-only, no product change: the shared `withHarness` teardown in
+  `tests/session-host-native-mcp-lane-instances.test.ts` now delivers this
+  fixture's own simulated child exits on a native Windows host once the test
+  body has finished or unwound and the existing fake owned-backend leases have
+  settled, so the unchanged real `InstanceManager.dispose()` and this fixture's
+  own root removal that follow stop waiting on their bounded graceful shutdown
+  window for a synthetic `SpyPty` that can never exit by itself. Only handles
+  this harness's default PTY factory created (`harness.spawned`) are involved,
+  never an injected, custom, or real one, and the guard leaves the POSIX cleanup
+  path untouched. Disposal, its real owned-process cleanup, cleanup ordering,
+  error propagation, and every timeout, grace or kill window, product setting,
+  skip, and CI entry are unchanged, as are the assertions made during a test
+  body and the PTY behavior they observe — explicit stops, forced escalation,
+  simulated exits, and rows with no child at all. Existing cases keep their
+  titles and coverage. No timing claim is made here: the effect on the file's
+  runtime is measured separately.
+
+- Test-only, no product change: the nine `tests/scheduled-image-assets.test.ts`
+  cases that recorded a native Windows failure now run natively there with no
+  skipped, cancelled, or loosened check, and every one of the 45 case names and
+  its original protection is preserved. The four assertions that compared a
+  produced managed path against a hardcoded `/` directory prefix now assert
+  exact immediate-parent identity instead — the host `dirname` of the produced
+  path must equal an independently built `join(...)` of the expected store
+  directory — so the produced bytes are compared rather than normalized or
+  reinterpreted, and the exact byte, image-content, TUI, and transaction
+  assertions around them are unchanged. The mode expectations are now one set
+  of platform-chosen test-local constants that are never recomputed from the
+  product's own result: exactly `0o600` for a managed file, `0o700` for the
+  managed store and per-task directories, and `0o755` for a foreign link target
+  on POSIX, and exactly `0o666` on native Windows, where Node derives the
+  `stat` bits of a writable file or directory from its read-only attribute
+  rather than its ACL. Those Windows values are recorded as reported bits only
+  — they are not evidence about Windows access control or privacy — and nothing
+  requests a different mode, adds a mode request, or touches an ACL, so the
+  existing "loose store is tightened" and "the link target was never chmod'ed"
+  witnesses keep their exact POSIX expectations while the no-mutation checks
+  additionally compare each real target's own bits before and after the refused
+  Save. The two managed-directory rejection cases now build the link the host
+  can actually create: a real POSIX directory symlink, or a real Windows
+  directory junction, which Node's `lstat` also reports as a symbolic link, so
+  both hosts still exercise the fail-closed refusal with the original error
+  message, still assert that nothing was written into the foreign directory and
+  that the link itself survives, and still use real POSIX directory symlinks
+  everywhere else; no junction stands in for a file or `..` link. The
+  persistence-failure rollback fixture builds its JSON-escaped path from
+  segments the host accepts: the original single segment carrying both a quote
+  and a backslash on POSIX (neither character is legal inside one Windows
+  name), and legal nested segments on Windows whose joined path still carries
+  genuine backslashes that JSON must escape, and it now also asserts the real
+  escaped-versus-raw distinction in the landed bytes before the rollback keeps
+  the referenced copy and removes only the unreferenced one. The reopened
+  unobserved-temp case checks its raw-JSON textual witness against the escaped
+  encoding the writer produced rather than a literal-backslash spelling, and
+  keeps the parsed-config deep equality, the no-copy assertion, and the exact
+  actionable notice. All 45 cases of the file now run natively as one enforced
+  whole-suite step of the existing Windows shell (Node 24) job — the new
+  "Scheduled-image managed store fixtures with real Windows junctions (native)"
+  step — and the file is classified `a` in
+  `.github/windows-test-coverage.json` with its nine native cases named there,
+  so the manifest contract test pins that real Windows invocation and fails if
+  the step, its whole-suite filter, or one of those declared case titles drifts.
+
+- Hosted Pi rows respond like standalone Pi again, locally and from a paired
+  viewer, especially on Windows. Two separate delays caused the lag. Every
+  keystroke to a hosted Pi row used to travel as a roughly 350-byte
+  authenticated `prg-ni-v2` frame that an in-child stdin bridge decoded. On
+  Windows, ConPTY turns every one of those characters into console input, which
+  cost about 5 ms per key. Separately, the outer frame writer held each echo
+  for the next 16 ms redraw slot, so typing while output streamed waited behind
+  the pacing. Hosted Pi rows now get raw PTY input, exactly as hosted Claude and
+  Codex rows always have. The in-child stdio clipboard bridge, its OSC 777
+  capsules and readiness signal, and the strict framing bootstrap mode are gone.
+  Pi copies reach the host the same way provider-row copies do: native-setup Pi
+  launches always run with Pi's static `PI_CLIPBOARD_OSC52=1` capture mode, and
+  the host captures the resulting OSC 52 on the row's own terminal surface.
+  Raw OSC 52 from a child is never passed through. The host routes each
+  validated text copy to the eligible recipient of the last accepted input at
+  capture time: the owner's terminal, through the existing displayed-Main
+  guards, or that paired viewer's own sink, once the viewer's scope token is
+  re-verified. That token confirms the recipient is still eligible. It does not
+  prove who caused the copy. Paired-viewer Pi input is admitted raw after the host-side
+  `nvs1`/`nvst1` scope checks and the startup gate. Stop admission still blocks
+  owner keystrokes and terminal query replies once Stop is confirmed. The
+  owned external-editor handoff (#499) existed only because stdin carried
+  frames, so it is removed: Pi's Ctrl+G editor now inherits the row's terminal
+  just as it does in standalone Pi. Finally, a just-forwarded local key, paste,
+  or click, or input just submitted by a remote viewer, briefly lets the next
+  frame skip the remaining redraw wait. In-flight, backpressure, start, close,
+  and full-repaint safeguards are unchanged. On a Windows 11 host at 160x50,
+  hosted Pi key-to-echo latency went from about 14 ms to 7 ms at p50 when idle,
+  and from about 24 ms to 9–10 ms at p90 while output streamed (standalone Pi:
+  about 3 ms / 4–5 ms). No wire-protocol or Android change is required.
+
+- An automatic startup restoration of one exact remembered Claude conversation
+  now waits, on Linux, macOS, and Windows, when its fresh trusted inventory finds
+  that conversation still open as an interactive Claude session in the same
+  recorded workspace. The fresh trusted read is each platform's own — the POSIX
+  background-job inventory, or the Windows same-profile job read — and the wait
+  around it is shared: one notice, one cadence, one bound, one cancellation. The card keeps its own row, id, position, and title and
+  says `waiting to restore` on its status line — never `error`, never
+  `(unavailable)`, never a claim that the old process is gone — with the fixed
+  line `Claude still reports it open` as its own row directly underneath, drawn
+  collapsed or expanded and complete at both production card widths (35 columns,
+  and the 34 the scrollbar lane leaves). The host re-runs its own fresh, trusted
+  inventory read about every 5 seconds, one check at a time and never beside
+  another check for the same row, for at most about 45 seconds per affected row.
+  A check that positively reports the conversation no longer live hands the row
+  the same exact `--resume` it would have composed before; a check that instead
+  finds the exact attachable job goes through the existing live-attachment
+  admission, with every current route, ownership, and review check still
+  applied — on Windows the same protected-binding rearm and direct attach a live
+  job always gets, and a closed conversation still re-checks its exact saved slot
+  under the original seed before the resume is written. Any other answer — an unavailable, unreadable, or unverified
+  inventory, a different workspace, an ambiguity, or the conversation still open
+  at the deadline — ends the wait with the bounded unavailable row and its
+  existing manual **Retry**, and never falls back to a `--resume` the host
+  cannot prove. Each recheck re-runs that platform's whole admission — the exact
+  executable, environment, workspace, and session, and on POSIX the executable's
+  observed identity — rather than carrying a cached route or inventory selection
+  through the wait. The bound is monotonic: no check starts past it, a check still
+  running when it arrives is ended, a check that cannot be interrupted is never
+  waited out, and a late answer is never handed to the launch machinery. A delayed
+  answer is also admitted as freshly as a first one: the configured executable is
+  re-resolved on both sides of every delayed platform read, the read carries the
+  row's own cancellation, and a delayed attachment re-reads the saved route it
+  would reuse, so a row that was stopped or retargeted mid-recovery writes nothing. Only automatic startup restoration opts in:
+  a deliberate New, a manual Retry, a blocked or ambiguous restore, Codex, Pi,
+  and every healthy startup are unchanged, and the wait adds no new
+  affordance, setting, or network surface. While a row waits, the rest of the
+  restoration and the whole sidebar keep responding, and the row's eventual
+  answer updates only that row and never the active selection. Quit cancels an
+  outstanding wait at once, and a late answer after a cancel or an expiry starts
+  nothing.
+
 ## [0.1.0-dev.385]
 
 - Windows `ShellStart` jobs on the ordinary PowerShell route (unpackaged

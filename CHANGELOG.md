@@ -15,6 +15,46 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.387]
+
+- Make the two Git-loss deferral tests runnable on native Windows.
+
+  Replace the `sleep` executable these cases used for their tracked writer
+  with a real owned Node child. The tests defer a proven Git-loss adoption
+  while that child runs and retry only after confirming both its exit and
+  its close. No product behavior changed.
+
+  The existing Windows shell job runs exactly the `fallback Off` and
+  `fallback On` cases. An unconfirmed cleanup is reported in either run,
+  but only scratch-wrapped runs retain their scratch root and the
+  artifacts still present.
+
+  The fixture now hands the session the canonical spelling of its own
+  workspace. The Git-loss identity gate compares the session path with
+  `fs.realpathSync`, whose Windows result keeps the caller's spelling,
+  against the canonical root recorded when the window armed, so a
+  temporary directory named differently than it is on disk armed a
+  workspace the settlement then refused. The gate, its evidence, and its
+  refusal are unchanged.
+
+- Keep exact-LF Git landing tests independent of Windows Git defaults.
+
+  Test-only, no product change: the sixteen audited disposable Git landing
+  fixtures that assert exact landed bytes now pin `core.autocrlf=false` in
+  their own repository config. Git for Windows sets `core.autocrlf=true` in
+  system config, which a fixture's redirected `HOME` cannot isolate, so a
+  fixture could land CRLF bytes while its own byte checks expect `\n`.
+  Pinning the value locally makes each fixture state the endings it expects.
+
+  Unchanged: every assertion, expected byte, test title, and Git object; the
+  deliberate line-ending controls in `tests/landing-line-endings.test.ts`;
+  `initGitRepo` and its other callers; and all product code and CI.
+
+- Show how to format changelog fragments as readable Markdown bullets.
+
+  The contributor guide includes a copyable example with indented paragraphs
+  and sub-bullets, while keeping each fragment under one top-level bullet.
+
 ## [0.1.0-dev.386]
 
 - Test-only, no product change: the seven `loadConfig` discovery cases in

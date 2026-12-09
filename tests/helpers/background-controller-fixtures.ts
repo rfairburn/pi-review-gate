@@ -43,8 +43,18 @@ export async function initGitRepo(
   }
 }
 
-export async function initExecutorFixtureRepo(root: string): Promise<void> {
-  await initGitRepo(root);
+/** `initGitRepo` for fixtures that assert the exact bytes a landing wrote.
+ *  A repository-local `core.autocrlf=false` supersedes an ambient
+ *  `core.autocrlf=true` (Git for Windows writes it to its system config, which
+ *  a redirected `HOME` does not isolate) for this disposable repository only,
+ *  so the landing keeps the bytes the fixture wrote instead of the host's
+ *  checkout form. The seed entries default to `initGitRepo`'s, so an existing
+ *  caller's repository contents are unchanged. */
+export async function initExecutorFixtureRepo(
+  root: string,
+  entries: Record<string, string> = { "base.txt": "base\n" },
+): Promise<void> {
+  await initGitRepo(root, entries);
   // These fixtures assert the landed LF bytes, not Git's EOL conversion.
   await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: root });
 }

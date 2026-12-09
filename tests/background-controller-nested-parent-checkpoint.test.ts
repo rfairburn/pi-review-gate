@@ -29,7 +29,7 @@ import {
 } from "../src/execution/background-controller";
 import { isActiveTaskState } from "../src/execution/task-state";
 import { activeExchangeBaseline, beginAgentRun, createState, rememberUserRequest, setReviewWindowCheckpointBaseline, type ReviewGateState } from "../src/state";
-import { initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
+import { initExecutorFixtureRepo, initGitRepo, waitFor } from "./helpers/background-controller-fixtures";
 import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-helpers";
 
 // #301: raw records live in this disposable agent dir's session namespace.
@@ -50,16 +50,27 @@ function routedTask(title: string, instructions: string): BackgroundTaskDefiniti
   return { ...task(title, instructions), executorToolCatalog: { allowedToolCatalog: tools, initialActiveTools: tools } };
 }
 
-/** A synthetic repository with a nested package directory and a sibling. */
-async function nestedRepository(prefix: string): Promise<{ repo: string; nested: string }> {
+/** A synthetic repository with a nested package directory and a sibling.
+ *  `pinsCheckoutEol` opts one repository in as an exact-byte landing target:
+ *  its local `core.autocrlf=false` supersedes an ambient `core.autocrlf=true`
+ *  so a landing into it keeps the LF bytes the fixture wrote instead of the
+ *  host checkout's line endings. Only repositories a case actually lands into
+ *  and then reads back byte-for-byte pass it; the rest keep the host's
+ *  effective configuration. */
+async function nestedRepository(
+  prefix: string,
+  options: { pinsCheckoutEol?: boolean } = {},
+): Promise<{ repo: string; nested: string }> {
   const repo = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   await mkdir(join(repo, NESTED));
   await mkdir(join(repo, "other"));
-  await initGitRepo(repo, {
+  const entries = {
     "base.txt": "base\n",
     [`${NESTED}/inner.txt`]: "inner\n",
     "other/sibling.txt": "sibling\n",
-  });
+  };
+  if (options.pinsCheckoutEol) await initExecutorFixtureRepo(repo, entries);
+  else await initGitRepo(repo, entries);
   return { repo, nested: join(repo, NESTED) };
 }
 
@@ -282,7 +293,7 @@ function landingConfig(script: string, policy: "off" | "reviewed" | "unreviewed"
 for (const where of ["nested", "root"] as const) {
   for (const policy of ["off", "reviewed", "unreviewed"] as const) {
     test(`${where} Git parent checkpoint: ${policy} landing advances only eligible repository-relative paths`, async () => {
-      const { repo, nested } = await nestedRepository(`pi-review-nested-land-${where}-${policy}-`);
+      const { repo, nested } = await nestedRepository(`pi-review-nested-land-${where}-${policy}-`, { pinsCheckoutEol: true });
       const scripts = await realpath(await mkdtemp(join(tmpdir(), "pi-review-nested-land-script-")));
       const sessionCwd = where === "nested" ? nested : repo;
       // Worker-relative paths: in the root control the worker cwd is the repo
@@ -331,7 +342,8 @@ for (const where of ["nested", "root"] as const) {
 
 test("a nested session's explicit foreign-target landing never touches the parent Git checkpoint", async () => {
   const { repo, nested } = await nestedRepository("pi-review-nested-foreign-parent-");
-  const foreign = await nestedRepository("pi-review-nested-foreign-target-");
+  // The explicit foreign target is where this case lands and reads bytes back.
+  const foreign = await nestedRepository("pi-review-nested-foreign-target-", { pinsCheckoutEol: true });
   const scripts = await realpath(await mkdtemp(join(tmpdir(), "pi-review-nested-foreign-script-")));
   let controller: BackgroundExecutionController | undefined;
   const owned = [repo, foreign.repo, scripts];

@@ -38,6 +38,10 @@ async function gitInitIn(dir: string, baseName: string, baseContent: string): Pr
   await mkdir(dir, { recursive: true });
   const root = await realpath(dir);
   await git(root, "init", "-q");
+  // These fixtures assert the exact LF bytes a landing writes, so the host's
+  // ambient `core.autocrlf` must not decide the checkout form: pin it in this
+  // repository's own local config before anything is staged or landed.
+  await git(root, "config", "--local", "core.autocrlf", "false");
   await git(root, "config", "user.email", "test@example.com");
   await git(root, "config", "user.name", "Test");
   await writeFile(join(root, baseName), baseContent, "utf8");

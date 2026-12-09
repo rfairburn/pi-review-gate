@@ -282,6 +282,7 @@ import {
   nativeCallbackDiagnosticRecord,
   TerminalDiagnosticsWarning,
   terminalDiagnosticsHeaderNotice,
+  type ClaudeRestoreTrace,
   type TerminalDiagnosticEvent,
 } from "./terminal-diagnostics";
 import {
@@ -2205,6 +2206,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // Automatic Retry timers by slot; their negative request ids never name a sidebar request.
   const claudeAutoRetries = new Map<string, NodeJS.Timeout>();
   let nextClaudeAutoRetryRequestId = -1;
+  const claudeRestoreTraceRows = new Map<string, { row: number; attempt: number }>();
   const deferredCreates = new Map<number, Extract<SidebarAction, { type: "create" }>>();
   /**
    * The frozen written-frame geometry of each checked Local create (#493) whose
@@ -4569,6 +4571,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // the same managed row keeps the same launch owner.
       let waiting: { readonly notice: Promise<void>; readonly settle: () => void } | undefined;
       if (createOptions.backend === "claude" && createOptions.nativeResumeConversationId !== undefined) {
+        claudeRestoreTraceRows.set(slotId, { row: claudeRestoreTraceRows.size + 1, attempt: 0 });
+        createOptions.claudeRestoreTrace = startClaudeRestoreTrace(slotId);
         let settle: () => void = () => undefined;
         const notice = new Promise<void>((fulfill) => { settle = fulfill; });
         waiting = { notice, settle };
@@ -6973,6 +6977,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     let created: Promise<string>;
     try {
       created = owner.create({ workspace, backend: "claude", nativeCliTarget: target, nativeResumeConversationId: conversationId,
+        ...(autoDeadline === undefined ? {} : { claudeRestoreTrace: startClaudeRestoreTrace(slot.slotId) }),
         ...(slot.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: slot.claudeAttachLaunchId }) });
     } catch {
       fail("Claude could not reopen the saved conversation; the slot was kept");
@@ -7001,6 +7006,25 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     } catch {
       fail("Claude could not reopen the saved conversation; the slot was kept");
     }
+  }
+
+  // Correlate attempts for each startup row without writing roster ids or conversation ids.
+  function startClaudeRestoreTrace(slotId: string): ClaudeRestoreTrace | undefined {
+    const row = claudeRestoreTraceRows.get(slotId);
+    if (row === undefined || diagnosticsLog === undefined) return undefined;
+    const attempt = ++row.attempt;
+    const started = performance.now();
+    const trace: ClaudeRestoreTrace = (stage, code) => {
+      try {
+        diagnosticsLog?.appendDiagnostic(`claude-startup-${row.row}`, {
+          time: new Date().toISOString(), level: "trace", category: "claude-restore", messageId: code,
+          suppressedBefore: 0, originatingStack: "not-captured",
+          claudeRestore: { attempt, stage, elapsedMs: Math.round(performance.now() - started) },
+        });
+      } catch { /* diagnostic-only */ }
+    };
+    trace("launch", "started");
+    return trace;
   }
 
   /** Recheck exact-slot Retry eligibility on the restore-wait cadence until the slot deadline. */

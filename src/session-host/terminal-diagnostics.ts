@@ -56,7 +56,13 @@ export type TerminalDiagnosticLevel = "trace" | "debug" | "info" | "warn" | "err
  * `host-clipboard` is a host routing failure for a verified native copy
  * request (#466), never an xterm report.
  */
-export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery";
+export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery" | "claude-restore";
+
+export type ClaudeRestoreTrace = (stage: "launch" | "posix-config" | "posix-command" | "posix-inventory" | "windows-inventory" | "resume-proof", code: string) => void;
+
+export function emitClaudeRestoreTrace(trace: ClaudeRestoreTrace | undefined, ...event: Parameters<ClaudeRestoreTrace>): void {
+	try { trace?.(...event); } catch { /* diagnostics must not affect restore */ }
+}
 
 /** Bounded parser state copied from an xterm parse-error report. */
 export interface TerminalParserStateSnapshot {
@@ -120,6 +126,7 @@ export interface TerminalDiagnosticRecord {
 	readonly originatingStack: "not-applicable-parser-state-report" | "not-captured" | "logged-error-stack";
 	/** #822 `callback-delivery` records only: the bounded report fields. */
 	readonly callback?: NativeCallbackDiagnosticFields;
+	readonly claudeRestore?: { readonly attempt: number; readonly stage: Parameters<ClaudeRestoreTrace>[0]; readonly elapsedMs: number };
 }
 
 /** #822: the bounded fields of one callback-delivery record. */

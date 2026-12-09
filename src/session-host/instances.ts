@@ -35,7 +35,7 @@ import {
 } from "./session-backend";
 import { createTerminalGraphicsBudget, type TerminalGraphicsBudget } from "./kitty-graphics";
 import { TerminalSurface, type TerminalInputModes } from "./terminal-surface";
-import type { TerminalDiagnosticEvent } from "./terminal-diagnostics";
+import { emitClaudeRestoreTrace, type ClaudeRestoreTrace, type TerminalDiagnosticEvent } from "./terminal-diagnostics";
 import { isNativeCliCopyEncoded, type NativeClipboardEvent } from "./native-clipboard";
 import {
 	isNativeCategoryUnsupported,
@@ -1066,6 +1066,7 @@ export interface CreateInstanceOptions {
 	 * every other launch is.
 	 */
 	claudeRestoreWait?: { readonly onWaiting: () => void };
+	claudeRestoreTrace?: ClaudeRestoreTrace;
 	/**
 	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
 	 * makes this row's own launch preparation ensure its workspace exists with one
@@ -1163,6 +1164,7 @@ export interface NativeCliLaunchRequest {
 	 * every other launch, exactly as before.
 	 */
 	readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
+	readonly claudeRestoreTrace?: ClaudeRestoreTrace;
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
 	 * instruction that points at this manager's owned staged prompt file, plus the
@@ -2533,6 +2535,7 @@ interface ManagedInstance {
 	 * a canceled or expired row can never produce a spawn, whatever the race.
 	 */
 	nativeRestoreWait?: { readonly onWaiting: () => void; readonly controller: AbortController };
+	claudeRestoreTrace?: ClaudeRestoreTrace;
 	/** Spawn admission closes while an idle preflight or confirmed Stop is unresolved. */
 	stopAdmissionClosed: boolean;
 	sigtermSent: boolean;
@@ -5275,6 +5278,7 @@ export class InstanceManager {
 			...(claudeRestoreWait === undefined
 				? {}
 				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting, controller: new AbortController() } }),
+			claudeRestoreTrace: options.claudeRestoreTrace,
 			savedReservation: savedSession !== undefined
 				? { sessionId: savedSession.sessionId, file: savedSession.file }
 				: undefined,
@@ -7140,6 +7144,7 @@ export class InstanceManager {
 			windowsDispatch.acceptedConversationId = conversationId;
 		}
 		if (record.nativeConversationId === conversationId) {
+			if (firstProof) emitClaudeRestoreTrace(record.claudeRestoreTrace, "resume-proof", "proved");
 			if (firstProof && record.claudeAttachRouting?.attached !== true) this.#safeChanged(record.id);
 			return true;
 		}
@@ -12866,6 +12871,7 @@ export class InstanceManager {
 					onWaiting: record.nativeRestoreWait.onWaiting,
 					signal: record.nativeRestoreWait.controller.signal,
 				} }),
+				...(record.claudeRestoreTrace === undefined ? {} : { claudeRestoreTrace: record.claudeRestoreTrace }),
 				...(initialPrompt === undefined ? {} : { initialPrompt }),
 				...(claudeInboxCompatibility ? { claudeInboxCompatibility: true } : {}),
 				...(claudeInboxCompatibility && claudeInboxRequiresMcpLane
@@ -13171,6 +13177,7 @@ export class InstanceManager {
 			this.#abandonNativeStatusLaunch(record, statusRun);
 			this.#abandonNativeInitialPrompt(record);
 			record.claudeRestoreProblem = daemonRestoreError;
+			emitClaudeRestoreTrace(record.claudeRestoreTrace, "launch", daemonRestoreError ?? "failed");
 			record.error = publicInstanceError(preparationError);
 			record.lifecycle = "error";
 			this.#releaseRegistration(record);

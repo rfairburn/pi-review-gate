@@ -106,6 +106,7 @@ import {
   type DarwinAclProof,
 } from "./native-darwin-claude-version-probe";
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
+import { emitClaudeRestoreTrace, type ClaudeRestoreTrace } from "./terminal-diagnostics";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "./native-hook-protocol";
 import { NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV } from "./native-review-hook-protocol";
 import {
@@ -1442,6 +1443,7 @@ function asCompleted(result: unknown): CompletedRun | undefined {
  */
 export async function resolveNativeClaudeDaemonAttach(
   request: NativeClaudeDaemonAttachRequest,
+  trace?: ClaudeRestoreTrace,
 ): Promise<NativeClaudeDaemonAttachOutcome> {
   // Every request field is read exactly once, here, before any await; nothing
   // below rereads the caller's object, so later mutation changes no authority.
@@ -1472,7 +1474,9 @@ export async function resolveNativeClaudeDaemonAttach(
   const checkConfig = async (): Promise<"config-mutated" | "timeout" | "aborted" | undefined> => {
     const observed = await readConfig();
     if (typeof observed === "string") return observed;
-    return observed.value?.fingerprint === configBefore?.fingerprint ? undefined : "config-mutated";
+    if (observed.value?.fingerprint === configBefore?.fingerprint) return undefined;
+    emitClaudeRestoreTrace(trace, "posix-config", "changed-before-inventory");
+    return "config-mutated";
   };
 
   const runner = testRunner ?? runBoundedNativeClaudeCommand;
@@ -1514,6 +1518,7 @@ export async function resolveNativeClaudeDaemonAttach(
 
   // Build check: the exact image must be a stable build at or above the floor.
   const versionRun = await runOnce(CLAUDE_VERSION_ARGS);
+  emitClaudeRestoreTrace(trace, "posix-command", typeof versionRun === "string" ? `version-${versionRun}` : "version-completed");
   if (typeof versionRun === "string") return unavailable(versionRun);
   const versionMatch = CLAUDE_VERSION_STDOUT.exec(versionRun.stdout);
   const version = versionMatch?.[1];
@@ -1523,6 +1528,7 @@ export async function resolveNativeClaudeDaemonAttach(
 
   for (let attempt = 0; ; attempt++) {
     const run = await runOnce(CLAUDE_AGENTS_INVENTORY_ARGS, versionRun.image);
+    emitClaudeRestoreTrace(trace, "posix-command", typeof run === "string" ? run : "inventory-completed");
     if (typeof run === "string") return unavailable(run);
     if (run.image !== versionRun.image) return unavailable("executable-changed");
     const issuedAtMs = clock();
@@ -1530,8 +1536,10 @@ export async function resolveNativeClaudeDaemonAttach(
     if (typeof after === "string") return unavailable(runFailure({ kind: after }));
     if (after.value?.fingerprint !== configBefore.fingerprint) {
       if (attempt !== 0 || configBefore.profile === undefined || after.value?.profile !== configBefore.profile) {
+        emitClaudeRestoreTrace(trace, "posix-config", attempt !== 0 ? "changed-on-reread" : "same-profile-unproved");
         return unavailable("config-mutated");
       }
+      emitClaudeRestoreTrace(trace, "posix-config", "changed-reread-within-attempt");
       // Claude may normalize config once. Discard that stdout, even if it
       // looks usable; the same executable must produce a stable fresh read.
       configBefore = after.value;

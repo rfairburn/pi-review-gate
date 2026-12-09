@@ -32,6 +32,7 @@ import type { SessionHostFrameWriterOptions } from "../src/session-host/frame-wr
 import { createStatusBroker, type StatusBroker } from "../src/session-host/broker";
 import type { ProfilePreparer } from "../src/session-host/profiles";
 import { SidebarController } from "../src/session-host/sidebar";
+import { TerminalDiagnosticsLog } from "../src/session-host/terminal-diagnostics-log";
 import { listSavedSessions, type SavedSessionCatalog } from "../src/session-host/saved-sessions";
 import { MAX_NATIVE_DISPLAY_NAME_CHARS, sessionBackendDisplayLabel } from "../src/session-host/session-backend";
 import { isNativeDisplayName } from "../src/session-host/session-backend";
@@ -178,6 +179,7 @@ interface FakeCreateOptions {
    * prove which creates opted in (and that no other create ever does).
    */
   claudeRestoreWait?: { readonly onWaiting: () => void };
+  claudeRestoreTrace?: import("../src/session-host/terminal-diagnostics").ClaudeRestoreTrace;
   /** Captures a supplied label so tests can detect an unexpected legacy caption. */
   label?: string;
 }
@@ -3271,7 +3273,7 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
 });
 
 async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Promise<void>,
-  firstAttempt: { refused: boolean; active?: true } = { refused: true }) {
+  firstAttempt: { refused: boolean; active?: true; trace?: true } = { refused: true }) {
   const root = makeRoot(name);
   const agentDir = join(root, "agent");
   const workspace = join(root, "ws");
@@ -3280,9 +3282,11 @@ async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Pro
     nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
   const codex: RosterEntry = { slotId: "codex-slot", workspace: realpathSync(workspace), backend: "codex",
     nativeTargetId: "codex", nativeConversationId: CODEX_UUID };
-  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: codexGate === undefined ? [entry] : [entry, codex],
+  const second: RosterEntry = { ...entry, slotId: "second-slot", nativeConversationId: CODEX_UUID };
+  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: firstAttempt.trace ? [entry, second] : codexGate === undefined ? [entry] : [entry, codex],
     ...(firstAttempt.active === true ? { activeSlotId: entry.slotId } : {}) });
-  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting(),
+    ...(firstAttempt.trace ? { createTerminalDiagnosticsLog: (opts) => new TerminalDiagnosticsLog(opts) } : {}) });
   let clock = 0;
   t.mock.method(performance, "now", () => clock);
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -3295,13 +3299,31 @@ async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Pro
     t.mock.timers.tick(ms);
     for (let i = 0; i < 6; i += 1) await nextTurn();
   };
-  const close = async (): Promise<void> => {
+  const close = async (inspect?: () => void): Promise<void> => {
     t.mock.timers.reset();
     assert.equal(await quit(harness), 0);
-    rmSync(root, { recursive: true, force: true });
+    try { inspect?.(); } finally { rmSync(root, { recursive: true, force: true }); }
   };
   return { agentDir, entry, harness, manager, step, close, advance: (ms: number) => { clock += ms; } };
 }
+
+test("Claude startup trace retains separate anonymous rows and correlates retries after shutdown", async (t) => {
+  const host = await claudeAutoRetryHost(t, "claude-restore-trace", undefined, { refused: true, trace: true });
+  try {
+    host.manager.createOptions[0]!.claudeRestoreTrace?.("posix-inventory", "config-mutated");
+    await host.step(5_000);
+  } finally {
+    await host.close(() => {
+      const raw = readFileSync(TerminalDiagnosticsLog.pathFor(host.agentDir), "utf8");
+      const events = raw.trim().split("\n").map((line) => JSON.parse(line)).filter((row) => row.category === "claude-restore");
+      assert.deepEqual(events.map((row) => [row.instance, row.claudeRestore.attempt, row.messageId]), [
+        ["claude-startup-1", 1, "started"], ["claude-startup-2", 1, "started"],
+        ["claude-startup-1", 1, "config-mutated"], ["claude-startup-1", 2, "started"],
+      ]);
+      for (const value of [CLAUDE_UUID, CODEX_UUID, "auto-slot", "second-slot", host.agentDir]) assert.ok(!raw.includes(value));
+    });
+  }
+});
 
 test("a startup Claude restore refused before spawn is retried automatically in its exact slot, and never after proof", async (t) => {
   const host = await claudeAutoRetryHost(t, "claude-auto-retry", undefined, { refused: true, active: true });

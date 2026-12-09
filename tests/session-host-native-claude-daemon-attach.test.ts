@@ -507,19 +507,24 @@ test("the read runs only against an initialized configuration and refuses one it
 });
 
 test("#953 a one-time config write discards the first inventory and uses only a stable fresh answer", async () => {
-  for (const [first, fresh, expected] of [
-    [inventory(liveJob()), "[]", "no-matching-live-job"],
-    ["[]", inventory(liveJob()), "exact-live-job"],
+  for (const [first, fresh, expected, useHome] of [
+    [inventory(liveJob()), "[]", "no-matching-live-job", false],
+    ["[]", inventory(liveJob()), "exact-live-job", true],
   ] as const) {
     const dir = await freshConfig(`once-${expected}`);
+    const profile = useHome ? join(dir, ".claude") : dir;
+    if (useHome) await mkdir(profile);
     const runs: RecordedRun[] = [];
     const answer = await resolveNativeClaudeDaemonAttach(request({
-      env: { CLAUDE_CONFIG_DIR: dir },
+      env: useHome ? { HOME: dir } : { CLAUDE_CONFIG_DIR: dir },
       runner: async (file, args, options) => {
         runs.push({ file, args, options });
         if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
         if (runs.length === 2) {
-          await appendFile(join(dir, ".claude.json"), " ");
+          const next = join(dir, "new-config");
+          await writeFile(next, "{ }\n");
+          await rename(next, join(dir, ".claude.json"));
+          await mkdir(join(profile, "backups"));
           return completed(first);
         }
         return completed(fresh);
@@ -530,6 +535,30 @@ test("#953 a one-time config write discards the first inventory and uses only a 
     assert.equal(new Set(runs.map((r) => r.options.deadline)).size, 1);
     assert.equal(runs[2]!.options.expectedImage, runs[1]!.options.expectedImage);
     assert.equal(buildNativeClaudeAttachInvocation(answer).status, expected === "exact-live-job" ? "ready" : "refused");
+  }
+});
+
+test("a replaced Claude profile refuses before issuing a fresh inventory read", async () => {
+  for (const key of ["CLAUDE_CONFIG_DIR", "HOME", ".claude"] as const) {
+    const home = await freshConfig(`profile-${key}`);
+    const profile = key === ".claude" ? join(home, key) : home;
+    if (key === ".claude") await mkdir(profile);
+    const other = await freshConfig(`replacement-${key}`);
+    const runs: RecordedRun[] = [];
+    const answer = await resolveNativeClaudeDaemonAttach(request({
+      env: key === "CLAUDE_CONFIG_DIR" ? { CLAUDE_CONFIG_DIR: home } : { HOME: home },
+      runner: async (file, args, options) => {
+        runs.push({ file, args, options });
+        if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
+        if (runs.length === 2) {
+          await rename(profile, `${profile}-original`);
+          await rename(other, profile);
+        }
+        return completed("[]");
+      },
+    }));
+    assert.deepEqual(answer, { outcome: "unavailable", reason: "config-mutated" }, key);
+    assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS], key);
   }
 });
 
@@ -606,10 +635,10 @@ test("configuration observations are bounded by the deadline and the signal and 
     runner: syntheticRunner(completed(inventory(liveJob()))),
   })), { outcome: "unavailable", reason: "aborted" });
 
-  // A second changed fingerprint is config-mutated; a stable read admits the job.
+  // A change without same-profile evidence is refused; a stable read admits the job.
   calls = 0;
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    configObserver: async () => (++calls <= 2 ? value : calls <= 4 ? "other" : "changed-again"),
+    configObserver: async () => (++calls <= 2 ? value : "other"),
     runner: syntheticRunner(completed(inventory(liveJob()))),
   })), { outcome: "unavailable", reason: "config-mutated" });
   assert.equal((await resolveNativeClaudeDaemonAttach(request({

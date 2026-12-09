@@ -58,7 +58,8 @@
  *   nothing. The read therefore runs only when the selected `.claude.json`
  *   exists, and any change to it or to its configuration directory across the
  *   read discards its answer. A completed read that left an observable
- *   initialized config may be repeated once inside the original deadline.
+ *   initialized config in the same profile may be repeated once inside the
+ *   original deadline.
  * - The build must be a well-formed STABLE version at or above the verified
  *   capability floor ({@linkcode CLAUDE_DAEMON_ATTACH_MIN_CLI_VERSION}), proven
  *   by a bounded `--version` run of the same image (same fingerprint as the
@@ -1285,22 +1286,39 @@ async function withinDeadline<T>(
   }
 }
 
+interface ConfigObservation {
+  readonly fingerprint: string;
+  readonly profile: string | undefined;
+}
+
+function directoryIdentity(state: NativeClaudeObjectState): string | undefined {
+  return (state.mode & S_IFMT) === S_IFDIR ? `${state.dev}:${state.ino}` : undefined;
+}
+
 /** `undefined` when the config file is absent, not a non-empty regular file, or unobservable. */
-async function observeConfig(watch: ConfigWatch): Promise<string | undefined> {
+async function observeConfig(watch: ConfigWatch): Promise<ConfigObservation | undefined> {
   try {
+    const parent = posix.dirname(watch.file);
+    const parentState = stateOf(await lstat(parent, { bigint: true }));
+    let profile = directoryIdentity(parentState);
     const file = stateOf(await lstat(watch.file, { bigint: true }));
     if ((file.mode & S_IFMT) !== S_IFREG || file.size === 0n) return undefined;
     const parts = [`${fingerprint(file)}:${file.mode}`];
     for (const path of watch.others) {
       try {
-        const state = stateOf(await lstat(path, { bigint: true }));
+        const state = path === parent ? parentState : stateOf(await lstat(path, { bigint: true }));
+        // With HOME, .claude is a second profile directory; backups are not.
+        if (path === watch.others[0] && path !== parent) {
+          const identity = directoryIdentity(state);
+          profile = profile === undefined || identity === undefined ? undefined : `${profile}/${identity}`;
+        }
         parts.push(`${fingerprint(state)}:${state.mode}`);
       } catch (error) {
         if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return undefined;
         parts.push("absent");
       }
     }
-    return parts.join("|");
+    return { fingerprint: [profile, ...parts].join("|"), profile };
   } catch {
     return undefined;
   }
@@ -1437,10 +1455,13 @@ export async function resolveNativeClaudeDaemonAttach(
 
   // One deadline covers every configuration observation and command.
   const deadline = performance.now() + timeoutMs;
-  const observe = admitted.configObserver ?? observeConfig;
   // A configuration observation that fails is "unobservable", never an exception.
   const readConfig = () => withinDeadline(async () => {
-    try { return await observe(watch); } catch { return undefined; }
+    try {
+      if (admitted.configObserver === undefined) return await observeConfig(watch);
+      const fingerprint = await admitted.configObserver(watch);
+      return fingerprint === undefined ? undefined : { fingerprint, profile: undefined };
+    } catch { return undefined; }
   }, deadline, signal);
 
   // Proven context: an initialized configuration, observed before any spawn.
@@ -1451,7 +1472,7 @@ export async function resolveNativeClaudeDaemonAttach(
   const checkConfig = async (): Promise<"config-mutated" | "timeout" | "aborted" | undefined> => {
     const observed = await readConfig();
     if (typeof observed === "string") return observed;
-    return observed.value === configBefore ? undefined : "config-mutated";
+    return observed.value?.fingerprint === configBefore?.fingerprint ? undefined : "config-mutated";
   };
 
   const runner = testRunner ?? runBoundedNativeClaudeCommand;
@@ -1507,8 +1528,10 @@ export async function resolveNativeClaudeDaemonAttach(
     const issuedAtMs = clock();
     const after = await readConfig();
     if (typeof after === "string") return unavailable(runFailure({ kind: after }));
-    if (after.value !== configBefore) {
-      if (attempt !== 0 || after.value === undefined) return unavailable("config-mutated");
+    if (after.value?.fingerprint !== configBefore.fingerprint) {
+      if (attempt !== 0 || configBefore.profile === undefined || after.value?.profile !== configBefore.profile) {
+        return unavailable("config-mutated");
+      }
       // Claude may normalize config once. Discard that stdout, even if it
       // looks usable; the same executable must produce a stable fresh read.
       configBefore = after.value;

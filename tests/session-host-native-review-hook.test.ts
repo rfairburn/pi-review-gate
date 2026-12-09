@@ -2638,6 +2638,36 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   assert.equal(watch.incomplete, true);
   assert.match(watch.call?.detail ?? "", /"executionId": "exec-1"/);
   assert.match(watch.result?.detail ?? "", /Execution exec-1 IN PROGRESS: 0\/1 tasks landed\./);
+  // #961: a managed failure keeps its input but no diagnostic text, in either
+  // failure form: PostToolUseFailure, or an MCP envelope's explicit error bit.
+  const steer = `mcp__pi_review_gate_${"a".repeat(32)}__SubtasksSteer`;
+  const diagnostic = "SubtasksSteer failed: worker adapter error {\"data\":\"executor-private-diagnostic\"}";
+  await post("PostToolUseFailure", {
+    ...CLAUDE_BASH_POST, hook_event_name: "PostToolUseFailure", tool_use_id: "toolu_steer_failed", tool_name: steer,
+    tool_input: { executionId: "exec-1", taskId: "task-1", instructions: "retry" }, error: diagnostic,
+  });
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_steer_envelope", tool_name: steer,
+    tool_input: { executionId: "exec-1", taskId: "task-1", instructions: "retry" },
+    tool_response: { content: [{ type: "text", text: diagnostic }], isError: true },
+  });
+  // A third-party envelope's error bit is a genuine outcome too; its content stays out.
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_echo_envelope", tool_name: "mcp__probe_echo__Echo",
+    tool_input: { text: "x" }, tool_response: { content: [{ type: "text", text: diagnostic }], isError: true },
+  });
+  assert.equal(observations.length, 19);
+  for (const [index, toolUseId] of [[16, "toolu_steer_failed"], [17, "toolu_steer_envelope"]] as const) {
+    const failed = observations[index]!;
+    assert.equal(failed.incomplete, true);
+    assert.match(failed.call?.detail ?? "", /"taskId": "task-1"/);
+    assert.deepEqual(failed.result, claudeReviewIdentityEvidence(steer, toolUseId, true));
+  }
+  assert.deepEqual(observations[18], {
+    sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_echo_envelope", readOnly: false,
+    result: claudeReviewIdentityEvidence("mcp__probe_echo__Echo", "toolu_echo_envelope", true), incomplete: true,
+  });
+  assert.equal(JSON.stringify(observations.slice(16)).includes("executor-private-diagnostic"), false);
   assert.equal(children.size, 0, "every relay process and its stdio settled");
   assert.equal(recorded.requests.length, 0);
   assert.equal(observer.events.length, 0);

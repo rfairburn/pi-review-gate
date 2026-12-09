@@ -337,7 +337,10 @@ export class NativeReviewObservations {
   /**
    * Drop one identity-only edge to admit captured payload, oldest first: one an
    * earlier exchange already retained in the window's live evidence, then one
-   * staged in this unsealed interval. Completed bundle files are immutable;
+   * in this exchange's sealed intake still waiting to be bound (for example
+   * after a cancelled Stop; binding promotes and clears it synchronously, so a
+   * started invocation never changes), then one staged in this unsealed
+   * interval. Completed bundle files are immutable;
    * only the in-memory copies (the window's events and each completed
    * exchange's own list) lose the name, so a later pass cannot restore it.
    */
@@ -356,10 +359,17 @@ export class NativeReviewObservations {
       }
       window.evidence.toolObservationsTruncated = true;
     } else {
-      const staged = interval.staged.findIndex(isUncapturedToolEvidence);
-      if (staged === -1) return false;
-      interval.staged.splice(staged, 1);
-      interval.incomplete = true;
+      const pending = this.intakeFor(window, exchange);
+      const sealed = pending?.staged.findIndex(isUncapturedToolEvidence) ?? -1;
+      if (pending !== undefined && sealed !== -1) {
+        pending.staged.splice(sealed, 1);
+        pending.incomplete = true;
+      } else {
+        const staged = interval.staged.findIndex(isUncapturedToolEvidence);
+        if (staged === -1) return false;
+        interval.staged.splice(staged, 1);
+        interval.incomplete = true;
+      }
     }
     recordToolEventObservability(window.evidence, "Native review", { mode: "structured",
       description: "Some uncaptured tool call identities were omitted to retain captured tool payloads within the event limit." });
@@ -492,7 +502,7 @@ export class NativeReviewObservations {
     interval.tools.set(observation.toolId, tool);
     if (observation.incomplete || observation.readOnly) tool.disqualified = true;
     if (observation.incomplete || (observation.call === undefined && observation.result === undefined)) interval.incomplete = true;
-    const pendingCount = this.intakeFor(window, interval.exchange)?.staged.length ?? 0;
+    const pending = this.intakeFor(window, interval.exchange);
     const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): void => {
       if (fragment === undefined || (tool.phases & bit)) return;
       const copy = copyFragment(fragment, phase);
@@ -507,7 +517,9 @@ export class NativeReviewObservations {
         return;
       }
       // #961: an identity-only edge never displaces captured payload. It gets
-      // no room of its own, and a payload edge first evicts one staged here.
+      // no room of its own, and a payload edge first evicts an older identity.
+      // Re-read the sealed intake's size per edge: an eviction can shrink it.
+      const pendingCount = pending?.staged.length ?? 0;
       if (window.evidence.events.length + pendingCount + interval.staged.length >= MAX_OBSERVED_TOOL_EVENTS
         && (isUncapturedToolEvidence(copy) || (!this.evictUncapturedEdge(interval) && !this.makePayloadRoom(interval)))) {
         interval.overflow = true;

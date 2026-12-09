@@ -1982,6 +1982,43 @@ test("#772: a cancelled Stop before its slot preserves sealed evidence across a 
   }
 });
 
+test("#961: after a cancelled Stop, a fresh prompt's payload evicts identities from the sealed intake, not its pairs", async () => {
+  const harness = await createHarness();
+  const session = "session-sealed-identity-budget";
+  const send = (event: NativeReviewRequest, promptId: string, signal = newAbortSignal().signal) =>
+    harness.coordinator.onReviewRequest({ ...event, promptId }, signal);
+  const named = (toolId: string): NativeReviewToolObservation => ({
+    sessionId: session, turnId: "original", toolId, readOnly: false, incomplete: true,
+    result: claudeReviewIdentityEvidence("ToolSearch", toolId, false),
+  });
+  try {
+    await send(ups(session), "original");
+    harness.coordinator.noteToolObservation(observation(session, "original", "tool", "original sealed"));
+    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS - 2; index += 1) harness.coordinator.noteToolObservation(named(`toolu_n${index}`));
+    await writeFile(join(harness.workspace, "index.ts"), "still pending\n");
+    harness.coordinator.noteToolActivity(session, { toolName: "Write", readOnly: false });
+    const cancel = newAbortSignal();
+    const stopping = send(stop(session), "original", cancel.signal);
+    cancel.abort(); // The matching cut sealed the full ledger, but its chained handler did not run.
+    const arming = send(ups(session, "follow-up in the same window"), "fresh");
+    assert.deepEqual(await stopping, { action: "allow" });
+    assert.deepEqual(await arming, { action: "allow" });
+
+    harness.coordinator.noteToolObservation(observation(session, "fresh", "tool", "fresh prompt"));
+    const { evidence } = await observationBundle(await send(stop(session), "fresh"));
+    assert.equal(evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
+    const summaries = evidence.events.map((event) => event.summary);
+    for (const summary of ["original sealed call", "original sealed result", "fresh prompt call", "fresh prompt result"]) {
+      assert.ok(summaries.includes(summary), `${summary} is retained`);
+    }
+    assert.deepEqual(evidence.events.filter((event) => ["toolu_n0", "toolu_n1", "toolu_n2"].includes(event.observationId ?? ""))
+      .map((event) => event.observationId), ["toolu_n2"], "the two oldest sealed identities yield");
+    assert.match(evidence.toolObservabilityNotes.join("\n"), /uncaptured tool call identities were omitted to retain captured tool payloads/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 for (const interruptedBy of ["writer deferral", "checkpoint cancellation"] as const) {
   test(`#772: a ${interruptedBy} cannot make a fresh prompt eligible through retained fallback events`, async () => {
     let holdComparison = false;

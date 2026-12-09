@@ -132,14 +132,14 @@ test("#961: a managed result keeps only its template outcome line; later lines a
     "    deep read entry-1 · chunk 0: worker-private-deep-read",
   ].join("\n");
   const flag = tracked();
-  const result = projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text }], undefined, false, flag.lost);
+  const result = projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text }], false, flag.lost);
   assert.deepEqual(result, {
     outcome: "Conflict gate cleared for 2 path(s); each landed task's group aggregate is included below. token=[REDACTED]",
   });
   assert.equal(flag.value, true, "omitted lines always mark the summary incomplete");
 
   const only = tracked();
-  assert.deepEqual(projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text: "No workspace conflict gate is active." }], undefined, false, only.lost),
+  assert.deepEqual(projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text: "No workspace conflict gate is active." }], false, only.lost),
     { outcome: "No workspace conflict gate is active." });
   assert.equal(only.value, false, "a one-line result is whole");
 });
@@ -160,20 +160,20 @@ test("#961: a multiline task title cannot forge group, gate, or task status into
     "Group aggregate for exec-aa11 / task-bb22:", ...aggregate].join("\n");
   assert.match(text, /^Execution exec-zz99 COMPLETE: 9\/9 tasks landed\.$/mu, "the producer really emits the forged line unindented");
   const flag = tracked();
-  const result = projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text }], undefined, false, flag.lost);
+  const result = projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text }], false, flag.lost);
   assert.deepEqual(result, { outcome: text.split("\n")[0] });
   assert.equal(flag.value, true);
   assert.doesNotMatch(JSON.stringify(result), /exec-zz99|forged|task-ff00|task-cc33/);
   const failed = tracked();
-  assert.equal(projectClaudeManagedToolResult("SubtasksForceMerge", undefined, `SubtasksForceMerge failed: blocked\n${aggregate.join("\n")}`, true, failed.lost),
-    "SubtasksForceMerge failed: blocked");
+  assert.equal(projectClaudeManagedToolResult("SubtasksForceMerge", [{ type: "text", text: `SubtasksForceMerge failed: blocked\n${aggregate.join("\n")}` }], true, failed.lost),
+    undefined, "a failure keeps no text, not even its first line");
   assert.equal(failed.value, true);
 });
 
 test("#961: managed clipping, typed SessionHosts results, and non-text results stay bounded", () => {
   const clipped = tracked();
   const long = projectClaudeManagedToolResult("SubtasksWatch", [{ type: "text", text: `password=${"s".repeat(40)} ${"w".repeat(600)}` }],
-    undefined, false, clipped.lost) as { outcome: string };
+    false, clipped.lost) as { outcome: string };
   assert.equal(clipped.value, true);
   assert.match(long.outcome, /^password=\[REDACTED\] w+ \[\.\.\. clipped \.\.\.\]$/, "redacted before it is clipped");
 
@@ -181,24 +181,24 @@ test("#961: managed clipping, typed SessionHosts results, and non-text results s
   const snapshot = sessionHostsResult({ ownKinds: ["pi", "claude"], hosts: [{ id: "host-1", label: "private-host-label", kinds: ["pi"] }] });
   const expected = { ownKinds: ["pi", "claude"], hosts: [{ id: "host-1", kinds: ["pi"] }] };
   const envelope = tracked();
-  assert.deepEqual(projectClaudeManagedToolResult("SessionHosts", snapshot, undefined, false, envelope.lost), expected);
+  assert.deepEqual(projectClaudeManagedToolResult("SessionHosts", snapshot, false, envelope.lost), expected);
   assert.equal(envelope.value, true, "the dropped saved label is disclosed as an omission");
   // Claude 2.1.340 delivers that structuredContent as one JSON document instead.
   const delivered = tracked();
-  assert.deepEqual(projectClaudeManagedToolResult("SessionHosts", JSON.stringify(snapshot.structuredContent), undefined, false, delivered.lost), expected);
+  assert.deepEqual(projectClaudeManagedToolResult("SessionHosts", JSON.stringify(snapshot.structuredContent), false, delivered.lost), expected);
   assert.equal(delivered.value, true);
   // The prose text form embeds saved labels; it is never summarized, only named.
   const prose = tracked();
   const text = (snapshot.content as Array<{ text: string }>)[0]!.text;
   assert.match(text, /private-host-label/);
-  assert.equal(projectClaudeManagedToolResult("SessionHosts", [{ type: "text", text }], undefined, false, prose.lost), undefined);
-  assert.equal(projectClaudeManagedToolResult("SessionHosts", text, undefined, false, prose.lost), undefined);
-  assert.equal(projectClaudeManagedToolResult("SessionHosts", { content: snapshot.content }, undefined, false, prose.lost), undefined);
+  assert.equal(projectClaudeManagedToolResult("SessionHosts", [{ type: "text", text }], false, prose.lost), undefined);
+  assert.equal(projectClaudeManagedToolResult("SessionHosts", text, false, prose.lost), undefined);
+  assert.equal(projectClaudeManagedToolResult("SessionHosts", { content: snapshot.content }, false, prose.lost), undefined);
   assert.equal(prose.value, true);
 
   for (const response of [[{ type: "image", data: "AAAA" }], [], { content: "x" }, 7, undefined]) {
     const flag = tracked();
-    assert.equal(projectClaudeManagedToolResult("SubtasksInspect", response, undefined, false, flag.lost), undefined);
+    assert.equal(projectClaudeManagedToolResult("SubtasksInspect", response, false, flag.lost), undefined);
     assert.equal(flag.value, true);
   }
 });

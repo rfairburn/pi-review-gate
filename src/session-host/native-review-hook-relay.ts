@@ -754,7 +754,11 @@ function projectClaudeToolObservation(
   if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
     || !isClaudeReviewToolIdentity(toolId, 200) || !isClaudeReviewToolName(toolName)) return undefined;
   const readOnly = isClaudeReadOnlyTool(toolName);
-  const isError = event === "PostToolUseFailure";
+  const response = value.tool_response;
+  // #961: an MCP result envelope can report failure on PostToolUse through its
+  // explicit error bit; reading that flag retains none of its content.
+  const isError = event === "PostToolUseFailure" || (toolName.startsWith("mcp__")
+    && isRecord(response) && !Array.isArray(response) && Array.isArray(response.content) && response.isError === true);
   // #961: every root call is named by its exact tool name, call id, and genuine
   // observed outcome (the event it arrived on): a missing result is the fixed
   // identity-only result. A start is never synthesized: an uncaptured input
@@ -776,7 +780,7 @@ function projectClaudeToolObservation(
   if (managed !== undefined) {
     // Review Gate's own MCP tools: exact schema projections, never a recursive copy.
     const managedInput = projectClaudeManagedToolInput(managed.tool, value.tool_input, lost);
-    const managedResult = projectClaudeManagedToolResult(managed.tool, value.tool_response, value.error, isError, lost);
+    const managedResult = projectClaudeManagedToolResult(managed.tool, response, isError, lost);
     const call = managedInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput: managedInput });
     const end = managedResult === undefined ? undefined
       : projectObservedToolEvidence({ ...common, stage: "end", result: managedResult, isError });
@@ -791,7 +795,6 @@ function projectClaudeToolObservation(
 
   const toolInput = selectFields(fields.input, value.tool_input, lost);
   if (toolName === "Bash" && typeof toolInput?.command !== "string") lost();
-  const response = value.tool_response;
   let result: unknown;
   if (toolName === "Bash") result = selectBashResult(response, value.error, isError, lost);
   else if (isError) result = fieldText(value.error, lost);
@@ -879,10 +882,12 @@ async function runClaudeToolObservation(
     const observation = projectClaudeToolObservation(parsed, event);
     if (!observation) return dropped;
     const { call, result, ...identity } = observation;
-    // #961: the projection always names a result edge, so the tool name is known.
+    // #961: the projection always names a result edge, so the tool name and
+    // its genuine outcome (including an MCP envelope's error bit) are known; a
+    // fallback never turns a failure into a success.
     const toolName = (call ?? result)?.toolName;
     const identityResult = toolName === undefined ? undefined
-      : claudeReviewIdentityEvidence(toolName, identity.toolId, event === "PostToolUseFailure");
+      : claudeReviewIdentityEvidence(toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError === true);
     const line = encodeNativeReviewToolObservation(bootstrap, observation)
       // If combined evidence is over the wire bound or contains an unsafe
       // field, keep a usable edge if possible, name the outcome by identity,

@@ -13,9 +13,11 @@
  * - input: the canonical parameter fields only (execution/task handles, mode
  *   flags, the caller's own instructions and task definitions), each under the
  *   relay's existing text and list caps;
- * - result: the first (outcome) line only, which every managed producer writes
- *   from a fixed template with handles, counts, and controller diagnostics.
- *   Later lines are never kept: task titles are caller text inserted verbatim
+ * - successful result: the first (outcome) line only, which every managed
+ *   producer writes from a fixed template with handles and counts. A failed
+ *   result keeps no text at all: its first line can propagate executor,
+ *   worker-adapter, or transport diagnostics, which redaction cannot prove
+ *   safe, so a failure is its identity and failure outcome only. Later lines are never kept: task titles are caller text inserted verbatim
  *   and may span lines, so the text cannot prove that a later "task", group, or
  *   conflict-gate line is producer status rather than title or detail. Worker
  *   claims, activity, evidence previews and deep reads, aggregate bodies, and
@@ -212,22 +214,20 @@ function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | 
 }
 
 /**
- * The bounded result of one managed call: `{ outcome }` for a success, the
- * outcome line as plain text for a failure (the relay's failure shape), and
- * SessionHosts' typed snapshot. `undefined` means no usable result was
- * observed, which the caller reports as an uncaptured result with the genuine
- * outcome.
+ * The bounded result of one successful managed call: `{ outcome }`, or
+ * SessionHosts' typed snapshot. A failure (either form) and any unrecognized
+ * shape return `undefined`, which the caller reports as an uncaptured result
+ * with the genuine outcome; failure diagnostics are never retained.
  */
 export function projectClaudeManagedToolResult(
   tool: string,
   response: unknown,
-  error: unknown,
   isError: boolean,
   lost: Lost,
-): Record<string, unknown> | string | undefined {
-  if (!isError && tool === "SessionHosts") return hostsSummary(response, lost);
-  const source = isError ? (typeof error === "string" ? error : undefined) : responseText(response);
+): Record<string, unknown> | undefined {
+  if (isError) { lost(); return undefined; }
+  if (tool === "SessionHosts") return hostsSummary(response, lost);
+  const source = responseText(response);
   if (source === undefined || source.length === 0) { lost(); return undefined; }
-  const outcome = outcomeLine(source, lost);
-  return isError ? outcome : { outcome };
+  return { outcome: outcomeLine(source, lost) };
 }

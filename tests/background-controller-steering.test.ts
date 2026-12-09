@@ -10,6 +10,7 @@ import { normalizeConfig } from "../src/config";
 import { createState } from "../src/state";
 import type { ExecutorLiveControl } from "../src/execution/types";
 import {
+  initExecutorFixtureRepo,
   initGitRepo,
   waitFor,
 } from "./helpers/background-controller-fixtures";
@@ -19,7 +20,7 @@ test("steering unsupported by a live turn is applied after it settles even when 
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-deferred-steer-"));
   let controller: BackgroundExecutionController | undefined;
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "deferred-steer.cjs");
     await writeFile(executor, [
       "const fs=require('node:fs');",
@@ -160,7 +161,7 @@ test("interrupt steering flows through the canonical command record to acknowled
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-steer-interrupt-flow-"));
   let controller: BackgroundExecutionController | undefined;
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "slow-executor.cjs");
     await writeFile(executor, [
       "const fs=require('node:fs');",
@@ -236,7 +237,7 @@ test("interrupt steering without a live control stays durably queued and applies
   const root = await mkdtemp(join(tmpdir(), "pi-review-background-steer-interrupt-queued-"));
   let controller: BackgroundExecutionController | undefined;
   try {
-    await initGitRepo(root);
+    await initExecutorFixtureRepo(root);
     const executor = join(root, "deferred-steer.cjs");
     await writeFile(executor, [
       "const fs=require('node:fs');",

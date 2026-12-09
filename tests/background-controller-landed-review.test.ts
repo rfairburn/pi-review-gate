@@ -40,7 +40,7 @@ import { inspectOperation } from "../src/execution/operation-actions";
 import { ParentCheckpointLedger } from "../src/execution/parent-checkpoint-ledger";
 import { readOperationRecord, writeOperationRecord } from "../src/execution/operation-record";
 import { activeExchangeBaseline, beginAgentRun, createState, ownedReviewCheckpointDescriptors, rememberUserRequest, setReviewWindowBaseline, setReviewWindowCheckpointBaseline, snapshotOfReviewBaseline, type ReviewBaseline, type ReviewGateState, type ReviewWindow, type UnifiedReviewBaseline } from "../src/state";
-import { initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
+import { initExecutorFixtureRepo, initGitRepo, waitFor, waitForAsync } from "./helpers/background-controller-fixtures";
 import { disposableAgentDir, testCheckpointScope } from "./checkpoint-scope-helpers";
 
 // #301: raw records live in this disposable agent dir's session namespace.
@@ -1168,7 +1168,9 @@ for (const strategy of ["git", "raw"] as const) {
     const root = await mkdtemp(join(tmpdir(), `pi-review-checkpoint-overlap-${strategy}-`));
     let controller: BackgroundExecutionController | undefined;
     try {
-      if (strategy === "git") await initGitRepo(root, { "shared.txt": "first\nsecond\n" });
+      // The landed shared.txt is asserted byte for byte, so this repository
+      // pins its own checkout line endings.
+      if (strategy === "git") await initExecutorFixtureRepo(root, { "shared.txt": "first\nsecond\n" });
       else await writeFile(join(root, "shared.txt"), "first\nsecond\n");
       const script = await writeLandingExecutorScript(root, [
         { sentinel: "LANDED_OVERLAP", file: "applied.txt", worktreeShared: "parent first\nworker second\n" },
@@ -1380,7 +1382,9 @@ test("a raw parent review-evidence advance failure stays a warning: the landing,
 
 test("a Git parent review-evidence advance failure is the same warning and never promotes or releases a parent checkpoint owner", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-review-advance-fail-git-"));
-  await initGitRepo(root);
+  // The landed file is asserted byte for byte, so this repository pins its own
+  // checkout line endings.
+  await initExecutorFixtureRepo(root);
   const script = await writeLandingExecutorScript(root, [{ sentinel: "ADVANCE_FAIL_GIT", file: "landed.txt" }]);
   const config = executionConfig(script);
   const state = Object.assign(createState(), { checkpointScope });

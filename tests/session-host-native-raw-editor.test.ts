@@ -88,12 +88,9 @@ import { findInstalledAgentDirs } from "./menu-tui-fakes";
  * the manager's own stop ladder, waits for each owned handle's exit event, then settles
  * the editor processes by inventorying the OS process table for the exact nonce the
  * fixture wrote into the editor command — independent of whether the editor ever
- * published a record, and independent of how far the test body got. Ownership is
- * rechecked against the live command line immediately before each signal, so a recycled
- * pid is never signaled on the strength of an earlier inventory, and a live pid the
- * record claims but the nonce does not is reported and left alone. The root is removed
- * only once every process the fixture can name is gone; otherwise it is retained and
- * named.
+ * published a record, and independent of how far the test body got. It waits for
+ * the editors' own bounded exit and never signals a numeric PID. If settlement
+ * cannot be confirmed, it reports the remaining process and retains the root.
  */
 
 const nodeRequire = createRequire(__filename);
@@ -625,24 +622,26 @@ async function settleEditorProcesses(
       return undefined;
     }
   };
-  let pids = inventory();
-  if (pids === undefined) return;
-  const reported = ownedProcessesOf(editor.record)?.pid;
-  if (reported !== undefined && alive(reported) && !pids.has(reported)) {
-    unsettled.push(`live pid ${reported} is not verifiably this fixture's editor; it was not signaled`);
-  }
-  if (pids.size === 0) return;
-  const deadline = Date.now() + waitMs;
+  // Every observation is fresh: an exiting editor can drop out of the process table
+  // while its pid still answers a liveness probe, so no single snapshot is final.
+  const deadline = performance.now() + waitMs;
   for (;;) {
+    const pids = inventory();
+    if (pids === undefined) return;
+    const reported = ownedProcessesOf(editor.record)?.pid;
+    const unverified = reported !== undefined && !pids.has(reported) && alive(reported)
+      ? reported : undefined;
+    if (pids.size === 0 && unverified === undefined) return;
+    if (performance.now() >= deadline) {
+      if (unverified !== undefined) {
+        unsettled.push(`live pid ${unverified} is not verifiably this fixture's editor; it was not signaled`);
+      }
+      for (const pid of pids) {
+        unsettled.push(`fixture editor process ${pid} did not exit within ${waitMs}ms; it was not signaled`);
+      }
+      return;
+    }
     await delay(100);
-    const live = inventory();
-    if (live === undefined) return;
-    pids = live;
-    if (pids.size === 0) return;
-    if (Date.now() >= deadline) break;
-  }
-  for (const pid of pids) {
-    unsettled.push(`fixture editor process ${pid} did not exit within ${waitMs}ms; it was not signaled`);
   }
 }
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1170,11 +1169,11 @@ test("the fixture's teardown waits for its own editor to exit, never signals by 
     await disposeFixture(t, fixture, receipt);
   });
   /** One real process that outlives its caller, publishing the editor's own record. */
-  const start = (argv: readonly string[], exitAfterMs?: number): number => {
+  const start = (argv: readonly string[], exitAfterMs = 60_000): { child: ChildProcess; pid: number } => {
     // A deliberately long command line ahead of the nonce: on a POSIX ps whose width
     // is not unbounded, this is what pushes the nonce past the display limit.
-    const body = exitAfterMs === undefined ? "setInterval(() => {}, 1000)" : `setTimeout(() => {}, ${exitAfterMs})`;
-    const script = `/* ${"x".repeat(256)} */ ${body}`;
+    // Even the negative-case stubs end themselves if the runner never reaches t.after.
+    const script = `/* ${"x".repeat(256)} */ setTimeout(() => {}, ${exitAfterMs})`;
     const child = spawn(process.execPath, ["-e", script, ...argv],
       { stdio: "ignore", detached: true, windowsHide: true });
     children.push(child);
@@ -1184,20 +1183,22 @@ test("the fixture's teardown waits for its own editor to exit, never signals by 
       event: "ready", pid: child.pid, argv, stdinTty: true, cwd: root, children: [],
     }) + "\n");
     assert.ok(child.pid !== undefined && alive(child.pid), "the stub editor process is live");
-    return child.pid;
+    return { child, pid: child.pid };
   };
 
   // An editor that ends itself inside the wait is settled without any signal.
-  const selfExiting = start([nonce, join(root, "prompt.md")], 1_500);
+  const { child: selfExiting } = start([nonce, join(root, "prompt.md")], 1_500);
   const settled: string[] = [];
   await settleEditorProcesses(fixture, settled, 15_000);
   assert.deepEqual(settled, [], "the teardown confirmed the exit of the process it could identify");
-  assert.equal(alive(selfExiting), false, "the fixture's editor exited on its own before the root was released");
+  assert.ok(await waitUntil(() => selfExiting.exitCode !== null || selfExiting.signalCode !== null, SETTLE_MS),
+    "the owned editor handle reported exit");
+  assert.equal(selfExiting.exitCode, 0, "the fixture's editor exited on its own");
 
   // One that outlives the wait is reported, which retains the root, and is never
   // signaled: a pid can be reused between an inventory and a kill. The hook above,
   // through the child handle this case owns, is what stops it afterwards.
-  const survivor = start([nonce, join(root, "prompt.md")]);
+  const { pid: survivor } = start([nonce, join(root, "prompt.md")]);
   const retained: string[] = [];
   await settleEditorProcesses(fixture, retained, 1_000);
   assert.equal(retained.length, 1, `the survivor was reported, not signaled: ${retained.join("; ")}`);
@@ -1205,7 +1206,7 @@ test("the fixture's teardown waits for its own editor to exit, never signals by 
   assert.equal(alive(survivor), true, "the teardown never signals a nonce-named survivor by pid");
 
   // A live process the record claims but the nonce cannot name is reported, never signaled.
-  const stranger = start(["somebody-elses-process", join(root, "prompt.md")]);
+  const { pid: stranger } = start(["somebody-elses-process", join(root, "prompt.md")]);
   const refused: string[] = [];
   await settleEditorProcesses({ ...fixture, nonce: `not-the-${nonce}` }, refused, 1_000);
   assert.equal(refused.length, 1, `the unverifiable pid was reported, not signaled: ${refused.join("; ")}`);

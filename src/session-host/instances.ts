@@ -7123,6 +7123,7 @@ export class InstanceManager {
 		const firstProof = record.nativeConversationConfirmed !== true;
 		record.nativeConversationConfirmed = true;
 		record.nativeConversationLive = true;
+		if (firstProof) this.#traceClaudeRestoreProof(record);
 		// The MCP lane binds once to this run's first accepted proof and is revoked by
 		// any different one (#682); it never follows a conversation change, except the
 		// exact successor of a proved Claude `/clear` or `/resume`, or (#839) an owned Codex
@@ -7144,7 +7145,6 @@ export class InstanceManager {
 			windowsDispatch.acceptedConversationId = conversationId;
 		}
 		if (record.nativeConversationId === conversationId) {
-			if (firstProof) emitClaudeRestoreTrace(record.claudeRestoreTrace, "resume-proof", "proved");
 			if (firstProof && record.claudeAttachRouting?.attached !== true) this.#safeChanged(record.id);
 			return true;
 		}
@@ -7486,6 +7486,12 @@ export class InstanceManager {
 		const record = this.#records.get(instanceId);
 		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true
 			&& (record.claudeAttachRouting?.attached !== true || record.claudeAttachMcpProved === true);
+	}
+
+	#traceClaudeRestoreProof(record: ManagedInstance): void {
+		if (record.claudeRestoreTrace !== undefined && this.hasProvedNativeConversation(record.id)) {
+			emitClaudeRestoreTrace(record.claudeRestoreTrace, "resume-proof", "proved");
+		}
 	}
 
 	/** Owner-only SessionSpawn outcome evidence: settlement cannot undo a possible native thread creation. */
@@ -13096,6 +13102,7 @@ export class InstanceManager {
 					return;
 				}
 			} catch {
+				emitClaudeRestoreTrace(record.claudeRestoreTrace, "launch", pty === undefined ? "pty-spawn-failed" : "pty-wiring-failed");
 				// Whatever happened in this stretch, no TUI of this launch is running: an owned
 				// backend created by it gets its exact owned termination requested now, and its
 				// record stays until that backend's own settlement proves it gone.
@@ -13244,6 +13251,7 @@ export class InstanceManager {
 				record.claudeDaemonForeground = status;
 				if (route.attached && status.busy !== null && record.claudeAttachMcpProved !== true) {
 					record.claudeAttachMcpProved = true;
+					this.#traceClaudeRestoreProof(record);
 					const delegate = this.#nativeMcpLane?.delegate;
 					const restore = delegate?.restoreAttachedClaude;
 					if (restore !== undefined) {
@@ -13601,6 +13609,9 @@ export class InstanceManager {
 	#onPtyExit(record: ManagedInstance, event: { exitCode: number; signal?: number }): void {
 		if (this.#records.get(record.id) !== record || record.ptyExited) {
 			return; // stale or already-final exit
+		}
+		if (record.claudeRestoreTrace !== undefined && !this.hasProvedNativeConversation(record.id)) {
+			emitClaudeRestoreTrace(record.claudeRestoreTrace, "resume-proof", "exited-before-proof");
 		}
 		record.ptyExited = true;
 		// This process incarnation is over. Its private scope key goes with it, so no

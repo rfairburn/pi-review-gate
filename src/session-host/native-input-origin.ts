@@ -12,8 +12,9 @@
  *
  * - {@linkcode mintNativeViewerScopeToken} (`nvs1`) commits to the immutable
  *   facts of one viewer's input scope over one Pi native conversation under one
- *   registration, so a native copy observed on a hosted row's terminal surface
- *   can be returned to exactly the viewer whose input caused it.
+ *   registration. For a copy captured on a hosted row's terminal surface, it
+ *   re-verifies that the viewer whose input was last accepted at capture time
+ *   is still eligible; it does not prove that the viewer's input caused the copy.
  * - {@linkcode mintNativeViewerStartupScopeToken} (`nvst1`) commits to the same
  *   facts for a hosted Pi row's explicit startup phase, which names NO Pi
  *   conversation.

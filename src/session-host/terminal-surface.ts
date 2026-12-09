@@ -29,12 +29,8 @@
  *   bounded (cap 32 per buffer, newest push retained via FIFO eviction) and
  *   whenever pops empty the stack, ALL flags reset to zero, per protocol.
  * - Window operations (CSI t), OSC 52 clipboard writes, and title setting
- *   are swallowed (default deny). The only clipboard route is the host-owned
- *   native capsule OSC (`NATIVE_CLIPBOARD_OSC`, #466): its opaque payload is
- *   handed verbatim to `onNativeClipboardCapsule` and is never rendered,
- *   logged, forwarded, or turned into a clipboard action by this class — the
- *   owner's authenticated receiver decides. A surface may additionally opt into
- *   the CLOSED hosted-provider TEXT copy sink (`onNativeCliOsc52Copy`), which
+ *   are swallowed (default deny). A surface may additionally opt into the CLOSED
+ *   hosted Pi/provider TEXT copy sink (`onNativeCliOsc52Copy`), which
  *   receives only a parsed, canonical-base64 UTF-8 text payload and nothing
  *   else; without that explicit option raw OSC 52 stays denied exactly as before.
  *   Unrelated OSC numbers keep the parser's default deny. A narrow native Kitty
@@ -118,7 +114,7 @@ import {
 	createTerminalGraphicsBudget,
 } from "./kitty-graphics";
 import { XtermDiagnosticCollector, type TerminalDiagnosticEvent } from "./terminal-diagnostics";
-import { NATIVE_CLIPBOARD_OSC, parseNativeCliOsc52Text } from "./native-clipboard";
+import { parseNativeCliOsc52Text } from "./native-clipboard";
 
 /** A cell color as recorded by headless: default, 256-palette index, or RGB. */
 export interface TerminalColorSpec {
@@ -249,25 +245,16 @@ export interface TerminalSurfaceOptions {
 	 */
 	readonly onDiagnostic?: (event: TerminalDiagnosticEvent) => void;
 	/**
-	 * Called with the opaque payload of one parsed native clipboard capsule
-	 * (#466) — the host-authenticated route by which Pi's own copy request can
-	 * reach the outer terminal. This class never interprets, renders, logs,
-	 * stores, or forwards the capsule: the owner's receiver authenticates it and
-	 * decides. A bad callback (throw) is contained like every other peer
-	 * callback; the payload stays out of frame text either way.
-	 */
-	readonly onNativeClipboardCapsule?: (capsule: string) => void;
-	/**
 	 * CLOSED opt-in capture of one standard OSC 52 TEXT copy request emitted by an
-	 * owned hosted provider child (issue 277 native text-copy slice). When present,
+	 * owned hosted Pi or provider child. When present,
 	 * the payload is parsed and normalized by `parseNativeCliOsc52Text` and only a
 	 * validated canonical-base64 UTF-8 text payload reaches this callback; a query,
 	 * binary, malformed, empty, or over-bound payload is refused whole and nothing
 	 * is called.
 	 *
-	 * Absent (the default, and every Pi surface) keeps raw OSC 52 denied exactly as
-	 * before: the sequence is swallowed, never rendered, never replied to, and never
-	 * turned into a clipboard action here. This class still interprets no destination
+	 * Without an explicit sink, raw OSC 52 is denied by default: the sequence is
+	 * swallowed, never rendered, never replied to, and never turned into a clipboard
+	 * action here. This class still interprets no destination
 	 * and performs no clipboard write — the owner decides who, if anyone, receives
 	 * the captured text.
 	 */
@@ -981,9 +968,9 @@ export class TerminalSurface {
 
 		// Raw OSC 52 remains denied, including from an active child's output.
 		// Native Pi's client-bound copy previously disappeared here along with
-		// untrusted controls. Only the authenticated native-producer capsule
-		// below can now reach the owner's separate clipboard route; reconstructed
-		// screen text and arbitrary PTY bytes grant no clipboard authority.
+		// untrusted controls: nothing in this class decides a clipboard
+		// destination, and reconstructed screen text and arbitrary PTY bytes grant
+		// no clipboard authority.
 		// The one exception is a surface that explicitly opted into the closed
 		// hosted-provider TEXT copy sink: even then only a fully parsed, normalized
 		// text payload reaches that callback, a query/binary/malformed/over-bound
@@ -997,17 +984,6 @@ export class TerminalSurface {
 				if (encoded !== undefined) {
 					this.safePeerInvoke(() => sink(encoded));
 				}
-			}
-			return true;
-		}));
-		// The host's private capsule OSC (#466) is always claimed, so a capsule —
-		// verified or not — can never fall through to the parser's default OSC
-		// handling (icon/title side effects, diagnostics) or reach frame text.
-		// The payload is passed through verbatim to the owner's receiver and is
-		// never used, copied into a frame, or reported by this class.
-		this.attach(this.terminal.parser.registerOscHandler(NATIVE_CLIPBOARD_OSC, (data) => {
-			if (!this.disposed) {
-				this.safePeerInvoke(() => this.options.onNativeClipboardCapsule?.(data));
 			}
 			return true;
 		}));

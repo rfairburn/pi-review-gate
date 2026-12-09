@@ -135,21 +135,20 @@ class SpyPty implements InstancePty {
 
 /** A registrar that records every request, so a native row's silence is provable. */
 class RecordingRegistrar implements StatusRegistrar {
-  readonly requests: { instanceId: string; options?: { inputOriginFraming?: boolean } }[] = [];
+  readonly requests: { instanceId: string }[] = [];
   readonly releases: string[] = [];
 
-  register(instanceId: string, _handlers: InstanceStatusHandlers, options?: { inputOriginFraming?: boolean }): InstanceStatusRegistration {
-    this.requests.push({ instanceId, ...(options === undefined ? {} : { options: { ...options } }) });
+  register(instanceId: string, _handlers: InstanceStatusHandlers): InstanceStatusRegistration {
+    this.requests.push({ instanceId });
     return {
       bootstrap: {
         version: 1,
         socketPath: `/synthetic/${instanceId}.sock`,
-        // The production registration token shape, so a framing row can build its
-        // encoder from it exactly as the real broker's registration allows.
+        // The production registration token shape, so a Pi row's bootstrap keeps
+        // the exact shape the real broker's registration allows.
         token: randomBytes(32).toString("hex"),
         instanceId,
         generation: randomUUID(),
-        ...(options?.inputOriginFraming === true ? { inputOriginFraming: 1 as const } : {}),
       },
       release: () => { this.releases.push(instanceId); },
     };
@@ -171,7 +170,6 @@ interface NativeHarness {
 }
 
 interface NativeHarnessOptions {
-  framing?: boolean;
   provider?: NativeCliLaunch;
   envExtras?: NodeJS.ProcessEnv;
 }
@@ -227,7 +225,6 @@ function makeNativeHarness(label: string, options: NativeHarnessOptions = {}): N
     env,
     args: [],
     nativeCliLaunch: provider,
-    ...(options.framing === undefined ? {} : { nativeInputOriginFraming: options.framing }),
     ptyFactory: (descriptor) => {
       const pty = new SpyPty(descriptor);
       spawned.push(pty);
@@ -408,27 +405,34 @@ test("Pi, Claude, and Codex rows in one manager keep separate PTYs, registration
   }
 });
 
-test("host-wide input framing stays Pi-only: a native row's local input is raw while a framing Pi row still refuses", async () => {
-  const harness = makeNativeHarness("framing-isolation", { framing: true });
+test("every owned row takes raw input: a native row and a Pi row in the SAME manager both receive the caller's bytes", async () => {
+  const harness = makeNativeHarness("raw-input-isolation");
   try {
     const nativeId = await harness.manager.create({ workspace: harness.workspace, backend: "claude" });
     const nativePty = lastPty(harness);
     harness.manager.write(nativeId, "ls -la\r");
     harness.manager.write(nativeId, Buffer.from([0x1b, 0x5b, 0x41]));
     assert.deepEqual(nativePty.writes, ["ls -la\r", Buffer.from([0x1b, 0x5b, 0x41])],
-      "a native CLI row receives raw bytes, exactly as a legacy unframed row does");
+      "a native CLI row receives raw bytes, exactly as a Pi row does");
     assert.equal(viewOf(harness.manager, nativeId).lifecycle, "alive");
 
-    // The Pi row in the SAME manager still refuses every byte before readiness.
+    // The Pi row in the SAME manager now takes the identical raw path: the exact
+    // bytes, in order, with no encoder, no fence, and no readiness refusal.
     const piId = await harness.manager.create({ workspace: harness.workspace });
-    assert.deepEqual(harness.registrar.requests, [{ instanceId: piId, options: { inputOriginFraming: true } }],
-      "only the Pi row requested framing, and only once");
-    assert.throws(() => harness.manager.write(piId, "ls\r"), /refusing unframed input/);
-    assert.deepEqual(harness.spawned.at(-1)?.writes ?? [], [], "no unframed byte reaches a framing Pi child");
+    assert.deepEqual(harness.registrar.requests, [{ instanceId: piId }],
+      "a Pi registration passes no registration option at all");
+    harness.manager.write(piId, "ls\r");
+    harness.manager.write(piId, Buffer.from("echo\r", "utf8"));
+    const piPty = harness.spawned.at(-1);
+    assert.ok(piPty, "the Pi row owns its PTY");
+    assert.deepEqual(piPty.writes, ["ls\r", Buffer.from("echo\r", "utf8")],
+      "the Pi child receives exactly the caller's bytes, in order");
+    assert.equal(piPty.writes.map((write) => write.toString("utf8")).join("").includes("prg-ni-v2;"), false,
+      "no input-origin frame is ever written to a Pi child");
 
-    // The strict viewer seam fences a hosted row against its OWN process-incarnation
-    // scope. The variant exists and is raw, but a forged Pi-shaped source is still
-    // refused before any byte: this is never an unframed back door into a child.
+    // The strict viewer seam still fences a hosted row against its OWN
+    // process-incarnation scope: a forged Pi-shaped source is refused before any
+    // byte, so raw input is never an unauthenticated back door into a child.
     const viewer = harness.manager.openViewer({ hostRunId: "run-1", nativeClipboardSink: () => undefined });
     assert.ok(viewer);
     assert.equal(harness.manager.updateViewer(viewer.viewerId, { sessionId: nativeId, cols: 80, rows: 24 }).applied, true);

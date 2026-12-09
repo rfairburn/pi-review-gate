@@ -252,9 +252,9 @@ download or extract again. This does not replace a global Node install or change
 normal user configuration. The host launcher also resolves (or provisions) the
 public Pi runtime automatically — no manual Pi CLI path is needed. The launch
 minimum is stable Pi 1.0.4, and the managed fallback is pinned to Pi 1.8.0.
-[Native clipboard and external-editor handoff](docs/session-host-alpha.md#clipboard-copying-over-ssh)
-require stable Pi 1.3.0 or newer and still require native provenance. The `.cmd`
-entry point performs the Node bootstrap, while the installed `pi-review-sessions`
+[Native clipboard copying](docs/session-host-alpha.md#clipboard-copying-over-ssh)
+adds no Pi version floor beyond those two. The
+`.cmd` entry point performs the Node bootstrap, while the installed `pi-review-sessions`
 command runs the shared launcher directly and requires a supported Node already
 on `PATH`.
 

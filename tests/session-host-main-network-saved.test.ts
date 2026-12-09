@@ -250,18 +250,18 @@ function savedRunId(peer: FakePeerCoordinator): string {
   return runId;
 }
 
-test("Main hands the coordinator its real owner Saved view and the requester opt-in, independent of native input", async (t) => {
-  for (const nativeInputOriginFraming of [undefined, false] as const) {
+test("Main hands the coordinator its real owner Saved view and the requester opt-in, independent of the native IO bridge", async (t) => {
+  for (const nativeIoBridge of [undefined, false] as const) {
     const { harness, peer, localListings } = await remoteSavedMainHarness(t, {
-      dependencies: nativeInputOriginFraming === undefined ? {} : { nativeInputOriginFraming },
+      dependencies: nativeIoBridge === undefined ? {} : { nativeIoBridge },
     });
     try {
       const options = peer.options;
       assert.ok(options);
       assert.equal(options.savedViewer, true, "the requester Saved controller is armed");
       assert.equal(typeof options.savedCatalogViewFactory, "function", "the owner Saved provider is supplied");
-      assert.equal(options.nativeIo === undefined, nativeInputOriginFraming === false,
-        "native input framing is decided separately from Saved");
+      assert.equal(options.nativeIo === undefined, nativeIoBridge === false,
+        "the native IO bridge is decided separately from Saved");
       assert.equal(harness.events.filter((name) => name === "manager.create").length, 1,
         "no second manager exists");
       assert.deepEqual(localListings, [] as typeof localListings, "handing over the factory lists nothing");

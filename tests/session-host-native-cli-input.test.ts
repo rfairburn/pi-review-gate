@@ -107,7 +107,7 @@ class SpyPty implements InstancePty {
 class RecordingRegistrar implements StatusRegistrar {
   readonly requests: string[] = [];
 
-  register(instanceId: string, _handlers: InstanceStatusHandlers, options?: { inputOriginFraming?: boolean }): InstanceStatusRegistration {
+  register(instanceId: string, _handlers: InstanceStatusHandlers): InstanceStatusRegistration {
     this.requests.push(instanceId);
     return {
       bootstrap: {
@@ -116,7 +116,6 @@ class RecordingRegistrar implements StatusRegistrar {
         token: "ab".repeat(32),
         instanceId,
         generation: "00000000-0000-4000-8000-000000000001",
-        ...(options?.inputOriginFraming === true ? { inputOriginFraming: 1 as const } : {}),
       },
       release: () => undefined,
     };
@@ -133,8 +132,8 @@ interface Harness {
 }
 
 /**
- * A real InstanceManager over synthetic fixtures, with input framing opted in so a
- * Pi row beside a native row keeps its exact framed behavior.
+ * A real InstanceManager over synthetic fixtures, with a Pi row beside a native
+ * row so both raw input paths are exercised in one harness.
  */
 function makeHarness(label: string): Harness {
   const root = realpathSync(mkdtempSync(join(process.cwd(), `.prg-native-cli-input-${label}-`)));
@@ -168,7 +167,6 @@ function makeHarness(label: string): Harness {
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root, PI_CODING_AGENT_DIR: agentDir },
     args: [],
     nativeCliLaunch: provider,
-    nativeInputOriginFraming: true,
     ptyFactory: (descriptor) => {
       const pty = new SpyPty(descriptor);
       spawned.push(pty);
@@ -294,7 +292,7 @@ test("two hosted provider rows each state their own native CLI source and receiv
   }
 });
 
-test("a Pi row keeps its framed viewer input while a hosted provider row stays raw", async () => {
+test("a Pi row and a hosted provider row both write raw bytes through their own scope family", async () => {
   const harness = makeHarness("pi-vs-native");
   try {
     const piId = await harness.manager.create({ workspace: harness.workspace });
@@ -304,10 +302,12 @@ test("a Pi row keeps its framed viewer input while a hosted provider row stays r
     assert.equal(harness.manager.updateViewer(piViewer, { sessionId: piId, cols: 80, rows: 24 }).applied, true);
     assert.equal(harness.manager.updateViewer(claudeViewer, { sessionId: claudeId, cols: 80, rows: 24 }).applied, true);
 
-    // The Pi row is not framed yet: its registration exists but its readiness capsule
-    // has not been verified, so a framed viewer write is refused rather than raw.
+    // The Pi row has reported no conversation yet, so its only scope is the explicit
+    // startup one — a different token family from the provider row's `nvcli1` scope.
     const piScope = harness.manager.readViewerInputSource(piViewer);
-    assert.equal(piScope, undefined, "a Pi row with unverified framing states no input scope");
+    assert.ok(piScope !== undefined && isNativeViewerStartupInputSource(piScope),
+      "a Pi row before its first status states its startup scope");
+    assert.match(piScope.sourceToken, /^nvst1\./);
     const claudeSource = nativeScope(harness, claudeViewer, "claude");
 
     // Cross-target refusals: a provider source is never accepted for a Pi surface,
@@ -316,6 +316,24 @@ test("a Pi row keeps its framed viewer input while a hosted provider row stays r
       claudeSource, modesOf(harness, claudeId), "x",
     ));
     assert.equal(refused.status, "refused");
+    // The Pi row was created first, so its child is the first spawned PTY; the
+    // provider rows are resolved through their own backend executables.
+    const piPty = harness.spawned[0];
+    assert.ok(piPty, "the Pi row owns its PTY");
+    assert.deepEqual(piPty.writes, [], "a refused cross-target write put nothing in either child");
+
+    // Both admitted writes are raw: the Pi row gets exactly the caller's bytes, and
+    // so does the provider row. No framing header ever appears on either child.
+    assert.deepEqual(harness.manager.writeViewerInput(piViewer,
+      request(piScope, modesOf(harness, piId), "pi-viewer-key")), { status: "submitted" });
+    assert.deepEqual(piPty.writes, ["pi-viewer-key"], "the Pi child receives raw bytes");
+    assert.deepEqual(harness.manager.writeViewerInput(claudeViewer,
+      request(claudeSource, modesOf(harness, claudeId), "claude-viewer-key")), { status: "submitted" });
+    const claudePty = ptyOf(harness, "claude");
+    assert.equal(claudePty.writtenText().includes("claude-viewer-key"), true,
+      "the provider child receives raw bytes too");
+    assert.equal(piPty.writtenText().includes("prg-ni-v2;"), false, "no Pi input framing exists anywhere");
+    assert.equal(claudePty.writtenText().includes("prg-ni-v2;"), false, "no framing on a provider child");
 
     await harness.manager.dispose();
   } finally {

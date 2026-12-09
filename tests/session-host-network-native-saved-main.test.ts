@@ -516,7 +516,7 @@ test("requester Main Saved resumes and deletes on a real TLS native owner throug
       let managerChange: InstanceManagerOptions["onChange"];
       const liveOwnerManager = new InstanceManager({
         packageRoot: candidate.root, piExecutable: cli, statusRegistrar: mainTest.statusRegistrar(ownerBroker),
-        profileRegistry: new NativeAgentRegistry({ env: ownerEnv }), nativeSetup: true, nativeInputOriginFraming: true,
+        profileRegistry: new NativeAgentRegistry({ env: ownerEnv }), nativeSetup: true,
         env: ownerEnv, args: ownerArgs, cols: DEFAULT_INSTANCE_COLS, rows: DEFAULT_INSTANCE_ROWS,
         onChange: (instanceId) => { managerChange?.(instanceId); signal.notify(); },
         ptyFactory: (descriptor) => {

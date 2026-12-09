@@ -279,17 +279,19 @@ boundaries; [Development](development.md) owns verification commands.
   [Starting and owning sessions](session-host-alpha.md#starting-and-owning-sessions)
   for its file-backed initial request and title handling). The Saved picker and the
   standalone launchers keep creating Pi sessions and behave exactly as before. A
-  native row has no Pi status registration, so Pi's input framing and its
-  per-registration encoder do not apply to it. Instead, when both sides negotiated
+  native row has no Pi status registration and no Pi conversation, so the Pi
+  conversation source families do not apply to it. When both sides negotiated
   the optional `native-input-cli-v1` capability, an authorized and consented viewer's
   keys, canonical mouse packets, and whole pastes are handed to that row's PTY raw,
-  exactly as the owner's own Main types them, under a source-token domain separate
+  exactly as on a Pi row and exactly as the owner's own Main types them, under a
+  source-token domain separate
   from both Pi families and the same per-viewer Remote input/copy setting. That is
   terminal-process control only: it is never a claim about provider conversation
   state and no provider-tool behavior is claimed for a native row. Copying text
-  **out** of such a row is a separate, closed mechanism of its own —
-  [Copying text out of a hosted row](#copying-text-out-of-a-hosted-row) — not part of
-  the input lane.
+  **out** uses the same host-side OSC 52 capture and last-input routing as Pi.
+  Viewer delivery uses the separate `native-copy-cli-v1` capability on the same
+  content lane; see
+  [Copying text out of a hosted row](#copying-text-out-of-a-hosted-row).
 - A remembered native row keeps its backend and workspace across a host restart
   and is **restored automatically** when its exact conversation can be verified —
   see [Restart restoration of native rows](#restart-restoration-of-native-rows).
@@ -1028,11 +1030,11 @@ cannot be finished. Missing observations are never turned into fabricated zeros.
 
 ## Copying text out of a hosted row
 
-A hosted Claude or Codex row can copy **text** out. This is its own closed
-mechanism, deliberately separate from Pi's authenticated clipboard bridge: Pi's
-selection producers, per-dispatch origin, capsule authentication, and provenance
-fences are unchanged, raw OSC 52 stays default-denied on every surface that did not
-opt into this sink, and nothing here adds clipboard **read**, paste, image or file
+A hosted Claude or Codex row can copy **text** out through the same closed
+capture a hosted Pi row uses: that row's own terminal surface parses one standard
+OSC 52 text request and no other surface opts in. Raw OSC 52 from any row is
+never passed through to the outer terminal, and nothing here adds clipboard
+**read**, paste, image or file
 transfer, synchronization, a right-click change, or any new status, notice, or
 count.
 
@@ -1047,12 +1049,12 @@ empty, malformed, or over-bound payloads are refused whole — nothing is ever
 truncated to fit, and no control sequence is re-emitted. Capture is bound to one row
 and one child-process incarnation, and the sink is installed on no other surface.
 
-**What the trust is, and what it is not.** Pi's route proves a native *producer* by
-runtime call-stack provenance, because Pi has an audited producer to pin. A provider
-CLI has no such audited producer, so the fence here is different and narrower: the
+**What the trust is, and what it is not.** The fence is the owned PTY, not a
+producer proof: the
 request is accepted because it appeared inside a PTY this host owns and opened for
 that provider — which means a copy request written by the provider's own UI, by a
-tool it ran, or by a program it started is accepted alike. Only text crosses that
+tool it ran, or by a program it started is accepted alike. A hosted Pi row is
+trusted the same way. Only text crosses that
 fence: no query, no binary, no clipboard direction back toward the child.
 
 **Who receives it.** The recipient is the origin of the most recent **actual
@@ -1074,7 +1076,8 @@ owner-local route whose own live-row, focus, actual-coverage, and geometry proof
 refuses. There is no fallback to the other peer, no broadcast, no automatic retry,
 no queue, and no global clipboard monitor — and a row nobody has ever typed into
 copies nowhere at all. On the owner's own machine the host writes its outer-terminal
-OSC 52 request only under the same display guards the Pi copy route already uses; a
+OSC 52 request only under the same live-row and actual-display guards every
+hosted row's owner route uses; a
 hosted provider child has no Pi conversation, so no conversation tuple is compared
 and none is invented: the copy names that row's recorded backend and nothing else.
 

@@ -2021,8 +2021,6 @@ test("native Windows launcher job freshly installs and requires exact Pi 1.8.0 c
   const smoke = job.slice(smokeStart, job.indexOf("      - name:", smokeStart + 1));
   assert.match(smoke, /node --test dist-test\/tests\/pi-installed-launch\.test\.js/,
     "the native Windows host must run the actual installed-command RPC/registration smoke");
-  assert.match(smoke, /dist-test\/tests\/session-host-native-editor-handoff\.test\.js/,
-    "the same Windows step must prove universal handoff enablement and the Windows launch adaptation");
   assert.match(smoke, /PI_REVIEW_GATE_INSTALLED_PI_BIN: \$\{\{ runner\.temp \}\}\\pi-ui-runtime\\node_modules\\\.bin/,
     "the Windows smoke must resolve npm's actual installed pi.cmd bin directory");
   assert.match(smoke, /PI_REVIEW_GATE_INSTALLED_AGENT: \$\{\{ runner\.temp \}\}\\pi-ui-runtime\\node_modules\\@earendil-works\\pi-coding-agent/,
@@ -2474,13 +2472,12 @@ const MACOS_JOB = "macos-native";
 const MACOS_CHECK_NAME = "macOS native validation (Node 24)";
 const MACOS_PREREQ_STEP = "Verify macOS native prerequisites";
 
-/** The steps carrying the 14 existing macOS-only real-Main/PTY legs. */
+/** The steps carrying the existing macOS-only real-Main/PTY legs. */
 const MACOS_NATIVE_MAIN_STEPS: [string, string[]][] = [
   ["Native Main lifecycle family (real PTY, real Pi)", [
     "session-host-native-main",
     "session-host-native-main-lifecycle",
     "session-host-native-main-notice",
-    "session-host-native-main-framing",
   ]],
   ["Native Saved conversations and resume (real PTY, real Pi)", [
     "session-host-native-saved-main",
@@ -2490,6 +2487,7 @@ const MACOS_NATIVE_MAIN_STEPS: [string, string[]][] = [
     "session-host-native-cli-main-pty",
     "session-host-native-images",
     "session-host-native-external-editor",
+    "session-host-native-raw-editor",
     "session-host-native-background-counts",
   ]],
 ];

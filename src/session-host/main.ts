@@ -7,11 +7,13 @@ import type { Writable } from "node:stream";
 import { ProcessTerminal, matchesKey } from "pi-session-host-tui";
 
 import {
+  assertStatusRegistrationOptions,
   createStatusBroker,
   type NativeHookStatusBroker,
   type NativeReviewStatusBroker,
   type SessionHostsRequestContext,
   type StatusBroker,
+  type StatusRegistrationOptions,
 } from "./broker";
 import { composeHostFrame, computeHostLayout, type HostFocus, type HostLayout, type HostPaneRect, type RenderedSidebar } from "./compositor";
 import { chooseExitedRestart } from "./exited-restart";
@@ -385,6 +387,22 @@ const REMOTE_INPUT_VIEWER_OFF_MESSAGE =
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
 /**
+ * How long a just-forwarded local key, paste, or pointer packet may shorten the
+ * outer writer's remaining minimum redraw interval, so the row's own echo is drawn
+ * at the next frame instead of the next pacing slot. It changes only *when* a
+ * retained frame is taken: in-flight, drain, startup, and shutdown safeguards, the
+ * newest-frame coalescing, and the interval itself are unchanged, and outside the
+ * window the cadence is exactly as before.
+ */
+const LOCAL_INPUT_EXPEDITE_MS = 50;
+/**
+ * The same shortening for input submitted to a deliberately selected remote owner.
+ * Its echo reaches this viewer only after a network round trip, so the window is
+ * wider. This is local presentation pacing only: the remote protocol, authority
+ * guards, and every refusal path are untouched.
+ */
+const REMOTE_INPUT_EXPEDITE_MS = 250;
+/**
  * Fixed, bounded notices for one remote Close attempt. They describe only what
  * this side knows: a close that was never drawn, never addressable, never sent,
  * or whose owner outcome is a fixed fact. Nothing here claims a local removal,
@@ -495,7 +513,7 @@ type MainTerminal = Pick<ProcessTerminal,
 >;
 type MainObserver = Pick<KeyboardCapabilityObserver, "flags" | "wait" | "dispose" | "feed">;
 type MainWriter = Pick<SessionHostFrameWriter, "start" | "submit" | "close">
-  & Partial<Pick<SessionHostFrameWriter, "invalidate" | "hasPendingFrame" | "requestFrameRefresh">>;
+  & Partial<Pick<SessionHostFrameWriter, "invalidate" | "hasPendingFrame" | "requestFrameRefresh" | "expedite">>;
 
 interface MouseFramePresentation {
   readonly layout: HostLayout;
@@ -1087,16 +1105,17 @@ interface MainDependencies {
   readonly createObserver: (options: ConstructorParameters<typeof KeyboardCapabilityObserver>[0]) => MainObserver;
   readonly createWriter: (output: Writable, options: Parameters<typeof createSessionHostFrameWriter>[1]) => MainWriter;
   /**
-   * Dependency-only legacy test seam for the closed native input-framing mode of
-   * this host's owned children plus the native IO bridge of the ONE selected
-   * remote viewport. Absent (production) means ON: children created by this host
-   * get the existing manager framing option and the coordinator gets its dynamic
-   * callbacks. Only an explicit `false` keeps the legacy display-only call shape.
-   * It is not a CLI flag, setting, public option, permission, grant, lease, or
-   * activation, and it is independent of the saved viewer-side remote input/copy
-   * preference, which never changes framing or the owner capability.
+   * Dependency-only test seam for the native IO bridge of the ONE selected remote
+   * viewport. Absent (production) means ON: the always-present coordinator gets its
+   * dynamic native IO callbacks and the viewer forwarding path exists. Only an
+   * explicit `false` keeps the legacy display-only call shape. It gates NOTHING on
+   * the owned children: a hosted row's input is raw and its copy capture is
+   * host-side regardless of this value. It is not a CLI flag, setting, public
+   * option, permission, grant, lease, or activation, and it is independent of the
+   * saved viewer-side remote input/copy preference, which never changes the owner
+   * capability.
    */
-  readonly nativeInputOriginFraming?: boolean;
+  readonly nativeIoBridge?: boolean;
   readonly runExternalEditor: typeof runNativeExternalEditor;
   /**
    * The LOCAL review-settings service (#653) the sidebar's Settings -> Review
@@ -1620,11 +1639,17 @@ function nativeHookRegistrarOf(broker: StatusBroker): NativeHookStatusBroker | u
 
 function statusRegistrar(broker: StatusBroker): StatusRegistrar {
   return {
-    register(instanceId, handlers, options) {
-      // The manager's closed per-registration options are not this adapter's to
-      // interpret: forward the exact object so the ACTUAL broker records the
-      // requested mode in the one-shot bootstrap before any child exists. An
-      // absent request stays absent, preserving the legacy bootstrap.
+    register(instanceId, handlers, ...stale: unknown[]) {
+      // The manager passes no per-registration options, and this adapter stays a
+      // two-argument registrar. It is still the boundary a stale caller meets
+      // first, so the broker's own closed options rule runs HERE: an object
+      // carrying any own key — the removed input-framing request included — is
+      // refused before this host creates a registration or a one-shot bootstrap,
+      // never silently dropped on the way to the broker. Absence (the only shape
+      // any current caller uses) is unaffected, and the broker re-checks it.
+      assertStatusRegistrationOptions(stale.length === 0 ? undefined : stale[0] as StatusRegistrationOptions | undefined);
+      // The ACTUAL broker records every capability marker in the one-shot
+      // bootstrap from the handlers it is actually given, before any child exists.
       const registration = broker.register(instanceId, {
         onStatus: (status) => {
           const update: InstanceStatusUpdate = {
@@ -1656,7 +1681,7 @@ function statusRegistrar(broker: StatusBroker): StatusRegistrar {
         ...(handlers.onRoutedSpawnRequest && handlers.onSessionHostsRequest
           ? { onSessionHostsRequest: handlers.onSessionHostsRequest }
           : {}),
-      }, options);
+      });
       // Keep the broker's exact registration closures and their auth/tuple fences.
       return registration satisfies InstanceStatusRegistration;
     },
@@ -1864,15 +1889,17 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   let remoteContentView: AcceptedRemoteContent | undefined;
   /**
    * Immutable native IO bridge support for this host's whole lifetime, ON by
-   * default: owned children use strict authenticated input-origin framing, the
-   * one coordinator always gets its dynamic native IO callbacks (so the owner
-   * side's capability never depends on this host's viewer preference), and the
-   * viewer forwarding path exists. Only the explicit dependency-only `false` test
-   * seam keeps the legacy display-only path. Whether THIS viewer actually forwards
-   * input/copy to its displayed remote pane is the separate, mutable, saved viewer
-   * preference, re-read for every protected attempt.
+   * default: the one coordinator always gets its dynamic native IO callbacks (so
+   * the owner side's capability never depends on this host's viewer preference),
+   * and the viewer forwarding path exists. Only the explicit dependency-only
+   * `false` test seam keeps the legacy display-only path. Owned children are not
+   * part of this bridge: every hosted row's input is raw bytes and its copy is
+   * captured host-side on its own surface whether or not this bridge is on.
+   * Whether THIS viewer actually forwards input/copy to its displayed remote pane
+   * is the separate, mutable, saved viewer preference, re-read for every protected
+   * attempt.
    */
-  const nativeIoBridgeEnabled = dependencies.nativeInputOriginFraming !== false;
+  const nativeIoBridgeEnabled = dependencies.nativeIoBridge !== false;
   /**
    * Monotonic remote native IO geometry epoch, advanced by every outer resize.
    *
@@ -2866,7 +2893,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           listCatalog: listNativeSavedCatalog,
         }),
         // REQUESTER Saved use: the explicit opt-in that arms the one Saved
-        // controller. Both halves are independent of native input framing and of
+        // controller. Both halves are independent of
         // this viewer's own remote input/copy preference.
         savedViewer: true,
         onChange: updatePeerUi,
@@ -4881,6 +4908,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         showRemoteInputNotice(REMOTE_INPUT_UNCERTAIN_MESSAGE);
         return;
       }
+      // This covers keyboard, paste, and pointer submissions alike: the owner's
+      // echo returns on the remote viewport after a round trip, so the next local
+      // frame is taken promptly for the window instead of waiting out the interval.
+      writer?.expedite?.(REMOTE_INPUT_EXPEDITE_MS);
       // One truthful settlement: only a fixed `not-sent` may say nothing was sent;
       // `unknown`, a rejection, or no recognizable outcome stays UNCERTAIN.
       const settle = (result: NativeInputSendResult | undefined): void => {
@@ -5151,15 +5182,11 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // Stale, sibling, hidden, unfocused, covered, form, changed-geometry, and
     // shutting-down requests are ordinary safety refusals: quiet, fail closed.
     if (!ownsVisibleMain) return;
-    if (event.kind === "unavailable") {
-      // The eligible owner's authenticated child reported a native copy it
-      // could not forward. Native Pi still shows its own feedback; the host
-      // records only a fixed diagnostic code.
-      clipboardDiagnostics.note(id, event.reason === "unsupported-runtime"
-        ? "clipboard-unsupported-runtime"
-        : "clipboard-provenance-unavailable");
-      return;
-    }
+    // The event is now produced by THIS host: the manager captured the row's own
+    // OSC 52 copy on that row's terminal surface and attributed it to owner-local
+    // input. There is no in-child producer left to report an unavailable copy, so
+    // any non-copy shape is a shape this host never emits, and it delivers nothing.
+    if (event.kind !== "copy") return;
     // TERM's label is not evidence of OSC 52 capability, and native Pi has
     // already produced this user copy request (and its own Copied feedback).
     // The started Main owner that cleared every source, session, focus,
@@ -5229,7 +5256,13 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // ordinary path.
       if (viewport === undefined && parseMouseInput(sourceNormalized) !== undefined) return;
       const translated = translateInput(sourceNormalized, surface.inputModes(), viewport ?? layout.native);
-      if (translated !== undefined) manager.write(view.id, translated);
+      if (translated !== undefined) {
+        manager.write(view.id, translated);
+        // The echo of this keystroke, paste, or click arrives on the row's next
+        // output; let it be drawn at the next frame rather than the next
+        // redraw-interval slot.
+        writer?.expedite?.(LOCAL_INPUT_EXPEDITE_MS);
+      }
     } catch {
       // The process may have exited between the snapshot and write. Never
       // retry against a sibling or expose the underlying native diagnostic.
@@ -11244,8 +11277,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       getSidebarTitleColumns: sidebarTitleColumnsSnapshot,
       // The host-injected native interactive launcher (issue #277). A row whose
       // backend is Claude or Codex launches through it with the provider's own
-      // native approvals, and never through the Pi descriptor, registration,
-      // bootstrap, or framing path. Absent hosting leaves the manager exactly as
+      // native approvals, and never through the Pi descriptor, registration, or
+      // bootstrap path. Absent hosting leaves the manager exactly as
       // before: a native creation is refused before any row exists.
       ...(nativeCliLaunch === undefined ? {} : { nativeCliLaunch }),
       // Native hooks share the existing broker's listener, never Pi reporter
@@ -11301,11 +11334,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       ...(nativeManagedLane === undefined || !managedCodexCallback || !managedCodexCallbackHandshake
         ? {}
         : { nativeCodexCallbackHandshakeVersion: true }),
-      // Strict authenticated input-origin framing for every child this host
-      // creates, ON by default and immutable for the host's lifetime. The viewer
-      // preference never toggles it; only the dependency-only explicit-false test
-      // seam keeps the legacy manager call shape.
-      ...(nativeIoBridgeEnabled ? { nativeInputOriginFraming: true } : {}),
     });
     writer = createFrameWriter();
 

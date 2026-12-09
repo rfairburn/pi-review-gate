@@ -98,6 +98,21 @@ description — truthful tests only, never fabricated or placeholder results:
   maintenance. A test-only entry names the test(s) or coverage it changed and
   what changed there (which test, and what it now proves or no longer races)
   instead of implying a product change.
+- Start the fragment with one top-level bullet (`- `). Lead with what changed
+  and why it matters. Wrap prose at about 80 columns and indent continuation
+  lines by two spaces. Use blank lines followed by indented paragraphs for
+  separate ideas, or indented sub-bullets for distinct points. Keep a short
+  entry to one paragraph; don't pack a long entry into one dense paragraph.
+
+  ```markdown
+  - Keep the sidebar responsive while waiting for a Claude session to close.
+
+    The sidebar shows a waiting status instead of reporting an error while
+    the session is still open.
+
+    - If the session closes, restoration resumes automatically.
+    - If the wait expires, use **Retry** to try again.
+  ```
 - Contributors no longer predict a build number or keep a branch current to
   renumber a section. Only the release fold assigns fragments to a build. It
   moves them into a new `## [0.1.0-dev.N]` section of `CHANGELOG.md` on the

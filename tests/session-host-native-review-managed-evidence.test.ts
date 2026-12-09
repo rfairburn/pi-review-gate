@@ -1,0 +1,271 @@
+/**
+ * #961: schema-aware evidence for Review Gate's own managed MCP tools, identity-only
+ * naming of every other root call, and the host's exact server-name restriction.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { buildEvidenceBundle, createEvidenceState, isUncapturedToolEvidence, type EvidenceEvent } from "../src/evidence";
+import { EXECUTION_TOOL_ACTIONS, EXECUTION_TOOL_NAMES } from "../src/execution/tool-names";
+import { sharedManagedToolDescriptor } from "../src/execution/tool";
+import { BACKGROUND_TASK_STATES } from "../src/execution/task-state";
+import { SESSION_HOSTS_TOOL_NAME, sessionHostsResult, sessionHostsToolSchema } from "../src/session-host/hosts-tool";
+import {
+  CLAUDE_REVIEW_MANAGED_SESSION_TOOLS,
+  CLAUDE_REVIEW_MANAGED_TASK_STATES,
+  CLAUDE_REVIEW_MANAGED_TOOLS,
+  parseClaudeReviewManagedToolName,
+  projectClaudeManagedToolInput,
+  projectClaudeManagedToolResult,
+} from "../src/session-host/native-review-managed-evidence";
+import {
+  claudeReviewIdentityEvidence,
+  decodeNativeReviewClientFrame,
+  encodeNativeReviewToolObservation,
+  hasClaudeReviewToolPayloadEvidence,
+  isClaudeReviewIdentityEvidence,
+  redactNativeReviewToolObservation,
+  restrictClaudeReviewManagedEvidence,
+  type NativeReviewBootstrap,
+  type NativeReviewToolObservation,
+} from "../src/session-host/native-review-hook-protocol";
+import { SESSION_SPAWN_TOOL_NAME, sessionSpawnToolSchema } from "../src/session-host/spawn-tool";
+
+const SERVER = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
+const BOOTSTRAP: NativeReviewBootstrap = {
+  version: 1, socketPath: "/tmp/prg-test.sock", generation: "11111111-1111-4111-8111-111111111111",
+  instanceId: "22222222-2222-4222-8222-222222222222", backend: "claude", token: "a".repeat(64),
+};
+
+function tracked(): { lost: () => void; readonly value: boolean } {
+  let value = false;
+  return { lost: () => { value = true; }, get value() { return value; } };
+}
+
+/** A schema-typed sample value for one JSON-schema property. */
+function sample(schema: Record<string, unknown>): unknown {
+  if (Array.isArray(schema.enum)) return schema.enum[0];
+  switch (schema.type) {
+    case "string": return "x";
+    case "integer": return 1;
+    case "boolean": return true;
+    case "array": return [sample(schema.items as Record<string, unknown>)];
+    case "object": {
+      const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+      return Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, sample(value)]));
+    }
+    default: throw new Error(`unhandled schema type ${String(schema.type)}`);
+  }
+}
+
+test("#961: the restated managed names and task states stay pinned to their canonical sources", () => {
+  assert.deepEqual([...CLAUDE_REVIEW_MANAGED_TASK_STATES], [...BACKGROUND_TASK_STATES]);
+  assert.deepEqual([...CLAUDE_REVIEW_MANAGED_SESSION_TOOLS], [SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME]);
+  assert.deepEqual([...CLAUDE_REVIEW_MANAGED_TOOLS], [
+    ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action]), SESSION_SPAWN_TOOL_NAME, SESSION_HOSTS_TOOL_NAME,
+  ]);
+});
+
+test("#961: only this project's managed tool names on the host server grammar are payload-eligible", () => {
+  assert.deepEqual(parseClaudeReviewManagedToolName(`mcp__${SERVER}__SubtasksMarkClean`), { serverName: SERVER, tool: "SubtasksMarkClean" });
+  assert.deepEqual(parseClaudeReviewManagedToolName(`mcp__${SERVER}__SessionSpawn`), { serverName: SERVER, tool: "SessionSpawn" });
+  for (const name of [
+    `mcp__${SERVER.toUpperCase()}__SubtasksMarkClean`, `mcp__${SERVER}x__SubtasksMarkClean`, `mcp__${SERVER}__YouShouldKnow`,
+    `mcp__${SERVER}__subtasksmarkclean`, "mcp__probe_echo__SubtasksMarkClean", "SubtasksMarkClean", "ToolSearch", undefined,
+  ]) assert.equal(parseClaudeReviewManagedToolName(name), undefined, String(name));
+  assert.equal(hasClaudeReviewToolPayloadEvidence(`mcp__${SERVER}__SubtasksStart`), true);
+  assert.equal(hasClaudeReviewToolPayloadEvidence("Bash"), true);
+  assert.equal(hasClaudeReviewToolPayloadEvidence("mcp__probe_echo__Echo"), false);
+  assert.equal(hasClaudeReviewToolPayloadEvidence("Agent"), false);
+});
+
+test("#961: each managed tool's input projection keeps exactly its canonical schema fields", () => {
+  const schemas: Record<string, Record<string, unknown>> = Object.fromEntries(EXECUTION_TOOL_ACTIONS.map((action) => {
+    const descriptor = sharedManagedToolDescriptor(action);
+    return [descriptor.name, descriptor.parameters];
+  }));
+  // The widest advertised SessionSpawn shape (routing and workspace creation enabled).
+  schemas[SESSION_SPAWN_TOOL_NAME] = sessionSpawnToolSchema(40, { routing: true, createWorkspace: true });
+  schemas[SESSION_HOSTS_TOOL_NAME] = sessionHostsToolSchema();
+  for (const tool of CLAUDE_REVIEW_MANAGED_TOOLS) {
+    const input = sample(schemas[tool]!) as Record<string, unknown>;
+    const flag = tracked();
+    const projected = projectClaudeManagedToolInput(tool, input, flag.lost);
+    assert.equal(flag.value, false, `${tool}: every canonical field is projected`);
+    assert.deepEqual(projected, input, `${tool}: nothing else is added or dropped`);
+  }
+  // A parameterless tool may be called with no argument object at all.
+  for (const tool of ["SubtasksMarkClean", "SessionHosts"]) {
+    const flag = tracked();
+    assert.deepEqual(projectClaudeManagedToolInput(tool, undefined, flag.lost), {});
+    assert.equal(flag.value, false);
+  }
+});
+
+test("#961: managed input projection drops unknown fields and over-cap or unsafe text and marks it incomplete", () => {
+  const extra = tracked();
+  assert.deepEqual(projectClaudeManagedToolInput("SubtasksSteer", {
+    executionId: "exec-1", taskId: "task-1", instructions: "go", hidden: "private-extra",
+  }, extra.lost), { executionId: "exec-1", taskId: "task-1", instructions: "go" });
+  assert.equal(extra.value, true);
+  const oversized = tracked();
+  const projected = projectClaudeManagedToolInput("SubtasksStart", {
+    kind: "execute", tasks: [{ title: "t", instructions: "x".repeat(20_001), acceptanceCriteria: ["a"] }],
+  }, oversized.lost);
+  assert.equal(oversized.value, true);
+  assert.deepEqual(projected, { kind: "execute", tasks: [{ title: "t", acceptanceCriteria: ["a"] }] });
+  const media = tracked();
+  projectClaudeManagedToolInput("SessionSpawn", { workspace: "/w", title: "t", prompt: "see data:image/png;base64,AAAA" }, media.lost);
+  assert.equal(media.value, true);
+  const many = tracked();
+  const tasks = Array.from({ length: 21 }, (_, index) => ({ title: `t${index}`, instructions: "i", acceptanceCriteria: ["a"] }));
+  assert.equal((projectClaudeManagedToolInput("SubtasksAdd", { tasks }, many.lost)?.tasks as unknown[]).length, 20);
+  assert.equal(many.value, true);
+});
+
+test("#961: a managed result keeps only its outcome, task states, and gate/group status", () => {
+  const text = [
+    "Conflict gate cleared for 2 path(s); each landed task's group aggregate is included below. token=abc123secret",
+    "Group aggregate for exec-aa11 / task-bb22:",
+    "Execution exec-aa11 COMPLETE: 2/2 tasks landed.",
+    "All requested task outputs have landed; aggregate verification is now appropriate.",
+    "- task-bb22 · private · title · with · separators · landed",
+    "- task-cc33 · second title · running · live control: steer yes, interrupt no",
+    "  current authoritative outcome: worker-private-claim",
+    "  recent historical activity (earlier phases may be superseded):",
+    "  - 7 · running · worker-private-activity",
+    "    deep read entry-1 · chunk 0: worker-private-deep-read",
+    "Research exec-dd44 IN PROGRESS: 0/1 reports; 1 not reports.",
+  ].join("\n");
+  const flag = tracked();
+  const result = projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text }], undefined, false, flag.lost);
+  assert.deepEqual(result, {
+    outcome: "Conflict gate cleared for 2 path(s); each landed task's group aggregate is included below. token=[REDACTED]",
+    tasks: [{ taskId: "task-bb22", state: "landed" }, { taskId: "task-cc33", state: "running" }],
+    status: [
+      "Group aggregate for exec-aa11 / task-bb22:",
+      "Execution exec-aa11 COMPLETE: 2/2 tasks landed.",
+      "Research exec-dd44 IN PROGRESS: 0/1 reports; 1 not reports.",
+    ],
+  });
+  assert.equal(flag.value, true, "omitted detail always marks the summary incomplete");
+  assert.doesNotMatch(JSON.stringify(result), /worker-private|abc123secret/);
+
+  const only = tracked();
+  assert.deepEqual(projectClaudeManagedToolResult("SubtasksMarkClean", [{ type: "text", text: "No workspace conflict gate is active." }], undefined, false, only.lost),
+    { outcome: "No workspace conflict gate is active." });
+  assert.equal(only.value, false, "a one-line result is whole");
+});
+
+test("#961: managed failures, clipping, structured hosts, and non-text results stay bounded", () => {
+  const failed = tracked();
+  assert.equal(projectClaudeManagedToolResult("SubtasksForceMerge", undefined,
+    "SubtasksForceMerge failed: conflict gate is active\n- task-bb22 · t · conflicted\n  worker-private-detail", true, failed.lost),
+  "SubtasksForceMerge failed: conflict gate is active\ntask-bb22: conflicted");
+  assert.equal(failed.value, true);
+
+  const clipped = tracked();
+  const long = projectClaudeManagedToolResult("SubtasksWatch", [{ type: "text", text: `password=${"s".repeat(40)} ${"w".repeat(600)}` }],
+    undefined, false, clipped.lost) as { outcome: string };
+  assert.equal(clipped.value, true);
+  assert.match(long.outcome, /^password=\[REDACTED\] w+ \[\.\.\. clipped \.\.\.\]$/, "redacted before it is clipped");
+
+  // Claude delivers SessionHosts' structuredContent as one JSON document: labels are dropped.
+  const snapshot = sessionHostsResult({ ownKinds: ["pi", "claude"], hosts: [{ id: "host-1", label: "private-host-label", kinds: ["pi"] }] });
+  const hosts = tracked();
+  assert.deepEqual(projectClaudeManagedToolResult("SessionHosts", JSON.stringify(snapshot.structuredContent), undefined, false, hosts.lost),
+    { ownKinds: ["pi", "claude"], hosts: [{ id: "host-1", kinds: ["pi"] }] });
+  assert.equal(hosts.value, true, "the dropped saved label is disclosed as an omission");
+  // The prose text form embeds saved labels; it is never summarized, only named.
+  const prose = tracked();
+  const text = (snapshot.content as Array<{ text: string }>)[0]!.text;
+  assert.match(text, /private-host-label/);
+  assert.equal(projectClaudeManagedToolResult("SessionHosts", [{ type: "text", text }], undefined, false, prose.lost), undefined);
+  assert.equal(projectClaudeManagedToolResult("SessionHosts", text, undefined, false, prose.lost), undefined);
+  assert.equal(prose.value, true);
+
+  // Only the producers' own gate templates are status; free text naming a gate is not.
+  const gate = tracked();
+  assert.deepEqual(projectClaudeManagedToolResult("SubtasksForceMerge", [{ type: "text", text: [
+    "SubtasksForceMerge refused.", "Gate detail: conflict gate leak-private-reason", "Conflict gate: none active",
+  ].join("\n") }], undefined, false, gate.lost), { outcome: "SubtasksForceMerge refused.", status: ["Conflict gate: none active"] });
+  assert.equal(gate.value, true);
+
+  for (const response of [[{ type: "image", data: "AAAA" }], [], { content: "x" }, 7, undefined]) {
+    const flag = tracked();
+    assert.equal(projectClaudeManagedToolResult("SubtasksInspect", response, undefined, false, flag.lost), undefined);
+    assert.equal(flag.value, true);
+  }
+});
+
+function observation(toolName: string, edges: "payload" | "identity" = "payload"): NativeReviewToolObservation {
+  const toolId = "toolu_x";
+  return edges === "identity"
+    ? { sessionId: "s", turnId: "p", toolId, readOnly: false, incomplete: true,
+      call: claudeReviewIdentityEvidence(toolName, toolId, "tool_call"),
+      result: claudeReviewIdentityEvidence(toolName, toolId, "tool_result", true) }
+    : { sessionId: "s", turnId: "p", toolId, readOnly: false,
+      call: { phase: "tool_call", toolName, adapter: "claude-cli", observationId: toolId, summary: "{}", detail: "{}", candidatePaths: [], riskSignals: [] },
+      result: { phase: "tool_result", toolName, adapter: "claude-cli", observationId: toolId, summary: "ok", detail: "ok", candidatePaths: [], riskSignals: [], isError: false } };
+}
+
+test("#961: the host keeps a managed payload only for its own exact server name", () => {
+  const own = observation(`mcp__${SERVER}__SubtasksMarkClean`);
+  assert.equal(restrictClaudeReviewManagedEvidence(own, SERVER), own);
+  const foreignServer = `pi_review_gate_${"f".repeat(32)}`;
+  for (const serverName of [foreignServer, undefined]) {
+    const restricted = restrictClaudeReviewManagedEvidence(own, serverName);
+    assert.deepEqual(restricted, {
+      sessionId: "s", turnId: "p", toolId: "toolu_x", readOnly: false, incomplete: true,
+      call: claudeReviewIdentityEvidence(own.call!.toolName, "toolu_x", "tool_call"),
+      result: claudeReviewIdentityEvidence(own.call!.toolName, "toolu_x", "tool_result", false),
+    });
+  }
+  const builtIn = observation("Bash");
+  assert.equal(restrictClaudeReviewManagedEvidence(builtIn, undefined), builtIn);
+  const identity = observation(`mcp__${foreignServer}__SubtasksMarkClean`, "identity");
+  assert.equal(restrictClaudeReviewManagedEvidence(identity, SERVER), identity);
+});
+
+test("#961: identity-only edges cross the wire only as incomplete, canonical, redaction-stable identities", () => {
+  const named = observation("mcp__probe_echo__Echo", "identity");
+  const line = encodeNativeReviewToolObservation(BOOTSTRAP, named);
+  assert.ok(line);
+  const decoded = decodeNativeReviewClientFrame(line);
+  assert.equal(decoded?.kind, "observation");
+  const delivered = decoded?.kind === "observation" ? redactNativeReviewToolObservation(decoded.frame) : undefined;
+  assert.deepEqual(delivered, named);
+  assert.equal(isClaudeReviewIdentityEvidence(named.call), true);
+  assert.equal(isClaudeReviewIdentityEvidence({ ...named.call, detail: "x" }), false);
+  assert.equal(isClaudeReviewIdentityEvidence({ ...named.result, isError: false }), false, "summary must match the outcome");
+
+  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, { ...named, incomplete: undefined }), undefined, "never complete");
+  for (const toolName of ["mcp.x:sk-abcdefghijklmnop", "has space", "x".repeat(201), "mcp__x__tool/1"]) {
+    const bad = observation(toolName, "identity");
+    assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, bad), undefined, toolName);
+  }
+  // An unsupported tool still cannot smuggle a payload edge.
+  assert.equal(encodeNativeReviewToolObservation(BOOTSTRAP, observation("mcp__probe_echo__Echo")), undefined);
+});
+
+test("#961: the evidence digest names uncaptured calls and guides corroboration only when they exist", () => {
+  const state = createEvidenceState();
+  const push = (event: Omit<EvidenceEvent, "sequence">) => state.events.push({ ...event, sequence: state.nextSequence++ });
+  push({ phase: "tool_call", toolName: "Bash", adapter: "claude-cli", observationId: "toolu_a", summary: "ls", detail: "ls", candidatePaths: [], riskSignals: [] });
+  const plain = buildEvidenceBundle(state, []).markdown;
+  assert.doesNotMatch(plain, /Uncaptured tool payloads/);
+
+  const tool = `mcp__${SERVER}__SubtasksMarkClean`;
+  push(claudeReviewIdentityEvidence(tool, "toolu_b", "tool_call"));
+  push(claudeReviewIdentityEvidence(tool, "toolu_b", "tool_result", false));
+  push(claudeReviewIdentityEvidence("ToolSearch", "toolu_c", "tool_call"));
+  push(claudeReviewIdentityEvidence("ToolSearch", "toolu_c", "tool_result", true));
+  assert.equal(state.events.filter(isUncapturedToolEvidence).length, 4);
+  const markdown = buildEvidenceBundle(state, []).markdown;
+  assert.match(markdown, /### Uncaptured tool payloads/);
+  assert.match(markdown, /claim to corroborate, not missing work/);
+  assert.ok(markdown.includes(`- ${tool} id=toolu_b: outcome success`));
+  assert.ok(markdown.includes("- ToolSearch id=toolu_c: outcome failure"));
+  assert.match(markdown, /#5 tool_result claude-cli\/ToolSearch id=toolu_c ERROR risks=tool_result_error: \[payload not captured; identity only; outcome failure\]/);
+});

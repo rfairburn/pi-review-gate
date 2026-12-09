@@ -4,6 +4,7 @@ import {
   MAX_OBSERVED_PATH_LENGTH,
   MAX_OBSERVED_PATHS_PER_EVENT,
   MAX_OBSERVED_TOOL_EVENTS,
+  isUncapturedToolEvidence,
   recordToolEventObservability,
   type EvidenceEvent,
 } from "../evidence";
@@ -141,8 +142,9 @@ export class NativeReviewObservations {
   private readonly earlyTools = new Map<string, { turnId: string; toolId: string }>();
   private earlyToolsOverflow = false;
 
-  /** A live Codex steering prompt shares the armed exchange. It cannot open
-   * or revive a cut, or move the captured cutoff or the replay ledger. */
+  /** A live steering prompt (Codex steering, or a Claude prompt queued into the
+   * busy turn under the same root prompt_id) shares the armed exchange. It cannot
+   * open or revive a cut, or move the captured cutoff or the replay ledger. */
   preservePrompt(turnId: string, window: ReviewWindow | undefined): Cut | undefined {
     const interval = this.interval;
     if (interval?.state !== "open" || interval.turnId !== turnId || interval.window !== window
@@ -332,6 +334,17 @@ export class NativeReviewObservations {
       exactGap: false, scopedGap: false, lateGap: false };
   }
 
+  /** Drop one staged identity-only edge of this unsealed interval to admit captured payload. */
+  private evictUncapturedEdge(interval: Interval): boolean {
+    const index = interval.staged.findIndex(isUncapturedToolEvidence);
+    if (index === -1) return false;
+    interval.staged.splice(index, 1);
+    interval.incomplete = true;
+    recordToolEventObservability(interval.window.evidence, "Native review", { mode: "structured",
+      description: "Some uncaptured tool call identities were omitted to retain captured tool payloads within the event limit." });
+    return true;
+  }
+
   private makePayloadRoom(interval: Interval): boolean {
     const { window, exchange } = interval;
     const first = window.evidence.events[0];
@@ -472,8 +485,10 @@ export class NativeReviewObservations {
         interval.incomplete = true;
         return;
       }
+      // #961: an identity-only edge never displaces captured payload. It gets
+      // no room of its own, and a payload edge first evicts one staged here.
       if (window.evidence.events.length + pendingCount + interval.staged.length >= MAX_OBSERVED_TOOL_EVENTS
-        && !this.makePayloadRoom(interval)) {
+        && (isUncapturedToolEvidence(copy) || (!this.evictUncapturedEdge(interval) && !this.makePayloadRoom(interval)))) {
         interval.overflow = true;
         return;
       }

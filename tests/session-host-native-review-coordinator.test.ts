@@ -53,6 +53,7 @@ import {
   MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES,
   parseNativeReviewVerdict,
   NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV,
+  claudeReviewIdentityEvidence,
   type NativeReviewBootstrap,
   type NativeReviewRequest,
   type NativeReviewVerdict,
@@ -700,6 +701,131 @@ test("#772 phase 2: a fenced Git-loss correction keeps its fallback basis withou
     assert.equal(capture.mock.callCount(), 1, "the next window can capture; Git loss did not latch this session");
   } finally {
     if (await exists(saved)) await rename(saved, gitDir);
+    await harness.dispose();
+  }
+});
+
+test("#961: a Claude prompt queued into the busy turn keeps that turn's observations through every Stop continuation", async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  const { coordinator } = harness;
+  const id = "queued-prompt";
+  const send = (request: NativeReviewRequest, turnId = "root") =>
+    coordinator.onReviewRequest(observationCut("claude", request, turnId), newAbortSignal().signal, true);
+  const write = (label: string, turnId = "root") => {
+    coordinator.noteToolObservation(observation(id, turnId, label, label));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+  };
+  try {
+    await harness.setMode("needs_changes");
+    assert.deepEqual(await send(ups(id)), { action: "allow" });
+    write("before-queued");
+    // Claude re-fires UserPromptSubmit with the SAME prompt_id for a message
+    // typed into the busy turn; it shares the armed exchange.
+    assert.deepEqual(await send(ups(id, "also confirm the gate")), { action: "allow" });
+    write("after-queued");
+    await writeFile(join(harness.workspace, "index.ts"), "after\n");
+    const first = await observationBundle(await send(stop(id)));
+    assert.deepEqual(first.evidence.events.map((event) => event.summary),
+      ["before-queued call", "before-queued result", "after-queued call", "after-queued result"]);
+    assert.deepEqual(first.evidence.toolObservabilityNotes, []);
+    assert.match(await readText(join(first.invocation, "reviewer-context.md")), /also confirm the gate/,
+      "the queued request is part of what the turn was asked to do");
+
+    write("continuation");
+    await writeFile(join(harness.workspace, "index.ts"), "fixed\n");
+    const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
+    assert.deepEqual(second.evidence.events.filter((event) => event.exchangeSequence === 2).map((event) => event.summary),
+      ["continuation call", "continuation result"]);
+    assert.deepEqual(second.evidence.toolObservabilityNotes, []);
+
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#961: a same-id Claude prompt queued into a Stop-block continuation joins that continuation", async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  const { coordinator } = harness;
+  const id = "continuation-queued";
+  const send = (request: NativeReviewRequest) =>
+    coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  const write = (label: string) => {
+    coordinator.noteToolObservation(observation(id, "root", label, label));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+  };
+  try {
+    await harness.setMode("needs_changes");
+    assert.deepEqual(await send(ups(id)), { action: "allow" });
+    write("first");
+    await writeFile(join(harness.workspace, "index.ts"), "first\n");
+    const first = await observationBundle(await send(stop(id)));
+    assert.deepEqual(first.evidence.events.map((event) => event.summary), ["first call", "first result"]);
+    // The block continues the same turn; a message queued into it re-submits the
+    // same prompt identity and joins the open continuation.
+    assert.deepEqual(await send(ups(id, "queued into the correction")), { action: "allow" });
+    write("correction");
+    await writeFile(join(harness.workspace, "index.ts"), "corrected\n");
+    const second = await observationBundle(await send({ ...stop(id), stopHookActive: true }), "0002");
+    assert.deepEqual(second.evidence.events.filter((event) => event.exchangeSequence === 2).map((event) => event.summary),
+      ["correction call", "correction result"]);
+    assert.deepEqual(second.evidence.toolObservabilityNotes, []);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#961: a same-id Claude prompt after its turn ended takes the ordinary disclosed cut", async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  const { coordinator } = harness;
+  const id = "ended-replay";
+  const send = (request: NativeReviewRequest) =>
+    coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  try {
+    await harness.setMode("needs_changes");
+    assert.deepEqual(await send(ups(id)), { action: "allow" });
+    // No qualifying activity: the Stop allows and the turn ends unreviewed.
+    assert.equal((await send(stop(id))).action, "allow");
+    // The ended turn's identity arrives again: it owns no open interval, so
+    // nothing is revived and the gap is disclosed instead of attributed.
+    assert.deepEqual(await send(ups(id, "replayed")), { action: "allow" });
+    coordinator.noteToolObservation(observation(id, "root", "after-replay", "after-replay"));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    await writeFile(join(harness.workspace, "index.ts"), "replayed\n");
+    const { evidence } = await observationBundle(await send(stop(id)));
+    assert.deepEqual(evidence.events, []);
+    assert.match(evidence.toolObservabilityNotes.join("\n"), /does not establish that no tools ran/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("#961: at the event limit, captured payload evicts staged identity-only edges and never the reverse", async () => {
+  const harness = await createHarness({ backend: "claude", git: false });
+  const { coordinator } = harness;
+  const id = "identity-budget";
+  const send = (request: NativeReviewRequest) =>
+    coordinator.onReviewRequest(observationCut("claude", request, "root"), newAbortSignal().signal, true);
+  const named = (toolId: string): NativeReviewToolObservation => ({
+    sessionId: id, turnId: "root", toolId, readOnly: false, incomplete: true,
+    call: claudeReviewIdentityEvidence("ToolSearch", toolId, "tool_call"),
+    result: claudeReviewIdentityEvidence("ToolSearch", toolId, "tool_result", false),
+  });
+  try {
+    await harness.setMode("needs_changes");
+    assert.deepEqual(await send(ups(id)), { action: "allow" });
+    for (let index = 0; index < MAX_OBSERVED_TOOL_EVENTS / 2; index += 1) coordinator.noteToolObservation(named(`toolu_n${index}`));
+    coordinator.noteToolObservation(observation(id, "root", "payload", "payload"));
+    coordinator.noteToolActivity(id, { toolName: "Write", readOnly: false });
+    coordinator.noteToolObservation(named("toolu_late"));
+    await writeFile(join(harness.workspace, "index.ts"), "after\n");
+    const { evidence } = await observationBundle(await send(stop(id)));
+    assert.equal(evidence.events.length, MAX_OBSERVED_TOOL_EVENTS);
+    assert.deepEqual(evidence.events.slice(-2).map((event) => event.summary), ["payload call", "payload result"]);
+    assert.equal(evidence.events.filter((event) => event.observationId === "toolu_late").length, 0);
+    assert.equal(evidence.events.filter((event) => event.observationId === "toolu_n0").length, 0, "the oldest identities yield first");
+    const notes = evidence.toolObservabilityNotes.join("\n");
+    assert.match(notes, /uncaptured tool call identities were omitted to retain captured tool payloads/);
+  } finally {
     await harness.dispose();
   }
 });

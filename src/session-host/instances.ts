@@ -124,7 +124,7 @@ import type {
 	NativeReviewToolObservation,
 	NativeReviewVerdict,
 } from "./native-review-hook-protocol";
-import { parseNativeReviewBootstrap } from "./native-review-hook-protocol";
+import { parseNativeReviewBootstrap, restrictClaudeReviewManagedEvidence } from "./native-review-hook-protocol";
 import type { NativeReviewCaptureScope } from "./native-review-coordinator";
 import type {
 	NativeReviewHookArtifactLease,
@@ -8205,7 +8205,11 @@ export class InstanceManager {
 						try {
 							// Record synchronously before the broker acknowledges receipt. A legacy
 							// handle without this optional sink still answers review requests.
-							return handle.noteToolObservation?.(observation);
+							// #961: a managed MCP payload survives only for this host's own
+							// exact server name; anything else is identity and outcome only.
+							return handle.noteToolObservation?.(
+								restrictClaudeReviewManagedEvidence(observation, this.#nativeMcpLane?.serverName),
+							);
 						} catch {
 							// Best-effort evidence cannot affect activity, the row, or a verdict.
 						}

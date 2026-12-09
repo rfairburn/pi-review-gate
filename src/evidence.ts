@@ -68,6 +68,23 @@ export interface EvidenceEvent {
   isError?: boolean;
 }
 
+/**
+ * #961: the fixed summaries of an identity-only native tool edge: a root call
+ * that was observed by exact tool name, call id, and outcome, but whose input or
+ * result payload was not captured. Such an edge carries no detail and no paths.
+ */
+export const UNCAPTURED_TOOL_CALL_SUMMARY = "[payload not captured; identity only]";
+export function uncapturedToolResultSummary(isError: boolean): string {
+  return `[payload not captured; identity only; outcome ${isError ? "failure" : "success"}]`;
+}
+
+/** True for an identity-only edge (see {@link UNCAPTURED_TOOL_CALL_SUMMARY}). */
+export function isUncapturedToolEvidence(event: Pick<EvidenceEvent, "phase" | "summary" | "detail" | "isError">): boolean {
+  if (event.detail !== undefined) return false;
+  return event.phase === "tool_call" ? event.summary === UNCAPTURED_TOOL_CALL_SUMMARY
+    : event.summary === uncapturedToolResultSummary(event.isError === true);
+}
+
 export interface EvidenceCandidate {
   path: string;
   absolutePath: string;
@@ -1575,6 +1592,22 @@ function renderEvidenceMarkdown(bundle: Omit<EvidenceBundle, "markdown">): strin
       const paths = event.candidatePaths.length > 0 ? ` paths=${event.candidatePaths.join(",")}` : "";
       const observationId = event.observationId ? ` id=${event.observationId}` : "";
       lines.push(`- #${event.sequence} ${event.phase} ${event.adapter ? `${event.adapter}/` : ""}${event.toolName}${observationId}${event.isError ? " ERROR" : ""}${paths}${risks}: ${event.summary}`);
+    }
+    const uncaptured = new Map<string, string>();
+    for (const event of bundle.events) {
+      if (!isUncapturedToolEvidence(event)) continue;
+      const key = `${event.toolName}\u0000${event.observationId ?? `#${event.sequence}`}`;
+      if (event.phase === "tool_result") uncaptured.set(key, `${event.toolName}${event.observationId ? ` id=${event.observationId}` : ""}: outcome ${event.isError ? "failure" : "success"}`);
+      else if (!uncaptured.has(key)) uncaptured.set(key, `${event.toolName}${event.observationId ? ` id=${event.observationId}` : ""}`);
+    }
+    if (uncaptured.size > 0) {
+      lines.push(
+        "",
+        "### Uncaptured tool payloads",
+        "These root tool calls ran and were observed by tool name, call id, and outcome, but their input or result payload was not captured (marked \"payload not captured\" in the digest above). A named but uncaptured call is a claim to corroborate, not missing work: for an orchestration call (for example a Subtasks* or SessionSpawn call), check the durable state or later observations you are shown, such as an inspection result or a read of execution state, before concluding the step did or did not happen. Its recorded outcome shows only whether the call itself reported success or failure, not what it changed.",
+      );
+      for (const entry of [...uncaptured.values()].slice(0, 50)) lines.push(`- ${entry}`);
+      if (uncaptured.size > 50) lines.push(`- ... ${uncaptured.size - 50} more uncaptured call(s) in the digest above.`);
     }
   }
 

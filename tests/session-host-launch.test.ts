@@ -3483,6 +3483,8 @@ test("the startup options helper resolves only the own compiled package scripts 
       "session-host/native-conversation.js",
       "session-host/native-review-hook-protocol.js",
       "session-host/native-review-tool-classifier.js",
+      "session-host/native-review-managed-evidence.js",
+      "execution/tool-names.js",
       "session-host/native-mcp-protocol.js",
       "session-host/native-mcp-stdio.js",
       "session-host/session-backend.js",

@@ -386,6 +386,45 @@ host owns, asked to resume exactly one conversation:
   until they settle and is removed only by your deliberate Delete. The remembered
   UUID and target, when present, are kept, so the next restart can try again;
   Delete is the only way to forget the row.
+- **Waiting for a conversation Claude still has open.** On Linux, macOS, and
+  Windows, an automatic startup restoration whose fresh trusted inventory finds
+  its exact remembered conversation still open as an interactive Claude session
+  in the same recorded workspace waits instead of failing. The fresh trusted read
+  is each platform's own — the POSIX background-job inventory, or the Windows
+  same-profile job read — and everything else about the wait is shared: one
+  notice, one cadence, one bound, one cancellation. The card keeps its own row,
+  id, position, and title and says `waiting to restore` on its status line — not
+  `error`, not `<Provider> (unavailable)`, and no claim that the old process is
+  gone — with the fixed line `Claude still reports it open` as its own row
+  directly under it, drawn collapsed or expanded. This is presentation only: the
+  row is still the same manager-owned row with the same launch owner, and nothing
+  has been started. The host re-runs its own fresh, trusted inventory read about
+  every 5 seconds, one check at a time, for at most about 45 seconds for that row.
+  A check that positively reports the conversation closed gives the row the same
+  exact `--resume <UUID>` it would otherwise have composed; a check that finds the
+  exact attachable job instead goes through the live-attachment admission above,
+  with every current route, ownership, and review check still applied — on
+  Windows that is the same protected-binding rearm and direct attach a live job
+  always gets, and a closed conversation still re-checks its exact saved slot
+  before the resume is written. Any other answer — an unavailable, unreadable, or
+  unverified inventory, a different workspace, an ambiguity, or the conversation
+  still open when the bound is reached — ends the wait with the bounded
+  unavailable row and its normal **Retry** below, and never with a resume this
+  host cannot prove. Each check re-runs that platform's whole trusted read — the
+  exact executable, environment, workspace, and session, and on POSIX the
+  executable's observed identity — rather than reusing a cached selection. The
+  bound is measured on a monotonic clock: no check is ever started past it, a
+  check still running when it is reached is ended, and a check that cannot be
+  interrupted still cannot hold the row past the bound — its late answer is not
+  acted on. And a delayed answer is admitted as
+  freshly as a first one: the exact executable is re-admitted and, on POSIX, the
+  saved route the attachment would reuse is read again, so a binding that changed
+  while the row waited is refused with nothing written. Only automatic startup
+  restoration waits: a deliberate New, a manual **Retry**, a blocked or ambiguous
+  restore, Codex, and Pi are unchanged. Other rows and the whole sidebar keep
+  responding while a row waits, and that row's eventual answer changes only its
+  own card, never your selection. Quitting the host cancels an outstanding wait
+  immediately, and an answer that arrives afterwards starts nothing.
 - **Claude Resume and Retry.** **Resume** on a stopped Claude card and
   **Retry** on an unavailable Claude card reopen only that card's saved
   conversation in its original slot; another failure keeps the slot. A genuinely
@@ -983,6 +1022,11 @@ has a census (for example, two native tasks plus one managed task is `bg tasks 3
 If either applicable count is unknown, the total is unknown. Shell counts and
 stop authority are unchanged. An unobserved field is never rendered as a zero
 or as rest, and a displayed foreground rest never grants idle-only stop authority.
+The one automatic Claude restoration that is waiting for Claude to close its
+conversation replaces that card's status line with `waiting to restore` and adds
+exactly one fixed row directly under it (`Claude still reports it open`),
+collapsed or expanded, and the card is exactly that one row taller; every other
+card keeps the rows above unchanged.
 
 **Current state versus events, and freshness.** The host's status model is
 event-driven with no periodic polling, and the shipped observer keeps that rule: the

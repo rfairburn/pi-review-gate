@@ -34,6 +34,7 @@ import {
   NativeClaudeDaemonRestoreError,
   createNativeCliLauncher,
   fenceUnsupportedWindowsMarkedDescriptor,
+  type ClaudeRestoreWaitSleep,
   type NativeCliLaunchDescriptor,
   type NativeCliLaunchRequest,
   type NativeCliLauncherOptions,
@@ -1774,5 +1775,497 @@ test("manager: a stop during a pending Windows managed launch takes the row, and
     } finally {
       await harness.dispose();
     }
+  });
+});
+
+/* ------------------------------------------------------------------------------
+ * #953 Windows: an automatic saved-slot RESTORATION whose fresh same-profile job
+ * read finds the exact conversation still open as an INTERACTIVE Claude session
+ * in the exact remembered workspace waits instead of failing. The wait itself is
+ * the shared one — one notice, one cadence, one bound, one cancellation — and
+ * the only Windows part of it is the probe: this same-profile job read. Every
+ * Windows route, seed, ownership, and review proof still runs, unchanged, on the
+ * answer the wait hands back, and without the owner's opt-in the row keeps the
+ * answer this shape always produced.
+ *
+ * Portable checks only: the platform is injected as `win32`, the job read, the
+ * attach-route store, and the wait's clock and sleep are recording seams, and the
+ * target is a never-executed fixture file. Nothing here claims live Windows
+ * provider behavior; that remains a real-Windows verification handoff.
+ * ---------------------------------------------------------------------------- */
+
+const interactiveSession = (workspace: string): JobOutcome =>
+  ({ outcome: "exact-interactive-session", sessionId: SAVED_UUID, workspace }) as unknown as JobOutcome;
+
+/**
+ * A deterministic wait: no wall clock is ever slept, and `onStep` lets a case
+ * cancel the row's own signal at a chosen recheck.
+ */
+function waitSeam(timing: { intervalMs?: number; deadlineMs?: number } = {}, onStep?: (step: number) => void) {
+  const clock = { now: 0 };
+  const steps: number[] = [];
+  const notices = { count: 0 };
+  const sleep: ClaudeRestoreWaitSleep = async (ms, signal) => {
+    steps.push(ms);
+    clock.now += ms;
+    onStep?.(steps.length);
+    return signal.aborted ? "aborted" : "waited";
+  };
+  return {
+    steps,
+    notices,
+    /** The launcher seams of one waiting restoration. */
+    launcher: {
+      claudeRestoreWaitTiming: {
+        intervalMs: timing.intervalMs ?? 5_000,
+        deadlineMs: timing.deadlineMs ?? 45_000,
+        clock: () => clock.now,
+        sleep,
+      },
+    } satisfies Partial<NativeCliLauncherOptions>,
+    /** The owner's opt-in: a one-shot notice and THIS row's cancellation signal. */
+    wait: (signal: AbortSignal): NonNullable<NativeCliLaunchRequest["claudeRestoreWait"]> => ({
+      onWaiting: () => { notices.count += 1; },
+      signal,
+    }),
+  };
+}
+
+test("#953 windows saved slot: an interactive session without the owner's opt-in keeps the immediate typed refusal, with no wait and no notice", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace)]);
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobs.read })("claude", savedRequest(bin, workspace)),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(jobs.calls.length, 1, "one read is the whole story: no wait was entered");
+    assert.deepEqual([calls.seeds.length, calls.routes.length], [0, 0], "no seed and no route is written");
+    assert.equal(saved.rearms.length, 0, "never switched to an attach rearm");
+    assert.deepEqual([recorder.hook.length, recorder.review.length, recorder.mcp.length], [0, 0, 0],
+      "the refusal lands before any lane is staged, so there is nothing to release");
+  });
+});
+
+test("#953 windows saved slot: the opted-in restoration waits with fresh job reads, then resumes the exact saved slot with the same --resume", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace), notLive("exact-job-not-live")]);
+    const seam = waitSeam();
+    const controller = new AbortController();
+    const descriptor = await freshLauncher(recorder, store, {}, {
+      windowsClaudeAgentJob: jobs.read, ...seam.launcher,
+    })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) }));
+    try {
+      assert.equal(seam.notices.count, 1, "the owner's one-shot notice fired exactly once");
+      assert.deepEqual(seam.steps, [5_000, 5_000], "one fresh check per fixed interval, in sequence");
+      // The first read, two rechecks, and the resume's own pre-write recheck.
+      assert.equal(jobs.calls.length, 4);
+      // The first read is the launcher's own, before any wait exists. Every
+      // recheck runs under the waiter's own signal — the row's cancellation linked
+      // with the row's remaining bound — so it is a fresh live signal per probe,
+      // never a shared, cached, or already-ended one.
+      assert.equal(jobs.calls[0]!.signal, undefined, "the first read is not a wait probe");
+      const rechecks = [jobs.calls[1]!.signal, jobs.calls[2]!.signal];
+      assert.deepEqual(rechecks.map((signal) => signal !== undefined && signal.aborted === false), [true, true],
+        "each recheck carried its own live signal");
+      assert.equal(new Set(rechecks).size, 2, "one fresh signal per probe, never a reused one");
+      for (const call of jobs.calls) {
+        assert.deepEqual([call.file, call.workspace, call.sessionId], [join(bin, "claude.exe"), workspace, SAVED_UUID],
+          "every check is the same exact session, workspace, and image");
+        assert.equal(Object.keys(call.env).some((name) => /BOOTSTRAP|ATTACH_ROUTE/iu.test(name)), false,
+          "the inventory sees no bootstrap or route marker");
+      }
+      // The answer ends the wait as an ordinary saved-slot resume: same UUID,
+      // same route write, and no attach rearm.
+      assert.equal(descriptor.args[descriptor.args.indexOf("--resume") + 1], SAVED_UUID, "the same exact resume");
+      assert.ok(!descriptor.args.includes("--session-id"));
+      assert.equal(saved.rearms.length, 0, "a conversation that closed is never switched to an attach");
+      assert.equal(calls.routes.length, 1, "the ordinary resume route write runs once");
+      assert.equal(calls.routes[0]!.input.providerConversationId, SAVED_UUID);
+      assertNoOldOrNewCredential(descriptor);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 });
+  });
+});
+
+test("#953 windows saved slot: a wait that ends with the session still open is bounded, ends typed unavailable, and starts nothing", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace)]);
+    const seam = waitSeam();
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobs.read, ...seam.launcher })(
+        "claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(new AbortController().signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "interactive-session-open",
+    );
+    assert.deepEqual(seam.steps, Array.from({ length: 9 }, () => 5_000),
+      "the fixed bound is nine steps at the fixed cadence, never more");
+    assert.equal(jobs.calls.length, 9, "one read plus eight rechecks: the ninth step reaches the bound, so no tenth read starts");
+    assert.equal(seam.notices.count, 1, "the row said it was waiting once, never twice");
+    assert.deepEqual([calls.seeds.length, calls.routes.length], [0, 0], "nothing is written for a row that never started");
+    assert.equal(saved.rearms.length, 0);
+    assert.deepEqual([recorder.hook.length, recorder.review.length, recorder.mcp.length], [0, 0, 0],
+      "an expired wait ends before any lane is staged: nothing is left held");
+  });
+});
+
+test("#953 windows saved slot: the last step is capped to the time that is left and no check starts past the bound", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam(Array.from({ length: 6 }, () => interactiveSession(workspace)));
+    const seam = waitSeam({ intervalMs: 5_000, deadlineMs: 12_000 });
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobs.read, ...seam.launcher })(
+        "claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(new AbortController().signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "interactive-session-open",
+    );
+    // The same shared bound as POSIX: no step is ever scheduled past it, and the
+    // check the capped step completes would have started after it.
+    assert.deepEqual(seam.steps, [5_000, 5_000, 2_000], "the last step is capped to the remaining bound");
+    assert.equal(jobs.calls.length, 3, "one read plus two rechecks, and never a read at or past the bound");
+    assert.equal(seam.notices.count, 1);
+    assert.deepEqual([calls.seeds.length, calls.routes.length], [0, 0]);
+    assert.equal(saved.rearms.length, 0);
+  });
+});
+
+test("#953 windows saved slot: a conversation that became an exact live job during the wait still runs the full attach admission", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), liveJob(workspace)]);
+    const seam = waitSeam();
+    const descriptor = await freshLauncher(recorder, store, {}, {
+      windowsClaudeAgentJob: jobs.read, ...seam.launcher,
+    })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(new AbortController().signal) }));
+    try {
+      assert.equal(seam.notices.count, 1);
+      assert.deepEqual(seam.steps, [5_000], "the wait ends on the first affirmative answer");
+      // The ordinary direct attach of the exact unique selector, with every
+      // Windows proof the non-waiting path runs: re-read under the ORIGINAL seed,
+      // one candidate-preserving rearm, the job read again before the descriptor,
+      // and the committed revision read back.
+      assert.deepEqual(descriptor.args, ["attach", SELECTOR]);
+      assert.equal(descriptor.commandLine, undefined, "the direct native image, no cmd.exe rendering");
+      assert.equal(saved.rearms.length, 1, "the existing rearm admission ran unchanged");
+      assert.equal(typeof saved.rearms[0]!.expectSlot, "function", "the in-turn exact-slot check is still carried");
+      assert.equal(jobs.calls.length, 3, "the first read, the recheck, and the pre-descriptor re-read");
+      assert.equal(calls.routes.length, 0, "an attach never writes a resume route");
+      assertNoOldOrNewCredential(descriptor);
+    } finally {
+      await releaseLeases(descriptor);
+    }
+  });
+});
+
+test("#953 windows saved slot: a cancelled wait stops probing at once and an unproven recheck never becomes a resume", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    // Cancellation mid-wait: the row's own signal ends the loop before the next
+    // check, and nothing is written or spawned for it.
+    const controller = new AbortController();
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace), notLive("no-entry")]);
+    const seam = waitSeam({}, (step) => {
+      if (step === 2) controller.abort();
+    });
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: jobs.read, ...seam.launcher })(
+        "claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) })),
+      /the Claude restore wait was cancelled/u,
+    );
+    assert.equal(jobs.calls.length, 2, "cancelling stops probing immediately: no third read");
+    assert.deepEqual([calls.seeds.length, calls.routes.length], [0, 0], "a cancelled row writes nothing");
+    assert.equal(saved.rearms.length, 0);
+    assert.deepEqual([recorder.hook.length, recorder.review.length, recorder.mcp.length], [0, 0, 0],
+      "a cancelled row never staged a lane, so nothing is left held");
+
+    // The row's cancellation reaches a check that is ALREADY in flight too: the
+    // probe's own signal is ended, so a stopped row leaves no read running.
+    const midRecorder = newRecorder();
+    const mid = savedStore(savedRoute(workspace));
+    const midController = new AbortController();
+    let inFlight: AbortSignal | undefined;
+    const hangingRead: NonNullable<NativeCliLauncherOptions["windowsClaudeAgentJob"]> = async (request) => {
+      // The launcher's own first read answers normally; only a wait probe hangs.
+      const probeSignal = request.signal;
+      if (probeSignal === undefined) return interactiveSession(workspace);
+      inFlight = probeSignal;
+      return await new Promise<JobOutcome>((_resolve, reject) => {
+        const stop = (): void => reject(new Error("synthetic: the row ended the read"));
+        if (probeSignal.aborted) stop();
+        else probeSignal.addEventListener("abort", stop, { once: true });
+        setTimeout(stop, 5_000);
+      });
+    };
+    const midSeam = waitSeam();
+    setTimeout(() => midController.abort(), 20);
+    await assert.rejects(
+      freshLauncher(midRecorder, mid.store, {}, { windowsClaudeAgentJob: hangingRead, ...midSeam.launcher })(
+        "claude", savedRequest(bin, workspace, { claudeRestoreWait: midSeam.wait(midController.signal) })),
+      /the Claude restore wait was cancelled/u,
+      "a cancellation during a check ends the wait",
+    );
+    assert.ok(inFlight !== undefined && inFlight.aborted, "the in-flight check was ended, not waited out");
+    assert.deepEqual([mid.calls.seeds.length, mid.calls.routes.length], [0, 0], "and it wrote nothing");
+
+    // An unproven recheck is never turned into a resume, and a workspace answer
+    // keeps its own typed reason.
+    for (const [label, later, reason] of [
+      ["the job read could not answer", "throw", "inventory-unavailable"],
+      ["the job state is unproven", jobUnavailable("job-state-without-process-evidence"), "inventory-unavailable"],
+      ["the job reports another workspace", jobUnavailable("workspace-mismatch"), "workspace-mismatch"],
+    ] as const satisfies readonly (readonly [string, "throw" | JobOutcome, NativeClaudeDaemonRestoreError["reason"]])[]) {
+      const lateRecorder = newRecorder();
+      const late = savedStore(savedRoute(workspace));
+      const lateJobs = jobSeam([interactiveSession(workspace), later]);
+      const lateSeam = waitSeam();
+      await assert.rejects(
+        freshLauncher(lateRecorder, late.store, {}, { windowsClaudeAgentJob: lateJobs.read, ...lateSeam.launcher })(
+          "claude", savedRequest(bin, workspace, { claudeRestoreWait: lateSeam.wait(new AbortController().signal) })),
+        (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === reason,
+        label,
+      );
+      assert.equal(lateJobs.calls.length, 2, `${label}: the unproven answer ends the wait at once`);
+      assert.deepEqual([late.calls.seeds.length, late.calls.routes.length], [0, 0], `${label}: no resume is written`);
+      assert.equal(late.saved.rearms.length, 0, `${label}: never switched to an attach`);
+      assert.deepEqual([lateRecorder.hook.length, lateRecorder.review.length, lateRecorder.mcp.length], [0, 0, 0],
+        `${label}: the refusal lands before any lane is staged`);
+    }
+  });
+});
+
+test("#953 windows saved slot: a target that stops resolving during the wait answers nothing and starts nothing", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const reads: { file: string; signal?: AbortSignal }[] = [];
+    const read: NonNullable<NativeCliLauncherOptions["windowsClaudeAgentJob"]> = async (request) => {
+      reads.push({ file: request.file, ...(request.signal === undefined ? {} : { signal: request.signal }) });
+      if (reads.length === 1) {
+        // The configured target goes away while the row waits, so the next
+        // delayed read can no longer attribute anything to this launch's image.
+        await rm(join(bin, "claude.exe"));
+      }
+      return interactiveSession(workspace);
+    };
+    const seam = waitSeam();
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, { windowsClaudeAgentJob: read, ...seam.launcher })(
+        "claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(new AbortController().signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(reads.length, 1, "the delayed check refused before running any further job read");
+    assert.equal(seam.notices.count, 1, "the row still said it was waiting");
+    assert.deepEqual([calls.seeds.length, calls.routes.length], [0, 0], "nothing is written for a row that could not be attributed");
+    assert.equal(saved.rearms.length, 0, "and it was never switched to an attach");
+    assert.deepEqual([recorder.hook.length, recorder.review.length, recorder.mcp.length], [0, 0, 0],
+      "the refusal lands before any lane is staged");
+  });
+});
+
+test("#953 windows saved slot: a same-path replacement during a delayed read is never the admitted image", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace)]);
+    const seam = waitSeam();
+    const controller = new AbortController();
+    const image = join(bin, "claude.exe");
+    const reads: string[] = [];
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          reads.push(request.file);
+          if (reads.length === 2) {
+            // Same path, same resolution, a DIFFERENT image: resolution alone
+            // still matches, so only the recorded identity can catch this.
+            await rm(image);
+            await writeFile(image, "MZ replaced\n");
+            await chmod(image, 0o755);
+          }
+          return jobs.read(request);
+        },
+        ...seam.launcher,
+      })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(reads.length, 2, "the disowned read was not retried and no further read ran");
+    assert.equal(seam.notices.count, 1, "the row waited exactly once");
+    assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0],
+      "a replacement during the wait arms, rearms, and writes nothing");
+    assert.deepEqual([recorder.hook.length, recorder.review.length, recorder.mcp.length], [0, 0, 0],
+      "and nothing is staged from an image this launch never admitted");
+  });
+});
+
+test("#953 windows saved slot: an in-place rewrite during a delayed read is never the admitted image", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace)]);
+    const seam = waitSeam();
+    const controller = new AbortController();
+    const image = join(bin, "claude.exe");
+    const reads: string[] = [];
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          reads.push(request.file);
+          if (reads.length === 2) {
+            // No unlink, no new file: the same device and file index survive, so
+            // only the length and change times can show these are not the bytes
+            // this launch admitted.
+            await writeFile(image, "MZ rewritten in place during a delayed read\n");
+          }
+          return jobs.read(request);
+        },
+        ...seam.launcher,
+      })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(reads.length, 2, "the disowned read was not retried and no further read ran");
+    assert.equal(seam.notices.count, 1, "the row waited exactly once");
+    assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0],
+      "a rewrite during the wait arms, rearms, and writes nothing");
+    assert.deepEqual([recorder.hook.length, recorder.review.length, recorder.mcp.length], [0, 0, 0],
+      "and nothing is staged from bytes this launch never admitted");
+  });
+});
+
+test("#953 windows saved slot: an in-place rewrite during the final no-live confirmation writes nothing and returns no descriptor", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace), notLive("exact-job-not-live")]);
+    const seam = waitSeam();
+    const controller = new AbortController();
+    const image = join(bin, "claude.exe");
+    const reads: string[] = [];
+    // Rewritten in place while the FINAL no-live read is in flight: the device
+    // and file index are unchanged, so a fence that compared only those would
+    // accept this answer, write the saved route, and hand back a launch
+    // descriptor for a different executable.
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          reads.push(request.file);
+          if (reads.length === 4) await writeFile(image, "MZ rewritten in place during the final no-live read\n");
+          return jobs.read(request);
+        },
+        ...seam.launcher,
+      })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(reads.length, 4, "the final confirmation ran once, and nothing ran after it was disowned");
+    assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0],
+      "no route is written, and the rejection is the proof that no descriptor was returned");
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "every staged lease is released once");
+  });
+});
+
+test("#953 windows saved slot: a same-path replacement during the final no-live confirmation writes nothing", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace), notLive("exact-job-not-live")]);
+    const seam = waitSeam();
+    const controller = new AbortController();
+    const image = join(bin, "claude.exe");
+    const reads: string[] = [];
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          reads.push(request.file);
+          if (reads.length === 4) {
+            // The image changes while the FINAL no-live read is in flight, so the
+            // answer this read returns belongs to an image this launch never
+            // admitted, and neither the resume write nor its in-turn fence may
+            // treat the path as proof of the target.
+            await rm(image);
+            await writeFile(image, "MZ replaced\n");
+            await chmod(image, 0o755);
+          }
+          return jobs.read(request);
+        },
+        ...seam.launcher,
+      })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(reads.length, 4, "the final confirmation ran once, and nothing ran after it was disowned");
+    assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0],
+      "no route is written for an image this launch can no longer attribute");
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "every staged lease is released once");
+  });
+});
+
+test("#953 windows saved slot: a retarget during the final no-live confirmation refuses before any route write", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace), notLive("exact-job-not-live")]);
+    const seam = waitSeam();
+    const controller = new AbortController();
+    const reads: { file: string; signal?: AbortSignal }[] = [];
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          reads.push({ file: request.file, ...(request.signal === undefined ? {} : { signal: request.signal }) });
+          if (reads.length === 4) {
+            // The configured target stops resolving WHILE the final no-live read
+            // is in flight: a pre-read check alone cannot see that.
+            await rm(join(bin, "claude.exe"));
+          }
+          return jobs.read(request);
+        },
+        ...seam.launcher,
+      })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(reads.length, 4, "the final confirmation ran once, and nothing ran after this launch disowned it");
+    assert.equal(reads[3]!.signal, controller.signal, "the recovery confirmation carries this row's own signal");
+    assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0],
+      "no route is written from a read this launch can no longer attribute");
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "every staged lease is released once");
+  });
+});
+
+test("#953 windows saved slot: stopping the row during the final no-live confirmation refuses its late answer", async () => {
+  await launcherFixture(async (bin, workspace) => {
+    const recorder = newRecorder();
+    const { store, calls, saved } = savedStore(savedRoute(workspace));
+    const jobs = jobSeam([interactiveSession(workspace), interactiveSession(workspace), notLive("exact-job-not-live")]);
+    const seam = waitSeam();
+    const controller = new AbortController();
+    const reads: { file: string; signal?: AbortSignal }[] = [];
+    await assert.rejects(
+      freshLauncher(recorder, store, {}, {
+        windowsClaudeAgentJob: async (request) => {
+          reads.push({ file: request.file, ...(request.signal === undefined ? {} : { signal: request.signal }) });
+          if (reads.length === 4) {
+            // The row is stopped while the final read is in flight, and the read
+            // answers late anyway: a stopped row's answer authorizes nothing.
+            controller.abort();
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          return jobs.read(request);
+        },
+        ...seam.launcher,
+      })("claude", savedRequest(bin, workspace, { claudeRestoreWait: seam.wait(controller.signal) })),
+      (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable",
+    );
+    assert.equal(reads.length, 4, "the stopped row ran no further confirmation");
+    assert.equal(reads[3]!.signal, controller.signal, "the recovery confirmation carries this row's own signal");
+    assert.equal(reads[3]!.signal?.aborted, true, "and the read itself was ended by it");
+    assert.deepEqual([saved.rearms.length, calls.seeds.length, calls.routes.length], [0, 0, 0],
+      "a cancelled recovery writes nothing");
+    assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "every staged lease is released once");
   });
 });

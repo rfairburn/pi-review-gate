@@ -1054,6 +1054,19 @@ export interface CreateInstanceOptions {
 	/** A saved Claude route reference, supplied only by the owning roster. */
 	claudeAttachLaunchId?: string;
 	/**
+	 * INTERNAL owner-only opt-in (issue #953) to the bounded startup-restore wait.
+	 * It is admitted ONLY beside a Claude backend and an exact
+	 * {@linkcode CreateInstanceOptions.nativeResumeConversationId}, i.e. only for
+	 * ONE automatic roster restoration of one exact remembered Claude conversation,
+	 * and it carries nothing but a one-shot `onWaiting` notice the owning host uses
+	 * to present that row as waiting. A deliberate start, a manual Retry, a Codex
+	 * or Pi row, and any other combination are refused before any row exists.
+	 * It grants no launch authority and changes no argv, environment, or route
+	 * admission; the launch it may eventually hand back is admitted exactly as
+	 * every other launch is.
+	 */
+	claudeRestoreWait?: { readonly onWaiting: () => void };
+	/**
 	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
 	 * makes this row's own launch preparation ensure its workspace exists with one
 	 * ordinary recursive directory creation (the shared workspace resolver's
@@ -1143,6 +1156,13 @@ export interface NativeCliLaunchRequest {
 	 */
 	readonly resumeConversationId?: string;
 	readonly claudeAttachRouting?: { readonly stateRoot: string; readonly slotId: string; readonly launchId?: string };
+	/**
+	 * #953: present ONLY for the one automatic roster restoration whose owner
+	 * opted into the bounded startup-restore wait, and carrying ONLY the owner's
+	 * one-shot waiting notice plus this row's own cancellation signal. Absence is
+	 * every other launch, exactly as before.
+	 */
+	readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
 	 * instruction that points at this manager's owned staged prompt file, plus the
@@ -2504,6 +2524,15 @@ interface ManagedInstance {
 	 */
 	launchCancel?: Promise<void>;
 	resolveLaunchCancel?: () => void;
+	/**
+	 * #953: this row's own bounded startup-restore wait, present only for the one
+	 * automatic roster restoration whose owner opted in. The launch's per-row race
+	 * is not itself a signal the provider's POSIX inventory read can carry, so the
+	 * wait owns its cancellation explicitly: a row-level cancellation or a host
+	 * shutdown aborts this controller, which stops any further probe and guarantees
+	 * a canceled or expired row can never produce a spawn, whatever the race.
+	 */
+	nativeRestoreWait?: { readonly onWaiting: () => void; readonly controller: AbortController };
 	/** Spawn admission closes while an idle preflight or confirmed Stop is unresolved. */
 	stopAdmissionClosed: boolean;
 	sigtermSent: boolean;
@@ -5181,6 +5210,19 @@ export class InstanceManager {
 			|| !/^[0-9a-f]{32}$/u.test(claudeAttachLaunchId))) {
 			throw new Error("session-host: an exact Claude attach route requires a saved Claude conversation");
 		}
+		// #953: the startup-restore wait is an owner-private affordance of exactly
+		// one automatic restoration of one exact remembered Claude conversation. Any
+		// other combination — a fresh start, a Codex or Pi row, a manual Retry that
+		// carries no resume intent, or a malformed notice — is refused here, before
+		// any row, reservation, or callback exists, so it can never quietly widen.
+		const claudeRestoreWait = options.claudeRestoreWait;
+		if (claudeRestoreWait !== undefined) {
+			if (backend !== "claude" || nativeResumeConversationId === undefined
+				|| claudeRestoreWait === null || typeof claudeRestoreWait !== "object"
+				|| typeof claudeRestoreWait.onWaiting !== "function") {
+				throw new Error("session-host: the Claude restore wait is only valid for one exact saved Claude conversation resume");
+			}
+		}
 		// Synchronous known-owned duplicate fence and reservation BEFORE any
 		// await: concurrent deliberate opens of the same saved conversation
 		// cannot both spawn, including pending creations of siblings.
@@ -5228,6 +5270,11 @@ export class InstanceManager {
 			geometryRevision: 0,
 			lastInputOrdinal: 0,
 			startupInputOpen: false,
+			// #953: only the one opted-in restoration carries a wait, and its
+			// controller is created with the row so no later step can miss it.
+			...(claudeRestoreWait === undefined
+				? {}
+				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting, controller: new AbortController() } }),
 			savedReservation: savedSession !== undefined
 				? { sessionId: savedSession.sessionId, file: savedSession.file }
 				: undefined,
@@ -12484,6 +12531,15 @@ export class InstanceManager {
 	/** Publish the notification once, immediately after the stopping latch is set. */
 	#publishShutdownNotice(): void {
 		this.#awaitShutdownNotice();
+		// #953: teardown also ends every outstanding restore wait, so a shutting-
+		// down host stops probing and no waiting row can be handed to a spawn.
+		for (const record of this.#records.values()) {
+			try {
+				record.nativeRestoreWait?.controller.abort();
+			} catch {
+				// Contained: the shutdown notice below still ends every launch.
+			}
+		}
 		this.#shutdownNoticeResolve?.();
 	}
 
@@ -12522,6 +12578,14 @@ export class InstanceManager {
 		// Created before it is resolved, so a launch that reaches the race afterwards still
 		// sees an already-cancelled row rather than a fresh, unresolved notification.
 		this.#awaitNativeLaunchCancellation(record);
+		// #953: the same row-level cancellation ends this row's bounded restore
+		// wait at once, so no further inventory probe runs for a row its operator
+		// already stopped and no late answer can reach a spawn.
+		try {
+			record.nativeRestoreWait?.controller.abort();
+		} catch {
+			// An already-aborted or unabortable signal changes nothing above.
+		}
 		try {
 			record.resolveLaunchCancel?.();
 		} catch {
@@ -12796,6 +12860,12 @@ export class InstanceManager {
 					: { resumeConversationId: record.nativeResumeConversationId }),
 				...(attachSlot === undefined ? {} : { claudeAttachRouting: { stateRoot: sessionHostStateDir(record.agentDir),
 					slotId: attachSlot, ...(record.claudeAttachLaunchId === undefined ? {} : { launchId: record.claudeAttachLaunchId }) } }),
+				// #953: the wait opt-in travels with the request it belongs to, and
+				// carries only the owner's notice plus THIS row's cancellation signal.
+				...(record.nativeRestoreWait === undefined ? {} : { claudeRestoreWait: {
+					onWaiting: record.nativeRestoreWait.onWaiting,
+					signal: record.nativeRestoreWait.controller.signal,
+				} }),
 				...(initialPrompt === undefined ? {} : { initialPrompt }),
 				...(claudeInboxCompatibility ? { claudeInboxCompatibility: true } : {}),
 				...(claudeInboxCompatibility && claudeInboxRequiresMcpLane

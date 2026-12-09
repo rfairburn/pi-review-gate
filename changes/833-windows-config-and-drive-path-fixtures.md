@@ -10,4 +10,6 @@
   the control shows that decoy is selectable for a bare name; neither host reads nor writes a hardcoded system volume. The separate symlink-parent case
   `anchoring keeps a '..' that belongs to a symlinked directory for the filesystem` is untouched and remains a native Windows `EPERM` failure of its own: a junction is not equivalent for
   that symlinked-parent semantic, where the native probe showed the parent collapsed first and a decoy selected. The resolver, discovery precedence, the resolution seam, every test title,
-  and the absence of skips, added tests, removed tests, and weakened assertions are unchanged.
+  and the absence of skips, added tests, removed tests, and weakened assertions are unchanged. Both files are now class **a** in the Windows CI coverage contract, each bound to its exact
+  enforced `ci.yml#windows-launcher` command: `tests/config-path.test.ts` runs whole there and `tests/application-command.test.ts` runs only the drive-qualified case named above, so the
+  native positive control stays enforced while the untouched symlink-parent case is not claimed.

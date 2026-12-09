@@ -856,6 +856,28 @@ jobs:
         # Other controls are POSIX-only or exercise portable logic in Linux CI.
         timeout-minutes: 5
         run: node --test --test-name-pattern="a timed-out body registers teardown before allocation and retains its reported root" dist-test/tests/native-fixture-disposal.test.js
+      - name: Git-loss deferral with a tracked background writer (native)
+        # The two manual-review cases that defer a proven Git-loss adoption
+        # while a tracked background writer is running, and adopt on retry. The
+        # writer is one detached, shell-free host-Node child, so Windows answers
+        # the marker-less ShellStart event with the actual child pid instead of
+        # a detached POSIX process group, and the retry depends on that child's
+        # exit and handle release being observed through its own handle. Only
+        # these two titles are selected: the rest of the file stays in the Linux
+        # full suite, because its unrelated symlinked-ancestor case is still a
+        # native Windows EPERM failure and is not claimed here. Retention is
+        # wrapper-scoped: when the same suite runs through
+        # scripts/test-scratch.cjs, an unresolved cleanup refusal makes that
+        # wrapper retain its invocation root and any artifacts still present,
+        # while this direct step sets no PI_TEST_SCRATCH_ROOT, so the fixture's
+        # refusal hook is inert here and the fixture's teardown still attempts
+        # to remove its own case root.
+        timeout-minutes: 8
+        run: >-
+          node --test
+          --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off$"
+          --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On$"
+          dist-test/tests/entrypoint-checkpoint-transition.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

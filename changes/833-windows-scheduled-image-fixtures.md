@@ -36,4 +36,10 @@
   unobserved-temp case checks its raw-JSON textual witness against the escaped
   encoding the writer produced rather than a literal-backslash spelling, and
   keeps the parsed-config deep equality, the no-copy assertion, and the exact
-  actionable notice.
+  actionable notice. All 45 cases of the file now run natively as one enforced
+  whole-suite step of the existing Windows shell (Node 24) job — the new
+  "Scheduled-image managed store fixtures with real Windows junctions (native)"
+  step — and the file is classified `a` in
+  `.github/windows-test-coverage.json` with its nine native cases named there,
+  so the manifest contract test pins that real Windows invocation and fails if
+  the step, its whole-suite filter, or one of those declared case titles drifts.

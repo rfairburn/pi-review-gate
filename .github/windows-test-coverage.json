@@ -778,6 +778,22 @@
         }
       ]
     },
+    "tests/scheduled-image-assets.test.ts": {
+      "triage": "a",
+      "reason": "Nine of the 45 cases recorded a native Windows failure and now pass natively with no skip, so a Linux-only or POSIX-only class would be false. The two managed-directory rejection cases build the link the host can actually create: a real POSIX directory symlink, or a real Windows directory JUNCTION that Node's lstat also reports as a symbolic link, so a Win32 junction drives the product's fail-closed refusal while the foreign target's own reported bits stay unchanged, nothing is written into it, and the junction itself survives. The mode expectations are one set of platform-chosen test-local constants never recomputed from the product's own result - 0o600 for a managed file, 0o700 for the store and per-task directories, and 0o755 for a foreign link target on POSIX, and exactly 0o666 natively, where Node derives the stat bits of a writable file or directory from its read-only attribute rather than its ACL - so on Windows they are recorded reported bits only, never evidence about Windows access control or privacy, and no POSIX witness is loosened. The four managed-path assertions compare exact immediate-parent identity instead of a hardcoded slash prefix, so native backslash bytes are compared rather than normalized, and the persistence-failure rollback fixture builds its JSON-escaped path from segments the host accepts (legal nested Windows segments whose joined path still carries genuine backslashes). The remaining cases are portable byte, image-content, TUI, and transaction regressions, so the whole file runs natively.",
+      "nativeCases": [
+        "prepare copies a validated pasted image and rewrites the staged path before persistence",
+        "all occurrences of one pasted path share one managed copy",
+        "an existing loose managed store directory is tightened to 0700",
+        "a symlinked managed store root is rejected and the symlink target is never touched",
+        "a symlinked per-task directory is rejected and the symlink target is never touched",
+        "rollback after a landed persistence failure matches JSON-escaped managed paths",
+        "full TUI flow: a native image paste in scheduled instructions is copied to the managed store at Save",
+        "full TUI flow: an unobserved Pi clipboard temp reference in a reopened entry fails Save",
+        "full TUI flow: Escape applies the managed copy session-only; reopen Ctrl+S persists it"
+      ],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
+    },
     "tests/scheduled-route-invalidation.test.ts": {
       "triage": "c",
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."

@@ -260,6 +260,25 @@ export interface PtyExitRecord {
   signal?: number | string | null;
 }
 
+/** One bounded launch or raw-write journal record for a real child PTY. */
+export interface PtyLaunchRecord {
+  type: string;
+  pid?: number;
+  cwd?: string;
+  /** `pty_launch` only. */
+  bootstrapPresent?: boolean;
+  /** `pty_launch` only: Pi's own supported static clipboard-capture variable. */
+  clipboardCaptureFlag?: string | null;
+  /** `pty_write` only. */
+  bytes?: number;
+  /** `pty_write` only: SHA-256 of the exact bytes handed to the real write(). */
+  sha256?: string;
+  /** `pty_write` only: the payload carried an input-origin framing marker. */
+  framed?: boolean;
+  /** `pty_write` only: this payload matched the caller's one expected digest. */
+  witness?: boolean;
+}
+
 // The positive/quiet wait mechanics now come from the one neutral shared module
 // the Windows harness and both launchers also use
 // (tests/helpers/change-signal.ts), so `tests/session-host-journal-signal.test.ts`
@@ -1804,6 +1823,7 @@ export class MainPtyDriver {
   readonly resultFile: string;
   readonly editorLog: string;
   readonly ptyExitLog: string;
+  readonly ptyLaunchLog: string;
   readonly baseline: string;
   readonly watcher: FSWatcher;
   exitEvent?: PtyExit;
@@ -1840,6 +1860,7 @@ export class MainPtyDriver {
     stateRoot: string;
     editorLog: string;
     ptyExitLog: string;
+    ptyLaunchLog: string;
     baseline: string;
     watcher: FSWatcher;
   }) {
@@ -1849,6 +1870,7 @@ export class MainPtyDriver {
     this.stateRoot = options.stateRoot;
     this.editorLog = options.editorLog;
     this.ptyExitLog = options.ptyExitLog;
+    this.ptyLaunchLog = options.ptyLaunchLog;
     this.baseline = options.baseline;
     this.watcher = options.watcher;
     this.surface = new TerminalSurface(OUTER_COLS, OUTER_ROWS, {
@@ -1884,13 +1906,11 @@ export class MainPtyDriver {
     args?: readonly string[];
     env?: NodeJS.ProcessEnv;
     /**
-     * Test-only request to supply Main's existing internal
-     * `nativeInputOriginFraming` dependency override. The runner uses the
-     * candidate's internal `__test.runWithDependencies` seam with exactly that
-     * one override; every other production dependency stays real. Absent/false
-     * keeps the public `runSessionHost(options)` entry unchanged.
+     * SHA-256 (lowercase hex) of ONE exact byte payload the caller expects to see
+     * handed to a real child PTY write. The runner flags the matching journal
+     * record; no payload content is ever recorded.
      */
-    internalInputOriginFraming?: boolean;
+    ptyWitnessSha256?: string;
   }): Promise<MainPtyDriver> {
     const stateRoot = join(options.scratchRoot, "native-state");
     // The transport option names an existing directory, not a profile root
@@ -1899,6 +1919,8 @@ export class MainPtyDriver {
     const resultFile = join(options.scratchRoot, "main-result.json");
     const optionsFile = join(options.scratchRoot, "main-options.json");
     const ptyExitLog = join(options.scratchRoot, "pty-exits.jsonl");
+    const ptyLaunchLog = join(options.scratchRoot, "pty-launches.jsonl");
+    writeFileSync(ptyLaunchLog, "", { mode: 0o600 });
     const observerDirectory = dirname(options.observerFile);
     mkdirSync(observerDirectory, { recursive: true, mode: 0o700 });
     writeFileSync(options.observerFile, "", { mode: 0o600 });
@@ -1944,9 +1966,8 @@ export class MainPtyDriver {
       PRG_SESSION_HOST_NATIVE_MAIN_BASELINE: BASELINE,
       PRG_SESSION_HOST_NATIVE_MAIN_PTY_EXIT_LOG: ptyExitLog,
       PRG_SESSION_HOST_NATIVE_MAIN_PTY_CONTROL_LOG: join(options.scratchRoot, "pty-controls.jsonl"),
-      ...(options.internalInputOriginFraming === true
-        ? { PRG_SESSION_HOST_NATIVE_MAIN_INTERNAL_FRAMING: "1" }
-        : {}),
+      PRG_SESSION_HOST_NATIVE_MAIN_PTY_LAUNCH_LOG: ptyLaunchLog,
+      ...(options.ptyWitnessSha256 === undefined ? {} : { PRG_SESSION_HOST_NATIVE_MAIN_PTY_WITNESS: options.ptyWitnessSha256 }),
       PI_REVIEW_GATE_CANDIDATE_ENTRY: options.candidate.entry,
       PI_REVIEW_GATE_INSTALLED_AGENT: process.env.PI_REVIEW_GATE_INSTALLED_AGENT,
       PI_REVIEW_GATE_INSTALLED_PI_BIN: process.env.PI_REVIEW_GATE_INSTALLED_PI_BIN,
@@ -1984,6 +2005,7 @@ export class MainPtyDriver {
         stateRoot,
         editorLog: options.editorLog,
         ptyExitLog,
+        ptyLaunchLog,
         baseline: BASELINE,
         watcher,
       });
@@ -2091,6 +2113,25 @@ export class MainPtyDriver {
       if (!line.trim()) continue;
       try {
         records.push(JSON.parse(line) as PtyExitRecord);
+      } catch {
+        // An append may be observed between its write and trailing newline.
+      }
+    }
+    return records;
+  }
+
+  /**
+   * Bounded launch and raw-write observations journaled by the Main runner for the
+   * REAL child PTYs it spawned: bootstrap/framing/capture-flag metadata plus one
+   * digest record per host write. Metadata and digests only — never a payload.
+   */
+  ptyLaunches(): PtyLaunchRecord[] {
+    if (!existsSync(this.ptyLaunchLog)) return [];
+    const records: PtyLaunchRecord[] = [];
+    for (const line of readFileSync(this.ptyLaunchLog, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        records.push(JSON.parse(line) as PtyLaunchRecord);
       } catch {
         // An append may be observed between its write and trailing newline.
       }

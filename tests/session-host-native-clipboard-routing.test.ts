@@ -10,15 +10,7 @@ import { createStatusBroker } from "../src/session-host/broker";
 import { hostOwnershipPath } from "../src/session-host/roster-store";
 import { InstanceManager, type InstancePty } from "../src/session-host/instances";
 import { NativeAgentRegistry } from "../src/session-host/profiles";
-import {
-  createNativeClipboardReceiver,
-  type NativeClipboardEvent,
-  type NativeClipboardOriginEvent,
-} from "../src/session-host/native-clipboard";
-import {
-  createNativeInputDecoder,
-  type NativeInputFragment,
-} from "../src/session-host/native-input-origin";
+import { type NativeClipboardEvent } from "../src/session-host/native-clipboard";
 import { TerminalSurface, stripGeneratedSgr } from "../src/session-host/terminal-surface";
 import type { SessionHostBootstrap } from "../src/session-host/protocol";
 import { ChangeSignal, compileAndStageCandidate, makeNativeAgentRoot } from "./helpers/session-host-native-main-harness";
@@ -431,11 +423,11 @@ test("popup region reads wait for a flushed frame instead of dereferencing a not
 /**
  * Real bundled CLI/PTY proof. No physical clipboard is read or written.
  *
- * The last leg additionally runs one explicitly opted-in (`nativeInputOriginFraming:
- * true`) LOCAL hosted child, so the parent's native run exercises the real preload
- * readiness/startup-query ordering, the strict child bridge, and the host's framed
- * write seam end to end. Recording helpers prevent physical clipboard writes;
- * this does not certify a real terminal's clipboard permission or delivery.
+ * The last leg additionally runs one LOCAL hosted child (no SSH, no viewer), so the
+ * parent's native run exercises the real preload startup-query ordering and the
+ * host's raw write seam and host-side OSC 52 capture end to end. Recording helpers
+ * prevent physical clipboard writes; this does not certify a real terminal's
+ * clipboard permission or delivery.
  */
 test("real bundled native and hosted clipboard producers preserve selected payload and reject raw output", { timeout: 240_000 }, async (t) => {
   if (process.platform === "win32") { t.skip("native Windows sidebar acceptance remains experimental"); return; }
@@ -579,15 +571,10 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
   };
   const text = (surface: TerminalSurface): string => surface.frame().lines.map(stripGeneratedSgr).join("\n");
   const helperRecords = (): string[] => existsSync(helperLog) ? readFileSync(helperLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string) : [];
-  const events = (item: (typeof owned)[number]): NativeClipboardEvent[] => {
-    const result: NativeClipboardEvent[] = [];
-    const receive = createNativeClipboardReceiver(item.bootstrap!, (event) => result.push(event));
-    for (const match of item.raw.matchAll(/\x1b\]777;([^\x07]*)\x07/g)) receive(match[1]!);
-    return result;
-  };
-  const copies = (item: (typeof owned)[number]): string[] => item.bootstrap
-    ? events(item).flatMap((event) => event.kind === "copy" ? [event.encoded] : [])
-    : [...item.raw.matchAll(/\x1b\]52;c;([^\x07]*)\x07/g)].map((match) => match[1]!);
+  // The copy channel is the standard OSC 52 request the child itself emits, on
+  // every hosted and standalone leg alike: there is no in-child capsule any more.
+  const copies = (item: (typeof owned)[number]): string[] =>
+    [...item.raw.matchAll(/\x1b\]52;c;([^\x07]*)\x07/g)].map((match) => match[1]!);
   const select = (surface: TerminalSurface, write: (data: string) => void,
     first = "CLIP466-A", last = "CLIP466-B", top = -1, bottom = Number.MAX_SAFE_INTEGER): void => {
     requireCopyIsolation(surface); // copy-on-select can copy on this gesture's release
@@ -763,6 +750,8 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     await signal.waitFor(() => text(directSurface).includes("CLIP466-B"), 20_000, at("standalone", "native synthetic text", directSurface));
     select(directSurface, (data) => direct.handle.write(data));
     await signal.waitFor(() => copies(direct).length === 1, 20_000, at("standalone", "native clipboard request", directSurface));
+    await signal.waitForRecheck(() => helperRecords().length >= 1, 20_000,
+      at("standalone", "helper records the clipboard write", directSurface));
     assert.equal(helperRecords().length, 1);
     const expected = copies(direct)[0]!;
     assert.equal(Buffer.from(expected, "base64").toString("utf8"), "CLIP466-A αβ café\n CLIP466-B 雪 end");
@@ -789,27 +778,46 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     select(surface, write);
     await signal.waitFor(() => delivered.some((event) => event.kind === "copy"), 20_000, at("hosted", "production parser/manager native request", surface));
     assert.deepEqual(copies(hosted!), [expected]);
+    await signal.waitForRecheck(() => helperRecords().length >= 2, 20_000,
+      at("hosted", "helper records the clipboard write", surface));
     assert.equal(helperRecords().length, 2, "one unchanged local helper call per native copy");
-    assert.equal(hosted!.raw.includes("\x1b]52;c;"), false, "no raw clipboard passthrough in hosted output");
+    // The capture flag makes the child emit its copy as a standard OSC 52 request,
+    // and THIS host parses it on the row's own surface: the sequence is consumed by
+    // the parser, never passed through to the user's terminal as printable text.
     assert.equal(text(surface).includes(expected), false, "no capsule or encoded content rendered");
 
-    const refusals = (): number => events(hosted!).filter((event) => event.kind === "unavailable").length
-      + hosted!.raw.split(`\x1b]52;c;${decoy}\x07`).length - 1;
+    // OSC 52 is the copy channel now, so a copy the CHILD writes into its own PTY
+    // is captured on this row and attributed to this row's last accepted input —
+    // never rendered, and never delivered to another row or surface.
+    const captured = (): number => copies(hosted!).length;
     write("/copy-decoy\r");
-    await signal.waitFor(() => refusals() > 0, 20_000, at("hosted", "raw decoy actually emitted and refused", surface));
+    await signal.waitFor(() => captured() > 1, 20_000, at("hosted", "the child's own OSC 52 is captured on its row", surface));
     await surface.flush();
-    assert.deepEqual(copies(hosted!), [expected], "a user-input timing window grants nothing to arbitrary output");
-    assert.ok(!text(surface).includes(decoy), "refused raw output is not printable screen text");
-    const beforeRender = refusals();
+    assert.ok(copies(hosted!).includes(decoy), "the captured payload is the child's own encoded text");
+    assert.ok(!text(surface).includes(decoy), "a captured OSC 52 never becomes printable screen text");
+    const beforeRender = captured();
     write("/copy-render-decoy\r");
-    await signal.waitFor(() => refusals() > beforeRender, 20_000, at("hosted", "render-path decoy actually emitted and refused", surface));
-    // Select again with the decoy widget live: source provenance, not first/last
-    // write ordering, must preserve the genuine native producer exactly once.
+    await signal.waitFor(() => captured() > beforeRender, 20_000, at("hosted", "render-path copy is captured too", surface));
+    // Select again with the decoy widget live. The decoy is still writing its own
+    // OSC 52 on every render, so a COUNT can never prove this selection: baseline
+    // after the decoy's render settled and require the expected SELECTION PAYLOAD,
+    // which no decoy can produce.
     await surface.flush();
+    const deliveredBefore = delivered.filter((event) => event.kind === "copy").length;
+    const helperBefore = helperRecords().length;
     select(surface, write);
-    await signal.waitFor(() => copies(hosted!).length === 2, 20_000, at("hosted", "genuine native request survives in-scope render decoys", surface));
-    assert.deepEqual(copies(hosted!), [expected, expected]);
-    assert.equal(helperRecords().length, 3);
+    const selectionCopy = (): NativeClipboardEvent | undefined => delivered.slice(deliveredBefore)
+      .find((event) => event.kind === "copy" && "encoded" in event && event.encoded === expected);
+    await signal.waitFor(() => selectionCopy() !== undefined, 20_000,
+      at("hosted", "the genuine native copy — not the live render decoy — arrives with the expected selection payload", surface));
+    const selected = selectionCopy()!;
+    assert.ok(selected.kind === "copy" && "encoded" in selected, "the selection delivery is a copy event");
+    assert.equal(Buffer.from(selected.encoded, "base64").toString("utf8"),
+      "CLIP466-A αβ café\n CLIP466-B 雪 end", "the delivered payload is the visible selection, not the decoy body");
+    await signal.waitFor(() => helperRecords().length === helperBefore + 1, 20_000,
+      at("hosted", "the genuine selection used the unchanged helper exactly once", surface));
+    assert.equal(helperRecords().at(-1), Buffer.from(expected, "base64").toString("utf8"),
+      "the helper received exactly the selected text, never the decoy payload");
     const shutdown = await manager.shutdown({ graceMs: 8000, killMs: 2000 });
     assert.deepEqual(shutdown.remainingIds, []);
     assert.deepEqual(shutdown.forcedIds, []);
@@ -874,10 +882,24 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
         input("\x1b[17~");
         await signal.waitFor(() => copies(child!).length === 2, 20_000, at(leg, "one process-owned bridge survives extension reload", pane));
         assert.deepEqual(copies(child!), [expected, expected]);
+        await signal.waitForRecheck(() => helperRecords().length >= before + 2, 20_000,
+          at(leg, "helper records the clipboard write after reload", pane));
         assert.equal(helperRecords().length, before + 2);
       } else {
-        await signal.waitForQuiet(() => received.length > 0 || /\x1b\](?:52;c;|777;)/.test(child!.raw), 200,
-          at(leg, "ordinary local helper-only copy produces no terminal request", pane));
+        // A hosted Pi row's copy channel IS OSC 52, local or remote: the same copy
+        // the unchanged helper recorded must also arrive on THIS host's own capture
+        // route, exactly once, with the same payload.
+        await signal.waitFor(() => received.some((event) => event.kind === "copy"), 20_000,
+          at(leg, "the host captures this local row's own OSC 52 copy", pane));
+        assert.deepEqual(copies(child!), [expected],
+          "exactly one OSC 52 copy sequence was emitted, carrying the expected payload");
+        const localCopy = received.find((event) => event.kind === "copy")!;
+        assert.ok(localCopy.kind === "copy" && "encoded" in localCopy,
+          "the local delivery is a copy event on the unchanged host route");
+        assert.equal(localCopy.kind === "copy" && "encoded" in localCopy ? localCopy.encoded : undefined, expected,
+          "the locally captured payload is byte-exact");
+        assert.equal(helperRecords().length, before + 1,
+          "the unchanged native helper still ran exactly once for this copy");
       }
       assert.equal(helperRecords().at(-1), Buffer.from(expected, "base64").toString("utf8"));
       const stopped = await manager.shutdown({ graceMs: 8000, killMs: 2000 });
@@ -888,22 +910,18 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       manager = undefined;
     }
     // -------------------------------------------------------------------------
-    // Opt-in native input framing: one explicitly opted-in LOCAL hosted child
-    // (no SSH, no viewer/remote input anywhere in this phase). Real bundled CLI,
-    // real PTY, real broker, real manager, real preload, and real strict child
-    // bridge. This proves: the child authenticates its decoder installation
-    // BEFORE its own startup queries; the supported static capture flag reaches
-    // only this launch; EVERY host write on both existing sources travels as an
-    // authenticated framed dispatch of this registration (user input `local`,
-    // protocol replies never `local`); Unicode and a paste larger than the
-    // 32 KiB fragment bound survive byte-exactly as one logical dispatch; a
-    // geometry change and an extension reload keep the same per-registration
-    // framing with a monotonic sequence; native copies still reach the unchanged
-    // host route and the unchanged local helper exactly once, with only explicit
-    // `local` receipts; and nothing framing-related, no token, and no raw
-    // clipboard relay ever reaches the screen or the child's output stream. The
-    // earlier legs stay as the untouched legacy controls. No physical clipboard,
-    // real terminal emulator, or Windows ConPTY claim is made.
+    // Raw input with host-side copy capture: one LOCAL hosted child (no SSH, no
+    // viewer/remote input anywhere in this phase) under the shipped configuration.
+    // Real bundled CLI, real PTY, real broker, real manager, and real preload.
+    // This proves: the supported static capture flag reaches this launch; EVERY
+    // host write on both existing sources is the caller's raw bytes — no framing
+    // header, no child-side readiness claim, and no in-child clipboard capsule;
+    // Unicode and a paste far above any fragment bound survive byte-exactly; a
+    // geometry change and an extension reload keep the same behavior; and each
+    // native copy still reaches the unchanged host route and the unchanged local
+    // helper exactly once. The earlier legs stay as the untouched legacy controls.
+    // No physical clipboard, real terminal emulator, or Windows ConPTY claim is
+    // made.
     // -------------------------------------------------------------------------
     const framedEnv: NodeJS.ProcessEnv = { ...common };
     at("framed", "spawn");
@@ -913,7 +931,7 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     let framedChild: (typeof owned)[number] | undefined;
     let framedSpawnEnv: NodeJS.ProcessEnv | undefined;
     framedManager = new InstanceManager({ packageRoot: candidate.root, piExecutable: cli, statusRegistrar: broker,
-      profileRegistry: new NativeAgentRegistry({ env: framedEnv }), nativeSetup: true, nativeInputOriginFraming: true,
+      profileRegistry: new NativeAgentRegistry({ env: framedEnv }), nativeSetup: true,
       env: framedEnv, args, cols: 80, rows: 30,
       onChange: () => signal.notify(), onNativeClipboard: (_id, event) => { framedReceived.push(event); signal.notify(); },
       ptyFactory: (descriptor) => {
@@ -944,65 +962,53 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     const framedInput = (data: string): void => copyKey(framedPane, (packet) => framedManager!.write(framedId, packet), data);
     assert.ok(framedChild && framedChild.bootstrap, "the opted-in row owns its child and bootstrap");
     const framedBootstrap = framedChild.bootstrap;
-    assert.equal(framedChild.bootstrap.inputOriginFraming, 1, "the closed mode reached the actual one-shot bootstrap");
-    assert.equal(framedSpawnEnv?.PI_CLIPBOARD_OSC52, "1", "only this opted-in launch gained the static capture flag");
+    assert.equal(Object.hasOwn(framedChild.bootstrap, "inputOriginFraming"), false,
+      "a hosted Pi row's one-shot bootstrap carries no input-framing mode");
+    assert.equal(framedSpawnEnv?.PI_CLIPBOARD_OSC52, "1", "the launched Pi gained the static capture flag");
     await signal.waitForRecheck(() => text(framedPane).includes("─".repeat(20)) && readyForCopy(framedChild!), 20_000,
-      at("framed", "opted-in native editor with public startup and observed copy isolation", framedPane));
-    await signal.waitFor(() => framedChild!.raw.includes("\x1b]777;prg-native-input-ready-v1;"), 20_000,
-      at("framed", "the strict child authenticated its decoder installation", framedPane));
-    const readyAt = framedChild.raw.indexOf("\x1b]777;prg-native-input-ready-v1;");
-    const firstStartupQuery = Math.min(...["\x1b[?u", "\x1b[>0q", "\x1b[6n", "\x1b]10;?"].map((probe) => {
-      const at = framedChild!.raw.indexOf(probe);
-      return at < 0 ? Number.POSITIVE_INFINITY : at;
-    }));
-    assert.ok(readyAt < firstStartupQuery,
-      "readiness precedes the child's own startup queries, so no protocol reply can be typed unframed");
-    let framedVerifiedReady = 0;
-    const verifyReady = createNativeClipboardReceiver(framedBootstrap, () => undefined, undefined,
-      () => { framedVerifiedReady += 1; });
-    for (const match of framedChild.raw.matchAll(/\x1b\]777;([^\x07]*)\x07/g)) verifyReady(match[1]!);
-    assert.equal(framedVerifiedReady, 1, "exactly one readiness statement verifies against this registration");
+      at("framed", "native editor with public startup and observed copy isolation", framedPane));
+    // The in-child bridge is gone: the child never claims an installed decoder and
+    // never emits an origin-bearing copy capsule.
+    // waitForQuiet FAILS when its predicate becomes true, so it must describe the
+    // forbidden condition — the presence of either capsule — not its absence.
+    await signal.waitForQuiet(() => framedChild!.raw.includes("prg-native-input-ready-v1;")
+      || framedChild!.raw.includes("prg-native-clipboard-origin"), 400,
+    at("framed", "no readiness capsule and no clipboard-origin capsule in the child's output", framedPane));
+    assert.equal(framedChild!.raw.includes("prg-native-input-ready-v1;"), false,
+      "no readiness capsule was emitted");
+    assert.equal(framedChild!.raw.includes("prg-native-clipboard-origin"), false,
+      "no clipboard-origin capsule was emitted");
 
-    // Every host write is a framed dispatch of THIS registration, decoded here by
-    // an independent decoder built from the same bootstrap.
-    const framedDecoder = createNativeInputDecoder(framedBootstrap);
-    let decodedThrough = 0;
-    const allFrames: NativeInputFragment[] = [];
-    const drainFrames = (): NativeInputFragment[] => {
-      const fragments: NativeInputFragment[] = [];
-      for (; decodedThrough < framedWrites.length; decodedThrough += 1) {
-        const fed = framedDecoder.feed(framedWrites[decodedThrough]!);
-        assert.equal(fed.ok, true, `every host write authenticates against this registration: ${fed.ok ? "" : fed.code}`);
-        fragments.push(...fed.fragments);
-      }
-      allFrames.push(...fragments);
-      return fragments;
+    // Every host write is the caller's own bytes: the host writes raw and the
+    // payload reassembles byte-exactly from the recorded writes alone.
+    let drainedThrough = 0;
+    const drainRaw = (): string => {
+      const parts: string[] = [];
+      for (; drainedThrough < framedWrites.length; drainedThrough += 1) parts.push(framedWrites[drainedThrough]!);
+      return parts.join("");
     };
-    const dispatchPayload = (fragments: readonly NativeInputFragment[], dispatchId: number): string =>
-      Buffer.concat(fragments.filter((f) => f.dispatchId === dispatchId).map((f) => f.payload)).toString("utf8");
-    assert.ok(framedWrites.every((frame) => frame.startsWith("prg-ni-v2;")),
-      "no host byte ever reached this child unframed");
+    assert.ok(framedWrites.every((frame) => !frame.includes("prg-ni-v2;") && !frame.includes("prg-ni-v1;")),
+      "no input-origin frame is ever written to a hosted Pi child");
 
     // Ordinary input, then the unchanged native copy route and helper.
     framedInput("/copy-proof\r");
-    await signal.waitFor(() => text(framedPane).includes("CLIP466-B"), 20_000, at("framed", "opted-in synthetic text", framedPane));
-    const proofFrames = drainFrames();
-    const proofDispatch = proofFrames.at(-1)!;
-    assert.deepEqual(proofDispatch.origin, { kind: "local" }, "local user input is classified local");
-    assert.equal(dispatchPayload(proofFrames, proofDispatch.dispatchId), "/copy-proof\r",
-      "the typed payload travels byte-exactly inside the frame");
+    await signal.waitFor(() => text(framedPane).includes("CLIP466-B"), 20_000, at("framed", "synthetic text", framedPane));
+    assert.ok(drainRaw().includes("/copy-proof\r"),
+      "the typed payload reaches the child byte-exactly as raw bytes");
     const framedHelperBefore = helperRecords().length;
     await framedPane.flush();
     select(framedPane, framedInput);
     framedInput("\x1b[17~"); // the configured native copy key, unchanged from the legacy control
     await signal.waitFor(() => framedReceived.some((event) => event.kind === "copy"), 20_000,
-      at("framed", "a strict row still routes its native copy through the existing host route", framedPane));
+      at("framed", "a hosted Pi row routes its native copy through the existing host route", framedPane));
+    await signal.waitForRecheck(() => helperRecords().length >= framedHelperBefore + 1, 20_000,
+      at("framed", "helper records the clipboard write", framedPane));
     assert.equal(helperRecords().length, framedHelperBefore + 1, "the unchanged native helper ran exactly once");
     assert.equal(helperRecords().at(-1), Buffer.from(expected, "base64").toString("utf8"),
       "the local payload handed to the helper is unchanged");
 
-    // An extension reload keeps the same per-registration framing: the sequence
-    // continues and copies still route, with no second bridge and no reset.
+    // An extension reload changes nothing about the mechanism: input stays raw and
+    // copies keep routing, with no second bridge and no reset.
     const framedEpoch = framedManager.list().find((view) => view.id === framedId)!.nativeSession!.epoch;
     framedInput("/reload\r");
     await signal.waitFor(() => (framedManager!.list().find((view) => view.id === framedId)?.nativeSession?.epoch ?? 0) > framedEpoch,
@@ -1014,84 +1020,67 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     select(framedPane, framedInput);
     framedInput("\x1b[17~");
     await signal.waitFor(() => framedReceived.filter((event) => event.kind === "copy").length === 2, 20_000,
-      at("framed", "one process-owned bridge and encoder survive extension reload", framedPane));
-    const afterReload = drainFrames();
-    assert.ok(afterReload.length > 0, "the reloaded row kept framing input");
-    assert.ok(Math.min(...afterReload.map((f) => f.dispatchId)) > proofDispatch.dispatchId,
-      "the per-registration dispatch id kept increasing across the reload and never restarted");
-    const seenDispatches = allFrames.map((f) => f.dispatchId).filter((id, index, ids) => ids.indexOf(id) === index);
-    assert.deepEqual(seenDispatches, [...seenDispatches].sort((a, b) => a - b),
-      "dispatch ids only ever increase for one registration");
+      at("framed", "raw input and host-side copy capture survive extension reload", framedPane));
+    assert.ok(drainRaw().includes("/copy-proof\r"), "the reloaded row still takes raw input");
+    await signal.waitForRecheck(() => helperRecords().length >= framedHelperBefore + 2, 20_000,
+      at("framed", "helper records the clipboard write after reload", framedPane));
     assert.equal(helperRecords().length, framedHelperBefore + 2, "the reloaded child still uses the helper once per copy");
 
-    // Unicode input and a paste above the fragment bound stay byte-exact. The
-    // host-side fragment checks prove what the host PUT on the wire; the fixture's
+    // Unicode input and a far-larger-than-any-buffer paste stay byte-exact. The
+    // host-side write log proves what the host PUT on the wire; the fixture's
     // public `/input-proof` command digests what the REAL child RECEIVED, so PTY
-    // truncation, a poisoned child decoder, or discarded paste bytes cannot pass
-    // this case. No producer hook, no Pi change: only the fixture's own command.
+    // truncation or discarded paste bytes cannot pass this case. No producer hook,
+    // no Pi change: only the fixture's own command.
     const unicodeText = "αβ café 雪 — ünïcödé";
     const unicode = `\x1b[200~/input-proof ${unicodeText}\x1b[201~`;
     framedInput(unicode);
-    await signal.waitFor(() => text(framedPane).includes("ünïcödé"), 20_000, at("framed", "the opted-in child received Unicode input", framedPane));
-    const unicodeFrames = drainFrames();
-    const unicodeDispatch = unicodeFrames.at(-1)!;
-    assert.deepEqual(unicodeDispatch.origin, { kind: "local" });
-    assert.equal(dispatchPayload(unicodeFrames, unicodeDispatch.dispatchId), unicode,
-      "multibyte input is preserved exactly, never re-encoded or split into text");
+    await signal.waitFor(() => text(framedPane).includes("ünïcödé"), 20_000, at("framed", "the child received Unicode input", framedPane));
+    assert.ok(drainRaw().includes(unicode),
+      "multibyte input is preserved exactly on the wire, never re-encoded");
     framedInput("\r");
     const unicodeMarker = `INPUT466:${createHash("sha256").update(unicodeText, "utf8").digest("hex")}`;
     await signal.waitFor(() => text(framedPane).replace(/\s/g, "").includes(unicodeMarker), 20_000,
       at("framed", "the native command received the complete Unicode payload and cleared the editor", framedPane));
 
-    // Geometry stays the manager's own, and the seam keeps framing afterwards.
-    assert.ok(framedManager.resizeInstance(framedId, 100, 32), "the opted-in row accepted a geometry change");
+    // Geometry stays the manager's own, and the seam keeps working afterwards.
+    assert.ok(framedManager.resizeInstance(framedId, 100, 32), "the row accepted a geometry change");
     await signal.waitFor(() => framedPane.frame().cols === 100 && framedPane.frame().rows === 32, 20_000,
-      at("framed", "the opted-in surface reflowed to the admitted geometry", framedPane));
+      at("framed", "the surface reflowed to the admitted geometry", framedPane));
     const bigText = "雪".repeat(30_000);
-    const big = `\x1b[200~/input-proof ${bigText}\x1b[201~`; // ~90 KiB, above the 32 KiB fragment bound
+    const big = `\x1b[200~/input-proof ${bigText}\x1b[201~`; // ~90 KiB of pasted text
     framedInput(big);
-    const bigFrames = drainFrames();
-    const bigDispatch = bigFrames.at(-1)!;
-    const bigParts = bigFrames.filter((f) => f.dispatchId === bigDispatch.dispatchId);
-    assert.ok(bigParts.length > 2, "a paste above the fragment bound travels as ordered fragments");
-    assert.equal(bigParts[0]!.start, true, "the first fragment opens the dispatch");
-    assert.equal(bigParts.at(-1)!.end, true, "the last fragment closes it");
-    assert.deepEqual(bigParts.map((f) => f.part), bigParts.map((_f, index) => index), "fragments stay in order");
-    assert.equal(dispatchPayload(bigFrames, bigDispatch.dispatchId), big,
-      "the whole paste survives byte-exactly as one logical dispatch");
+    assert.ok(drainRaw().includes(big),
+      "the whole 90 KiB paste survives byte-exactly in the host's own writes");
     framedInput("\r");
     const bigMarker = `INPUT466:${createHash("sha256").update(bigText, "utf8").digest("hex")}`;
     await signal.waitFor(() => text(framedPane).replace(/\s/g, "").includes(bigMarker), 20_000,
       at("framed", "the real child received the complete large paste byte-exactly", framedPane));
     assert.equal(framedManager.list().find((view) => view.id === framedId)!.lifecycle, "alive",
-      "the opted-in row survived framing a large paste");
-    assert.ok(framedWrites.every((frame) => frame.startsWith("prg-ni-v2;")),
-      "still no unframed host byte after geometry, reload, and paste");
+      "the row survived a large raw paste");
+    assert.ok(framedWrites.every((frame) => !frame.includes("prg-ni-v2;") && !frame.includes("prg-ni-v1;")),
+      "still no framing header after geometry, reload, and paste");
 
-    // Strict mode emits origin-bearing v2 receipts only, and every delivered copy
-    // says explicitly that it came from local input.
-    const framedReceipts: NativeClipboardOriginEvent[] = [];
-    const receiveFramed = createNativeClipboardReceiver(framedBootstrap, () => undefined,
-      (receipt) => { framedReceipts.push(receipt); });
-    for (const match of framedChild.raw.matchAll(/\x1b\]777;([^\x07]*)\x07/g)) receiveFramed(match[1]!);
-    assert.equal(framedReceipts.length, 2, "both native copies arrived as v2 receipts");
-    assert.ok(framedReceipts.every((receipt) => receipt.origin.kind === "local"),
-      "every framed copy receipt is explicitly local");
-    assert.ok(framedChild.raw.includes("prg-native-copy-v2;"), "the opted-in child used the v2 stream");
-    assert.ok(!framedChild.raw.includes("prg-native-copy-v1;"), "a strict row never emits or accepts a v1 capsule");
-    assert.ok(!framedChild.raw.includes("\x1b]52;c;"), "no raw clipboard relay leaves the opted-in child");
+    // Both native copies on this row arrived as ordinary OSC 52 requests the host
+    // captured, and no private capsule protocol or token ever appeared anywhere.
+    assert.equal(copies(framedChild!).length, 2, "both native copies crossed as OSC 52 requests");
+    assert.ok(copies(framedChild!).every((encoded) => encoded === expected),
+      "each captured payload is the selected text, unchanged");
+    assert.ok(!framedChild.raw.includes("prg-native-copy-v1;") && !framedChild.raw.includes("prg-native-copy-v2;"),
+      "no in-child clipboard capsule exists anywhere in the shipped product");
+    assert.ok(!framedChild.raw.includes("prg-native-input-ready-v1;"),
+      "the child never claims an installed input decoder");
     assert.ok(!/prg-ni-v[12]/.test(text(framedPane)) && !text(framedPane).includes("prg-native-"),
-      "framing and readiness never become screen text");
+      "no framing or capsule marker ever becomes screen text");
     assert.ok(!text(framedPane).includes(framedBootstrap.token), "the registration token never reaches the frame");
     assert.ok(!framedChild.raw.includes(framedBootstrap.token), "the token never returns in the child's output");
-    // Legacy controls stay exactly as the earlier legs left them.
-    assert.ok(hosted!.raw.includes("prg-native-copy-v1;"), "the legacy hosted control child still used v1");
-    assert.ok(!hosted!.raw.includes("prg-native-input-ready-v1;"), "the legacy control never claimed framing readiness");
+    // The earlier hosted control stays exactly as its own leg left it: same channel.
+    assert.ok(!hosted!.raw.includes("prg-native-input-ready-v1;"),
+      "the hosted control never claimed framing readiness either");
 
     const framedStop = await framedManager.shutdown({ graceMs: 8000, killMs: 2000 });
     assert.deepEqual(framedStop.remainingIds, []);
     assert.deepEqual(framedStop.forcedIds, []);
-    await signal.waitFor(() => framedChild!.exited, 5000, at("framed", "opted-in owned exit", framedPane));
+    await signal.waitFor(() => framedChild!.exited, 5000, at("framed", "owned exit", framedPane));
     await framedManager.dispose();
     framedManager = undefined;
     // Genuine registered question/notice tools through Pi's faux provider:
@@ -1131,6 +1120,7 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       at("popup", "actual registered question and notice tools finish the synthetic turn", popupPane));
     // No mouse selection has yet existed in this fresh child: exercise the
     // native Main fallback without assuming ordinary typing clears selection.
+    const mainHelperBefore = helperRecords().length;
     popupInput("\x1b[17~");
     await signal.waitFor(() => copies(popupChild!).length === 1, 20_000, at("popup", "native Main application-copy fallback preserved", popupPane));
     assert.equal(Buffer.from(copies(popupChild!)[0]!, "base64").toString("utf8"), "ASSISTANT466-A αβ café\nASSISTANT466-B 雪 end");
@@ -1156,6 +1146,9 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
     // one-column output padding stays on the continuation row.
     assert.equal(mainSelected, "ASSISTANT466-A αβ café\n ASSISTANT466-B 雪 end",
       "the real host forwards the native selection payload with native line padding unchanged");
+    await signal.waitForRecheck(() => helperRecords().length >= mainHelperBefore + 2, 20_000,
+      at("popup", "helper records both Main clipboard writes", popupPane));
+    assert.equal(helperRecords().length, mainHelperBefore + 2);
     assert.equal(helperRecords().at(-1), mainSelected,
       "the unchanged native helper recorded the exact bytes the real outer route forwarded");
     assert.ok(!popupChild!.raw.includes("\x1b]777;"), "private capsules never escape the host");
@@ -1197,6 +1190,8 @@ pi.registerCommand('proof-exit',{description:'Exit owned fixture',handler:async(
       const payload = Buffer.from(copies(popupChild!)[index + popupBaseline]!, "base64").toString("utf8");
       assert.ok(payload.includes(`${visible.pair[0]} αβ café`) && payload.includes(`${visible.pair[1]} 雪 end`));
       assert.ok(!payload.includes("CLIP466") && !payload.includes("ASSISTANT466"), "never copy hidden conversation rows");
+      await signal.waitForRecheck(() => helperRecords().length >= before + 1, 20_000,
+        at("popup", "helper records the visible-popup clipboard write", popupPane));
       assert.equal(helperRecords().length, before + 1);
       assert.equal(payload, helperRecords().at(-1), "exact native producer payload reaches the real outer route unchanged");
       if (index === 0) {

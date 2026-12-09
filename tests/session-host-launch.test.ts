@@ -3551,55 +3551,48 @@ test("the startup options helper resolves only the own compiled package scripts 
   );
 });
 
-test("the native input-framing opt-in supplies the static capture flag to its own launch only", async (t) => {
+test("every native setup launch supplies the static OSC 52 capture flag, and no other mode does", async (t) => {
   const pkg = await makePackageFixture();
+  // This fixture's own fake CLI must present the supported Node-entry shebang:
+  // the launcher only stages the preload when exec reaches Node directly, and a
+  // host-specific absolute interpreter path is not recognized as that evidence on
+  // every platform. The env-form entry supplies the same evidence portably.
+  await writeFile(join(pkg.root, "bin", "pi"),
+    "#!/usr/bin/env node\nprocess.stdout.write('pi 1.0.4\\n');\n", "utf8");
   const nativeEnv: NodeJS.ProcessEnv = {
     HOME: join(pkg.root, "home"),
     PATH: process.env.PATH,
     PI_CODING_AGENT_DIR: pkg.agentDir,
   };
-  // A caller that already carries a value for the supported variable: the opt-in
-  // replaces it in the launch descriptor it owns, and nowhere else.
+  // A caller that already carries a value for the supported variable: a hosted
+  // native setup launch owns this one value and replaces it in ITS OWN descriptor,
+  // so the host's copy capture is deterministic; nothing else changes anywhere.
   const callerEnv: NodeJS.ProcessEnv = { ...nativeEnv, PI_CLIPBOARD_OSC52: "caller-owned" };
   const callerSnapshot = JSON.stringify(callerEnv);
   const processValueBefore = process.env.PI_CLIPBOARD_OSC52;
 
-  const framed = prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: callerEnv, nativeInputOriginFraming: true }));
-  assert.equal(framed.env.PI_CLIPBOARD_OSC52, "1", "the opted-in native launch carries the supported static flag");
+  const framed = prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: callerEnv }));
+  assert.equal(framed.env.PI_CLIPBOARD_OSC52, "1", "the native setup launch carries the supported static flag");
   assert.equal(JSON.stringify(callerEnv), callerSnapshot, "the caller's env object is never mutated");
   assert.equal(process.env.PI_CLIPBOARD_OSC52, processValueBefore, "the host process env is never mutated");
 
-  const second = prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: callerEnv, nativeInputOriginFraming: true }));
+  const second = prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: callerEnv }));
   assert.equal(second.env.PI_CLIPBOARD_OSC52, "1");
   assert.notEqual(second.env, framed.env, "each launch composes its own environment copy");
 
-  // Every path without the opt-in keeps the caller's value exactly as given.
-  const ordinaryNative = prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: callerEnv }));
-  assert.equal(ordinaryNative.env.PI_CLIPBOARD_OSC52, "caller-owned",
-    "an ordinary native launch never gains the flag");
-  const explicitFalse = prepareNativeLaunch(baseOptions(pkg, {
-    nativeSetup: true, env: callerEnv, nativeInputOriginFraming: false,
-  }));
-  assert.equal(explicitFalse.env.PI_CLIPBOARD_OSC52, "caller-owned");
+  // Every path outside native setup keeps the caller's value exactly as given.
   const legacy = prepareNativeLaunch(baseOptions(pkg, { env: callerEnv }));
-  assert.equal(legacy.env.PI_CLIPBOARD_OSC52, "caller-owned", "the legacy/private mode never gains the flag");
+  assert.equal(legacy.env.PI_CLIPBOARD_OSC52, "caller-owned", "the legacy/private mode keeps the caller's value");
   const bareNative = prepareNativeLaunch(baseOptions(pkg, { nativeSetup: true, env: nativeEnv }));
-  assert.equal(Object.hasOwn(bareNative.env, "PI_CLIPBOARD_OSC52"), false,
-    "a caller without the variable does not acquire it without the opt-in");
+  assert.equal(bareNative.env.PI_CLIPBOARD_OSC52, "1",
+    "a caller without the variable still gets the flag on a hosted native setup row");
   const bareLegacy = prepareNativeLaunch(baseOptions(pkg, { env: nativeEnv }));
   assert.equal(Object.hasOwn(bareLegacy.env, "PI_CLIPBOARD_OSC52"), false);
 
-  // The opt-in is closed: it requires the native setup and a real boolean.
-  assert.throws(
-    () => prepareNativeLaunch(baseOptions(pkg, { env: callerEnv, nativeInputOriginFraming: true })),
-    /available only for native setup launches/,
-    "the legacy/private mode cannot request input framing",
-  );
-  assert.throws(
-    () => prepareNativeLaunch(baseOptions(pkg, {
-      nativeSetup: true, env: callerEnv, nativeInputOriginFraming: "yes" as never,
-    })),
-    /must be a boolean or absent/,
-    "a malformed opt-in is refused instead of guessing",
-  );
+  // The removed opt-in is not a hidden option: passing it changes nothing at all.
+  const staleOption = prepareNativeLaunch(baseOptions(pkg, {
+    nativeSetup: true, env: callerEnv, nativeInputOriginFraming: true,
+  } as never));
+  assert.equal(staleOption.env.PI_CLIPBOARD_OSC52, "1",
+    "the retired option is inert, and the flag comes from native setup itself");
 });

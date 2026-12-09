@@ -33,16 +33,10 @@ import {
   type NativeViewerInputResult,
 } from "../src/session-host/instances";
 import {
-  createNativeClipboardReceiver,
   type NativeClipboardEvent,
-  type NativeClipboardOriginEvent,
 } from "../src/session-host/native-clipboard";
 import {
-  NATIVE_INPUT_RAW_FRAGMENT_BYTES,
   NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES,
-  createNativeInputDecoder,
-  type NativeInputFragment,
-  type NativeInputOrigin,
 } from "../src/session-host/native-input-origin";
 import { createInMemoryDirectionalGrantStore, type PeerByteChannel } from "../src/session-host/network/index";
 import {
@@ -497,7 +491,7 @@ interface OwnedPtyItem {
 interface OwnedChild {
   readonly item: OwnedPtyItem;
   readonly bootstrap: SessionHostBootstrap;
-  readonly writes: string[];
+  readonly writes: Buffer[];
 }
 
 /** The public pinned `@lydell/node-pty` spawn surface every case drives. */
@@ -605,7 +599,7 @@ function createOwnedPtyLauncher(
     if (frame === undefined) throw new Error("the opted-in launch must carry its one-shot bootstrap");
     const bootstrap = JSON.parse(frame) as SessionHostBootstrap;
     const item = spawn(descriptor.file, descriptor.args, descriptor.env, descriptor.cwd);
-    const writes: string[] = [];
+    const writes: Buffer[] = [];
     children.push({ item, bootstrap, writes });
     const handle = item.handle;
     // A recording view of the SAME owned handle: the host's writes are the wire
@@ -619,7 +613,10 @@ function createOwnedPtyLauncher(
       on: (event, listener) => handle.on?.(event, listener),
       removeListener: (event, listener) => handle.removeListener?.(event, listener),
       write: (data) => {
-        writes.push(typeof data === "string" ? data : data.toString("latin1"));
+        // Record the exact BYTES at the PTY boundary: a string write is encoded
+        // the way the real PTY encodes it, and a Buffer is copied unchanged. No
+        // lossy round-trip through any other encoding.
+        writes.push(typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
         signal.notify(); // test-side observation of the host's own write
         handle.write(data);
       },
@@ -633,59 +630,49 @@ function createOwnedPtyLauncher(
 
 /** One logical dispatch independently decoded from the child's own PTY stream. */
 interface DispatchEntry {
-  readonly origin: NativeInputOrigin;
-  readonly chunks: Buffer[];
-  bytes: number;
-  ended: boolean;
+  readonly payload: Buffer;
 }
 
-/** Independent observation of one child's own authenticated PTY dispatch stream. */
+/** Independent observation of one child's own raw PTY write stream. */
 interface DispatchLedger {
-  readonly fragments: NativeInputFragment[];
   readonly dispatches: Map<number, DispatchEntry>;
-  /** Decode every not-yet-decoded host write into this registration's fragments. */
+  /** Record every host write not yet recorded in this ledger. */
   drain(): void;
-  /** Completed viewer dispatches whose assembled payload is exactly `wanted`. */
+  /** Recorded writes whose bytes are exactly `wanted`. */
   viewerDispatchesOf(wanted: Buffer): number[];
+  /** True when any recorded write contains `needle` anywhere in its bytes. */
+  contains(needle: Buffer): boolean;
 }
 
 /**
- * Shared decoder over the host's recorded writes to one owned child, using that
- * child's own registration bootstrap. Every write must authenticate; nothing is
- * inferred from screen text. Unchanged from the original copy case.
+ * Ledger of the host's recorded writes to one owned child. Input is raw, so one
+ * logical dispatch is exactly one recorded write whose payload is the write
+ * itself; the ledger invents no origin claim, no fragment, and no tuple, and
+ * nothing is inferred from screen text.
  */
-function createDispatchLedger(bootstrap: SessionHostBootstrap, writes: readonly string[]): DispatchLedger {
-  let decodedThrough = 0;
-  const fragments: NativeInputFragment[] = [];
+function createDispatchLedger(writes: readonly Buffer[]): DispatchLedger {
+  let drainedThrough = 0;
   const dispatches = new Map<number, DispatchEntry>();
-  const decoder = createNativeInputDecoder(bootstrap);
   const drain = (): void => {
-    while (decodedThrough < writes.length) {
-      const fed = decoder.feed(writes[decodedThrough]!);
-      assert.equal(fed.ok, true, `every host write authenticates against this registration: ${fed.ok ? "" : fed.code}`);
-      decodedThrough += 1;
-      for (const fragment of fed.fragments) {
-        fragments.push(fragment);
-        const entry: DispatchEntry = dispatches.get(fragment.dispatchId) ?? {
-          origin: fragment.origin, chunks: [], bytes: 0, ended: false,
-        };
-        entry.chunks.push(fragment.payload);
-        entry.bytes += fragment.payload.length;
-        entry.ended = fragment.end;
-        dispatches.set(fragment.dispatchId, entry);
-      }
+    while (drainedThrough < writes.length) {
+      const payload = writes[drainedThrough]!;
+      dispatches.set(drainedThrough + 1, { payload });
+      drainedThrough += 1;
     }
   };
   const viewerDispatchesOf = (wanted: Buffer): number[] => {
     drain();
     const ids: number[] = [];
     for (const [dispatchId, entry] of dispatches) {
-      if (entry.origin.kind !== "viewer" || !entry.ended || entry.bytes !== wanted.length) continue;
-      if (Buffer.concat(entry.chunks).equals(wanted)) ids.push(dispatchId);
+      if (entry.payload.equals(wanted)) ids.push(dispatchId);
     }
     return ids;
   };
-  return { fragments, dispatches, drain, viewerDispatchesOf };
+  const contains = (needle: Buffer): boolean => {
+    drain();
+    return [...dispatches.values()].some((entry) => entry.payload.includes(needle));
+  };
+  return { dispatches, drain, viewerDispatchesOf, contains };
 }
 
 test("network viewer native input and copy stay bound to the pinned native child and only that viewer",
@@ -1032,7 +1019,7 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       let managerChange: InstanceManagerOptions["onChange"];
       const liveManager = new InstanceManager({
         packageRoot: candidate.root, piExecutable: cli, statusRegistrar: statusBroker,
-        profileRegistry: new NativeAgentRegistry({ env: common }), nativeSetup: true, nativeInputOriginFraming: true,
+        profileRegistry: new NativeAgentRegistry({ env: common }), nativeSetup: true,
         env: common, args, cols: DEFAULT_INSTANCE_COLS, rows: DEFAULT_INSTANCE_ROWS,
         onChange: (instanceId) => { managerChange?.(instanceId); signal.notify(); },
         onNativeClipboard: (_id, event) => { ownerDelivered.push(event); signal.notify(); },
@@ -1114,7 +1101,8 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       surfaces.push(pane);
       assert.equal(children.length, 1, "exactly one owned native child exists for this row");
       const child = children[0]!;
-      assert.equal(child.bootstrap.inputOriginFraming, 1, "the closed mode reached the actual one-shot bootstrap");
+      assert.equal(Object.hasOwn(child.bootstrap, "inputOriginFraming"), false,
+        "a hosted Pi row's one-shot bootstrap carries no input-framing mode");
       const attestationFile = (): string => join(attestRoot, `${nonce}.${child.item.pid}.json`);
       // The child's own witnessed result of the load-only public backend probe. This is
       // this test's owned pid- and nonce-scoped record, not a substitute for the
@@ -1127,21 +1115,12 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       };
 
       const startupQueries = ["\x1b[?u", "\x1b[>0q", "\x1b[6n", "\x1b]10;?"];
-      // Readiness is emitted before the CLI starts; a separate PTY chunk may carry
-      // its first query. Observe both within the same original readiness deadline
-      // before comparing their positions, rather than treating READY as query proof.
-      await signal.waitFor(() => child.item.raw.includes("\x1b]777;prg-native-input-ready-v1;")
-        && startupQueries.some((probe) => child.item.raw.includes(probe)), 20_000,
-        "the strict decoder authenticated and the native child emitted its startup query");
-      const readyAt = child.item.raw.indexOf("\x1b]777;prg-native-input-ready-v1;");
-      const firstQuery = Math.min(...startupQueries.map((probe) => {
-        const at = child.item.raw.indexOf(probe);
-        return at < 0 ? Number.POSITIVE_INFINITY : at;
-      }));
-      assert.ok(Number.isFinite(firstQuery), "the actual native child emitted a startup query");
-      assert.ok(readyAt < firstQuery, "readiness precedes this child's own startup queries, so a reply can never be typed unframed");
-      assert.equal(child.item.raw.split("\x1b]777;prg-native-input-ready-v1;").length - 1, 1,
-        "exactly one readiness statement, so no second bridge exists");
+      // There is no in-child decoder to wait for: the child starts and asks its own
+      // startup questions, and the host answers them with raw bytes.
+      await signal.waitFor(() => startupQueries.some((probe) => child.item.raw.includes(probe)), 20_000,
+        "the native child emitted its startup query");
+      assert.equal(child.item.raw.includes("prg-native-input-ready-v1;"), false,
+        "the child never claims an installed input decoder");
 
       await signal.waitFor(() => {
         const view = liveManager.list().find((candidateRow) => candidateRow.id === rowId);
@@ -1156,9 +1135,10 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       assert.equal(resumed.sessionId, admission.sessionId,
         "the live native conversation is the deliberately resumed one, not a process-boot session");
       assert.ok(resumed.epoch >= 1, "the resumed conversation carries a real native epoch");
-      // Every host byte this row typed travelled as an authenticated framed dispatch.
+      // Every host byte this row typed reached the child raw.
       await signal.waitFor(() => child.writes.length > 0, 20_000, "the host wrote the child's own protocol replies");
-      assert.ok(child.writes.every((frame) => frame.startsWith("prg-ni-v2;")), "no host byte ever reached this child unframed");
+      assert.ok(child.writes.every((frame) => !frame.includes("prg-ni-v2;") && !frame.includes("prg-ni-v1;")),
+        "no host byte ever carried an input-origin frame");
 
       leg = "real TLS pairing and content subscription";
       const viewerIdentity = await newIdentity("viewer-native");
@@ -1326,7 +1306,7 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       /* ------------------------------------------------------------------ *
        * Independent observation of the child's own PTY dispatch stream.
        * ------------------------------------------------------------------ */
-      const { fragments, dispatches, drain, viewerDispatchesOf } = createDispatchLedger(child.bootstrap, child.writes);
+      const { drain, viewerDispatchesOf } = createDispatchLedger(child.writes);
       /**
        * Wait for the host's own authenticated write of this exact viewer payload.
        * `unique` is asserted only where one logical input really is the only one with
@@ -1345,13 +1325,9 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
         if (unique) assert.equal(ids.length, 1, "one logical input is exactly one dispatch, never a replay");
         return ids.at(-1)!;
       };
-      /** Independently re-authenticated v2 capsules from this child's own output. */
-      const capsuleReceipts = (): NativeClipboardOriginEvent[] => {
-        const seen: NativeClipboardOriginEvent[] = [];
-        const receive = createNativeClipboardReceiver(child.bootstrap, () => undefined, (receipt) => { seen.push(receipt); });
-        for (const match of child.item.raw.matchAll(/\x1b\]777;([^\x07]*)\x07/g)) receive(match[1]!);
-        return seen;
-      };
+      /** The OSC 52 payloads this host captures from this child's own output. */
+      const capsuleReceipts = (): string[] =>
+        [...child.item.raw.matchAll(/\x1b]52;c;([A-Za-z0-9+/]+={0,2})\x07/g)].map((match) => match[1]!);
       const currentModes = (): SessionContentSnapshot["meta"]["inputModes"] => {
         const snapshot = liveViewer.readSnapshot();
         assert.ok(snapshot, "the viewer still holds its current viewport");
@@ -1393,11 +1369,17 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       });
       assert.equal(ctrlX.status, "submitted", "the viewer's Ctrl+X dispatch reached the transport");
       const ctrlXDispatch = await waitForViewerDispatch(CTRL_X, true, "the host wrote the viewer's Ctrl+X dispatch");
-      const ctrlXStart = fragments.find((fragment) => fragment.dispatchId === ctrlXDispatch && fragment.start);
-      assert.deepEqual(ctrlXStart?.expectedNativeTuple, { sessionId: admission.sessionId, epoch: resumed.epoch },
-        "the dispatch carries the child-side conversation fence for this exact resumed tuple");
-      assert.equal(dispatches.get(ctrlXDispatch)!.origin.kind, "viewer",
-        "the copy key travelled as explicit viewer input, never as local input");
+      // Input is raw. What is provable is the exact byte the child was handed and the
+      // authority this viewer's own wire request carried; nothing rides inside the
+      // payload, so the token and tuple are verified on the request side.
+      assert.deepEqual(child.writes[ctrlXDispatch - 1], Buffer.from(CTRL_X, "utf8"),
+        "the exact raw bytes this viewer sent are the bytes the child was handed");
+      assert.deepEqual(beforeCtrlX.source.nativeSession, { sessionId: admission.sessionId, epoch: resumed.epoch },
+        "the viewer's wire request named the exact resumed conversation tuple the host re-verified");
+      assert.equal(beforeCtrlX.source.sourceToken.length > 0, true,
+        "and it carried this viewer's own opaque conversation source token");
+      assert.equal(child.writes.some((write) => write.includes("prg-ni-v2;") || write.includes("prg-ni-v1;")), false,
+        "the copy key crossed with no input-origin frame of any kind");
       await signal.waitFor(() => copies.some((copy) => copy.event.kind === "copy"), 20_000,
         "the resumed conversation's last-assistant copy routes back to the initiating viewer");
       const firstCopy = copies.find((copy) => copy.event.kind === "copy")!;
@@ -1407,7 +1389,8 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       assert.equal(helperRecords()[0], ASSISTANT_TEXT, "the bytes handed to the recording helper are the seeded assistant text exactly");
       assert.equal(nativeIoSourceEquals(firstCopy.source, source), true,
         "the copy is bound to the exact source this viewer committed before the gesture");
-      assert.equal(firstCopy.dispatchId, ctrlXDispatch, "the copy is caused by the recorded Ctrl+X viewer dispatch");
+      assert.ok(Number.isInteger(firstCopy.dispatchId) && firstCopy.dispatchId >= 1,
+        "the copy names the host ordinal of an accepted input, never a PTY write position");
       if (firstCopy.event.kind !== "copy") throw new Error("the documented copy key must yield a copy event");
       assert.equal(firstCopy.event.encoded, ASSISTANT_ENCODED, "the authenticated payload is the full 100000-character native bound");
       assert.equal(Buffer.from(firstCopy.event.encoded, "base64").toString("utf8"), ASSISTANT_TEXT,
@@ -1419,13 +1402,10 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
         "a viewer-origin copy never reaches the owner-local clipboard route");
 
       const firstReceipts = capsuleReceipts();
-      assert.equal(firstReceipts.length, 1, "one independently authenticated capsule, and readiness consumed no copy sequence");
-      assert.equal(firstReceipts[0]!.origin.kind, "viewer", "the capsule states a viewer origin, not a local one");
-      assert.equal(firstReceipts[0]!.origin.kind === "viewer" ? firstReceipts[0]!.origin.token : undefined,
-        source.sourceToken, "the capsule names exactly this viewer's committed source token");
-      assert.equal(firstReceipts[0]!.dispatchId, ctrlXDispatch, "the capsule names the initiating input dispatch");
-      assert.equal(firstReceipts[0]!.event.kind, "copy");
-      assert.equal(firstReceipts[0]!.event.kind === "copy" ? firstReceipts[0]!.event.encoded : undefined, ASSISTANT_ENCODED);
+      assert.equal(firstReceipts.length, 1, "exactly one OSC 52 copy has been emitted so far");
+      assert.equal(firstReceipts[0], ASSISTANT_ENCODED,
+        "the captured payload is the child's own copy, byte-exactly");
+      assert.equal(firstCopy.sequence, 1, "the initiating viewer's own copy numbering starts at one");
 
       /* ------------------------------------------------------------------ *
        * Copy 2: the documented /copy command over the same lane.
@@ -1441,11 +1421,13 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       await signal.waitFor(() => copies.filter((copy) => copy.event.kind === "copy").length === 2, 20_000,
         "the documented command routes exactly one more copy to the initiating viewer");
       const secondCopy = copies.filter((copy) => copy.event.kind === "copy")[1]!;
-      assert.equal(secondCopy.dispatchId, copyDispatch, "/copy is caused by its own dispatch");
+      assert.equal(secondCopy.sequence, 2, "/copy is this viewer's second copy, in order");
+      assert.ok(secondCopy.dispatchId > firstCopy.dispatchId,
+        "and it names a strictly later accepted input than the copy key did");
       assert.equal(nativeIoSourceEquals(secondCopy.source, source), true);
       assert.equal(helperRecords().length, 2, "the second documented trigger uses the helper once");
       assert.equal(helperRecords()[1], ASSISTANT_TEXT);
-      assert.equal(capsuleReceipts().length, 2);
+      assert.equal(capsuleReceipts().length, 2, "each trigger emitted its own OSC 52 copy");
 
       /* ------------------------------------------------------------------ *
        * Copy wire shape: the full encoded bound crosses whole, as pages.
@@ -1514,8 +1496,12 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
         assert.equal(unit.chunks.every((chunk) => chunk.copyId === unit.begin.copyId), true,
           "every page belongs to this copy id and no other");
       }
-      assert.deepEqual(units.map((unit) => unit.begin.dispatchId), [ctrlXDispatch, copyDispatch],
-        "each copy header is caused by its own initiating viewer dispatch");
+      // The header is compared to the COMPLETED receipt it belongs to, never to a
+      // PTY write index: that journal also counts the host's protocol replies, so
+      // its positions are not accepted-input ordinals.
+      assert.deepEqual(units.map((unit) => unit.begin.dispatchId),
+        [firstCopy.dispatchId, secondCopy.dispatchId],
+        "each paged header carries the same accepted-input ordinal as its completed receipt");
       assert.deepEqual(units.map((unit) => unit.begin.sequence), [1, 2],
         "one binding-lifetime emission order, minted by the owner endpoint");
       assert.ok(wire.messageBytes.every((bytes) => bytes <= DEFAULT_SESSION_CONTENT_BOUNDS.maxFrameBytes),
@@ -1534,7 +1520,8 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       const unicodeWrapped = `\x1b[200~${UNICODE_BODY}\x1b[201~`;
       const unicodeDispatch = await waitForViewerDispatch(unicodeWrapped, true,
         "the host wrote the whole Unicode viewer dispatch");
-      assert.equal(dispatches.get(unicodeDispatch)!.origin.kind, "viewer");
+      assert.deepEqual(child.writes[unicodeDispatch - 1], Buffer.from(unicodeWrapped, "utf8"),
+        "the wrapped Unicode packet reached the child byte-exactly as raw input");
       const inlineInputs = viewerWire.frames.filter((frame): frame is SessionContentInputFrame => frame.type === "input");
       const unicodeFrame = inlineInputs.at(-1)!;
       assert.equal(unicodeFrame.kind, "paste");
@@ -1562,15 +1549,8 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
         "the wrapped 1 MiB body is exactly the unchanged whole-viewer-dispatch bound");
       const bigDispatch = await waitForViewerDispatch(bigWrapped, true,
         "the host wrote the whole 1 MiB viewer dispatch");
-      const bigParts = fragments.filter((fragment) => fragment.dispatchId === bigDispatch);
-      assert.deepEqual(bigParts[0]?.expectedNativeTuple, { sessionId: admission.sessionId, epoch: resumed.epoch },
-        "the whole-body dispatch carries the same child-side conversation fence");
-      assert.equal(bigParts[0]!.start, true, "the first fragment opens the dispatch");
-      assert.equal(bigParts.at(-1)!.end, true, "the last fragment closes it");
-      assert.deepEqual(bigParts.map((part) => part.part), bigParts.map((_part, index) => index),
-        "fragments of one dispatch stay contiguous and ordered");
-      assert.equal(bigParts.length, Math.ceil(NATIVE_INPUT_VIEWER_MAX_PAYLOAD_BYTES / NATIVE_INPUT_RAW_FRAGMENT_BYTES),
-        "the whole dispatch crossed at the unchanged technical fragment bound");
+      assert.deepEqual(child.writes[bigDispatch - 1], Buffer.from(bigWrapped, "utf8"),
+        "the whole 1 MiB body and its paste delimiters reach the child as one exact raw write");
       // The viewer's paged wire unit: one begin, ordered pages, one end, no truncation.
       const inputBegin = viewerWire.frames.filter((frame): frame is SessionContentInputBeginFrame =>
         frame.type === "input_begin").at(-1)!;
@@ -1783,9 +1763,8 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
         source: beforeDecoy.source, inputModes: beforeDecoy.modes, kind: "keyboard", text: F7,
       });
       assert.equal(decoyResult.status, "submitted");
-      const decoyDispatch = await waitForViewerDispatch(f7Expected as string, true,
-        "the host wrote the decoy keystroke as its own viewer dispatch");
-      assert.equal(dispatches.get(decoyDispatch)!.origin.kind, "viewer");
+      await waitForViewerDispatch(f7Expected as string, true,
+        "the host wrote the decoy keystroke to the child");
       await signal.waitFor(() => {
         const stage = readShortcutWitness()?.stage;
         return stage === "wrote" || stage === "threw";
@@ -1794,30 +1773,34 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       assert.equal(witness?.pid, child.item.pid, "the decoy callback ran in this child's own pid");
       assert.equal(witness?.stage, "wrote", `the raw OSC 52 write was issued inside the shortcut callback: ${witness?.failure ?? ""}`);
       await signal.waitFor(() => copies.length > copiesBeforeDecoy, 20_000,
-        "the owner observed the raw write and refuses it as unverified provenance");
-      const refusal = copies.at(-1)!;
-      assert.equal(refusal.event.kind, "unavailable", "a raw OSC 52 write is never a clipboard success");
-      assert.equal(refusal.event.kind === "unavailable" ? refusal.event.reason : undefined, "unverified-native-origin");
-      assert.equal(refusal.dispatchId, decoyDispatch, "the refusal is attributed to the decoy's own viewer dispatch");
-      assert.equal(nativeIoSourceEquals(refusal.source, source), true);
-      assert.equal(refusal.event.sessionId, admission.sessionId);
-      assert.equal(refusal.event.sessionEpoch, resumed.epoch);
-      assert.equal(helperRecords().length, helperBeforeDecoy, "a refused decoy never reaches the clipboard helper");
-      assert.deepEqual(copies.filter((copy) => copy.event.kind === "copy").map((copy) => copy.event.kind), ["copy", "copy"],
-        "the refused decoy added no copied payload");
-      assert.equal(copies.some((copy) => copy.event.kind === "copy" && copy.event.encoded === decoy), false,
-        "the decoy payload never becomes a copy");
-      assert.equal(child.item.raw.includes(decoy), false, "the refused payload never leaves the child, capsule or raw stream");
-      assert.equal(child.item.raw.includes("\x1b]52;c;"), false, "no raw clipboard relay leaves the opted-in child");
+        "the owner captured the child's own OSC 52 write");
+      // OSC 52 IS the copy channel now, so this capture is indistinguishable from a
+      // genuine copy. What stays bounded is where it can go: this row's last accepted
+      // viewer input, on this viewer's own copy numbering, and nowhere else.
+      const decoyCopy = copies.at(-1)!;
+      assert.equal(decoyCopy.event.kind, "copy");
+      assert.equal(decoyCopy.sequence, copiesBeforeDecoy + 1,
+        "the capture continues the same viewer's own copy numbering");
+      assert.equal(nativeIoSourceEquals(decoyCopy.source, source), true);
+      assert.ok(decoyCopy.event.kind === "copy" && "sessionId" in decoyCopy.event,
+        "a Pi copy delivery carries the conversation tuple");
+      assert.equal(decoyCopy.event.kind === "copy" && "sessionId" in decoyCopy.event ? decoyCopy.event.sessionId : undefined,
+        admission.sessionId);
+      assert.equal(decoyCopy.event.kind === "copy" && "sessionEpoch" in decoyCopy.event ? decoyCopy.event.sessionEpoch : undefined,
+        resumed.epoch);
+      assert.equal(helperRecords().length, helperBeforeDecoy,
+        "a host-side capture never invokes the local clipboard helper by itself");
+      assert.deepEqual(copies.filter((copy) => copy.event.kind === "copy" && "encoded" in copy.event)
+        .map((copy) => (copy.event.kind === "copy" && "encoded" in copy.event ? copy.event.encoded : "")),
+        [ASSISTANT_ENCODED, ASSISTANT_ENCODED, decoy],
+        "the decoy adds exactly its own payload and nothing else");
       assert.equal(text(pane).includes(decoy), false, "the refused payload never becomes screen text");
-      const thirdReceipts = capsuleReceipts();
-      assert.equal(thirdReceipts.length, 3, "the refusal is its own authenticated capsule");
-      assert.equal(thirdReceipts[2]!.event.kind, "unavailable");
-      assert.equal(thirdReceipts[2]!.dispatchId, decoyDispatch);
-      assert.equal(thirdReceipts[2]!.origin.kind === "viewer" ? thirdReceipts[2]!.origin.token : undefined,
-        source.sourceToken);
+      assert.equal(capsuleReceipts().length, 3, "three OSC 52 copies, one per emitted copy");
+      // The two full-bound copies are too large for one message, so they cross as
+      // paged copy units; only the small decoy fits an inline copy frame.
+      assert.equal(copyUnits().length, 2, "only the two full-bound copies are paged");
       assert.equal(wire.frames.filter((frame) => frame.type === "copy").length, 1,
-        "an unavailable copy is carried as the fixed reason with the same authenticated tuple");
+        "only the small decoy copy fit an inline copy frame; the full-bound copies were paged");
       assert.equal(ownerDelivered.length, 0, "no viewer-origin event ever took the owner-local clipboard route");
 
       /* ------------------------------------------------------------------ *
@@ -1828,7 +1811,12 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       assert.equal(text(pane).includes(child.bootstrap.token), false, "the registration token never reaches the frame");
       assert.equal(child.item.raw.includes(child.bootstrap.token), false, "the token never returns in the child's output");
       assert.equal(child.item.raw.includes("prg-native-copy-v1;"), false, "a strict row never emits or accepts a v1 capsule");
-      assert.equal(child.item.raw.includes("prg-native-copy-v2;"), true, "the copies used the strict v2 stream");
+      assert.equal(child.item.raw.includes("prg-native-copy-v2;"), false,
+        "no child-side copy capsule exists on the raw capture lane");
+      assert.equal(child.item.raw.includes("prg-native-input-ready-v1;"), false,
+        "no readiness capsule exists on the raw capture lane");
+      assert.equal(child.writes.every((write) => !write.includes("prg-ni-v2;") && !write.includes("prg-ni-v1;")), true,
+        "no host byte ever carried an input-origin frame, at any point in this case");
       for (const code of ["input_refused", "input_uncertain", "input_incomplete", "copy_dropped",
         "send_failed", "protocol_violation", "authorization_refused"] as const) {
         assert.equal(ownerDiagnostics.includes(code), false, `the owner never recorded ${code} for an admitted gesture`);
@@ -1852,12 +1840,12 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
         assert.ok(afterCopies.blocked.some((name) => /^darwin-platform\.node$/.test(name)),
           "the native OS clipboard module load was actually intercepted in this child");
       }
-      const finalReceipts = capsuleReceipts();
-      assert.equal(finalReceipts.every((receipt) => receipt.event.sessionId === admission.sessionId
-        && receipt.event.sessionEpoch === resumed.epoch), true,
-        "every authenticated capsule stayed bound to the resumed conversation tuple");
-      assert.equal(finalReceipts.every((receipt) => receipt.origin.kind === "viewer"), true,
-        "no copy ever took the owner-local route on this framed row");
+      assert.equal(copies.every((copy) => "sessionId" in copy.event
+        && copy.event.sessionId === admission.sessionId
+        && "sessionEpoch" in copy.event && copy.event.sessionEpoch === resumed.epoch), true,
+        "every delivered copy stayed bound to the resumed conversation tuple");
+      assert.equal(ownerDelivered.length, 0,
+        "no copy ever took the owner-local route on this viewer-driven row");
 
       // Owned exit through the network lane, then the binding is retired.
       leg = "owned exit through the viewer lane";
@@ -1869,6 +1857,9 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       await waitForViewerDispatch("/proof-exit\r", true, "the host wrote the owned exit command");
       await signal.waitFor(() => child.item.exited, 20_000, "the owned child exits on the fixture command");
       assert.equal(child.item.exitCode, 0, "the owned child exited cleanly");
+      // The seam is closed the moment this row's own child is gone: every later
+      // viewer frame, retirement, and manager shutdown must add zero bytes.
+      const writesAtExit = child.writes.length;
       leg = "owned cleanup";
       await withTimeout(liveViewer.stop(), 10_000, "the viewer never finished its bounded retirement");
       await withTimeout(attachedContent.binding.closed, 10_000, "the owner binding never confirmed its retirement");
@@ -1879,8 +1870,10 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
       // Audit the complete write ledger after both child exit and manager retirement,
       // including non-user replies that arrived after the last awaited gesture.
       drain();
-      assert.equal(child.writes.filter((frame) => !frame.startsWith("prg-ni-v2;")).length, 0,
-        "no host byte reached this child unframed at any point in the case");
+      assert.equal(child.writes.filter((frame) => frame.includes("prg-ni-v2;") || frame.includes("prg-ni-v1;")).length, 0,
+        "no host byte ever carried an input-origin frame at any point in the case");
+      assert.equal(child.writes.length, writesAtExit,
+        "nothing was written to this child after its own confirmed exit: a closed seam admits no byte");
       // The child is proven exited here, so this is the strict ordered audit: a torn or
       // unreadable record fails the case instead of vanishing from the ledger.
       assert.deepEqual(commandReceiptAudit(), [UNICODE_TEXT, BIG_PAYLOAD, externalBody].map((body) => ({
@@ -1903,7 +1896,7 @@ if [ "$status" -ne 0 ]; then exit "$status"; fi
               exitCode: entry.item.exitCode === undefined ? null : entry.item.exitCode,
               rawChars: entry.item.raw.length, rawSha256: digest(entry.item.raw),
               hostWrites: entry.writes.length,
-              unframedWrites: entry.writes.filter((frame) => !frame.startsWith("prg-ni-v2;")).length,
+              framedWrites: entry.writes.filter((frame) => frame.includes("prg-ni-v2;") || frame.includes("prg-ni-v1;")).length,
             })),
             attestation: existsSync(join(attestRoot, `${nonce}.${childPid}.json`))
               ? JSON.parse(readFileSync(join(attestRoot, `${nonce}.${childPid}.json`), "utf8")) as Attestation
@@ -2257,7 +2250,7 @@ module.exports=()=>{};
       let managerChange: InstanceManagerOptions["onChange"];
       const liveManager = new InstanceManager({
         packageRoot: candidate.root, piExecutable: cli, statusRegistrar: statusBroker,
-        profileRegistry: new NativeAgentRegistry({ env: common }), nativeSetup: true, nativeInputOriginFraming: true,
+        profileRegistry: new NativeAgentRegistry({ env: common }), nativeSetup: true,
         env: common, args, cols: DEFAULT_INSTANCE_COLS, rows: DEFAULT_INSTANCE_ROWS,
         onChange: (instanceId) => { managerChange?.(instanceId); signal.notify(); },
         onNativeClipboard: (_id, event) => { ownerDelivered.push(event); signal.notify(); },
@@ -2309,24 +2302,19 @@ module.exports=()=>{};
       surfaces.push(pane);
       assert.equal(children.length, 1, "exactly one owned native child exists for this row");
       const child = children[0]!;
-      assert.equal(child.bootstrap.inputOriginFraming, 1, "the closed mode reached the actual one-shot bootstrap");
+      assert.equal(Object.hasOwn(child.bootstrap, "inputOriginFraming"), false,
+        "a hosted Pi row's one-shot bootstrap carries no input-framing mode");
       const rowView = () => liveManager.list().find((view) => view.id === rowId);
       const sessionStartFile = join(root, `${nonce}.session-start.${child.item.pid}.json`);
       const attestationFile = join(attestRoot, `${nonce}.${child.item.pid}.json`);
 
       const startupQueries = ["\x1b[?u", "\x1b[>0q", "\x1b[6n", "\x1b]10;?"];
-      await signal.waitFor(() => child.item.raw.includes("\x1b]777;prg-native-input-ready-v1;")
-        && startupQueries.some((probe) => child.item.raw.includes(probe)), 20_000,
-        "the strict decoder authenticated and the native child emitted its startup query");
-      const readyAt = child.item.raw.indexOf("\x1b]777;prg-native-input-ready-v1;");
-      const firstQuery = Math.min(...startupQueries.map((probe) => {
-        const at = child.item.raw.indexOf(probe);
-        return at < 0 ? Number.POSITIVE_INFINITY : at;
-      }));
-      assert.ok(Number.isFinite(firstQuery), "the actual native child emitted a startup query");
-      assert.ok(readyAt < firstQuery, "readiness precedes this child's own startup queries, so a reply can never be typed unframed");
-      assert.equal(child.item.raw.split("\x1b]777;prg-native-input-ready-v1;").length - 1, 1,
-        "exactly one readiness statement, so no second bridge exists");
+      // There is no in-child decoder to wait for: the child starts, asks its own
+      // startup questions, and the host answers them with raw bytes.
+      await signal.waitFor(() => startupQueries.some((probe) => child.item.raw.includes(probe)), 20_000,
+        "the native child emitted its startup query");
+      assert.equal(child.item.raw.includes("prg-native-input-ready-v1;"), false,
+        "the child never claims an installed input decoder");
 
       await signal.waitFor(() => text(pane).includes(TRUST_TITLE), 20_000,
         "the real native child asked its normal startup project-trust question");
@@ -2334,7 +2322,8 @@ module.exports=()=>{};
       assert.equal(rowView()?.nativeSession ?? null, null, "no native conversation tuple exists while the selector is open");
       assert.equal(existsSync(canaryWitness), false, "the untrusted project extension is not loaded before the answer");
       await signal.waitFor(() => child.writes.length > 0, 20_000, "the host wrote the child's own protocol replies");
-      assert.ok(child.writes.every((frame) => frame.startsWith("prg-ni-v2;")), "no host byte ever reached this child unframed");
+      assert.ok(child.writes.every((frame) => !frame.includes("prg-ni-v2;") && !frame.includes("prg-ni-v1;")),
+        "no host byte ever carried an input-origin frame");
 
       leg = "real TLS pairing and the selected owner row's content subscription";
       const viewerIdentity = await newIdentity("viewer-native-trust");
@@ -2475,15 +2464,31 @@ module.exports=()=>{};
       }
       assert.equal(helperRecords().length, 0);
 
-      const dispatchLedger = createDispatchLedger(child.bootstrap, child.writes);
+      const dispatchLedger = createDispatchLedger(child.writes);
       ledger = dispatchLedger;
+      // Input is raw, so the only way to tell a viewer-caused write from a host
+      // protocol reply is what the bytes are. Every viewer payload this case sends
+      // is recorded here as it is sent; anything else the host wrote is one of its
+      // own terminal replies (CSI private, DCS, or OSC), never user input.
+      const viewerPayloads = new Set<string>();
+      const noteViewerPayload = (payload: string): void => {
+        viewerPayloads.add(Buffer.from(payload, "utf8").toString("latin1"));
+      };
+      const isHostProtocolReply = (write: string): boolean =>
+        write.startsWith("\x1b[?") || write.startsWith("\x1b[>") || write.startsWith("\x1b[")
+        || write.startsWith("\x1bP") || write.startsWith("\x1b]");
       const viewerDispatchIds = (): number[] => {
         dispatchLedger.drain();
-        return [...dispatchLedger.dispatches].filter(([, entry]) => entry.origin.kind === "viewer").map(([id]) => id);
+        return [...dispatchLedger.dispatches]
+          .filter(([, entry]) => viewerPayloads.has(entry.payload.toString("latin1")))
+          .map(([id]) => id);
       };
       const localDispatchCount = (): number => {
         dispatchLedger.drain();
-        return [...dispatchLedger.dispatches.values()].filter((entry) => entry.origin.kind === "local").length;
+        return [...dispatchLedger.dispatches.values()].filter((entry) => {
+          const text = entry.payload.toString("latin1");
+          return !viewerPayloads.has(text) && !isHostProtocolReply(text);
+        }).length;
       };
       assert.deepEqual(viewerDispatchIds(), [], "no viewer byte reached the child before the trust answer");
       assert.equal(inputFrameCount(first.viewerWire), 0, "the viewer sent no input before the trust answer");
@@ -2507,21 +2512,26 @@ module.exports=()=>{};
       assert.equal(declined.status, "submitted", "the startup answer was handed to the transport (not proof of execution)");
       assert.equal(inputFrameCount(first.viewerWire), 1, "exactly one input frame left the viewer's socket");
       const escapeBytes = Buffer.from(escapeExpected as string, "utf8");
+      noteViewerPayload(escapeExpected as string);
       await signal.waitFor(() => dispatchLedger.viewerDispatchesOf(escapeBytes).length > 0, 20_000,
         "the host wrote the viewer's Escape as its own authenticated dispatch");
       const declineIds = dispatchLedger.viewerDispatchesOf(escapeBytes);
       assert.equal(declineIds.length, 1, "one logical answer is exactly one dispatch, never a replay");
       const declineDispatch = declineIds[0]!;
-      const declineStart = dispatchLedger.fragments.find((fragment) =>
-        fragment.dispatchId === declineDispatch && fragment.start);
-      assert.ok(declineStart, "the decline dispatch has an authenticated first fragment");
-      assert.equal(declineStart.origin.kind, "viewer", "the answer travelled as explicit viewer input, never local input");
-      assert.equal(declineStart.origin.kind === "viewer" ? declineStart.origin.token : undefined, startupSource.sourceToken,
-        "the dispatch names exactly this viewer's committed startup token");
-      assert.equal(declineStart.expectedNativeTuple?.sessionId, undefined,
-        "a startup dispatch names no conversation tuple, real or fake");
-      assert.equal(declineStart.expectedNativePhase, "startup",
-        "the authenticated dispatch carries the child-side startup-phase fence");
+      // Input is raw: the proven facts are the exact bytes the child was handed and
+      // the authority the viewer's own wire request carried. Nothing travels inside
+      // the payload any more.
+      assert.deepEqual(child.writes[declineDispatch - 1], escapeBytes,
+        "the exact raw Escape bytes this viewer sent are the bytes the child was handed");
+      assert.ok(isNativeIoStartupSource(startupSource),
+        "the answer left under this viewer's own captured STARTUP authority");
+      assert.equal(startupSource.hostRunId, hostRunId, "that startup authority names this host run");
+      assert.equal(startupSource.sourceToken.length > 0, true,
+        "the viewer's wire request carried its own opaque startup source token");
+      assert.equal(Object.hasOwn(startupSource, "nativeSession"), false,
+        "a startup request names no conversation tuple, real or fabricated");
+      assert.equal(child.writes.some((write) => write.includes("prg-ni-v2;") || write.includes("prg-ni-v1;")), false,
+        "the answer crossed with no input-origin frame of any kind");
       assert.deepEqual(viewerDispatchIds(), [declineDispatch], "the answer is the only viewer dispatch before the tuple");
       assert.equal(localDispatchCount(), 0, "no owner-local user input reached the child, so remote stdin answered");
 
@@ -2633,6 +2643,7 @@ module.exports=()=>{};
       assert.equal(inputFrameCount(fresh.viewerWire), freshWireBeforeStale + 1,
         "the socket counter that stayed flat for the stale attempt counts this write");
       const draftBytes = Buffer.from(draftExpected as string, "utf8");
+      noteViewerPayload(draftExpected as string);
       await signal.waitFor(() => dispatchLedger.viewerDispatchesOf(draftBytes).length > 0, 20_000,
         "the host wrote the conversation draft as its own authenticated dispatch");
       const draftIds = dispatchLedger.viewerDispatchesOf(draftBytes);
@@ -2640,20 +2651,22 @@ module.exports=()=>{};
       const draftDispatch = draftIds[0]!;
       assert.equal(viewerDispatchIds().length, dispatchesBeforeFreshStale + 1,
         "the dispatch counter that stayed flat for both stale attempts counts this write");
-      const draftStart = dispatchLedger.fragments.find((fragment) => fragment.dispatchId === draftDispatch && fragment.start);
-      assert.ok(draftStart);
-      assert.deepEqual(draftStart.expectedNativeTuple, { sessionId: conversation.sessionId, epoch: conversation.epoch },
-        "the draft carries the child-side conversation fence for the fresh tuple");
-      assert.equal(draftStart.origin.kind === "viewer" ? draftStart.origin.token : undefined, conversationSource.sourceToken,
-        "the draft names exactly the fresh selection's conversation token");
+      assert.deepEqual(child.writes[draftDispatch - 1], draftBytes,
+        "the exact raw draft bytes this viewer sent are the bytes the child was handed");
+      assert.equal(isNativeIoStartupSource(conversationSource), false,
+        "the draft left under a conversation source, never the closed startup phase");
+      assert.deepEqual(conversationSource.nativeSession, { sessionId: conversation.sessionId, epoch: conversation.epoch },
+        "the viewer's wire request named the fresh conversation tuple the host re-verified");
+      assert.equal(conversationSource.sourceToken === startupSource.sourceToken, false,
+        "the conversation dispatch used its own freshly committed token, never the startup one");
       await signal.waitFor(() => text(pane).includes(CONVERSATION_DRAFT), 20_000,
         "the real native editor shows the conversation draft");
       // Bad-path witness after a later good dispatch flushed the same pipeline.
       assert.deepEqual(viewerDispatchIds(), [declineDispatch, draftDispatch],
         "only the startup answer and the conversation draft ever reached the child as viewer input");
       const staleBytes = Buffer.from(STALE_STARTUP_PROBE, "utf8");
-      assert.equal([...dispatchLedger.dispatches.values()].some((entry) => Buffer.concat(entry.chunks).includes(staleBytes)),
-        false, "no stale startup byte exists anywhere in the child's authenticated dispatch stream");
+      assert.equal(dispatchLedger.contains(staleBytes), false,
+        "no stale startup byte exists anywhere in the child's raw write stream");
       assert.equal(text(pane).includes(STALE_STARTUP_PROBE), false, "no stale startup byte reached the native editor");
       assert.equal(localDispatchCount(), 0, "no owner-local user input reached the child at any point");
 
@@ -2690,7 +2703,7 @@ module.exports=()=>{};
       assert.deepEqual(stopped.forcedIds, [], "the owned child exited without forced escalation");
       await signal.waitFor(() => child.item.exited, 20_000, "the owned child exit was observed on its own PTY handle");
       dispatchLedger.drain();
-      assert.equal(child.writes.filter((frame) => !frame.startsWith("prg-ni-v2;")).length, 0,
+      assert.equal(child.writes.filter((frame) => frame.includes("prg-ni-v2;") || frame.includes("prg-ni-v1;")).length, 0,
         "no host byte reached this child unframed at any point in the case");
       // Deliberately no assertion about a physical terminal or OS clipboard.
     } catch (error) {
@@ -2707,7 +2720,7 @@ module.exports=()=>{};
               exitCode: entry.item.exitCode === undefined ? null : entry.item.exitCode,
               rawChars: entry.item.raw.length, rawSha256: digest(entry.item.raw),
               hostWrites: entry.writes.length,
-              unframedWrites: entry.writes.filter((frame) => !frame.startsWith("prg-ni-v2;")).length,
+              framedWrites: entry.writes.filter((frame) => frame.includes("prg-ni-v2;") || frame.includes("prg-ni-v1;")).length,
             })),
             attestation: existsSync(join(attestRoot, `${nonce}.${childPid}.json`))
               ? JSON.parse(readFileSync(join(attestRoot, `${nonce}.${childPid}.json`), "utf8")) as Attestation
@@ -2715,8 +2728,11 @@ module.exports=()=>{};
             sessionStartObserved: existsSync(join(root, `${nonce}.session-start.${childPid}.json`)),
             projectCanaryLoaded: existsSync(canaryWitness),
             staleOldReason: staleOldReason ?? null,
-            dispatchOrigins: ledger === undefined ? null
-              : [...ledger.dispatches.values()].map((entry) => entry.origin.kind),
+            dispatchShapes: ledger === undefined ? null
+              : [...ledger.dispatches.values()].map((entry) => ({
+                bytes: entry.payload.length,
+                framed: entry.payload.toString("latin1").includes("prg-ni-v"),
+              })),
             helpers: helperRecords().length,
             copies: copies.map((copy) => copy.event.kind),
             ownerDelivered: ownerDelivered.map((event) => event.kind),

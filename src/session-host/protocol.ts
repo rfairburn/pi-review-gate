@@ -136,16 +136,6 @@ export interface SessionHostBootstrap {
    */
   payloadDir?: string;
   /**
-   * Closed opt-in child-side input-framing mode marker. Absence is the legacy
-   * bootstrap exactly; the only admitted value is mode version 1, and any other
-   * value (including a numeric string, `0`, `true`, or a future version) rejects
-   * the whole bootstrap instead of degrading to a half-understood mode. The
-   * marker states that the host registered this child in strict framing mode; it
-   * grants no input, clipboard, trust, or permission, and an older child that
-   * ignores it simply never signals readiness (so the host frames nothing).
-   */
-  inputOriginFraming?: 1;
-  /**
    * Closed routed-SessionSpawn support marker. Present (only as mode version 1)
    * exactly when the host registration installed a routed spawn handler, so a
    * reporter may submit `spawn_routed_request` frames. Absence means the host
@@ -687,13 +677,8 @@ function parseOwnedCount(value: unknown): number | null {
 }
 
 /**
- * The only admitted input-framing mode version. Exported so the host records
- * exactly this marker in a registration bootstrap and nothing else can invent a
- * mode value.
+ * The only admitted routed-SessionSpawn bootstrap marker version.
  */
-export const INPUT_ORIGIN_FRAMING_MODE = 1 as const;
-
-/** The only admitted routed-SessionSpawn bootstrap marker version. */
 export const SESSION_SPAWN_ROUTING_MODE = 1 as const;
 
 /** The only admitted read-only SessionHosts discovery bootstrap marker version. */
@@ -722,11 +707,15 @@ export function parseBootstrap(value: unknown): SessionHostBootstrap | undefined
   if (!isValidId(value.instanceId)) return undefined;
   if (!isValidId(value.generation)) return undefined;
   if (value.payloadDir !== undefined && !isValidPayloadDirectory(value.payloadDir)) return undefined;
+  // The removed child-side input-framing mode (issue #933) is refused outright
+  // rather than quietly dropped: a bootstrap that still carries the marker comes
+  // from a component that no longer matches this host, and admitting it would let
+  // a stale field describe an input path that no longer exists. Absence (the only
+  // shape any current host emits) is unaffected, and the marker never granted any
+  // input, clipboard, trust, or permission.
+  if (value.inputOriginFraming !== undefined) return undefined;
   // Closed mode set: an unknown or malformed marker is a protocol-shape failure
-  // for the whole bootstrap, never a silent downgrade to legacy framing.
-  if (value.inputOriginFraming !== undefined && value.inputOriginFraming !== INPUT_ORIGIN_FRAMING_MODE) {
-    return undefined;
-  }
+  // for the whole bootstrap, never a silent downgrade to a half-understood mode.
   if (value.spawnRouting !== undefined && value.spawnRouting !== SESSION_SPAWN_ROUTING_MODE) return undefined;
   // Discovery describes routed-spawn destinations, so it is meaningful (and
   // admitted) only alongside the routed-spawn marker.
@@ -744,7 +733,6 @@ export function parseBootstrap(value: unknown): SessionHostBootstrap | undefined
     instanceId: value.instanceId,
     generation: value.generation,
     ...(value.payloadDir === undefined ? {} : { payloadDir: value.payloadDir }),
-    ...(value.inputOriginFraming === undefined ? {} : { inputOriginFraming: INPUT_ORIGIN_FRAMING_MODE }),
     ...(value.spawnRouting === undefined ? {} : { spawnRouting: SESSION_SPAWN_ROUTING_MODE }),
     ...(value.sessionHosts === undefined ? {} : { sessionHosts: SESSION_HOSTS_DISCOVERY_MODE }),
     ...(value.spawnCreateWorkspace === undefined ? {} : { spawnCreateWorkspace: SESSION_SPAWN_CREATE_WORKSPACE_MODE }),

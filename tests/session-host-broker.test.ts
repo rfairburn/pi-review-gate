@@ -1534,54 +1534,60 @@ test("intentional release closes the active connection without a disconnect call
   await waitFor(() => recorded2.statuses.length === 1);
 });
 
-test("the closed input-framing registration option lands in the actual bootstrap and round-trips the shared parser", async () => {
+test("a stale input-framing registration option is refused before any token, namespace, or entry exists", async () => {
+  // The closed input-framing option was removed with the framing itself (#933).
+  // A caller that still passes it — with the old boolean true included — is
+  // refused outright rather than silently ignored, so a stale request can never
+  // half-register a row or describe a mode that no longer exists.
   const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
-  const framed = broker.register(INSTANCE_A, recording().handlers, { inputOriginFraming: true });
-  assert.equal(framed.bootstrap.inputOriginFraming, 1, "the mode is recorded in the bootstrap the host hands to the child");
-  assert.equal(parseBootstrap(framed.bootstrap)?.inputOriginFraming, 1, "the shared parser admits exactly this mode");
-  // The child receives this object only as one-shot JSON env, so the marker must
-  // survive serialization and revalidation unchanged.
-  const revived = parseBootstrap(JSON.parse(JSON.stringify(framed.bootstrap)));
-  assert.deepEqual(revived, framed.bootstrap, "the mode round-trips through the spawn env exactly");
-
-  // An explicit false and an absent option are both the legacy bootstrap: the
-  // marker is simply not present, so an older child sees an unchanged shape.
-  const legacyExplicit = broker.register(INSTANCE_B, recording().handlers, { inputOriginFraming: false });
-  const legacyAbsent = broker.register(INSTANCE_C, recording().handlers);
-  for (const registration of [legacyExplicit, legacyAbsent]) {
-    assert.equal(Object.hasOwn(registration.bootstrap, "inputOriginFraming"), false,
-      "a non-request keeps the legacy bootstrap shape byte-for-byte");
-    assert.deepEqual(parseBootstrap(registration.bootstrap), registration.bootstrap);
-  }
-  await disposeBroker(broker);
-});
-
-test("a malformed input-framing registration option is refused before any token, namespace, or entry exists", async () => {
-  const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
-  const malformed: unknown[] = [
+  const refused: unknown[] = [
+    { inputOriginFraming: true },
+    { inputOriginFraming: false },
     { inputOriginFraming: "yes" },
     { inputOriginFraming: 1 },
     { inputOriginFraming: null },
     { inputOriginFraming: true, extra: true },
+    // The old broker read the marker through normal property lookup, so a hidden
+    // or inherited one was just as stale, and its own-key census must not miss a
+    // non-enumerable or symbol option either.
+    Object.defineProperty({}, "inputOriginFraming", { value: 1 }),
+    Object.defineProperty({}, "inputOriginFraming", { value: true, enumerable: false }),
+    Object.create({ inputOriginFraming: true }),
+    Object.create({ inputOriginFraming: 1 }),
+    Object.defineProperty({}, Symbol("option"), { value: 1 }),
     { unknownMode: true },
     [],
     "true",
     1,
     null,
   ];
-  for (const options of malformed) {
+  for (const options of refused) {
     assert.throws(
       () => broker.register(INSTANCE_A, recording().handlers, options as never),
       /session-host/,
-      `refuses the malformed registration option shape: ${JSON.stringify(options)}`,
+      `refuses the registration option shape: ${
+        options !== null && typeof options === "object" && "inputOriginFraming" in options
+          ? "a marker hidden from Object.keys"
+          : JSON.stringify(options)
+      }`,
     );
   }
+  // What the closed rule has always accepted stays accepted: absence, and an
+  // object that genuinely carries no own key and no marker anywhere.
+  const emptyRecorded = recording();
+  const emptyOptions = broker.register(INSTANCE_B, emptyRecorded.handlers, {});
+  assert.equal(Object.hasOwn(emptyOptions.bootstrap, "inputOriginFraming"), false,
+    "an explicitly empty option object keeps the ordinary marker-free bootstrap");
+  const bareObject = broker.register("55555555-5555-4555-8555-555555555555", recording().handlers,
+    Object.create(Object.prototype));
+  assert.equal(Object.hasOwn(bareObject.bootstrap, "inputOriginFraming"), false,
+    "an object with no own key and no inherited marker is ordinary absence");
   // Nothing half-registered: the same id still registers cleanly, and the refusal
   // never consumed or replaced a token.
   const recorded = recording();
   const registration = broker.register(INSTANCE_A, recorded.handlers);
   assert.equal(Object.hasOwn(registration.bootstrap, "inputOriginFraming"), false,
-    "a refused option never records the closed mode");
+    "a refused option never records the removed mode");
   const client = await connectClient(broker.socketPath);
   client.write(JSON.stringify(helloFrame(registration.bootstrap)) + "\n");
   client.write(JSON.stringify(statusFrame(registration.bootstrap, { sequence: 1 })) + "\n");
@@ -1589,7 +1595,17 @@ test("a malformed input-framing registration option is refused before any token,
   await disposeBroker(broker);
 });
 
-test("parseBootstrap refuses every unknown or malformed input-framing mode shape", () => {
+test("an ordinary registration carries no input-framing marker and round-trips the shared parser", async () => {
+  const broker = await createStatusBroker({ socketRoot: makeSocketRoot() });
+  const registration = broker.register(INSTANCE_A, recording().handlers);
+  assert.equal(Object.hasOwn(registration.bootstrap, "inputOriginFraming"), false,
+    "the broker never records the removed mode in a bootstrap it issues");
+  assert.deepEqual(parseBootstrap(registration.bootstrap), registration.bootstrap,
+    "the bootstrap the host hands the child round-trips through the shared parser");
+  await disposeBroker(broker);
+});
+
+test("parseBootstrap refuses a bootstrap that still carries the removed input-framing marker", () => {
   const base: SessionHostBootstrap = {
     version: 1,
     socketPath: "/tmp/prg-broker-bootstrap.sock",
@@ -1597,12 +1613,15 @@ test("parseBootstrap refuses every unknown or malformed input-framing mode shape
     instanceId: INSTANCE_A,
     generation: INSTANCE_B,
   };
-  assert.deepEqual(parseBootstrap({ ...base, inputOriginFraming: 1 }), { ...base, inputOriginFraming: 1 });
-  for (const mode of [0, 2, -1, 1.5, "1", true, false, null, {}, [], "one"]) {
+  // Fail closed, including for the value the removed mode once admitted: there is
+  // no mode to grant, so a stale marker rejects the whole bootstrap.
+  for (const mode of [1, 0, 2, -1, 1.5, "1", true, false, null, {}, [], "one"]) {
     assert.equal(parseBootstrap({ ...base, inputOriginFraming: mode }), undefined,
-      `an unknown mode shape rejects the whole bootstrap: ${JSON.stringify(mode)}`);
+      `a bootstrap carrying the removed marker rejects whole: ${JSON.stringify(mode)}`);
   }
-  assert.equal(parseBootstrap(base)?.inputOriginFraming, undefined, "absence stays the legacy bootstrap");
+  const ordinary = parseBootstrap(base);
+  assert.ok(ordinary, "an ordinary bootstrap still parses");
+  assert.equal(Object.hasOwn(ordinary, "inputOriginFraming"), false, "absence is the ordinary bootstrap");
 });
 
 test("duplicate active registration fails before the token is overwritten", async () => {

@@ -101,6 +101,7 @@ import type {
 } from "./native-review-hook-protocol";
 import {
   CLAUDE_REVIEW_EVIDENCE_ADAPTER,
+  claudeReviewIdentityEvidence,
   MAX_NATIVE_REVIEW_REQUEST_FRAME_BYTES,
   MAX_NATIVE_REVIEW_RESPONSE_FRAME_BYTES,
   MAX_NATIVE_REVIEW_STDIN_BYTES,
@@ -120,6 +121,11 @@ import {
   parseNativeReviewBootstrapEnv,
   sanitizeNativeReviewProviderInput,
 } from "./native-review-hook-protocol";
+import {
+  parseClaudeReviewManagedToolName,
+  projectClaudeManagedToolInput,
+  projectClaudeManagedToolResult,
+} from "./native-review-managed-evidence";
 import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
 
 /** Upper bound for the provider's stdin document read, in milliseconds. */
@@ -748,17 +754,47 @@ function projectClaudeToolObservation(
   if (!isClaudeReviewToolIdentity(sessionId) || !isClaudeReviewToolIdentity(turnId)
     || !isClaudeReviewToolIdentity(toolId, 200) || !isClaudeReviewToolName(toolName)) return undefined;
   const readOnly = isClaudeReadOnlyTool(toolName);
-  // Agent/Task and all unsupported tools carry no input or output, including
-  // failure text. Their exact root identity still shows capture was incomplete.
-  if (!hasClaudeReviewToolEvidence(toolName)) return { sessionId, turnId, toolId, readOnly, incomplete: true };
-  const fields = toolFields[toolName];
+  const response = value.tool_response;
+  // #961: an MCP result envelope can report failure on PostToolUse through its
+  // explicit error bit; reading that flag retains none of its content.
+  const isError = event === "PostToolUseFailure" || (toolName.startsWith("mcp__")
+    && isRecord(response) && !Array.isArray(response) && Array.isArray(response.content) && response.isError === true);
+  // #961: every root call is named by its exact tool name, call id, and genuine
+  // observed outcome (the event it arrived on): a missing result is the fixed
+  // identity-only result. A start is never synthesized: an uncaptured input
+  // stays absent, so a same-turn response still withholds a possible
+  // prior-exchange tail instead of treating an identity as an established start.
+  type Edge = NativeReviewToolObservation["result"];
+  const edges = (call: Edge, result: Edge) => ({ ...(call !== undefined ? { call } : {}), result: result ?? identityResult });
+  const identityResult = claudeReviewIdentityEvidence(toolName, toolId, isError);
+  const managed = parseClaudeReviewManagedToolName(toolName);
+  // Agent/Task, third-party MCP, and all other unsupported tools carry no input
+  // or output, including failure text: identity and outcome only.
+  if (!hasClaudeReviewToolEvidence(toolName) && managed === undefined) {
+    return { sessionId, turnId, toolId, readOnly, result: identityResult, incomplete: true };
+  }
 
   let incomplete = false;
   const lost = (): void => { incomplete = true; };
-  const isError = event === "PostToolUseFailure";
+  const common = { toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId };
+  if (managed !== undefined) {
+    // Review Gate's own MCP tools: exact schema projections, never a recursive copy.
+    const managedInput = projectClaudeManagedToolInput(managed.tool, value.tool_input, lost);
+    const managedResult = projectClaudeManagedToolResult(managed.tool, response, isError, lost);
+    const call = managedInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput: managedInput });
+    const end = managedResult === undefined ? undefined
+      : projectObservedToolEvidence({ ...common, stage: "end", result: managedResult, isError });
+    // Always incomplete: a managed result is a status summary by design, so it
+    // never forms a reviewable pair or changes Tools-only review eligibility.
+    return { sessionId, turnId, toolId, readOnly, ...edges(call?.event, end?.event), incomplete: true };
+  }
+  if (!hasClaudeReviewToolEvidence(toolName)) {
+    return { sessionId, turnId, toolId, readOnly, result: identityResult, incomplete: true };
+  }
+  const fields = toolFields[toolName];
+
   const toolInput = selectFields(fields.input, value.tool_input, lost);
   if (toolName === "Bash" && typeof toolInput?.command !== "string") lost();
-  const response = value.tool_response;
   let result: unknown;
   if (toolName === "Bash") result = selectBashResult(response, value.error, isError, lost);
   else if (isError) result = fieldText(value.error, lost);
@@ -779,13 +815,11 @@ function projectClaudeToolObservation(
     if (isRecord(response) && (response.truncated === true || response.countIsComplete === false)) lost();
   }
 
-  const common = { toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId };
   const call = toolInput === undefined ? undefined : projectObservedToolEvidence({ ...common, stage: "start", toolInput });
   const end = result === undefined && !isError ? undefined : projectObservedToolEvidence({ ...common, stage: "end", result, isError });
   return {
     sessionId, turnId, toolId, readOnly,
-    ...(call ? { call: call.event } : {}),
-    ...(end ? { result: end.event } : {}),
+    ...edges(call?.event, end?.event),
     ...(!call || !end || incomplete || call.incomplete || end.incomplete ? { incomplete: true } : {}),
   };
 }
@@ -848,11 +882,19 @@ async function runClaudeToolObservation(
     const observation = projectClaudeToolObservation(parsed, event);
     if (!observation) return dropped;
     const { call, result, ...identity } = observation;
+    // #961: the projection always names a result edge, so the tool name and
+    // its genuine outcome (including an MCP envelope's error bit) are known; a
+    // fallback never turns a failure into a success.
+    const toolName = (call ?? result)?.toolName;
+    const identityResult = toolName === undefined ? undefined
+      : claudeReviewIdentityEvidence(toolName, identity.toolId, event === "PostToolUseFailure" || result?.isError === true);
     const line = encodeNativeReviewToolObservation(bootstrap, observation)
       // If combined evidence is over the wire bound or contains an unsafe
-      // field, keep a usable edge if possible, but never imply completeness.
-      ?? (call && encodeNativeReviewToolObservation(bootstrap, { ...identity, call, incomplete: true }))
+      // field, keep a usable edge if possible, name the outcome by identity,
+      // never synthesize a start, and never imply completeness.
+      ?? (call && encodeNativeReviewToolObservation(bootstrap, { ...identity, call, result: identityResult, incomplete: true }))
       ?? (result && encodeNativeReviewToolObservation(bootstrap, { ...identity, result, incomplete: true }))
+      ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, result: identityResult, incomplete: true })
       ?? encodeNativeReviewToolObservation(bootstrap, { ...identity, incomplete: true });
     if (!line || !await exchangeObservation(line, bootstrap.socketPath, options, isParentAlive)) return dropped;
     return { status: "observation-acknowledged" };

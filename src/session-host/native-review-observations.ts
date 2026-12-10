@@ -4,6 +4,7 @@ import {
   MAX_OBSERVED_PATH_LENGTH,
   MAX_OBSERVED_PATHS_PER_EVENT,
   MAX_OBSERVED_TOOL_EVENTS,
+  isUncapturedToolEvidence,
   recordToolEventObservability,
   type EvidenceEvent,
 } from "../evidence";
@@ -141,8 +142,9 @@ export class NativeReviewObservations {
   private readonly earlyTools = new Map<string, { turnId: string; toolId: string }>();
   private earlyToolsOverflow = false;
 
-  /** A live Codex steering prompt shares the armed exchange. It cannot open
-   * or revive a cut, or move the captured cutoff or the replay ledger. */
+  /** A live steering prompt (Codex steering, or a Claude prompt queued into the
+   * busy turn under the same root prompt_id) shares the armed exchange. It cannot
+   * open or revive a cut, or move the captured cutoff or the replay ledger. */
   preservePrompt(turnId: string, window: ReviewWindow | undefined): Cut | undefined {
     const interval = this.interval;
     if (interval?.state !== "open" || interval.turnId !== turnId || interval.window !== window
@@ -332,6 +334,48 @@ export class NativeReviewObservations {
       exactGap: false, scopedGap: false, lateGap: false };
   }
 
+  /**
+   * Drop one identity-only edge to admit captured payload, oldest first: one an
+   * earlier exchange already retained in the window's live evidence, then one
+   * in this exchange's sealed intake still waiting to be bound (for example
+   * after a cancelled Stop; binding promotes and clears it synchronously, so a
+   * started invocation never changes), then one staged in this unsealed
+   * interval. Completed bundle files are immutable;
+   * only the in-memory copies (the window's events and each completed
+   * exchange's own list) lose the name, so a later pass cannot restore it.
+   */
+  private evictUncapturedEdge(interval: Interval): boolean {
+    const { window, exchange } = interval;
+    const events = window.evidence.events;
+    const rolling = window.evidence.observedEventRolling === true;
+    // Only events before this exchange's own window: its retained events stay put.
+    const firstOwn = rolling ? events.findIndex(({ sequence }) => sequence > exchange.evidenceEventStart) : exchange.evidenceEventStart;
+    const earlier = events.slice(0, firstOwn === -1 ? events.length : firstOwn).findIndex(isUncapturedToolEvidence);
+    if (earlier !== -1) {
+      const [removed] = events.splice(earlier, 1);
+      if (!rolling) exchange.evidenceEventStart -= 1;
+      for (const completed of window.exchanges) {
+        completed.evidenceEvents = completed.evidenceEvents.filter(({ sequence }) => sequence !== removed!.sequence);
+      }
+      window.evidence.toolObservationsTruncated = true;
+    } else {
+      const pending = this.intakeFor(window, exchange);
+      const sealed = pending?.staged.findIndex(isUncapturedToolEvidence) ?? -1;
+      if (pending !== undefined && sealed !== -1) {
+        pending.staged.splice(sealed, 1);
+        pending.incomplete = true;
+      } else {
+        const staged = interval.staged.findIndex(isUncapturedToolEvidence);
+        if (staged === -1) return false;
+        interval.staged.splice(staged, 1);
+        interval.incomplete = true;
+      }
+    }
+    recordToolEventObservability(window.evidence, "Native review", { mode: "structured",
+      description: "Some uncaptured tool call identities were omitted to retain captured tool payloads within the event limit." });
+    return true;
+  }
+
   private makePayloadRoom(interval: Interval): boolean {
     const { window, exchange } = interval;
     const first = window.evidence.events[0];
@@ -458,7 +502,7 @@ export class NativeReviewObservations {
     interval.tools.set(observation.toolId, tool);
     if (observation.incomplete || observation.readOnly) tool.disqualified = true;
     if (observation.incomplete || (observation.call === undefined && observation.result === undefined)) interval.incomplete = true;
-    const pendingCount = this.intakeFor(window, interval.exchange)?.staged.length ?? 0;
+    const pending = this.intakeFor(window, interval.exchange);
     const append = (fragment: Fragment | undefined, phase: Fragment["phase"], bit: number): void => {
       if (fragment === undefined || (tool.phases & bit)) return;
       const copy = copyFragment(fragment, phase);
@@ -472,8 +516,12 @@ export class NativeReviewObservations {
         interval.incomplete = true;
         return;
       }
+      // #961: an identity-only edge never displaces captured payload. It gets
+      // no room of its own, and a payload edge first evicts an older identity.
+      // Re-read the sealed intake's size per edge: an eviction can shrink it.
+      const pendingCount = pending?.staged.length ?? 0;
       if (window.evidence.events.length + pendingCount + interval.staged.length >= MAX_OBSERVED_TOOL_EVENTS
-        && !this.makePayloadRoom(interval)) {
+        && (isUncapturedToolEvidence(copy) || (!this.evictUncapturedEdge(interval) && !this.makePayloadRoom(interval)))) {
         interval.overflow = true;
         return;
       }

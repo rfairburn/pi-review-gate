@@ -2453,6 +2453,16 @@ export function createNativeReviewCoordinator(
           }
           // Real steering keeps the exact live opening; replays cannot cut it.
           if (steeringCut === undefined) return Promise.resolve({ action: "allow" });
+        } else if (seen && deps.backend === "claude" && exactCaptureScope(captureScope)) {
+          // #961: Claude fires UserPromptSubmit again, with the SAME root
+          // prompt_id, for a message queued into a busy turn; the turn's later
+          // tool events and Stop keep that id. When that exact key still owns
+          // the open interval of this window's live exchange, it is the same
+          // turn, not a new boundary: keep the interval instead of discarding
+          // every observation of the turn and all its Stop continuations. Any
+          // other repeat (no open interval, another turn, an unproved scope)
+          // still takes the ordinary cut below and discloses its gap.
+          steeringCut = conversation.observations.preservePrompt(turnId, conversation.state.reviewWindow);
         }
         turnId = undefined;
       } else if (!seen) turnId = undefined;

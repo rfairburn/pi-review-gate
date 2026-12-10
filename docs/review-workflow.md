@@ -313,6 +313,35 @@ the host's answer. Then:
 answer, and the evidence the host could establish. The staged Claude Code
 review hooks and the owned Codex relay can supply bounded, redacted observations
 from the exact root scope. Missing events or phases do not prove nothing ran.
+On a Claude Code row, every root tool call the hooks observe in the window is
+named in the bundle's tool event digest by its exact tool name, call id, and
+observed outcome (success or failure). Inputs and results are retained only for
+Claude's built-in shell, file, search, and web tools and for this host's own
+managed MCP tools (the `Subtasks*` tools, `SessionSpawn`, and `SessionHosts`).
+A managed call keeps its handles, mode flags, and the caller's own
+instructions, and from a successful result only a status summary: the outcome
+line, task states, and group, landing, and conflict-gate status. A failed
+managed call, whether reported as a hook failure or by the MCP result's error
+flag, still keeps its bounded input, but its result keeps only the name, call
+id, and failure outcome, because diagnostic text can carry executor or
+transport detail. `SessionHosts` keeps host
+ids and kinds from its structured result, never saved labels. Subtask
+transcripts, worker output, and review bundles are never copied. A managed call is always recorded as partial
+evidence, so it never by itself satisfies the **Tools only** requirement for a
+complete reviewable observation. Third-party MCP tools,
+other unsupported tools such as `ToolSearch`, `Skill`, and agent tools, and any
+payload the hooks could not retain are marked "payload not captured". The
+bundle lists those calls and tells the reviewer that a named but uncaptured
+call is a claim to corroborate from durable state it is shown, not missing
+work. An uncaptured call is recorded by its outcome only, never as a start, so a
+late result that may belong to the previous exchange is withheld from a
+correction rather than attributed to it. Uncaptured names share the existing
+event limit but never displace captured inputs and results; when the limit is
+reached, the oldest uncaptured names are omitted first, including names an
+earlier exchange retained, and the bundle says so. A
+message typed into a busy Claude Code turn, or into the continuation after a
+`needs_changes` correction, re-submits that turn's own prompt identity; it
+joins the open review window instead of discarding the turn's observations.
 **Tools only** does not certify a snapshot or review unobserved workspace
 changes, and is unavailable where capture support or scope cannot be proved.
 An eligible fallback on a proved capture route uses Tools only for the rest of
@@ -409,6 +438,11 @@ checkpoint to fail, comparing fallback On and Off. Record whether the failure
 occurred at arming or settlement; for settlement, first verify that arming
 succeeded. Check the actual review basis and the user notice separately from
 the model-facing verdict or feedback.
+On Claude Code, also type a follow-up message while a tool-using turn is still
+running and verify that the reviewed bundle keeps the turn's calls from before
+and after it. In an orchestrating row, verify that a `SubtasksMarkClean` call
+and its status summary appear in the bundle, and that a third-party MCP call is
+named with its outcome and no payload.
 Verify observable review and provider settlement before disposing of the staged
 workspace; do not publish raw tool output, session histories, or credentials as
 acceptance evidence.

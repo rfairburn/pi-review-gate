@@ -98,6 +98,7 @@ import {
   MAX_OBSERVED_PATHS_PER_EVENT,
   isBoundedEvidenceText,
   projectObservedToolEvidence,
+  uncapturedToolResultSummary,
   type EvidenceEvent,
 } from "../evidence";
 import { isRecord } from "../record-guard";
@@ -111,6 +112,7 @@ import {
   type NativeHookBackgroundMember,
 } from "./native-hook-protocol";
 import { isNativeMcpLocalPipeAddress, isValidNativeBrokerSocketPath } from "./native-mcp-protocol";
+import { parseClaudeReviewManagedToolName } from "./native-review-managed-evidence";
 import { isClaudeReadOnlyTool } from "./native-review-tool-classifier";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
@@ -234,6 +236,45 @@ export type ClaudeReviewEvidenceTool = (typeof CLAUDE_REVIEW_EVIDENCE_TOOLS)[num
 
 export function hasClaudeReviewToolEvidence(toolName: string): toolName is ClaudeReviewEvidenceTool {
   return (CLAUDE_REVIEW_EVIDENCE_TOOLS as readonly string[]).includes(toolName);
+}
+
+/**
+ * #961: tools whose payload this lane may carry: the closed Claude built-in set
+ * above, plus Review Gate's own managed MCP tools (./native-review-managed-evidence),
+ * whose schemas this project defines. Every other root tool is identity only.
+ */
+export function hasClaudeReviewToolPayloadEvidence(toolName: string): boolean {
+  return hasClaudeReviewToolEvidence(toolName) || parseClaudeReviewManagedToolName(toolName) !== undefined;
+}
+
+/**
+ * #961: the fixed summary of an identity-only result. A root call whose result
+ * is not captured (any tool outside the payload set, or a payload this lane
+ * could not retain) is still named in the evidence by its exact tool name, call
+ * id, and genuine observed outcome — the provider event it arrived on
+ * (`PostToolUse` success, `PostToolUseFailure` failure) — with no payload and no
+ * failure text. This summary is the only text such an edge carries. There is no
+ * identity-only call: an uncaptured start stays absent, so an identity never
+ * stands in for the start a same-turn response boundary requires.
+ */
+export const claudeReviewUncapturedResultSummary = uncapturedToolResultSummary;
+
+/** The canonical identity-only result edge for one root call. */
+export function claudeReviewIdentityEvidence(toolName: string, toolId: string, isError = false): NativeReviewToolEvidenceEvent {
+  return {
+    phase: "tool_result", toolName, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: toolId,
+    summary: claudeReviewUncapturedResultSummary(isError), candidatePaths: [],
+    riskSignals: isError ? ["tool_result_error"] : [], isError,
+  };
+}
+
+/** True only for an edge exactly equal to {@link claudeReviewIdentityEvidence}'s shape for its own fields. */
+export function isClaudeReviewIdentityEvidence(value: unknown): boolean {
+  if (!isRecord(value) || Array.isArray(value) || typeof value.toolName !== "string" || typeof value.observationId !== "string"
+    || value.phase !== "tool_result" || typeof value.isError !== "boolean") return false;
+  const expected = claudeReviewIdentityEvidence(value.toolName, value.observationId, value.isError);
+  return JSON.stringify(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+    === JSON.stringify(Object.entries(expected).sort(([a], [b]) => a.localeCompare(b)));
 }
 
 export function isClaudeReviewToolEventName(value: unknown): value is ClaudeReviewToolEventName {
@@ -866,7 +907,22 @@ function parseToolEvidence(
 ): NativeReviewToolEvidenceEvent | undefined {
   if (!isRecord(value) || !hasOnlyKeys(value, TOOL_EVIDENCE_KEYS) || value.phase !== phase
     || value.adapter !== CLAUDE_REVIEW_EVIDENCE_ADAPTER || value.observationId !== toolId
-    || typeof value.toolName !== "string" || !hasClaudeReviewToolEvidence(value.toolName)) return undefined;
+    || typeof value.toolName !== "string") return undefined;
+  if (isClaudeReviewIdentityEvidence(value)) {
+    // #961: an identity-only edge names a call whose payload was not captured.
+    // It never implies completeness, carries no text but its fixed summary, and
+    // its name must itself be a bounded, redaction-stable identity.
+    if (!incomplete || !isClaudeReviewToolName(value.toolName) || redactSensitiveText(value.toolName) !== value.toolName
+      || value.toolName.toLowerCase().includes(token)) return undefined;
+    return claudeReviewIdentityEvidence(value.toolName, toolId, value.isError === true);
+  }
+  if (!hasClaudeReviewToolPayloadEvidence(value.toolName)) return undefined;
+  // #961: the launch credential authenticates the row, not the relay's
+  // projection, so the managed invariants hold at ingress too: a managed
+  // summary never forms a complete observation, and a managed failure crosses
+  // only as the canonical identity above, never with diagnostic text.
+  if (parseClaudeReviewManagedToolName(value.toolName) !== undefined
+    && (!incomplete || (phase === "tool_result" && value.isError === true))) return undefined;
   const text = (input: unknown, maxChars: number, applyRedaction = redact): string | undefined => {
     const maxBytes = maxChars * 3 + Buffer.byteLength(EVIDENCE_TEXT_TRUNCATION_MARKER);
     if (!isBoundedEvidenceText(input, maxChars) || !isBoundedMessage(input, maxBytes)
@@ -1016,6 +1072,32 @@ export function decodeNativeReviewClientFrame(line: string): DecodedNativeReview
     return frame && { kind: "observation", frame };
   }
   return undefined;
+}
+
+/**
+ * #961: managed MCP payloads are kept only for THIS host's exact server name.
+ * The relay recognizes managed tools by name grammar alone; a call whose server
+ * is not `serverName` (another server matching the grammar, or a host with no
+ * MCP lane) keeps only its identity and observed outcome, marked incomplete.
+ * Every other observation is returned unchanged.
+ */
+export function restrictClaudeReviewManagedEvidence(
+  observation: NativeReviewToolObservation,
+  serverName: string | undefined,
+): NativeReviewToolObservation {
+  const managed = [observation.call, observation.result].some((edge) => {
+    const parsed = edge === undefined || isClaudeReviewIdentityEvidence(edge) ? undefined : parseClaudeReviewManagedToolName(edge.toolName);
+    return parsed !== undefined && parsed.serverName !== serverName;
+  });
+  if (!managed) return observation;
+  // Only the observed outcome survives: a dropped start stays absent, and with
+  // no observed result there is no outcome to name.
+  const { call: _call, result, ...identity } = observation;
+  return {
+    ...identity,
+    ...(result === undefined ? {} : { result: claudeReviewIdentityEvidence(result.toolName, observation.toolId, result.isError === true) }),
+    incomplete: true,
+  };
 }
 
 /** Defense in depth, only after launch authentication. Never hand auth fields to the consumer. */

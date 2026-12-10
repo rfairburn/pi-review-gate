@@ -261,6 +261,42 @@ test("a proved provider title becomes the row's one published label, and never a
   });
 });
 
+test("a Claude title equal to the provider label still notifies the owner and is readable as verified", async () => {
+  await withHarness("claude-label-title", async (harness) => {
+    const id = await harness.manager.create({ workspace: harness.workspace, backend: "claude" } as CreateInstanceOptions);
+    const observer = lastObserver(harness);
+    assert.equal(observer.identity(UUID_B), true);
+    assert.equal(harness.manager.readVerifiedClaudeTitle(id), undefined, "no title is held before one is verified");
+    const before = changesFor(harness, id);
+    // The published label does not move, but the owner's private fallback must learn
+    // that a fresh verified title now exists, with no unrelated update to carry it.
+    assert.equal(observer.title(UUID_B, "Claude"), true);
+    assert.equal(labelOf(harness, id), "Claude");
+    assert.equal(changesFor(harness, id), before + 1, "first acquisition notifies even with an unchanged label");
+    assert.deepEqual(harness.manager.readVerifiedClaudeTitle(id), { conversationId: UUID_B, label: "Claude" });
+    assert.equal(observer.title(UUID_B, "Claude"), true);
+    assert.equal(changesFor(harness, id), before + 1, "an unchanged repeat still publishes nothing");
+    assert.equal(observer.title(UUID_B, null), true);
+    assert.equal(changesFor(harness, id), before + 2, "losing the held title notifies the owner too");
+    assert.equal(harness.manager.readVerifiedClaudeTitle(id), undefined);
+    // A real title is readable only for the exact proved conversation, as its bounded label.
+    assert.equal(observer.title(UUID_B, TITLE), true);
+    assert.deepEqual(harness.manager.readVerifiedClaudeTitle(id), { conversationId: UUID_B, label: TITLE });
+    assert.equal(observer.identity(UUID_C), true);
+    assert.equal(harness.manager.readVerifiedClaudeTitle(id), undefined, "a rebind leaves no verified title");
+  });
+});
+
+test("a Codex row never exposes a verified Claude title", async () => {
+  await withHarness("codex-no-claude-title", async (harness) => {
+    const id = await harness.manager.create({ workspace: harness.workspace, backend: "codex" } as CreateInstanceOptions);
+    const observer = lastObserver(harness);
+    adopt(observer);
+    assert.equal(labelOf(harness, id), TITLE);
+    assert.equal(harness.manager.readVerifiedClaudeTitle(id), undefined);
+  });
+});
+
 test("attribution: a title belongs only to this row's current proved conversation", async () => {
   await withHarness("attribution", async (harness) => {
     const first = await harness.manager.create({ workspace: harness.workspace, backend: "codex", nativeCliTarget: "codex-work" } as CreateInstanceOptions);

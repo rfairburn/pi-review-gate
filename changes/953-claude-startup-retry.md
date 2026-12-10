@@ -5,3 +5,8 @@
   no longer refuses a saved row. Accepted residual: an ACL-only change that leaves
   all compared metadata unchanged may wait for the next attempt, and the controlled
   reread refreshes the config file alone.
+
+  A restored Claude row also shows the last title verified for that exact saved
+  conversation once the restored run proves it, until a fresh verified title
+  replaces it. The title is kept privately in the local roster for that slot only;
+  titles never verified before cannot be recovered.

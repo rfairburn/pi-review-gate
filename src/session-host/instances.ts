@@ -2332,11 +2332,13 @@ interface ManagedInstance {
 	nativeNamedStartupMayHaveCreatedThread?: true;
 	/**
 	 * Native CLI rows only: the one actual provider conversation title this row's own
-	 * live source positively proved for its CURRENT proved conversation. EPHEMERAL by
-	 * contract: never persisted, never the roster's remembered display name, never
-	 * sent back to the provider, and withdrawn the moment the conversation it
-	 * describes is rebound or lost. Absent means nothing was observed, which is not a
-	 * claim that the provider has no title.
+	 * live source positively proved for its CURRENT proved conversation. EPHEMERAL in
+	 * the manager: never persisted here, never sent back to the provider, and withdrawn
+	 * the moment the conversation it describes is rebound or lost. Only the owner may
+	 * read its bounded Claude projection through
+	 * {@linkcode InstanceManager.readVerifiedClaudeTitle} for its private, exact-slot
+	 * roster fallback. Absent means nothing was observed, which is not a claim that
+	 * the provider has no title.
 	 */
 	nativeConversationTitle?: string;
 	/**
@@ -7211,7 +7213,8 @@ export class InstanceManager {
 	 *
 	 * Keep the exact provider title privately for the current conversation and
 	 * project it to the bounded published label. `null` withdraws it; invalid titles
-	 * change nothing. The title is never persisted or sent back to a provider.
+	 * change nothing. The manager never persists it or sends it back to a provider;
+	 * the owner may privately remember a Claude projection for the exact saved slot.
 	 */
 	#emitNativeConversationTitle(
 		record: ManagedInstance,
@@ -7243,10 +7246,14 @@ export class InstanceManager {
 			|| record.nativeConversationLive !== true) {
 			return refused();
 		}
+		// A Claude row's owner keeps a private fallback that a held verified title
+		// suppresses or replaces, so gaining or losing one is a change for the owner
+		// even when the published label (for example a title of `Claude`) is unchanged.
+		const ownerVisible = record.backend === "claude";
 		if (title === null) {
 			if (record.nativeConversationTitle === undefined) return false;
 			const changed = this.#withdrawNativeConversationTitle(record);
-			if (changed) this.#safeChanged(record.id);
+			if (changed || ownerVisible) this.#safeChanged(record.id);
 			return true;
 		}
 		const label = projectNativeProviderTitleLabel(title);
@@ -7255,10 +7262,13 @@ export class InstanceManager {
 			emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "accepted");
 			return true;
 		}
+		const previous = record.nativeConversationTitle;
 		record.nativeConversationTitle = title;
 		emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "accepted");
 		if (record.label !== label) {
 			record.label = label;
+			this.#safeChanged(record.id);
+		} else if (ownerVisible && previous === undefined) {
 			this.#safeChanged(record.id);
 		}
 		return true;
@@ -7522,6 +7532,27 @@ export class InstanceManager {
 		const record = this.#records.get(instanceId);
 		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true
 			&& (record.claudeAttachRouting?.attached !== true || record.claudeAttachMcpProved === true);
+	}
+
+	/**
+	 * Owner-only read of one local Claude row's CURRENT verified title: the bounded
+	 * display projection of the title {@linkcode #emitNativeConversationTitle}
+	 * accepted for the exact conversation this row proved and still holds live, paired
+	 * with that conversation's UUID. `undefined` whenever no such title is held now,
+	 * which never claims the provider has no title. It is for the owner's own private
+	 * roster presentation fallback only: never a view, status, peer, wire, launch, or
+	 * diagnostic value.
+	 */
+	readVerifiedClaudeTitle(instanceId: string): { readonly conversationId: string; readonly label: string } | undefined {
+		const record = this.#records.get(instanceId);
+		if (record === undefined || record.backend !== "claude" || record.nativeConversationTitle === undefined
+			|| record.nativeConversationLive !== true || !isNativeConversationId(record.nativeConversationId)
+			|| !this.hasProvedNativeConversation(instanceId)) {
+			return undefined;
+		}
+		const label = projectNativeProviderTitleLabel(record.nativeConversationTitle);
+		if (label === undefined) return undefined;
+		return Object.freeze({ conversationId: record.nativeConversationId, label });
 	}
 
 	#traceClaudeRestoreProof(record: ManagedInstance): void {

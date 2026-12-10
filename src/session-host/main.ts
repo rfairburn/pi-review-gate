@@ -1211,6 +1211,15 @@ interface RosterRecord {
   nativeConversationId?: string;
   claudeAttachLaunchId?: string;
   /**
+   * Claude slots only: the bounded projection of the last title the manager
+   * accepted from this slot's own verified current-title path for exactly
+   * `nativeConversationId`. Kept only while that slot's backend, conversation
+   * UUID, launch target, and workspace stay the ones it was recorded with; any
+   * change or withdrawal of those forgets it. Owner-private presentation fallback:
+   * never a Pi `name`, a launch argument, a diagnostic, or a peer value.
+   */
+  claudeTitle?: string;
+  /**
    * Memory only, never persisted: this run's startup restoration created this
    * slot's current native row from its remembered conversation, so a settled
    * exit before that conversation was proved is presented as unavailable.
@@ -3344,7 +3353,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // remote owner is identified by its own sanitized roster labels.
         const header = contentTarget?.kind === "remote"
           ? remoteContentHeader(contentTarget.hostId, contentTarget.rowId)
-          : view ? view.label : "Session host";
+          : view ? localRowLabel(view) : "Session host";
         // The existing host notice surface. The diagnostics warning keeps its
         // ordinary priority; the one brief remote-input notice uses the same
         // header only while no sidebar pane is drawn to carry it, so an ordinary
@@ -3919,6 +3928,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       if (record === undefined) continue;
       record.rowId = view.id;
       record.unavailableReason = undefined;
+      // A remembered Claude title belongs to the exact backend and workspace it was
+      // recorded under; any change there forgets it (target and UUID are fenced below).
+      if (record.claudeTitle !== undefined && (view.backend !== record.backend
+        || (view.workspace.length > 0 && view.workspace !== record.workspace))) delete record.claudeTitle;
       if (view.workspace.length > 0) record.workspace = view.workspace;
       // The row's own recorded backend, never a guess: an unrecorded row keeps
       // no backend field, so the persisted roster stays byte-identical for Pi.
@@ -3959,6 +3972,8 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     if (owner === undefined || typeof owner.readNativeConversationIdentity !== "function") return;
     const identity = owner.readNativeConversationIdentity(rowId);
     if (identity === undefined) return;
+    const previousTarget = record.nativeTargetId;
+    const previousConversation = record.nativeConversationId;
     if (isNativeCliTargetId(identity.targetId)) record.nativeTargetId = identity.targetId;
     if (identity.claudeAttachLaunchId !== undefined) record.claudeAttachLaunchId = identity.claudeAttachLaunchId;
     if (identity.conversationId !== undefined && isNativeConversationId(identity.conversationId)) {
@@ -3966,6 +3981,54 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     } else {
       delete record.nativeConversationId;
     }
+    syncRememberedClaudeTitle(record, rowId, previousTarget, previousConversation);
+  }
+
+  /**
+   * Keep one Claude slot's private title fallback bound to its exact saved
+   * identity. A changed or withdrawn conversation UUID or launch target forgets it,
+   * so it is never reused for another conversation; otherwise only a title the
+   * manager currently holds as verified for that same proved UUID replaces it. A
+   * missing, pending, or nameless provider sample, a startup or Stop title reset,
+   * and an exited row all leave the last verified title as it was.
+   */
+  function syncRememberedClaudeTitle(
+    record: RosterRecord,
+    rowId: string,
+    previousTarget: string | undefined,
+    previousConversation: string | undefined,
+  ): void {
+    if (record.backend !== "claude" || record.nativeConversationId === undefined
+      || record.nativeConversationId !== previousConversation || record.nativeTargetId !== previousTarget) {
+      delete record.claudeTitle;
+    }
+    if (record.backend !== "claude") return;
+    const verified = manager?.readVerifiedClaudeTitle?.(rowId);
+    if (verified !== undefined && verified.conversationId === record.nativeConversationId
+      && isValidRosterName(verified.label)) {
+      record.claudeTitle = verified.label;
+    }
+  }
+
+  /**
+   * The local-only display label of one row: the manager's own label, except that a
+   * Claude row with no fresh verified title and no other caption, whose run proved
+   * exactly the conversation its slot remembers a title for, shows that title.
+   * Never used for a peer, network, or diagnostic projection.
+   */
+  function localRowLabel(view: NativeInstanceView): string {
+    if (view.backend !== "claude" || view.label !== sessionBackendDisplayLabel("claude")) return view.label;
+    const slotId = rowSlots.get(view.id);
+    const record = slotId === undefined ? undefined : roster.getLocal(slotId);
+    const remembered = record?.claudeTitle;
+    const owner = manager;
+    if (record === undefined || remembered === undefined || owner === undefined
+      || record.rowId !== view.id || owner.hasProvedNativeConversation?.(view.id) !== true
+      || owner.readNativeConversationIdentity?.(view.id)?.conversationId !== record.nativeConversationId
+      || owner.readVerifiedClaudeTitle?.(view.id) !== undefined) {
+      return view.label;
+    }
+    return remembered;
   }
 
   /**
@@ -4017,6 +4080,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         items.push(restoredNativeRowUnproved(record, view)
           ? toUnprovedRestoreItem(record, view)
           : { ...toSidebarItem(view),
+              label: localRowLabel(view),
               // #953: the one row this run's restoration is waiting on, and only
               // while its own launch is still preparing. Read at presentation
               // time from the slot's memory-only fact, never cached anywhere.
@@ -4278,6 +4342,13 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
           ? { nativeConversationId: record.nativeConversationId } : {}),
         ...(record.backend === "claude" && record.claudeAttachLaunchId !== undefined
           ? { claudeAttachLaunchId: record.claudeAttachLaunchId } : {}),
+        // The private title fallback travels only with the exact restorable saved
+        // identity it describes: the Claude UUID, its workspace, and its target.
+        ...(record.backend === "claude" && isNativeConversationId(record.nativeConversationId)
+          && record.workspace !== undefined && isValidRosterWorkspace(record.workspace)
+          && isNativeCliTargetId(record.nativeTargetId)
+          && record.claudeTitle !== undefined && isValidRosterName(record.claudeTitle)
+          ? { claudeTitle: record.claudeTitle } : {}),
       });
     }
     const localId = localActiveId();
@@ -4384,6 +4455,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
           ...(isNativeCliBackend(entry.backend) && entry.nativeConversationId !== undefined
             ? { nativeConversationId: entry.nativeConversationId } : {}),
           ...(entry.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: entry.claudeAttachLaunchId }),
+          ...(entry.claudeTitle === undefined ? {} : { claudeTitle: entry.claudeTitle }),
         });
       }
     }

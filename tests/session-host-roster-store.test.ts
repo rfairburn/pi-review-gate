@@ -7,11 +7,13 @@ import test from "node:test";
 
 import { piAgentDir } from "../src/config-path";
 import { MAX_NATIVE_DISPLAY_NAME_CHARS } from "../src/session-host/session-backend";
+import { MAX_NATIVE_SESSION_NAME_LENGTH } from "../src/session-host/protocol";
 import {
   HOST_COORDINATION_FILENAME,
   HOST_OWNERSHIP_FILENAME,
   HOST_STATE_DIRNAME,
   MAX_ROSTER_ENTRIES,
+  MAX_ROSTER_FILE_BYTES,
   ROSTER_FILENAME,
   ROSTER_STORE_LEGACY_VERSION,
   ROSTER_STORE_VERSION,
@@ -967,6 +969,7 @@ test("the remembered roster accepts and drops legacy captions without narrowing 
 // ---------------------------------------------------------------------------
 
 const NATIVE_UUID = "0b9c3e5a-1f2d-4c6b-8a7e-9d0f1e2a3b4c";
+const LATER_NATIVE_UUID = "0f1e2d3c-4b5a-4968-8776-655443322110";
 
 test("the remembered roster keeps the exact native target and conversation identity and refuses misuse", () => {
   // Every field combination round-trips on a native slot; neither field is invented.
@@ -1037,6 +1040,79 @@ test("the remembered roster keeps the exact native target and conversation ident
       { slotId: "s2", workspace: "/ws", backend: "claude", nativeConversationId: NATIVE_UUID },
     ],
   })?.entries.length, 2, "no new duplicate conversation policy is imposed");
+});
+
+test("a remembered Claude title round-trips only beside its exact Claude conversation", () => {
+  const claude = { slotId: "s1", workspace: "/ws", backend: "claude", nativeTargetId: "claude", nativeConversationId: NATIVE_UUID };
+  assert.deepEqual(localSlot(parseStoredRoster({ version: ROSTER_STORE_VERSION, entries: [{ ...claude, claudeTitle: "Fix the build" }] })),
+    { ...claude, claudeTitle: "Fix the build" });
+  assert.equal("claudeTitle" in (localSlot(parseStoredRoster({ version: ROSTER_STORE_VERSION, entries: [claude] })) ?? {}), false,
+    "an older slot gains no title field");
+  const misuse: Record<string, unknown>[] = [
+    { slotId: "s1", workspace: "/ws", backend: "claude", nativeTargetId: "claude", claudeTitle: "Orphan" },
+    { slotId: "s1", backend: "claude", nativeTargetId: "claude", nativeConversationId: NATIVE_UUID, claudeTitle: "No workspace" },
+    { slotId: "s1", workspace: "/ws", backend: "claude", nativeConversationId: NATIVE_UUID, claudeTitle: "No target" },
+    { slotId: "s1", workspace: "/ws", backend: "codex", nativeTargetId: "codex", nativeConversationId: NATIVE_UUID, claudeTitle: "Codex" },
+    { slotId: "s1", sessionId: "conv-1", workspace: "/ws", claudeTitle: "Pi" },
+    { ...claude, claudeTitle: "" },
+    { ...claude, claudeTitle: " padded " },
+    { ...claude, claudeTitle: "line\nbreak" },
+    { ...claude, claudeTitle: "x".repeat(10_000) },
+    { ...claude, claudeTitle: 7 },
+  ];
+  for (const entry of misuse) {
+    assert.equal(parseStoredRoster({ version: ROSTER_STORE_VERSION, entries: [entry] }), undefined,
+      `a title without its exact Claude identity, or outside the display bound, refuses: ${JSON.stringify(entry).slice(0, 120)}`);
+  }
+});
+
+test("bounded Claude titles have their own allowance and never block a roster that fits without them", () => {
+  const root = makeRoot("claude-title-cap");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir);
+  try {
+    // The supported 64 local slots with long workspaces nearly fill the shared bound
+    // on their own; maximal four-byte titles on every slot would overflow it.
+    const title = "\u{1F600}".repeat(MAX_NATIVE_SESSION_NAME_LENGTH);
+    assert.equal(Buffer.byteLength(title, "utf8"), MAX_NATIVE_SESSION_NAME_LENGTH * 4);
+    const workspace = `/${"w".repeat(780)}`;
+    const uuid = (index: number): string => `${NATIVE_UUID.slice(0, -4)}${index.toString(16).padStart(4, "0")}`;
+    const entries: RosterEntry[] = Array.from({ length: MAX_ROSTER_ENTRIES }, (_, index) => ({
+      slotId: `slot-${index}`, workspace, backend: "claude", nativeTargetId: "claude", nativeConversationId: uuid(index), claudeTitle: title,
+    }));
+    const full: StoredRoster = { version: ROSTER_STORE_VERSION, entries };
+    const untitled = (roster: StoredRoster): StoredRoster => ({ ...roster, entries: roster.entries.map((entry) => {
+      if (!isLocalRosterEntry(entry)) return entry;
+      const { claudeTitle: _omitted, ...rest } = entry;
+      return rest;
+    }) });
+    const bytes = (roster: StoredRoster): number => Buffer.byteLength(`${JSON.stringify(roster)}\n`, "utf8");
+    assert.ok(bytes(untitled(full)) <= MAX_ROSTER_FILE_BYTES, "the roster fits without titles");
+    assert.ok(bytes(full) > MAX_ROSTER_FILE_BYTES, "but not with every title");
+    // Every verified title survives publication and a restart read.
+    writeRosterStore(agentDir, full);
+    assert.deepEqual(readRosterStore(agentDir), { status: "loaded", roster: full });
+
+    // A later identity change on a titled slot is still published, with every other title kept.
+    const moved: StoredRoster = { ...full, entries: entries.map((entry, index) => {
+      if (index !== 0) return entry;
+      const { claudeTitle: _oldTitle, ...identity } = entry;
+      return { ...identity, nativeConversationId: LATER_NATIVE_UUID };
+    }) };
+    writeRosterStore(agentDir, moved);
+    assert.deepEqual(readRosterStore(agentDir), { status: "loaded", roster: moved });
+
+    // Titles never subsidize other data: a titleless body over the base budget is still refused.
+    const padded: StoredRoster = { ...full, entries: untitled(full).entries.map((entry) => isLocalRosterEntry(entry)
+      ? { ...entry, workspace: `/${"w".repeat(1100)}` } : entry) };
+    assert.ok(bytes(padded) > MAX_ROSTER_FILE_BYTES);
+    assert.throws(() => writeRosterStore(agentDir, padded), "the unchanged base bound still refuses other data");
+    assert.throws(() => writeRosterStore(agentDir, { ...padded, entries: padded.entries.map((entry) => isLocalRosterEntry(entry)
+      ? { ...entry, claudeTitle: title } : entry) }), "adding titles cannot make room for it");
+    assert.deepEqual(readRosterStore(agentDir), { status: "loaded", roster: moved }, "a refused publication changes nothing");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("documents without captions publish byte-identically and native identity round-trips beside Pi and remote order", () => {

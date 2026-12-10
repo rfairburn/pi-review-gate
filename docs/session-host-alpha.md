@@ -874,7 +874,11 @@ saved-conversation behavior is unchanged.
 A Pi sidebar name comes from Pi's observed conversation metadata (its stored name
 or native first-user-message fallback). Until that metadata is observed, the row
 reports that its session name is unavailable. A Claude or Codex row shows the
-proved provider name or the provider label instead; it keeps no host name history.
+proved provider name or the provider label instead; it keeps no host name history,
+except that a saved Claude slot privately remembers its last verified provider name
+for that exact conversation and shows it on the local sidebar when no live name is
+observed (see
+[Restart restoration of native rows](native-sidebar-agents.md#restart-restoration-of-native-rows)).
 A Local New's Workspace field uses Pi's
 native path completion, with relative suggestions rooted at the host startup
 working directory; this does not select that directory as the workspace. A New
@@ -2858,7 +2862,8 @@ in its existing order and normalized to version 2 for the next successful
 publication. Older hosts cannot read version 2; they report the unsupported
 roster and leave it untouched rather than restore a partial list. The existing
 limit of 64 remembered local slots is unchanged; remote placement references do
-not consume those slots, but share the existing 64 KiB document limit. Retained
+not consume those slots, but share the existing 64 KiB roster budget. Only bounded
+private Claude titles have a separate byte allowance. Retained
 identities, including old runtime identities from legacy owners, continue
 consuming that budget; reaching the limit can prevent later roster saves. A
 refused save is reported and leaves the previous published document intact; it

@@ -99,8 +99,12 @@ boundaries; [Development](development.md) owns verification commands.
   stays the invoking shell's job.
 - **The provider owns the sidebar name.** A native row shows the observed name of
   its exact current conversation, or `Claude` or `Codex` when no usable name has
-  been proved. There is no host caption, name history, or fallback to a prompt,
-  transcript title, summary, or screen text.
+  been proved. The one exception is local and Claude-only: a saved Claude slot
+  privately remembers the last name this host verified for its exact conversation
+  and shows it on this host's own sidebar when no live name is observed (see
+  [Restart restoration of native rows](#restart-restoration-of-native-rows)).
+  Paired viewers see only the live observation. There is no host caption, other
+  name history, or fallback to a prompt, transcript title, summary, or screen text.
 
   - **Claude Code:** the only name source for a managed row is
     [`statusLine.session_name`](#native-status-observation) from that run, matched
@@ -313,9 +317,17 @@ host owns, asked to resume exactly one conversation:
   A prepared Claude row can also keep an opaque launch id; its private bridge
   credentials are stored separately, never in the roster.
   Valid legacy roster slots still open; their `displayName` is ignored and is not
-  written back. There is no stored native sidebar name. A restored row starts with
-  the provider label and can show a name again only from the restored run's own
-  provider observation.
+  written back. There is no stored native sidebar name, with one private Claude
+  exception: the roster keeps the last title this host verified from a Claude row's
+  own `statusLine.session_name`, only beside that slot's exact conversation UUID.
+  A restored row starts with the provider label. Once the restored run proves that
+  same conversation, a Claude row shows that remembered title until a fresh verified
+  title replaces it. The remembered title is local presentation only: it is never a
+  launch argument, a diagnostic, or sent to a paired viewer, and it is forgotten
+  when the slot's conversation, target, or workspace changes. It cannot recover a
+  title that was never verified. Claude gives no distinct deletion signal, so a
+  missing or nameless title sample does not erase it. Bounded Claude titles have
+  their own byte allowance and do not count against the 64 KiB roster budget.
 - **Which target restores it.** A row restores with its backend's built-in default
   target — the same normal native setup a New session uses. A row remembered with
   that default restores with it unchanged. A row remembered with a legacy configured
@@ -642,9 +654,11 @@ callback's `session_id` and optional `session_name` as provider data over the sa
 local authenticated broker. The launch and root lifecycle proof bind a sample to
 that exact row, process, and conversation visit; the sample cannot prove a
 conversation, alter activity, or grant input authority. A matching callback
-without `session_name` clears the name to `Claude`; malformed, stale, or foreign
-samples do not supply a name. If the provider does not deliver a usable callback,
-there is no transcript or screen fallback.
+without `session_name` clears the live observed name; malformed, stale, or foreign
+samples do not supply a name. With no live name, the local card shows its saved
+slot's last verified name for this same proved conversation, if one was recorded,
+else `Claude`; paired viewers see `Claude`. If the provider does not deliver a
+usable callback, there is no transcript or screen fallback.
 
 **How an owned Codex row's observations reach the host.** A hosted Codex row gets a
 private app-server backend of its own. This host starts one backend child for that
@@ -877,7 +891,9 @@ Genuine holes in the ledger withdraw exactly as described below.
   global or project settings, no folder is auto-trusted, and no permission
   posture is overridden. Provider policy and trust still apply, including
   workspace trust, plugin restrictions, and `disableAllHooks` for the hooks.
-  A missing callback or missing root proof leaves the provider label in place.
+  A missing callback leaves the provider label in place, or the saved slot's
+  last verified name once root proof matches that exact conversation; missing
+  root proof always leaves the provider label.
 
 **Codex: what the observer states.** A hosted Codex row on the shipped route is
 observed through the read-only connection to its own private backend described
@@ -1021,14 +1037,14 @@ below names the gaps that survive any observer.
 | Sidebar field | Claude Code row | Codex CLI row |
 | --- | --- | --- |
 | Lifecycle and exit code | Real: the host owns the child process | Real: the host owns the child process |
-| Conversation name | Exact `statusLine.session_name` for the row's proved current conversation; otherwise `Claude` when no usable name is observed | Exact user-facing name from the row's private backend read of the proved current thread; otherwise `Codex` when no usable name is observed |
+| Conversation name | Exact `statusLine.session_name` for the row's proved current conversation; otherwise the slot's last verified title for that same saved conversation, if one was recorded, else `Claude` | Exact user-facing name from the row's private backend read of the proved current thread; otherwise `Codex` when no usable name is observed |
 | Agent busy or idle | Observed when the observer reached its source: running from an accepted prompt or root tool work, rest only from the persisted root turn-end summary, and a positively observed running turn stands through an unproven `Stop` boundary; `unknown` before any observation and after any gap or ambiguous boundary | Observed when the observer reached its source: on the owned lane, that backend's own live status for the row's thread once its fresh candidate is proved; on the hook and rollout lane, running from durable turn start or persisted root tool activity, rest only from that thread's own durable terminal for the held turn; `unknown` before any observation and after any gap, replay ambiguity, or source failure |
 | Pending input | Observed question requests: `pending` while a request is open and `none` when both root and subagent coverage prove no request remains. A confirmed root turn end or the next accepted root prompt can recover missing root coverage; subagent uncertainty needs its own evidence. | `unknown` until this host observes it; on the owned lane, `pending` from the provider's own waiting-for-approval or waiting-for-user-input flag on the row's thread or from that thread's own unanswered asynchronous question, `none` only when both are positively clear, and `unknown` after an input-metadata gap or an own ordinary prompt that may have dropped a held question, until fresh evidence resolves it — this host never answers it, and it is never an inferred value |
 | Background task count | Live membership of this run — exact while its own coverage holds, and a keyed launch or completion edge **updates** that exact number rather than making it unknown; the distinct union of this run's non-shell members and its live agent identities, so an empty in-flight census beside one still-live agent displays `1`, not `0`; a last-reported root `Stop` total stands only while the ledger holds no exact set and no live agent needs reconciling, and any membership edge clears it; `unknown` only for a genuine coverage hole — per category when attributable — a scope change, or a hook-lane loss | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's census of this row's own active native sub-agents, while a positively observed empty census displays `0` |
 | Background shell count | Live membership from the same source and lifetime as the task figure — updated by the same keyed edges, cleared the same way when it is a last-reported total, and withdrawn only by a genuine hole (per category when attributable), a scope change, or a lane loss | `unknown` before the row's own fresh candidate or root is proved and after any gap — never an inferred zero and never a claim that Codex cannot report it; on the owned lane, the provider's complete background-terminal census for the bound root and its proven descendants, while a positively observed empty census displays `0` |
 | Activity lines | Observed: the current or last tool TYPE, or `Working` / `Ready`; empty when nothing was observed or after a withdrawal | Observed: the current or last tool TYPE for the held turn, attributed only to the bound root; empty when nothing was observed or after a withdrawal |
 | Sidebar `E` | Read-only current name and in-pane `/rename` guidance | Rename the exact current owned thread with provider read-back; peer edits need the negotiated Codex rename capability |
-| Roster title after a host restart | `Claude` until the restored run proves its current name; `Claude (unavailable)` if not restorable | `Codex` until the restored run proves its current name; `Codex (unavailable)` if not restorable |
+| Roster title after a host restart | `Claude` until the restored run proves its conversation, then its last verified title for that exact saved conversation (if recorded) until a fresh name replaces it; `Claude (unavailable)` if not restorable | `Codex` until the restored run proves its current name; `Codex (unavailable)` if not restorable |
 | Idle-only stop | Confirmation required, always | Confirmation required, always |
 | Pi rename, Saved picker, exited-row resume | Unavailable for native rows | Unavailable for native rows |
 
@@ -1569,8 +1585,11 @@ What to expect, and what this does and does not prove:
     an edit opened on one thread must not rename its replacement.
   - Switch from a named conversation A to B in the provider, then back to A.
     Neither visit should inherit the other conversation's name. A restored row
-    starts with the provider label and shows a name only after new provider
-    evidence; no callback or usable name means the provider label remains.
+    starts with the provider label. A restored Claude row whose saved slot
+    recorded a verified name shows that name once its run proves the same
+    conversation, even with no callback; otherwise a name appears only after new
+    provider evidence, and no callback or usable name means the provider label
+    remains.
   - For `SessionSpawn`, check the startup title in the provider itself, not just
     on the sidebar. On Codex, the TUI should resume the new named thread and
     receive one prompt-file instruction on that thread, not create a second

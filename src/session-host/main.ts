@@ -278,12 +278,10 @@ import { loadConfig } from "../config";
 import { createDestinationHostKeyOccupancy } from "../host-keybindings";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
-  claudeStatusLineRefusalTrace,
   HostClipboardDiagnosticCollector,
   nativeCallbackDiagnosticRecord,
   TerminalDiagnosticsWarning,
   terminalDiagnosticsHeaderNotice,
-  type ClaudeRestoreTrace,
   type TerminalDiagnosticEvent,
 } from "./terminal-diagnostics";
 import {
@@ -2216,7 +2214,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   // Automatic Retry timers by slot; their negative request ids never name a sidebar request.
   const claudeAutoRetries = new Map<string, NodeJS.Timeout>();
   let nextClaudeAutoRetryRequestId = -1;
-  const claudeRestoreTraceRows = new Map<string, { row: number; attempt: number }>();
   const deferredCreates = new Map<number, Extract<SidebarAction, { type: "create" }>>();
   /**
    * The frozen written-frame geometry of each checked Local create (#493) whose
@@ -4644,8 +4641,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       // the same managed row keeps the same launch owner.
       let waiting: { readonly notice: Promise<void>; readonly settle: () => void } | undefined;
       if (createOptions.backend === "claude" && createOptions.nativeResumeConversationId !== undefined) {
-        claudeRestoreTraceRows.set(slotId, { row: claudeRestoreTraceRows.size + 1, attempt: 0 });
-        createOptions.claudeRestoreTrace = startClaudeRestoreTrace(slotId, decision.entry.name !== undefined);
         let settle: () => void = () => undefined;
         const notice = new Promise<void>((fulfill) => { settle = fulfill; });
         waiting = { notice, settle };
@@ -7049,10 +7044,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     adoptingSlot = slot.slotId;
     let created: Promise<string>;
     try {
-      // #953: automatic AND deliberate Retry of a startup-tracked slot take its next anonymous attempt.
-      const claudeRestoreTrace = startClaudeRestoreTrace(slot.slotId, slot.name !== undefined);
       created = owner.create({ workspace, backend: "claude", nativeCliTarget: target, nativeResumeConversationId: conversationId,
-        ...(claudeRestoreTrace === undefined ? {} : { claudeRestoreTrace }),
         ...(slot.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: slot.claudeAttachLaunchId }) });
     } catch {
       fail("Claude could not reopen the saved conversation; the slot was kept");
@@ -7081,49 +7073,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     } catch {
       fail("Claude could not reopen the saved conversation; the slot was kept");
     }
-  }
-
-  // Correlate attempts for each startup row without writing roster ids or conversation ids.
-  // #953 temporary diagnostic: the roster may carry a name, but a native Claude restore
-  // never feeds that field into the row's label — the live row uses the manager's label,
-  // and neither restore call passes a name. So a present name is stated as present and
-  // UNUSED, never as a supplied title, and the name itself is never logged.
-  function startClaudeRestoreTrace(slotId: string, hasRosterName: boolean): ClaudeRestoreTrace | undefined {
-    const row = claudeRestoreTraceRows.get(slotId);
-    if (row === undefined || diagnosticsLog === undefined) return undefined;
-    const attempt = ++row.attempt;
-    const started = performance.now();
-    // One line per TITLE DECISION, suppressing only a decision that restates the one
-    // just made (a provider re-states its current title on every status-line redraw).
-    // A later transition stays visible, including reacquisition after a withdrawal.
-    // Past a small bound one fixed truncation code closes the attempt's title lines,
-    // so a chattering provider cannot fill the log. No other stage is deduplicated —
-    // those codes are deliberately retained per pass.
-    const maxTitleDecisions = 16;
-    let lastTitleDecision: string | undefined;
-    let titleDecisions = 0;
-    const trace: ClaudeRestoreTrace = (stage, code) => {
-      try {
-        let decision = code;
-        if (stage === "title") {
-          if (code === lastTitleDecision) return;
-          if (titleDecisions >= maxTitleDecisions) {
-            if (lastTitleDecision === "truncated") return;
-            decision = "truncated";
-          }
-          lastTitleDecision = decision;
-          titleDecisions += 1;
-        }
-        diagnosticsLog?.appendDiagnostic(`claude-startup-${row.row}`, {
-          time: new Date().toISOString(), level: "trace", category: "claude-restore", messageId: decision,
-          suppressedBefore: 0, originatingStack: "not-captured",
-          claudeRestore: { attempt, stage, elapsedMs: Math.round(performance.now() - started) },
-        });
-      } catch { /* diagnostic-only */ }
-    };
-    trace("launch", "started");
-    trace("title", hasRosterName ? "remembered-present-unused" : "remembered-absent");
-    return trace;
   }
 
   /** Recheck exact-slot Retry eligibility on the restore-wait cadence until the slot deadline. */
@@ -11258,14 +11207,6 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // launching native rows with the honest unknown provider fields it had before
     // this slice - it never gets a half-armed observation path.
     const nativeHookRegistrar = nativeHookRegistrarOf(broker);
-    // #953 temporary diagnostic: status-line frames refused before authentication name
-    // no verified row, so they land only as fixed, rate-limited host-aggregate codes.
-    try {
-      if (nativeHookRegistrar !== undefined) {
-        nativeHookRegistrar.onUnattributedClaudeStatusLine = claudeStatusLineRefusalTrace(
-          (record) => diagnosticsLog?.appendDiagnostic("claude-status-line-host", record));
-      }
-    } catch { /* diagnostic-only: an injected broker that refuses the hook changes nothing */ }
     // The observer factory is this host's own: with the owned route on, a Codex run
     // still starts as the exact legacy hook source and only upgrades when the
     // manager hands THAT run its own owned-backend capability. Managed Claude

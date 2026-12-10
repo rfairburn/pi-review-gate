@@ -34,7 +34,6 @@ export type NativeObserverFactoryContext = Pick<NativeClaudeAcquisitionOptions, 
   | "emitRootTranscriptRebound"
   | "emitRootToolActivity"
   | "notifyNativeNameScope"
-  | "claudeRestoreTrace"
 >;
 
 /** The owner-private identity and title inputs one consuming source receives, absent fields omitted. */
@@ -73,11 +72,6 @@ export function createNativeStatusObserver(context: NativeObserverFactoryContext
     const controller = new NativeClaudeAcquisitionController({
       ...options,
       ...identityOptions(context),
-      // #953 temporary diagnostic: only this source sees the title-lane decisions the
-      // owner's fence cannot, so only this source receives the row's own trace.
-      ...(context.claudeRestoreTrace === undefined
-        ? {}
-        : { claudeRestoreTrace: context.claudeRestoreTrace }),
       ...(claudeStatusLine ? { onStatusLineTitle: (id: string, title: string | null) => context.emitConversationTitle?.(id, title) } : {}),
       // #682: the per-dispatch root tool-request verdict is Claude-only.
       ...(context.emitRootToolRequest === undefined ? {} : { onRootToolRequest: context.emitRootToolRequest }),

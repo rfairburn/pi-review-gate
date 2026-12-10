@@ -108,7 +108,6 @@ import {
   type DarwinAclProof,
 } from "./native-darwin-claude-version-probe";
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
-import { emitClaudeRestoreTrace, type ClaudeRestoreTrace } from "./terminal-diagnostics";
 import { NATIVE_HOOK_BOOTSTRAP_ENV } from "./native-hook-protocol";
 import { NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV } from "./native-review-hook-protocol";
 import {
@@ -403,20 +402,15 @@ async function revalidateChain(
   proven: NativeClaudeTrustSnapshot,
   ancestors: readonly string[],
   file: string,
-  trace?: ClaudeRestoreTrace,
 ): Promise<ChainRevalidation> {
-  const changed = (code: string): ChainRevalidation => {
-    emitClaudeRestoreTrace(trace, "posix-executable", code);
-    return { status: "changed" };
-  };
   const observed = await observeChain(ancestors, file);
   if (observed === null || observed.ancestors.length !== proven.ancestors.length
     || ancestors.length !== proven.ancestors.length) {
-    return changed("recheck-chain-unobservable");
+    return { status: "changed" };
   }
-  if (!sameContent(proven.target, observed.target)) return changed("recheck-image-changed");
+  if (!sameContent(proven.target, observed.target)) return { status: "changed" };
   for (let index = 0; index < proven.ancestors.length; index += 1) {
-    if (!sameAuthority(proven.ancestors[index]!, observed.ancestors[index]!)) return changed("recheck-ancestor-changed");
+    if (!sameAuthority(proven.ancestors[index]!, observed.ancestors[index]!)) return { status: "changed" };
   }
   return { status: "unchanged", snapshot: { ancestors: observed.ancestors, target: proven.target } };
 }
@@ -450,7 +444,6 @@ type ObservedDarwinAclProof = (
 /** Seams for {@linkcode assessNativeClaudeExecutable}; production omits them. */
 export interface NativeClaudeExecutableAssessmentDeps {
   readonly host?: NativeClaudeExecutableHostFacts;
-  readonly trace?: ClaudeRestoreTrace;
   /** macOS extended-ACL proof (default: the launcher's `ls -lde` proof). */
   readonly acl?: ObservedDarwinAclProof;
   /** Monotonic deadline for the macOS ACL listings. */
@@ -467,33 +460,29 @@ export async function assessNativeClaudeExecutable(
   identity: NativeClaudeExecutableIdentity,
   deps: NativeClaudeExecutableAssessmentDeps = {},
 ): Promise<NativeClaudeExecutableAssessment> {
-  const refused = (code: string): NativeClaudeExecutableAssessment => {
-    emitClaudeRestoreTrace(deps.trace, "posix-executable", code);
-    return { status: "refused" };
-  };
   const host = deps.host ?? currentHostFacts();
   if (host.platform !== "linux" && host.platform !== "darwin") return { status: "unsupported-platform" };
   // The identity is read once, before any await, and only the copy is compared.
   const expected = snapshotIdentity(identity);
-  if (typeof file !== "string" || expected === undefined) return refused("invalid-identity");
+  if (typeof file !== "string" || expected === undefined) return { status: "refused" };
   const ancestors = ancestorsOf(file);
-  if (ancestors === null) return refused("invalid-path-shape");
+  if (ancestors === null) return { status: "refused" };
   if (host.platform === "darwin" && assessDarwinDirectSpawnPrecondition({
     platform: host.platform, uvVersion: host.uvVersion, osRelease: host.osRelease,
   }) !== "satisfied") {
-    return refused("runtime-precondition-unproved");
+    return { status: "refused" };
   }
   const before = await observeChain(ancestors, file);
-  if (before === null) return refused("chain-unobservable");
-  if (!before.ancestors.every((state) => trustedAncestor(state, host.effectiveUid))) return refused("ancestor-untrusted");
-  if (!trustedTarget(before.target, host.effectiveUid)) return refused("image-untrusted");
-  if (before.target.dev !== expected.dev || before.target.ino !== expected.ino) return refused("image-identity-changed");
+  if (before === null) return { status: "refused" };
+  if (!before.ancestors.every((state) => trustedAncestor(state, host.effectiveUid))) return { status: "refused" };
+  if (!trustedTarget(before.target, host.effectiveUid)) return { status: "refused" };
+  if (before.target.dev !== expected.dev || before.target.ino !== expected.ino) return { status: "refused" };
 
   let handle: FileHandle | undefined;
   try {
     handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     const opened = handle;
-    if (!sameContent(before.target, stateOf(await opened.stat({ bigint: true })))) return refused("opened-image-changed");
+    if (!sameContent(before.target, stateOf(await opened.stat({ bigint: true })))) return { status: "refused" };
     const read: HeaderReader = async (position, length) => {
       const buffer = Buffer.alloc(length);
       let offset = 0;
@@ -507,9 +496,9 @@ export async function assessNativeClaudeExecutable(
     const native = host.platform === "linux"
       ? await isHostNativeElf(read, before.target.size, host.arch)
       : (await classifyDarwinNativeExecutable(read, before.target.size)) !== null;
-    if (!native) return refused("image-not-native");
+    if (!native) return { status: "refused" };
   } catch {
-    return refused("image-unreadable");
+    return { status: "refused" };
   } finally {
     await handle?.close().catch(() => undefined);
   }
@@ -522,14 +511,14 @@ export async function assessNativeClaudeExecutable(
     for (const [index, path] of [...ancestors, file].entries()) {
       const observed = before.ancestors[index] ?? before.target;
       let verdict: string;
-      try { verdict = await acl(path, deadline, observed); } catch { return refused("initial-acl-unprovable"); }
+      try { verdict = await acl(path, deadline, observed); } catch { return { status: "refused" }; }
       if (verdict === "cleanup-unconfirmed") return { status: "cleanup-unconfirmed" };
-      if (verdict !== "no-acl" && verdict !== "owner-only") return refused(verdict === "unprovable" ? "initial-acl-unprovable" : "initial-acl-untrusted");
+      if (verdict !== "no-acl" && verdict !== "owner-only") return { status: "refused" };
     }
   }
 
   // The post-proof fence: the exact target and unchanged ancestor authority.
-  const after = await revalidateChain(before, ancestors, file, deps.trace);
+  const after = await revalidateChain(before, ancestors, file);
   if (after.status !== "unchanged") return { status: "refused" };
   return { status: "accepted", snapshot: after.snapshot };
 }
@@ -616,8 +605,8 @@ export type NativeClaudeCommandRunResult =
 /**
  * Runner seam for tests only; production uses {@linkcode runBoundedNativeClaudeCommand}.
  * The fourth argument is the same production dependency bundle the real runner
- * receives (diagnostics and this resolution's macOS ACL proof), so a test
- * runner can observe what the resolution actually proved.
+ * receives (this resolution's macOS ACL proof), so a test runner can observe
+ * what the resolution actually proved.
  */
 export type NativeClaudeCommandRunner = (
   file: string,
@@ -633,7 +622,6 @@ const productionGroupSignal: GroupSignal = (pgid, signal) => { process.kill(-pgi
 /** Test seams for {@linkcode runBoundedNativeClaudeCommand}; production omits them. */
 export interface NativeClaudeCommandRunDeps {
   readonly host?: NativeClaudeExecutableHostFacts;
-  readonly trace?: ClaudeRestoreTrace;
   readonly acl?: ObservedDarwinAclProof;
   readonly groupSignal?: GroupSignal;
   /** Replace the pre-spawn assessment (tests of the entry path itself only). */
@@ -836,14 +824,12 @@ export async function runBoundedNativeClaudeCommand(
     assessNativeClaudeExecutable(target, identity, {
       host,
       deadline,
-      trace: deps.trace,
       ...(guardedAcl !== undefined ? { acl: guardedAcl } : {}),
     }));
   let assessment: NativeClaudeExecutableAssessment | "timeout" | "aborted";
   try {
     assessment = await Promise.race([assess(file, admission.identity), interrupted]);
   } catch {
-    emitClaudeRestoreTrace(deps.trace, "posix-executable", "assessment-threw");
     assessment = { status: "refused" };
   } finally {
     stopWaiting();
@@ -886,7 +872,7 @@ export async function runBoundedNativeClaudeCommand(
     if (chain === null) return { kind: "executable-changed" };
     let reobserved: { readonly value: ChainRevalidation } | "timeout" | "aborted";
     try {
-      reobserved = await withinDeadline(() => revalidateChain(snapshot, chain, file, deps.trace), deadline, signal);
+      reobserved = await withinDeadline(() => revalidateChain(snapshot, chain, file), deadline, signal);
     } catch {
       reobserved = { value: { status: "changed" } };
     }
@@ -1007,7 +993,7 @@ export async function runBoundedNativeClaudeCommand(
   let after: ChainRevalidation | "late" | "aborted";
   try {
     after = await Promise.race([
-      revalidateChain(snapshot, ancestors, file, deps.trace)
+      revalidateChain(snapshot, ancestors, file)
         .catch((): ChainRevalidation => ({ status: "changed" })),
       postRunInterrupted,
     ]);
@@ -1137,6 +1123,14 @@ export interface NativeClaudeDaemonAttachRequest {
   readonly clock?: () => number;
   /** Test seam only: one configuration observation (defaults to the no-follow `lstat` fingerprint). */
   readonly configObserver?: (watch: { readonly file: string; readonly others: readonly string[] }) => Promise<string | undefined>;
+  /**
+   * Test fixture seam only: called synchronously after each settled configuration
+   * observation with that observation's ordinal (1 is the initial read), so a
+   * fixture can land a change in the gap between one read's final observation and
+   * the next read's pre-spawn check. It is handed only that ordinal, it decides
+   * nothing, its result is ignored, and a throw cannot change an outcome.
+   */
+  readonly onConfigObserved?: (observation: number) => void;
 }
 
 /** A request's launch-admission inputs, each read exactly once and validated. */
@@ -1150,6 +1144,7 @@ interface AdmittedAttachRequest {
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
   readonly onConfigBackoff: (() => void) | undefined;
+  readonly onConfigObserved: ((observation: number) => void) | undefined;
   readonly testRunner: NativeClaudeCommandRunner | undefined;
   readonly clock: (() => number) | undefined;
   readonly configObserver: NativeClaudeDaemonAttachRequest["configObserver"];
@@ -1159,7 +1154,7 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
   try {
     if (request === null || typeof request !== "object") return undefined;
     const {
-      file, identity, env, cwd, sessionId, workspace, signal, onConfigBackoff, timeoutMs, runner, clock, configObserver,
+      file, identity, env, cwd, sessionId, workspace, signal, onConfigBackoff, onConfigObserved, timeoutMs, runner, clock, configObserver,
     } = request as Record<keyof NativeClaudeDaemonAttachRequest, unknown>;
     const identityCopy = snapshotIdentity(identity);
     const envCopy = snapshotEnv(env);
@@ -1172,6 +1167,7 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
       || bound > CLAUDE_AGENTS_INVENTORY_MAX_TIMEOUT_MS
       || (signal !== undefined && !(signal instanceof AbortSignal))
       || (onConfigBackoff !== undefined && (signal === undefined || typeof onConfigBackoff !== "function"))
+      || (onConfigObserved !== undefined && typeof onConfigObserved !== "function")
       || (runner !== undefined && typeof runner !== "function")
       || (clock !== undefined && typeof clock !== "function")
       || (configObserver !== undefined && typeof configObserver !== "function")) {
@@ -1187,6 +1183,7 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
       timeoutMs: bound,
       signal,
       onConfigBackoff: onConfigBackoff as (() => void) | undefined,
+      onConfigObserved: onConfigObserved as ((observation: number) => void) | undefined,
       testRunner: runner as NativeClaudeCommandRunner | undefined,
       clock: clock as (() => number) | undefined,
       configObserver: configObserver as NativeClaudeDaemonAttachRequest["configObserver"],
@@ -1304,69 +1301,6 @@ interface ConfigObservation {
   readonly profile: string | undefined;
   /** The fingerprint of every watched object except the config file itself. */
   readonly watchFingerprint?: string;
-  /** #953 TEMP diagnostic: the per-object facts this observation already held. */
-  readonly components?: ConfigComponents;
-}
-
-// #953 TEMP diagnostic (remove with the config-reread investigation): which
-// watched object differs between two observations the guard already made, as a
-// fixed path-free code. It reads nothing more, decides nothing, and names no
-// writer: a difference is only "these facts differ", never "who changed them".
-/** `file` the config file; `parent` its directory; `profile` `$HOME/.claude` in the HOME layout; `backups`. */
-type ConfigComponent = "file" | "parent" | "profile" | "backups";
-type ConfigComponentState =
-  | { readonly failure: "absent" | "invalid" | "unobservable" }
-  | { readonly identity: string; readonly perms: string; readonly stamps: string; readonly ctime: bigint; readonly dir: boolean };
-type ConfigComponents = Partial<Record<ConfigComponent, ConfigComponentState>>;
-const CONFIG_COMPONENT_ORDER: readonly ConfigComponent[] = ["file", "parent", "profile", "backups"];
-
-function componentState(stats: BigIntStats): ConfigComponentState {
-  const mode = Number(stats.mode);
-  return {
-    identity: `${stats.dev}:${stats.ino}:${mode & S_IFMT}`,
-    perms: `${stats.uid}:${stats.gid}:${mode & 0o7777}`,
-    stamps: `${stats.size}:${stats.mtimeNs}`,
-    ctime: stats.ctimeNs,
-    dir: (mode & S_IFMT) === S_IFDIR,
-  };
-}
-
-/**
- * `delta:<pass>:<pre|post>:<object=class+...,...>`. Classes name only the
- * differing fields: `identity` (device, inode, or type), `perms` (owners or
- * mode), `stamps` (a non-directory's size or mtime), `dir-stamps` (a
- * directory's size or mtime; not itself guarded), `meta` (ctime only), or the
- * later state `absent`/`invalid`/`unobservable` (`present` when it was one of
- * those before). Objects one side never reached are omitted; `none` means no
- * compared object differs, `uncompared` that a side carried no object facts.
- */
-function configDeltaCode(
-  pass: number,
-  checkpoint: "pre" | "post",
-  before: ConfigComponents | undefined,
-  after: ConfigComponents | undefined,
-): string {
-  const head = `delta:p${pass}:${checkpoint}`;
-  if (before === undefined || after === undefined
-    || Object.keys(before).length === 0 || Object.keys(after).length === 0) return `${head}:uncompared`;
-  const parts: string[] = [];
-  for (const name of CONFIG_COMPONENT_ORDER) {
-    const a = before[name];
-    const b = after[name];
-    if (a === undefined || b === undefined) continue;
-    if ("failure" in b) {
-      if (!("failure" in a) || a.failure !== b.failure) parts.push(`${name}=${b.failure}`);
-      continue;
-    }
-    if ("failure" in a) { parts.push(`${name}=present`); continue; }
-    const classes: string[] = [];
-    if (a.identity !== b.identity) classes.push("identity");
-    if (a.perms !== b.perms) classes.push("perms");
-    if (a.stamps !== b.stamps) classes.push(b.dir ? "dir-stamps" : "stamps");
-    if (classes.length === 0 && a.ctime !== b.ctime) classes.push("meta");
-    if (classes.length > 0) parts.push(`${name}=${classes.join("+")}`);
-  }
-  return `${head}:${parts.length === 0 ? "none" : parts.join(",")}`;
 }
 
 /**
@@ -1380,34 +1314,24 @@ function profileAuthority(stats: BigIntStats): string | undefined {
 }
 
 /** `undefined` when the config file is absent, not a non-empty regular file, or unobservable. */
-async function observeConfig(watch: ConfigWatch, components: ConfigComponents = {}): Promise<ConfigObservation | undefined> {
-  // `components` records (TEMP diagnostic) each object reached, from the same lstat results.
-  let reaching: ConfigComponent = "parent";
+async function observeConfig(watch: ConfigWatch): Promise<ConfigObservation | undefined> {
   try {
     const parent = posix.dirname(watch.file);
     const parentStats = await lstat(parent, { bigint: true });
-    components.parent = componentState(parentStats);
     const parentState = stateOf(parentStats);
     let profile = profileAuthority(parentStats);
     // The config file's parent is watched by authority in every layout, whether
     // or not a refresh can be authorized for it: a linked second profile
     // directory disables the refresh, it never erases this observation.
     const parentFingerprint = profile ?? `${fingerprint(parentState)}:${parentState.mode}`;
-    reaching = "file";
     const fileStats = await lstat(watch.file, { bigint: true });
     const file = stateOf(fileStats);
-    if ((file.mode & S_IFMT) !== S_IFREG || file.size === 0n) {
-      components.file = { failure: "invalid" };
-      return undefined;
-    }
-    components.file = componentState(fileStats);
+    if ((file.mode & S_IFMT) !== S_IFREG || file.size === 0n) return undefined;
     const parts = [parentFingerprint];
     for (const path of watch.others) {
       if (path === parent) continue; // already carried by parentFingerprint
-      const name: ConfigComponent = path === watch.others[0] ? "profile" : "backups";
       try {
         const stats = await lstat(path, { bigint: true });
-        components[name] = componentState(stats);
         const state = stateOf(stats);
         // With HOME, .claude is a second profile directory; backups are not.
         if (path === watch.others[0]) {
@@ -1416,19 +1340,14 @@ async function observeConfig(watch: ConfigWatch, components: ConfigComponents = 
         }
         parts.push((state.mode & S_IFMT) === S_IFDIR ? objectAuthority(stats) : `${fingerprint(state)}:${state.mode}`);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-          components[name] = { failure: "unobservable" };
-          return undefined;
-        }
-        components[name] = { failure: "absent" };
+        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return undefined;
         parts.push("absent");
       }
     }
     // The file is kept apart so the reread can adopt a fresh file and nothing else.
     const watchFingerprint = [profile, ...parts].join("|");
-    return { fingerprint: `${watchFingerprint}|${fingerprint(file)}:${file.mode}`, profile, watchFingerprint, components };
-  } catch (error) {
-    components[reaching] = { failure: (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "absent" : "unobservable" };
+    return { fingerprint: `${watchFingerprint}|${fingerprint(file)}:${file.mode}`, profile, watchFingerprint };
+  } catch {
     return undefined;
   }
 }
@@ -1551,14 +1470,14 @@ function asCompleted(result: unknown): CompletedRun | undefined {
  */
 export async function resolveNativeClaudeDaemonAttach(
   request: NativeClaudeDaemonAttachRequest,
-  trace?: ClaudeRestoreTrace,
 ): Promise<NativeClaudeDaemonAttachOutcome> {
   // Every request field is read exactly once, here, before any await; nothing
   // below rereads the caller's object, so later mutation changes no authority.
   const admitted = snapshotAttachRequest(request);
   if (admitted === undefined) return unavailable("invalid-request");
-  const { file, identity, cwd, sessionId, workspace, timeoutMs, env, signal, onConfigBackoff, testRunner } = admitted;
+  const { file, identity, cwd, sessionId, workspace, timeoutMs, env, signal, onConfigBackoff, onConfigObserved, testRunner } = admitted;
   const clock = admitted.clock ?? (() => performance.now());
+  let observations = 0;
   const watch = configWatchFor(env);
   if (watch === undefined) return unavailable("invalid-request");
   if (isAborted(signal)) return unavailable("aborted");
@@ -1566,28 +1485,28 @@ export async function resolveNativeClaudeDaemonAttach(
   // One deadline covers every configuration observation and command.
   const deadline = performance.now() + timeoutMs;
   // A configuration observation that fails is "unobservable", never an exception.
-  // #953 TEMP diagnostic: `components` carries the object facts this read reached, even when it failed.
-  const readConfig = async () => {
-    const components: ConfigComponents = {};
+  const readConfig = async (): Promise<"timeout" | "aborted" | { readonly value: ConfigObservation | undefined }> => {
     const observed = await withinDeadline(async () => {
       try {
-        if (admitted.configObserver === undefined) return await observeConfig(watch, components);
+        if (admitted.configObserver === undefined) return await observeConfig(watch);
         const fingerprint = await admitted.configObserver(watch);
         return fingerprint === undefined ? undefined : { fingerprint, profile: undefined };
       } catch { return undefined; }
     }, deadline, signal);
-    return typeof observed === "string" ? observed : { value: observed.value, components };
+    if (typeof observed === "string") return observed;
+    // The test fixture seam sees only this observation's ordinal, after it
+    // settled, so a fixture can land a change in the gap before the next one.
+    if (onConfigObserved !== undefined) {
+      observations += 1;
+      try { onConfigObserved(observations); } catch { /* a fixture seam decides nothing */ }
+    }
+    return observed;
   };
 
   // Proven context: an initialized configuration, observed before any spawn.
   const initial = await readConfig();
   if (typeof initial === "string") return unavailable(runFailure({ kind: initial }));
   let configBefore = initial.value;
-  // #953 TEMP diagnostic baseline: the latest successful observation's object
-  // facts, refreshed by every pre-spawn check even when the guard's fingerprint
-  // matched, so a delta names only what moved since the previous observation.
-  // It never feeds `configBefore` or any decision.
-  let deltaBase = initial.components;
   if (configBefore === undefined) return unavailable("config-uninitialized");
   let attempt = 0;
   // The pre-spawn configuration check for every inventory command.
@@ -1599,19 +1518,12 @@ export async function resolveNativeClaudeDaemonAttach(
   const checkConfig = async (): Promise<"config-mutated" | "timeout" | "aborted" | undefined> => {
     const observed = await readConfig();
     if (typeof observed === "string") return observed;
-    const previousBase = deltaBase;
-    if (observed.value !== undefined) deltaBase = observed.components;
     if (observed.value?.fingerprint === configBefore?.fingerprint) return undefined;
-    const delta = configDeltaCode(attempt + 1, "pre", previousBase, observed.components);
     if (configBefore?.profile !== undefined && observed.value?.profile === configBefore.profile
       && (attempt === 0 || observed.value.watchFingerprint === configBefore.watchFingerprint)) {
       configBefore = observed.value;
-      emitClaudeRestoreTrace(trace, "posix-config", attempt === 0 ? "refreshed-before-inventory" : "refreshed-before-reread");
-      emitClaudeRestoreTrace(trace, "posix-config", delta);
       return undefined;
     }
-    emitClaudeRestoreTrace(trace, "posix-config", "changed-before-inventory");
-    emitClaudeRestoreTrace(trace, "posix-config", delta);
     return "config-mutated";
   };
 
@@ -1620,10 +1532,7 @@ export async function resolveNativeClaudeDaemonAttach(
   // and every command it runs reuses that answer. The bundle is local to this
   // call, so the next resolution proves the path against its own observation.
   const resolutionAcl = currentHostFacts().platform === "darwin" ? createOncePerResolutionAclProof() : undefined;
-  const resolutionDeps: NativeClaudeCommandRunDeps = {
-    trace,
-    ...(resolutionAcl === undefined ? {} : { acl: resolutionAcl }),
-  };
+  const resolutionDeps: NativeClaudeCommandRunDeps = resolutionAcl === undefined ? {} : { acl: resolutionAcl };
   const runOnce = async (
     args: readonly string[],
     expectedImage?: string,
@@ -1663,7 +1572,6 @@ export async function resolveNativeClaudeDaemonAttach(
 
   // Build check: the exact image must be a stable build at or above the floor.
   const versionRun = await runOnce(CLAUDE_VERSION_ARGS);
-  emitClaudeRestoreTrace(trace, "posix-command", typeof versionRun === "string" ? `version-${versionRun}` : "version-completed");
   if (typeof versionRun === "string") return unavailable(versionRun);
   const versionMatch = CLAUDE_VERSION_STDOUT.exec(versionRun.stdout);
   const version = versionMatch?.[1];
@@ -1674,28 +1582,21 @@ export async function resolveNativeClaudeDaemonAttach(
   const backoffMs = [500, 1_000, 2_000];
   for (; ; attempt++) {
     const run = await runOnce(CLAUDE_AGENTS_INVENTORY_ARGS, versionRun.image);
-    emitClaudeRestoreTrace(trace, "posix-command", typeof run === "string" ? run : "inventory-completed");
     if (typeof run === "string") return unavailable(run);
     if (run.image !== versionRun.image) return unavailable("executable-changed");
     const issuedAtMs = clock();
     const after = await readConfig();
     if (typeof after === "string") return unavailable(runFailure({ kind: after }));
     if (after.value?.fingerprint !== configBefore.fingerprint) {
-      const delta = configDeltaCode(attempt + 1, "post", deltaBase, after.components);
       const wait = backoffMs[attempt - 1];
       if (configBefore.profile === undefined || after.value?.profile !== configBefore.profile
         || (attempt !== 0 && (onConfigBackoff === undefined || wait === undefined
           || after.value.watchFingerprint !== configBefore.watchFingerprint))) {
-        emitClaudeRestoreTrace(trace, "posix-config", attempt !== 0 ? "changed-on-reread" : "same-profile-unproved");
-        emitClaudeRestoreTrace(trace, "posix-config", delta);
         return unavailable("config-mutated");
       }
-      emitClaudeRestoreTrace(trace, "posix-config", "changed-reread-within-attempt");
-      emitClaudeRestoreTrace(trace, "posix-config", delta);
       // Claude may rewrite config. Discard that stdout, even if it
       // looks usable; the same executable must produce a stable fresh read.
       configBefore = after.value;
-      deltaBase = after.components;
       if (attempt !== 0 && wait !== undefined) {
         if (isAborted(signal)) return unavailable("aborted");
         if (performance.now() + wait >= deadline) return unavailable("inventory-timeout");

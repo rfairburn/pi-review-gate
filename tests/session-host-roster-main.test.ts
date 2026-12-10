@@ -179,7 +179,6 @@ interface FakeCreateOptions {
    * prove which creates opted in (and that no other create ever does).
    */
   claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void };
-  claudeRestoreTrace?: import("../src/session-host/terminal-diagnostics").ClaudeRestoreTrace;
   /** Captures a supplied label so tests can detect an unexpected legacy caption. */
   label?: string;
 }
@@ -3279,8 +3278,7 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
   let shutdown: (() => Promise<number>) | undefined;
   try {
     writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [entry] });
-    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting(),
-      createTerminalDiagnosticsLog: (opts) => new TerminalDiagnosticsLog(opts) });
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
     const manager = await readyWith(harness, (owner) => { owner.nextNativeLaunchRefused = true; });
     shutdown = () => quit(harness);
     assert.equal(harness.sidebar?.items.find((item) => item.id === "row-1")?.retryNativeRestore, true);
@@ -3305,15 +3303,8 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
     assert.deepEqual(manager.createOptions.map((option) => [option.nativeResumeConversationId, option.workspace]),
       Array.from({ length: 3 }, () => [CLAUDE_UUID, realpathSync(workspace)]));
     assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry]);
-    assert.ok(manager.createOptions.every((option) => option.claudeRestoreTrace !== undefined),
-      "#953: each deliberate Retry of the startup-tracked slot is traced, not only automatic Retry");
     assert.equal(await quit(harness), 0);
     shutdown = undefined;
-    const started = readFileSync(TerminalDiagnosticsLog.pathFor(agentDir), "utf8").trim().split("\n")
-      .map((line) => JSON.parse(line)).filter((row) => row.category === "claude-restore" && row.messageId === "started");
-    assert.deepEqual(started.map((row) => [row.instance, row.claudeRestore.attempt]),
-      [["claude-startup-1", 1], ["claude-startup-1", 2], ["claude-startup-1", 3]],
-      "deliberate Retry takes the same anonymous slot's next attempt");
   } finally {
     await shutdown?.();
     rmSync(root, { recursive: true, force: true });
@@ -3321,7 +3312,7 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
 });
 
 async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Promise<void>,
-  firstAttempt: { refused: boolean; active?: true; trace?: true } = { refused: true }) {
+  firstAttempt: { refused: boolean; active?: true } = { refused: true }) {
   const root = makeRoot(name);
   const agentDir = join(root, "agent");
   const workspace = join(root, "ws");
@@ -3330,13 +3321,9 @@ async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Pro
     nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
   const codex: RosterEntry = { slotId: "codex-slot", workspace: realpathSync(workspace), backend: "codex",
     nativeTargetId: "codex", nativeConversationId: CODEX_UUID };
-  // The traced case carries one remembered display name, so the trace has to tell a row
-  // whose remembered name a Claude restore ignores apart from a row that has none.
-  const second: RosterEntry = { ...entry, slotId: "second-slot", nativeConversationId: CODEX_UUID, name: "Remembered caption" };
-  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: firstAttempt.trace ? [entry, second] : codexGate === undefined ? [entry] : [entry, codex],
+  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: codexGate === undefined ? [entry] : [entry, codex],
     ...(firstAttempt.active === true ? { activeSlotId: entry.slotId } : {}) });
-  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting(),
-    ...(firstAttempt.trace ? { createTerminalDiagnosticsLog: (opts) => new TerminalDiagnosticsLog(opts) } : {}) });
+  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
   let clock = 0;
   t.mock.method(performance, "now", () => clock);
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -3356,46 +3343,6 @@ async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Pro
   };
   return { agentDir, entry, harness, manager, step, close, advance: (ms: number) => { clock += ms; } };
 }
-
-test("Claude startup trace retains separate anonymous rows and correlates retries after shutdown", async (t) => {
-  const host = await claudeAutoRetryHost(t, "claude-restore-trace", undefined, { refused: true, trace: true });
-  try {
-    const firstAttempt = host.manager.createOptions[0]!.claudeRestoreTrace!;
-    firstAttempt("posix-inventory", "config-mutated");
-    // A restated decision stays quiet, while a LATER transition stays visible. Eight
-    // identical nameless redraws — the production shape, where the owner states nothing
-    // for an unchanged "still no title" callback — collapse to ONE line, so the title
-    // accepted after them is still recorded, and the row that ends `accepted →
-    // title-withdrawn → accepted` stays distinguishable from one that ends on the
-    // withdrawal. Past the per-attempt bound exactly one fixed truncation code closes
-    // this attempt's title lines.
-    for (const code of ["sample-discarded", ...Array<string>(8).fill("sample-nameless"),
-      "accepted", "accepted", "sample-nameless", "title-withdrawn", "accepted",
-      ...Array.from({ length: 14 }, (_, index) => index % 2 === 0 ? "rejected" : "accepted")]) {
-      firstAttempt("title", code);
-    }
-    await host.step(5_000);
-  } finally {
-    await host.close(() => {
-      const raw = readFileSync(TerminalDiagnosticsLog.pathFor(host.agentDir), "utf8");
-      const events = raw.trim().split("\n").map((line) => JSON.parse(line)).filter((row) => row.category === "claude-restore");
-      assert.deepEqual(events.map((row) => [row.instance, row.claudeRestore.attempt, row.messageId]), [
-        ["claude-startup-1", 1, "started"], ["claude-startup-1", 1, "remembered-absent"],
-        ["claude-startup-2", 1, "started"], ["claude-startup-2", 1, "remembered-present-unused"],
-        ["claude-startup-1", 1, "config-mutated"],
-        ["claude-startup-1", 1, "sample-discarded"], ["claude-startup-1", 1, "sample-nameless"],
-        ["claude-startup-1", 1, "accepted"], ["claude-startup-1", 1, "sample-nameless"],
-        ["claude-startup-1", 1, "title-withdrawn"], ["claude-startup-1", 1, "accepted"],
-        ...Array.from({ length: 9 }, (_, index) => ["claude-startup-1", 1, index % 2 === 0 ? "rejected" : "accepted"]),
-        ["claude-startup-1", 1, "truncated"],
-        ["claude-startup-1", 2, "started"], ["claude-startup-1", 2, "remembered-absent"],
-      ]);
-      for (const value of [CLAUDE_UUID, CODEX_UUID, "auto-slot", "second-slot", host.agentDir, "Remembered caption"]) {
-        assert.ok(!raw.includes(value), "the trace carries no slot, conversation, path, or remembered title");
-      }
-    });
-  }
-});
 
 test("a startup Claude restore refused before spawn is retried automatically in its exact slot, and never after proof", async (t) => {
   const host = await claudeAutoRetryHost(t, "claude-auto-retry", undefined, { refused: true, active: true });
@@ -3926,9 +3873,25 @@ test("a remembered Claude title survives a refused restore and returns on the Re
     assert.equal(itemLabel(harness, "row-2"), "Fix the build", "the Retry row shows the title once it proves the same conversation");
     assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry]);
     assert.equal(JSON.stringify(manager.createOptions).includes("Fix the build"), false, "the title is never a launch input");
+    // The log file exists only once this run records something, so give the privacy
+    // check a real record of the ordinary kind: one bounded xterm-log line on the
+    // retried row, with no warning-relevant level.
+    const emitDiagnostic = manager.options.onTerminalDiagnostic;
+    assert.ok(emitDiagnostic !== undefined, "the host wires terminal diagnostics to its log");
+    emitDiagnostic("row-2", {
+      records: [{
+        time: new Date(0).toISOString(), level: "trace", category: "xterm-log", messageId: "parsing-data",
+        suppressedBefore: 0, originatingStack: "not-captured",
+      }],
+      suppressed: 0, warningCount: 0,
+    });
+    for (let i = 0; i < 4; i += 1) await nextTurn();
     assert.equal(await quit(harness), 0);
     shutdown = undefined;
-    assert.equal(readFileSync(TerminalDiagnosticsLog.pathFor(agentDir), "utf8").includes("Fix the build"), false,
+    const logged = readFileSync(TerminalDiagnosticsLog.pathFor(agentDir), "utf8");
+    assert.ok(logged.includes('"instance":"row-2"') && logged.includes('"messageId":"parsing-data"'),
+      "this run's own ordinary diagnostic is in the log the privacy check reads");
+    assert.equal(logged.includes("Fix the build"), false,
       "the private title never enters diagnostic text");
   } finally {
     await shutdown?.();

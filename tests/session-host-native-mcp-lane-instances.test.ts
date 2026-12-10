@@ -531,56 +531,6 @@ async function assertRefused(promise: Promise<unknown>, what: string): Promise<v
   await assert.rejects(promise, /native MCP lane/, what);
 }
 
-test("Claude restore trace waits for the real attachment proof", async () => {
-  const launchId = "ab".repeat(16);
-  await withHarness("restore-proof-trace", async (h) => {
-    const events: string[] = [];
-    h.setProvider((_backend, request) => ({ file: "/synthetic/bin/claude", args: [], env: {}, cwd: request.workspace,
-      claudeAttachRouting: { launchId, conversationId: UUID_B, attached: true,
-        refresh: async () => "idle", publish: async () => true } }));
-    const id = await h.manager.create({ workspace: h.workspace, backend: "claude", nativeResumeConversationId: UUID_B,
-      claudeAttachLaunchId: launchId, claudeRestoreTrace: (_stage, code) => events.push(code) });
-    assert.equal(h.manager.hasProvedNativeConversation(id), false);
-    // Create itself already stated that this launch armed no managed title route; the
-    // synthetic resume still proves nothing.
-    assert.deepEqual(events, ["status-line-unarmed"], "the synthetic resume alone is not proof");
-    sourceFor(h, id).connection = {};
-    await until(() => h.manager.hasProvedNativeConversation(id), "live attachment witness");
-    h.spawned[0]!.emitExit(0);
-    assert.deepEqual(events, ["status-line-unarmed", "proved"]);
-  }, { claudeContinuity: true, extra: { claudeAttachSlot: () => "trace-test-slot",
-    nativeStatusObserverFactory: (ctx) => {
-      const observer = new SpyObserver(ctx);
-      observer.onHook = (event) => { if (event.hook_event_name === "SessionStart" && event.session_id !== undefined) observer.identity(event.session_id); };
-      return observer;
-    } } });
-});
-
-test("Claude restore trace captures PTY failures and exit before proof", async () => {
-  await withHarness("restore-failure-trace", async (h) => {
-    const events: [string, string][] = [];
-    const restore = () => h.manager.create({ workspace: h.workspace, backend: "claude", nativeResumeConversationId: UUID_B,
-      claudeRestoreTrace: (stage, code) => events.push([stage, code]) });
-    await restore();
-    h.spawned[0]!.emitExit(41);
-    h.setPtyFactory(() => { throw new Error("private spawn error"); });
-    await restore();
-    h.setPtyFactory((descriptor) => {
-      const pty = new SpyPty(descriptor);
-      h.spawned.push(pty);
-      pty.onData = () => { throw new Error("private wiring error"); };
-      return pty;
-    });
-    await restore();
-    h.spawned.at(-1)!.emitExit(42);
-    // Each attempt states its own unarmed title route at create, then its own outcome.
-    assert.deepEqual(events, [["title", "status-line-unarmed"], ["resume-proof", "exited-before-proof"],
-      ["title", "status-line-unarmed"], ["launch", "pty-spawn-failed"],
-      ["title", "status-line-unarmed"], ["launch", "pty-wiring-failed"],
-      ["resume-proof", "exited-before-proof"]]);
-  });
-});
-
 test("#911: Agents view continuation keeps one logical owner while an unrelated helper stays unowned", async () => {
   await withHarness("agents-handoff", async (harness) => {
     const id = await createClaude(harness);

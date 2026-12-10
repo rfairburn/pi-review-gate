@@ -60,7 +60,6 @@ import {
   sanitizeNativeReviewProviderInput,
 } from "../src/session-host/native-review-hook-protocol";
 import { runNativeHookRelay } from "../src/session-host/native-hook-relay";
-import { claudeStatusLineRefusalTrace, type TerminalDiagnosticRecord } from "../src/session-host/terminal-diagnostics";
 import { NativeClaudeBackgroundLedger } from "../src/session-host/native-claude-background";
 import { createNativeStatusObserver } from "../src/session-host/native-observer-factory";
 import type { NativeStatusObservation } from "../src/session-host/native-status";
@@ -2087,24 +2086,10 @@ test("Claude statusLine sends only bounded title metadata; refusal never reports
   ]) {
     assert.equal(decodeNativeHookFrame(JSON.stringify({ ...frame, ...bad })), undefined);
   }
-  // #953 temporary diagnostic: pre-auth refusals reach only the host aggregate, as fixed
-  // rate-limited codes that never carry the frame's unverified id, token, or name.
-  let clock = 1_000;
-  const refusals: TerminalDiagnosticRecord[] = [];
-  broker.onUnattributedClaudeStatusLine = claudeStatusLineRefusalTrace((record) => refusals.push(record), () => clock);
   assert.notEqual((await relayJson(input, { ...bootstrap, generation: "0123456789abcdef" })).status, "accepted");
   assert.notEqual((await relayJson(input, { ...bootstrap, token: "a".repeat(64) })).status, "accepted");
-  clock += 30_000;
-  // Still a live source: the broker compares credentials only after it finds one.
-  assert.notEqual((await relayJson(input, { ...bootstrap, token: "b".repeat(64) })).status, "accepted");
   registration.release();
   assert.notEqual((await relayJson(input)).status, "accepted");
-  assert.deepEqual(refusals.map(({ messageId, suppressedBefore }) => [messageId, suppressedBefore]), [
-    ["status-line-refused-auth-mismatch", 0], ["status-line-refused-auth-mismatch", 1],
-    ["status-line-refused-unknown-source", 0]]);
-  for (const secret of [bootstrap.instanceId, bootstrap.token, bootstrap.generation, input.session_name, INSTANCE_NATIVE]) {
-    assert.ok(!JSON.stringify(refusals).includes(secret));
-  }
   assert.equal(titles.length, 2);
   assert.deepEqual(recorded.events, []);
   assert.deepEqual(recorded.failures, []);
@@ -2114,12 +2099,10 @@ test("Claude statusLine has bounded admission separate from lifecycle and requir
   const broker = await makeBroker();
   const recorded = recordingNative();
   let titleCount = 0;
-  let refusedCount = 0;
   const registrations = Array.from({ length: 6 }, (_, index) => broker.registerNativeHookSource(
     `face-${index}`, "claude", {
       ...recorded.handlers,
       ...(index < 5 ? { onClaudeStatusLine: () => { titleCount += 1; } } : {}),
-      onClaudeStatusLineRefused: () => { refusedCount += 1; },
     },
   ));
   const titleFrame = (registration: NativeHookRegistration): ClaudeStatusLineFrame => {
@@ -2148,7 +2131,6 @@ test("Claude statusLine has bounded admission separate from lifecycle and requir
   for (const registration of registrations.slice(1, 4)) holders.push(await holdTitle(registration), await holdTitle(registration));
   await waitFor(() => titleCount === 8, "broker-wide title budget held open");
   assert.notEqual((await probeTitle(registrations[4]!)).status, "accepted");
-  assert.equal(refusedCount, 2, "#953: each authenticated over-budget frame tells its own source; no owner tells nothing");
   assert.deepEqual(nativeLaneCounts(broker), { refused: 0, deliveries: 0, activeConnections: 8 });
   assert.equal((await runRelay(first.bootstrap, { hook_event_name: "SessionStart", source: "startup" })).status, "accepted");
   assert.equal(recorded.events.length, 1, "lifecycle still delivers for the same source with both title limits full");

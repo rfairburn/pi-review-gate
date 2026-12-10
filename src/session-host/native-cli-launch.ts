@@ -28,7 +28,6 @@ import {
 import { resolveNativeClaudeAttachRouteCarrier } from "./native-claude-attach-route-carrier";
 import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
 import type { NativeClaudeHostedRoute } from "./instances";
-import { emitClaudeRestoreTrace, type ClaudeRestoreTrace } from "./terminal-diagnostics";
 import {
   buildNativeClaudeAttachInvocation,
   resolveNativeClaudeDaemonAttach,
@@ -372,7 +371,6 @@ export interface NativeCliLaunchRequest {
    * the resumed or attached launch that follows goes through every existing check.
    */
   readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly signal: AbortSignal };
-  readonly claudeRestoreTrace?: ClaudeRestoreTrace;
   /**
    * OPTIONAL fresh SessionSpawn startup request (issue #493): the owner's short
    * generated instruction pointing at its own staged prompt file, never the
@@ -3331,8 +3329,7 @@ export function createNativeCliLauncher(
       let job = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
         env, workspace: cwd, sessionId: resumeConversationId,
         ...(startupWait === undefined ? {} : { signal: startupWait.signal, onConfigBackoff: startupWait.onConfigBackoff }),
-      }, request.claudeRestoreTrace);
-      emitClaudeRestoreTrace(request.claudeRestoreTrace, "posix-inventory", "reason" in job ? job.reason : job.outcome);
+      });
       // #953: the exact remembered conversation is still open in an interactive
       // Claude session in its own remembered workspace. Only an automatic roster
       // restoration (the owner's `claudeRestoreWait`) waits for it to close;
@@ -3365,9 +3362,8 @@ export function createNativeCliLauncher(
               const answer = await readClaudeDaemon({
                 file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
                 env, workspace: cwd, sessionId: resumeConversationId, signal: probeSignal,
-              }, request.claudeRestoreTrace);
+              });
               // An image change cannot establish settlement of the old probe.
-              emitClaudeRestoreTrace(request.claudeRestoreTrace, "posix-inventory", "reason" in answer ? answer.reason : answer.outcome);
               if (answer.outcome === "unavailable" && answer.reason === "inventory-cleanup-unconfirmed") return answer;
               // #953: the read's own attribution is verified HERE, inside the
               // probe the row raced, and never after the wait returned: a target
@@ -3610,7 +3606,6 @@ export function createNativeCliLauncher(
               }
               const answer = await readWindowsAgentJob({ file, workspace: cwd, sessionId: savedSlot, env: { ...inventoryEnv },
                 ...(readSignal === undefined ? {} : { signal: readSignal }) });
-              emitClaudeRestoreTrace(request.claudeRestoreTrace, "windows-inventory", "reason" in answer ? answer.reason : answer.outcome);
               if (waitedForInteractive) await requireDelayedWindowsTarget(readSignal);
               return answer;
             } catch {

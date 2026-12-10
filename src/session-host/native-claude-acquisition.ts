@@ -391,7 +391,6 @@ import {
 } from "./native-jsonl-tail";
 import { nativeHookMonotonicMs, type ClaudeStatusLineObservation, type NativeHookBackgroundCounts,
   type NativeHookEvent, type NativeHookFailure } from "./native-hook-protocol";
-import { emitClaudeRestoreTrace, type ClaudeRestoreTrace } from "./terminal-diagnostics";
 import { isValidNativeDisplayName } from "./protocol";
 import { type NativeCliBackend } from "./session-backend";
 import type { NativeStatusObservation, NativeStatusSupportMap } from "./native-status";
@@ -510,14 +509,6 @@ export interface NativeClaudeAcquisitionOptions {
   readonly onConversationTitle?: (conversationId: string, title: string) => boolean | void;
   /** Managed Claude: use only authenticated statusLine metadata, not transcript titles. */
   readonly onStatusLineTitle?: (conversationId: string, title: string | null) => boolean | void;
-  /**
-   * #953 temporary startup diagnostic only. The owner's title fence sees only what
-   * this lane hands it, so this trace states the decisions the fence cannot: a
-   * callback it could not use, a callback that carried no name, and a boundary that
-   * reset a title it had already reported. It carries no observation, title,
-   * identity, path, or provider value, and nothing here reads or returns it.
-   */
-  readonly claudeRestoreTrace?: ClaudeRestoreTrace;
   /**
    * #682 owner-private, per-dispatch verdict channel: called SYNCHRONOUSLY, during
    * `acceptHook`, only for a root `PreToolUse` of the exact conversation this run
@@ -923,7 +914,6 @@ export class NativeClaudeAcquisitionController {
   readonly #onConversationIdentity: ((conversationId: string | null) => boolean | void) | undefined;
   readonly #onConversationTitle: ((conversationId: string, title: string) => boolean | void) | undefined;
   readonly #onStatusLineTitle: NativeClaudeAcquisitionOptions["onStatusLineTitle"];
-  readonly #titleTrace: NativeClaudeAcquisitionOptions["claudeRestoreTrace"];
   #statusLineBoundaryAt = -1;
   #lastStatusLineAt = -1;
   #statusLineSawRootStart = false;
@@ -1243,7 +1233,6 @@ export class NativeClaudeAcquisitionController {
       ? options.onConversationIdentity
       : undefined;
     this.#onStatusLineTitle = options.onStatusLineTitle;
-    this.#titleTrace = options.claudeRestoreTrace;
     this.#onConversationTitle = this.#onStatusLineTitle === undefined && typeof options.onConversationTitle === "function"
       ? options.onConversationTitle
       : undefined;
@@ -1554,9 +1543,6 @@ export class NativeClaudeAcquisitionController {
           if (advances) this.#statusLineBoundaryAt = stamp;
           if (advances && stamp > this.#lastStatusLineAt && this.#boundIdentity !== null
             && this.#boundIdentity === this.#reportedIdentity) {
-            // #953 temporary diagnostic: the root boundary requested a title reset.
-            // Only the owner can report whether it actually removed a title.
-            emitClaudeRestoreTrace(this.#titleTrace, "title", "boundary-reset");
             this.#reportStatusLineTitle(this.#boundIdentity, null);
           }
         }
@@ -2034,36 +2020,15 @@ export class NativeClaudeAcquisitionController {
 
   /** A statusLine frame is only a title sample, never a lifecycle observation. */
   acceptClaudeStatusLine(observation: ClaudeStatusLineObservation): void {
-    if (this.#disposed || this.#onStatusLineTitle === undefined) {
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-observer-closed"); // #953 temporary diagnostic
-      return;
-    }
+    if (this.#disposed || this.#onStatusLineTitle === undefined) return;
     const stamp = observation.relayStartedAtMs;
-    if (stamp > nativeHookMonotonicMs() || stamp <= Math.max(this.#statusLineBoundaryAt, this.#lastStatusLineAt)) {
-      // #953 temporary diagnostic: a callback this lane cannot use. Without this the
-      // owner would see no title decision at all, exactly as if nothing arrived.
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-discarded");
-      return;
-    }
+    if (stamp > nativeHookMonotonicMs() || stamp <= Math.max(this.#statusLineBoundaryAt, this.#lastStatusLineAt)) return;
     const id = observation.session_id;
-    if (this.#restoreAwaitingProof && id !== this.#restoreExpected) {
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-discarded");
-      return;
-    }
-    if (this.#publishStatusLineTitle(observation)) return;
-    if (stamp > (this.#pendingStatusLine?.relayStartedAtMs ?? -1)) {
+    if (this.#restoreAwaitingProof && id !== this.#restoreExpected) return;
+    if (!this.#publishStatusLineTitle(observation) && stamp > (this.#pendingStatusLine?.relayStartedAtMs ?? -1)) {
       // A callback can arrive before its start hook or owner activation. Keep
       // just one fact in this run; neither it nor its id can move the binding.
       this.#pendingStatusLine = observation;
-      // #953 temporary diagnostic: a verified sample that could not be attributed to
-      // the current binding is staged, and staging is itself a decision — without it
-      // a startup that received an unusable sample traces exactly like one that
-      // received nothing at all.
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-held");
-    } else {
-      // #953 temporary diagnostic: a sample older than the one already held loses to
-      // it, and that is a different fact from a sample that was staged.
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-discarded");
     }
   }
 
@@ -2071,13 +2036,8 @@ export class NativeClaudeAcquisitionController {
     const sample = this.#pendingStatusLine;
     if (sample === undefined) return;
     if (sample.session_id !== this.#boundIdentity
-      || sample.relayStartedAtMs <= Math.max(this.#statusLineBoundaryAt, this.#lastStatusLineAt)) {
-      // #953 temporary diagnostic: the held callback was dropped, never handed on.
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-discarded");
-      this.#pendingStatusLine = undefined;
-      return;
-    }
-    if (this.#publishStatusLineTitle(sample)) this.#pendingStatusLine = undefined;
+      || sample.relayStartedAtMs <= Math.max(this.#statusLineBoundaryAt, this.#lastStatusLineAt)
+      || this.#publishStatusLineTitle(sample)) this.#pendingStatusLine = undefined;
   }
 
   #publishStatusLineTitle(observation: ClaudeStatusLineObservation): boolean {
@@ -2087,10 +2047,6 @@ export class NativeClaudeAcquisitionController {
     // Set before calling out: an older callback can never undo a newer name,
     // including when the newest sample omitted the name or a caption masks it.
     this.#lastStatusLineAt = observation.relayStartedAtMs;
-    // #953 temporary diagnostic: the verified provider callback carried no name.
-    if (observation.session_name === undefined) {
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-nameless");
-    }
     this.#reportStatusLineTitle(id, observation.session_name ?? null);
     return true;
   }
@@ -2111,13 +2067,9 @@ export class NativeClaudeAcquisitionController {
     // An older end may be delivered after a successor's callback. Keep that
     // sample only if it started after the stamped end; the successor still has
     // to prove its own visit. An unstamped end or unknown loss holds nothing.
-    const keep = stamp !== undefined && pending !== undefined
-      && pending.session_id !== endedSessionId && pending.relayStartedAtMs > this.#statusLineBoundaryAt;
-    // #953 temporary diagnostic: a held callback this boundary gave up on.
-    if (pending !== undefined && !keep) {
-      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-discarded");
-    }
-    this.#pendingStatusLine = keep ? pending : undefined;
+    this.#pendingStatusLine = stamp !== undefined && pending !== undefined
+      && pending.session_id !== endedSessionId && pending.relayStartedAtMs > this.#statusLineBoundaryAt
+      ? pending : undefined;
   }
 
   /**

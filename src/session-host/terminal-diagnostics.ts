@@ -56,84 +56,7 @@ export type TerminalDiagnosticLevel = "trace" | "debug" | "info" | "warn" | "err
  * `host-clipboard` is a host routing failure for a verified native copy
  * request (#466), never an xterm report.
  */
-export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery" | "claude-restore";
-
-/**
- * #953 temporary startup diagnostic. The `title` stage states, for the SAME
- * anonymous row and attempt as the row's startup stages, which title decision
- * this host actually made, from the two surfaces that decide it. Its codes are a
- * fixed closed set and nothing else ever crosses them:
- * - `remembered-present-unused` / `remembered-absent`: the remembered roster entry
- *   carries a display name that a native Claude restoration never feeds into the
- *   row's label, or it carries none. The name itself is never logged, and a present
- *   name is never stated as a supplied title;
- * - `status-line-armed` / `status-line-unarmed`: this launch did or did not arm the
- *   managed status-line title callback route, decided from the launch outcome and
- *   independently of any resume proof — an unarmed route refuses every frame before
- *   its source can say anything;
- * - `sample-held`: a verified callback was staged but not published to the owner
- *   because it could not yet be attributed to the current proved binding;
- * - `sample-discarded` / `sample-nameless` / `boundary-reset`: what this row's own
- *   provider title source did with a callback — could not use it, used one that
- *   carried no name, or requested a title reset at a new root boundary.
- *   These are the only way a source-side loss stays distinguishable from
- *   "nothing ever arrived";
- * - `accepted` / `rejected` / `title-withdrawn`: the owner's fence on what it was
- *   handed — a title taken, an observation refused, or a title it previously held
- *   actually removed. A callback that only repeats "still no title" states nothing at
- *   the owner, which is what lets an unchanged nameless redraw collapse to the one
- *   `sample-nameless` line;
- * - `frame-received` (once per run) / `frame-refused-capacity` / `frame-dropped-unprepared` /
- *   `frame-dropped-stale-run` / `frame-dropped-no-observer` / `sample-observer-closed`: the
- *   delivery boundary for this row's own AUTHENTICATED status-line frames — the broker
- *   forwarded one to the owner, refused one over its display budget, or the owner (run not
- *   yet marked prepared, or no longer current) or a closed source dropped one before any
- *   decision above. Silence means only that no frame was RECORDED at this instrumented
- *   boundary: a truncated, dropped, or unavailable log is inconclusive, transport-level
- *   refusals before decoding are outside this trace, and frames refused before
- *   authentication are never attributed to a row (see {@link claudeStatusLineRefusalTrace});
- * - `truncated`: this attempt's title decisions hit the per-attempt bound.
- * Consecutive repeats of one code are suppressed, so a provider restating its
- * current title on every redraw stays quiet while a later transition stays visible.
- * No title text, conversation id, path, provider payload, or error text is ever a
- * code.
- */
-export type ClaudeRestoreTrace = (stage: "launch" | "posix-config" | "posix-executable" | "posix-command" | "posix-inventory" | "windows-inventory" | "resume-proof" | "title", code: string) => void;
-
-export function emitClaudeRestoreTrace(trace: ClaudeRestoreTrace | undefined, ...event: Parameters<ClaudeRestoreTrace>): void {
-	try { trace?.(...event); } catch { /* diagnostics must not affect restore */ }
-}
-
-/**
- * #953 temporary host-aggregate diagnostic: a well-formed Claude status-line frame the
- * broker refused BEFORE authentication (`unknown-source`: no live registration for its
- * id; `auth-mismatch`: stale generation, wrong token, or another family). Its ids are
- * unverified, so it is never attributed to a row: a record carries one fixed code, and
- * `suppressedBefore` counts refusals of that reason since its previous record. At most
- * one record per reason per window and `maxRecords` per host, then one
- * `status-line-refused-truncated` record; no timer, no payload.
- */
-export function claudeStatusLineRefusalTrace(append: (record: TerminalDiagnosticRecord) => void,
-	now: () => number = Date.now, windowMs = 30_000, maxRecords = 16): (reason: "unknown-source" | "auth-mismatch") => void {
-	const last = new Map<string, { at: number; skipped: number }>();
-	let written = 0;
-	return (reason) => {
-		try {
-			const at = now();
-			const previous = last.get(reason);
-			if (written > maxRecords || (previous !== undefined && at - previous.at < windowMs)) {
-				if (previous !== undefined) previous.skipped += 1;
-				return;
-			}
-			const messageId = written === maxRecords ? "status-line-refused-truncated"
-				: reason === "auth-mismatch" ? "status-line-refused-auth-mismatch" : "status-line-refused-unknown-source";
-			written += 1;
-			last.set(reason, { at, skipped: 0 });
-			append({ time: new Date(at).toISOString(), level: "trace", category: "claude-restore", messageId,
-				suppressedBefore: previous?.skipped ?? 0, originatingStack: "not-captured" });
-		} catch { /* diagnostic-only */ }
-	};
-}
+export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery";
 
 /** Bounded parser state copied from an xterm parse-error report. */
 export interface TerminalParserStateSnapshot {
@@ -197,7 +120,6 @@ export interface TerminalDiagnosticRecord {
 	readonly originatingStack: "not-applicable-parser-state-report" | "not-captured" | "logged-error-stack";
 	/** #822 `callback-delivery` records only: the bounded report fields. */
 	readonly callback?: NativeCallbackDiagnosticFields;
-	readonly claudeRestore?: { readonly attempt: number; readonly stage: Parameters<ClaudeRestoreTrace>[0]; readonly elapsedMs: number };
 }
 
 /** #822: the bounded fields of one callback-delivery record. */

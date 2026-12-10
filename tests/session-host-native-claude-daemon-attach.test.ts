@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { realpathSync } from "node:fs";
+import { appendFileSync, chmodSync, realpathSync, renameSync, rmSync } from "node:fs";
 import {
-  appendFile, chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile,
+  appendFile, chmod, chown, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile,
 } from "node:fs/promises";
 import { release } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import {
   assessNativeClaudeExecutable,
   buildNativeClaudeAttachInvocation,
   classifyNativeClaudeAgentsInventory,
+  createOncePerResolutionAclProof,
   isClaudeDaemonAttachSupportedVersion,
   resolveNativeClaudeDaemonAttach,
   runBoundedNativeClaudeCommand,
@@ -28,6 +29,7 @@ import {
   type NativeClaudeDaemonAttachOutcome,
   type NativeClaudeDaemonAttachRequest,
   type NativeClaudeExecutableIdentity,
+  type NativeClaudeObjectState,
 } from "../src/session-host/native-claude-daemon-attach";
 import { preserveRequested, retainedFixtureBase } from "./helpers/scratch-fixture-base";
 
@@ -491,18 +493,34 @@ test("the read runs only against an initialized configuration and refuses one it
     env: { CLAUDE_CONFIG_DIR: rewritten },
     runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => appendFile(join(rewritten, ".claude.json"), " ")),
   })), mutated);
-  const backedUp = await freshConfig("cfg-backed-up");
-  let backup = 0;
+  // Directory metadata is no change, but ownership is: a group-only change hands a
+  // watched directory to other accounts under the very same mode bits.
+  const churned = await freshConfig("cfg-entry-churn");
+  const backups = join(churned, "backups");
+  await mkdir(backups);
+  const runs: RecordedRun[] = [];
+  const read = (change: () => Promise<void>) => resolveNativeClaudeDaemonAttach(request({
+    env: { CLAUDE_CONFIG_DIR: churned },
+    runner: syntheticRunner(completed(inventory(liveJob())), runs, undefined, change),
+  }));
+  const churnedAnswer = await read(() => churn([backups]));
+  assert.deepEqual([churnedAnswer.outcome, runs.length], ["exact-live-job", 2], "churn is neither refused nor repeated");
+  const before = Number((await lstat(backups)).gid);
+  const other = process.getgroups?.().find((id) => id !== before);
+  if (other !== undefined) {
+    const moved = await read(() => chown(backups, process.getuid!(), other));
+    assert.deepEqual([(await lstat(backups)).gid, runs.length, moved.outcome], [other, 5, "exact-live-job"], "only the group moved, and only the stable reread answered");
+  }
+  const profileAppeared = await freshConfig("home-profile-appeared");
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { CLAUDE_CONFIG_DIR: backedUp },
-    runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => mkdir(join(backedUp, `backup-${++backup}`)).then(() => undefined)),
+    env: { HOME: profileAppeared },
+    runner: syntheticRunner(completed("[]"), [], undefined, () => mkdir(join(profileAppeared, ".claude"))),
   })), mutated);
-  const homeBackups = await freshConfig("home-backups");
-  const homeConfig = join(homeBackups, ".claude");
-  await mkdir(homeConfig);
+  const fileBackups = await freshConfig("cfg-backups-is-a-file");
+  await writeFile(join(fileBackups, "backups"), "a\n");
   assert.deepEqual(await resolveNativeClaudeDaemonAttach(request({
-    env: { HOME: homeBackups },
-    runner: syntheticRunner(completed("[]"), [], undefined, () => mkdir(join(homeConfig, `backup-${++backup}`)).then(() => undefined)),
+    env: { CLAUDE_CONFIG_DIR: fileBackups },
+    runner: syntheticRunner(completed(inventory(liveJob())), [], undefined, () => appendFile(join(fileBackups, "backups"), "b\n")),
   })), mutated);
 });
 
@@ -578,6 +596,70 @@ test("#953 a same-profile config change before inventory needs no extra command"
   assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS]);
   assert.equal(runs[0]!.options.deadline, runs[1]!.options.deadline);
   assert.deepEqual(events, ["refreshed-before-inventory"]);
+});
+
+// #953: the one controlled reread is judged against the configuration observed
+// immediately before its own spawn. A same-profile write that lands while no read
+// is in flight becomes that read's baseline; a write during a read, a change to
+// any other watched object, or an unprovable profile discards the answer. Each
+// case pins its commands, deadline, and trace codes: the policy adds none.
+// layout: $HOME layout, else CLAUDE_CONFIG_DIR. during: inside inventory read. between: between commands.
+type RereadCase = {
+  readonly name: string; readonly layout?: "HOME"; readonly setup?: (dir: string) => Promise<unknown>;
+  readonly during?: (dir: string, read: number) => Promise<unknown>;
+  readonly between?: (dir: string, replacement: string) => void;
+  readonly outcome: "exact-live-job" | "config-mutated"; readonly inventories: number;
+  readonly events: readonly string[];
+};
+const MUTATED = ["changed-reread-within-attempt", "changed-before-inventory"] as const;
+const HOME_BAD = ["same-profile-unproved"] as const;
+const REREAD_CASES: readonly RereadCase[] = [
+  { name: "gap-write", between: (d) => { appendFileSync(join(d, ".claude.json"), "  "); },
+    outcome: "exact-live-job", inventories: 2, events: ["changed-reread-within-attempt", "refreshed-before-reread"] },
+  { name: "moved-during-reread", during: async (d, read) => {
+      if (read === 2) { await writeFile(join(d, "next"), "{ }\n"); renameSync(join(d, "next"), join(d, ".claude.json")); }
+    }, outcome: "config-mutated", inventories: 2, events: ["changed-reread-within-attempt", "changed-on-reread"] },
+  { name: "removed", between: (d) => { rmSync(join(d, ".claude.json")); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
+  { name: "profile-mode-changed", between: (d) => { chmodSync(d, 0o750); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
+  // Only the config file may be refreshed: another watched object cannot be.
+  { name: "backups-mode-changed", between: (d) => { chmodSync(join(d, "backups"), 0o750); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
+  { name: "profile-replaced", between: (d, r) => { renameSync(d, `${d}-original`); renameSync(r, d); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
+  // HOME's own authority is watched whatever stands in for the second profile
+  // directory: a real .claude, or a link to one, which disables the refresh.
+  { name: "home-mode", layout: "HOME", setup: (h) => mkdir(join(h, ".claude")), during: (h) => chmod(h, 0o750), outcome: "config-mutated", inventories: 1, events: HOME_BAD },
+  { name: "home-mode-linked-profile", layout: "HOME", during: (h) => chmod(h, 0o750), outcome: "config-mutated", inventories: 1, events: HOME_BAD,
+    setup: async (h) => symlink(await freshConfig("home-linked-profile-target", null), join(h, ".claude"), "dir") },
+];
+test("#953 the controlled reread latches a same-profile gap write and refuses every other change", async () => {
+  for (const c of REREAD_CASES) {
+    const dir = await freshConfig(`cfg-reread-${c.name}`);
+    await c.setup?.(dir);
+    await chmod(dir, 0o700); await mkdir(join(dir, "backups"), { mode: 0o700 }); await chmod(join(dir, "backups"), 0o700); // mkdir's mode is masked by the umask
+    const replacement = await freshConfig(`cfg-reread-replacement-${c.name}`);
+    const runs: RecordedRun[] = [];
+    const events: string[] = [];
+    const answer = await resolveNativeClaudeDaemonAttach(request({
+      env: c.layout === undefined ? { CLAUDE_CONFIG_DIR: dir } : { HOME: dir },
+      runner: async (file, args, options) => {
+        runs.push({ file, args, options });
+        if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
+        const read = runs.filter((r) => r.args[0] !== "--version").length;
+        if (c.layout === undefined && read === 1) await appendFile(join(dir, ".claude.json"), " ");
+        await c.during?.(dir, read);
+        return completed(inventory(liveJob()));
+      },
+    }), (stage, code) => {
+      if (stage !== "posix-config") return;
+      events.push(code);
+      if (code === "changed-reread-within-attempt") c.between?.(dir, replacement);
+    });
+    const seen = answer.outcome === "exact-live-job" ? answer.outcome : "reason" in answer ? answer.reason : answer.outcome;
+    assert.equal(seen, c.outcome, c.name);
+    assert.equal(buildNativeClaudeAttachInvocation(answer).status, c.outcome === "exact-live-job" ? "ready" : "refused", c.name);
+    assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, ...Array.from({ length: c.inventories }, () => CLAUDE_AGENTS_INVENTORY_ARGS)], c.name);
+    assert.equal(new Set(runs.map((r) => r.options.deadline)).size, 1, `${c.name}: one whole-resolution deadline`);
+    assert.deepEqual(events, c.events, c.name);
+  }
 });
 
 test("a configuration removed during the build check is rechecked before the inventory, which never runs", async () => {
@@ -954,6 +1036,7 @@ test("an attach invocation renders only from an issued, fresh exact live job of 
 // --- Real bounded runner: shell-free entry of a trusted private native image. ---
 
 const posixOnly = { skip: process.platform !== "linux" && process.platform !== "darwin" ? "the runner supports Linux and macOS only" : false };
+const darwinOnly = { skip: process.platform !== "darwin" ? "the macOS image classifier only admits this host's own Mach-O image" : false };
 const linuxOnly = { skip: process.platform !== "linux" ? "ELF fixtures and the execve entry child are Linux facts" : false };
 const HOST = {
   platform: process.platform,
@@ -1394,7 +1477,7 @@ test("the Linux entry child never retries an ENOEXEC image through a shell, even
   await chmod(file, 0o755);
   const stats = await lstat(file, { bigint: true });
   const state = {
-    dev: stats.dev, ino: stats.ino, mode: Number(stats.mode), uid: Number(stats.uid),
+    dev: stats.dev, ino: stats.ino, mode: Number(stats.mode), uid: Number(stats.uid), gid: Number(stats.gid),
     size: stats.size, mtimeNs: stats.mtimeNs, ctimeNs: stats.ctimeNs,
   };
   // Bypass the image check on purpose: only the execve entry stands between this file and /bin/sh.
@@ -1467,9 +1550,11 @@ test("an interrupted macOS assessment waits for its ACL listing and keeps cleanu
     const controller = new AbortController();
     let done = false;
     // Never spawns: the synthetic Mach-O stops at the ACL step, and an abort follows.
+    // The wrapper is in the path here too: a listing it already started still
+    // gets its own cleanup window, and an unconfirmed cleanup outranks the abort.
     const pending = runBoundedNativeClaudeCommand(machO, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
       identity, signal: controller.signal,
-    }), { host: darwin, acl }).then((result) => { done = true; return result; });
+    }), { host: darwin, acl: createOncePerResolutionAclProof(acl) }).then((result) => { done = true; return result; });
     await startedPromise;
     controller.abort();
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1677,6 +1762,22 @@ test("an ancestor permission or identity change during a real run is refused, ne
     await assert.rejects(readFile(marker), "the child never started");
   }
 
+  // The same holds for the group: identical type, mode, and owner, a different
+  // group, and the pre-spawn fence refuses the spawn.
+  {
+    const { bin, file, identity } = await privateChain("ancestor-group-hook");
+    const own = Number((await lstat(bin)).gid);
+    const other = process.getgroups?.().find((id) => id !== own);
+    if (other !== undefined) {
+      await agentsScript(cwd, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x'); process.stdout.write('[]');`);
+      assert.deepEqual(await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
+        identity, beforeSpawn: async () => { await chown(bin, process.getuid!(), other); return undefined; },
+      })), { kind: "executable-changed" });
+      assert.equal(Number((await lstat(bin)).gid), other, "only the group moved");
+      await assert.rejects(readFile(marker), "the child never started");
+    }
+  }
+
   // The image itself changed during the run (it cannot be rewritten while it
   // executes), beside churn, is still refused.
   {
@@ -1686,17 +1787,17 @@ test("an ancestor permission or identity change during a real run is refused, ne
   }
 });
 
-test("on macOS a moved ancestor stamp needs a fresh, fenced ACL proof before acceptance", posixOnly, async () => {
+test("on macOS the executable path is proved once per resolution, and a moved directory stamp proves nothing", posixOnly, async () => {
   const darwin = { ...HOST, platform: "darwin" as const, uvVersion: "1.52.1", osRelease: "23.6.0" };
-  const outer = await scratch("darwin-stamp");
+  const outer = await scratch("darwin-once");
   const bin = join(outer, "bin");
   await mkdir(bin, { mode: 0o700 });
   const machO = join(bin, "claude");
   await writeFile(machO, syntheticMachO(0x0100000c));
   await chmod(machO, 0o755);
   const identity = await identityOf(machO);
-
-  // Churn in the parent during the target's own listing (the last initial proof).
+  // Exactly one pass, in path order, ending at the target. Churn during it moves
+  // the parent's stamp and size and changes no authority.
   const listed: string[] = [];
   let churned = false;
   const stampBefore = await ctimeOf(bin);
@@ -1704,91 +1805,27 @@ test("on macOS a moved ancestor stamp needs a fresh, fenced ACL proof before acc
     host: darwin,
     acl: async (path) => {
       listed.push(path);
-      if (path === machO && !churned) { churned = true; await churn([bin]); }
+      if (path === machO && !churned) { churned = true; await churn([bin, outer]); }
       return "no-acl";
     },
   });
-  assert.equal(accepted.status, "accepted");
   const stampAfter = await ctimeOf(bin);
+  assert.equal(accepted.status, "accepted", "a moved directory stamp is not a path change");
   assert.notEqual(stampAfter, stampBefore, "the churn really moved the parent's stamp");
-  const initialProofEnd = listed.indexOf(machO) + 1;
-  const initialProof = listed.slice(0, initialProofEnd);
-  // Parallel suites can churn shared ancestors such as /tmp. That extends
-  // the re-proof upward but must still include our deliberately moved suffix.
-  assert.deepEqual(listed.slice(initialProofEnd).slice(-2), [bin, machO], "the moved ancestor and everything beneath it are re-proved, in path order");
-  if (accepted.status === "accepted") assert.equal(accepted.snapshot.ancestors.at(-1)?.ctimeNs, stampAfter, "the accepted chain carries the re-proved stamp");
-
-  // No churn: no re-proof. Check for incidental stamp changes before treating
-  // an extra proof as a fast-path regression.
-  const ancestors = initialProof.slice(0, -1);
-  const initialStamps = await Promise.all(ancestors.map(ctimeOf));
-  const once: string[] = [];
-  assert.equal((await assessNativeClaudeExecutable(machO, identity, {
-    host: darwin, acl: async (path) => { once.push(path); return "owner-only"; },
-  })).status, "accepted");
-  assert.deepEqual(once.slice(0, initialProof.length), initialProof);
-  if (once.length !== initialProof.length) {
-    const finalStamps = await Promise.all(ancestors.map(ctimeOf));
-    assert.notDeepEqual(finalStamps, initialStamps, "an extra proof needs an observed stamp change");
-  }
-
-  // The re-proof is held to the same verdicts: an ACL that appeared refuses, and
-  // an unconfirmed listing cleanup is kept.
+  assert.equal(listed.at(-1), machO, "the target is proved last");
+  assert.equal(new Set(listed).size, listed.length, "no object is listed twice in one assessment");
+  for (const path of ["/", outer, bin, machO]) assert.ok(listed.includes(path), `${path} is proved`);
+  if (accepted.status === "accepted") assert.equal(accepted.snapshot.ancestors.at(-1)?.ctimeNs, stampAfter, "the accepted chain carries the observed stamp");
+  // That one pass still decides: an ACL that grants replacement refuses, an
+  // unprovable listing refuses, an unconfirmed cleanup is preserved, and a real
+  // permission change during the proof refuses whatever the verdict says.
   for (const [verdict, expected] of [
     ["untrusted", "refused"], ["unprovable", "refused"], ["cleanup-unconfirmed", "cleanup-unconfirmed"],
   ] as const) {
-    let initial = true;
     assert.deepEqual(await assessNativeClaudeExecutable(machO, identity, {
-      host: darwin,
-      acl: async (path) => {
-        if (path === machO && initial) { initial = false; await churn([bin]); return "no-acl"; }
-        return initial ? "no-acl" : verdict;
-      },
+      host: darwin, acl: async () => verdict,
     }), { status: expected }, verdict);
   }
-
-  // A higher ancestor's stamp moving re-proves the whole suffix beneath it.
-  const suffix: string[] = [];
-  let outerChurned = false;
-  assert.equal((await assessNativeClaudeExecutable(machO, identity, {
-    host: darwin,
-    acl: async (path) => {
-      suffix.push(path);
-      if (path === machO && !outerChurned) { outerChurned = true; await churn([outer]); }
-      return "no-acl";
-    },
-  })).status, "accepted");
-  assert.deepEqual(suffix.slice(suffix.indexOf(machO) + 1).slice(-3), [outer, bin, machO]);
-
-  // A pathname proof gathered while an ancestor's stamp was unstable is stale:
-  // the repeated target proof decides, and an unexpected ACL there refuses.
-  let targetListings = 0;
-  assert.deepEqual(await assessNativeClaudeExecutable(machO, identity, {
-    host: darwin,
-    acl: async (path) => {
-      if (path !== machO) return "no-acl";
-      targetListings += 1;
-      if (targetListings === 1) { await churn([bin]); return "no-acl"; }
-      return "untrusted";
-    },
-  }), { status: "refused" });
-  assert.equal(targetListings, 2, "the target was proved again after its parent's stamp moved");
-
-  // A stamp that keeps moving across every proof is refused after bounded passes.
-  let binListings = 0;
-  const refusalCodes: string[] = [];
-  assert.deepEqual(await assessNativeClaudeExecutable(machO, identity, {
-    host: darwin,
-    trace: (_stage, code) => refusalCodes.push(code),
-    acl: async (path) => {
-      if (path === bin) { binListings += 1; await churn([bin]); }
-      return "no-acl";
-    },
-  }), { status: "refused" });
-  assert.equal(binListings, 3, "the initial proof plus two fenced re-proofs, then refusal");
-  assert.deepEqual(refusalCodes, ["recheck-ancestor-stamp-unstable"]);
-
-  // A real permission change during a proof is refused regardless of the ACL verdict.
   assert.deepEqual(await assessNativeClaudeExecutable(machO, identity, {
     host: darwin,
     acl: async (path) => {
@@ -1799,131 +1836,106 @@ test("on macOS a moved ancestor stamp needs a fresh, fenced ACL proof before acc
   await chmod(bin, 0o700);
 });
 
-test("on the macOS branch, churn before the spawn and during the run is re-proved, and an appeared ACL or abort is never evidence", posixOnly, async () => {
+test("on the macOS branch, a path the one proof cannot certify stops at the first object and never spawns", posixOnly, async () => {
   const darwin = { ...HOST, platform: "darwin" as const, uvVersion: "1.52.1", osRelease: "23.6.0" };
-  const cwd = await scratch("darwin-churn-run");
-  const marker = join(cwd, "ran");
-  const { outer, bin, file, identity } = await privateChain("darwin-churn-run-chain");
-  // The host's real chain observation stands in for the macOS image check, so the
-  // runner takes its Darwin branch; every ACL listing below is a re-proof.
-  const assess = (target: string, expected: NativeClaudeExecutableIdentity) => assessNativeClaudeExecutable(target, expected, { host: HOST });
-  const census = inventory(liveJob({ cwd }));
-  const churnAndCensus = `${churnSource([bin])}\nfs.writeFileSync(${JSON.stringify(marker)}, 'x'); process.stdout.write(${JSON.stringify(census)});`;
-
-  // Valid evidence survives: the moved stamp is re-proved before the spawn and after the run.
-  await agentsScript(cwd, churnAndCensus);
-  const reproofs: { beforeSpawn: string[]; afterRun: string[] } = { beforeSpawn: [], afterRun: [] };
-  const run = await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
-    identity, beforeSpawn: async () => { await churn([bin]); return undefined; },
-  }), { host: darwin, assess, acl: async (path) => {
-    const childRan = await readFile(marker).then(() => true, (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return false;
-    });
-    (childRan ? reproofs.afterRun : reproofs.beforeSpawn).push(path);
-    return "no-acl";
-  } });
-  assert.equal(run.kind, "completed", JSON.stringify(run));
-  if (run.kind === "completed") assert.equal(run.stdout, census);
-  // A parallel test may also move an ancestor's directory stamp (e.g. /tmp),
-  // extending a proof upward without changing this fixture's required suffix.
-  for (const [phase, paths] of Object.entries(reproofs)) {
-    assert.deepEqual(paths.slice(-2), [bin, file], `${phase} re-proves the moved ancestor and target in order`);
-  }
-  await rm(marker);
-
-  // An ACL that appeared while the hook was pending: refused before the spawn.
-  const refused: string[] = [];
-  const trace = (_stage: string, code: string): void => { refused.push(code); };
-  assert.deepEqual(await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
-    identity, beforeSpawn: async () => { await churn([bin]); return undefined; },
-  }), { host: darwin, assess, trace, acl: async () => "untrusted" }), { kind: "executable-changed" });
-  assert.deepEqual(refused.splice(0), ["recheck-acl-untrusted"]);
-  await assert.rejects(readFile(marker), "the child never started");
-
-  // An ACL that appeared during the run: the completed run is not evidence.
-  assert.deepEqual(await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, { identity }), {
-    host: darwin, assess, trace, acl: async () => "unprovable",
-  }), { kind: "executable-changed" });
-  assert.deepEqual(refused, ["recheck-acl-unprovable"]);
-  assert.equal(await readFile(marker, "utf8"), "x", "the run itself happened");
-  await rm(marker);
-
-  // An abort while a pre-spawn re-proof is listing waits for that listing and keeps its cleanup verdict.
-  for (const settled of ["cleanup-unconfirmed", "no-acl"] as const) {
-    let listings = 0;
-    let finish: (verdict: "cleanup-unconfirmed" | "no-acl") => void = () => undefined;
-    let started: () => void = () => undefined;
-    const startedPromise = new Promise<void>((resolve) => { started = resolve; });
-    const controller = new AbortController();
-    let done = false;
-    const pending = runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
-      identity, signal: controller.signal, beforeSpawn: async () => { await churn([outer]); return undefined; },
-    }), {
-      host: darwin, assess,
-      acl: () => { listings += 1; started(); return new Promise((resolve) => { finish = resolve; }); },
-    }).then((result) => { done = true; return result; });
-    await startedPromise;
-    controller.abort();
-    await pause(50);
-    assert.equal(done, false, "the runner waits for the re-proof listing already started");
-    finish(settled);
-    assert.deepEqual(await pending, { kind: settled === "cleanup-unconfirmed" ? "cleanup-unconfirmed" : "aborted" });
-    await pause(20);
-    assert.equal(listings, 1, "no listing starts after the interruption");
-    await assert.rejects(readFile(marker), "the child never started");
-  }
+  const cwd = await scratch("darwin-unproved-run");
+  const machO = join(cwd, "claude");
+  await writeFile(machO, syntheticMachO(0x0100000c));
+  await chmod(machO, 0o755);
+  const listed: string[] = [];
+  assert.deepEqual(await runBoundedNativeClaudeCommand(machO, CLAUDE_AGENTS_INVENTORY_ARGS,
+    runOptions(cwd, { identity: await identityOf(machO) }), {
+      host: darwin, acl: async (path) => { listed.push(path); return "untrusted"; } }), { kind: "executable-refused" });
+  assert.deepEqual(listed, ["/"], "the pass stops at the first object it cannot prove");
 });
 
-test("on the macOS branch, a post-run re-proof honours abort and never extends the cleanup bound", posixOnly, async () => {
-  const darwin = { ...HOST, platform: "darwin" as const, uvVersion: "1.52.1", osRelease: "23.6.0" };
-  const cwd = await scratch("darwin-post-run");
-  const { bin, file, identity } = await privateChain("darwin-post-run-chain");
-  const assess = (target: string, expected: NativeClaudeExecutableIdentity) => assessNativeClaudeExecutable(target, expected, { host: HOST });
-  // The run itself moves the parent's stamp, so the only listing is the post-run re-proof.
-  await agentsScript(cwd, `${churnSource([bin])}\nprocess.stdout.write(${JSON.stringify(inventory(liveJob({ cwd })))});`);
-
-  // An abort while the post-run listing is in flight: the runner waits for it,
-  // keeps an unconfirmed cleanup, and otherwise never returns the completed run.
-  for (const settled of ["cleanup-unconfirmed", "no-acl"] as const) {
-    let listings = 0;
-    let finish: (verdict: "cleanup-unconfirmed" | "no-acl") => void = () => undefined;
-    let started: () => void = () => undefined;
-    const startedPromise = new Promise<void>((resolve) => { started = resolve; });
-    const controller = new AbortController();
-    let done = false;
-    const pending = runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
-      identity, signal: controller.signal,
-    }), {
-      host: darwin, assess,
-      acl: () => { listings += 1; started(); return new Promise((resolve) => { finish = resolve; }); },
-    }).then((result) => { done = true; return result; });
-    await startedPromise;
-    controller.abort();
-    await pause(50);
-    assert.equal(done, false, "the runner waits for the post-run listing already started");
-    finish(settled);
-    assert.deepEqual(await pending, { kind: settled === "cleanup-unconfirmed" ? "cleanup-unconfirmed" : "aborted" });
-    await pause(20);
-    assert.equal(listings, 1, "no listing starts after the interruption");
-  }
-
-  // A listing still unsettled at the cleanup deadline is cleanup-unconfirmed at
-  // that deadline: its cutoff left room for its own reap inside the bound, and
-  // no second cleanup window is granted.
-  const timeoutMs = 1_500;
-  let cutoff = Number.NaN;
-  let release: (verdict: "no-acl") => void = () => undefined;
-  const calledAt = performance.now();
-  const late = await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, { identity, timeoutMs }), {
-    host: darwin, assess,
-    acl: (_path, at) => { cutoff = at; return new Promise((resolve) => { release = resolve; }); },
+test("one resolution's ACL proof is bound to the state the assessment observed", async () => {
+  const at = performance.now() + 1_000;
+  const paths = ["/", "/Users/dev", "/Users/dev/.local/bin/claude"];
+  const observed = (mode: number): NativeClaudeObjectState => ({
+    dev: 42n, ino: 7n, mode, uid: 501, gid: 20, size: 1024n, mtimeNs: 1n, ctimeNs: 1n,
   });
-  const elapsed = performance.now() - calledAt;
-  release("no-acl");
-  assert.deepEqual(late, { kind: "cleanup-unconfirmed" });
-  assert.ok(cutoff - calledAt >= timeoutMs && cutoff - calledAt < timeoutMs + 100,
-    `the post-run listing cutoff is the run deadline, a full reap window before the cleanup deadline (${cutoff - calledAt}ms)`);
-  assert.ok(elapsed >= timeoutMs + CLAUDE_AGENTS_INVENTORY_CLEANUP_MS - 5 && elapsed < timeoutMs + CLAUDE_AGENTS_INVENTORY_CLEANUP_MS + 250,
-    `settled at the cleanup deadline, not after a second window (${elapsed}ms)`);
+  const listed: string[] = [];
+  const resolution = createOncePerResolutionAclProof(async (path) => { listed.push(path); return "no-acl"; });
+  for (const path of paths) for (let pass = 0; pass < 3; pass += 1) {
+    assert.equal(await resolution(path, at, observed(0o40755)), "no-acl");
+  }
+  assert.deepEqual(listed, paths, "one listing per object per resolution");
+  // The pathname is untouched and only the observed authority differs.
+  assert.equal(await resolution(paths[1]!, at, observed(0o40700)), "unprovable", "another authority is not the proved object");
+  assert.equal(listed.length, paths.length, "the refused observation started no second listing");
+  // The proof is entered synchronously, so a cache miss cannot start a listing
+  // after the runner's interruption guard has been passed.
+  let entered = false;
+  const pending = createOncePerResolutionAclProof(async () => { entered = true; return "no-acl"; })(paths[0]!, at, observed(0o40755));
+  assert.equal(entered, true, "the listing starts before the wrapper yields");
+  assert.equal(await pending, "no-acl");
+  // Only an accepted verdict is remembered, so a transient failure is proved again.
+  const calls: string[] = [];
+  const answers = ["unprovable", "untrusted", "cleanup-unconfirmed", "no-acl"] as const;
+  const retry = createOncePerResolutionAclProof(async (path) => { calls.push(path); return answers[calls.length - 1] ?? "no-acl"; });
+  for (const expected of ["unprovable", "untrusted", "cleanup-unconfirmed", "no-acl", "no-acl"] as const) {
+    assert.equal(await retry(paths[1]!, at, observed(0o40755)), expected);
+  }
+  assert.equal(calls.length, 4, "the accepted answer is reused, every other answer is proved again");
+  // A new resolution is a new proof, never an invalidated resolution's answer.
+  const next = createOncePerResolutionAclProof(async (path) => { listed.push(path); return "owner-only"; });
+  assert.equal(await next(paths[0]!, at, observed(0o40755)), "owner-only");
+  assert.deepEqual(listed.slice(paths.length), [paths[0]], "the next resolution lists the path again");
+});
+
+test("on macOS the proof is bound to the objects it named: churn reuses one pass, an ancestor authority change between commands refuses before the spawn", darwinOnly, async () => {
+  const darwin = { ...HOST, platform: "darwin" as const, uvVersion: "1.52.1", osRelease: "23.6.0" };
+  const cwd = await scratch("darwin-bound-run");
+  const marker = join(cwd, "ran");
+  const { bin, file, identity } = await privateChain("darwin-bound-run-chain");
+  const census = inventory(liveJob({ cwd }));
+  await agentsScript(cwd, [
+    churnSource([bin]),
+    `fs.writeFileSync(${JSON.stringify(marker)}, 'x');`,
+    `process.stdout.write(${JSON.stringify(census)});`,
+  ].join("\n"));
+
+  // One real resolution: the build check, churn beside the chain between the two
+  // commands and again inside the inventory, through the real runner and its real
+  // assessment under a proof that counts what it actually lists. Churn moves only
+  // size and stamps, so the inventory reuses the build check's verdicts.
+  const listed: string[] = [];
+  const proofs: unknown[] = [];
+  const shared = createOncePerResolutionAclProof(async (path) => { listed.push(path); return "no-acl"; });
+  const runner: NativeClaudeCommandRunner = async (exe, args, options, deps) => {
+    proofs.push(deps?.acl);
+    const result = await runBoundedNativeClaudeCommand(exe, args, options, { host: darwin, acl: shared });
+    if (args.length !== 1 || result.kind !== "completed") return result;
+    await churn([bin]);
+    return { ...result, stdout: `${VERIFIED} (Claude Code)\n` };
+  };
+  const resolution = () => resolveNativeClaudeDaemonAttach({
+    file, identity, env: { PATH: "/usr/bin:/bin", CLAUDE_CONFIG_DIR: configDir }, cwd,
+    sessionId: SESSION, workspace: cwd, runner,
+  });
+  const outcome = await resolution();
+  assert.equal(outcome.outcome, "exact-live-job", JSON.stringify(outcome));
+  assert.equal(new Set(listed).size, listed.length, "one actual listing pass across the build check and the inventory");
+  for (const path of ["/", bin, file]) assert.ok(listed.includes(path), `${path} is proved`);
+  await rm(marker);
+
+  // Each command carries its resolution's own proof; the next proves again.
+  assert.equal(proofs.length, 2, "the build check and the inventory of one resolution");
+  assert.ok(proofs[0] !== undefined && proofs[0] === proofs[1], "both commands share one proof");
+  await resolution();
+  assert.notEqual(proofs[2], proofs[0], "the next resolution proves the path again");
+  assert.equal(proofs[2], proofs[3], "and shares it across its own two commands");
+  await rm(marker);
+
+  // The same proof facing another object between commands: the remembered verdict
+  // is voided, the command is refused before the spawn, nothing is listed again.
+  const mode = Number((await lstat(bin)).mode) & 0o777;
+  chmodSync(bin, 0o750);
+  const proved = listed.length;
+  assert.deepEqual(await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS,
+    runOptions(cwd, { identity }), { host: darwin, acl: shared }), { kind: "executable-refused" });
+  assert.equal(listed.length, proved, "the voided proof started no second listing");
+  await assert.rejects(readFile(marker), "nothing was ever spawned");
+  await chmod(bin, mode);
 });

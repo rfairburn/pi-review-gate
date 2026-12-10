@@ -58,7 +58,38 @@ export type TerminalDiagnosticLevel = "trace" | "debug" | "info" | "warn" | "err
  */
 export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery" | "claude-restore";
 
-export type ClaudeRestoreTrace = (stage: "launch" | "posix-config" | "posix-executable" | "posix-command" | "posix-inventory" | "windows-inventory" | "resume-proof", code: string) => void;
+/**
+ * #953 temporary startup diagnostic. The `title` stage states, for the SAME
+ * anonymous row and attempt as the row's startup stages, which title decision
+ * this host actually made, from the two surfaces that decide it. Its codes are a
+ * fixed closed set and nothing else ever crosses them:
+ * - `remembered-present-unused` / `remembered-absent`: the remembered roster entry
+ *   carries a display name that a native Claude restoration never feeds into the
+ *   row's label, or it carries none. The name itself is never logged, and a present
+ *   name is never stated as a supplied title;
+ * - `status-line-armed` / `status-line-unarmed`: this launch did or did not arm the
+ *   managed status-line title callback route, decided from the launch outcome and
+ *   independently of any resume proof — an unarmed route refuses every frame before
+ *   its source can say anything;
+ * - `sample-held`: a verified callback was staged but not published to the owner
+ *   because it could not yet be attributed to the current proved binding;
+ * - `sample-discarded` / `sample-nameless` / `boundary-reset`: what this row's own
+ *   provider title source did with a callback — could not use it, used one that
+ *   carried no name, or requested a title reset at a new root boundary.
+ *   These are the only way a source-side loss stays distinguishable from
+ *   "nothing ever arrived";
+ * - `accepted` / `rejected` / `title-withdrawn`: the owner's fence on what it was
+ *   handed — a title taken, an observation refused, or a title it previously held
+ *   actually removed. A callback that only repeats "still no title" states nothing at
+ *   the owner, which is what lets an unchanged nameless redraw collapse to the one
+ *   `sample-nameless` line;
+ * - `truncated`: this attempt's title decisions hit the per-attempt bound.
+ * Consecutive repeats of one code are suppressed, so a provider restating its
+ * current title on every redraw stays quiet while a later transition stays visible.
+ * No title text, conversation id, path, provider payload, or error text is ever a
+ * code.
+ */
+export type ClaudeRestoreTrace = (stage: "launch" | "posix-config" | "posix-executable" | "posix-command" | "posix-inventory" | "windows-inventory" | "resume-proof" | "title", code: string) => void;
 
 export function emitClaudeRestoreTrace(trace: ClaudeRestoreTrace | undefined, ...event: Parameters<ClaudeRestoreTrace>): void {
 	try { trace?.(...event); } catch { /* diagnostics must not affect restore */ }

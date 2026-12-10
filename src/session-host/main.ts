@@ -4572,7 +4572,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
       let waiting: { readonly notice: Promise<void>; readonly settle: () => void } | undefined;
       if (createOptions.backend === "claude" && createOptions.nativeResumeConversationId !== undefined) {
         claudeRestoreTraceRows.set(slotId, { row: claudeRestoreTraceRows.size + 1, attempt: 0 });
-        createOptions.claudeRestoreTrace = startClaudeRestoreTrace(slotId);
+        createOptions.claudeRestoreTrace = startClaudeRestoreTrace(slotId, decision.entry.name !== undefined);
         let settle: () => void = () => undefined;
         const notice = new Promise<void>((fulfill) => { settle = fulfill; });
         waiting = { notice, settle };
@@ -6977,7 +6977,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     let created: Promise<string>;
     try {
       created = owner.create({ workspace, backend: "claude", nativeCliTarget: target, nativeResumeConversationId: conversationId,
-        ...(autoDeadline === undefined ? {} : { claudeRestoreTrace: startClaudeRestoreTrace(slot.slotId) }),
+        ...(autoDeadline === undefined ? {}
+          : { claudeRestoreTrace: startClaudeRestoreTrace(slot.slotId, slot.name !== undefined) }),
         ...(slot.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: slot.claudeAttachLaunchId }) });
     } catch {
       fail("Claude could not reopen the saved conversation; the slot was kept");
@@ -7009,21 +7010,45 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
   }
 
   // Correlate attempts for each startup row without writing roster ids or conversation ids.
-  function startClaudeRestoreTrace(slotId: string): ClaudeRestoreTrace | undefined {
+  // #953 temporary diagnostic: the roster may carry a name, but a native Claude restore
+  // never feeds that field into the row's label — the live row uses the manager's label,
+  // and neither restore call passes a name. So a present name is stated as present and
+  // UNUSED, never as a supplied title, and the name itself is never logged.
+  function startClaudeRestoreTrace(slotId: string, hasRosterName: boolean): ClaudeRestoreTrace | undefined {
     const row = claudeRestoreTraceRows.get(slotId);
     if (row === undefined || diagnosticsLog === undefined) return undefined;
     const attempt = ++row.attempt;
     const started = performance.now();
+    // One line per TITLE DECISION, suppressing only a decision that restates the one
+    // just made (a provider re-states its current title on every status-line redraw).
+    // A later transition stays visible, including reacquisition after a withdrawal.
+    // Past a small bound one fixed truncation code closes the attempt's title lines,
+    // so a chattering provider cannot fill the log. No other stage is deduplicated —
+    // those codes are deliberately retained per pass.
+    const maxTitleDecisions = 16;
+    let lastTitleDecision: string | undefined;
+    let titleDecisions = 0;
     const trace: ClaudeRestoreTrace = (stage, code) => {
       try {
+        let decision = code;
+        if (stage === "title") {
+          if (code === lastTitleDecision) return;
+          if (titleDecisions >= maxTitleDecisions) {
+            if (lastTitleDecision === "truncated") return;
+            decision = "truncated";
+          }
+          lastTitleDecision = decision;
+          titleDecisions += 1;
+        }
         diagnosticsLog?.appendDiagnostic(`claude-startup-${row.row}`, {
-          time: new Date().toISOString(), level: "trace", category: "claude-restore", messageId: code,
+          time: new Date().toISOString(), level: "trace", category: "claude-restore", messageId: decision,
           suppressedBefore: 0, originatingStack: "not-captured",
           claudeRestore: { attempt, stage, elapsedMs: Math.round(performance.now() - started) },
         });
       } catch { /* diagnostic-only */ }
     };
     trace("launch", "started");
+    trace("title", hasRosterName ? "remembered-present-unused" : "remembered-absent");
     return trace;
   }
 

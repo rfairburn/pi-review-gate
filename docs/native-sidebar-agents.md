@@ -430,11 +430,21 @@ host owns, asked to resume exactly one conversation:
   the existing exact-slot Retry path automatically while the startup recovery
   window remains, without holding up the rest of the sidebar. A live or already
   proved session is not replayed. If it cannot recover, manual **Retry** remains.
-  If the first POSIX inventory read observes a one-time change to an initialized
-  Claude config, it discards that answer and verifies a fresh one within the
-  same initial attempt and deadline, without waiting for the background Retry.
-  A config change before inventory uses the fresh observation if the profile
-  directory is still the same, without running an extra command.
+  Each startup read is judged against what the host observed immediately before
+  that read's own spawn, so ordinary churn no longer refuses a saved row: Claude's
+  one-time config normalization during the first POSIX inventory is answered by one
+  controlled reread inside the same attempt and deadline, a same-profile write
+  landing between those commands becomes that read's baseline, and a file written
+  beside the executable's path or inside its config directory is not a change —
+  only a watched directory's identity, type, both owners, and permissions are
+  compared, never its size or timestamps. On macOS the extended ACLs of the
+  executable's path are proved once per attempt, each accepted verdict bound to the
+  exact object that assessment observed. Accepted residual: an ACL-only change that
+  leaves all compared metadata unchanged may wait for the next attempt, and the
+  controlled reread refreshes the config file alone. The executable's full
+  fingerprint is still checked, the listing is pathname-based rather than an atomic
+  binding through exec, and anything else that moves — image, chain, a profile's
+  authority, another watched object, or the config during a read — discards it.
 - **Claude Resume and Retry.** **Resume** on a stopped Claude card and
   **Retry** on an unavailable Claude card reopen only that card's saved
   conversation in its original slot; another failure keeps the slot. A genuinely

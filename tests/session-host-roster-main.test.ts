@@ -3282,7 +3282,9 @@ async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Pro
     nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
   const codex: RosterEntry = { slotId: "codex-slot", workspace: realpathSync(workspace), backend: "codex",
     nativeTargetId: "codex", nativeConversationId: CODEX_UUID };
-  const second: RosterEntry = { ...entry, slotId: "second-slot", nativeConversationId: CODEX_UUID };
+  // The traced case carries one remembered display name, so the trace has to tell a row
+  // whose remembered name a Claude restore ignores apart from a row that has none.
+  const second: RosterEntry = { ...entry, slotId: "second-slot", nativeConversationId: CODEX_UUID, name: "Remembered caption" };
   writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: firstAttempt.trace ? [entry, second] : codexGate === undefined ? [entry] : [entry, codex],
     ...(firstAttempt.active === true ? { activeSlotId: entry.slotId } : {}) });
   const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting(),
@@ -3310,17 +3312,39 @@ async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Pro
 test("Claude startup trace retains separate anonymous rows and correlates retries after shutdown", async (t) => {
   const host = await claudeAutoRetryHost(t, "claude-restore-trace", undefined, { refused: true, trace: true });
   try {
-    host.manager.createOptions[0]!.claudeRestoreTrace?.("posix-inventory", "config-mutated");
+    const firstAttempt = host.manager.createOptions[0]!.claudeRestoreTrace!;
+    firstAttempt("posix-inventory", "config-mutated");
+    // A restated decision stays quiet, while a LATER transition stays visible. Eight
+    // identical nameless redraws — the production shape, where the owner states nothing
+    // for an unchanged "still no title" callback — collapse to ONE line, so the title
+    // accepted after them is still recorded, and the row that ends `accepted →
+    // title-withdrawn → accepted` stays distinguishable from one that ends on the
+    // withdrawal. Past the per-attempt bound exactly one fixed truncation code closes
+    // this attempt's title lines.
+    for (const code of ["sample-discarded", ...Array<string>(8).fill("sample-nameless"),
+      "accepted", "accepted", "sample-nameless", "title-withdrawn", "accepted",
+      ...Array.from({ length: 14 }, (_, index) => index % 2 === 0 ? "rejected" : "accepted")]) {
+      firstAttempt("title", code);
+    }
     await host.step(5_000);
   } finally {
     await host.close(() => {
       const raw = readFileSync(TerminalDiagnosticsLog.pathFor(host.agentDir), "utf8");
       const events = raw.trim().split("\n").map((line) => JSON.parse(line)).filter((row) => row.category === "claude-restore");
       assert.deepEqual(events.map((row) => [row.instance, row.claudeRestore.attempt, row.messageId]), [
-        ["claude-startup-1", 1, "started"], ["claude-startup-2", 1, "started"],
-        ["claude-startup-1", 1, "config-mutated"], ["claude-startup-1", 2, "started"],
+        ["claude-startup-1", 1, "started"], ["claude-startup-1", 1, "remembered-absent"],
+        ["claude-startup-2", 1, "started"], ["claude-startup-2", 1, "remembered-present-unused"],
+        ["claude-startup-1", 1, "config-mutated"],
+        ["claude-startup-1", 1, "sample-discarded"], ["claude-startup-1", 1, "sample-nameless"],
+        ["claude-startup-1", 1, "accepted"], ["claude-startup-1", 1, "sample-nameless"],
+        ["claude-startup-1", 1, "title-withdrawn"], ["claude-startup-1", 1, "accepted"],
+        ...Array.from({ length: 9 }, (_, index) => ["claude-startup-1", 1, index % 2 === 0 ? "rejected" : "accepted"]),
+        ["claude-startup-1", 1, "truncated"],
+        ["claude-startup-1", 2, "started"], ["claude-startup-1", 2, "remembered-absent"],
       ]);
-      for (const value of [CLAUDE_UUID, CODEX_UUID, "auto-slot", "second-slot", host.agentDir]) assert.ok(!raw.includes(value));
+      for (const value of [CLAUDE_UUID, CODEX_UUID, "auto-slot", "second-slot", host.agentDir, "Remembered caption"]) {
+        assert.ok(!raw.includes(value), "the trace carries no slot, conversation, path, or remembered title");
+      }
     });
   }
 });

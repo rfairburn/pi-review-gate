@@ -423,3 +423,61 @@ test("ephemerality: an automatic title never reaches the restart identity or any
     assert.doesNotMatch(JSON.stringify(harness.manager.list()), /nativeTitle|conversationTitle|autoTitle/);
   });
 });
+
+/**
+ * #953 temporary startup diagnostic: the owner's own title facts on one traced row.
+ * This pins what the real manager states during `create` itself — that the launch
+ * armed no managed title route — and then the real decisions of its title fence:
+ * refused before the run's capture exists, accepted for the proved conversation,
+ * refused for a foreign one, and a withdrawal stated ONLY where a title the row
+ * actually held is removed, so an unchanged "still no title" callback states
+ * nothing. And a code is a code: never a title, a conversation id, or a path. The
+ * row's own label behavior asserted here is the unchanged production behavior.
+ */
+test("the startup title trace states each decision with a fixed code and never the title", async () => {
+  await withHarness("title-trace", async (harness) => {
+    const events: [string, string][] = [];
+    const allEvents: [string, string][] = [];
+    const titleCodes = new Set<string>();
+    const id = await harness.manager.create({
+      workspace: harness.workspace,
+      backend: "claude",
+      claudeRestoreTrace: (stage, code) => {
+        events.push([stage, code]);
+        allEvents.push([stage, code]);
+        if (stage === "title") titleCodes.add(code);
+      },
+    } as CreateInstanceOptions);
+    const observer = lastObserver(harness);
+    assert.equal(harness.manager.hasProvedNativeConversation?.(id), false,
+      "nothing is proved yet, so every code below came from create itself");
+    assert.deepEqual(events, [["title", "rejected"], ["title", "status-line-unarmed"]],
+      "create states the refused pre-capture observation and that this launch armed no title route");
+    events.length = 0;
+
+    assert.equal(adopt(observer), true);
+    assert.equal(labelOf(harness, id), TITLE);
+    assert.deepEqual(events, [["resume-proof", "proved"], ["title", "accepted"]],
+      "the proved conversation's title is stated as taken, right on the same row's proof");
+    events.length = 0;
+
+    assert.equal(observer.title(UUID_C, "Someone else's conversation"), false);
+    assert.equal(observer.title(UUID_B, null), true);
+    assert.equal(labelOf(harness, id), "Claude", "the withdrawal returns the provider label");
+    assert.deepEqual(events, [["title", "rejected"], ["title", "title-withdrawn"]],
+      "a foreign conversation's title is refused, and only the removal of a HELD title is stated");
+    // An unchanged "still no title" callback after the withdrawal states nothing at all:
+    // the row already has no title, so there is no decision to record.
+    events.length = 0;
+    assert.equal(observer.title(UUID_B, null), false, "nothing is held to withdraw");
+    assert.deepEqual(events, [], "a callback that changes no title states no owner decision");
+
+    assert.deepEqual([...titleCodes].sort(),
+      ["accepted", "rejected", "status-line-unarmed", "title-withdrawn"],
+      "the title stage emits only its fixed codes");
+    const logged = JSON.stringify(allEvents);
+    for (const secret of [TITLE, UUID_B, UUID_C, harness.workspace, harness.root]) {
+      assert.ok(!logged.includes(secret), "no title text, conversation id, or path is ever a code");
+    }
+  });
+});

@@ -1837,6 +1837,15 @@ export interface NativeStatusObserverContext {
 	 */
 	readonly emitConversationTitle?: (conversationId: string, title: string | null) => boolean;
 	/**
+	 * #953 temporary startup diagnostic only: this row's own anonymous restore trace,
+	 * forwarded to the ONE source that can state a title-lane decision the owner's
+	 * fence cannot see — a provider callback this lane could not use, a callback that
+	 * carried no name, or a boundary that reset a title it had already reported.
+	 * It carries no observation, identity, title, path, or provider value, and it is
+	 * absent for every other source and every row without a traced restore attempt.
+	 */
+	readonly claudeRestoreTrace?: ClaudeRestoreTrace;
+	/**
 	 * #736 owner-private root TOOL-ACTIVITY channel of an owned Codex run: one rooted
 	 * tool item of the exact bound root thread was seen starting, with the relay's
 	 * closed tool category. The manager forwards it only to this exact run's own
@@ -6678,6 +6687,9 @@ export class InstanceManager {
 					this.#emitNativeConversationIdentity(record, run, conversationId),
 				emitConversationTitle: (conversationId, title) =>
 					this.#emitNativeConversationTitle(record, run, conversationId, title),
+				...(record.claudeRestoreTrace === undefined
+					? {}
+					: { claudeRestoreTrace: record.claudeRestoreTrace }),
 				emitRootToolActivity: (threadId, category) =>
 					this.#noteNativeReviewCodexToolActivity(record, run, threadId, category),
 				emitRootToolRequest: (conversationId, toolUseId, toolName) =>
@@ -7164,6 +7176,9 @@ export class InstanceManager {
 	#withdrawNativeConversationTitle(record: ManagedInstance): boolean {
 		if (record.nativeConversationTitle === undefined) return false;
 		delete record.nativeConversationTitle;
+		// #953 temporary diagnostic: stated only where a title this row held is really
+		// removed — an unchanged "still no title" callback states nothing here.
+		emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "title-withdrawn");
 		const provider = sessionBackendDisplayLabel(record.backend ?? "pi");
 		if (record.label === provider) return false;
 		record.label = provider;
@@ -7193,23 +7208,29 @@ export class InstanceManager {
 		conversationId: string,
 		title: string | null,
 	): boolean {
+		// #953 temporary diagnostic: one fixed code per decision on this row's title
+		// observation. Only the decision is stated — never the title, an id, or a path.
+		const refused = (): false => {
+			emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "rejected");
+			return false;
+		};
 		if (run.retired || !run.activated || record.nativeStatusRun !== run
 			|| this.#records.get(record.id) !== record) {
-			return false;
+			return refused();
 		}
 		const pty = run.capturePty;
 		if (run.capture === undefined || pty === undefined
 			|| record.nativeCliIncarnation !== run.captureIncarnation
 			|| record.nativeStatusObserverGeneration !== run.captureGeneration
 			|| !this.#nativeCliInputAdmissible(record, pty)) {
-			return false;
+			return refused();
 		}
 		// Attribution first: a title is only ever about the conversation this row has
 		// positively proved and still holds live.
 		if (!isNativeConversationId(conversationId)
 			|| record.nativeConversationId !== conversationId
 			|| record.nativeConversationLive !== true) {
-			return false;
+			return refused();
 		}
 		if (title === null) {
 			if (record.nativeConversationTitle === undefined) return false;
@@ -7218,9 +7239,13 @@ export class InstanceManager {
 			return true;
 		}
 		const label = projectNativeProviderTitleLabel(title);
-		if (label === undefined) return false;
-		if (record.nativeConversationTitle === title) return true;
+		if (label === undefined) return refused();
+		if (record.nativeConversationTitle === title) {
+			emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "accepted");
+			return true;
+		}
 		record.nativeConversationTitle = title;
+		emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "accepted");
 		if (record.label !== label) {
 			record.label = label;
 			this.#safeChanged(record.id);
@@ -12983,6 +13008,17 @@ export class InstanceManager {
 				}
 			}
 			this.#applyClaudeInboxOutcome(statusRun, outcome.descriptor);
+			// #953 temporary diagnostic: whether THIS launch armed the managed title
+			// callback route at all, on the same attempt as the row's startup stages and
+			// independently of any resume proof. Without it, a launch that arms no route
+			// (so every frame is refused before any observer sees it) traces exactly like
+			// an armed route whose provider stays silent.
+			if (options.backend === "claude" && record.claudeRestoreTrace !== undefined) {
+				const titleArmed = statusRun?.claudeStatusLinePrepared === true && !statusRun.retired
+					&& statusRun.observer?.acceptClaudeStatusLine !== undefined;
+				emitClaudeRestoreTrace(record.claudeRestoreTrace, "title",
+					titleArmed ? "status-line-armed" : "status-line-unarmed");
+			}
 			this.#applyCodexCallbackOutcome(statusRun, outcome.descriptor);
 
 			// 2b. The OWNED Codex backend (issue #277 owning-manager slice). Only a provider

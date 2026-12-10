@@ -541,11 +541,13 @@ test("Claude restore trace waits for the real attachment proof", async () => {
     const id = await h.manager.create({ workspace: h.workspace, backend: "claude", nativeResumeConversationId: UUID_B,
       claudeAttachLaunchId: launchId, claudeRestoreTrace: (_stage, code) => events.push(code) });
     assert.equal(h.manager.hasProvedNativeConversation(id), false);
-    assert.deepEqual(events, [], "the synthetic resume alone is not proof");
+    // Create itself already stated that this launch armed no managed title route; the
+    // synthetic resume still proves nothing.
+    assert.deepEqual(events, ["status-line-unarmed"], "the synthetic resume alone is not proof");
     sourceFor(h, id).connection = {};
     await until(() => h.manager.hasProvedNativeConversation(id), "live attachment witness");
     h.spawned[0]!.emitExit(0);
-    assert.deepEqual(events, ["proved"]);
+    assert.deepEqual(events, ["status-line-unarmed", "proved"]);
   }, { claudeContinuity: true, extra: { claudeAttachSlot: () => "trace-test-slot",
     nativeStatusObserverFactory: (ctx) => {
       const observer = new SpyObserver(ctx);
@@ -571,8 +573,11 @@ test("Claude restore trace captures PTY failures and exit before proof", async (
     });
     await restore();
     h.spawned.at(-1)!.emitExit(42);
-    assert.deepEqual(events, [["resume-proof", "exited-before-proof"], ["launch", "pty-spawn-failed"],
-      ["launch", "pty-wiring-failed"], ["resume-proof", "exited-before-proof"]]);
+    // Each attempt states its own unarmed title route at create, then its own outcome.
+    assert.deepEqual(events, [["title", "status-line-unarmed"], ["resume-proof", "exited-before-proof"],
+      ["title", "status-line-unarmed"], ["launch", "pty-spawn-failed"],
+      ["title", "status-line-unarmed"], ["launch", "pty-wiring-failed"],
+      ["resume-proof", "exited-before-proof"]]);
   });
 });
 

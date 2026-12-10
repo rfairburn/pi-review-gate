@@ -587,6 +587,145 @@ test("managed Claude uses only the statusLine name for the proved restored visit
   }
 });
 
+/**
+ * #953 temporary diagnostic. A restored row's title is decided at TWO surfaces: this
+ * run's own provider title source, and the owner's title fence. The fence alone
+ * cannot tell "nothing usable ever arrived" from "the provider said this conversation
+ * has no name" from "this host cleared the name it had already reported" — and those
+ * are exactly the three ways a restored row stays titled `Claude`. This drives the
+ * REAL relay, the REAL Claude source behind the REAL production observer factory, and
+ * the REAL manager fence for one restored row, and pins the fixed code each decision
+ * leaves on that row's own anonymous attempt, with none of the titles, ids, or paths
+ * that produced them. (The remembered-name branch of the same attempt is pinned by
+ * the Main-level startup-trace test, which is where that decision is made.)
+ * It also pins that `create` itself states whether this launch armed the managed
+ * title route at all — a fact the launch outcome settles, independent of any resume
+ * proof, and the only way an unarmed route that refuses every frame stays distinct
+ * from an armed route whose provider simply never speaks.
+ * It also pins that a verified sample which cannot be attributed to the proved binding
+ * states that it was HELD: such a row keeps the provider label until a later lifecycle
+ * hook, and without that code a startup that received an unusable sample traces
+ * exactly like one that received nothing.
+ */
+test("the Claude title source states its own decisions on the row's restore trace", async () => {
+  const harness = await makeHarness(true);
+  const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const codes: string[] = [];
+  try {
+    const id = await harness.manager.create({
+      workspace: harness.workspace,
+      backend: "claude",
+      nativeResumeConversationId: a,
+      claudeRestoreTrace: (stage, code) => { if (stage === "title") codes.push(code); },
+    });
+    assert.deepEqual(codes, ["status-line-armed"],
+      "create itself states that this launch armed the managed title route, before any proof or callback");
+    const bootstrap = bootstrapOf(harness);
+    const ordered = { ...bootstrap, claudeStatusLineOrdering: true as const };
+    const transcript = transcriptFile(harness, "trace-a.jsonl");
+    const env = { [NATIVE_HOOK_BOOTSTRAP_ENV]: encodeNativeHookBootstrapEnv(bootstrap) };
+    const statusLine = (sessionId: string, name?: string) => runNativeHookRelay({
+      claudeStatusLine: true, env,
+      stdin: Readable.from([JSON.stringify({
+        session_id: sessionId, session_name: name, transcript_path: transcript, prompt: SECRET_PROMPT,
+      })]),
+    });
+    // A callback whose provider-side start was earlier is stamped earlier, whatever
+    // order it lands in — which is what makes "this lane could not use it" a fact.
+    const holdRelay = () => {
+      const stdin = new PassThrough();
+      const outcome = runNativeHookRelay({ claudeStatusLine: true, env, stdin });
+      return { finish: (record: object) => { stdin.end(JSON.stringify(record)); return outcome; } };
+    };
+    // The broker ACKs a status-line delivery before its owner-side consumer runs, so
+    // every delivery here is followed by a real hop before the trace is read.
+    const settle = async (): Promise<void> => {
+      for (let hop = 0; hop < 3; hop += 1) await delay(1);
+    };
+
+    assert.equal((await harness.relay(bootstrap,
+      claudeHook(transcript, a, "SessionStart", { source: "resume", cwd: harness.workspace }))).status, "accepted");
+    assert.equal(harness.view(id).label, "Claude", "proof alone carries no title");
+    await settle();
+    assert.deepEqual(codes, ["status-line-armed"], "proof adds no title decision to the armed-route fact");
+
+    // A verified callback for a DIFFERENT conversation can arrive after this row was
+    // proved. It cannot be attributed to this binding, so it is staged — and staging is
+    // the decision the trace has to state, because until a later lifecycle hook runs
+    // this row shows the provider label exactly as it would if nothing had arrived.
+    const other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const olderOther = holdRelay();
+    await settle();
+    assert.equal((await statusLine(other, "Title for a different conversation")).status, "accepted");
+    await settle();
+    assert.deepEqual(codes, ["status-line-armed", "sample-held"],
+      "the unusable sample states that it was held, and no later lifecycle hook has run yet");
+    assert.ok(!codes.includes("accepted"), "a held sample is never stated as a title this host took");
+    assert.equal(harness.view(id).label, "Claude", "the held sample changes nothing the row shows");
+    // A sample older than the one already held loses to it, and that loss is its own
+    // stated fact rather than silence.
+    assert.equal((await olderOther.finish({ session_id: other, session_name: "Older name for that other conversation" })).status,
+      "accepted");
+    await settle();
+    assert.deepEqual(codes, ["status-line-armed", "sample-held", "sample-discarded"],
+      "the older sample was dropped in favor of the held one, and the held one is unchanged");
+    assert.equal(harness.view(id).label, "Claude");
+
+    // The proved conversation's own callback, carrying no name. The source says the
+    // callback was used and nameless; the owner states nothing, because it held no
+    // title to remove — so eight such redraws in a row stay ONE line of trace.
+    assert.equal((await statusLine(a)).status, "accepted");
+    await settle();
+    assert.deepEqual(codes, ["status-line-armed", "sample-held", "sample-discarded", "sample-nameless"],
+      "a verified nameless redraw did not withdraw an existing title");
+    assert.equal(harness.view(id).label, "Claude");
+
+    // A named callback for the same proved visit is taken, and a callback that had
+    // already started when it arrived is then refused as stale — with its own code,
+    // because "a sample arrived and was not used" is a different fact from "nothing
+    // arrived".
+    const earlier = holdRelay();
+    await settle();
+    assert.equal((await statusLine(a, "Restored provider title")).status, "accepted");
+    await settle();
+    assert.equal(harness.view(id).label, "Restored provider title");
+    assert.deepEqual(codes.slice(-1), ["accepted"], "the title this host took is stated");
+    assert.equal((await earlier.finish({ session_id: a, session_name: "Name from an earlier callback" })).status,
+      "accepted");
+    await settle();
+    assert.deepEqual(codes.slice(-2), ["accepted", "sample-discarded"],
+      "a callback older than the one already used is refused outright, and it changed nothing");
+    assert.equal(harness.view(id).label, "Restored provider title");
+
+    // A later root boundary clears the name THIS HOST had already reported, and only
+    // because a title WAS held does the owner state its own removal.
+    assert.equal((await harness.relay(ordered,
+      claudeHook(transcript, a, "SessionStart", { source: "resume", cwd: harness.workspace }))).status, "accepted");
+    await settle();
+    assert.deepEqual(codes.slice(-3), ["boundary-reset", "title-withdrawn", "sample-discarded"],
+      "a host-side boundary reset is never blamed on the provider, and a held sample that cannot survive it states its own loss");
+    assert.equal(harness.view(id).label, "Claude");
+
+    // The same proved visit naming itself again is taken again: the transition back
+    // from a withdrawal to a title stays visible.
+    await settle();
+    assert.equal((await statusLine(a, "Title taken again")).status, "accepted");
+    await settle();
+    assert.deepEqual(codes.slice(-3), ["title-withdrawn", "sample-discarded", "accepted"],
+      "a title reacquired after a withdrawal stays visible");
+    assert.equal(harness.view(id).label, "Title taken again");
+
+    const logged = JSON.stringify(codes);
+    for (const secret of ["Restored provider title", "Title taken again", "Name from an earlier callback",
+      "Title for a different conversation", "Older name for that other conversation",
+      a, other, transcript, harness.workspace, harness.root, SECRET_PROMPT]) {
+      assert.ok(!logged.includes(secret), "the trace carries no title text, conversation id, or path");
+    }
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("managed Claude can stage a title before the first exact startup proof", async () => {
   const harness = await makeHarness(true);
   try {

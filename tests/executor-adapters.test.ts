@@ -1757,7 +1757,7 @@ test("Codex app-server forwards command, file-change, and MCP tool observations"
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
     const observations: Array<{ stage: string; toolName: string; toolInput?: Record<string, unknown>; observationId?: string }> = [];
-    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command, model: "gpt-test" });
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const result = await adapter.run({
       cwd: root,
       prompt: "write the external file",
@@ -1797,7 +1797,7 @@ test("Codex terminal interrupt requires native confirmation and actual child clo
     await chmod(command, 0o755);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
-    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command, model: "gpt-test" });
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const run = adapter.run({
       cwd: root,
       prompt: "work",
@@ -1839,7 +1839,7 @@ test("Codex executor interrupts the active turn and starts a steered turn on the
     await chmod(command, 0o755);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
-    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command, model: "gpt-test" });
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const run = adapter.run({
       cwd: root,
       prompt: "work",
@@ -1892,7 +1892,7 @@ test("Codex executor surfaces a failed steered replacement turn in the task resu
     await chmod(command, 0o755);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
-    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command, model: "gpt-test" });
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const run = adapter.run({
       cwd: root,
       prompt: "work",
@@ -1937,7 +1937,7 @@ test("Codex executor acknowledges interrupt steering before the replacement comp
     await chmod(command, 0o755);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
-    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command, model: "gpt-test" });
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const run = adapter.run({
       cwd: root,
       prompt: "work",
@@ -2009,7 +2009,7 @@ test("Codex executor reports a rejected replacement turn start as a failed steer
     await chmod(command, 0o755);
     let resolveControl!: (control: ExecutorLiveControl) => void;
     const controlReady = new Promise<ExecutorLiveControl>((resolvePromise) => { resolveControl = resolvePromise; });
-    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command, model: "gpt-test" });
+    const adapter = new CodexExecutorAdapter({ id: "codex", adapter: "codex-cli", command: process.execPath, args: [command], model: "gpt-test" });
     const run = adapter.run({
       cwd: root,
       prompt: "work",

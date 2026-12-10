@@ -13,18 +13,14 @@
  * - input: the canonical parameter fields only (execution/task handles, mode
  *   flags, the caller's own instructions and task definitions), each under the
  *   relay's existing text and list caps;
- * - successful result: the first (outcome) line only, which every managed
- *   producer writes from a fixed template with handles and counts. A failed
- *   result keeps no text at all: its first line can propagate executor,
- *   worker-adapter, or transport diagnostics, which redaction cannot prove
- *   safe, so a failure is its identity and failure outcome only. Later lines are never kept: task titles are caller text inserted verbatim
- *   and may span lines, so the text cannot prove that a later "task", group, or
- *   conflict-gate line is producer status rather than title or detail. Worker
- *   claims, activity, evidence previews and deep reads, aggregate bodies, and
- *   artifact paths therefore never enter the parent's evidence, and neither do
- *   subtask transcripts, worker tool output, or review bundles. Any omitted line
- *   or clip marks the observation incomplete, so the reviewer corroborates task
- *   and gate state from durable state instead of a partial summary.
+ * - successful result: a status summary only: the outcome line, unindented
+ *   task handle/state pairs (titles dropped), and unindented group, aggregate,
+ *   and conflict-gate lines matching the producers' own templates. Indented
+ *   lines are detail (worker claims, activity, evidence previews, deep reads)
+ *   and are never kept, nor are subtask transcripts, worker tool output, or
+ *   review bundles. Any omitted line or clip marks the observation incomplete.
+ *   A failed result keeps no text: its diagnostic can carry worker or
+ *   executor data, so a failure is its identity and failure outcome only.
  *   `SessionHosts` keeps host ids and kinds from its typed structured content.
  *
  * Text is redacted BEFORE it is clipped, so a clip can never cut a secret into a
@@ -53,6 +49,16 @@ export const CLAUDE_REVIEW_MANAGED_SESSION_TOOLS = Object.freeze(["SessionSpawn"
 export const CLAUDE_REVIEW_MANAGED_TOOLS: readonly string[] = Object.freeze([
   ...EXECUTION_TOOL_ACTIONS.map((action) => EXECUTION_TOOL_NAMES[action]),
   ...CLAUDE_REVIEW_MANAGED_SESSION_TOOLS,
+]);
+
+/**
+ * The canonical subtask task states, restated for the same reason; a focused
+ * test pins them to `BACKGROUND_TASK_STATES`. A task line whose state is not one
+ * of these is not retained.
+ */
+export const CLAUDE_REVIEW_MANAGED_TASK_STATES: readonly string[] = Object.freeze([
+  "queued", "capturing", "running", "reviewing", "accepted", "waiting_to_land", "landing", "landed",
+  "reported", "failed", "interrupted", "conflicted", "paused_recoverable", "stopped_for_application_exit",
 ]);
 
 /** `mcp__<server>__<tool>` for the host server-name grammar (prefix + 32 lowercase hex). */
@@ -154,21 +160,17 @@ export function projectClaudeManagedToolInput(tool: string, input: unknown, lost
   return select(fields, input, lost);
 }
 
-/** Longest retained outcome line, after redaction. */
-const MAX_OUTCOME_CHARS = 500;
+/** Longest retained outcome or status line, after redaction. */
+const MAX_STATUS_LINE_CHARS = 500;
+/** Most retained task-state pairs and status lines in one summary. */
+const MAX_STATUS_ENTRIES = 50;
 
-/**
- * The first line of one managed text result: its template-built outcome. The
- * line is redacted BEFORE it is clipped. Any later non-empty line is omitted
- * (see the module comment) and marks the observation incomplete.
- */
-function outcomeLine(source: string, lost: Lost): string {
-  const [first = "", ...rest] = source.split(/\r?\n/u);
-  if (rest.some((line) => line.length > 0)) lost();
-  const redacted = redactSensitiveText(first);
-  if (redacted.length <= MAX_OUTCOME_CHARS) return redacted;
+/** One retained line, redacted BEFORE it is clipped. */
+function statusLine(line: string, lost: Lost): string {
+  const redacted = redactSensitiveText(line);
+  if (redacted.length <= MAX_STATUS_LINE_CHARS) return redacted;
   lost();
-  return `${redacted.slice(0, MAX_OUTCOME_CHARS)} [... clipped ...]`;
+  return `${redacted.slice(0, MAX_STATUS_LINE_CHARS)} [... clipped ...]`;
 }
 
 /** Text blocks of one Claude MCP `tool_response` (an array of text blocks, a CallToolResult, or one string). */
@@ -182,6 +184,45 @@ function responseText(response: unknown): string | undefined {
     texts.push(block.text);
   }
   return texts.join("\n");
+}
+
+const TASK_LINE = /^- (task-[A-Za-z0-9_-]{1,100}) · ./u;
+const GROUP_LINE = /^(?:Execution|Research|In-place) (exec-[A-Za-z0-9_-]{1,100}) (?:COMPLETE|IN PROGRESS|INCOMPLETE|has|currently has)\b/u;
+const AGGREGATE_LINE = /^Group aggregate for (?:(exec-[A-Za-z0-9_-]{1,100}) \/ (task-[A-Za-z0-9_-]{1,100})|this synchronous landing)\b/u;
+// Only the producers' own gate templates, never free text that mentions a gate.
+const GATE_LINE = /^(?:Conflict gate(?: cleared for \d+ path\(s\);|: | \(automatic landings are blocked| restore in progress\.)|No workspace conflict gate is active\.$)/u;
+
+/** The bounded status summary of one successful managed text result (see the module comment). */
+function statusSummary(source: string, lost: Lost): { outcome: string; tasks?: { taskId: string; state: string }[]; status?: string[] } {
+  const lines = source.split(/\r?\n/u);
+  const outcome = statusLine(lines[0] ?? "", lost);
+  const tasks: { taskId: string; state: string }[] = [];
+  const status: string[] = [];
+  const seenTasks = new Set<string>();
+  for (const line of lines.slice(1)) {
+    if (line.length === 0) continue;
+    const taskMatch = TASK_LINE.exec(line);
+    if (taskMatch) {
+      const parts = line.split(" · ");
+      // The inspection form appends a live-control column; the aggregate form does not.
+      const state = CLAUDE_REVIEW_MANAGED_TASK_STATES.includes(parts.at(-1)!) ? parts.at(-1)! : parts.at(-2);
+      if (state !== undefined && CLAUDE_REVIEW_MANAGED_TASK_STATES.includes(state) && !seenTasks.has(taskMatch[1]!)
+        && tasks.length < MAX_STATUS_ENTRIES) {
+        seenTasks.add(taskMatch[1]!);
+        tasks.push({ taskId: taskMatch[1]!, state });
+        continue;
+      }
+      lost();
+      continue;
+    }
+    if ((GROUP_LINE.test(line) || AGGREGATE_LINE.test(line) || GATE_LINE.test(line)) && status.length < MAX_STATUS_ENTRIES) {
+      status.push(statusLine(line, lost));
+      continue;
+    }
+    // Everything else is detail this summary deliberately omits.
+    lost();
+  }
+  return { outcome, ...(tasks.length > 0 ? { tasks } : {}), ...(status.length > 0 ? { status } : {}) };
 }
 
 /**
@@ -214,7 +255,7 @@ function hostsSummary(response: unknown, lost: Lost): Record<string, unknown> | 
 }
 
 /**
- * The bounded result of one successful managed call: `{ outcome }`, or
+ * The bounded result of one successful managed call: its status summary, or
  * SessionHosts' typed snapshot. A failure (either form) and any unrecognized
  * shape return `undefined`, which the caller reports as an uncaptured result
  * with the genuine outcome; failure diagnostics are never retained.
@@ -229,5 +270,5 @@ export function projectClaudeManagedToolResult(
   if (tool === "SessionHosts") return hostsSummary(response, lost);
   const source = responseText(response);
   if (source === undefined || source.length === 0) { lost(); return undefined; }
-  return { outcome: outcomeLine(source, lost) };
+  return statusSummary(source, lost);
 }

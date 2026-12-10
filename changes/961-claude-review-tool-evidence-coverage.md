@@ -22,11 +22,11 @@
     existing 200-event limit, including names kept from an earlier exchange.
   - Review Gate's own managed MCP tools (`Subtasks*`, `SessionSpawn`,
     `SessionHosts`) get exact schema projections: canonical input fields
-    under the existing caps, and from successful results only the redacted
-    first (template) outcome line (a failure, including an MCP result flagged
-    as an error, keeps identity and failure outcome only, never diagnostics), since later lines can carry verbatim multiline
-    task titles (`SessionHosts`: host ids and kinds from its structured
-    result, no saved labels). The host keeps
+    under the existing caps, and from successful results only a redacted
+    status summary: outcome, task states, and group and conflict-gate status
+    (`SessionHosts`: host ids and kinds from its structured result, no saved
+    labels). A failure, including an MCP result flagged as an error, keeps
+    identity and failure outcome only, never diagnostics. The host keeps
     that payload only for its own exact MCP server name, and a managed call
     is always partial evidence, so Tools-only review eligibility is
     unchanged.

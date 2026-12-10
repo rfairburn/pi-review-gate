@@ -2837,12 +2837,13 @@ test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, a
     assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary|No matching structured tool observations/);
     assert.match(byId("toolu_before")[1]?.detail ?? "", /UU notes\.txt/);
 
-    // This host's managed tool: its exact input and template outcome line only.
+    // This host's managed tool: its exact input and a bounded status summary, no worker detail.
     const [cleanCall, cleanResult] = byId("toolu_mark_clean");
     assert.equal(cleanCall?.phase, "tool_call");
     assert.equal(cleanCall?.detail, "{}");
     assert.match(cleanResult?.detail ?? "", /"outcome": "Conflict gate cleared for 1 path/);
-    assert.doesNotMatch(cleanResult?.detail ?? "", /Execution exec-aa11|task-bb22/, "later lines are never trusted as status");
+    assert.match(cleanResult?.detail ?? "", /Execution exec-aa11 COMPLETE: 1\/1 tasks landed\./);
+    assert.match(cleanResult?.detail ?? "", /"taskId": "task-bb22"[\s\S]*"state": "landed"/);
     assert.match(byId("toolu_inspect")[0]?.detail ?? "", /"executionId": "exec-aa11"[\s\S]*"find": "landed"/);
 
     // A server that only matches the grammar, a third-party server, and an

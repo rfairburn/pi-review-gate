@@ -4650,6 +4650,7 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         const notice = new Promise<void>((fulfill) => { settle = fulfill; });
         waiting = { notice, settle };
         createOptions.claudeRestoreWait = {
+          onConfigBackoff: settle, // Yield without claiming Claude still has the conversation open.
           onWaiting: () => {
             const live = roster.getLocal(slotId);
             if (live === undefined || shutdownRequested || manager !== activeManager) {
@@ -4709,9 +4710,8 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
         await settled;
         continue;
       }
-      // Advance the rest of the restoration as soon as this row is positively
-      // waiting — later rows (Codex and Pi alike) and every sidebar control never
-      // wait for a Claude recheck — while the handler above keeps observing it.
+      // Advance the rest of the roster while this row waits on an interactive
+      // session or backs off after a config change. Keep observing its outcome.
       await Promise.race([settled, waiting.notice]);
     }
     if (shutdownRequested || manager !== activeManager) return;

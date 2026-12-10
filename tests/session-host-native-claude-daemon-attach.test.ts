@@ -677,6 +677,44 @@ test("#953 the controlled reread latches a same-profile gap write and refuses ev
   }
 });
 
+test("#953 startup config backoff is bounded, discard-only, and cancellable", async () => {
+  for (const scenario of ["stable-third", "continuous", "abort", "deadline", "authority", "unsettled"] as const) {
+    const dir = await freshConfig(`cfg-startup-${scenario}`);
+    const cfg = join(dir, ".claude.json");
+    const controller = new AbortController();
+    const runs: RecordedRun[] = [];
+    const times: number[] = [];
+    let notices = 0;
+    const answer = await resolveNativeClaudeDaemonAttach(request({
+      env: { CLAUDE_CONFIG_DIR: dir }, signal: controller.signal, timeoutMs: scenario === "deadline" ? 400 : 10_000,
+      onConfigBackoff: () => {
+        notices++;
+        if (scenario === "abort") setTimeout(() => controller.abort(), 20);
+      },
+      runner: async (file, args, options) => {
+        runs.push({ file, args, options });
+        if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
+        const read = times.push(performance.now());
+        if (read === 2 && scenario === "unsettled") return { kind: "cleanup-unconfirmed" };
+        if (read === 2 && scenario === "authority") await chmod(dir, 0o750);
+        if (read === 3 && scenario === "stable-third") return completed(inventory(liveJob()));
+        await appendFile(cfg, " ");
+        return completed("[]"); // even recognizable absence from a dirty read is not evidence
+      },
+    }));
+    const reason = { "stable-third": undefined, continuous: "config-mutated", abort: "aborted", deadline: "inventory-timeout",
+      authority: "config-mutated", unsettled: "inventory-cleanup-unconfirmed" }[scenario];
+    assert.equal(answer.outcome === "exact-live-job" ? undefined : "reason" in answer ? answer.reason : answer.outcome, reason, scenario);
+    assert.equal(times.length, scenario === "stable-third" ? 3 : scenario === "continuous" ? 5 : 2, scenario);
+    assert.equal(notices, ["stable-third", "continuous", "abort"].includes(scenario) ? 1 : 0, scenario);
+    assert.equal(new Set(runs.map(({ options }) => options.deadline)).size, 1, scenario);
+    assert.deepEqual(runs.map(({ args }) => args), [CLAUDE_VERSION_ARGS, ...times.map(() => CLAUDE_AGENTS_INVENTORY_ARGS)], scenario);
+    for (const [i, delay] of [500, 1_000, 2_000].entries()) {
+      if (times.length > i + 2) assert.ok(times[i + 2]! - times[i + 1]! >= delay - 5, `${scenario}: ${delay} ms backoff`);
+    }
+  }
+});
+
 test("a configuration removed during the build check is rechecked before the inventory, which never runs", async () => {
   const dir = await freshConfig("cfg-removed-during-version");
   const runs: string[] = [];

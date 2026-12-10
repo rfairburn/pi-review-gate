@@ -1065,7 +1065,7 @@ export interface CreateInstanceOptions {
 	 * admission; the launch it may eventually hand back is admitted exactly as
 	 * every other launch is.
 	 */
-	claudeRestoreWait?: { readonly onWaiting: () => void };
+	claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void };
 	claudeRestoreTrace?: ClaudeRestoreTrace;
 	/**
 	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
@@ -1163,7 +1163,7 @@ export interface NativeCliLaunchRequest {
 	 * one-shot waiting notice plus this row's own cancellation signal. Absence is
 	 * every other launch, exactly as before.
 	 */
-	readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
+	readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly signal: AbortSignal };
 	readonly claudeRestoreTrace?: ClaudeRestoreTrace;
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
@@ -2545,7 +2545,7 @@ interface ManagedInstance {
 	 * shutdown aborts this controller, which stops any further probe and guarantees
 	 * a canceled or expired row can never produce a spawn, whatever the race.
 	 */
-	nativeRestoreWait?: { readonly onWaiting: () => void; readonly controller: AbortController };
+	nativeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly controller: AbortController };
 	claudeRestoreTrace?: ClaudeRestoreTrace;
 	/** Spawn admission closes while an idle preflight or confirmed Stop is unresolved. */
 	stopAdmissionClosed: boolean;
@@ -5233,7 +5233,8 @@ export class InstanceManager {
 		if (claudeRestoreWait !== undefined) {
 			if (backend !== "claude" || nativeResumeConversationId === undefined
 				|| claudeRestoreWait === null || typeof claudeRestoreWait !== "object"
-				|| typeof claudeRestoreWait.onWaiting !== "function") {
+				|| typeof claudeRestoreWait.onWaiting !== "function"
+				|| (claudeRestoreWait.onConfigBackoff !== undefined && typeof claudeRestoreWait.onConfigBackoff !== "function")) {
 				throw new Error("session-host: the Claude restore wait is only valid for one exact saved Claude conversation resume");
 			}
 		}
@@ -5288,7 +5289,8 @@ export class InstanceManager {
 			// controller is created with the row so no later step can miss it.
 			...(claudeRestoreWait === undefined
 				? {}
-				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting, controller: new AbortController() } }),
+				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting,
+					onConfigBackoff: claudeRestoreWait.onConfigBackoff, controller: new AbortController() } }),
 			claudeRestoreTrace: options.claudeRestoreTrace,
 			savedReservation: savedSession !== undefined
 				? { sessionId: savedSession.sessionId, file: savedSession.file }
@@ -12939,9 +12941,10 @@ export class InstanceManager {
 				...(attachSlot === undefined ? {} : { claudeAttachRouting: { stateRoot: sessionHostStateDir(record.agentDir),
 					slotId: attachSlot, ...(record.claudeAttachLaunchId === undefined ? {} : { launchId: record.claudeAttachLaunchId }) } }),
 				// #953: the wait opt-in travels with the request it belongs to, and
-				// carries only the owner's notice plus THIS row's cancellation signal.
+				// carries the owner's notices plus THIS row's cancellation signal.
 				...(record.nativeRestoreWait === undefined ? {} : { claudeRestoreWait: {
 					onWaiting: record.nativeRestoreWait.onWaiting,
+					onConfigBackoff: record.nativeRestoreWait.onConfigBackoff,
 					signal: record.nativeRestoreWait.controller.signal,
 				} }),
 				...(record.claudeRestoreTrace === undefined ? {} : { claudeRestoreTrace: record.claudeRestoreTrace }),

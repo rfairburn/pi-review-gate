@@ -178,7 +178,7 @@ interface FakeCreateOptions {
    * one exact remembered Claude conversation carries. Captured so a test can
    * prove which creates opted in (and that no other create ever does).
    */
-  claudeRestoreWait?: { readonly onWaiting: () => void };
+  claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void };
   claudeRestoreTrace?: import("../src/session-host/terminal-diagnostics").ClaudeRestoreTrace;
   /** Captures a supplied label so tests can detect an unexpected legacy caption. */
   label?: string;
@@ -241,6 +241,7 @@ class FakeManager {
    * answer also sees no notice.
    */
   interactiveRestoreCalls?: Set<number>;
+  configBackoffCalls?: Set<number>;
   /** #953: how many waiting notices this fake actually delivered. */
   restoreWaitNotices = 0;
   /** The next Claude create settles as the launcher's typed expired-wait refusal. */
@@ -345,6 +346,7 @@ class FakeManager {
         }
       });
     }
+    if (this.configBackoffCalls?.has(call)) queueMicrotask(() => options.claudeRestoreWait?.onConfigBackoff?.());
     const pending = this.finishCreate(id, sessionId, call);
     this.pendingCreates.add(pending);
     void pending.then(() => this.pendingCreates.delete(pending), () => this.pendingCreates.delete(pending));
@@ -3651,6 +3653,38 @@ test("#953 two waiting Claude restores hold up neither the later Codex restore n
       "the remembered order survives a waited-on restore");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#953 config backoff yields the roster without an interactive-wait or error card", async () => {
+  const root = makeRoot("restore-config-backoff");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  [agentDir, workspace].forEach((dir) => mkdirSync(dir));
+  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [
+    { slotId: "config-slot", workspace: realpathSync(workspace), backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID },
+    { slotId: "later-slot", workspace: realpathSync(workspace), backend: "codex", nativeTargetId: "codex", nativeConversationId: CODEX_UUID },
+  ] });
+  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+  let release = (): void => undefined;
+  try {
+    await nextTurn();
+    const manager = harness.manager;
+    assert.ok(manager);
+    manager.gateCreateCall = 1;
+    manager.createGate = new Promise<void>((resolve) => { release = resolve; });
+    manager.configBackoffCalls = new Set([1]);
+    harness.observer.settle(0);
+    for (let i = 0; i < 20 && manager.createOptions.length < 2; i++) await nextTurn();
+    assert.equal(manager.createOptions.length, 2, "Codex starts while the Claude config check is pending");
+    const card = harness.sidebar?.items.find((item) => item.id === "row-1");
+    assert.equal(card?.lifecycle, "starting");
+    assert.equal(card.restoreWaiting, undefined);
+    assert.equal(card.unavailable, undefined);
+    assert.equal(card.retryNativeRestore, undefined);
+  } finally {
+    release();
+    try { assert.equal(await quit(harness), 0); } finally { rmSync(root, { recursive: true, force: true }); }
   }
 });
 

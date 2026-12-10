@@ -6,6 +6,10 @@
   all compared metadata unchanged may wait for the next attempt, and the controlled
   reread refreshes the config file alone.
 
+  Repeated writes to the same POSIX profile's config file can use up to five
+  inventory reads in one startup attempt, with at most 3.5 seconds of backoff
+  inside the existing deadline. Only a stable read authorizes a restore.
+
   A restored Claude row also shows the last title verified for that exact saved
   conversation once the restored run proves it, until a fresh verified title
   replaces it. The title is kept privately in the local roster for that slot only;

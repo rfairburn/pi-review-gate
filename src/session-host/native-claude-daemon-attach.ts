@@ -58,8 +58,9 @@
  *   nothing. The read therefore runs only when the selected `.claude.json`
  *   exists, and any change to it or to its configuration directory across the
  *   read discards its answer. A completed read that left an observable
- *   initialized config in the same profile may be repeated once inside the
- *   original deadline, and that repeat is judged against the fresh observation
+ *   initialized config in the same profile may be repeated inside the original
+ *   deadline: once immediately, plus bounded startup-only backoff for file writes.
+ *   Each repeat is judged against the fresh observation
  *   taken immediately before its own spawn, with the profile's authority
  *   (identity, type, both owners, and mode) unchanged.
  * - The build must be a well-formed STABLE version at or above the verified
@@ -1126,6 +1127,8 @@ export interface NativeClaudeDaemonAttachRequest {
   /** The exact absolute, normalized workspace the session must be listed under. */
   readonly workspace: string;
   readonly signal?: AbortSignal;
+  /** Initial automatic restore only: release the roster loop when extra config backoff begins. */
+  readonly onConfigBackoff?: () => void;
   /** Whole-resolution bound: positive integer, at most {@linkcode CLAUDE_AGENTS_INVENTORY_MAX_TIMEOUT_MS}. */
   readonly timeoutMs?: number;
   /** Test seam only. */
@@ -1146,6 +1149,7 @@ interface AdmittedAttachRequest {
   readonly workspace: string;
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
+  readonly onConfigBackoff: (() => void) | undefined;
   readonly testRunner: NativeClaudeCommandRunner | undefined;
   readonly clock: (() => number) | undefined;
   readonly configObserver: NativeClaudeDaemonAttachRequest["configObserver"];
@@ -1155,7 +1159,7 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
   try {
     if (request === null || typeof request !== "object") return undefined;
     const {
-      file, identity, env, cwd, sessionId, workspace, signal, timeoutMs, runner, clock, configObserver,
+      file, identity, env, cwd, sessionId, workspace, signal, onConfigBackoff, timeoutMs, runner, clock, configObserver,
     } = request as Record<keyof NativeClaudeDaemonAttachRequest, unknown>;
     const identityCopy = snapshotIdentity(identity);
     const envCopy = snapshotEnv(env);
@@ -1167,6 +1171,7 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
       || typeof bound !== "number" || !Number.isSafeInteger(bound) || bound <= 0
       || bound > CLAUDE_AGENTS_INVENTORY_MAX_TIMEOUT_MS
       || (signal !== undefined && !(signal instanceof AbortSignal))
+      || (onConfigBackoff !== undefined && (signal === undefined || typeof onConfigBackoff !== "function"))
       || (runner !== undefined && typeof runner !== "function")
       || (clock !== undefined && typeof clock !== "function")
       || (configObserver !== undefined && typeof configObserver !== "function")) {
@@ -1181,6 +1186,7 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
       workspace,
       timeoutMs: bound,
       signal,
+      onConfigBackoff: onConfigBackoff as (() => void) | undefined,
       testRunner: runner as NativeClaudeCommandRunner | undefined,
       clock: clock as (() => number) | undefined,
       configObserver: configObserver as NativeClaudeDaemonAttachRequest["configObserver"],
@@ -1335,7 +1341,7 @@ function componentState(stats: BigIntStats): ConfigComponentState {
  * compared object differs, `uncompared` that a side carried no object facts.
  */
 function configDeltaCode(
-  pass: 1 | 2,
+  pass: number,
   checkpoint: "pre" | "post",
   before: ConfigComponents | undefined,
   after: ConfigComponents | undefined,
@@ -1551,7 +1557,7 @@ export async function resolveNativeClaudeDaemonAttach(
   // below rereads the caller's object, so later mutation changes no authority.
   const admitted = snapshotAttachRequest(request);
   if (admitted === undefined) return unavailable("invalid-request");
-  const { file, identity, cwd, sessionId, workspace, timeoutMs, env, signal, testRunner } = admitted;
+  const { file, identity, cwd, sessionId, workspace, timeoutMs, env, signal, onConfigBackoff, testRunner } = admitted;
   const clock = admitted.clock ?? (() => performance.now());
   const watch = configWatchFor(env);
   if (watch === undefined) return unavailable("invalid-request");
@@ -1583,9 +1589,9 @@ export async function resolveNativeClaudeDaemonAttach(
   // It never feeds `configBefore` or any decision.
   let deltaBase = initial.components;
   if (configBefore === undefined) return unavailable("config-uninitialized");
-  let rereadingInventory = false;
-  // The pre-spawn configuration check, for the initial inventory and for the one
-  // controlled reread. A fingerprint that moved while no read was in flight is
+  let attempt = 0;
+  // The pre-spawn configuration check for every inventory command.
+  // A fingerprint that moved while no read was in flight is
   // latched as the baseline the upcoming answer is judged against — same profile
   // authority and an initialized config file only. On the controlled reread the
   // rest of the watched objects must be unchanged too: only the config file may
@@ -1596,11 +1602,11 @@ export async function resolveNativeClaudeDaemonAttach(
     const previousBase = deltaBase;
     if (observed.value !== undefined) deltaBase = observed.components;
     if (observed.value?.fingerprint === configBefore?.fingerprint) return undefined;
-    const delta = configDeltaCode(rereadingInventory ? 2 : 1, "pre", previousBase, observed.components);
+    const delta = configDeltaCode(attempt + 1, "pre", previousBase, observed.components);
     if (configBefore?.profile !== undefined && observed.value?.profile === configBefore.profile
-      && (!rereadingInventory || observed.value.watchFingerprint === configBefore.watchFingerprint)) {
+      && (attempt === 0 || observed.value.watchFingerprint === configBefore.watchFingerprint)) {
       configBefore = observed.value;
-      emitClaudeRestoreTrace(trace, "posix-config", rereadingInventory ? "refreshed-before-reread" : "refreshed-before-inventory");
+      emitClaudeRestoreTrace(trace, "posix-config", attempt === 0 ? "refreshed-before-inventory" : "refreshed-before-reread");
       emitClaudeRestoreTrace(trace, "posix-config", delta);
       return undefined;
     }
@@ -1630,6 +1636,7 @@ export async function resolveNativeClaudeDaemonAttach(
       const refusal = await beforeSpawn();
       if (refusal !== undefined) return runFailure({ kind: refusal });
     }
+    if (isAborted(signal)) return "aborted";
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) return "inventory-timeout";
     let result: unknown;
@@ -1664,7 +1671,8 @@ export async function resolveNativeClaudeDaemonAttach(
     return unavailable("unverified-build");
   }
 
-  for (let attempt = 0; ; attempt++) {
+  const backoffMs = [500, 1_000, 2_000];
+  for (; ; attempt++) {
     const run = await runOnce(CLAUDE_AGENTS_INVENTORY_ARGS, versionRun.image);
     emitClaudeRestoreTrace(trace, "posix-command", typeof run === "string" ? run : "inventory-completed");
     if (typeof run === "string") return unavailable(run);
@@ -1673,19 +1681,37 @@ export async function resolveNativeClaudeDaemonAttach(
     const after = await readConfig();
     if (typeof after === "string") return unavailable(runFailure({ kind: after }));
     if (after.value?.fingerprint !== configBefore.fingerprint) {
-      const delta = configDeltaCode(attempt === 0 ? 1 : 2, "post", deltaBase, after.components);
-      if (attempt !== 0 || configBefore.profile === undefined || after.value?.profile !== configBefore.profile) {
+      const delta = configDeltaCode(attempt + 1, "post", deltaBase, after.components);
+      const wait = backoffMs[attempt - 1];
+      if (configBefore.profile === undefined || after.value?.profile !== configBefore.profile
+        || (attempt !== 0 && (onConfigBackoff === undefined || wait === undefined
+          || after.value.watchFingerprint !== configBefore.watchFingerprint))) {
         emitClaudeRestoreTrace(trace, "posix-config", attempt !== 0 ? "changed-on-reread" : "same-profile-unproved");
         emitClaudeRestoreTrace(trace, "posix-config", delta);
         return unavailable("config-mutated");
       }
       emitClaudeRestoreTrace(trace, "posix-config", "changed-reread-within-attempt");
       emitClaudeRestoreTrace(trace, "posix-config", delta);
-      // Claude may normalize config once. Discard that stdout, even if it
+      // Claude may rewrite config. Discard that stdout, even if it
       // looks usable; the same executable must produce a stable fresh read.
       configBefore = after.value;
       deltaBase = after.components;
-      rereadingInventory = true;
+      if (attempt !== 0 && wait !== undefined) {
+        if (isAborted(signal)) return unavailable("aborted");
+        if (performance.now() + wait >= deadline) return unavailable("inventory-timeout");
+        if (attempt === 1) {
+          try { onConfigBackoff?.(); } catch { /* presentation cannot affect admission */ }
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const waited = await withinDeadline(() => new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, wait);
+          }), deadline, signal);
+          if (typeof waited === "string") return unavailable(runFailure({ kind: waited }));
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       continue;
     }
     const classified = classifyNativeClaudeAgentsInventory(run.stdout, { sessionId, workspace });

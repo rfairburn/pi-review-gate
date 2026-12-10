@@ -371,7 +371,7 @@ export interface NativeCliLaunchRequest {
    * admission, or any descriptor field, and it grants no new launch authority:
    * the resumed or attached launch that follows goes through every existing check.
    */
-  readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
+  readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly signal: AbortSignal };
   readonly claudeRestoreTrace?: ClaudeRestoreTrace;
   /**
    * OPTIONAL fresh SessionSpawn startup request (issue #493): the owner's short
@@ -3327,8 +3327,11 @@ export function createNativeCliLauncher(
     let admittedImage: { readonly dev: bigint; readonly ino: bigint } | undefined = attachImage;
     if (options.claudeDaemonRestore === true && attachImage !== undefined && backend === "claude" && resumeConversationId !== undefined
       && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform)) {
+      const startupWait = request.claudeRestoreWait;
       let job = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
-        env, workspace: cwd, sessionId: resumeConversationId }, request.claudeRestoreTrace);
+        env, workspace: cwd, sessionId: resumeConversationId,
+        ...(startupWait === undefined ? {} : { signal: startupWait.signal, onConfigBackoff: startupWait.onConfigBackoff }),
+      }, request.claudeRestoreTrace);
       emitClaudeRestoreTrace(request.claudeRestoreTrace, "posix-inventory", "reason" in job ? job.reason : job.outcome);
       // #953: the exact remembered conversation is still open in an interactive
       // Claude session in its own remembered workspace. Only an automatic roster

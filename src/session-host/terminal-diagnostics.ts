@@ -58,7 +58,7 @@ export type TerminalDiagnosticLevel = "trace" | "debug" | "info" | "warn" | "err
  */
 export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xterm-log" | "host-clipboard" | "callback-delivery" | "claude-restore";
 
-export type ClaudeRestoreTrace = (stage: "launch" | "posix-config" | "posix-command" | "posix-inventory" | "windows-inventory" | "resume-proof", code: string) => void;
+export type ClaudeRestoreTrace = (stage: "launch" | "posix-config" | "posix-executable" | "posix-command" | "posix-inventory" | "windows-inventory" | "resume-proof", code: string) => void;
 
 export function emitClaudeRestoreTrace(trace: ClaudeRestoreTrace | undefined, ...event: Parameters<ClaudeRestoreTrace>): void {
 	try { trace?.(...event); } catch { /* diagnostics must not affect restore */ }

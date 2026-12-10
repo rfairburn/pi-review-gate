@@ -415,35 +415,40 @@ async function revalidateChain(
   platform: "linux" | "darwin",
   acl: DarwinAclProof | undefined,
   deadline: number,
+  trace?: ClaudeRestoreTrace,
 ): Promise<ChainRevalidation> {
+  const changed = (code: string): ChainRevalidation => {
+    emitClaudeRestoreTrace(trace, "posix-executable", code);
+    return { status: "changed" };
+  };
   let current = proven;
   for (let pass = 0; ; pass += 1) {
     const observed = await observeChain(ancestors, file);
     if (observed === null || observed.ancestors.length !== current.ancestors.length
       || ancestors.length !== current.ancestors.length) {
-      return { status: "changed" };
+      return changed("recheck-chain-unobservable");
     }
-    if (!sameContent(current.target, observed.target)) return { status: "changed" };
+    if (!sameContent(current.target, observed.target)) return changed("recheck-image-changed");
     const moved: number[] = [];
     for (let index = 0; index < current.ancestors.length; index += 1) {
       const before = current.ancestors[index]!;
       const after = observed.ancestors[index]!;
-      if (!sameAuthority(before, after)) return { status: "changed" };
+      if (!sameAuthority(before, after)) return changed("recheck-ancestor-changed");
       if (before.ctimeNs !== after.ctimeNs) moved.push(index);
     }
     if (moved.length === 0) return { status: "unchanged", snapshot: current };
     const next: NativeClaudeTrustSnapshot = { ancestors: observed.ancestors, target: current.target };
     if (platform === "linux") return { status: "unchanged", snapshot: next };
-    if (acl === undefined || pass >= CHAIN_ACL_REPROOF_PASSES) return { status: "changed" };
+    if (acl === undefined || pass >= CHAIN_ACL_REPROOF_PASSES) return changed("recheck-ancestor-stamp-unstable");
     // A listing names a pathname, not a device and inode: while an ancestor's
     // stamp was unstable, its binding may have been swapped and restored, so
     // every proof beneath it may describe another object. Re-prove the whole
     // suffix from the highest moved ancestor through the target, in path order.
     for (const path of [...ancestors.slice(moved[0]!), file]) {
       let verdict: string;
-      try { verdict = await acl(path, deadline); } catch { return { status: "changed" }; }
+      try { verdict = await acl(path, deadline); } catch { return changed("recheck-acl-unprovable"); }
       if (verdict === "cleanup-unconfirmed") return { status: "cleanup-unconfirmed" };
-      if (verdict !== "no-acl" && verdict !== "owner-only") return { status: "changed" };
+      if (verdict !== "no-acl" && verdict !== "owner-only") return changed(verdict === "unprovable" ? "recheck-acl-unprovable" : "recheck-acl-untrusted");
     }
     // The proofs hold for the stamps observed before them; the next pass must
     // observe the same stamps after them.
@@ -470,6 +475,7 @@ export type NativeClaudeExecutableAssessment =
 /** Seams for {@linkcode assessNativeClaudeExecutable}; production omits them. */
 export interface NativeClaudeExecutableAssessmentDeps {
   readonly host?: NativeClaudeExecutableHostFacts;
+  readonly trace?: ClaudeRestoreTrace;
   /** macOS extended-ACL proof (default: the launcher's `ls -lde` proof). */
   readonly acl?: DarwinAclProof;
   /** Monotonic deadline for the macOS ACL listings. */
@@ -486,29 +492,33 @@ export async function assessNativeClaudeExecutable(
   identity: NativeClaudeExecutableIdentity,
   deps: NativeClaudeExecutableAssessmentDeps = {},
 ): Promise<NativeClaudeExecutableAssessment> {
+  const refused = (code: string): NativeClaudeExecutableAssessment => {
+    emitClaudeRestoreTrace(deps.trace, "posix-executable", code);
+    return { status: "refused" };
+  };
   const host = deps.host ?? currentHostFacts();
   if (host.platform !== "linux" && host.platform !== "darwin") return { status: "unsupported-platform" };
   // The identity is read once, before any await, and only the copy is compared.
   const expected = snapshotIdentity(identity);
-  if (typeof file !== "string" || expected === undefined) return { status: "refused" };
+  if (typeof file !== "string" || expected === undefined) return refused("invalid-identity");
   const ancestors = ancestorsOf(file);
-  if (ancestors === null) return { status: "refused" };
+  if (ancestors === null) return refused("invalid-path-shape");
   if (host.platform === "darwin" && assessDarwinDirectSpawnPrecondition({
     platform: host.platform, uvVersion: host.uvVersion, osRelease: host.osRelease,
   }) !== "satisfied") {
-    return { status: "refused" };
+    return refused("runtime-precondition-unproved");
   }
   const before = await observeChain(ancestors, file);
-  if (before === null) return { status: "refused" };
-  if (!before.ancestors.every((state) => trustedAncestor(state, host.effectiveUid))) return { status: "refused" };
-  if (!trustedTarget(before.target, host.effectiveUid)) return { status: "refused" };
-  if (before.target.dev !== expected.dev || before.target.ino !== expected.ino) return { status: "refused" };
+  if (before === null) return refused("chain-unobservable");
+  if (!before.ancestors.every((state) => trustedAncestor(state, host.effectiveUid))) return refused("ancestor-untrusted");
+  if (!trustedTarget(before.target, host.effectiveUid)) return refused("image-untrusted");
+  if (before.target.dev !== expected.dev || before.target.ino !== expected.ino) return refused("image-identity-changed");
 
   let handle: FileHandle | undefined;
   try {
     handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     const opened = handle;
-    if (!sameContent(before.target, stateOf(await opened.stat({ bigint: true })))) return { status: "refused" };
+    if (!sameContent(before.target, stateOf(await opened.stat({ bigint: true })))) return refused("opened-image-changed");
     const read: HeaderReader = async (position, length) => {
       const buffer = Buffer.alloc(length);
       let offset = 0;
@@ -522,9 +532,9 @@ export async function assessNativeClaudeExecutable(
     const native = host.platform === "linux"
       ? await isHostNativeElf(read, before.target.size, host.arch)
       : (await classifyDarwinNativeExecutable(read, before.target.size)) !== null;
-    if (!native) return { status: "refused" };
+    if (!native) return refused("image-not-native");
   } catch {
-    return { status: "refused" };
+    return refused("image-unreadable");
   } finally {
     await handle?.close().catch(() => undefined);
   }
@@ -535,15 +545,15 @@ export async function assessNativeClaudeExecutable(
     // macOS extended ACLs can grant replacement independently of mode bits.
     for (const path of [...ancestors, file]) {
       let verdict: string;
-      try { verdict = await acl(path, deadline); } catch { return { status: "refused" }; }
+      try { verdict = await acl(path, deadline); } catch { return refused("initial-acl-unprovable"); }
       if (verdict === "cleanup-unconfirmed") return { status: "cleanup-unconfirmed" };
-      if (verdict !== "no-acl" && verdict !== "owner-only") return { status: "refused" };
+      if (verdict !== "no-acl" && verdict !== "owner-only") return refused(verdict === "unprovable" ? "initial-acl-unprovable" : "initial-acl-untrusted");
     }
   }
 
   // The post-proof fence: the exact target, unchanged ancestor authority, and
   // (on macOS) a fresh fenced ACL proof for any ancestor whose stamp moved.
-  const after = await revalidateChain(before, ancestors, file, host.platform, acl, deadline);
+  const after = await revalidateChain(before, ancestors, file, host.platform, acl, deadline, deps.trace);
   if (after.status === "cleanup-unconfirmed") return { status: "cleanup-unconfirmed" };
   if (after.status !== "unchanged") return { status: "refused" };
   return { status: "accepted", snapshot: after.snapshot };
@@ -612,6 +622,7 @@ const productionGroupSignal: GroupSignal = (pgid, signal) => { process.kill(-pgi
 /** Test seams for {@linkcode runBoundedNativeClaudeCommand}; production omits them. */
 export interface NativeClaudeCommandRunDeps {
   readonly host?: NativeClaudeExecutableHostFacts;
+  readonly trace?: ClaudeRestoreTrace;
   readonly acl?: DarwinAclProof;
   readonly groupSignal?: GroupSignal;
   /** Replace the pre-spawn assessment (tests of the entry path itself only). */
@@ -815,12 +826,14 @@ export async function runBoundedNativeClaudeCommand(
     assessNativeClaudeExecutable(target, identity, {
       host,
       deadline,
+      trace: deps.trace,
       ...(guardedAcl !== undefined ? { acl: guardedAcl } : {}),
     }));
   let assessment: NativeClaudeExecutableAssessment | "timeout" | "aborted";
   try {
     assessment = await Promise.race([assess(file, admission.identity), interrupted]);
   } catch {
+    emitClaudeRestoreTrace(deps.trace, "posix-executable", "assessment-threw");
     assessment = { status: "refused" };
   } finally {
     stopWaiting();
@@ -1471,15 +1484,22 @@ export async function resolveNativeClaudeDaemonAttach(
   if (typeof initial === "string") return unavailable(runFailure({ kind: initial }));
   let configBefore = initial.value;
   if (configBefore === undefined) return unavailable("config-uninitialized");
+  let rereadingInventory = false;
   const checkConfig = async (): Promise<"config-mutated" | "timeout" | "aborted" | undefined> => {
     const observed = await readConfig();
     if (typeof observed === "string") return observed;
     if (observed.value?.fingerprint === configBefore?.fingerprint) return undefined;
+    if (!rereadingInventory && configBefore?.profile !== undefined && observed.value?.profile === configBefore.profile) {
+      // No inventory has run yet. Judge the upcoming answer against this fresh same-profile baseline.
+      configBefore = observed.value;
+      emitClaudeRestoreTrace(trace, "posix-config", "refreshed-before-inventory");
+      return undefined;
+    }
     emitClaudeRestoreTrace(trace, "posix-config", "changed-before-inventory");
     return "config-mutated";
   };
 
-  const runner = testRunner ?? runBoundedNativeClaudeCommand;
+  const runner: typeof runBoundedNativeClaudeCommand = testRunner ?? runBoundedNativeClaudeCommand;
   const runOnce = async (
     args: readonly string[],
     expectedImage?: string,
@@ -1506,7 +1526,7 @@ export async function resolveNativeClaudeDaemonAttach(
         ...(expectedImage !== undefined ? { expectedImage } : {}),
         ...(signal !== undefined ? { signal } : {}),
         ...(beforeSpawn !== undefined && testRunner === undefined ? { beforeSpawn } : {}),
-      });
+      }, { trace });
     } catch {
       return "inventory-failed";
     }
@@ -1543,6 +1563,7 @@ export async function resolveNativeClaudeDaemonAttach(
       // Claude may normalize config once. Discard that stdout, even if it
       // looks usable; the same executable must produce a stable fresh read.
       configBefore = after.value;
+      rereadingInventory = true;
       continue;
     }
     const classified = classifyNativeClaudeAgentsInventory(run.stdout, { sessionId, workspace });

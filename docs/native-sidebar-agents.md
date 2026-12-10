@@ -433,6 +433,8 @@ host owns, asked to resume exactly one conversation:
   If the first POSIX inventory read observes a one-time change to an initialized
   Claude config, it discards that answer and verifies a fresh one within the
   same initial attempt and deadline, without waiting for the background Retry.
+  A config change before inventory uses the fresh observation if the profile
+  directory is still the same, without running an extra command.
 - **Claude Resume and Retry.** **Resume** on a stopped Claude card and
   **Retry** on an unavailable Claude card reopen only that card's saved
   conversation in its original slot; another failure keeps the slot. A genuinely

@@ -539,27 +539,45 @@ test("#953 a one-time config write discards the first inventory and uses only a 
 });
 
 test("a replaced Claude profile refuses before issuing a fresh inventory read", async () => {
-  for (const key of ["CLAUDE_CONFIG_DIR", "HOME", ".claude"] as const) {
-    const home = await freshConfig(`profile-${key}`);
+  for (const [key, beforeSpawn] of [["CLAUDE_CONFIG_DIR", false], ["HOME", false], [".claude", false], ["CLAUDE_CONFIG_DIR", true]] as const) {
+    const home = await freshConfig(`profile-${key}-${beforeSpawn}`);
     const profile = key === ".claude" ? join(home, key) : home;
     if (key === ".claude") await mkdir(profile);
-    const other = await freshConfig(`replacement-${key}`);
+    const other = await freshConfig(`replacement-${key}-${beforeSpawn}`);
     const runs: RecordedRun[] = [];
     const answer = await resolveNativeClaudeDaemonAttach(request({
       env: key === "CLAUDE_CONFIG_DIR" ? { CLAUDE_CONFIG_DIR: home } : { HOME: home },
       runner: async (file, args, options) => {
         runs.push({ file, args, options });
-        if (args[0] === "--version") return completed(`${VERIFIED} (Claude Code)\n`);
-        if (runs.length === 2) {
+        if (runs.length === (beforeSpawn ? 1 : 2)) {
           await rename(profile, `${profile}-original`);
           await rename(other, profile);
         }
-        return completed("[]");
+        return completed(args[0] === "--version" ? `${VERIFIED} (Claude Code)\n` : "[]");
       },
     }));
     assert.deepEqual(answer, { outcome: "unavailable", reason: "config-mutated" }, key);
-    assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS], key);
+    assert.deepEqual(runs.map((r) => r.args), beforeSpawn ? [CLAUDE_VERSION_ARGS] : [CLAUDE_VERSION_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS], key);
   }
+});
+
+test("#953 a same-profile config change before inventory needs no extra command", async () => {
+  const dir = await freshConfig("cfg-rewritten-during-version");
+  const runs: RecordedRun[] = [];
+  const events: string[] = [];
+  const outcome = await resolveNativeClaudeDaemonAttach(request({
+    env: { CLAUDE_CONFIG_DIR: dir },
+    runner: async (file, args, options) => {
+      runs.push({ file, args, options });
+      if (args[0] !== "--version") return completed(inventory(liveJob()));
+      await appendFile(join(dir, ".claude.json"), " ");
+      return completed(`${VERIFIED} (Claude Code)\n`);
+    },
+  }), (stage, code) => { if (stage === "posix-config") events.push(code); });
+  assert.equal(outcome.outcome, "exact-live-job");
+  assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS]);
+  assert.equal(runs[0]!.options.deadline, runs[1]!.options.deadline);
+  assert.deepEqual(events, ["refreshed-before-inventory"]);
 });
 
 test("a configuration removed during the build check is rechecked before the inventory, which never runs", async () => {
@@ -1758,14 +1776,17 @@ test("on macOS a moved ancestor stamp needs a fresh, fenced ACL proof before acc
 
   // A stamp that keeps moving across every proof is refused after bounded passes.
   let binListings = 0;
+  const refusalCodes: string[] = [];
   assert.deepEqual(await assessNativeClaudeExecutable(machO, identity, {
     host: darwin,
+    trace: (_stage, code) => refusalCodes.push(code),
     acl: async (path) => {
       if (path === bin) { binListings += 1; await churn([bin]); }
       return "no-acl";
     },
   }), { status: "refused" });
   assert.equal(binListings, 3, "the initial proof plus two fenced re-proofs, then refusal");
+  assert.deepEqual(refusalCodes, ["recheck-ancestor-stamp-unstable"]);
 
   // A real permission change during a proof is refused regardless of the ACL verdict.
   assert.deepEqual(await assessNativeClaudeExecutable(machO, identity, {

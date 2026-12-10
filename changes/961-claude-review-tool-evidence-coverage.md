@@ -25,8 +25,9 @@
     under the existing caps, and from successful results only a redacted
     status summary: outcome, task states, and group and conflict-gate status
     (`SessionHosts`: host ids and kinds from its structured result, no saved
-    labels). A failure, including an MCP result flagged as an error, keeps
-    identity and failure outcome only, never diagnostics. The host keeps
+    labels). A failed result, including an MCP result flagged as an error,
+    keeps identity and failure outcome only, never diagnostics; the call's
+    bounded input is still kept. The host keeps
     that payload only for its own exact MCP server name, and a managed call
     is always partial evidence, so Tools-only review eligibility is
     unchanged.

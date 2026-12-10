@@ -322,8 +322,9 @@ A managed call keeps its handles, mode flags, and the caller's own
 instructions, and from a successful result only a status summary: the outcome
 line, task states, and group, landing, and conflict-gate status. A failed
 managed call, whether reported as a hook failure or by the MCP result's error
-flag, keeps only its name, call id, and failure outcome, because its diagnostic
-text can carry executor or transport detail. `SessionHosts` keeps host
+flag, still keeps its bounded input, but its result keeps only the name, call
+id, and failure outcome, because diagnostic text can carry executor or
+transport detail. `SessionHosts` keeps host
 ids and kinds from its structured result, never saved labels. Subtask
 transcripts, worker output, and review bundles are never copied. A managed call is always recorded as partial
 evidence, so it never by itself satisfies the **Tools only** requirement for a

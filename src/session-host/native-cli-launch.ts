@@ -370,7 +370,7 @@ export interface NativeCliLaunchRequest {
    * admission, or any descriptor field, and it grants no new launch authority:
    * the resumed or attached launch that follows goes through every existing check.
    */
-  readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
+  readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly signal: AbortSignal };
   /**
    * OPTIONAL fresh SessionSpawn startup request (issue #493): the owner's short
    * generated instruction pointing at its own staged prompt file, never the
@@ -1201,7 +1201,7 @@ export class NativeCodexOwnedProfileUnsupportedError extends Error {
 /** Safe launch outcomes the owning row may disclose without raw provider output. */
 export class NativeClaudeDaemonRestoreError extends Error {
   constructor(readonly reason: "managed-route-unavailable" | "inventory-unavailable" | "workspace-mismatch"
-    | "interactive-session-open") {
+    | "interactive-session-open" | "inventory-cleanup-unconfirmed") {
     super("session-host: exact Claude background restore could not be established");
   }
 }
@@ -1286,7 +1286,7 @@ async function awaitClaudeRestoreJobClosed<Answer extends { readonly outcome: st
   const cancelled = () => new Error("session-host: the Claude restore wait was cancelled");
   const expired = () => new NativeClaudeDaemonRestoreError("interactive-session-open");
   const unproven = (reason?: unknown): Error => new NativeClaudeDaemonRestoreError(
-    reason === "workspace-mismatch" ? "workspace-mismatch" : "inventory-unavailable",
+    reason === "workspace-mismatch" || reason === "inventory-cleanup-unconfirmed" ? reason : "inventory-unavailable",
   );
   const startedAt = deps.clock();
   // Never negative: an out-of-order clock reading is treated as the bound being
@@ -3325,8 +3325,11 @@ export function createNativeCliLauncher(
     let admittedImage: { readonly dev: bigint; readonly ino: bigint } | undefined = attachImage;
     if (options.claudeDaemonRestore === true && attachImage !== undefined && backend === "claude" && resumeConversationId !== undefined
       && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform)) {
+      const startupWait = request.claudeRestoreWait;
       let job = await readClaudeDaemon({ file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
-        env, workspace: cwd, sessionId: resumeConversationId });
+        env, workspace: cwd, sessionId: resumeConversationId,
+        ...(startupWait === undefined ? {} : { signal: startupWait.signal, onConfigBackoff: startupWait.onConfigBackoff }),
+      });
       // #953: the exact remembered conversation is still open in an interactive
       // Claude session in its own remembered workspace. Only an automatic roster
       // restoration (the owner's `claudeRestoreWait`) waits for it to close;
@@ -3360,6 +3363,8 @@ export function createNativeCliLauncher(
                 file, cwd, identity: { dev: attachImage.dev, ino: attachImage.ino },
                 env, workspace: cwd, sessionId: resumeConversationId, signal: probeSignal,
               });
+              // An image change cannot establish settlement of the old probe.
+              if (answer.outcome === "unavailable" && answer.reason === "inventory-cleanup-unconfirmed") return answer;
               // #953: the read's own attribution is verified HERE, inside the
               // probe the row raced, and never after the wait returned: a target
               // that was replaced, retargeted, or is still being looked at when
@@ -3380,9 +3385,11 @@ export function createNativeCliLauncher(
           });
         }
       }
+      // An unconfirmed inventory cleanup refuses with or without a saved route.
+      if (job.outcome === "unavailable" && job.reason === "inventory-cleanup-unconfirmed") throw new NativeClaudeDaemonRestoreError(job.reason);
       if (job.outcome === "unavailable" && (previousRoute !== undefined || job.reason === "workspace-mismatch" || job.reason === "ambiguous-session"
         || job.reason === "ambiguous-selector" || job.reason === "session-not-attachable")) {
-        throw new NativeClaudeDaemonRestoreError(job.reason === "workspace-mismatch" ? "workspace-mismatch" : "inventory-unavailable");
+        throw new NativeClaudeDaemonRestoreError(job.reason === "workspace-mismatch" ? job.reason : "inventory-unavailable");
       }
       // #953: on the delayed path the exact executable was already re-admitted
       // on both sides of the read that produced this answer, INSIDE the probe the
@@ -3667,7 +3674,7 @@ export function createNativeCliLauncher(
                 ...(windowsClaudeVersionProbe === undefined ? {} : { probe: windowsClaudeVersionProbe }),
               });
               // An unsettled probe child is unknown settlement: typed, never an attach.
-              if (probed.compatibility === "unsettled") throw unavailable("inventory-unavailable");
+              if (probed.compatibility === "unsettled") throw unavailable("inventory-cleanup-unconfirmed");
               compatibility = probed;
             }
             // The same seed may have been rebound while the inventory and probe ran.
@@ -4237,7 +4244,7 @@ export function createNativeCliLauncher(
         // artifacts roll back below) instead of starting a competing Claude beside it.
         // A managed saved-slot resume reports it as the typed unknown-settlement
         // restore failure; every other launch keeps its existing refusal.
-        if (freshWindowsRoute?.resumeConversationId !== undefined) throw new NativeClaudeDaemonRestoreError("inventory-unavailable");
+        if (freshWindowsRoute?.resumeConversationId !== undefined) throw new NativeClaudeDaemonRestoreError("inventory-cleanup-unconfirmed");
         throw refuse("the Windows Claude version probe could not settle its exact child, so this launch attempt is refused rather than started beside it");
       }
       // #911/#912 Windows fresh managed route: the observer and the MCP relay must

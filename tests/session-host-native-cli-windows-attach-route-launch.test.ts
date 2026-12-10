@@ -952,7 +952,7 @@ test("saved slot: an attach with an explicit inbox compatibility request uses th
     await assert.rejects(freshLauncher(newRecorder(), unsettled.store, {}, {
       windowsClaudeAgentJob: jobSeam([liveJob(workspace)]).read, windowsClaudeVersionProbe: echoingProbe("unsettled").probe,
     })("claude", savedRequest(bin, workspace, { claudeInboxCompatibility: true })),
-    (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable");
+    (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-cleanup-unconfirmed");
     assert.equal(unsettled.saved.rearms.length, 0);
     assert.deepEqual([unsettled.calls.seeds, unsettled.calls.routes], [[], []]);
   });
@@ -965,7 +965,7 @@ test("saved slot: a stopped-slot resume with an unsettled version probe is typed
     await assert.rejects(freshLauncher(recorder, store, {}, {
       windowsClaudeAgentJob: jobSeam([notLive("exact-job-not-live")]).read, windowsClaudeVersionProbe: echoingProbe("unsettled").probe,
     })("claude", savedRequest(bin, workspace, { claudeInboxCompatibility: true })),
-    (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-unavailable");
+    (error) => error instanceof NativeClaudeDaemonRestoreError && error.reason === "inventory-cleanup-unconfirmed");
     assert.deepEqual([calls.seeds.length, calls.routes.length, saved.rearms.length], [0, 0, 0], "no route is published and nothing is rearmed");
     assert.deepEqual(recorder.cleanups, { hook: 1, review: 1, mcp: 1 }, "every lease this launch was handed is released once");
 

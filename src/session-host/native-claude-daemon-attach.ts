@@ -27,13 +27,13 @@
  *   `posix_spawn` precondition and the Mach-O classifier). The chain is
  *   re-observed after the proofs, before the spawn, and after the run: any
  *   change to the target (identity, mode, owner, size, `mtime`, `ctime`) or to
- *   an ancestor's identity, mode, or owner is refused. An ancestor's `ctime`
- *   alone also moves when an unrelated sibling entry is created or removed, so
- *   it is not treated as an authority change: on Linux the unchanged mode
- *   carries any write-granting ACL; on macOS a moved ancestor stamp repeats
- *   the ACL proofs from that ancestor through the target, fenced by identical
- *   stamps before and after them, within the same deadline, abort, cleanup,
- *   and bounded-pass limits.
+ *   an ancestor's identity, type, mode, or owner is refused; a watched
+ *   directory's size and stamps are never authority
+ *   ({@linkcode objectAuthority}). On macOS the extended ACL of every object in
+ *   the path is proved ONCE per resolution, inside that resolution's deadline,
+ *   abort, and cleanup bounds, each verdict bound to the object the proof
+ *   observed ({@linkcode createOncePerResolutionAclProof}). Any change to the
+ *   exact image still discards that read's answer (`executable-changed`).
  * - Shell-free entry: on macOS a direct absolute `spawn` (`shell: false`,
  *   libuv's `posix_spawn` path, which has no ENOEXEC retry). On Linux a direct
  *   `spawn` would go through libc `execvp`, which retries an ENOEXEC image
@@ -57,7 +57,12 @@
  *   backup; on an initialized one, repeated reads were observed to write
  *   nothing. The read therefore runs only when the selected `.claude.json`
  *   exists, and any change to it or to its configuration directory across the
- *   read makes the result `config-mutated`.
+ *   read discards its answer. A completed read that left an observable
+ *   initialized config in the same profile may be repeated inside the original
+ *   deadline: once immediately, plus bounded startup-only backoff for file writes.
+ *   Each repeat is judged against the fresh observation
+ *   taken immediately before its own spawn, with the profile's authority
+ *   (identity, type, both owners, and mode) unchanged.
  * - The build must be a well-formed STABLE version at or above the verified
  *   capability floor ({@linkcode CLAUDE_DAEMON_ATTACH_MIN_CLI_VERSION}), proven
  *   by a bounded `--version` run of the same image (same fingerprint as the
@@ -100,7 +105,6 @@ import {
   assessDarwinDirectSpawnPrecondition,
   classifyDarwinNativeExecutable,
   createDarwinAclProof,
-  DARWIN_CLAUDE_VERSION_PROBE_CLEANUP_MS,
   type DarwinAclProof,
 } from "./native-darwin-claude-version-probe";
 import { isStableCliVersionAtLeast } from "./native-cli-version-floor";
@@ -236,6 +240,7 @@ export interface NativeClaudeObjectState {
   readonly ino: bigint;
   readonly mode: number;
   readonly uid: number;
+  readonly gid: number;
   readonly size: bigint;
   readonly mtimeNs: bigint;
   readonly ctimeNs: bigint;
@@ -243,19 +248,14 @@ export interface NativeClaudeObjectState {
 
 function stateOf(stats: BigIntStats): NativeClaudeObjectState {
   return {
-    dev: stats.dev, ino: stats.ino, mode: Number(stats.mode), uid: Number(stats.uid),
+    dev: stats.dev, ino: stats.ino, mode: Number(stats.mode), uid: Number(stats.uid), gid: Number(stats.gid),
     size: stats.size, mtimeNs: stats.mtimeNs, ctimeNs: stats.ctimeNs,
   };
 }
 
-/**
- * Same object with the same path authority: identity, type and permission
- * bits, and owner. A directory's `ctime` is deliberately not part of it: an
- * unrelated entry created or removed beside the trusted one moves it without
- * changing who may replace anything (see {@linkcode revalidateChain}).
- */
+/** Same object with the same path authority ({@linkcode objectAuthority}). */
 function sameAuthority(a: NativeClaudeObjectState, b: NativeClaudeObjectState): boolean {
-  return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.uid === b.uid;
+  return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.uid === b.uid && a.gid === b.gid;
 }
 
 /** The exact executable image: same authority, `ctime`, size, and `mtime`. */
@@ -265,6 +265,16 @@ function sameContent(a: NativeClaudeObjectState, b: NativeClaudeObjectState): bo
 
 function fingerprint(state: NativeClaudeObjectState): string {
   return `${state.dev}:${state.ino}:${state.size}:${state.mtimeNs}:${state.ctimeNs}`;
+}
+
+/**
+ * One object's path authority: identity, type, both owners, and mode. Size and
+ * stamps are absent: an unrelated entry beside the object moves them without
+ * changing who may replace anything.
+ */
+function objectAuthority(stats: BigIntStats): string {
+  const mode = Number(stats.mode);
+  return `${stats.dev}:${stats.ino}:${mode & S_IFMT}:${stats.uid}:${stats.gid}:${mode}`;
 }
 
 /** `/a/b/c` → `["/", "/a", "/a/b"]`, or `null` when not absolute, normalized, and bounded. */
@@ -371,81 +381,38 @@ async function observeChain(ancestors: readonly string[], file: string): Promise
   }
 }
 
-/**
- * How many times one revalidation may re-prove macOS ACLs for ancestors whose
- * stamp moved before it gives up; each pass is fenced by the next observation.
- */
-const CHAIN_ACL_REPROOF_PASSES = 2;
-
-/** Outcome of one chain revalidation; `unchanged` carries the proven chain to compare against next. */
+/** Outcome of one chain revalidation; `unchanged` carries the observed chain to compare against next. */
 type ChainRevalidation =
   | { readonly status: "unchanged"; readonly snapshot: NativeClaudeTrustSnapshot }
-  | { readonly status: "changed" }
-  /** A macOS ACL listing child could not be confirmed settled within its bound. */
-  | { readonly status: "cleanup-unconfirmed" };
+  | { readonly status: "changed" };
 
 /**
  * Re-observe the exact chain against the last proven one.
  *
  * - The target must be the exact same image: identity, mode, owner, size,
  *   `mtime`, and `ctime`.
- * - Every ancestor must be the same object with the same mode and owner. Its
- *   `ctime` also moves when an unrelated sibling is created or removed, so a
- *   moved stamp alone is not a path or authority change.
- * - On Linux that is the whole proof: a POSIX ACL that grants write is visible
- *   as the group-class write bit, so the unchanged mode carries it.
- * - On macOS an extended ACL can grant replacement without touching the mode,
- *   and an ACL change moves `ctime` too. When any ancestor's stamp moved, the
- *   pathname-based proofs from the highest moved ancestor through the target
- *   are all repeated in path order (a swap-and-restore of that ancestor could
- *   have pointed any proof beneath it at another object), accepted by the same
- *   verdicts as the initial proof (absent or owner-only) and fenced by the
- *   observation before them and the identical-stamp observation after them
- *   (the next pass). A stamp that keeps
- *   moving past {@linkcode CHAIN_ACL_REPROOF_PASSES}, a missing proof, or any
- *   other verdict is `changed`.
+ * - Every ancestor must be the same object of the same type, mode, and owners
+ *   ({@linkcode objectAuthority}); its size and stamps are not authority.
+ * - macOS extended ACLs are not listed again here: they were proved once for
+ *   this resolution, each accepted verdict bound to the exact object the proof
+ *   observed ({@linkcode createOncePerResolutionAclProof}). Every other change
+ *   to the exact chain is still `changed`.
  */
 async function revalidateChain(
   proven: NativeClaudeTrustSnapshot,
   ancestors: readonly string[],
   file: string,
-  platform: "linux" | "darwin",
-  acl: DarwinAclProof | undefined,
-  deadline: number,
 ): Promise<ChainRevalidation> {
-  let current = proven;
-  for (let pass = 0; ; pass += 1) {
-    const observed = await observeChain(ancestors, file);
-    if (observed === null || observed.ancestors.length !== current.ancestors.length
-      || ancestors.length !== current.ancestors.length) {
-      return { status: "changed" };
-    }
-    if (!sameContent(current.target, observed.target)) return { status: "changed" };
-    const moved: number[] = [];
-    for (let index = 0; index < current.ancestors.length; index += 1) {
-      const before = current.ancestors[index]!;
-      const after = observed.ancestors[index]!;
-      if (!sameAuthority(before, after)) return { status: "changed" };
-      if (before.ctimeNs !== after.ctimeNs) moved.push(index);
-    }
-    if (moved.length === 0) return { status: "unchanged", snapshot: current };
-    const next: NativeClaudeTrustSnapshot = { ancestors: observed.ancestors, target: current.target };
-    if (platform === "linux") return { status: "unchanged", snapshot: next };
-    if (acl === undefined || pass >= CHAIN_ACL_REPROOF_PASSES) return { status: "changed" };
-    // A listing names a pathname, not a device and inode: while an ancestor's
-    // stamp was unstable, its binding may have been swapped and restored, so
-    // every proof beneath it may describe another object. Re-prove the whole
-    // suffix from the highest moved ancestor through the target, in path order.
-    for (const path of [...ancestors.slice(moved[0]!), file]) {
-      let verdict: string;
-      try { verdict = await acl(path, deadline); } catch { return { status: "changed" }; }
-      if (verdict === "cleanup-unconfirmed") return { status: "cleanup-unconfirmed" };
-      if (verdict !== "no-acl" && verdict !== "owner-only") return { status: "changed" };
-    }
-    // The proofs hold for the stamps observed before them; the next pass must
-    // observe the same stamps after them.
-    current = next;
+  const observed = await observeChain(ancestors, file);
+  if (observed === null || observed.ancestors.length !== proven.ancestors.length
+    || ancestors.length !== proven.ancestors.length) {
+    return { status: "changed" };
   }
+  if (!sameContent(proven.target, observed.target)) return { status: "changed" };
+  for (let index = 0; index < proven.ancestors.length; index += 1) {
+    if (!sameAuthority(proven.ancestors[index]!, observed.ancestors[index]!)) return { status: "changed" };
+  }
+  return { status: "unchanged", snapshot: { ancestors: observed.ancestors, target: proven.target } };
 }
 
 /** Read each identity field exactly once into a frozen copy, or `undefined`. */
@@ -464,11 +431,21 @@ export type NativeClaudeExecutableAssessment =
   | { readonly status: "cleanup-unconfirmed" }
   | { readonly status: "unsupported-platform" };
 
+/**
+ * A macOS ACL proof handed the no-follow state the caller observed, so a
+ * remembered verdict is judged against the object it will revalidate.
+ */
+type ObservedDarwinAclProof = (
+  path: string,
+  deadline: number,
+  observed: NativeClaudeObjectState,
+) => ReturnType<DarwinAclProof>;
+
 /** Seams for {@linkcode assessNativeClaudeExecutable}; production omits them. */
 export interface NativeClaudeExecutableAssessmentDeps {
   readonly host?: NativeClaudeExecutableHostFacts;
   /** macOS extended-ACL proof (default: the launcher's `ls -lde` proof). */
-  readonly acl?: DarwinAclProof;
+  readonly acl?: ObservedDarwinAclProof;
   /** Monotonic deadline for the macOS ACL listings. */
   readonly deadline?: number;
 }
@@ -526,24 +503,54 @@ export async function assessNativeClaudeExecutable(
     await handle?.close().catch(() => undefined);
   }
 
-  const acl = host.platform === "darwin" ? deps.acl ?? createDarwinAclProof() : undefined;
+  const acl: ObservedDarwinAclProof | undefined = host.platform === "darwin" ? deps.acl ?? createDarwinAclProof() : undefined;
   const deadline = deps.deadline ?? performance.now() + CLAUDE_AGENTS_INVENTORY_TIMEOUT_MS;
   if (acl !== undefined) {
-    // macOS extended ACLs can grant replacement independently of mode bits.
-    for (const path of [...ancestors, file]) {
+    // macOS extended ACLs can grant replacement independently of mode bits; each
+    // proof is handed the state this very observation recorded for that path.
+    for (const [index, path] of [...ancestors, file].entries()) {
+      const observed = before.ancestors[index] ?? before.target;
       let verdict: string;
-      try { verdict = await acl(path, deadline); } catch { return { status: "refused" }; }
+      try { verdict = await acl(path, deadline, observed); } catch { return { status: "refused" }; }
       if (verdict === "cleanup-unconfirmed") return { status: "cleanup-unconfirmed" };
       if (verdict !== "no-acl" && verdict !== "owner-only") return { status: "refused" };
     }
   }
 
-  // The post-proof fence: the exact target, unchanged ancestor authority, and
-  // (on macOS) a fresh fenced ACL proof for any ancestor whose stamp moved.
-  const after = await revalidateChain(before, ancestors, file, host.platform, acl, deadline);
-  if (after.status === "cleanup-unconfirmed") return { status: "cleanup-unconfirmed" };
+  // The post-proof fence: the exact target and unchanged ancestor authority.
+  const after = await revalidateChain(before, ancestors, file);
   if (after.status !== "unchanged") return { status: "refused" };
   return { status: "accepted", snapshot: after.snapshot };
+}
+
+/**
+ * #953: wrap the macOS extended-ACL proof so one resolution lists each
+ * executable-path object at most once. An accepted verdict (`no-acl` or
+ * `owner-only`) is remembered with the no-follow state the caller observed, so a
+ * later check of the same resolution reuses it only while its own observation
+ * carries the same authority; anything the proof could not accept is never
+ * remembered. The proof, its deadline, and its cleanup stay exactly the
+ * launcher's: reuse starts no listing child and awaits nothing before the proof,
+ * so a cache miss cannot start a listing after the runner's interruption guard. A
+ * verdict that does not describe the observed state is `unprovable` -- refused
+ * before any spawn -- and the next resolution proves the path from scratch.
+ *
+ * The accepted tradeoff: an ACL-only change that leaves all compared metadata
+ * unchanged is not seen until the next resolution. The listing is pathname-based,
+ * not an atomic binding through exec; the target's full fingerprint is still
+ * checked at every observation, so the gap never widens past one resolution.
+ */
+export function createOncePerResolutionAclProof(acl: DarwinAclProof = createDarwinAclProof()): ObservedDarwinAclProof {
+  const proven = new Map<string, { readonly observed: NativeClaudeObjectState; readonly verdict: "no-acl" | "owner-only" }>();
+  return async (path, deadline, observed) => {
+    const remembered = proven.get(path);
+    if (remembered !== undefined) {
+      return sameAuthority(remembered.observed, observed) ? remembered.verdict : "unprovable";
+    }
+    const verdict = await acl(path, deadline);
+    if (verdict === "no-acl" || verdict === "owner-only") proven.set(path, { observed, verdict });
+    return verdict;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -555,6 +562,8 @@ export interface NativeClaudeCommandRunOptions {
   readonly cwd: string;
   readonly identity: NativeClaudeExecutableIdentity;
   readonly timeoutMs: number;
+  /** Optional absolute monotonic cutoff shared by the resolver's commands. */
+  readonly deadline?: number;
   readonly maxOutputBytes: number;
   readonly signal?: AbortSignal;
   /**
@@ -593,11 +602,17 @@ export type NativeClaudeCommandRunResult =
   | { readonly kind: "cleanup-unconfirmed" }
   | { readonly kind: "failed" };
 
-/** Runner seam for tests only; production uses {@linkcode runBoundedNativeClaudeCommand}. */
+/**
+ * Runner seam for tests only; production uses {@linkcode runBoundedNativeClaudeCommand}.
+ * The fourth argument is the same production dependency bundle the real runner
+ * receives (this resolution's macOS ACL proof), so a test runner can observe
+ * what the resolution actually proved.
+ */
 export type NativeClaudeCommandRunner = (
   file: string,
   args: readonly string[],
   options: NativeClaudeCommandRunOptions,
+  deps?: NativeClaudeCommandRunDeps,
 ) => Promise<NativeClaudeCommandRunResult>;
 
 /** Process-group operations; production uses `process.kill`. */
@@ -607,7 +622,7 @@ const productionGroupSignal: GroupSignal = (pgid, signal) => { process.kill(-pgi
 /** Test seams for {@linkcode runBoundedNativeClaudeCommand}; production omits them. */
 export interface NativeClaudeCommandRunDeps {
   readonly host?: NativeClaudeExecutableHostFacts;
-  readonly acl?: DarwinAclProof;
+  readonly acl?: ObservedDarwinAclProof;
   readonly groupSignal?: GroupSignal;
   /** Replace the pre-spawn assessment (tests of the entry path itself only). */
   readonly assess?: (file: string, identity: NativeClaudeExecutableIdentity) => Promise<NativeClaudeExecutableAssessment>;
@@ -676,6 +691,7 @@ interface RunAdmission {
   readonly cwd: string;
   readonly identity: NativeClaudeExecutableIdentity;
   readonly timeoutMs: number;
+  readonly deadline: number | undefined;
   readonly maxOutputBytes: number;
   readonly signal: AbortSignal | undefined;
   readonly beforeSpawn: NativeClaudeCommandRunOptions["beforeSpawn"];
@@ -698,13 +714,14 @@ function snapshotRunAdmission(args: unknown, options: unknown): RunAdmission | u
       if (typeof value !== "string") return undefined;
       argv.push(value);
     }
-    const { env, cwd, identity, timeoutMs, maxOutputBytes, signal, beforeSpawn, expectedImage } =
+    const { env, cwd, identity, timeoutMs, deadline, maxOutputBytes, signal, beforeSpawn, expectedImage } =
       options as Record<keyof NativeClaudeCommandRunOptions, unknown>;
     const envCopy = snapshotEnv(env);
     const identityCopy = snapshotIdentity(identity);
     if (envCopy === undefined || identityCopy === undefined || !isAbsoluteNormalized(cwd)
       || typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0
       || timeoutMs > CLAUDE_AGENTS_INVENTORY_MAX_TIMEOUT_MS
+      || (deadline !== undefined && (typeof deadline !== "number" || !Number.isFinite(deadline)))
       || typeof maxOutputBytes !== "number" || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0
       || maxOutputBytes > CLAUDE_AGENTS_INVENTORY_MAX_OUTPUT_BYTES
       || (signal !== undefined && !(signal instanceof AbortSignal))
@@ -718,6 +735,7 @@ function snapshotRunAdmission(args: unknown, options: unknown): RunAdmission | u
       cwd,
       identity: identityCopy,
       timeoutMs,
+      deadline,
       maxOutputBytes,
       signal,
       beforeSpawn: beforeSpawn as NativeClaudeCommandRunOptions["beforeSpawn"],
@@ -757,17 +775,16 @@ export async function runBoundedNativeClaudeCommand(
   if (host.platform === "linux" && typeof (process as { execve?: unknown }).execve !== "function") {
     return { kind: "unsupported-platform" };
   }
-  const platform = host.platform;
   if (!sameArgs(argv, CLAUDE_VERSION_ARGS) && !sameArgs(argv, CLAUDE_AGENTS_INVENTORY_ARGS)) return { kind: "failed" };
   const groupSignal = deps.groupSignal ?? productionGroupSignal;
-  const deadline = performance.now() + admission.timeoutMs;
+  const deadline = Math.min(performance.now() + admission.timeoutMs, admission.deadline ?? Infinity);
   const cleanupDeadline = deadline + CLAUDE_AGENTS_INVENTORY_CLEANUP_MS;
 
   // The checks race the same deadline and the caller's signal: an abandoned
   // check never spawns.
   let stopWaiting = (): void => undefined;
   const interrupted = new Promise<"timeout" | "aborted">((resolve) => {
-    const timer = setTimeout(() => resolve("timeout"), admission.timeoutMs);
+    const timer = setTimeout(() => resolve("timeout"), Math.max(0, Math.ceil(deadline - performance.now())));
     const onAbort = (): void => resolve("aborted");
     signal?.addEventListener("abort", onAbort, { once: true });
     stopWaiting = () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); };
@@ -775,12 +792,12 @@ export async function runBoundedNativeClaudeCommand(
   // macOS ACL listings are owned children: track the one in flight so an
   // interruption still waits for its own bounded cleanup, and start no new
   // listing once interrupted.
-  const acl = host.platform === "darwin" ? deps.acl ?? createDarwinAclProof() : undefined;
+  const acl: ObservedDarwinAclProof | undefined = host.platform === "darwin" ? deps.acl ?? createDarwinAclProof() : undefined;
   let abandoned = false;
   let activeAcl: ReturnType<DarwinAclProof> | undefined;
-  const guardedAcl: DarwinAclProof | undefined = acl === undefined ? undefined : (path, at) => {
+  const guardedAcl: ObservedDarwinAclProof | undefined = acl === undefined ? undefined : (path, at, observed) => {
     if (abandoned || isAborted(signal) || performance.now() >= at) return Promise.resolve("unprovable");
-    activeAcl = acl(path, at);
+    activeAcl = acl(path, at, observed);
     return activeAcl;
   };
   // Abandon further listings and wait for the one in flight to settle, never
@@ -855,19 +872,11 @@ export async function runBoundedNativeClaudeCommand(
     if (chain === null) return { kind: "executable-changed" };
     let reobserved: { readonly value: ChainRevalidation } | "timeout" | "aborted";
     try {
-      reobserved = await withinDeadline(
-        () => revalidateChain(snapshot, chain, file, platform, guardedAcl, deadline),
-        deadline,
-        signal,
-      );
+      reobserved = await withinDeadline(() => revalidateChain(snapshot, chain, file), deadline, signal);
     } catch {
       reobserved = { value: { status: "changed" } };
     }
-    if (typeof reobserved === "string") {
-      // An interrupted macOS re-proof still waits for its own bounded listing cleanup.
-      return { kind: await abandonAcl() ? "cleanup-unconfirmed" : reobserved };
-    }
-    if (reobserved.value.status === "cleanup-unconfirmed") return { kind: "cleanup-unconfirmed" };
+    if (typeof reobserved === "string") return { kind: reobserved };
     if (reobserved.value.status !== "unchanged") return { kind: "executable-changed" };
     snapshot = reobserved.value.snapshot;
   }
@@ -971,12 +980,9 @@ export async function runBoundedNativeClaudeCommand(
   // Evidence only from the exact, unchanged chain that was assessed.
   const ancestors = ancestorsOf(file);
   if (ancestors === null) return { kind: "executable-changed" };
-  // Every earlier listing settled with an accepted verdict.
+  // Every earlier listing settled with an accepted verdict, and the post-run
+  // check starts none: it only re-observes the proven chain.
   activeAcl = undefined;
-  // A post-run macOS listing must finish, its forced reap included, inside the
-  // cleanup bound: its own cutoff reserves the proof's reap window before
-  // `cleanupDeadline`, which still bounds the whole revalidation.
-  const postRunAclCutoff = cleanupDeadline - DARWIN_CLAUDE_VERSION_PROBE_CLEANUP_MS;
   let disposeInterruption = (): void => undefined;
   const postRunInterrupted = new Promise<"late" | "aborted">((resolve) => {
     const timer = setTimeout(() => resolve("late"), Math.max(0, cleanupDeadline - performance.now()));
@@ -987,19 +993,14 @@ export async function runBoundedNativeClaudeCommand(
   let after: ChainRevalidation | "late" | "aborted";
   try {
     after = await Promise.race([
-      revalidateChain(snapshot, ancestors, file, platform, guardedAcl, postRunAclCutoff)
+      revalidateChain(snapshot, ancestors, file)
         .catch((): ChainRevalidation => ({ status: "changed" })),
       postRunInterrupted,
     ]);
   } finally {
     disposeInterruption();
   }
-  if (typeof after === "string") {
-    // An interrupted macOS re-proof waits for its listing, never past the
-    // cleanup deadline; an unconfirmed cleanup outranks the interruption.
-    return { kind: await abandonAcl() ? "cleanup-unconfirmed" : after === "late" ? "timeout" : "aborted" };
-  }
-  if (after.status === "cleanup-unconfirmed") return { kind: "cleanup-unconfirmed" };
+  if (typeof after === "string") return { kind: after === "late" ? "timeout" : "aborted" };
   // Decide on the live signal and clock before publishing any evidence.
   if (isAborted(signal)) return { kind: "aborted" };
   if (performance.now() >= cleanupDeadline) return { kind: "timeout" };
@@ -1112,6 +1113,8 @@ export interface NativeClaudeDaemonAttachRequest {
   /** The exact absolute, normalized workspace the session must be listed under. */
   readonly workspace: string;
   readonly signal?: AbortSignal;
+  /** Initial automatic restore only: release the roster loop when extra config backoff begins. */
+  readonly onConfigBackoff?: () => void;
   /** Whole-resolution bound: positive integer, at most {@linkcode CLAUDE_AGENTS_INVENTORY_MAX_TIMEOUT_MS}. */
   readonly timeoutMs?: number;
   /** Test seam only. */
@@ -1120,6 +1123,14 @@ export interface NativeClaudeDaemonAttachRequest {
   readonly clock?: () => number;
   /** Test seam only: one configuration observation (defaults to the no-follow `lstat` fingerprint). */
   readonly configObserver?: (watch: { readonly file: string; readonly others: readonly string[] }) => Promise<string | undefined>;
+  /**
+   * Test fixture seam only: called synchronously after each settled configuration
+   * observation with that observation's ordinal (1 is the initial read), so a
+   * fixture can land a change in the gap between one read's final observation and
+   * the next read's pre-spawn check. It is handed only that ordinal, it decides
+   * nothing, its result is ignored, and a throw cannot change an outcome.
+   */
+  readonly onConfigObserved?: (observation: number) => void;
 }
 
 /** A request's launch-admission inputs, each read exactly once and validated. */
@@ -1132,6 +1143,8 @@ interface AdmittedAttachRequest {
   readonly workspace: string;
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
+  readonly onConfigBackoff: (() => void) | undefined;
+  readonly onConfigObserved: ((observation: number) => void) | undefined;
   readonly testRunner: NativeClaudeCommandRunner | undefined;
   readonly clock: (() => number) | undefined;
   readonly configObserver: NativeClaudeDaemonAttachRequest["configObserver"];
@@ -1141,7 +1154,7 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
   try {
     if (request === null || typeof request !== "object") return undefined;
     const {
-      file, identity, env, cwd, sessionId, workspace, signal, timeoutMs, runner, clock, configObserver,
+      file, identity, env, cwd, sessionId, workspace, signal, onConfigBackoff, onConfigObserved, timeoutMs, runner, clock, configObserver,
     } = request as Record<keyof NativeClaudeDaemonAttachRequest, unknown>;
     const identityCopy = snapshotIdentity(identity);
     const envCopy = snapshotEnv(env);
@@ -1153,6 +1166,8 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
       || typeof bound !== "number" || !Number.isSafeInteger(bound) || bound <= 0
       || bound > CLAUDE_AGENTS_INVENTORY_MAX_TIMEOUT_MS
       || (signal !== undefined && !(signal instanceof AbortSignal))
+      || (onConfigBackoff !== undefined && (signal === undefined || typeof onConfigBackoff !== "function"))
+      || (onConfigObserved !== undefined && typeof onConfigObserved !== "function")
       || (runner !== undefined && typeof runner !== "function")
       || (clock !== undefined && typeof clock !== "function")
       || (configObserver !== undefined && typeof configObserver !== "function")) {
@@ -1167,6 +1182,8 @@ function snapshotAttachRequest(request: unknown): AdmittedAttachRequest | undefi
       workspace,
       timeoutMs: bound,
       signal,
+      onConfigBackoff: onConfigBackoff as (() => void) | undefined,
+      onConfigObserved: onConfigObserved as ((observation: number) => void) | undefined,
       testRunner: runner as NativeClaudeCommandRunner | undefined,
       clock: clock as (() => number) | undefined,
       configObserver: configObserver as NativeClaudeDaemonAttachRequest["configObserver"],
@@ -1279,22 +1296,57 @@ async function withinDeadline<T>(
   }
 }
 
+interface ConfigObservation {
+  readonly fingerprint: string;
+  readonly profile: string | undefined;
+  /** The fingerprint of every watched object except the config file itself. */
+  readonly watchFingerprint?: string;
+}
+
+/**
+ * A watched profile directory's authority -- identity, type, both owners, and
+ * mode -- or `undefined` when the path is not a directory. The config file's
+ * parent is always part of it, so in the `$HOME` layout the home directory's
+ * own ownership and permissions are compared too.
+ */
+function profileAuthority(stats: BigIntStats): string | undefined {
+  return (Number(stats.mode) & S_IFMT) === S_IFDIR ? objectAuthority(stats) : undefined;
+}
+
 /** `undefined` when the config file is absent, not a non-empty regular file, or unobservable. */
-async function observeConfig(watch: ConfigWatch): Promise<string | undefined> {
+async function observeConfig(watch: ConfigWatch): Promise<ConfigObservation | undefined> {
   try {
-    const file = stateOf(await lstat(watch.file, { bigint: true }));
+    const parent = posix.dirname(watch.file);
+    const parentStats = await lstat(parent, { bigint: true });
+    const parentState = stateOf(parentStats);
+    let profile = profileAuthority(parentStats);
+    // The config file's parent is watched by authority in every layout, whether
+    // or not a refresh can be authorized for it: a linked second profile
+    // directory disables the refresh, it never erases this observation.
+    const parentFingerprint = profile ?? `${fingerprint(parentState)}:${parentState.mode}`;
+    const fileStats = await lstat(watch.file, { bigint: true });
+    const file = stateOf(fileStats);
     if ((file.mode & S_IFMT) !== S_IFREG || file.size === 0n) return undefined;
-    const parts = [`${fingerprint(file)}:${file.mode}`];
+    const parts = [parentFingerprint];
     for (const path of watch.others) {
+      if (path === parent) continue; // already carried by parentFingerprint
       try {
-        const state = stateOf(await lstat(path, { bigint: true }));
-        parts.push(`${fingerprint(state)}:${state.mode}`);
+        const stats = await lstat(path, { bigint: true });
+        const state = stateOf(stats);
+        // With HOME, .claude is a second profile directory; backups are not.
+        if (path === watch.others[0]) {
+          const identity = profileAuthority(stats);
+          profile = profile === undefined || identity === undefined ? undefined : `${profile}/${identity}`;
+        }
+        parts.push((state.mode & S_IFMT) === S_IFDIR ? objectAuthority(stats) : `${fingerprint(state)}:${state.mode}`);
       } catch (error) {
         if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return undefined;
         parts.push("absent");
       }
     }
-    return parts.join("|");
+    // The file is kept apart so the reread can adopt a fresh file and nothing else.
+    const watchFingerprint = [profile, ...parts].join("|");
+    return { fingerprint: `${watchFingerprint}|${fingerprint(file)}:${file.mode}`, profile, watchFingerprint };
   } catch {
     return undefined;
   }
@@ -1423,32 +1475,64 @@ export async function resolveNativeClaudeDaemonAttach(
   // below rereads the caller's object, so later mutation changes no authority.
   const admitted = snapshotAttachRequest(request);
   if (admitted === undefined) return unavailable("invalid-request");
-  const { file, identity, cwd, sessionId, workspace, timeoutMs, env, signal, testRunner } = admitted;
+  const { file, identity, cwd, sessionId, workspace, timeoutMs, env, signal, onConfigBackoff, onConfigObserved, testRunner } = admitted;
   const clock = admitted.clock ?? (() => performance.now());
+  let observations = 0;
   const watch = configWatchFor(env);
   if (watch === undefined) return unavailable("invalid-request");
   if (isAborted(signal)) return unavailable("aborted");
 
-  // One deadline covers every configuration observation and both runs.
+  // One deadline covers every configuration observation and command.
   const deadline = performance.now() + timeoutMs;
-  const observe = admitted.configObserver ?? observeConfig;
   // A configuration observation that fails is "unobservable", never an exception.
-  const readConfig = () => withinDeadline(async () => {
-    try { return await observe(watch); } catch { return undefined; }
-  }, deadline, signal);
+  const readConfig = async (): Promise<"timeout" | "aborted" | { readonly value: ConfigObservation | undefined }> => {
+    const observed = await withinDeadline(async () => {
+      try {
+        if (admitted.configObserver === undefined) return await observeConfig(watch);
+        const fingerprint = await admitted.configObserver(watch);
+        return fingerprint === undefined ? undefined : { fingerprint, profile: undefined };
+      } catch { return undefined; }
+    }, deadline, signal);
+    if (typeof observed === "string") return observed;
+    // The test fixture seam sees only this observation's ordinal, after it
+    // settled, so a fixture can land a change in the gap before the next one.
+    if (onConfigObserved !== undefined) {
+      observations += 1;
+      try { onConfigObserved(observations); } catch { /* a fixture seam decides nothing */ }
+    }
+    return observed;
+  };
 
   // Proven context: an initialized configuration, observed before any spawn.
   const initial = await readConfig();
   if (typeof initial === "string") return unavailable(runFailure({ kind: initial }));
-  const configBefore = initial.value;
+  let configBefore = initial.value;
   if (configBefore === undefined) return unavailable("config-uninitialized");
+  let attempt = 0;
+  // The pre-spawn configuration check for every inventory command.
+  // A fingerprint that moved while no read was in flight is
+  // latched as the baseline the upcoming answer is judged against — same profile
+  // authority and an initialized config file only. On the controlled reread the
+  // rest of the watched objects must be unchanged too: only the config file may
+  // be refreshed there, and no extra command, observation, or deadline is spent.
   const checkConfig = async (): Promise<"config-mutated" | "timeout" | "aborted" | undefined> => {
     const observed = await readConfig();
     if (typeof observed === "string") return observed;
-    return observed.value === configBefore ? undefined : "config-mutated";
+    if (observed.value?.fingerprint === configBefore?.fingerprint) return undefined;
+    if (configBefore?.profile !== undefined && observed.value?.profile === configBefore.profile
+      && (attempt === 0 || observed.value.watchFingerprint === configBefore.watchFingerprint)) {
+      configBefore = observed.value;
+      return undefined;
+    }
+    return "config-mutated";
   };
 
-  const runner = testRunner ?? runBoundedNativeClaudeCommand;
+  const runner: typeof runBoundedNativeClaudeCommand = testRunner ?? runBoundedNativeClaudeCommand;
+  // #953: this resolution proves the executable path's macOS extended ACLs once
+  // and every command it runs reuses that answer. The bundle is local to this
+  // call, so the next resolution proves the path against its own observation.
+  const resolutionAcl = currentHostFacts().platform === "darwin" ? createOncePerResolutionAclProof() : undefined;
+  const resolutionDeps: NativeClaudeCommandRunDeps = resolutionAcl === undefined ? {} : { acl: resolutionAcl };
   const runOnce = async (
     args: readonly string[],
     expectedImage?: string,
@@ -1461,6 +1545,7 @@ export async function resolveNativeClaudeDaemonAttach(
       const refusal = await beforeSpawn();
       if (refusal !== undefined) return runFailure({ kind: refusal });
     }
+    if (isAborted(signal)) return "aborted";
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) return "inventory-timeout";
     let result: unknown;
@@ -1470,11 +1555,12 @@ export async function resolveNativeClaudeDaemonAttach(
         cwd,
         identity,
         timeoutMs: remaining,
+        deadline,
         maxOutputBytes: CLAUDE_AGENTS_INVENTORY_MAX_OUTPUT_BYTES,
         ...(expectedImage !== undefined ? { expectedImage } : {}),
         ...(signal !== undefined ? { signal } : {}),
         ...(beforeSpawn !== undefined && testRunner === undefined ? { beforeSpawn } : {}),
-      });
+      }, resolutionDeps);
     } catch {
       return "inventory-failed";
     }
@@ -1493,26 +1579,52 @@ export async function resolveNativeClaudeDaemonAttach(
     return unavailable("unverified-build");
   }
 
-  // The inventory may run only on the image that passed the build check.
-  const inventoryRun = await runOnce(CLAUDE_AGENTS_INVENTORY_ARGS, versionRun.image);
-  if (typeof inventoryRun === "string") return unavailable(inventoryRun);
-  if (inventoryRun.image !== versionRun.image) return unavailable("executable-changed");
-  const issuedAtMs = clock();
-  const configRefusal = await checkConfig();
-  if (configRefusal !== undefined) return unavailable(runFailure({ kind: configRefusal }));
-
-  const classified = classifyNativeClaudeAgentsInventory(inventoryRun.stdout, { sessionId, workspace });
-  // The final observation checked its bounds before this continuation resumed:
-  // decide on the live signal and clock before publishing any classification
-  // (an absence is evidence too) or issuing a selection.
-  if (isAborted(signal)) return unavailable("aborted");
-  if (performance.now() >= deadline) return unavailable("inventory-timeout");
-  if (classified.outcome !== "exact-live-job") return classified;
-  const outcome: NativeClaudeExactLiveJob = Object.freeze({ ...classified, providerVersion: version });
-  ISSUED.set(outcome, Object.freeze({
-    file, env, cwd, issuedAtMs, shortId: classified.selector.value, providerVersion: version,
-  }));
-  return outcome;
+  const backoffMs = [500, 1_000, 2_000];
+  for (; ; attempt++) {
+    const run = await runOnce(CLAUDE_AGENTS_INVENTORY_ARGS, versionRun.image);
+    if (typeof run === "string") return unavailable(run);
+    if (run.image !== versionRun.image) return unavailable("executable-changed");
+    const issuedAtMs = clock();
+    const after = await readConfig();
+    if (typeof after === "string") return unavailable(runFailure({ kind: after }));
+    if (after.value?.fingerprint !== configBefore.fingerprint) {
+      const wait = backoffMs[attempt - 1];
+      if (configBefore.profile === undefined || after.value?.profile !== configBefore.profile
+        || (attempt !== 0 && (onConfigBackoff === undefined || wait === undefined
+          || after.value.watchFingerprint !== configBefore.watchFingerprint))) {
+        return unavailable("config-mutated");
+      }
+      // Claude may rewrite config. Discard that stdout, even if it
+      // looks usable; the same executable must produce a stable fresh read.
+      configBefore = after.value;
+      if (attempt !== 0 && wait !== undefined) {
+        if (isAborted(signal)) return unavailable("aborted");
+        if (performance.now() + wait >= deadline) return unavailable("inventory-timeout");
+        if (attempt === 1) {
+          try { onConfigBackoff?.(); } catch { /* presentation cannot affect admission */ }
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const waited = await withinDeadline(() => new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, wait);
+          }), deadline, signal);
+          if (typeof waited === "string") return unavailable(runFailure({ kind: waited }));
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      continue;
+    }
+    const classified = classifyNativeClaudeAgentsInventory(run.stdout, { sessionId, workspace });
+    if (isAborted(signal)) return unavailable("aborted");
+    if (performance.now() >= deadline) return unavailable("inventory-timeout");
+    if (classified.outcome !== "exact-live-job") return classified;
+    const outcome: NativeClaudeExactLiveJob = Object.freeze({ ...classified, providerVersion: version });
+    ISSUED.set(outcome, Object.freeze({
+      file, env, cwd, issuedAtMs, shortId: classified.selector.value, providerVersion: version,
+    }));
+    return outcome;
+  }
 }
 
 // ---------------------------------------------------------------------------

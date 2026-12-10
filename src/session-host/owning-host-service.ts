@@ -117,6 +117,9 @@ export type OwningHostManager = Pick<InstanceManager,
   // same way: a manager without them simply remembers no provider conversation for
   // a native slot, so that slot can only ever come back as unavailable.
   | "readNativeConversationIdentity" | "hasProvedNativeConversation"
+  // The owner-private verified Claude title read is optional the same way: without
+  // it a Claude slot simply remembers no title fallback.
+  | "readVerifiedClaudeTitle"
   | "mayHaveCreatedNamedCodexThread">> & {
   // Local and peer Codex Edit share the manager's one single-use admission.
   openOwnedCodexNameEdit?(instanceId: string, expectedSelection?: string): NativeCodexNameEdit | undefined;

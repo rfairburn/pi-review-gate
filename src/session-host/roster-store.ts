@@ -139,8 +139,17 @@ const MAX_COORDINATION_BYTES = 192;
  */
 export const MAX_ROSTER_ENTRIES = 64;
 
-/** Upper bound for the whole published roster document. */
+/** Upper bound for roster data other than validated Claude title fields. */
 export const MAX_ROSTER_FILE_BYTES = 64 * 1024;
+
+/**
+ * The separate, finite allowance for optional Claude titles: only local slots can
+ * carry one, and one encoded title field is at most its key plus six JSON bytes
+ * per code point. A title never subsidizes other roster data, and other data
+ * never crowds out a verified title.
+ */
+const MAX_ROSTER_FILE_WITH_TITLES_BYTES = MAX_ROSTER_FILE_BYTES + MAX_ROSTER_ENTRIES
+  * (Buffer.byteLength(',"claudeTitle":""', "utf8") + 6 * MAX_NATIVE_SESSION_NAME_LENGTH);
 
 export { isValidRosterWorkspace, MAX_ROSTER_WORKSPACE_CHARS } from "./roster-validation";
 
@@ -209,6 +218,18 @@ export interface RosterEntry {
   readonly nativeConversationId?: string;
   /** Opaque look-up key of this Claude launch's private daemon route; never a credential. */
   readonly claudeAttachLaunchId?: string;
+  /**
+   * Claude slots only: the bounded display projection of the last provider title
+   * this host accepted from the row's own verified current-title path for exactly
+   * this entry's `nativeConversationId`. A private presentation fallback shown
+   * only while that same conversation is proved and no fresh title is observed;
+   * never a Pi `name`, a launch argument, a peer value, or a diagnostic. It is
+   * meaningless without the exact saved identity it describes, so present on any
+   * other slot, or one missing its conversation UUID, workspace, or launch target,
+   * it refuses the whole document. Titles have a separate bounded byte allowance
+   * and do not count against {@link MAX_ROSTER_FILE_BYTES}.
+   */
+  readonly claudeTitle?: string;
 }
 
 /**
@@ -391,6 +412,11 @@ export function parseStoredRoster(value: unknown): StoredRoster | undefined {
       && (!isNativeCliBackend(entry.backend) || !isNativeConversationId(entry.nativeConversationId))) return undefined;
     if (entry.claudeAttachLaunchId !== undefined && (entry.backend !== "claude"
       || typeof entry.claudeAttachLaunchId !== "string" || !/^[0-9a-f]{32}$/u.test(entry.claudeAttachLaunchId))) return undefined;
+    // A title describes one exact restorable saved identity: the Claude UUID, its
+    // recorded workspace, and its launch target together, never a partial one.
+    if (entry.claudeTitle !== undefined && (entry.backend !== "claude" || entry.nativeConversationId === undefined
+      || entry.workspace === undefined || entry.nativeTargetId === undefined
+      || !isValidRosterName(entry.claudeTitle))) return undefined;
     seen.add(entry.slotId);
     localEntries += 1;
     entries.push({
@@ -403,6 +429,7 @@ export function parseStoredRoster(value: unknown): StoredRoster | undefined {
       ...(entry.nativeTargetId !== undefined ? { nativeTargetId: entry.nativeTargetId } : {}),
       ...(entry.nativeConversationId !== undefined ? { nativeConversationId: entry.nativeConversationId } : {}),
       ...(entry.claudeAttachLaunchId !== undefined ? { claudeAttachLaunchId: entry.claudeAttachLaunchId } : {}),
+      ...(entry.claudeTitle !== undefined ? { claudeTitle: entry.claudeTitle } : {}),
     });
   }
   // The remembered active entry is a LOCAL slot; a remote card never owns this
@@ -561,10 +588,28 @@ function syncDirectoryBestEffort(directory: string): void {
   }
 }
 
+/**
+ * Whether one roster document of `bytes` raw bytes exceeds its budget: the
+ * unchanged {@link MAX_ROSTER_FILE_BYTES} for everything except validated Claude
+ * title fields, whose canonical encoded size alone is credited against the
+ * separate bounded title allowance. A titleless document keeps exactly the old rule.
+ */
+function rosterExceedsBudget(roster: StoredRoster, bytes: number): boolean {
+  if (bytes <= MAX_ROSTER_FILE_BYTES) return false;
+  if (bytes > MAX_ROSTER_FILE_WITH_TITLES_BYTES) return true;
+  let remaining = bytes;
+  for (const entry of roster.entries) {
+    if (isLocalRosterEntry(entry) && entry.claudeTitle !== undefined) {
+      remaining -= Buffer.byteLength(`,"claudeTitle":${JSON.stringify(entry.claudeTitle)}`, "utf8");
+    }
+  }
+  return remaining > MAX_ROSTER_FILE_BYTES;
+}
+
 /** Durable atomic publication of one roster document inside its owned state directory. */
 function publishRoster(stateDir: string, roster: StoredRoster): void {
   const body = `${JSON.stringify(roster)}\n`;
-  if (Buffer.byteLength(body, "utf8") > MAX_ROSTER_FILE_BYTES) {
+  if (rosterExceedsBudget(roster, Buffer.byteLength(body, "utf8"))) {
     throw new Error("session-host: the session-host roster exceeds the supported size");
   }
   const path = join(stateDir, ROSTER_FILENAME);
@@ -710,7 +755,11 @@ function readAll(fd: number, size: number): Buffer | undefined {
  */
 export function readRosterStore(agentDir: string): RosterReadResult {
   const path = rosterStorePath(agentDir);
-  const opened = openExistingRegularFile(path, MAX_ROSTER_FILE_BYTES);
+  const oversized: RosterReadResult = {
+    status: "unavailable",
+    reason: `The session-host roster exceeds the ${MAX_ROSTER_FILE_BYTES}-byte base supported size plus its bounded Claude title allowance; it was left untouched.`,
+  };
+  const opened = openExistingRegularFile(path, MAX_ROSTER_FILE_WITH_TITLES_BYTES);
   if (!("fd" in opened)) {
     switch (opened.reason) {
       case "absent":
@@ -718,10 +767,7 @@ export function readRosterStore(agentDir: string): RosterReadResult {
       case "unsafe":
         return { status: "unavailable", reason: "The session-host roster is not a regular file; it was left untouched." };
       case "oversized":
-        return {
-          status: "unavailable",
-          reason: `The session-host roster exceeds the ${MAX_ROSTER_FILE_BYTES}-byte supported size; it was left untouched.`,
-        };
+        return oversized;
       default:
         return { status: "unavailable", reason: "The session-host roster could not be read; it was left untouched." };
     }
@@ -745,7 +791,7 @@ export function readRosterStore(agentDir: string): RosterReadResult {
         reason: "The session-host roster has an unsupported or malformed schema; it was left untouched.",
       };
     }
-    return { status: "loaded", roster };
+    return rosterExceedsBudget(roster, buffer.length) ? oversized : { status: "loaded", roster };
   } finally {
     try {
       closeSync(fd);

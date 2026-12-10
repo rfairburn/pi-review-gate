@@ -304,6 +304,21 @@ test("#953 without the owner's opt-in an interactive session is refused at once,
   }
 });
 
+test("unconfirmed inventory cleanup refuses an exact POSIX resume even without a saved route", hostOnly, async () => {
+  const run = await harness();
+  try {
+    // The automatic startup restore (with the wait) and the Retry-shaped request (without it).
+    for (const wait of [{}, undefined]) {
+      const error = await run.refusal({ answers: [unavailable("inventory-cleanup-unconfirmed")], ...(wait === undefined ? {} : { wait }) });
+      restoreError(error, "inventory-cleanup-unconfirmed");
+    }
+    assert.equal(run.probes.length, 2, "each request read the inventory once");
+    assert.deepEqual(run.steps, [], "and neither waited or polled again");
+  } finally {
+    await run.cleanup();
+  }
+});
+
 test("#953 the opted-in restoration waits with fresh checks, then resumes exactly the same conversation", hostOnly, async () => {
   const run = await harness();
   try {
@@ -421,6 +436,7 @@ test("#953 an unproven or mismatched recheck never becomes a POSIX legacy resume
     ["unverified-build", "inventory-unavailable"],
     ["ambiguous-session", "inventory-unavailable"],
     ["session-not-attachable", "inventory-unavailable"],
+    ["inventory-cleanup-unconfirmed", "inventory-cleanup-unconfirmed"],
     ["workspace-mismatch", "workspace-mismatch"],
   ] as const) {
     const run = await harness();
@@ -736,42 +752,46 @@ test("#953 a replaced or retargeted executable is never launched from a pre-wait
 });
 
 test("#953 a delayed read whose image is replaced while it is in flight authorizes nothing", hostOnly, async () => {
-  const run = await harness();
-  let enteredProbe!: () => void;
-  const inFlight = new Promise<void>((resolve) => { enteredProbe = resolve; });
-  let answerRead!: () => void;
-  const replaced = new Promise<void>((resolve) => { answerRead = resolve; });
-  try {
-    // Gated: the second read is held open until the fixture has replaced the
-    // image behind the exact canonical pathname, so the affirmative answer it
-    // eventually returns was produced by a read of the admitted image while the
-    // target that exists now is a different one. The probe re-resolves and then
-    // takes its identity observation last, so that answer is refused here.
-    const refusal = run.refusal({
-      answers: [interactive(UUID, run.workspace)],
-      wait: {},
-      onProbe: async (index) => {
-        if (index === 1) enteredProbe();
-      },
-      inventory: async (index) => {
-        if (index === 0) return interactive(UUID, run.workspace);
-        await replaced;
-        return noLive;
-      },
-    });
-    await inFlight;
-    await rm(run.file);
-    await writeFile(run.file, "#!/bin/sh\necho never invoked\n");
-    await chmod(run.file, 0o755);
-    answerRead();
-    const error = await refusal;
-    restoreError(error, "inventory-unavailable");
-    assert.equal(run.probes.length, 2, "the answer was refused where it was read");
-    assert.deepEqual(run.steps, [CLAUDE_RESTORE_WAIT_INTERVAL_MS], "and no further check was scheduled");
-    assert.equal(run.notices(), 1);
-  } finally {
-    answerRead();
-    await run.cleanup();
+  // A cleanup that could not be confirmed keeps its veto through the image change.
+  for (const [answer, expected] of [[noLive, "inventory-unavailable"],
+    [unavailable("inventory-cleanup-unconfirmed"), "inventory-cleanup-unconfirmed"]] as const) {
+    const run = await harness();
+    let enteredProbe!: () => void;
+    const inFlight = new Promise<void>((resolve) => { enteredProbe = resolve; });
+    let answerRead!: () => void;
+    const replaced = new Promise<void>((resolve) => { answerRead = resolve; });
+    try {
+      // Gated: the second read is held open until the fixture has replaced the
+      // image behind the exact canonical pathname, so the affirmative answer it
+      // eventually returns was produced by a read of the admitted image while the
+      // target that exists now is a different one. The probe re-resolves and then
+      // takes its identity observation last, so that answer is refused here.
+      const refusal = run.refusal({
+        answers: [interactive(UUID, run.workspace)],
+        wait: {},
+        onProbe: async (index) => {
+          if (index === 1) enteredProbe();
+        },
+        inventory: async (index) => {
+          if (index === 0) return interactive(UUID, run.workspace);
+          await replaced;
+          return answer;
+        },
+      });
+      await inFlight;
+      await rm(run.file);
+      await writeFile(run.file, "#!/bin/sh\necho never invoked\n");
+      await chmod(run.file, 0o755);
+      answerRead();
+      const error = await refusal;
+      restoreError(error, expected);
+      assert.equal(run.probes.length, 2, "the answer was refused where it was read");
+      assert.deepEqual(run.steps, [CLAUDE_RESTORE_WAIT_INTERVAL_MS], "and no further check was scheduled");
+      assert.equal(run.notices(), 1);
+    } finally {
+      answerRead();
+      await run.cleanup();
+    }
   }
 });
 

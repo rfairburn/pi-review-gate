@@ -79,12 +79,21 @@ option. Preserve independently justified generic product boundaries such as
 explicit input scopes, path/type validation, no-follow handling, and ownership
 checks.
 
-## Safety invariants (fail closed)
+## Safety invariants
 
-Cancellation, durability, and security semantics are fail-closed by design (see
-[docs/security-model.md](docs/security-model.md) and
-[docs/recovery.md](docs/recovery.md)). Do not weaken a fail-closed default,
-bypass a review gate, or hide reviewer information to make a check pass.
+Review gates fail closed. Report review outcomes accurately. Address blocking
+findings or record the maintainer’s explicit decision to accept the risk.
+Respect configured merge gates. An accepted risk stays visible in the review
+record. Never mark a failed, skipped, or incomplete review as passing. Give
+reviewers the information they need.
+
+Preserve the cancellation and durability guarantees in
+[docs/recovery.md](docs/recovery.md). Evaluate security checks against the
+threat model in [docs/security-model.md](docs/security-model.md). An existing
+check can be simplified or removed when its cost in normal use outweighs the
+risk it addresses. Changes to those checks go through normal review. If a
+change alters a documented guarantee, update the guarantee and explain the
+tradeoff in the PR.
 
 ## Privacy
 

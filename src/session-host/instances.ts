@@ -1065,7 +1065,7 @@ export interface CreateInstanceOptions {
 	 * admission; the launch it may eventually hand back is admitted exactly as
 	 * every other launch is.
 	 */
-	claudeRestoreWait?: { readonly onWaiting: () => void };
+	claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void };
 	/**
 	 * Opt-in destination workspace creation (issue #493). Only an exact `true`
 	 * makes this row's own launch preparation ensure its workspace exists with one
@@ -1162,7 +1162,7 @@ export interface NativeCliLaunchRequest {
 	 * one-shot waiting notice plus this row's own cancellation signal. Absence is
 	 * every other launch, exactly as before.
 	 */
-	readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly signal: AbortSignal };
+	readonly claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly signal: AbortSignal };
 	/**
 	 * Fresh SessionSpawn launch only (issue #493): the generated one-line startup
 	 * instruction that points at this manager's owned staged prompt file, plus the
@@ -2321,11 +2321,13 @@ interface ManagedInstance {
 	nativeNamedStartupMayHaveCreatedThread?: true;
 	/**
 	 * Native CLI rows only: the one actual provider conversation title this row's own
-	 * live source positively proved for its CURRENT proved conversation. EPHEMERAL by
-	 * contract: never persisted, never the roster's remembered display name, never
-	 * sent back to the provider, and withdrawn the moment the conversation it
-	 * describes is rebound or lost. Absent means nothing was observed, which is not a
-	 * claim that the provider has no title.
+	 * live source positively proved for its CURRENT proved conversation. EPHEMERAL in
+	 * the manager: never persisted here, never sent back to the provider, and withdrawn
+	 * the moment the conversation it describes is rebound or lost. Only the owner may
+	 * read its bounded Claude projection through
+	 * {@linkcode InstanceManager.readVerifiedClaudeTitle} for its private, exact-slot
+	 * roster fallback. Absent means nothing was observed, which is not a claim that
+	 * the provider has no title.
 	 */
 	nativeConversationTitle?: string;
 	/**
@@ -2532,7 +2534,7 @@ interface ManagedInstance {
 	 * shutdown aborts this controller, which stops any further probe and guarantees
 	 * a canceled or expired row can never produce a spawn, whatever the race.
 	 */
-	nativeRestoreWait?: { readonly onWaiting: () => void; readonly controller: AbortController };
+	nativeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly controller: AbortController };
 	/** Spawn admission closes while an idle preflight or confirmed Stop is unresolved. */
 	stopAdmissionClosed: boolean;
 	sigtermSent: boolean;
@@ -5219,7 +5221,8 @@ export class InstanceManager {
 		if (claudeRestoreWait !== undefined) {
 			if (backend !== "claude" || nativeResumeConversationId === undefined
 				|| claudeRestoreWait === null || typeof claudeRestoreWait !== "object"
-				|| typeof claudeRestoreWait.onWaiting !== "function") {
+				|| typeof claudeRestoreWait.onWaiting !== "function"
+				|| (claudeRestoreWait.onConfigBackoff !== undefined && typeof claudeRestoreWait.onConfigBackoff !== "function")) {
 				throw new Error("session-host: the Claude restore wait is only valid for one exact saved Claude conversation resume");
 			}
 		}
@@ -5274,7 +5277,8 @@ export class InstanceManager {
 			// controller is created with the row so no later step can miss it.
 			...(claudeRestoreWait === undefined
 				? {}
-				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting, controller: new AbortController() } }),
+				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting,
+					onConfigBackoff: claudeRestoreWait.onConfigBackoff, controller: new AbortController() } }),
 			savedReservation: savedSession !== undefined
 				? { sessionId: savedSession.sessionId, file: savedSession.file }
 				: undefined,
@@ -7180,7 +7184,8 @@ export class InstanceManager {
 	 *
 	 * Keep the exact provider title privately for the current conversation and
 	 * project it to the bounded published label. `null` withdraws it; invalid titles
-	 * change nothing. The title is never persisted or sent back to a provider.
+	 * change nothing. The manager never persists it or sends it back to a provider;
+	 * the owner may privately remember a Claude projection for the exact saved slot.
 	 */
 	#emitNativeConversationTitle(
 		record: ManagedInstance,
@@ -7206,18 +7211,25 @@ export class InstanceManager {
 			|| record.nativeConversationLive !== true) {
 			return false;
 		}
+		// A Claude row's owner keeps a private fallback that a held verified title
+		// suppresses or replaces, so gaining or losing one is a change for the owner
+		// even when the published label (for example a title of `Claude`) is unchanged.
+		const ownerVisible = record.backend === "claude";
 		if (title === null) {
 			if (record.nativeConversationTitle === undefined) return false;
 			const changed = this.#withdrawNativeConversationTitle(record);
-			if (changed) this.#safeChanged(record.id);
+			if (changed || ownerVisible) this.#safeChanged(record.id);
 			return true;
 		}
 		const label = projectNativeProviderTitleLabel(title);
 		if (label === undefined) return false;
 		if (record.nativeConversationTitle === title) return true;
+		const previous = record.nativeConversationTitle;
 		record.nativeConversationTitle = title;
 		if (record.label !== label) {
 			record.label = label;
+			this.#safeChanged(record.id);
+		} else if (ownerVisible && previous === undefined) {
 			this.#safeChanged(record.id);
 		}
 		return true;
@@ -7481,6 +7493,27 @@ export class InstanceManager {
 		const record = this.#records.get(instanceId);
 		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true
 			&& (record.claudeAttachRouting?.attached !== true || record.claudeAttachMcpProved === true);
+	}
+
+	/**
+	 * Owner-only read of one local Claude row's CURRENT verified title: the bounded
+	 * display projection of the title {@linkcode #emitNativeConversationTitle}
+	 * accepted for the exact conversation this row proved and still holds live, paired
+	 * with that conversation's UUID. `undefined` whenever no such title is held now,
+	 * which never claims the provider has no title. It is for the owner's own private
+	 * roster presentation fallback only: never a view, status, peer, wire, launch, or
+	 * diagnostic value.
+	 */
+	readVerifiedClaudeTitle(instanceId: string): { readonly conversationId: string; readonly label: string } | undefined {
+		const record = this.#records.get(instanceId);
+		if (record === undefined || record.backend !== "claude" || record.nativeConversationTitle === undefined
+			|| record.nativeConversationLive !== true || !isNativeConversationId(record.nativeConversationId)
+			|| !this.hasProvedNativeConversation(instanceId)) {
+			return undefined;
+		}
+		const label = projectNativeProviderTitleLabel(record.nativeConversationTitle);
+		if (label === undefined) return undefined;
+		return Object.freeze({ conversationId: record.nativeConversationId, label });
 	}
 
 	/** Owner-only SessionSpawn outcome evidence: settlement cannot undo a possible native thread creation. */
@@ -12865,9 +12898,10 @@ export class InstanceManager {
 				...(attachSlot === undefined ? {} : { claudeAttachRouting: { stateRoot: sessionHostStateDir(record.agentDir),
 					slotId: attachSlot, ...(record.claudeAttachLaunchId === undefined ? {} : { launchId: record.claudeAttachLaunchId }) } }),
 				// #953: the wait opt-in travels with the request it belongs to, and
-				// carries only the owner's notice plus THIS row's cancellation signal.
+				// carries the owner's notices plus THIS row's cancellation signal.
 				...(record.nativeRestoreWait === undefined ? {} : { claudeRestoreWait: {
 					onWaiting: record.nativeRestoreWait.onWaiting,
+					onConfigBackoff: record.nativeRestoreWait.onConfigBackoff,
 					signal: record.nativeRestoreWait.controller.signal,
 				} }),
 				...(initialPrompt === undefined ? {} : { initialPrompt }),

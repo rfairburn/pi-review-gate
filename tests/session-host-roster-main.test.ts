@@ -32,6 +32,7 @@ import type { SessionHostFrameWriterOptions } from "../src/session-host/frame-wr
 import { createStatusBroker, type StatusBroker } from "../src/session-host/broker";
 import type { ProfilePreparer } from "../src/session-host/profiles";
 import { SidebarController } from "../src/session-host/sidebar";
+import { TerminalDiagnosticsLog } from "../src/session-host/terminal-diagnostics-log";
 import { listSavedSessions, type SavedSessionCatalog } from "../src/session-host/saved-sessions";
 import { MAX_NATIVE_DISPLAY_NAME_CHARS, sessionBackendDisplayLabel } from "../src/session-host/session-backend";
 import { isNativeDisplayName } from "../src/session-host/session-backend";
@@ -177,7 +178,7 @@ interface FakeCreateOptions {
    * one exact remembered Claude conversation carries. Captured so a test can
    * prove which creates opted in (and that no other create ever does).
    */
-  claudeRestoreWait?: { readonly onWaiting: () => void };
+  claudeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void };
   /** Captures a supplied label so tests can detect an unexpected legacy caption. */
   label?: string;
 }
@@ -188,6 +189,8 @@ interface FakeNativeIdentity {
   conversationId?: string;
   caption?: string;
   proved: boolean;
+  /** The verified current Claude title the real manager holds for `conversationId`. */
+  title?: string;
 }
 
 /** Minimal frame/input-mode surface so live rows can genuinely receive routed input. */
@@ -237,6 +240,7 @@ class FakeManager {
    * answer also sees no notice.
    */
   interactiveRestoreCalls?: Set<number>;
+  configBackoffCalls?: Set<number>;
   /** #953: how many waiting notices this fake actually delivered. */
   restoreWaitNotices = 0;
   /** The next Claude create settles as the launcher's typed expired-wait refusal. */
@@ -341,6 +345,7 @@ class FakeManager {
         }
       });
     }
+    if (this.configBackoffCalls?.has(call)) queueMicrotask(() => options.claudeRestoreWait?.onConfigBackoff?.());
     const pending = this.finishCreate(id, sessionId, call);
     this.pendingCreates.add(pending);
     void pending.then(() => this.pendingCreates.delete(pending), () => this.pendingCreates.delete(pending));
@@ -538,6 +543,39 @@ class FakeManager {
     return this.views.some((view) => view.id === id) && this.nativeIdentity.get(id)?.proved === true;
   }
 
+  /** The owner-private verified Claude title read, shaped like the real one. */
+  readVerifiedClaudeTitle(id: string): { readonly conversationId: string; readonly label: string } | undefined {
+    const view = this.views.find((candidate) => candidate.id === id);
+    const identity = this.nativeIdentity.get(id);
+    if (view?.backend !== "claude" || identity?.proved !== true || identity.conversationId === undefined
+      || identity.title === undefined) return undefined;
+    return Object.freeze({ conversationId: identity.conversationId, label: identity.title });
+  }
+
+  /**
+   * Test hook: the run's verified current-title path accepts `title` for its proved
+   * conversation (a string), or withdraws it (`null`, as a startup or Stop reset or a
+   * nameless sample does). The row label follows, exactly like the real manager.
+   */
+  setVerifiedClaudeTitle(id: string, title: string | null): boolean {
+    const index = this.views.findIndex((view) => view.id === id);
+    const identity = this.nativeIdentity.get(id);
+    if (index < 0 || identity?.proved !== true || identity.conversationId === undefined) return false;
+    if (title === null) delete identity.title;
+    else identity.title = title;
+    this.views[index] = { ...this.views[index]!, label: title ?? sessionBackendDisplayLabel("claude") };
+    this.onChange?.(id);
+    return true;
+  }
+
+  #withdrawTitle(id: string): void {
+    const identity = this.nativeIdentity.get(id);
+    if (identity?.title === undefined) return;
+    delete identity.title;
+    const index = this.views.findIndex((view) => view.id === id);
+    if (index >= 0) this.views[index] = { ...this.views[index]!, label: sessionBackendDisplayLabel("claude") };
+  }
+
   /**
    * Test hook: the run's own source proves a conversation. A restoring row accepts
    * only its admitted id until that is proved, exactly like the real manager.
@@ -553,6 +591,8 @@ class FakeManager {
       if (firstProof) this.onChange?.(id);
       return true;
     }
+    // A rebind withdraws the previous conversation's title, like the real manager.
+    this.#withdrawTitle(id);
     identity.conversationId = conversationId;
     this.onChange?.(id);
     return true;
@@ -562,6 +602,7 @@ class FakeManager {
   loseNativeConversation(id: string): void {
     const identity = this.nativeIdentity.get(id);
     if (identity === undefined || !identity.proved) return;
+    this.#withdrawTitle(id);
     delete identity.conversationId;
     this.onChange?.(id);
   }
@@ -3270,6 +3311,169 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
   }
 });
 
+async function claudeAutoRetryHost(t: TestContext, name: string, codexGate?: Promise<void>,
+  firstAttempt: { refused: boolean; active?: true } = { refused: true }) {
+  const root = makeRoot(name);
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  [agentDir, workspace].forEach((dir) => mkdirSync(dir));
+  const entry: RosterEntry = { slotId: "auto-slot", workspace: realpathSync(workspace), backend: "claude",
+    nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
+  const codex: RosterEntry = { slotId: "codex-slot", workspace: realpathSync(workspace), backend: "codex",
+    nativeTargetId: "codex", nativeConversationId: CODEX_UUID };
+  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: codexGate === undefined ? [entry] : [entry, codex],
+    ...(firstAttempt.active === true ? { activeSlotId: entry.slotId } : {}) });
+  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const manager = await readyWith(harness, (owner) => {
+    owner.nextNativeLaunchRefused = firstAttempt.refused;
+    if (codexGate !== undefined) [owner.gateCreateCall, owner.createGate] = [2, codexGate];
+  });
+  const step = async (ms: number, late = 0): Promise<void> => {
+    clock += ms + late;
+    t.mock.timers.tick(ms);
+    for (let i = 0; i < 6; i += 1) await nextTurn();
+  };
+  const close = async (inspect?: () => void): Promise<void> => {
+    t.mock.timers.reset();
+    assert.equal(await quit(harness), 0);
+    try { inspect?.(); } finally { rmSync(root, { recursive: true, force: true }); }
+  };
+  return { agentDir, entry, harness, manager, step, close, advance: (ms: number) => { clock += ms; } };
+}
+
+test("a startup Claude restore refused before spawn is retried automatically in its exact slot, and never after proof", async (t) => {
+  const host = await claudeAutoRetryHost(t, "claude-auto-retry", undefined, { refused: true, active: true });
+  const { manager, harness, step } = host;
+  try {
+    assert.equal(manager.createCallCount, 1, "the first attempt stays immediate");
+    harness.terminal.emitInput(UP); // New -> Saved
+    harness.terminal.emitInput(UP); // -> the refused Claude row
+    assert.equal(harness.sidebar?.selectedId, "row-1");
+    const focus = harness.sidebar?.focus;
+    assert.equal(harness.sidebar?.activeMainOwnerID, "row-1", "the remembered active entry is the refused row");
+    manager.nextNativeLaunchRefused = true;
+    await step(4_999);
+    assert.equal(manager.createCallCount, 1, "nothing is retried before the shared cadence");
+    await step(1);
+    assert.equal(manager.createCallCount, 2, "the refused slot is retried without a click");
+    assert.equal(harness.sidebar?.selectedId, "row-2", "the highlight follows the in-slot replacement");
+    assert.equal(harness.sidebar?.activeMainOwnerID, undefined, "the replacement is not activated");
+    assert.equal(loadedRoster(host.agentDir).activeSlotId, host.entry.slotId, "the slot stays the remembered active entry");
+    await step(5_000);
+    assert.equal(manager.createCallCount, 3, "a second settled refusal is retried again");
+    await step(5_000);
+    assert.equal(manager.createCallCount, 3, "a live, still unproved attempt is never duplicated");
+    assert.equal(manager.proveNativeConversation("row-3", CLAUDE_UUID), true);
+    await step(5_000);
+    assert.deepEqual(manager.list().map((view) => [view.id, view.lifecycle]), [["row-3", "alive"]],
+      "each retry replaced the failed row in place");
+    assert.deepEqual(manager.createOptions.map((option) => [option.nativeResumeConversationId, option.workspace,
+      option.nativeCliTarget, option.claudeRestoreWait !== undefined]),
+    [[CLAUDE_UUID, host.entry.workspace, "claude", true], ...Array.from({ length: 2 },
+      () => [CLAUDE_UUID, host.entry.workspace, "claude", false])], "every attempt is the exact saved slot");
+    assert.deepEqual(rememberedSlots(loadedRoster(host.agentDir)), [host.entry], "the slot is kept, not moved or duplicated");
+    assert.equal(harness.sidebar?.selectedId, "row-3");
+    assert.equal(harness.sidebar?.focus, focus, "an automatic retry changes no focus");
+    assert.notEqual(harness.sidebar?.activeMainOwnerID, "row-3", "and activates nothing");
+    manager.exitRow("row-3");
+    for (let i = 0; i < 8; i += 1) await step(5_000);
+    assert.equal(manager.createCallCount, 3, "a proved run that later exits is never retried automatically");
+  } finally {
+    await host.close();
+  }
+});
+
+test("automatic Claude restore retries stop at the absolute restore-wait deadline", async (t) => {
+  const host = await claudeAutoRetryHost(t, "claude-auto-retry-window");
+  try {
+    for (let i = 0; i < 12; i += 1) {
+      host.manager.nextNativeLaunchRefused = true;
+      await host.step(5_000);
+    }
+    assert.equal(host.manager.createCallCount, 9, "one immediate attempt and one retry per 5s inside the 45s window");
+    assert.deepEqual(rememberedSlots(loadedRoster(host.agentDir)), [host.entry]);
+    assert.equal(host.harness.sidebar?.items.find((item) => item.unavailable === true)?.retryNativeRestore, true,
+      "the deliberate Retry remains offered afterwards");
+  } finally {
+    await host.close();
+  }
+  const late = await claudeAutoRetryHost(t, "claude-auto-retry-late");
+  try {
+    await late.step(5_000, 45_000);
+    assert.equal(late.manager.createCallCount, 1, "a first callback delayed past the deadline admits nothing");
+  } finally {
+    await late.close();
+  }
+  for (const hook of ["list", "closeExited"] as const) {
+    const slow = await claudeAutoRetryHost(t, `claude-auto-retry-slow-${hook}`);
+    try {
+      const [original, calls] = [slow.manager[hook].bind(slow.manager) as (id?: string) => never, { count: 0 }];
+      Object.assign(slow.manager, { [hook]: (id?: string) => {
+        if (++calls.count === (hook === "list" ? 2 : 1)) slow.advance(45_000);
+        return original(id);
+      } });
+      await slow.step(5_000);
+      assert.equal(slow.manager.createCallCount, 1, `a ${hook} that outlives the deadline launches nothing`);
+      assert.equal(slow.harness.sidebar?.items.find((item) => item.unavailable === true)?.retryNativeRestore, true);
+    } finally {
+      await slow.close();
+    }
+  }
+});
+
+test("automatic Claude restore retry skips unconfirmed probe cleanup and a submitted Stop, and never waits for later rows", async (t) => {
+  let release!: () => void;
+  const gated = await claudeAutoRetryHost(t, "claude-auto-retry-gated",
+    new Promise<void>((resolve) => { release = resolve; }), { refused: true, active: true });
+  try {
+    await gated.step(5_000);
+    assert.deepEqual(gated.manager.createOptions.map((option) => option.backend), ["claude", "codex", "claude"],
+      "the Claude slot is retried while the later Codex restore is still pending");
+    release();
+    await gated.step(0);
+    assert.equal(gated.harness.sidebar?.activeMainOwnerID, undefined, "startup completion does not activate the replacement");
+    assert.equal(loadedRoster(gated.agentDir).activeSlotId, gated.entry.slotId, "the slot stays remembered");
+  } finally {
+    release();
+    await gated.close();
+  }
+  const cleanup = await claudeAutoRetryHost(t, "claude-auto-retry-cleanup");
+  try {
+    cleanup.manager.views[0] = { ...cleanup.manager.views[0]!, claudeRestoreProblem: "inventory-cleanup-unconfirmed" };
+    cleanup.manager.onChange?.("row-1");
+    await cleanup.step(5_000);
+    assert.equal(cleanup.manager.createCallCount, 1, "an unconfirmed probe cleanup is never retried automatically");
+    const row = cleanup.harness.sidebar?.items.find((item) => item.id === "row-1");
+    assert.equal(row?.retryNativeRestore, true, "the deliberate Retry stays offered");
+    assert.ok(row?.activity.some((line) => line.includes("background inventory is unavailable")), "with the existing message");
+  } finally {
+    await cleanup.close();
+  }
+  for (const idle of [false, true]) {
+    const stopped = await claudeAutoRetryHost(t, `claude-auto-retry-stop-${idle}`, undefined, { refused: false });
+    try {
+      stopped.manager.stop = async () => { throw new Error("synthetic stop failure"); };
+      if (idle) Object.assign(stopped.manager.views[0]!, { busy: false, pendingInput: false, backgroundTasks: 0, backgroundShells: 0 });
+      stopped.manager.onChange?.("row-1");
+      stopped.harness.terminal.emitInput(UP); // New -> Saved
+      stopped.harness.terminal.emitInput(UP); // -> the live, unproved Claude row
+      stopped.harness.terminal.emitInput(DELETE);
+      await stopped.step(0); // a confirmation warning is drawn before it can be confirmed
+      if (!idle) stopped.harness.terminal.emitInput(ENTER);
+      for (let i = 0; i < 6; i += 1) await nextTurn();
+      assert.notEqual(stopped.harness.sidebar?.focus, "confirm", "the Stop was submitted");
+      stopped.manager.exitRow("row-1");
+      for (let i = 0; i < 3; i += 1) await stopped.step(5_000);
+      assert.equal(stopped.manager.createCallCount, 1, "a submitted Stop is never followed by an automatic restart");
+    } finally {
+      await stopped.close();
+    }
+  }
+});
+
 test("a deliberate activation during a slow native restore wins over the remembered active entry", async () => {
   const root = makeRoot("native-restore-fence");
   const agentDir = join(root, "agent");
@@ -3399,6 +3603,38 @@ test("#953 two waiting Claude restores hold up neither the later Codex restore n
   }
 });
 
+test("#953 config backoff yields the roster without an interactive-wait or error card", async () => {
+  const root = makeRoot("restore-config-backoff");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  [agentDir, workspace].forEach((dir) => mkdirSync(dir));
+  writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [
+    { slotId: "config-slot", workspace: realpathSync(workspace), backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID },
+    { slotId: "later-slot", workspace: realpathSync(workspace), backend: "codex", nativeTargetId: "codex", nativeConversationId: CODEX_UUID },
+  ] });
+  const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+  let release = (): void => undefined;
+  try {
+    await nextTurn();
+    const manager = harness.manager;
+    assert.ok(manager);
+    manager.gateCreateCall = 1;
+    manager.createGate = new Promise<void>((resolve) => { release = resolve; });
+    manager.configBackoffCalls = new Set([1]);
+    harness.observer.settle(0);
+    for (let i = 0; i < 20 && manager.createOptions.length < 2; i++) await nextTurn();
+    assert.equal(manager.createOptions.length, 2, "Codex starts while the Claude config check is pending");
+    const card = harness.sidebar?.items.find((item) => item.id === "row-1");
+    assert.equal(card?.lifecycle, "starting");
+    assert.equal(card.restoreWaiting, undefined);
+    assert.equal(card.unavailable, undefined);
+    assert.equal(card.retryNativeRestore, undefined);
+  } finally {
+    release();
+    try { assert.equal(await quit(harness), 0); } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
 test("#953 an expired restore wait keeps its saved row, says so, and leaves exactly one wait-free deliberate Retry", async () => {
   const root = makeRoot("restore-wait-expired");
   const agentDir = join(root, "agent");
@@ -3506,6 +3742,159 @@ test("#953 Quit cancels an outstanding restore wait and the late answer starts n
     assert.equal(manager.writes.length, 0, "and it sends nothing to any provider");
     assert.equal(await harness.result, 0, "the host still exits cleanly");
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The last verified Claude title of one exact saved slot is a private local
+// presentation fallback: remembered only beside that slot's exact conversation
+// UUID, shown again after a cold restart once the restored run proves that same
+// conversation, superseded by a fresh verified title, and never inherited by
+// another slot or conversation.
+// ---------------------------------------------------------------------------
+
+function itemLabel(harness: Harness, id: string): string | undefined {
+  return harness.sidebar?.items.find((item) => item.id === id)?.label;
+}
+
+test("the last verified Claude title of an exact saved slot returns on restart without a callback, and a newer one replaces it", async () => {
+  const root = makeRoot("claude-title-restart");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  [agentDir, workspace].forEach((dir) => mkdirSync(dir));
+  const ws = realpathSync(workspace);
+  const titled: RosterEntry = { slotId: "titled", workspace: ws, backend: "claude", nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID };
+  const sameConversation: RosterEntry = { ...titled, slotId: "same-conversation" };
+  const other: RosterEntry = { ...titled, slotId: "other", nativeConversationId: LATER_UUID };
+  const codex: RosterEntry = { slotId: "codex", workspace: ws, backend: "codex", nativeTargetId: "codex", nativeConversationId: CODEX_UUID };
+  const entries = [titled, sameConversation, other, codex];
+  const proved: readonly (readonly [string, string])[] = [["row-1", CLAUDE_UUID], ["row-2", CLAUDE_UUID], ["row-3", LATER_UUID], ["row-4", CODEX_UUID]];
+  const start = async (): Promise<[Harness, FakeManager]> => {
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+    const manager = await readyWith(harness, () => undefined);
+    assert.equal(manager.createCallCount, entries.length);
+    return [harness, manager];
+  };
+  let shutdown: (() => Promise<number>) | undefined;
+  try {
+    writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries });
+    // Run 1: a pre-existing roster with no title loads and stays unchanged.
+    const [first, firstManager] = await start();
+    shutdown = () => quit(first);
+    for (const [row, uuid] of proved) assert.equal(firstManager.proveNativeConversation(row, uuid), true);
+    await nextTurn();
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), entries, "an untitled roster is republished unchanged");
+    assert.equal(itemLabel(first, "row-1"), "Claude");
+    assert.equal(firstManager.setVerifiedClaudeTitle("row-1", "Fix the build"), true);
+    await nextTurn();
+    assert.equal(itemLabel(first, "row-1"), "Fix the build");
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [{ ...titled, claudeTitle: "Fix the build" }, sameConversation, other, codex],
+      "only the exact verified slot remembers a title, beside its own conversation UUID");
+    // A startup or Stop reset (or a nameless sample) withdraws the live title only.
+    assert.equal(firstManager.setVerifiedClaudeTitle("row-1", null), true);
+    await nextTurn();
+    assert.equal(itemLabel(first, "row-1"), "Fix the build", "the same proved conversation keeps its last verified title");
+    assert.equal(rememberedSlots(loadedRoster(agentDir))[0]?.claudeTitle, "Fix the build", "a missing sample erases nothing");
+    assert.equal(await quit(first), 0);
+    shutdown = undefined;
+
+    // Run 2: a cold restart with no title callback at all.
+    const [second, secondManager] = await start();
+    shutdown = () => quit(second);
+    assert.equal(itemLabel(second, "row-1"), "Claude", "an unproved restoring row shows no remembered title");
+    assert.equal(JSON.stringify(secondManager.createOptions).includes("Fix the build"), false, "the title is never a launch input");
+    assert.equal(JSON.stringify(secondManager.nativeLaunchRequests).includes("Fix the build"), false);
+    for (const [row, uuid] of proved) assert.equal(secondManager.proveNativeConversation(row, uuid), true);
+    await nextTurn();
+    assert.equal(itemLabel(second, "row-1"), "Fix the build", "the exact proved slot shows its remembered title");
+    assert.equal(itemLabel(second, "row-2"), "Claude", "another slot of the same conversation inherits nothing");
+    assert.equal(itemLabel(second, "row-3"), "Claude", "another conversation inherits nothing");
+    assert.equal(itemLabel(second, "row-4"), "Codex", "other providers are unchanged");
+    // A fresh verified title equal to the provider label still wins over the fallback.
+    assert.equal(secondManager.setVerifiedClaudeTitle("row-1", "Claude"), true);
+    await nextTurn();
+    assert.equal(itemLabel(second, "row-1"), "Claude", "a fresh `Claude` title supersedes the remembered one");
+    assert.equal(rememberedSlots(loadedRoster(agentDir))[0]?.claudeTitle, "Claude");
+    assert.equal(secondManager.setVerifiedClaudeTitle("row-1", "Ship it"), true);
+    await nextTurn();
+    assert.equal(itemLabel(second, "row-1"), "Ship it", "a fresh verified title takes precedence");
+    assert.equal(rememberedSlots(loadedRoster(agentDir))[0]?.claudeTitle, "Ship it", "and replaces the remembered one");
+    assert.equal(await quit(second), 0);
+    shutdown = undefined;
+
+    // Run 3: the newer title returns; a conversation change forgets it for good.
+    const [third, thirdManager] = await start();
+    shutdown = () => quit(third);
+    for (const [row, uuid] of proved) assert.equal(thirdManager.proveNativeConversation(row, uuid), true);
+    await nextTurn();
+    assert.equal(itemLabel(third, "row-1"), "Ship it");
+    assert.equal(thirdManager.proveNativeConversation("row-1", CODEX_UUID), true, "an in-session /resume of another conversation");
+    await nextTurn();
+    assert.equal(itemLabel(third, "row-1"), "Claude", "a changed conversation never reuses the title");
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir))[0], { ...titled, nativeConversationId: CODEX_UUID });
+    assert.equal(await quit(third), 0);
+    shutdown = undefined;
+  } finally {
+    await shutdown?.();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a remembered Claude title survives a refused restore and returns on the Retry that proves the same conversation", async () => {
+  const root = makeRoot("claude-title-retry");
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "ws");
+  [agentDir, workspace].forEach((dir) => mkdirSync(dir));
+  const entry: RosterEntry = { slotId: "retry-slot", workspace: realpathSync(workspace), backend: "claude",
+    nativeTargetId: "claude", nativeConversationId: CLAUDE_UUID, claudeTitle: "Fix the build" };
+  let shutdown: (() => Promise<number>) | undefined;
+  try {
+    writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [entry] });
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting(),
+      createTerminalDiagnosticsLog: (opts) => new TerminalDiagnosticsLog(opts) });
+    const manager = await readyWith(harness, (owner) => { owner.nextNativeLaunchRefused = true; });
+    shutdown = () => quit(harness);
+    const refused = harness.sidebar?.items.find((item) => item.id === "row-1");
+    assert.equal(refused?.unavailable, true);
+    assert.equal(refused?.label, "Claude", "an unproved restore shows no remembered title");
+    assert.equal(refused?.retryNativeRestore, true);
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry], "a refused restore keeps the remembered title");
+    harness.terminal.emitInput(UP); // New -> Saved
+    harness.terminal.emitInput(UP); // Saved -> unavailable Claude
+    assert.equal(harness.sidebar?.selectedId, "row-1");
+    harness.terminal.emitInput(ENTER);
+    await nextTurn();
+    await nextTurn();
+    assert.equal(manager.createCallCount, 2);
+    assert.equal(manager.createOptions[1]?.nativeResumeConversationId, CLAUDE_UUID);
+    assert.equal(manager.proveNativeConversation("row-2", CLAUDE_UUID), true);
+    await nextTurn();
+    assert.equal(itemLabel(harness, "row-2"), "Fix the build", "the Retry row shows the title once it proves the same conversation");
+    assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry]);
+    assert.equal(JSON.stringify(manager.createOptions).includes("Fix the build"), false, "the title is never a launch input");
+    // The log file exists only once this run records something, so give the privacy
+    // check a real record of the ordinary kind: one bounded xterm-log line on the
+    // retried row, with no warning-relevant level.
+    const emitDiagnostic = manager.options.onTerminalDiagnostic;
+    assert.ok(emitDiagnostic !== undefined, "the host wires terminal diagnostics to its log");
+    emitDiagnostic("row-2", {
+      records: [{
+        time: new Date(0).toISOString(), level: "trace", category: "xterm-log", messageId: "parsing-data",
+        suppressedBefore: 0, originatingStack: "not-captured",
+      }],
+      suppressed: 0, warningCount: 0,
+    });
+    for (let i = 0; i < 4; i += 1) await nextTurn();
+    assert.equal(await quit(harness), 0);
+    shutdown = undefined;
+    const logged = readFileSync(TerminalDiagnosticsLog.pathFor(agentDir), "utf8");
+    assert.ok(logged.includes('"instance":"row-2"') && logged.includes('"messageId":"parsing-data"'),
+      "this run's own ordinary diagnostic is in the log the privacy check reads");
+    assert.equal(logged.includes("Fix the build"), false,
+      "the private title never enters diagnostic text");
+  } finally {
+    await shutdown?.();
     rmSync(root, { recursive: true, force: true });
   }
 });

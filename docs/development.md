@@ -1060,7 +1060,10 @@ Local and peer Codex `E` use this owner seam. Only a peer that negotiated
 `roster-codex-rename-v1` receives the opaque selection token, never the provider
 thread ID. Claude `E` is read-only; managed Claude reads `statusLine.session_name`
 for the proved current conversation, not transcript titles. Host rosters do not
-persist native names or reuse them across conversation visits. Pi naming is unchanged.
+persist native names or reuse them across conversation visits, except one private
+local Claude fallback: the last verified `session_name` of one exact saved slot and
+conversation UUID, shown only after that conversation is proved again and until a
+fresh verified name replaces it. Pi naming is unchanged.
 
 For Codex `SessionSpawn`, the private startup connector must complete `thread/start`
 with paginated history and `ephemeral: false`, `thread/name/set`, and exact

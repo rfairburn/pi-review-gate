@@ -420,6 +420,26 @@ test("the Pi exited-row resume path survives an explicit return to Main", () => 
   assert.deepEqual(harness.focused().filter((action) => action.type === "select"), []);
 });
 
+test("an automatic in-slot replacement keeps the clicked highlight and leaves a pending Pi resume alone", () => {
+  const pi = makeItem({ id: "pi", lifecycle: "exited", hasLiveProcess: false, busy: null, pendingInput: null,
+    nativeSession: { sessionId: "session-pi", epoch: 1, name: "Pi" } });
+  const harness = rowHarness(pi);
+  harness.controller.updateItems([pi, flaggedRestore({ id: "claude" })]);
+  view(harness, 60, 30);
+  harness.send(ENTER);
+  const resume = harness.focused().find((action) => action.type === "resume-row");
+  assert.ok(resume !== undefined && resume.type === "resume-row");
+  clickCard(harness, "claude", 60, 30);
+  assert.equal(harness.controller.selectedId, "claude");
+  // Main's automatic Retry fences, replaces the row in its slot, and hands the highlight on.
+  harness.controller.noteRowReplacement("claude");
+  harness.controller.updateItems([pi, flaggedRestore({ id: "claude-2" })]);
+  harness.controller.followRowReplacement("claude-2");
+  assert.equal(harness.controller.selectedId, "claude-2");
+  assert.deepEqual(harness.focused().filter((action) => action.type === "resume-row-cancel"
+    || action.type === "select"), [], "the Pi resume stays pending and nothing is activated");
+});
+
 test("a narrow flagged card is still activatable at its drawn height", () => {
   const harness = rowHarness(flaggedRestore({ id: "old" }), {});
   harness.send(SPACE); // collapse, so the card is the taller affordance+reason shape

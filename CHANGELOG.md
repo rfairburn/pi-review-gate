@@ -15,6 +15,70 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.388]
+
+- Pin line endings in the Git fixtures that assert exact landed bytes.
+
+  The workspace-target and operation-action tests now set `core.autocrlf=false`
+  in their disposable Git repositories so Git for Windows defaults cannot turn
+  the LF bytes they expect to land into CRLF.
+
+  Exact-byte assertions, the continuation check that waits for those bytes,
+  intentional CRLF coverage, and production behavior are unchanged.
+
+- Let six Codex app-server fixtures launch on native Windows.
+
+  The observation, interruption, and steering tests launch their fixture
+  scripts through the host Node executable instead of executing `.cjs` files
+  directly. The app-server arguments, ownership checks, and assertions stay
+  the same. Production launches and read-only argument guards are unchanged.
+
+- Check the mode bits Windows actually reports for durable execution files.
+
+  The continuation manifest, worker task, and staged and published release
+  record checks still require `0600` on POSIX. On Windows they check the
+  `0666` mode reported by Node, which says nothing about the file's ACL.
+
+  The existing Windows shell job runs the three exact cases in disposable
+  scratch. The writer's mode request and the publication checks are unchanged.
+
+- Keep a Claude Code turn's review evidence when a message is queued into it,
+  and name every root tool call in native Claude review bundles.
+
+  Claude Code re-fires `UserPromptSubmit` with the turn's own `prompt_id` when
+  a message is typed into a busy turn (observed on 2.1.340). The review
+  coordinator treated that as a new boundary and discarded the turn's open
+  observation interval, so that review pass and every Stop continuation
+  after it retained zero tool events. The bundles showed only "Observations
+  crossed an unmatched or closed boundary" and "No matching structured tool
+  observations were retained". A repeat of the exact root prompt identity
+  that still owns the open interval of the live exchange, including a Stop
+  continuation, now joins it, as Codex steering already did. A repeat after
+  the turn ended keeps the existing disclosed cut.
+
+  - Every root call is named in the tool event digest by tool name, call id,
+    and observed outcome. Calls whose payload is not captured (third-party
+    MCP, `ToolSearch`, `Skill`, agent tools, or a payload that could not be
+    retained) are marked "payload not captured", listed in a new evidence
+    section, and the reviewer is told to corroborate them from durable state
+    instead of treating them as missing work. Those names are outcomes only,
+    never a call start, and never displace captured payload within the
+    existing 200-event limit, including names kept from an earlier exchange.
+  - Review Gate's own managed MCP tools (`Subtasks*`, `SessionSpawn`,
+    `SessionHosts`) get exact schema projections: canonical input fields
+    under the existing caps, and from successful results only a redacted
+    status summary: outcome, task states, and group and conflict-gate status
+    (`SessionHosts`: host ids and kinds from its structured result, no saved
+    labels). A failed result, including an MCP result flagged as an error,
+    keeps identity and failure outcome only, never diagnostics; the call's
+    bounded input is still kept. The host keeps
+    that payload only for its own exact MCP server name, and a managed call
+    is always partial evidence, so Tools-only review eligibility is
+    unchanged.
+    Subtask transcripts, worker output, and review bundles are never copied.
+  - No setting, review trigger, scope, approval, callback, status, or peer
+    surface changes. Third-party MCP payloads are not captured.
+
 ## [0.1.0-dev.387]
 
 - Make the two Git-loss deferral tests runnable on native Windows.

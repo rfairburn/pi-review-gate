@@ -85,6 +85,7 @@ import {
   type NativeReviewRequestFrame,
   type NativeReviewToolObservation,
   type NativeReviewVerdict,
+  claudeReviewIdentityEvidence,
 } from "../src/session-host/native-review-hook-protocol";
 import { prepareNativeReviewHookLaunch } from "../src/session-host/native-review-hook-launch-prep";
 import {
@@ -2513,27 +2514,36 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
 
   await post("PostToolUse", { ...read, tool_response: { type: "image", file: { base64: "private-image-bytes", content: "private-image-bytes" } } });
   assert.equal(observations[3]!.incomplete, true);
-  assert.equal(observations[3]!.result, undefined);
+  // #961: an uncaptured edge is named by identity and genuine outcome, never absent.
+  assert.deepEqual(observations[3]!.result, claudeReviewIdentityEvidence("Read", "toolu_read", false));
   await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_response: { stdout: "private-image-bytes", isImage: true } });
   assert.equal(observations[4]!.incomplete, true);
-  assert.equal(observations[4]!.result, undefined);
+  assert.deepEqual(observations[4]!.result, claudeReviewIdentityEvidence("Bash", "toolu_exact", false));
   for (const tool_name of ["Agent", "Task", "mcp__unknown__tool"]) {
     await post("PostToolUse", {
       ...CLAUDE_BASH_POST, tool_name,
       tool_input: { prompt: "private-child-prompt" }, tool_response: { report: "private-child-result" },
     });
   }
-  for (const hint of observations.slice(5, 8)) {
-    assert.deepEqual(hint, { sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_exact", readOnly: false, incomplete: true });
+  for (const [index, hint] of observations.slice(5, 8).entries()) {
+    // #961: unsupported tools (Agent, Task, third-party MCP) are identity and
+    // outcome only: exact name and call id, no input, output, or failure text.
+    const toolName = ["Agent", "Task", "mcp__unknown__tool"][index]!;
+    assert.deepEqual(hint, {
+      sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_exact", readOnly: false,
+      result: claudeReviewIdentityEvidence(toolName, "toolu_exact", false),
+      incomplete: true,
+    });
   }
 
   await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_input: { command: "oversize-command".repeat(2000) } });
   assert.equal(observations[8]!.incomplete, true);
+  // A captured result without a valid start stays unpaired; no call is synthesized.
   assert.equal(observations[8]!.call, undefined);
   assert.match(observations[8]!.result?.detail ?? "", /all checks passed/);
   await post("PostToolUse", { ...CLAUDE_BASH_POST, tool_response: { stdout: registration.bootstrap.token } });
   assert.equal(observations[9]!.incomplete, true);
-  assert.equal(observations[9]!.result, undefined);
+  assert.deepEqual(observations[9]!.result, claudeReviewIdentityEvidence("Bash", "toolu_exact", false));
 
   const plainBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
   const write = {
@@ -2545,7 +2555,7 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   });
   assert.equal(observations[10]!.call?.toolName, "Write");
   assert.equal(observations[10]!.incomplete, true);
-  assert.equal(observations[10]!.result, undefined);
+  assert.deepEqual(observations[10]!.result, claudeReviewIdentityEvidence("Write", "toolu_write", false));
   const writeContent = "password=local-write-secret\nversion=2.3.4";
   const writeInput = { file_path: "notes.txt", content: writeContent };
   const writeResult = { type: "update", filePath: "notes.txt", content: writeContent };
@@ -2616,6 +2626,48 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
     ...environment, [NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV]: encodeNativeReviewBootstrapEnv({ ...registration.bootstrap, token: "0".repeat(64) }),
   });
   assert.equal(observations.length, 15);
+  // #961: a managed call is always incomplete (its result is a status summary by
+  // design), so it never forms a reviewable pair, even with a whole one-line result.
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_watch", tool_name: `mcp__pi_review_gate_${"a".repeat(32)}__SubtasksWatch`,
+    tool_input: { executionId: "exec-1", after: "cursor-3" },
+    tool_response: [{ type: "text", text: "Execution exec-1 IN PROGRESS: 0/1 tasks landed." }],
+  });
+  assert.equal(observations.length, 16);
+  const watch = observations[15]!;
+  assert.equal(watch.incomplete, true);
+  assert.match(watch.call?.detail ?? "", /"executionId": "exec-1"/);
+  assert.match(watch.result?.detail ?? "", /Execution exec-1 IN PROGRESS: 0\/1 tasks landed\./);
+  // #961: a managed failure keeps its input but no diagnostic text, in either
+  // failure form: PostToolUseFailure, or an MCP envelope's explicit error bit.
+  const steer = `mcp__pi_review_gate_${"a".repeat(32)}__SubtasksSteer`;
+  const diagnostic = "SubtasksSteer failed: worker adapter error {\"data\":\"executor-private-diagnostic\"}";
+  await post("PostToolUseFailure", {
+    ...CLAUDE_BASH_POST, hook_event_name: "PostToolUseFailure", tool_use_id: "toolu_steer_failed", tool_name: steer,
+    tool_input: { executionId: "exec-1", taskId: "task-1", instructions: "retry" }, error: diagnostic,
+  });
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_steer_envelope", tool_name: steer,
+    tool_input: { executionId: "exec-1", taskId: "task-1", instructions: "retry" },
+    tool_response: { content: [{ type: "text", text: diagnostic }], isError: true },
+  });
+  // A third-party envelope's error bit is a genuine outcome too; its content stays out.
+  await post("PostToolUse", {
+    ...CLAUDE_BASH_POST, tool_use_id: "toolu_echo_envelope", tool_name: "mcp__probe_echo__Echo",
+    tool_input: { text: "x" }, tool_response: { content: [{ type: "text", text: diagnostic }], isError: true },
+  });
+  assert.equal(observations.length, 19);
+  for (const [index, toolUseId] of [[16, "toolu_steer_failed"], [17, "toolu_steer_envelope"]] as const) {
+    const failed = observations[index]!;
+    assert.equal(failed.incomplete, true);
+    assert.match(failed.call?.detail ?? "", /"taskId": "task-1"/);
+    assert.deepEqual(failed.result, claudeReviewIdentityEvidence(steer, toolUseId, true));
+  }
+  assert.deepEqual(observations[18], {
+    sessionId: "root-session", turnId: "prompt_One-2", toolId: "toolu_echo_envelope", readOnly: false,
+    result: claudeReviewIdentityEvidence("mcp__probe_echo__Echo", "toolu_echo_envelope", true), incomplete: true,
+  });
+  assert.equal(JSON.stringify(observations.slice(16)).includes("executor-private-diagnostic"), false);
   assert.equal(children.size, 0, "every relay process and its stdio settled");
   assert.equal(recorded.requests.length, 0);
   assert.equal(observer.events.length, 0);
@@ -2632,6 +2684,195 @@ test("staged Claude post-tool exec hooks deliver only canonical root evidence to
   await broker.dispose();
   if (process.platform !== "win32") assert.equal(fs.existsSync(broker.socketPath), false);
   await assert.rejects(connect(broker.socketPath));
+});
+
+test("#961: a prompt queued into a busy Claude turn keeps the turn's evidence, and every root call is named", async () => {
+  const broker = await makeBroker();
+  const root = makeSocketRoot();
+  const workspace = path.join(root, "work");
+  const agentDir = path.join(root, "agent");
+  const home = path.join(root, "home");
+  const packageRoot = path.join(root, "package");
+  const dist = path.join(packageRoot, "dist", "src");
+  for (const dir of [workspace, agentDir, home, path.join(dist, "session-host")]) fs.mkdirSync(dir, { recursive: true });
+  for (const file of ["index.js", "session-host/reporter.js", "session-host/bootstrap-preload.js"]) {
+    fs.writeFileSync(path.join(dist, file), "// Synthetic host entry, never executed.\n");
+  }
+  // Bound checkpoint Git discovery to the disposable workspace, never the checkout.
+  execFileSync("git", ["init", "-q", "--template="], {
+    cwd: workspace,
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: "1" },
+  });
+  const sourceFile = path.join(workspace, "notes.txt");
+  fs.writeFileSync(sourceFile, "before\n");
+  const settingsPath = path.join(agentDir, "fixture.json");
+  const settings = {
+    enabled: true,
+    externalAgents: {
+      claude: { adapter: "claude-cli", command: process.execPath, review: {} },
+      fixture: {
+        adapter: "generic-cli", command: process.execPath,
+        review: { timeoutMs: 20_000, args: ["-e", `process.stdin.resume(); process.stdin.on('end', () => {
+          process.stdout.write(JSON.stringify({ verdict: 'needs_changes', summary: 'fixture block', findings: [] }));
+        });`] },
+      },
+    },
+    review: { primaryClaudeCodeEnabled: true, primaryReviewers: [{ source: "external", id: "fixture" }] },
+  };
+  fs.writeFileSync(settingsPath, JSON.stringify(settings));
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: agentDir,
+    SystemRoot: process.env.SystemRoot,
+  };
+  const serverName = `pi_review_gate_${"0123456789abcdef".repeat(2)}`;
+  let launched: InstanceSpawnDescriptor | undefined;
+  const manager = new InstanceManager({
+    packageRoot, piExecutable: process.execPath, statusRegistrar: broker,
+    env, args: [], nativeHookRegistrar: broker,
+    nativeCliLaunch: createNativeCliLauncher(normalizeConfig(settings)),
+    nativeStatusObserverFactory: () => ({ acceptHook: () => undefined, acceptFailure: () => undefined, dispose: () => undefined }),
+    // Only the exact server name matters here; no MCP call is ever made.
+    nativeMcpLane: {
+      registrar: broker, serverName,
+      delegate: { listTools: async () => [], callTool: async () => ({ content: [{ type: "text", text: "unused" }] }) },
+    },
+    nativeReviewLane: createNativeReviewLaneOwner({
+      settings: { env: { ...env, PI_REVIEW_GATE_CONFIG: settingsPath }, agentDir, resolvedHomeDir: home },
+      admittedPiCommand: process.execPath,
+    }),
+    ptyFactory: (descriptor) => {
+      launched = descriptor;
+      let onExit: ((event: { exitCode: number }) => void) | undefined;
+      return {
+        pid: 820_114, cols: descriptor.cols, rows: descriptor.rows,
+        onExit: (listener) => { onExit = listener; return { dispose() { onExit = undefined; } }; },
+        onData: () => ({ dispose() {} }),
+        on() {}, removeListener() {},
+        write() {}, resize() {}, pause() {}, resume() {}, kill() { onExit?.({ exitCode: 0 }); },
+      };
+    },
+  });
+  try {
+    await manager.create({ workspace, backend: "claude", nativeCliTarget: "external:claude" });
+    assert.ok(launched, "the native row started with the synthetic PTY");
+    const pluginFlag = launched.args.lastIndexOf("--plugin-dir");
+    assert.notEqual(pluginFlag, -1);
+    const plugin = launched.args[pluginFlag + 1]!;
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8"));
+    const hookEnv = { ...launched.env, NODE_OPTIONS: `--require=${JSON.stringify(writeSocketPathPreload())}` };
+    async function hook(input: Record<string, unknown> & { hook_event_name: string }): Promise<string> {
+      const handler = hooks[input.hook_event_name][0].hooks[0];
+      const child = await runCompiledEntrypoint([], hookEnv, Buffer.from(JSON.stringify(input)), handler);
+      assert.equal(child.code, 0);
+      assert.equal(child.stderr, "");
+      return child.stdout;
+    }
+    const scope = { session_id: "root-session", prompt_id: "prompt_Queued-1" };
+    const post = (tool_use_id: string, tool_name: string, extra: Record<string, unknown>, failed = false) => hook({
+      ...scope, hook_event_name: failed ? "PostToolUseFailure" : "PostToolUse", tool_use_id, tool_name,
+      transcript_path: "/private/provider-transcript.jsonl", ...extra,
+    });
+
+    assert.equal(await hook({ ...scope, hook_event_name: "UserPromptSubmit", prompt: "Resolve the conflict and clear the gate." }), "");
+    assert.equal(await post("toolu_before", "Bash", {
+      tool_input: { command: "git status --short" }, tool_response: { stdout: "UU notes.txt", stderr: "" },
+    }), "");
+    // Observed on Claude Code 2.1.340: a message typed into the busy turn fires
+    // UserPromptSubmit again with the SAME prompt_id, and the turn continues.
+    assert.equal(await hook({ ...scope, hook_event_name: "UserPromptSubmit", prompt: "Also confirm the gate state." }), "");
+    const markClean = [
+      "Conflict gate cleared for 1 path(s); each landed task's group aggregate is included below instead of a separate completion notification.",
+      "Group aggregate for exec-aa11 / task-bb22:",
+      "Execution exec-aa11 COMPLETE: 1/1 tasks landed.",
+      "All requested task outputs have landed; aggregate verification is now appropriate.",
+      "- task-bb22 · worker-private-title · landed",
+      "  current authoritative outcome: worker-private-claim password=managed-result-secret",
+    ].join("\n");
+    assert.equal(await post("toolu_mark_clean", `mcp__${serverName}__SubtasksMarkClean`, {
+      tool_input: {}, tool_response: [{ type: "text", text: markClean }],
+    }), "");
+    assert.equal(await post("toolu_inspect", `mcp__${serverName}__SubtasksInspect`, {
+      tool_input: { executionId: "exec-aa11", taskId: "task-bb22", evidence: { find: "landed" } },
+      tool_response: [{ type: "text", text: "SubtasksInspect: execute group exec-aa11, 0 active task(s).\n- task-bb22 · worker-private-title · landed · no live control currently registered\n  recent historical activity: worker-private-activity" }],
+    }), "");
+    const foreignServer = `pi_review_gate_${"f".repeat(32)}`;
+    assert.equal(await post("toolu_foreign_managed", `mcp__${foreignServer}__SubtasksMarkClean`, {
+      tool_input: {}, tool_response: [{ type: "text", text: "foreign-managed-private-result" }],
+    }), "");
+    assert.equal(await post("toolu_third_party", "mcp__probe_echo__Echo", {
+      tool_input: { text: "third-party-private-input" }, tool_response: [{ type: "text", text: "third-party-private-result" }],
+    }), "");
+    assert.equal(await post("toolu_search", "ToolSearch", {
+      tool_input: { query: "tool-search-private-query" }, error: "tool-search-private-error",
+    }, true), "");
+    assert.equal(await post("toolu_after", "Edit", {
+      tool_input: { file_path: "notes.txt", old_string: "<<<<<<<", new_string: "resolved" },
+      tool_response: { filePath: "notes.txt", oldString: "<<<<<<<", newString: "resolved", structuredPatch: [], userModified: false },
+    }), "");
+    fs.writeFileSync(sourceFile, "resolved\n");
+    // Independently report qualifying activity on the status family, as the provider does.
+    const status = parseNativeHookBootstrapEnv(launched.env[NATIVE_HOOK_BOOTSTRAP_ENV]);
+    assert.ok(status);
+    const { version, instanceId, generation, backend, token } = status;
+    const ack = await sendRaw(broker.socketPath, encodeNativeHookFrame({
+      version, instanceId, generation, backend, token, type: "native_hook_event", hook_event_name: "PostToolUse",
+      session_id: scope.session_id, tool_name: "Edit", tool_use_id: "toolu_after",
+    }));
+    assert.deepEqual(ack.frame, { version: 1, type: "native_hook_ack", accepted: true });
+
+    const output = JSON.parse(await hook({
+      ...scope, hook_event_name: "Stop", last_assistant_message: "Cleared the gate.", stop_hook_active: false, background_tasks: [],
+    }));
+    assert.equal(output.decision, "block", output.systemMessage);
+    const pass = /Complete immutable pass evidence: (.+[/\\]reviews[/\\]\d+)/.exec(output.reason ?? "")?.[1];
+    assert.ok(pass, "the delivered verdict names a real review invocation");
+    const evidence = JSON.parse(fs.readFileSync(path.join(pass, "evidence.json"), "utf8")) as EvidenceBundle;
+    const markdown = fs.readFileSync(path.join(pass, "evidence.md"), "utf8");
+    const byId = (id: string) => evidence.events.filter((event) => event.observationId === id);
+
+    // The whole turn, before and after the queued prompt, is retained.
+    assert.deepEqual([...new Set(evidence.events.map((event) => event.observationId))], [
+      "toolu_before", "toolu_mark_clean", "toolu_inspect", "toolu_foreign_managed", "toolu_third_party", "toolu_search", "toolu_after",
+    ]);
+    assert.doesNotMatch(evidence.toolObservabilityNotes.join("\n"), /unmatched or closed boundary|No matching structured tool observations/);
+    assert.match(byId("toolu_before")[1]?.detail ?? "", /UU notes\.txt/);
+
+    // This host's managed tool: its exact input and a bounded status summary, no worker detail.
+    const [cleanCall, cleanResult] = byId("toolu_mark_clean");
+    assert.equal(cleanCall?.phase, "tool_call");
+    assert.equal(cleanCall?.detail, "{}");
+    assert.match(cleanResult?.detail ?? "", /"outcome": "Conflict gate cleared for 1 path/);
+    assert.match(cleanResult?.detail ?? "", /Execution exec-aa11 COMPLETE: 1\/1 tasks landed\./);
+    assert.match(cleanResult?.detail ?? "", /"taskId": "task-bb22"[\s\S]*"state": "landed"/);
+    assert.match(byId("toolu_inspect")[0]?.detail ?? "", /"executionId": "exec-aa11"[\s\S]*"find": "landed"/);
+
+    // A server that only matches the grammar, a third-party server, and an
+    // unsupported built-in: identity and genuine outcome only.
+    for (const [id, toolName, failed] of [
+      ["toolu_foreign_managed", `mcp__${foreignServer}__SubtasksMarkClean`, false],
+      ["toolu_third_party", "mcp__probe_echo__Echo", false],
+      ["toolu_search", "ToolSearch", true],
+    ] as const) {
+      assert.deepEqual(byId(id).map(({ sequence: _s, exchangeSequence: _e, ...event }) => event), [
+        claudeReviewIdentityEvidence(toolName, id, failed),
+      ]);
+      assert.match(markdown, new RegExp(`${toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} id=${id}: outcome ${failed ? "failure" : "success"}`));
+    }
+    assert.match(markdown, /### Uncaptured tool payloads/);
+    assert.match(markdown, /claim to corroborate, not missing work/);
+    assert.match(evidence.toolObservabilityNotes.join("\n"), /observations were incomplete/);
+    const visible = `${JSON.stringify(evidence)}\n${markdown}`;
+    for (const secret of ["worker-private-title", "worker-private-claim", "worker-private-activity", "managed-result-secret",
+      "foreign-managed-private-result", "third-party-private-input", "third-party-private-result", "tool-search-private-query",
+      "tool-search-private-error", "provider-transcript"]) {
+      assert.equal(visible.includes(secret), false, `${secret} never reaches review evidence`);
+    }
+    assert.equal(children.size, 0, "owned relay children and their stdio closed");
+  } finally {
+    await manager.dispose();
+    assert.deepEqual(reviewLaneCounts(broker), { inFlight: 0, heldConnections: 0, sources: 0 });
+    await broker.dispose();
+  }
 });
 
 test("#772: staged Claude hooks reach the manager's own review bundle with exact root prompt evidence", async () => {
@@ -3058,6 +3299,30 @@ test("observation ingress is one-shot and strictly bounded, even when the held r
 
   const markedOmission = raw({ call: omittedCall, result: writeResult, incomplete: true });
   assert.deepEqual(decodeNativeReviewClientFrame(markedOmission), { kind: "observation", frame: JSON.parse(markedOmission) });
+
+  // #961: the managed invariants hold at ingress, not only in the relay. A
+  // managed summary pair never claims completeness, and a managed failure
+  // crosses only as the canonical identity, never with diagnostic text.
+  const managedTool = `mcp__pi_review_gate_${"a".repeat(32)}__SubtasksSteer`;
+  const managedCommon = { toolName: managedTool, adapter: CLAUDE_REVIEW_EVIDENCE_ADAPTER, observationId: "toolu_1" };
+  const managedCall = projectObservedToolEvidence({ ...managedCommon, stage: "start", toolInput: { executionId: "exec-1" } }).event;
+  const managedResult = projectObservedToolEvidence({ ...managedCommon, stage: "end", result: { outcome: "Steered task-1." }, isError: false }).event;
+  const managedError = projectObservedToolEvidence({
+    ...managedCommon, stage: "end", result: "SubtasksSteer failed: synthetic-executor-diagnostic", isError: true,
+  }).event;
+  for (const rejected of [
+    raw({ call: managedCall, result: managedResult, incomplete: undefined }),
+    raw({ call: managedCall, incomplete: undefined }),
+    raw({ call: managedCall, result: managedError, incomplete: true }),
+    raw({ call: undefined, result: managedError, incomplete: true }),
+  ]) {
+    assert.equal(decodeNativeReviewClientFrame(rejected), undefined);
+    assert.equal((await sendRaw(broker.socketPath, rejected)).raw, "");
+  }
+  for (const accepted of [
+    raw({ call: managedCall, result: managedResult, incomplete: true }),
+    raw({ call: managedCall, result: claudeReviewIdentityEvidence(managedTool, "toolu_1", true), incomplete: true }),
+  ]) assert.equal(decodeNativeReviewClientFrame(accepted)?.kind, "observation");
   assert.equal((await sendRaw(broker.socketPath, markedOmission)).raw, NATIVE_REVIEW_TOOL_OBSERVATION_ACK);
   assert.equal(observations[3]?.incomplete, true);
   assert.deepEqual(observations[3]?.call, omittedCall);
@@ -3140,8 +3405,9 @@ test("a post-tool relay closes a silent receipt socket without a notice or retry
   const frame = JSON.parse(received);
   assert.equal(frame.type, "native_review_tool_observation");
   assert.equal(frame.incomplete, true);
+  // #961: an unsupported tool is sent as identity and outcome only, with no start.
   assert.equal(frame.call, undefined);
-  assert.equal(frame.result, undefined);
+  assert.deepEqual(frame.result, claudeReviewIdentityEvidence("Agent", CLAUDE_BASH_POST.tool_use_id, false));
 });
 
 test("the genuine compiled entrypoint exits zero and prints the exact decision line", async () => {

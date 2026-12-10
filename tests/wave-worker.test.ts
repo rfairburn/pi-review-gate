@@ -10,6 +10,10 @@ import { createTaskInstructionEvidenceRecorder, runWaveWorker, resumeWaveWorker,
 import { normalizeConfig, resolvedWorkerResources, type ReviewGateConfig } from "../src/config";
 import { resolve } from "node:path";
 
+// Node reports writeability bits rather than the ACL on Windows. This checks
+// the host's file-mode observation, not Windows access control.
+const EXPECTED_PUBLISHED_MODE = process.platform === "win32" ? 0o666 : 0o600;
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 async function mkTmp(prefix: string): Promise<string> {
@@ -351,9 +355,9 @@ workerResources: { "default": { selection: { source: "external", id: "fake-exec"
     const taskArtifact = JSON.parse(await readFile(join(artifactDir, "task.json"), "utf8"));
     assert.equal(taskArtifact.taskId, "task-1");
     assert.equal(taskArtifact.task.title, "Test wave worker task");
-    // Initial task.json creation must be durable: restrictive mode, no temp litter.
+    // Durable task publication leaves the expected host-reported mode and no temp litter.
     const taskPath = join(artifactDir, "task.json");
-    assert.equal((await stat(taskPath)).mode & 0o777, 0o600);
+    assert.equal((await stat(taskPath)).mode & 0o777, EXPECTED_PUBLISHED_MODE);
     assert.equal(
       (await readdir(artifactDir)).some((name) => name.startsWith("task.json.tmp.")),
       false,

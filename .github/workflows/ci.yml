@@ -878,6 +878,16 @@ jobs:
           --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback Off$"
           --test-name-pattern="^a manual review defers Git-loss adoption while tracked background work runs and adopts on retry, fallback On$"
           dist-test/tests/entrypoint-checkpoint-transition.test.js
+      - name: Durable execution artifact mode observations (native Windows)
+        # Observe mode bits from real filesystem writes; these are not ACL checks.
+        # The scratch wrapper owns artifacts left by the real wave fixtures.
+        timeout-minutes: 5
+        run: |
+          node scripts/test-scratch.cjs -- node --test --test-name-pattern="^landed operation can rehydrate its checkpoint, continue, land, and deduplicate instruction ids$" dist-test/tests/operation-actions.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/test-scratch.cjs -- node --test --test-name-pattern="^wave-worker runs one executor turn and normalizes to candidate$" dist-test/tests/wave-worker.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/test-scratch.cjs -- node --test --test-name-pattern="^the durable exclusive publisher stages the complete record before the final release name exists$" dist-test/tests/session-host-native-resume-worker-release.test.js
 
   windows-session-host:
     # Read-only caller of the native Windows session-host alpha matrix, so the

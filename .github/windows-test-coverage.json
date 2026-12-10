@@ -554,6 +554,12 @@
       "triage": "c",
       "reason": "ShellStart process-group readiness or a POSIX signal fixture; those cases skip on win32."
     },
+    "tests/operation-actions.test.ts": {
+      "triage": "a",
+      "reason": "The continuation manifest is published by the real durable writer; verify its host-reported mode, not Windows ACLs.",
+      "nativeCases": ["landed operation can rehydrate its checkpoint, continue, land, and deduplicate instruction ids"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^landed operation can rehydrate its checkpoint, continue, land, and deduplicate instruction ids$"] }]
+    },
     "tests/pi-child-launch.test.ts": {
       "triage": "a",
       "reason": "Real child processes through the shared resolver; on win32 only pi.exe/pi.cmd resolve (L87, 161, 199, 289-307).",
@@ -1405,6 +1411,12 @@
         "the fixture's teardown waits for its own editor to exit, never signals by pid, and retains the root for a survivor"
       ]
     },
+    "tests/session-host-native-resume-worker-release.test.ts": {
+      "triage": "a",
+      "reason": "The real exclusive writer's staged and final release record modes are observed natively without inferring Windows ACLs.",
+      "nativeCases": ["the durable exclusive publisher stages the complete record before the final release name exists"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^the durable exclusive publisher stages the complete record before the final release name exists$"] }]
+    },
     "tests/session-host-native-resume-tasks.test.ts": {
       "triage": "c",
       "reason": "Selected only through the shared external fixture-root helper, whose private-mode check skips that metadata assertion on win32. Its real native cases are gated by resolveSavedRuntimePin, which admits Darwin only, so they skip on Windows (and on Linux).",
@@ -1962,6 +1974,12 @@
     "tests/wave-worker-evidence.test.ts": {
       "triage": "c",
       "reason": "Actual worker-lifecycle cases skip on win32 (L260-421); GIT_CONFIG NUL is fixture plumbing."
+    },
+    "tests/wave-worker.test.ts": {
+      "triage": "a",
+      "reason": "The worker publishes task.json through the durable writer; verify its host-reported mode on the real Windows filesystem.",
+      "nativeCases": ["wave-worker runs one executor turn and normalizes to candidate"],
+      "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^wave-worker runs one executor turn and normalizes to candidate$"] }]
     },
     "tests/web-launcher.test.ts": {
       "triage": "c",

@@ -103,12 +103,12 @@ function nestedBlock(lines: string[], key: string, indent: number): string[] {
   return body;
 }
 
-/** Every `node --test` invocation in a run value, with its selection flags. */
+/** Direct or scratch-wrapped `node --test` invocations and their selection flags. */
 function commandsOf(runLines: string[], folded: boolean): Command[] {
   const logical = folded ? [runLines.map((line) => line.trim()).join(" ")] : runLines.map((line) => line.trim());
   const commands: Command[] = [];
   for (const line of logical) {
-    if (!/^node\s+--test\b/.test(line)) continue;
+    if (!/^node(?:\s+scripts\/test-scratch\.cjs\s+--\s+node)?\s+--test\b/.test(line)) continue;
     const tokens = (line.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((token) => token.replace(/["']/g, ""));
     const command: Command = { files: [], namePatterns: [], skipPatterns: 0, only: false };
     for (let index = 0; index < tokens.length; index += 1) {
@@ -475,6 +475,23 @@ test("a filter added to a full-file invocation fails although the file stays in 
     "run: node --test dist-test/tests/session-host-broker.test.js",
     "run: node --test --test-name-pattern=\"does-not-match\" dist-test/tests/session-host-broker.test.js");
   expectProblem({ ...input, alpha }, "tests/session-host-broker.test.ts", "an excluding filter on the broker step");
+});
+
+test("the standard scratch wrapper preserves the native test selection contract", () => {
+  const input = baseInput();
+  const step = "      - name: Windows Git checkpoint native smoke (Node 24)\n        run: ";
+  const wrapped = 'node scripts/test-scratch.cjs -- node --test --test-name-pattern="native Windows Git checkpoint" dist-test/tests/git-checkpoint.test.js';
+  const ci = once(input.ci,
+    step + 'node --test --test-name-pattern="native Windows Git checkpoint" dist-test/tests/git-checkpoint.test.js',
+    step + wrapped);
+  assert.deepEqual(coverageProblems({ ...input, ci }), []);
+  for (const command of [
+    wrapped.replace("scripts/test-scratch.cjs", "scripts/other-wrapper.cjs"),
+    wrapped.replace("--test --test-name-pattern", "--test --test-only --test-name-pattern"),
+  ]) {
+    expectProblem({ ...input, ci: once(ci, step + wrapped, step + command) }, "tests/git-checkpoint.test.ts",
+      "an unrecognized wrapper or narrowing selector");
+  }
 });
 
 test("removing a declared opt-in fails although the file stays in the workflow", () => {

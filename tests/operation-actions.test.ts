@@ -14,6 +14,9 @@ import { verifyReviewCycleIdentity } from "../src/execution/wave-commits";
 import type { ContinuationProgressUpdate } from "../src/execution/types";
 
 const execFileAsync = promisify(execFile);
+// Node reports writeability bits rather than the ACL on Windows. This checks
+// the host's file-mode observation, not Windows access control.
+const EXPECTED_PUBLISHED_MODE = process.platform === "win32" ? 0o666 : 0o600;
 
 test("landed operation can rehydrate its checkpoint, continue, land, and deduplicate instruction ids", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-operation-actions-")));
@@ -84,10 +87,9 @@ workerResources: { "default": { selection: { source: "external", id: "continuabl
     assert.ok(progress.some((update) => update.phase === "integrating"));
     assert.ok(progress.some((update) => update.phase === "landing"));
 
-    // The continuation manifest must be published durably: restrictive mode,
-    // no temp litter.
+    // Durable publication leaves the expected host-reported mode and no temp litter.
     const manifestPath = join(wave.waveRoot, "wave-manifest.json");
-    assert.equal((await stat(manifestPath)).mode & 0o777, 0o600);
+    assert.equal((await stat(manifestPath)).mode & 0o777, EXPECTED_PUBLISHED_MODE);
     assert.equal(
       (await readdir(wave.waveRoot)).some((name) => name.startsWith("wave-manifest.json.tmp.")),
       false,

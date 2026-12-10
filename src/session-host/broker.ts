@@ -443,6 +443,8 @@ export interface NativeHookSourceHandlers {
   onFailure: (failure: NativeHookFailure) => void;
   /** Authenticated Claude display metadata only; never a status or identity edge. */
   onClaudeStatusLine?: (observation: ClaudeStatusLineObservation) => void;
+  /** #953 temporary diagnostic: this source's authenticated status-line frame was refused over the display budget. */
+  onClaudeStatusLineRefused?: () => void;
   /**
    * #682, optional trusted owner callback: the opaque native Claude inbox
    * announcement candidate for one authenticated Claude root `SessionStart`
@@ -577,6 +579,11 @@ export interface NativeHookStatusBroker extends StatusBroker {
     backend: NativeCliBackend,
     handlers: NativeHookSourceHandlers,
   ): NativeHookRegistration;
+  /**
+   * #953 temporary diagnostic: told one fixed reason for each well-formed Claude
+   * status-line frame refused before authentication. Never told an id, token, or field.
+   */
+  onUnattributedClaudeStatusLine?: ((reason: "unknown-source" | "auth-mismatch") => void) | undefined;
 }
 
 /**
@@ -1412,6 +1419,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
 
   readonly socketPath: string;
   readonly generation: string;
+  onUnattributedClaudeStatusLine: NativeHookStatusBroker["onUnattributedClaudeStatusLine"];
 
   #transport: BrokerTransport;
   #socketIdentity: OwnedPathIdentity | undefined;
@@ -2880,6 +2888,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     const frame = decoded.frame;
     const record = this.#nativeSources.get(frame.instanceId);
     if (!record || record.released) {
+      this.#noteUnattributedClaudeStatusLine(decoded, "unknown-source");
       this.#destroyConnection(conn);
       return;
     }
@@ -2888,6 +2897,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // future ambiguity fail closed rather than authenticate by accident.
     const piRecord = this.#registrations.get(frame.instanceId);
     if (piRecord && !piRecord.released) {
+      this.#noteUnattributedClaudeStatusLine(decoded, "auth-mismatch");
       this.#destroyConnection(conn);
       return;
     }
@@ -2897,6 +2907,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       || frame.backend !== record.backend) {
       // Wrong token, stale host generation, cross-family token, or mismatched
       // backend: close without any callback or row mutation.
+      this.#noteUnattributedClaudeStatusLine(decoded, "auth-mismatch");
       this.#destroyConnection(conn);
       return;
     }
@@ -2919,6 +2930,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         || record.activeStatusLineDeliveries >= MAX_CLAUDE_STATUS_LINE_DELIVERIES_PER_SOURCE) {
         // No owner or no display capacity: close without taking a lifecycle
         // delivery or refusal slot and without an onFailure notification.
+        if (deliverTitle !== undefined) {
+          try { record.handlers.onClaudeStatusLineRefused?.(); } catch { /* #953 diagnostic-only */ }
+        }
         this.#destroyConnection(conn);
         return;
       }
@@ -2962,6 +2976,12 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // the callback may already have destroyed the socket, in which case the ACK
     // is simply skipped.
     this.#sendNativeHookAck(conn, true);
+  }
+
+  /** #953 temporary diagnostic: a fixed reason only; the frame's unverified ids never leave here. */
+  #noteUnattributedClaudeStatusLine(decoded: DecodedNativeHookFrame, reason: "unknown-source" | "auth-mismatch"): void {
+    if (decoded.kind !== "claude-status-line") return;
+    try { this.onUnattributedClaudeStatusLine?.(reason); } catch { /* diagnostic-only */ }
   }
 
   /**

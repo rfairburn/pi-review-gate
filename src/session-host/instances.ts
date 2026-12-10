@@ -6620,18 +6620,29 @@ export class InstanceManager {
 			run.claudeInbox = inbox;
 		}
 		let registration: NativeHookRegistration;
+		let statusLineFrameReceived = false;
 		try {
 			registration = registrar.registerNativeHookSource(record.id, backend, {
 				onEvent: (event) => this.#routeNativeHookEvent(record, run, event),
 				onFailure: (failure) => this.#routeNativeHookFailure(record, run, failure),
 				...(backend !== "claude" ? {} : {
 					onClaudeStatusLine: (observation: ClaudeStatusLineObservation) => {
+						// #953 temporary diagnostic: the authenticated delivery boundary, on this row's own attempt.
+						if (!statusLineFrameReceived) emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "frame-received");
+						statusLineFrameReceived = true;
 						if (run.claudeStatusLinePrepared !== true || run.retired
 							|| record.nativeStatusRun !== run || this.#records.get(record.id) !== record
-							|| (run.activated && run.captureGeneration !== record.nativeStatusObserverGeneration)) return;
+							|| (run.activated && run.captureGeneration !== record.nativeStatusObserverGeneration)) {
+							emitClaudeRestoreTrace(record.claudeRestoreTrace, "title",
+								run.claudeStatusLinePrepared !== true ? "frame-dropped-unprepared" : "frame-dropped-stale-run");
+							return;
+						}
+						if (run.observer?.acceptClaudeStatusLine === undefined) emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "frame-dropped-no-observer");
 						// No hook/status side effects, even if this optional consumer throws.
 						run.observer?.acceptClaudeStatusLine?.(observation);
 					},
+					onClaudeStatusLineRefused: () =>
+						emitClaudeRestoreTrace(record.claudeRestoreTrace, "title", "frame-refused-capacity"),
 				}),
 				...(inbox === undefined
 					? {}

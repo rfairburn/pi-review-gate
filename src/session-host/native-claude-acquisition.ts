@@ -2034,7 +2034,10 @@ export class NativeClaudeAcquisitionController {
 
   /** A statusLine frame is only a title sample, never a lifecycle observation. */
   acceptClaudeStatusLine(observation: ClaudeStatusLineObservation): void {
-    if (this.#disposed || this.#onStatusLineTitle === undefined) return;
+    if (this.#disposed || this.#onStatusLineTitle === undefined) {
+      emitClaudeRestoreTrace(this.#titleTrace, "title", "sample-observer-closed"); // #953 temporary diagnostic
+      return;
+    }
     const stamp = observation.relayStartedAtMs;
     if (stamp > nativeHookMonotonicMs() || stamp <= Math.max(this.#statusLineBoundaryAt, this.#lastStatusLineAt)) {
       // #953 temporary diagnostic: a callback this lane cannot use. Without this the

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, realpathSync, renameSync, rmSync, utimesSync } from "node:fs";
 import {
   appendFile, chmod, chown, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile,
 } from "node:fs/promises";
@@ -591,7 +591,7 @@ test("#953 a same-profile config change before inventory needs no extra command"
       await appendFile(join(dir, ".claude.json"), " ");
       return completed(`${VERIFIED} (Claude Code)\n`);
     },
-  }), (stage, code) => { if (stage === "posix-config") events.push(code); });
+  }), (stage, code) => { if (stage === "posix-config" && !code.startsWith("delta:")) events.push(code); });
   assert.equal(outcome.outcome, "exact-live-job");
   assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, CLAUDE_AGENTS_INVENTORY_ARGS]);
   assert.equal(runs[0]!.options.deadline, runs[1]!.options.deadline);
@@ -610,19 +610,28 @@ type RereadCase = {
   readonly between?: (dir: string, replacement: string) => void;
   readonly outcome: "exact-live-job" | "config-mutated"; readonly inventories: number;
   readonly events: readonly string[];
+  /** #953 TEMP diagnostic: the path-free object deltas following those base codes. */
+  readonly deltas?: readonly string[];
 };
 const MUTATED = ["changed-reread-within-attempt", "changed-before-inventory"] as const;
 const HOME_BAD = ["same-profile-unproved"] as const;
 const REREAD_CASES: readonly RereadCase[] = [
   { name: "gap-write", between: (d) => { appendFileSync(join(d, ".claude.json"), "  "); },
-    outcome: "exact-live-job", inventories: 2, events: ["changed-reread-within-attempt", "refreshed-before-reread"] },
+    outcome: "exact-live-job", inventories: 2, events: ["changed-reread-within-attempt", "refreshed-before-reread"],
+    deltas: ["delta:p1:post:file=stamps", "delta:p2:pre:file=stamps"] },
   { name: "moved-during-reread", during: async (d, read) => {
       if (read === 2) { await writeFile(join(d, "next"), "{ }\n"); renameSync(join(d, "next"), join(d, ".claude.json")); }
     }, outcome: "config-mutated", inventories: 2, events: ["changed-reread-within-attempt", "changed-on-reread"] },
+  // A directory-stamp change between passes is pass-1 history, not a pass-2 change.
+  { name: "dir-stamped-between-then-written-during-reread", between: (d) => { utimesSync(d, 1_000_000, 1_000_000); },
+    during: async (d, read) => { if (read === 2) await appendFile(join(d, ".claude.json"), " "); },
+    outcome: "config-mutated", inventories: 2, events: ["changed-reread-within-attempt", "changed-on-reread"],
+    deltas: ["delta:p1:post:file=stamps", "delta:p2:post:file=stamps"] },
   { name: "removed", between: (d) => { rmSync(join(d, ".claude.json")); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
   { name: "profile-mode-changed", between: (d) => { chmodSync(d, 0o750); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
   // Only the config file may be refreshed: another watched object cannot be.
-  { name: "backups-mode-changed", between: (d) => { chmodSync(join(d, "backups"), 0o750); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
+  { name: "backups-mode-changed", between: (d) => { chmodSync(join(d, "backups"), 0o750); }, outcome: "config-mutated", inventories: 1, events: MUTATED,
+    deltas: ["delta:p1:post:file=stamps", "delta:p2:pre:backups=perms"] },
   { name: "profile-replaced", between: (d, r) => { renameSync(d, `${d}-original`); renameSync(r, d); }, outcome: "config-mutated", inventories: 1, events: MUTATED },
   // HOME's own authority is watched whatever stands in for the second profile
   // directory: a real .claude, or a link to one, which disables the refresh.
@@ -638,6 +647,7 @@ test("#953 the controlled reread latches a same-profile gap write and refuses ev
     const replacement = await freshConfig(`cfg-reread-replacement-${c.name}`);
     const runs: RecordedRun[] = [];
     const events: string[] = [];
+    const deltas: string[] = [];
     const answer = await resolveNativeClaudeDaemonAttach(request({
       env: c.layout === undefined ? { CLAUDE_CONFIG_DIR: dir } : { HOME: dir },
       runner: async (file, args, options) => {
@@ -650,6 +660,7 @@ test("#953 the controlled reread latches a same-profile gap write and refuses ev
       },
     }), (stage, code) => {
       if (stage !== "posix-config") return;
+      if (code.startsWith("delta:")) { deltas.push(code); return; }
       events.push(code);
       if (code === "changed-reread-within-attempt") c.between?.(dir, replacement);
     });
@@ -659,6 +670,10 @@ test("#953 the controlled reread latches a same-profile gap write and refuses ev
     assert.deepEqual(runs.map((r) => r.args), [CLAUDE_VERSION_ARGS, ...Array.from({ length: c.inventories }, () => CLAUDE_AGENTS_INVENTORY_ARGS)], c.name);
     assert.equal(new Set(runs.map((r) => r.options.deadline)).size, 1, `${c.name}: one whole-resolution deadline`);
     assert.deepEqual(events, c.events, c.name);
+    // Every base code is followed by exactly one fixed-vocabulary, path-free delta.
+    assert.equal(deltas.length, events.length, c.name);
+    for (const d of deltas) assert.match(d, /^delta:p[12]:(pre|post):(none|uncompared|((file|parent|profile|backups)=[a-z+-]+,?)+)$/, c.name);
+    if (c.deltas !== undefined) assert.deepEqual(deltas, c.deltas, c.name);
   }
 });
 

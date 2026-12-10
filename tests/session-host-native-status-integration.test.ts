@@ -463,8 +463,10 @@ test("managed Claude uses only the statusLine name for the proved restored visit
   const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const titleRow = (sessionId: string, customTitle: string) => `${JSON.stringify({ type: "custom-title", sessionId, customTitle })}\n`;
+  const codes: string[] = [];
   try {
-    const id = await harness.manager.create({ workspace: harness.workspace, backend: "claude", nativeResumeConversationId: a });
+    const id = await harness.manager.create({ workspace: harness.workspace, backend: "claude", nativeResumeConversationId: a,
+      claudeRestoreTrace: (stage, code) => { if (stage === "title") codes.push(code); } });
     assert.equal(harness.providerRequests[0]?.request.nativeHook?.claudeStatusLine, true);
     const bootstrap = bootstrapOf(harness);
     const transcript = transcriptFile(harness, "title-a.jsonl");
@@ -577,8 +579,12 @@ test("managed Claude uses only the statusLine name for the proved restored visit
     const capture = harness.manager.nativeStatusCapture(id);
     assert.ok(capture);
     capture.invalidate();
+    assert.ok(!codes.some((code) => code.startsWith("frame-dropped")), "#953: no current frame was reported dropped");
     assert.equal((await statusLine(a, "Retired generation title")).status, "accepted", "the broker source is still registered");
     assert.equal(harness.view(id).label, "Claude", "a retired observer generation cannot project a title");
+    assert.deepEqual(codes.slice(-1), ["frame-dropped-stale-run"],
+      "#953: the manager names the stale-generation drop of a frame the broker authenticated and forwarded");
+    assert.equal(codes.filter((code) => code === "frame-received").length, 1, "receipt is stated once per run");
     await harness.manager.stop(id, { confirmed: true });
     assert.notEqual((await statusLine(a, "Retired run title")).status, "accepted");
     assert.equal(harness.view(id).label, "Claude");
@@ -658,8 +664,8 @@ test("the Claude title source states its own decisions on the row's restore trac
     await settle();
     assert.equal((await statusLine(other, "Title for a different conversation")).status, "accepted");
     await settle();
-    assert.deepEqual(codes, ["status-line-armed", "sample-held"],
-      "the unusable sample states that it was held, and no later lifecycle hook has run yet");
+    assert.deepEqual(codes, ["status-line-armed", "frame-received", "sample-held"],
+      "the broker forwarded this row's first authenticated frame, and the unusable sample states that it was held");
     assert.ok(!codes.includes("accepted"), "a held sample is never stated as a title this host took");
     assert.equal(harness.view(id).label, "Claude", "the held sample changes nothing the row shows");
     // A sample older than the one already held loses to it, and that loss is its own
@@ -667,7 +673,7 @@ test("the Claude title source states its own decisions on the row's restore trac
     assert.equal((await olderOther.finish({ session_id: other, session_name: "Older name for that other conversation" })).status,
       "accepted");
     await settle();
-    assert.deepEqual(codes, ["status-line-armed", "sample-held", "sample-discarded"],
+    assert.deepEqual(codes, ["status-line-armed", "frame-received", "sample-held", "sample-discarded"],
       "the older sample was dropped in favor of the held one, and the held one is unchanged");
     assert.equal(harness.view(id).label, "Claude");
 
@@ -676,7 +682,7 @@ test("the Claude title source states its own decisions on the row's restore trac
     // title to remove — so eight such redraws in a row stay ONE line of trace.
     assert.equal((await statusLine(a)).status, "accepted");
     await settle();
-    assert.deepEqual(codes, ["status-line-armed", "sample-held", "sample-discarded", "sample-nameless"],
+    assert.deepEqual(codes, ["status-line-armed", "frame-received", "sample-held", "sample-discarded", "sample-nameless"],
       "a verified nameless redraw did not withdraw an existing title");
     assert.equal(harness.view(id).label, "Claude");
 

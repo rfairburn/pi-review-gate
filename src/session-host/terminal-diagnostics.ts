@@ -83,6 +83,15 @@ export type TerminalDiagnosticCategory = "parser-error" | "xterm-warning" | "xte
  *   actually removed. A callback that only repeats "still no title" states nothing at
  *   the owner, which is what lets an unchanged nameless redraw collapse to the one
  *   `sample-nameless` line;
+ * - `frame-received` (once per run) / `frame-refused-capacity` / `frame-dropped-unprepared` /
+ *   `frame-dropped-stale-run` / `frame-dropped-no-observer` / `sample-observer-closed`: the
+ *   delivery boundary for this row's own AUTHENTICATED status-line frames — the broker
+ *   forwarded one to the owner, refused one over its display budget, or the owner (run not
+ *   yet marked prepared, or no longer current) or a closed source dropped one before any
+ *   decision above. Silence means only that no frame was RECORDED at this instrumented
+ *   boundary: a truncated, dropped, or unavailable log is inconclusive, transport-level
+ *   refusals before decoding are outside this trace, and frames refused before
+ *   authentication are never attributed to a row (see {@link claudeStatusLineRefusalTrace});
  * - `truncated`: this attempt's title decisions hit the per-attempt bound.
  * Consecutive repeats of one code are suppressed, so a provider restating its
  * current title on every redraw stays quiet while a later transition stays visible.
@@ -93,6 +102,37 @@ export type ClaudeRestoreTrace = (stage: "launch" | "posix-config" | "posix-exec
 
 export function emitClaudeRestoreTrace(trace: ClaudeRestoreTrace | undefined, ...event: Parameters<ClaudeRestoreTrace>): void {
 	try { trace?.(...event); } catch { /* diagnostics must not affect restore */ }
+}
+
+/**
+ * #953 temporary host-aggregate diagnostic: a well-formed Claude status-line frame the
+ * broker refused BEFORE authentication (`unknown-source`: no live registration for its
+ * id; `auth-mismatch`: stale generation, wrong token, or another family). Its ids are
+ * unverified, so it is never attributed to a row: a record carries one fixed code, and
+ * `suppressedBefore` counts refusals of that reason since its previous record. At most
+ * one record per reason per window and `maxRecords` per host, then one
+ * `status-line-refused-truncated` record; no timer, no payload.
+ */
+export function claudeStatusLineRefusalTrace(append: (record: TerminalDiagnosticRecord) => void,
+	now: () => number = Date.now, windowMs = 30_000, maxRecords = 16): (reason: "unknown-source" | "auth-mismatch") => void {
+	const last = new Map<string, { at: number; skipped: number }>();
+	let written = 0;
+	return (reason) => {
+		try {
+			const at = now();
+			const previous = last.get(reason);
+			if (written > maxRecords || (previous !== undefined && at - previous.at < windowMs)) {
+				if (previous !== undefined) previous.skipped += 1;
+				return;
+			}
+			const messageId = written === maxRecords ? "status-line-refused-truncated"
+				: reason === "auth-mismatch" ? "status-line-refused-auth-mismatch" : "status-line-refused-unknown-source";
+			written += 1;
+			last.set(reason, { at, skipped: 0 });
+			append({ time: new Date(at).toISOString(), level: "trace", category: "claude-restore", messageId,
+				suppressedBefore: previous?.skipped ?? 0, originatingStack: "not-captured" });
+		} catch { /* diagnostic-only */ }
+	};
 }
 
 /** Bounded parser state copied from an xterm parse-error report. */

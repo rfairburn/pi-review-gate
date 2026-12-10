@@ -3239,7 +3239,8 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
   let shutdown: (() => Promise<number>) | undefined;
   try {
     writeRosterStore(agentDir, { version: ROSTER_STORE_VERSION, entries: [entry] });
-    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting() });
+    const harness = createHarness(agentDir, async () => emptyCatalog(agentDir), {}, { nativeCliHosting: restoreHosting(),
+      createTerminalDiagnosticsLog: (opts) => new TerminalDiagnosticsLog(opts) });
     const manager = await readyWith(harness, (owner) => { owner.nextNativeLaunchRefused = true; });
     shutdown = () => quit(harness);
     assert.equal(harness.sidebar?.items.find((item) => item.id === "row-1")?.retryNativeRestore, true);
@@ -3264,8 +3265,15 @@ test("#912 Retry reopens the exact saved Claude conversation without moving or d
     assert.deepEqual(manager.createOptions.map((option) => [option.nativeResumeConversationId, option.workspace]),
       Array.from({ length: 3 }, () => [CLAUDE_UUID, realpathSync(workspace)]));
     assert.deepEqual(rememberedSlots(loadedRoster(agentDir)), [entry]);
+    assert.ok(manager.createOptions.every((option) => option.claudeRestoreTrace !== undefined),
+      "#953: each deliberate Retry of the startup-tracked slot is traced, not only automatic Retry");
     assert.equal(await quit(harness), 0);
     shutdown = undefined;
+    const started = readFileSync(TerminalDiagnosticsLog.pathFor(agentDir), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line)).filter((row) => row.category === "claude-restore" && row.messageId === "started");
+    assert.deepEqual(started.map((row) => [row.instance, row.claudeRestore.attempt]),
+      [["claude-startup-1", 1], ["claude-startup-1", 2], ["claude-startup-1", 3]],
+      "deliberate Retry takes the same anonymous slot's next attempt");
   } finally {
     await shutdown?.();
     rmSync(root, { recursive: true, force: true });

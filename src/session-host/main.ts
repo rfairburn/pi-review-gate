@@ -278,6 +278,7 @@ import { loadConfig } from "../config";
 import { createDestinationHostKeyOccupancy } from "../host-keybindings";
 import { managedConfigOverrideWarning, resolveManagedConfigOverride, type ManagedConfigOverrideRelativeResolution } from "./startup-config-override";
 import {
+  claudeStatusLineRefusalTrace,
   HostClipboardDiagnosticCollector,
   nativeCallbackDiagnosticRecord,
   TerminalDiagnosticsWarning,
@@ -6976,9 +6977,10 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     adoptingSlot = slot.slotId;
     let created: Promise<string>;
     try {
+      // #953: automatic AND deliberate Retry of a startup-tracked slot take its next anonymous attempt.
+      const claudeRestoreTrace = startClaudeRestoreTrace(slot.slotId, slot.name !== undefined);
       created = owner.create({ workspace, backend: "claude", nativeCliTarget: target, nativeResumeConversationId: conversationId,
-        ...(autoDeadline === undefined ? {}
-          : { claudeRestoreTrace: startClaudeRestoreTrace(slot.slotId, slot.name !== undefined) }),
+        ...(claudeRestoreTrace === undefined ? {} : { claudeRestoreTrace }),
         ...(slot.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: slot.claudeAttachLaunchId }) });
     } catch {
       fail("Claude could not reopen the saved conversation; the slot was kept");
@@ -11184,6 +11186,14 @@ type RosterPersistOutcome = "persisted" | "unchanged" | "disabled" | "overflow" 
     // launching native rows with the honest unknown provider fields it had before
     // this slice - it never gets a half-armed observation path.
     const nativeHookRegistrar = nativeHookRegistrarOf(broker);
+    // #953 temporary diagnostic: status-line frames refused before authentication name
+    // no verified row, so they land only as fixed, rate-limited host-aggregate codes.
+    try {
+      if (nativeHookRegistrar !== undefined) {
+        nativeHookRegistrar.onUnattributedClaudeStatusLine = claudeStatusLineRefusalTrace(
+          (record) => diagnosticsLog?.appendDiagnostic("claude-status-line-host", record));
+      }
+    } catch { /* diagnostic-only: an injected broker that refuses the hook changes nothing */ }
     // The observer factory is this host's own: with the owned route on, a Codex run
     // still starts as the exact legacy hook source and only upgrades when the
     // manager hands THAT run its own owned-backend capability. Managed Claude

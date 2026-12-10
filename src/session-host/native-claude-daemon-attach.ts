@@ -1298,6 +1298,69 @@ interface ConfigObservation {
   readonly profile: string | undefined;
   /** The fingerprint of every watched object except the config file itself. */
   readonly watchFingerprint?: string;
+  /** #953 TEMP diagnostic: the per-object facts this observation already held. */
+  readonly components?: ConfigComponents;
+}
+
+// #953 TEMP diagnostic (remove with the config-reread investigation): which
+// watched object differs between two observations the guard already made, as a
+// fixed path-free code. It reads nothing more, decides nothing, and names no
+// writer: a difference is only "these facts differ", never "who changed them".
+/** `file` the config file; `parent` its directory; `profile` `$HOME/.claude` in the HOME layout; `backups`. */
+type ConfigComponent = "file" | "parent" | "profile" | "backups";
+type ConfigComponentState =
+  | { readonly failure: "absent" | "invalid" | "unobservable" }
+  | { readonly identity: string; readonly perms: string; readonly stamps: string; readonly ctime: bigint; readonly dir: boolean };
+type ConfigComponents = Partial<Record<ConfigComponent, ConfigComponentState>>;
+const CONFIG_COMPONENT_ORDER: readonly ConfigComponent[] = ["file", "parent", "profile", "backups"];
+
+function componentState(stats: BigIntStats): ConfigComponentState {
+  const mode = Number(stats.mode);
+  return {
+    identity: `${stats.dev}:${stats.ino}:${mode & S_IFMT}`,
+    perms: `${stats.uid}:${stats.gid}:${mode & 0o7777}`,
+    stamps: `${stats.size}:${stats.mtimeNs}`,
+    ctime: stats.ctimeNs,
+    dir: (mode & S_IFMT) === S_IFDIR,
+  };
+}
+
+/**
+ * `delta:<pass>:<pre|post>:<object=class+...,...>`. Classes name only the
+ * differing fields: `identity` (device, inode, or type), `perms` (owners or
+ * mode), `stamps` (a non-directory's size or mtime), `dir-stamps` (a
+ * directory's size or mtime; not itself guarded), `meta` (ctime only), or the
+ * later state `absent`/`invalid`/`unobservable` (`present` when it was one of
+ * those before). Objects one side never reached are omitted; `none` means no
+ * compared object differs, `uncompared` that a side carried no object facts.
+ */
+function configDeltaCode(
+  pass: 1 | 2,
+  checkpoint: "pre" | "post",
+  before: ConfigComponents | undefined,
+  after: ConfigComponents | undefined,
+): string {
+  const head = `delta:p${pass}:${checkpoint}`;
+  if (before === undefined || after === undefined
+    || Object.keys(before).length === 0 || Object.keys(after).length === 0) return `${head}:uncompared`;
+  const parts: string[] = [];
+  for (const name of CONFIG_COMPONENT_ORDER) {
+    const a = before[name];
+    const b = after[name];
+    if (a === undefined || b === undefined) continue;
+    if ("failure" in b) {
+      if (!("failure" in a) || a.failure !== b.failure) parts.push(`${name}=${b.failure}`);
+      continue;
+    }
+    if ("failure" in a) { parts.push(`${name}=present`); continue; }
+    const classes: string[] = [];
+    if (a.identity !== b.identity) classes.push("identity");
+    if (a.perms !== b.perms) classes.push("perms");
+    if (a.stamps !== b.stamps) classes.push(b.dir ? "dir-stamps" : "stamps");
+    if (classes.length === 0 && a.ctime !== b.ctime) classes.push("meta");
+    if (classes.length > 0) parts.push(`${name}=${classes.join("+")}`);
+  }
+  return `${head}:${parts.length === 0 ? "none" : parts.join(",")}`;
 }
 
 /**
@@ -1311,23 +1374,34 @@ function profileAuthority(stats: BigIntStats): string | undefined {
 }
 
 /** `undefined` when the config file is absent, not a non-empty regular file, or unobservable. */
-async function observeConfig(watch: ConfigWatch): Promise<ConfigObservation | undefined> {
+async function observeConfig(watch: ConfigWatch, components: ConfigComponents = {}): Promise<ConfigObservation | undefined> {
+  // `components` records (TEMP diagnostic) each object reached, from the same lstat results.
+  let reaching: ConfigComponent = "parent";
   try {
     const parent = posix.dirname(watch.file);
     const parentStats = await lstat(parent, { bigint: true });
+    components.parent = componentState(parentStats);
     const parentState = stateOf(parentStats);
     let profile = profileAuthority(parentStats);
     // The config file's parent is watched by authority in every layout, whether
     // or not a refresh can be authorized for it: a linked second profile
     // directory disables the refresh, it never erases this observation.
     const parentFingerprint = profile ?? `${fingerprint(parentState)}:${parentState.mode}`;
-    const file = stateOf(await lstat(watch.file, { bigint: true }));
-    if ((file.mode & S_IFMT) !== S_IFREG || file.size === 0n) return undefined;
+    reaching = "file";
+    const fileStats = await lstat(watch.file, { bigint: true });
+    const file = stateOf(fileStats);
+    if ((file.mode & S_IFMT) !== S_IFREG || file.size === 0n) {
+      components.file = { failure: "invalid" };
+      return undefined;
+    }
+    components.file = componentState(fileStats);
     const parts = [parentFingerprint];
     for (const path of watch.others) {
       if (path === parent) continue; // already carried by parentFingerprint
+      const name: ConfigComponent = path === watch.others[0] ? "profile" : "backups";
       try {
         const stats = await lstat(path, { bigint: true });
+        components[name] = componentState(stats);
         const state = stateOf(stats);
         // With HOME, .claude is a second profile directory; backups are not.
         if (path === watch.others[0]) {
@@ -1336,14 +1410,19 @@ async function observeConfig(watch: ConfigWatch): Promise<ConfigObservation | un
         }
         parts.push((state.mode & S_IFMT) === S_IFDIR ? objectAuthority(stats) : `${fingerprint(state)}:${state.mode}`);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return undefined;
+        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+          components[name] = { failure: "unobservable" };
+          return undefined;
+        }
+        components[name] = { failure: "absent" };
         parts.push("absent");
       }
     }
     // The file is kept apart so the reread can adopt a fresh file and nothing else.
     const watchFingerprint = [profile, ...parts].join("|");
-    return { fingerprint: `${watchFingerprint}|${fingerprint(file)}:${file.mode}`, profile, watchFingerprint };
-  } catch {
+    return { fingerprint: `${watchFingerprint}|${fingerprint(file)}:${file.mode}`, profile, watchFingerprint, components };
+  } catch (error) {
+    components[reaching] = { failure: (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "absent" : "unobservable" };
     return undefined;
   }
 }
@@ -1481,18 +1560,28 @@ export async function resolveNativeClaudeDaemonAttach(
   // One deadline covers every configuration observation and command.
   const deadline = performance.now() + timeoutMs;
   // A configuration observation that fails is "unobservable", never an exception.
-  const readConfig = () => withinDeadline(async () => {
-    try {
-      if (admitted.configObserver === undefined) return await observeConfig(watch);
-      const fingerprint = await admitted.configObserver(watch);
-      return fingerprint === undefined ? undefined : { fingerprint, profile: undefined };
-    } catch { return undefined; }
-  }, deadline, signal);
+  // #953 TEMP diagnostic: `components` carries the object facts this read reached, even when it failed.
+  const readConfig = async () => {
+    const components: ConfigComponents = {};
+    const observed = await withinDeadline(async () => {
+      try {
+        if (admitted.configObserver === undefined) return await observeConfig(watch, components);
+        const fingerprint = await admitted.configObserver(watch);
+        return fingerprint === undefined ? undefined : { fingerprint, profile: undefined };
+      } catch { return undefined; }
+    }, deadline, signal);
+    return typeof observed === "string" ? observed : { value: observed.value, components };
+  };
 
   // Proven context: an initialized configuration, observed before any spawn.
   const initial = await readConfig();
   if (typeof initial === "string") return unavailable(runFailure({ kind: initial }));
   let configBefore = initial.value;
+  // #953 TEMP diagnostic baseline: the latest successful observation's object
+  // facts, refreshed by every pre-spawn check even when the guard's fingerprint
+  // matched, so a delta names only what moved since the previous observation.
+  // It never feeds `configBefore` or any decision.
+  let deltaBase = initial.components;
   if (configBefore === undefined) return unavailable("config-uninitialized");
   let rereadingInventory = false;
   // The pre-spawn configuration check, for the initial inventory and for the one
@@ -1504,14 +1593,19 @@ export async function resolveNativeClaudeDaemonAttach(
   const checkConfig = async (): Promise<"config-mutated" | "timeout" | "aborted" | undefined> => {
     const observed = await readConfig();
     if (typeof observed === "string") return observed;
+    const previousBase = deltaBase;
+    if (observed.value !== undefined) deltaBase = observed.components;
     if (observed.value?.fingerprint === configBefore?.fingerprint) return undefined;
+    const delta = configDeltaCode(rereadingInventory ? 2 : 1, "pre", previousBase, observed.components);
     if (configBefore?.profile !== undefined && observed.value?.profile === configBefore.profile
       && (!rereadingInventory || observed.value.watchFingerprint === configBefore.watchFingerprint)) {
       configBefore = observed.value;
       emitClaudeRestoreTrace(trace, "posix-config", rereadingInventory ? "refreshed-before-reread" : "refreshed-before-inventory");
+      emitClaudeRestoreTrace(trace, "posix-config", delta);
       return undefined;
     }
     emitClaudeRestoreTrace(trace, "posix-config", "changed-before-inventory");
+    emitClaudeRestoreTrace(trace, "posix-config", delta);
     return "config-mutated";
   };
 
@@ -1579,14 +1673,18 @@ export async function resolveNativeClaudeDaemonAttach(
     const after = await readConfig();
     if (typeof after === "string") return unavailable(runFailure({ kind: after }));
     if (after.value?.fingerprint !== configBefore.fingerprint) {
+      const delta = configDeltaCode(attempt === 0 ? 1 : 2, "post", deltaBase, after.components);
       if (attempt !== 0 || configBefore.profile === undefined || after.value?.profile !== configBefore.profile) {
         emitClaudeRestoreTrace(trace, "posix-config", attempt !== 0 ? "changed-on-reread" : "same-profile-unproved");
+        emitClaudeRestoreTrace(trace, "posix-config", delta);
         return unavailable("config-mutated");
       }
       emitClaudeRestoreTrace(trace, "posix-config", "changed-reread-within-attempt");
+      emitClaudeRestoreTrace(trace, "posix-config", delta);
       // Claude may normalize config once. Discard that stdout, even if it
       // looks usable; the same executable must produce a stable fresh read.
       configBefore = after.value;
+      deltaBase = after.components;
       rereadingInventory = true;
       continue;
     }

@@ -1833,15 +1833,19 @@ test("on the macOS branch, churn before the spawn and during the run is re-prove
   await rm(marker);
 
   // An ACL that appeared while the hook was pending: refused before the spawn.
+  const refused: string[] = [];
+  const trace = (_stage: string, code: string): void => { refused.push(code); };
   assert.deepEqual(await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, {
     identity, beforeSpawn: async () => { await churn([bin]); return undefined; },
-  }), { host: darwin, assess, acl: async () => "untrusted" }), { kind: "executable-changed" });
+  }), { host: darwin, assess, trace, acl: async () => "untrusted" }), { kind: "executable-changed" });
+  assert.deepEqual(refused.splice(0), ["recheck-acl-untrusted"]);
   await assert.rejects(readFile(marker), "the child never started");
 
   // An ACL that appeared during the run: the completed run is not evidence.
   assert.deepEqual(await runBoundedNativeClaudeCommand(file, CLAUDE_AGENTS_INVENTORY_ARGS, runOptions(cwd, { identity }), {
-    host: darwin, assess, acl: async () => "untrusted",
+    host: darwin, assess, trace, acl: async () => "unprovable",
   }), { kind: "executable-changed" });
+  assert.deepEqual(refused, ["recheck-acl-unprovable"]);
   assert.equal(await readFile(marker, "utf8"), "x", "the run itself happened");
   await rm(marker);
 

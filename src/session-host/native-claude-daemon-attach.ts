@@ -877,7 +877,7 @@ export async function runBoundedNativeClaudeCommand(
     let reobserved: { readonly value: ChainRevalidation } | "timeout" | "aborted";
     try {
       reobserved = await withinDeadline(
-        () => revalidateChain(snapshot, chain, file, platform, guardedAcl, deadline),
+        () => revalidateChain(snapshot, chain, file, platform, guardedAcl, deadline, deps.trace),
         deadline,
         signal,
       );
@@ -1008,7 +1008,7 @@ export async function runBoundedNativeClaudeCommand(
   let after: ChainRevalidation | "late" | "aborted";
   try {
     after = await Promise.race([
-      revalidateChain(snapshot, ancestors, file, platform, guardedAcl, postRunAclCutoff)
+      revalidateChain(snapshot, ancestors, file, platform, guardedAcl, postRunAclCutoff, deps.trace)
         .catch((): ChainRevalidation => ({ status: "changed" })),
       postRunInterrupted,
     ]);

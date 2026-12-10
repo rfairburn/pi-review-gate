@@ -642,9 +642,11 @@ async function setupEolWave(t: TestContext, options: {
   worker: Record<string, string | Buffer>;
 }): Promise<{ source: string; artifacts: string; capture: WaveCaptureResult; finalCommitSha: string }> {
   const { waveId, taskId } = options;
-  const source = await mkdtemp(join(tmpdir(), `pi-review-${taskId}-`));
+  // Keep scratch shallow: the candidate ref already carries both IDs, and
+  // repeating the task ID in the artifact path can overflow Windows ref locks.
+  const source = await mkdtemp(join(tmpdir(), "prg-eol-"));
   t.after(() => rm(source, { recursive: true, force: true }));
-  const artifacts = await mkdtemp(join(tmpdir(), `pi-review-${taskId}-art-`));
+  const artifacts = await mkdtemp(join(tmpdir(), "prg-eol-a-"));
   t.after(() => rm(artifacts, { recursive: true, force: true }));
   await initRepo(source);
   for (const [key, value] of Object.entries(options.config ?? {})) {

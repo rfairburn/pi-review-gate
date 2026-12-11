@@ -630,6 +630,16 @@
         }
       ]
     },
+    "tests/pi-model-adapter.test.ts": {
+      "triage": "a",
+      "reason": "All six cases run real host-Node reviewer children unskipped on both platforms: on win32 the fixture's shebang .mjs command is admitted through the adapter's host-admitted JS command seam (host execPath, no shell), because CreateProcessW refuses the direct shebang script with EFTYPE; POSIX executes the direct configured script (#833).",
+      "invocations": [
+        {
+          "job": "ci.yml#windows-shell",
+          "filter": "full"
+        }
+      ]
+    },
     "tests/pi-native-bgshell-steer.test.ts": {
       "triage": "c",
       "reason": "Live Pi host fixtures need a POSIX PTY, process groups or foreground bash; they skip on win32 or have no Job Object proof (pi-native-bgshell-steer L202)."

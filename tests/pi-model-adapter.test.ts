@@ -7,11 +7,37 @@ import test from "node:test";
 import { PiModelAdapter } from "../src/adapters/pi-model";
 import type { ReviewerSession } from "../src/adapters/types";
 import { runPromptProcess } from "../src/adapters/process";
+import type { PiDeciderConfig } from "../src/config";
 
 const ONE_MEGABYTE_RETAINED_PROCESS = (input: Parameters<typeof runPromptProcess>[0]) => runPromptProcess({
   ...input,
   maxRetainedOutputBytes: 1_000_000,
 });
+
+type PiAdapterDependencies = NonNullable<ConstructorParameters<typeof PiModelAdapter>[1]>;
+
+/**
+ * #833: each fixture's reviewer command is a fixture-written `.mjs` script
+ * with a POSIX shebang. A native Windows `spawn` hands that file to
+ * `CreateProcessW`, which refuses it with EFTYPE before any child exists, so
+ * configuring the script directly covers real-child behavior on POSIX only.
+ * The native host launches a JS Pi CLI by running the entry with the host
+ * Node executable, so on Windows the same script is admitted through the
+ * adapter's existing host-admitted JS command seam — the same shell-free
+ * host-Node launch production uses for an admitted Pi CLI, with its real
+ * preflight and path-free diagnostics. Everywhere else the fixture stays the
+ * direct configured script exactly as before. The child, its prompt stdin,
+ * JSONL stdout, argv, artifacts, and every dependency injection are unchanged.
+ */
+function createFixturePiModelAdapter(config: PiDeciderConfig, dependencies: PiAdapterDependencies = {}): PiModelAdapter {
+  const command = config.command;
+  return new PiModelAdapter(
+    config,
+    process.platform === "win32" && command !== undefined
+      ? { ...dependencies, admittedPiCommand: command }
+      : dependencies,
+  );
+}
 
 test("PiModelAdapter uses one native --tools allowlist and reports missing final assistant text", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-pi-adapter-"));
@@ -41,7 +67,7 @@ test("PiModelAdapter uses one native --tools allowlist and reports missing final
     ].join("\n"), "utf8");
     await chmod(commandPath, 0o755);
 
-    const adapter = new PiModelAdapter({
+    const adapter = createFixturePiModelAdapter({
       id: "glm",
       adapter: "pi-model",
       model: "ollama/glm-5.2",
@@ -119,7 +145,7 @@ test("PiModelAdapter reports terminal provider failures instead of missing final
     ].join("\n"), "utf8");
     await chmod(commandPath, 0o755);
 
-    const adapter = new PiModelAdapter({
+    const adapter = createFixturePiModelAdapter({
       id: "luna",
       adapter: "pi-model",
       model: "openai-codex/gpt-5.6-luna",
@@ -156,7 +182,7 @@ test("PiModelAdapter reports truncated output before final assistant text", asyn
     ].join("\n"), "utf8");
     await chmod(commandPath, 0o755);
 
-    const adapter = new PiModelAdapter({
+    const adapter = createFixturePiModelAdapter({
       id: "glm",
       adapter: "pi-model",
       model: "ollama/glm-5.2",
@@ -212,7 +238,7 @@ test("PiModelAdapter captures final assistant text after retained stdout cap", a
     ].join("\n"), "utf8");
     await chmod(commandPath, 0o755);
 
-    const adapter = new PiModelAdapter({
+    const adapter = createFixturePiModelAdapter({
       id: "glm",
       adapter: "pi-model",
       model: "ollama/glm-5.2",
@@ -258,7 +284,7 @@ test("PiModelAdapter refuses a passing review whose child reported no session re
     await chmod(commandPath, 0o755);
 
     let session: ReviewerSession | undefined;
-    const result = await new PiModelAdapter({
+    const result = await createFixturePiModelAdapter({
       id: "glm", adapter: "pi-model", model: "ollama/glm-5.2", command: commandPath, timeoutMs: 15000,
     }).run({ id: "glm", cwd: process.cwd(), prompt: "review", bundleDir: dir, timeoutMs: 15000, onSession(value) { session = value; } });
 
@@ -294,7 +320,7 @@ test("PiModelAdapter refuses a passing review whose receipt names another sessio
     await chmod(commandPath, 0o755);
 
     let session: ReviewerSession | undefined;
-    const result = await new PiModelAdapter({
+    const result = await createFixturePiModelAdapter({
       id: "glm", adapter: "pi-model", model: "ollama/glm-5.2", command: commandPath, timeoutMs: 15000,
     }).run({ id: "glm", cwd: process.cwd(), prompt: "review", bundleDir: dir, timeoutMs: 15000, onSession(value) { session = value; } });
 

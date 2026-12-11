@@ -748,11 +748,10 @@ The same child also exposes the read-only `SessionHosts` tool when its host
 supplies the matching inspection capability. It takes no arguments and returns one
 structured snapshot `{ ownKinds, hosts }`: `ownKinds` lists the session kinds the
 caller's own host currently observes as startable (the host an omitted `host`
-selects), and `hosts` lists each existing paired destination eligible for
+selects), and `hosts` lists each reachable owner eligible for
 selection as `{ id, label, kinds }`, with the id given raw and exact — including
-opaque Unicode or whitespace — for use unchanged as `host`. The `label` is that
-destination's existing saved friendly name, exactly as shown for the destination
-locally, so a request such as "start it on ai-inference-machine" can be matched to
+opaque Unicode or whitespace — for use unchanged as `host`. The `label` is the
+locally saved friendly name or the origin's reported name, so a request such as "start it on ai-inference-machine" can be matched to
 the listed id without reading configuration:
 
 ```json
@@ -767,7 +766,7 @@ the listed id without reading configuration:
 A label is display metadata within the existing saved-label bounds, not identity:
 two destinations may share one, and `SessionSpawn` never accepts a label as
 `host` or resolves one to an id. No network address is listed. Both views come from the host's
-existing launch probe and paired-destination projection; there is no static host
+existing launch probe and authorized host projection; there is no static host
 roster, profile list, or dynamic schema enum. The snapshot is descriptive only: it
 is not a grant or a launch receipt. It does not start sessions, connect, pair, or
 change trust or settings, but it may refresh an existing owner's metadata
@@ -781,11 +780,12 @@ start now, and a workspace the destination's own launch path refuses are refused
 or reported `unknown` when the launch outcome cannot be confirmed. The request is
 never served by the caller's own host, by a Pi child in place of a native kind,
 or by a configured worker profile, and nothing connects,
-pairs, renews a grant, or retries automatically. A paired request travels over that
-destination's existing authenticated roster channel under the optional
-`roster-session-spawn-v1` capability. It requires the destination's existing
-pinned identity, a current directional grant for this host on that owner, and a
-live current connection; the owner interprets and validates the workspace on its
+pairs, renews a grant, or retries automatically. A remote request travels over that
+owner's authorized roster channel under the optional
+`roster-session-spawn-v1` capability. It requires authenticated connections and a current directional grant on
+each leg. For a [relayed host](#bidirectional-connections-and-relay), the owner
+checks the relay's grant. Use the current listing as route-only IDs may change
+when a connection is replaced. The owner interprets and validates the workspace on its
 own filesystem, re-proves the kind against its own current catalog, and launches
 through the same create path as its own local New. A native kind always means that
 destination's built-in default for the backend — the same normal native setup the
@@ -1246,6 +1246,67 @@ Native client-only mobile implementations can use this trust model; ordinary
 browser WebSockets do not expose self-signed certificate pinning and are not
 claimed supported.
 
+### Bidirectional connections and relay
+
+Three independent settings under **Settings → Network** start Off. Existing
+one-way connections still work. Both ends negotiate support on the roster
+connection. A peer without support keeps using the original direct protocol.
+
+**Two hosts.** Turn on **Allow bidirectional host synchronization** on both
+machines. Connect A to B and approve the usual pairing. If B has no grant to
+access A, A also receives a **Reverse access** request. Check B's fingerprint
+before approving it. This gives B the usual persistent receiving grant on A.
+Declining leaves A's access to B intact. B can now use A's sessions over the
+connection A opened, even if A has no listening port. Turning either switch
+off stops reverse access on this connection. Use **Revoke** to forget a grant.
+
+**Moving from an existing mesh.** Keep your existing pairings. Enable
+bidirectional synchronization at both ends and verify each host can see the
+other's sessions. Use **Disconnect** on the redundant outbound connection
+and confirm the reverse view still works. Disconnect suppresses automatic
+reconnection for that destination. **Connect** restores it. **Revoke** removes
+a receiving permission and can break reverse access.
+
+**Three hosts.** To use a working session host B as a hub for A and C, enable
+the following options.
+
+1. Enable hosting on B. Connect A and C to B and set up bidirectional access
+   as above so that B can also access each spoke.
+2. On B turn on **Relay hosts from other machines**.
+3. On C turn on **Allow host relay** to share C with B's authorized viewers,
+   including A. To share A with C as well, turn on **Allow host relay** on A.
+
+There is no A–C pairing step. If you previously connected A directly to C,
+you can remove C's saved destination on A and revoke A's receiving permission
+on C. A can still reach C through B. To stop sharing C through B, turn off
+**Allow host relay** on C or revoke B's access there.
+
+A viewer that only uses B's advertised hosts
+needs ordinary permission to access B. B can also relay a host it connects
+to directly without using reverse access. B never advertises an origin learned
+through another relay. Disable either relevant relay setting, revoke the
+required grant or disconnect a link to withdraw that path.
+
+**Trust the intermediary.** Allowing relay delegates access to the relay's
+authorized peers. B can read forwarded terminal content, input, prompts and
+settings. C performs each operation under B's existing permissions. This
+includes history deletion and Review settings changes when C permits them.
+Turning off **Allow remote configuration of review settings** on C blocks
+both reads and saves without disabling other operations.
+See the [security model](security-model.md#session-host-peer-network-optional).
+
+**Recognizing the owner.** A saved friendly name takes precedence over the
+origin's reported machine hostname. The sidebar shows `host studio via office`
+when it fits. Otherwise `host ~studio` marks the relay path without adding
+another line. Android also lists the originating host separately.
+Two different keys with the same display name remain separate. A usable direct
+route wins over a relay for the same key. If it drops, a remaining route can
+supply a new view. An interrupted action with an unknown result is never
+replayed automatically. Check the owner's state before trying again.
+
+Turn off the new settings before downgrading to versions that reject unknown
+Network preference fields.
+
 ### Explicit protected peer-state foundation
 
 The source includes an explicit `openPeerStateStore({ agentDir })` entry point
@@ -1540,7 +1601,7 @@ waits for a remote receipt or remote work.
 facts: the title, the same status line, the same background activity counts, and
 the same activity lines under the existing activity-only collapse. It adds
 exactly one owner line — an indented `host <label>` line directly below the
-title, where the label is the destination's bounded local display name, never an
+title, where the label is the owner's bounded display name, never an
 identity claim — and it shows no workspace path. That one line is clipped with
 the card's usual ellipsis when the label is unusually long, rather than wrapping
 or widening the card, and the honest stale marker leads it so a long label
@@ -1813,7 +1874,7 @@ New-form Host choice can create one blank child through the owner-routed Create
 capability described below, and the Saved picker can reach one connected owner's
 saved conversations (see
 [Saved conversations on a connected owner](#saved-conversations-on-a-connected-owner)).
-`SessionSpawn` reaches another owner only when it names that exact paired
+`SessionSpawn` reaches another owner only when it names that exact discovered
 `host` (see [Starting and owning sessions](#starting-and-owning-sessions)), and
 human handoff is not implemented. The owner-routed Close
 controls are described below. Standalone Pi is unchanged. Each
@@ -2164,10 +2225,9 @@ focus.
 ### Android application
 
 The Android application is the phone client for this session host. It connects
-directly to a host that has hosting turned on and shows that host's roster,
-session cards, Saved picker, and terminal; it runs no Pi session, worker, or
-hosting on the phone. The application is client-only and changes no production
-host, backend, or protocol behavior. Its device and runtime acceptance is
+to a host that has hosting turned on and shows eligible direct and relayed
+owners in its session cards, Saved picker and terminal. It runs no Pi session,
+worker, relay or hosting on the phone. Its device and runtime acceptance is
 incomplete: real-host Saved full-catalog, search, resume, network, and lifecycle
 acceptance is not established, and no full parity with the desktop sidebar or
 daily-use certification is claimed. It includes the Saved delete refresh above.

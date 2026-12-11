@@ -73,7 +73,7 @@ told.
   owns and leaves provider activity honestly unknown
   ([Native Claude Code and Codex sessions](docs/native-sidebar-agents.md)). New
   sessions — from the terminal sidebar, the Android application, or a hosted Pi
-  child's `SessionSpawn` on its own or an exact paired host — choose among Pi,
+  child's `SessionSpawn` on its own or an exact authorized host — choose among Pi,
   Claude Code, and Codex CLI as currently available on the destination; configured
   external review/execution workers are not session choices and are unchanged.
   Workspace directories must already exist unless that request opts into recursive
@@ -84,9 +84,13 @@ told.
   workspace is created only on the selected destination and needs no Git repository;
   directories are not rolled back if creation or launch fails (see
   [Starting and owning sessions](docs/session-host-alpha.md#starting-and-owning-sessions)).
+- **[Host synchronization and relay](docs/session-host-alpha.md#bidirectional-connections-and-relay)** — two hosts can share one
+  connection after approving access in each direction. A participating host can
+  also relay sessions between authorized peers, one hop only. All three Network
+  options start off.
 - **Android application** — a native Pi Review Gate app for Android 13 (API 33)
   and newer that connects directly to a session host with hosting turned on,
-  showing that host's roster, session cards, Saved picker, and terminal; nothing
+  showing eligible direct and relayed sessions, Saved picker, and terminal. Nothing
   but the client runs on the phone. Android-enabled numbered prereleases publish
   it beside the Node package as the `pi-review-gate-bN.apk` asset
   ([Android application](docs/session-host-alpha.md#android-application),

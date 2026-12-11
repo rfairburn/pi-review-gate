@@ -332,6 +332,30 @@ Browser permissions, but not Network settings, separate host permissions,
 credentials, or hidden worker environment values. It never reconfigures a
 running session.
 
+**Reverse access and relay.** When both endpoints negotiate `pi-peer-routes-v1`,
+the authenticated roster connection can carry separate logical roster and
+content channels. Both endpoints must enable bidirectional sync for the
+accepting side to use the dialing side's sessions. This requires a current
+grant on the dialing side, including explicit approval if the grant is new.
+Disabling bidirectional sync withdraws the reverse path and preserves the grant.
+A saved key by itself confers no permission.
+
+For A accessing C through B, A needs access to B and B needs access to C.
+B must enable forwarding and C must allow relay. C delegates to **every
+directly authorized relay** with access to C. B authenticates A, enforces
+that boundary and only advertises directly reachable, opted-in origins.
+C sees B as its requester and applies all owner permissions to B, including
+the separate Review settings and history deletion policies. A does not
+need its own grant on C. This extends trust to B's authorized viewers.
+
+TLS protects each leg separately. B can read or alter forwarded data and
+asserts the origin's identity and name to A. A compromised B can misrepresent
+a route or exercise its own permissions. Enable relay only with trusted peers.
+An advertised key is used to match routes and never establishes a direct pin
+or a grant. The exact public key identifies an origin even when labels match.
+A route through a second relay is refused. A lost route cannot transfer
+pending writes to another channel. See [setup](session-host-alpha.md#bidirectional-connections-and-relay).
+
 Human consent for an incoming request and for a first-use server key is bounded
 to two minutes, which is an approval deadline, not a trust or grant lifetime.
 The dialog latches the exact name, fingerprint, and endpoint captured at arrival
@@ -414,18 +438,18 @@ image data. A lost projection is stale or unavailable, never idle or zero. A row
 the owner hosts as a native provider session projects the same bounded display
 facts, and an unobserved field stays unknown.
 
-A hosted child's `SessionSpawn` that names an exact paired `host` travels on the
+A hosted child's `SessionSpawn` that names an exact discovered `host` travels on the
 same roster lane under the optional `roster-session-spawn-v1` capability. It
-requires that destination's existing pinned identity, a current directional grant
-for the requester on that owner, and a live current connection; it never connects,
+requires the authenticated route and directional grants described above on
+each leg. It never connects,
 pairs, requests or renews a grant, or retries. The owner re-authorizes the request,
 validates the workspace on its own filesystem, and admits a native kind only from
 its own current catalog, with no fallback to another host, kind, or configured
 worker profile. The prompt crosses the authenticated channel as exact bounded
 fragments and is not projected into roster rows, status, or diagnostics. An
 uncertain outcome is `unknown` and never claims that no child exists. The
-read-only `SessionHosts` listing of paired destination ids, their existing saved
-friendly labels, and observed kinds is descriptive only (a label is never identity
+read-only `SessionHosts` listing of reachable destination ids, their display
+labels, and observed kinds is descriptive only (a label is never identity
 or a selector, and no address is listed): it is not a grant, a pairing, or a
 launch receipt, and every spawn is validated again. The optional `roster-native-availability-v1` capability
 only describes whether an owner's native catalog came from a fresh launch probe; it

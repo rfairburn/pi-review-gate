@@ -21,6 +21,12 @@ async function initRepo(cwd: string): Promise<void> {
   await execFileAsync("git", ["config", "user.name", "Test"], { cwd });
 }
 
+async function pinFixtureLf(cwd: string): Promise<void> {
+  // These cases assert exact LF checkout bytes. Pin only their source repo
+  // before staging and capture instead of inheriting host Git defaults.
+  await execFileAsync("git", ["config", "--local", "core.autocrlf", "false"], { cwd });
+}
+
 test("conflict materialization applies clean paths and leaves ordinary markers only on conflicts", async () => {
   const source = await mkdtemp(join(tmpdir(), "pi-review-conflict-source-"));
   const artifacts = await mkdtemp(join(tmpdir(), "pi-review-conflict-artifacts-"));
@@ -28,6 +34,7 @@ test("conflict materialization applies clean paths and leaves ordinary markers o
     await execFileAsync("git", ["init", "-q"], { cwd: source });
     await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: source });
     await execFileAsync("git", ["config", "user.name", "Test"], { cwd: source });
+    await pinFixtureLf(source);
     await writeFile(join(source, "common.txt"), "base\n", "utf8");
     await writeFile(join(source, "clean.txt"), "clean base\n", "utf8");
     await writeFile(join(source, "delete.txt"), "delete me\n", "utf8");
@@ -154,6 +161,7 @@ test("force-merge sidecar never takes the path of an incoming clean file at the 
   const artifacts = await mkdtemp(join(tmpdir(), "pi-review-sidecar-incoming-art-"));
   try {
     await initRepo(source);
+    await pinFixtureLf(source);
     await writeFile(join(source, "bin.dat"), "base\n", "utf8");
     await execFileAsync("git", ["add", "."], { cwd: source });
     await execFileAsync("git", ["commit", "-qm", "base"], { cwd: source });
@@ -212,6 +220,7 @@ test("force-merge sidecar skips occupied and planned names before installing", a
   const artifacts = await mkdtemp(join(tmpdir(), "pi-review-sidecar-suffix-art-"));
   try {
     await initRepo(source);
+    await pinFixtureLf(source);
     await writeFile(join(source, "bin.dat"), "base\n", "utf8");
     await execFileAsync("git", ["add", "."], { cwd: source });
     await execFileAsync("git", ["commit", "-qm", "base"], { cwd: source });
@@ -451,11 +460,14 @@ test("force-merge sidecar install failure keeps an unowned occupant and rolls ba
 // Shared setup for the unsupported-atomic-link regressions: one clean apply
 // (sorts first, installs before the sidecar) plus one binary conflict that
 // force-merge represents as a sidecar.
-async function setupSidecarInstallWave(prefix: string, binaryPath = "z.bin", laterCleanPath?: string) {
+async function setupSidecarInstallWave(
+  prefix: string, binaryPath = "z.bin", laterCleanPath?: string, options: { exactLf?: boolean } = {},
+) {
   const source = await realpath(await mkdtemp(join(tmpdir(), `pi-review-${prefix}-`)));
   const artifacts = await mkdtemp(join(tmpdir(), `pi-review-${prefix}-art-`));
   try {
     await initRepo(source);
+    if (options.exactLf) await pinFixtureLf(source);
     await writeFile(join(source, "a-clean.txt"), "clean base\n", "utf8");
     await writeFile(join(source, binaryPath), "base\n", "utf8");
     if (laterCleanPath) await writeFile(join(source, laterCleanPath), "late base\n");
@@ -513,7 +525,10 @@ test("a mixed conflict transaction refuses clean-path drift after staging", asyn
 });
 
 test("mixed rollback preserves an edit to an earlier clean install when a later clean path drifts", async () => {
-  const { source, artifacts, capture, plan } = await setupSidecarInstallWave("sidecar-rollback-drift", "b-conflict.bin", "c-clean.txt");
+  // The concurrent CRLF edit must differ from the LF bytes just installed.
+  const { source, artifacts, capture, plan } = await setupSidecarInstallWave(
+    "sidecar-rollback-drift", "b-conflict.bin", "c-clean.txt", { exactLf: true },
+  );
   let sidecarHookRan = false;
   let recoveryDir: string | undefined;
   try {
@@ -1023,6 +1038,7 @@ test("whole-file conflict markers preserve content that is not valid UTF-8 byte 
   const { source, capture, finalCommitSha } = await setupEolWave(t, {
     waveId: "eol-bytes",
     taskId: "task-eol-bytes",
+    config: { "core.autocrlf": "false" },
     base: { "notes.bin": baseSide },
     // The worker edits the last line only.
     worker: { "notes.bin": Buffer.from([0xff, 0xfe, 0x0a, 0x62, 0x0a, 0x63, 0x0a, 0x1b, 0x42, 0x0a]) },

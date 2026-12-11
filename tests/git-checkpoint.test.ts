@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { after, test } from "node:test";
 import {
@@ -174,6 +175,107 @@ async function racyRewrite(repo: string, path: string, bytes: Buffer | string, b
 /** Head of the current branch (full oid). */
 async function headOid(repo: string): Promise<string> {
   return (await git(repo, "rev-parse", "HEAD")).trim();
+}
+
+/** The real Git command production uses by default — no replacement executable. */
+const GIT_COMMAND = "git";
+
+type TestSpawn = (file: string, args?: readonly string[], options?: SpawnOptions) => ChildProcess;
+
+interface GitSpawnRecord {
+  /** The exact argv array production passed to the observed spawn, in order. */
+  readonly argv: readonly string[];
+  /** The same argv joined with single spaces, as a shell logged `$*`. */
+  readonly command: string;
+  /** The alternate index the observed command was given, when it had one. */
+  readonly indexFile?: string;
+}
+
+interface GitSpawnObserver {
+  /** One entry per observed real Git spawn, in launch order. */
+  readonly records: GitSpawnRecord[];
+  install(): void;
+  restore(): void;
+}
+
+/**
+ * Observe the checkpoint code's own real Git spawns for one measured operation.
+ *
+ * Production `runGit`/`runGitWithInput` read `spawn` as a property of the
+ * CommonJS `node:child_process` exports object on every call, so a scoped
+ * replacement on that object sees the child production actually spawns — the
+ * same seam tests/codex-stdin-error.test.ts and tests/git-run-abort.test.ts
+ * use. The observer forwards the exact argv, cwd, env, and stdio it received
+ * and returns that real child synchronously, so the Git run, its pipes, its
+ * real exit, and production's own event wiring are unchanged; it records only
+ * the checkpoint's own Git command IN THIS FIXTURE'S OWN REPOSITORY — the
+ * repository root production resolves once and passes as the cwd of every
+ * checkpoint command — so no other repository's Git can enter the counts, and
+ * it never fabricates an exit code, a stream, or an event. `onLaunch` runs
+ * synchronously right after the real launch so a caller can witness state at
+ * launch time; it never asserts and never alters the child. Install tightly
+ * around the measured operation and restore in `finally` once that operation
+ * has settled.
+ */
+function observeGitSpawns(
+  gitCommand: string,
+  repoRoot: string,
+  onLaunch?: (record: GitSpawnRecord) => void,
+): GitSpawnObserver {
+  // The raw CJS exports object, not a namespace import, whose bindings are
+  // getter-only: run-git.ts resolves spawn through this shared module object.
+  const childProcessExports = require("node:child_process") as { spawn: TestSpawn };
+  const realSpawn = childProcessExports.spawn;
+  const records: GitSpawnRecord[] = [];
+  // `resolveRepo` computes `resolve(root)` once and uses it as the cwd of
+  // every checkpoint command, so this is the exact spelling production passes.
+  const ownedCwd = resolve(repoRoot);
+  return {
+    records,
+    install: () => {
+      childProcessExports.spawn = ((file, args, options) => {
+        const child = realSpawn(file, args, options);
+        // Observation happens after the real child exists and must not change
+        // or delay it: no assertion, no throw, no fabricated event.
+        try {
+          if (file !== gitCommand || options?.cwd !== ownedCwd) return child;
+          const indexFile = typeof options?.env?.GIT_INDEX_FILE === "string" ? options.env.GIT_INDEX_FILE : undefined;
+          const argv = args ?? [];
+          const record: GitSpawnRecord = {
+            argv,
+            command: argv.join(" "),
+            ...(indexFile === undefined ? {} : { indexFile }),
+          };
+          records.push(record);
+          onLaunch?.(record);
+        } catch { /* an observer fault must never reach the real Git child */ }
+        return child;
+      }) as TestSpawn;
+    },
+    restore: () => { childProcessExports.spawn = realSpawn; },
+  };
+}
+
+/**
+ * True only for the observed worktree-diff command and its owned alternate
+ * index copy: the real `diff … --name-only` argv plus the `compare-index-diff-`
+ * basename production gives that copy, never a bare path substring.
+ */
+function isWorktreeDiffLaunch(record: GitSpawnRecord): record is GitSpawnRecord & { indexFile: string } {
+  return record.indexFile !== undefined
+    && record.argv.includes("diff")
+    && record.argv.includes("--name-only")
+    && basename(record.indexFile).startsWith("compare-index-diff-");
+}
+
+/** Run one measured operation with `observer` installed, restoring it in `finally`. */
+async function withGitSpawnsObserved<T>(observer: GitSpawnObserver, operation: () => Promise<T>): Promise<T> {
+  observer.install();
+  try {
+    return await operation();
+  } finally {
+    observer.restore();
+  }
 }
 
 test("arm produces a small durable record and leaves index/worktree untouched", async () => {
@@ -1348,20 +1450,38 @@ test("parallel comparisons isolate and remove their alternate index copies", asy
   if (arm.status !== "ok") return;
   await writeFile(join(repo, "tracked.txt"), "changed\n");
   const before = await readFile(indexPath(repo));
-  const wrapperDir = await mkTmp();
-  const log = join(wrapperDir, "alternate-indexes.log");
-  const wrapper = join(wrapperDir, "git-wrapper");
-  await writeFile(wrapper, `#!/bin/sh\ncase "$GIT_INDEX_FILE" in\n  *compare-index-diff*) printf '%s\\n' "$GIT_INDEX_FILE" >> '${log}'; sleep 0.1 ;;\nesac\nexec git "$@"\n`);
-  await chmod(wrapper, 0o755);
-  const results = await Promise.all(Array.from({ length: 8 }, () =>
-    compareToGitCheckpoint(repo, arm.value.encoded, { gitPath: wrapper })));
+  // Every comparison runs the real Git worktree diff through its own alternate
+  // index copy; the observer only watches the copies production creates. The
+  // overlap a POSIX wrapper only biased with `sleep 0.1` is witnessed here:
+  // a launch counts toward the peak only when BOTH sides of the overlap are
+  // verified on disk at that instant: this diff's own alternate index copy
+  // exists, and each counted earlier launched diff's copy still exists. A
+  // comparison that serialized the copy/diff/remove window would find its
+  // predecessor's copy already gone, so the peak stays 1 — and the witness
+  // counts files and launches, never an OS liveness guess from a child's null
+  // exit code.
+  const launchedCopies: string[] = [];
+  let peakCoexistingCopies = 0;
+  const observer = observeGitSpawns(GIT_COMMAND, repo, (record) => {
+    if (!isWorktreeDiffLaunch(record) || !existsSync(record.indexFile)) return;
+    let coexisting = 1;
+    for (const earlier of launchedCopies) if (existsSync(earlier)) coexisting += 1;
+    if (coexisting > peakCoexistingCopies) peakCoexistingCopies = coexisting;
+    launchedCopies.push(record.indexFile);
+  });
+  const results = await withGitSpawnsObserved(observer, () => Promise.all(Array.from({ length: 8 }, () =>
+    compareToGitCheckpoint(repo, arm.value.encoded, { gitPath: GIT_COMMAND }))));
   for (const result of results) {
     assert.equal(result.status, "ok", result.status !== "ok" ? result.detail : "");
     if (result.status === "ok") assert.deepEqual(result.value.trackedChanges.map((entry) => entry.path), ["tracked.txt"]);
   }
-  const paths = (await readFile(log, "utf8")).trim().split("\n");
+  const paths = observer.records.filter(isWorktreeDiffLaunch).map((record) => record.indexFile);
   assert.equal(paths.length, results.length, "each comparison must reach the worktree diff");
   assert.equal(new Set(paths).size, results.length, "concurrent comparisons must never share an alternate index");
+  assert.ok(peakCoexistingCopies >= 2,
+    `a real worktree diff must launch while its own and another comparison's distinct alternate index copies are both on disk; the busiest launch verified ${peakCoexistingCopies} copy/copies present`);
+  // Evidence that the overlap witness is not vacuous on this host.
+  console.log(`parallel compare: ${paths.length} distinct alternate indexes, peak ${peakCoexistingCopies} coexisting at a real worktree-diff launch`);
   for (const path of paths) await assert.rejects(lstat(path), { code: "ENOENT" });
   assert.deepEqual(await readFile(indexPath(repo)), before, "parallel comparisons must not write the live index");
 });
@@ -2096,18 +2216,21 @@ test("large text/EOL-attributed set needs no per-file Git processes or retained 
     await writeFile(join(repo, i % 2 ? "auto" : "lf", `${i}.txt`), `safe LF ${i}\n`);
   }
   await commitAll(repo, "large clean EOL fixture");
-  const wrapperDir = await mkTmp();
-  const log = join(wrapperDir, "git-calls.log");
-  const wrapper = join(wrapperDir, "git-wrapper");
-  await writeFile(wrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec git "$@"\n`);
-  await chmod(wrapper, 0o755);
   const indexBefore = await readFile(indexPath(repo));
+  // Every command runs the real Git binary, counted at production's own spawn
+  // boundary: one record per Git command is the exact analogue of the one log
+  // line the POSIX wrapper wrote per call, with the same `$*`-equivalent text.
+  const observer = observeGitSpawns(GIT_COMMAND, repo);
   const start = performance.now();
-  const arm = await armGitCheckpoint(repo, "window-large-lf", { gitPath: wrapper });
+  const arm = await withGitSpawnsObserved(observer, () =>
+    armGitCheckpoint(repo, "window-large-lf", { gitPath: GIT_COMMAND }));
   const elapsedMs = Math.round(performance.now() - start);
   assert.equal(arm.status, "ok", arm.status !== "ok" ? arm.detail : "");
   if (arm.status !== "ok") return;
-  const calls = (await readFile(log, "utf8")).trim().split("\n");
+  // A run that observed nothing must never pass the bounds below vacuously —
+  // the wrapper fixture failed the same way when its log was never written.
+  assert.ok(observer.records.length > 0, "the arm must reach the observed Git spawn boundary in this repository");
+  const calls = observer.records.map((record) => record.command);
   assert.equal(calls.filter((call) => call.includes("hash-object")).length, 0);
   assert.equal(calls.filter((call) => call.includes("--eol")).length, 0);
   assert.equal(calls.filter((call) => call.includes("check-attr") && /(?: text| eol| crlf)(?: |$)/.test(call)).length, 0);
@@ -2124,16 +2247,17 @@ test("CR-bearing tracked files need no EOL subprocess and config drift fails clo
   await writeFile(join(repo, "fixture.txt"), "first\nsecond\n");
   await commitAll(repo, "LF fixture");
   await writeFile(join(repo, "fixture.txt"), "first\r\nsecond\r\n");
-  const wrapperDir = await mkTmp();
-  const log = join(wrapperDir, "git-calls.log");
-  const wrapper = join(wrapperDir, "git-wrapper");
-  await writeFile(wrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec git "$@"\n`);
-  await chmod(wrapper, 0o755);
   const indexBefore = await readFile(indexPath(repo));
-  const arm = await armGitCheckpoint(repo, "window-crlf-normalized", { gitPath: wrapper });
+  // The real Git binary, observed at production's spawn boundary for the
+  // measured arm only: the recorded argv text is what the wrapper logged.
+  const observer = observeGitSpawns(GIT_COMMAND, repo);
+  const arm = await withGitSpawnsObserved(observer, () =>
+    armGitCheckpoint(repo, "window-crlf-normalized", { gitPath: GIT_COMMAND }));
   assert.equal(arm.status, "ok", arm.status !== "ok" ? arm.detail : "");
   if (arm.status !== "ok") return;
-  const calls = await readFile(log, "utf8");
+  // As above: zero observations must not pass the forbidden-command check.
+  assert.ok(observer.records.length > 0, "the arm must reach the observed Git spawn boundary in this repository");
+  const calls = observer.records.map((record) => record.command).join("\n");
   assert.doesNotMatch(calls, /hash-object|--eol/);
   assert.deepEqual(await readFile(indexPath(repo)), indexBefore);
   assert.equal(arm.value.stats.unstagedPatchBytes, 0, "Git-normalized line endings are not a change");
@@ -2144,6 +2268,14 @@ test("CR-bearing tracked files need no EOL subprocess and config drift fails clo
   assert.deepEqual(await readFile(indexPath(repo)), indexBefore, "comparison must not write the live index");
 
   const indexBeforeRace = await readFile(indexPath(repo));
+  // The drift must change the EFFECTIVE value, not only the audit's local
+  // config listing: pin this disposable repository to `false` immediately
+  // before the race arm so the hook's mid-capture write to `true` is a real
+  // effective EOL change even on a host whose inherited value is already
+  // `true`. The repository's own config only; nothing global or system.
+  await git(repo, "config", "core.autocrlf", "false");
+  assert.equal((await git(repo, "config", "--get", "core.autocrlf")).trim(), "false",
+    "the config-drift fixture starts from an explicit local core.autocrlf");
   const configRace = await armGitCheckpoint(repo, "window-eol-config-race", {
     faultHooks: { afterInitialAudit: async () => { await git(repo, "config", "core.autocrlf", "true"); } },
   });

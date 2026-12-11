@@ -273,9 +273,21 @@ function verifyInstalledTarball({ tarballPath, scratchRoot, projectRoot, package
   fs.rmSync(consumer, { recursive: true, force: true });
   fs.mkdirSync(consumer, { recursive: true });
   try {
+    // Pin the install to the consumer (#980). Without a project here npm walks
+    // up to the nearest ancestor npm project, installs there, and rewrites that
+    // project's manifest and node_modules. An ancestor that declares the
+    // consumer as a workspace is adopted as the root, and an inherited global
+    // install (`global=true`, or `location=global` on its own) uses the global
+    // layout under its own prefix. Each of these leaves nothing in the
+    // consumer for the checks below while changing a location the smoke does
+    // not own. The explicit flags override inherited npm configuration.
+    fs.writeFileSync(path.join(consumer, "package.json"), '{"private":true}\n');
     execFileSync(
       "npm",
-      ["install", "--ignore-scripts", "--no-audit", "--no-fund", tarballPath],
+      [
+        "install", "--prefix", consumer, "--global=false", "--location=project",
+        "--workspaces=false", "--ignore-scripts", "--no-audit", "--no-fund", tarballPath,
+      ],
       {
         cwd: consumer,
         env: { ...installSmokeChildEnv(process.env), npm_config_cache: path.join(scratchRoot, "npm-cache") },

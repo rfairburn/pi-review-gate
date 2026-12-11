@@ -226,6 +226,60 @@ test("install smoke fails closed on an entry point that loads but does not expos
   }
 });
 
+// npm installs into the nearest ancestor npm project when the working directory
+// is not one itself, adopts an ancestor that declares it a workspace, and
+// honors an inherited global install (by `global` or by `location`). None of these may
+// receive the install or change: the smoke must verify the package it
+// installed into its own consumer. Every location here is disposable.
+for (const shape of ["ancestor project", "ancestor workspace", "inherited global prefix", "inherited global location"] as const) {
+  test(`install smoke installs into its own consumer despite an ${shape}`, { timeout: 120_000 }, () => {
+    const scratch = mkdtempSync(join(tmpdir(), "release-smoke-ancestor-"));
+    const hasAncestor = shape === "ancestor project" || shape === "ancestor workspace";
+    const npmVars = ["npm_config_global", "npm_config_prefix", "npm_config_location"] as const;
+    const previous = Object.fromEntries(npmVars.map((name) => [name, process.env[name]]));
+    try {
+      const ancestorManifest = shape === "ancestor workspace"
+        ? '{"name":"unrelated-ancestor","private":true,"workspaces":["install-smoke"]}\n'
+        : '{"name":"unrelated-ancestor","private":true}\n';
+      if (hasAncestor) writeFileSync(join(scratch, "package.json"), ancestorManifest);
+      const globalPrefix = join(scratch, "inherited-global-prefix");
+      const tarball = packTinyStage(scratch, "module.exports = { activate() {} };");
+      if (!hasAncestor) {
+        // npm enters global mode through either setting on its own:
+        // `global=true`, or `location=global` even with `global=false`.
+        process.env.npm_config_global = shape === "inherited global prefix" ? "true" : "false";
+        if (shape === "inherited global location") process.env.npm_config_location = "global";
+        process.env.npm_config_prefix = globalPrefix;
+      }
+      let verified: { installed: string };
+      try {
+        verified = packaging.verifyInstalledTarball({
+          tarballPath: tarball,
+          scratchRoot: scratch,
+          projectRoot: fakeDocsProjectRoot(scratch),
+          packageName: "pi-review-gate",
+          version: DEV_VERSION,
+        });
+      } finally {
+        for (const name of npmVars) {
+          if (previous[name] === undefined) delete process.env[name];
+          else process.env[name] = previous[name];
+        }
+      }
+      assert.equal(verified.installed, join(scratch, "install-smoke", "node_modules", "pi-review-gate"));
+      if (hasAncestor) {
+        assert.equal(readFileSync(join(scratch, "package.json"), "utf8"), ancestorManifest, "the ancestor manifest is untouched");
+      }
+      for (const name of ["node_modules", "package-lock.json"]) {
+        assert.ok(!statSync(join(scratch, name), { throwIfNoEntry: false }), `npm created no ${name} in the ancestor`);
+      }
+      assert.ok(!statSync(globalPrefix, { throwIfNoEntry: false }), "nothing was installed into the inherited global prefix");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+}
+
 // A zero child exit is not success on its own: an entry point (or a dependency
 // it loads) that calls process.exit(0) during module init would terminate the
 // bounded child before the activate assertion and still look clean. The smoke

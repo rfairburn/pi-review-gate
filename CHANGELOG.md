@@ -15,6 +15,78 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.389]
+
+- Run the three checkpoint Git-instrumentation fixtures against real native
+  Git.
+
+  The parallel-comparison, large EOL-attributed set, and CR-bearing fixtures
+  each replaced the checkpoint's Git executable with a `#!/bin/sh`
+  `git-wrapper` script. On native Windows `spawn` handed that script to
+  `CreateProcessW`, which cannot execute it, so all three failed with
+  `failed to run git: spawn .../git-wrapper ENOENT` before reaching an
+  assertion: alternate-index isolation, the bounded per-command counts, and
+  the EOL and config-drift refusals were covered on POSIX only. Each fixture
+  now runs the real Git binary and observes production's own spawn boundary
+  through one test-local wrapper on the CommonJS `node:child_process` exports
+  object that `runGit` reads on every call. It forwards the exact argv, cwd,
+  env, and stdio, returns the real child synchronously, records one entry per
+  Git command of the measured operation in that fixture's own repository only,
+  and is restored in `finally`; no exit code, stream, or event is fabricated.
+  - Each recorded argv string is the one line the wrapper logged per command,
+    so the preserved assertions run unchanged on the same real commands: `0`
+    `hash-object`, `0` `--eol`, `0` `check-attr` for text/EOL attributes, the
+    bounded command count for 2000 attributed files, the retained-payload
+    cap, byte-identical live index after arm and compare, and both exact
+    refusal reasons for mid-capture `core.autocrlf` and filter drift. Each EOL
+    fixture now also fails when it observed no Git command at all, instead of
+    passing its bounds vacuously, and the config-drift fixture pins its own
+    repository to `core.autocrlf=false` first so the mid-capture write to
+    `true` changes the effective value on a host that already inherits `true`.
+  - The parallel comparison replaces the wrapper's `sleep 0.1` overlap bias
+    with witnessed concurrency: when a real worktree diff launches, the
+    launch counts only if its own `compare-index-diff-` copy is on disk and
+    each counted earlier launched diff's copy still is, so a serialized
+    compare fails that assertion while the eight distinct copies, their
+    removal by completion, and the untouched live index stay asserted.
+
+- Create the two native Windows launcher venv fixtures with a discovered
+  supported Python interpreter instead of the ambient `python`.
+
+  The shared-DDGS `before` hook and
+  `native helper repairs an invalid cached venv by installing the pinned wheel`
+  each created a real venv by handing a quoted `python -I -m venv` command line
+  to a shell, which assumes the ambient `python` is a real interpreter. On a
+  Windows host where `python` and `python3` are the Microsoft Store execution
+  aliases, which exit 9009 for real arguments, that assumption is what fails:
+  the shared hook fails and every test in the file reports the same
+  `python -m venv must work on native Windows` assertion, so one fixture setup
+  error hides the whole suite. Each fixture now resolves its interpreter
+  through the product's own candidate inventory, `__test.pythonInterpreters`
+  from `scripts/prepare-application.cjs`, probed in product order `python3`,
+  then `python`, then `py -3` on Windows with the same isolated-mode
+  `import sys` probe, and then creates its venv with that one proven
+  interpreter and its exact destination passed as argv with no shell. A Windows
+  fixture also asserts the inventory it probed is exactly that product order.
+  Discovery does not retry a failed venv creation with a different interpreter:
+  the interpreter that imports cleanly is the interpreter asked to create the
+  venv. A failed probe chain reports the candidate inventory and each probe's
+  exit status or error, and a failed venv creation reports the executable, the
+  full argv including the destination, the spawn error when the process never
+  started, otherwise the exit status and signal, and stderr.
+
+  The pinned `ddgs` version, the real pip install of the pinned wheel, the
+  isolated-mode check on the provisioned venv python, the invalid cached venv
+  and its repair, the helper's own product interpreter selection including its
+  no-interpreter refusal and the failing-venv status propagation, the simulated
+  and POSIX coverage and their skips, fixture isolation, and the `after` hook
+  teardown are unchanged. No product code, installed interpreter, machine or
+  user PATH, execution alias, or pip configuration is changed.
+
+- Run the Pi executor's final inspection when the last tracked job releases
+  during the first idle-state probe and no authenticated later turn has covered
+  that transition. This keeps pre-clear results from reaching review.
+
 ## [0.1.0-dev.388]
 
 - Pin line endings in the Git fixtures that assert exact landed bytes.
